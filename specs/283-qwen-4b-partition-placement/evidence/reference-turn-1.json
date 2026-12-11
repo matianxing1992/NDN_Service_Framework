@@ -1,0 +1,49 @@
+{
+ "eosTokenIds": [
+  151643,
+  151645
+ ],
+ "maxNewTokens": 24,
+ "modelSha256": "a8d986cc6daaae4aa77d7bd5a957a3a198cb1308f3e051dd0f3ab28124b3dd9d",
+ "promptTokenIds": [
+  151644,
+  872,
+  198,
+  840,
+  20772,
+  1246,
+  4237,
+  44378,
+  7337,
+  9289,
+  77087,
+  916,
+  40459,
+  2885,
+  59463,
+  323,
+  16184,
+  279,
+  1790,
+  3950,
+  13,
+  151645,
+  198,
+  151644,
+  77091,
+  198,
+  151667,
+  271,
+  151668,
+  271
+ ],
+ "provider": "CUDAExecutionProvider",
+ "schema": "ndnsf-spec283-qwen4b-reference-v1",
+ "state": {
+  "generated": 1,
+  "stoppedOnEos": true
+ },
+ "tokenIds": [
+  151645
+ ]
+}

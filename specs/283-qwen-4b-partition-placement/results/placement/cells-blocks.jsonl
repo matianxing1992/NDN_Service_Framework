@@ -1,0 +1,8 @@
+{"block": 2, "exit": 0, "layout": "pp3-same", "mismatch": 0, "requesterWall": 77.5, "wallSeconds": 81.5}
+{"block": 2, "exit": 0, "layout": "pp3-split", "mismatch": 0, "requesterWall": 78.6, "wallSeconds": 82.7}
+{"block": 2, "exit": 0, "layout": "pp4-same", "mismatch": 0, "requesterWall": 79.3, "wallSeconds": 83.3}
+{"block": 2, "exit": 0, "layout": "pp4-split", "mismatch": 0, "requesterWall": 80.1, "wallSeconds": 84.3}
+{"block": 3, "exit": 0, "layout": "pp3-same", "mismatch": 0, "requesterWall": 80.2, "wallSeconds": 84.5}
+{"block": 3, "exit": 0, "layout": "pp3-split", "mismatch": 0, "requesterWall": 77.7, "wallSeconds": 81.8}
+{"block": 3, "exit": 0, "layout": "pp4-same", "mismatch": 0, "requesterWall": 79.5, "wallSeconds": 83.7}
+{"block": 3, "exit": 0, "layout": "pp4-split", "mismatch": 0, "requesterWall": 79.5, "wallSeconds": 83.7}

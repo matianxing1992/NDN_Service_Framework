@@ -1,0 +1,958 @@
+{
+  "assetIdentity": {
+    "assetId": "qwen3-4b-int4-fp16-frozen-export",
+    "assetManifest": "sha256:5fa08b18d066b6e47d71d7f48160fbde30005a6b7aaf92b43d3853bcab73d5e1",
+    "files": {
+      "addedTokens": {
+        "bytes": 707,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/source/added_tokens.json",
+        "sha256": "sha256:c0284b582e14987fbd3d5a2cb2bd139084371ed9acbae488829a1c900833c680"
+      },
+      "canonicalGraph": {
+        "bytes": 59759727,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/canonical/model.onnx",
+        "sha256": "sha256:a8d986cc6daaae4aa77d7bd5a957a3a198cb1308f3e051dd0f3ab28124b3dd9d"
+      },
+      "canonicalWeights": {
+        "bytes": 2773155840,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/canonical/model.onnx_data",
+        "sha256": "sha256:24e16e8e966196a411b292f7f8251e10faffd8497a3b63b93981febcb2da513f"
+      },
+      "chatTemplate": {
+        "bytes": 4168,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/source/chat_template.jinja",
+        "sha256": "sha256:a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8"
+      },
+      "config": {
+        "bytes": 1780,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/source/config.json",
+        "sha256": "sha256:540fd26e4cc5db26ca6dd1419a08c3cdb3c76fcd59c92487b1f030cbf0c1d78f"
+      },
+      "generationConfig": {
+        "bytes": 219,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/source/generation_config.json",
+        "sha256": "sha256:c69f68d9df40786be33f133f1acc377b7ed3cb15a3ab0e137b105e10fd2cd2ed"
+      },
+      "license": {
+        "bytes": 11343,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/license/LICENSE",
+        "sha256": "sha256:832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e"
+      },
+      "modelCard": {
+        "bytes": 519,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/source/README.md",
+        "sha256": "sha256:22e42c1d314131050e6f5faa57766cf40691afedffff867bb77fa13a366c74f4"
+      },
+      "sourceModel": {
+        "bytes": 59762833,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/source/onnx/model_q4f16.onnx",
+        "sha256": "sha256:d3e946f9e38577411b0251051c91a1f20c3c0c831e1cf76a13c58ce279d950de"
+      },
+      "sourceWeights0": {
+        "bytes": 2096005120,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/source/onnx/model_q4f16.onnx_data",
+        "sha256": "sha256:050398248de4fce7b31b2d2caa909596e4c7aa0f35696270df46b8aaf2209fc8"
+      },
+      "sourceWeights1": {
+        "bytes": 677150720,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/source/onnx/model_q4f16.onnx_data_1",
+        "sha256": "sha256:363ff5e70ebeb5866afea8eb80b7bdfe22d94d735a8c4d2ebf90c75424c2a410"
+      },
+      "specialTokens": {
+        "bytes": 613,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/source/special_tokens_map.json",
+        "sha256": "sha256:76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd"
+      },
+      "tokenizer": {
+        "bytes": 9117040,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/source/tokenizer.json",
+        "sha256": "sha256:e7a95fce95bf5b0946d0ddb3f9d7caa030b7e850bbe92b0edb26bcf563e9f3d5"
+      },
+      "tokenizerConfig": {
+        "bytes": 10425,
+        "path": "/home/featurize/models/qwen3-4b-int4-fp16-v1/source/tokenizer_config.json",
+        "sha256": "sha256:1143a0f0c4c262adb96129ba7f7c175c5d6393ad8024a10c0e66c30479cf381f"
+      }
+    },
+    "modelContract": {
+      "attentionMask": "attention_mask",
+      "headDimension": 128,
+      "inputIds": "input_ids",
+      "inputs": 75,
+      "kvDtype": "FLOAT16",
+      "kvHeads": 8,
+      "layers": 36,
+      "logits": "logits",
+      "matMulNBits": {
+        "bits": 4,
+        "block_size": 32,
+        "count": 252
+      },
+      "nodes": 772,
+      "outputs": 73,
+      "positionIds": "position_ids"
+    },
+    "recipe": {
+      "bytes": 4232,
+      "path": "/home/featurize/NDN/NDNSF/Experiments/recipes/qwen3-4b-q4f16.json",
+      "sha256": "sha256:d579f977ce36268ceabb010a4ef1d37c2bd6dc23fe6eef37e2c88917f0f6f088"
+    },
+    "repository": "onnx-community/Qwen3-4B-ONNX",
+    "revision": "ca652ef636e8b121ff4a1607c37ab578cb866987",
+    "schema": "ndnsf-spec283-asset-identity-v1"
+  },
+  "devices": null,
+  "layouts": [
+    {
+      "cellId": "sha256:ac2fcaec7e4ab0492f92233b3933088f1fe8af34f7915c5d9323c6d969413e12",
+      "id": "tp2-1-1",
+      "kind": "tp",
+      "providerCount": 2,
+      "tensorRankWeights": [
+        1,
+        1
+      ]
+    },
+    {
+      "cellId": "sha256:d738bc74ba84deaffcc8b2fe525495c7f6fde79b48e2e9ba4d38ac54ebcf8f0e",
+      "id": "tp2-1-2",
+      "kind": "tp",
+      "providerCount": 2,
+      "tensorRankWeights": [
+        1,
+        2
+      ]
+    },
+    {
+      "cellId": "sha256:db428bcb2512ddae28ab775446eabbb848fc2973941bab6241b959f05760b117",
+      "id": "tp2-1-3",
+      "kind": "tp",
+      "providerCount": 2,
+      "tensorRankWeights": [
+        1,
+        3
+      ]
+    },
+    {
+      "cellId": "sha256:22765e56d1f2949abdb63a905e30a61fb89b1fcf1287cefd1bc5d67459c90147",
+      "id": "tp3-1-1-1",
+      "kind": "tp",
+      "providerCount": 3,
+      "tensorRankWeights": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "cellId": "sha256:54749f5cb03eb2eb45bd70c028433f8727c498f6bc28e80701c6bfe7e0336bf1",
+      "id": "tp3-1-2-1",
+      "kind": "tp",
+      "providerCount": 3,
+      "tensorRankWeights": [
+        1,
+        2,
+        1
+      ]
+    },
+    {
+      "cellId": "sha256:bbbf345f2f62509407a0db95b7e3b0a34dd0b0f89d90c3ddeb6f8fb9737cfb7f",
+      "id": "tp3-1-3-1",
+      "kind": "tp",
+      "providerCount": 3,
+      "tensorRankWeights": [
+        1,
+        3,
+        1
+      ]
+    },
+    {
+      "cellId": "sha256:064a492a880524cef58760ba07ee6878c7ec5983b0c6cf334cb9b4f3719260b6",
+      "id": "tp3-1-1-2",
+      "kind": "tp",
+      "providerCount": 3,
+      "tensorRankWeights": [
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "cellId": "sha256:211f931eed9ecf45ce4ccf17b15e0d15c11671ede8550803d039019632c223ce",
+      "id": "tp3-3-3-2",
+      "kind": "tp",
+      "providerCount": 3,
+      "tensorRankWeights": [
+        3,
+        3,
+        2
+      ]
+    },
+    {
+      "cellId": "sha256:a0e51b809e54e3345c4d82c2e746a5ed01f3f55abd78a689d1068f6a64d4f6d5",
+      "id": "tp4-1-1-1-1",
+      "kind": "tp",
+      "providerCount": 4,
+      "tensorRankWeights": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "cellId": "sha256:512b12128c5eaa2a59e02562ca927c547eb32b77bd64631aa0f8d331896686dd",
+      "id": "tp4-1-1-1-2",
+      "kind": "tp",
+      "providerCount": 4,
+      "tensorRankWeights": [
+        1,
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "cellId": "sha256:68101a28c64588a2c1feccb0b1456bc9f2bd53a233341c46b67048c5cebcc2de",
+      "id": "pp2-cut-01",
+      "kind": "pp",
+      "layerCuts": [
+        1
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:e365456aac1e58f5097e0794f73379c43c316f4d5318d0847727d28ceb5b8ecd",
+      "id": "pp2-cut-02",
+      "kind": "pp",
+      "layerCuts": [
+        2
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:13c45ec5e790e92a8eb913ce06843c772873edce42bc84939caf576e91b0a3fb",
+      "id": "pp2-cut-03",
+      "kind": "pp",
+      "layerCuts": [
+        3
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:39324127205762be4a26d647a9d34c350ab5ef8dd34438b3ebed20293029eee2",
+      "id": "pp2-cut-04",
+      "kind": "pp",
+      "layerCuts": [
+        4
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:e2fd21bd7f7cb0b7603a4bed633fd4e099ee83b13841f801ee463b67f858b2f3",
+      "id": "pp2-cut-05",
+      "kind": "pp",
+      "layerCuts": [
+        5
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:1953ffc217d9ac94bb1c1a4d7b67d8d02748e49dbefdc5b915045809f78e7d98",
+      "id": "pp2-cut-06",
+      "kind": "pp",
+      "layerCuts": [
+        6
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:6e5abaa75b477ae1f1d4a869bd3a6752fe399fa3353a35c0e015b5ce43f8ffbc",
+      "id": "pp2-cut-07",
+      "kind": "pp",
+      "layerCuts": [
+        7
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:5604ad7b580894828948e7c2aa6b4daaba6617e2420e444b174d917989b47df3",
+      "id": "pp2-cut-08",
+      "kind": "pp",
+      "layerCuts": [
+        8
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:e4b5ce5de5112dc0d05987621f39feb2f526d39c2c9af339e662525919f89297",
+      "id": "pp2-cut-09",
+      "kind": "pp",
+      "layerCuts": [
+        9
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:3f7e4e564e7e4334bc35718b55821cc9ba7de746ed1e157f389a86ea971f70b5",
+      "id": "pp2-cut-10",
+      "kind": "pp",
+      "layerCuts": [
+        10
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:7050c4487f70e33b81baef0a244dcbbb40e923dc6680d8fbea8237c51587887c",
+      "id": "pp2-cut-11",
+      "kind": "pp",
+      "layerCuts": [
+        11
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:64ffdbfa5bf09910490af4f58ad5ad2bb409ffc7d851fd9ef6f5c3a9fa7e2ef8",
+      "id": "pp2-cut-12",
+      "kind": "pp",
+      "layerCuts": [
+        12
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:f1a1e0fe6868030c233f49488a7d7e324606c045c2829c6695e6420941f89342",
+      "id": "pp2-cut-13",
+      "kind": "pp",
+      "layerCuts": [
+        13
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:209c4e27aea57d4bf8159ffbfc178622bb0ae0e0ce3b6e6aaf7053b971239bd3",
+      "id": "pp2-cut-14",
+      "kind": "pp",
+      "layerCuts": [
+        14
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:acf442cdc2f44eae56192b97163227a95e8fe3fe3d06fb29e45f06340b341cfe",
+      "id": "pp2-cut-15",
+      "kind": "pp",
+      "layerCuts": [
+        15
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:bb3071284e8fab1d2169fde2a9a626bafdb506293eca72b0b78d4eb493af0d11",
+      "id": "pp2-cut-16",
+      "kind": "pp",
+      "layerCuts": [
+        16
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:49329b8eab78f7a20e4b4c81d70e82080c809d8421a621eec850baddfe4d94bc",
+      "id": "pp2-cut-17",
+      "kind": "pp",
+      "layerCuts": [
+        17
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:7ed04bb23f60ee90fe295d6049dd27473811fba4014f5bb65e579eacee1a233c",
+      "id": "pp2-cut-18",
+      "kind": "pp",
+      "layerCuts": [
+        18
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:4854aab4702a4021180d6f029a440bdba78169865dfe77084b9d93eeb39b1988",
+      "id": "pp2-cut-19",
+      "kind": "pp",
+      "layerCuts": [
+        19
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:7d058cffafea9f36bd32a4067bd858c6d325677ee403b481dbd97506181ea67b",
+      "id": "pp2-cut-20",
+      "kind": "pp",
+      "layerCuts": [
+        20
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:ffff2caebefd42f07856f930913213724c437775fca2c306289bf8d7434f4389",
+      "id": "pp2-cut-21",
+      "kind": "pp",
+      "layerCuts": [
+        21
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:32c21f5143ffc162097f3205978069df481df144ade613108c61624725f21eac",
+      "id": "pp2-cut-22",
+      "kind": "pp",
+      "layerCuts": [
+        22
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:12b1f020146b083555119b4749385733709589730bde0a33d6b972bfd2bf82c2",
+      "id": "pp2-cut-23",
+      "kind": "pp",
+      "layerCuts": [
+        23
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:81b8dfe8c968607edb7b56b352bdd9538fecbeec74bf1ac228acadc61347aee2",
+      "id": "pp2-cut-24",
+      "kind": "pp",
+      "layerCuts": [
+        24
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:4d8ef6446fe3ced2cfe8d5cc1e421d67980026474c661963172f4fabd5898db5",
+      "id": "pp2-cut-25",
+      "kind": "pp",
+      "layerCuts": [
+        25
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:0eba06c90518e35491349fd8e099b1b227c56dc7295d5a1b7cddb62c7792e7a0",
+      "id": "pp2-cut-26",
+      "kind": "pp",
+      "layerCuts": [
+        26
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:60c6e852394ff4706dd830e4b63a871a3abee6c1bcc4127bd2883c1d88800d84",
+      "id": "pp2-cut-27",
+      "kind": "pp",
+      "layerCuts": [
+        27
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:bd5d67426033f2c7fa61a086f4f2a36f30d0055e2b7d47f1da1010c2600e6639",
+      "id": "pp2-cut-28",
+      "kind": "pp",
+      "layerCuts": [
+        28
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:290a8c1fe5b947eb56a0122df00ae60c5ffcd0f3f7a6864752a319344ab01aec",
+      "id": "pp2-cut-29",
+      "kind": "pp",
+      "layerCuts": [
+        29
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:eb0591beddf47df851e9c5ffd13a792c3cff854ff2701d5d3eba1a9d763841b1",
+      "id": "pp2-cut-30",
+      "kind": "pp",
+      "layerCuts": [
+        30
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:630942f8ea9b4af30af0df9c3cc35ccd6c2b35c024cfdd4aaeebfa1bddf90e6d",
+      "id": "pp2-cut-31",
+      "kind": "pp",
+      "layerCuts": [
+        31
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:d692526959c4f2ec657519f8c5ed5485f83c9f2dfba9a6ceb507c8036e833542",
+      "id": "pp2-cut-32",
+      "kind": "pp",
+      "layerCuts": [
+        32
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:0090ad311527bf50643fd1a27570b9e0dd178d4b178ce8fa4999fc794f22df8e",
+      "id": "pp2-cut-33",
+      "kind": "pp",
+      "layerCuts": [
+        33
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:cdaf5e983a8b16f4901b872e3639cadf76edaf3ec000aa7557ce66f74bce04bd",
+      "id": "pp2-cut-34",
+      "kind": "pp",
+      "layerCuts": [
+        34
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:bc80be55c34400cd3083c83f47422bf797ff66070ecfe57ac400eb3f3dce721b",
+      "id": "pp2-cut-35",
+      "kind": "pp",
+      "layerCuts": [
+        35
+      ],
+      "providerCount": 2
+    },
+    {
+      "cellId": "sha256:4aa6212b9694fe707e18d4329f5b8921c0e74eb5af6f004947f8cd30e3a3e734",
+      "id": "pp3-seed-12-12-12",
+      "kind": "pp",
+      "layerCuts": [
+        12,
+        12,
+        12
+      ],
+      "providerCount": 3,
+      "seed": true
+    },
+    {
+      "cellId": "sha256:db36c9bc05556c2c161ad9e115b7a4477321a3b18bbe4fecd8627befd25cdcf9",
+      "id": "pp3-seed-1-17-18",
+      "kind": "pp",
+      "layerCuts": [
+        1,
+        17,
+        18
+      ],
+      "providerCount": 3,
+      "seed": true
+    },
+    {
+      "cellId": "sha256:bc160b20bddca49c3400bbf667503f2f3e6b7160da2c5a4a1719864c3c46a89b",
+      "id": "pp3-seed-1-1-34",
+      "kind": "pp",
+      "layerCuts": [
+        1,
+        1,
+        34
+      ],
+      "providerCount": 3,
+      "seed": true
+    },
+    {
+      "cellId": "sha256:d53f60912d05ef63e2ec1f70af2caf169d3501bb2d66a87344813d299b5089eb",
+      "id": "pp3-13-11-12",
+      "kind": "pp",
+      "layerCuts": [
+        13,
+        11,
+        12
+      ],
+      "providerCount": 3
+    },
+    {
+      "cellId": "sha256:6514a72d691fcfc4f348388d89ecca6d40fb4510c54b07ecfdc54c3dcc483808",
+      "id": "pp3-11-13-12",
+      "kind": "pp",
+      "layerCuts": [
+        11,
+        13,
+        12
+      ],
+      "providerCount": 3
+    },
+    {
+      "cellId": "sha256:3a05e73b319d97680b770b656f06718a2a9af2fd3979664ce982845507598595",
+      "id": "pp3-12-13-11",
+      "kind": "pp",
+      "layerCuts": [
+        12,
+        13,
+        11
+      ],
+      "providerCount": 3
+    },
+    {
+      "cellId": "sha256:f4dad5b930852c83d8827835ee425cbf36db710ff6ad03c59df4318332949f8e",
+      "id": "pp3-12-11-13",
+      "kind": "pp",
+      "layerCuts": [
+        12,
+        11,
+        13
+      ],
+      "providerCount": 3
+    },
+    {
+      "cellId": "sha256:5b51d24c87fe455927c0f5013c35204daf231a3ddd319805905c24b66af0705b",
+      "id": "pp3-2-16-18",
+      "kind": "pp",
+      "layerCuts": [
+        2,
+        16,
+        18
+      ],
+      "providerCount": 3
+    },
+    {
+      "cellId": "sha256:d003854d647b185be0d15415fab7221f4041bdf52243ce0fa89427054373912e",
+      "id": "pp3-1-18-17",
+      "kind": "pp",
+      "layerCuts": [
+        1,
+        18,
+        17
+      ],
+      "providerCount": 3
+    },
+    {
+      "cellId": "sha256:ec29c8772653541b63692ebd9a13cda1fabfb3702139402c385fea3910171647",
+      "id": "pp3-1-16-19",
+      "kind": "pp",
+      "layerCuts": [
+        1,
+        16,
+        19
+      ],
+      "providerCount": 3
+    },
+    {
+      "cellId": "sha256:5dfa1671f34750d608927169c98c08a3c6db9b908cc1bb56ee7c4aab8841c805",
+      "id": "pp3-1-2-33",
+      "kind": "pp",
+      "layerCuts": [
+        1,
+        2,
+        33
+      ],
+      "providerCount": 3
+    },
+    {
+      "cellId": "sha256:d191cd8f5923a8ee8fa908cddac273f49bf8361e47441142258e61eb0e427565",
+      "id": "pp4-seed-9-9-9-9",
+      "kind": "pp",
+      "layerCuts": [
+        9,
+        9,
+        9,
+        9
+      ],
+      "providerCount": 4,
+      "seed": true
+    },
+    {
+      "cellId": "sha256:34db6fd6a64b77beb0d375adfba7029b1892c06667d83f7ace17aa1877bc120c",
+      "id": "pp4-seed-1-1-1-33",
+      "kind": "pp",
+      "layerCuts": [
+        1,
+        1,
+        1,
+        33
+      ],
+      "providerCount": 4,
+      "seed": true
+    },
+    {
+      "cellId": "sha256:0705c216d58484b52048afb3adfbac1cb04cf4b1c4d95d9a56fa822f371b3a46",
+      "id": "pp4-seed-1-11-12-12",
+      "kind": "pp",
+      "layerCuts": [
+        1,
+        11,
+        12,
+        12
+      ],
+      "providerCount": 4,
+      "seed": true
+    },
+    {
+      "cellId": "sha256:caddf5487b49a7bdb9686b50bfdfe61e473df5a8ee99e57d6340b29253d54b83",
+      "id": "pp4-10-8-9-9",
+      "kind": "pp",
+      "layerCuts": [
+        10,
+        8,
+        9,
+        9
+      ],
+      "providerCount": 4
+    },
+    {
+      "cellId": "sha256:61120f29e1fb6b7b043339f433da487866301fe52613e1eb445ee8d2b4622459",
+      "id": "pp4-8-10-9-9",
+      "kind": "pp",
+      "layerCuts": [
+        8,
+        10,
+        9,
+        9
+      ],
+      "providerCount": 4
+    },
+    {
+      "cellId": "sha256:838433d19df0238a4b8d5d3bd3d851ddf57be0c78b498ebe0c79923aeac1807f",
+      "id": "pp4-9-10-8-9",
+      "kind": "pp",
+      "layerCuts": [
+        9,
+        10,
+        8,
+        9
+      ],
+      "providerCount": 4
+    },
+    {
+      "cellId": "sha256:d0954fa7f1c72e35cd8a2633e5cf10949d67614224e1c381a628d4ca7d92beab",
+      "id": "pp4-9-8-10-9",
+      "kind": "pp",
+      "layerCuts": [
+        9,
+        8,
+        10,
+        9
+      ],
+      "providerCount": 4
+    },
+    {
+      "cellId": "sha256:44dc6e2fb5d0973cecc6cfa9e5891d49fe02be0af78f9b98e467c75a6efa5cfe",
+      "id": "pp4-9-9-10-8",
+      "kind": "pp",
+      "layerCuts": [
+        9,
+        9,
+        10,
+        8
+      ],
+      "providerCount": 4
+    },
+    {
+      "cellId": "sha256:3c32d96334799141ea198a257c3a7ec95c0b45795bf3e333b1a447bb5431b1eb",
+      "id": "pp4-9-9-8-10",
+      "kind": "pp",
+      "layerCuts": [
+        9,
+        9,
+        8,
+        10
+      ],
+      "providerCount": 4
+    },
+    {
+      "cellId": "sha256:41e638e10133db23d33f0248bda65d1c7ce8f2c5e42c98c4c30c468f361739cb",
+      "id": "pp4-1-1-2-32",
+      "kind": "pp",
+      "layerCuts": [
+        1,
+        1,
+        2,
+        32
+      ],
+      "providerCount": 4
+    },
+    {
+      "cellId": "sha256:656810bf796e1388df28bd64c57f893973142469c8654292c2e7ea0971d36278",
+      "id": "pp4-2-10-12-12",
+      "kind": "pp",
+      "layerCuts": [
+        2,
+        10,
+        12,
+        12
+      ],
+      "providerCount": 4
+    },
+    {
+      "cellId": "sha256:ad713e7bebb477c07c9748b7d3122544703e6441c8c8a87637dfb3d028154d9b",
+      "id": "pp4-1-12-11-12",
+      "kind": "pp",
+      "layerCuts": [
+        1,
+        12,
+        11,
+        12
+      ],
+      "providerCount": 4
+    },
+    {
+      "cellId": "sha256:a146caa462a1efd084387303228566aea557adfd3181c75d9316ce0ddd06c380",
+      "id": "pp4-1-10-13-12",
+      "kind": "pp",
+      "layerCuts": [
+        1,
+        10,
+        13,
+        12
+      ],
+      "providerCount": 4
+    },
+    {
+      "cellId": "sha256:668817698b7d31aeea0f35a2ffb03cdf51c37c585315f2dc322e856b90597bd0",
+      "id": "pp4-1-11-13-11",
+      "kind": "pp",
+      "layerCuts": [
+        1,
+        11,
+        13,
+        11
+      ],
+      "providerCount": 4
+    },
+    {
+      "cellId": "sha256:ae0ef8480fdda3e1e9b11c50cfaa2f69b698571d219c57836cb6c401ebca7d04",
+      "id": "pp4-1-11-11-13",
+      "kind": "pp",
+      "layerCuts": [
+        1,
+        11,
+        11,
+        13
+      ],
+      "providerCount": 4
+    }
+  ],
+  "networkConditions": [
+    {
+      "bandwidthMbps": 1000,
+      "delayMs": 1,
+      "id": "net-1ms-1000mbps-0loss",
+      "lossPercent": 0
+    },
+    {
+      "bandwidthMbps": 1000,
+      "delayMs": 1,
+      "id": "net-1ms-1000mbps-0.1loss",
+      "lossPercent": 0.1
+    },
+    {
+      "bandwidthMbps": 1000,
+      "delayMs": 1,
+      "id": "net-1ms-1000mbps-1loss",
+      "lossPercent": 1.0
+    },
+    {
+      "bandwidthMbps": 10,
+      "delayMs": 1,
+      "id": "net-1ms-10mbps-0loss",
+      "lossPercent": 0
+    },
+    {
+      "bandwidthMbps": 10,
+      "delayMs": 1,
+      "id": "net-1ms-10mbps-0.1loss",
+      "lossPercent": 0.1
+    },
+    {
+      "bandwidthMbps": 10,
+      "delayMs": 1,
+      "id": "net-1ms-10mbps-1loss",
+      "lossPercent": 1.0
+    },
+    {
+      "bandwidthMbps": 1000,
+      "delayMs": 10,
+      "id": "net-10ms-1000mbps-0loss",
+      "lossPercent": 0
+    },
+    {
+      "bandwidthMbps": 1000,
+      "delayMs": 10,
+      "id": "net-10ms-1000mbps-0.1loss",
+      "lossPercent": 0.1
+    },
+    {
+      "bandwidthMbps": 1000,
+      "delayMs": 10,
+      "id": "net-10ms-1000mbps-1loss",
+      "lossPercent": 1.0
+    },
+    {
+      "bandwidthMbps": 10,
+      "delayMs": 10,
+      "id": "net-10ms-10mbps-0loss",
+      "lossPercent": 0
+    },
+    {
+      "bandwidthMbps": 10,
+      "delayMs": 10,
+      "id": "net-10ms-10mbps-0.1loss",
+      "lossPercent": 0.1
+    },
+    {
+      "bandwidthMbps": 10,
+      "delayMs": 10,
+      "id": "net-10ms-10mbps-1loss",
+      "lossPercent": 1.0
+    },
+    {
+      "bandwidthMbps": 1000,
+      "delayMs": 30,
+      "id": "net-30ms-1000mbps-0loss",
+      "lossPercent": 0
+    },
+    {
+      "bandwidthMbps": 1000,
+      "delayMs": 30,
+      "id": "net-30ms-1000mbps-0.1loss",
+      "lossPercent": 0.1
+    },
+    {
+      "bandwidthMbps": 1000,
+      "delayMs": 30,
+      "id": "net-30ms-1000mbps-1loss",
+      "lossPercent": 1.0
+    },
+    {
+      "bandwidthMbps": 10,
+      "delayMs": 30,
+      "id": "net-30ms-10mbps-0loss",
+      "lossPercent": 0
+    },
+    {
+      "bandwidthMbps": 10,
+      "delayMs": 30,
+      "id": "net-30ms-10mbps-0.1loss",
+      "lossPercent": 0.1
+    },
+    {
+      "bandwidthMbps": 10,
+      "delayMs": 30,
+      "id": "net-30ms-10mbps-1loss",
+      "lossPercent": 1.0
+    }
+  ],
+  "notes": "Plan only. No cluster, model preparation or network command is run.",
+  "phase": "plan",
+  "planDigest": "sha256:76c563bf89552e165bc9b02c7ba346764e1bcc8217ebfdd219adc15bceb417de",
+  "reference": null,
+  "schema": "ndnsf-spec283-plan-v1",
+  "seed": 283,
+  "workload": {
+    "inputTokens": 64,
+    "maxNewTokens": 64
+  }
+}

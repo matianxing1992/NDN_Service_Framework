@@ -1,0 +1,158 @@
+{
+ "allowSharing": true,
+ "assetRecipe": {
+  "bytes": 3401,
+  "path": "recipe.json",
+  "sha256": "ec0cf6068c30c46a2cc89c186f8787e25088ea95bc17f6c5c315037e5e6f63d2"
+ },
+ "budgets": {
+  "artifactCacheMaxMiB": 20480,
+  "bootstrapMs": 1800000,
+  "conversationRetentionMs": 3600000,
+  "journalBytes": 67108864,
+  "largeDataImsLimit": 141893,
+  "maxPreparedBytes": 34359738368,
+  "noProgressMs": 600000,
+  "permissionWaitMs": 120000,
+  "publicationMarginBytes": 16777216,
+  "requestTimeoutMs": 900000,
+  "storageBytes": 51539607552
+ },
+ "canonicalGraphIdentity": "sha256:fef6881fe336f0f77facbbb5ef01e46ad4e3bdc8022fff62b54b956b7baf1ee9",
+ "catalog": {
+  "bytes": 18776,
+  "path": "catalog.json",
+  "sha256": "fadb46e08f3cabbc25986975ddf3adfe497b90803c5a9b078d4fa19fb0e29f7a"
+ },
+ "fixture": {
+  "expected_committed_prefix": [
+   64,
+   128
+  ],
+  "turns": [
+   {
+    "generation": {
+     "maxNewTokens": 24,
+     "useCache": true
+    },
+    "input_tokens": [
+     151644,
+     872,
+     198,
+     840,
+     20772,
+     1246,
+     40459,
+     2885,
+     59463,
+     70671,
+     2213,
+     553,
+     829,
+     323,
+     87856,
+     32628,
+     1573,
+     11560,
+     20579,
+     14507,
+     3941,
+     13417,
+     13,
+     151645,
+     198,
+     151644,
+     77091,
+     198,
+     151667,
+     271,
+     151668,
+     271
+    ]
+   },
+   {
+    "generation": {
+     "maxNewTokens": 24,
+     "useCache": true
+    },
+    "input_tokens": [
+     151644,
+     872,
+     198,
+     840,
+     20772,
+     1246,
+     4237,
+     44378,
+     7337,
+     9289,
+     77087,
+     916,
+     40459,
+     2885,
+     59463,
+     323,
+     16184,
+     279,
+     1790,
+     3950,
+     13,
+     151645,
+     198,
+     151644,
+     77091,
+     198,
+     151667,
+     271,
+     151668,
+     271
+    ]
+   }
+  ]
+ },
+ "generationOptions": {
+  "bytes": 6497,
+  "path": "generation-options.json",
+  "sha256": "ea95aee00f9812fa605b68bb8caa5c61ced32cad98b23451a9aa97eaf4c4017f"
+ },
+ "id": "spec283-tp3-local",
+ "model": {
+  "family": "qwen",
+  "name": "/Model/Qwen3/4B",
+  "precision": "float16",
+  "quantization": "weight_only_int4",
+  "repository": "Qwen/Qwen3-4B",
+  "revision": "ca652ef636e8b121ff4a1607c37ab578cb866987"
+ },
+ "plannerKind": "onnx-dag",
+ "platform": {
+  "default_node": "local",
+  "kind": "host"
+ },
+ "providers": [
+  {
+   "gpu_devices": [
+    "0"
+   ],
+   "node": "local",
+   "roles": [
+    "/LLM/Pipeline/Stage/0/Tensor/Rank/0"
+   ]
+  },
+  {
+   "gpu_devices": [
+    "0"
+   ],
+   "node": "local",
+   "roles": [
+    "/LLM/Pipeline/Stage/0/Tensor/Rank/1"
+   ]
+  }
+ ],
+ "requestIdentities": {
+  "adapterComposition": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "inputLayout": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "taskDescriptor": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ },
+ "schema": "ndnsf-experiment-local-profile-v1"
+}

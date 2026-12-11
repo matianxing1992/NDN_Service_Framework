@@ -1,0 +1,6 @@
+{"condition": "base", "exit": 0, "mismatch": 0, "pass": "warm", "requesterWall": 80.1, "wallSeconds": 92.5}
+{"condition": "d10", "exit": 0, "mismatch": 0, "pass": "warm", "requesterWall": 80.9, "wallSeconds": 93.2}
+{"condition": "d30", "exit": 0, "mismatch": 0, "pass": "warm", "requesterWall": 84.6, "wallSeconds": 96.8}
+{"condition": "bw10", "exit": 0, "mismatch": 0, "pass": "warm", "requesterWall": 80.1, "wallSeconds": 92.4}
+{"condition": "l01", "exit": 0, "mismatch": 0, "pass": "warm", "requesterWall": 77.6, "wallSeconds": 89.8}
+{"condition": "l1", "exit": 0, "mismatch": 0, "pass": "warm", "requesterWall": 89.2, "wallSeconds": 101.4}

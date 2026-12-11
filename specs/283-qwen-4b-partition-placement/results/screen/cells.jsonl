@@ -1,0 +1,45 @@
+{"block": 1, "layout": "oneprovider", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/oneprovider/evidence/turn-0-output.json'", "wallSeconds": 1.2}
+{"block": 1, "layout": "oneprovider", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/oneprovider/evidence/turn-0-output.json'", "wallSeconds": 109.0}
+{"block": 1, "layout": "tp3", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/tp3/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 1, "layout": "tp3", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/tp3/evidence/turn-0-output.json'", "wallSeconds": 1.4}
+{"block": 1, "layout": "tp4", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/tp4/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 1, "layout": "tp4", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/tp4/evidence/turn-0-output.json'", "wallSeconds": 1.5}
+{"block": 1, "layout": "pp3", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/pp3/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 1, "layout": "pp3", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/pp3/evidence/turn-0-output.json'", "wallSeconds": 1.5}
+{"block": 1, "layout": "pp4", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/pp4/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 1, "layout": "pp4", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/pp4/evidence/turn-0-output.json'", "wallSeconds": 1.5}
+{"block": 2, "layout": "oneprovider", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/oneprovider/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 2, "layout": "oneprovider", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/oneprovider/evidence/turn-0-output.json'", "wallSeconds": 1.4}
+{"block": 2, "layout": "tp3", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/tp3/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 2, "layout": "tp3", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/tp3/evidence/turn-0-output.json'", "wallSeconds": 1.5}
+{"block": 2, "layout": "tp4", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/tp4/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 2, "layout": "tp4", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/tp4/evidence/turn-0-output.json'", "wallSeconds": 1.4}
+{"block": 2, "layout": "pp3", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/pp3/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 2, "layout": "pp3", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/pp3/evidence/turn-0-output.json'", "wallSeconds": 1.4}
+{"block": 2, "layout": "pp4", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/pp4/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 2, "layout": "pp4", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/pp4/evidence/turn-0-output.json'", "wallSeconds": 1.5}
+{"block": 3, "layout": "oneprovider", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/oneprovider/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 3, "layout": "oneprovider", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/oneprovider/evidence/turn-0-output.json'", "wallSeconds": 1.6}
+{"block": 3, "layout": "tp3", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/tp3/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 3, "layout": "tp3", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/tp3/evidence/turn-0-output.json'", "wallSeconds": 1.5}
+{"block": 3, "layout": "tp4", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/tp4/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 3, "layout": "tp4", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/tp4/evidence/turn-0-output.json'", "wallSeconds": 1.5}
+{"block": 3, "layout": "pp3", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/pp3/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 3, "layout": "pp3", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/pp3/evidence/turn-0-output.json'", "wallSeconds": 1.6}
+{"block": 3, "layout": "pp4", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/pp4/evidence/turn-0-output.json'", "wallSeconds": 1.1}
+{"block": 3, "layout": "pp4", "operationError": "list index out of range", "tokenError": "[Errno 13] Permission denied: '/var/lib/spec283/pp4/evidence/turn-0-output.json'", "wallSeconds": 1.5}
+{"block": 1, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "oneprovider", "mismatch": 0, "requesterWall": 190.7, "status": "COMPLETE", "tokens": 24, "wallSeconds": 194.5}
+{"block": 1, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "tp3", "mismatch": 0, "requesterWall": 111.4, "status": "COMPLETE", "tokens": 24, "wallSeconds": 115.3}
+{"block": 1, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "tp4", "mismatch": 0, "requesterWall": 117.3, "status": "COMPLETE", "tokens": 24, "wallSeconds": 121.6}
+{"block": 1, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "pp3", "mismatch": 0, "requesterWall": 77.6, "status": "COMPLETE", "tokens": 24, "wallSeconds": 81.7}
+{"block": 1, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "pp4", "mismatch": 0, "requesterWall": 78.7, "status": "COMPLETE", "tokens": 24, "wallSeconds": 82.8}
+{"block": 2, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "oneprovider", "mismatch": 0, "requesterWall": 72.5, "status": "COMPLETE", "tokens": 24, "wallSeconds": 76.1}
+{"block": 2, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "tp3", "mismatch": 0, "requesterWall": 109.4, "status": "COMPLETE", "tokens": 24, "wallSeconds": 113.3}
+{"block": 2, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "tp4", "mismatch": 0, "requesterWall": 122.9, "status": "COMPLETE", "tokens": 24, "wallSeconds": 127.1}
+{"block": 2, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "pp3", "mismatch": 0, "requesterWall": 81.7, "status": "COMPLETE", "tokens": 24, "wallSeconds": 85.6}
+{"block": 2, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "pp4", "mismatch": 0, "requesterWall": 78.4, "status": "COMPLETE", "tokens": 24, "wallSeconds": 82.5}
+{"block": 3, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "oneprovider", "mismatch": 0, "requesterWall": 75.4, "status": "COMPLETE", "tokens": 24, "wallSeconds": 79.0}
+{"block": 3, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "tp3", "mismatch": 0, "requesterWall": 111.9, "status": "COMPLETE", "tokens": 24, "wallSeconds": 115.9}
+{"block": 3, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "tp4", "mismatch": 0, "requesterWall": 120.5, "status": "COMPLETE", "tokens": 24, "wallSeconds": 124.9}
+{"block": 3, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "pp3", "mismatch": 0, "requesterWall": 80.3, "status": "COMPLETE", "tokens": 24, "wallSeconds": 84.4}
+{"block": 3, "exit": 0, "failure": null, "finish": "max_tokens", "layout": "pp4", "mismatch": 0, "requesterWall": 81.2, "status": "COMPLETE", "tokens": 24, "wallSeconds": 85.4}

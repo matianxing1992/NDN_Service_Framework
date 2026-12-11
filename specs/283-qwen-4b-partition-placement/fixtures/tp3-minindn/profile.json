@@ -1,0 +1,209 @@
+{
+ "allowSharing": true,
+ "assetRecipe": {
+  "bytes": 3401,
+  "path": "recipe.json",
+  "sha256": "ec0cf6068c30c46a2cc89c186f8787e25088ea95bc17f6c5c315037e5e6f63d2"
+ },
+ "budgets": {
+  "artifactCacheMaxMiB": 20480,
+  "bootstrapMs": 1800000,
+  "conversationRetentionMs": 3600000,
+  "journalBytes": 67108864,
+  "largeDataImsLimit": 141893,
+  "maxPreparedBytes": 34359738368,
+  "noProgressMs": 600000,
+  "permissionWaitMs": 120000,
+  "publicationMarginBytes": 16777216,
+  "requestTimeoutMs": 900000,
+  "storageBytes": 51539607552
+ },
+ "canonicalGraphIdentity": "sha256:fef6881fe336f0f77facbbb5ef01e46ad4e3bdc8022fff62b54b956b7baf1ee9",
+ "catalog": {
+  "bytes": 13176,
+  "path": "catalog.json",
+  "sha256": "ad908e25e5383f6579b81d04d1fa4d4183252b43a1e959625c58fd6322baff43"
+ },
+ "fixture": {
+  "expected_committed_prefix": [
+   64,
+   128
+  ],
+  "turns": [
+   {
+    "generation": {
+     "maxNewTokens": 24,
+     "useCache": true
+    },
+    "input_tokens": [
+     151644,
+     872,
+     198,
+     840,
+     20772,
+     1246,
+     40459,
+     2885,
+     59463,
+     70671,
+     2213,
+     553,
+     829,
+     323,
+     87856,
+     32628,
+     1573,
+     11560,
+     20579,
+     14507,
+     3941,
+     13417,
+     13,
+     151645,
+     198,
+     151644,
+     77091,
+     198,
+     151667,
+     271,
+     151668,
+     271
+    ]
+   },
+   {
+    "generation": {
+     "maxNewTokens": 24,
+     "useCache": true
+    },
+    "input_tokens": [
+     151644,
+     872,
+     198,
+     840,
+     20772,
+     1246,
+     4237,
+     44378,
+     7337,
+     9289,
+     77087,
+     916,
+     40459,
+     2885,
+     59463,
+     323,
+     16184,
+     279,
+     1790,
+     3950,
+     13,
+     151645,
+     198,
+     151644,
+     77091,
+     198,
+     151667,
+     271,
+     151668,
+     271
+    ]
+   }
+  ]
+ },
+ "generationOptions": {
+  "bytes": 6497,
+  "path": "generation-options.json",
+  "sha256": "ea95aee00f9812fa605b68bb8caa5c61ced32cad98b23451a9aa97eaf4c4017f"
+ },
+ "id": "spec283-tp3-local",
+ "model": {
+  "family": "qwen",
+  "name": "/Model/Qwen3/4B",
+  "precision": "float16",
+  "quantization": "weight_only_int4",
+  "repository": "Qwen/Qwen3-4B",
+  "revision": "ca652ef636e8b121ff4a1607c37ab578cb866987"
+ },
+ "nodes": [
+  {
+   "cpus": 4,
+   "gpu_devices": [],
+   "host": "user",
+   "id": "user"
+  },
+  {
+   "cpus": 3,
+   "gpu_devices": [
+    "0"
+   ],
+   "host": "provider0",
+   "id": "provider0"
+  },
+  {
+   "cpus": 3,
+   "gpu_devices": [
+    "0"
+   ],
+   "host": "provider1",
+   "id": "provider1"
+  },
+  {
+   "cpus": 3,
+   "gpu_devices": [
+    "0"
+   ],
+   "host": "provider2",
+   "id": "provider2"
+  }
+ ],
+ "plannerKind": "onnx-dag",
+ "platform": {
+  "actor_nodes": {
+   "authority": "user",
+   "controller": "user",
+   "requester": "user"
+  },
+  "default_node": "user",
+  "kind": "minindn",
+  "topology": {
+   "bytes": 163,
+   "path": "topology.conf",
+   "sha256": "d0f9e43206cc048451911a3d351fd9b710ffe5482204f8e2848fa778f3dd0904"
+  }
+ },
+ "providers": [
+  {
+   "gpu_devices": [
+    "0"
+   ],
+   "node": "provider0",
+   "roles": [
+    "/LLM/Pipeline/Stage/0/Tensor/Rank/0"
+   ]
+  },
+  {
+   "gpu_devices": [
+    "0"
+   ],
+   "node": "provider1",
+   "roles": [
+    "/LLM/Pipeline/Stage/0/Tensor/Rank/1"
+   ]
+  },
+  {
+   "gpu_devices": [
+    "0"
+   ],
+   "node": "provider2",
+   "roles": [
+    "/LLM/Pipeline/Stage/0/Tensor/Rank/2"
+   ]
+  }
+ ],
+ "requestIdentities": {
+  "adapterComposition": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "inputLayout": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "taskDescriptor": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ },
+ "schema": "ndnsf-experiment-local-profile-v1"
+}

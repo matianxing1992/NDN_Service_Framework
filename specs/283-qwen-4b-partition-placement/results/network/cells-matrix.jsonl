@@ -1,0 +1,18 @@
+{"bwMbit": 1000, "condition": "n1-b1000-l0", "delayMs": 1, "exit": 0, "lossPct": 0, "mismatch": 0, "pass_name": "cold", "requesterWall": 155.3, "wallSeconds": 167.9}
+{"bwMbit": 1000, "condition": "n1-b1000-l0", "delayMs": 1, "exit": 0, "lossPct": 0, "mismatch": 0, "pass_name": "warm", "requesterWall": 78.3, "wallSeconds": 90.5}
+{"bwMbit": 1000, "condition": "n1-b1000-l0.1", "delayMs": 1, "exit": 0, "lossPct": 0.1, "mismatch": 0, "pass_name": "cold", "requesterWall": 156.8, "wallSeconds": 169.0}
+{"bwMbit": 1000, "condition": "n1-b1000-l0.1", "delayMs": 1, "exit": 0, "lossPct": 0.1, "mismatch": 0, "pass_name": "warm", "requesterWall": 80.2, "wallSeconds": 92.5}
+{"bwMbit": 1000, "condition": "n1-b1000-l1", "delayMs": 1, "exit": 0, "lossPct": 1, "mismatch": 0, "pass_name": "cold", "requesterWall": 158.8, "wallSeconds": 171.0}
+{"bwMbit": 1000, "condition": "n1-b1000-l1", "delayMs": 1, "exit": 0, "lossPct": 1, "mismatch": 0, "pass_name": "warm", "requesterWall": 89.7, "wallSeconds": 102.0}
+{"bwMbit": 1000, "condition": "n10-b1000-l0", "delayMs": 10, "exit": 0, "lossPct": 0, "mismatch": 0, "pass_name": "cold", "requesterWall": 158.0, "wallSeconds": 170.4}
+{"bwMbit": 1000, "condition": "n10-b1000-l0", "delayMs": 10, "exit": 0, "lossPct": 0, "mismatch": 0, "pass_name": "warm", "requesterWall": 80.4, "wallSeconds": 93.1}
+{"bwMbit": 1000, "condition": "n10-b1000-l0.1", "delayMs": 10, "exit": 0, "lossPct": 0.1, "mismatch": 0, "pass_name": "cold", "requesterWall": 152.3, "wallSeconds": 164.9}
+{"bwMbit": 1000, "condition": "n10-b1000-l0.1", "delayMs": 10, "exit": 0, "lossPct": 0.1, "mismatch": 0, "pass_name": "warm", "requesterWall": 76.2, "wallSeconds": 88.1}
+{"bwMbit": 1000, "condition": "n10-b1000-l1", "delayMs": 10, "exit": 0, "lossPct": 1, "mismatch": 0, "pass_name": "cold", "requesterWall": 164.3, "wallSeconds": 176.7}
+{"bwMbit": 1000, "condition": "n10-b1000-l1", "delayMs": 10, "exit": 1, "lossPct": 1, "mismatch": 0, "pass_name": "warm", "requesterWall": 87.0, "wallSeconds": 96.5}
+{"bwMbit": 1000, "condition": "n30-b1000-l0", "delayMs": 30, "exit": 0, "lossPct": 0, "mismatch": 0, "pass_name": "cold", "requesterWall": 154.2, "wallSeconds": 166.4}
+{"bwMbit": 1000, "condition": "n30-b1000-l0", "delayMs": 30, "exit": 0, "lossPct": 0, "mismatch": 0, "pass_name": "warm", "requesterWall": 80.6, "wallSeconds": 92.5}
+{"bwMbit": 1000, "condition": "n30-b1000-l0.1", "delayMs": 30, "exit": 0, "lossPct": 0.1, "mismatch": 0, "pass_name": "cold", "requesterWall": 157.7, "wallSeconds": 169.9}
+{"bwMbit": 1000, "condition": "n30-b1000-l0.1", "delayMs": 30, "exit": 0, "lossPct": 0.1, "mismatch": 0, "pass_name": "warm", "requesterWall": 86.7, "wallSeconds": 98.9}
+{"bwMbit": 1000, "condition": "n30-b1000-l1", "delayMs": 30, "exit": 1, "lossPct": 1, "pass_name": "cold", "requesterWall": 75.1, "wallSeconds": 86.7}
+{"bwMbit": 1000, "condition": "n30-b1000-l1", "delayMs": 30, "exit": 0, "lossPct": 1, "mismatch": 0, "pass_name": "warm", "requesterWall": 169.8, "wallSeconds": 182.0}

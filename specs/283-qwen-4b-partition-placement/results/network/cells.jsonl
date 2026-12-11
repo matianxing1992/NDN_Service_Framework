@@ -1,0 +1,6 @@
+{"bwMbit": 1000, "condition": "base", "delayMs": 1, "exit": 0, "lossPct": 0, "mismatch": 0, "requesterWall": 156.4, "status": "STOPPED", "tokens": 24, "wallSeconds": 169.0}
+{"bwMbit": 1000, "condition": "d10", "delayMs": 10, "exit": 0, "lossPct": 0, "mismatch": 0, "requesterWall": 156.7, "status": "STOPPED", "tokens": 24, "wallSeconds": 170.6}
+{"bwMbit": 1000, "condition": "d30", "delayMs": 30, "exit": 0, "lossPct": 0, "mismatch": 0, "requesterWall": 160.1, "status": "STOPPED", "tokens": 24, "wallSeconds": 173.0}
+{"bwMbit": 10, "condition": "bw10", "delayMs": 1, "exit": 0, "lossPct": 0, "mismatch": 0, "requesterWall": 151.4, "status": "STOPPED", "tokens": 24, "wallSeconds": 163.8}
+{"bwMbit": 1000, "condition": "l01", "delayMs": 1, "exit": 0, "lossPct": 0.1, "mismatch": 0, "requesterWall": 149.3, "status": "STOPPED", "tokens": 24, "wallSeconds": 162.0}
+{"bwMbit": 1000, "condition": "l1", "delayMs": 1, "exit": 0, "lossPct": 1, "mismatch": 0, "requesterWall": 163.8, "status": "STOPPED", "tokens": 24, "wallSeconds": 178.0}
