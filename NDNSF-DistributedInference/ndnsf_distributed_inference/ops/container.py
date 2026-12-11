@@ -753,11 +753,12 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
         if handoff:
             add(handoff)
     elif kind == 'provider':
-        for path in config['model'].values():
-            add(path)
+        params = actor['parameters']
+        if not params.get('selection-provisioned'):
+            for path in config['model'].values():
+                add(path)
         if uses_local_gguf(requester):
             _mount_gguf_provider_material(config, actor, add)
-        params = actor['parameters']
         add(params['grant-authority-public-key'])
         # NativeProtectedGrantCredentials reads the registry beside this hint,
         # then the declared public key relative to the registry's parent root.

@@ -782,7 +782,8 @@ nativeIsStoredPreparedModelMeta(const NativeStoredModelCatalog& catalog)
   const auto& objects = catalog.objects();
   return catalog.manifestId() == STORED_MODEL_MANIFEST_OBJECT_ID &&
          catalog.catalogId().size() == 72 && catalog.catalogId().compare(0, 8, "catalog-") == 0 &&
-         objects.size() == 6 && objects.count(catalog.catalogId()) == 1 &&
+         objects.size() == 6 + objects.count("tokenizer") &&
+         objects.count(catalog.catalogId()) == 1 &&
          objects.count(STORED_MODEL_MANIFEST_OBJECT_ID) == 1 &&
          objects.count("business-root") == 1 && objects.count("prepared-metadata") == 1 &&
          objects.count("material-manifest") == 1 && objects.count("material-receipt") == 1;

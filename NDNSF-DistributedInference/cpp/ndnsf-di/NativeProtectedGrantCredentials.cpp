@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -92,7 +93,7 @@ std::string rawPublicKey(const std::string& pem)
   return raw;
 }
 NativeProtectedGrantConfig credentials(const std::string& provider,
-                                      const std::string& modelFamily,
+                                      const std::optional<std::string>& modelFamily,
                                       const std::string& epoch)
 {
   const auto publicHint = std::filesystem::path(env("SPEC181_GRANT_AUTHORITY_PUBLIC_KEY"));
@@ -106,7 +107,7 @@ NativeProtectedGrantConfig credentials(const std::string& provider,
   if (policy.get<std::string>("publicKeyAlgorithm", "") != "ed25519" ||
       policy.get<std::string>("signatureAlgorithm", "") != "ed25519" ||
       policy.get<std::string>("grantSchema", "") != "ndnsf-di-key-grant-v1" ||
-      !contains(policy, "acceptedModelFamilies", modelFamily) ||
+      (modelFamily && !contains(policy, "acceptedModelFamilies", *modelFamily)) ||
       !contains(policy, "protectionEpochs", epoch)) {
     throw reject("registry algorithm or model/epoch policy rejected");
   }
@@ -120,6 +121,21 @@ NativeProtectedGrantConfig credentials(const std::string& provider,
     throw reject("registry authority public key digest mismatch");
   }
   NativeProtectedGrantConfig out;
+  if (!modelFamily) {
+    std::vector<std::string> allowedModels;
+    for (const auto& entry : policy.get_child("acceptedModelFamilies")) {
+      if (entry.first.empty())
+        allowedModels.push_back(entry.second.get_value<std::string>());
+    }
+    if (allowedModels.empty())
+      throw reject("registry model policy is empty");
+    out.allowsSignedModel = [allowedModels = std::move(allowedModels)](const std::string& name) {
+      if (std::find(allowedModels.begin(), allowedModels.end(), name) != allowedModels.end())
+        return true;
+      const auto family = nativeProtectedModelFamily(name);
+      return std::find(allowedModels.begin(), allowedModels.end(), family) != allowedModels.end();
+    };
+  }
   out.authorityIdentity = policy.get<std::string>("authorityId", "");
   if (out.authorityIdentity.empty() || policy.get<std::string>("keyId", "").empty()) {
     throw reject("registry issuer identity is missing");
@@ -191,6 +207,12 @@ NativeProtectedGrantConfig loadNativeProtectedGrantConfig(
   const std::string& protectionEpoch)
 {
   return credentials(provider, modelFamily, protectionEpoch);
+}
+
+NativeProtectedGrantConfig loadNativeProtectedSelectionGrantConfig(
+  const std::string& provider, const std::string& protectionEpoch)
+{
+  return credentials(provider, std::nullopt, protectionEpoch);
 }
 
 } // namespace ndnsf::di

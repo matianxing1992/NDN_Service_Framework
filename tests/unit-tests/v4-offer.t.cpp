@@ -422,8 +422,13 @@ BOOST_AUTO_TEST_CASE(PlacementDiskBudgetOnlyRejectsAKnownShortfall)
   BOOST_CHECK(!(3'000'000ULL > *disk));
   BOOST_CHECK(5'000'000ULL > *disk);
 
-  // Undeclared disk stays unknown: the host filesystem size is not measurable
-  // through the probe, so legacy offers keep their compatibility path.
+  row["values"]["resources"]["staging_available_bytes"] = std::uint64_t{2'000'000};
+  BOOST_CHECK_EQUAL(*ndnsf::di::detail::advertisedDiskBytes(row), 2'000'000U);
+  row["values"]["resources"]["staging_available_bytes"] = std::uint64_t{0};
+  BOOST_CHECK_EQUAL(*ndnsf::di::detail::advertisedDiskBytes(row), 0U);
+  row["values"]["resources"].erase("staging_available_bytes");
+
+  // Legacy offers without a declared disk budget leave capacity unknown.
   row["values"]["resources"].erase("limits");
   BOOST_CHECK(!ndnsf::di::detail::advertisedDiskBytes(row).has_value());
   NativeJson zero{
@@ -446,10 +451,14 @@ BOOST_AUTO_TEST_CASE(PlacementHostMemoryUsesTheDeclaredCapIntersection)
   const auto advertised = ndnsf::di::detail::advertisedHostMemoryBytes(row);
   BOOST_REQUIRE(advertised.has_value());
   BOOST_CHECK_EQUAL(*advertised, 3'000'000ULL);
-  BOOST_CHECK(ndnsf::di::detail::hostMemoryFits(advertised,
-    ndnsf::di::detail::roleHostMemoryBytes(1'000'000, 1'500'000)));
-  BOOST_CHECK(!ndnsf::di::detail::hostMemoryFits(advertised,
-    ndnsf::di::detail::roleHostMemoryBytes(2'000'000, 1'500'000)));
+  const auto smaller = ndnsf::di::detail::roleHostMemoryBytes(
+    1'000'000, 1'500'000, "onnxruntime-cpu", 0);
+  const auto larger = ndnsf::di::detail::roleHostMemoryBytes(
+    2'000'000, 1'500'000, "onnxruntime-cpu", 0);
+  BOOST_REQUIRE(smaller);
+  BOOST_REQUIRE(larger);
+  BOOST_CHECK_LE(*smaller, *advertised);
+  BOOST_CHECK_GT(*larger, *advertised);
 
   // Without a declared cap the kernel figure is the budget.
   row["values"]["resources"].erase("limits");
@@ -457,12 +466,16 @@ BOOST_AUTO_TEST_CASE(PlacementHostMemoryUsesTheDeclaredCapIntersection)
   BOOST_REQUIRE(uncapped.has_value());
   BOOST_CHECK_EQUAL(*uncapped, 8'000'000ULL);
 
+  row["values"]["resources"]["host_available_memory_bytes"] = std::uint64_t{0};
+  row["values"]["resources"]["host_total_memory_bytes"] = std::uint64_t{12'000'000};
+  const auto exhausted = ndnsf::di::detail::advertisedHostMemoryBytes(row);
+  BOOST_REQUIRE(exhausted);
+  BOOST_CHECK_EQUAL(*exhausted, 0U);
+  BOOST_CHECK_GT(*smaller, *exhausted);
+
   // A row without resource facts leaves the quantity unknown, not zero.
   NativeJson legacy{{"values", NativeJson::object()}};
   BOOST_CHECK(!ndnsf::di::detail::advertisedHostMemoryBytes(legacy).has_value());
-  BOOST_CHECK(ndnsf::di::detail::hostMemoryFits(std::nullopt,
-    ndnsf::di::detail::roleHostMemoryBytes(9'000'000, 9'000'000)));
-  BOOST_CHECK(!ndnsf::di::detail::roleHostMemoryBytes(0, 0).has_value());
 }
 
 BOOST_AUTO_TEST_CASE(DeclaredResourceLimitsRideTheOfferAsAVersionedExtension)
@@ -479,6 +492,7 @@ BOOST_AUTO_TEST_CASE(DeclaredResourceLimitsRideTheOfferAsAVersionedExtension)
   // No declared caps keeps the original canonical row: no "limits" key at all.
   const auto plainRow = ndnsf::di::detail::nativeProviderResourceRowForTest(plain);
   BOOST_CHECK(!plainRow.contains("limits"));
+  BOOST_CHECK(!plainRow.contains("network_interface"));
 
   auto limited = plain;
   limited.limits.cpuMillicores = 1500;
@@ -486,8 +500,14 @@ BOOST_AUTO_TEST_CASE(DeclaredResourceLimitsRideTheOfferAsAVersionedExtension)
   limited.limits.diskBytes = 64'000'000;
   limited.limits.nicBytesPerSecond = 125'000'000;
   limited.limits.diskMedia = ProviderDiskMedia::Nvme;
+  limited.stagingAvailableBytes = 0;
   const auto limitedRow = ndnsf::di::detail::nativeProviderResourceRowForTest(limited);
   BOOST_REQUIRE(limitedRow.contains("limits"));
+  BOOST_CHECK_EQUAL(limitedRow.at("staging_available_bytes").get<std::uint64_t>(), 0U);
+  auto invalidStaging = limitedRow;
+  invalidStaging["staging_available_bytes"] = -1;
+  BOOST_CHECK_THROW(ndnsf::di::detail::validateNativeProviderResourceRowForTest(invalidStaging),
+                    std::invalid_argument);
   const auto& limits = limitedRow.at("limits");
   BOOST_CHECK_EQUAL(limits.at("cpu_millicores").get<std::uint64_t>(), 1500U);
   BOOST_CHECK_EQUAL(limits.at("host_memory_bytes").get<std::uint64_t>(), 2'000'000U);
@@ -500,6 +520,20 @@ BOOST_AUTO_TEST_CASE(DeclaredResourceLimitsRideTheOfferAsAVersionedExtension)
   catch (const std::exception& error) {
     BOOST_FAIL(std::string("resource row rejected: ") + error.what());
   }
+
+  auto nicOnly = plain;
+  nicOnly.limits.nicBytesPerSecond = 125'000'000;
+  nicOnly.networkInterface = ProviderResourceSnapshot::NetworkInterface{
+    "provider-eth0", 42, 1'250'000'000};
+  auto network = ndnsf::di::detail::nativeProviderResourceRowForTest(nicOnly);
+  BOOST_CHECK_NO_THROW(ndnsf::di::detail::validateNativeProviderResourceRowForTest(network));
+  BOOST_CHECK_EQUAL(network.at("network_interface").at("index"), 42U);
+  BOOST_CHECK_EQUAL(network.at("network_interface").at("link_bytes_per_second"), 1'250'000'000U);
+  network["network_interface"]["link_bytes_per_second"] = nullptr;
+  BOOST_CHECK_NO_THROW(ndnsf::di::detail::validateNativeProviderResourceRowForTest(network));
+  network["limits"]["nic_bytes_per_second"] = 0U;
+  BOOST_CHECK_THROW(ndnsf::di::detail::validateNativeProviderResourceRowForTest(network),
+                    std::invalid_argument);
 
   // A media category without a byte cap is a unit mistake on the wire too.
   auto broken = limitedRow;
@@ -2369,6 +2403,62 @@ BOOST_AUTO_TEST_CASE(FreezesWholeRosterSnapshotWithBootTopologyAndLifetimeBindin
     "request-bound-encoded-tensor-bundle");
   BOOST_CHECK(requestSnapshot.value.at("request_transfer_profile") == requestProfile);
   BOOST_CHECK(requestSnapshot.digest != snapshot.digest);
+  auto scopedProfile = requestProfile;
+  auto& rows = scopedProfile["dependencies"];
+  rows[0]["candidate_digest"] = requestCandidate.candidate.candidateDigest;
+  auto otherCut = rows[0];
+  otherCut["candidate_digest"] = nativePlanningDigest("other-cut");
+  otherCut["tensors"][0]["name"] = "other-cut-hidden";
+  rows.insert(rows.begin(), otherCut);
+  const auto scopedEdge = [&] {
+    return buildNativePlacementObservationSnapshotV4(
+      binding, nativePlanningDigest("closed-ack-roster"), admitted,
+      {sampleB, sampleA}, requestCache, 1, 3200, nullptr, &scopedProfile)
+      .value.at("prepared_role_graph")[0].at("dependencies")[0];
+  };
+  BOOST_CHECK_EQUAL(scopedEdge().at("estimated_bytes"), 261U);
+  const auto ownCut = rows[1];
+  rows.push_back(ownCut);
+  BOOST_CHECK(scopedEdge().at("estimated_bytes").is_null());
+  rows.erase(rows.begin() + 1, rows.end());
+  BOOST_CHECK(scopedEdge().at("estimated_bytes").is_null());
+  auto graphCache = requestCache;
+  auto& handoff = graphCache.candidates.front().candidate.executionPlan.dependencies.front();
+  handoff.operationKind = "PIPELINE";
+  handoff.tensors = {"activation-tensor", "fixed-tail"};
+  NativeGraphSnapshot requestGraph;
+  requestGraph.graphDigest = binding.graphDigest;
+  requestGraph.modelInputs = {{"tokens", "int64", {1, "seq"}, std::nullopt}};
+  requestGraph.edges = {
+    {"activation-tensor", "node-0", {"node-1"},
+      {"activation-tensor", "float32", {1, "seq", 16}, std::nullopt}},
+    {"fixed-tail", "node-0", {"node-1"}, {"fixed-tail", "int64", {1, 3}, 24}}};
+  const auto tensorPayload = encodeTensorBundle({
+    NamedTensor{"tokens", TensorElementType::Int64, {1, 3}, std::vector<std::uint8_t>(24)}});
+  NativeEncodedRequest inlineInput;
+  inlineInput.logicalInputDigest = nativePlanningDigest(tensorPayload.data(), tensorPayload.size());
+  std::string base64(4 * ((tensorPayload.size() + 2) / 3) + 1, '\0');
+  const auto base64Bytes = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(base64.data()),
+    tensorPayload.data(), tensorPayload.size());
+  BOOST_REQUIRE_GT(base64Bytes, 0);
+  base64.resize(base64Bytes);
+  const auto inputWire = NativeJson{{"schema", "ndnsf-di-request-envelope-v2"},
+    {"input_transport", "INLINE"}, {"input_payload_b64", base64}}.dump();
+  inlineInput.wire.assign(inputWire.begin(), inputWire.end());
+  const auto estimateHandoff = [&] {
+    const auto bound = buildNativePlacementObservationSnapshotV4(
+      binding, nativePlanningDigest("closed-ack-roster"), admitted,
+      {sampleB, sampleA}, graphCache, 1, 3200, &requestGraph, nullptr, &inlineInput);
+    return bound.value.at("prepared_role_graph")[0].at("dependencies")[0];
+  };
+  const auto graphEdge = estimateHandoff();
+  BOOST_CHECK_EQUAL(graphEdge.at("estimated_bytes"), 216U);
+  BOOST_CHECK_EQUAL(graphEdge.at("estimated_bytes_source"), "request-bound-graph-tensor-contract");
+  requestGraph.edges.front().tensor.shape[1] = "unbound-seq";
+  BOOST_CHECK(estimateHandoff().at("estimated_bytes").is_null());
+  requestGraph.edges.front().tensor.shape[1] = "seq";
+  inlineInput.logicalInputDigest = nativePlanningDigest("different-input");
+  BOOST_CHECK(estimateHandoff().at("estimated_bytes").is_null());
   BOOST_CHECK_EQUAL(snapshot.digest,
     nativePlanningDigest(nativeCanonicalJson(snapshot.value)));
   BOOST_CHECK_EQUAL(snapshot.value.at("requester_provider_samples")[0]
@@ -2763,11 +2853,12 @@ BOOST_AUTO_TEST_CASE(WholeRosterV4ProfileSelectionIsAtomicInProductionHelper)
   auto configB = f.offerConfig("/provider/b");
   configA.offerTtlMs = 5000;
   configB.offerTtlMs = 5000;
-  const auto issuedA = issueNativeProviderOfferV4(
-    payload, configA,
-    f.measuredTelemetry("/provider/a", "boot-provider-a-1",
-                        nativePlanningDigest("atomic-profile-topology-a")),
-    3000);
+  auto telemetryA = f.measuredTelemetry("/provider/a", "boot-provider-a-1",
+                                        nativePlanningDigest("atomic-profile-topology-a"));
+  telemetryA.resources.limits.nicBytesPerSecond = 125'000'000;
+  telemetryA.resources.networkInterface = ProviderResourceSnapshot::NetworkInterface{
+    "provider-eth0", 42, std::nullopt};
+  const auto issuedA = issueNativeProviderOfferV4(payload, configA, telemetryA, 3000);
   const auto issuedB = issueNativeProviderOfferV4(
     payload, configB,
     f.measuredTelemetry("/provider/b", "boot-provider-b-1",
@@ -2791,6 +2882,13 @@ BOOST_AUTO_TEST_CASE(WholeRosterV4ProfileSelectionIsAtomicInProductionHelper)
   BOOST_CHECK_EQUAL(selected->value.at("provider_roster"),
                     NativeJson(f.roster));
   BOOST_CHECK_EQUAL(selected->value.at("provider_offers").size(), 2U);
+  const auto& providerOffers = selected->value.at("provider_offers");
+  const auto offerA = std::find_if(providerOffers.begin(), providerOffers.end(),
+    [](const NativeJson& offer) { return offer.at("provider") == "/provider/a"; });
+  BOOST_REQUIRE(offerA != providerOffers.end());
+  const auto& resources = offerA->at("values").at("resources");
+  BOOST_CHECK_EQUAL(resources.at("network_interface").at("index"), 42U);
+  BOOST_CHECK_EQUAL(resources.at("limits").at("nic_bytes_per_second"), 125'000'000U);
 
   auto incomplete = closure;
   incomplete.candidates = {ackA};

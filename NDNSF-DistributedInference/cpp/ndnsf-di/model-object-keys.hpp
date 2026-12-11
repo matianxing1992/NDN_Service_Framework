@@ -37,6 +37,7 @@ struct NativeModelObjectKeyIndexV1
   std::map<std::uint64_t, std::set<std::string>> payloadIdsByNode;
   std::map<std::string, std::set<std::string>> payloadIdsByDataName;
   bool deferredStoredBundles = false;
+  std::string tokenizerName;
 };
 
 /** Request-scoped Provider keys for one admitted stored-model assignment.

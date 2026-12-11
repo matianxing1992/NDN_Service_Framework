@@ -1758,6 +1758,7 @@ nativeStoredModelObjectName(const ndn::Name& publicationPrefix, const std::strin
     if (id == "material-manifest") return "object/material/manifest";
     if (id == "material-receipt") return "object/receipt/assembly";
     if (id == "prepared-metadata") return "object/metadata";
+    if (id == "tokenizer") return "object/tokenizer";
     if (id == "business-root") return "object/business-manifest";
     if (id == "publication-manifest") return "object/publication-manifest";
     if (id.rfind("material-bundle-", 0) == 0) return "object/material/bundle/" +

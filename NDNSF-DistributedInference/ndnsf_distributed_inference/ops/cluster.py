@@ -261,6 +261,9 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
     controller = next(a['identity'] for a in config['actors'] if a['kind'] == 'controller')
     node = next(n for n in config['nodes'] if n['id'] == actor['node'])
     env = _environment(actor['credential_home'], node['nfd']['socket'], actor['id'], state)
+    if config['platform']['kind'] in ('host', 'minindn'):
+        # Select the checked release before an executable's configured global RUNPATH.
+        env['LD_LIBRARY_PATH'] = str(prefix.parent / 'lib')
     keyring = actor_file_keyring(config, actor)
     if keyring:
         env['NDNSF_FILE_KEYRING'] = keyring
@@ -425,9 +428,10 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
             env['CUBLAS_WORKSPACE_CONFIG'] = ':16:8'
         argv = [str(prefix / 'di-native-provider'), '--serve', '--provider', actor['identity'],
                 '--group', network['group'], '--controller', controller,
-                '--service', network['service'], '--trust-schema', security['trust_schema'],
-                '--plan', config['model']['plan'], '--manifest', config['model']['manifest'],
-                '--tokenizer-json', config['model']['tokenizer']]
+                '--service', network['service'], '--trust-schema', security['trust_schema']]
+        if not params.get('selection-provisioned'):
+            argv += ['--plan', config['model']['plan'], '--manifest', config['model']['manifest'],
+                     '--tokenizer-json', config['model']['tokenizer']]
         if 'repo_service' in network:
             argv += ['--repo-service', network['repo_service']]
         if params.get('enable-segment-manifest') is False:

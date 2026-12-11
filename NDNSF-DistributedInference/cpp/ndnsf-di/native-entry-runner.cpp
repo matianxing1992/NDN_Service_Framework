@@ -39,8 +39,8 @@ std::vector<NativeSourceEntryFiles>
 decodeNativeSourceEntryFiles(const std::string& wire)
 {
   const auto values = nativeParseJson(wire);
-  if (!values.is_array() || values.size() < 2)
-    throw std::invalid_argument("source artifact must contain multiple entries");
+  if (!values.is_array() || values.empty())
+    throw std::invalid_argument("source artifact must contain entries");
   const auto isDigest = [] (const std::string& value) {
     return value.size() == 71 && value.compare(0, 7, "sha256:") == 0 &&
       std::all_of(value.begin() + 7, value.end(), [] (char c) {

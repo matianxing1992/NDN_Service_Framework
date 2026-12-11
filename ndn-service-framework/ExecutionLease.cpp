@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 
 namespace ndn_service_framework {
@@ -247,8 +248,49 @@ ProviderExecutionLeaseTable::cleanupExpiredLocked(uint64_t nowMs)
 ExecutionLeaseResult
 ProviderExecutionLeaseTable::prepare(GenericExecutionLease lease, uint64_t nowMs)
 {
-  std::lock_guard<std::mutex> lock(m_mutex);
+  const auto fingerprint = prepareFingerprint(lease);
+  return prepareImpl(std::move(lease), nowMs, fingerprint, {});
+}
+
+ExecutionLeaseResult
+ProviderExecutionLeaseTable::prepareWithLocalConflictKeys(
+  GenericExecutionLease lease, uint64_t nowMs, const std::vector<std::string>& assignmentInputs,
+  const std::function<std::vector<std::string>()>& resolveKeys)
+{
+  if (!resolveKeys || !lease.conflictKeys.empty())
+    throw std::invalid_argument("locally resolved lease requires a scheduler");
+  const auto fingerprint = "local\n" + join({prepareFingerprint(lease), join(assignmentInputs)});
+  return prepareImpl(std::move(lease), nowMs, fingerprint, resolveKeys);
+}
+
+ExecutionLeaseResult
+ProviderExecutionLeaseTable::prepareImpl(
+  GenericExecutionLease lease, uint64_t nowMs, const std::string& fingerprint,
+  const std::function<std::vector<std::string>()>& resolveKeys)
+{
+  std::unique_lock<std::mutex> lock(m_mutex);
   cleanupExpiredLocked(nowMs);
+  bool handled = false;
+  auto replay = replayOrConflict("PREPARE", lease.idempotencyKey, fingerprint, handled);
+  if (handled)
+    return replay;
+  if (lease.providerName.empty() || lease.requesterName.empty() ||
+      lease.requestId.empty() || lease.serviceName.empty() ||
+      lease.planDigest.empty() || lease.resourceBindingSchema.empty() ||
+      lease.resourceBindingProof.empty() || lease.expiresAtMs <= nowMs) {
+    return reject("PREPARE", "LEASE_UNAVAILABLE");
+  }
+  if (resolveKeys) {
+    // A scheduler may read this table while choosing a slot.
+    lock.unlock();
+    lease.conflictKeys = resolveKeys();
+    lock.lock();
+    replay = replayOrConflict("PREPARE", lease.idempotencyKey, fingerprint, handled);
+    if (handled)
+      return replay;
+    if (lease.conflictKeys.empty())
+      return reject("PREPARE", "LEASE_CAPACITY_REJECTED");
+  }
   for (auto it = m_waitersByConflictKey.begin();
        it != m_waitersByConflictKey.end();) {
     auto& waiters = it->second;
@@ -272,19 +314,6 @@ ProviderExecutionLeaseTable::prepare(GenericExecutionLease lease, uint64_t nowMs
     else {
       ++it;
     }
-  }
-  const auto fingerprint = prepareFingerprint(lease);
-  bool handled = false;
-  auto replay = replayOrConflict("PREPARE", lease.idempotencyKey,
-                                 fingerprint, handled);
-  if (handled) {
-    return replay;
-  }
-  if (lease.providerName.empty() || lease.requesterName.empty() ||
-      lease.requestId.empty() || lease.serviceName.empty() ||
-      lease.planDigest.empty() || lease.resourceBindingSchema.empty() ||
-      lease.resourceBindingProof.empty() || lease.expiresAtMs <= nowMs) {
-    return reject("PREPARE", "LEASE_UNAVAILABLE");
   }
   const auto waiterKey = lease.requesterName + '\n' + lease.requestId + '\n' +
                          lease.serviceName;
@@ -635,6 +664,19 @@ ProviderExecutionLeaseTable::hasPinnedBindingProof(
     }
   }
   return false;
+}
+
+std::vector<ActiveExecutionResourceBinding>
+ProviderExecutionLeaseTable::activeResourceBindings(const std::string& schema, uint64_t nowMs)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  cleanupExpiredLocked(nowMs);
+  std::vector<ActiveExecutionResourceBinding> bindings;
+  for (const auto& [id, lease] : m_leases) {
+    if (isActive(lease.state) && lease.resourceBindingSchema == schema)
+      bindings.push_back({lease.state, lease.resourceBindingProof});
+  }
+  return bindings;
 }
 
 ExecutionLeaseCounters

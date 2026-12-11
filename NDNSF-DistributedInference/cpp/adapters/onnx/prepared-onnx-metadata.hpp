@@ -2,6 +2,7 @@
 #define NDNSF_DI_PREPARED_ONNX_METADATA_HPP
 
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -38,6 +39,7 @@ struct NativePreparedOnnxMetadata
 {
   NativeOnnxGraphInspection graph;
   std::shared_ptr<const AutomaticOnnxContract> automaticContract;
+  std::vector<NativeOnnxNodeLayout> tensorLayouts;
 };
 
 /** Decode bounded source facts against their original physical inventory.
@@ -50,12 +52,13 @@ decodeNativeAutomaticOnnxSourceMetadata(const NativeJson& automatic,
                                       const std::string& initializerObjectDigest,
                                       const NativeAssemblyControl& control);
 
-/** Preserve v1 bytes when automaticModel is null; otherwise encode strict v2. */
+/** Preserve v1 bytes unless the graph supplies tensor layouts; automatic models use v2. */
 std::string
 encodeNativePreparedOnnxMetadata(const NativeInspectedModel& model,
                                 const NativeOnnxGraphInspection& graph,
                                 const AutomaticOnnxModel* automaticModel,
-                                const NativeAssemblyControl& control);
+                                const NativeAssemblyControl& control,
+                                const std::vector<NativeOnnxNodeLayout>& tensorLayouts = {});
 
 /** Decode graph facts and, for v2, the inventory-bound immutable contract. */
 NativePreparedOnnxMetadata

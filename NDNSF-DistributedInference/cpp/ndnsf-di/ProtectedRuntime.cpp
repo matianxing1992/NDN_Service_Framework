@@ -325,6 +325,10 @@ ProtectedRuntime::verifyGrant(const ProtectedRuntimeBindingV1& observedBinding,
     if (result.keyId.empty()) {
       throw std::runtime_error("DI_PROTECTED_GRANT_REJECTED: verified grant key identity is missing");
     }
+    if (config.allowsSignedModel &&
+        (result.modelName.empty() || !config.allowsSignedModel(result.modelName))) {
+      throw std::runtime_error("DI_PROTECTED_GRANT_REJECTED: signed model is not allowed by Provider policy");
+    }
     NativeProtectedKeyReferenceV1 keyReference{
       config.authorityIdentity, m_binding.provider,
       config.modelManifestDigest, m_binding.protectionEpoch, result.keyId};

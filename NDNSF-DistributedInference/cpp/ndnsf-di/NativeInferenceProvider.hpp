@@ -79,9 +79,14 @@ private:
 };
 
 // Native service definition consumed by NativeInferenceProvider::serve.
-// serviceName/allowedRoles come from a verified native plan; ackHandler
-// preserves the caller's existing offer/provisioning/readiness ACK decision
-// (empty means the host accepts by default).
+// A fixed service restricts the plan's allowed roles. An empty role list
+// registers a service that provisions roles after an authenticated Selection.
+class ProviderResourceProbe;
+struct NativeDeviceResourceObservationV3;
+
+using NativeLeaseDeviceSampler = std::function<
+  std::vector<NativeDeviceResourceObservationV3>(std::uint64_t)>;
+
 struct NativeServiceDefinition
 {
   using AsyncTargetedRequestHandlerFactory =
@@ -91,6 +96,11 @@ struct NativeServiceDefinition
 
   std::string serviceName;
   std::vector<std::string> allowedRoles;
+  // Host-wide operator ceilings for live leases. Zero leaves the dimension undeclared.
+  NativeLeaseResourceCharge executionLeaseLimits;
+  // The same local probe supplies signed offers and dynamic lease admission.
+  std::shared_ptr<ProviderResourceProbe> executionResourceProbe;
+  std::shared_ptr<const NativeLeaseDeviceSampler> executionDeviceSampler;
   // Optional per-service ACK strategy. Empty means the host accepts the
   // collaboration ACK by default; the Core admission/permission gates stay
   // authoritative either way. With a handoffOwnerContextResolver, a canonical
@@ -168,6 +178,8 @@ public:
   bool valid() const noexcept;
   std::uint64_t generation() const noexcept;
   const std::string& serviceName() const noexcept;
+  /** Read the host-wide lease table for this registration's Provider boot. */
+  std::optional<ndn_service_framework::ExecutionLeaseCounters> executionLeaseCounters() const;
 
 private:
   struct State;

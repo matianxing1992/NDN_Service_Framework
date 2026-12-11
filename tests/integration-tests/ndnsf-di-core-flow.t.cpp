@@ -2,6 +2,7 @@
 #include "tests/fixtures/service-provider-test-access.hpp"
 #include "tests/boost-test.hpp"
 #include "tests/fixtures/spec182/native-qwen-config.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 
 #include <atomic>
 
@@ -32,6 +33,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceProvider.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderResourceProbe.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/local-pipeline-dependency-io.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
@@ -8287,6 +8289,16 @@ enum class Spec231DiFault
   WRONG_REGISTERED_ROLE,
   WRONG_GRANT_REQUEST,
   WRONG_GRANT_DIGEST,
+  UNAUTHORIZED_SIGNED_MODEL,
+  MISSING_EXECUTION_LEASE,
+  STALE_EXECUTION_LEASE_BOOT,
+  HOST_MEMORY_LEASE_LIMIT,
+  CGROUP_MEMORY_LEASE_LIMIT,
+  PROVIDER_NIC_UNAVAILABLE,
+  PROVIDER_NIC_BUDGET,
+  CGROUP_PENDING_MEMORY_LIMIT,
+  STAGING_LEASE_LIMIT,
+  STAGING_FILESYSTEM_LIMIT,
   REVOKE_NEXT_INPUT,
   CANCEL_INITIAL_INPUT,
   CANCEL_NEXT_INPUT,
@@ -8316,6 +8328,7 @@ struct Spec231DiAdmissionControl
 
   Spec231DiFault fault;
   bool colocated = false;
+  bool useExecutionLeases = false;
   bool observeDependencyRoute = false;
   std::size_t handlerThreads = 2;
   std::array<std::shared_ptr<const std::vector<CollaborationRole>>, 2> dispatchRoles;
@@ -8324,6 +8337,7 @@ struct Spec231DiAdmissionControl
   std::atomic<std::size_t> dependencyInterests{0};
   std::atomic<std::size_t> dependencyData{0};
   std::atomic<std::size_t> dependencyWireBytes{0};
+  std::atomic<std::size_t> tokenizerLoads{0};
   std::array<std::array<std::atomic<size_t>, 2>, 2> entered;
   std::array<std::array<std::atomic<size_t>, 2>, 2> completed;
   struct TimedStep
@@ -8556,16 +8570,18 @@ struct Spec231DiScopeExit
 
 ndn_service_framework::ControllerVersion
 spec231InstallStatus(ndn_service_framework::test::NdnsfIntegrationEnvironment& environment,
-                     std::optional<size_t> revokedProvider = std::nullopt)
+                     std::optional<size_t> revokedProvider = std::nullopt,
+                     std::optional<ndn::Name> serviceOverride = std::nullopt,
+                     std::optional<ndn_service_framework::ControllerVersion> version = std::nullopt)
 {
   using namespace ndn_service_framework;
-  const auto& service = environment.profile().serviceName;
+  const auto service = serviceOverride.value_or(environment.profile().serviceName);
   const auto current = environment.user().getControllerVersion(service);
   const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
     std::chrono::system_clock::now().time_since_epoch()).count());
-  const ControllerVersion next = current
+  const ControllerVersion next = version.value_or(current
     ? ControllerVersion{current->controllerGenerationTimestamp, current->controllerEpoch + 1}
-    : ControllerVersion{now, 1};
+    : ControllerVersion{now, 1});
   const auto certificate = environment.keyChain().getPib()
     .getIdentity(environment.profile().attributeAuthority).getDefaultKey().getDefaultCertificate();
   PolicyStatusData status;
@@ -8754,7 +8770,8 @@ spec231ConfigureNativeProvider(NativeProviderHandlerConfig& config,
   config.generationStateOutputNames = {"attention_kv_out", "recurrent_state_out", "convolution_state_out"};
   config.generationEosTokenIds = {2};
   config.requireGenerationTextOutput = true;
-  config.generationDecodersFactory = [](const std::string& digest) {
+  config.generationDecodersFactory = [&control](const std::string& digest) {
+    ++control.tokenizerLoads;
     NativeStandaloneTokenizerOptions options;
     options.tokenizerPath = findSpec175TinyStandaloneTokenizer().string();
     return makeNativeStandaloneTokenizerDecoders(std::move(options), digest);
@@ -8889,6 +8906,10 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     profile.useProductionSvsTransportOptions = true;
     profile.deferBridgeDelivery = true;
     profile.providerRoles = {"/LLM/Pipeline/Stage/0", "/LLM/Pipeline/Stage/0/successor"};
+    if (spec231->useExecutionLeases) {
+      profile.userAdditionalServices.emplace_back(EXECUTION_LEASE_SERVICE_NAME);
+      profile.providerAdditionalServices.emplace_back(EXECUTION_LEASE_SERVICE_NAME);
+    }
   }
   test::NdnsfIntegrationEnvironment environment(profile);
   environment.bootstrap();
@@ -8897,7 +8918,9 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   std::vector<ndn::signal::ScopedConnection> spec231Bridges;
   if (spec231) {
     BOOST_REQUIRE_EQUAL(environment.providerCount(), colocated ? 1U : 2U);
-    spec231InstallStatus(environment);
+    const auto version = spec231InstallStatus(environment);
+    if (spec231->useExecutionLeases)
+      spec231InstallStatus(environment, std::nullopt, ndn::Name(EXECUTION_LEASE_SERVICE_NAME), version);
     if (!colocated) spec231Bridges = spec231ConnectPeers(environment, *spec231);
     if (spec231->observeDependencyRoute) {
       const auto isDependencyPacket = [&environment](const ndn::Name& name) {
@@ -9055,6 +9078,8 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   preparedRole.maxNodes = 16;
 
   if (spec231) {
+    if (spec231->fault == Spec231DiFault::HOST_MEMORY_LEASE_LIMIT)
+      preparedRole.requiredDeviceMemoryMb = 1;
     preparedRole.layerEnd = 2;
     preparedRole.expectedInputs[0].shape = {std::int64_t(1), std::string("sequence")};
     preparedRole.expectedOutputs[0] = {"hidden_in", "float32",
@@ -9271,6 +9296,17 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   if (spec196TargetedPlacement || colocated)
     offerConfig.acceptedRoles.push_back(roleB);
   offerConfig.backends = {"onnxruntime-cpu"};
+  const bool selectionProvisionedRoles =
+    spec231 && (spec231->fault == Spec231DiFault::MISSING_EXECUTION_LEASE ||
+                spec231->fault == Spec231DiFault::UNAUTHORIZED_SIGNED_MODEL ||
+                spec231->useExecutionLeases);
+  if (selectionProvisionedRoles) {
+    offerConfig.acceptedRoles.clear();
+    offerConfig.canProvision = true;
+    offerConfig.capabilities.emplace_back(NATIVE_SELECTION_ROLE_PREPARATION_V1);
+    if (spec231->useExecutionLeases)
+      offerConfig.capabilities.emplace_back(NATIVE_EXECUTION_LEASE_CAPABILITY);
+  }
   offerConfig.signDigest = [offerKey] (const std::string& value) {
     return r4B6SignDigest(offerKey, value);
   };
@@ -9315,10 +9351,13 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   issuerConfig.authorityPrivateKey = authorityKey;
   issuerConfig.requesterPublicKey = requesterKey;
   issuerConfig.allowedModelManifests = {manifestDigest};
-  if (configuredCatalog) {
+  if (configuredCatalog || selectionProvisionedRoles) {
+    const auto signedModel = spec231 && spec231->fault == Spec231DiFault::UNAUTHORIZED_SIGNED_MODEL
+      ? "excluded-model" : model.modelName;
     issuerConfig.publicationSources.emplace(manifestDigest,
-      NativeGrantPublicationSource{model.modelName, model.contentDigest,
-                                   configuredSourceDigest, {}, artifactProfileDigest});
+      NativeGrantPublicationSource{signedModel, model.contentDigest,
+        configuredCatalog ? configuredSourceDigest : model.contentDigest,
+        {}, artifactProfileDigest});
   }
   issuerConfig.recipientPublicKeys = {{providerName, recipientKey}};
   if (alternateProvider)
@@ -9391,7 +9430,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   if (alternateProvider) {
     alternateOfferConfig = offerConfig;
     alternateOfferConfig.provider = alternateProviderName;
-    if (spec231) alternateOfferConfig.acceptedRoles = {roleB};
+    if (spec231 && !selectionProvisionedRoles) alternateOfferConfig.acceptedRoles = {roleB};
     alternateOfferConfig.bootEpoch = alternateProviderName + ":" +
       environment.provider(1).getProviderBootEpoch();
   }
@@ -9496,18 +9535,123 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     if (spec231) {
       const size_t roleIndex = localOfferConfig.provider == providerName ? 0 : 1;
       NativeProviderHandlerConfig config;
-      config.plan = candidate.executionPlan;
+      config.selectionProvisionedRoles = selectionProvisionedRoles;
+      if (!selectionProvisionedRoles) {
+        config.plan = candidate.executionPlan;
+      }
       config.localProviderName = provider.getName().toUri();
       config.providerBootId = localOfferConfig.bootEpoch;
+      if (spec231->fault == Spec231DiFault::STALE_EXECUTION_LEASE_BOOT && roleIndex == 1)
+        config.providerBootId += "-replacement";
       config.planDigest = candidate.candidateDigest;
       const auto& localRole = roleIndex == 0 ? role : roleB;
       std::map<std::string, std::pair<std::size_t, std::string>> models = {
         {localRole, {roleIndex, spec231GrantFiles->modelPath(roleIndex).string()}}};
-      if (colocated) models.emplace(roleB, std::make_pair(1U,
+      if (selectionProvisionedRoles)
+        models.emplace(role, std::make_pair(0U, spec231GrantFiles->modelPath(0).string()));
+      if (colocated || selectionProvisionedRoles) models.emplace(roleB, std::make_pair(1U,
         spec231GrantFiles->modelPath(1).string()));
       spec231ConfigureNativeProvider(config, provider, environment, *spec231, std::move(models));
+      const bool holdPendingMemory = spec231->fault == Spec231DiFault::CGROUP_PENDING_MEMORY_LIMIT;
+      const bool testNicBudget = spec231->fault == Spec231DiFault::PROVIDER_NIC_BUDGET;
+      const bool holdExecutingMemory = spec231->useExecutionLeases &&
+                                       spec231->fault == Spec231DiFault::HOLD_NEXT_INPUT;
+      if (spec231->fault == Spec231DiFault::HOST_MEMORY_LEASE_LIMIT ||
+          holdPendingMemory || holdExecutingMemory || testNicBudget)
+        config.workerCount = 2;
+      if (selectionProvisionedRoles)
+        config.executionLeaseTargetService = serviceName;
       NativeServiceDefinition definition;
+      if (holdExecutingMemory) {
+        config.workerCount = 4;
+        definition.executionDeviceSampler = std::make_shared<const NativeLeaseDeviceSampler>(
+          [](std::uint64_t now) {
+            return std::vector<NativeDeviceResourceObservationV3>{
+              {"cuda:0", 20, 8, 0, 1, now, {}}, {"cuda:1", 20, 12, 0, 1, now, {}}};
+          });
+      }
       definition.serviceName = serviceName;
+      if (spec231->useExecutionLeases) {
+        auto hostLimit = (holdPendingMemory || holdExecutingMemory) ? 16384U : 12288U;
+        if (spec231->fault == Spec231DiFault::HOST_MEMORY_LEASE_LIMIT) {
+          // One CPU role fits exactly until a reservation takes one more byte.
+          hostLimit = 1024U * 1024U;
+        }
+        definition.executionLeaseLimits = {hostLimit, 8192};
+        if (holdExecutingMemory)
+          definition.executionLeaseLimits.cpuMillicores = 4000;
+      }
+      if (selectionProvisionedRoles) {
+        ProviderResourceProbeConfig probeConfig;
+        probeConfig.providerName = config.localProviderName;
+        probeConfig.providerBootId = config.providerBootId;
+        probeConfig.maximumAge = std::chrono::seconds(30);
+        const bool nicUnavailable = roleIndex == 1 &&
+          spec231->fault == Spec231DiFault::PROVIDER_NIC_UNAVAILABLE;
+        if (nicUnavailable) {
+          probeConfig.networkInterface = "ndnsf-absent";
+          probeConfig.limits.nicBytesPerSecond = 125'000'000;
+        }
+        if (testNicBudget) {
+          probeConfig.networkInterface = "lo";
+          probeConfig.limits.nicBytesPerSecond = 1000;
+          definition.executionLeaseLimits.nicBytesPerSecond = 1000;
+        }
+        const bool reject = roleIndex == 1 &&
+          spec231->fault == Spec231DiFault::CGROUP_MEMORY_LEASE_LIMIT;
+        const bool testsCpuRuntimeLimit =
+          spec231->fault == Spec231DiFault::HOST_MEMORY_LEASE_LIMIT;
+        auto probe = std::make_shared<LinuxProviderResourceProbe>(probeConfig,
+          [reject, testsCpuRuntimeLimit, holdExecutingMemory](
+              const std::string& path, std::chrono::milliseconds)
+              -> ResourceTextRead {
+            std::string value;
+            if (path == "/proc/meminfo")
+              value = "MemTotal: 8192 kB\nMemAvailable: 8192 kB\n";
+            else if (path == "/proc/self/status")
+              value = "VmRSS: 1 kB\n";
+            else if (path == "/proc/self/cgroup")
+              value = "0::/job\n";
+            else if (path == "/proc/self/mountinfo")
+              value = "33 24 0:33 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n";
+            else if (path == "/sys/fs/cgroup/job/memory.max")
+              value = testsCpuRuntimeLimit ? "2097152\n" : "16384\n";
+            else if (path == "/sys/fs/cgroup/job/memory.current")
+              value = reject ? "16384\n" : "1024\n";
+            else if (path == "/sys/fs/cgroup/job/cpu.max" && holdExecutingMemory)
+              value = "300000 100000\n";
+            else
+              return {};
+            return {ResourceProbeStatus::Measured, std::move(value), ""};
+          });
+        auto snapshot = probe->sample(std::chrono::milliseconds(250));
+        if (nicUnavailable) {
+          BOOST_REQUIRE(!snapshot.isMeasured());
+          BOOST_CHECK_EQUAL(snapshot.errorCode, "configured-nic-unavailable");
+        }
+        else {
+          BOOST_REQUIRE(snapshot.isMeasured());
+        }
+        if (holdExecutingMemory)
+          BOOST_CHECK_EQUAL(snapshot.effectiveCpuMillicores(), 3000U);
+        definition.executionResourceProbe = std::move(probe);
+        if (roleIndex == 1 && spec231->fault == Spec231DiFault::STAGING_FILESYSTEM_LIMIT) {
+          struct FixedResourceProbe final : ProviderResourceProbe
+          {
+            void start() override {}
+            void stop() noexcept override {}
+            ProviderResourceSnapshot sample(std::chrono::milliseconds) override { return value; }
+            ProviderResourceSnapshot latest() const override { return value; }
+            ProviderResourceSnapshot value;
+          };
+          auto fullFilesystem = std::make_shared<FixedResourceProbe>();
+          snapshot.stagingAvailableBytes = 0;
+          fullFilesystem->value = std::move(snapshot);
+          definition.executionResourceProbe = std::move(fullFilesystem);
+        }
+      }
+      if (roleIndex == 1 && spec231->fault == Spec231DiFault::STAGING_LEASE_LIMIT)
+        definition.executionLeaseLimits.stagingBytes = 4095;
       definition.allowedRoles = {roleIndex == 0 &&
           spec231->fault != Spec231DiFault::WRONG_REGISTERED_ROLE ? role : roleB};
       if (colocated) {
@@ -9515,6 +9659,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
         if (spec231->fault != Spec231DiFault::WRONG_REGISTERED_ROLE)
           definition.allowedRoles.push_back(roleB);
       }
+      if (selectionProvisionedRoles) definition.allowedRoles.clear();
       definition.runtimeObserver = [spec231, roleIndex, colocated](
           const NativeProviderCollaborationRuntime& value) {
         spec231->stateSnapshots[roleIndex] = value.decodeStateSnapshot;
@@ -10053,6 +10198,87 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     spec231Hosts.clear();
     spec231->drained = true;
   }) : std::function<void()>()};
+  const auto sendLease = [&](const LeaseOperationRequest& request) {
+    auto response = std::make_shared<std::optional<LeaseOperationResponse>>();
+    auto timedOut = std::make_shared<bool>(false);
+    const auto wire = encodeLeaseOperationRequest(request);
+    RequestMessage message;
+    ndn::Buffer payload(wire.begin(), wire.end());
+    message.setPayload(payload, payload.size());
+    RequestCapabilities capabilities;
+    capabilities.setField("RequestScopedConfidentialityV1", "required");
+    message.setRequestCapabilities(std::move(capabilities));
+    const auto sent = environment.user().RequestServiceTargeted(
+      ndn::Name(alternateProviderName), ndn::Name(EXECUTION_LEASE_SERVICE_NAME),
+      std::move(message), 5000, [timedOut](const ndn::Name&) { *timedOut = true; },
+      [response](const ResponseMessage& result) {
+        const auto bytes = result.getPayload();
+        *response = decodeLeaseOperationResponse(std::string(bytes.begin(), bytes.end()));
+      });
+    BOOST_REQUIRE(!sent.empty());
+    environment.pumpUntilWithAttributeAuthority([&] { return response->has_value() || *timedOut; });
+    BOOST_REQUIRE(response->has_value());
+    return response->value();
+  };
+  const auto makeMemoryReservation = [&](std::string key, NativeLeaseResourceCharge charge) {
+    LeaseOperationRequest request;
+    request.requestId = "/spec236/" + key;
+    request.targetServiceName = serviceName;
+    request.planDigest = nativePlanningDigest(key);
+    request.idempotencyKey = key + "-prepare";
+    request.providerEpoch = alternateOfferConfig.bootEpoch;
+    request.resourceBindingSchema = NATIVE_EXECUTION_RESOURCE_SCHEMA;
+    request.roles = {"held-role"};
+    request.expiresAtMs = static_cast<std::uint64_t>(std::chrono::duration_cast<
+      std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()) +
+      30000;
+    const auto binding = nativeExecutionLeaseProof(requesterName, alternateProviderName, serviceName,
+      request.requestId, request.planDigest, request.providerEpoch, request.roles);
+    const auto wire = NativeLeaseResourceProof{binding, {{"held-role", std::move(charge)}}}.encode();
+    request.resourceBindingProof = ndn::Buffer(wire.begin(), wire.end());
+    return request;
+  };
+  std::optional<LeaseOperationRequest> heldReservation;
+  std::optional<LeaseOperationRequest> competingReservation;
+  const bool commitHeldReservation = spec231 &&
+    spec231->fault == Spec231DiFault::CGROUP_PENDING_MEMORY_LIMIT;
+  if (spec231 && (spec231->fault == Spec231DiFault::HOST_MEMORY_LEASE_LIMIT ||
+                  commitHeldReservation)) {
+    auto& request = heldReservation.emplace(makeMemoryReservation(
+      "held-memory-reservation", {commitHeldReservation ? 4096U : 1U, 0, {}}));
+    const auto prepared = sendLease(request);
+    BOOST_REQUIRE_MESSAGE(prepared.status, prepared.reasonCode);
+    request.leaseId = prepared.leaseId;
+    if (commitHeldReservation) {
+      request.operation = LeaseOperation::Commit;
+      request.idempotencyKey = "spec236-held-memory-commit";
+      const auto committed = sendLease(request);
+      BOOST_REQUIRE_MESSAGE(committed.status, committed.reasonCode);
+    }
+  }
+  if (spec231 && spec231->fault == Spec231DiFault::PROVIDER_NIC_BUDGET) {
+    auto held = makeMemoryReservation("held-nic-reservation", {1, 0, {}, 0, 600});
+    const auto prepared = sendLease(held);
+    BOOST_REQUIRE_MESSAGE(prepared.status, prepared.reasonCode);
+    held.leaseId = prepared.leaseId;
+    auto additional = makeMemoryReservation("additional-nic-reservation", {1, 0, {}, 0, 401});
+    const auto refused = sendLease(additional);
+    BOOST_CHECK(!refused.status);
+    BOOST_CHECK_EQUAL(refused.reasonCode, "LEASE_CAPACITY_REJECTED");
+    held.operation = LeaseOperation::Abort;
+    held.idempotencyKey += "-abort";
+    BOOST_REQUIRE(sendLease(held).status);
+    additional.idempotencyKey += "-retry";
+    const auto retried = sendLease(additional);
+    BOOST_REQUIRE_MESSAGE(retried.status, retried.reasonCode);
+    additional.leaseId = retried.leaseId;
+    additional.operation = LeaseOperation::Abort;
+    additional.idempotencyKey += "-abort";
+    BOOST_REQUIRE(sendLease(additional).status);
+    const auto counters = spec231Registrations[1].executionLeaseCounters();
+    BOOST_REQUIRE(counters);
+    BOOST_CHECK_EQUAL(counters->activePrepared, 0U);
+  }
   auto first = client.request(modelRef, application,
                               splitter, placement, options);
   if (spec231) {
@@ -10198,6 +10424,78 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
                   << std::endl;
       }
       else if (spec231->fault == Spec231DiFault::HOLD_NEXT_INPUT) {
+        if (spec231->useExecutionLeases) {
+          const auto before = spec231Registrations.at(1).executionLeaseCounters();
+          BOOST_REQUIRE(before);
+          BOOST_REQUIRE_EQUAL(before->activeExecuting, 1U);
+          // The 12 KiB active charge and 4 KiB contender fit the 16 KiB
+          // ceiling but exceed 15 KiB sampled headroom. The other slot is free.
+          auto& next = competingReservation.emplace(
+            makeMemoryReservation("competing-memory-reservation", {4096, 0, {}}));
+          const auto rejected = sendLease(next);
+          BOOST_CHECK(!rejected.status);
+          BOOST_CHECK_EQUAL(rejected.reasonCode, "LEASE_CAPACITY_REJECTED");
+          const auto after = spec231Registrations.at(1).executionLeaseCounters();
+          BOOST_REQUIRE(after);
+          BOOST_CHECK_EQUAL(after->prepared, before->prepared);
+          BOOST_CHECK_EQUAL(after->activeExecuting, 1U);
+          // Keep the oracle from leaking a reservation even when the old
+          // implementation incorrectly accepted it.
+          if (rejected.status) {
+            auto abort = next;
+            abort.operation = LeaseOperation::Abort;
+            abort.idempotencyKey += "-unexpected-abort";
+            abort.leaseId = rejected.leaseId;
+            BOOST_REQUIRE(sendLease(abort).status);
+          }
+          const auto reserveDevice = [&](const char* key, const char* device, std::uint64_t mib) {
+            NativeSelectionRoleV3 role;
+            role.backend = "onnxruntime-cuda";
+            role.maxSourceBytes = 1;
+            role.deviceSet = {device};
+            role.requiredDeviceMemoryMb = mib;
+            return makeMemoryReservation(key, nativeLeaseResourceCharge(role));
+          };
+          const auto releaseReservation = [&](LeaseOperationRequest request, const auto& lease) {
+            request.operation = LeaseOperation::Abort;
+            request.leaseId = lease.leaseId;
+            request.idempotencyKey += "-abort";
+            BOOST_REQUIRE(sendLease(request).status);
+          };
+          auto firstDevice = reserveDevice("first-device", "cuda:0", 6);
+          const auto firstLease = sendLease(firstDevice);
+          BOOST_REQUIRE_MESSAGE(firstLease.status, firstLease.reasonCode);
+          auto sameDevice = reserveDevice("same-device", "cuda:0", 3);
+          const auto overlap = sendLease(sameDevice);
+          BOOST_CHECK(!overlap.status);
+          BOOST_CHECK_EQUAL(overlap.reasonCode, "LEASE_CAPACITY_REJECTED");
+          if (overlap.status) releaseReservation(sameDevice, overlap);
+
+          const auto absent = sendLease(reserveDevice("absent-device", "cuda:2", 1));
+          BOOST_CHECK(!absent.status);
+          BOOST_CHECK_EQUAL(absent.reasonCode, "LEASE_CAPACITY_REJECTED");
+          auto otherDevice = reserveDevice("other-device", "cuda:1", 12);
+          const auto otherLease = sendLease(otherDevice);
+          BOOST_REQUIRE_MESSAGE(otherLease.status, otherLease.reasonCode);
+          // The executing CPU role and the two CUDA reservations consume the
+          // measured three cores. A fourth worker slot is still free.
+          auto cpu = makeMemoryReservation("competing-cpu", {1, 0, {}, 1000});
+          const auto busyCpu = sendLease(cpu);
+          BOOST_CHECK(!busyCpu.status);
+          BOOST_CHECK_EQUAL(busyCpu.reasonCode, "LEASE_CAPACITY_REJECTED");
+          if (busyCpu.status) releaseReservation(cpu, busyCpu);
+          releaseReservation(otherDevice, otherLease);
+          releaseReservation(firstDevice, firstLease);
+          cpu.idempotencyKey += "-after-release";
+          const auto availableCpu = sendLease(cpu);
+          BOOST_REQUIRE_MESSAGE(availableCpu.status, availableCpu.reasonCode);
+          releaseReservation(cpu, availableCpu);
+
+          sameDevice.idempotencyKey += "-after-release";
+          const auto retry = sendLease(sameDevice);
+          BOOST_REQUIRE_MESSAGE(retry.status, retry.reasonCode);
+          releaseReservation(sameDevice, retry);
+        }
         BOOST_REQUIRE_EQUAL(spec231->oldPackets.size(), 1U);
         environment.providerFace(1).receive(spec231->oldPackets.front());
         bool delivered = false;
@@ -10217,6 +10515,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     const bool lowCapacity = colocated && spec231->handlerThreads < 2;
     const bool successExpected = !lowCapacity &&
       (spec231->fault == Spec231DiFault::NONE ||
+       spec231->fault == Spec231DiFault::PROVIDER_NIC_BUDGET ||
        spec231->fault == Spec231DiFault::HOLD_NEXT_INPUT ||
        spec231->fault == Spec231DiFault::COMMIT_THEN_CANCEL);
     if (successExpected) {
@@ -10241,6 +10540,39 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
         BOOST_CHECK(!first.diagnostics().cancellationRequested);
       }
       BOOST_CHECK_GE(spec231->grantsFetched.load(), 2U);
+      BOOST_CHECK_GT(spec231->tokenizerLoads.load(), 0U);
+      if (spec231->useExecutionLeases) {
+        await([&] {
+          for (std::size_t index = 0; index < environment.providerCount(); ++index) {
+            if (environment.provider(index).getSelectedOutstandingRequestCountForTesting() != 0)
+              return false;
+          }
+          return true;
+        }, "leased-roles-drained");
+        if (competingReservation) {
+          auto& next = *competingReservation;
+          next.idempotencyKey += "-after-release";
+          const auto admitted = sendLease(next);
+          BOOST_REQUIRE_MESSAGE(admitted.status, admitted.reasonCode);
+          next.leaseId = admitted.leaseId;
+          next.operation = LeaseOperation::Abort;
+          next.idempotencyKey += "-abort";
+          BOOST_REQUIRE(sendLease(next).status);
+        }
+        auto nextOptions = options;
+        nextOptions.workStatistics = std::make_shared<NativeWorkStatistics>();
+        nextOptions.stream->generationId.fill(0x22);
+        nextOptions.generation = nativeGenerationFromOptions(application.options, std::string(32, '2'));
+        auto next = client.request(modelRef, application, splitter, placement, nextOptions);
+        await([&] { return next.status() != NativeRequestStatus::Pending; }, "reuse-released-slot");
+        BOOST_REQUIRE_NE(next.requestId(), first.requestId());
+        NativeInferenceResult nextOutcome;
+        try { nextOutcome = next.result(0ms); }
+        catch (const NativeDiError& error) { BOOST_FAIL("released slot was not reusable: " << error.what()); }
+        const auto nextDocument = nativeParseJson(std::string(
+          nextOutcome.payload.begin(), nextOutcome.payload.end()));
+        BOOST_CHECK(nextDocument.at("tokenIds") == NativeJson::array({4, 5}));
+      }
       if (spec231->fault == Spec231DiFault::HOLD_NEXT_INPUT)
         BOOST_CHECK(spec231->oldPacketReplayed);
     }
@@ -10271,6 +10603,53 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
         BOOST_CHECK_MESSAGE(reason.find("role") != std::string::npos, reason);
         BOOST_CHECK_EQUAL(spec231->entered[0][0].load(), 0U);
         BOOST_CHECK_EQUAL(spec231->entered[1][0].load(), 0U);
+      }
+      else if (spec231->fault == Spec231DiFault::MISSING_EXECUTION_LEASE) {
+        BOOST_CHECK_GT(spec231->grantsFetched.load(), 0U);
+        BOOST_CHECK_MESSAGE(reason.find("LEASE_BINDING_MISMATCH") != std::string::npos, reason);
+      }
+      else if (spec231->fault == Spec231DiFault::STALE_EXECUTION_LEASE_BOOT ||
+               spec231->fault == Spec231DiFault::HOST_MEMORY_LEASE_LIMIT ||
+               spec231->fault == Spec231DiFault::CGROUP_MEMORY_LEASE_LIMIT ||
+               spec231->fault == Spec231DiFault::PROVIDER_NIC_UNAVAILABLE ||
+               spec231->fault == Spec231DiFault::CGROUP_PENDING_MEMORY_LIMIT ||
+               spec231->fault == Spec231DiFault::STAGING_LEASE_LIMIT ||
+               spec231->fault == Spec231DiFault::STAGING_FILESYSTEM_LIMIT) {
+        const auto expected = spec231->fault == Spec231DiFault::STALE_EXECUTION_LEASE_BOOT
+          ? "LEASE_STALE_EPOCH" : "LEASE_CAPACITY_REJECTED";
+        BOOST_CHECK_MESSAGE(reason.find(expected) != std::string::npos, reason);
+        BOOST_REQUIRE_EQUAL(spec231Registrations.size(), 2U);
+        await([&] {
+          const auto counters = spec231Registrations[0].executionLeaseCounters();
+          return counters && counters->aborted == 1;
+        }, "abort-first-provider-after-second-prepare-rejection");
+        const auto firstProvider = spec231Registrations[0].executionLeaseCounters();
+        const auto secondProvider = spec231Registrations[1].executionLeaseCounters();
+        BOOST_REQUIRE(firstProvider);
+        BOOST_REQUIRE(secondProvider);
+        BOOST_CHECK_EQUAL(firstProvider->prepared, 1U);
+        BOOST_CHECK_EQUAL(firstProvider->activePrepared, 0U);
+        BOOST_CHECK_EQUAL(firstProvider->committed, 0U);
+        BOOST_CHECK_EQUAL(firstProvider->activated, 0U);
+        BOOST_CHECK_EQUAL(firstProvider->expired, 0U);
+        BOOST_CHECK_EQUAL(secondProvider->prepared, heldReservation ? 1U : 0U);
+        if (heldReservation) {
+          BOOST_CHECK_EQUAL(secondProvider->activePrepared, commitHeldReservation ? 0U : 1U);
+          BOOST_CHECK_EQUAL(secondProvider->activeCommitted, commitHeldReservation ? 1U : 0U);
+          heldReservation->operation = LeaseOperation::Abort;
+          heldReservation->idempotencyKey = "spec236-held-memory-abort";
+          BOOST_REQUIRE(sendLease(*heldReservation).status);
+          const auto released = spec231Registrations[1].executionLeaseCounters();
+          BOOST_REQUIRE(released);
+          BOOST_CHECK_EQUAL(released->activePrepared, 0U);
+          BOOST_CHECK_EQUAL(released->activeCommitted, 0U);
+        }
+        BOOST_CHECK_EQUAL(spec231->grantsFetched.load(), 0U);
+      }
+      else if (spec231->fault == Spec231DiFault::UNAUTHORIZED_SIGNED_MODEL) {
+        BOOST_CHECK_GT(spec231->grantsFetched.load(), 0U);
+        BOOST_CHECK_MESSAGE(reason.find("signed model is not allowed by Provider policy") !=
+                            std::string::npos, reason);
       }
       else if (spec231->fault == Spec231DiFault::WRONG_GRANT_REQUEST ||
                spec231->fault == Spec231DiFault::WRONG_GRANT_DIGEST) {
@@ -10590,9 +10969,10 @@ emitSpec231DiBackendTimings(const Spec231DiAdmissionControl& control)
 }
 
 void
-runSpec231DiAdmissionCase(Spec231DiFault fault)
+runSpec231DiAdmissionCase(Spec231DiFault fault, bool useExecutionLeases = false)
 {
   Spec231DiAdmissionControl control(fault);
+  control.useExecutionLeases = useExecutionLeases;
   Spec231DiScopeExit emitTimings{[&control] { emitSpec231DiBackendTimings(control); }};
   runR4B6RealProviderConversationCase(false, true, false, false, false, false, false,
     false, false, false, false, Spec196ProbeResponseFault::None,
@@ -10642,7 +11022,17 @@ runSpec231DiAdmissionCase(Spec231DiFault fault)
   }
   else if (fault == Spec231DiFault::WRONG_REGISTERED_ROLE ||
            fault == Spec231DiFault::WRONG_GRANT_REQUEST ||
-           fault == Spec231DiFault::WRONG_GRANT_DIGEST) {
+           fault == Spec231DiFault::WRONG_GRANT_DIGEST ||
+           fault == Spec231DiFault::UNAUTHORIZED_SIGNED_MODEL ||
+           fault == Spec231DiFault::STALE_EXECUTION_LEASE_BOOT ||
+           fault == Spec231DiFault::HOST_MEMORY_LEASE_LIMIT ||
+           fault == Spec231DiFault::CGROUP_MEMORY_LEASE_LIMIT ||
+           fault == Spec231DiFault::PROVIDER_NIC_UNAVAILABLE ||
+           fault == Spec231DiFault::CGROUP_PENDING_MEMORY_LIMIT ||
+           fault == Spec231DiFault::STAGING_LEASE_LIMIT ||
+           fault == Spec231DiFault::STAGING_FILESYSTEM_LIMIT ||
+           fault == Spec231DiFault::MISSING_EXECUTION_LEASE) {
+    BOOST_CHECK_EQUAL(control.tokenizerLoads.load(), 0U);
     for (size_t role = 0; role < 2; ++role) {
       for (size_t epoch = 0; epoch < 2; ++epoch) {
         BOOST_CHECK_EQUAL(control.entered[role][epoch].load(), 0U);
@@ -10651,10 +11041,11 @@ runSpec231DiAdmissionCase(Spec231DiFault fault)
     }
   }
   else {
+    const auto expectedRuns = useExecutionLeases ? 2U : 1U;
     for (size_t role = 0; role < 2; ++role) {
       for (size_t epoch = 0; epoch < 2; ++epoch) {
-        BOOST_CHECK_EQUAL(control.entered[role][epoch].load(), 1U);
-        BOOST_CHECK_EQUAL(control.completed[role][epoch].load(), 1U);
+        BOOST_CHECK_EQUAL(control.entered[role][epoch].load(), expectedRuns);
+        BOOST_CHECK_EQUAL(control.completed[role][epoch].load(), expectedRuns);
       }
     }
   }
@@ -11122,6 +11513,58 @@ BOOST_AUTO_TEST_CASE(Spec231DiAdmissionTwoRolesCompleteTwoEpochs)
   runSpec231DiAdmissionCase(Spec231DiFault::NONE);
 }
 
+BOOST_AUTO_TEST_CASE(Spec236NativeRequesterCommitsExecutionLeasesBeforeSelection)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::NONE, true);
+}
+
+BOOST_AUTO_TEST_CASE(Spec236NativeRequesterAbortsPreparedLeaseAfterSecondProviderRejects)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::STALE_EXECUTION_LEASE_BOOT, true);
+}
+
+BOOST_AUTO_TEST_CASE(Spec236ProviderRejectsLeaseAboveHostMemoryLimit)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::HOST_MEMORY_LEASE_LIMIT, true);
+}
+
+BOOST_AUTO_TEST_CASE(Spec236ProviderRejectsLeaseWhenCgroupHasNoMemoryHeadroom)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::CGROUP_MEMORY_LEASE_LIMIT, true);
+}
+
+#ifdef __linux__
+BOOST_AUTO_TEST_CASE(Spec236ProviderRejectsLeaseWhenConfiguredNicIsMissing)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::PROVIDER_NIC_UNAVAILABLE, true);
+}
+
+BOOST_AUTO_TEST_CASE(Spec236ProviderReleasesNicReservations)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::PROVIDER_NIC_BUDGET, true);
+}
+#endif
+
+BOOST_AUTO_TEST_CASE(Spec236ProviderAccountsForCommittedMemoryBeforeMaterialization)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::CGROUP_PENDING_MEMORY_LIMIT, true);
+}
+
+BOOST_AUTO_TEST_CASE(Spec236ProviderRetainsExecutingMemoryCommitmentUntilRelease)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::HOLD_NEXT_INPUT, true);
+}
+
+BOOST_AUTO_TEST_CASE(Spec236ProviderRejectsLeaseAboveStagingLimit)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::STAGING_LEASE_LIMIT, true);
+}
+
+BOOST_AUTO_TEST_CASE(Spec236ProviderRejectsLeaseWhenStagingFilesystemIsFull)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::STAGING_FILESYSTEM_LIMIT, true);
+}
+
 BOOST_AUTO_TEST_CASE(Spec231DiAdmissionCurrentEpochWaitsForItsInputDespiteOldReplay)
 {
   runSpec231DiAdmissionCase(Spec231DiFault::HOLD_NEXT_INPUT);
@@ -11155,6 +11598,16 @@ BOOST_AUTO_TEST_CASE(Spec231DiAdmissionCurrentGrantCannotClaimAnotherRequest)
 BOOST_AUTO_TEST_CASE(Spec231DiAdmissionCurrentGrantMustMatchSealedDigest)
 {
   runSpec231DiAdmissionCase(Spec231DiFault::WRONG_GRANT_DIGEST);
+}
+
+BOOST_AUTO_TEST_CASE(Spec231DiAdmissionRequiresExecutionLeaseBeforeLoadingTokenizer)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::MISSING_EXECUTION_LEASE);
+}
+
+BOOST_AUTO_TEST_CASE(Spec236RoleFreeProviderRejectsUnauthorizedSignedModel)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::UNAUTHORIZED_SIGNED_MODEL);
 }
 
 BOOST_AUTO_TEST_CASE(Spec231DiAdmissionRevokedUpstreamCannotPublishNextEpoch)

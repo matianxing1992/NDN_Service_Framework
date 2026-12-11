@@ -38,7 +38,7 @@ readBytes(const std::string& path)
   }
   input.seekg(0, std::ios::end);
   const auto size = input.tellg();
-  if (size <= 0 || static_cast<std::uint64_t>(size) > 32ULL * 1024ULL * 1024ULL) {
+  if (size <= 0 || static_cast<std::uint64_t>(size) > NATIVE_TOKENIZER_MAX_BYTES) {
     throw std::invalid_argument("tokenizer file size is out of range");
   }
   input.seekg(0, std::ios::beg);
@@ -70,9 +70,10 @@ struct NativeTokenizer::Impl
   void* handle = nullptr;
   mutable std::mutex mutex;
 
-  Impl(const std::string& path, const std::string& expected)
+  Impl(const std::vector<std::uint8_t>& bytes, const std::string& expected)
   {
-    const auto bytes = readBytes(path);
+    if (bytes.empty() || bytes.size() > NATIVE_TOKENIZER_MAX_BYTES)
+      throw std::invalid_argument("tokenizer bytes are out of range");
     digest = sha256Bytes(bytes);
     if (expected.empty() || digest != expected) {
       throw std::invalid_argument("tokenizer digest mismatch");
@@ -146,7 +147,13 @@ struct NativeTokenizer::Impl
 
 NativeTokenizer::NativeTokenizer(const std::string& tokenizerPath,
                                  const std::string& expectedDigest)
-  : m_impl(std::make_unique<Impl>(tokenizerPath, expectedDigest))
+  : NativeTokenizer(readBytes(tokenizerPath), expectedDigest)
+{
+}
+
+NativeTokenizer::NativeTokenizer(const std::vector<std::uint8_t>& bytes,
+                                 const std::string& expectedDigest)
+  : m_impl(std::make_unique<Impl>(bytes, expectedDigest))
 {
 }
 

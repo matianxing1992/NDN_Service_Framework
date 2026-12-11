@@ -1,6 +1,7 @@
 #include "NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeObservedOfferV3.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
 
@@ -60,7 +61,7 @@ bool canPlaceRole(const NativeProviderPlanningView& offer, const std::string& ro
   if (!std::all_of(required.begin(), required.end(),
       [&offer] (const auto& capability) { return contains(offer.capabilities, capability); }))
     return false;
-  if (!contains(offer.acceptedRoles, role) ||
+  if (!nativeProviderAcceptsRole(offer.acceptedRoles, offer.capabilities, role) ||
       std::none_of(requirement.backends.begin(), requirement.backends.end(),
                    [&offer] (const auto& backend) { return contains(offer.backends, backend); })) {
     return false;
@@ -167,6 +168,8 @@ std::string NativeRoleResourceRequirement::canonicalJson() const
     json["host_module_bytes"] = *hostModuleBytes;
   if (collectiveBytes)
     json["collective_bytes"] = *collectiveBytes;
+  if (nicBytesPerSecond != 0)
+    json["nic_bytes_per_second"] = nicBytesPerSecond;
   return nativeCanonicalJson(json);
 }
 
@@ -226,8 +229,9 @@ nativeRoleResourceRequirementFromJson(const NativeJson& entry, const std::string
     throw std::invalid_argument(context + " resource profile is not an object");
   const bool hasHost = entry.contains("host_module_bytes");
   const bool hasCollective = entry.contains("collective_bytes");
+  const bool hasNic = entry.contains("nic_bytes_per_second");
   if (hasHost != hasCollective ||
-      entry.size() != (hasHost ? 9U : 7U) ||
+      entry.size() != (hasHost ? 9U : 7U) + hasNic ||
       !entry.contains("backends") || !entry.at("backends").is_array() ||
       !entry.contains("safety_margin") || !entry.at("safety_margin").is_number())
     throw std::invalid_argument(context + " role resource profile is incomplete");
@@ -257,6 +261,11 @@ nativeRoleResourceRequirementFromJson(const NativeJson& entry, const std::string
   if (hasHost) {
     profile.hostModuleBytes = bytes("host_module_bytes");
     profile.collectiveBytes = bytes("collective_bytes");
+  }
+  if (hasNic) {
+    profile.nicBytesPerSecond = bytes("nic_bytes_per_second");
+    if (profile.nicBytesPerSecond == 0)
+      throw std::invalid_argument(context + " NIC reservation must be positive");
   }
   if (!profile.estimatedPeakGpuMemoryBytes())
     throw std::invalid_argument(context + " role resource peak is unknown");

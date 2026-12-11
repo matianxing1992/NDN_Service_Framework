@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ndnsf::di {
@@ -118,8 +120,20 @@ struct ProviderResourceSnapshot
   // is represented by the other measured fields.
   std::vector<std::string> visibleDevices;
   std::string topologyDigest;
-  /** Operator-declared caps; empty/zero fields stay unknown. */
+  /** Tightest observed finite cgroup memory ceiling, independent of usage. */
+  std::optional<std::uint64_t> cgroupMemoryLimitBytes;
+  /** Bytes available to this process on the configured artifact cache filesystem. */
+  std::optional<std::uint64_t> stagingAvailableBytes;
+  /** Configured caps; CPU also intersects observed affinity and quota. */
   ProviderResourceLimits limits;
+  struct NetworkInterface
+  {
+    std::string name;
+    std::uint32_t index = 0;
+    std::optional<std::uint64_t> linkBytesPerSecond;
+  };
+  /** Identity observed in this Provider's network namespace. */
+  std::optional<NetworkInterface> networkInterface;
 
   /** Memory a placement may admit: the declared cap intersected with the value
    * the kernel currently reports. Zero means the quantity is unknown. */
@@ -137,7 +151,7 @@ struct ProviderResourceSnapshot
              : limits.hostMemoryBytes;
   }
 
-  /** CPU capacity in millicores: only the declared quota is provable locally. */
+  /** CPU capacity in millicores after intersecting configured and observed caps. */
   std::uint64_t
   effectiveCpuMillicores() const noexcept
   {
@@ -197,7 +211,12 @@ struct ProviderResourceProbeConfig
   std::chrono::milliseconds maximumAge{2000};
   std::vector<std::string> visibleDevices;
   ProviderResourceLimits limits;
+  std::string stagingDirectory;
+  std::string networkInterface;
 };
+
+bool
+isProviderNetworkInterfaceName(std::string_view name);
 
 class ProviderResourceProbe
 {

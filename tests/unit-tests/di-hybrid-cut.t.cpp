@@ -3740,6 +3740,32 @@ BOOST_AUTO_TEST_CASE(HybridCatalogBindsRealSourceStateBeforePreparingRoles)
   BOOST_CHECK_EQUAL(pipelineRoles.back().artifactCoordinate,
                     "/pp/stage/1/layers/1/4/entry/region/profile/whole");
 
+  auto grouped = configuration;
+  auto pipelineLayout = pp;
+  auto hybridLayout = configuration.at("splitter");
+  for (auto* layout : {&pipelineLayout, &hybridLayout}) {
+    layout->erase("kind");
+    for (const auto* key : {"state_inputs", "state_outputs"})
+      (*layout)[key] = configuration.at(key);
+  }
+  for (const auto* key : {"state_inputs", "state_outputs"}) grouped.erase(key);
+  grouped["splitter"] = {{"kind", "QWEN"}, {"layouts", {pipelineLayout, hybridLayout}}};
+  grouped["model"]["graph_digest"] =
+    "sha256:b1ff535dc11053c8242c72e6c22d6f766c3f15aa6de6738ca59dcd459f3c87a1";
+  const auto alternatives = NativeRequestCatalog::load(nativeCanonicalJson(grouped), source,
+                                                        control);
+  BOOST_REQUIRE(alternatives.planningCache);
+  const auto& candidates = alternatives.planningCache->candidates;
+  BOOST_REQUIRE_EQUAL(candidates.size(), 2U);
+  BOOST_CHECK_EQUAL(candidates[0].roles.size(), 2U);
+  BOOST_CHECK_EQUAL(candidates[1].roles.size(), 3U);
+  BOOST_CHECK_EQUAL(candidates[1].candidate.splitter.configurationDigest,
+                    alternatives.cooperativeSplitter->identity().configurationDigest);
+  const auto& hybridStages = candidates[1].candidate.executionPlan.stageLayout;
+  BOOST_REQUIRE_EQUAL(hybridStages.size(), 2U);
+  BOOST_CHECK_EQUAL(hybridStages.front().degree(), 2U);
+  BOOST_CHECK_EQUAL(hybridStages.back().degree(), 1U);
+
   auto tensorConfiguration = configuration;
   auto& tp = tensorConfiguration["splitter"];
   tp["roles"] = {"first"};

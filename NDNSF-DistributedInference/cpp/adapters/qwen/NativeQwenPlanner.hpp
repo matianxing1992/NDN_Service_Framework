@@ -56,6 +56,9 @@ public:
      */
     std::map<std::string, std::vector<std::string>> rankArtifactDigestsByRole = {});
 
+  /** Compare alternative layouts that cover the same decoder graph. */
+  explicit NativeQwenLayerSplit(std::vector<NativeQwenLayerSplit> layouts);
+
   NativeStrategyIdentity identity() const override;
 
   /** Lower configured windows using admitted source facts and return the unit-to-stage map. */
@@ -102,6 +105,7 @@ private:
   std::string m_inputIngressRole;
   std::string m_resultEgressRole;
   std::string m_modelFamily;
+  std::vector<NativeQwenLayerSplit> m_layouts;
 };
 
 } // namespace ndnsf::di::qwen

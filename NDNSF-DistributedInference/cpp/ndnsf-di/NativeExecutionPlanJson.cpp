@@ -125,6 +125,8 @@ void visitRoleFields(const NativeSelectionRoleV3& value, Sink&& sink)
   sink("backend", value.backend);
   sink("device_set", value.deviceSet);
   sink("required_device_memory_mb", value.requiredDeviceMemoryMb);
+  if (value.nicBytesPerSecond != 0)
+    sink("nic_bytes_per_second", value.nicBytesPerSecond);
   sink("artifact_digest", value.artifactDigest);
   sink("recipe_digest", value.recipeDigest);
   if (!value.automaticContractDigest.empty())
@@ -835,6 +837,7 @@ selectionRoleFromV3Json(const boost::property_tree::ptree& node,
   role.deviceSet = stringArrayFromJson(node, "device_set");
   role.requiredDeviceMemoryMb =
     node.get<std::uint64_t>("required_device_memory_mb", 0);
+  role.nicBytesPerSecond = node.get<std::uint64_t>("nic_bytes_per_second", 0);
   role.artifactDigest = node.get<std::string>("artifact_digest", "");
   role.recipeDigest = node.get<std::string>("recipe_digest", "");
   role.automaticContractDigest = node.get<std::string>("automatic_contract_digest", "");
@@ -900,6 +903,7 @@ sameAssembly(const NativeSelectionRoleV3& left,
          left.deviceSet == right.deviceSet &&
          left.protectionEpoch == right.protectionEpoch &&
          left.requiredDeviceMemoryMb == right.requiredDeviceMemoryMb &&
+         left.nicBytesPerSecond == right.nicBytesPerSecond &&
          left.artifactDigest == right.artifactDigest &&
          left.tensorParallelDegree == right.tensorParallelDegree &&
          left.tensorParallelRank == right.tensorParallelRank &&

@@ -8039,6 +8039,41 @@ BOOST_AUTO_TEST_CASE(LinuxProviderResourceProbeParsesExactMemoryFacts)
   BOOST_CHECK(snapshot.errorCode.empty());
 }
 
+#ifdef __linux__
+BOOST_AUTO_TEST_CASE(LinuxProviderResourceProbeBindsConfiguredInterface)
+{
+  ProviderResourceProbeConfig config;
+  config.providerName = "/provider/A";
+  config.providerBootId = "boot-a";
+  config.networkInterface = "lo";
+  config.limits.nicBytesPerSecond = 125'000'000;
+  const auto reader = [] (const std::string& path, std::chrono::milliseconds) {
+    if (path == "/proc/meminfo")
+      return ResourceTextRead{ResourceProbeStatus::Measured,
+        "MemTotal: 8000 kB\nMemAvailable: 3000 kB\n", ""};
+    if (path == "/proc/self/status")
+      return ResourceTextRead{ResourceProbeStatus::Measured, "VmRSS: 1250 kB\n", ""};
+    return ResourceTextRead{};
+  };
+  LinuxProviderResourceProbe probe(config, reader);
+  const auto snapshot = probe.sample(std::chrono::milliseconds(250));
+  BOOST_REQUIRE_MESSAGE(snapshot.isMeasured(), snapshot.errorCode);
+  BOOST_REQUIRE(snapshot.networkInterface);
+  BOOST_CHECK_EQUAL(snapshot.networkInterface->name, "lo");
+  BOOST_CHECK_GT(snapshot.networkInterface->index, 0U);
+  BOOST_CHECK_EQUAL(snapshot.limits.nicBytesPerSecond, 125'000'000U);
+
+  config.networkInterface = "ndnsf-absent";
+  LinuxProviderResourceProbe missing(config, reader);
+  const auto unavailable = missing.sample(std::chrono::milliseconds(250));
+  BOOST_CHECK(!unavailable.isMeasured());
+  BOOST_CHECK(!unavailable.networkInterface);
+  BOOST_CHECK_EQUAL(unavailable.errorCode, "configured-nic-unavailable");
+  config.networkInterface = "../net";
+  BOOST_CHECK_THROW(LinuxProviderResourceProbe(config, reader), std::invalid_argument);
+}
+#endif
+
 BOOST_AUTO_TEST_CASE(ProviderResourceLimitsIntersectWithMeasuredAvailability)
 {
   ProviderResourceProbeConfig config;
@@ -8095,6 +8130,68 @@ BOOST_AUTO_TEST_CASE(ProviderResourceLimitsLeaveUnmeasuredQuantitiesUnknown)
   BOOST_CHECK(!snapshot.limits.isDeclared());
   BOOST_CHECK_EQUAL(snapshot.effectiveAvailableMemoryBytes(), snapshot.hostAvailableMemoryBytes);
   BOOST_CHECK_EQUAL(snapshot.effectiveCpuMillicores(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(LinuxProviderResourceProbeIntersectsCgroupAncestorsAndAffinity)
+{
+  ProviderResourceProbeConfig config;
+  config.providerName = "/provider/limits";
+  config.providerBootId = "boot-limits";
+  config.limits.cpuMillicores = 8000;
+  config.limits.hostMemoryBytes = 2'000'000;
+  for (const bool unified : {true, false}) {
+    const std::string mount = unified ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+    const std::string parent = mount + "/job";
+    const std::string child = parent + "/provider";
+    std::map<std::string, std::string> files{
+      {"/proc/meminfo", "MemTotal: 8000 kB\nMemAvailable: 3000 kB\n"},
+      {"/proc/self/status", "VmRSS: 125 kB\nCpus_allowed_list: 1-2,7\n"},
+      {"/proc/self/cgroup", unified ? "0::/slurm/job/provider\n" :
+        "9:memory:/slurm/job/provider\n5:cpu,cpuacct:/slurm/job/provider\n"},
+      {"/proc/self/mountinfo", unified ?
+        "33 24 0:33 /slurm /sys/fs/cgroup rw - cgroup2 cgroup rw\n" :
+        "33 24 0:33 /slurm /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n"
+        "34 24 0:34 /slurm /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu,cpuacct\n"},
+      {child + (unified ? "/memory.max" : "/memory.limit_in_bytes"), "1500000\n"},
+      {child + (unified ? "/memory.current" : "/memory.usage_in_bytes"), "800000\n"},
+      {parent + (unified ? "/memory.max" : "/memory.limit_in_bytes"), "1800000\n"},
+      {parent + (unified ? "/memory.current" : "/memory.usage_in_bytes"), "1600000\n"}
+    };
+    if (unified) {
+      files[parent + "/cpu.max"] = "175000 100000\n";
+      files[child + "/cpu.max"] = "max 100000\n";
+    }
+    else {
+      files["/sys/fs/cgroup/cpu/job/cpu.cfs_quota_us"] = "175000\n";
+      files["/sys/fs/cgroup/cpu/job/cpu.cfs_period_us"] = "100000\n";
+      files["/sys/fs/cgroup/cpu/job/provider/cpu.cfs_quota_us"] = "-1\n";
+    }
+    LinuxProviderResourceProbe probe(config, [&](const std::string& path,
+                                                 std::chrono::milliseconds) {
+      const auto it = files.find(path);
+      return it == files.end() ? ResourceTextRead{} :
+        ResourceTextRead{ResourceProbeStatus::Measured, it->second, ""};
+    });
+
+    auto snapshot = probe.sample(std::chrono::milliseconds(250));
+    BOOST_REQUIRE(snapshot.isMeasured());
+    BOOST_CHECK_EQUAL(snapshot.source, "linux-proc-cgroup");
+    BOOST_CHECK_EQUAL(snapshot.effectiveCpuMillicores(), 1750U);
+    BOOST_REQUIRE(snapshot.cgroupMemoryLimitBytes);
+    BOOST_CHECK_EQUAL(*snapshot.cgroupMemoryLimitBytes, 1'500'000U);
+    BOOST_CHECK_EQUAL(snapshot.effectiveAvailableMemoryBytes(), 200'000U);
+
+    const auto parentUsage = parent + (unified ? "/memory.current" : "/memory.usage_in_bytes");
+    files[parentUsage] = "1800000\n";
+    snapshot = probe.sample(std::chrono::milliseconds(250));
+    BOOST_REQUIRE(snapshot.isMeasured());
+    BOOST_CHECK_EQUAL(snapshot.effectiveAvailableMemoryBytes(), 0U);
+
+    files.erase(parentUsage);
+    snapshot = probe.sample(std::chrono::milliseconds(250));
+    BOOST_CHECK(!snapshot.isMeasured());
+    BOOST_CHECK_EQUAL(snapshot.errorCode, "cgroup-memory-usage-unavailable");
+  }
 }
 
 BOOST_AUTO_TEST_CASE(ProviderResourceLimitsRejectUnitMistakes)
@@ -8204,12 +8301,22 @@ BOOST_AUTO_TEST_CASE(LinuxProviderResourceProbeReadsLocalProc)
   ProviderResourceProbeConfig config;
   config.providerName = "/provider/local";
   config.providerBootId = "boot-local";
+  config.stagingDirectory = std::filesystem::temp_directory_path().string();
   LinuxProviderResourceProbe probe(config);
   const auto snapshot = probe.sample(std::chrono::milliseconds(250));
   BOOST_REQUIRE(snapshot.isMeasured());
   BOOST_CHECK(snapshot.hostTotalMemoryBytes > 0);
   BOOST_CHECK(snapshot.hostAvailableMemoryBytes > 0);
   BOOST_CHECK(snapshot.processRssBytes > 0);
+  BOOST_REQUIRE(snapshot.stagingAvailableBytes);
+  const auto space = std::filesystem::space(config.stagingDirectory);
+  BOOST_CHECK_LE(*snapshot.stagingAvailableBytes, space.capacity);
+
+  config.stagingDirectory = "/proc/self/status/not-a-directory";
+  LinuxProviderResourceProbe unavailable(config);
+  const auto missing = unavailable.sample(std::chrono::milliseconds(250));
+  BOOST_CHECK(!missing.isMeasured());
+  BOOST_CHECK_EQUAL(missing.errorCode, "staging-space-unavailable");
 #endif
 }
 

@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
@@ -2788,8 +2789,6 @@ struct NativeAuthenticatedGenerationConfig
   std::vector<std::string> stopStrings;
   std::function<std::string(const std::vector<std::int64_t>&)> textDecoder;
   std::function<std::string(const std::vector<std::int64_t>&, bool)> stableTextDecoder;
-  NativeProviderHandlerConfig::GenerationTextDecoderFactory textDecoderFactory;
-  NativeProviderHandlerConfig::GenerationDecodersFactory textDecodersFactory;
   bool requireTextOutput = false;
   std::vector<std::int64_t> committedPrefixTokenIds;
 };
@@ -2816,8 +2815,6 @@ generationConfigFromAuthenticatedRequest(
     base.generationStopStrings,
     base.generationTextDecoder,
     {},
-    base.generationTextDecoderFactory,
-    base.generationDecodersFactory,
     base.requireGenerationTextOutput,
     base.generationCommittedPrefixTokenIds,
   };
@@ -2839,16 +2836,6 @@ generationConfigFromAuthenticatedRequest(
     result.samplingRepetitionPenalty = sealed.samplingRepetitionPenalty;
     result.samplingSeed = sealed.samplingSeed;
     result.stopStrings = sealed.stopStrings;
-    if (result.textDecodersFactory) {
-      const auto decoders = result.textDecodersFactory(sealed.tokenizerDigest);
-      result.textDecoder = decoders.full;
-      result.stableTextDecoder = decoders.stable;
-    }
-    else if (result.textDecoderFactory) {
-      if (result.requireTextOutput)
-        throw std::invalid_argument("streamed generation requires paired full/stable token decoders");
-      result.textDecoder = result.textDecoderFactory(sealed.tokenizerDigest);
-    }
     result.committedPrefixTokenIds = sealed.committedPrefixTokenIds;
   }
   return result;
@@ -3917,6 +3904,11 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
          requestPayloadText[requestPayloadFirst] == '{')
           ? std::map<std::string, std::string>{}
           : parseNativeProviderAssignmentFields(request.getPayload());
+      if (config.selectionProvisionedRoles &&
+          nativeProviderFieldValue(controlFields, {"schema"}) == "ndnsf-di-execution-control-v1") {
+        failInvocation("DI_PROTECTED_SELECTION_REQUIRED");
+        return;
+      }
       const auto control = applyExecutionControl(
         controlFields, state->attemptAuthority, &ctx, requestPayloadText);
       if (control.recognized) {
@@ -3950,6 +3942,10 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       const auto assignmentFirst = assignmentText.find_first_not_of(" \t\r\n");
       const bool jsonAssignment = assignmentFirst != std::string::npos &&
                                   assignmentText[assignmentFirst] == '{';
+      if (config.selectionProvisionedRoles && !jsonAssignment) {
+        failInvocation("DI_PROTECTED_SELECTION_REQUIRED");
+        return;
+      }
       if (jsonAssignment) {
         logRuntimePhase("di-provider", "selectionAssignmentDecodeBegin", ctx.sessionId(), {},
           {{"executionRole", "provider-admission"},
@@ -4072,6 +4068,13 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       }
       const auto assignmentFields = std::move(decodedAssignment.fields);
       auto selectionProjection = std::move(decodedAssignment.projection);
+      if (config.selectionProvisionedRoles &&
+          (!selectionProjection || !selectionProjection->hasGrantBinding ||
+           selectionProjection->requestContractDigest.empty() ||
+           selectionProjection->selectedRoleContract().protectionEpoch == "plaintext-v1")) {
+        failInvocation("DI_PROTECTED_SELECTION_REQUIRED");
+        return;
+      }
       if (selectionProjection && selectionProjection->automaticShapeSeed &&
           (selectionProjection->conversationTurnBinding ||
            selectionProjection->conversationStateReference || selectionProjection->protectedKvRestore))
@@ -4207,7 +4210,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       }
       const NativeExecutionPlan& executionPlan = selectionProjection
         ? selectionProjection->plan : state->plan;
-      const auto authenticatedGeneration =
+      auto authenticatedGeneration =
         generationConfigFromAuthenticatedRequest(config, selectionProjection);
       const bool localPipelineDispatch = selectionProjection &&
         isLocalPipelineDispatch(ctx, *selectionProjection);
@@ -4350,24 +4353,6 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       }
       logProviderBoundaryStdout("POST_PROTECTED_GRANT_DONE", stageRequestId,
                                 ctx.localProvider().toUri(), role);
-      if (selectionProjection && selectionProjection->modelObjectKeys) {
-        if (!protectedRuntime || protectedRuntime->state() != ProtectedRuntimeState::GrantVerified)
-          throw std::invalid_argument("model object keys require the verified current role grant");
-        NativeWorkScope modelKeys(workStatistics, "model-object-key-admission",
-                                  NativeWorkKind::UNCLASSIFIED);
-        auto objectKeyLease = nativeInstallModelObjectKeys(
-          ctx, *selectionProjection, config.providerBootId,
-          ctx.assignment().workDeadline, workStatistics);
-        const bool storedReference = selectionProjection->modelObjectKeys->value(
-          "schema", std::string{}) == "ndnsf-di-stored-model-object-keys-reference-v1";
-        if (storedReference != static_cast<bool>(objectKeyLease))
-          throw std::runtime_error("DI_STORED_MODEL_OBJECT_KEY_LEASE_MISMATCH");
-        selectionProjection->storedModelObjectKeyLease = std::move(objectKeyLease);
-        if (selectionProjection->storedModelObjectKeyLease) {
-          selectionProjection->storedModelCacheIdentity =
-            selectionProjection->storedModelObjectKeyLease->cacheIdentity();
-        }
-      }
       const bool collectWorkerDiagnostics =
         workStatistics || runtimeTimingEnabled() || diTimelineEnvEnabled();
       const auto makeNetworkIo = [&] (std::size_t prefetchWorkerCount,
@@ -4450,6 +4435,11 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           localDependencyIdentity, 2 * range.epochCount,
           std::min<std::uint64_t>(groupCoordinator->capability().maxInflightBytes, 64ULL << 20));
       }
+      if (selectionProjection && selectionProjection->selectedRoleContract().nicBytesPerSecond &&
+          (!config.selectionProvisionedRoles || config.executionLeaseTable == nullptr)) {
+        failInvocation("LEASE_BINDING_MISMATCH");
+        return;
+      }
       if (config.executionLeaseTable != nullptr) {
         const auto& fields = assignmentFields;
         const auto leaseId = nativeProviderFieldValue(fields, {"executionLeaseId"});
@@ -4469,12 +4459,43 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           failInvocation("LEASE_BINDING_MISMATCH");
           return;
         }
+        if (config.selectionProvisionedRoles) {
+          const auto& ownership = selectionProjection->providerOwnership();
+          std::vector<std::string> localRoles;
+          for (const auto& [ownedRole, owner] : ownership) {
+            if (owner == selectionProjection->provider)
+              localRoles.push_back(ownedRole);
+          }
+          expectedProviderRoles = localRoles.size();
+          const auto proof = nativeExecutionLeaseProof(
+            ctx.requesterName().toUri(), selectionProjection->provider,
+            config.executionLeaseTargetService, selectionProjection->requestId,
+            requestPlanDigest, config.providerBootId, localRoles);
+          const auto resources = NativeLeaseResourceProof::decode(bindingProofText);
+          const auto selectedCharge = resources.charges.find(role);
+          const auto admittedCharge = nativeLeaseResourceCharge(
+            selectionProjection->selectedRoleContract());
+          if (transactionId != selectionProjection->requestId || planDigest != requestPlanDigest ||
+              expectedProviderRoles == 0 || resources.binding != proof ||
+              selectedCharge == resources.charges.end() ||
+              selectedCharge->second.hostBytes != admittedCharge.hostBytes ||
+              selectedCharge->second.stagingBytes != admittedCharge.stagingBytes ||
+              selectedCharge->second.deviceMemoryMiB != admittedCharge.deviceMemoryMiB ||
+              selectedCharge->second.cpuMillicores != admittedCharge.cpuMillicores ||
+              selectedCharge->second.nicBytesPerSecond != admittedCharge.nicBytesPerSecond ||
+              (!providerRoleCountText.empty() &&
+               providerRoleCountText != std::to_string(expectedProviderRoles))) {
+            failInvocation("LEASE_BINDING_MISMATCH");
+            return;
+          }
+        }
         ndn_service_framework::ExecutionLeaseBinding binding;
         binding.requesterName = ctx.requesterName().toUri();
         binding.requestId = transactionId;
         binding.serviceName = config.executionLeaseTargetService;
         binding.planDigest = planDigest;
-        binding.resourceBindingSchema = "ndnsf-di-binding-v1";
+        binding.resourceBindingSchema = config.selectionProvisionedRoles
+          ? NATIVE_EXECUTION_RESOURCE_SCHEMA : "ndnsf-di-binding-v1";
         binding.resourceBindingProof = ndn::Buffer(
           reinterpret_cast<const uint8_t*>(bindingProofText.data()),
           bindingProofText.size());
@@ -4514,8 +4535,8 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         activatedRequester = binding.requesterName;
         activatedRole = role;
         activatedLeaseDeadline = activated.lease.executionDeadlineMs;
-        if (localPipelineDispatch) expectedProviderRoles = 2;
-        if (!providerRoleCountText.empty()) {
+        if (!config.selectionProvisionedRoles && localPipelineDispatch) expectedProviderRoles = 2;
+        if (!config.selectionProvisionedRoles && !providerRoleCountText.empty()) {
           try {
             const auto declaredRoles = std::max<std::size_t>(
               1, static_cast<std::size_t>(std::stoull(providerRoleCountText)));
@@ -4554,6 +4575,44 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           completeExecutionLease();
           failInvocation(*ownershipError);
           return;
+        }
+        // Material reads follow current authorization and lease activation.
+        if (selectionProjection->modelObjectKeys) {
+          if (!protectedRuntime || protectedRuntime->state() != ProtectedRuntimeState::GrantVerified)
+            throw std::invalid_argument("model object keys require the verified current role grant");
+          NativeWorkScope modelKeys(workStatistics, "model-object-key-admission",
+                                    NativeWorkKind::UNCLASSIFIED);
+          auto objectKeyLease = nativeInstallModelObjectKeys(
+            ctx, *selectionProjection, config.providerBootId,
+            ctx.assignment().workDeadline, workStatistics);
+          const bool storedReference = selectionProjection->modelObjectKeys->value(
+            "schema", std::string{}) == "ndnsf-di-stored-model-object-keys-reference-v1";
+          if (storedReference != static_cast<bool>(objectKeyLease))
+            throw std::runtime_error("DI_STORED_MODEL_OBJECT_KEY_LEASE_MISMATCH");
+          selectionProjection->storedModelObjectKeyLease = std::move(objectKeyLease);
+          if (selectionProjection->storedModelObjectKeyLease) {
+            selectionProjection->storedModelCacheIdentity =
+              selectionProjection->storedModelObjectKeyLease->cacheIdentity();
+          }
+        }
+        if (selectionProjection->generationContract.enabled) {
+          const auto& digest = selectionProjection->generationContract.tokenizerDigest;
+          if (config.generationDecodersFactory) {
+            auto decoders = config.generationDecodersFactory(digest);
+            authenticatedGeneration.textDecoder = std::move(decoders.full);
+            authenticatedGeneration.stableTextDecoder = std::move(decoders.stable);
+          }
+          else if (config.generationTextDecoderFactory) {
+            if (authenticatedGeneration.requireTextOutput)
+              throw std::invalid_argument(
+                "streamed generation requires paired full/stable token decoders");
+            authenticatedGeneration.textDecoder = config.generationTextDecoderFactory(digest);
+          }
+          else if (config.selectionProvisionedRoles && authenticatedGeneration.requireTextOutput) {
+            auto decoders = makeNativeStoredTokenizerDecoders(ctx, *selectionProjection);
+            authenticatedGeneration.textDecoder = std::move(decoders.full);
+            authenticatedGeneration.stableTextDecoder = std::move(decoders.stable);
+          }
         }
       }
       if (selectionProjection && canCacheFixedProviderCover(*selectionProjection)) {

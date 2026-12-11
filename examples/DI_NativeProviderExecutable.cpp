@@ -262,6 +262,7 @@ struct Options
   std::optional<int> runForMs;
   bool checkOnly = false;
   bool serve = false;
+  bool selectionProvisioned = false;
   bool noServeCertificates = false;
   bool disableTokens = false;
   bool wiringCheckOnly = false;
@@ -282,6 +283,7 @@ struct Options
   std::uint64_t limitMemoryMiB = 0;
   std::uint64_t limitDiskMiB = 0;
   std::uint64_t limitNicMbps = 0;
+  std::string nicInterface;
   ProviderDiskMedia limitDiskMedia = ProviderDiskMedia::Unknown;
   std::string cudaArenaStrategy;
   std::string cudaGpuMemLimitMb;
@@ -1004,6 +1006,9 @@ parseArgs(int argc, char** argv)
     else if (arg == "--require-execution-lease") {
       options.requireExecutionLease = true;
     }
+    else if (arg == "--selection-provisioned") {
+      options.selectionProvisioned = true;
+    }
     else if (arg == "--execution-policy") {
       options.executionPolicy = readValue();
     }
@@ -1028,6 +1033,11 @@ parseArgs(int argc, char** argv)
     }
     else if (arg == "--limit-nic-mbps") {
       options.limitNicMbps = parsePositiveInt(readValue(), "--limit-nic-mbps");
+    }
+    else if (arg == "--nic-interface") {
+      options.nicInterface = readValue();
+      if (!isProviderNetworkInterfaceName(options.nicInterface))
+        throw std::invalid_argument("invalid --nic-interface");
     }
     else if (arg == "--disk-media") {
       options.limitDiskMedia = parseProviderDiskMedia(readValue());
@@ -1058,13 +1068,26 @@ parseArgs(int argc, char** argv)
     }
   }
 
-  if (options.planPath.empty()) {
+  if (options.selectionProvisioned) {
+    if (!options.serve || options.checkOnly || options.selectionOfferKeyFile.empty() ||
+        !options.planPath.empty() || !options.manifestPath.empty() ||
+        options.roles != "all" || !options.tokenizerJson.empty() ||
+        options.enableAdmissionLease || options.offerHasModel ||
+        !options.kvHandoffConfigPath.empty() ||
+        options.executionPolicy == "LEGACY_READY_SET_V1") {
+      throw std::invalid_argument(
+        "--selection-provisioned requires --serve and a signed offer without startup model roles");
+    }
+    options.offerCanProvision = true;
+    options.requireExecutionLease = true;
+  }
+  else if (options.planPath.empty()) {
     throw std::invalid_argument("--plan is required");
   }
-  if (options.manifestPath.empty()) {
+  if (!options.selectionProvisioned && options.manifestPath.empty()) {
     throw std::invalid_argument("--manifest is required");
   }
-  if (options.tokenizerJson.empty()) {
+  if (!options.selectionProvisioned && options.tokenizerJson.empty()) {
     if (const char* tokenizer = std::getenv("NDNSF_DI_TOKENIZER_JSON");
         tokenizer != nullptr && *tokenizer != '\0') {
       options.tokenizerJson = tokenizer;
@@ -1139,6 +1162,81 @@ parseArgs(int argc, char** argv)
       throw std::invalid_argument("invalid --cuda-gpu-mem-limit-mb value");
     if (setenv("NDNSF_DI_CUDA_GPU_MEM_LIMIT_MB", value.c_str(), 1) != 0)
       throw std::runtime_error("cannot export CUDA GPU memory limit");
+  }
+  return options;
+}
+
+Options
+loadLocalProviderConfig(const std::string& path)
+{
+  constexpr std::size_t MaxConfigBytes = 64 * 1024;
+  if (!std::filesystem::is_regular_file(path))
+    throw std::invalid_argument("local Provider config must be a regular file");
+  std::ifstream input(path, std::ios::binary);
+  std::string wire(MaxConfigBytes + 1, '\0');
+  input.read(wire.data(), static_cast<std::streamsize>(wire.size()));
+  const auto length = static_cast<std::size_t>(input.gcount());
+  if (!input.eof() || input.bad() || length == 0 || length > MaxConfigBytes)
+    throw std::invalid_argument("local Provider config is unavailable or exceeds its size limit");
+  wire.resize(length);
+  const auto config = nativeParseJson(wire, 4);
+  if (!config.is_object() || config.size() != 7 ||
+      config.value("schema", std::string{}) != "ndnsf-di-local-provider-v1" ||
+      !config.contains("arguments") || !config.at("arguments").is_array())
+    throw std::invalid_argument("invalid local Provider config schema");
+
+  const auto readString = [&](const char* key) {
+    if (!config.contains(key) || !config.at(key).is_string())
+      throw std::invalid_argument(std::string("local Provider config requires ") + key);
+    auto value = config.at(key).get<std::string>();
+    if (value.empty() || value.find('\0') != std::string::npos)
+      throw std::invalid_argument(std::string("invalid local Provider config field ") + key);
+    return value;
+  };
+  const auto readPath = [&](const char* key, bool directory = false) {
+    const std::filesystem::path value(readString(key));
+    const bool exists = directory ? std::filesystem::is_directory(value)
+                                  : std::filesystem::is_regular_file(value);
+    if (!value.is_absolute() || !exists)
+      throw std::invalid_argument(std::string("invalid local Provider config path ") + key);
+    return value.string();
+  };
+  const auto home = readPath("credential_home", true);
+  const auto transport = readString("client_transport");
+  const auto controllerCert = readPath("controller_certificate_file");
+  const auto authorityHint = readPath("grant_authority_public_key_file");
+  const auto recipientMap = readPath("recipient_key_map_file");
+
+  // This file selects the existing role-free serving mode. Keep the same
+  // parser and runtime admission as a Provider launched by deployment Ops.
+  std::vector<std::string> arguments{"di-native-provider", "--serve", "--selection-provisioned"};
+  for (const auto& arg : config.at("arguments")) {
+    if (!arg.is_string())
+      throw std::invalid_argument("local Provider config arguments must be strings");
+    auto token = arg.get<std::string>();
+    if (token.empty() || token.find('\0') != std::string::npos)
+      throw std::invalid_argument("invalid local Provider config argument");
+    arguments.push_back(std::move(token));
+  }
+  std::vector<char*> argv;
+  for (auto& arg : arguments)
+    argv.push_back(arg.data());
+  auto options = parseArgs(static_cast<int>(argv.size()), argv.data());
+  if (!options.cacheCompatibilitySourceDir.empty())
+    throw std::invalid_argument("local Provider config must use Selection to resolve model material");
+
+  const std::pair<const char*, std::string> environment[] = {
+    {"HOME", home},
+    {"NDN_CLIENT_TRANSPORT", transport},
+    {"NDN_CLIENT_PIB", "pib-sqlite3:" + (std::filesystem::path(home) / ".ndn").string()},
+    {"NDN_CLIENT_TPM", "tpm-file:"},
+    {"NDNSF_CONTROLLER_CERT_FILE", controllerCert},
+    {"SPEC181_GRANT_AUTHORITY_PUBLIC_KEY", authorityHint},
+    {"SPEC181_PROVIDER_RECIPIENT_KEY_MAP", recipientMap},
+  };
+  for (const auto& entry : environment) {
+    if (setenv(entry.first, entry.second.c_str(), 1) != 0)
+      throw std::runtime_error("cannot configure local Provider process environment");
   }
   return options;
 }
@@ -1374,8 +1472,9 @@ void
 printUsage(const char* program)
 {
   std::cerr
-    << "usage: " << program << " --plan <native-execution-plan.json> "
-    << "--manifest <service-manifest.json> [--service <name>] "
+    << "usage: " << program << " --config <local-provider.json>\n"
+    << "       " << program << " (--plan <native-execution-plan.json> "
+    << "--manifest <service-manifest.json> | --selection-provisioned) [--service <name>] "
     << "[--provider <identity>] [--workers <n>] (--check-only | --serve) "
     << "[--run-for-ms <ms>] "
     << "[--roles all|role,...] [--group <prefix>] [--controller <prefix>] "
@@ -1408,7 +1507,7 @@ printUsage(const char* program)
     << "[--offer-can-provision] [--offer-has-model]\n"
     << "[--limit-cpu-millicores <positive>] [--limit-memory-mib <positive-MiB>] "
     << "[--limit-disk-mib <positive-MiB>] [--limit-nic-mbps <positive>] "
-    << "[--disk-media ssd|nvme|hdd|network|memory]\n";
+    << "[--nic-interface <name>] [--disk-media ssd|nvme|hdd|network|memory]\n";
 }
 
 ProviderDiskMedia
@@ -1445,7 +1544,10 @@ main(int argc, char** argv)
     std::signal(SIGINT, requestShutdown);
     std::signal(SIGTERM, requestShutdown);
     std::signal(SIGUSR1, [](int) { g_withdrawRequested = 1; });
-    auto options = parseArgs(argc, argv);
+    const bool localConfig = argc > 1 && std::string_view(argv[1]) == "--config";
+    if (localConfig && argc != 3)
+      throw std::invalid_argument("--config requires one local Provider configuration file");
+    auto options = localConfig ? loadLocalProviderConfig(argv[2]) : parseArgs(argc, argv);
     if (options.serve) {
       ndn_service_framework::validateConfiguredActorName(ndn::Name(options.providerName), "provider");
       ndn_service_framework::validateConfiguredActorName(ndn::Name(options.groupName), "group");
@@ -1511,7 +1613,7 @@ main(int argc, char** argv)
       throw std::invalid_argument("--run-for-ms requires --serve");
     }
 
-    auto plan = loadPlan(options);
+    const auto plan = options.selectionProvisioned ? NativeExecutionPlan{} : loadPlan(options);
     if (!options.executionPolicy.empty() &&
         options.executionPolicy != plan.executionPolicy) {
       throw std::invalid_argument(
@@ -1524,8 +1626,11 @@ main(int argc, char** argv)
     }
     const auto providerStartedAtMs = static_cast<std::uint64_t>(std::max<long long>(0, epochMs()));
     auto providerBootId = options.providerName + "@" + std::to_string(providerStartedAtMs);
-    auto specs = withExecutionEvidenceContext(loadManifestSpecs(options), options,
-                                              providerBootId, providerStartedAtMs);
+    std::map<std::string, NativeModelRunnerSpec> specs;
+    if (!options.selectionProvisioned) {
+      specs = withExecutionEvidenceContext(loadManifestSpecs(options), options,
+                                            providerBootId, providerStartedAtMs);
+    }
     const auto allowedRoles = allowedRolesForOptions(plan, options);
     std::optional<NativeProviderOfferV3Config> nativeOfferConfig;
     if (!options.selectionOfferKeyFile.empty()) {
@@ -1555,6 +1660,10 @@ main(int argc, char** argv)
                              NATIVE_SOURCE_ENTRY_PROGRAM_CAPABILITY_V1,
                              NATIVE_SOURCE_ATTENTION_ENTRY_CAPABILITY_V1,
                              NATIVE_SOURCE_TENSOR_LAYOUT_CAPABILITY_V1};
+      if (options.selectionProvisioned) {
+        config.capabilities.emplace_back(NATIVE_SELECTION_ROLE_PREPARATION_V1);
+        config.capabilities.emplace_back(NATIVE_EXECUTION_LEASE_CAPABILITY);
+      }
       if (options.offerBackend == "onnxruntime" || options.offerBackend == "onnxruntime-cpu" ||
           options.offerBackend == "onnxruntime-cuda") {
         config.capabilities.emplace_back(NATIVE_ONNX_ENTRY_CAPABILITY_V1);
@@ -1755,8 +1864,10 @@ main(int argc, char** argv)
       // record to that same epoch instead of inventing a second executable-
       // local identifier that the User must reject.
       providerBootId = provider->getProviderBootEpoch();
-      specs = withExecutionEvidenceContext(
-        std::move(specs), options, providerBootId, providerStartedAtMs);
+      if (!options.selectionProvisioned) {
+        specs = withExecutionEvidenceContext(
+          std::move(specs), options, providerBootId, providerStartedAtMs);
+      }
       const auto tensorSegmentBytes = options.tensorSegmentBytes;
       if (nativeOfferConfig) {
         if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
@@ -1842,7 +1953,12 @@ main(int argc, char** argv)
       resourceConfig.limits.diskBytes = options.limitDiskMiB * 1024ULL * 1024ULL;
       // Mbps is decimal: one million bits per second, i.e. 125,000 bytes per second.
       resourceConfig.limits.nicBytesPerSecond = options.limitNicMbps * 125000ULL;
+      resourceConfig.networkInterface = options.nicInterface;
       resourceConfig.limits.diskMedia = options.limitDiskMedia;
+      if (options.selectionProvisioned) {
+        std::filesystem::create_directories(options.artifactCacheDir);
+        resourceConfig.stagingDirectory = options.artifactCacheDir;
+      }
       auto resourceProbe = std::make_shared<LinuxProviderResourceProbe>(resourceConfig);
       auto telemetryCollector = std::make_shared<NativeProviderTelemetryCollector>(
         resourceProbe,
@@ -1854,6 +1970,7 @@ main(int argc, char** argv)
         std::function<void(std::chrono::milliseconds)>>();
       auto executionEvidenceObserver = std::make_shared<
         std::function<void(const ExecutionEvidence&)>>();
+      std::shared_ptr<const NativeLeaseDeviceSampler> executionDeviceSampler;
       if (nativeOfferConfig) {
         if (ackStatisticsOutput) {
           nativeOfferConfig->workObserver =
@@ -1887,9 +2004,10 @@ main(int argc, char** argv)
           query->prepare();
           deviceQueries.push_back(std::move(query));
         }
-        nativeOfferConfig->observeResources =
+        const auto observeDevices =
           [weakTelemetry, deviceQueries = std::move(deviceQueries)] (
-              std::uint64_t nowMs, const std::shared_ptr<NativeWorkStatistics>& statistics) {
+              std::uint64_t nowMs, const std::shared_ptr<NativeWorkStatistics>& statistics,
+              bool waitForRecovery) {
             const auto telemetry = weakTelemetry.lock();
             if (!telemetry) throw std::runtime_error("GPU_RESOURCE_OWNER_CLOSED");
             const auto snapshot = telemetry->snapshot();
@@ -1898,10 +2016,18 @@ main(int argc, char** argv)
             for (const auto& query : deviceQueries) {
               resources.push_back(query->query(nowMs,
                 std::max<std::uint64_t>(1, snapshot.sequence), snapshot.capacity.activeWorkerCount,
-                statistics));
+                statistics, waitForRecovery));
             }
             return resources;
           };
+        nativeOfferConfig->observeResources = [observeDevices] (
+            std::uint64_t now, const std::shared_ptr<NativeWorkStatistics>& work) {
+          return observeDevices(now, work, true);
+        };
+        if (needsGpuResources) {
+          executionDeviceSampler = std::make_shared<const NativeLeaseDeviceSampler>(
+            [observeDevices] (std::uint64_t now) { return observeDevices(now, {}, false); });
+        }
       }
       provisioningState->setTelemetrySnapshotProvider(
         [telemetryCollector] { return telemetryCollector->snapshot(); });
@@ -1920,6 +2046,11 @@ main(int argc, char** argv)
       ndnsf::di::NativeServiceDefinition nativeService;
       nativeService.serviceName = options.serviceName;
       nativeService.allowedRoles = allowedRoles;
+      nativeService.executionLeaseLimits = {
+        resourceConfig.limits.hostMemoryBytes, resourceConfig.limits.diskBytes,
+        {}, resourceConfig.limits.cpuMillicores, resourceConfig.limits.nicBytesPerSecond};
+      nativeService.executionResourceProbe = resourceProbe;
+      nativeService.executionDeviceSampler = std::move(executionDeviceSampler);
       std::shared_ptr<ndn_service_framework::ServiceUser> handoffWriter;
       NativeWithdrawalOptionsV1 withdrawalOptions;
       bool withdrawProviderScope = false;
@@ -2307,6 +2438,7 @@ main(int argc, char** argv)
          capacitySnapshot,
          capacitySnapshotMutex,
          telemetryCollector,
+         selectionProvisioned = options.selectionProvisioned,
          stageServiceTimeObserver,
          executionEvidenceObserver](
           const ndnsf::di::NativeProviderCollaborationRuntime& runtime) {
@@ -2319,6 +2451,8 @@ main(int argc, char** argv)
             telemetryCollector->recordStageServiceTime(duration);
           };
           telemetryCollector->refreshBeforeAck(std::chrono::steady_clock::time_point::max());
+          if (selectionProvisioned)
+            telemetryCollector->start();
           std::map<std::string, ExecutionEvidence> executionEvidenceByRole;
           for (const auto& item : runtime.executionEvidence) {
             for (const auto& role : item.roles) {
@@ -2496,6 +2630,7 @@ main(int argc, char** argv)
               static_cast<std::uint64_t>(options.exactPacketDiskMiB) << 20;
             config.allowSelectionGenerationOptions = options.allowSelectionGenerationOptions;
             config.plan = plan;
+            config.selectionProvisionedRoles = options.selectionProvisioned;
             config.assignment = defaultAssignment(plan, options.providerName, allowedRoles);
             config.runnerFactory = factory;
             config.localProviderName = options.providerName;
@@ -2526,7 +2661,8 @@ main(int argc, char** argv)
                 };
             }
             installNativeProtectedGrantFactory(config);
-            config.planDigest = sha256File(options.planPath);
+            if (!options.selectionProvisioned)
+              config.planDigest = sha256File(options.planPath);
             if (const auto* mutation = std::getenv("SPEC180_YN_MUTATION")) {
               config.spec180YnMutation = mutation;
             }
@@ -2875,7 +3011,8 @@ main(int argc, char** argv)
                 logProviderPreparationProgress(projection, "FACTORY_DONE", "runner-spec");
                 return spec;
               };
-            config.requireExecutionAttemptBinding = options.requireExecutionLease;
+            config.requireExecutionAttemptBinding =
+              options.requireExecutionLease && !options.selectionProvisioned;
             // Execution leases bind the attempt and resources. They are not a
             // global ReadySet barrier: DATA_DRIVEN_V2 roles start after local
             // preparation and authenticated direct-predecessor data.
@@ -3191,6 +3328,7 @@ main(int argc, char** argv)
         logRuntimeEvidence(record.str());
       }
       const auto serveStartedAt = std::chrono::steady_clock::now();
+      const ndn::Name executionLeaseService(EXECUTION_LEASE_SERVICE_NAME);
       if (statisticsOutput) {
         try {
           statisticsOutput->write(NativeJson{
@@ -3276,6 +3414,8 @@ main(int argc, char** argv)
           // NAC readiness reads Face-owned state; publish only the result to the installer.
           if (!servicePrerequisitesReady->load(std::memory_order_relaxed) &&
               provider->hasProviderPermissionForService(ndn::Name(options.serviceName)) &&
+              (!options.selectionProvisioned ||
+               provider->hasProviderPermissionForService(executionLeaseService)) &&
               provider->isRequestDecryptionReady()) {
             servicePrerequisitesReady->store(true, std::memory_order_release);
           }

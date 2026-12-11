@@ -451,13 +451,15 @@ class LocalProfileProjectionTest(unittest.TestCase):
                 root, platform={"kind": "minindn", "topology": commitment,
                                 "default_node": "control",
                                 "actor_nodes": {"requester": "worker", "repo": "control"}},
-                providers=[dict(roles=["/deepseek/pipeline/stage/0"], node="control"),
-                           dict(roles=["/deepseek/pipeline/stage/1"], node="worker")],
-                nodes=[dict(id="control", host="control"), dict(id="worker", host="worker")])
+                providers=[dict(roles=["/deepseek/pipeline/stage/0"], node="control", gpu_devices=["0"]),
+                           dict(roles=["/deepseek/pipeline/stage/1"], node="worker", gpu_devices=["0"])],
+                nodes=[dict(id="control", host="control", gpu_devices=["0"]),
+                       dict(id="worker", host="worker", gpu_devices=["0"])])
             *_, projection = prepare.load_local_profile(target)
             self.assertEqual(projection["platform"], "minindn")
             self.assertEqual(projection["topology_source"], topology)
             self.assertEqual(projection["provider_nodes"], ["control", "worker"])
+            self.assertEqual(projection["provider_devices"], {"provider-0": ["0"], "provider-1": ["0"]})
             self.assertEqual(projection["node_order"], ["control", "worker"])
             self.assertEqual(projection["default_node"], "control")
             self.assertEqual(projection["actor_nodes"],
@@ -634,6 +636,211 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
             self.assertEqual(plan["profile"], "deepseek-toy-plan")
             self.assertFalse(plan["actors_launched"])
             self.assertFalse(work.exists())
+
+    def test_dynamic_profile_plan_keeps_roster_independent_of_model_roles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, manifest = self.build(root)
+            profile = json.loads(target.read_text())
+            limits = {"cpus": 2, "limit-memory-mib": 512, "limit-disk-mib": 1024,
+                      "limit-nic-mbps": 250, "disk-media": "nvme"}
+            profile.update(
+                placementMode="dynamic",
+                providers=[dict(resources=dict(limits, cpus=cpus)) for cpus in (1, 2, 3)],
+                nodes=[dict(id="local", cpus=12)])
+            target.write_text(json.dumps(profile))
+            *_, roles, projection = prepare.load_local_profile(target)
+            self.assertGreater(len(projection["provider_nodes"]), len(roles))
+            self.assertEqual(projection["stage_providers"], [])
+            prefix, _, _ = NativePreparationBoundaryTest.fixture_prefix(
+                NativePreparationBoundaryTest(), root / "delivery")
+            work = root / "work"
+            cache = root / "model-cache"
+            cache.mkdir()
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                result = prepare.main([
+                    "--local-profile-file", str(target), "--prefix", str(prefix),
+                    "--asset-manifest", str(manifest), "--work-root", str(work),
+                    "--model-cache-dir", str(cache),
+                    "--namespace", "/portable/dynamic-toy", "--plan"])
+            self.assertEqual(result, 0, output.getvalue())
+            plan = json.loads(output.getvalue())
+            self.assertEqual(plan["placement_strategy"], "native-observation-aware-v4")
+            self.assertEqual(plan["model_cache_dir"], str(cache))
+            self.assertEqual([p["resources"]["cpus"] for p in plan["providers"]], [1, 2, 3])
+            self.assertEqual([p["resources"]["limit-cpu-millicores"] for p in plan["providers"]],
+                             [1000, 2000, 3000])
+            self.assertTrue(all("roles" not in p for p in plan["providers"]))
+            self.assertFalse(work.exists())
+            self.assertEqual(list(cache.iterdir()), [])
+
+            provider = profile["providers"][0]
+            provider["roles"] = [roles[0]]
+            target.write_text(json.dumps(profile))
+            with self.assertRaisesRegex(ValueError, "FIELDS_INVALID: providers"):
+                prepare.load_local_profile(target)
+            del provider["roles"]
+            provider["resources"].pop("limit-nic-mbps")
+            target.write_text(json.dumps(profile))
+            with self.assertRaisesRegex(ValueError, "FIELDS_INVALID: providers.resources"):
+                prepare.load_local_profile(target)
+
+    def test_local_deployment_renders_fixed_and_dynamic_provider_contracts(self):
+        from qwen_catalog_layout import SCHEMA
+
+        def native_command(argv, env, cwd, *, binary=False):
+            if argv[1] == "key-gen":
+                return b"fixture certificate"
+            if argv[1] == "--credential-metadata":
+                identity = argv[-1]
+                return json.dumps(dict(identity=identity, keyName=identity + "/KEY/key",
+                                       certificateName=identity + "/KEY/key/issuer/v=1"))
+            if argv[1] in ("cluster", "-I"):
+                return "{}"
+            self.fail(f"unexpected preparation command: {argv}")
+
+        def make_key(openssl, stem, public, env, cwd):
+            private = stem.with_suffix(".pem")
+            private.write_bytes(b"fixture private key")
+            public.write_bytes(b"fixture public key")
+            return private, public, prepare.digest(str(stem).encode())
+
+        for mode in ("fixed", "fixed-provisioned", "dynamic", "dynamic-qwen", "dynamic-slurm"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                target, manifest = self.build(root)
+                profile = json.loads(target.read_text())
+                profile["providerSigning"] = "rsa"
+                limits = {"limit-memory-mib": 512, "limit-disk-mib": 1024,
+                          "limit-nic-mbps": 250, "nic-interface": "p0-eth0", "disk-media": "nvme"}
+                if mode.startswith("dynamic"):
+                    profile["placementMode"] = "dynamic"
+                    profile["placementScoreMode"] = "network-only"
+                    profile["providers"] = [
+                        dict(resources=dict(limits, cpus=cpus)) for cpus in (1, 2, 3)]
+                elif mode == "fixed-provisioned":
+                    for cpus, provider in enumerate(profile["providers"], start=1):
+                        provider["resources"] = dict(limits, cpus=cpus)
+                    profile["providers"].append(dict(roles=[], resources=dict(limits, cpus=3)))
+                catalog_path = root / "catalog.json"
+                catalog = json.loads(catalog_path.read_text())
+                catalog["schema"] = SCHEMA
+                catalog["node_mapping"] = {"layer-0": [0], "layer-1": [1]}
+                graph_identity = profile["canonicalGraphIdentity"]
+                catalog.setdefault("source", {})["canonical_graph_digest"] = graph_identity
+                catalog["model"].update(
+                    graph_digest=graph_identity,
+                    content_digest="sha256:" + "c" * 64)
+                catalog["recipe"] = dict(max_source_bytes=1024, max_assembled_bytes=2048,
+                                         artifact_profile_digest="sha256:" + "d" * 64)
+                if mode == "dynamic-qwen":
+                    profile["model"]["family"] = "qwen"
+                    catalog["splitter"] = {"kind": "QWEN", "layouts": [
+                        {"roles": ["/PP/0", "/PP/1"], "tensor_degrees": [1, 1]},
+                        {"roles": ["/Hybrid/0", "/Hybrid/1"], "tensor_degrees": [1, 2]},
+                    ]}
+                catalog_path.write_text(json.dumps(catalog))
+                profile["catalog"].update(bytes=catalog_path.stat().st_size,
+                                          sha256=prepare.file_digest(catalog_path))
+                target.write_text(json.dumps(profile))
+                profile, recipe, catalog, options, roles, projection = prepare.load_local_profile(target)
+                placement = None
+                if mode == "dynamic-slurm":
+                    placement_path = root / "placement.json"
+                    placement_path.write_text(json.dumps({
+                        "platform": {"kind": "slurm-apptainer", "slurm": {"gpu": {"count": 1}}},
+                        "release": {"prefix": "/opt/ndnsf-di/current"},
+                        "nodes": [
+                            dict(id=node, host=node, cpus=8, gpu_devices=["allocated:0"])
+                            for node in ("control", "worker")],
+                        "provider_slots": [[1, 0], [0, -1], [1, -1]],
+                        "model_input": {"mode": "source"},
+                    }))
+                    placement = prepare.load_slurm_placement(placement_path)
+                    projection = prepare.apply_slurm_multi_node_projection(projection, placement)
+                assets = {label: root / row["path"] for label, row in recipe["files"].items()}
+                prefix, receipt, _ = NativePreparationBoundaryTest.fixture_prefix(
+                    NativePreparationBoundaryTest(), root / "delivery")
+                work = root / "work"
+                work.mkdir()
+                with contextlib.ExitStack() as mocks:
+                    mocks.enter_context(patch.object(prepare, "run", side_effect=native_command))
+                    mocks.enter_context(patch.object(prepare, "ed25519_key", side_effect=make_key))
+                    output = prepare.prepare(
+                        profile, None, recipe, assets, manifest, prefix, work, "/toy",
+                        receipt, "ndnsec", "openssl", {}, root, "python3", {}, placement=placement,
+                        explicit_inputs=(catalog, options, roles), local_projection=projection)
+                config = json.loads(output.read_text())
+                requester = config["requester"]
+                self.assertEqual(requester["catalog"]["model"]["graph_digest"], graph_identity)
+                if mode == "dynamic-qwen":
+                    self.assertEqual(roles, ["/PP/0", "/PP/1", "/Hybrid/0/Tensor/Rank/0",
+                                             "/Hybrid/1/Tensor/Rank/0", "/Hybrid/1/Tensor/Rank/1"])
+                    self.assertEqual(requester["catalog"]["splitter"], catalog["splitter"])
+                if mode == "dynamic":
+                    bad_catalog = json.loads(catalog_path.read_text())
+                    bad_catalog["model"]["graph_digest"] = "sha256:" + "e" * 64
+                    rejected = root / "rejected"
+                    rejected.mkdir()
+                    with self.assertRaisesRegex(ValueError, "DeepSeek source graph identity"):
+                        prepare.prepare(
+                            profile, None, recipe, assets, manifest, prefix, rejected, "/toy",
+                            receipt, "ndnsec", "openssl", {}, root, "python3", {},
+                            explicit_inputs=(bad_catalog, options, roles), local_projection=projection)
+                providers = [actor for actor in config["actors"] if actor["kind"] == "provider"]
+                identities = [actor["identity"] for actor in providers]
+                if mode == "dynamic-slurm":
+                    by_id = {actor["id"]: actor for actor in config["actors"]}
+                    self.assertEqual(by_id["repo"]["node"], "control")
+                    self.assertEqual(requester["model_input"]["mode"], "source")
+                    self.assertEqual(requester["model_input"]["repo_target"]["repo_node"],
+                                     by_id["repo"]["identity"])
+                    self.assertTrue(any(row["from"] == "worker" and row["to"] == "control" and
+                                        row["prefix"] == by_id["repo"]["identity"]
+                                        for row in config["network"]["routes"]))
+                    self.assertEqual([actor["node"] for actor in providers],
+                                     ["worker", "control", "worker"])
+                    self.assertEqual([actor["parameters"]["offer-backend"] for actor in providers],
+                                     ["onnxruntime-cuda", "onnxruntime-cpu", "onnxruntime-cpu"])
+                self.assertEqual(requester["request"]["provider_names"], identities)
+                self.assertEqual(len({actor["credential_home"] for actor in providers}), len(providers))
+                if mode.startswith("dynamic"):
+                    self.assertNotIn("fixed_placement", requester)
+                    self.assertEqual(requester["request"]["placement_strategy"], "native-observation-aware-v4")
+                    self.assertEqual(requester["request"]["max_candidates"], 2)
+                    self.assertEqual(requester["request"]["placement_score_mode"], "network-only")
+                else:
+                    self.assertNotIn("placement_strategy", requester["request"])
+                    self.assertEqual(requester["fixed_placement"]["role_providers"],
+                                     dict(zip(roles, identities)))
+                    if mode == "fixed-provisioned":
+                        self.assertEqual(len(providers), len(roles) + 1)
+                        self.assertNotIn(identities[-1], requester["fixed_placement"][
+                            "role_providers"].values())
+                if mode != "fixed":
+                    tokenizer_digest = "sha256:" + recipe["files"]["tokenizer"]["sha256"]
+                    self.assertEqual(requester["catalog"]["publication"]["tokenizer_digest"],
+                                     tokenizer_digest)
+                    self.assertEqual(requester["request"]["tokenizer_file"], str(assets["tokenizer"]))
+                    self.assertEqual(requester["request"]["tokenizer_digest"], tokenizer_digest)
+
+                    self.assertEqual([actor["resources"]["cpus"] for actor in providers],
+                                     list(range(1, len(providers) + 1)))
+                    for actor in providers:
+                        self.assertNotIn("roles", actor["parameters"])
+                        self.assertTrue(actor["parameters"]["selection-provisioned"])
+                        self.assertEqual(actor["parameters"]["limit-nic-mbps"], 250)
+                        self.assertEqual(actor["parameters"]["nic-interface"], "p0-eth0")
+                        registry_path = (Path(actor["parameters"]["grant-authority-public-key"]).parent
+                                         / "trust-root-registry-v1.json")
+                        registry = json.loads(registry_path.read_text())
+                        self.assertEqual(registry["artifactPolicyAuthority"]["acceptedModelFamilies"],
+                                         [requester["catalog"]["model"]["model_name"]])
+                    policy = Path(config["security"]["controller_policy"]).read_text()
+                    self.assertEqual(policy.count("/Inference/Control/Lease"), len(providers) + 1)
+                else:
+                    self.assertEqual([actor["parameters"]["roles"] for actor in providers], roles)
 
 
 class SingleNodeSlurmProjectionTest(LocalProfilePlanEntryTest):
@@ -839,7 +1046,7 @@ class SingleNodeSlurmProjectionTest(LocalProfilePlanEntryTest):
                                   "--slurm-placement", str(placement_path)])
             self.assertEqual(result, 2)
             self.assertIn("REQUIRES_TWO_NODE_SLURM_PLACEMENT", errors)
-            # A local frozen-token profile is not the two-physical-node form.
+            # The frozen-token profile cannot use the legacy cache-and-rendered-turn mode.
             two_node = dict(placement, nodes=[
                 dict(id="a", host="itiger05", gpu_devices=["allocated:0"]),
                 dict(id="b", host="itiger06", gpu_devices=["allocated:0"])],
@@ -853,7 +1060,7 @@ class SingleNodeSlurmProjectionTest(LocalProfilePlanEntryTest):
             result, errors = run(["--local-profile-file", str(profile),
                                   "--slurm-placement", str(two_node_path)])
             self.assertEqual(result, 2)
-            self.assertIn("REQUIRES_SINGLE_NODE_SLURM_PLACEMENT", errors)
+            self.assertIn("REQUIRES_REPO_SOURCE_AND_PROFILE_TURNS", errors)
             # The built-in profiles cannot express per-Provider allocation devices.
             result, errors = run(["--profile", "qwen06b-tp-cpu",
                                   "--slurm-placement", str(placement_path)])

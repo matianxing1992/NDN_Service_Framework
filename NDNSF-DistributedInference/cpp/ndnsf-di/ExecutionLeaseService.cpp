@@ -1,14 +1,146 @@
 #include "ExecutionLeaseService.hpp"
+#include "NativeExecutionPlanJson.hpp"
+#include "NativePlanning.hpp"
+#include "detail/placement-host-memory.hpp"
+
+#include <ndn-cxx/name.hpp>
 
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <openssl/evp.h>
 
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
 
 namespace ndnsf::di {
+
+NativeLeaseResourceCharge
+nativeLeaseResourceCharge(const NativeSelectionRoleV3& role)
+{
+  const auto memory = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
+                                                  role.backend, role.requiredDeviceMemoryMb);
+  if (!memory || *memory == 0)
+    throw std::invalid_argument("leased role requires a bounded host memory charge");
+  NativeLeaseResourceCharge result{*memory, role.maxAssembledBytes, {},
+                                   detail::roleCpuMillicores(role.backend), role.nicBytesPerSecond};
+  for (const auto& device : role.deviceSet) {
+    if (device.rfind("cuda:", 0) != 0 || role.requiredDeviceMemoryMb == 0 ||
+        !result.deviceMemoryMiB.emplace(device, role.requiredDeviceMemoryMb).second)
+      throw std::invalid_argument("leased accelerator role requires a bounded device charge");
+  }
+  return result;
+}
+
+std::string
+NativeLeaseResourceProof::encode() const
+{
+  NativeJson roles = NativeJson::object();
+  for (const auto& [role, charge] : charges) {
+    auto row = NativeJson::array({charge.hostBytes, charge.stagingBytes});
+    if (!charge.deviceMemoryMiB.empty() || charge.cpuMillicores != 0 || charge.nicBytesPerSecond != 0)
+      row.push_back(charge.deviceMemoryMiB);
+    if (charge.cpuMillicores != 0 || charge.nicBytesPerSecond != 0)
+      row.push_back(charge.cpuMillicores);
+    if (charge.nicBytesPerSecond != 0)
+      row.push_back(charge.nicBytesPerSecond);
+    roles[role] = std::move(row);
+  }
+  return nativeCanonicalJson({{"binding", binding}, {"roles", std::move(roles)}});
+}
+
+NativeLeaseResourceProof
+NativeLeaseResourceProof::decode(const std::string& wire)
+{
+  if (wire.size() > (32U << 10))
+    throw std::invalid_argument("execution lease resource proof exceeds the wire bound");
+  const auto value = nativeParseJson(wire);
+  NativeLeaseResourceProof proof;
+  proof.binding = value.at("binding").get<std::string>();
+  const auto& roles = value.at("roles");
+  if (value.size() != 2 || proof.binding.size() != 71 || !roles.is_object() || roles.empty())
+    throw std::invalid_argument("execution lease resource proof is incomplete");
+  for (auto row = roles.begin(); row != roles.end(); ++row) {
+    if (row.key().empty() || !row->is_array() || row->size() < 2 || row->size() > 5 ||
+        !row->at(0).is_number_unsigned() || !row->at(1).is_number_unsigned())
+      throw std::invalid_argument("execution lease role charge is invalid");
+    const auto host = row->at(0).get<std::uint64_t>();
+    const auto staging = row->at(1).get<std::uint64_t>();
+    if (host == 0 || staging > host)
+      throw std::invalid_argument("execution lease role charge is inconsistent");
+    NativeLeaseResourceCharge charge{host, staging, {}};
+    if (row->size() >= 3) {
+      const auto& devices = row->at(2);
+      if (!devices.is_object())
+        throw std::invalid_argument("execution lease device charges are invalid");
+      for (auto device = devices.begin(); device != devices.end(); ++device) {
+        if (device.key().rfind("cuda:", 0) != 0 || !device->is_number_unsigned() ||
+            device->get<std::uint64_t>() == 0)
+          throw std::invalid_argument("execution lease device charge is invalid");
+        charge.deviceMemoryMiB.emplace(device.key(), device->get<std::uint64_t>());
+      }
+    }
+    if (row->size() >= 4) {
+      const auto& cpu = row->at(3);
+      if (!cpu.is_number_unsigned())
+        throw std::invalid_argument("execution lease CPU charge is invalid");
+      charge.cpuMillicores = cpu.get<std::uint64_t>();
+    }
+    if (row->size() == 5) {
+      const auto& nic = row->at(4);
+      if (!nic.is_number_unsigned())
+        throw std::invalid_argument("execution lease NIC charge is invalid");
+      charge.nicBytesPerSecond = nic.get<std::uint64_t>();
+    }
+    proof.charges.emplace(row.key(), std::move(charge));
+  }
+  if (proof.encode() != wire)
+    throw std::invalid_argument("execution lease resource proof is not canonical");
+  return proof;
+}
+
+NativeLeaseResourceCharge
+NativeLeaseResourceProof::total() const
+{
+  NativeLeaseResourceCharge result;
+  for (const auto& [role, charge] : charges) {
+    if (charge.hostBytes > std::numeric_limits<std::uint64_t>::max() - result.hostBytes ||
+        charge.stagingBytes > std::numeric_limits<std::uint64_t>::max() - result.stagingBytes ||
+        charge.cpuMillicores > std::numeric_limits<std::uint64_t>::max() - result.cpuMillicores ||
+        charge.nicBytesPerSecond >
+          std::numeric_limits<std::uint64_t>::max() - result.nicBytesPerSecond)
+      throw std::overflow_error("execution lease resource proof total exceeds uint64");
+    result.hostBytes += charge.hostBytes;
+    result.stagingBytes += charge.stagingBytes;
+    result.cpuMillicores += charge.cpuMillicores;
+    result.nicBytesPerSecond += charge.nicBytesPerSecond;
+    for (const auto& [device, mib] : charge.deviceMemoryMiB) {
+      auto& total = result.deviceMemoryMiB[device];
+      if (mib > std::numeric_limits<std::uint64_t>::max() - total)
+        throw std::overflow_error("execution lease device charge exceeds uint64");
+      total += mib;
+    }
+  }
+  return result;
+}
+
+std::string
+nativeExecutionLeaseProof(const std::string& requester, const std::string& provider,
+                          const std::string& service, const std::string& requestId,
+                          const std::string& planDigest, const std::string& providerEpoch,
+                          const std::vector<std::string>& roles)
+{
+  const auto canonicalName = [](const std::string& name) {
+    return ndn::Name(name).toUri(ndn::name::UriFormat::CANONICAL);
+  };
+  return nativePlanningDigest(nativeCanonicalJson({
+    {"schema", "ndnsf-di-selection-lease-v1"}, {"requester", canonicalName(requester)},
+    {"provider", canonicalName(provider)}, {"service", canonicalName(service)},
+    {"request_id", canonicalName(requestId)},
+    {"plan_digest", planDigest}, {"provider_epoch", providerEpoch}, {"roles", roles}}));
+}
+
 namespace {
 
 std::string
@@ -321,6 +453,13 @@ ExecutionLeaseService::handle(const ExecutionLeaseRequestContext& context,
 
   ndn_service_framework::ExecutionLeaseResult result;
   if (request.operation == LeaseOperation::Prepare) {
+    if (!request.providerEpoch.empty() &&
+        request.providerEpoch != m_sharedState->table.providerEpoch()) {
+      LeaseOperationResponse response;
+      response.operation = request.operation;
+      response.reasonCode = ndn_service_framework::execution_lease_reason::STALE_EPOCH;
+      return encodeLeaseOperationResponse(response);
+    }
     // All targets of the host serialize resolver+prepare on the shared mutex,
     // so slot selection cannot race across services of the same host.
     std::lock_guard<std::mutex> lock(m_sharedState->prepareMutex);
@@ -332,16 +471,12 @@ ExecutionLeaseService::handle(const ExecutionLeaseRequestContext& context,
     lease.planDigest = request.planDigest;
     lease.resourceBindingSchema = request.resourceBindingSchema;
     lease.resourceBindingProof = request.resourceBindingProof;
-    lease.conflictKeys = m_conflictKeyResolver(request, context);
-    if (lease.conflictKeys.empty()) {
-      LeaseOperationResponse response;
-      response.operation = request.operation;
-      response.reasonCode = "LEASE_CAPACITY_REJECTED";
-      return encodeLeaseOperationResponse(response);
-    }
     lease.expiresAtMs = request.expiresAtMs;
     lease.idempotencyKey = request.idempotencyKey;
-    result = m_sharedState->table.prepare(std::move(lease), nowMs);
+    result = m_sharedState->table.prepareWithLocalConflictKeys(
+      std::move(lease), nowMs, request.roles, [&] {
+        return m_conflictKeyResolver(request, context);
+      });
   }
   else if (request.operation == LeaseOperation::Commit) {
     result = m_sharedState->table.commit(request.leaseId, request.providerEpoch,
@@ -382,6 +517,9 @@ ExecutionLeaseService::fromCore(
   response.status = result.status;
   response.operation = operation;
   response.reasonCode = result.reasonCode;
+  // A conflicting key can name a different requester's reservation.
+  if (result.reasonCode == ndn_service_framework::execution_lease_reason::IDEMPOTENCY_CONFLICT)
+    return response;
   response.leaseId = result.lease.leaseId;
   response.providerEpoch = result.lease.providerEpoch;
   response.state = ndn_service_framework::toString(result.lease.state);

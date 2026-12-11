@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceClient.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Conversation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
@@ -162,7 +163,8 @@ dispatchHandoffWire(
     throw NativeDiError("HANDOFF_DEADLINE_EXPIRED", "conversation", "handoff",
                         "conversation handoff deadline expired before targeted dispatch");
   if (wire.empty() || wire.size() > (128U << 10) ||
-      (std::string_view(capability) != "NativeConversationHandoffV1" &&
+      (capability == nullptr ? service != ndn::Name(EXECUTION_LEASE_SERVICE_NAME) :
+       std::string_view(capability) != "NativeConversationHandoffV1" &&
        std::string_view(capability) != "NativeConversationHandoffV2"))
     throw NativeDiError("INVALID_HANDOFF_WIRE", "local", "handoff",
                         "targeted handoff control has invalid wire or capability");
@@ -178,7 +180,8 @@ dispatchHandoffWire(
   // to the handoff control path before the encrypted input is fetched.
   ndn_service_framework::RequestCapabilities capabilities;
   capabilities.setField("RequestScopedConfidentialityV1", "required");
-  capabilities.setField(capability, "required");
+  if (capability)
+    capabilities.setField(capability, "required");
   request.setRequestCapabilities(std::move(capabilities));
   // RequestServiceTargeted owns Face-side admission state and timers. Keep
   // dispatch on the User Face thread, then wait only for that admission result
@@ -302,6 +305,150 @@ awaitHandoffResponse(const std::shared_ptr<NativeHandoffPendingResponse>& pendin
                         pending->error.empty() ? "targeted handoff request failed" : pending->error);
   return std::string(pending->payload.begin(), pending->payload.end());
 }
+
+class NativeExecutionLeaseTransaction
+{
+public:
+  explicit
+  NativeExecutionLeaseTransaction(std::shared_ptr<ndn_service_framework::ServiceUser> user)
+    : m_user(std::move(user))
+  {
+  }
+
+  ~NativeExecutionLeaseTransaction()
+  {
+    if (m_requests.empty())
+      return;
+    try {
+      m_user->postToIo([weakUser = std::weak_ptr<ndn_service_framework::ServiceUser>(m_user),
+                        requests = std::move(m_requests)]() mutable {
+        const auto user = weakUser.lock();
+        if (!user)
+          return;
+        for (auto& [provider, request] : requests) {
+          try {
+            request.operation = LeaseOperation::Abort;
+            request.idempotencyKey += ":abort";
+            const auto wire = encodeLeaseOperationRequest(request);
+            ndn_service_framework::RequestMessage message;
+            ndn::Buffer payload(wire.begin(), wire.end());
+            message.setPayload(payload, payload.size());
+            ndn_service_framework::RequestCapabilities capabilities;
+            capabilities.setField("RequestScopedConfidentialityV1", "required");
+            message.setRequestCapabilities(std::move(capabilities));
+            user->RequestServiceTargeted(ndn::Name(provider), ndn::Name(EXECUTION_LEASE_SERVICE_NAME),
+              std::move(message), 1000, [](const ndn::Name&) {},
+              [](const ndn_service_framework::ResponseMessage&) {});
+          }
+          catch (const std::exception&) {
+            // A pre-activation reservation also expires at its original deadline.
+          }
+        }
+      });
+    }
+    catch (const std::exception&) {
+      // The reservation's deadline is still enforced by its Provider.
+    }
+  }
+
+  void
+  acquire(NativePlannedRequest& planned,
+          const ndn_service_framework::CollaborationAckClosure& closure,
+          const NativeRequestControl& control)
+  {
+    const auto& core = planned.sealed.core;
+    auto& plan = planned.corePlan;
+    for (const auto& [provider, boot] : planned.executionLeaseBootByProvider) {
+      LeaseOperationRequest request;
+      request.requestId = core.requestId;
+      request.planDigest = planned.sealed.planDigest;
+      request.idempotencyKey = nativePlanningDigest(core.requesterIdentity + "\n" +
+        core.requestId + "\n" + provider + "\n" + request.planDigest);
+      request.targetServiceName = core.executionPlan.serviceName;
+      request.providerEpoch = boot;
+      request.expiresAtMs = core.expiresAtMs;
+      request.resourceBindingSchema = NATIVE_EXECUTION_RESOURCE_SCHEMA;
+      NativeLeaseResourceProof proof;
+      for (const auto& [role, owner] : core.assignment.providerByRole) {
+        if (owner == provider) {
+          request.roles.push_back(role);
+          proof.charges.emplace(role, nativeLeaseResourceCharge(core.roleContracts().at(role)));
+        }
+      }
+      proof.binding = nativeExecutionLeaseProof(core.requesterIdentity, provider,
+        request.targetServiceName, request.requestId, request.planDigest, boot, request.roles);
+      const auto wire = proof.encode();
+      request.resourceBindingProof = ndn::Buffer(wire.begin(), wire.end());
+      request.leaseId = call(provider, request, "PREPARED", control).leaseId;
+      m_requests.emplace(provider, std::move(request));
+    }
+    for (const auto& [provider, prepared] : m_requests) {
+      auto request = prepared;
+      request.operation = LeaseOperation::Commit;
+      request.idempotencyKey += ":commit";
+      call(provider, request, "COMMITTED", control);
+    }
+    auto participants = plan.participantSelector->select(closure.candidates, plan.roles);
+    for (auto& participant : participants) {
+      const auto found = m_requests.find(participant.provider.toUri());
+      if (found == m_requests.end())
+        continue;
+      const auto& request = found->second;
+      auto payload = nativeParseJson(std::string(participant.assignmentPayload.begin(),
+                                                 participant.assignmentPayload.end()));
+      payload["execution_bindings"] = {{participant.role, {
+        {"lease_id", request.leaseId}, {"lease_epoch", request.providerEpoch},
+        {"lease_plan_digest", request.planDigest},
+        {"lease_binding_proof", std::string(request.resourceBindingProof.begin(),
+                                            request.resourceBindingProof.end())},
+        {"lease_provider_role_count", request.roles.size()}}}};
+      const auto wire = nativeCanonicalJson(payload);
+      if (wire.size() > (4U << 20))
+        throw std::invalid_argument("leased Selection exceeds assignment wire limit");
+      participant.assignmentPayload = ndn::Buffer(wire.begin(), wire.end());
+      const auto role = std::find_if(plan.roles.begin(), plan.roles.end(), [&](const auto& value) {
+        return value.role == participant.role;
+      });
+      if (role == plan.roles.end())
+        throw std::logic_error("leased participant has no role spec");
+      role->assignmentPayload = participant.assignmentPayload;
+    }
+    plan.participantSelector = nativeFrozenParticipantSelection(std::move(participants));
+  }
+
+  void
+  submitted() noexcept
+  {
+    m_requests.clear();
+  }
+
+private:
+  LeaseOperationResponse
+  call(const std::string& provider, const LeaseOperationRequest& request,
+       const char* expectedState, const NativeRequestControl& control)
+  {
+    control.requireActive();
+    const auto deadline = std::min(control.deadline,
+      std::chrono::steady_clock::now() + std::chrono::seconds(5));
+    const auto pending = dispatchHandoffWire(m_user, ndn::Name(provider),
+      ndn::Name(EXECUTION_LEASE_SERVICE_NAME), encodeLeaseOperationRequest(request),
+      nullptr, deadline);
+    // If cancellation races a successful PREPARE, read its outcome so the
+    // reservation is known to rollback. Core bounds the wait by this attempt.
+    const auto response = decodeLeaseOperationResponse(awaitHandoffResponse(pending, deadline));
+    if (!response.status || response.operation != request.operation ||
+        response.providerEpoch != request.providerEpoch || response.state != expectedState ||
+        response.expiresAtMs != request.expiresAtMs || response.leaseId.empty() ||
+        (!request.leaseId.empty() && response.leaseId != request.leaseId)) {
+      throw NativeDiError("NATIVE_EXECUTION_LEASE_REJECTED", "provider", "execution-lease",
+        provider + " " + response.reasonCode, control.requestId, control.attempt);
+    }
+    return response;
+  }
+
+  std::shared_ptr<ndn_service_framework::ServiceUser> m_user;
+  std::map<std::string, LeaseOperationRequest> m_requests;
+};
 
 std::string
 targetedBatchCountEvidence(const ndn_service_framework::ResponseMessage& response)
@@ -2893,6 +3040,11 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
               });
             return;
           }
+          std::shared_ptr<NativeExecutionLeaseTransaction> executionLeases;
+          if (!planned.executionLeaseBootByProvider.empty()) {
+            executionLeases = std::make_shared<NativeExecutionLeaseTransaction>(operation->user);
+            executionLeases->acquire(planned, closure, control);
+          }
           std::optional<NativeConversationTurn> plannedConversationTurn = conversationTurn;
           if (plannedConversationTurn && conversations) {
             if (plannedConversationTurn->attempt == 2) {
@@ -2954,7 +3106,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           }
           operation->user->postToIo([operation, sourceAttempt, coreRequestId,
                                     digest = closure.digest, plan = corePlan,
-                                    sealedPlanDigest, manifestDigest, manifestJson] {
+                                    sealedPlanDigest, manifestDigest, manifestJson,
+                                    executionLeases = std::move(executionLeases)] {
             try {
               {
                 std::lock_guard<std::mutex> lock(operation->mutex);
@@ -2965,6 +3118,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                   "request expired before commit", operation->requestId, operation->attempt);
               if (!operation->user->CommitCollaborationPlan(ndn::Name(coreRequestId), digest, plan))
                 throw std::runtime_error("Core rejected the sealed plan");
+              if (executionLeases) executionLeases->submitted();
               {
                 std::ostringstream record;
                 record << "NDNSF_DI_NATIVE_SELECTION_COMMITTED"

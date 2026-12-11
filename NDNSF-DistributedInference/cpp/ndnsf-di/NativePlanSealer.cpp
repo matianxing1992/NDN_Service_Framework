@@ -94,7 +94,8 @@ std::string canonicalCore(const NativePlacementPlanCore& core)
 }
 
 void validatePlacementDecisionV4(const NativeJson& decision,
-                                 const std::string& snapshotDigest)
+                                 const std::string& snapshotDigest,
+                                 const std::string& candidateDigest)
 {
   if (!decision.is_object() ||
       decision.value("schema", std::string{}) != "ndnsf-placement-decision-v4" ||
@@ -104,6 +105,8 @@ void validatePlacementDecisionV4(const NativeJson& decision,
       !decision.contains("fallback_reason") ||
       !decision.at("fallback_reason").is_string())
     throw std::invalid_argument("V4 placement decision identity is incomplete");
+  if (decision.contains("candidate_digest") && decision.at("candidate_digest") != candidateDigest)
+    throw std::invalid_argument("V4 placement decision candidate digest differs from core");
   const auto& boundSnapshot = decision.at("snapshot_digest");
   if (snapshotDigest.empty()) {
     if (!boundSnapshot.is_null() ||
@@ -175,7 +178,7 @@ void validateCoreFields(const NativePlacementPlanCore& core, bool validateAssemb
   core.strategy.validate();
   if (core.placementDecisionV4)
     validatePlacementDecisionV4(*core.placementDecisionV4,
-                                core.placementObservationSnapshotDigest);
+                                core.placementObservationSnapshotDigest, core.candidateDigest);
   std::set<std::string> roles(core.executionPlan.roles.begin(), core.executionPlan.roles.end());
   if (roles.size() != core.executionPlan.roles.size() ||
       core.assignment.providerByRole.size() != roles.size() ||

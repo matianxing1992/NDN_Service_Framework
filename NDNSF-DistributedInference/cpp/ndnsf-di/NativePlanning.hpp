@@ -65,6 +65,8 @@ struct ExtensionControl
 {
   std::chrono::steady_clock::time_point deadline;
   std::function<bool()> cancelled;
+  // Existing single-placement callers may use the legacy fallback search.
+  bool allowPlacementBudgetFallback = true;
 
   void requireActive() const;
 };
@@ -252,6 +254,8 @@ struct NativeRoleResourceRequirement
   std::optional<std::uint64_t> hostModuleBytes;
   /** C12: per-rank collective/transfer buffers needed by a multi-rank role. */
   std::optional<std::uint64_t> collectiveBytes;
+  /** Reserved throughput on the Provider's configured network interface. */
+  std::uint64_t nicBytesPerSecond = 0;
 
   void validate() const;
   /** Complete maintained RoleResourceRequirement schema, preserving nulls.
@@ -270,7 +274,8 @@ struct NativeRoleResourceRequirement
  *
  *  Accepts the legacy 7-key profile (`backends` + five byte budgets +
  *  `safety_margin`) and the v2 9-key profile that additionally declares
- *  `host_module_bytes` and `collective_bytes`. Any other shape is rejected.
+ *  `host_module_bytes` and `collective_bytes`. Either shape may additionally
+ *  declare a positive `nic_bytes_per_second`.
  */
 NativeRoleResourceRequirement
 nativeRoleResourceRequirementFromJson(const NativeJson& entry, const std::string& context,

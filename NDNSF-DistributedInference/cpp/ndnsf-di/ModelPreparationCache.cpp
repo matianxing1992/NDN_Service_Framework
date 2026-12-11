@@ -1,5 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ModelPreparationCache.hpp"
 
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
@@ -503,6 +504,9 @@ ModelPreparationCache::reserveMemory(const PreparationSpec& spec,
   }
   else {
     const auto configuration = nativeParseJson(spec.catalogConfigurationJson);
+    const auto publication = configuration.find("publication");
+    if (publication != configuration.end() && publication->contains("tokenizer_digest"))
+      addSize(reservation, NATIVE_TOKENIZER_MAX_BYTES);
     const auto split = configuration.find("splitter");
     if (split != configuration.end() && split->is_object() &&
         split->value("kind", NativeJson{}) == GGUF_FOLDER_SPLITTER) {

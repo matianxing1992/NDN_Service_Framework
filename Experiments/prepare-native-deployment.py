@@ -239,15 +239,13 @@ def ed25519_key(openssl, stem, public, env, root):
     return private, public, digest(der[12:])
 
 
-def policy_text(identities, network, provider_roles):
+def policy_text(identities, network, provider_roles, *, selection_providers=()):
     """Controller policy for one prepared native deployment.
 
     DI registers its inference service with `CollaborationAuthorization::BaseService`,
     so the layout (stage/rank) is no longer part of service policy: a Provider is
     authorized by the plain service grant and the signed assignment decides what it
-    executes. `provider_roles` stays because the role registration, catalog and
-    placement are still generated from it; the base-role argument existed only to
-    write the synthetic role grant and is gone with it.
+    executes. The Provider identities come from the deployment roster.
 
     Deployment order matters when rolling this out: a Provider still built against
     the previous registration semantics keeps `ControllerRole`, and it refuses a
@@ -262,11 +260,13 @@ def policy_text(identities, network, provider_roles):
         return "{}-policy {{ for {} allow {{ {} }} }}".format(kind, identity, "\n".join(services))
     providers = [rule("provider", identities["repo"], repo_services)] if repo_services else []
     providers.append(rule("provider", identities["authority"], [network["artifact_service"]]))
-    for actor, roles in provider_roles.items():
+    lease_services = ["/Inference/Control/Lease"]
+    for actor in provider_roles:
         providers.append(rule("provider", identities[actor], [network["service"]] +
-            ["/NDNSF/Network/Probe/v1"]))
+            ["/NDNSF/Network/Probe/v1"] + (lease_services if actor in selection_providers else [])))
     users = [rule("user", identities["requester"], repo_services + [
-        network["service"], network["artifact_service"], "/NDNSF/Network/Probe/v1"])]
+        network["service"], network["artifact_service"], "/NDNSF/Network/Probe/v1"] +
+        (lease_services if selection_providers else []))]
     if repo_services:
         users += [rule("user", identities[actor], repo_services) for actor in provider_roles]
     return ("name " + identities["controller"] + "/NDNSF/ControllerPolicy/v1\n" +
@@ -458,12 +458,34 @@ def _local_object(value, field, required=(), optional=()):
     return value
 
 
-def load_local_profile(path):
-    """Load one explicit local (non-Slurm) model configuration.
+def declared_qwen_layout_roles(split):
+    """Return role names for deployment grants; C++ admits and prepares layouts."""
+    layouts = split.get("layouts")
+    if split.get("kind") != "QWEN" or not isinstance(layouts, list) or not 2 <= len(layouts) <= 1024:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layouts")
+    names = []
+    for layout in layouts:
+        roles = layout.get("roles") if isinstance(layout, dict) else None
+        degrees = layout.get("tensor_degrees") if isinstance(layout, dict) else None
+        if (not isinstance(roles, list) or not roles or
+                any(not isinstance(role, str) or not role for role in roles) or
+                len(roles) != len(set(roles)) or not isinstance(degrees, list) or
+                len(degrees) != len(roles) or
+                any(type(degree) is not int or not 1 <= degree <= 1024 for degree in degrees)):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layout roles")
+        if any(degree > 1 for degree in degrees):
+            names.extend(f"{role}/Tensor/Rank/{rank}"
+                         for role, degree in zip(roles, degrees) for rank in range(degree))
+        else:
+            names.extend(roles)
+    return list(dict.fromkeys(names))
 
-    The same profile declares the committed model inputs, per-role Provider
-    placement and the frozen token/generation fixture used by the cold and
-    warm independent requests.
+
+def load_local_profile(path):
+    """Load explicit model inputs, independently of the allocation.
+
+    The profile declares the committed model inputs, Provider roster and frozen
+    token/generation fixture. Fixed profiles also declare the role mapping.
     """
     path, profile, recipe, catalog, options = load_explicit_inputs(
         path, LOCAL_PROFILE_SCHEMA)
@@ -474,11 +496,15 @@ def load_local_profile(path):
     split = catalog.get("splitter")
     if not isinstance(split, dict):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
-    roles = split.get("roles")
-    if (not isinstance(roles, list) or not 1 <= len(roles) <= 2 or
-            any(not isinstance(role, str) or not role for role in roles) or
-            len(set(roles)) != len(roles)):
-        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
+    grouped_layouts = "layouts" in split
+    if grouped_layouts:
+        roles = declared_qwen_layout_roles(split)
+    else:
+        roles = split.get("roles")
+        if (not isinstance(roles, list) or not 1 <= len(roles) <= 2 or
+                any(not isinstance(role, str) or not role for role in roles) or
+                len(set(roles)) != len(roles)):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
     ranked = "rank_source" in catalog
     if ranked:
         rank_source = catalog["rank_source"]
@@ -533,21 +559,55 @@ def load_local_profile(path):
         if not topology_hosts or len(set(topology_hosts)) != len(topology_hosts):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_TOPOLOGY_INVALID")
 
+    placement_mode = profile.get("placementMode", "fixed")
+    if placement_mode not in ("fixed", "dynamic"):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLACEMENT_MODE_INVALID")
+    dynamic = placement_mode == "dynamic"
+    placement_options = {}
+    if dynamic:
+        placement_options.update(placement_strategy="native-observation-aware-v4",
+                                 max_candidates=len(split["layouts"]) if grouped_layouts else 2)
+    if "placementScoreMode" in profile:
+        score_mode = profile["placementScoreMode"]
+        if not dynamic or score_mode not in ("preparation-and-network", "network-only"):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLACEMENT_SCORE_MODE_INVALID")
+        placement_options["placement_score_mode"] = score_mode
     provider_rows = profile.get("providers")
-    if not isinstance(provider_rows, list) or not 1 <= len(provider_rows) <= len(roles):
+    if not isinstance(provider_rows, list) or not provider_rows:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID")
-    if ranked and len(provider_rows) != len(roles):
-        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID: one Provider per rank")
     allow_sharing = profile.get("allowSharing", False)
     if type(allow_sharing) is not bool:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SHARING_INVALID")
-    provider_nodes, provider_devices, claimed = [], {}, {}
+    provider_nodes, provider_devices, provider_resources, claimed = [], {}, {}, {}
     for index, row in enumerate(provider_rows):
-        row = _local_object(row, "providers", ("roles",), ("node", "gpu_devices"))
-        row_roles = row["roles"]
-        if (not isinstance(row_roles, list) or not row_roles or
-                any(not isinstance(role, str) or not role for role in row_roles)):
-            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID")
+        actor = "provider-" + str(index)
+        row = _local_object(row, "providers", ("resources" if dynamic else "roles",),
+                            ("node", "gpu_devices") if dynamic else ("node", "gpu_devices", "resources"))
+        if "resources" in row:
+            resource_limits = _local_object(
+                row["resources"], "providers.resources",
+                ("cpus", "limit-memory-mib", "limit-disk-mib", "limit-nic-mbps", "disk-media"),
+                ("limit-cpu-millicores", "nic-interface"))
+            cpus = resource_limits["cpus"]
+            if (any(type(value) is not int or value <= 0
+                    for field, value in resource_limits.items()
+                    if field not in ("disk-media", "nic-interface")) or
+                    resource_limits["disk-media"] not in ("ssd", "nvme", "hdd", "network", "memory") or
+                    resource_limits.get("limit-cpu-millicores", cpus * 1000) > cpus * 1000):
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_RESOURCE_INVALID: " + actor)
+            if "nic-interface" in resource_limits:
+                interface = resource_limits["nic-interface"]
+                if (not isinstance(interface, str) or interface in (".", "..") or
+                        not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", interface)):
+                    raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_RESOURCE_INVALID: " + actor)
+            provider_resources[actor] = dict(resource_limits)
+            provider_resources[actor].setdefault("limit-cpu-millicores", cpus * 1000)
+        if not dynamic:
+            row_roles = row["roles"]
+            if (not isinstance(row_roles, list) or
+                    (not row_roles and "resources" not in row) or
+                    any(not isinstance(role, str) or not role for role in row_roles)):
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID")
         node = row.get("node", "local" if kind == "host" else None)
         if not isinstance(node, str) or not node:
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID: node")
@@ -561,17 +621,17 @@ def load_local_profile(path):
                 raise ValueError(
                     "DEPLOYMENT_LOCAL_PROFILE_DEVICES_INVALID: allocation-relative device "
                     "requires Slurm placement")
-            if device in claimed:
-                if not allow_sharing:
-                    raise ValueError(
-                        "DEPLOYMENT_LOCAL_PROFILE_DEVICE_REUSED: " + device)
-                continue
-            claimed[device] = index
+            if (node, device) in claimed and not allow_sharing:
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_DEVICE_REUSED: " + device)
+            claimed[node, device] = None
         provider_nodes.append(node)
-        provider_devices["provider-" + str(index)] = devices
-    covered = [role for row in provider_rows for role in row["roles"]]
-    if sorted(covered) != sorted(roles) or len(set(covered)) != len(covered):
-        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ROLE_MAP_INVALID")
+        provider_devices[actor] = devices
+    if not dynamic:
+        covered = [role for row in provider_rows for role in row["roles"]]
+        if sorted(covered) != sorted(roles):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ROLE_MAP_INVALID")
+        if ranked and any(len(row["roles"]) > 1 for row in provider_rows):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID: one Provider per rank")
     if kind == "host" and len(set(provider_nodes)) != 1:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: host requires one node")
 
@@ -599,8 +659,8 @@ def load_local_profile(path):
     else:
         for node in dict.fromkeys(provider_nodes):
             node_rows[node] = dict(id=node, host=node, cpus=6,
-                                   gpu_devices=[device for device, owner in claimed.items()
-                                                if provider_nodes[owner] == node])
+                                   gpu_devices=[device for owner, device in claimed
+                                                if owner == node])
     for node_id, row in node_rows.items():
         if kind == "host":
             if len(node_rows) != 1 or node_id != "local" or row["host"] != "local":
@@ -612,7 +672,7 @@ def load_local_profile(path):
                 raise ValueError(
                     "DEPLOYMENT_LOCAL_PROFILE_DEVICES_INVALID: allocation-relative device "
                     "requires Slurm placement")
-        for device in (device for device in claimed if provider_nodes[claimed[device]] == node_id):
+        for device in (device for owner, device in claimed if owner == node_id):
             if device not in row["gpu_devices"]:
                 raise ValueError("DEPLOYMENT_LOCAL_PROFILE_DEVICES_INVALID: undeclared device")
     default_node = platform.get("default_node", provider_nodes[0])
@@ -730,13 +790,15 @@ def load_local_profile(path):
                     " requires capture-complete-kv-state")
             provider_capture[provider_id] = values
     projection = dict(
-        platform=kind, topology_source=topology_source,
+        platform=kind, topology_source=topology_source, placement_mode=placement_mode,
+        placement_options=placement_options,
         providerCapture=provider_capture,
         node_order=list(node_rows),
         nodes=[node_rows[node_id] for node_id in node_rows],
         provider_nodes=provider_nodes,
-        stage_providers=[next(index for index, row in enumerate(provider_rows)
-                              if role in row["roles"]) for role in roles],
+        stage_providers=[] if dynamic else [next(index for index, row in enumerate(provider_rows)
+                                                 if role in row["roles"]) for role in roles],
+        provider_resources=provider_resources,
         provider_devices=provider_devices, allow_sharing=allow_sharing,
         actor_nodes=dict(actor_nodes),
         default_node=default_node, plannerKind=planner_kind,
@@ -1039,6 +1101,8 @@ def load_slurm_placement(path):
     elif "provider_slots" not in placement:
         load_two_node_placement(placement)
     model_input = placement["model_input"]
+    if model_input == {"mode": "source"} and not single_node:
+        return placement
     if isinstance(model_input, dict) and set(model_input) == {"mode", "cache_root"}:
         cache_root = Path(model_input["cache_root"])
         if model_input["mode"] != "source-cache" or not cache_root.is_absolute() or not cache_root.is_dir():
@@ -1053,6 +1117,22 @@ def load_slurm_placement(path):
     if re.fullmatch(r"sha256:[0-9a-f]{64}", model_input["source_namespace"]) is None:
         raise ValueError("DEPLOYMENT_SLURM_SOURCE_CACHE_NAMESPACE_INVALID")
     return placement
+def slurm_provider_bindings(placement, managed):
+    """Map managed Provider IDs, in roster order, to nodes and devices."""
+    nodes = placement["nodes"]
+    slots = placement.get("provider_slots")
+    if slots is not None:
+        if not managed or len(managed) != len(slots):
+            raise ValueError("DEPLOYMENT_SLURM_PROVIDER_SLOT_COUNT_MISMATCH")
+        return {
+            actor: (nodes[slot[0]],
+                    [] if slot[1] < 0 else [nodes[slot[0]]["gpu_devices"][slot[1]]])
+            for actor, slot in zip(managed, slots)}
+    if not managed or len(managed) != len(nodes):
+        raise ValueError("DEPLOYMENT_SLURM_PROVIDER_NODE_COUNT_MISMATCH")
+    return {actor: (node, node.get("gpu_devices", [])) for actor, node in zip(managed, nodes)}
+
+
 def apply_slurm_placement(config, placement):
     """Place the prepared Providers on the allocation nodes.
 
@@ -1072,20 +1152,7 @@ def apply_slurm_placement(config, placement):
     if not external <= {actor["id"] for actor in providers}:
         raise ValueError("DEPLOYMENT_SLURM_EXTERNAL_PROVIDER_UNKNOWN")
     managed = [actor for actor in providers if actor["id"] not in external]
-    slots = placement.get("provider_slots")
-    if slots is not None:
-        if not managed or len(managed) != len(slots):
-            raise ValueError("DEPLOYMENT_SLURM_PROVIDER_SLOT_COUNT_MISMATCH")
-        provider_devices = {
-            actor["id"]: (nodes[slot[0]],
-                          [] if slot[1] < 0 else [nodes[slot[0]]["gpu_devices"][slot[1]]])
-            for actor, slot in zip(managed, slots)}
-    else:
-        if not managed or len(managed) != len(nodes):
-            raise ValueError("DEPLOYMENT_SLURM_PROVIDER_NODE_COUNT_MISMATCH")
-        provider_devices = {
-            actor["id"]: (node, node.get("gpu_devices", []))
-            for actor, node in zip(managed, nodes)}
+    provider_devices = slurm_provider_bindings(placement, [actor["id"] for actor in managed])
     for actor in config["actors"]:
         if actor["id"] in external or actor.get("external"):
             for field in ("node", "credential_home", "resources", "parameters", "file_keyring"):
@@ -1108,6 +1175,19 @@ def apply_slurm_placement(config, placement):
                                 if actor.get("node") == remote["id"]))]
 
 
+def apply_slurm_multi_node_projection(local_projection, placement):
+    """Bind an explicit workload and its unchanged resource limits to the allocation."""
+    if placement["model_input"] != {"mode": "source"} or "turns" in placement:
+        raise ValueError("DEPLOYMENT_SLURM_EXPLICIT_PROFILE_REQUIRES_REPO_SOURCE_AND_PROFILE_TURNS")
+    nodes = placement["nodes"]
+    bindings = slurm_provider_bindings(placement, list(local_projection["provider_devices"]))
+    return dict(local_projection,
+                provider_devices={actor: devices for actor, (_, devices) in bindings.items()},
+                provider_nodes=[node["id"] for node, _ in bindings.values()],
+                nodes=nodes, node_order=[node["id"] for node in nodes],
+                default_node=nodes[0]["id"], actor_nodes={})
+
+
 def apply_slurm_single_node_projection(local_projection, placement):
     """Rebind the local profile's Providers to the one Slurm allocation node.
 
@@ -1117,6 +1197,8 @@ def apply_slurm_single_node_projection(local_projection, placement):
     same Provider count and IDs as the placement, and the frozen turns stay
     exactly as the local profile validated them.
     """
+    if local_projection.get("placement_mode") == "dynamic":
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_REQUIRES_FIXED_PLACEMENT")
     node = placement["nodes"][0]
     rows = placement["providers"]
     if (len(local_projection["provider_nodes"]) != len(rows) or
@@ -1437,6 +1519,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             install_receipt, ndnsec, openssl, env, resources, interpreter, facilities, placement=None,
             explicit_inputs=None, image_tools=False, local_projection=None, *, provider_cpus=None,
             model_cache=None):
+    dynamic = local_projection is not None and local_projection.get("placement_mode") == "dynamic"
+    selection_providers = local_projection.get("provider_resources", {}) if local_projection else {}
     inputs = root / "inputs"
     inputs.mkdir(mode=0o700)
     credentials = root / "credentials"
@@ -1476,7 +1560,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         catalog, generation_options, explicit_roles = explicit_inputs
     graph_row, weight_row = recipe["files"]["canonicalGraph"], recipe["files"]["canonicalWeights"]
     splitter = catalog["splitter"]
-    base_role = splitter["roles"][0]
+    grouped_layouts = "layouts" in splitter
+    base_role = explicit_roles[0] if grouped_layouts else splitter["roles"][0]
     if profile.get("tensorProjection"):
         splitter["tensor_projection"] = profile["tensorProjection"]
     if "tensorRankWeights" in profile:
@@ -1494,8 +1579,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         tensor_parallel = splitter.get("tensor_degrees") == [2]
         roles = explicit_roles
         if local_projection is not None:
-            # One explicit local Profile owns per-role Provider placement; the
-            # role order comes from the committed catalog, not a Qwen layout.
+            # The committed catalog supplies roles; the local profile supplies
+            # the roster and any fixed mapping.
             tensor_parallel = False
             provider_nodes = local_projection["provider_nodes"]
             stage_providers = local_projection["stage_providers"]
@@ -1539,13 +1624,19 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         if (len(roles) != len(stage_providers) or
                 set(stage_providers) != set(range(len(provider_nodes)))):
             raise ValueError("DEPLOYMENT_PIPELINE_ROLE_MAP_INVALID")
-    # The native planner identifies the planning graph by its layout. Reject a
-    # catalog whose graph identity does not match the resolved layer layout here,
-    # before credentials, repositories or a cluster are created.
-    try:
-        validate_catalog_layout(catalog)
-    except LayoutError as error:
-        raise ValueError("DEPLOYMENT_CATALOG_LAYOUT_INVALID: " + str(error))
+    if splitter.get("kind") == "DEEPSEEK_V41":
+        # The native DeepSeek adapter verifies the ONNX source and derives the
+        # layout from that graph and its versioned facts.
+        canonical = catalog.get("source", {}).get("canonical_graph_digest")
+        if (not isinstance(canonical, str) or
+                canonical != catalog["model"].get("graph_digest") or
+                canonical != profile.get("canonicalGraphIdentity")):
+            raise ValueError("DEPLOYMENT_CATALOG_LAYOUT_INVALID: DeepSeek source graph identity")
+    elif not grouped_layouts:
+        try:
+            validate_catalog_layout(catalog)
+        except LayoutError as error:
+            raise ValueError("DEPLOYMENT_CATALOG_LAYOUT_INVALID: " + str(error)) from error
     provider_roles = {"provider-" + str(index): [] for index in range(len(provider_nodes))}
     for role, index in zip(roles, stage_providers):
         provider_roles["provider-" + str(index)].append(role)
@@ -1557,7 +1648,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     devices_by_provider = {"provider-" + str(index): provider_devices[index]
                            for index in range(len(provider_nodes))}
     names = ["controller", "authority", "requester", *provider_roles]
-    if placement is None:
+    uses_repo_source = placement is None or placement["model_input"]["mode"] == "source"
+    if uses_repo_source:
         names.insert(3, "repo")
     identities = {name: namespace + "/" + name for name in names}
     if local_projection is not None:
@@ -1632,6 +1724,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     content_key_id = "content-" + secrets.token_hex(16)
     recipients, offers, parameters = {}, {}, {}
     for actor, actor_roles in provider_roles.items():
+        selection_provisioned = actor in selection_providers
+        protected_model = (catalog["model"]["model_name"] if selection_provisioned
+                           else profile["model"]["name"])
         recipient = ed25519_key(openssl, homes[actor] / "recipient",
                                 inputs / (actor + "-recipient-public.pem"), env, root)
         offer = ed25519_key(openssl, homes[actor] / "offer",
@@ -1645,9 +1740,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         write_json(public / "trust-root-registry-v1.json", {
             "schemaVersion": 1, "status": "CONFIGURED", "artifactPolicyAuthority": {
                 "publicKeyAlgorithm": "ed25519", "signatureAlgorithm": "ed25519",
-                # This profile's nested /Model/... name is the protected-grant
-                # identity; the adapter family "qwen" is a different field.
-                "grantSchema": "ndnsf-di-key-grant-v1", "acceptedModelFamilies": [profile["model"]["name"]],
+                # Selection-provisioned grants carry the canonical catalog name.
+                "grantSchema": "ndnsf-di-key-grant-v1", "acceptedModelFamilies": [protected_model],
                 "protectionEpochs": ["epoch-1"], "publicKeyPath": "public/authority-public.pem",
                 "publicKeySha256": "sha256:" + file_digest(hint),
                 "authorityId": identities["authority"], "keyId": content_key_id}})
@@ -1656,6 +1750,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         if local_projection is not None:
             # The local projection binds each Provider to its own node device;
             # the Ops device-mutual-exclusion check still owns admission.
+            # The launcher gives each boot a fresh statistics path.
             parameters[actor] = {
                 "grant-authority-public-key": str(hint), "recipient-key-map": str(key_map),
                 "selection-offer-key-file": str(offer[0]),
@@ -1666,12 +1761,14 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                 "permission-wait-ms": profile["budgets"]["permissionWaitMs"],
                 "assembly-timeout-ms": profile["budgets"]["requestTimeoutMs"],
                 "repo-fetch-timeout-ms": profile["budgets"]["requestTimeoutMs"],
-                "conversation-retention-ms": profile["budgets"]["conversationRetentionMs"],
-                # No statistics path: `cluster` sets it under this boot's
-                # evidence directory. Writing it here pinned every run to one
-                # shared file, so a later run's rows accumulated on top of an
-                # earlier one and the oracle read a mixture.
-                "roles": ",".join(actor_roles)}
+                "conversation-retention-ms": profile["budgets"]["conversationRetentionMs"]}
+            if selection_provisioned:
+                parameters[actor]["selection-provisioned"] = True
+                parameters[actor].update(
+                    (key, value) for key, value in selection_providers[actor].items()
+                    if key != "cpus")
+            else:
+                parameters[actor]["roles"] = ",".join(actor_roles)
             # A qualification local profile declares the bounded capture the
             # independent tensor oracle reads; the deployment config owner still
             # validates every value above.
@@ -1737,7 +1834,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         platform = dict(kind="minindn", topology=str(topology),
                         topology_sha256="sha256:" + file_digest(topology))
     policy = inputs / "controller-policy.info"
-    policy.write_text(policy_text(identities, network, provider_roles))
+    policy.write_text(policy_text(
+        identities, network, provider_roles, selection_providers=selection_providers))
     model = profile["model"]
     service = dict(model=model["name"], modelFamily=model["family"], modelFormat="onnx",
                    modelRepository=model["repository"], modelRevision=model["revision"],
@@ -1855,17 +1953,24 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         adapter_composition_digest=profile["requestIdentities"]["adapterComposition"],
         input_layout_digest=profile["requestIdentities"]["inputLayout"], security_policy_digest=security_digest,
         tokenizer_digest="sha256:" + recipe["files"]["tokenizer"]["sha256"])
+    if selection_providers:
+        publication["tokenizer_digest"] = request["tokenizer_digest"]
+        request["tokenizer_file"] = str(assets["tokenizer"])
     if local_projection is not None:
         # One Runtime/PreparedModel, two sequential independent requests.
         request["independent_requests"] = True
+        request.update(local_projection["placement_options"])
     actors = []
     for actor, identity in identities.items():
         kind = "provider" if actor in provider_roles else "artifact-authority" if actor == "authority" else actor
         local_devices = (local_projection["provider_devices"].get(actor, [])
                          if local_projection is not None else devices_by_provider.get(actor, []))
         cpus = len(provider_roles.get(actor, ())) or 1
-        if kind == "provider" and provider_cpus is not None:
-            cpus = provider_cpus
+        if kind == "provider":
+            if actor in selection_providers:
+                cpus = selection_providers[actor]["cpus"]
+            elif provider_cpus is not None:
+                cpus = provider_cpus
         actors.append(dict(id=actor, kind=kind, identity=identity, node=actor_nodes[actor],
             credential_home=str(homes[actor]), external=False,
             resources=dict(cpus=cpus,
@@ -1883,6 +1988,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         model_content_digest=catalog["model"]["content_digest"],
         canonical_source_digest="sha256:" + graph_row["sha256"],
         artifact_profile_digest=catalog["recipe"]["artifact_profile_digest"])
+    if selection_providers:
+        publication_source["tokenizer_digest"] = request["tokenizer_digest"]
     if pins_initializer:
         publication_source["initializer_object_digest"] = "sha256:" + weight_row["sha256"]
     authority = dict(authority_private_key_file=str(authority_key[0]),
@@ -1894,7 +2001,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         keyLocatorPrefix=offer_signers[actor]["keyName"],
         certificateName=offer_signers[actor]["certificateName"])
         for actor in provider_roles]
-    if placement is not None:
+    if not uses_repo_source:
         model_input = placement["model_input"]
     elif model_cache is not None:
         model_input = dict(model_cache)
@@ -1927,7 +2034,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                          else "qwen-cpu-continuous-generation", state_root=str(root / "journal"),
                 quota_bytes=profile["budgets"]["journalBytes"], keys=[dict(id="active", file=str(journal_key))]),
             turn=dict(mode="FULL_CONTEXT", retention_duration_ms=profile["budgets"]["conversationRetentionMs"]))
-    if layout is not None or wired or explicit_inputs is not None:
+    if not dynamic and (layout is not None or wired or explicit_inputs is not None):
         requester["fixed_placement"] = {"role_providers": {
             role: identities[actor] for actor, actor_roles in provider_roles.items() for role in actor_roles}}
     deployment_id = profile["id"] + "-" + secrets.token_hex(4)
@@ -2033,7 +2140,7 @@ def main(argv=None):
     profiles.add_argument("--profile-file", type=Path,
                           help="committed inputs for an explicit two-provider Slurm deployment")
     profiles.add_argument("--local-profile-file", type=Path,
-                          help="verified inputs for a local deployment or a single-node Slurm deployment")
+                          help="verified workload inputs for a local or Slurm deployment")
     parser.add_argument("--provider-signing", choices=("rsa", "ecdsa"), default=None,
                         help="Data/Interest signing scheme for Providers and the Requester "
                              "(default ecdsa; falls back to RSA when no ECDSA certificate can be created)")
@@ -2079,8 +2186,9 @@ def main(argv=None):
             raise ValueError("DEPLOYMENT_PROFILE_FILE_REQUIRES_SLURM_PLACEMENT")
         if args.profile_file is not None and single_node:
             raise ValueError("DEPLOYMENT_PROFILE_FILE_REQUIRES_TWO_NODE_SLURM_PLACEMENT")
-        if args.local_profile_file is not None and placement is not None and not single_node:
-            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_REQUIRES_SINGLE_NODE_SLURM_PLACEMENT")
+        if placement is not None and placement["model_input"]["mode"] == "source":
+            if args.local_profile_file is None or args.model_cache_dir is not None:
+                raise ValueError("DEPLOYMENT_SLURM_REPO_SOURCE_REQUIRES_EXPLICIT_PROFILE")
         if single_node and args.local_profile_file is None:
             raise ValueError("DEPLOYMENT_SINGLE_NODE_SLURM_PLACEMENT_REQUIRES_LOCAL_PROFILE")
         if args.benchmark_turns is not None and (args.profile is None or placement is not None):
@@ -2146,6 +2254,8 @@ def main(argv=None):
              local_projection) = load_local_profile(args.local_profile_file)
             if single_node:
                 local_projection = apply_slurm_single_node_projection(local_projection, placement)
+            elif placement is not None:
+                local_projection = apply_slurm_multi_node_projection(local_projection, placement)
             layout = None
             explicit_inputs = (catalog, generation_options, roles)
         elif args.profile in WIRED_VARIANTS:
@@ -2168,10 +2278,10 @@ def main(argv=None):
             raise ValueError("DEPLOYMENT_MULTIPART_REQUIRES_PUBLISH_STORED_PREPARATION")
         assets = validate_manifest(args.asset_manifest, recipe)
         model_cache = None
-        if args.model_cache_dir is not None:
-            cache_root = args.model_cache_dir
-            if not cache_root.is_absolute() or not cache_root.is_dir():
-                raise ValueError("DEPLOYMENT_MODEL_CACHE_DIR_INVALID")
+        cache_root = args.model_cache_dir
+        if cache_root is not None and (not cache_root.is_absolute() or not cache_root.is_dir()):
+            raise ValueError("DEPLOYMENT_MODEL_CACHE_DIR_INVALID")
+        if cache_root is not None and not args.plan:
             # The native preparer owns the cache layout: one sealed package in,
             # one reusable source-cache entry out. It validates the recipe
             # identity and every object digest before an atomic publish.
@@ -2272,6 +2382,16 @@ def main(argv=None):
                 provider_signing=args.provider_signing,
                 namespace=args.namespace, asset_manifest=str(args.asset_manifest),
                 steps=steps, actors_launched=False)
+            if local_projection is not None and local_projection["placement_mode"] == "dynamic":
+                plan.update(local_projection["placement_options"])
+                plan["providers"] = [
+                    dict(id=actor, node=node, gpu_devices=local_projection["provider_devices"][actor],
+                         resources=local_projection["provider_resources"][actor])
+                    for actor, node in zip(local_projection["provider_devices"],
+                                           local_projection["provider_nodes"])]
+            if cache_root is not None:
+                steps.insert(0, "native model source cache preparation")
+                plan["model_cache_dir"] = str(cache_root)
             if args.provider_cpus is not None:
                 plan["provider_cpus"] = args.provider_cpus
             if args.tensor_rank_weights is not None:
@@ -2281,6 +2401,9 @@ def main(argv=None):
             if slurm_projection is not None:
                 steps.insert(0, "read-only Slurm GPU candidate precheck")
                 plan["slurm_projection"] = slurm_projection
+            elif placement is not None and local_projection is not None:
+                plan.update(platform="slurm-apptainer", model_input="source",
+                            nodes=local_projection["node_order"])
             print(json.dumps(plan))
             return 0
         if placement is not None and "cache_root" in placement["model_input"]:

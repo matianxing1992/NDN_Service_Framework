@@ -43,6 +43,7 @@ bool samePreparedAssemblyMetadata(const NativeSelectionRoleV3& prepared,
   return prepared.role == proposed.role && prepared.rank == proposed.rank &&
     prepared.layerBegin == proposed.layerBegin && prepared.layerEnd == proposed.layerEnd &&
     prepared.requiredDeviceMemoryMb == proposed.requiredDeviceMemoryMb &&
+    prepared.nicBytesPerSecond == proposed.nicBytesPerSecond &&
     prepared.artifactDigest == proposed.artifactDigest &&
     prepared.recipeDigest == proposed.recipeDigest && prepared.roleKind == proposed.roleKind &&
     prepared.tensorParallelDegree == proposed.tensorParallelDegree &&
@@ -93,6 +94,68 @@ bool digest(const std::string& value)
 }
 std::optional<std::uint64_t> jsonUnsigned(const NativeJson& value);
 std::optional<double> jsonNonnegativeNumber(const NativeJson& value);
+
+struct ProviderResourceUsage
+{
+  std::uint64_t hostBytes = 0;
+  std::uint64_t stagingBytes = 0;
+  std::uint64_t cpuMillicores = 0;
+  std::uint64_t nicBytesPerSecond = 0;
+
+  bool
+  fitsNic(const NativeSelectionRoleV3& role, const NativeJson* offer) const
+  {
+    if (role.nicBytesPerSecond == 0)
+      return true;
+    const NativeJson::json_pointer capPath("/values/resources/limits/nic_bytes_per_second");
+    const NativeJson::json_pointer nicPath("/values/resources/network_interface");
+    if (offer == nullptr || !offer->contains(capPath) || !offer->contains(nicPath))
+      return false;
+    const auto& nic = offer->at(nicPath);
+    const auto limit = jsonUnsigned(offer->at(capPath));
+    if (!limit || !nic.is_object() || !nic.contains("link_bytes_per_second"))
+      return false;
+    const auto speed = jsonUnsigned(nic.at("link_bytes_per_second"));
+    const auto capacity = std::min(*limit, speed.value_or(*limit));
+    return nicBytesPerSecond <= capacity && role.nicBytesPerSecond <= capacity - nicBytesPerSecond;
+  }
+
+  bool
+  fits(const NativeSelectionRoleV3& role, std::string_view backend, const NativeJson* offer) const
+  {
+    const auto unlimited = std::numeric_limits<std::uint64_t>::max();
+    const auto hostLimit = offer
+      ? detail::advertisedHostMemoryBytes(*offer).value_or(unlimited) : unlimited;
+    const auto stagingLimit = offer
+      ? detail::advertisedDiskBytes(*offer).value_or(unlimited) : unlimited;
+    const auto cpuLimit = offer
+      ? detail::advertisedCpuMillicores(*offer).value_or(unlimited) : unlimited;
+    const auto host = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
+                                                   backend, role.requiredDeviceMemoryMb);
+    return fitsNic(role, offer) &&
+           host && hostBytes <= hostLimit && *host <= hostLimit - hostBytes &&
+           stagingBytes <= stagingLimit && role.maxAssembledBytes <= stagingLimit - stagingBytes &&
+           cpuMillicores <= cpuLimit && detail::roleCpuMillicores(backend) <= cpuLimit - cpuMillicores;
+  }
+
+  void
+  add(const NativeSelectionRoleV3& role, std::string_view backend)
+  {
+    hostBytes += detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
+                                              backend, role.requiredDeviceMemoryMb).value();
+    stagingBytes += role.maxAssembledBytes;
+    cpuMillicores += detail::roleCpuMillicores(backend);
+    nicBytesPerSecond += role.nicBytesPerSecond;
+  }
+};
+
+ProviderResourceUsage
+providerResourceUsage(const std::map<std::string, ProviderResourceUsage>& usage, const std::string& provider)
+{
+  const auto found = usage.find(provider);
+  return found == usage.end() ? ProviderResourceUsage{} : found->second;
+}
+
 std::vector<std::string> residentDeviceSet(const std::string& device)
 {
   return device == "cpu" ? std::vector<std::string>{}
@@ -340,7 +403,7 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
       const bool offersCpuVariant = offersVariant("onnxruntime-cpu");
       const bool offersCudaVariant = offersVariant("onnxruntime-cuda");
       const bool offersExactBackend = contains(offer.backends, role.backend);
-      if (!contains(offer.acceptedRoles, role.role) ||
+      if (!nativeProviderAcceptsRole(offer.acceptedRoles, offer.capabilities, role.role) ||
           (!offersExactBackend && !offersCpuVariant && !offersCudaVariant)) return choices;
       auto devices = offer.devices;
       const bool cpu = cpuBackend(role.backend) || offersCpuVariant;
@@ -363,20 +426,6 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
               r == offer.resources.end() || r->totalMemoryMb < role.requiredDeviceMemoryMb ||
               r->freeMemoryMb < chargedDeviceMemoryMb(
                 role, offer, device, backend, nowMs, pinned)) continue;
-        }
-        // Spec 236 D2: a known host budget that cannot hold this role's
-        // resident source and assembled bytes is a hard rejection. An unknown
-        // budget keeps the legacy compatibility path.
-        if (v4FallbackOffer != nullptr &&
-            !detail::hostMemoryFits(
-              detail::advertisedHostMemoryBytes(*v4FallbackOffer),
-              detail::roleHostMemoryBytes(role.maxSourceBytes,
-                                          role.maxAssembledBytes))) continue;
-        // The assembled artifact must also fit the declared disk cap, using the
-        // same "known insufficiency rejects, unknown stays compatible" rule.
-        if (v4FallbackOffer != nullptr && role.maxAssembledBytes != 0) {
-          const auto disk = detail::advertisedDiskBytes(*v4FallbackOffer);
-          if (disk && role.maxAssembledBytes > *disk) continue;
         }
         const auto reuse = v4FallbackOffer == nullptr ?
           reuseCost(role, offer, device, backend, nowMs, control) :
@@ -611,8 +660,7 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
   std::map<std::pair<std::string, std::string>, std::uint64_t> reservedMemory;
   // Spec 236 D2: roles that share one Provider must fit its advertised host
   // budget together, not one at a time. Unknown budgets stay compatible.
-  std::map<std::string, std::uint64_t> admittedHostBytes;
-  std::map<std::string, std::uint64_t> admittedDiskBytes;
+  std::map<std::string, ProviderResourceUsage> resourceUsageByProvider;
   for (auto role : ordered) {
     if (control) control->requireActive();
     const auto key = ranks.at(role.role).size() == 1 ? role.role : role.role + "#" + std::to_string(role.rank);
@@ -655,34 +703,13 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
           }))
         continue;
       const auto v4Offer = v4OfferByProvider.find(offer.provider);
-      const auto advertisedHost = v4Offer == v4OfferByProvider.end()
-        ? std::optional<std::uint64_t>{}
-        : detail::advertisedHostMemoryBytes(*v4Offer->second);
-      const auto roleHost = detail::roleHostMemoryBytes(role.maxSourceBytes,
-                                                       role.maxAssembledBytes);
-      const auto advertisedDisk = v4Offer == v4OfferByProvider.end()
-        ? std::optional<std::uint64_t>{}
-        : detail::advertisedDiskBytes(*v4Offer->second);
-      if (advertisedDisk && role.maxAssembledBytes != 0) {
-        const auto alreadyDisk = admittedDiskBytes.find(offer.provider);
-        const auto usedDisk = alreadyDisk == admittedDiskBytes.end() ? 0 : alreadyDisk->second;
-        if (usedDisk > std::numeric_limits<std::uint64_t>::max() - role.maxAssembledBytes ||
-            usedDisk + role.maxAssembledBytes > *advertisedDisk)
-          continue;
-      }
-      if (advertisedHost && roleHost) {
-        const auto already = admittedHostBytes.find(offer.provider);
-        const auto used = already == admittedHostBytes.end() ? 0 : already->second;
-        if (used > std::numeric_limits<std::uint64_t>::max() - *roleHost ||
-            used + *roleHost > *advertisedHost)
-          continue;
-      }
+      const auto* facts = v4Offer == v4OfferByProvider.end() ? nullptr : v4Offer->second;
+      const auto usage = providerResourceUsage(resourceUsageByProvider, offer.provider);
       const auto eligible = feasibleChoices(role, offer, context.requiredExecutionCapabilities,
-        nowMs, control,
-        v4Offer == v4OfferByProvider.end() ? nullptr : v4Offer->second);
+        nowMs, control, facts);
       for (const auto& choice : eligible) {
         if (control) control->requireActive();
-        if (!fitsReservation(choice)) continue;
+        if (!usage.fits(role, std::get<10>(choice), facts) || !fitsReservation(choice)) continue;
         const auto device = std::get<9>(choice);
         if (device != "cpu" && usedDevices.count(std::make_pair(offer.provider, device))) continue;
         choices.push_back(choice);
@@ -704,10 +731,7 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
     if (!result.providerByRole.emplace(key, provider).second)
       throw std::invalid_argument("ambiguous V3 role assignment key");
     used.insert(provider);
-    if (const auto charged = detail::roleHostMemoryBytes(role.maxSourceBytes,
-                                                        role.maxAssembledBytes))
-      admittedHostBytes[provider] += *charged;
-    admittedDiskBytes[provider] += role.maxAssembledBytes;
+    resourceUsageByProvider[provider].add(role, std::get<10>(choice));
     role.selectedRole = key;
     role.backend = std::get<10>(choice);
     role.deviceSet = device == "cpu" ? std::vector<std::string>{} : std::vector<std::string>{device};
@@ -785,6 +809,9 @@ void validateRolePlacementReferences(
   std::set<std::pair<std::string, std::string>> usedDevices;
   std::map<std::pair<std::string, std::string>, std::uint64_t> reservedMemory;
   std::map<std::string, std::string> offerDigests;
+  std::map<std::string, ProviderResourceUsage> nicUsage;
+  const auto& snapshot = proposal.context.placementObservationSnapshot;
+  const auto providerFacts = snapshot.find("provider_offers");
   for (const auto* rolePointer : chosenRoles) {
     const auto& role = *rolePointer;
     // Custom numeric facets retain the legacy assembly conversion checks.
@@ -801,6 +828,20 @@ void validateRolePlacementReferences(
       return o.observation().provider == assignment->second;
     });
     if (admitted == offers.end()) throw std::invalid_argument("V3 proposal Provider was not admitted");
+    if ((**original).nicBytesPerSecond != 0) {
+      const NativeJson* facts = nullptr;
+      if (providerFacts != snapshot.end() && providerFacts->is_array()) {
+        const auto found = std::find_if(providerFacts->begin(), providerFacts->end(),
+          [&](const auto& row) {
+            return row.is_object() && row.value("provider", std::string{}) == assignment->second;
+          });
+        if (found != providerFacts->end()) facts = &*found;
+      }
+      auto& usage = nicUsage[assignment->second];
+      if (!usage.fitsNic(**original, facts))
+        throw std::invalid_argument("placement exceeds Provider NIC capacity or lacks its offer");
+      usage.nicBytesPerSecond += (**original).nicBytesPerSecond;
+    }
     const auto choices = feasibleChoices(**original, admitted->observation(),
       proposal.context.requiredExecutionCapabilities, nowMs, nullptr, nullptr, &proposal.context);
     const auto device = role.deviceSet.empty() ? "cpu" : role.deviceSet.front();
@@ -855,6 +896,12 @@ void validateRolePlacementReferences(
         !decision.at("selected_assignments").is_array())
       throw std::invalid_argument("V4 placement decision is incomplete");
     const auto& decisionSnapshot = decision.at("snapshot_digest");
+    if ((!proposal.context.placementCandidateDigest.empty() ||
+         decision.contains("candidate_digest")) &&
+        (!decision.contains("candidate_digest") ||
+         decision.at("candidate_digest") != proposal.context.placementCandidateDigest ||
+         !digest(proposal.context.placementCandidateDigest)))
+      throw std::invalid_argument("V4 decision is not bound to the placement candidate");
     if (proposal.context.placementObservationSnapshotDigest.empty()) {
       if (!decisionSnapshot.is_null() ||
           decision.at("status").get<std::string>() != "BASELINE_FALLBACK")
@@ -1176,6 +1223,7 @@ struct V4BeamState
   V4Assignment assignments;
   std::set<std::string> usedProviders;
   std::set<std::pair<std::string, std::string>> usedDevices;
+  std::map<std::string, ProviderResourceUsage> resourceUsageByProvider;
 };
 
 struct V4RoleEdge
@@ -1467,6 +1515,9 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
   const NativeJson* v4FallbackProviderOffers = nullptr;
   const auto baseline = [&](const std::string& reason, std::size_t examined,
                             const NativeJson& chirps) {
+    if (control && !control->allowPlacementBudgetFallback &&
+        (reason == "POLICY_BUDGET_EXHAUSTED" || reason == "MAX_ASSIGNMENT_STATES"))
+      throw NativeNoFeasiblePlacement(reason);
     NativePreSplitFirstPlacement fallback;
     auto result = control && reason != "POLICY_BUDGET_EXHAUSTED" ?
       fallback.proposeRolesImpl(context, ackClosedDigest, roles, offers, nowMs,
@@ -1491,6 +1542,8 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
       m_beamWidth, m_maxAssignmentStates, examined,
       assignmentRows(state, result.roles, keyByLogicalRole, nullptr), nullptr, chirps,
       m_scoreMode);
+    if (!context.placementCandidateDigest.empty())
+      (*result.placementDecisionV4)["candidate_digest"] = context.placementCandidateDigest;
     return result;
   };
 
@@ -1588,12 +1641,18 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
   if (snapshot.contains("prepared_role_graph") &&
       snapshot.at("prepared_role_graph").is_array()) {
     for (const auto& candidate : snapshot.at("prepared_role_graph")) {
+      if (!context.placementCandidateDigest.empty() &&
+          (!candidate.is_object() ||
+           candidate.value("candidate_digest", std::string{}) != context.placementCandidateDigest ||
+           candidate.value("graph_digest", std::string{}) != context.graphDigest))
+        continue;
       if (candidate.is_object() && candidate.contains("roles") &&
           candidate.at("roles").is_array() && candidate.at("roles").size() == roles.size() &&
           std::equal(roles.begin(), roles.end(), candidate.at("roles").begin(),
             [](const auto& role, const auto& value) { return nativeAssemblyJsonMatches(role, value); })) {
+        if (candidateGraph)
+          return baseline("PREPARED_ROLE_GRAPH_AMBIGUOUS", 0, chirps);
         candidateGraph = &candidate;
-        break;
       }
     }
   }
@@ -1683,11 +1742,20 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
   }
 
   std::map<std::string, const NativeJson*> offerV4ByProvider;
+  std::map<std::string, double> nicLimitMbpsByProvider;
   if (!snapshot.contains("provider_offers") || !snapshot.at("provider_offers").is_array())
     return baseline("PROVIDER_OFFERS_MISSING", 0, chirps);
+  const NativeJson::json_pointer nicLimitPath("/values/resources/limits/nic_bytes_per_second");
   for (const auto& offer : snapshot.at("provider_offers")) {
-    if (offer.is_object() && offer.contains("provider") && offer.at("provider").is_string())
-      offerV4ByProvider.emplace(offer.at("provider").get<std::string>(), &offer);
+    if (!offer.is_object() || !offer.contains("provider") || !offer.at("provider").is_string())
+      continue;
+    const auto provider = offer.at("provider").get<std::string>();
+    const bool inserted = offerV4ByProvider.emplace(provider, &offer).second;
+    if (inserted && offer.contains(nicLimitPath)) {
+      const auto capacity = jsonUnsigned(offer.at(nicLimitPath));
+      if (capacity && *capacity != 0)
+        nicLimitMbpsByProvider.emplace(provider, static_cast<double>(*capacity) / 125000.0);
+    }
   }
   if (offerV4ByProvider.size() != offers.size())
     return baseline("PROVIDER_ROSTER_MISMATCH", 0, chirps);
@@ -1816,8 +1884,17 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
               makeUnscoreable(result, "TRANSFER_RATE_UNKNOWN");
               continue;
             }
+            // Apply each endpoint's configured ceiling to the cost estimate.
+            // Only an admitted directed sample supplies path goodput.
+            double rateMbps = measuredRate->mbps;
+            for (const auto* peer : {&src, &dst}) {
+              const auto limit = nicLimitMbpsByProvider.find(*peer);
+              if (limit != nicLimitMbpsByProvider.end()) {
+                rateMbps = std::min(rateMbps, limit->second);
+              }
+            }
             const long double transfer = static_cast<long double>(edge.bytes) * 8.0L /
-              (static_cast<long double>(measuredRate->mbps) * 1000000.0L) * 1000.0L;
+              (static_cast<long double>(rateMbps) * 1000000.0L) * 1000.0L;
             if (!std::isfinite(static_cast<double>(transfer)) || transfer < 0.0L ||
                 transfer > std::numeric_limits<double>::max()) {
               makeUnscoreable(result, "TRANSFER_COST_OVERFLOW");
@@ -1828,6 +1905,8 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
               transferMs = std::max(transferMs, measuredRtt->milliseconds);
             edgeCost["rate_method"] = measuredRate->method;
             edgeCost["goodput_mbps"] = measuredRate->mbps;
+            if (rateMbps < measuredRate->mbps)
+              edgeCost["estimated_transfer_rate_mbps"] = rateMbps;
             edgeCost["sample_digest"] = measuredRate->sampleDigest;
             edgeCost["round_trip_ms"] = measuredRtt
               ? NativeJson(measuredRtt->milliseconds) : NativeJson(nullptr);
@@ -1916,9 +1995,12 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
               return match == state.assignments.end() ? std::string{} : match->second.provider;
             }))
           continue;
+        const auto* facts = v4FallbackProviderOffers ? offerV4ByProvider.at(offer.provider) : nullptr;
+        const auto usage = providerResourceUsage(state.resourceUsageByProvider, offer.provider);
         const auto feasible = feasibleChoices(role, offer,
           context.requiredExecutionCapabilities, nowMs, nullptr);
         for (const auto& choice : feasible) {
+          if (!usage.fits(role, std::get<10>(choice), facts)) continue;
           const auto& device = std::get<9>(choice);
           if (device != "cpu" && state.usedDevices.count(
                 std::make_pair(offer.provider, device)) != 0)
@@ -1949,6 +2031,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         child.assignments.emplace(roleKey,
           V4RoleChoice{choice, provider, device, backend});
         child.usedProviders.insert(provider);
+        child.resourceUsageByProvider[provider].add(role, backend);
         if (device != "cpu") child.usedDevices.insert({provider, device});
         next.push_back(std::move(child));
       }
@@ -1963,18 +2046,18 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
 
   std::optional<V4BeamState> bestState;
   std::optional<V4AssignmentEvaluation> bestEvaluation;
-  std::optional<V4BeamState> bestProbeState;
-  std::optional<V4AssignmentEvaluation> bestProbeEvaluation;
+  using DirectedEdge = std::pair<std::string, std::string>;
+  std::map<DirectedEdge, double> optimisticScoreByMissingEdge;
+  const bool mayProbe = !context.placementProbeRoundCompleted && !context.allowedGoodputEdges.empty();
   std::string firstUnscoreableReason;
   for (const auto& state : beam) {
     requireV4SearchActive(control);
     const auto current = evaluate(state, true);
-    if (!current.missingGoodputEdges.empty() &&
-        (!bestProbeEvaluation || current.scoreMs < bestProbeEvaluation->scoreMs ||
-         (current.scoreMs == bestProbeEvaluation->scoreMs &&
-          stateLexical(state) < stateLexical(*bestProbeState)))) {
-      bestProbeState = state;
-      bestProbeEvaluation = current;
+    if (mayProbe) {
+      for (const auto& edge : current.missingGoodputEdges) {
+        auto best = optimisticScoreByMissingEdge.try_emplace(edge, current.scoreMs).first;
+        best->second = std::min(best->second, current.scoreMs);
+      }
     }
     if (!current.scoreable) {
       if (firstUnscoreableReason.empty()) firstUnscoreableReason = current.reason;
@@ -1992,16 +2075,12 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     }
   }
 
-  // Probe only directed links in the best optimistic assignment that could
-  // beat the currently scoreable assignment. The destination Provider is the
-  // observer, so the requester contacts only Providers involved in this
-  // candidate rather than asking every Provider to scan its roster.
-  if (!context.placementProbeRoundCompleted && bestProbeState &&
-      bestProbeEvaluation &&
-      (!bestEvaluation || bestProbeEvaluation->scoreMs < bestEvaluation->scoreMs) &&
-      !context.allowedGoodputEdges.empty()) {
-    std::set<std::pair<std::string, std::string>> allowedGoodputEdges;
-    std::set<std::pair<std::string, std::string>> allowedRttPairs;
+  // Measure competitive feasible assignments in one bounded round. An
+  // optimistic score treats missing transfer time as zero. Probing only the
+  // first such assignment would leave its alternatives unscorable.
+  if (!optimisticScoreByMissingEdge.empty()) {
+    std::set<DirectedEdge> allowedGoodputEdges;
+    std::set<DirectedEdge> allowedRttPairs;
     for (const auto& edge : context.allowedGoodputEdges) {
       if (edge.is_object() && edge.contains("src_provider") &&
           edge.at("src_provider").is_string() && edge.contains("dst_provider") &&
@@ -2018,32 +2097,39 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
                                 pair.at("dst_provider").get<std::string>());
       }
     }
-    std::map<std::string, std::set<std::pair<std::string, std::string>>> edgesByObserver;
-    for (const auto& edge : bestProbeEvaluation->missingGoodputEdges) {
-      if (allowedGoodputEdges.count(edge) != 0)
-        edgesByObserver[edge.second].insert(edge);
+    std::vector<std::pair<double, DirectedEdge>> orderedEdges;
+    for (const auto& [edge, score] : optimisticScoreByMissingEdge) {
+      if ((!bestEvaluation || score < bestEvaluation->scoreMs) && allowedGoodputEdges.count(edge))
+        orderedEdges.emplace_back(score, edge);
     }
+    std::sort(orderedEdges.begin(), orderedEdges.end());
 
-    NativePlacementProbeIntentV1 intent;
+    std::map<std::string, NativePlacementProbeObserverV1> observers;
     std::size_t totalEdges = 0;
-    for (const auto& observer : edgesByObserver) {
-      if (intent.observers.size() >= 16 || totalEdges >= 16) break;
-      NativePlacementProbeObserverV1 request;
-      request.observerProvider = observer.first;
-      for (const auto& edge : observer.second) {
-        if (totalEdges >= 16) break;
-        request.goodputEdges.push_back({edge.first, edge.second});
+    for (const auto& [score, edge] : orderedEdges) {
+      if (totalEdges >= 16) break;
+      requireV4SearchActive(control);
+      auto& request = observers[edge.second];
+      request.observerProvider = edge.second;
+      request.goodputEdges.push_back({edge.first, edge.second});
+      ++totalEdges;
+      const auto reverseRtt = std::make_pair(edge.second, edge.first);
+      if (totalEdges < 16 && allowedRttPairs.count(reverseRtt)) {
+        request.rttPairs.push_back({reverseRtt.first, reverseRtt.second});
         ++totalEdges;
-        const auto reverseRtt = std::make_pair(edge.second, edge.first);
-        if (totalEdges < 16 && allowedRttPairs.count(reverseRtt) != 0) {
-          request.rttPairs.push_back({reverseRtt.first, reverseRtt.second});
-          ++totalEdges;
-        }
       }
-      if (!request.goodputEdges.empty() || !request.rttPairs.empty())
-        intent.observers.push_back(std::move(request));
     }
-    if (!intent.observers.empty()) {
+    if (!observers.empty()) {
+      NativePlacementProbeIntentV1 intent;
+      const auto byDirection = [] (const auto& left, const auto& right) {
+        return std::tie(left.sourceProvider, left.destinationProvider) <
+               std::tie(right.sourceProvider, right.destinationProvider);
+      };
+      for (auto& [_, observer] : observers) {
+        std::sort(observer.goodputEdges.begin(), observer.goodputEdges.end(), byDirection);
+        std::sort(observer.rttPairs.begin(), observer.rttPairs.end(), byDirection);
+        intent.observers.push_back(std::move(observer));
+      }
       NativeRolePlacementProposalV3 deferred{
         context, ackClosedDigest, policy, {}, {}, {}, std::nullopt, std::nullopt};
       deferred.placementProbeIntent = std::move(intent);
@@ -2082,6 +2168,8 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     m_maxAssignmentStates, statesExamined,
     assignmentRows(*bestState, roleOrder, keyByLogicalRole, &*bestEvaluation),
     &*bestEvaluation, chirps, m_scoreMode);
+  if (!context.placementCandidateDigest.empty())
+    (*result.placementDecisionV4)["candidate_digest"] = context.placementCandidateDigest;
   requireV4SearchActive(control);
   return result;
   }

@@ -549,6 +549,8 @@ class PreSplitFirstStrategy(PreassembledPartitionV2Strategy):
             for item in roles
         }
         for role in sorted(roles, key=lambda item: (item.role, item.rank)):
+            if role.nic_bytes_per_second:
+                raise ValueError("NIC reservations require native V4 placement")
             ranked = []
             for view in providers:
                 if view.provider in used_providers:

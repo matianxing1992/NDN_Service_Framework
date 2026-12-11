@@ -102,6 +102,7 @@ struct NativePlannedRequest
   NativeSealedPlan sealed;
   ndn_service_framework::CollaborationPlan corePlan;
   std::string terminalProvider;
+  std::map<std::string, std::string> executionLeaseBootByProvider;
   std::optional<NativeGrantLease> grantLease;
   /** Set on the first pass to suspend planning before artifact publication. */
   std::optional<NativePlacementProbeIntentV1> placementProbeIntent;
@@ -199,17 +200,9 @@ struct NativeCandidateCostObservation
   bool complete = false;
 };
 
-/** Whether the comparison already proved this candidate more expensive.
- *
- * Only candidates enumerated before the winner are blocked: a later candidate
- * stays reachable so a winner that fails its own full validation still falls
- * back in enumeration order. */
-bool nativeCandidateBlockedByWinner(const std::optional<std::size_t>& winner,
-                                    std::size_t candidateIndex);
-
 /** Comparable cost of one candidate, read from its recorded placement decision.
  *
- * Only a DETERMINED decision with a numeric `score_ms` is comparable; anything
+ * Only a SCORED decision with a numeric `score_ms` is comparable; anything
  * else stays unknown so the caller never treats a missing estimate as free. */
 NativeCandidateCostObservation
 nativeCandidateCostFromDecision(const NativeJson& decision);
@@ -233,7 +226,8 @@ NativePlacementObservationSnapshotV4 buildNativePlacementObservationSnapshotV4(
   std::size_t maxCandidates,
   std::uint64_t nowMs,
   const NativeGraphSnapshot* modelGraph = nullptr,
-  const NativeJson* requestTransferProfile = nullptr);
+  const NativeJson* requestTransferProfile = nullptr,
+  const NativeEncodedRequest* initialRequest = nullptr);
 
 /** Select the optional V4 observation profile atomically from one complete
  * authenticated ACK roster. Any missing, duplicate, stale, or invalid offer
@@ -285,7 +279,8 @@ trySelectNativePlacementObservationSnapshotV4(
   const NativePreparedPlanningCache& planningCache,
   std::size_t maxCandidates, std::uint64_t nowMs,
   const NativeGraphSnapshot* modelGraph, std::string* unavailableReason,
-  const NativeJson* requestTransferProfile, NativeOfferDecodeCache* decodeCache);
+  const NativeJson* requestTransferProfile, NativeOfferDecodeCache* decodeCache,
+  const NativeEncodedRequest* initialRequest = nullptr);
 
 NativePlannedRequest planNativeRequest(
   const NativeRequestRuntime& runtime, const NativeRequestOptions& options,

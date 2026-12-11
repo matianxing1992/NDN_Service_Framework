@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeSourcePartitionStrategy.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-rank-transfers.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-backend-variant.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
 
 #include <algorithm>
@@ -38,6 +39,19 @@ NativeSourcePartitionStrategy::NativeSourcePartitionStrategy(
   if (m_profile.mode == NativeSourcePartitionMode::COMPONENT &&
       (m_profile.roles.size() != 2 || m_profile.boundaryNode.empty()))
     throw std::invalid_argument("component source partition requires two roles and a boundary");
+  if (!m_profile.additionalComponentCuts.empty()) {
+    if (m_profile.mode != NativeSourcePartitionMode::COMPONENT)
+      throw std::invalid_argument("alternative cuts require component mode");
+    std::set<std::string> boundaries{m_profile.boundaryNode};
+    for (const auto& cut : m_profile.additionalComponentCuts) {
+      if (cut.boundaryNode.empty() || !boundaries.insert(cut.boundaryNode).second ||
+          cut.denseWeightBytesByRole.size() != roles.size() ||
+          !std::all_of(roles.begin(), roles.end(), [&](const auto& role) {
+            return cut.denseWeightBytesByRole.count(role) != 0;
+          }))
+        throw std::invalid_argument("alternative component cut has an invalid boundary or role cover");
+    }
+  }
   if (m_profile.mode == NativeSourcePartitionMode::TENSOR_PARALLEL &&
       (m_profile.roles.size() != 2 || !m_profile.boundaryNode.empty() ||
        !m_profile.tensorPlan || m_profile.resultEgressRole != m_profile.roles.front()))
@@ -262,6 +276,26 @@ NativeSourcePartitionStrategy::enumerateImpl(
   budget.validate();
   model.validate();
   graph.validate(model);
+  const auto count = std::min(budget.maxCandidates, m_profile.additionalComponentCuts.size() + 1);
+  std::vector<NativeSplitCandidate> result;
+  result.reserve(count);
+  result.push_back(enumerateCandidate(
+    model, graph, m_profile.boundaryNode, m_profile.denseWeightBytesByRole, control));
+  for (std::size_t index = 1; index < count; ++index) {
+    const auto& cut = m_profile.additionalComponentCuts[index - 1];
+    result.push_back(enumerateCandidate(model, graph, cut.boundaryNode,
+                                        cut.denseWeightBytesByRole, control));
+  }
+  return result;
+}
+
+NativeSplitCandidate
+NativeSourcePartitionStrategy::enumerateCandidate(
+  const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
+  const std::string& boundaryNode, const std::map<std::string, std::uint64_t>& denseWeightBytesByRole,
+  const ExtensionControl* control) const
+{
+  if (control) control->requireActive();
   if (m_profile.mode == NativeSourcePartitionMode::TENSOR_PARALLEL) {
     const auto& tensor = *m_profile.tensorPlan;
     NativeSplitCandidate candidate;
@@ -306,7 +340,7 @@ NativeSourcePartitionStrategy::enumerateImpl(
       candidate.tensorIdentityByRole[role] = {2, rank, nativeCanonicalJson(NativeJson{
         {"stage_layout_digest", stageDigest}, {"axes", ranked.at(rank).at("axes")}})};
       candidate.requirementsByRole[role] = {
-        {"onnxruntime-cpu"}, std::max<std::uint64_t>(1, m_profile.denseWeightBytesByRole.at(role)),
+        {"onnxruntime-cpu"}, std::max<std::uint64_t>(1, denseWeightBytesByRole.at(role)),
         256ULL * 1024 * 1024, 0, 256ULL * 1024 * 1024, 64ULL * 1024 * 1024, 1.1};
     }
     const auto cost = nativeStepCommunicationCost(plan);
@@ -314,7 +348,7 @@ NativeSourcePartitionStrategy::enumerateImpl(
                                 {"known_transfer_bytes", cost.knownTransferBytes}};
     candidate.candidateDigest = candidate.computedDigest();
     candidate.validate(graph);
-    return {std::move(candidate)};
+    return candidate;
   }
   const auto& windows = m_profile.ffnWindows;
   const bool blockProgram = !m_profile.blockEntries.empty();
@@ -400,7 +434,7 @@ NativeSourcePartitionStrategy::enumerateImpl(
   else {
     const auto boundary = std::find(graph.topologicalOrder.begin(),
                                     graph.topologicalOrder.end(),
-                                    m_profile.boundaryNode);
+                                    boundaryNode);
     if (boundary == graph.topologicalOrder.end())
       throw std::invalid_argument("source partition boundary is not in the graph");
     const auto boundaryIndex = static_cast<std::size_t>(
@@ -964,6 +998,18 @@ NativeSourcePartitionStrategy::enumerateImpl(
 
   const auto roleBytes = std::max<std::uint64_t>(1, knownBytes / m_profile.roles.size());
   const auto transformedRoles = !candidate.sourceTransformByRole.empty();
+  const auto supportsBackend = [&] (std::string_view backend) {
+    return std::any_of(model.adapter.backends.begin(), model.adapter.backends.end(),
+      [backend] (const auto& declared) { return matchesNativeBackendVariant(declared, backend); });
+  };
+  const bool supportsCpu = supportsBackend("onnxruntime-cpu");
+  const bool supportsCuda = supportsBackend("onnxruntime-cuda");
+  if (!supportsCpu && !supportsCuda)
+    throw std::invalid_argument("ONNX source adapter does not declare a compatible ORT backend");
+  // Keep the role portable when both devices are allowed. The admitted
+  // Provider offer binds the concrete execution backend during placement.
+  const auto backend = supportsCpu && supportsCuda ? "onnxruntime"
+    : supportsCpu ? "onnxruntime-cpu" : "onnxruntime-cuda";
   for (const auto& role : m_profile.roles) {
     if (control) control->requireActive();
     std::vector<std::string> roleNodes;
@@ -979,8 +1025,8 @@ NativeSourcePartitionStrategy::enumerateImpl(
       {"role", role}, {"nodes", roleNodes}}));
     candidate.artifactsByRole[role] = {candidate.fragmentsByRole[role]};
     std::uint64_t residentBytes = roleBytes;
-    const auto denseWeights = m_profile.denseWeightBytesByRole.find(role);
-    if (denseWeights != m_profile.denseWeightBytesByRole.end())
+    const auto denseWeights = denseWeightBytesByRole.find(role);
+    if (denseWeights != denseWeightBytesByRole.end())
       residentBytes = std::max<std::uint64_t>(1, denseWeights->second);
     if (pair && role == m_profile.roles[0] && m_profile.ffnPrefixWeightBytes)
       residentBytes = std::max<std::uint64_t>(1, *m_profile.ffnPrefixWeightBytes);
@@ -1021,7 +1067,7 @@ NativeSourcePartitionStrategy::enumerateImpl(
       residentBytes = std::max<std::uint64_t>(1, *m_profile.suffixWeightBytes);
     }
     candidate.requirementsByRole[role] = {
-      {"onnxruntime-cpu", "onnxruntime-cuda"},
+      {backend},
       residentBytes, 256ULL * 1024ULL * 1024ULL, 0,
       256ULL * 1024ULL * 1024ULL, 64ULL * 1024ULL * 1024ULL, 1.1};
   }
@@ -1040,7 +1086,7 @@ NativeSourcePartitionStrategy::enumerateImpl(
                               {"known_transfer_bytes", crossedBytes}};
   candidate.candidateDigest = candidate.computedDigest();
   candidate.validate(graph);
-  return {std::move(candidate)};
+  return candidate;
 }
 
 } // namespace ndnsf::di

@@ -38,6 +38,13 @@ struct NativeSourceBlockEntry
   std::uint64_t initializerBytes = 0;
 };
 
+/** One verified component cut and the source initializer bytes for each role. */
+struct NativeSourceComponentCut
+{
+  std::string boundaryNode;
+  std::map<std::string, std::uint64_t> denseWeightBytesByRole;
+};
+
 /** Declarative mode and source boundary for a generic ONNX source plan. */
 struct NativeSourcePartitionProfile
 {
@@ -70,6 +77,7 @@ struct NativeSourcePartitionProfile
   std::vector<NativeSourceBlockEntry> blockEntries;
   std::vector<NativeSourceBlockEntry> outerEntries;
   std::shared_ptr<const NativeOnnxTensorStepPlan> tensorPlan;
+  std::vector<NativeSourceComponentCut> additionalComponentCuts;
 };
 
 /**
@@ -107,6 +115,12 @@ private:
     const NativeGraphSnapshot& graph,
     const NativeCandidateBudget& budget,
     const ExtensionControl* control) const;
+
+  NativeSplitCandidate
+  enumerateCandidate(const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
+                     const std::string& boundaryNode,
+                     const std::map<std::string, std::uint64_t>& denseWeightBytesByRole,
+                     const ExtensionControl* control) const;
 
   NativeSourcePartitionProfile m_profile;
 };

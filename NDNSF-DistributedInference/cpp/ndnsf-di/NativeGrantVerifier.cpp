@@ -163,6 +163,7 @@ struct ParsedGrant
   std::uint64_t attempt = 0;
   std::string planCoreDigest;
   std::string modelManifestDigest;
+  std::string modelName;
   std::string protectionEpoch;
   std::string keyId;
   std::string envelopeAlg;
@@ -195,6 +196,7 @@ struct ParsedGrant
            ",\"issuedAtMs\":" + std::to_string(issuedAtMs) +
            ",\"keyId\":" + jsonEscape(keyId) +
            ",\"modelManifestDigest\":" + jsonEscape(modelManifestDigest) +
+           (modelName.empty() ? std::string{} : ",\"modelName\":" + jsonEscape(modelName)) +
            ",\"planCoreDigest\":" + jsonEscape(planCoreDigest) +
            ",\"policyAuthority\":" + jsonEscape(policyAuthority) +
            ",\"protectionEpoch\":" + jsonEscape(protectionEpoch) +
@@ -233,6 +235,12 @@ parseGrant(const std::string& wireJson, ParsedGrant& out, std::string& error)
     out.attempt = root.get<std::uint64_t>("attempt", 0);
     out.planCoreDigest = requireString(root, "planCoreDigest");
     out.modelManifestDigest = requireString(root, "modelManifestDigest");
+    out.modelName = requireString(root, "modelName");
+    if (const auto count = root.count("modelName");
+        count > 1 || (count == 1 && (out.modelName.empty() || out.modelName.size() > 1024))) {
+      error = "key grant model name is invalid";
+      return false;
+    }
     out.protectionEpoch = requireString(root, "protectionEpoch");
     out.keyId = requireString(root, "keyId");
     const auto& envelope = root.get_child("wrappedContentKey");
@@ -538,7 +546,7 @@ void verifyNativeIssuedGrant(const NativeKeyGrant& value, const NativeSignedGran
 NativeKeyGrant issueNativeGrantWire(const NativeSignedGrantRequest& request,
   const std::string& authority, const std::string& keyId, EVP_PKEY& authorityKey,
   EVP_PKEY& recipientKey, const std::vector<std::uint8_t>& contentKey,
-  std::uint64_t nowMs, std::uint64_t expiresAtMs)
+  std::uint64_t nowMs, std::uint64_t expiresAtMs, const std::string& modelName)
 {
   const auto require = [](bool ok) {
     if (!ok) throw std::runtime_error("DI_PROTECTED_GRANT_REJECTED: recipient envelope creation failed");
@@ -624,6 +632,7 @@ NativeKeyGrant issueNativeGrantWire(const NativeSignedGrantRequest& request,
   grant.policyAuthority = authority; grant.providerIdentity = request.providerIdentity;
   grant.requestId = request.requestId; grant.attempt = request.attempt;
   grant.planCoreDigest = request.planCoreDigest; grant.modelManifestDigest = request.modelManifestDigest;
+  grant.modelName = modelName;
   grant.protectionEpoch = request.protectionEpoch; grant.keyId = keyId;
   grant.envelopeAlg = ec ? "ECDH-P256-AESGCM-SHA256" : "X25519-AESGCM-SHA256";
   grant.envelopeKdf = "HKDF-SHA256"; grant.envelopeEphemeralPublicKey = hexEncode(ephemeralPublic);
@@ -823,6 +832,7 @@ verifyAndUnwrapNativeGrant(const std::string& wireJson,
         plaintext.size());
     result.verified = true;
     result.keyId = grant.keyId;
+    result.modelName = grant.modelName;
     result.expiresAtMs = grant.expiresAtMs;
     result.allowedResidencyTiers = grant.allowedResidencyTiers;
     OPENSSL_cleanse(plaintext.data(), plaintext.size());

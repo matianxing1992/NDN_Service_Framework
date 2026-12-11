@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -15,6 +16,39 @@ namespace ndnsf::di {
 inline constexpr char EXECUTION_LEASE_SERVICE_NAME[] = "/Inference/Control/Lease";
 inline constexpr char EXECUTION_LEASE_CODEC_SCHEMA[] =
   "ndnsf-di-execution-lease-operation-v1";
+inline constexpr char NATIVE_EXECUTION_LEASE_CAPABILITY[] = "execution-lease-transaction-v1";
+inline constexpr char NATIVE_EXECUTION_RESOURCE_SCHEMA[] = "ndnsf-di-selection-resources-v1";
+
+struct NativeSelectionRoleV3;
+
+struct NativeLeaseResourceCharge
+{
+  std::uint64_t hostBytes = 0;
+  std::uint64_t stagingBytes = 0;
+  std::map<std::string, std::uint64_t> deviceMemoryMiB;
+  std::uint64_t cpuMillicores = 0;
+  std::uint64_t nicBytesPerSecond = 0;
+};
+
+struct NativeLeaseResourceProof
+{
+  std::string binding;
+  std::map<std::string, NativeLeaseResourceCharge> charges;
+
+  std::string encode() const;
+  static NativeLeaseResourceProof decode(const std::string& wire);
+  NativeLeaseResourceCharge total() const;
+};
+
+NativeLeaseResourceCharge
+nativeLeaseResourceCharge(const NativeSelectionRoleV3& role);
+
+// The role list is the sorted set of roles owned by this Provider in Selection.
+std::string
+nativeExecutionLeaseProof(const std::string& requester, const std::string& provider,
+                          const std::string& service, const std::string& requestId,
+                          const std::string& planDigest, const std::string& providerEpoch,
+                          const std::vector<std::string>& roles);
 
 enum class LeaseOperation
 {

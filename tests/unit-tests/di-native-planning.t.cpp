@@ -1,3 +1,4 @@
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
 #include "tests/fixtures/spec182/native-model-fixture.hpp"
@@ -8,6 +9,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include <fstream>
+#include <iterator>
 #include <cstdio>
 #include "tests/fixtures/spec182/native-sealing-fixture.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
@@ -559,6 +561,59 @@ BOOST_AUTO_TEST_CASE(QwenLayerSplitProducesCanonicalRankOneCandidate)
                     splitter.enumerate(modelDescriptor, graphSnapshot, {}).front().candidateDigest);
 }
 
+BOOST_AUTO_TEST_CASE(QwenLayoutsShareTheSourceGraphAndKeepTheirOwnDecoderState)
+{
+  const std::vector<std::string> nodes{"embedding", "layer-00", "layer-01", "layer-02",
+                                      "final-norm-head"};
+  const std::vector<std::string> edges{"hidden-embedding-to-layer-00", "hidden-layer-0-to-1",
+                                      "hidden-layer-1-to-2", "hidden-layer-2-to-final"};
+  auto descriptor = model("qwen", "QwenSeriesFixture", digest("initial-graph"));
+  descriptor.sourceRevision = "1";
+  descriptor.graphDigest = digest(nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-transformer-source-planning-graph-v1"},
+    {"content_digest", descriptor.contentDigest}, {"model", descriptor.modelName},
+    {"revision", descriptor.sourceRevision}, {"precision", descriptor.precision},
+    {"decode_mode", "single-token-autoregressive"}, {"modality", "text-only"},
+    {"mtp_enabled", false}, {"thinking_mode", "disabled"}, {"nodes", nodes}, {"edges", edges},
+    {"legal_cuts", edges}}));
+  const auto layout = [] (std::uint64_t boundary, std::uint64_t end) {
+    return qwen::NativeQwenLayerSplit({{0, boundary}, {boundary, end}},
+      {{"/prefix", digest("prefix-" + std::to_string(boundary))},
+       {"/suffix", digest("suffix-" + std::to_string(boundary))}},
+      {{"/prefix", 1}, {"/suffix", 1}}, {"/prefix", "/suffix"}, {1, 1});
+  };
+  const auto early = layout(1, 3);
+  const auto late = layout(2, 3);
+  const qwen::NativeQwenLayerSplit splitter({early, late});
+  const qwen::NativeQwenLayerSplit reversed({late, early});
+  const auto snapshot = splitter.inspectGraph(descriptor, descriptor.sourceRevision, 5);
+  BOOST_CHECK_EQUAL(snapshot.graphDigest, descriptor.graphDigest);
+  BOOST_CHECK_EQUAL(reversed.inspectGraph(descriptor, descriptor.sourceRevision, 5).graphDigest,
+                    snapshot.graphDigest);
+  auto changedSource = descriptor;
+  changedSource.contentDigest = digest("changed-weights");
+  BOOST_CHECK_THROW(splitter.inspectGraph(changedSource, changedSource.sourceRevision, 5),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(qwen::NativeQwenLayerSplit({early, early}), std::invalid_argument);
+  BOOST_CHECK_THROW(qwen::NativeQwenLayerSplit({early, layout(2, 4)}), std::invalid_argument);
+
+  const auto candidates = splitter.enumerate(descriptor, snapshot, {2, 100, 1});
+  BOOST_REQUIRE_EQUAL(candidates.size(), 2);
+  BOOST_CHECK_NE(candidates[0].candidateDigest, candidates[1].candidateDigest);
+  BOOST_CHECK_EQUAL(candidates[0].nodeRoles.at("layer-01"), "/suffix");
+  BOOST_CHECK_EQUAL(candidates[1].nodeRoles.at("layer-01"), "/prefix");
+  BOOST_CHECK_EQUAL(candidates[0].roleStateInputsByRole.at("/suffix").front().name, "past_key.1");
+  BOOST_CHECK_EQUAL(candidates[1].roleStateInputsByRole.at("/suffix").front().name, "past_key.2");
+  BOOST_CHECK_EQUAL(candidates[1].roleStateOutputsByRole.at("/prefix").back().name, "present_value.1");
+  for (const auto& candidate : candidates) {
+    BOOST_CHECK_EQUAL(candidate.graphDigest, snapshot.graphDigest);
+    BOOST_CHECK_EQUAL(candidate.splitter.configurationDigest, splitter.identity().configurationDigest);
+  }
+  const auto bounded = splitter.enumerate(descriptor, snapshot, {1, 100, 1});
+  BOOST_REQUIRE_EQUAL(bounded.size(), 1);
+  BOOST_CHECK_EQUAL(bounded.front().candidateDigest, candidates.front().candidateDigest);
+}
+
 BOOST_AUTO_TEST_CASE(SmolLm2LlamaLayerSplitProducesDynamicPastContract)
 {
   const auto graphDigest = digest("smollm2-graph");
@@ -743,9 +798,113 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
   };
   auto storedConfiguration = configuration;
   storedConfiguration["source"]["file"] = "/absent-preparing-user/model.onnx";
+  {
+    // The same two-layer source can use the cut or execute both layers in one stage.
+    // Reopen the signed package without direct source bytes and compare both layouts.
+    auto qwenDescriptor = model("qwen", "QwenStoredLayoutFixture", graphDigest);
+    qwenDescriptor.sourceRevision = descriptor.sourceRevision;
+    qwenDescriptor.graphDigest = digest(nativeCanonicalJson(NativeJson{
+      {"schema", "ndnsf-di-transformer-source-planning-graph-v1"},
+      {"content_digest", qwenDescriptor.contentDigest}, {"model", qwenDescriptor.modelName},
+      {"revision", qwenDescriptor.sourceRevision}, {"precision", qwenDescriptor.precision},
+      {"decode_mode", "single-token-autoregressive"}, {"modality", "text-only"},
+      {"mtp_enabled", false}, {"thinking_mode", "disabled"}, {"nodes", graphNodes},
+      {"edges", graphEdges}, {"legal_cuts", graphEdges}}));
+    auto qwenConfig = storedConfiguration;
+    qwenConfig["model"] = nativeParseJson(qwenDescriptor.canonicalJson());
+    auto partitioned = qwenConfig["splitter"];
+    partitioned.erase("kind");
+    auto whole = partitioned;
+    whole["layer_ranges"] = {{0, 2}};
+    whole["roles"] = {roles[0]};
+    whole["tensor_degrees"] = {1};
+    whole["result_egress_role"] = roles[0];
+    whole["artifact_digests_by_role"] = {{roles[0], digest("whole-qwen")}};
+    for (const auto* field : {"resources_by_role", "weight_bytes_by_role"})
+      whole[field].erase(roles[1]);
+    for (const auto* field : {"state_inputs", "state_outputs"}) {
+      partitioned[field] = qwenConfig[field];
+      qwenConfig.erase(field);
+      whole[field][roles[0]] = partitioned[field][roles[0]];
+      for (const auto& [name, value] : partitioned[field][roles[1]].items())
+        whole[field][roles[0]]["merged_" + name] = value;
+    }
+    qwenConfig["splitter"] = {
+      {"kind", "QWEN"}, {"layouts", NativeJson::array({partitioned, whole})}};
+    const auto qwenJson = nativeCanonicalJson(qwenConfig);
+    const auto qwenCatalog = NativeRequestCatalog::load(qwenJson, source, control);
+    BOOST_REQUIRE(qwenCatalog.planningCache);
+    const auto& before = qwenCatalog.planningCache->candidates;
+    BOOST_REQUIRE_EQUAL(before.size(), 2);
+    BOOST_REQUIRE_EQUAL(before[0].roles.size(), 2);
+    BOOST_REQUIRE_EQUAL(before[1].roles.size(), 1);
+    BOOST_CHECK(before[0].roles[0].nodeIndices != before[1].roles[0].nodeIndices);
+    const auto qwenStored = nativePublishStoredPreparedModel(storedKeys,
+      ndn::Name("/model-preparer"), ndn::Name("/repo"),
+      ndn::Name("/model-preparer/models").appendVersion(20), qwenCatalog, qwenJson, storedIo);
+    auto readOnly = storedIo;
+    readOnly.commit = {};
+    const auto opened = nativeOpenStoredPreparedModel(qwenStored.handle, readOnly, control);
+    BOOST_REQUIRE(opened.catalog.planningCache);
+    const auto& after = opened.catalog.planningCache->candidates;
+    BOOST_REQUIRE_EQUAL(after.size(), before.size());
+    for (std::size_t i = 0; i < before.size(); ++i) {
+      BOOST_CHECK_EQUAL(after[i].candidate.candidateDigest, before[i].candidate.candidateDigest);
+      BOOST_REQUIRE_EQUAL(after[i].roles.size(), before[i].roles.size());
+      for (std::size_t role = 0; role < after[i].roles.size(); ++role)
+        BOOST_CHECK(nativeAssemblyJson(after[i].roles[role]) ==
+                    nativeAssemblyJson(before[i].roles[role]));
+    }
+  }
   const auto stored = nativePublishStoredPreparedModel(storedKeys, ndn::Name("/model-preparer"),
     ndn::Name("/repo"), ndn::Name("/model-preparer/models").appendVersion(1), loaded,
     nativeCanonicalJson(storedConfiguration), storedIo);
+  const auto tokenizerPath = ndnsf::test::testFixturePath(
+    "spec175/tiny-causal-lm-v1/standalone/tokenizer.json");
+  std::ifstream tokenizerFile(tokenizerPath, std::ios::binary);
+  BOOST_REQUIRE(tokenizerFile);
+  const std::vector<std::uint8_t> tokenizer((std::istreambuf_iterator<char>(tokenizerFile)), {});
+  BOOST_REQUIRE(!tokenizer.empty());
+  const auto tokenizerDigest = nativePlanningDigest(tokenizer.data(), tokenizer.size());
+  auto tokenizerConfig = storedConfiguration;
+  tokenizerConfig["publication"]["tokenizer_digest"] = tokenizerDigest;
+  const auto tokenizerCatalogJson = nativeCanonicalJson(tokenizerConfig);
+  const auto tokenizerCatalog = NativeRequestCatalog::load(tokenizerCatalogJson, source, control);
+  const auto publishWithTokenizer = [&](const auto& loadTokenizer) {
+    return nativePublishStoredPreparedModel(storedKeys, ndn::Name("/model-preparer"),
+      ndn::Name("/repo"), ndn::Name("/model-preparer/models").appendVersion(19),
+      [&] { return tokenizerCatalog; }, tokenizerCatalogJson, storedIo, {}, false, nullptr,
+      loadTokenizer);
+  };
+  BOOST_CHECK_EXCEPTION(publishWithTokenizer([] { return std::vector<std::uint8_t>{1}; }),
+    std::invalid_argument, [](const auto& error) {
+      return std::string(error.what()) == "DI_STORED_PREPARATION_TOKENIZER_MISMATCH";
+    });
+  const auto withTokenizer = publishWithTokenizer([&] { return tokenizer; });
+  auto tokenizerReadOnly = storedIo;
+  tokenizerReadOnly.commit = {};
+  const auto openedTokenizer = nativeOpenStoredPreparedModel(
+    withTokenizer.handle, tokenizerReadOnly, control);
+  const auto& tokenizerObject = openedTokenizer.objects.objects().at("tokenizer").object;
+  BOOST_CHECK(withTokenizer.handle.producer.isPrefixOf(tokenizerObject.name));
+  BOOST_CHECK_EQUAL(tokenizerObject.plaintextDigest, tokenizerDigest);
+  BOOST_CHECK_EQUAL(tokenizerObject.plaintextBytes, tokenizer.size());
+  BOOST_CHECK(std::none_of(fetched.begin(), fetched.end(), [&](const auto& packetName) {
+    return tokenizerObject.name.isPrefixOf(packetName);
+  }));
+  const auto tokenizerKeys = nativeBuildStoredModelObjectKeyIndex(withTokenizer.handle,
+    openedTokenizer.objects, openedTokenizer.publication);
+  BOOST_REQUIRE(openedTokenizer.catalog.planningCache);
+  const auto& tokenizerRole = openedTokenizer.catalog.planningCache->candidates.front().roles.front();
+  const auto selectedTokenizerObjects = nativeSelectModelObjectKeyDataNames(
+    *tokenizerKeys, tokenizerRole.nodeIndices);
+  BOOST_CHECK_EQUAL(selectedTokenizerObjects.count(
+    tokenizerObject.name.toUri(ndn::name::UriFormat::CANONICAL)), 1U);
+  const auto reopenedTokenizer = nativeReadStoredModelObject(
+    withTokenizer.handle, openedTokenizer.objects, "tokenizer", tokenizerReadOnly);
+  BOOST_CHECK_EQUAL_COLLECTIONS(tokenizer.begin(), tokenizer.end(),
+                                reopenedTokenizer.begin(), reopenedTokenizer.end());
+
   // An omitted prefix lets the journal allocate the N4 package root from the verified facts.
   const auto semanticRoot = std::filesystem::temp_directory_path() /
     ("ndnsf-semantic-root-" + std::to_string(::getpid()));
@@ -820,6 +979,31 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
   BOOST_CHECK(!nativeParseJson(reopened.configurationJson).at("source").contains("file"));
   BOOST_REQUIRE(reopened.catalog.planningCache);
   BOOST_CHECK_EQUAL(reopened.catalog.planningCache->candidates.size(), candidates.size());
+  auto localCatalog = storedConfiguration;
+  const auto transferProfile = NativeJson{{"schema", "ndnsf-di-request-transfer-profile-v1"},
+    {"source_digest", reopened.catalog.model.canonicalSourceDigest},
+    {"input_digest", nativePlanningDigest("local transfer input")},
+    {"initial_context", true}, {"dependencies", NativeJson::array()}};
+  localCatalog["request_transfer_profiles"] = NativeJson::array({transferProfile});
+  const auto withProfile = nativeOpenStoredPreparedModel(stored.handle, storedIo, control,
+    NATIVE_REQUEST_CATALOG_MAX_BYTES, nativeCanonicalJson(localCatalog));
+  BOOST_REQUIRE(withProfile.catalog.planningCache);
+  BOOST_CHECK(withProfile.catalog.planningCache->requestTransferProfiles ==
+              localCatalog["request_transfer_profiles"]);
+  BOOST_CHECK_EQUAL(withProfile.configurationJson, reopened.configurationJson);
+  auto foreignProfile = localCatalog;
+  foreignProfile["request_transfer_profiles"][0]["source_digest"] = nativePlanningDigest("foreign source");
+  BOOST_CHECK_EXCEPTION(nativeOpenStoredPreparedModel(stored.handle, storedIo, control,
+    NATIVE_REQUEST_CATALOG_MAX_BYTES, nativeCanonicalJson(foreignProfile)), std::invalid_argument,
+    [] (const auto& error) {
+      return std::string_view(error.what()) == "request transfer profile differs from pinned source";
+    });
+  localCatalog["recipe"]["padding"] = "foreign-padding";
+  BOOST_CHECK_EXCEPTION(nativeOpenStoredPreparedModel(stored.handle, storedIo, control,
+    NATIVE_REQUEST_CATALOG_MAX_BYTES, nativeCanonicalJson(localCatalog)), std::runtime_error,
+    [] (const auto& error) {
+      return std::string_view(error.what()) == "DI_STORED_MODEL_LOCAL_POLICY_MISMATCH";
+    });
   BOOST_CHECK(!reopened.publication.ownerRecoverableObjects);
   std::map<std::string, std::string> bundleByPayload;
   for (std::size_t i = 0; i < reopened.publication.materialPayloadIds.size(); ++i)
@@ -2449,7 +2633,8 @@ BOOST_AUTO_TEST_CASE(RequestCatalogLoadsOnnxSourceFullProfile)
     std::chrono::steady_clock::now() + std::chrono::seconds(10), {}};
   const auto roles = loaded.preparation->prepareRoles(loaded.model,
                                                        candidates.front(), requestControl);
-  BOOST_CHECK_EQUAL(roles.size(), 1U);
+  BOOST_REQUIRE_EQUAL(roles.size(), 1U);
+  BOOST_CHECK_EQUAL(roles.front().backend, "onnxruntime");
 
   {
     onnx::ModelProto onnxModel;
@@ -2625,6 +2810,84 @@ BOOST_AUTO_TEST_CASE(OnnxSourceHybridPlanPreparesTransformedRoles)
     std::invalid_argument, [] (const std::invalid_argument& failure) {
       return std::string(failure.what()) ==
         "native role weight budget is below its consumed initializers";
+    });
+
+  // The same source admits two component layouts on opposite sides of Conv.
+  auto component = configuration;
+  const auto& afterConv = inspected.graph.topologicalOrder.at(2);
+  component["splitter"] = {{"kind", "ONNX_SOURCE"}, {"selection_mode", "component"},
+    {"roles", {"Prefix", "Suffix"}}, {"input_ingress_role", "Prefix"},
+    {"result_egress_role", "Suffix"}, {"boundary_nodes", {boundary, afterConv}}};
+  component["source"]["file"] = "/absent-preparing-user/conv-bypass.onnx";
+  for (const auto& [node, index] : inspected.canonicalNodeIndices)
+    component["node_mapping"][node] = NativeJson::array({index});
+  const auto multi = NativeRequestCatalog::load(nativeCanonicalJson(component), source, control);
+  BOOST_REQUIRE(multi.planningCache);
+  const auto& prepared = multi.planningCache->candidates;
+  BOOST_REQUIRE_EQUAL(prepared.size(), 2U);
+  BOOST_CHECK_EQUAL(multi.model.graph.graphDigest, loaded.model.graph.graphDigest);
+  BOOST_CHECK_NE(prepared[0].candidate.candidateDigest, prepared[1].candidate.candidateDigest);
+  BOOST_CHECK_EQUAL(prepared[0].candidate.nodeRoles.at(boundary), "Suffix");
+  BOOST_CHECK_EQUAL(prepared[1].candidate.nodeRoles.at(boundary), "Prefix");
+  const auto firstWeight = prepared[0].candidate.requirementsByRole.at("Prefix").weightBytes;
+  const auto secondWeight = prepared[1].candidate.requirementsByRole.at("Prefix").weightBytes;
+  BOOST_REQUIRE(firstWeight && secondWeight);
+  BOOST_CHECK_GT(*secondWeight, *firstWeight);
+  for (const auto& entry : prepared) {
+    BOOST_REQUIRE_EQUAL(entry.roles.size(), 2U);
+    BOOST_CHECK_NO_THROW(NativeRequestPreparation::validateRoles(
+      multi.model, entry.candidate, entry.roles));
+  }
+
+  ndn::KeyChain storedKeys("pib-memory:", "tpm-memory:");
+  std::map<ndn::Name, std::vector<std::uint8_t>> packets;
+  NativeStoredModelPacketIo storedIo;
+  storedIo.requireCurrent = [&] { control.requireActive(); };
+  storedIo.commit = [&](auto wires, const std::string&) {
+    for (auto& wire : wires) {
+      const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(wire))};
+      const auto [prior, inserted] = packets.try_emplace(packet.getName(), std::move(wire));
+      if (!inserted) BOOST_REQUIRE(prior->second == wire);
+    }
+  };
+  storedIo.fetch = [&](const auto& names) {
+    NativeStoredModelPacketIo::PacketWires wires;
+    for (const auto& name : names) {
+      BOOST_CHECK(name.toUri().find("material-bundle-") == std::string::npos);
+      wires.push_back(packets.at(name));
+    }
+    return wires;
+  };
+  const auto stored = nativePublishStoredPreparedModel(storedKeys, ndn::Name("/model-preparer"),
+    ndn::Name("/repo"), ndn::Name("/model-preparer/models").appendVersion(1), multi,
+    nativeCanonicalJson(component), storedIo);
+  storedIo.commit = {};
+  const auto opened = nativeOpenStoredPreparedModel(stored.handle, storedIo, control);
+  BOOST_CHECK(!nativeParseJson(opened.configurationJson).at("source").contains("file"));
+  BOOST_REQUIRE(opened.catalog.planningCache);
+  BOOST_CHECK_EQUAL(opened.catalog.model.graph.graphDigest, multi.model.graph.graphDigest);
+  const auto& restored = opened.catalog.planningCache->candidates;
+  BOOST_REQUIRE_EQUAL(restored.size(), prepared.size());
+  for (std::size_t i = 0; i < restored.size(); ++i) {
+    BOOST_TEST_CONTEXT("candidate " << i) {
+      BOOST_CHECK_EQUAL(restored[i].candidate.candidateDigest, prepared[i].candidate.candidateDigest);
+      BOOST_CHECK_NO_THROW(NativeRequestPreparation::validateRoles(
+        opened.catalog.model, restored[i].candidate, restored[i].roles));
+      BOOST_REQUIRE_EQUAL(restored[i].roles.size(), prepared[i].roles.size());
+      BOOST_CHECK(std::equal(restored[i].roles.begin(), restored[i].roles.end(),
+        prepared[i].roles.begin(), nativeSelectionRoleContractsEqualV3));
+    }
+  }
+
+  const auto bounded = multi.splitter->enumerate(multi.model.descriptor, multi.model.graph, {});
+  BOOST_REQUIRE_EQUAL(bounded.size(), 1U);
+  BOOST_CHECK_EQUAL(bounded.front().candidateDigest, prepared.front().candidate.candidateDigest);
+  auto duplicate = component;
+  duplicate["splitter"]["boundary_nodes"] = {boundary, boundary};
+  BOOST_CHECK_EXCEPTION(
+    NativeRequestCatalog::load(nativeCanonicalJson(duplicate), source, control),
+    std::invalid_argument, [](const auto& error) {
+      return std::string(error.what()) == "component boundaries are duplicated";
     });
 }
 
@@ -4539,11 +4802,11 @@ BOOST_AUTO_TEST_CASE(CandidateComparisonPrefersLowestCompleteEstimate)
   BOOST_CHECK_EQUAL(*chooseNativePlanningCandidate(unmeasured), 0U);
 }
 
-BOOST_AUTO_TEST_CASE(CandidateCostComesOnlyFromADeterminedScore)
+BOOST_AUTO_TEST_CASE(CandidateCostComesOnlyFromAScoredDecision)
 {
   using ndnsf::di::nativeCandidateCostFromDecision;
   const auto determined = NativeJson{
-    {"status", "DETERMINED"}, {"score_ms", 41.5}};
+    {"status", "SCORED"}, {"score_ms", 41.5}};
   const auto measured = nativeCandidateCostFromDecision(determined);
   BOOST_CHECK(measured.complete);
   BOOST_REQUIRE(measured.scoreMs.has_value());
@@ -4556,27 +4819,11 @@ BOOST_AUTO_TEST_CASE(CandidateCostComesOnlyFromADeterminedScore)
   BOOST_CHECK(!fallback.scoreMs.has_value());
 
   // A determined decision without a numeric estimate stays unknown.
-  BOOST_CHECK(!nativeCandidateCostFromDecision(NativeJson{{"status", "DETERMINED"}}).complete);
+  BOOST_CHECK(!nativeCandidateCostFromDecision(NativeJson{{"status", "SCORED"}}).complete);
   BOOST_CHECK(!nativeCandidateCostFromDecision(
-    NativeJson{{"status", "DETERMINED"}, {"score_ms", nullptr}}).complete);
+    NativeJson{{"status", "SCORED"}, {"score_ms", nullptr}}).complete);
   BOOST_CHECK(!nativeCandidateCostFromDecision(NativeJson()).complete);
   BOOST_CHECK(!nativeCandidateCostFromDecision(NativeJson::array()).complete);
-}
-
-BOOST_AUTO_TEST_CASE(CandidateSkipBlocksOnlyEarlierCandidates)
-{
-  using ndnsf::di::nativeCandidateBlockedByWinner;
-  // No comparison outcome keeps every candidate reachable.
-  BOOST_CHECK(!nativeCandidateBlockedByWinner(std::nullopt, 0));
-  BOOST_CHECK(!nativeCandidateBlockedByWinner(std::nullopt, 3));
-  // The winner itself and everything after it stays reachable so the loop can
-  // fall back in enumeration order when the winner fails its own validation.
-  BOOST_CHECK(nativeCandidateBlockedByWinner(std::size_t{2}, 0));
-  BOOST_CHECK(nativeCandidateBlockedByWinner(std::size_t{2}, 1));
-  BOOST_CHECK(!nativeCandidateBlockedByWinner(std::size_t{2}, 2));
-  BOOST_CHECK(!nativeCandidateBlockedByWinner(std::size_t{2}, 3));
-  // A winner at the first position blocks nothing.
-  BOOST_CHECK(!nativeCandidateBlockedByWinner(std::size_t{0}, 0));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

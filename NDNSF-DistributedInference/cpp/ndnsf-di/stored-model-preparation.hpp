@@ -50,7 +50,8 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
   const ndn::Name& repository, const ndn::Name& publicationPrefix,
   const std::function<NativeRequestCatalog()>& loadCatalog, const std::string& configurationJson,
   const NativeStoredModelPacketIo& io, const std::filesystem::path& preparationState,
-  bool importLegacyJournal, const NativeStoredModelHandleOutput* output = nullptr);
+  bool importLegacyJournal, const NativeStoredModelHandleOutput* output = nullptr,
+  const std::function<std::vector<std::uint8_t>()>& loadTokenizer = {});
 
 /** Bound a stored catalog read by the local policy size and the format limit. */
 inline constexpr std::size_t
@@ -69,6 +70,12 @@ NativeStoredPreparedModel
 nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
   const NativeStoredModelPacketIo& io, const NativeAssemblyControl& control,
   std::size_t maxCatalogBytes = NATIVE_REQUEST_CATALOG_MAX_BYTES);
+
+/** Check the local model identity and restore advisory request profiles at open. */
+NativeStoredPreparedModel
+nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
+  const NativeStoredModelPacketIo& io, const NativeAssemblyControl& control,
+  std::size_t maxCatalogBytes, const std::string& localConfigurationJson);
 
 } // namespace ndnsf::di
 

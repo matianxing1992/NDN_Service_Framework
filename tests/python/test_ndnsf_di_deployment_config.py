@@ -1528,6 +1528,7 @@ def test_prepare_projection_is_frozen_without_provider_or_gpu_roles(ops, deploym
     assert argv[-1] == '--prepare-only'
     assert Path(argv[0]).name == 'DI_NativeRequester'
     assert env['CUDA_VISIBLE_DEVICES'] == ''
+    assert env['LD_LIBRARY_PATH'] == str(Path(frozen['release']['prefix']) / 'lib')
     assert not (root / 'evidence_root').exists()
     frozen.pop('operation')
     with pytest.raises(module.DeploymentConfigError, match='requires providers'):
@@ -1589,11 +1590,23 @@ def _stored_deployment(deployment, *, prepare):
     return root, config
 
 
-def test_direct_stored_preparation_needs_no_inference_credentials_or_turns(ops, deployment):
+@pytest.mark.parametrize('with_tokenizer', [False, True])
+def test_direct_stored_preparation_needs_no_inference_credentials_or_turns(
+        ops, deployment, with_tokenizer):
     module = importlib.import_module('_spec217_ops.deployment_config')
     cluster = importlib.import_module('_spec217_ops.cluster')
     root, config = _stored_deployment(deployment, prepare=True)
+    if with_tokenizer:
+        tokenizer = root / 'tokenizer.json'
+        tokenizer.write_text('{}')
+        digest = 'sha256:' + hashlib.sha256(tokenizer.read_bytes()).hexdigest()
+        config['requester']['catalog'].setdefault('publication', {})['tokenizer_digest'] = digest
+        config['requester'].setdefault('request', {}).update(
+            tokenizer_digest=digest, tokenizer_file=tokenizer.name)
+        config = module.preparation_deployment(config)
     frozen = module.load_deployment(write_config(root, config))
+    if with_tokenizer:
+        assert frozen['requester']['request']['tokenizer_file'] == str(tokenizer)
     assert frozen['model'] == {} and frozen['artifact_authority'] == {}
     assert 'grant' not in frozen['requester'] and 'turns' not in frozen['requester']
     assert not (root / 'private-model').exists()
@@ -3445,13 +3458,26 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
     parser, _ = ops
     base, config = deployment
     (base / 'trust-root-registry-v1.json').write_text('{}')
-    (base / 'recipients.json').write_text(json.dumps({'/test/p1': 'key.pem'}))
+    (base / 'recipients.json').write_text(json.dumps({
+        '/test/p0': 'key.pem', '/test/p1': 'key.pem'}))
+    limits = {
+        'limit-cpu-millicores': 750,
+        'limit-memory-mib': 512,
+        'limit-disk-mib': 1024,
+        'limit-nic-mbps': 250,
+        'nic-interface': 'p1-eth0',
+        'disk-media': 'nvme',
+    }
+    config['actors'][-2]['parameters'] = {
+        'limit-cpu-millicores': 500,
+        'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json'}
     config['actors'][-1]['parameters'] = {
         'ack-threads': 0,
         'artifact-cache-entries': 2,
         'runner-cache-entries': runner_entries,
         'exact-packet-disk-mib': 1024,
         'tensor-segment-bytes': 7600,
+        **limits,
         'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json'}
     native = parser.load_deployment(write_config(base, config))
     cluster = importlib.import_module('_spec217_ops.cluster')
@@ -3464,8 +3490,80 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
     assert argv[argv.index('--runner-cache-entries') + 1] == str(runner_entries)
     assert argv[argv.index('--exact-packet-disk-mib') + 1] == '1024'
     assert argv[argv.index('--tensor-segment-bytes') + 1] == '7600'
+    for key, value in limits.items():
+        assert argv[argv.index('--' + key) + 1] == str(value)
     assert '--enable-segment-manifest' not in argv
     assert '--disable-segment-manifest' not in argv
+    other_argv, _ = cluster._native_launch(native, native['actors'][-2], directory, state)
+    assert other_argv[other_argv.index('--limit-cpu-millicores') + 1] == '500'
+    assert '--limit-nic-mbps' not in other_argv
+    assert '--nic-interface' not in other_argv
+
+
+@pytest.mark.parametrize(('parameters', 'message'), [
+    ({'limit-cpu-millicores': 1001}, r'limit-cpu-millicores.*exceeds limit 1000'),
+    ({'limit-memory-mib': True}, r'limit-memory-mib.*expected integer'),
+    ({'limit-disk-mib': 0}, r'limit-disk-mib.*expected integer'),
+    ({'limit-nic-mbps': 2_147_483_648}, r'limit-nic-mbps.*exceeds limit'),
+    ({'nic-interface': 'p0-eth0'}, r'nic-interface.*requires limit-nic-mbps'),
+    ({'nic-interface': '../eth0', 'limit-nic-mbps': 250}, r'nic-interface.*invalid interface'),
+    ({'disk-media': 'nvme'}, r'disk-media.*requires limit-disk-mib'),
+    ({'limit-disk-mib': 64, 'disk-media': 'unknown'}, r'disk-media.*unsupported'),
+])
+def test_provider_native_launch_rejects_invalid_resource_limits(ops, deployment, parameters, message):
+    parser, _ = ops
+    root, config = deployment
+    config['actors'][-1]['parameters'] = parameters
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(write_config(root, config))
+    assert not (root / 'state_root').exists()
+
+
+@pytest.mark.parametrize('selection_provisioned', [False, True])
+def test_provider_native_launch_uses_model_files_only_for_fixed_startup(
+        ops, deployment, selection_provisioned):
+    parser, _ = ops
+    root, config = deployment
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({'/test/p1': 'key.pem'}))
+    config['actors'][-1]['parameters'] = {
+        'selection-provisioned': selection_provisioned,
+        'selection-offer-key-file': 'key.pem',
+        'grant-authority-public-key': 'key.pem',
+        'recipient-key-map': 'recipients.json',
+    }
+    native = parser.load_deployment(write_config(root, config))
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    directory = root / 'native-inputs'
+    directory.mkdir()
+    state = {'boot_id': uuid.uuid4().hex, 'configuration_sha256': 'a' * 64}
+    if selection_provisioned:
+        del native['model']
+    argv, _ = cluster._native_launch(native, native['actors'][-1], directory, state)
+    assert ('--selection-provisioned' in argv) is selection_provisioned
+    for option in ('--plan', '--manifest', '--tokenizer-json'):
+        assert (option in argv) is not selection_provisioned
+
+
+@pytest.mark.parametrize('constraint', [None, 'fixed_placement', 'roles'])
+def test_dynamic_placement_config_requires_a_role_free_provider_pool(ops, deployment, constraint):
+    parser, _ = ops
+    root, config = deployment
+    requester = config['requester']
+    requester.setdefault('request', {})['placement_strategy'] = 'native-observation-aware-v4'
+    if constraint == 'fixed_placement':
+        requester['fixed_placement'] = {'role_providers': {'stage': '/test/p1'}}
+    elif constraint == 'roles':
+        config['actors'][-1]['parameters'] = {'roles': 'stage'}
+    path = write_config(root, config)
+    if constraint is None:
+        loaded = parser.load_deployment(path)
+        assert loaded['requester']['request']['placement_strategy'] == 'native-observation-aware-v4'
+        assert 'fixed_placement' not in loaded['requester']
+    else:
+        with pytest.raises(parser.DeploymentConfigError, match=constraint):
+            parser.load_deployment(path)
+    assert not (root / 'state_root').exists()
 
 
 @pytest.mark.parametrize(('enabled', 'gpu', 'valid'), [
@@ -3561,7 +3659,8 @@ def test_cluster_native_launch_uses_isolated_env_and_only_this_providers_key(
     assert env.get('NDNSF_REQUEST_LARGE_FETCH_TIMEOUT_MS') == (
         str(core_budget) if core_budget is not None else None)
     assert native['actors'][-1]['parameters'].get('core-work-timeout-ms') == core_budget
-    assert 'PYTHONPATH' not in env and 'LD_LIBRARY_PATH' not in env
+    assert 'PYTHONPATH' not in env
+    assert env['LD_LIBRARY_PATH'] == str(base / 'release/lib')
     assert env['NDN_LOG'] == ('*=DEBUG' if debug else (
         '*=NONE:ndnsf.di.RuntimeEvidence=WARN:ndn_service_framework.TimelineTrace=WARN:'
         'ndn_service_framework.ServiceProvider=WARN'
@@ -4824,6 +4923,21 @@ def test_provider_cache_launch_and_mount_agree_after_actor_rename(node_container
     assert old_actor_directory not in mounts
     if explicit:
         assert expected == actor['parameters']['artifact-cache-dir']
+
+
+@pytest.mark.parametrize('selection_provisioned', [False, True])
+def test_slurm_provider_mounts_model_files_only_for_fixed_startup(node_container,
+                                                                selection_provisioned):
+    config, container, frozen, _, _ = node_container
+    actor = next(a for a in config['actors'] if a['kind'] == 'provider')
+    actor['parameters']['selection-provisioned'] = selection_provisioned
+    container.cluster.write_json(frozen, config)
+    mounts = container.role_mounts(config, frozen, actor)[3]
+    for path in config['model'].values():
+        assert (Path(path) in mounts) is not selection_provisioned
+    assert mounts[Path(actor['parameters']['grant-authority-public-key'])] == 'ro'
+    assert mounts[Path(container.cluster.provider_cache_path(
+        config['storage']['cache_root'], actor['identity']))] == 'rw'
 
 
 @pytest.mark.parametrize('mode', ['source', 'publish-stored', 'stored'])

@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/prepared-onnx-metadata.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeStandaloneTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/material-receipt.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-multi-publication.hpp"
 
@@ -182,13 +183,16 @@ sourceFreeConfiguration(const std::string& configuration)
   require(value.is_object() && value.at("schema") == "ndnsf-di-native-request-catalog-v1");
   const auto& split = value.at("splitter");
   const auto& kind = split.at("kind");
+  const auto mode = split.find("selection_mode");
+  const bool restorableOnnx = kind == "ONNX_SOURCE" &&
+    (split.contains("step_template_v2") ||
+     (mode != split.end() && (*mode == "component" || *mode == "tensor_parallel")));
   // C6: the DeepSeek route keeps its versioned model facts, node ownership,
   // state map, role recipe and source digests in the source-free configuration.
   // Only the source-process payload (model/initializer bytes, loader locations
   // and request transfer estimates) is dropped here; the facts are never
   // rebuilt from a compatibility default on reopen.
-  require(kind == "QWEN" || kind == "LLAMA" || kind == "DEEPSEEK_V41" ||
-          (kind == "ONNX_SOURCE" && split.contains("step_template_v2")));
+  require(kind == "QWEN" || kind == "LLAMA" || kind == "DEEPSEEK_V41" || restorableOnnx);
   const auto& original = value.at("source");
   NativeJson source = NativeJson::object();
   for (const auto* key : {"data_name", "digest", "model_manifest_digest",
@@ -233,7 +237,8 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
   const ndn::Name& repository, const ndn::Name& publicationPrefix,
   const std::function<NativeRequestCatalog()>& loadCatalog, const std::string& configurationJson,
   const NativeStoredModelPacketIo& io, const std::filesystem::path& preparationState,
-  bool importLegacyJournal, const NativeStoredModelHandleOutput* output)
+  bool importLegacyJournal, const NativeStoredModelHandleOutput* output,
+  const std::function<std::vector<std::uint8_t>()>& loadTokenizer)
 {
   require(loadCatalog && io.requireCurrent &&
           configurationJson.size() <= NATIVE_REQUEST_CATALOG_MAX_BYTES);
@@ -242,6 +247,9 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
   const auto catalogId = "catalog-" + nativePlanningDigest(configuration).substr(7);
   const auto config = nativeParseJson(configuration);
   const auto& publicationConfig = config.at("publication");
+  const auto tokenizerDigest = publicationConfig.value("tokenizer_digest", std::string{});
+  require(tokenizerDigest.empty() == !loadTokenizer);
+  std::vector<std::uint8_t> tokenizer;
   const bool multipart = publicationConfig.contains("stored_part_material_bytes");
   const auto partBudget = publicationConfig.value("stored_part_material_bytes", std::uint64_t{0});
   require(!multipart || (partBudget >= 3 && partBudget <= STORED_MODEL_PART_MATERIAL_LIMIT &&
@@ -314,6 +322,11 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
     }
     if (!options.packageManifestDigest.empty())
       facts["packageManifestDigest"] = options.packageManifestDigest;
+    if (!tokenizer.empty()) {
+      facts["tokenizerDataName"] = name("tokenizer");
+      facts["tokenizerDigest"] = tokenizerDigest;
+      facts["tokenizerBytes"] = tokenizer.size();
+    }
     NativeJson rootValue{
       {"schema", "ndnsf-di-canonical-model-manifest-v1"}, {"state", "ACTIVE"},
       {"artifactProfileDigest", options.artifactProfileDigest},
@@ -363,6 +376,12 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
   const auto bindPrefix = [&](const ndn::Name& resolved) {
     prefix = resolved;
     catalog = loadCatalog();
+    if (loadTokenizer) {
+      tokenizer = loadTokenizer();
+      if (tokenizer.empty() || tokenizer.size() > NATIVE_TOKENIZER_MAX_BYTES ||
+          nativePlanningDigest(tokenizer.data(), tokenizer.size()) != tokenizerDigest)
+        throw std::invalid_argument("DI_STORED_PREPARATION_TOKENIZER_MISMATCH");
+    }
     require(catalog.preparation != nullptr);
     source = catalog.preparation->sourceRefFor(catalog.model.descriptor);
     require(source && source->materialManifest && !source->preparedMetadataJson.empty());
@@ -473,7 +492,10 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
       totalBytes += item.plaintext.size();
       plan.emplace_back(item.id, item.plaintext.size());
     }
+    totalBytes += tokenizer.size();
     require(options.maxPublicationBytes == 0 || totalBytes <= options.maxPublicationBytes);
+    if (!tokenizer.empty())
+      plan.emplace_back("tokenizer", tokenizer.size());
     (void)nativePreflightStoredModelPublication(keyChain, producer, prefix, model.modelDigest(),
       catalogId, multipart ? STORED_MODEL_MANIFEST_OBJECT_ID : "business-root", plan);
   };
@@ -543,6 +565,7 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
       }
       metadata = makeMetadata(std::move(rows));
       if (multipart) metadata.push_back(manifestObject());
+      if (!tokenizer.empty()) metadata.push_back({"tokenizer", std::move(tokenizer)});
     }
     if (nextMetadata == metadata.size()) return std::nullopt;
     return std::move(metadata[nextMetadata++]);
@@ -611,6 +634,14 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
   const NativeStoredModelPacketIo& io, const NativeAssemblyControl& control,
   std::size_t maxCatalogBytes)
 {
+  return nativeOpenStoredPreparedModel(handle, io, control, maxCatalogBytes, {});
+}
+
+NativeStoredPreparedModel
+nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
+  const NativeStoredModelPacketIo& io, const NativeAssemblyControl& control,
+  std::size_t maxCatalogBytes, const std::string& localConfigurationJson)
+{
   control.requireActive();
   require(maxCatalogBytes > 0 && maxCatalogBytes <= NATIVE_REQUEST_CATALOG_MAX_BYTES);
   auto objects = nativeLoadStoredModelCatalog(handle, io);
@@ -629,11 +660,12 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
     if (manifest && id == STORED_MODEL_MANIFEST_OBJECT_ID)
       continue; // The manifest opener owns its size, schema and identity checks.
     const auto limit = id == catalogId ? maxCatalogBytes :
-      (id == "business-root" ? 4096 : (id == "prepared-metadata" ?
-        NATIVE_PREPARED_METADATA_MAX_BYTES : NativeCanonicalMaterialPublicationMaxBytes));
+      id == "business-root" ? 4096 : id == "prepared-metadata" ?
+      NATIVE_PREPARED_METADATA_MAX_BYTES : id == "tokenizer" ?
+      NATIVE_TOKENIZER_MAX_BYTES : NativeCanonicalMaterialPublicationMaxBytes;
     require(item.second.object.plaintextBytes <= limit &&
       (id == catalogId || id == "business-root" || id == "prepared-metadata" ||
-       id == "material-manifest" || id == "material-receipt" ||
+       id == "material-manifest" || id == "material-receipt" || id == "tokenizer" ||
        id.compare(0, 16, "material-bundle-") == 0));
   }
   const auto read = [&](const std::string& id) {
@@ -645,6 +677,9 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
   const auto configuration = read(catalogId);
   require(configuration == sourceFreeConfiguration(configuration) &&
           catalogId == "catalog-" + nativePlanningDigest(configuration).substr(7));
+  if (!localConfigurationJson.empty() &&
+      configuration != nativeStoredModelConfigurationIdentity(localConfigurationJson))
+    throw std::runtime_error("DI_STORED_MODEL_LOCAL_POLICY_MISMATCH");
   const auto config = nativeParseJson(configuration);
   const auto& publicationConfig = config.at("publication");
   const bool canonicalLayout = publicationConfig.contains("stored_part_material_bytes");
@@ -657,6 +692,18 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
   require(root.at("schema") == "ndnsf-di-canonical-model-manifest-v1" &&
           root.at("state") == "ACTIVE");
   const auto& facts = root.at("metadata");
+  const auto tokenizerDigest = publicationConfig.value("tokenizer_digest", std::string{});
+  const auto tokenizerObject = objects.objects().find("tokenizer");
+  require(facts.value("tokenizerDigest", std::string{}) == tokenizerDigest &&
+          facts.contains("tokenizerDataName") == !tokenizerDigest.empty() &&
+          facts.contains("tokenizerBytes") == !tokenizerDigest.empty() &&
+          (tokenizerObject != objects.objects().end()) == !tokenizerDigest.empty());
+  if (tokenizerObject != objects.objects().end()) {
+    const auto& object = tokenizerObject->second.object;
+    require(facts.at("tokenizerDataName") == object.name.toUri(ndn::name::UriFormat::CANONICAL) &&
+            facts.at("tokenizerBytes") == object.plaintextBytes &&
+            object.plaintextBytes > 0 && tokenizerDigest == object.plaintextDigest);
+  }
   const auto objectText = [&](const std::string& id, const char* prefix) {
     const auto& object = objects.objects().at(id).object;
     require(facts.at(std::string(prefix) + "DataName") ==
@@ -695,7 +742,16 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
   }
   require(requiredIds.size() == rows.size());
   publication.materialManifest = source.materialManifest;
-  auto catalog = NativeRequestCatalog::load(configuration, std::move(source), control);
+  auto catalogConfiguration = configuration;
+  if (!localConfigurationJson.empty()) {
+    const auto local = nativeParseJson(localConfigurationJson);
+    if (const auto profiles = local.find("request_transfer_profiles"); profiles != local.end()) {
+      auto requestCatalog = config;
+      requestCatalog["request_transfer_profiles"] = *profiles;
+      catalogConfiguration = nativeCanonicalJson(requestCatalog);
+    }
+  }
+  auto catalog = NativeRequestCatalog::load(catalogConfiguration, std::move(source), control);
   if (manifest) {
     require(manifest->canonicalGraphDigest == catalog.model.canonicalGraphDigest &&
             manifest->initializerDigest == catalog.model.canonicalInitializerDigest &&

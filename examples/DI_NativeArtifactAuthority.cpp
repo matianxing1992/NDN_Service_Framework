@@ -176,7 +176,8 @@ main(int argc, char** argv)
           source.at("model_content_digest").get<std::string>(),
           source.at("canonical_source_digest").get<std::string>(),
           source.value("initializer_object_digest", std::string{}),
-          source.at("artifact_profile_digest").get<std::string>()});
+          source.at("artifact_profile_digest").get<std::string>(),
+          source.value("tokenizer_digest", std::string{})});
       }
     }
     auto contentKey = std::shared_ptr<std::vector<std::uint8_t>>(

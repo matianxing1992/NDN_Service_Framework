@@ -204,6 +204,13 @@ resourceValue(const ProviderResourceSnapshot& resources)
     {"process_rss_bytes", resources.processRssBytes},
     {"visible_devices", resources.visibleDevices},
     {"topology_digest", std::move(topologyDigest)}};
+  if (resources.stagingAvailableBytes)
+    row["staging_available_bytes"] = *resources.stagingAvailableBytes;
+  if (const auto& nic = resources.networkInterface) {
+    row["network_interface"] = {{"name", nic->name}, {"index", nic->index},
+      {"link_bytes_per_second", nic->linkBytesPerSecond
+        ? NativeJson(*nic->linkBytesPerSecond) : NativeJson(nullptr)}};
+  }
   // Declared caps are a versioned extension: a Provider that declares none
   // keeps the original canonical row byte for byte.
   if (resources.limits.isDeclared()) {
@@ -258,7 +265,10 @@ validateResourceValue(const NativeJson& value)
 {
   requireKeys(value, {"source", "sequence", "measured_at_ms",
     "host_total_memory_bytes", "host_available_memory_bytes", "process_rss_bytes",
-    "visible_devices", "topology_digest", "limits"});
+    "visible_devices", "topology_digest", "limits", "staging_available_bytes",
+    "network_interface"});
+  if (value.contains("staging_available_bytes"))
+    (void)required<std::uint64_t>(value, "staging_available_bytes");
   const auto source = required<std::string>(value, "source");
   const auto sequence = required<std::uint64_t>(value, "sequence");
   const auto measuredAt = required<std::uint64_t>(value, "measured_at_ms");
@@ -277,6 +287,7 @@ validateResourceValue(const NativeJson& value)
   const auto& topology = value.at("topology_digest");
   if (!topology.is_null() && (!topology.is_string() || !isDigest(topology.get<std::string>())))
     throw std::invalid_argument("V4 Provider topology digest is invalid");
+  std::uint64_t nicLimit = 0;
   if (value.contains("limits")) {
     const auto& limits = value.at("limits");
     requireKeys(limits, {"cpu_millicores", "host_memory_bytes", "disk_bytes",
@@ -286,16 +297,29 @@ validateResourceValue(const NativeJson& value)
     const auto cpu = required<std::uint64_t>(limits, "cpu_millicores");
     const auto memory = required<std::uint64_t>(limits, "host_memory_bytes");
     const auto disk = required<std::uint64_t>(limits, "disk_bytes");
-    (void)required<std::uint64_t>(limits, "nic_bytes_per_second");
+    nicLimit = required<std::uint64_t>(limits, "nic_bytes_per_second");
     const auto media = required<std::string>(limits, "disk_media");
     static const std::set<std::string> mediaValues{
       "unknown", "ssd", "nvme", "hdd", "network", "memory"};
     if (!mediaValues.count(media))
       throw std::invalid_argument("V4 Provider disk media is invalid");
-    if (cpu == 0 && memory == 0 && disk == 0 && media == "unknown")
+    if (cpu == 0 && memory == 0 && disk == 0 && nicLimit == 0 && media == "unknown")
       throw std::invalid_argument("V4 Provider resource limits are empty");
     if (media != "unknown" && disk == 0)
       throw std::invalid_argument("V4 Provider disk media is declared without a byte cap");
+  }
+  if (value.contains("network_interface")) {
+    const auto& nic = value.at("network_interface");
+    requireKeys(nic, {"name", "index", "link_bytes_per_second"});
+    const auto index = required<std::uint64_t>(nic, "index");
+    if (!nic.contains("link_bytes_per_second"))
+      throw std::invalid_argument("V4 Provider network interface is incomplete");
+    const auto& speed = nic.at("link_bytes_per_second");
+    if (nicLimit == 0 || index == 0 || index > std::numeric_limits<std::uint32_t>::max() ||
+        !isProviderNetworkInterfaceName(required<std::string>(nic, "name")) ||
+        (!speed.is_null() &&
+         (!speed.is_number_unsigned() || speed.get<std::uint64_t>() == 0)))
+      throw std::invalid_argument("V4 Provider network interface is invalid");
   }
 }
 

@@ -195,32 +195,45 @@ main(int argc, char** argv)
         return 0;
       }
       const auto catalog = NativeRequestCatalog::load(preflightCatalog, std::move(source), rangeControl);
-      if (!catalog.planningCache || catalog.planningCache->candidates.size() != 1)
-        throw std::invalid_argument("source preflight requires one exact catalog candidate");
-      const auto& prepared = catalog.planningCache->candidates.front();
-      const auto& candidate = prepared.candidate;
-      const auto& roles = prepared.roles;
-      auto facts = NativeJson::array();
-      for (const auto& role : roles) {
-        auto inputs = NativeJson::array();
-        auto outputs = NativeJson::array();
-        for (const auto& port : role.expectedInputs) inputs.push_back(port.name);
-        for (const auto& port : role.expectedOutputs) outputs.push_back(port.name);
-        auto& record = facts.emplace_back(NativeJson{
-          {"role", role.role}, {"nodes", role.nodeIndices.size()},
-          {"input_names", std::move(inputs)}, {"output_names", std::move(outputs)},
-          {"memory_mib", role.requiredDeviceMemoryMb}, {"entries", 0}});
-        if (!role.sourceTransformV1.empty()) {
-          const auto recipe = nativeParseJson(role.sourceTransformV1);
-          if (recipe.contains("entries")) record["entries"] = recipe.at("entries").size();
+      if (!catalog.planningCache || catalog.planningCache->candidates.empty())
+        throw std::invalid_argument("source preflight requires prepared catalog candidates");
+      const auto describeCandidate = [&catalog] (const NativePreparedPlanningCandidate& prepared) {
+        const auto& candidate = prepared.candidate;
+        auto facts = NativeJson::array();
+        for (const auto& role : prepared.roles) {
+          auto inputs = NativeJson::array();
+          auto outputs = NativeJson::array();
+          for (const auto& port : role.expectedInputs) inputs.push_back(port.name);
+          for (const auto& port : role.expectedOutputs) outputs.push_back(port.name);
+          auto& record = facts.emplace_back(NativeJson{
+            {"role", role.role}, {"nodes", role.nodeIndices.size()},
+            {"input_names", std::move(inputs)}, {"output_names", std::move(outputs)},
+            {"memory_mib", role.requiredDeviceMemoryMb}, {"entries", 0}});
+          if (!role.sourceTransformV1.empty()) {
+            const auto recipe = nativeParseJson(role.sourceTransformV1);
+            if (recipe.contains("entries")) record["entries"] = recipe.at("entries").size();
+          }
         }
+        return NativeJson{{"roles", std::move(facts)},
+          {"source_nodes", catalog.model.graph.nodes.size()},
+          {"steps", candidate.executionPlan.steps.size()},
+          {"dependencies", candidate.executionPlan.dependencies.size()},
+          {"peer_roles", nativeDistinctProviderPairs(candidate)}};
+      };
+      const auto& candidates = catalog.planningCache->candidates;
+      if (candidates.size() == 1) {
+        std::cout << nativeCanonicalJson(describeCandidate(candidates.front())) << std::endl;
+        return 0;
       }
-      const auto peers = nativeDistinctProviderPairs(candidate);
+      auto facts = NativeJson::array();
+      for (const auto& prepared : candidates) {
+        auto candidate = describeCandidate(prepared);
+        candidate["candidate_digest"] = prepared.candidate.candidateDigest;
+        facts.push_back(std::move(candidate));
+      }
       std::cout << nativeCanonicalJson(NativeJson{
-        {"roles", std::move(facts)}, {"source_nodes", catalog.model.graph.nodes.size()},
-        {"steps", candidate.executionPlan.steps.size()},
-        {"dependencies", candidate.executionPlan.dependencies.size()}, {"peer_roles", peers}})
-        << std::endl;
+        {"planning_graph_digest", catalog.model.graph.graphDigest}, {"candidates", std::move(facts)}})
+                << std::endl;
       return 0;
     }
     if (convMode) {

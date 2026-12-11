@@ -381,7 +381,11 @@ std::set<std::string>
 nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,
                                     const std::vector<std::uint64_t>& nodeIndices)
 {
-  require(index.providerAssemblyMetadataNames.size() == 3 && !index.templatePayloadIds.empty());
+  require(index.providerAssemblyMetadataNames.size() ==
+            3U + static_cast<unsigned>(!index.tokenizerName.empty()) &&
+          (index.tokenizerName.empty() ||
+           index.providerAssemblyMetadataNames.count(index.tokenizerName) == 1) &&
+          !index.templatePayloadIds.empty());
   std::set<std::string> classifiedNames = index.providerAssemblyMetadataNames;
   for (const auto& item : index.payloadIdsByDataName) {
     require(isCanonicalName(item.first) && !item.second.empty() &&
@@ -478,6 +482,10 @@ nativeBuildStoredModelObjectKeyIndex(const NativeStoredModelReference& publicati
   addMetadata(preparedPublication.rootDataName, index->providerAssemblyMetadataNames);
   addMetadata(preparedPublication.materialManifestDataName,
               index->providerAssemblyMetadataNames);
+  const auto root = nativeParseJson(preparedPublication.canonicalManifestJson);
+  index->tokenizerName = root.at("metadata").value("tokenizerDataName", std::string{});
+  if (!index->tokenizerName.empty())
+    addMetadata(index->tokenizerName, index->providerAssemblyMetadataNames);
   addMetadata(preparedPublication.materialReceiptDataName,
               index->providerAssemblyMetadataNames);
   addMetadata(preparedPublication.preparedMetadataDataName, index->nonProviderObjectNames);

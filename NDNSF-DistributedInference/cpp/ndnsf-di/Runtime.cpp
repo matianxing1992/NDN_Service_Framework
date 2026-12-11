@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-model.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeStandaloneTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeOfferAdmission.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeAuthenticatedGrantClient.hpp"
@@ -2105,10 +2106,27 @@ User::publishStoredModelImpl(detail::StoredModelPreparationOperation& operation,
     current();
     return signedWire.get();
   };
+  std::function<std::vector<std::uint8_t>()> loadTokenizer;
+  const auto modelConfig = nativeParseJson(spec.configurationJson);
+  const auto tokenizerDigest = modelConfig.at("catalog").at("publication").value(
+    "tokenizer_digest", std::string{});
+  if (!tokenizerDigest.empty()) {
+    const auto& request = modelConfig.at("request");
+    if (!isDigest(tokenizerDigest) || tokenizerDigest != requiredString(request, "tokenizer_digest"))
+      throw std::invalid_argument("DI_STORED_PREPARATION_TOKENIZER_MISMATCH");
+    const auto path = spec.baseDirectory / requiredString(request, "tokenizer_file");
+    loadTokenizer = [path, current] {
+      current();
+      auto bytes = readOperatorBytes(path, NATIVE_TOKENIZER_MAX_BYTES);
+      current();
+      return bytes;
+    };
+  }
   const NativeStoredModelHandleOutput output{handlePath, *fileProtection};
   const auto publication = nativePublishStoredPreparedModel(*owner->keyChain,
     serviceUser->getName(), ndn::Name(repository.repoNode), legacyJournalPrefix, loadCatalog,
-    spec.catalogConfigurationJson, io, statePath, !legacyJournalPrefix.empty(), &output);
+    spec.catalogConfigurationJson, io, statePath, !legacyJournalPrefix.empty(), &output,
+    loadTokenizer);
   current();
 
   NativeStoredModelPreparationReceipt receipt;
@@ -2214,11 +2232,8 @@ User::openStoredModelImpl(detail::StoredModelPreparationOperation& operation,
       },
       currentSpec.maxSourceBytes,
       currentSpec.maxAssembledBytes};
-    auto opened = nativeOpenStoredPreparedModel(*handle, io, control,
-      nativeStoredCatalogReadLimit(configuration.size()));
-    if (opened.configurationJson != nativeStoredModelConfigurationIdentity(configuration))
-      throw std::runtime_error("DI_STORED_MODEL_LOCAL_POLICY_MISMATCH");
-    return opened;
+    return nativeOpenStoredPreparedModel(*handle, io, control,
+      nativeStoredCatalogReadLimit(configuration.size()), configuration);
   };
   spec.clientFactory = [state = state] (
     const std::shared_ptr<const PreparedModelPackage>& package) {

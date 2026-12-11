@@ -2720,10 +2720,9 @@ def build(bld):
     # compute for one ONNX file, so a tracked driver never re-implements it.
     bld.program(target='../native-source-inspect', name='native-source-inspect',
                 source=[bld.path.find_node('standalone/native-source-inspect.cpp'),
-                        bld.path.find_node('standalone/native-yolo-tp-checkpoints.cpp')] +
-                       di_integration_sources,
+                        bld.path.find_node('standalone/native-yolo-tp-checkpoints.cpp')],
                 includes=framework_includes,
-                use='ndnsf-distributed-inference ' + di_integration_use + ' ONNXRUNTIME',
+                use='ndnsf-distributed-inference ' + di_integration_use + ' ONNXRUNTIME ONNX PROTOBUF',
                 defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0', '-g0'],
                 linkflags=['-Wl,--no-relax', '-Wl,-rpath,$ORIGIN',
                            '-Wl,-rpath,$ORIGIN/../../lib'],

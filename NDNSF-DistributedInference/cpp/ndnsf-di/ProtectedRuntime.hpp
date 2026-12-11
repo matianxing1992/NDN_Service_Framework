@@ -51,6 +51,8 @@ struct NativeProtectedGrantConfig
   std::function<bool()> shouldCancel;
   // Authenticated Core assignment requester, the actual outer grant Data publisher.
   std::string publicationIdentity;
+  // Selection-provisioned services apply local policy to the Authority's model identity.
+  std::function<bool(const std::string&)> allowsSignedModel;
 };
 
 /** Non-secret, stable identity of the protected key used for one artifact. */

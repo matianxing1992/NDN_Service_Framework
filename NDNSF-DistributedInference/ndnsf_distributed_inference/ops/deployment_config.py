@@ -905,6 +905,15 @@ def _translate_native(config, by_kind, resolve):
                       'requester.model_input.repo_target.repo_node', name=True)
         known_providers = {_name(actor["identity"], "provider.identity") for actor in by_kind["provider"]}
         request = requester["request"]
+        if "placement_strategy" in request:
+            field = "requester.request.placement_strategy"
+            strategy = _string(request["placement_strategy"], field)
+            if "fixed_placement" in requester:
+                _fail(field, "cannot be combined with fixed_placement")
+            if strategy == "native-observation-aware-v4":
+                for provider in by_kind["provider"]:
+                    if "roles" in provider.get("parameters", {}):
+                        _fail("provider.parameters.roles", "dynamic placement requires role-free startup")
         if "provider_names" in request:
             references = [_name(value, "requester.request.provider_names") for value in
                           _array(request["provider_names"], "requester.request.provider_names")]
@@ -937,7 +946,8 @@ def _translate_native(config, by_kind, resolve):
                 _fail(field, "exceeds native periodic-sync limit 3600000 ms")
         if actor["kind"] == "provider":
             _object(parameters, "provider.parameters", {
-                "roles", "selection-offer-key-file", "offer-backend", "offer-can-provision",
+                "roles", "selection-provisioned", "selection-offer-key-file",
+                "offer-backend", "offer-can-provision",
                 "offer-has-model", "permission-wait-ms", "workers", "handler-threads", "ack-threads",
                 "artifact-cache-dir", "artifact-cache-entries", "artifact-cache-max-mib",
                 "runner-cache-entries",
@@ -948,6 +958,8 @@ def _translate_native(config, by_kind, resolve):
                 "allow-selection-generation-options", "sample-kv-state-values",
                 "capture-ort-profiles",
                 "declared-cpu-ops", "cuda-arena-strategy", "cuda-gpu-mem-limit-mb",
+                "limit-cpu-millicores", "limit-memory-mib", "limit-disk-mib",
+                "limit-nic-mbps", "nic-interface", "disk-media",
                 "cuda-compact-cublas-workspace",
                 "compile-tp-onnx",
                 "enable-segment-manifest",
@@ -1006,12 +1018,23 @@ def _translate_native(config, by_kind, resolve):
                         "provider.grant.registry", exists=True)
                 selected = provider_recipient_map(parameters["recipient-key-map"], actor["identity"])
                 resolve(selected[actor["identity"]], "provider.recipient-private-key", exists=True)
-            for key in ("offer-can-provision", "offer-has-model", "allow-selection-generation-options",
+            for key in ("selection-provisioned", "offer-can-provision", "offer-has-model",
+                        "allow-selection-generation-options",
                         "enable-segment-manifest", "capture-ort-profiles", "compile-tp-onnx",
                         "enable-admission-lease", "require-execution-lease", "sample-kv-state-values",
                         "capture-complete-kv-state"):
                 if key in parameters:
                     _boolean(parameters[key], "provider.parameters." + key)
+            if parameters.get("selection-provisioned"):
+                if not parameters.get("selection-offer-key-file") or not grant_fields <= parameters.keys():
+                    _fail("provider.parameters.selection-provisioned",
+                          "requires signed offer and grant credentials")
+                if ("roles" in parameters or "kv-handoff-config" in parameters
+                        or parameters.get("offer-has-model")
+                        or parameters.get("enable-admission-lease")
+                        or parameters.get("execution-policy") == "LEGACY_READY_SET_V1"):
+                    _fail("provider.parameters.selection-provisioned",
+                          "requires role-free startup with data-driven execution")
             if "declared-cpu-ops" in parameters:
                 value = parameters["declared-cpu-ops"]
                 if (not isinstance(value, str) or len(value) > 512 or
@@ -1058,6 +1081,29 @@ def _translate_native(config, by_kind, resolve):
                     _fail(field, "exceeds qualification capture ceiling")
             if "ack-threads" in parameters:
                 _integer(parameters["ack-threads"], "provider.parameters.ack-threads", minimum=0)
+            for key, maximum in (
+                    ("limit-cpu-millicores", min(4_096_000, actor["resources"]["cpus"] * 1000)),
+                    ("limit-memory-mib", 2_147_483_647),
+                    ("limit-disk-mib", 2_147_483_647),
+                    ("limit-nic-mbps", 2_147_483_647)):
+                if key in parameters:
+                    field = "provider.parameters." + key
+                    if _integer(parameters[key], field) > maximum:
+                        _fail(field, f"exceeds limit {maximum}")
+            if "nic-interface" in parameters:
+                field = "provider.parameters.nic-interface"
+                name = _string(parameters["nic-interface"], field)
+                if name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", name):
+                    _fail(field, "invalid interface name")
+                if "limit-nic-mbps" not in parameters:
+                    _fail(field, "requires limit-nic-mbps")
+            if "disk-media" in parameters:
+                field = "provider.parameters.disk-media"
+                if _string(parameters["disk-media"], field) not in {
+                        "ssd", "nvme", "hdd", "network", "memory"}:
+                    _fail(field, "unsupported native storage media")
+                if "limit-disk-mib" not in parameters:
+                    _fail(field, "requires limit-disk-mib")
             for key in ("permission-wait-ms", "workers", "handler-threads",
                         "admission-lease-ttl-ms", "repo-fetch-timeout-ms", "conversation-retention-ms",
                         "assembly-timeout-ms", "artifact-cache-entries", "artifact-cache-max-mib",
@@ -1399,6 +1445,14 @@ def _translate_requester(requester, network, security, controller, requester_ide
                    'input_layout_digest', 'security_policy_digest'):
         request.setdefault(digest, 'sha256:' + '0' * 64)
     bind(request, {'service': network['service']}, 'requester.request')
+    publication = requester.get('catalog', {}).get('publication', {})
+    if 'tokenizer_digest' in publication:
+        field = 'requester.catalog.publication.tokenizer_digest'
+        tokenizer_digest = _string(publication['tokenizer_digest'], field)
+        if not DIGEST.fullmatch(tokenizer_digest) or request.get('tokenizer_digest') != tokenizer_digest:
+            _fail(field, 'must match the request tokenizer sha256 digest')
+        if mode in ('source', 'publish-stored'):
+            paths(request, ('tokenizer_file',), 'requester.request')
     if mode == 'publish-stored':
         # The publish-only path returns before the general offer_admission block,
         # so its policy schema marker must be supplied here as well.

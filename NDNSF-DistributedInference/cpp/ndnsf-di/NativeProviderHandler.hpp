@@ -191,6 +191,8 @@ struct NativeProviderHandlerConfig
   std::shared_ptr<ProtectedResidentAuthority> protectedResidentAuthority;
   // Explicit rollback-only compatibility for old preassembled V3 fixtures.
   bool allowPreassembledV3Compatibility = false;
+  // Set by the host for a service registered without a startup role list.
+  bool selectionProvisionedRoles = false;
   std::string finalResponseScope = "final-response";
   // Required host identity. NativeInferenceProvider::serve rejects an empty
   // or non-matching name before installing a target; every served target on a

@@ -181,6 +181,11 @@ NativeObservedProviderOfferV3 decodeNativeProviderOfferV3(const std::string& wir
                 "offer capability is empty or duplicated");
       }
     }
+    if (std::count(result.capabilities.begin(), result.capabilities.end(),
+                   NATIVE_SELECTION_ROLE_PREPARATION_V1) != 0) {
+      require(result.acceptedRoles.empty() && result.canProvision,
+              "selection role preparation requires provisionable roles without a fixed list");
+    }
     require(!field<bool>(value, "ack_reservation"), "V3 offer cannot reserve a lease");
     require(!result.requestId.empty() && result.attempt && !result.service.empty() &&
             !result.provider.empty() && digest(result.modelDigest) && digest(result.graphDigest) &&

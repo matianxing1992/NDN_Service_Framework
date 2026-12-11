@@ -356,6 +356,7 @@ class KeyGrantV1:
     active_request_policy: str = _GRANT_POLICY
     grant_digest: str = ""
     authority_signature: str = ""
+    model_name: str = ""
 
     def __post_init__(self) -> None:
         if (not self.policy_authority or not self.provider_identity
@@ -366,6 +367,8 @@ class KeyGrantV1:
                 or self.revocation_sequence <= 0
                 or not isinstance(self.wrapped_content_key, RecipientEnvelopeV1)):
             raise ValueError("invalid protected artifact key grant")
+        if not isinstance(self.model_name, str) or len(self.model_name.encode("utf-8")) > 1024:
+            raise ValueError("invalid protected artifact model name")
         for name in ("plan_core_digest", "model_manifest_digest"):
             _require_digest(str(getattr(self, name)), name)
         object.__setattr__(
@@ -373,7 +376,7 @@ class KeyGrantV1:
 
     def payload(self) -> dict[str, Any]:
         """Canonical signed payload: every field except grant digest/signature."""
-        return {
+        payload = {
             "policyAuthority": self.policy_authority,
             "providerIdentity": self.provider_identity,
             "requestId": self.request_id,
@@ -389,6 +392,9 @@ class KeyGrantV1:
             "revocationSequence": self.revocation_sequence,
             "activeRequestPolicy": self.active_request_policy,
         }
+        if self.model_name:
+            payload["modelName"] = self.model_name
+        return payload
 
     def signing_bytes(self) -> bytes:
         return _canonical_bytes(self.payload())
@@ -415,6 +421,9 @@ class KeyGrantV1:
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "KeyGrantV1":
         try:
+            model_name = payload.get("modelName", "")
+            if "modelName" in payload and not model_name:
+                raise ValueError("empty protected artifact model name")
             return cls(
                 policy_authority=str(payload["policyAuthority"]),
                 provider_identity=str(payload["providerIdentity"]),
@@ -434,6 +443,7 @@ class KeyGrantV1:
                 active_request_policy=str(payload["activeRequestPolicy"]),
                 grant_digest=str(payload.get("grantDigest", "")),
                 authority_signature=str(payload.get("authoritySignature", "")),
+                model_name=model_name,
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("key grant payload is incomplete") from exc
