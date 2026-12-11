@@ -8,6 +8,7 @@
 
 #include <ndn-cxx/util/sha256.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -15,6 +16,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ndnsf::test {
@@ -54,6 +56,120 @@ currentTrackFixture()
   detection["box"] = {80, 20, 120, 120};
   wire["frames"][0]["detections"].push_back(std::move(detection));
   return wire;
+}
+
+std::string
+liveCatalogWire(const std::vector<std::string>& cameras)
+{
+  auto wire = Json::parse(PERSON_PROFILE_GOLDEN);
+  wire["cameras"] = cameras;
+  Json relations = Json::array();
+  for (size_t i = 0; i < cameras.size(); ++i) {
+    for (size_t j = i + 1; j < cameras.size(); ++j) {
+      const auto relation = cameras[i] == "UAV1" && cameras[j] == "UAV2"
+        ? "overlap" : "non-overlap";
+      relations.push_back({{"cameraA", cameras[i]}, {"cameraB", cameras[j]},
+                           {"relation", relation}});
+    }
+  }
+  wire["cameraRelations"] = std::move(relations);
+  return wire.dump();
+}
+
+UavPersonTrackingProfile
+selectLiveCameras(UavPersonTrackingProfile profile, std::vector<std::string> cameras)
+{
+  profile.cameras = std::move(cameras);
+  return profile;
+}
+
+UavPersonWindowContext
+rosterWindow(const std::vector<std::string>& cameras, uint64_t sequence, int64_t ptsUs)
+{
+  const auto all = windowContext();
+  UavPersonWindowContext context = all;
+  context.sequence = sequence;
+  context.windowId = "window-" + std::to_string(sequence);
+  context.frames.clear();
+  for (const auto& camera : cameras) {
+    const auto index = static_cast<size_t>(camera.back() - '1');
+    auto frame = all.frames.at(index);
+    frame.cameraId = camera;
+    frame.sourceId = "/source/" + camera;
+    frame.sequence = sequence;
+    frame.commonPtsUs = ptsUs;
+    context.frames.push_back(std::move(frame));
+  }
+  return context;
+}
+
+UavPersonBackendWindow
+admitRosterWindow(const UavPersonWindowContext& context,
+                  const UavPersonTrackingProfile& profile,
+                  const std::vector<std::vector<Json>>& detections,
+                  const std::vector<std::vector<uint64_t>>& lost = {})
+{
+  const auto base = backendFixture();
+  Json wire = base;
+  wire["runId"] = context.runId;
+  wire["missionId"] = context.missionId;
+  wire["windowId"] = context.windowId;
+  wire["sequence"] = context.sequence;
+  wire["computationDigest"] = context.computationDigest;
+  wire["profileDigest"] = profile.profileDigest;
+  Json frames = Json::array();
+  Json cameras = Json::object();
+  uint64_t reidBatches = 0;
+  const std::vector<uint64_t> noLost;
+  for (size_t i = 0; i < context.frames.size(); ++i) {
+    const auto& lostIds = lost.empty() ? noLost : lost.at(i);
+    const auto& expected = context.frames[i];
+    const auto index = static_cast<size_t>(expected.cameraId.back() - '1');
+    auto frame = base.at("frames").at(index);
+    frame["cameraId"] = expected.cameraId;
+    frame["sourceId"] = expected.sourceId;
+    frame["sourceEpoch"] = expected.sourceEpoch;
+    frame["trackerGeneration"] = expected.trackerGeneration;
+    frame["sequence"] = expected.sequence;
+    frame["commonPtsUs"] = expected.commonPtsUs;
+    frame["inputDigest"] = expected.inputDigest;
+    frame["detections"] = detections.at(i);
+    frame["lostByteTrackIds"] = lostIds;
+    auto state = base.at("backendState").at("cameras").at(expected.cameraId);
+    state["sourceId"] = expected.sourceId;
+    state["sourceEpoch"] = expected.sourceEpoch;
+    state["trackerGeneration"] = expected.trackerGeneration;
+    auto& tracker = state["tracker"];
+    tracker["frameId"] = context.sequence;
+    tracker["tracked"] = Json::array();
+    tracker["lost"] = Json::array();
+    for (const auto& detection : detections[i]) {
+      if (!detection.at("active").get<bool>()) continue;
+      auto track = stockTrack(detection.at("byteTrackId").get<uint64_t>());
+      track["frameId"] = context.sequence;
+      tracker["tracked"].push_back(std::move(track));
+    }
+    for (const auto id : lostIds) {
+      auto track = stockTrack(id, 2);
+      track["frameId"] = context.sequence > 1 ? context.sequence - 1 : 1;
+      tracker["lost"].push_back(std::move(track));
+    }
+    if (std::any_of(detections[i].begin(), detections[i].end(),
+                    [] (const auto& detection) {
+                      return !detection.at("embedding").is_null();
+                    })) {
+      ++reidBatches;
+    }
+    frames.push_back(std::move(frame));
+    cameras[expected.cameraId] = std::move(state);
+  }
+  wire["reidInferenceBatches"] = reidBatches;
+  const auto reidDevice = reidBatches == 0 ? std::string("not-run") : std::string("cuda:0");
+  wire["actualReidDevice"] = reidDevice;
+  wire["reidInputDevice"] = reidDevice;
+  wire["frames"] = std::move(frames);
+  wire["backendState"]["cameras"] = std::move(cameras);
+  return parseUavPersonBackendWindow(wire.dump(), context, profile);
 }
 
 } // namespace
@@ -1488,6 +1604,148 @@ BOOST_AUTO_TEST_CASE(SnapshotByteFailureCannotCommitAllocatedIds)
   const auto empty = engine.processWindow(context, admitWindow(context, bounded, {{{}, {}, {}}}));
   BOOST_CHECK_EQUAL(empty.gallerySize, 0);
   BOOST_CHECK_EQUAL(Json::parse(empty.candidateStateJson).at("nextGlobalId").get<uint64_t>(), 1);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+
+BOOST_AUTO_TEST_SUITE(UavPersonLiveCameraRoster)
+
+BOOST_AUTO_TEST_CASE(LiveOneCameraRosterProcessesAndRestoresSubsetState)
+{
+  const auto catalog = parseUavPersonLiveTrackingProfile(std::string(PERSON_PROFILE_GOLDEN));
+  BOOST_CHECK(catalog.cameras == (std::vector<std::string>{"UAV1", "UAV2", "UAV3"}));
+  const auto profile = selectLiveCameras(catalog, {"UAV1"});
+  UavPersonTrackingEngine engine(profile);
+  const auto first = rosterWindow({"UAV1"}, 1, 1000000);
+  const auto firstResult = engine.processWindow(first,
+    admitRosterWindow(first, profile, {{person(7)}}));
+  BOOST_REQUIRE_EQUAL(firstResult.tracks.size(), 1);
+  BOOST_REQUIRE_EQUAL(firstResult.tracks[0].size(), 1);
+  BOOST_REQUIRE(firstResult.tracks[0][0].globalId.has_value());
+  const auto globalId = *firstResult.tracks[0][0].globalId;
+  BOOST_CHECK_EQUAL(firstResult.tracks[0][0].associationStatus, "NO_CANDIDATE");
+  const auto snapshot = Json::parse(firstResult.candidateStateJson);
+  BOOST_CHECK_EQUAL(snapshot.at("profileDigest").get<std::string>(), profile.profileDigest);
+  BOOST_CHECK_EQUAL(snapshot.at("binding").at("frames").size(), 1);
+  BOOST_CHECK_EQUAL(snapshot.at("binding").at("frames")[0].at("cameraId").get<std::string>(),
+                    "UAV1");
+  BOOST_CHECK_EQUAL(snapshot.at("backendState").at("cameras").size(), 1);
+  BOOST_CHECK(snapshot.at("backendState").at("cameras").contains("UAV1"));
+
+  const auto original = engine.serializeState();
+  const auto wrong = rosterWindow({"UAV1", "UAV2"}, 2, 1500000);
+  BOOST_CHECK_THROW(engine.restoreState(original, wrong), std::invalid_argument);
+  BOOST_CHECK_EQUAL(engine.serializeState(), original);
+
+  const auto second = rosterWindow({"UAV1"}, 2, 1500000);
+  UavPersonTrackingEngine restored(profile);
+  restored.restoreState(firstResult.candidateStateJson, second);
+  BOOST_CHECK_EQUAL(restored.serializeState(), firstResult.candidateStateJson);
+  const auto secondBackend = admitRosterWindow(second, profile, {{person(7)}});
+  const auto secondResult = restored.processWindow(second, secondBackend);
+  BOOST_REQUIRE_EQUAL(secondResult.tracks.size(), 1);
+  BOOST_REQUIRE_EQUAL(secondResult.tracks[0].size(), 1);
+  BOOST_REQUIRE(secondResult.tracks[0][0].globalId.has_value());
+  BOOST_CHECK_EQUAL(*secondResult.tracks[0][0].globalId, globalId);
+  BOOST_CHECK_EQUAL(secondResult.tracks[0][0].associationStatus, "CONTINUED");
+  BOOST_CHECK_EQUAL(restored.backendStateJson(), secondBackend.backendStateJson);
+}
+
+BOOST_AUTO_TEST_CASE(LiveNonAdjacentUAV1UAV3RosterHandoffAndRestore)
+{
+  const auto catalog = parseUavPersonLiveTrackingProfile(std::string(PERSON_PROFILE_GOLDEN));
+  const auto profile = selectLiveCameras(catalog, {"UAV1", "UAV3"});
+  UavPersonTrackingEngine engine(profile);
+  const auto first = rosterWindow({"UAV1", "UAV3"}, 1, 1000000);
+  const auto firstResult = engine.processWindow(first,
+    admitRosterWindow(first, profile, {{person(7)}, {}}));
+  BOOST_REQUIRE_EQUAL(firstResult.tracks.size(), 2);
+  BOOST_REQUIRE_EQUAL(firstResult.tracks[0].size(), 1);
+  BOOST_CHECK(firstResult.tracks[1].empty());
+  BOOST_REQUIRE(firstResult.tracks[0][0].globalId.has_value());
+  const auto globalId = *firstResult.tracks[0][0].globalId;
+
+  const auto second = rosterWindow({"UAV1", "UAV3"}, 2, 1500000);
+  const auto secondResult = engine.processWindow(second,
+    admitRosterWindow(second, profile, {{}, {person(9)}}, {{7}, {}}));
+  BOOST_REQUIRE_EQUAL(secondResult.tracks.size(), 2);
+  BOOST_CHECK(secondResult.tracks[0].empty());
+  BOOST_REQUIRE_EQUAL(secondResult.tracks[1].size(), 1);
+  BOOST_REQUIRE(secondResult.tracks[1][0].globalId.has_value());
+  BOOST_CHECK_EQUAL(*secondResult.tracks[1][0].globalId, globalId);
+  BOOST_CHECK_EQUAL(secondResult.tracks[1][0].associationStatus, "MATCHED");
+
+  const auto snapshot = Json::parse(secondResult.candidateStateJson);
+  BOOST_CHECK_EQUAL(snapshot.at("binding").at("frames").size(), 2);
+  BOOST_CHECK_EQUAL(snapshot.at("profileDigest").get<std::string>(), profile.profileDigest);
+  std::set<std::string> snapshotCameras;
+  for (const auto& item : snapshot.at("backendState").at("cameras").items()) {
+    snapshotCameras.insert(item.key());
+  }
+  BOOST_CHECK(snapshotCameras == (std::set<std::string>{"UAV1", "UAV3"}));
+
+  const auto third = rosterWindow({"UAV1", "UAV3"}, 3, 2000000);
+  UavPersonTrackingEngine restored(profile);
+  restored.restoreState(secondResult.candidateStateJson, third);
+  BOOST_CHECK_EQUAL(restored.serializeState(), secondResult.candidateStateJson);
+  const auto thirdResult = restored.processWindow(third,
+    admitRosterWindow(third, profile, {{}, {person(9)}}));
+  BOOST_REQUIRE_EQUAL(thirdResult.tracks.size(), 2);
+  BOOST_REQUIRE_EQUAL(thirdResult.tracks[1].size(), 1);
+  BOOST_REQUIRE(thirdResult.tracks[1][0].globalId.has_value());
+  BOOST_CHECK_EQUAL(*thirdResult.tracks[1][0].globalId, globalId);
+  BOOST_CHECK_EQUAL(thirdResult.tracks[1][0].associationStatus, "CONTINUED");
+}
+
+BOOST_AUTO_TEST_CASE(LiveCatalogSelectionRejectsEmptyUnsortedAndOutOfCatalogRosters)
+{
+  const auto catalog = parseUavPersonLiveTrackingProfile(std::string(PERSON_PROFILE_GOLDEN));
+  const auto strict = parseUavPersonTrackingProfile(std::string(PERSON_PROFILE_GOLDEN));
+  BOOST_CHECK_EQUAL(catalog.profileDigest, strict.profileDigest);
+  const std::vector<std::vector<std::string>> invalidRosters = {
+    {}, {"UAV3", "UAV1"}, {"UAV1", "UAV1"}, {"UAV1", "UAV4"}};
+  for (size_t i = 0; i < invalidRosters.size(); ++i) {
+    BOOST_TEST_CONTEXT("selected roster " << i) {
+      const auto profile = selectLiveCameras(catalog, invalidRosters[i]);
+      BOOST_CHECK_THROW(UavPersonTrackingEngine{profile}, std::invalid_argument);
+    }
+  }
+  BOOST_CHECK_THROW(parseUavPersonLiveTrackingProfile(liveCatalogWire({})),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(parseUavPersonLiveTrackingProfile(liveCatalogWire({"UAV3", "UAV1"})),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(parseUavPersonLiveTrackingProfile(liveCatalogWire({"UAV1", "UAV1"})),
+                    std::invalid_argument);
+  std::vector<std::string> capacityRoster;
+  for (size_t i = 0; i < MAX_PERSON_CAMERAS; ++i) {
+    capacityRoster.push_back("Camera" + std::to_string(100 + i));
+  }
+  BOOST_CHECK_EQUAL(parseUavPersonLiveTrackingProfile(liveCatalogWire(capacityRoster))
+                      .cameras.size(), MAX_PERSON_CAMERAS);
+  capacityRoster.push_back("Camera" + std::to_string(100 + MAX_PERSON_CAMERAS));
+  const auto oversized = liveCatalogWire(capacityRoster);
+  BOOST_REQUIRE_LT(oversized.size(), MAX_PERSON_PROFILE_BYTES);
+  BOOST_CHECK_EXCEPTION(parseUavPersonLiveTrackingProfile(oversized), std::invalid_argument,
+    [] (const auto& error) {
+      return std::string(error.what()).find("camera count") != std::string::npos;
+    });
+}
+
+BOOST_AUTO_TEST_CASE(LegacyParserStillRequiresStrictThreeReplayCameras)
+{
+  const auto strict = parseUavPersonTrackingProfile(std::string(PERSON_PROFILE_GOLDEN));
+  BOOST_CHECK(strict.cameras == (std::vector<std::string>{"UAV1", "UAV2", "UAV3"}));
+  const auto one = parseUavPersonLiveTrackingProfile(liveCatalogWire({"UAV1"}));
+  BOOST_CHECK(one.cameras == (std::vector<std::string>{"UAV1"}));
+  BOOST_CHECK_THROW(parseUavPersonTrackingProfile(liveCatalogWire({"UAV1"})),
+                    std::invalid_argument);
+  const auto two = parseUavPersonLiveTrackingProfile(liveCatalogWire({"UAV1", "UAV3"}));
+  BOOST_CHECK(two.cameras == (std::vector<std::string>{"UAV1", "UAV3"}));
+  BOOST_CHECK_THROW(parseUavPersonTrackingProfile(liveCatalogWire({"UAV1", "UAV3"})),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(parseUavPersonTrackingProfile(
+    liveCatalogWire({"UAV2", "UAV1", "UAV3"})), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

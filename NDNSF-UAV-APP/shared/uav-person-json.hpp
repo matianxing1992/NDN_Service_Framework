@@ -33,6 +33,15 @@ exactKeys(const Json& object, std::initializer_list<const char*> keys)
   }
 }
 
+inline void
+exactKeys(const Json& object, const std::vector<std::string>& keys)
+{
+  if (!object.is_object() || object.size() != keys.size()) reject("object fields");
+  for (const auto& key : keys) {
+    if (!object.contains(key)) reject("missing field " + key);
+  }
+}
+
 inline std::string
 text(const Json& value)
 {

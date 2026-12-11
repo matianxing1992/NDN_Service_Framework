@@ -2925,7 +2925,7 @@ installRuntimeHandlers(ProviderRuntime& runtime,
               }
               std::cout << "SPEC226_NATIVE_BACKEND_INVOKED window="
                         << window << std::endl;
-              const std::array<ndn::Buffer, 3> jpegs{inputs[0], inputs[1], inputs[2]};
+              const std::vector<ndn::Buffer> jpegs{inputs[0], inputs[1], inputs[2]};
               const auto wire = personBackend->processWindow(personContext, jpegs,
                 personEngine->backendStateJson(), authorized);
               writeBytes(workerOutput, bufferFrom(wire));

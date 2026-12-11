@@ -71,6 +71,52 @@ struct ResultFixture
 
 BOOST_AUTO_TEST_SUITE(UavPersonResult)
 
+BOOST_AUTO_TEST_CASE(LegacyBuildersRejectLiveSubsetAndMalformedCameraContainers)
+{
+  const ResultFixture baseline;
+  std::array<UavBindingObjectRef, 3> bindings;
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    const auto& producer = baseline.expected.sourceProviders[i];
+    bindings[i] = {makeUavWindowBindingName(producer, baseline.context.runId,
+      "tracking-" + baseline.context.runId, baseline.context.windowId, "req-1").toUri(),
+      baseline.observationDigests[i], producer};
+  }
+  const auto encode = [&] (const ResultFixture& fixture, bool v2) {
+    if (v2) {
+      return makeUavPersonTrackingResultJsonV2(fixture.result, fixture.backend,
+        fixture.profile, fixture.observationNames, fixture.observationDigests,
+        fixture.expected.sourceProviders, bindings);
+    }
+    return makeUavPersonTrackingResultJson(fixture.result, fixture.backend,
+      fixture.profile, fixture.observationNames, fixture.observationDigests,
+      fixture.expected.sourceProviders);
+  };
+  for (const bool v2 : {false, true}) {
+    BOOST_REQUIRE_NO_THROW(encode(baseline, v2));
+    for (const size_t count : {0, 2, 4}) {
+      for (const int field : {0, 1, 2}) {
+        auto malformed = baseline;
+        if (field == 0) {
+          malformed.result.context.frames.resize(count);
+          malformed.backend.context = malformed.result.context;
+        }
+        else if (field == 1) {
+          malformed.backend.frames.resize(count);
+        }
+        else {
+          malformed.result.tracks.resize(count);
+        }
+        BOOST_TEST_CONTEXT("v2=" << v2 << " count=" << count << " field=" << field) {
+          BOOST_CHECK_EXCEPTION(encode(malformed, v2), std::invalid_argument,
+            [] (const auto& error) {
+              return std::string(error.what()).find("window/profile") != std::string::npos;
+            });
+        }
+      }
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(SerializerPreservesExplicitSourceProducers)
 {
   ResultFixture fixture;

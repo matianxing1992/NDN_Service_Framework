@@ -463,7 +463,9 @@ makeUavPersonTrackingResultJson(const UavPersonWindowResult& result,
     reject("person result builder requires explicit source Producers");
   }
   const auto profile = parseUavPersonTrackingProfile(inputProfile.canonicalJson);
-  if (!(result.context == backend.context) || backend.profileDigest != profile.profileDigest) {
+  if (!(result.context == backend.context) || backend.profileDigest != profile.profileDigest ||
+      result.context.frames.size() != 3 || backend.frames.size() != 3 ||
+      result.tracks.size() != 3) {
     reject("person result builder window/profile");
   }
   const auto& context = result.context;
@@ -560,7 +562,9 @@ makeUavPersonTrackingResultJsonV2(const UavPersonWindowResult& result,
     reject("person result builder requires explicit source Producers");
   }
   const auto profile = parseUavPersonTrackingProfile(inputProfile.canonicalJson);
-  if (!(result.context == backend.context) || backend.profileDigest != profile.profileDigest) {
+  if (!(result.context == backend.context) || backend.profileDigest != profile.profileDigest ||
+      result.context.frames.size() != 3 || backend.frames.size() != 3 ||
+      result.tracks.size() != 3) {
     reject("person result builder window/profile");
   }
   const auto& context = result.context;

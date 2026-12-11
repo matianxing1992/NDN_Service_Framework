@@ -151,11 +151,15 @@ UavPersonModelBackend::reidDigest() const noexcept
 
 std::string
 UavPersonModelBackend::processWindow(const UavPersonWindowContext& context,
-                                     const std::array<ndn::Buffer, 3>& admittedJpegs,
+                                     const std::vector<ndn::Buffer>& admittedJpegs,
                                      const std::string& committedBackendStateJson,
                                      const std::function<bool()>& stillAuthorized)
 {
   const auto& profile = m_impl->profile;
+  if (context.frames.size() != profile.cameras.size() ||
+      admittedJpegs.size() != context.frames.size()) {
+    throw std::invalid_argument("person backend camera roster differs from admitted inputs");
+  }
   const auto started = std::chrono::steady_clock::now();
   Json previousCameras;
   if (!committedBackendStateJson.empty()) {
@@ -165,18 +169,21 @@ UavPersonModelBackend::processWindow(const UavPersonWindowContext& context,
     if (person_json::text(state.at("schema")) != "uav-person-backend-state-v3") {
       person_json::reject("unsupported previous backend state");
     }
-    person_json::exactKeys(state.at("cameras"), {"UAV1", "UAV2", "UAV3"});
+    person_json::exactKeys(state.at("cameras"), profile.cameras);
     previousCameras = state.at("cameras");
   }
 
   Json frames = Json::array();
   Json cameras = Json::object();
   uint64_t reidBatches = 0;
-  for (size_t index = 0; index < 3; ++index) {
+  for (size_t index = 0; index < context.frames.size(); ++index) {
     if (stillAuthorized && !stillAuthorized()) {
       throw std::runtime_error("person backend cancelled between cameras");
     }
     const auto& expected = context.frames[index];
+    if (expected.cameraId != profile.cameras[index]) {
+      throw std::invalid_argument("person backend camera order differs from the profile");
+    }
     const auto rgb = decodePersonJpeg(admittedJpegs[index]);
     if (rgb.width != static_cast<uint32_t>(expected.width) ||
         rgb.height != static_cast<uint32_t>(expected.height)) {

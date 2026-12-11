@@ -49,7 +49,7 @@ struct UavPersonWindowContext
   std::string windowId;
   std::string computationDigest;
   uint64_t sequence = 0;
-  std::array<UavPersonFrameContext, 3> frames;
+  std::vector<UavPersonFrameContext> frames = std::vector<UavPersonFrameContext>(3);
 
   bool operator==(const UavPersonWindowContext& other) const;
 };
@@ -76,7 +76,7 @@ struct UavPersonBackendWindow
 {
   UavPersonWindowContext context;
   std::string profileDigest;
-  std::array<UavPersonBackendFrame, 3> frames;
+  std::vector<UavPersonBackendFrame> frames = std::vector<UavPersonBackendFrame>(3);
   std::string backendStateJson;
   std::string requestedDevice;
   std::string actualDetectorDevice;
@@ -119,7 +119,7 @@ struct UavPersonTrack
 struct UavPersonWindowResult
 {
   UavPersonWindowContext context;
-  std::array<std::vector<UavPersonTrack>, 3> tracks;
+  std::vector<std::vector<UavPersonTrack>> tracks;
   size_t gallerySize = 0;
   size_t localKeyCount = 0;
   int64_t watermarkUs = 0;

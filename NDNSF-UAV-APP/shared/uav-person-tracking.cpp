@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -28,7 +29,14 @@ using person_json::parseBounded;
 using person_json::reject;
 using person_json::text;
 using person_json::unsignedNumber;
-constexpr std::array<const char*, 3> CAMERAS = {"UAV1", "UAV2", "UAV3"};
+size_t
+cameraIndex(const UavPersonWindowContext& context, const std::string& id)
+{
+  const auto camera = std::find_if(context.frames.begin(), context.frames.end(),
+    [&id] (const auto& frame) { return frame.cameraId == id; });
+  if (camera == context.frames.end()) reject("unknown camera identity");
+  return static_cast<size_t>(camera - context.frames.begin());
+}
 
 void
 checkContext(const UavPersonWindowContext& context, const UavPersonTrackingProfile& profile)
@@ -38,10 +46,12 @@ checkContext(const UavPersonWindowContext& context, const UavPersonTrackingProfi
   checkIdentifier(context.windowId);
   if (context.sequence == 0 || !isDigest(context.computationDigest)) reject("native window");
   requireUavPersonWindowCapacity(profile, context.sequence);
-  for (size_t i = 0; i < CAMERAS.size(); ++i) {
+  if (context.frames.empty() || context.frames.size() != profile.cameras.size() ||
+      context.frames.size() > MAX_PERSON_CAMERAS) reject("native camera count");
+  for (size_t i = 0; i < context.frames.size(); ++i) {
     const auto& frame = context.frames[i];
     checkIdentifier(frame.sourceId);
-    if (frame.cameraId != CAMERAS[i] || !isDigest(frame.inputDigest) || frame.sourceEpoch == 0 ||
+    if (frame.cameraId != profile.cameras[i] || !isDigest(frame.inputDigest) || frame.sourceEpoch == 0 ||
         frame.trackerGeneration == 0 || frame.sequence == 0 || frame.commonPtsUs < 0 ||
         frame.width <= 0 || frame.height <= 0 ||
         static_cast<uint64_t>(frame.width) > profile.limits.at("maxFrameWidth") ||
@@ -160,7 +170,7 @@ parseUavPersonBackendWindow(const std::string& json,
   result.reidModelDevice = text(wire.at("reidModelDevice"));
   result.reidInputDevice = text(wire.at("reidInputDevice"));
   result.reidInferenceBatches = unsignedNumber(wire.at("reidInferenceBatches"),
-    3 * profile.limits.at("maxPersonsPerFrame"));
+    expected.frames.size() * profile.limits.at("maxPersonsPerFrame"));
   for (const auto* device : {&result.requestedDevice, &result.actualDetectorDevice,
                              &result.detectorModelDevice, &result.detectorInputDevice,
                              &result.reidModelDevice}) {
@@ -176,11 +186,12 @@ parseUavPersonBackendWindow(const std::string& json,
   const auto& state = wire.at("backendState");
   const auto format = backendStateFormat(state);
   const auto& cameras = state.at("cameras");
-  exactKeys(cameras, {"UAV1", "UAV2", "UAV3"});
+  exactKeys(cameras, profile.cameras);
   result.backendStateJson = state.dump();
   if (result.backendStateJson.size() > profile.limits.at("maxSnapshotBytes")) reject("state bytes");
   const auto& frames = wire.at("frames");
-  if (!frames.is_array() || frames.size() != 3) reject("three frames required");
+  if (!frames.is_array() || frames.size() != expected.frames.size()) reject("backend frame count");
+  result.frames.resize(frames.size());
   for (size_t i = 0; i < frames.size(); ++i) {
     const auto& expectedFrame = expected.frames[i];
     const auto& frame = frames[i];
@@ -255,7 +266,9 @@ validateAdmittedWindow(const UavPersonWindowContext& context, const UavPersonBac
 {
   checkContext(context, profile);
   const auto& binding = backend.context;
-  if (backend.profileDigest != profile.profileDigest ||
+  if (backend.frames.size() != context.frames.size() ||
+      binding.frames.size() != context.frames.size() ||
+      backend.profileDigest != profile.profileDigest ||
       std::tie(context.runId, context.missionId, context.windowId, context.sequence,
                context.computationDigest) !=
         std::tie(binding.runId, binding.missionId, binding.windowId, binding.sequence,
@@ -266,14 +279,14 @@ validateAdmittedWindow(const UavPersonWindowContext& context, const UavPersonBac
     if (*device != profile.requestedDevice) reject("admitted model device");
   }
   const auto reidDevice = backend.reidInferenceBatches ? profile.requestedDevice : "not-run";
-  if (backend.reidInferenceBatches > 3 * profile.limits.at("maxPersonsPerFrame") ||
+  if (backend.reidInferenceBatches > context.frames.size() * profile.limits.at("maxPersonsPerFrame") ||
       backend.actualReidDevice != reidDevice || backend.reidInputDevice != reidDevice) {
     reject("admitted ReID device/count");
   }
   const auto state = parseBounded(backend.backendStateJson, profile.limits.at("maxSnapshotBytes"));
   const auto format = backendStateFormat(state);
-  exactKeys(state.at("cameras"), {"UAV1", "UAV2", "UAV3"});
-  for (size_t i = 0; i < 3; ++i) {
+  exactKeys(state.at("cameras"), profile.cameras);
+  for (size_t i = 0; i < context.frames.size(); ++i) {
     const auto& frame = backend.frames[i];
     const auto& expected = context.frames[i];
     if (!(expected == binding.frames[i]) ||
@@ -353,8 +366,9 @@ parseContext(const Json& wire, const UavPersonTrackingProfile& profile)
   context.computationDigest = text(wire.at("computationDigest"));
   context.sequence = unsignedNumber(wire.at("sequence"));
   const auto& frames = wire.at("frames");
-  if (!frames.is_array() || frames.size() != 3) reject("snapshot frame count");
-  for (size_t i = 0; i < 3; ++i) {
+  if (!frames.is_array() || frames.size() != profile.cameras.size()) reject("snapshot frame count");
+  context.frames.resize(frames.size());
+  for (size_t i = 0; i < context.frames.size(); ++i) {
     const auto& frame = frames[i];
     exactKeys(frame, {"cameraId", "sourceId", "inputDigest", "sourceEpoch", "trackerGeneration",
                       "sequence", "commonPtsUs", "width", "height", "clockAvailable",
@@ -387,11 +401,12 @@ checkContinuation(const UavPersonWindowContext& context, const UavPersonWindowCo
       context.computationDigest != previous.computationDigest) reject("MISSION_BINDING");
   if (previous.sequence == std::numeric_limits<uint64_t>::max() ||
       context.sequence != previous.sequence + 1) reject("SEQUENCE_VIOLATION");
-  for (size_t i = 0; i < 3; ++i) {
+  if (context.frames.size() != previous.frames.size()) reject("CAMERA_ROSTER_CHANGED");
+  for (size_t i = 0; i < context.frames.size(); ++i) {
     const auto& frame = context.frames[i];
     const auto& old = previous.frames[i];
-    if (std::tie(frame.sourceId, frame.sourceEpoch, frame.trackerGeneration) !=
-        std::tie(old.sourceId, old.sourceEpoch, old.trackerGeneration)) {
+    if (std::tie(frame.cameraId, frame.sourceId, frame.sourceEpoch, frame.trackerGeneration) !=
+        std::tie(old.cameraId, old.sourceId, old.sourceEpoch, old.trackerGeneration)) {
       reject("SOURCE_RESTART_REQUIRES_NEW_MISSION");
     }
     if (frame.commonPtsUs < watermarkUs || frame.sequence <= old.sequence) reject("ORDER_VIOLATION");
@@ -412,9 +427,8 @@ parseLocalKey(const Json& wire, const UavPersonWindowContext& binding)
   UavPersonLocalKey key{text(wire.at("cameraId")), text(wire.at("sourceId")),
     unsignedNumber(wire.at("sourceEpoch")), unsignedNumber(wire.at("trackerGeneration")),
     unsignedNumber(wire.at("byteTrackId"))};
-  const auto camera = std::find(CAMERAS.begin(), CAMERAS.end(), key.cameraId);
-  if (camera == CAMERAS.end() || key.byteTrackId == 0) reject("snapshot local key");
-  const auto& expected = binding.frames[static_cast<size_t>(camera - CAMERAS.begin())];
+  if (key.byteTrackId == 0) reject("snapshot local key");
+  const auto& expected = binding.frames[cameraIndex(binding, key.cameraId)];
   if (key.sourceId != expected.sourceId || key.sourceEpoch != expected.sourceEpoch ||
       key.trackerGeneration != expected.trackerGeneration) reject("snapshot key source binding");
   return key;
@@ -423,8 +437,16 @@ parseLocalKey(const Json& wire, const UavPersonWindowContext& binding)
 } // namespace
 
 UavPersonTrackingEngine::UavPersonTrackingEngine(UavPersonTrackingProfile profile)
-  : m_profile(parseUavPersonTrackingProfile(profile.canonicalJson))
+  : m_profile(parseUavPersonLiveTrackingProfile(profile.canonicalJson))
 {
+  const auto& selected = profile.cameras;
+  if (selected.empty() ||
+      !std::is_sorted(selected.begin(), selected.end()) ||
+      !std::includes(m_profile.cameras.begin(), m_profile.cameras.end(),
+                     selected.begin(), selected.end())) {
+    reject("selected camera roster");
+  }
+  m_profile.cameras = std::move(profile.cameras);
 }
 
 void
@@ -516,7 +538,7 @@ UavPersonTrackingEngine::eligibilityOrigin(uint64_t globalId,
                                           const UavPersonDetection& detection,
                                           const UavPersonWindowContext& context) const
 {
-  const auto currentIndex = static_cast<size_t>(detection.key.cameraId.back() - '1');
+  const auto currentIndex = cameraIndex(context, detection.key.cameraId);
   const auto& current = context.frames.at(currentIndex);
   const auto maxSkew = m_profile.limits.at("maxClockSkewUs");
   std::optional<UavPersonAssociationOrigin> origin;
@@ -531,7 +553,7 @@ UavPersonTrackingEngine::eligibilityOrigin(uint64_t globalId,
       eligible = static_cast<uint64_t>(gap) <= m_profile.limits.at("maxTransitionUs");
     }
     else {
-      const auto& other = context.frames.at(static_cast<size_t>(key.cameraId.back() - '1'));
+      const auto& other = context.frames.at(cameraIndex(context, key.cameraId));
       const bool clockValid = current.clockAvailable && other.clockAvailable &&
         current.clockUncertaintyUs <= maxSkew &&
         other.clockUncertaintyUs <= maxSkew - current.clockUncertaintyUs;
@@ -567,7 +589,9 @@ UavPersonTrackingEngine::processValidatedWindow(const UavPersonWindowContext& co
   }
   UavPersonWindowResult result;
   result.context = context;
-  std::array<size_t, 3> order{0, 1, 2};
+  result.tracks.resize(context.frames.size());
+  std::vector<size_t> order(context.frames.size());
+  std::iota(order.begin(), order.end(), 0);
   std::sort(order.begin(), order.end(), [&context] (size_t a, size_t b) {
     return std::tie(context.frames[a].commonPtsUs, context.frames[a].cameraId) <
       std::tie(context.frames[b].commonPtsUs, context.frames[b].cameraId);
@@ -908,7 +932,7 @@ UavPersonTrackingEngine::restoreState(const std::string& stateJson,
   }
   std::map<uint64_t, int64_t> lastSeen;
   std::map<uint64_t, std::set<std::string>> activeCameras;
-  std::array<std::set<uint64_t>, 3> activeIds;
+  std::vector<std::set<uint64_t>> activeIds(candidate.m_binding->frames.size());
   for (const auto& row : locals) {
     exactKeys(row, {"key", "globalId", "lastSeenUs", "active"});
     const auto key = parseLocalKey(row.at("key"), *candidate.m_binding);
@@ -924,7 +948,7 @@ UavPersonTrackingEngine::restoreState(const std::string& stateJson,
     lastSeen[id] = std::max(lastSeen[id], pts);
     if (active) {
       if (!activeCameras[id].insert(key.cameraId).second) reject("snapshot same-camera conflict");
-      const auto index = static_cast<size_t>(key.cameraId.back() - '1');
+      const auto index = cameraIndex(*candidate.m_binding, key.cameraId);
       if (pts != candidate.m_binding->frames[index].commonPtsUs) reject("snapshot active time");
       activeIds[index].insert(key.byteTrackId);
     }
@@ -943,8 +967,8 @@ UavPersonTrackingEngine::restoreState(const std::string& stateJson,
   }
   const auto& backend = wire.at("backendState");
   const auto format = backendStateFormat(backend);
-  exactKeys(backend.at("cameras"), {"UAV1", "UAV2", "UAV3"});
-  for (size_t i = 0; i < 3; ++i) {
+  exactKeys(backend.at("cameras"), m_profile.cameras);
+  for (size_t i = 0; i < candidate.m_binding->frames.size(); ++i) {
     const auto& frame = candidate.m_binding->frames[i];
     const auto& state = backend.at("cameras").at(frame.cameraId);
     exactKeys(state, {"sourceId", "sourceEpoch", "trackerGeneration", "tracker"});

@@ -5,19 +5,19 @@
 
 #include <ndn-cxx/encoding/buffer.hpp>
 
-#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace ndnsf::examples::uav {
 
 struct UavPersonWindowContext;
 
 /**
- * Native detector/ByteTrack/ReID backend for one three-camera window.
+ * Native detector/ByteTrack/ReID backend for one admitted camera roster.
  *
  * The backend owns model sessions and bounded per-window tracker state only.
  * It returns the exact `uav-person-backend-v1` JSON consumed by the existing
@@ -37,7 +37,7 @@ public:
 
   std::string
   processWindow(const UavPersonWindowContext& context,
-                const std::array<ndn::Buffer, 3>& admittedJpegs,
+                const std::vector<ndn::Buffer>& admittedJpegs,
                 const std::string& committedBackendStateJson,
                 const std::function<bool()>& stillAuthorized);
 

@@ -79,8 +79,8 @@ requireDigest(const json::JsonValue::Object& object, const char* key)
 
 } // namespace
 
-UavPersonTrackingProfile
-parseUavPersonTrackingProfile(const std::string& wire)
+static UavPersonTrackingProfile
+parseProfile(const std::string& wire, bool live)
 {
   const auto root = json::parseJson(wire, MAX_PERSON_PROFILE_BYTES);
   const auto& object = json::requireObject(root);
@@ -124,18 +124,26 @@ parseUavPersonTrackingProfile(const std::string& wire)
     throw std::invalid_argument("requestedDevice must be cpu or cuda:0");
   }
   const auto& cameras = json::member(object, "cameras", Kind::Array).array;
-  const std::array<std::string_view, 3> expectedCameras = {"UAV1", "UAV2", "UAV3"};
-  if (cameras.size() != expectedCameras.size()) {
-    throw std::invalid_argument("person profile requires exactly three cameras");
+  const auto replayCameras = result.cameras;
+  result.cameras.clear();
+  if (cameras.empty() || cameras.size() > MAX_PERSON_CAMERAS) {
+    throw std::invalid_argument("person profile camera count is outside its resource bound");
   }
-  for (size_t i = 0; i < cameras.size(); ++i) {
-    if (cameras[i].kind != Kind::String || cameras[i].string != expectedCameras[i]) {
-      throw std::invalid_argument("profile cameras must be UAV1,UAV2,UAV3 in order");
+  for (const auto& camera : cameras) {
+    const auto& id = camera.string;
+    if (camera.kind != Kind::String || id.empty() || id.size() > 32 ||
+        id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") !=
+          std::string::npos || (!result.cameras.empty() && id <= result.cameras.back())) {
+      throw std::invalid_argument("person profile camera identifiers must be unique and sorted");
     }
+    result.cameras.push_back(id);
+  }
+  if (!live && result.cameras != replayCameras) {
+    throw std::invalid_argument("replay profile cameras must be UAV1,UAV2,UAV3 in order");
   }
   const auto& relations = json::member(object, "cameraRelations", Kind::Array).array;
-  if (relations.size() != 3) {
-    throw std::invalid_argument("profile requires exactly three unordered camera pair relations");
+  if (relations.size() != cameras.size() * (cameras.size() - 1) / 2) {
+    throw std::invalid_argument("person profile requires one relation per camera pair");
   }
   for (const auto& relation : relations) {
     const auto& fields = json::requireObject(relation);
@@ -143,9 +151,8 @@ parseUavPersonTrackingProfile(const std::string& wire)
     const auto a = requireString(fields, "cameraA");
     const auto b = requireString(fields, "cameraB");
     const auto kind = requireString(fields, "relation");
-    if (a >= b || std::find(expectedCameras.begin(), expectedCameras.end(), a) ==
-                    expectedCameras.end() ||
-        std::find(expectedCameras.begin(), expectedCameras.end(), b) == expectedCameras.end() ||
+    if (a >= b || !std::binary_search(result.cameras.begin(), result.cameras.end(), a) ||
+        !std::binary_search(result.cameras.begin(), result.cameras.end(), b) ||
         (kind != "overlap" && kind != "non-overlap") ||
         !result.overlappingCameras.emplace(std::make_pair(a, b), kind == "overlap").second) {
       throw std::invalid_argument("invalid or duplicate camera pair relation");
@@ -175,6 +182,18 @@ parseUavPersonTrackingProfile(const std::string& wire)
   hash << result.canonicalJson;
   result.profileDigest = canonicalSha256Digest(hash.toString());
   return result;
+}
+
+UavPersonTrackingProfile
+parseUavPersonTrackingProfile(const std::string& input)
+{
+  return parseProfile(input, false);
+}
+
+UavPersonTrackingProfile
+parseUavPersonLiveTrackingProfile(const std::string& input)
+{
+  return parseProfile(input, true);
 }
 
 void

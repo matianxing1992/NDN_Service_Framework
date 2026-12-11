@@ -2217,6 +2217,7 @@ def build(bld):
                         bld.path.find_node('unit-tests/uav-person-result.t.cpp'),
                         bld.path.find_node('unit-tests/uav-tracking-result-verifier.t.cpp'),
                         bld.path.find_node('unit-tests/uav-tracking-worker-transaction.t.cpp'),
+                        bld.path.parent.find_node('NDNSF-UAV-APP/shared/UavWindowBinding.cpp'),
                         bld.path.find_node('integration-tests/uav-person-tracking-flow.t.cpp'),
                         bld.path.parent.find_node('NDNSF-UAV-APP/shared/UavProtocol.cpp'),
                         bld.path.parent.find_node('NDNSF-UAV-APP/shared/UavTrackingResultVerifier.cpp'),
