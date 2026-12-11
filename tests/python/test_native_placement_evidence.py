@@ -54,15 +54,27 @@ class CandidateComparisonRowsTest(unittest.TestCase):
         text = '\n'.join([
             'noise line',
             'NDNSF_DI_PLAN_CANDIDATE_COMPARISON requestId=/req/a candidates=2 '
-            'firstFeasible=0 comparedWinner=1 agree=0',
+            'evaluated=2 policyDeadlineReached=0 scoreAvailable=1 '
+            'firstFeasible=0 comparedWinner=1 agree=0 scoredCandidatesJson='
+            '[{"index":0,"candidate_digest":"sha256:a","score_mode":"network-only","score_ms":125.5},'
+            '{"index":1,"candidate_digest":"sha256:b","score_mode":"network-only","score_ms":110.0}]',
             'NDNSF_DI_PLAN_CANDIDATE_COMPARISON requestId=/req/b candidates=1 '
             'firstFeasible=0 comparedWinner=0 agree=1',
         ])
         rows = module.native_candidate_comparison_rows(text)
         self.assertEqual([row['requestId'] for row in rows], ['/req/a', '/req/b'])
         self.assertEqual(rows[0]['comparedWinner'], '1')
+        self.assertEqual(rows[0]['evaluated'], '2')
+        self.assertEqual(rows[0]['policyDeadlineReached'], '0')
+        self.assertEqual(rows[0]['scoreAvailable'], '1')
         self.assertEqual(rows[0]['agree'], '0')
+        self.assertEqual(rows[0]['scoredCandidates'], [
+            {'index': 0, 'candidate_digest': 'sha256:a', 'score_mode': 'network-only', 'score_ms': 125.5},
+            {'index': 1, 'candidate_digest': 'sha256:b', 'score_mode': 'network-only', 'score_ms': 110.0},
+        ])
+        self.assertEqual(rows[1]['evaluated'], '')
         self.assertEqual(rows[1]['agree'], '1')
+        self.assertNotIn('scoredCandidates', rows[1])
 
     def test_no_receipt_means_no_rows(self):
         module = load_module()

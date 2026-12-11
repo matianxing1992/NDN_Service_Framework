@@ -456,9 +456,9 @@ def native_candidate_comparison_rows(user_text: str) -> list[dict[str, Any]]:
     """Report what the planner's cross-candidate comparison decided.
 
     Spec 236 records one row per plan; a report that claims resource-driven
-    placement needs this evidence next to the placement decision. Values stay
-    strings exactly as the receipt printed them, and a missing comparison row is
-    an empty list, never a fabricated agreement.
+    placement needs this evidence next to the placement decision. Scalar fields
+    retain their printed values. Newer receipts also include the scored
+    candidates, which may be empty if every candidate had an incomplete score.
     """
     rows: list[dict[str, Any]] = []
     for line in user_text.splitlines():
@@ -468,13 +468,19 @@ def native_candidate_comparison_rows(user_text: str) -> list[dict[str, Any]]:
         request = fields.get("requestId", "")
         if not request:
             continue
-        rows.append({
+        row = {
             "requestId": request,
             "candidates": fields.get("candidates", ""),
+            "evaluated": fields.get("evaluated", ""),
+            "policyDeadlineReached": fields.get("policyDeadlineReached", ""),
+            "scoreAvailable": fields.get("scoreAvailable", ""),
             "firstFeasible": fields.get("firstFeasible", ""),
             "comparedWinner": fields.get("comparedWinner", ""),
             "agree": fields.get("agree", ""),
-        })
+        }
+        if "scoredCandidatesJson" in fields:
+            row["scoredCandidates"] = json.loads(fields["scoredCandidatesJson"])
+        rows.append(row)
     return rows
 
 
