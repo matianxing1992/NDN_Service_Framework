@@ -7,6 +7,12 @@ import json
 import runpy
 
 def build(bld):
+    bld.program(target='../rpc-timeline-probe-selftest', name='rpc-timeline-probe-selftest',
+                source=['minindn/rpc-timeline-probe.cpp'], use='NDN_CXX DL',
+                defines=['NDNSF_RPC_PROBE_TEST'], cxxflags=['-std=c++17'], install_path=None)
+    bld.shlib(target='../ndnsf-rpc-timeline-probe', name='rpc-timeline-probe',
+              source=['minindn/rpc-timeline-probe.cpp'], use='NDN_CXX DL',
+              cxxflags=['-std=c++17'], install_path=None)
     if 'di' in bld.env.NDNSF_COMPONENTS and bld.env.HAVE_ONNXRUNTIME_CPP:
         spec233_has_repo = 'repo' in bld.env.NDNSF_COMPONENTS
         bld.program(target='../automatic-source-probe',

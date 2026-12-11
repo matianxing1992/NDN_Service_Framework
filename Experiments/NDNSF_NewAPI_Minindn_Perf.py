@@ -2428,7 +2428,395 @@ def collect_crypto_diagnostics(output_dir):
     }
 
 
-def collect_post_ack_pipeline(output_dir, sent_request_ids=None):
+def current_trace_markers():
+    # Unlike the legacy [NDNSF_TRACE] lines these markers have no brackets.
+    return ("NDNSF_CONTROL_TIMING ", "NDNSF_PHASE_TIMING ", "NDNSF_TIMELINE ")
+
+
+def logs_contain_marker(output_dir, marker):
+    for log_path in sorted(output_dir.glob("*.log")):
+        with log_path.open(errors="replace") as f:
+            for line in f:
+                if marker in line:
+                    return True
+    return False
+
+
+def collect_current_telemetry_events(output_dir):
+    """Return every current-format event, including events outside the cohort."""
+    markers = current_trace_markers()
+    events = []
+    for log_path in sorted(output_dir.glob("*.log")):
+        with log_path.open(errors="replace") as f:
+            for line in f:
+                marker = next((item for item in markers if item in line), None)
+                if marker is None:
+                    continue
+                kv = parse_key_values(line[line.index(marker):])
+                if not kv:
+                    continue
+                row = dict(kv)
+                row["source_log"] = log_path.name
+                row["trace_marker"] = marker.strip()
+                events.append(row)
+    return events
+
+
+def current_event_steady_us(row):
+    value = row.get("steady_us", "")
+    if value in ("", None):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def current_event_attempt(row):
+    value = str(row.get("attempt", "") or "")
+    if value in ("", "0", "none", "request"):
+        return ""
+    return value
+
+
+def group_current_rows_by_attempt(rows):
+    """Separate retries; unassigned rows are ambiguous only with several attempts."""
+    explicit = sorted({current_event_attempt(row) for row in rows} - {""})
+    groups = defaultdict(list)
+    unassigned = []
+    for row in rows:
+        attempt = current_event_attempt(row)
+        if attempt:
+            groups[attempt].append(row)
+        else:
+            unassigned.append(row)
+    if not explicit:
+        groups["request"].extend(unassigned)
+        unassigned = []
+    elif len(explicit) == 1:
+        groups[explicit[0]].extend(unassigned)
+        unassigned = []
+    return groups, unassigned, bool(unassigned)
+
+
+def current_first_steady(rows, role, event):
+    candidates = []
+    for index, row in enumerate(rows):
+        if row.get("role", "") != role or row.get("event", "") != event:
+            continue
+        steady_us = current_event_steady_us(row)
+        if steady_us is None:
+            continue
+        candidates.append((steady_us, index))
+    return min(candidates)[0] if candidates else None
+
+
+def current_interval(rows, role, start_event, end_event):
+    start_us = current_first_steady(rows, role, start_event)
+    if start_us is None:
+        return {
+            "start_us": None, "end_us": None, "interval_us": None,
+            "status": "missing_start", "valid": False,
+        }
+    # Keep the raw first-to-first delta so an out-of-order pair remains
+    # negative and visible instead of being silently clamped or retried.
+    end_us = current_first_steady(rows, role, end_event)
+    if end_us is None:
+        return {
+            "start_us": start_us, "end_us": None, "interval_us": None,
+            "status": "missing_end", "valid": False,
+        }
+    interval_us = end_us - start_us
+    status = "valid" if interval_us >= 0 else "negative"
+    return {
+        "start_us": start_us, "end_us": end_us, "interval_us": interval_us,
+        "status": status, "valid": status == "valid",
+    }
+
+
+def current_interval_specs():
+    return (
+        ("user_queued_local_to_admitted", "user", "QUEUED_LOCAL", "ADMITTED"),
+        ("user_admitted_to_request_published", "user", "ADMITTED", "REQUEST_PUBLISHED"),
+        ("user_request_published_to_ack_observed", "user", "REQUEST_PUBLISHED", "ACK_OBSERVED"),
+        ("user_ack_observed_to_ack_matched", "user", "ACK_OBSERVED", "ACK_MATCHED"),
+        ("user_ack_matched_to_provider_selected", "user", "ACK_MATCHED", "PROVIDER_SELECTED"),
+        ("user_provider_selected_to_selection_published", "user", "PROVIDER_SELECTED", "SELECTION_PUBLISHED"),
+        ("user_selection_published_to_response_observed", "user", "SELECTION_PUBLISHED", "RESPONSE_OBSERVED"),
+        ("user_response_observed_to_response_decrypted", "user", "RESPONSE_OBSERVED", "RESPONSE_DECRYPTED"),
+        ("user_response_decrypted_to_callback_fired", "user", "RESPONSE_DECRYPTED", "CALLBACK_FIRED"),
+        ("user_callback_fired_to_completed", "user", "CALLBACK_FIRED", "COMPLETED"),
+        ("user_queued_local_to_completed", "user", "QUEUED_LOCAL", "COMPLETED"),
+        ("provider_request_received_to_ack_published", "provider", "REQUEST_RECEIVED", "ACK_PUBLISHED"),
+        ("provider_ack_published_to_selection_received", "provider", "ACK_PUBLISHED", "SELECTION_RECEIVED"),
+        ("provider_selection_received_to_scoped_input_acquire_begin", "provider",
+         "SELECTION_RECEIVED", "SCOPED_INPUT_ACQUIRE_BEGIN"),
+        ("provider_scoped_input_acquire_begin_to_ready", "provider",
+         "SCOPED_INPUT_ACQUIRE_BEGIN", "SCOPED_INPUT_READY"),
+        ("provider_scoped_input_ready_to_dispatch_enter", "provider",
+         "SCOPED_INPUT_READY", "SCOPED_INPUT_DISPATCH_ENTER"),
+        ("provider_scoped_input_dispatch_enter_to_execution_done", "provider",
+         "SCOPED_INPUT_DISPATCH_ENTER", "EXECUTION_DONE"),
+        ("provider_execution_done_to_response_published", "provider",
+         "EXECUTION_DONE", "RESPONSE_PUBLISHED"),
+        ("provider_request_received_to_response_published", "provider",
+         "REQUEST_RECEIVED", "RESPONSE_PUBLISHED"),
+    )
+
+
+def collect_current_post_ack_pipeline(output_dir, events=None, sent_request_ids=None):
+    """Current CONTROL/PHASE/TIMELINE schema; intervals are steady-clock deltas."""
+    events = collect_current_telemetry_events(output_dir) if events is None else events
+    cohort = set(sent_request_ids or [])
+    by_request = defaultdict(list)
+    for event in events:
+        if event.get("requestId"):
+            by_request[event["requestId"]].append(event)
+    all_request_ids = sorted(by_request)
+    request_ids = [rid for rid in all_request_ids if not cohort or rid in cohort]
+
+    raw_path = output_dir / "post_ack_pipeline_events.jsonl"
+    with raw_path.open("w") as f:
+        for row in events:
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+
+    rows = []
+    interval_names = [spec[0] for spec in current_interval_specs()]
+    publish_rows = []
+    ambiguous_requests = 0
+    for request_id in request_ids:
+        request_events = by_request[request_id]
+        groups, unassigned, ambiguous = group_current_rows_by_attempt(request_events)
+        if ambiguous:
+            ambiguous_requests += 1
+            groups["ambiguous"] = unassigned
+        for attempt, group in sorted(groups.items()):
+            row = {
+                "request_id": request_id,
+                "attempt": attempt,
+                "attempt_ambiguous": bool(ambiguous and attempt == "ambiguous"),
+                "source_logs": ",".join(sorted({item.get("source_log", "")
+                                                for item in group})),
+                "event_count": len(group),
+            }
+            valid_count = missing_count = negative_count = 0
+            for name, role, start_event, end_event in current_interval_specs():
+                interval = current_interval(group, role, start_event, end_event)
+                row[name] = interval
+                if interval["valid"]:
+                    valid_count += 1
+                elif interval["status"] == "negative":
+                    negative_count += 1
+                else:
+                    missing_count += 1
+            row["valid_interval_count"] = valid_count
+            row["missing_interval_count"] = missing_count
+            row["negative_interval_count"] = negative_count
+            row["complete_sample"] = bool(
+                not row["attempt_ambiguous"] and missing_count == 0 and negative_count == 0)
+            rows.append(row)
+
+        # Publish intervals are SDK publication completion, not Face sends.
+        explicit = sorted({current_event_attempt(item) for item in request_events} - {""})
+        publish_groups = defaultdict(list)
+        publish_ambiguous = []
+        for item in request_events:
+            if item.get("trace_marker") != "NDNSF_CONTROL_TIMING":
+                continue
+            event = item.get("event", "")
+            if event not in ("SVS_PUBLISH_BEGIN", "SVS_PUBLISH_DONE"):
+                continue
+            attempt = current_event_attempt(item)
+            if not attempt and len(explicit) == 1:
+                attempt = explicit[0]
+            elif not attempt and not explicit:
+                attempt = "request"
+            if not attempt:
+                publish_ambiguous.append(item)
+                continue
+            publish_groups[(attempt, item.get("role", ""),
+                            item.get("messageType", ""))].append(item)
+        for (attempt, role, message_type), items in sorted(publish_groups.items()):
+            pending = []
+            for item in items:
+                if item.get("event") == "SVS_PUBLISH_BEGIN":
+                    pending.append(item)
+                    continue
+                begin = pending.pop(0) if pending else None
+                begin_us = current_event_steady_us(begin) if begin else None
+                end_us = current_event_steady_us(item)
+                if begin_us is None or end_us is None:
+                    interval_us, status = None, "missing_begin"
+                else:
+                    interval_us = end_us - begin_us
+                    status = "valid" if interval_us >= 0 else "negative"
+                publish_rows.append({
+                    "request_id": request_id, "attempt": attempt, "role": role,
+                    "message_type": message_type,
+                    "begin_us": begin_us, "end_us": end_us,
+                    "interval_us": interval_us, "status": status,
+                    "valid": status == "valid",
+                    "begin_source_log": begin.get("source_log", "") if begin else "",
+                    "end_source_log": item.get("source_log", ""),
+                })
+            for begin in pending:
+                publish_rows.append({
+                    "request_id": request_id, "attempt": attempt, "role": role,
+                    "message_type": message_type,
+                    "begin_us": current_event_steady_us(begin), "end_us": None,
+                    "interval_us": None, "status": "missing_end", "valid": False,
+                    "begin_source_log": begin.get("source_log", ""),
+                    "end_source_log": "",
+                })
+        for item in publish_ambiguous:
+            publish_rows.append({
+                "request_id": request_id, "attempt": "ambiguous",
+                "role": item.get("role", ""),
+                "message_type": item.get("messageType", ""),
+                "begin_us": current_event_steady_us(item)
+                if item.get("event") == "SVS_PUBLISH_BEGIN" else None,
+                "end_us": current_event_steady_us(item)
+                if item.get("event") == "SVS_PUBLISH_DONE" else None,
+                "interval_us": None, "status": "ambiguous_attempt", "valid": False,
+                "begin_source_log": item.get("source_log", "")
+                if item.get("event") == "SVS_PUBLISH_BEGIN" else "",
+                "end_source_log": item.get("source_log", "")
+                if item.get("event") == "SVS_PUBLISH_DONE" else "",
+            })
+
+    interval_stats = {}
+    for name in interval_names:
+        intervals = [row[name] for row in rows]
+        values = [item["interval_us"] for item in intervals if item["valid"]]
+        interval_stats[name] = {
+            "count": len(intervals),
+            "valid_count": len(values),
+            "missing_count": sum(1 for item in intervals
+                                 if item["status"] in ("missing_start", "missing_end")),
+            "negative_count": sum(1 for item in intervals if item["status"] == "negative"),
+            "min_us": min(values) if values else None,
+            "mean_us": sum(values) / len(values) if values else None,
+            "p50_us": percentile(values, 50) if values else None,
+            "p95_us": percentile(values, 95) if values else None,
+            "p99_us": percentile(values, 99) if values else None,
+            "max_us": max(values) if values else None,
+        }
+
+    publish_stats = {}
+    publish_groups = defaultdict(list)
+    for row in publish_rows:
+        publish_groups[(row["role"], row["message_type"])].append(row)
+    for (role, message_type), items in sorted(publish_groups.items()):
+        values = [item["interval_us"] for item in items if item["valid"]]
+        publish_stats["{}.{}".format(role, message_type)] = {
+            "count": len(items), "valid_count": len(values),
+            "missing_count": sum(1 for item in items
+                                 if item["status"] in ("missing_begin", "missing_end")),
+            "negative_count": sum(1 for item in items if item["status"] == "negative"),
+            "ambiguous_count": sum(1 for item in items
+                                   if item["status"] == "ambiguous_attempt"),
+            "mean_us": sum(values) / len(values) if values else None,
+            "p50_us": percentile(values, 50) if values else None,
+            "p95_us": percentile(values, 95) if values else None,
+            "p99_us": percentile(values, 99) if values else None,
+        }
+
+    fieldnames = [
+        "request_id", "attempt", "attempt_ambiguous", "source_logs", "event_count",
+        "valid_interval_count", "missing_interval_count", "negative_interval_count",
+        "complete_sample",
+    ]
+    for name in interval_names:
+        fieldnames.extend([name + "_us", name + "_status"])
+    csv_path = output_dir / "post_ack_pipeline.csv"
+    with csv_path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            flat = {key: row[key] for key in fieldnames if key in row}
+            for name in interval_names:
+                flat[name + "_us"] = row[name]["interval_us"]
+                flat[name + "_status"] = row[name]["status"]
+            writer.writerow(flat)
+
+    publish_csv_path = output_dir / "post_ack_pipeline_publish_intervals.csv"
+    publish_fieldnames = [
+        "request_id", "attempt", "role", "message_type", "begin_us", "end_us",
+        "interval_us", "status", "valid", "begin_source_log", "end_source_log",
+    ]
+    with publish_csv_path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=publish_fieldnames)
+        writer.writeheader()
+        writer.writerows(publish_rows)
+
+    complete_count = sum(1 for row in rows if row["complete_sample"])
+    trace_requests = len(all_request_ids)
+    if not events:
+        status = "unavailable"
+    elif complete_count == 0:
+        status = "incomplete"
+    elif complete_count == len(rows):
+        status = "complete"
+    else:
+        status = "partial"
+    legacy_keys = [
+        "pending_created", "request_pending_completed", "request_pending_timeout",
+        "request_pending_erased", "ack_match_attempt", "ack_match_attempt_pre_decrypt",
+        "ack_match_attempt_decoded", "ack_matched_pending_call",
+        "ack_match_failed_no_pending", "ack_match_failed_expired_call",
+        "ack_match_failed_request_id_mismatch", "ack_match_skipped_pre_decrypt",
+        "selection_invoked", "selection_completed", "selection_attempted",
+        "selection_scheduled", "selection_published", "selection_publish_failed",
+        "selection_skipped", "selection_rejected", "selection_no_pending",
+        "callback_skipped_no_pending", "callback_skipped_timeout",
+        "requests_with_no_selection", "requests_timed_out_before_selection",
+        "requests_timed_out_after_selection_before_selection",
+    ]
+    summary = {key: 0 for key in legacy_keys}
+    summary.update({
+        "schema": "current_control_timing_v1",
+        "status": status,
+        "current_event_count": len(events),
+        "request_count": len(request_ids),
+        "attempt_row_count": len(rows),
+        "trace_request_count": trace_requests,
+        "cohort_request_count": len(cohort),
+        "complete_sample_count": complete_count,
+        "incomplete_sample_count": len(rows) - complete_count,
+        "attempt_ambiguous_request_count": ambiguous_requests,
+        "failure_classification_status": "not_available_current_schema",
+        "failure_buckets": {},
+        "failed_request_count_classified": 0,
+        "sampling_coverage": {
+            "mode": "request_id_sample_rate_filtered",
+            "note": ("CONTROL/TIMELINE are request-sampled; PHASE may be unsampled. "
+                     "Endpoint presence alone does not establish a complete path. "
+                     "Absent events are not necessarily execution failures."),
+            "trace_request_count": trace_requests,
+            "cohort_request_count": len(cohort),
+            "analyzed_request_count": len(request_ids),
+            "requests_with_complete_samples": complete_count,
+        },
+        "clock_scope": "same_host_minindn_steady_us",
+        "publish_interval_semantics": (
+            "SVS_PUBLISH_BEGIN to SVS_PUBLISH_DONE SDK publication completion, "
+            "not a Face send callback"),
+        "interval_stats": interval_stats,
+        "publish_interval_stats": publish_stats,
+    })
+    json_path = output_dir / "post_ack_pipeline_summary.json"
+    json_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    return {
+        "summary": summary,
+        "csv": str(csv_path),
+        "json": str(json_path),
+        "raw_jsonl": str(raw_path),
+        "publish_csv": str(publish_csv_path),
+    }
+
+
+def collect_legacy_post_ack_pipeline(output_dir, sent_request_ids=None,
+                                     trace_present=True):
     user_log = output_dir / "user.log"
     sent_request_ids = set(sent_request_ids or [])
     per_request = defaultdict(lambda: {
@@ -2860,12 +3248,35 @@ def collect_post_ack_pipeline(output_dir, sent_request_ids=None):
     summary["request_count"] = len(all_request_ids)
     summary["failed_request_count_classified"] = failed_count
     summary["failure_buckets"] = failure_buckets
+    summary["schema"] = "legacy_ndnsf_trace"
+    summary["status"] = "legacy_available" if trace_present else "unavailable"
+    summary["sampling_coverage"] = {
+        "mode": "legacy_trace_lines",
+        "note": ("Legacy [NDNSF_TRACE] failure buckets are only meaningful for "
+                 "runs that emitted that schema."),
+        "trace_present": bool(trace_present),
+        "request_count": len(all_request_ids),
+    }
     json_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     return {
         "summary": summary,
         "csv": str(csv_path),
         "json": str(json_path),
     }
+
+
+def collect_post_ack_pipeline(output_dir, sent_request_ids=None):
+    current_events = collect_current_telemetry_events(output_dir)
+    has_control = any(row.get("trace_marker") == "NDNSF_CONTROL_TIMING"
+                      and row.get("event") for row in current_events)
+    legacy_present = logs_contain_marker(output_dir, "[NDNSF_TRACE]")
+    # CONTROL is the authoritative current schema. PHASE/TIMELINE alone still
+    # mean a nonzero current trace, so report incomplete instead of unavailable.
+    if has_control or (current_events and not legacy_present):
+        return collect_current_post_ack_pipeline(
+            output_dir, current_events, sent_request_ids)
+    return collect_legacy_post_ack_pipeline(
+        output_dir, sent_request_ids, trace_present=legacy_present)
 
 
 def parse_results(output_dir, app_csv, request_csv, args, readiness=None):
