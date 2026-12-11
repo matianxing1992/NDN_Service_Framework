@@ -1724,13 +1724,14 @@ BOOST_AUTO_TEST_CASE(MaterialPublicationAggregatesSmallReadWindows)
   auto* weight = model.mutable_graph()->add_initializer();
   weight->set_name("publication-bulk-weight");
   weight->set_data_type(onnx::TensorProto::UINT8);
-  const auto rawBytes = 3 * NativeCanonicalMaterialBundleMaxBytes + 16;
+  const auto rawBytes = NativeCanonicalMaterialBundleMaxBytes + 16;
   weight->add_dims(static_cast<std::int64_t>(rawBytes));
   weight->set_raw_data(std::string(rawBytes, '\x5a'));
   std::string wire;
   BOOST_REQUIRE(model.SerializeToString(&wire));
   input.source->modelBytes.assign(wire.begin(), wire.end());
-  NativeAssemblyControl control{input.control.deadline, [] {}, 8U << 20, 8U << 20};
+  NativeAssemblyControl control{input.control.deadline, [] {},
+    NativeCanonicalMaterialPublicationMaxBytes, NativeCanonicalMaterialPublicationMaxBytes};
   const auto identity = canonicalOnnxSourceIdentity(*input.source, control);
   input.model.canonicalSourceBytes = wire.size();
   input.model.canonicalSourceDigest = nativePlanningDigest(wire);
@@ -1776,7 +1777,7 @@ BOOST_AUTO_TEST_CASE(ExternalInitializerUsesBoundedChunksAndReassemblesAfterSele
   node->add_input("X");
   node->add_input("weight");
   node->add_output("Y");
-  constexpr std::size_t rawBytes = 3U * 1024U * 1024U + 16U;
+  constexpr std::size_t rawBytes = NativeCanonicalMaterialBundleMaxBytes + 16;
   auto* initializer = model.mutable_graph()->add_initializer();
   initializer->set_name("weight");
   initializer->set_data_type(onnx::TensorProto::FLOAT16);
@@ -1799,16 +1800,16 @@ BOOST_AUTO_TEST_CASE(ExternalInitializerUsesBoundedChunksAndReassemblesAfterSele
   source.modelBytes.assign(wire.begin(), wire.end());
 
   const NativeAssemblyControl control{
-    Clock::now() + std::chrono::seconds(30), [] {}, 8U * 1024U * 1024U,
-    16U * 1024U * 1024U};
+    Clock::now() + std::chrono::seconds(30), [] {},
+    NativeCanonicalMaterialPublicationMaxBytes, 8 * rawBytes};
   const auto manifest = deriveNativeCanonicalMaterialManifest(source, control);
   BOOST_REQUIRE(manifest);
   validateNativeCanonicalMaterialManifest(source, *manifest, control);
   const auto reference = std::find_if(manifest->references.begin(), manifest->references.end(),
     [] (const auto& item) { return item.kind == "shared-initializer"; });
   BOOST_REQUIRE(reference != manifest->references.end());
-  BOOST_REQUIRE_EQUAL(reference->chunkPayloadIds.size(), 4U);
-  BOOST_CHECK(reference->bytes < NativeCanonicalMaterialBundleMaxBytes);
+  BOOST_REQUIRE_EQUAL(reference->chunkPayloadIds.size(), 2U);
+  BOOST_CHECK_LT(reference->bytes, NativeCanonicalMaterialBundleMaxBytes);
   for (const auto& chunkId : reference->chunkPayloadIds) {
     const auto payload = std::find_if(manifest->payloads.begin(), manifest->payloads.end(),
       [&chunkId] (const auto& item) { return item.payloadId == chunkId; });
@@ -2395,7 +2396,8 @@ BOOST_AUTO_TEST_CASE(SingleInitializerBeyondProtobufLimitStreamsIntoExternalFile
 
     std::vector<std::uint8_t> read(std::uint64_t offset, std::uint64_t length) const override
     {
-      if (offset > size() || length > size() - offset || length > (1U << 20))
+      if (offset > size() || length > size() - offset ||
+          length > NativeCanonicalMaterialBundleMaxBytes)
         throw std::runtime_error("generated initializer read outside bounded range");
       largestRead = std::max(largestRead, length);
       crossedLimit = crossedLimit || offset + length > (std::uint64_t{1} << 31);
@@ -2450,7 +2452,7 @@ BOOST_AUTO_TEST_CASE(SingleInitializerBeyondProtobufLimitStreamsIntoExternalFile
   std::size_t writes = 0;
   const auto files = materializeNativeCanonicalModelFiles(source, {0}, {}, {}, control,
     [&] (const auto& bytes) {
-      BOOST_REQUIRE_LE(bytes.size(), 1U << 20);
+      BOOST_REQUIRE_LE(bytes.size(), NativeCanonicalMaterialBundleMaxBytes);
       hash.update(ndn::span<const std::uint8_t>(bytes.data(), bytes.size()));
       total += bytes.size();
       ++writes;
@@ -2465,9 +2467,9 @@ BOOST_AUTO_TEST_CASE(SingleInitializerBeyondProtobufLimitStreamsIntoExternalFile
   BOOST_CHECK_EQUAL(files.initializerDigest, expected);
   BOOST_CHECK_EQUAL(total, range->size());
   BOOST_CHECK_EQUAL(files.initializerBytes, range->size());
-  BOOST_CHECK_EQUAL(writes, 2049U);
+  BOOST_CHECK_EQUAL(writes, 1 + (range->size() - 1) / NativeCanonicalMaterialBundleMaxBytes);
   BOOST_CHECK(range->crossedLimit);
-  BOOST_CHECK_LE(range->largestRead, 1U << 20);
+  BOOST_CHECK_LE(range->largestRead, NativeCanonicalMaterialBundleMaxBytes);
   BOOST_CHECK_LT(files.modelBytes.size(), 4096U);
   onnx::ModelProto external;
   BOOST_REQUIRE(external.ParseFromArray(files.modelBytes.data(),
@@ -2672,7 +2674,7 @@ BOOST_AUTO_TEST_CASE(InlineInitializerUsesBoundedChunksAndReassemblesAfterSelect
   node->add_input("X");
   node->add_input("weight");
   node->add_output("Y");
-  constexpr std::size_t rawBytes = 3U * 1024U * 1024U + 16U;
+  constexpr std::size_t rawBytes = NativeCanonicalMaterialBundleMaxBytes + 16;
   auto* initializer = model.mutable_graph()->add_initializer();
   initializer->set_name("weight");
   initializer->set_data_type(onnx::TensorProto::FLOAT16);
@@ -2686,16 +2688,16 @@ BOOST_AUTO_TEST_CASE(InlineInitializerUsesBoundedChunksAndReassemblesAfterSelect
   source.modelBytes.assign(wire.begin(), wire.end());
 
   const NativeAssemblyControl control{
-    Clock::now() + std::chrono::seconds(30), [] {}, 8U * 1024U * 1024U,
-    16U * 1024U * 1024U};
+    Clock::now() + std::chrono::seconds(30), [] {},
+    NativeCanonicalMaterialPublicationMaxBytes, 8 * rawBytes};
   const auto manifest = deriveNativeCanonicalMaterialManifest(source, control);
   BOOST_REQUIRE(manifest);
   validateNativeCanonicalMaterialManifest(source, *manifest, control);
   const auto reference = std::find_if(manifest->references.begin(), manifest->references.end(),
     [] (const auto& item) { return item.kind == "shared-initializer"; });
   BOOST_REQUIRE(reference != manifest->references.end());
-  BOOST_REQUIRE_EQUAL(reference->chunkPayloadIds.size(), 4U);
-  BOOST_CHECK(reference->bytes < NativeCanonicalMaterialBundleMaxBytes);
+  BOOST_REQUIRE_EQUAL(reference->chunkPayloadIds.size(), 2U);
+  BOOST_CHECK_LT(reference->bytes, NativeCanonicalMaterialBundleMaxBytes);
   for (const auto& chunkId : reference->chunkPayloadIds) {
     const auto payload = std::find_if(manifest->payloads.begin(), manifest->payloads.end(),
       [&chunkId] (const auto& item) { return item.payloadId == chunkId; });
@@ -2726,7 +2728,7 @@ BOOST_AUTO_TEST_CASE(InlineInitializerUsesBoundedChunksAndReassemblesAfterSelect
       sidecar.insert(sidecar.end(), bytes.begin(), bytes.end());
       ++writes;
     });
-  BOOST_CHECK_EQUAL(writes, 4U);
+  BOOST_CHECK_EQUAL(writes, 2U);
   BOOST_CHECK_LT(files.modelBytes.size(), 4096U);
   BOOST_CHECK_EQUAL(files.initializerBytes, rawBytes);
   BOOST_CHECK_EQUAL(files.initializerDigest,
@@ -2793,8 +2795,8 @@ BOOST_AUTO_TEST_CASE(InlineInitializerAtBundleBoundaryUsesChunks)
   source.modelBytes.assign(wire.begin(), wire.end());
 
   const NativeAssemblyControl control{
-    Clock::now() + std::chrono::seconds(30), [] {}, 8U * 1024U * 1024U,
-    16U * 1024U * 1024U};
+    Clock::now() + std::chrono::seconds(30), [] {},
+    NativeCanonicalMaterialPublicationMaxBytes, NativeCanonicalMaterialPublicationMaxBytes};
   const auto manifest = deriveNativeCanonicalMaterialManifest(source, control);
   BOOST_REQUIRE(manifest);
   validateNativeCanonicalMaterialManifest(source, *manifest, control);
@@ -3148,7 +3150,7 @@ BOOST_AUTO_TEST_CASE(MaterialFragmentCacheIsContentAddressedAndValidated)
       std::filesystem::remove_all(path, error);
     }
   } cleanup{root};
-  NativeMaterialFragmentCache cache(root / "material");
+  const auto material = root / "material";
   const std::string payload = "native material payload bytes";
   const auto payloadBytes = ndn::span<const std::uint8_t>(
     reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size());
@@ -3159,27 +3161,43 @@ BOOST_AUTO_TEST_CASE(MaterialFragmentCacheIsContentAddressedAndValidated)
     return static_cast<char>(std::tolower(ch));
   });
   const auto digest = "sha256:" + hex;
-  BOOST_CHECK(cache.write(digest, payloadBytes));
-  const auto read = cache.read(digest, payload.size(), 1024);
-  BOOST_REQUIRE(read);
-  BOOST_CHECK(std::equal(read->begin(), read->end(), payload.begin(), payload.end()));
+  {
+    NativeMaterialFragmentCache writer(material);
+    BOOST_REQUIRE(writer.write(digest, payloadBytes));
+  }
+  const auto matches = [&](const std::optional<std::vector<std::uint8_t>>& bytes) {
+    return bytes && bytes->size() == payloadBytes.size() &&
+      std::equal(bytes->begin(), bytes->end(), payloadBytes.begin(), payloadBytes.end());
+  };
+  NativeMaterialFragmentCache cache(material);
+  BOOST_CHECK(matches(cache.read(digest, payload.size(), 1024)));
   BOOST_CHECK(!cache.read(digest, payload.size() + 1, 1024));
   BOOST_CHECK(!cache.read("sha256:" + std::string(64, '0'), 1, 1024));
   BOOST_CHECK(!cache.read("sha256:../" + std::string(61, '0'), 1, 1024));
-  // Damaged content is ignored and replaced on the next verified write.
-  const auto path = root / "material" / "sha256" / hex.substr(0, 2) / hex;
+  const auto pack = material / "packs" / "pack-000001.bin";
+  const auto savedPack = pack.parent_path() / "original.bin";
+  std::filesystem::rename(pack, savedPack);
+  std::filesystem::create_symlink(savedPack, pack);
+  BOOST_CHECK(!cache.read(digest, payload.size(), 1024));
+  BOOST_CHECK(!cache.readAny(digest, 1024));
+  std::filesystem::remove(pack);
+  std::filesystem::rename(savedPack, pack);
+
   {
-    std::ofstream output(path, std::ios::trunc | std::ios::binary);
-    output << "tampered";
+    std::fstream output(pack, std::ios::binary | std::ios::in | std::ios::out);
+    output.put('!');
     BOOST_REQUIRE(output.good());
   }
   BOOST_CHECK(!cache.read(digest, payload.size(), 1024));
-  BOOST_CHECK(cache.write(digest, payloadBytes));
-  BOOST_CHECK(cache.read(digest, payload.size(), 1024));
-  // A symlink is never followed.
-  std::filesystem::remove(path);
-  std::filesystem::create_symlink(root / "material" / "elsewhere", path);
-  BOOST_CHECK(!cache.read(digest, payload.size(), 1024));
+  BOOST_CHECK(!cache.readAny(digest, 1024));
+  {
+    NativeMaterialFragmentCache repair(material);
+    BOOST_REQUIRE(repair.write(digest, payloadBytes));
+    BOOST_CHECK(matches(repair.read(digest, payload.size(), 1024)));
+  }
+  NativeMaterialFragmentCache reopened(material);
+  BOOST_CHECK(matches(reopened.read(digest, payload.size(), 1024)));
+  BOOST_CHECK(matches(reopened.readAny(digest, 1024)));
 }
 
 BOOST_AUTO_TEST_CASE(RejectsSourceAndCanonicalIdentityBeforePublication)
