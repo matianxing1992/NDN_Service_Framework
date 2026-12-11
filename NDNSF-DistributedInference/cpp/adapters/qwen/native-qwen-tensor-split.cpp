@@ -1900,15 +1900,10 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
   }
   if (layerEnd > layers || layerBegin >= layerEnd)
     throw std::invalid_argument("tensor-parallel stage window is outside the model");
-  // The source is parsed once per stack. Extraction consumes the model, and
-  // re-parsing the frozen export for every entry would be ~59 full protobuf
-  // builds of a 918 MB initializer set.
-  // The canonical graph is immutable within a Provider process, so parsing it once per
-  // distinct graph rather than once per request removes a full byte copy plus a protobuf
-  // build from every preparation. The cache is keyed by the graph's own digest and holds a
-  // single entry: a Provider serves one model, and keeping more would pin several copies of
-  // a model-sized protobuf.
-  const auto probe = [&] () -> const onnx::ModelProto& {
+  // Cache one immutable classification model by digest. Each caller retains its
+  // snapshot if another graph replaces the entry. Extraction below still parses
+  // per entry because it consumes that entry's model.
+  const auto probeOwner = [&] () -> std::shared_ptr<const onnx::ModelProto> {
     static std::mutex cacheMutex;
     static std::string cacheKey;
     static std::shared_ptr<const onnx::ModelProto> cacheValue;
@@ -1917,7 +1912,7 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
     {
       std::lock_guard<std::mutex> lock(cacheMutex);
       if (cacheKey == key && cacheValue) {
-        return *cacheValue;
+        return cacheValue;
       }
     }
     auto parsed = std::make_shared<onnx::ModelProto>();
@@ -1929,8 +1924,9 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
       cacheKey = key;
       cacheValue = parsed;
     }
-    return *parsed;
+    return parsed;
   }();
+  const auto& probe = *probeOwner;
   // Graph-aware classification, so a constant-derived node follows its consumer
   // instead of being filed under INIT by name.
   const bool fullK = !shards.fullKRankRanges.empty();

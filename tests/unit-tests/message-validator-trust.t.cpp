@@ -3,24 +3,31 @@
 #include "ndn-service-framework/common.hpp"
 
 #include <boost/asio/post.hpp>
+#include <boost/asio/local/stream_protocol.hpp>
 
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
+#include <ndn-cxx/security/verification-helpers.hpp>
 #include <ndn-cxx/security/validity-period.hpp>
 #include <ndn-cxx/util/dummy-client-face.hpp>
 #include <ndn-cxx/util/io.hpp>
+#include <ndn-cxx/util/scope.hpp>
 #include <ndn-cxx/util/sha256.hpp>
 #include <ndn-cxx/util/time-custom-clock.hpp>
 #include <ndn-cxx/util/time-unit-test-clock.hpp>
 
 #include <chrono>
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ndn_service_framework::test {
@@ -942,6 +949,225 @@ BOOST_AUTO_TEST_CASE(PermissiveAnchorAndExpiredRootFailAtStartup)
   const auto schema = writeSchema(fixture.isolation, expired);
   BOOST_CHECK_THROW(std::make_shared<MessageValidator>(schema.string(), std::nullopt,
                                                        &fixture.face), std::exception);
+}
+
+BOOST_AUTO_TEST_CASE(SvsSignersRetainAnIndependentMemoryKeyChain)
+{
+  std::optional<ndn::svs::SecurityOptions> options;
+  ndn::security::Certificate certificate;
+  {
+    ndn::KeyChain applicationKeys("pib-memory:", "tpm-memory:");
+    certificate = applicationKeys.createIdentity("/private-svs-signer").getDefaultKey()
+                    .getDefaultCertificate();
+    options = makeSvsSigningOptions(applicationKeys, certificate);
+  }
+  ndn::Interest interest(ndn::Name("/private-svs-signer/command"));
+  interest.setApplicationParameters("command input");
+  options->interestSigner->sign(interest);
+  BOOST_CHECK(ndn::security::verifySignature(interest, certificate));
+  // Releasing the application handle must neither invalidate SDK signing nor
+  // change the certificate identity used by any of its three signers.
+  for (const auto& signer : {options->interestSigner, options->dataSigner, options->pubSigner}) {
+    ndn::Data data(ndn::Name("/private-svs-signer/data"));
+    data.setContent("same signing identity");
+    signer->sign(data);
+    BOOST_CHECK(ndn::security::verifySignature(data, certificate));
+  }
+}
+
+BOOST_AUTO_TEST_CASE(IndependentSvsLanesKeepConfiguredTrustAndRejectBadSignatures)
+{
+  std::map<std::string, std::optional<std::string>> previous;
+  for (const auto* name : {"NDNSF_SVS_ISOLATED_TRANSPORT", "NDNSF_SVS_ISOLATED_VALIDATION",
+                           "NDNSF_SVS_VALIDATION_LANES", "NDN_CLIENT_TRANSPORT"}) {
+    if (const char* value = std::getenv(name)) previous[name] = value;
+    else previous[name] = std::nullopt;
+  }
+  auto restore = ndn::make_scope_exit([&] {
+    for (const auto& [name, value] : previous) {
+      if (value) ::setenv(name.c_str(), value->c_str(), 1);
+      else ::unsetenv(name.c_str());
+    }
+  });
+  ::setenv("NDNSF_SVS_ISOLATED_TRANSPORT", "1", 1);
+  ::setenv("NDNSF_SVS_ISOLATED_VALIDATION", "1", 1);
+
+  Fixture fixture;
+  ndn::KeyChain remoteKeys("pib-memory:", "tpm-memory:");
+  const auto remoteChain = makeChain(remoteKeys);
+  const auto remoteName = remoteChain.actor.getKeyName().wireEncode();
+  const std::vector<uint8_t> expectedKey(remoteName.value_begin(), remoteName.value_end());
+  std::atomic_bool certificateRequested{false};
+  // Only hold the lane Faces' Unix connections. No certificate or application
+  // packet is supplied by this endpoint; the fixture tests warm local trust.
+  boost::asio::io_context transportIo;
+  using Socket = boost::asio::local::stream_protocol::socket;
+  const auto socketPath = (fixture.isolation.directory() / "validation.sock").string();
+  boost::asio::local::stream_protocol::acceptor acceptor(
+    transportIo, boost::asio::local::stream_protocol::endpoint(socketPath));
+  std::vector<std::shared_ptr<Socket>> sockets;
+  std::function<void(std::shared_ptr<Socket>, std::shared_ptr<std::vector<uint8_t>>)> read;
+  read = [&](auto socket, auto bytes) {
+    auto buffer = std::make_shared<std::array<uint8_t, 1024>>();
+    socket->async_read_some(boost::asio::buffer(*buffer),
+      [&, socket, bytes, buffer](const auto& error, size_t size) {
+        if (!error && bytes->size() + size <= ndn::MAX_NDN_PACKET_SIZE) {
+          bytes->insert(bytes->end(), buffer->begin(), buffer->begin() + size);
+          if (std::search(bytes->begin(), bytes->end(), expectedKey.begin(), expectedKey.end())
+                != bytes->end()) certificateRequested.store(true);
+          read(socket, bytes);
+        }
+      });
+  };
+  std::function<void()> accept;
+  accept = [&] {
+    auto socket = std::make_shared<Socket>(transportIo);
+    acceptor.async_accept(*socket, [&, socket](const auto& error) {
+      if (!error) {
+        sockets.push_back(socket);
+        read(socket, std::make_shared<std::vector<uint8_t>>());
+        accept();
+      }
+    });
+  };
+  accept();
+  std::thread transport([&] { transportIo.run(); });
+  auto stopTransport = ndn::make_scope_exit([&] { transportIo.stop(); transport.join(); });
+  ::setenv("NDN_CLIENT_TRANSPORT", ("unix://" + socketPath).c_str(), 1);
+  const auto chain = makeChain(fixture.keys);
+  // This fixture explicitly trusts the actor certificate: warm validation needs
+  // no network or host NFD, while the configured name/signature rules still apply.
+  const auto schema = writeSchema(fixture.isolation, chain.actor);
+  auto application = std::make_shared<MessageValidator>(schema.string(), std::nullopt,
+                                                        &fixture.face);
+  const auto valid = makeData(fixture.keys, chain.actor);
+  auto tampered = valid;
+  tampered.setContent("tampered after signing");
+  const auto wrongName = makeData(fixture.keys, chain.actor, ndn::Name("/untrusted/data"));
+
+  for (const auto* count : {"1", "2", "4"}) {
+    ::setenv("NDNSF_SVS_VALIDATION_LANES", count, 1);
+    ndn::svs::SecurityOptions options(fixture.keys);
+    configureSvsValidation(options, fixture.face, schema.string(), application);
+    std::mutex mutex;
+    std::set<std::thread::id> threads;
+    const ndn::Data* packets[] = {&valid, &tampered, &wrongName};
+    for (const auto* packet : packets) {
+      std::vector<std::future<uint32_t>> results;
+      for (int i = 0; i < 16; ++i) {
+        auto result = std::make_shared<std::promise<uint32_t>>();
+        results.push_back(result->get_future());
+        options.validator->validate(*packet,
+          [&, result](const ndn::Data&) {
+            std::lock_guard lock(mutex);
+            threads.insert(std::this_thread::get_id());
+            result->set_value(0);
+          },
+          [result](const ndn::Data&, const ndn::security::ValidationError& error) {
+            result->set_value(error.getCode());
+          });
+      }
+      for (auto& result : results) {
+        BOOST_REQUIRE(result.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        const auto code = result.get();
+        if (packet == &valid) BOOST_CHECK_EQUAL(code, 0);
+        else if (packet == &tampered) {
+          BOOST_CHECK_EQUAL(code, ndn::security::ValidationError::INVALID_SIGNATURE);
+        }
+        else BOOST_CHECK_EQUAL(code, ndn::security::ValidationError::POLICY_ERROR);
+      }
+    }
+    BOOST_CHECK_EQUAL(threads.size(), static_cast<size_t>(std::atoi(count)));
+    if (std::string(count) == "1") {
+      // Hold a real completion on the lane so a later valid packet expires in
+      // its queue. It must never be delivered successfully after that deadline.
+      auto entered = std::make_shared<std::promise<void>>();
+      auto waiting = entered->get_future();
+      auto release = std::make_shared<std::promise<void>>();
+      auto gate = release->get_future().share();
+      auto unblock = ndn::make_scope_exit([&] {
+        try { release->set_value(); } catch (const std::future_error&) {}
+      });
+      options.validator->validate(valid,
+        [entered, gate](const ndn::Data&) { entered->set_value(); gate.wait(); },
+        [entered](const ndn::Data&, const auto&) {
+          entered->set_exception(std::make_exception_ptr(std::runtime_error("warm trust failed")));
+        });
+      BOOST_REQUIRE(waiting.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+      waiting.get();
+      auto expired = std::make_shared<std::promise<std::string>>();
+      auto rejection = expired->get_future();
+      options.validator->validate(valid,
+        [expired](const ndn::Data&) { expired->set_value("unexpected success"); },
+        [expired](const ndn::Data&, const auto& error) { expired->set_value(error.getInfo()); });
+      std::this_thread::sleep_for(std::chrono::milliseconds(5100));
+      release->set_value();
+      BOOST_REQUIRE(rejection.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+      BOOST_CHECK_EQUAL(rejection.get(), "SVS validation deadline expired");
+
+      // A blocked completion also makes the total admission bound deterministic.
+      // Closing drains that active callback and suppresses every queued result.
+      auto closingEntered = std::make_shared<std::promise<void>>();
+      auto closingWaiting = closingEntered->get_future();
+      auto closingRelease = std::make_shared<std::promise<void>>();
+      auto closingGate = closingRelease->get_future().share();
+      auto closingUnblock = ndn::make_scope_exit([&] {
+        try { closingRelease->set_value(); } catch (const std::future_error&) {}
+      });
+      options.validator->validate(valid,
+        [closingEntered, closingGate](const ndn::Data&) {
+          closingEntered->set_value(); closingGate.wait();
+        },
+        [closingEntered](const ndn::Data&, const auto&) {
+          closingEntered->set_exception(std::make_exception_ptr(std::runtime_error("warm trust failed")));
+        });
+      BOOST_REQUIRE(closingWaiting.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+      closingWaiting.get();
+      auto delivered = std::make_shared<std::atomic_size_t>(0);
+      auto capacity = std::make_shared<std::promise<std::string>>();
+      auto capacityResult = capacity->get_future();
+      for (size_t i = 0; i < 1023; ++i) {
+        options.validator->validate(valid,
+          [delivered](const ndn::Data&) { ++*delivered; },
+          [delivered](const ndn::Data&, const auto&) { ++*delivered; });
+      }
+      options.validator->validate(valid,
+        [capacity](const ndn::Data&) { capacity->set_value("unexpected success"); },
+        [capacity](const ndn::Data&, const auto& error) { capacity->set_value(error.getInfo()); });
+      BOOST_REQUIRE(capacityResult.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+      BOOST_CHECK_EQUAL(capacityResult.get(), "SVS validation capacity exhausted");
+      auto closing = std::async(std::launch::async, [&] {
+        options.validator.reset();
+        options.encapsulatedDataValidator.reset();
+      });
+      const auto closeStatus = closing.wait_for(std::chrono::milliseconds(20));
+      closingRelease->set_value();
+      closing.get();
+      BOOST_CHECK(closeStatus == std::future_status::timeout);
+      BOOST_CHECK_EQUAL(delivered->load(), 0);
+    }
+  }
+  ::setenv("NDNSF_SVS_VALIDATION_LANES", "2", 1);
+  ndn::svs::SecurityOptions pendingNetwork(fixture.keys);
+  configureSvsValidation(pendingNetwork, fixture.face, schema.string(), application);
+  const auto unknown = makeData(remoteKeys, remoteChain.actor,
+    ndn::Name(ACTOR).append("NDNSF").append("STATUS").appendVersion(2));
+  auto networkCallbacks = std::make_shared<std::atomic_size_t>(0);
+  pendingNetwork.validator->validate(unknown,
+    [networkCallbacks](const ndn::Data&) { ++*networkCallbacks; },
+    [networkCallbacks](const ndn::Data&, const auto&) { ++*networkCallbacks; });
+  for (int i = 0; i < 200 && !certificateRequested.load(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  BOOST_REQUIRE_MESSAGE(certificateRequested.load(), "lane never requested the unknown certificate");
+  BOOST_CHECK_EQUAL(networkCallbacks->load(), 0);
+  pendingNetwork.validator.reset();
+  pendingNetwork.encapsulatedDataValidator.reset();
+  BOOST_CHECK_EQUAL(networkCallbacks->load(), 0);
+  ::setenv("NDNSF_SVS_VALIDATION_LANES", "3", 1);
+  ndn::svs::SecurityOptions invalid(fixture.keys);
+  BOOST_CHECK_THROW(configureSvsValidation(invalid, fixture.face, schema.string(), application),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

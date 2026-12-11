@@ -11,6 +11,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ndn_service_framework {
@@ -99,6 +100,115 @@ struct RequestKeyBundle
   void zeroize() noexcept;
 };
 
+/** Envelope algorithm values. The legacy value wraps the whole per-request bundle; the session value wraps one
+ *  session secret and derives per-request keys from it. */
+inline constexpr const char* REQUEST_ENVELOPE_ALGORITHM_LEGACY = "RSA-OAEP-SHA256";
+inline constexpr const char* REQUEST_ENVELOPE_ALGORITHM_SESSION = "RSA-OAEP-SHA256+HKDF-SHA256";
+
+/** Session material constants fixed by the feature contract. */
+inline constexpr size_t REQUEST_SESSION_ID_SIZE = 16;
+inline constexpr size_t REQUEST_SESSION_SECRET_SIZE = 32;
+inline constexpr uint64_t REQUEST_SESSION_MAX_LIFETIME_MS = 300000;
+inline constexpr size_t REQUEST_SESSION_STORE_LIMIT = 64;
+
+/** Domain-separation labels for the per-request derivation. */
+inline constexpr std::string_view REQUEST_SESSION_KEY_INFO = "NDNSF-SessionKeyV1/request-keys";
+inline constexpr std::string_view REQUEST_SESSION_KEY_ID_INFO = "NDNSF-SessionKeyV1/keyId";
+
+/** Bounded rejection the Provider emits when it no longer holds the session material. */
+inline constexpr std::string_view REQUEST_SESSION_LOSS_REASON =
+    "request session key is not available; re-establish";
+
+/** What a Provider response tells the User about its session. */
+enum class RequestSessionResponseAction
+{
+  Ignore,      ///< neither confirm nor invalidate
+  Confirm,     ///< the Provider applied the session material
+  Reestablish, ///< the Provider lost the session; drop it and establish again
+};
+
+/**
+ * @brief Classify one Provider response for the User's session state.
+ *
+ * Only a successful response proves the Provider applied the session material, because a rejection emitted
+ * before key resolution carries no such proof. The bounded session-loss reason always invalidates.
+ */
+RequestSessionResponseAction
+classifyRequestSessionResponse(bool succeeded, const std::string& errorInfo);
+
+
+/** Identity of one session: one User, Provider, service and Controller version. */
+struct RequestSessionKey
+{
+  ndn::Name user;
+  ndn::Name provider;
+  ndn::Name service;
+  ControllerVersion controllerVersion;
+
+  bool operator<(const RequestSessionKey& other) const;
+};
+
+/** Secret material of one session; never leaves the owning process. */
+struct RequestSessionMaterial
+{
+  RequestSessionMaterial() = default;
+  RequestSessionMaterial(const RequestSessionMaterial&) = default;
+  RequestSessionMaterial(RequestSessionMaterial&&) noexcept = default;
+  RequestSessionMaterial& operator=(const RequestSessionMaterial&);
+  RequestSessionMaterial& operator=(RequestSessionMaterial&&) noexcept;
+  ~RequestSessionMaterial();
+  void zeroize() noexcept;
+
+  ndn::Buffer secret;
+  ndn::Buffer sessionId;
+  uint64_t createdAtMs = 0;
+  uint64_t expiresAtMs = 0;
+  uint64_t lastUsedMs = 0;
+
+  bool isValidNow(uint64_t nowMs) const
+  {
+    return secret.size() == REQUEST_SESSION_SECRET_SIZE &&
+           sessionId.size() == REQUEST_SESSION_ID_SIZE &&
+           createdAtMs > 0 && expiresAtMs > createdAtMs && nowMs < expiresAtMs;
+  }
+};
+
+/** Derive the input and response keys of one request from session material. */
+RequestKeyBundle
+deriveRequestKeyBundle(const ndn::Buffer& sessionSecret,
+                       const ndn::Buffer& sessionId,
+                       const RequestSecurityBinding& binding,
+                       uint64_t createdAtMs,
+                       uint64_t expiresAtMs);
+
+/** Bounded, least-recently-used session store; entries are zeroized on invalidation. */
+class RequestSessionStore
+{
+public:
+  explicit RequestSessionStore(size_t limit = REQUEST_SESSION_STORE_LIMIT);
+
+  bool insert(const RequestSessionKey& key, RequestSessionMaterial material);
+  std::optional<RequestSessionMaterial> lookup(const RequestSessionKey& key,
+                                               const ndn::Buffer& sessionId,
+                                               uint64_t nowMs);
+  /** Drop every session of one Provider service (withdrawal, service removal). */
+  void invalidateService(const ndn::Name& provider, const ndn::Name& service);
+
+  /** Drop the sessions of one Provider service whose Controller epoch is not @p currentEpoch. */
+  void invalidateOtherEpochs(const ndn::Name& provider, const ndn::Name& service,
+                             uint64_t currentEpoch);
+  void invalidateUser(const ndn::Name& user, const ndn::Name& provider,
+                      const ndn::Name& service);
+  void clear() noexcept;
+  size_t size() const;
+
+private:
+  const size_t m_limit;
+  std::map<RequestSessionKey, RequestSessionMaterial> m_entries;
+  mutable std::mutex m_mutex;
+};
+
+
 /** RSA-OAEP encrypted key bundle bound to one selected Provider. */
 /** N5 `<RepresentationId>` of one request-scoped input.
  *
@@ -143,8 +253,19 @@ struct SelectionKeyEnvelope
   ndn::Buffer bindingDigest;
   std::string envelopeAlgorithm = "RSA-OAEP-SHA256";
   ndn::Buffer wrappedKeys;
+  /** New-form sessions only; 16 random bytes identifying the session. Empty on the legacy form. */
+  ndn::Buffer sessionId;
   uint64_t createdAtMs = 0;
   uint64_t expiresAtMs = 0;
+
+  bool isSessionForm() const
+  {
+    return envelopeAlgorithm == REQUEST_ENVELOPE_ALGORITHM_SESSION;
+  }
+  bool establishesSession() const
+  {
+    return isSessionForm() && !wrappedKeys.empty();
+  }
 
   bool isValid(uint64_t nowMs) const;
   void useCompactBinding();
@@ -202,6 +323,57 @@ bool unwrapSelectionKeyEnvelope(
   uint64_t nowMs,
   RequestKeyBundle& keys,
   RequestCryptoFailure* failure = nullptr);
+
+/** Unwrap the establishing envelope's session secret and verify its binding and lifetime. */
+bool
+unwrapRequestSessionSecret(const SelectionKeyEnvelope& envelope,
+                           const RequestSecurityBinding& expectedBinding,
+                           const ndn::Name& recipientCertificateName,
+                           const ndn::security::KeyChain& keyChain,
+                           uint64_t nowMs,
+                           RequestSessionMaterial& material,
+                           RequestCryptoFailure* failure = nullptr);
+
+/**
+ * @brief Bounded rejection text for a session-form envelope that failed to resolve keys.
+ *
+ * This is the single place that maps a resolution failure to the reason the User classifies as session loss, so
+ * the Provider and the User cannot disagree about which failures are recoverable.
+ */
+std::optional<std::string>
+requestSessionFailureReason(bool isSessionForm, RequestCryptoFailure failure);
+
+/**
+ * @brief Resolve the keys of one request from a session envelope.
+ *
+ * Establishing envelopes unwrap and store the session secret, then derive this request's keys. Per-request
+ * envelopes derive from the stored session. Returns false with @p failure set when the request must be rejected,
+ * which is the predicate that gates handler execution on the Provider.
+ */
+bool
+resolveRequestSessionKeys(RequestSessionStore& store,
+                          const SelectionKeyEnvelope& envelope,
+                          const RequestSecurityBinding& expected,
+                          const ndn::Name& requesterName,
+                          const ndn::Name& providerName,
+                          const ndn::Name& serviceName,
+                          const ndn::Name& recipientCertName,
+                          const ndn::security::KeyChain& keyChain,
+                          uint64_t nowMs,
+                          RequestKeyBundle& keys,
+                          RequestCryptoFailure* failure = nullptr);
+
+/**
+ * @brief Build a session envelope.
+ *
+ * An establishing envelope carries the wrapped session secret; a per-request envelope carries only the session id
+ * and the compact binding digest. Both bind to @p binding and expire at @p material's expiry.
+ */
+SelectionKeyEnvelope
+wrapRequestSessionEnvelope(const RequestSessionMaterial& material,
+                           const RequestSecurityBinding& binding,
+                           ndn::span<const uint8_t> recipientPublicKey,
+                           bool establishing);
 
 AeadEnvelope encryptRequestContent(
   const ndn::Buffer& key,

@@ -401,9 +401,8 @@ main(int argc, char** argv)
       std::make_shared<std::deque<std::chrono::steady_clock::time_point>>();
     auto completionTimesMutex = std::make_shared<std::mutex>();
 
-    provider.addService(
-      ndn::Name("/HELLO"),
-      ndn_service_framework::ServiceProvider::AckStrategyHandler(
+    using ndn_service_framework::ServiceProvider;
+    auto ackHandler = ServiceProvider::AckStrategyHandler(
         [providerLabel, ackStatus, ackMessage, ackPayloadText, performanceMode, perfLogGate,
          &provider, executingRequests, completionTimes, completionTimesMutex](
           const ndn_service_framework::RequestMessage&) {
@@ -455,13 +454,8 @@ main(int argc, char** argv)
             NDN_LOG_INFO("Publishing HELLO ACK payload: " << metadata);
           }
           return decision;
-        }),
-      std::function<ndn_service_framework::ResponseMessage(
-        const ndn::Name&,
-        const ndn::Name&,
-        const ndn::Name&,
-        const ndn::Name&,
-        const ndn_service_framework::RequestMessage&)>(
+        });
+    auto requestHandler = ServiceProvider::RequestHandler(
         [providerLabel, responseText, performanceMode, perfLogGate, providerRequestDelayMs,
          executingRequests, completionTimes, completionTimesMutex](
           const ndn::Name&,
@@ -509,11 +503,14 @@ main(int argc, char** argv)
           response.setErrorInfo("No error");
           response.setPayload(responsePayload, responsePayload.size());
           return response;
-        }),
-      ndn_service_framework::ServiceProvider::ServiceInvocationMode::NormalAndTargeted);
+        });
+    const ndn::Name helloService("/HELLO");
+    constexpr auto mode = ServiceProvider::ServiceInvocationMode::NormalAndTargeted;
+    ServiceProvider::ServiceRegistration helloRegistration;
     if (streamBenchmark) {
+      provider.addService(helloService, std::move(ackHandler), std::move(requestHandler), mode);
       provider.addStreamingHandler(
-        ndn::Name("/HELLO"),
+        helloService,
         ndn_service_framework::ServiceProvider::StreamingHandler(
           [providerLabel](const ndn::Name&,
                           const ndn::Name&,
@@ -553,6 +550,10 @@ main(int argc, char** argv)
             NDN_LOG_INFO("SPEC179_STREAM_COMPLETE provider=" << providerLabel
                          << " requestId=" << requestId.toUri());
           }));
+    }
+    else {
+      helloRegistration = provider.addScopedService(
+        helloService, std::move(ackHandler), std::move(requestHandler), mode);
     }
     provider.init();
     provider.fetchPermissionsFromController(controllerPrefix);

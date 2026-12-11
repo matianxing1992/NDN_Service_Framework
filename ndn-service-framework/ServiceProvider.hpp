@@ -2257,13 +2257,20 @@ namespace ndn_service_framework{
                 const ndn::Name& messageName,
                 std::vector<ndn::Buffer> plaintextCandidates,
                 bool deferLocalPublication = false,
-                std::optional<ResponseNameV2> responseContext = std::nullopt);
+                std::optional<ResponseNameV2> responseContext = std::nullopt,
+                std::function<bool()> retryCurrent = {});
             void publishHybridEncodedMessage(const ndn::Name& messageName,
                                              ndn::Buffer plaintext);
             void publishHybridEncodedMessageCandidates(
                 const ndn::Name& messageName,
                 std::vector<ndn::Buffer> plaintextCandidates,
-                std::optional<ResponseNameV2> responseContext = std::nullopt);
+                std::optional<ResponseNameV2> responseContext = std::nullopt,
+                std::function<bool()> retryCurrent = {});
+            void submitRetryableControlPublication(
+                const ndn::Name& messageName, ndn::Buffer buffer,
+                std::function<void(uint64_t, std::exception_ptr)> completion,
+                std::function<bool()> retryCurrent,
+                std::chrono::steady_clock::time_point retryDeadline, unsigned retries = 0);
             bool isHybridAckPacketWithinLimit(
                 const ndn::Name& messageName,
                 const HybridMessageEnvelope& envelope,
@@ -2453,6 +2460,8 @@ namespace ndn_service_framework{
                 std::mutex preparationReadMutex;
                 std::deque<std::function<void()>> preparationReads;
                 std::size_t activePreparationReads = 0;
+                std::mutex scopedInputUnwrapMutex;
+                std::unique_ptr<ndn::KeyChain> scopedInputUnwrapKeyChain;
 
                 ServiceProvider* acquireOwner() noexcept
                 {
@@ -2925,7 +2934,8 @@ namespace ndn_service_framework{
                 const ndn::Name& serviceName, const ndn::Name& requestId,
                 const std::string& selectionDigest, const std::string& userToken,
                 const std::optional<RequestScopedInvocationState>& requestScopedState,
-                LargeDataReferenceResponseResult prepared);
+                LargeDataReferenceResponseResult prepared,
+                std::shared_ptr<RegistrationState> registrationState);
             std::optional<LargeDataReferenceResponseResult> prepareRequestScopedResponse(
                 const ndn::Name& requesterName, const ndn::Name& providerName,
                 const ndn::Name& serviceName, const ndn::Name& requestId,
@@ -2947,6 +2957,26 @@ namespace ndn_service_framework{
                 const std::string& selectionDigest,
                 bool targetedTokenConsumed = false,
                 std::shared_ptr<RegistrationState> acceptedRegistration = nullptr);
+            /**
+             * @brief Resolve this request's input and response keys.
+             *
+             * Legacy envelopes unwrap the per-request bundle. A session-establishing envelope unwraps the session
+             * secret, stores it and derives this request's keys. A per-request session envelope derives from the
+             * stored session. Returns false with @p failure set when the request must be rejected before any
+             * handler runs.
+             */
+            bool resolveRequestKeys(const SelectionKeyEnvelope& envelope,
+                                    const RequestSecurityBinding& expected,
+                                    const ndn::Name& requesterName,
+                                    const ndn::Name& providerName,
+                                    const ndn::Name& serviceName,
+                                    const ndn::Name& recipientCertName,
+                                    const ndn::security::KeyChain& keyChain,
+                                    uint64_t nowMs,
+                                    RequestKeyBundle& keys,
+                                    RequestCryptoFailure* failure);
+            /** Whether the switchable request-session key path is enabled. */
+            bool requestSessionKeysEnabled() const noexcept;
             void publishExecutionFailureOnEventLoop(
                 const ndn::Name& requesterName,
                 const ndn::Name& providerName,
@@ -3259,6 +3289,7 @@ namespace ndn_service_framework{
             }
             ndn::Face& m_face;
             ndn::Scheduler m_scheduler;
+            std::size_t m_controlPublicationRetries = 0;
             /** Re-fetch this provider's permissions on the configured period, so a withdrawal reaches a
              *  Provider that has already been provisioned. */
             void scheduleProviderPermissionRefresh();
@@ -3447,6 +3478,8 @@ namespace ndn_service_framework{
             size_t m_requiredKeyEpoch = 0;
             uint64_t m_policyGracePeriodMs = 0;
             HybridMessageCrypto m_hybridMessageCrypto;
+            // Session-derived per-request keys; bounded and zeroized on invalidation.
+            RequestSessionStore m_requestSessions;
             HybridCryptoCounters m_hybridCryptoCounters;
             BoundedWorkerPool m_handlerPool{"ServiceProvider application handlers"};
             BoundedWorkerPool m_ackPool{"ServiceProvider ACK handlers"};

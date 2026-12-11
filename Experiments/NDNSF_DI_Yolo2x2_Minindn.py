@@ -5880,9 +5880,11 @@ def main() -> None:
                               "ndnping RTT and NFD network-face counters at this interval. "
                               "Adds probe traffic; do not use for canonical latency numbers."))
     parser.add_argument("--parallel-svs-runtime", action="store_true",
-                        help="Enable asynchronous control publication even with non-native providers")
+                        help="Legacy spelling: enable asynchronous SVS control publication "
+                             "(NDNSF_SVS_ASYNC_PUBLISH=1) even with non-native providers")
     parser.add_argument("--serial-svs-runtime", action="store_true",
-                        help="Skip auto-enabling asynchronous control publication for native providers")
+                        help="Legacy spelling: skip auto-enabling asynchronous SVS control "
+                             "publication for native providers")
     parser.add_argument("--sync-svs-publish", action="store_true",
                         help="Publish local control messages synchronously when async is enabled by the launcher")
     parser.add_argument("--ndn-packet-trace", action="store_true",
@@ -6260,16 +6262,10 @@ def main() -> None:
         crypto_diagnostics=False,
         diag_plaintext_ack=False,
         diag_plaintext_response=False,
-        svs_parallel_sync_processing=False,
-        svs_parallel_workers=4,
-        svs_parallel_queue=256,
+        # The retired SVS worker-pool knobs are not passed to the shared
+        # helper; only its supported synchronous-publication and Sync
+        # batching controls remain.
         svs_sync_publish=True,
-        svs_disable_parallel_production=False,
-        svs_parallel_production_workers=None,
-        svs_disable_parallel_production_signing=False,
-        svs_parallel_production_signing=False,
-        svs_disable_parallel_production_extra_block=False,
-        svs_parallel_production_extra_block=False,
         svs_sync_batching=False,
         svs_sync_batch_ms=0,
         ack_threads=1,

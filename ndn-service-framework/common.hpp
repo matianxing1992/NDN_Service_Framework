@@ -8,6 +8,8 @@
 #include "trust-schema-resources.hpp"
 
 #include <iostream>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <thread>
@@ -73,6 +75,41 @@ namespace ndn_service_framework{
       struct InvocationNamesOracle;
       struct ProducerPacketValidationOracle;
     }
+
+  /** Give the SDK separate mutable KeyChain state while retaining the same signing identity. */
+  ndn::svs::SecurityOptions
+  makeSvsSigningOptions(ndn::KeyChain& applicationKeys,
+                         const ndn::security::Certificate& certificate);
+
+  /**
+   * Create the SVS PubSub through the configured transport owner.
+   *
+   * The returned object owns its transport resources.  With
+   * NDNSF_SVS_ISOLATED_TRANSPORT=1, application callbacks run on @p face's I/O
+   * context while SVS network and timer work runs on a private Face and thread;
+   * destruction stops and joins that thread before releasing the PubSub and its
+   * transport Face.  The caller must keep @p face and its I/O context alive
+   * until the returned object is destroyed.  An unset or "0" value selects the
+   * original single-Face constructor.  "1" requires a library whose
+   * seven-argument SVSPubSub(..., applicationIo) constructor was detected at
+   * configure time and otherwise fails at construction.
+   */
+  std::shared_ptr<ndn::svs::SVSPubSub>
+  makeSvsTransportPubSub(const ndn::Name& group, const ndn::Name& node, ndn::Face& face,
+                         ndn::svs::UpdateCallback onUpdate,
+                         const ndn::svs::SVSPubSubOptions& options,
+                         const ndn::svs::SecurityOptions& security);
+
+  class MessageValidator;
+
+  /** Configure the SVS validators with the same trust schema as the application.
+   *  Explicitly isolated validation keeps segmented application Data on the
+   *  application's validator.
+   */
+  void
+  configureSvsValidation(ndn::svs::SecurityOptions& security, ndn::Face& applicationFace,
+                         const std::string& trustSchema,
+                         const std::shared_ptr<MessageValidator>& applicationValidator);
 
   /** Configured ndn-cxx validation with pinned, currently valid trust anchors. */
   class TrustSchemaValidator : public ndn::security::Validator
@@ -674,6 +711,19 @@ namespace ndn_service_framework{
     {
         friend struct ServiceProviderTestAccess;
         friend struct test::ProducerPacketValidationOracle;
+        struct ValidationTiming
+        {
+            static std::shared_ptr<ValidationTiming> make(const ndn::Data& data);
+            void entered();
+            void returned();
+            void finished();
+
+            std::string name;
+            uint64_t id = 0;
+            uint64_t queuedNs = 0;
+            uint64_t enteredNs = 0;
+            uint64_t enteredCpuNs = 0;
+        };
     public:
         MessageValidator(std::string trustSchemaPath,
                          std::optional<ndn::Name> = std::nullopt,
@@ -802,13 +852,29 @@ namespace ndn_service_framework{
                     auto ownedData = data;
                     auto ownedSuccessCb = successCb;
                     auto ownedFailureCb = failureCb;
+                    auto timing = ValidationTiming::make(data);
                     boost::asio::post(
                       *m_callbackIo,
                       [self, data = std::move(ownedData),
                        success = std::move(ownedSuccessCb),
-                       failure = std::move(ownedFailureCb)]() mutable {
+                       failure = std::move(ownedFailureCb), timing]() mutable {
+                        if (timing) {
+                            timing->entered();
+                            auto originalSuccess = std::move(success);
+                            auto originalFailure = std::move(failure);
+                            success = [timing, originalSuccess](const ndn::Data& validated) {
+                                timing->finished();
+                                if (originalSuccess) originalSuccess(validated);
+                            };
+                            failure = [timing, originalFailure](const ndn::Data& rejected,
+                                const ndn::security::ValidationError& error) {
+                                timing->finished();
+                                if (originalFailure) originalFailure(rejected, error);
+                            };
+                        }
                         self->validateDataOnFace(
                           data, std::move(success), std::move(failure));
+                        if (timing) timing->returned();
                       });
                     return;
                 }
@@ -869,7 +935,8 @@ namespace ndn_service_framework{
             auto ownedFailureCb = failureCb;
             m_validator.validate(
                 data,
-                [owner, success = std::move(ownedSuccessCb)](const ndn::Data& validatedData)
+                [owner, success = std::move(ownedSuccessCb)]
+                (const ndn::Data& validatedData)
                 {
                     NDN_LOG_DEBUG(
                       "MessageValidator Data validated through configured validator "

@@ -3,24 +3,272 @@
 #include <ndn-cxx/security/transform/public-key.hpp>
 #include <ndn-cxx/security/validity-period.hpp>
 #include <ndn-cxx/util/io.hpp>
+#include <ndn-cxx/util/scope.hpp>
+
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
+
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <boost/algorithm/string/predicate.hpp>
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/property_tree/info_parser.hpp>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace ndn_service_framework {
+
+namespace {
+
+/**
+ * Own a Face and its isolated event-loop thread.
+ * Callers stop the loop before releasing objects that use the Face.
+ */
+class SvsFaceLoop
+{
+public:
+  ~SvsFaceLoop()
+  {
+    stop();
+  }
+
+  void
+  start(boost::asio::io_context& applicationIo)
+  {
+    std::lock_guard lock(m_startStopMutex);
+    if (!m_active->load() || m_thread.joinable()) {
+      return;
+    }
+    m_thread = std::thread([this, &applicationIo, active = m_active] {
+      try {
+        io.run();
+      }
+      catch (...) {
+        boost::asio::post(applicationIo, [active, failure = std::current_exception()] {
+          if (active->load()) {
+            std::rethrow_exception(failure);
+          }
+        });
+      }
+    });
+  }
+
+  void
+  stop()
+  {
+    std::lock_guard lock(m_startStopMutex);
+    m_active->store(false);
+    io.stop();
+    if (m_thread.joinable()) {
+      m_thread.join();
+    }
+  }
+
+  boost::asio::io_context io;
+  ndn::Face face{io};
+
+private:
+  boost::asio::executor_work_guard<boost::asio::io_context::executor_type> m_guard{
+    boost::asio::make_work_guard(io)};
+  const std::shared_ptr<std::atomic_bool> m_active = std::make_shared<std::atomic_bool>(true);
+  std::mutex m_startStopMutex;
+  std::thread m_thread;
+};
+
+bool
+readSvsIsolationSetting(const char* name)
+{
+  const char* setting = std::getenv(name);
+  if (setting == nullptr || setting[0] == '\0' || std::strcmp(setting, "0") == 0) {
+    return false;
+  }
+  if (std::strcmp(setting, "1") == 0) {
+    return true;
+  }
+  throw std::invalid_argument(std::string(name) + " must be unset, 0, or 1");
+}
+
+} // namespace
+
+namespace {
+
+uint64_t
+validationClock(clockid_t clock)
+{
+  timespec value{};
+  clock_gettime(clock, &value);
+  return uint64_t(value.tv_sec) * 1000000000 + value.tv_nsec;
+}
+
+} // namespace
+
+std::shared_ptr<MessageValidator::ValidationTiming>
+MessageValidator::ValidationTiming::make(const ndn::Data& data)
+{
+  static const unsigned interval = [] {
+    const char* value = std::getenv("NDNSF_SVS_VALIDATION_TRACE");
+    if (value == nullptr || std::strcmp(value, "0") == 0) return 0U;
+    if (std::strcmp(value, "1") == 0) return 1U;
+    if (std::strcmp(value, "16") == 0) return 16U;
+    if (std::strcmp(value, "64") == 0) return 64U;
+    throw std::invalid_argument("NDNSF_SVS_VALIDATION_TRACE must be 0, 1, 16, or 64");
+  }();
+  if (interval == 0) {
+    return {};
+  }
+  static std::atomic<uint64_t> sequence{0};
+  const auto id = ++sequence;
+  const auto mixed = id * uint64_t{11400714819323198485ULL};
+  if ((mixed ^ (mixed >> 32)) % interval != 0) return {};
+  auto timing = std::make_shared<ValidationTiming>();
+  timing->id = id;
+  timing->name = data.getName().toUri();
+  timing->queuedNs = validationClock(CLOCK_MONOTONIC);
+  return timing;
+}
+
+void
+MessageValidator::ValidationTiming::entered()
+{
+  enteredNs = validationClock(CLOCK_MONOTONIC);
+  enteredCpuNs = validationClock(CLOCK_THREAD_CPUTIME_ID);
+  std::fprintf(stderr, "NDNSF_VALIDATION_STAGE event=entered id=%llu tid=%ld mono_ns=%llu "
+               "queue_ns=%llu name=%s\n", static_cast<unsigned long long>(id),
+               syscall(SYS_gettid), static_cast<unsigned long long>(enteredNs),
+               static_cast<unsigned long long>(enteredNs - queuedNs), name.c_str());
+}
+
+void
+MessageValidator::ValidationTiming::returned()
+{
+  const auto stamp = validationClock(CLOCK_MONOTONIC);
+  const auto cpu = validationClock(CLOCK_THREAD_CPUTIME_ID);
+  std::fprintf(stderr, "NDNSF_VALIDATION_STAGE event=returned id=%llu tid=%ld mono_ns=%llu "
+               "entry_span_ns=%llu entry_cpu_ns=%llu\n", static_cast<unsigned long long>(id),
+               syscall(SYS_gettid), static_cast<unsigned long long>(stamp),
+               static_cast<unsigned long long>(stamp - enteredNs),
+               static_cast<unsigned long long>(cpu - enteredCpuNs));
+}
+
+void
+MessageValidator::ValidationTiming::finished()
+{
+  const auto stamp = validationClock(CLOCK_MONOTONIC);
+  std::fprintf(stderr, "NDNSF_VALIDATION_STAGE event=finished id=%llu tid=%ld mono_ns=%llu "
+               "validation_elapsed_ns=%llu\n", static_cast<unsigned long long>(id),
+               syscall(SYS_gettid), static_cast<unsigned long long>(stamp),
+               static_cast<unsigned long long>(stamp - enteredNs));
+}
+
+ndn::svs::SecurityOptions
+makeSvsSigningOptions(ndn::KeyChain& applicationKeys,
+                       const ndn::security::Certificate& certificate)
+{
+  // Each KeyChain owns mutable PIB/TPM caches. Share persistent storage, never
+  // the application's handle, with the SDK's serial signing worker.
+  const auto pib = applicationKeys.getPib().getPibLocator();
+  const auto tpm = applicationKeys.getTpm().getTpmLocator();
+  std::unique_ptr<ndn::KeyChain> keys;
+  if (pib.compare(0, 11, "pib-memory:") == 0 ||
+      tpm.compare(0, 11, "tpm-memory:") == 0) {
+    // Memory backends are private to an instance, so transfer this one signing
+    // identity before starting the worker. No persistent credentials are changed.
+    keys = std::make_unique<ndn::KeyChain>("pib-memory:", "tpm-memory:");
+    std::array<unsigned char, 32> password{};
+    auto wipe = ndn::make_scope_exit([&] { OPENSSL_cleanse(password.data(), password.size()); });
+    if (RAND_bytes(password.data(), password.size()) != 1) {
+      throw std::runtime_error("cannot protect the private SVS signing identity");
+    }
+    const auto* bytes = reinterpret_cast<const char*>(password.data());
+    const auto bag = applicationKeys.exportSafeBag(certificate, bytes, password.size());
+    keys->importSafeBag(*bag, bytes, password.size());
+  }
+  else {
+    keys = std::make_unique<ndn::KeyChain>(pib, tpm);
+  }
+  struct Owner
+  {
+    explicit Owner(std::unique_ptr<ndn::KeyChain> keys)
+      : keyChain(std::move(keys)), options(*keyChain)
+    {
+      options.interestSigner = std::make_shared<CommandInterestSigner>(*keyChain);
+    }
+    std::unique_ptr<ndn::KeyChain> keyChain;
+    ndn::svs::SecurityOptions options;
+  };
+  auto owner = std::make_shared<Owner>(std::move(keys));
+  auto options = owner->options;
+  // Aliases retain the private KeyChain until the last SDK signer is released.
+  options.interestSigner = {owner, owner->options.interestSigner.get()};
+  options.dataSigner = {owner, owner->options.dataSigner.get()};
+  options.pubSigner = {owner, owner->options.pubSigner.get()};
+  options.interestSigner->signingInfo.setSigningKeyName(certificate.getKeyName());
+  for (const auto& signer : {options.interestSigner, options.dataSigner, options.pubSigner}) {
+    signer->signingInfo.setSignedInterestFormat(ndn::security::SignedInterestFormat::V03);
+  }
+  options.dataSigner->signingInfo.setSigningCertName(certificate.getName());
+  options.pubSigner->signingInfo.setSigningCertName(certificate.getName());
+  return options;
+}
+
+std::shared_ptr<ndn::svs::SVSPubSub>
+makeSvsTransportPubSub(const ndn::Name& group, const ndn::Name& node, ndn::Face& face,
+                       ndn::svs::UpdateCallback onUpdate,
+                       const ndn::svs::SVSPubSubOptions& options,
+                       const ndn::svs::SecurityOptions& security)
+{
+  if (!readSvsIsolationSetting("NDNSF_SVS_ISOLATED_TRANSPORT")) {
+    return std::make_shared<ndn::svs::SVSPubSub>(
+      group, node, face, std::move(onUpdate), options, security);
+  }
+
+#ifdef NDNSF_SVS_HAS_ISOLATED_TRANSPORT
+  auto loop = std::make_shared<SvsFaceLoop>();
+  auto& applicationIo = face.getIoContext();
+  auto* pubSub = new ndn::svs::SVSPubSub(
+    group, node, loop->face, std::move(onUpdate), options, security, applicationIo);
+  auto owned = std::shared_ptr<ndn::svs::SVSPubSub>(
+    pubSub, [loop] (ndn::svs::SVSPubSub* pubSub) {
+      // Stop and join the transport loop before the PubSub or its Face dies.
+      loop->stop();
+      delete pubSub;
+    });
+  // Run the private loop only after construction installed all subscriptions.
+  boost::asio::post(applicationIo, [weak = std::weak_ptr<SvsFaceLoop>(loop),
+                                    &applicationIo] {
+    if (auto loop = weak.lock()) {
+      loop->start(applicationIo);
+    }
+  });
+  return owned;
+#else
+  throw std::runtime_error(
+    "NDNSF_SVS_ISOLATED_TRANSPORT=1 requires an NDN-SVS library built with the "
+    "seven-argument SVSPubSub(..., applicationIo) constructor; reconfigure "
+    "against matching NDN-SVS headers and library");
+#endif
+}
 
 template<typename Result, typename Start>
 Result
@@ -193,6 +441,227 @@ std::shared_ptr<ndn::svs::BaseValidator>
 MessageValidator::makeEncapsulatedValidator()
 {
   return std::make_shared<EncapsulatedMessageValidator>(shared_from_this());
+}
+
+namespace {
+
+#ifdef NDNSF_SVS_HAS_ISOLATED_TRANSPORT
+class IsolatedSvsValidator final : public ndn::svs::BaseValidator
+{
+private:
+  static constexpr size_t MAX_PENDING = 1024;
+
+  struct Admission
+  {
+    std::atomic_bool closed{false};
+    std::atomic_size_t pending{0};
+    std::atomic_size_t nextLane{0};
+  };
+
+  struct Lane
+  {
+    Lane(ndn::Face& applicationFace, const std::string& trustSchema)
+      : validator(std::make_shared<MessageValidator>(trustSchema, std::nullopt, &loop.face))
+    {
+      loop.start(applicationFace.getIoContext());
+    }
+
+    SvsFaceLoop loop;
+    const std::shared_ptr<MessageValidator> validator;
+  };
+
+  struct Pending
+  {
+    Pending(std::shared_ptr<Admission> admission, boost::asio::io_context& io,
+            const ndn::Data& packet,
+            ndn::security::DataValidationSuccessCallback success,
+            ndn::security::DataValidationFailureCallback failure)
+      : admission(std::move(admission)), data(packet), success(std::move(success))
+      , failure(std::move(failure)), timer(io)
+    {
+      timer.expires_after(std::chrono::seconds(5));
+    }
+
+    ~Pending()
+    {
+      --admission->pending;
+    }
+
+    void
+    finish(const ndn::Data* validated, const ndn::security::ValidationError* error)
+    {
+      // All completions and the timer belong to this lane's executor.
+      if (finished) return;
+      finished = true;
+      timer.cancel();
+      if (!admission->closed.load()) {
+        if (error != nullptr) {
+          if (failure) failure(data, *error);
+        }
+        else if (std::chrono::steady_clock::now() >= timer.expiry()) {
+          if (failure) failure(data, {ndn::security::ValidationError::IMPLEMENTATION_ERROR,
+                                     "SVS validation deadline expired"});
+        }
+        else if (success && validated != nullptr) {
+          success(*validated);
+        }
+      }
+      // Release invocation tickets at the terminal callback. The validation's
+      // own admission credit remains held until any late certificate work drains.
+      success = {};
+      failure = {};
+    }
+
+    const std::shared_ptr<Admission> admission;
+    const ndn::Data data;
+    ndn::security::DataValidationSuccessCallback success;
+    ndn::security::DataValidationFailureCallback failure;
+    boost::asio::steady_timer timer;
+    bool finished = false;
+  };
+
+public:
+  IsolatedSvsValidator(ndn::Face& applicationFace, const std::string& trustSchema,
+                       std::shared_ptr<MessageValidator> applicationValidator)
+    : m_applicationValidator(std::move(applicationValidator))
+  {
+    size_t count = 1;
+    if (const char* value = std::getenv("NDNSF_SVS_VALIDATION_LANES")) {
+      const std::string setting(value);
+      if (setting != "1" && setting != "2" && setting != "4") {
+        throw std::invalid_argument("NDNSF_SVS_VALIDATION_LANES must be 1, 2, or 4");
+      }
+      count = static_cast<size_t>(setting[0] - '0');
+    }
+    for (size_t i = 0; i < count; ++i) {
+      m_lanes.push_back(std::make_unique<Lane>(applicationFace, trustSchema));
+    }
+  }
+
+  ~IsolatedSvsValidator() override
+  {
+    m_admission->closed.store(true);
+    for (const auto& lane : m_lanes) lane->loop.stop();
+  }
+
+  void
+  validate(const ndn::Data& data,
+           const ndn::security::DataValidationSuccessCallback& success,
+           const ndn::security::DataValidationFailureCallback& failure) override
+  {
+    if (m_admission->closed.load() || data.wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE) {
+      failure(data, {ndn::security::ValidationError::IMPLEMENTATION_ERROR,
+                     "SVS validation closed or packet exceeds its bound"});
+      return;
+    }
+    if (m_admission->pending.fetch_add(1) >= MAX_PENDING) {
+      --m_admission->pending;
+      failure(data, {ndn::security::ValidationError::IMPLEMENTATION_ERROR,
+                     "SVS validation capacity exhausted"});
+      return;
+    }
+    const auto index = m_admission->nextLane.fetch_add(1) % m_lanes.size();
+    const auto& lane = m_lanes[index];
+    std::shared_ptr<Pending> pending;
+    try {
+      pending = std::make_shared<Pending>(m_admission, lane->loop.io, data, success, failure);
+    }
+    catch (...) {
+      --m_admission->pending;
+      throw;
+    }
+    // Arm on the lane before its validation entry. The expiry was fixed before
+    // publishing the Pending object, so time spent in either queue still counts.
+    boost::asio::post(lane->loop.io, [pending] {
+      pending->timer.async_wait([pending](const auto& error) {
+        if (!error) {
+          const ndn::security::ValidationError expired(
+            ndn::security::ValidationError::IMPLEMENTATION_ERROR, "SVS validation deadline expired");
+          pending->finish(nullptr, &expired);
+        }
+      });
+    });
+    lane->validator->validate(data,
+      [pending](const ndn::Data& validated) { pending->finish(&validated, nullptr); },
+      [pending](const ndn::Data&, const auto& error) { pending->finish(nullptr, &error); });
+  }
+
+  void
+  validate(const ndn::Interest& interest,
+           const ndn::security::InterestValidationSuccessCallback& success,
+           const ndn::security::InterestValidationFailureCallback& failure) override
+  {
+    m_applicationValidator->validate(interest, success, failure);
+  }
+
+private:
+  const std::shared_ptr<MessageValidator> m_applicationValidator;
+  const std::shared_ptr<Admission> m_admission = std::make_shared<Admission>();
+  std::vector<std::unique_ptr<Lane>> m_lanes;
+};
+
+class SvsEncapsulatedValidationRouter final : public ndn::svs::BaseValidator
+{
+public:
+  SvsEncapsulatedValidationRouter(std::shared_ptr<ndn::svs::BaseValidator> segmented,
+                                  std::shared_ptr<ndn::svs::BaseValidator> unsegmented)
+    : m_segmented(std::move(segmented))
+    , m_unsegmented(std::move(unsegmented))
+  {
+  }
+
+  void
+  validate(const ndn::Data& data,
+           const ndn::security::DataValidationSuccessCallback& success,
+           const ndn::security::DataValidationFailureCallback& failure) override
+  {
+    const auto& name = data.getName();
+    const bool segmented = data.getFinalBlock().has_value() ||
+                           (!name.empty() && name[-1].isSegment());
+    (segmented ? m_segmented : m_unsegmented)->validate(data, success, failure);
+  }
+
+  void
+  validate(const ndn::Interest& interest,
+           const ndn::security::InterestValidationSuccessCallback& success,
+           const ndn::security::InterestValidationFailureCallback& failure) override
+  {
+    m_segmented->validate(interest, success, failure);
+  }
+
+private:
+  const std::shared_ptr<ndn::svs::BaseValidator> m_segmented;
+  const std::shared_ptr<ndn::svs::BaseValidator> m_unsegmented;
+};
+#endif
+
+} // namespace
+
+void
+configureSvsValidation(ndn::svs::SecurityOptions& security, ndn::Face& applicationFace,
+                       const std::string& trustSchema,
+                       const std::shared_ptr<MessageValidator>& applicationValidator)
+{
+  security.validator = applicationValidator;
+  security.encapsulatedDataValidator = applicationValidator->makeEncapsulatedValidator();
+  if (!readSvsIsolationSetting("NDNSF_SVS_ISOLATED_VALIDATION")) {
+    return;
+  }
+
+#ifdef NDNSF_SVS_HAS_ISOLATED_TRANSPORT
+  if (!readSvsIsolationSetting("NDNSF_SVS_ISOLATED_TRANSPORT")) {
+    throw std::invalid_argument(
+      "NDNSF_SVS_ISOLATED_VALIDATION=1 requires NDNSF_SVS_ISOLATED_TRANSPORT=1");
+  }
+  auto isolated = std::make_shared<IsolatedSvsValidator>(
+    applicationFace, trustSchema, applicationValidator);
+  security.encapsulatedDataValidator = std::make_shared<SvsEncapsulatedValidationRouter>(
+    std::move(security.encapsulatedDataValidator), isolated);
+  security.validator = std::move(isolated);
+#else
+  throw std::runtime_error(
+    "NDNSF_SVS_ISOLATED_VALIDATION=1 requires the split NDN-SVS transport SDK");
+#endif
 }
 
 namespace {
@@ -701,7 +1170,13 @@ void
 configureSvsPubSubOptionsFromEnvironment(ndn::svs::SVSPubSubOptions& options)
 {
   // Announce bounded mappings alongside the state vector. Publications are fetched by name.
+#ifdef NDNSF_SVS_HAS_MAPPING_PIGGYBACK_OPTION
   options.useMappingPiggyback = true;
+#else
+  // The multi-worker NDN-SVS SDK enables piggybacking by default; widen its
+  // per-publication eligibility so NDNSF control messages travel inline.
+  options.maxPiggyDataSize = readSizeEnvironment("NDNSF_SVS_MAX_PIGGY_BYTES", 8192);
+#endif
   const ndn::svs::SVSPubSubOptions libraryDefaults;
   const auto applicationBudget = options.maxApplicationParametersSize == libraryDefaults.maxApplicationParametersSize ?
       6144 : options.maxApplicationParametersSize;

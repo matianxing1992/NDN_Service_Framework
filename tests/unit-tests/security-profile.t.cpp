@@ -10,6 +10,7 @@
 #include <ndn-cxx/ims/in-memory-storage-fifo.hpp>
 #include <ndn-cxx/util/dummy-client-face.hpp>
 #include <ndn-cxx/util/io.hpp>
+#include <ndn-cxx/util/scope.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/security/validator-config.hpp>
 #include <ndn-cxx/security/validity-period.hpp>
@@ -294,6 +295,30 @@ struct InvocationNamesOracle
   { return user.prepareBasicProfileReference(message, service); }
   static void signingKeys(ServiceUser& user, ndn::security::KeyChain& keys, const ndn::Name& identity)
   { user.m_testSigningKeyChain = &keys; user.m_signingInfo = ndn::security::signingByIdentity(identity); }
+  static RequestSessionMaterial session(ServiceUser& user, const ndn::Name& provider,
+                                        const ndn::Name& service, uint64_t epoch, uint64_t now)
+  {
+    RequestSessionMaterial material;
+    user.beginUserRequestSession(provider, service, ControllerVersion{1, epoch},
+                                 now, 1000, material);
+    return material;
+  }
+  static bool confirmSession(ServiceUser& user, const ndn::Name& provider,
+                             const ndn::Name& service, const ndn::Buffer& id)
+  {
+    user.markUserRequestSessionEstablished(provider, service, id);
+    for (const auto& entry : user.m_userRequestSessions) {
+      if (entry.second.material.sessionId == id)
+        return entry.second.established;
+    }
+    return false;
+  }
+  static size_t sessions(const ServiceUser& user) { return user.m_userRequestSessions.size(); }
+  static void revokeSessions(ServiceUser& user, const ndn::Name& service, uint64_t epoch)
+  {
+    user.invalidateControllerScopedCaches(service, ControllerVersion{1, epoch}, false,
+                                         nullptr, false, false, true);
+  }
   static void expireReaders(ServiceUser& user)
   { for (auto& [key, observation] : user.m_profileReaderObservations) observation.expiresAtMs = 0; }
   static void invalidateReaders(ServiceUser& user, const ndn::Name& service)
@@ -398,6 +423,42 @@ struct PlaintextAckScope
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec205SecurityProfile)
+
+BOOST_FIXTURE_TEST_CASE(UserSessionCacheIsBoundedAndInvalidatesAtProductionBoundary, ProfileFixture)
+{
+  ServiceUser user(ServiceUser::LocalMockTag{}, face, ndn::Name("/spec205/group"),
+                   profile.certificate, profile.certificate, profile.certificate, schema->path());
+  const ndn::Name service("/service/session");
+  for (size_t i = 0; i < REQUEST_SESSION_STORE_LIMIT + 2; ++i) {
+    InvocationNamesOracle::session(user, ndn::Name("/provider").appendNumber(i), service, 7, 1000);
+  }
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::sessions(user), REQUEST_SESSION_STORE_LIMIT);
+  const ndn::Name provider("/provider/epoch");
+  const auto original = InvocationNamesOracle::session(user, provider, service, 7, 1000);
+  const auto reused = InvocationNamesOracle::session(user, provider, service, 7, 1500);
+  BOOST_CHECK(original.sessionId == reused.sessionId);
+  const char* oldSetting = std::getenv("NDNSF_REQUEST_SESSION_KEYS");
+  const std::optional<std::string> previous = oldSetting
+    ? std::optional<std::string>(oldSetting) : std::nullopt;
+  auto restore = ndn::make_scope_exit([&] {
+    if (previous) ::setenv("NDNSF_REQUEST_SESSION_KEYS", previous->c_str(), 1);
+    else ::unsetenv("NDNSF_REQUEST_SESSION_KEYS");
+  });
+  ::setenv("NDNSF_REQUEST_SESSION_KEYS", "1", 1);
+  const ndn::Name otherProvider("/provider/other");
+  InvocationNamesOracle::session(user, otherProvider, service, 7, 1500);
+  BOOST_CHECK(!InvocationNamesOracle::confirmSession(user, otherProvider, service,
+                                                    original.sessionId));
+  BOOST_CHECK(InvocationNamesOracle::confirmSession(user, provider, service, original.sessionId));
+  const auto next = InvocationNamesOracle::session(user, provider, service, 8, 1500);
+  BOOST_CHECK(original.sessionId != next.sessionId);
+  // Real Controller invalidation must clear User state, not just the Provider store.
+  InvocationNamesOracle::revokeSessions(user, service, 8);
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::sessions(user), 0U);
+  InvocationNamesOracle::session(user, provider, service, 8, 1500);
+  InvocationNamesOracle::session(user, provider, service, 8, 3000);
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::sessions(user), 1U);
+}
 
 BOOST_AUTO_TEST_CASE(CollaborationSnapshotIncludesUnreportedSelectedProvider)
 {

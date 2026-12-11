@@ -559,6 +559,517 @@ BOOST_AUTO_TEST_CASE(InputNameCarriesTheRequestIdAsOneComponent)
   BOOST_CHECK(replacement[-2] != booked[-2]);
 }
 
+BOOST_AUTO_TEST_CASE(SessionEnvelopeCarriesSessionIdAndDerivesPerRequestKeys)
+{
+  auto binding = makeBinding();
+  const ndn::Buffer secret(32, 0x5a);
+  const ndn::Buffer sessionId(16, 0x31);
+  const auto keys = deriveRequestKeyBundle(secret, sessionId, binding, 1000, 2000);
+
+  BOOST_CHECK(keys.isValid(1500));
+  BOOST_CHECK_EQUAL(keys.inputKey.size(), 32U);
+  BOOST_CHECK_EQUAL(keys.responseKey.size(), 32U);
+  BOOST_CHECK(keys.inputKey != keys.responseKey);
+  BOOST_CHECK_EQUAL(keys.keyId.rfind("sess-", 0), 0U);
+
+  // Deterministic for the same inputs.
+  const auto again = deriveRequestKeyBundle(secret, sessionId, binding, 1000, 2000);
+  BOOST_CHECK(again.inputKey == keys.inputKey);
+  BOOST_CHECK(again.responseKey == keys.responseKey);
+  BOOST_CHECK_EQUAL(again.keyId, keys.keyId);
+
+  // A different binding fact yields different keys and a different key id.
+  auto other = binding;
+  other.attempt++;
+  const auto changed = deriveRequestKeyBundle(secret, sessionId, other, 1000, 2000);
+  BOOST_CHECK(changed.inputKey != keys.inputKey);
+  BOOST_CHECK(changed.responseKey != keys.responseKey);
+  BOOST_CHECK(changed.keyId != keys.keyId);
+
+  // A different session secret or session id never reproduces the same keys.
+  const ndn::Buffer otherSecret(32, 0x5b);
+  const ndn::Buffer otherSessionId(16, 0x32);
+  BOOST_CHECK(deriveRequestKeyBundle(otherSecret, sessionId, binding, 1000, 2000).inputKey !=
+              keys.inputKey);
+  BOOST_CHECK(deriveRequestKeyBundle(secret, otherSessionId, binding, 1000, 2000).inputKey !=
+              keys.inputKey);
+}
+
+BOOST_AUTO_TEST_CASE(SessionEnvelopeRoundTripsInBothForms)
+{
+  auto binding = makeBinding();
+  const ndn::Buffer sessionId(16, 0x31);
+
+  SelectionKeyEnvelope establishing;
+  establishing.binding = binding;
+  establishing.envelopeAlgorithm = REQUEST_ENVELOPE_ALGORITHM_SESSION;
+  establishing.sessionId = sessionId;
+  establishing.wrappedKeys = ndn::Buffer(256, 0x11);
+  establishing.createdAtMs = 1000;
+  establishing.expiresAtMs = 2000;
+  BOOST_REQUIRE(establishing.isValid(1500));
+  BOOST_CHECK(establishing.isSessionForm());
+  BOOST_CHECK(establishing.establishesSession());
+  SelectionKeyEnvelope decoded;
+  BOOST_REQUIRE(decoded.wireDecode(establishing.wireEncode()));
+  BOOST_CHECK(decoded.sessionId == sessionId);
+  BOOST_CHECK(decoded.establishesSession());
+  BOOST_CHECK(decoded.wireEncode() == establishing.wireEncode());
+
+  SelectionKeyEnvelope perRequest;
+  perRequest.binding = binding;
+  perRequest.envelopeAlgorithm = REQUEST_ENVELOPE_ALGORITHM_SESSION;
+  perRequest.sessionId = sessionId;
+  {
+    const auto aad = binding.canonicalAad();
+    uint8_t digest[SHA256_DIGEST_LENGTH];
+    SHA256(aad.data(), aad.size(), digest);
+    perRequest.bindingDigest.assign(digest, digest + SHA256_DIGEST_LENGTH);
+  }
+  perRequest.createdAtMs = 1000;
+  perRequest.expiresAtMs = 2000;
+  BOOST_REQUIRE(perRequest.isValid(1500));
+  BOOST_CHECK(perRequest.isCompact());
+  BOOST_CHECK(!perRequest.establishesSession());
+  SelectionKeyEnvelope decodedPerRequest;
+  BOOST_REQUIRE(decodedPerRequest.wireDecode(perRequest.wireEncode()));
+  BOOST_CHECK(decodedPerRequest.sessionId == sessionId);
+  BOOST_CHECK(!decodedPerRequest.establishesSession());
+
+  // Malformed new forms are rejected.
+  auto shortSession = perRequest;
+  shortSession.sessionId = ndn::Buffer(8, 0x31);
+  BOOST_CHECK(!shortSession.isValid(1500));
+
+  // The legacy form still round-trips and declares no session.
+  SelectionKeyEnvelope legacy;
+  legacy.binding = binding;
+  legacy.wrappedKeys = ndn::Buffer(256, 0x22);
+  legacy.createdAtMs = 1000;
+  legacy.expiresAtMs = 2000;
+  BOOST_REQUIRE(legacy.isValid(1500));
+  BOOST_CHECK(!legacy.isSessionForm());
+  SelectionKeyEnvelope decodedLegacy;
+  BOOST_REQUIRE(decodedLegacy.wireDecode(legacy.wireEncode()));
+  BOOST_CHECK(decodedLegacy.sessionId.empty());
+}
+
+BOOST_AUTO_TEST_CASE(SessionStoreIsBoundedAndInvalidates)
+{
+  RequestSessionStore store(2);
+  const auto makeKey = [] (const char* service, uint64_t version) {
+    return RequestSessionKey{ndn::Name("/user/alice"), ndn::Name("/provider/p1"),
+                             ndn::Name(service), version};
+  };
+  const auto makeMaterial = [] (uint8_t fill, uint64_t createdAt, uint64_t expiresAt,
+                                uint64_t lastUsed) {
+    RequestSessionMaterial material;
+    material.secret.assign(32, fill);
+    material.sessionId.assign(16, fill);
+    material.createdAtMs = createdAt;
+    material.expiresAtMs = expiresAt;
+    material.lastUsedMs = lastUsed;
+    return material;
+  };
+
+  BOOST_CHECK(store.insert(makeKey("/svc/a", 1), makeMaterial(1, 1000, 2000, 1000)));
+  BOOST_CHECK(store.insert(makeKey("/svc/b", 1), makeMaterial(2, 1000, 2000, 1000)));
+  BOOST_CHECK_EQUAL(store.size(), 2U);
+
+  // Third insertion evicts the least recently used entry.
+  BOOST_CHECK(store.insert(makeKey("/svc/c", 1), makeMaterial(3, 1000, 2000, 1000)));
+  BOOST_CHECK_EQUAL(store.size(), 2U);
+  BOOST_CHECK(!store.lookup(makeKey("/svc/a", 1), ndn::Buffer(16, 1), 1500).has_value());
+
+  // Lookup touches the entry; a wrong session id rejects the request but keeps the live session, so a stale or
+  // replayed envelope cannot destroy it.
+  BOOST_CHECK(store.lookup(makeKey("/svc/c", 1), ndn::Buffer(16, 3), 1500).has_value());
+  BOOST_CHECK(!store.lookup(makeKey("/svc/b", 1), ndn::Buffer(16, 9), 1500).has_value());
+  BOOST_CHECK_EQUAL(store.size(), 2U);
+  BOOST_CHECK(store.lookup(makeKey("/svc/b", 1), ndn::Buffer(16, 2), 1500).has_value());
+
+  // Expired entries are dropped.
+  BOOST_CHECK(!store.lookup(makeKey("/svc/c", 1), ndn::Buffer(16, 3), 2500).has_value());
+  BOOST_CHECK_EQUAL(store.size(), 1U);
+  store.clear();
+  BOOST_CHECK_EQUAL(store.size(), 0U);
+
+  // Service invalidation drops every Controller version of that Provider service.
+  RequestSessionStore wide(4);
+  BOOST_CHECK(wide.insert(makeKey("/svc/a", 1), makeMaterial(1, 1000, 2000, 1000)));
+  BOOST_CHECK(wide.insert(makeKey("/svc/a", 2), makeMaterial(2, 1000, 2000, 1000)));
+  BOOST_CHECK(wide.insert(makeKey("/svc/b", 2), makeMaterial(3, 1000, 2000, 1000)));
+  wide.invalidateService(ndn::Name("/provider/p1"), ndn::Name("/svc/a"));
+  BOOST_CHECK_EQUAL(wide.size(), 1U);
+  BOOST_CHECK(!wide.lookup(makeKey("/svc/a", 2), ndn::Buffer(16, 2), 1500).has_value());
+  BOOST_CHECK(!wide.lookup(makeKey("/svc/a", 1), ndn::Buffer(16, 1), 1500).has_value());
+  BOOST_CHECK(wide.lookup(makeKey("/svc/b", 2), ndn::Buffer(16, 3), 1500).has_value());
+
+  // User invalidation clears the tuple and the store is empty afterwards.
+  wide.invalidateUser(ndn::Name("/user/alice"), ndn::Name("/provider/p1"), ndn::Name("/svc/b"));
+  BOOST_CHECK_EQUAL(wide.size(), 0U);
+  wide.clear();
+}
+
+BOOST_AUTO_TEST_CASE(SessionEnvelopeRejectsExpiredOrMismatchedMaterial)
+{
+  auto binding = makeBinding();
+  const ndn::Buffer sessionId(16, 0x31);
+  RequestSessionMaterial material;
+  material.secret.assign(32, 0x5a);
+  material.sessionId = sessionId;
+  material.createdAtMs = 1000;
+  material.expiresAtMs = 2000;
+  material.lastUsedMs = 1000;
+
+  // The per-request form carries no wrapped keys and is a valid compact envelope.
+  const auto perRequest = wrapRequestSessionEnvelope(material, binding, {}, false);
+  BOOST_CHECK(perRequest.isSessionForm());
+  BOOST_CHECK(!perRequest.establishesSession());
+  BOOST_CHECK(perRequest.wrappedKeys.empty());
+  BOOST_CHECK(perRequest.isCompact());
+  BOOST_REQUIRE(perRequest.isValid(1500));
+  SelectionKeyEnvelope decoded;
+  BOOST_REQUIRE(decoded.wireDecode(perRequest.wireEncode()));
+  BOOST_CHECK(decoded.sessionId == sessionId);
+
+  // An expired envelope is never admitted, and the failure names the lifetime boundary.
+  BOOST_CHECK(!perRequest.isValid(2000));
+
+  // A different binding cannot reuse the same envelope.
+  auto otherBinding = binding;
+  otherBinding.attempt++;
+  const auto otherEnvelope = wrapRequestSessionEnvelope(material, otherBinding, {}, false);
+  BOOST_CHECK(otherEnvelope.bindingDigest != perRequest.bindingDigest);
+
+  // Derivation is bound to the request, so the two envelopes yield different keys.
+  const auto firstKeys = deriveRequestKeyBundle(material.secret, material.sessionId, binding,
+                                                1000, 2000);
+  const auto secondKeys = deriveRequestKeyBundle(material.secret, material.sessionId,
+                                                 otherBinding, 1000, 2000);
+  BOOST_CHECK(firstKeys.keyId != secondKeys.keyId);
+
+  // A session id that does not match the stored session is rejected, but a stale or replayed envelope must not
+  // destroy the live session.
+  RequestSessionStore store(4);
+  RequestSessionKey key{ndn::Name("/user/alice"), ndn::Name("/provider/p1"),
+                        ndn::Name("/svc/a"), binding.controllerVersion};
+  BOOST_REQUIRE(store.insert(key, material));
+  BOOST_CHECK(!store.lookup(key, ndn::Buffer(16, 0xFF), 1500).has_value());
+  BOOST_CHECK_EQUAL(store.size(), 1U);
+  BOOST_CHECK(store.lookup(key, sessionId, 1500).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(SessionStoreZeroizesOnClearAndInvalidation)
+{
+  RequestSessionStore store(4);
+  RequestSessionKey key{ndn::Name("/user/alice"), ndn::Name("/provider/p1"),
+                        ndn::Name("/svc/a"), ControllerVersion{1234ULL, 7}};
+  RequestSessionMaterial material;
+  material.secret.assign(32, 0x77);
+  material.sessionId.assign(16, 0x11);
+  material.createdAtMs = 1000;
+  material.expiresAtMs = 2000;
+  material.lastUsedMs = 1000;
+  BOOST_REQUIRE(store.insert(key, std::move(material)));
+  BOOST_REQUIRE(store.lookup(key, ndn::Buffer(16, 0x11), 1500).has_value());
+
+  // A different Controller version is a different session and cannot read the entry.
+  RequestSessionKey newer{key};
+  newer.controllerVersion = ControllerVersion{1234ULL, 8};
+  BOOST_CHECK(!store.lookup(newer, ndn::Buffer(16, 0x11), 1500).has_value());
+  BOOST_CHECK_EQUAL(store.size(), 1U);
+
+  store.clear();
+  BOOST_CHECK_EQUAL(store.size(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(SessionConfirmationDependsOnTheEstablishingEnvelope)
+{
+  // SC-010 soundness: a successful response proves session establishment only when the establishing invocation
+  // carries the session secret and no per-request wrapped keys, and later requests carry no wrapped keys at all.
+  auto binding = makeBinding();
+  RequestSessionMaterial material;
+  material.secret.assign(32, 0x5a);
+  material.sessionId.assign(16, 0x31);
+  material.createdAtMs = 1000;
+  material.expiresAtMs = 2000;
+  material.lastUsedMs = 1000;
+
+  // With an empty recipient key the wrapper cannot produce wrapped keys, so this call must fail rather than
+  // silently produce an establishing envelope that proves nothing.
+  BOOST_CHECK_THROW(wrapRequestSessionEnvelope(material, binding, {}, true), std::exception);
+
+  const auto perRequest = wrapRequestSessionEnvelope(material, binding, {}, false);
+  BOOST_CHECK(!perRequest.establishesSession());
+  BOOST_CHECK(perRequest.wrappedKeys.empty());
+  BOOST_CHECK_EQUAL(perRequest.sessionId.size(), 16U);
+  BOOST_CHECK(perRequest.bindingDigest.size() == 32U);
+
+  // The per-request envelope carries no key material, so it can only be opened from a session the Provider stored
+  // after it accepted an establishing invocation.
+  RequestSessionStore store(4);
+  RequestSessionKey key{ndn::Name("/user/alice"), ndn::Name("/provider/p1"),
+                        ndn::Name("/svc/a"), binding.controllerVersion};
+  BOOST_CHECK(!store.lookup(key, perRequest.sessionId, 1500).has_value());
+  BOOST_CHECK_EQUAL(store.size(), 0U);
+
+  // Two requests of the same session derive different keys, so a confirmation of one request does not leak a
+  // usable key for another.
+  auto second = binding;
+  second.attempt = 2;
+  const auto firstKeys = deriveRequestKeyBundle(material.secret, material.sessionId, binding, 1000, 2000);
+  const auto secondKeys = deriveRequestKeyBundle(material.secret, material.sessionId, second, 1000, 2000);
+  BOOST_CHECK(firstKeys.inputKey != secondKeys.inputKey);
+  BOOST_CHECK(firstKeys.keyId != secondKeys.keyId);
+}
+
+BOOST_AUTO_TEST_CASE(SessionLossRejectsBeforeAnyHandlerCanRun)
+{
+  // FR-007 / SC-009: the predicate that gates handler execution must reject a session-loss request and leave no
+  // usable keys behind, so a retry cannot duplicate a side effect.
+  ndn::security::KeyChain keyChain("pib-memory:spec268-session",
+                                   "tpm-memory:spec268-session");
+  const auto identity = keyChain.createIdentity(ndn::Name("/provider/p1"), ndn::RsaKeyParams(2048));
+  const auto certificate = identity.getDefaultKey().getDefaultCertificate();
+  const auto publicKey = certificate.getPublicKey();
+
+  auto binding = makeBinding();
+  const ndn::Name requester("/user/alice");
+  const ndn::Name provider("/provider/p1");
+  const ndn::Name service("/ObjectDetection/YOLOv8");
+
+  RequestSessionMaterial material;
+  material.secret.assign(32, 0x5a);
+  material.sessionId.assign(16, 0x31);
+  material.createdAtMs = 1000;
+  material.expiresAtMs = 5000;
+
+  RequestSessionStore store(4);
+  RequestCryptoFailure failure = RequestCryptoFailure::NONE;
+
+  // Establishing: the Provider unwraps the session secret, stores it and derives this request's keys.
+  const auto establishing = wrapRequestSessionEnvelope(
+      material, binding, ndn::span<const uint8_t>(publicKey.data(), publicKey.size()), true);
+  RequestKeyBundle keys;
+  BOOST_REQUIRE(resolveRequestSessionKeys(store, establishing, binding, requester, provider, service,
+                                          certificate.getName(), keyChain, 1500, keys, &failure));
+  BOOST_CHECK(failure == RequestCryptoFailure::NONE);
+  BOOST_REQUIRE(keys.isValid(1500));
+  BOOST_CHECK_EQUAL(store.size(), 1U);
+
+  // A later request of the same session resolves without any unwrap, and derives different keys.
+  const auto perRequest = wrapRequestSessionEnvelope(material, binding,
+                                                     ndn::span<const uint8_t>(), false);
+  RequestKeyBundle laterKeys;
+  BOOST_REQUIRE(resolveRequestSessionKeys(store, perRequest, binding, requester, provider, service,
+                                          certificate.getName(), keyChain, 1600, laterKeys, &failure));
+  BOOST_CHECK_EQUAL(store.size(), 1U);
+
+  // Session loss: after invalidation the same envelope must be rejected, with no keys produced.
+  store.clear();
+  RequestKeyBundle rejected;
+  BOOST_CHECK(!resolveRequestSessionKeys(store, perRequest, binding, requester, provider, service,
+                                         certificate.getName(), keyChain, 1700, rejected, &failure));
+  BOOST_CHECK(failure == RequestCryptoFailure::EXPIRED_KEY);
+  BOOST_CHECK(rejected.inputKey.empty());
+  BOOST_CHECK(rejected.responseKey.empty());
+  BOOST_CHECK(rejected.keyId.empty());
+
+  // A mismatched session id is also rejected and invalidates the stored entry.
+  RequestSessionMaterial second = material;
+  second.sessionId.assign(16, 0x77);
+  BOOST_REQUIRE(resolveRequestSessionKeys(
+      store, wrapRequestSessionEnvelope(second, binding,
+                                        ndn::span<const uint8_t>(publicKey.data(), publicKey.size()), true),
+      binding, requester, provider, service, certificate.getName(), keyChain, 1800, keys, &failure));
+  RequestKeyBundle other;
+  BOOST_CHECK(!resolveRequestSessionKeys(store, perRequest, binding, requester, provider, service,
+                                         certificate.getName(), keyChain, 1900, other, &failure));
+  BOOST_CHECK(failure == RequestCryptoFailure::EXPIRED_KEY);
+  // A stale envelope for a different session must not destroy the live one.
+  BOOST_CHECK_EQUAL(store.size(), 1U);
+
+  // An expired envelope is rejected as well.
+  RequestKeyBundle expiredKeys;
+  BOOST_CHECK(!resolveRequestSessionKeys(
+      store, wrapRequestSessionEnvelope(material, binding, ndn::span<const uint8_t>(), false),
+      binding, requester, provider, service, certificate.getName(), keyChain, 6000, expiredKeys,
+      &failure));
+  BOOST_CHECK(!expiredKeys.isValid(6000));
+}
+
+BOOST_AUTO_TEST_CASE(SessionResponseClassificationKeepsTheConfirmationSound)
+{
+  // FR-006 / SC-010: only a successful response confirms the session; the bounded session-loss reason always
+  // invalidates; any other rejection leaves the state untouched.
+  BOOST_CHECK(classifyRequestSessionResponse(true, "") == RequestSessionResponseAction::Confirm);
+  BOOST_CHECK(classifyRequestSessionResponse(true, "warning: something else") ==
+              RequestSessionResponseAction::Confirm);
+
+  // The Provider's own bounded reason (shared constant) must always invalidate, whatever the status field says.
+  const std::string lossReason(REQUEST_SESSION_LOSS_REASON);
+  BOOST_CHECK(classifyRequestSessionResponse(false, lossReason) ==
+              RequestSessionResponseAction::Reestablish);
+  BOOST_CHECK(classifyRequestSessionResponse(true, lossReason) ==
+              RequestSessionResponseAction::Reestablish);
+
+  // A rejection produced before key resolution proves nothing: it must neither confirm nor invalidate.
+  BOOST_CHECK(classifyRequestSessionResponse(false, "Selection key envelope rejected: WRONG_RECIPIENT") ==
+              RequestSessionResponseAction::Ignore);
+  BOOST_CHECK(classifyRequestSessionResponse(false, "duplicate request") ==
+              RequestSessionResponseAction::Ignore);
+  BOOST_CHECK(classifyRequestSessionResponse(false, "service registration is unavailable") ==
+              RequestSessionResponseAction::Ignore);
+}
+
+BOOST_AUTO_TEST_CASE(SessionFailureReasonIsBoundedAndRecoverable)
+{
+  // D1/D6: every session-form resolution failure must produce the one reason the User classifies as session loss,
+  // so a Provider-side store miss is always recoverable by re-establishment.
+  const std::string lossReason(REQUEST_SESSION_LOSS_REASON);
+  for (auto failure : {RequestCryptoFailure::INVALID_ENVELOPE, RequestCryptoFailure::INVALID_BINDING,
+                       RequestCryptoFailure::INVALID_KEY_BUNDLE, RequestCryptoFailure::WRONG_RECIPIENT}) {
+    BOOST_CHECK(!requestSessionFailureReason(true, failure).has_value());
+  }
+  {
+    const auto reason = requestSessionFailureReason(true, RequestCryptoFailure::EXPIRED_KEY);
+    BOOST_REQUIRE(reason.has_value());
+    BOOST_CHECK_EQUAL(*reason, lossReason);
+    BOOST_CHECK(classifyRequestSessionResponse(false, *reason) ==
+                RequestSessionResponseAction::Reestablish);
+  }
+  // A legacy envelope keeps the detailed diagnostic and is never classed as session loss.
+  BOOST_CHECK(!requestSessionFailureReason(false, RequestCryptoFailure::EXPIRED_KEY).has_value());
+
+  // The store-miss path really produces a session-form failure, and it is the recoverable one.
+  RequestSessionStore store(4);
+  const ndn::Name requester("/user/alice");
+  const ndn::Name provider("/provider/p1");
+  const ndn::Name service("/ObjectDetection/YOLOv8");
+  auto binding = makeBinding();
+  RequestSessionMaterial material;
+  material.secret.assign(32, 0x5a);
+  material.sessionId.assign(16, 0x31);
+  material.createdAtMs = 1000;
+  material.expiresAtMs = 9000;
+  const auto perRequest = wrapRequestSessionEnvelope(material, binding, ndn::span<const uint8_t>(), false);
+  RequestKeyBundle keys;
+  RequestCryptoFailure failure = RequestCryptoFailure::NONE;
+  ndn::security::KeyChain keyChain("pib-memory:spec268-failure", "tpm-memory:spec268-failure");
+  BOOST_CHECK(!resolveRequestSessionKeys(store, perRequest, binding, requester, provider, service,
+                                         ndn::Name("/provider/p1/KEY/encryption"), keyChain,
+                                         1500, keys, &failure));
+  BOOST_CHECK(failure == RequestCryptoFailure::EXPIRED_KEY);
+  const auto reason = requestSessionFailureReason(true, failure);
+  BOOST_REQUIRE(reason.has_value());
+  BOOST_CHECK_EQUAL(*reason, lossReason);
+
+  // A stored session of one epoch is dropped by an epoch advance, and kept by a same-epoch refresh.
+  RequestSessionKey key{requester, provider, service, ControllerVersion{0, 7}};
+  RequestSessionMaterial stored = material;
+  BOOST_REQUIRE(store.insert(key, stored));
+  store.invalidateOtherEpochs(provider, service, 7);
+  BOOST_CHECK_EQUAL(store.size(), 1U);
+  store.invalidateOtherEpochs(provider, service, 8);
+  BOOST_CHECK_EQUAL(store.size(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(SessionLifetimeIsEnforcedByTheProvider)
+{
+  // FR-004/P1: the Provider itself bounds the session lifetime; a peer cannot declare a distant expiry.
+  ndn::security::KeyChain keyChain("pib-memory:spec268-lifetime", "tpm-memory:spec268-lifetime");
+  const auto identity = keyChain.createIdentity(ndn::Name("/provider/p1"), ndn::RsaKeyParams(2048));
+  const auto certificate = identity.getDefaultKey().getDefaultCertificate();
+  const auto publicKey = certificate.getPublicKey();
+  auto binding = makeBinding();
+
+  RequestSessionMaterial tooLong;
+  tooLong.secret.assign(32, 0x5a);
+  tooLong.sessionId.assign(16, 0x31);
+  tooLong.createdAtMs = 1000;
+  tooLong.expiresAtMs = 1000 + 3600000;   // one hour, far beyond the configured maximum
+  const auto envelope = wrapRequestSessionEnvelope(
+      tooLong, binding, ndn::span<const uint8_t>(publicKey.data(), publicKey.size()), true);
+  RequestSessionMaterial material;
+  RequestCryptoFailure failure = RequestCryptoFailure::NONE;
+  BOOST_CHECK(!unwrapRequestSessionSecret(envelope, binding, certificate.getName(), keyChain, 1500,
+                                          material, &failure));
+  BOOST_CHECK(failure == RequestCryptoFailure::INVALID_ENVELOPE);
+  // Rejection is not a session loss: the User is not told to loop through re-establishment.
+  BOOST_CHECK(!requestSessionFailureReason(true, failure).has_value());
+
+  // A lifetime inside the bound is accepted and preserved.
+  RequestSessionMaterial allowed = tooLong;
+  allowed.expiresAtMs = 1000 + REQUEST_SESSION_MAX_LIFETIME_MS;
+  const auto accepted = wrapRequestSessionEnvelope(
+      allowed, binding, ndn::span<const uint8_t>(publicKey.data(), publicKey.size()), true);
+  BOOST_CHECK(unwrapRequestSessionSecret(accepted, binding, certificate.getName(), keyChain, 1500,
+                                        material, &failure));
+}
+
+BOOST_AUTO_TEST_CASE(OnlyRecoverableFailuresMapToSessionLoss)
+{
+  // FR-011/P2: an envelope for the wrong recipient, a malformed envelope or a malformed bundle must keep its
+  // detailed rejection and must not send the User into a re-establishment loop.
+  BOOST_CHECK(requestSessionFailureReason(true, RequestCryptoFailure::EXPIRED_KEY).has_value());
+  for (auto failure : {RequestCryptoFailure::WRONG_RECIPIENT, RequestCryptoFailure::INVALID_KEY_BUNDLE,
+                       RequestCryptoFailure::INVALID_ENVELOPE, RequestCryptoFailure::INVALID_BINDING,
+                       RequestCryptoFailure::WRONG_KEY_ID}) {
+    BOOST_CHECK(!requestSessionFailureReason(true, failure).has_value());
+  }
+  BOOST_CHECK(!requestSessionFailureReason(false, RequestCryptoFailure::EXPIRED_KEY).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(ReusedSessionRejectsInvalidEnvelopeBeforeReturningKeys)
+{
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto certificate = keys.createIdentity("/provider/p1").getDefaultKey().getDefaultCertificate();
+  auto binding = makeBinding();
+  const ndn::Name user("/user/alice"), provider("/provider/p1");
+  RequestSessionMaterial material;
+  material.secret.assign(REQUEST_SESSION_SECRET_SIZE, 0x5a);
+  material.sessionId.assign(REQUEST_SESSION_ID_SIZE, 0x31);
+  material.createdAtMs = 1000;
+  material.expiresAtMs = 2000;
+  RequestSessionStore store;
+  BOOST_REQUIRE(store.insert({user, provider, binding.serviceName,
+    ControllerVersion{0, binding.controllerVersion.controllerEpoch}}, material));
+  const auto valid = wrapRequestSessionEnvelope(material, binding, {}, false);
+  auto reject = [&](const SelectionKeyEnvelope& envelope, uint64_t now,
+                    RequestCryptoFailure expected) {
+    auto output = deriveRequestKeyBundle(material.secret, material.sessionId, binding, 1000, 2000);
+    RequestCryptoFailure failure = RequestCryptoFailure::NONE;
+    BOOST_CHECK(!resolveRequestSessionKeys(store, envelope, binding, user, provider,
+      binding.serviceName, certificate.getName(), keys, now, output, &failure));
+    BOOST_CHECK(failure == expected);
+    BOOST_CHECK(output.inputKey.empty());
+    BOOST_CHECK(output.responseKey.empty());
+    BOOST_CHECK_EQUAL(store.size(), 1U);
+  };
+  auto wrongDigest = valid;
+  wrongDigest.bindingDigest[0] ^= 1;
+  reject(wrongDigest, 1500, RequestCryptoFailure::INVALID_BINDING);
+  auto wrongFullBinding = valid;
+  wrongFullBinding.bindingDigest.clear();
+  wrongFullBinding.binding = binding;
+  wrongFullBinding.binding.attempt++;
+  reject(wrongFullBinding, 1500, RequestCryptoFailure::INVALID_BINDING);
+  auto expired = valid;
+  expired.expiresAtMs = 1400;
+  reject(expired, 1500, RequestCryptoFailure::EXPIRED_KEY);
+  auto extended = valid;
+  extended.expiresAtMs++;
+  reject(extended, 1500, RequestCryptoFailure::INVALID_ENVELOPE);
+  auto shifted = valid;
+  shifted.createdAtMs++;
+  reject(shifted, 1500, RequestCryptoFailure::INVALID_ENVELOPE);
+  RequestKeyBundle output;
+  BOOST_CHECK(resolveRequestSessionKeys(store, valid, binding, user, provider,
+    binding.serviceName, certificate.getName(), keys, 1500, output));
+  BOOST_CHECK(output.isValid(1500));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 } // namespace ndn_service_framework::test

@@ -7,13 +7,16 @@
 
 namespace ndn_service_framework::detail {
 
-/** Return the first cached full Data name that is not less than name.
- *
- * Uses the public, full-name-ordered IMS iterators. Forward iterator traversal
- * is linear; callers retain their cache lock while inspecting the range.
- */
+template<typename Storage>
+auto
+imsLowerBound(const Storage& storage, const ndn::Name& name, int)
+  -> decltype(storage.lowerBound(name))
+{
+  return storage.lowerBound(name);
+}
+
 inline ndn::InMemoryStorage::const_iterator
-imsLowerBound(const ndn::InMemoryStorage& storage, const ndn::Name& name)
+imsLowerBound(const ndn::InMemoryStorage& storage, const ndn::Name& name, long)
 {
   if (storage.size() == 0) {
     return storage.end();
@@ -22,6 +25,17 @@ imsLowerBound(const ndn::InMemoryStorage& storage, const ndn::Name& name)
     [] (const ndn::Data& data, const ndn::Name& query) {
       return data.getFullName() < query;
     });
+}
+
+/** Return the first cached full Data name that is not less than name.
+ *
+ * Prefer the ordered index lookup when supplied by the SDK. Retain the public
+ * forward-iterator lookup for older SDKs. Hold the cache lock for the range.
+ */
+inline ndn::InMemoryStorage::const_iterator
+imsLowerBound(const ndn::InMemoryStorage& storage, const ndn::Name& name)
+{
+  return imsLowerBound(storage, name, 0);
 }
 
 } // namespace ndn_service_framework::detail
