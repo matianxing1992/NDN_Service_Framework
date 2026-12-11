@@ -101,9 +101,10 @@ artifact lifecycle, tracking decision, or Repo storage/repair algorithm.
 
 ### NDNSF-DI deployment and request contract
 
-- A Provider can start independently with its identity, service permissions,
-  supported backends, and assigned GPU, host memory, CPU cores, network
-  capacity and disk quota. It publishes fresh capability and resource facts
+- Each Provider starts independently from its own configuration. Configure its
+  identity, service permissions, supported backends, assigned GPUs, host
+  memory, CPU cores, network interfaces and bandwidth, and storage capacity,
+  quota and media type. It publishes fresh capability and resource facts
   through the existing Request/ACK exchange. Account for effective job or
   container limits and current reservations. Treat link estimates and cache
   residency as observations with a source and freshness bound. The Requester
@@ -113,11 +114,13 @@ artifact lifecycle, tracking decision, or Repo storage/repair algorithm.
   hard-coding host names and rank assignments.
 - Generic Providers accept compatible roles within their local policy and
   resource budget. They need no workload-specific model shard or rank at
-  startup. After validating the Selection, a selected Provider reserves its
-  resources, resolves the admitted immutable material identity from a local
-  cache or Repo, and prepares only its assigned role. Cache residency may
-  improve placement. A compatible cache miss can be provisioned through the
-  normal material path when the role and budget allow it. Reject unsupported
+  startup. The authenticated lease protocol reserves resources for roles in
+  the request plan. A Provider validates the Selection before activating its
+  reservation, resolving the admitted immutable material identity from a local
+  cache or Repo, and preparing its assigned role. Cache residency may improve
+  placement. Providers cooperate for the admitted request and own their local
+  execution and state. The normal material path can provision a compatible
+  cache miss when the role and budget allow it. Reject unsupported
   operators, missing material and insufficient resources explicitly. Release
   reservations on completion, cancellation or failure.
 - One application API request owns one complete inference result, such as an
@@ -129,6 +132,13 @@ artifact lifecycle, tracking decision, or Repo storage/repair algorithm.
   expose tokens and progress within the same operation. The caller need not
   submit a request for each token or drive an internal loop. A later user turn
   can open a new request using explicitly retained conversation state.
+- The research objective is to use resources on independent machines
+  effectively by choosing how to partition a model and where to place its
+  roles. Compare placement and partitioning under measured compute, memory,
+  network and storage constraints. Keep fixed placement as a reproducible
+  experimental control and exercise resource-driven placement through the same
+  production request path. Use model size, encoding and resource limits as
+  inputs to reusable mechanisms.
 
 Use these source entry points, then trace the affected callers and consumers:
 
@@ -303,6 +313,11 @@ approval again or hide an exception in a special-case branch.
     maintainable custom implementation that satisfies the contract. Every new
     abstraction, dependency, configuration option, worker, cache, build stage or
     duplicated state must have a concrete current requirement and an owner.
+    Remove guards and fallback branches when existing ownership or a validated
+    upstream invariant already guarantees the same condition. Keep checks at
+    trust, wire, resource-admission and lifecycle boundaries, including the
+    error handling needed for timeout, cancellation and cleanup. Verify the
+    invariant and its failure path before eliminating a duplicate check.
     Reject unused future extension points, parallel launch/build pipelines,
     repeated conversions/copies and unrelated cleanup. Extract shared logic for
     actual repeated behavior or a demonstrated ownership/testability boundary,
