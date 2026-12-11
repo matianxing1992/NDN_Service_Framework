@@ -1533,11 +1533,19 @@ BOOST_AUTO_TEST_CASE(FilesystemMaterialCacheUsesCheckedExternalRanges)
   const auto initializerDigest = input.model.canonicalInitializerObjectDigest;
   const auto initializerBytes = std::vector<std::uint8_t>(input.source->initializerBytes->data(),
     input.source->initializerBytes->data() + input.source->initializerBytes->size());
-  NativeMaterialFragmentCache sourceCache(root / "payloads");
-  BOOST_REQUIRE(sourceCache.write(input.model.canonicalSourceDigest, input.source->modelBytes));
-  BOOST_REQUIRE(sourceCache.write(initializerDigest, initializerBytes));
-  const auto initializer = root / "payloads" / "sha256" / initializerDigest.substr(7, 2) /
-    initializerDigest.substr(7);
+  // A prepared source cache holds loose source objects so the assembler can
+  // read initializer ranges directly from the verified file.
+  const auto writeSource = [&] (const std::string& digest, const auto& bytes) {
+    const auto path = root / "payloads" / "sha256" / digest.substr(7, 2) / digest.substr(7);
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    out.close();
+    BOOST_REQUIRE(out.good());
+    return path;
+  };
+  writeSource(input.model.canonicalSourceDigest, input.source->modelBytes);
+  const auto initializer = writeSource(initializerDigest, initializerBytes);
   std::ofstream(root / "cache-identity.json") << nativeCanonicalJson(NativeJson{
     {"schema", "ndnsf-di-model-source-cache-v1"}, {"initializerDigest", initializerDigest}});
   NativeAssemblyControl assemblyControl{
@@ -1580,12 +1588,34 @@ BOOST_AUTO_TEST_CASE(FilesystemMaterialCacheUsesCheckedExternalRanges)
   BOOST_CHECK_EQUAL(binding.artifactNameByRole.at(input.roles.front().selectedRole),
                     publication.rootDataName);
   BOOST_CHECK(bindingIo.payloads.empty());
+  const auto receiptBytes = readNativeFilesystemArtifact(root, prefix,
+    ndn::Name(publication.materialReceiptDataName), 1U << 20);
+  BOOST_REQUIRE(receiptBytes);
+  BOOST_CHECK_EQUAL(nativePlanningDigest(receiptBytes->data(), receiptBytes->size()),
+                    publication.materialReceiptDigest);
+  const auto receipt = nativeParseJson(std::string(receiptBytes->begin(), receiptBytes->end()));
+  const auto& objects = receipt.at("materialObjects");
+  BOOST_REQUIRE_EQUAL(objects.size(), publication.materialDataNames.size());
   std::optional<ndn::Name> range;
   for (std::size_t i = 0; i < publication.materialDataNames.size(); ++i) {
     const ndn::Name name(publication.materialDataNames[i]);
     const auto payload = readNativeFilesystemArtifact(root, prefix, name, 1U << 20);
     BOOST_REQUIRE(payload);
-    BOOST_CHECK_EQUAL(nativePlanningDigest(payload->data(), payload->size()),
+    const auto& object = objects.at(i);
+    BOOST_CHECK_EQUAL(object.at("dataName").get<std::string>(), publication.materialDataNames[i]);
+    const auto size = object.at("bytes").get<std::size_t>();
+    const auto offset = object.value("bundleOffset", std::size_t{0});
+    if (object.contains("bundleDigest")) {
+      BOOST_CHECK_EQUAL(payload->size(), object.at("bundleBytes").get<std::size_t>());
+      BOOST_CHECK_EQUAL(nativePlanningDigest(payload->data(), payload->size()),
+                        object.at("bundleDigest").get<std::string>());
+    }
+    else {
+      BOOST_CHECK_EQUAL(payload->size(), size);
+    }
+    BOOST_REQUIRE_LE(offset, payload->size());
+    BOOST_REQUIRE_LE(size, payload->size() - offset);
+    BOOST_CHECK_EQUAL(nativePlanningDigest(payload->data() + offset, size),
                       publication.materialDigests[i]);
     if (name.size() == prefix.size() + 5 && name[-5] == ndn::name::Component("RANGE"))
       range = name;

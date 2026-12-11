@@ -1367,11 +1367,15 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
         ndn::DEFAULT_FRESHNESS_PERIOD, true, publicationOptions);
       BOOST_REQUIRE(publication.success);
       const auto expectedLogical = ndn::Name(fixedSourcePrefix)
-        .append("generic-onnx").append("unspecified").append("unspecified")
+        .append("generic-onnx").append("unspecified").append("none")
         .append("revision").append("unspecified").append("role")
-        .append("name=/Backbone").append("rep");
-      BOOST_CHECK(publication.encryptedDataName.getPrefix(expectedLogical.size()) == expectedLogical);
-      BOOST_CHECK_EQUAL(publication.encryptedDataName.at(-2).value_size(), 32U);
+        .append(ndn_service_framework::makeNamingLabelComponent("/Backbone")).append("rep");
+      const auto& sourceName = publication.encryptedDataName;
+      BOOST_REQUIRE_EQUAL(sourceName.size(), expectedLogical.size() + 2);
+      BOOST_CHECK_EQUAL(sourceName.getPrefix(-2), expectedLogical);
+      BOOST_CHECK_EQUAL(sourceName.at(-2).type(), ndn::tlv::GenericNameComponent);
+      BOOST_CHECK_EQUAL(sourceName.at(-2).value_size(), 32U);
+      BOOST_CHECK_EQUAL(sourceName.at(-1), ndn::name::Component("DATA"));
       BOOST_REQUIRE(publication.servingLease);
       ++fixedSourcePublications;
       source = userFixedRoles.rememberSource(requesterName.toUri(), serviceName.toUri(), *fixed,
