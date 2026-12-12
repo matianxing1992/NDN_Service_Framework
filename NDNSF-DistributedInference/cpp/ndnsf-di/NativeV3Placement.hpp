@@ -13,6 +13,48 @@
 
 namespace ndnsf::di {
 struct NativeRolePlacementProposalV3;
+
+/** One source, CPU profile and input/context bucket, indexed by stage degree. */
+struct NativePlacementCalibration
+{
+  struct Timing
+  {
+    double coldMs;
+    double warmMs;
+    double prefillMsPerLayer;
+    double decodeMsPerLayer;
+  };
+
+  std::string sourceDigest;
+  std::string precision;
+  std::string quantization;
+  std::string backend;
+  std::string cpu;
+  std::uint64_t maxInputTokens = 0;
+  std::uint64_t maxContextTokens = 0;
+  double resultMs = 0;
+  std::map<std::uint64_t, Timing> byDegree;
+
+  static NativePlacementCalibration parse(const NativeJson& value);
+};
+
+struct NativePlacementCostInput
+{
+  const NativePlacementCalibration* calibration = nullptr;
+  const NativeExecutionPlan* plan = nullptr;
+  std::string sourceDigest;
+  std::string precision;
+  std::string quantization;
+  std::uint64_t inputTokens = 0;
+  std::uint64_t generatedTokens = 0;
+  std::string tokenName;
+  std::string outputRole;
+  std::vector<std::string> tokenConsumers;
+  // The bounded exact oracle observes complete assignments, without replacing
+  // the strategy or authorizing an assignment.
+  std::function<void(const std::map<std::string, std::string>&,
+                     std::optional<double>)> visit;
+};
 /** Expected feasibility outcome, distinct from malformed or unauthenticated input. */
 class NativeNoFeasiblePlacement : public std::runtime_error
 {

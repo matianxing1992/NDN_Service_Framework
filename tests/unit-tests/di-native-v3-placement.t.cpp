@@ -5993,6 +5993,52 @@ BOOST_AUTO_TEST_CASE(AdmittedPlacementSealsSdkCoreAndRejectsTampering)
         BOOST_CHECK_EQUAL(snapshotCore.placementObservationSnapshotDigest,
           snapshotInputs.placementObservationSnapshotDigest);
         BOOST_CHECK(snapshotCore.coreDigest != core.coreDigest);
+        // The score fixture isolates cross-candidate ordering and seal binding.
+        // Numerical estimation and exhaustive assignment are tested separately.
+        auto alternative = input.split;
+        auto& weight = alternative.requirementsByRole.begin()->second.weightBytes;
+        weight = weight.value_or(0) + 1;
+        alternative.candidateDigest = alternative.computedDigest();
+        auto winner = snapshotProposal;
+        auto& comparison = winner.context;
+        auto& graphs = comparison.placementObservationSnapshot.at("prepared_role_graph");
+        auto graph = graphs.front();
+        graph["candidate_digest"] = alternative.candidateDigest;
+        graphs.push_back(std::move(graph));
+        comparison.placementObservationSnapshotDigest =
+          nativePlanningDigest(nativeCanonicalJson(comparison.placementObservationSnapshot));
+        auto assignments = NativeJson::array();
+        for (const auto& role : winner.roles) {
+          assignments.push_back({{"role_key", role.selectedRole}, {"backend", role.backend},
+            {"device", "cpu"}, {"provider", winner.providerByRole.at(role.selectedRole)}});
+        }
+        const auto scored = [&](const std::string& candidate, double ms) {
+          return NativeJson{{"schema", "ndnsf-placement-decision-v4"},
+            {"policy_version", "role-dag-beam-v1"}, {"score_mode", "request-cost"},
+            {"status", "SCORED"}, {"fallback_reason", ""}, {"score_ms", ms},
+            {"score_is_end_to_end_latency", false}, {"candidate_digest", candidate},
+            {"snapshot_digest", comparison.placementObservationSnapshotDigest},
+            {"selected_assignments", assignments}};
+        };
+        const auto slow = scored(input.split.candidateDigest, 12.0);
+        const auto fast = scored(alternative.candidateDigest, 8.5);
+        const auto selectedIndex = chooseNativePlanningCandidate({
+          nativeCandidateCostFromDecision(slow), nativeCandidateCostFromDecision(fast)});
+        BOOST_REQUIRE(selectedIndex);
+        BOOST_REQUIRE_EQUAL(*selectedIndex, 1U);
+        comparison.placementCandidateDigest = alternative.candidateDigest;
+        winner.placementDecisionV4 = fast;
+        auto chosenInputs = snapshotInputs;
+        chosenInputs.placementObservationSnapshotDigest = comparison.placementObservationSnapshotDigest;
+        const auto chosen = NativePlanSealer::sealCore(input.inspected, alternative, winner,
+          execution, input.offers, input.ackDigest, chosenInputs);
+        BOOST_REQUIRE(chosen.placementDecisionV4);
+        BOOST_CHECK_EQUAL(chosen.candidateDigest, alternative.candidateDigest);
+        BOOST_CHECK_EQUAL(chosen.placementDecisionV4->at("candidate_digest"), chosen.candidateDigest);
+        BOOST_CHECK_NE(chosen.coreDigest, snapshotCore.coreDigest);
+        winner.placementDecisionV4 = slow;
+        BOOST_CHECK_THROW(NativePlanSealer::sealCore(input.inspected, alternative, winner,
+          execution, input.offers, input.ackDigest, chosenInputs), std::invalid_argument);
         auto tamperedSnapshot = snapshotProposal;
         tamperedSnapshot.context.placementObservationSnapshot["expires_at_ms"] = expiry - 1;
         BOOST_CHECK_THROW(NativePlanSealer::sealCore(input.inspected, input.split,
@@ -7132,6 +7178,213 @@ BOOST_AUTO_TEST_CASE(RefreshBudgetSerializesAndBoundsWarmedTrains)
   BOOST_CHECK(budget.admit(false, start + 2s, start + 3s));
   BOOST_CHECK(!budget.admit(true, start + 3s, start + 4s));
   BOOST_CHECK(budget.admit(true, start + 2min, start + 121s));
+}
+
+BOOST_AUTO_TEST_CASE(RequestCostEnumeratesTheSixLayerDomainAndPricesFeedback)
+{
+  auto f = oracle();
+  const auto& samples = f.at("seal_cases");
+  const auto cpu = std::find_if(samples.begin(), samples.end(),
+    [](const auto& value) { return value.at("name") == "cpu"; });
+  BOOST_REQUIRE(cpu != samples.end());
+  auto sample = *cpu;
+  const std::string first = "/LLM/Pipeline/Stage/0";
+  const std::string last = "/LLM/Pipeline/Stage/1";
+  auto extra = f["policy"]["entries"].back();
+  extra["provider"] = "/provider/c";
+  extra["keyLocatorPrefix"] = "/provider/c/KEY/fixture";
+  extra["certificateName"] = "/provider/c/KEY/fixture/issuer/v=1";
+  f["policy"]["entries"].push_back(extra);
+  auto third = nativeParseJson(sample["offers"].back().get<std::string>());
+  third["provider"] = third["topology"]["provider"] = "/provider/c";
+  sample["offers"].push_back(nativeCanonicalJson(third));
+  for (auto& wire : sample["offers"])
+    wire = resignOfferAcceptingRole(wire.get<std::string>(), last);
+  Input input(f, sample);
+  auto suffix = input.roles.front();
+  suffix.role = suffix.selectedRole = last;
+  suffix.artifactDigest = nativePlanningDigest("suffix");
+  input.roles.push_back(suffix);
+  input.split.executionPlan.roles = {first, last};
+  input.context.distinctProviderPairs = {{first, last}};
+  input.context.placementProbeRoundCompleted = true;
+  auto calibration = NativeJson{
+    {"schema", "ndnsf-di-cpu-calibration-v1"}, {"threads", 1U}, {"unit", "ms"},
+    {"source_digest", nativePlanningDigest("source")}, {"precision", "fp32"},
+    {"quantization", "int4"}, {"backend", "onnxruntime-cpu"}, {"cpu", "fixture"},
+    {"max_input_tokens", 8U}, {"max_context_tokens", 64U}, {"result_ms", 1.0},
+    {"rows", NativeJson::array({NativeJson{{"degree", 1U}, {"samples", 3U},
+      {"cold_ms", 2.0}, {"warm_ms", 2.0}, {"prefill_ms_per_layer", 3.0},
+      {"decode_ms_per_layer", 1.0}}})}};
+  const auto profile = NativePlacementCalibration::parse(calibration);
+  auto bad = calibration;
+  bad["rows"].push_back(calibration["rows"][0]);
+  BOOST_CHECK_THROW(NativePlacementCalibration::parse(bad), std::invalid_argument);
+  bad = calibration;
+  bad["rows"][0]["cold_ms"] = -1.0;
+  BOOST_CHECK_THROW(NativePlacementCalibration::parse(bad), std::invalid_argument);
+  NativePlacementCostInput cost;
+  cost.plan = &input.split.executionPlan;
+  cost.sourceDigest = profile.sourceDigest;
+  cost.precision = "fp32";
+  cost.quantization = "int4";
+  cost.inputTokens = 1;
+  cost.generatedTokens = 3;
+  cost.tokenName = "input_ids";
+  cost.outputRole = last;
+  cost.tokenConsumers = {first};
+  cost.calibration = &profile;
+  ExtensionControl control{};
+  control.costInput = &cost;
+  control.allowPlacementBudgetFallback = false;
+  const NativeObservationAwarePlacementV4 strategy(1, 64, "request-cost");
+  using Mapping = std::pair<std::string, std::string>;
+  std::map<Mapping, double> visited;
+  cost.visit = [&](const auto& assignment, const auto& score) {
+    BOOST_REQUIRE(score);
+    BOOST_REQUIRE(visited.emplace(Mapping{assignment.at(first), assignment.at(last)},
+                                  *score).second);
+  };
+  const auto select = [&](NativeJson snapshot) {
+    input.context.placementObservationSnapshotDigest =
+      nativePlanningDigest(nativeCanonicalJson(snapshot));
+    input.context.placementObservationSnapshot = std::move(snapshot);
+    return strategy.proposeRoles(input.context, input.ackDigest, input.roles,
+                                 input.offers, 200, control);
+  };
+  const std::vector<std::string> pool{"/provider/a", "/provider/b", "/provider/c"};
+  const auto domain = [&](unsigned cut, std::uint64_t bytes) {
+    input.roles[0].layerBegin = 0;
+    input.roles[0].layerEnd = input.roles[1].layerBegin = cut;
+    input.roles[1].layerEnd = 6;
+    auto view = makeV4PlacementSnapshot(input, input.roles, bytes, true);
+    auto& links = view["eligible_link_observations"];
+    auto train = links[0];
+    links.clear();
+    for (std::size_t src = 0; src < pool.size(); ++src) {
+      for (std::size_t dst = 0; dst < pool.size(); ++dst) {
+        if (src == dst) continue;
+        const auto& from = view["provider_offers"][src];
+        const auto& to = view["provider_offers"][dst];
+        train["row"]["src_peer"] = train["src_peer"] = pool[src];
+        train["row"]["observer_peer"] = train["row"]["dst_peer"] = train["dst_peer"] = pool[dst];
+        const double rate = src == 0 ? 8.0 : 4.0;
+        train["row"]["probe_train_goodput_mbps"] = rate;
+        train["row"]["probe_data_arrival_gaps_ms"] = std::vector<double>(15, 32.768 / rate);
+        links.push_back(train);
+        links.push_back(NativeJson{{"reported_by", pool[dst]}, {"row", {
+          {"kind", "ACTIVE_PROBE_RTT"}, {"direction_semantics", "REQUESTER_RESPONDER_ROUND_TRIP"},
+          {"observer_peer", pool[dst]}, {"observer_boot_epoch", to.at("boot_epoch")},
+          {"src_peer", pool[dst]}, {"src_boot_epoch", to.at("boot_epoch")},
+          {"dst_peer", pool[src]}, {"dst_boot_epoch", from.at("boot_epoch")},
+          {"captured_at_ms", 190U}, {"expires_at_ms", 300U}, {"rtt_ms", src == 0 ? 8.0 : 2.0},
+          {"source_digest", nativePlanningDigest(pool[dst] + pool[src])}}}});
+      }
+    }
+    return view;
+  };
+  for (unsigned cut = 1; cut < 6; ++cut) {
+    visited.clear();
+    const auto selected = select(domain(cut, 1000000));
+    BOOST_REQUIRE_EQUAL(visited.size(), 6U);
+    for (const auto& a : pool) {
+      for (const auto& b : pool) {
+        if (a == b) continue;
+        const auto controlMs = a == pool[0] || b == pool[0] ? 10.0 : 3.0;
+        const auto activationMs = a == pool[0] ? 1000.0 : 2000.0;
+        const auto feedbackMs = b == pool[0] ? 8.0 : 2.0;
+        const auto expected = controlMs + 2 + 18 + 3 * activationMs + 2 * (6 + feedbackMs) + 1;
+        BOOST_CHECK_CLOSE(visited.at({a, b}), expected, 0.0001);
+      }
+    }
+    BOOST_CHECK_EQUAL(selected.providerByRole.at(first), pool[0]);
+    BOOST_REQUIRE(selected.placementDecisionV4);
+    BOOST_CHECK_EQUAL(selected.placementDecisionV4->at("score_mode"), "request-cost");
+    const auto& prices = selected.placementDecisionV4->at("edge_costs");
+    BOOST_REQUIRE_EQUAL(prices.size(), 2U);
+    BOOST_CHECK_EQUAL(prices[0].at("estimated_bytes").get<std::uint64_t>(), 3000000U);
+    BOOST_CHECK_NO_THROW(validateNativeRolePlacement(selected, input.roles, input.offers, 200));
+  }
+  visited.clear();
+  auto swapped = domain(3, 1000000);
+  for (auto& link : swapped["eligible_link_observations"]) {
+    auto& row = link["row"];
+    if (!row.contains("probe_train_goodput_mbps")) continue;
+    const double rate = row.at("src_peer") == pool[1] ? 8.0 : 4.0;
+    row["probe_train_goodput_mbps"] = rate;
+    row["probe_data_arrival_gaps_ms"] = std::vector<double>(15, 32.768 / rate);
+  }
+  BOOST_CHECK_EQUAL(select(swapped).providerByRole.at(first), pool[1]);
+
+  // The CPU hosts have six MiB in total for either layout, but the fast
+  // sender can host only its local quota. Exchange quotas, keeping links fixed.
+  const auto originalRoles = input.roles;
+  const auto bestCut = [&](unsigned fastCapacity) {
+    std::vector<NativeCandidateCostObservation> scores;
+    for (const auto cut : {1U, 5U}) {
+      visited.clear();
+      for (auto& role : input.roles) {
+        role.maxSourceBytes = 8192;
+        role.maxAssembledBytes = 4096;
+        role.requiredDeviceMemoryMb = role.role == first ? cut : 6 - cut;
+      }
+      auto view = domain(cut, 1000000);
+      for (std::size_t i = 0; i < pool.size(); ++i) {
+        const auto capacity = i == 0 ? fastCapacity : i == 1 ? 6 - fastCapacity : 0U;
+        view["provider_offers"][i]["values"]["resources"] = {
+          {"host_total_memory_bytes", 6U << 20}, {"host_available_memory_bytes", capacity << 20}};
+      }
+      const auto feasible = select(view);
+      BOOST_REQUIRE_EQUAL(visited.size(), 1U);
+      scores.push_back(nativeCandidateCostFromDecision(*feasible.placementDecisionV4));
+    }
+    return chooseNativePlanningCandidate(scores);
+  };
+  BOOST_CHECK_EQUAL(bestCut(1).value(), 0U);
+  BOOST_CHECK_EQUAL(bestCut(5).value(), 1U);
+  input.roles = originalRoles;
+  cost.generatedTokens = 1;
+  visited.clear();
+  const auto single = select(domain(3, 1024));
+  BOOST_CHECK_EQUAL(single.providerByRole.at(first), pool[1]);
+  BOOST_CHECK_CLOSE(single.placementDecisionV4->at("score_ms").get<double>(), 26.048, 0.0001);
+  cost.visit = {};
+  // Two parallel partials join at a local SUM on the second rank. At the
+  // best B/C link the remote partial takes 2 ms and determines the barrier.
+  NativeExecutionStepSpec left, right, sum;
+  left.unitId = first;
+  left.stepId = "left";
+  right.unitId = sum.unitId = last;
+  right.stepId = "right";
+  sum.stepId = "sum";
+  sum.operation = "SUM";
+  NativeStepSlotSpec slot;
+  slot.dtype = "float32";
+  slot.shape = {std::string("batch"), std::string("sequence"), std::int64_t{16}};
+  slot.producerSlotId = "partial";
+  slot.producerStepId = "left";
+  slot.source = "REMOTE_STEP";
+  sum.inputSlots.push_back(slot);
+  slot.producerStepId = "right";
+  slot.source = "LOCAL_STEP";
+  sum.inputSlots.push_back(slot);
+  input.split.executionPlan.steps = {left, right, sum};
+  const NativeObservationAwarePlacementV4 parallel(32, 64, "request-cost");
+  const auto joined = [&](unsigned tokens) {
+    cost.generatedTokens = tokens;
+    return parallel.proposeRoles(input.context, input.ackDigest, input.roles,
+                                 input.offers, 200, control);
+  };
+  BOOST_CHECK_CLOSE(joined(1).placementDecisionV4->at("score_ms").get<double>(), 21.5, 0.0001);
+  BOOST_CHECK_CLOSE(joined(3).placementDecisionV4->at("score_ms").get<double>(), 38.5, 0.0001);
+  input.split.executionPlan.steps.clear();
+  cost.inputTokens = 12;
+  const auto unknown = select(domain(3, 1024));
+  BOOST_CHECK_EQUAL(unknown.placementDecisionV4->at("status"), "BASELINE_FALLBACK");
+  BOOST_CHECK(unknown.placementDecisionV4->at("score_ms").is_null());
+  cost.inputTokens = 1;
+  control.cancelled = [] { return true; };
+  BOOST_CHECK_THROW(select(domain(3, 1024)), std::runtime_error);
 }
 
 BOOST_AUTO_TEST_CASE(StrictResourceEvidenceRejectsPartialAndStaleOffers)

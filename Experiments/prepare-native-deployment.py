@@ -460,10 +460,11 @@ def _local_object(value, field, required=(), optional=()):
     return value
 
 
-def declared_qwen_layout_roles(split):
+def declared_qwen_layout_roles(split, *, single=False):
     """Return role names for deployment grants; C++ admits and prepares layouts."""
-    layouts = split.get("layouts")
-    if split.get("kind") != "QWEN" or not isinstance(layouts, list) or not 2 <= len(layouts) <= 1024:
+    layouts = [split] if single else split.get("layouts")
+    if (split.get("kind") != "QWEN" or not isinstance(layouts, list) or
+            not (1 if single else 2) <= len(layouts) <= 1024):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layouts")
     names = []
     for layout in layouts:
@@ -483,6 +484,33 @@ def declared_qwen_layout_roles(split):
     return list(dict.fromkeys(names))
 
 
+def qwen_transfer_profiles(catalog, source, input_payload, token_count):
+    """Project source tensor facts for the exact layouts supplied by the adapter."""
+    from native_qwen_transfer_profile import initial_transfer_profile
+
+    split = catalog["splitter"]
+    combined = None
+    for index, layout in enumerate(split.get("layouts", [split])):
+        if len(layout["roles"]) < 2 or any(d > 1 for d in layout["tensor_degrees"]):
+            continue  # Tensor-parallel steps carry their own slot contracts.
+        profile = initial_transfer_profile(
+            source, catalog["source"]["digest"], catalog["node_mapping"],
+            [{"role": role} for role in layout["roles"]], layout["layer_ranges"],
+            input_payload, token_count, include_decode=True)
+        for collection in (profile, profile["shape_template"]):
+            for row in collection["dependencies"]:
+                row["layout_index"] = index
+        if combined is None:
+            combined = profile
+        else:
+            for target, rows in ((combined, profile),
+                                 (combined["shape_template"], profile["shape_template"])):
+                target["dependencies"].extend(rows["dependencies"])
+                if len(target["dependencies"]) > 64:
+                    raise ValueError("DEPLOYMENT_REQUEST_TRANSFER_PROFILE_LIMIT")
+    return [combined] if combined is not None else []
+
+
 def load_local_profile(path):
     """Load explicit model inputs, independently of the allocation.
 
@@ -499,8 +527,8 @@ def load_local_profile(path):
     if not isinstance(split, dict):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
     grouped_layouts = "layouts" in split
-    if grouped_layouts:
-        roles = declared_qwen_layout_roles(split)
+    if grouped_layouts or split.get("kind") == "QWEN" and "tensor_degrees" in split:
+        roles = declared_qwen_layout_roles(split, single=not grouped_layouts)
     else:
         roles = split.get("roles")
         if (not isinstance(roles, list) or not 1 <= len(roles) <= 2 or
@@ -580,9 +608,20 @@ def load_local_profile(path):
         placement_options["probe_refresh"] = refresh
     if "placementScoreMode" in profile:
         score_mode = profile["placementScoreMode"]
-        if not dynamic or score_mode not in ("preparation-and-network", "network-only"):
+        if not dynamic or score_mode not in ("preparation-and-network", "network-only",
+                                              "request-cost"):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLACEMENT_SCORE_MODE_INVALID")
         placement_options["placement_score_mode"] = score_mode
+        if score_mode == "request-cost":
+            row = profile.get("placementCalibration")
+            if (not isinstance(row, dict) or kind != "minindn" or
+                    profile.get("requireResourceEvidence") is not True):
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_CALIBRATION_REQUIRED")
+            source = verify_file(path.parent, row)
+            if not 0 < row["bytes"] <= 1024 * 1024:
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_CALIBRATION_SIZE")
+            placement_options["placement_calibration"] = {
+                "path": str(source), "sha256": "sha256:" + row["sha256"]}
     provider_rows = profile.get("providers")
     if not isinstance(provider_rows, list) or not provider_rows:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID")
@@ -2006,6 +2045,11 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         if not use_conversation:
             request["independent_requests"] = True
         request.update(local_projection["placement_options"])
+        if (request.get("placement_score_mode") == "request-cost" and
+                catalog["splitter"]["kind"] == "QWEN"):
+            catalog["request_transfer_profiles"] = qwen_transfer_profiles(
+                catalog, assets["canonicalGraph"], Path(turns[0]["input_file"]).read_bytes(),
+                len(frozen[0]["token_ids"]))
     actors = []
     for actor, identity in identities.items():
         kind = "provider" if actor in provider_roles else "artifact-authority" if actor == "authority" else actor

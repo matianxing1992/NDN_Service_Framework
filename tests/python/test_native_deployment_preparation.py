@@ -353,6 +353,29 @@ def _decode_bundle(payload):
 
 
 class LocalProfileProjectionTest(unittest.TestCase):
+    def test_transfer_profile_preserves_catalog_index_across_ranked_layout(self):
+        stages = ["/stage/0", "/stage/1"]
+        layouts = [dict(roles=stages, layer_ranges=[[0, cut], [cut, 6]],
+                        tensor_degrees=[2 if cut == 3 else 1, 1]) for cut in (2, 3, 4)]
+        catalog = dict(splitter=dict(kind="QWEN", layouts=layouts),
+                       source={"digest": "fixture"}, node_mapping={})
+
+        def shapes(source, digest, mapping, roles, ranges, payload, count, *, include_decode):
+            self.assertTrue(include_decode)
+            row = {"producer_role": roles[0]["role"], "consumer_role": roles[1]["role"],
+                   "cut": ranges[0][1]}
+            return dict(dependencies=[row], shape_template=dict(dependencies=[dict(row)]))
+
+        with patch("native_qwen_transfer_profile.initial_transfer_profile", shapes):
+            profile, = prepare.qwen_transfer_profiles(catalog, "fixture", b"prompt", 4)
+        for view in (profile, profile["shape_template"]):
+            self.assertEqual([(row["layout_index"], row["cut"]) for row in view["dependencies"]],
+                             [(0, 2), (2, 4)])
+        self.assertEqual(prepare.declared_qwen_layout_roles(catalog["splitter"]),
+                         stages + ["/stage/0/Tensor/Rank/0", "/stage/0/Tensor/Rank/1",
+                                   "/stage/1/Tensor/Rank/0"])
+
+
     def fixture(self, root, *, platform=None, providers=None, turns=None,
                 nodes=None, budgets=None, generation=None):
         def commit(name, value):

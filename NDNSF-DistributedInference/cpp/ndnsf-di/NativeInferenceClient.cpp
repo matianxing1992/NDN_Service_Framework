@@ -3400,7 +3400,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                 operation->requestId, sourceAttempt);
             dispatchPlacementProbeIntent(operation, *planned.placementProbeIntent,
               std::move(planned.placementProbeCacheContext),
-              [continuation](NativePlacementProbeRoundV1 round) {
+              [continuation, deadline = planned.placementDeadline](NativePlacementProbeRoundV1 round) {
+                round.placementDeadline = deadline;
                 (*continuation)(std::make_shared<NativePlacementProbeRoundV1>(
                   std::move(round)));
               });

@@ -440,7 +440,7 @@ std::optional<std::uint64_t>
 estimateRequestTransferBytes(const NativeJson& profile, const std::string& sourceDigest,
   const std::string& inputDigest, const NativeDependencySpec& dependency,
   const std::vector<NativeSelectionRoleV3>& roles, bool includeFraming,
-  const std::string& candidateDigest = {});
+  const std::string& candidateDigest = {}, bool decode = false);
 
 std::string placementProbeScopeDigest(const NativeOfferBindingContext& context)
 {
@@ -1537,7 +1537,7 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
     {"schema", "contract", "requester_identity", "protection_epoch", "input_layout_digest",
      "security", "budget", "state_mapping", "no_progress_ms", "max_segments"}, "runtime",
     {"options_transport", "segment_manifest_dependency_id", "require_resource_evidence",
-     "probe_refresh"});
+     "probe_refresh", "placement_calibration"});
   if (!root.at("schema").is_string() ||
       root.at("schema").get<std::string>() != "ndnsf-di-native-request-runtime-v1")
     throw std::invalid_argument("unsupported native request runtime schema");
@@ -1549,6 +1549,9 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
      "tokenizer_digest"}, "runtime.contract");
   NativeRequestRuntime runtime;
   runtime.requireResourceEvidence = root.value("require_resource_evidence", false);
+  if (root.contains("placement_calibration"))
+    runtime.placementCalibration = std::make_shared<const NativePlacementCalibration>(
+      NativePlacementCalibration::parse(root.at("placement_calibration")));
   const auto refresh = root.value("probe_refresh", std::string("off"));
   if (refresh == "periodic")
     runtime.probeRefresh = NativeRequestRuntime::ProbeRefresh::Periodic;
@@ -1693,6 +1696,39 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
 }
 
 namespace {
+
+// Placement and generation must agree on which projected units receive
+// tokens. Tensor plans have no unique graph sink, so use the actual head.
+NativeGenerationFeedbackTopology
+projectedGenerationFeedback(const NativeExecutionPlan& plan, std::string owner,
+                            const std::vector<NativeSelectionRoleV3>& roles,
+                            const std::string& token)
+{
+  if (plan.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2) {
+    if (std::find(plan.roles.begin(), plan.roles.end(), owner) == plan.roles.end()) {
+      std::set<std::string> selected;
+      for (const auto& role : roles) {
+        if (role.role == owner) selected.insert(role.selectedRole);
+      }
+      if (selected.size() != 1)
+        throw std::invalid_argument("generation v2 result owner is missing or ambiguous");
+      owner = *selected.begin();
+    }
+    return nativeGenerationFeedbackTopology(plan, owner, token);
+  }
+  std::set<std::string> units, heads;
+  for (const auto& step : plan.steps) {
+    if (step.unitId.empty()) continue;
+    units.insert(step.unitId);
+    if (step.operation == "CALL_SUBGRAPH" && step.artifactEntry.find("/HEAD/") != std::string::npos)
+      heads.insert(step.unitId);
+  }
+  if (units != std::set<std::string>(plan.roles.begin(), plan.roles.end()))
+    throw std::invalid_argument("generation tensor-parallel plan has steps for only some units");
+  if (heads.size() != 1)
+    throw std::invalid_argument("generation tensor-parallel plan must have exactly one head-owning unit");
+  return {*heads.begin(), std::vector<std::string>(units.begin(), units.end())};
+}
 
 bool
 preferCandidateCost(const NativeCandidateCostObservation& candidate,
@@ -1963,6 +1999,9 @@ NativePlannedRequest planNativeRequestImpl(
     std::chrono::milliseconds(runtime.budget.maxPolicyMs);
   auto strategyDeadline = control.deadline == std::chrono::steady_clock::time_point{} ?
     budgetDeadline : std::min(control.deadline, budgetDeadline);
+  if (placementProbeRound && placementProbeRound->placementDeadline !=
+      std::chrono::steady_clock::time_point{})
+    strategyDeadline = std::min(strategyDeadline, placementProbeRound->placementDeadline);
   const auto snapshotCheckedAtMs = epochMs();
   if (!context.placementObservationSnapshotDigest.empty()) {
     const auto nowMs = snapshotCheckedAtMs;
@@ -2042,6 +2081,18 @@ NativePlannedRequest planNativeRequestImpl(
   const bool compareCandidates = runtime.budget.maxCandidates > 1 && !reusePinnedConversationPlacement &&
     ports.placementIdentity.name != "native-fixed-provider-map";
   auto placementControl = extensionControl;
+  NativePlacementCostInput costInput;
+  if (runtime.placementCalibration && options.generation && options.generation->enabled &&
+      !reusePinnedConversationPlacement && !encoded.recovery) {
+    costInput.calibration = runtime.placementCalibration.get();
+    costInput.sourceDigest = model.descriptor.contentDigest;
+    costInput.precision = model.descriptor.precision;
+    costInput.quantization = model.descriptor.quantizationSubtype;
+    costInput.generatedTokens = options.generation->maxGeneratedTokens;
+    costInput.tokenName = options.generation->tokenInputName;
+    costInput.inputTokens = prefillTokenCount(encoded, costInput.tokenName);
+    placementControl.costInput = &costInput;
+  }
   placementControl.allowPlacementBudgetFallback = !compareCandidates;
   struct ValidatedPlacement
   {
@@ -2179,6 +2230,21 @@ NativePlannedRequest planNativeRequestImpl(
           " status=REUSED_PINNED_CONVERSATION_PLACEMENT");
       }
       else {
+        if (placementControl.costInput) {
+          const auto& plan = candidate.executionPlan;
+          costInput.plan = &plan;
+          costInput.outputRole = candidate.resultEgressRole;
+          costInput.tokenConsumers.clear();
+          if (plan.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 || plan.tensorDegree > 1) {
+            const auto feedback = projectedGenerationFeedback(plan, candidate.resultEgressRole,
+                                                               roles, costInput.tokenName);
+            costInput.outputRole = feedback.producerRole;
+            costInput.tokenConsumers = feedback.consumerRoles;
+          }
+          else {
+            costInput.tokenConsumers = {candidate.inputIngressRole};
+          }
+        }
         proposal = ports.placement.proposeRoles(context, closure.digest, roles, offers, epochMs(),
                                                 placementControl);
       }
@@ -2251,7 +2317,8 @@ NativePlannedRequest planNativeRequestImpl(
       if (mode != proposal.placementDecisionV4->end() && mode->is_string())
         scoreMode = mode->get<std::string>();
     }
-    if (scoreMode != "network-only" && scoreMode != "preparation-and-network")
+    if (scoreMode != "network-only" && scoreMode != "preparation-and-network" &&
+        scoreMode != "request-cost")
       cost = {};
     if (compareCandidates && cost.complete) {
       scoredCandidates.push_back(NativeJson{{"index", candidateIndex},
@@ -2283,6 +2350,8 @@ NativePlannedRequest planNativeRequestImpl(
     control.requireActive();
     requireFreshObservation();
     NativePlannedRequest deferred;
+    if (runtime.placementCalibration)
+      deferred.placementDeadline = strategyDeadline;
     deferred.placementProbeIntent = combinePlacementProbeIntents(std::move(probeIntents));
     if (!context.placementObservationSnapshotDigest.empty())
       deferred.placementProbeCacheContext =
@@ -2388,44 +2457,11 @@ NativePlannedRequest planNativeRequestImpl(
       const bool stepPlanV2 = execution.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2;
       const bool tensorParallel = !stepPlanV2 && execution.tensorDegree > 1;
       NativeGenerationFeedbackTopology stepFeedback;
-      if (stepPlanV2) {
-        auto owner = candidate.resultEgressRole;
-        if (std::find(execution.roles.begin(), execution.roles.end(), owner) ==
-            execution.roles.end()) {
-          std::set<std::string> selected;
-          for (const auto& role : proposal.roles)
-            if (role.role == owner) selected.insert(role.selectedRole);
-          if (selected.size() != 1)
-            throw std::invalid_argument("generation v2 result owner is missing or ambiguous");
-          owner = *selected.begin();
-        }
-        stepFeedback = nativeGenerationFeedbackTopology(execution, owner,
-                                                         generation.tokenInputName);
+      if (stepPlanV2 || tensorParallel) {
+        stepFeedback = projectedGenerationFeedback(execution, candidate.resultEgressRole,
+                                                   proposal.roles, generation.tokenInputName);
       }
-      // For a sharded plan the egress unit is the one that owns the head step, not
-      // a graph sink: every rank produces partials, so both sets are empty and no
-      // amount of edge arithmetic yields the owner. C6 requires exactly this --
-      // take the owner from the sealed projection rather than infer it.
-      std::set<std::string> tpEgressUnits;
-      std::set<std::string> tpUnits;
-      if (tensorParallel) {
-        for (const auto& step : execution.steps) {
-          if (step.unitId.empty()) continue;
-          tpUnits.insert(step.unitId);
-          if (step.operation != "CALL_SUBGRAPH") continue;
-          if (step.artifactEntry.find("/HEAD/") == std::string::npos) continue;
-          tpEgressUnits.insert(step.unitId);
-        }
-        if (tpUnits.size() != execution.roles.size()) {
-          throw std::invalid_argument(
-            "generation tensor-parallel plan has steps for only some units");
-        }
-        if (tpEgressUnits.size() != 1) {
-          throw std::invalid_argument(
-            "generation tensor-parallel plan must have exactly one head-owning unit");
-        }
-      }
-      else if (!stepPlanV2 && (sources.size() != 1 || terminals.size() != 1)) {
+      else if (sources.size() != 1 || terminals.size() != 1) {
         throw std::invalid_argument("generation requires one pipeline source and terminal");
       }
       if (generation.tokenInputName.empty() || generation.stateInputNames.empty() ||
@@ -2485,19 +2521,9 @@ NativePlannedRequest planNativeRequestImpl(
       // and its own operation index. Reusing the owner's bundle for the peer would
       // hand it a name and lineage that belong to another rank, so each edge is
       // built separately even though the token value is the same.
-      const std::string feedbackOwner = stepPlanV2 ? stepFeedback.producerRole
-        : tensorParallel ? *tpEgressUnits.begin() : *terminals.begin();
-      std::vector<std::string> feedbackConsumers;
-      if (stepPlanV2) {
-        feedbackConsumers = stepFeedback.consumerRoles;
-      }
-      else if (tensorParallel) {
-        for (const auto& unit : tpUnits) feedbackConsumers.push_back(unit);
-      }
-      else {
-        feedbackConsumers.push_back(*sources.begin());
-      }
-      bindNativeGenerationFeedback(execution, {feedbackOwner, feedbackConsumers},
+      if (!stepPlanV2 && !tensorParallel)
+        stepFeedback = {*terminals.begin(), {*sources.begin()}};
+      bindNativeGenerationFeedback(execution, stepFeedback,
         generation.tokenInputName, control.requestId, control.attempt, proposal.providerByRole);
     }
     if (sealWithinRequestBudget) control.requireActive();
@@ -3160,7 +3186,7 @@ std::optional<std::uint64_t> estimateRequestTransferBytes(
   const NativeJson& profile, const std::string& sourceDigest,
   const std::string& inputDigest, const NativeDependencySpec& dependency,
   const std::vector<NativeSelectionRoleV3>& roles, bool includeFraming,
-  const std::string& candidateDigest)
+  const std::string& candidateDigest, bool decode)
 {
   try {
     const auto schema = profile.value("schema", std::string{});
@@ -3208,13 +3234,14 @@ std::optional<std::uint64_t> estimateRequestTransferBytes(
     for (const auto& tensor : producer->expectedInputs) append(tensor);
     if (shared.empty() || shared.size() > 128) return std::nullopt;
     const auto* selected = requestTransferRow(profile, dependency, candidateDigest);
-    if (!selected || !selected->at("tensors").is_array() ||
-        selected->at("tensors").size() != shared.size()) return std::nullopt;
+    if (!selected) return std::nullopt;
+    const auto& tensors = selected->at(decode ? "decode_tensors" : "tensors");
+    if (!tensors.is_array() || tensors.size() != shared.size()) return std::nullopt;
     std::set<std::string> seen;
     std::uint64_t total = 0;
     std::vector<TensorBundleEncodingMember> members;
     if (includeFraming) members.reserve(shared.size());
-    for (const auto& tensor : selected->at("tensors")) {
+    for (const auto& tensor : tensors) {
       const auto name = tensor.at("name").get<std::string>();
       const auto found = shared.find(name);
       const auto dtype = tensor.at("dtype").get<std::string>();
@@ -3589,14 +3616,21 @@ buildNativePlacementObservationSnapshotV4(
     NativeJson dependencyEdges = NativeJson::array();
     for (const auto& dependency : candidate.executionPlan.dependencies) {
       auto byteEstimate = dependencyByteEstimate(dependency, modelGraph);
+      NativeJson decodeBytes = byteEstimate.first;
       if (byteEstimate.first.is_null() && requestTransferProfile) {
         const auto bytes = estimateRequestTransferBytes(
           *requestTransferProfile,
           requestTransferProfile->value("source_digest", std::string{}),
           requestTransferProfile->value("input_digest", std::string{}),
           dependency, prepared.roles, true, candidate.candidateDigest);
-        if (bytes)
+        if (bytes) {
           byteEstimate = {NativeJson(*bytes), "request-bound-encoded-tensor-bundle"};
+          if (auto next = estimateRequestTransferBytes(
+                *requestTransferProfile, requestTransferProfile->at("source_digest"),
+                requestTransferProfile->at("input_digest"), dependency, prepared.roles,
+                true, candidate.candidateDigest, true))
+            decodeBytes = *next;
+        }
       }
       if (byteEstimate.first.is_null() && modelGraph && initialRequest) {
         if (!inputDimensions)
@@ -3609,6 +3643,7 @@ buildNativePlacementObservationSnapshotV4(
             {"producer_role", producer}, {"consumer_role", consumer},
             {"tensors", dependency.tensors},
             {"estimated_bytes", byteEstimate.first},
+            {"decode_estimated_bytes", decodeBytes},
             {"estimated_bytes_source", byteEstimate.second.empty()
               ? NativeJson(nullptr) : NativeJson(byteEstimate.second)},
             {"expected_segments", dependency.expectedSegments},

@@ -43,7 +43,7 @@ def _shape_expression(expression):
 
 def initial_transfer_profile(source: Path, source_digest: str, node_mapping: dict,
                              stages: list[dict], ranges: list, input_payload: bytes,
-                             token_count: int) -> dict:
+                             token_count: int, *, include_decode=False) -> dict:
     """Analyse source shapes without saving or replacing the inference graph.
 
     The initial estimate binds the exact input digest and empty KV context.
@@ -119,6 +119,7 @@ def initial_transfer_profile(source: Path, source_digest: str, node_mapping: dic
             raise ValueError("empty transfer bundle")
         tensors = []
         template_tensors = []
+        decode_tensors = []
         for name in sorted(shared):
             tensor = ports[name].type.tensor_type
             if not tensor.HasField("shape") or tensor.elem_type not in dtype_names:
@@ -129,6 +130,17 @@ def initial_transfer_profile(source: Path, source_digest: str, node_mapping: dic
                             "shape": shape})
             expressions = [dim.dim_value if dim.HasField("dim_value") else
                            dim.dim_param for dim in tensor.shape.dim]
+            if include_decode:
+                # A constant decode cost is valid only for context-independent
+                # boundaries. Leave the estimate unknown for a growing KV axis.
+                try:
+                    shape = [_dimension(x, {"batch_size": 1, "sequence_length": 1})
+                             for x in expressions]
+                except ValueError:
+                    pass
+                else:
+                    decode_tensors.append(dict(name=name, dtype=dtype_names[tensor.elem_type],
+                                               shape=shape))
             template_tensors.append({"name": name, "dtype": dtype_names[tensor.elem_type],
                                      "shape": [_shape_expression(x) for x in expressions]})
         dependencies.append({"producer_role": stages[index]["role"],
@@ -137,6 +149,9 @@ def initial_transfer_profile(source: Path, source_digest: str, node_mapping: dic
         template_dependencies.append({"producer_role": stages[index]["role"],
                                       "consumer_role": stages[index + 1]["role"],
                                       "tensors": template_tensors})
+        if include_decode and len(decode_tensors) == len(tensors):
+            for row in (dependencies[-1], template_dependencies[-1]):
+                row["decode_tensors"] = decode_tensors
     token_input = next((value for value in model.graph.input if value.name == "input_ids"), None)
     if token_input is None:
         raise ValueError("source token input is missing")

@@ -20,6 +20,11 @@ namespace ndnsf::di::qwen {
 
 struct QwenTpShape;
 
+/** Expand bounded stage/rank specifications from a full, single-stage catalog.
+ * NativeRequestCatalog still admits every proposed layout against the actual source. */
+NativeJson
+deriveQwenLayoutCatalog(NativeJson catalog, const NativeJson& requests, std::size_t limit);
+
 enum class QwenTpProjection
 {
   PARTIAL_SUM,

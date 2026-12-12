@@ -61,12 +61,16 @@ struct NativeStrategyIdentity
 };
 
 /** Cooperative cancellation/deadline fence supplied to extension code. */
+struct NativePlacementCostInput;
+
 struct ExtensionControl
 {
   std::chrono::steady_clock::time_point deadline;
   std::function<bool()> cancelled;
   // Existing single-placement callers may use the legacy fallback search.
   bool allowPlacementBudgetFallback = true;
+  // Borrowed only during synchronous proposal for one admitted candidate.
+  const NativePlacementCostInput* costInput = nullptr;
 
   void requireActive() const;
 };

@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-generation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
@@ -1428,6 +1429,16 @@ private:
 int
 run(int argc, char** argv, bool& drainFailed)
 {
+  if (argc == 3 && std::string_view(argv[1]) == "--derive-qwen-layouts") {
+    const auto bytes = readBytes(argv[2], 4 * 1024 * 1024);
+    auto input = nativeParseJson(std::string(bytes.begin(), bytes.end()));
+    if (input.size() != 3 || !input.at("max_candidates").is_number_unsigned())
+      throw std::invalid_argument("invalid Qwen layout request");
+    const auto catalog = qwen::deriveQwenLayoutCatalog(std::move(input.at("catalog")),
+      input.at("layouts"), input.at("max_candidates").get<std::size_t>());
+    std::cout << nativeCanonicalJson(catalog) << '\n';
+    return 0;
+  }
   if (argc == 6 && std::string_view(argv[1]) == "--import-legacy-handle") {
     const auto protection = nativeFileProtectionKeyFromEnvironment();
     if (!protection)
@@ -1438,6 +1449,7 @@ run(int argc, char** argv, bool& drainFailed)
   if (argc == 2 && std::string(argv[1]) == "--help") {
     std::cout << "Usage: DI_NativeRequester --config FILE "
                  "[--prepare-only | --input FILE --output FILE]\n"
+                 "       DI_NativeRequester --derive-qwen-layouts FILE\n"
                  "       DI_NativeRequester --import-legacy-handle SOURCE DEST ROOT WIRE_DIGEST\n"
                  "       DI_NativeRequester --config FILE --import-legacy-journal PREFIX\n"
                  "Config schema: ndnsf-di-native-requester-v1\n"
@@ -1684,7 +1696,7 @@ run(int argc, char** argv, bool& drainFailed)
     requestPlacementStrategyId = *placement;
   }
   if (placementScoreMode != "preparation-and-network" &&
-      placementScoreMode != "network-only")
+      placementScoreMode != "network-only" && placementScoreMode != "request-cost")
     throw std::invalid_argument("request.placement_score_mode is unsupported");
   if (placementScoreMode != "preparation-and-network" &&
       requestPlacementStrategyId != "native-observation-aware-v4")

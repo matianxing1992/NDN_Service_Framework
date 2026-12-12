@@ -933,6 +933,25 @@ def _translate_native(config, by_kind, resolve):
                 config["platform"]["kind"] != "minindn" or
                 request["probe_refresh"] not in ("off", "periodic", "short-period")):
             _fail("requester.request.probe_refresh", "invalid MiniNDN refresh policy")
+        mode = request.get("placement_score_mode", "preparation-and-network")
+        if (mode not in ("preparation-and-network", "network-only", "request-cost") or
+                (mode != "preparation-and-network" and
+                 request.get("placement_strategy") != "native-observation-aware-v4")):
+            _fail("requester.request.placement_score_mode", "invalid V4 placement objective")
+        if mode == "request-cost":
+            field = "requester.request.placement_calibration"
+            if (config["platform"]["kind"] != "minindn" or
+                    request.get("require_resource_evidence") is not True):
+                _fail(field, "requires MiniNDN with strict resource evidence")
+            source = _object(request.get("placement_calibration"), field,
+                             {"path", "sha256"}, {"path", "sha256"})
+            source["path"] = resolve(source["path"], field + ".path", exists=True)
+            path = Path(source["path"])
+            if (not 0 < path.stat().st_size <= 1024 * 1024 or
+                    "sha256:" + _digest_file(path) != source["sha256"]):
+                _fail(field, "invalid calibration size or digest")
+        elif "placement_calibration" in request:
+            _fail("requester.request.placement_calibration", "unused calibration")
         if "placement_strategy" in request:
             field = "requester.request.placement_strategy"
             strategy = _string(request["placement_strategy"], field)

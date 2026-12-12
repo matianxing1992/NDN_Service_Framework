@@ -6,6 +6,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "ndn-service-framework/NetworkProbeRate.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1287,6 +1289,7 @@ struct V4RoleEdge
   std::uint64_t bytes = 0;
   bool bytesKnown = false;
   std::string operationKind;
+  std::optional<std::uint64_t> decodeBytes;
 };
 
 struct V4AssignmentEvaluation
@@ -1295,6 +1298,9 @@ struct V4AssignmentEvaluation
   std::string reason;
   double controlPathMs = 0.0;
   double dataFlowCriticalPathMs = 0.0;
+  double prepareMs = 0.0;
+  double prefillMs = 0.0;
+  double decodeMs = 0.0;
   double scoreMs = 0.0;
   std::uint64_t queueDepthSum = 0;
   bool queueDepthComplete = true;
@@ -1311,6 +1317,186 @@ void makeUnscoreable(V4AssignmentEvaluation& evaluation, const std::string& reas
   evaluation.scoreable = false;
   if (evaluation.reason.empty())
     evaluation.reason = reason;
+}
+
+std::optional<std::uint64_t>
+stepBundleBytes(const NativeStepSlotSpec& slot, std::uint64_t sequence)
+{
+  try {
+    std::vector<std::int64_t> shape;
+    for (const auto& dim : slot.shape) {
+      if (const auto* fixed = std::get_if<std::int64_t>(&dim)) {
+        if (*fixed <= 0) return std::nullopt;
+        shape.push_back(*fixed);
+      }
+      else {
+        const auto& variable = std::get<std::string>(dim);
+        if (variable == "batch") shape.push_back(1);
+        else if (variable == "sequence" && sequence <= INT64_MAX)
+          shape.push_back(static_cast<std::int64_t>(sequence));
+        else return std::nullopt;
+      }
+    }
+    const auto bytes = tensorStorageByteSize(tensorElementTypeFromName(slot.dtype), shape);
+    return tensorBundleEncodedSize({{slot.producerSlotId.size(), shape.size(), bytes}});
+  }
+  catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
+/** Schedule one prefill and one representative decode over the actual step
+ * dependencies. A generation has a barrier at the sampled token, so subsequent
+ * equal-shape decode epochs can be charged arithmetically. */
+template<typename Transfer>
+void
+estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& state,
+                    const std::map<std::string, const NativeSelectionRoleV3*>& roles,
+                    const std::vector<std::string>& order, const std::vector<V4RoleEdge>& edges,
+                    const std::map<std::string, double>& preparation, Transfer transfer,
+                    V4AssignmentEvaluation& result, const ExtensionControl* control)
+{
+  if (!input.plan || !input.calibration || input.inputTokens == 0 ||
+      input.generatedTokens == 0 || !roles.count(input.outputRole) ||
+      input.tokenName.empty() || input.tokenConsumers.empty()) {
+    makeUnscoreable(result, "GENERATION_CONTRACT_UNKNOWN");
+    return;
+  }
+  const auto& profile = *input.calibration;
+  if (profile.sourceDigest != input.sourceDigest || profile.precision != input.precision ||
+      profile.quantization != input.quantization || input.inputTokens > profile.maxInputTokens ||
+      input.inputTokens > profile.maxContextTokens ||
+      input.generatedTokens > profile.maxContextTokens - input.inputTokens)
+    makeUnscoreable(result, "CALIBRATION_OUT_OF_DOMAIN");
+
+  const auto& plan = *input.plan;
+  std::map<std::string, std::size_t> operations;
+  for (const auto& step : plan.steps) {
+    if (step.iterations != 1 || !roles.count(step.unitId)) {
+      makeUnscoreable(result, "STEP_TEMPLATE_UNSUPPORTED");
+      return;
+    }
+    ++operations[step.unitId];
+  }
+  std::map<std::string, std::pair<double, double>> compute;
+  std::map<std::string, double> prepared;
+  for (const auto& role : order) {
+    const auto& choice = state.assignments.at(role);
+    const auto& contract = *roles.at(role);
+    const auto degree = plan.degreeForRole(role);
+    const auto timing = profile.byDegree.find(degree);
+    if (timing == profile.byDegree.end() || choice.backend != profile.backend ||
+        contract.layerEnd <= contract.layerBegin) {
+      makeUnscoreable(result, "COMPUTE_BUCKET_UNKNOWN");
+      continue;
+    }
+    const auto layers = static_cast<double>(contract.layerEnd - contract.layerBegin);
+    const auto perStep = layers / std::max<std::size_t>(1, operations[role]);
+    compute[role] = {timing->second.prefillMsPerLayer * perStep,
+                     timing->second.decodeMsPerLayer * perStep};
+    prepared[choice.provider] += preparation.at(role);
+  }
+
+  const auto epoch = [&](bool decode) {
+    const auto sequence = decode ? std::uint64_t{1} : input.inputTokens;
+    std::map<std::string, double> ready, busy, sending, receiving;
+    double end = 0.0;
+    // A link observation measures the consumer pulling Data from the source.
+    // Bound both directions of each NIC independently across simultaneous sends.
+    const auto deliver = [&](const std::string& source, const std::string& target,
+                             double produced, std::optional<std::uint64_t> bytes) {
+      const auto& from = state.assignments.at(source).provider;
+      const auto& to = state.assignments.at(target).provider;
+      if (from == to) return produced;
+      const auto start = std::max({produced, sending[from], receiving[to]});
+      const auto repetitions = decode ? input.generatedTokens - 1 : 1;
+      const double arrival = start + transfer(source, target, bytes, repetitions);
+      sending[from] = receiving[to] = arrival;
+      return arrival;
+    };
+    if (decode) {
+      const auto bytes = tensorBundleEncodedSize({{input.tokenName.size(), 2, 8}});
+      for (const auto& consumer : input.tokenConsumers) {
+        if (!roles.count(consumer)) {
+          makeUnscoreable(result, "FEEDBACK_ROLE_UNKNOWN");
+          return 0.0;
+        }
+        const auto feedback = deliver(input.outputRole, consumer, 0.0, bytes);
+        auto& when = busy[state.assignments.at(consumer).provider];
+        when = std::max(when, feedback);
+      }
+    }
+    const auto finish = [&](const std::string& key, const std::string& role, double after) {
+      const auto& provider = state.assignments.at(role).provider;
+      auto& available = busy[provider];
+      available = std::max(available, after) +
+                  (decode ? compute[role].second : compute[role].first);
+      ready[key] = available;
+      end = std::max(end, available);
+    };
+    if (plan.steps.empty()) {
+      for (const auto& key : order) {
+        double after = 0.0;
+        for (const auto& edge : edges) {
+          if (edge.consumerRole != key) continue;
+          std::optional<std::uint64_t> bytes;
+          if (decode)
+            bytes = edge.decodeBytes;
+          else if (edge.bytesKnown)
+            bytes = edge.bytes;
+          const auto upstream = ready.find(edge.producerRole);
+          if (upstream == ready.end()) {
+            makeUnscoreable(result, "UNORDERED_PIPELINE");
+            return 0.0;
+          }
+          after = std::max(after, deliver(edge.producerRole, key, upstream->second, bytes));
+        }
+        finish(key, key, after);
+      }
+      return end;
+    }
+    std::map<std::string, std::string> owners;
+    for (const auto& step : plan.steps)
+      owners.emplace(step.stepId, step.unitId);
+    while (ready.size() < plan.steps.size()) {
+      requireV4SearchActive(control);
+      const auto before = ready.size();
+      for (const auto& step : plan.steps) {
+        if (ready.count(step.stepId) ||
+            std::any_of(step.inputSlots.begin(), step.inputSlots.end(), [&](const auto& slot) {
+              return !slot.producerStepId.empty() && !ready.count(slot.producerStepId);
+            }))
+          continue;
+        double after = 0.0;
+        for (const auto& slot : step.inputSlots) {
+          if (slot.producerStepId.empty()) continue;
+          const auto& source = owners.at(slot.producerStepId);
+          std::optional<std::uint64_t> bytes;
+          if (source != step.unitId)
+            bytes = stepBundleBytes(slot, sequence);
+          const auto received = deliver(source, step.unitId, ready.at(slot.producerStepId), bytes);
+          after = std::max(after, received);
+        }
+        finish(step.stepId, step.unitId, after);
+      }
+      if (ready.size() == before) {
+        makeUnscoreable(result, "STEP_DEPENDENCY_UNRESOLVED");
+        return 0.0;
+      }
+    }
+    return end;
+  };
+  double prepareMs = 0;
+  for (const auto& item : prepared)
+    prepareMs = std::max(prepareMs, item.second);
+  result.prepareMs = prepareMs;
+  result.prefillMs = epoch(false);
+  result.decodeMs = input.generatedTokens > 1 ? epoch(true) : 0.0;
+  result.dataFlowCriticalPathMs = prepareMs + result.prefillMs +
+    result.decodeMs * (input.generatedTokens - 1) + profile.resultMs;
+  result.scoreMs = result.controlPathMs + result.dataFlowCriticalPathMs;
+  if (!std::isfinite(result.scoreMs) || result.scoreMs < 0)
+    makeUnscoreable(result, "PLACEMENT_SCORE_OVERFLOW");
 }
 
 std::optional<double> residencyPreparationMs(
@@ -1520,6 +1706,52 @@ NativeChirpBandwidthEstimateV4 estimateNativeChirpBandwidthV4(
   return result;
 }
 
+NativePlacementCalibration
+NativePlacementCalibration::parse(const NativeJson& value)
+{
+  if (value.size() != 12 || value.at("schema") != "ndnsf-di-cpu-calibration-v1" ||
+      value.at("threads") != 1 || value.at("unit") != "ms" ||
+      !value.at("rows").is_array() || value.at("rows").empty() ||
+      value.at("rows").size() > 1024)
+    throw std::invalid_argument("invalid placement calibration schema");
+  const auto positive = [](const NativeJson& field) {
+    if (!field.is_number_unsigned() || field == 0)
+      throw std::invalid_argument("invalid placement calibration bound");
+    return field.get<std::uint64_t>();
+  };
+  const auto time = [](const NativeJson& field) {
+    const auto number = jsonNonnegativeNumber(field);
+    if (!number || *number > 3600000)
+      throw std::invalid_argument("invalid placement calibration duration");
+    return *number;
+  };
+  NativePlacementCalibration profile;
+  profile.sourceDigest = value.at("source_digest").get<std::string>();
+  profile.precision = value.at("precision").get<std::string>();
+  profile.quantization = value.at("quantization").get<std::string>();
+  profile.backend = value.at("backend").get<std::string>();
+  profile.cpu = value.at("cpu").get<std::string>();
+  profile.maxInputTokens = positive(value.at("max_input_tokens"));
+  profile.maxContextTokens = positive(value.at("max_context_tokens"));
+  profile.resultMs = time(value.at("result_ms"));
+  if (profile.cpu.empty() || profile.precision.empty() || profile.quantization.empty() ||
+      profile.sourceDigest.size() != 71 || profile.sourceDigest.compare(0, 7, "sha256:") != 0 ||
+      profile.sourceDigest.find_first_not_of("0123456789abcdef", 7) != std::string::npos ||
+      (profile.backend != "onnxruntime-cpu" && profile.backend != "onnxruntime") ||
+      profile.maxInputTokens >= profile.maxContextTokens)
+    throw std::invalid_argument("invalid placement calibration domain");
+  for (const auto& row : value.at("rows")) {
+    const auto degree = positive(row.at("degree"));
+    positive(row.at("samples"));
+    const Timing timing{time(row.at("cold_ms")), time(row.at("warm_ms")),
+                        time(row.at("prefill_ms_per_layer")), time(row.at("decode_ms_per_layer"))};
+    if (row.size() != 6 || degree > 1024 || timing.prefillMsPerLayer <= 0 ||
+        timing.decodeMsPerLayer <= 0 || !profile.byDegree.emplace(degree, timing).second)
+      throw std::invalid_argument("invalid or duplicate placement calibration row");
+  }
+  return profile;
+}
+
 NativeObservationAwarePlacementV4::NativeObservationAwarePlacementV4(
   const std::size_t beamWidth, const std::size_t maxAssignmentStates,
   std::string scoreMode)
@@ -1527,7 +1759,8 @@ NativeObservationAwarePlacementV4::NativeObservationAwarePlacementV4(
   , m_maxAssignmentStates(maxAssignmentStates)
   , m_scoreMode(std::move(scoreMode))
 {
-  if (m_scoreMode != "network-only" && m_scoreMode != "preparation-and-network")
+  if (m_scoreMode != "network-only" && m_scoreMode != "preparation-and-network" &&
+      m_scoreMode != "request-cost")
     throw std::invalid_argument("V4 placement score mode is unsupported");
   if (m_beamWidth == 0 || m_beamWidth > 256 || m_maxAssignmentStates == 0 ||
       m_maxAssignmentStates > 65536)
@@ -1732,7 +1965,9 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
             roleOrderIndex.at(producerKey) >= roleOrderIndex.at(consumerKey))
           return baseline("ROLE_DAG_NOT_TOPOLOGICAL", statesExamined, chirps);
         V4RoleEdge edge{producerKey, consumerKey,
-          estimatedBytes.value_or(0), estimatedBytes.has_value(), operation};
+          estimatedBytes.value_or(0), estimatedBytes.has_value(), operation,
+          dependency.contains("decode_estimated_bytes")
+            ? jsonUnsigned(dependency.at("decode_estimated_bytes")) : estimatedBytes};
         if (operation == "TOKEN_FEEDBACK")
           feedbackEdges.push_back(std::move(edge));
         else
@@ -1763,6 +1998,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     roleByKey.emplace(key, &role);
   }
 
+  const bool requestCost = m_scoreMode == "request-cost";
   const auto evaluate = [&](const V4BeamState& state, bool complete) {
     V4AssignmentEvaluation result;
     const auto assigned = [&state] (const std::string& key) {
@@ -1845,8 +2081,19 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
       // Network-only compares one consistent objective across all candidates.
       // Report preparation/wait observations, but exclude them from the score;
       // an unavailable preparation observation remains null in roleCosts.
-      const auto localCost = m_scoreMode == "network-only" ? 0.0 :
-        prep.value_or(0.0) + waitMs;
+      auto localCost = m_scoreMode == "network-only" ? 0.0 : prep.value_or(0.0) + waitMs;
+      if (requestCost && control && control->costInput && control->costInput->calibration &&
+          control->costInput->plan) {
+        const auto& profile = *control->costInput->calibration;
+        const auto bucket = profile.byDegree.find(control->costInput->plan->degreeForRole(key));
+        if (bucket != profile.byDegree.end()) {
+          localCost = waitMs + (prep && *prep == 0 ? bucket->second.warmMs :
+                                                     bucket->second.coldMs);
+        }
+        if (waitValue.is_null() && (!values.contains("queue_depth") ||
+            values.at("queue_depth") != 0))
+          makeUnscoreable(result, "QUEUE_WAIT_UNKNOWN");
+      }
       if (!std::isfinite(localCost))
         makeUnscoreable(result, "NODE_COST_OVERFLOW");
       nodeCostMs.emplace(key, std::isfinite(localCost) ? localCost : 0.0);
@@ -1859,6 +2106,74 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         {"role_key", key}, {"provider", choice.provider},
         {"preparation_ms", prep ? NativeJson(*prep) : NativeJson(nullptr)},
         {"queue_wait_ms", waitValue}, {"queue_depth", queueDepth}});
+    }
+
+    if (complete && requestCost) {
+      if (!control || !control->costInput) {
+        makeUnscoreable(result, "GENERATION_CONTRACT_UNKNOWN");
+        return result;
+      }
+      const auto& input = *control->costInput;
+      // One sample per direction, even when hundreds of steps use that link.
+      struct Link
+      {
+        double rate = 0;
+        double rtt = 0;
+        std::size_t index = 0;
+      };
+      std::map<std::pair<std::string, std::string>, Link> links;
+      const auto transfer = [&](const std::string& source, const std::string& target,
+                                std::optional<std::uint64_t> bytes, std::uint64_t repetitions) {
+        const auto& from = state.assignments.at(source).provider;
+        const auto& to = state.assignments.at(target).provider;
+        auto [it, inserted] = links.try_emplace({from, to});
+        auto& link = it->second;
+        if (inserted) {
+          const auto rate = findV4MeasuredRate(snapshot, from, to, nowMs);
+          const auto rtt = observeRtt(from, to);
+          if (!rate) {
+            result.missingGoodputEdges.emplace_back(from, to);
+            makeUnscoreable(result, "TRANSFER_RATE_UNKNOWN");
+          }
+          if (!rtt) makeUnscoreable(result, "TRANSFER_RTT_UNKNOWN");
+          if (rate && rtt) {
+            link.rate = rate->mbps;
+            for (const auto* peer : {&from, &to}) {
+              const auto cap = nicLimitMbpsByProvider.find(*peer);
+              if (cap != nicLimitMbpsByProvider.end())
+                link.rate = std::min(link.rate, cap->second);
+            }
+            link.rtt = rtt->milliseconds;
+            link.index = result.edgeCosts.size();
+            result.edgeCosts.push_back({
+              {"src_peer", from}, {"dst_peer", to}, {"producer_role", source},
+              {"consumer_role", target}, {"sample_digest", rate->sampleDigest},
+              {"goodput_mbps", rate->mbps}, {"estimated_transfer_rate_mbps", link.rate},
+              {"rate_method", rate->method}, {"round_trip_ms", link.rtt},
+              {"round_trip_digest", rtt->sampleDigest}, {"estimated_bytes", 0U},
+              {"transfer_ms", 0.0}});
+          }
+        }
+        if (!bytes || !*bytes)
+          makeUnscoreable(result, "TRANSFER_BYTES_UNKNOWN");
+        if (!bytes || !*bytes || link.rate <= 0) return 0.0;
+        const auto ms = std::max(link.rtt, 8.0 * *bytes / (1000.0 * link.rate));
+        auto& row = result.edgeCosts.at(link.index);
+        const auto total = row.at("estimated_bytes").get<std::uint64_t>();
+        const auto cumulative = row.at("transfer_ms").get<double>() + ms * repetitions;
+        if (repetitions > (UINT64_MAX - total) / *bytes || !std::isfinite(cumulative)) {
+          makeUnscoreable(result, "TRANSFER_COST_OVERFLOW");
+          return 0.0;
+        }
+        row["estimated_bytes"] = total + *bytes * repetitions;
+        row["transfer_ms"] = cumulative;
+        return ms;
+      };
+      estimateRequestCost(input, state, roleByKey, orderedRoleKeys, edges, nodeCostMs,
+                          transfer, result, control);
+      if (!result.missingRttEdges.empty())
+        result.peerRttMaxMs.reset();
+      return result;
     }
 
     std::map<std::string, double> finishAt;
@@ -1989,6 +2304,9 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     return leftKey < rightKey;
   };
 
+  bool truncated = false;
+  const bool enumerateAll = requestCost && control && control->costInput &&
+                            control->costInput->visit;
   std::vector<V4BeamState> beam(1);
   statesExamined = 1;
   for (const auto& roleKey : orderedRoleKeys) {
@@ -2028,8 +2346,10 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
             distinctChoices.push_back(choice);
         }
       }
-      if (!preferredChoices.empty()) choices.swap(preferredChoices);
-      else if (!distinctChoices.empty()) choices.swap(distinctChoices);
+      if (!requestCost) {
+        if (!preferredChoices.empty()) choices.swap(preferredChoices);
+        else if (!distinctChoices.empty()) choices.swap(distinctChoices);
+      }
       std::sort(choices.begin(), choices.end(), [] (const auto& left, const auto& right) {
         return std::tie(std::get<8>(left), std::get<9>(left), std::get<10>(left)) <
                std::tie(std::get<8>(right), std::get<9>(right), std::get<10>(right));
@@ -2053,9 +2373,12 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     }
     if (next.empty())
       return baseline("NO_COMPLETE_FEASIBLE_ASSIGNMENT", statesExamined, chirps);
-    std::stable_sort(next.begin(), next.end(), betterPartial);
-    if (next.size() > m_beamWidth)
+    if (!enumerateAll && (!requestCost || next.size() > m_beamWidth))
+      std::stable_sort(next.begin(), next.end(), betterPartial);
+    if (!enumerateAll && next.size() > m_beamWidth) {
+      truncated = true;
       next.resize(m_beamWidth);
+    }
     beam = std::move(next);
   }
 
@@ -2071,6 +2394,13 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
   for (const auto& state : beam) {
     requireV4SearchActive(control);
     const auto current = evaluate(state, true);
+    if (enumerateAll) {
+      std::map<std::string, std::string> assignment;
+      for (const auto& [key, choice] : state.assignments)
+        assignment.emplace(key, choice.provider);
+      control->costInput->visit(assignment, current.scoreable ?
+        std::optional<double>(current.scoreMs) : std::nullopt);
+    }
     if (mayProbe) {
       const auto collect = [&](const auto& edges, auto& missing) {
         for (const auto& edge : edges) {
@@ -2198,6 +2528,19 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     m_maxAssignmentStates, statesExamined,
     assignmentRows(*bestState, roleOrder, keyByLogicalRole, &*bestEvaluation),
     bestEvaluation->scoreable ? &*bestEvaluation : nullptr, chirps, m_scoreMode);
+  if (requestCost) {
+    logRuntimeEvidence("NDNSF_DI_REQUEST_COST requestId=" + context.requestId +
+      " attempt=" + std::to_string(context.attempt) +
+      " candidate=" + context.placementCandidateDigest +
+      " search=" + (truncated ? "beam" : "exact") +
+      " completed=" + std::to_string(beam.size()) +
+      " status=" + (bestEvaluation->scoreable ? "SCORED" : bestEvaluation->reason) +
+      " prepareMs=" + std::to_string(bestEvaluation->prepareMs) +
+      " prefillMs=" + std::to_string(bestEvaluation->prefillMs) +
+      " decodeMs=" + std::to_string(bestEvaluation->decodeMs) +
+      " tokens=" + std::to_string(control && control->costInput ?
+        control->costInput->generatedTokens : 0));
+  }
   if (bestEvaluation->peerRttMaxMs)
     (*result.placementDecisionV4)["peer_rtt_max_ms"] = *bestEvaluation->peerRttMaxMs;
   if (!context.placementCandidateDigest.empty())

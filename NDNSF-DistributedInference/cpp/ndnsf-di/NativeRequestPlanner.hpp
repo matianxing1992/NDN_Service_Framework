@@ -39,6 +39,7 @@ struct NativeRequestRuntime
   NativeSecurityPolicySnapshot security;
   NativeCandidateBudget budget;
   bool requireResourceEvidence = false;
+  std::shared_ptr<const NativePlacementCalibration> placementCalibration;
   enum class ProbeRefresh { Off, Periodic, ShortPeriod };
   ProbeRefresh probeRefresh = ProbeRefresh::Off;
   std::shared_ptr<const NativeAuthenticatedGrantClient> grants;
@@ -103,6 +104,7 @@ struct NativePlannedRequest
   std::optional<NativePlacementProbeIntentV1> placementProbeIntent;
   /** Owned admission result for a cache read; never supplied by the strategy. */
   std::shared_ptr<const NativeOfferBindingContext> placementProbeCacheContext;
+  std::chrono::steady_clock::time_point placementDeadline{};
   // Keep source serving pins alive through this operation and replacements.
   std::vector<std::shared_ptr<const NativeFixedRoleSourceV1>> fixedRoleSources;
   // A committed request keeps its assignment for every token, even if a later
@@ -120,6 +122,7 @@ struct NativePlacementProbeRoundV1
   NativePlacementProbeIntentV1 intent;
   std::map<std::string, std::string> intentNonceByObserver;
   std::map<std::string, NativeJson> responseByObserver;
+  std::chrono::steady_clock::time_point placementDeadline{};
 };
 
 /** Select only fully admitted observers with estimator-confirmed unstable trains.

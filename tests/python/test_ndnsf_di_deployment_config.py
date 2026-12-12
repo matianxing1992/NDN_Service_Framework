@@ -3767,6 +3767,9 @@ def test_gguf_chat_uses_role_free_native_launch_and_local_source(ops, deployment
 
 
 @pytest.mark.parametrize('field, value', [
+    ('placement_score_mode', 'untrusted'),
+    ('placement_score_mode', 'request-cost'),
+    ('placement_calibration', {}),
     ('require_resource_evidence', 'false'),
     ('probe_refresh', 'always'),
     ('probe_refresh', 'short-period'),  # The default fixture is a host deployment.

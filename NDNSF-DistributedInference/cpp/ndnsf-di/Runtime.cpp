@@ -1214,6 +1214,14 @@ NativeJson requestRuntimeConfiguration(const FrozenConfig& frozen,
     {"no_progress_ms", request.value("no_progress_ms", 5000)},
     {"max_segments", request.value("max_segments", 4096)},
   };
+  if (request.value("placement_score_mode", std::string{}) == "request-cost") {
+    const auto& file = request.at("placement_calibration");
+    const auto wire = readOperatorFile(file.at("path").get<std::string>(), 1024 * 1024);
+    if (file.size() != 2 || nativePlanningDigest(wire) != file.at("sha256") ||
+        !request.value("require_resource_evidence", false))
+      throw std::invalid_argument("placement calibration identity or admission policy invalid");
+    result["placement_calibration"] = nativeParseJson(wire);
+  }
   if (request.contains("probe_refresh"))
     result["probe_refresh"] = request.at("probe_refresh");
   if (request.contains("require_resource_evidence"))
