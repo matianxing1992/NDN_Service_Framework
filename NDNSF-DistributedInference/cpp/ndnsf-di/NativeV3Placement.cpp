@@ -2435,13 +2435,16 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
   const bool ranking = m_scoreMode == "linear-rank";
   bool useModel = m_weights && costInput && costInput->prediction;
   std::chrono::nanoseconds predictionTime{0};
-  const auto predict = [&](const V4AssignmentEvaluation& value, size_t count) {
-    const auto start = std::chrono::steady_clock::now();
-    const auto score = predictPlacementValue(*m_weights, {
+  const auto features = [&](const V4AssignmentEvaluation& value, std::size_t count) {
+    return std::vector<double>{
       double(costInput->inputTokens), double(costInput->generatedTokens), double(count),
       value.controlPathMs, value.prepareMs, value.prefillMs, value.decodeMs,
       value.peerRttMaxMs.value_or(0), double(!value.missingGoodputEdges.empty() ||
-                                            !value.missingRttEdges.empty())});
+                                            !value.missingRttEdges.empty())};
+  };
+  const auto predict = [&](const V4AssignmentEvaluation& value, std::size_t count) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto score = predictPlacementValue(*m_weights, features(value, count));
     predictionTime += std::chrono::steady_clock::now() - start;
     if (!score)
       useModel = false;
@@ -2571,6 +2574,24 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         assignment.emplace(key, choice.provider);
       control->costInput->visit(assignment, current.scoreable ?
         std::optional<double>(current.scoreMs) : std::nullopt);
+    }
+    // Offline labels come from independent fixed executions. Keep the native
+    // alternatives together under one authenticated snapshot, never in IPC.
+    if (m_advisor == NativePlacementAdvisorMode::Shadow && costInput && current.scoreable &&
+        !truncated && beam.size() <= 32 && isRuntimeEvidenceEnabled()) {
+      NativeJson mapping = NativeJson::object();
+      for (const auto& [key, choice] : state.assignments) {
+        const auto& role = *roleByKey.at(key);
+        mapping[key] = {{"provider", choice.provider}, {"backend", choice.backend},
+                        {"artifact", role.artifactDigest}, {"begin", role.layerBegin},
+                        {"end", role.layerEnd}};
+      }
+      const NativeJson row{{"snapshot", context.placementObservationSnapshotDigest},
+                           {"candidate", context.placementCandidateDigest},
+                           {"mapping", std::move(mapping)}, {"predicted_ms", current.scoreMs},
+                           {"features", features(current, state.assignments.size())}};
+      logRuntimeEvidence("NDNSF_DI_PLACEMENT_ALTERNATIVE requestId=" + context.requestId +
+        " row=" + nativeCanonicalJson(row));
     }
     if (current.scoreable && useModel) {
       const auto value = predict(current, state.assignments.size());

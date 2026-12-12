@@ -96,6 +96,11 @@ struct NativeCanonicalOnnxAssemblerOptions
   std::function<bool(const std::string& manifest, const std::string& signature)> verifyManifest;
 };
 
+/** Bind one cache waiter to its invocation. The context must outlive this control. */
+NativeRequestControl
+makeNativeAssemblyControl(ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
+                          const NativeSelectionProjectionV3& projection);
+
 /** Check the current automatic seed before a cached descriptor is rebound.
  * Retains no request control and does not require a plaintext model path.
  */

@@ -4425,6 +4425,24 @@ BOOST_AUTO_TEST_CASE(ProviderArtifactCacheStopCancelsInFlightBuild)
 
   ProviderArtifactCache cache(ProviderArtifactCacheConfig{
     4 * 1024 * 1024, 2, std::chrono::milliseconds(5000)});
+  // Revoking the only waiter must retire its flight without stopping the
+  // cache. The next same-key acquire below must still become a creator.
+  bool revoked = false;
+  auto withdrawn = control;
+  withdrawn.cancelled = [&] { return revoked; };
+  BOOST_CHECK_EXCEPTION(
+    cache.acquireWithRunner(key, projection, withdrawn,
+      [&] (const NativeRequestControl& job) -> ProviderArtifactCache::BuildResult {
+        BOOST_REQUIRE(!job.cancelled());
+        revoked = true;
+        BOOST_REQUIRE(job.cancelled());
+        throw std::runtime_error("withdrawn during assembly");
+      }),
+    std::runtime_error, [] (const auto& error) {
+      return std::string(error.what()).find("withdrawn during assembly") != std::string::npos;
+    });
+  BOOST_CHECK(revoked);
+  BOOST_CHECK_EQUAL(cache.counters().activeLeases, 0U);
   std::mutex gateMutex;
   std::condition_variable gateCondition;
   bool builderStarted = false;

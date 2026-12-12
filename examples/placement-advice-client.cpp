@@ -83,7 +83,7 @@ post(const NativeJson& table, const std::string& key)
   request.set(http::field::content_type, "application/json");
   request.set(http::field::accept, "text/event-stream");
   request.body() = NativeJson{{"model", "deepseek-v4.1-flash"}, {"store", false},
-    {"stream", true}, {"max_output_tokens", 128},
+    {"stream", true}, {"max_output_tokens", 128}, {"reasoning", {{"effort", "none"}}},
     {"input", std::string(PROMPT) + "\n" + nativeCanonicalJson(table)}}.dump();
   request.prepare_payload();
   http::write(socket, request);

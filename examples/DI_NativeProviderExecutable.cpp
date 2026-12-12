@@ -2891,21 +2891,7 @@ main(int argc, char** argv)
                                                                 keyChain, providerCert);
                   logProviderPreparationProgress(projection, "CACHE_ACQUIRE_BEGIN",
                                                  "provider-artifact-cache");
-                  NativeRequestControl control;
-                  control.requestId = projection.requestId;
-                  control.attempt = projection.attempt;
-                  const auto nowWall = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count();
-                  const auto remaining = projection.deadlineMs > static_cast<std::uint64_t>(
-                      std::max<long long>(0, nowWall))
-                    ? projection.deadlineMs - static_cast<std::uint64_t>(
-                        std::max<long long>(0, nowWall))
-                    : 0;
-                  control.deadline = std::chrono::steady_clock::now() +
-                    std::chrono::milliseconds(remaining);
-                  control.cancelled = [&ctx] {
-                    return ctx.isStreamed() && ctx.streamCancelled();
-                  };
+                  const auto control = makeNativeAssemblyControl(ctx, projection);
                   const auto& role = projection.assemblyContract();
                   const auto key = nativeProviderArtifactKey(projection,
                     assemblyProviderIdentity, projection.canonicalArtifactName,

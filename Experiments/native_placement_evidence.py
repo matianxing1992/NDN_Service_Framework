@@ -772,6 +772,23 @@ def _cost_sample(log, turn, calibration_digest):
                 measured_ms=measured, predicted_ms=decision['score_ms'], features=features)
 
 
+def _training_reference(receipt, config, evidence, digest, source):
+    requester = config['requester']
+    settings = requester['request']
+    if (config['platform']['kind'] != 'minindn' or not settings['independent_requests'] or
+            settings.get('placement_advisor') != 'shadow' or
+            settings.get('placement_score_mode') != 'request-cost' or
+            settings['placement_calibration']['sha256'] != digest or
+            requester['catalog']['model']['content_digest'] != source):
+        raise ValueError('training profile mismatch')
+    first, second = receipt['modelReference']['rounds']
+    if (first['requestId'] == second['requestId'] or first['tokenIds'] != second['tokenIds']
+            or first['inputTokens'] != second['inputTokens']):
+        raise ValueError('incompatible training pair')
+    log = _EvidenceSnapshot((evidence / 'requester.log').read_text())
+    return log, first, second
+
+
 def cost_training_rows(pairs, calibration):
     """Extract new training deployments with exact native prices, before fitting."""
     digest = 'sha256:' + hashlib.sha256(calibration).hexdigest()
@@ -779,23 +796,93 @@ def cost_training_rows(pairs, calibration):
     boots, rows = set(), []
     for directory, transcript in pairs:
         receipt, evidence, config = _verified_cpu_pair(directory, transcript, boots)
-        requester = config['requester']
-        settings = requester['request']
-        if (config['platform']['kind'] != 'minindn' or not settings['independent_requests'] or
-                settings.get('placement_advisor') != 'shadow' or
-                settings.get('placement_score_mode') != 'request-cost' or
-                settings['placement_calibration']['sha256'] != digest or
-                requester['catalog']['model']['content_digest'] != source):
-            raise ValueError('training profile mismatch')
-        first, second = receipt['modelReference']['rounds']
-        if (first['requestId'] == second['requestId'] or first['tokenIds'] != second['tokenIds']
-                or first['inputTokens'] != second['inputTokens']):
-            raise ValueError('incompatible training pair')
-        log = _EvidenceSnapshot((evidence / 'requester.log').read_text())
+        log, first, second = _training_reference(receipt, config, evidence, digest, source)
         for turn in (first, second):
             row = _cost_sample(log, turn, digest)
             rows.append(dict(row, boot=receipt['bootId'], config=receipt['configurationSha256']))
     return rows
+
+
+def _fixed_cold_condition(directory, config):
+    """Compare the actual inputs and resource contracts, excluding ephemeral identities."""
+    requester = config['requester']
+    turn = requester['turns'][0]
+    root = (directory / 'inputs').resolve()
+    paths = [Path(turn[name]).resolve() for name in ('input_file', 'options_file')]
+    if any(path.parent != root or not 0 < path.stat().st_size <= 4194304 for path in paths):
+        raise ValueError('invalid training inputs')
+    options = json.loads(paths[1].read_bytes())
+    options.pop('generationId', None)
+    providers = {}
+    for actor in config['actors']:
+        if actor['kind'] == 'provider':
+            params = actor['parameters']
+            if params['offer-backend'] != 'onnxruntime-cpu':
+                raise ValueError('rank training requires CPU providers')
+            limits = {k: v for k, v in params.items() if k.startswith('limit-') or k in (
+                'disk-media', 'nic-interface', 'offer-can-provision', 'admission-lease-ttl-ms')}
+            providers[actor['identity']] = (actor['node'], actor['resources'], limits)
+    return (config['platform']['kind'], config['platform']['topology_sha256'],
+            config['platform']['egress'], config['cpu_placement'], providers,
+            requester['request']['tokenizer_digest'], requester['catalog']['model']['content_digest'],
+            hashlib.sha256(paths[0].read_bytes()).hexdigest(), options)
+
+
+def _rank_sample(rows, turn, snapshot, measured, digest, fixed):
+    """Label only the exact cold placement repriced in a single shadow snapshot."""
+    mapping = turn['selectedRoles']
+    if not mapping or {key: item['provider'] for key, item in mapping.items()} != fixed:
+        raise ValueError('executed rank mapping differs from fixed deployment')
+    expected = {role: dict(backend='onnxruntime-cpu', provider=item['provider'],
+                           artifact=item['artifact'], begin=item['begin'], end=item['end'])
+                for role, item in mapping.items()}
+    matches = [row for row in rows if row['snapshot'] == snapshot and row['mapping'] == expected]
+    if not matches:
+        return None
+    match, = matches
+    features = match['features']
+    if (not match['candidate'] or len(features) != len(PLACEMENT_FEATURES) or features[-1] != 0 or
+            features[:3] != [turn['inputTokens'], len(turn['tokenIds']), len(expected)]):
+        raise ValueError('unmatched rank placement features')
+    return dict(fold='train', status='verified', calibration_digest=digest,
+                group=[snapshot, match['candidate'], len(expected)],
+                mapping={key: v['provider'] for key, v in expected.items()},
+                features=dict(zip(PLACEMENT_FEATURES, features)), predicted_ms=match['predicted_ms'],
+                measured_ms=measured, request_id=turn['requestId'], plan_digest=turn['planDigest'])
+
+
+def rank_training_rows(pairs, calibration):
+    """Pair cold controlled executions with decisions from the same reference ACK set."""
+    digest = 'sha256:' + hashlib.sha256(calibration).hexdigest()
+    source = json.loads(calibration)['source_digest']
+    boots, anchors, results = set(), {}, []
+    for anchor, reference, directory, transcript in pairs:
+        if (anchor, reference) not in anchors:
+            receipt, evidence, config = _verified_cpu_pair(anchor, reference, boots)
+            log, first, _ = _training_reference(receipt, config, evidence, digest, source)
+            snapshot = _cost_sample(log, first, digest)['group'][0]
+            alternatives = [json.loads(item['row']) for item in log.rows(
+                'NDNSF_DI_PLACEMENT_ALTERNATIVE ', first['requestId'])]
+            anchors[anchor, reference] = (_fixed_cold_condition(anchor, config), first, snapshot,
+                                          alternatives, receipt['bootId'])
+        condition, first, snapshot, alternatives, boot = anchors[anchor, reference]
+        receipt, evidence, config = _verified_cpu_pair(directory, transcript, boots)
+        turn, _ = receipt['modelReference']['rounds']
+        if (not config['requester']['request']['independent_requests'] or
+                _fixed_cold_condition(directory, config) != condition or
+                turn['tokenIds'] != first['tokenIds'] or not turn['tokenIds']):
+            raise ValueError('unmatched rank execution')
+        log = _EvidenceSnapshot((evidence / 'requester.log').read_text())
+        measured = _elapsed_ms(log, 'NDNSF_PHASE_TIMING ', turn['requestId'], 'phase',
+                               'selectionCommitted', 'finalResponseProcessingEnd')
+        fixed = config['requester'].get('fixed_placement', {}).get('role_providers')
+        row = _rank_sample(alternatives, turn, snapshot, measured, digest, fixed)
+        if row is not None:
+            results.append(dict(row, boot=receipt['bootId'], reference_boot=boot,
+                                config=receipt['configurationSha256']))
+    if not results:
+        raise ValueError('no matched rank executions')
+    return results
 
 
 def fit_placement_weights(data: bytes, mode: str, calibration: bytes) -> dict:
@@ -866,6 +953,8 @@ if __name__ == '__main__':
     source.add_argument('--fit', choices=['linear-rank', 'learned-cost'])
     parser.add_argument('--training', type=Path)
     parser.add_argument('--calibration', type=Path)
+    source.add_argument('--rank-pair', nargs=4, type=Path, action='append',
+                        metavar=('SHADOW_ROOT', 'SHADOW_LOG', 'FIXED_ROOT', 'FIXED_LOG'))
     source.add_argument('--training-pair', nargs=2, type=Path, action='append',
                         metavar=('DEPLOYMENT_ROOT', 'VERIFICATION_LOG'))
     source.add_argument('--pair', nargs=2, type=Path, action='append',
@@ -874,7 +963,11 @@ if __name__ == '__main__':
     parser.add_argument('--max-input', type=int)
     parser.add_argument('--max-context', type=int)
     args = parser.parse_args()
-    if args.training_pair:
+    if args.rank_pair:
+        if not args.calibration:
+            parser.error('--rank-pair requires --calibration')
+        result = rank_training_rows(args.rank_pair, args.calibration.read_bytes())
+    elif args.training_pair:
         if not args.calibration:
             parser.error('--training-pair requires --calibration')
         result = cost_training_rows(args.training_pair, args.calibration.read_bytes())

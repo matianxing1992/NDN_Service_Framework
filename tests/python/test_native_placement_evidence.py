@@ -62,6 +62,35 @@ class PlacementTrainingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'incomplete analytical'):
             sample()
 
+    def test_rank_uses_only_a_unique_exact_execution_in_the_reference_snapshot(self):
+        module = load_module()
+        role = dict(provider='/a', artifact='a', begin=0, end=12)
+        turn = dict(selectedRoles={'r': role}, inputTokens=16, tokenIds=[1, 2],
+                    requestId='r1', planDigest='sealed')
+        row = dict(mapping={'r': dict(role, backend='onnxruntime-cpu')}, snapshot='s1',
+                   candidate='c1', features=[16, 2, 1, 1, 2, 3, 4, 5, 0], predicted_ms=5)
+
+        def match(*alternatives):
+            return module._rank_sample(alternatives, turn, 's1', 6, 'cal', {'r': '/a'})
+
+        for fixed in (None, {}, {'r': '/b'}, {'r': '/a', 'extra': '/b'}):
+            with self.assertRaisesRegex(ValueError, 'differs from fixed'):
+                module._rank_sample([row], turn, 's1', 6, 'cal', fixed)
+
+        result = match(row)
+        self.assertEqual(result['group'], ['s1', 'c1', 1])
+        self.assertEqual(result['measured_ms'], 6)
+        self.assertIsNone(match(dict(row, snapshot='s2')))
+        for field, value in [('provider', '/b'), ('backend', 'cuda'), ('artifact', 'other'),
+                             ('begin', 1), ('end', 14)]:
+            other = dict(row['mapping']['r'], **{field: value})
+            self.assertIsNone(match(dict(row, mapping={'r': other})))
+        with self.assertRaises(ValueError):
+            match(row, row)
+        for features in ([], [17] + row['features'][1:], row['features'][:-1] + [1]):
+            with self.assertRaisesRegex(ValueError, 'unmatched rank'):
+                match(dict(row, features=features))
+
     def test_fit_uses_verified_training_pairs_only(self):
         module = load_module()
         calibration = b"calibration"
