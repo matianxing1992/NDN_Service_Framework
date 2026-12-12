@@ -446,6 +446,19 @@ MessageValidator::makeEncapsulatedValidator()
 namespace {
 
 #ifdef NDNSF_SVS_HAS_ISOLATED_TRANSPORT
+size_t
+getSvsValidationLaneCount()
+{
+  const char* value = std::getenv("NDNSF_SVS_VALIDATION_LANES");
+  if (!value)
+    return 1;
+  const std::string setting(value);
+  if (setting != "1" && setting != "2" && setting != "4") {
+    throw std::invalid_argument("NDNSF_SVS_VALIDATION_LANES must be 1, 2, or 4");
+  }
+  return static_cast<size_t>(setting[0] - '0');
+}
+
 class IsolatedSvsValidator final : public ndn::svs::BaseValidator
 {
 private:
@@ -525,14 +538,7 @@ public:
                        std::shared_ptr<MessageValidator> applicationValidator)
     : m_applicationValidator(std::move(applicationValidator))
   {
-    size_t count = 1;
-    if (const char* value = std::getenv("NDNSF_SVS_VALIDATION_LANES")) {
-      const std::string setting(value);
-      if (setting != "1" && setting != "2" && setting != "4") {
-        throw std::invalid_argument("NDNSF_SVS_VALIDATION_LANES must be 1, 2, or 4");
-      }
-      count = static_cast<size_t>(setting[0] - '0');
-    }
+    const size_t count = getSvsValidationLaneCount();
     for (size_t i = 0; i < count; ++i) {
       m_lanes.push_back(std::make_unique<Lane>(applicationFace, trustSchema));
     }
@@ -1169,7 +1175,13 @@ signDataEcdsaPreferred(ndn::KeyChain& keyChain,
 void
 configureSvsPubSubOptionsFromEnvironment(ndn::svs::SVSPubSubOptions& options)
 {
-  // Announce bounded mappings alongside the state vector. Publications are fetched by name.
+  // Authenticated mappings can include small publications. Named retrieval remains available.
+#if defined(NDNSF_SVS_HAS_PARALLEL_INLINE_VALIDATION) && defined(NDNSF_SVS_HAS_ISOLATED_TRANSPORT)
+  options.parallelInlineValidation =
+    options.syncProtocol.version == ndn::svs::SvsProtocolVersion::V3 &&
+    readSvsIsolationSetting("NDNSF_SVS_ISOLATED_TRANSPORT") &&
+    readSvsIsolationSetting("NDNSF_SVS_ISOLATED_VALIDATION") && getSvsValidationLaneCount() > 1;
+#endif
 #ifdef NDNSF_SVS_HAS_MAPPING_PIGGYBACK_OPTION
   options.useMappingPiggyback = true;
 #else

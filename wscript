@@ -1119,6 +1119,23 @@ int main() {
         conf.env.append_value(
             'DEFINES', ['NDNSF_SVS_HAS_MAPPING_PIGGYBACK_OPTION'])
 
+    parallel_validation_available = bool(conf.check(
+        features='cxx cxxprogram', use='NDN_SVS NDN_CXX', mandatory=False,
+        msg='Checking NDN-SVS parallel inline validation option',
+        fragment='''
+#include <ndn-svs/svspubsub.hpp>
+int main() {
+  ndn::svs::SVSPubSubOptions options;
+  options.parallelInlineValidation = true;
+  return 0;
+}
+'''))
+    conf.env.DEFINES = [
+        define for define in Utils.to_list(conf.env.DEFINES)
+        if define != 'NDNSF_SVS_HAS_PARALLEL_INLINE_VALIDATION']
+    if parallel_validation_available:
+        conf.env.append_value('DEFINES', ['NDNSF_SVS_HAS_PARALLEL_INLINE_VALIDATION'])
+
     publication_callback_available = bool(conf.check(
         features='cxx cxxprogram', use='NDN_SVS NDN_CXX', mandatory=False,
         msg='Checking NDN-SVS callback publication compile/link closure',

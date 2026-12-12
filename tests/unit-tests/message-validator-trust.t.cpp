@@ -1059,6 +1059,14 @@ BOOST_AUTO_TEST_CASE(IndependentSvsLanesKeepConfiguredTrustAndRejectBadSignature
 
   for (const auto* count : {"1", "2", "4"}) {
     ::setenv("NDNSF_SVS_VALIDATION_LANES", count, 1);
+#if defined(NDNSF_SVS_HAS_PARALLEL_INLINE_VALIDATION) && defined(NDNSF_SVS_HAS_ISOLATED_TRANSPORT)
+    ndn::svs::SVSPubSubOptions pubsub;
+    configureSvsPubSubOptionsFromEnvironment(pubsub);
+    BOOST_CHECK_EQUAL(pubsub.parallelInlineValidation, count[0] != '1');
+    pubsub.syncProtocol.version = ndn::svs::SvsProtocolVersion::V2;
+    configureSvsPubSubOptionsFromEnvironment(pubsub);
+    BOOST_CHECK(!pubsub.parallelInlineValidation);
+#endif
     ndn::svs::SecurityOptions options(fixture.keys);
     configureSvsValidation(options, fixture.face, schema.string(), application);
     std::mutex mutex;
