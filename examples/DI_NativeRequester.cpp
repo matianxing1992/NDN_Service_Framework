@@ -1697,7 +1697,8 @@ run(int argc, char** argv, bool& drainFailed)
     requestPlacementStrategyId = *placement;
   }
   if (placementScoreMode != "preparation-and-network" &&
-      placementScoreMode != "network-only" && placementScoreMode != "request-cost")
+      placementScoreMode != "network-only" && placementScoreMode != "request-cost" &&
+      placementScoreMode != "learned-cost" && placementScoreMode != "linear-rank")
     throw std::invalid_argument("request.placement_score_mode is unsupported");
   if (placementScoreMode != "preparation-and-network" &&
       requestPlacementStrategyId != "native-observation-aware-v4")

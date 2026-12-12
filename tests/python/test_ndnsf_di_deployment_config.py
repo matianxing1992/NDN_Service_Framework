@@ -2785,6 +2785,35 @@ def test_minindn_rejects_unsafe_link_before_launch(ops, minindn_deployment, chan
         parser.load_deployment(write_config(base, config))
 
 
+@pytest.mark.parametrize("mode", ["learned-cost", "linear-rank"])
+def test_linear_placement_weights_are_local_bounded_and_pinned(ops, minindn_deployment, mode):
+    parser, _ = ops
+    root, config = minindn_deployment
+    request = config["requester"].setdefault("request", {})
+    request.update(placement_strategy="native-observation-aware-v4", placement_score_mode=mode,
+                   require_resource_evidence=True)
+    for field in ("placement_calibration", "placement_weights"):
+        path = root / (field + ".json")
+        path.write_bytes(b"{}")
+        request[field] = dict(path=path.name, sha256="sha256:" + hashlib.sha256(b"{}").hexdigest())
+    weights = request["placement_weights"]
+    weights["shadow"] = True
+    loaded = parser.load_deployment(write_config(root, config))
+    assert loaded["requester"]["request"]["placement_weights"]["path"] == str(path)
+    for replacement in ({"shadow": 1}, {"sha256": "sha256:" + "0"*64}, {"extra": False}):
+        request["placement_weights"] = dict(weights, **replacement)
+        with pytest.raises(parser.DeploymentConfigError, match="placement_weights"):
+            parser.load_deployment(write_config(root, config))
+    request["placement_weights"] = weights
+    path.write_bytes(b"x"*65537)
+    weights["sha256"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(parser.DeploymentConfigError, match="placement_weights"):
+        parser.load_deployment(write_config(root, config))
+    request["placement_score_mode"] = "request-cost"
+    with pytest.raises(parser.DeploymentConfigError, match="unused weights"):
+        parser.load_deployment(write_config(root, config))
+
+
 def test_minindn_binds_each_link_direction_once(ops, minindn_deployment):
     parser, _ = ops
     base, config = minindn_deployment

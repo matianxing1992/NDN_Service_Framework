@@ -130,6 +130,15 @@ def freeze(args):
                                          for row in rows]
     elif args.swap:
         raise ValueError('Swap requires directional rates')
+    learned = args.score in ('learned-cost', 'linear-rank')
+    if (learned != bool(args.weights) or (learned and (args.fixed or not args.calibration))
+            or (args.apply_weights and not learned)):
+        raise ValueError('Linear modes require a calibration and a matching weight file')
+    if learned:
+        if not 0 < args.weights.stat().st_size <= 65536:
+            raise ValueError('Invalid placement weights size')
+        profile['placementWeights'] = artifact('weights.json', args.weights.read_bytes())
+        profile['placementShadow'] = not args.apply_weights
     if args.calibration:
         profile['placementCalibration'] = artifact('calibration.json', args.calibration.read_bytes())
     (root / 'profile.json').write_text(json.dumps(profile, indent=2) + '\n')
@@ -150,9 +159,12 @@ if __name__ == '__main__':
     parser.add_argument('--rates', type=int, nargs=2, metavar=('AB', 'AC'))
     parser.add_argument('--swap', action='store_true')
     parser.add_argument('--refresh', choices=['off', 'short-period', 'periodic'], default='off')
-    parser.add_argument('--score', choices=['network-only', 'preparation-and-network', 'request-cost'],
+    parser.add_argument('--score', choices=['network-only', 'preparation-and-network', 'request-cost',
+                                           'learned-cost', 'linear-rank'],
                         default='preparation-and-network')
     parser.add_argument('--calibration', type=Path)
+    parser.add_argument('--weights', type=Path)
+    parser.add_argument('--apply-weights', action='store_true')
     options = parser.parse_args()
     options.output = options.output.absolute()
     freeze(options)

@@ -589,10 +589,10 @@ def load_local_profile(path):
     if "placementScoreMode" in profile:
         score_mode = profile["placementScoreMode"]
         if not dynamic or score_mode not in ("preparation-and-network", "network-only",
-                                              "request-cost"):
+                                              "request-cost", "learned-cost", "linear-rank"):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLACEMENT_SCORE_MODE_INVALID")
         placement_options["placement_score_mode"] = score_mode
-        if score_mode == "request-cost":
+        if score_mode in ("request-cost", "learned-cost", "linear-rank"):
             row = profile.get("placementCalibration")
             if (not isinstance(row, dict) or kind != "minindn" or
                     profile.get("requireResourceEvidence") is not True):
@@ -602,6 +602,17 @@ def load_local_profile(path):
                 raise ValueError("DEPLOYMENT_LOCAL_PROFILE_CALIBRATION_SIZE")
             placement_options["placement_calibration"] = {
                 "path": str(source), "sha256": "sha256:" + row["sha256"]}
+    if profile.get("placementScoreMode") in ("learned-cost", "linear-rank"):
+        row = profile.get("placementWeights")
+        shadow = profile.get("placementShadow", True)
+        if (not isinstance(row, dict) or type(shadow) is not bool or
+                type(row.get("bytes")) is not int or not 0 < row["bytes"] <= 65536):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_WEIGHTS_INVALID")
+        source = verify_file(path.parent, row)
+        placement_options["placement_weights"] = {
+            "path": str(source), "sha256": "sha256:" + row["sha256"], "shadow": shadow}
+    elif "placementWeights" in profile or "placementShadow" in profile:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_WEIGHTS_UNUSED")
     provider_rows = profile.get("providers")
     if not isinstance(provider_rows, list) or not provider_rows:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID")
@@ -2029,7 +2040,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         if not use_conversation:
             request["independent_requests"] = True
         request.update(local_projection["placement_options"])
-        if (request.get("placement_score_mode") == "request-cost" and
+        if (request.get("placement_score_mode") in ("request-cost", "learned-cost", "linear-rank") and
                 catalog["splitter"]["kind"] == "QWEN"):
             catalog["request_transfer_profiles"] = qwen_transfer_profiles(
                 catalog, assets["canonicalGraph"], Path(turns[0]["input_file"]).read_bytes(),

@@ -961,11 +961,12 @@ def _translate_native(config, by_kind, resolve):
                 request["probe_refresh"] not in ("off", "periodic", "short-period")):
             _fail("requester.request.probe_refresh", "invalid MiniNDN refresh policy")
         mode = request.get("placement_score_mode", "preparation-and-network")
-        if (mode not in ("preparation-and-network", "network-only", "request-cost") or
+        learned = mode in ("learned-cost", "linear-rank")
+        if ((not learned and mode not in ("preparation-and-network", "network-only", "request-cost")) or
                 (mode != "preparation-and-network" and
                  request.get("placement_strategy") != "native-observation-aware-v4")):
             _fail("requester.request.placement_score_mode", "invalid V4 placement objective")
-        if mode == "request-cost":
+        if mode == "request-cost" or learned:
             field = "requester.request.placement_calibration"
             if (config["platform"]["kind"] != "minindn" or
                     request.get("require_resource_evidence") is not True):
@@ -979,6 +980,18 @@ def _translate_native(config, by_kind, resolve):
                 _fail(field, "invalid calibration size or digest")
         elif "placement_calibration" in request:
             _fail("requester.request.placement_calibration", "unused calibration")
+        if learned:
+            field = "requester.request.placement_weights"
+            keys = {"path", "sha256", "shadow"}
+            weights = _object(request.get("placement_weights"), field, keys, keys)
+            _boolean(weights["shadow"], field + ".shadow")
+            weights["path"] = resolve(weights["path"], field + ".path", exists=True)
+            path = Path(weights["path"])
+            if (not 0 < path.stat().st_size <= 65536 or
+                    "sha256:" + _digest_file(path) != weights["sha256"]):
+                _fail(field, "invalid model size or digest")
+        elif "placement_weights" in request:
+            _fail("requester.request.placement_weights", "unused weights")
         if "placement_strategy" in request:
             field = "requester.request.placement_strategy"
             strategy = _string(request["placement_strategy"], field)

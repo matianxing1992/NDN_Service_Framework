@@ -1278,6 +1278,8 @@ using V4Assignment = std::map<std::string, V4RoleChoice>;
 struct V4BeamState
 {
   V4Assignment assignments;
+  bool rankOnly = false;
+  double prediction = 0;
   std::set<std::string> usedProviders;
   std::set<std::pair<std::string, std::string>> usedDevices;
   std::map<std::string, ProviderResourceUsage> resourceUsageByProvider;
@@ -1299,6 +1301,7 @@ struct V4AssignmentEvaluation
   std::string reason;
   double controlPathMs = 0.0;
   double dataFlowCriticalPathMs = 0.0;
+  const NativeStepSlotSpec* unpricedSlot = nullptr;
   double prepareMs = 0.0;
   double prefillMs = 0.0;
   double decodeMs = 0.0;
@@ -1478,8 +1481,11 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
           if (slot.producerStepId.empty()) continue;
           const auto& source = owners.at(slot.producerStepId);
           std::optional<std::uint64_t> bytes;
-          if (source != step.unitId)
+          if (source != step.unitId) {
             bytes = stepBundleBytes(slot, sequence);
+            if (!bytes && !result.unpricedSlot)
+              result.unpricedSlot = &slot;
+          }
           const auto received = deliver(source, step.unitId, ready.at(slot.producerStepId), bytes);
           after = std::max(after, received);
         }
@@ -1712,6 +1718,74 @@ NativeChirpBandwidthEstimateV4 estimateNativeChirpBandwidthV4(
   return result;
 }
 
+NativePlacementWeights
+NativePlacementWeights::parse(const std::string& wire, const std::string& expectedDigest,
+                              const std::string& mode, const std::string& calibrationDigest,
+                              bool shadow)
+{
+  if (wire.empty() || wire.size() > 65536 || nativePlanningDigest(wire) != expectedDigest)
+    throw std::invalid_argument("placement weights size or digest mismatch");
+  const auto value = nativeParseJson(wire, 6);
+  static const std::vector<std::string> NAMES{
+    "input_tokens", "generated_tokens", "roles", "control_ms", "prepare_ms",
+    "prefill_ms", "decode_ms", "peer_rtt_ms", "missing_link"};
+  const auto validDigest = [](const std::string& digest) {
+    return digest.size() == 71 && digest.compare(0, 7, "sha256:") == 0 &&
+           digest.find_first_not_of("0123456789abcdef", 7) == std::string::npos;
+  };
+  if (value.size() != 8 || value.at("schema") != "ndnsf-di-placement-linear-v1" ||
+      (mode != "learned-cost" && mode != "linear-rank") || value.at("mode") != mode ||
+      !validDigest(calibrationDigest) || value.at("calibration_digest") != calibrationDigest ||
+      !validDigest(value.at("training_digest").get<std::string>()) ||
+      !value.at("features").is_array() || value.at("features").size() != NAMES.size())
+    throw std::invalid_argument("placement weights schema or provenance mismatch");
+  const auto number = [](const NativeJson& field) {
+    if (!field.is_number() || !std::isfinite(field.get<double>()))
+      throw std::invalid_argument("invalid linear placement parameter");
+    return field.get<double>();
+  };
+  NativePlacementWeights result;
+  result.digest = expectedDigest;
+  result.calibrationDigest = calibrationDigest;
+  result.mode = mode;
+  result.shadow = shadow;
+  result.intercept = number(value.at("intercept"));
+  result.minimumLogRatio = number(value.at("minimum_log_ratio"));
+  result.maximumLogRatio = number(value.at("maximum_log_ratio"));
+  if (result.minimumLogRatio > result.maximumLogRatio ||
+      std::exp(result.minimumLogRatio) == 0 || !std::isfinite(std::exp(result.maximumLogRatio)))
+    throw std::invalid_argument("invalid placement multiplier limits");
+  for (const auto& row : value.at("features")) {
+    if (row.size() != 6 || row.at("name") != NAMES[result.features.size()])
+      throw std::invalid_argument("unexpected placement feature");
+    Feature feature{number(row.at("mean")), number(row.at("scale")), number(row.at("min")),
+                    number(row.at("max")), number(row.at("weight"))};
+    if (feature.scale <= 0 || feature.minimum > feature.maximum)
+      throw std::invalid_argument("invalid placement feature domain");
+    result.features.push_back(feature);
+  }
+  return result;
+}
+
+std::optional<double>
+predictPlacementValue(const NativePlacementWeights& weights, const std::vector<double>& input)
+{
+  if (input.size() != weights.features.size())
+    return std::nullopt;
+  double score = weights.intercept;
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    const auto& feature = weights.features[i];
+    if (!std::isfinite(input[i]) || input[i] < feature.minimum || input[i] > feature.maximum)
+      return std::nullopt;
+    score += feature.coefficient * ((input[i] - feature.mean) / feature.scale);
+  }
+  if (!std::isfinite(score))
+    return std::nullopt;
+  if (weights.mode == "learned-cost")
+    return std::exp(std::clamp(score, weights.minimumLogRatio, weights.maximumLogRatio));
+  return score;
+}
+
 NativePlacementCalibration
 NativePlacementCalibration::parse(const NativeJson& value)
 {
@@ -1761,11 +1835,24 @@ NativePlacementCalibration::parse(const NativeJson& value)
 NativeObservationAwarePlacementV4::NativeObservationAwarePlacementV4(
   const std::size_t beamWidth, const std::size_t maxAssignmentStates,
   std::string scoreMode)
+  : NativeObservationAwarePlacementV4(beamWidth, maxAssignmentStates, std::move(scoreMode), {})
+{
+}
+
+NativeObservationAwarePlacementV4::NativeObservationAwarePlacementV4(
+  std::size_t beamWidth, std::size_t maxAssignmentStates, std::string scoreMode,
+  std::shared_ptr<const NativePlacementWeights> weights)
   : m_beamWidth(beamWidth)
   , m_maxAssignmentStates(maxAssignmentStates)
   , m_scoreMode(std::move(scoreMode))
+  , m_weights(std::move(weights))
 {
-  if (m_scoreMode != "network-only" && m_scoreMode != "preparation-and-network" &&
+  if (m_weights) {
+    if ((m_scoreMode != "linear-rank" && m_scoreMode != "learned-cost") ||
+        m_weights->mode != m_scoreMode || m_weights->features.size() != 9)
+      throw std::invalid_argument("V4 placement weights mismatch");
+  }
+  else if (m_scoreMode != "network-only" && m_scoreMode != "preparation-and-network" &&
       m_scoreMode != "request-cost")
     throw std::invalid_argument("V4 placement score mode is unsupported");
   if (m_beamWidth == 0 || m_beamWidth > 256 || m_maxAssignmentStates == 0 ||
@@ -1776,10 +1863,17 @@ NativeObservationAwarePlacementV4::NativeObservationAwarePlacementV4(
 NativeStrategyIdentity NativeObservationAwarePlacementV4::identity() const
 {
   NativeStrategyIdentity result{"native-observation-aware-v4", "1", {}, true};
-  result.configurationDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+  NativeJson configuration{
     {"policy_version", V4_POLICY_VERSION}, {"beam_width", m_beamWidth},
     {"peer_rtt_preference", "minimum-complete-maximum"},
-    {"max_assignment_states", m_maxAssignmentStates}, {"score_mode", m_scoreMode}}));
+    {"max_assignment_states", m_maxAssignmentStates}, {"score_mode", m_scoreMode}};
+  if (m_weights) {
+    configuration["weights"] = m_weights->digest;
+    configuration["features"] = "ndnsf-di-placement-linear-v1";
+    configuration["calibration"] = m_weights->calibrationDigest;
+    configuration["shadow"] = m_weights->shadow;
+  }
+  result.configurationDigest = nativePlanningDigest(nativeCanonicalJson(configuration));
   result.validate();
   return result;
 }
@@ -2004,7 +2098,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     roleByKey.emplace(key, &role);
   }
 
-  const bool requestCost = m_scoreMode == "request-cost";
+  const bool requestCost = m_weights || m_scoreMode == "request-cost";
   const auto evaluate = [&](const V4BeamState& state, bool complete) {
     V4AssignmentEvaluation result;
     const auto assigned = [&state] (const std::string& key) {
@@ -2310,6 +2404,23 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     return leftKey < rightKey;
   };
 
+  const auto* costInput = control ? control->costInput : nullptr;
+  const bool ranking = m_scoreMode == "linear-rank";
+  bool useModel = m_weights && costInput && costInput->prediction;
+  std::chrono::nanoseconds predictionTime{0};
+  const auto predict = [&](const V4AssignmentEvaluation& value, size_t count) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto score = predictPlacementValue(*m_weights, {
+      double(costInput->inputTokens), double(costInput->generatedTokens), double(count),
+      value.controlPathMs, value.prepareMs, value.prefillMs, value.decodeMs,
+      value.peerRttMaxMs.value_or(0), double(!value.missingGoodputEdges.empty() ||
+                                            !value.missingRttEdges.empty())});
+    predictionTime += std::chrono::steady_clock::now() - start;
+    if (!score)
+      useModel = false;
+    return score.value_or(0);
+  };
+
   bool truncated = false;
   const bool enumerateAll = requestCost && control && control->costInput &&
                             control->costInput->visit;
@@ -2379,15 +2490,40 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     }
     if (next.empty())
       return baseline("NO_COMPLETE_FEASIBLE_ASSIGNMENT", statesExamined, chirps);
-    if (!enumerateAll && (!requestCost || next.size() > m_beamWidth))
-      std::stable_sort(next.begin(), next.end(), betterPartial);
-    if (!enumerateAll && next.size() > m_beamWidth) {
+    const auto beforeRank = !ranking ? next.end() : std::stable_partition(next.begin(), next.end(),
+      [](const auto& state) { return !state.rankOnly; });
+    const auto baselineCount = static_cast<size_t>(beforeRank - next.begin());
+    if (!enumerateAll && (!requestCost || baselineCount > m_beamWidth))
+      std::stable_sort(next.begin(), beforeRank, betterPartial);
+    if (!enumerateAll && (baselineCount > m_beamWidth || beforeRank != next.end())) {
       truncated = true;
-      next.resize(m_beamWidth);
+      const auto retained = std::min(baselineCount, m_beamWidth);
+      auto extra = next.begin() + retained;
+      if (ranking && useModel) {
+        for (auto i = extra; i != next.end() && useModel; ++i) {
+          requireV4SearchActive(control);
+          i->rankOnly = true;
+          i->prediction = predict(evaluate(*i, false), i->assignments.size());
+        }
+        if (useModel) {
+          std::stable_sort(extra, next.end(), [](const auto& a, const auto& b) {
+            return a.prediction < b.prediction;
+          });
+          extra += std::min<std::ptrdiff_t>(4, next.end() - extra);
+        }
+      }
+      next.erase(extra, next.end());
     }
     beam = std::move(next);
   }
 
+  struct Finalist
+  {
+    double prediction;
+    const V4BeamState* state;
+    V4AssignmentEvaluation evaluation;
+  };
+  std::vector<Finalist> finalists;
   std::optional<V4BeamState> bestState;
   std::optional<V4AssignmentEvaluation> bestEvaluation;
   using DirectedEdge = std::pair<std::string, std::string>;
@@ -2409,6 +2545,24 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
       control->costInput->visit(assignment, current.scoreable ?
         std::optional<double>(current.scoreMs) : std::nullopt);
     }
+    if (current.scoreable && useModel) {
+      const auto value = predict(current, state.assignments.size());
+      const auto score = ranking ? current.scoreMs : current.scoreMs * value;
+      if (!std::isfinite(score))
+        useModel = false;
+      if (useModel) {
+        auto evaluation = current;
+        evaluation.scoreMs = score;
+        finalists.push_back({ranking ? value : score, &state, std::move(evaluation)});
+        std::stable_sort(finalists.begin(), finalists.end(), [](const auto& a, const auto& b) {
+          return a.prediction < b.prediction;
+        });
+        if (finalists.size() > (ranking ? 4U : 1U))
+          finalists.pop_back();
+      }
+    }
+    if (state.rankOnly)
+      continue;
     if (mayProbe && requestCost) {
       const auto count = current.missingGoodputEdges.size() + current.missingRttEdges.size();
       if (count > 0 && count <= Bundle::LIMIT) {
@@ -2520,34 +2674,71 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     return baseline(reason, statesExamined, chirps);
   }
 
-  NativeRolePlacementProposalV3 result{
-    context, ackClosedDigest, policy, {}, {}, {}, std::nullopt, std::nullopt};
-  for (const auto& roleKey : orderedRoleKeys) {
-    requireV4SearchActive(control);
-    const auto& choice = bestState->assignments.at(roleKey);
-    auto role = *roleByKey.at(roleKey);
-    role.selectedRole = roleKey;
-    role.backend = choice.backend;
-    role.deviceSet = choice.device == "cpu" ?
-      std::vector<std::string>{} : std::vector<std::string>{choice.device};
-    validateNativeAssembly(role);
-    result.roles.push_back(std::move(role));
-    result.providerByRole.emplace(roleKey, choice.provider);
-    const auto admitted = std::find_if(offers.begin(), offers.end(),
-      [&choice] (const auto& item) { return item.observation().provider == choice.provider; });
-    if (admitted == offers.end())
-      throw std::invalid_argument("V4 selected Provider disappeared during placement");
-    result.offerDigestByProvider.emplace(choice.provider,
-      admitted->observation().offerDigest);
+  const auto materialize = [&](const V4BeamState& state, const V4AssignmentEvaluation& evaluation,
+                               const std::string& mode) {
+    NativeRolePlacementProposalV3 result{
+      context, ackClosedDigest, policy, {}, {}, {}, std::nullopt, std::nullopt};
+    for (const auto& roleKey : orderedRoleKeys) {
+      requireV4SearchActive(control);
+      const auto& choice = state.assignments.at(roleKey);
+      auto role = *roleByKey.at(roleKey);
+      role.selectedRole = roleKey;
+      role.backend = choice.backend;
+      role.deviceSet = choice.device == "cpu" ?
+        std::vector<std::string>{} : std::vector<std::string>{choice.device};
+      validateNativeAssembly(role);
+      result.roles.push_back(std::move(role));
+      result.providerByRole.emplace(roleKey, choice.provider);
+      const auto admitted = std::find_if(offers.begin(), offers.end(),
+        [&choice] (const auto& item) { return item.observation().provider == choice.provider; });
+      if (admitted == offers.end())
+        throw std::invalid_argument("V4 selected Provider disappeared during placement");
+      result.offerDigestByProvider.emplace(choice.provider,
+        admitted->observation().offerDigest);
+    }
+    result.placementDecisionV4 = makeV4Decision(
+      context.placementObservationSnapshotDigest,
+      evaluation.scoreable ? "SCORED" : "BASELINE_FALLBACK",
+      evaluation.scoreable ? "" : evaluation.reason, m_beamWidth,
+      m_maxAssignmentStates, statesExamined,
+      assignmentRows(state, roleOrder, keyByLogicalRole, &evaluation),
+      evaluation.scoreable ? &evaluation : nullptr, chirps, mode);
+    if (evaluation.peerRttMaxMs)
+      (*result.placementDecisionV4)["peer_rtt_max_ms"] = *evaluation.peerRttMaxMs;
+    if (!context.placementCandidateDigest.empty())
+      (*result.placementDecisionV4)["candidate_digest"] = context.placementCandidateDigest;
+    return result;
+  };
+  auto result = materialize(*bestState, *bestEvaluation, m_weights ? "request-cost" : m_scoreMode);
+  if (m_weights && costInput && costInput->prediction && bestEvaluation->scoreable) {
+    if (useModel) {
+      const V4BeamState* winner = &*bestState;
+      auto price = *bestEvaluation;
+      for (const auto& entry : finalists) {
+        if (!ranking || entry.evaluation.scoreMs < price.scoreMs) {
+          winner = entry.state;
+          price = entry.evaluation;
+        }
+      }
+      costInput->prediction->shadow = m_weights->shadow;
+      costInput->prediction->proposal = materialize(*winner, price, m_scoreMode);
+    }
+    logRuntimeEvidence("NDNSF_DI_PLACEMENT_PREDICTION requestId=" + context.requestId +
+      " mode=" + m_scoreMode + " weights=" + m_weights->digest +
+      " shadow=" + (m_weights->shadow ? "1" : "0") +
+      " status=" + (useModel ? "PREDICTED" : "OUT_OF_DOMAIN") +
+      " finalists=" + std::to_string(finalists.size()) +
+      " predictionNs=" + std::to_string(predictionTime.count()));
   }
-  result.placementDecisionV4 = makeV4Decision(
-    context.placementObservationSnapshotDigest,
-    bestEvaluation->scoreable ? "SCORED" : "BASELINE_FALLBACK",
-    bestEvaluation->scoreable ? "" : bestEvaluation->reason, m_beamWidth,
-    m_maxAssignmentStates, statesExamined,
-    assignmentRows(*bestState, roleOrder, keyByLogicalRole, &*bestEvaluation),
-    bestEvaluation->scoreable ? &*bestEvaluation : nullptr, chirps, m_scoreMode);
   if (requestCost) {
+    if (const auto* slot = bestEvaluation->unpricedSlot) {
+      auto dims = NativeJson::array();
+      for (const auto& dim : slot->shape)
+        std::visit([&](const auto& value) { dims.push_back(value); }, dim);
+      logRuntimeEvidence("NDNSF_DI_UNPRICED_SLOT requestId=" + context.requestId +
+        " metadata=" + nativeCanonicalJson(NativeJson{{"shape", dims}, {"dtype", slot->dtype},
+          {"name_bytes", slot->producerSlotId.size()}}).substr(0, 256));
+    }
     logRuntimeEvidence("NDNSF_DI_REQUEST_COST requestId=" + context.requestId +
       " attempt=" + std::to_string(context.attempt) +
       " candidate=" + context.placementCandidateDigest +
@@ -2560,10 +2751,6 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
       " tokens=" + std::to_string(control && control->costInput ?
         control->costInput->generatedTokens : 0));
   }
-  if (bestEvaluation->peerRttMaxMs)
-    (*result.placementDecisionV4)["peer_rtt_max_ms"] = *bestEvaluation->peerRttMaxMs;
-  if (!context.placementCandidateDigest.empty())
-    (*result.placementDecisionV4)["candidate_digest"] = context.placementCandidateDigest;
   requireV4SearchActive(control);
   return result;
   }

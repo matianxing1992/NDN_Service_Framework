@@ -38,8 +38,40 @@ struct NativePlacementCalibration
   static NativePlacementCalibration parse(const NativeJson& value);
 };
 
+/** Immutable, local linear predictor. The feature order is part of the schema. */
+struct NativePlacementWeights
+{
+  struct Feature
+  {
+    double mean;
+    double scale;
+    double minimum;
+    double maximum;
+    double coefficient;
+  };
+
+  std::string mode;
+  std::string digest;
+  std::string calibrationDigest;
+  std::vector<Feature> features;
+  double intercept = 0;
+  double minimumLogRatio = 0;
+  double maximumLogRatio = 0;
+  bool shadow = true;
+
+  static NativePlacementWeights
+  parse(const std::string& wire, const std::string& expectedDigest, const std::string& mode,
+        const std::string& calibrationDigest, bool shadow);
+};
+
+std::optional<double>
+predictPlacementValue(const NativePlacementWeights& weights, const std::vector<double>& input);
+
+struct NativePlacementPrediction;
+
 struct NativePlacementCostInput
 {
+  NativePlacementPrediction* prediction = nullptr;
   const NativePlacementCalibration* calibration = nullptr;
   const NativeExecutionPlan* plan = nullptr;
   std::string sourceDigest;
@@ -112,6 +144,13 @@ struct NativeRolePlacementProposalV3
   std::optional<NativePlacementProbeIntentV1> placementProbeIntent;
 };
 
+/** Optional model choice. The analytical proposal remains independently available. */
+struct NativePlacementPrediction
+{
+  std::optional<NativeRolePlacementProposalV3> proposal;
+  bool shadow = true;
+};
+
 struct NativeChirpBandwidthEstimateV4
 {
   std::string status = "UNKNOWN";
@@ -137,6 +176,8 @@ public:
   explicit NativeObservationAwarePlacementV4(
     std::size_t beamWidth = 32, std::size_t maxAssignmentStates = 4096,
     std::string scoreMode = "preparation-and-network");
+  NativeObservationAwarePlacementV4(std::size_t beamWidth, std::size_t maxAssignmentStates,
+    std::string scoreMode, std::shared_ptr<const NativePlacementWeights> weights);
 
   NativeStrategyIdentity identity() const override;
   NativeRolePlacementProposalV3 proposeRoles(
@@ -159,6 +200,7 @@ private:
   std::size_t m_beamWidth;
   std::size_t m_maxAssignmentStates;
   std::string m_scoreMode;
+  std::shared_ptr<const NativePlacementWeights> m_weights;
 };
 
 /** Policy-neutral validation: feasible custom assignments need not equal the default ranking. */

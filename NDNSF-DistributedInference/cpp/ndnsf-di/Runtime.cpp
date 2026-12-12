@@ -1223,7 +1223,8 @@ NativeJson requestRuntimeConfiguration(const FrozenConfig& frozen,
     {"no_progress_ms", request.value("no_progress_ms", 5000)},
     {"max_segments", request.value("max_segments", 4096)},
   };
-  if (request.value("placement_score_mode", std::string{}) == "request-cost") {
+  const auto mode = request.value("placement_score_mode", std::string{});
+  if (mode == "request-cost" || mode == "learned-cost" || mode == "linear-rank") {
     const auto& file = request.at("placement_calibration");
     const auto wire = readOperatorFile(file.at("path").get<std::string>(), 1024 * 1024);
     if (file.size() != 2 || nativePlanningDigest(wire) != file.at("sha256") ||
@@ -3361,10 +3362,29 @@ std::shared_ptr<Runtime> Runtime::open(RuntimeConfig config)
   state->placementRegistry = std::make_shared<NativePlacementStrategyRegistry>();
   state->placementRegistry->registerStrategy(
     "native-pre-split-first", std::make_shared<NativePreSplitFirstPlacement>());
+  const auto request = nativeParseJson(primary.canonicalJson).at("request");
+  const auto mode = request.value("placement_score_mode", std::string("preparation-and-network"));
+  std::shared_ptr<const NativePlacementWeights> weights;
+  if (mode == "learned-cost" || mode == "linear-rank") {
+    const auto start = std::chrono::steady_clock::now();
+    const auto& file = request.at("placement_weights");
+    if (file.size() != 3 || !file.at("shadow").is_boolean() ||
+        !request.value("require_resource_evidence", false) ||
+        request.value("placement_strategy", "") != "native-observation-aware-v4")
+      throw std::invalid_argument("invalid placement model configuration");
+    weights = std::make_shared<const NativePlacementWeights>(NativePlacementWeights::parse(
+      readOperatorFile(file.at("path").get<std::string>(), 65536), file.at("sha256"), mode,
+      request.at("placement_calibration").at("sha256"), file.at("shadow").get<bool>()));
+    logRuntimeEvidence("NDNSF_DI_PLACEMENT_WEIGHTS mode=" + mode + " digest=" + weights->digest +
+      " loadUs=" + std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count()));
+  }
+  else if (request.contains("placement_weights")) {
+    throw std::invalid_argument("unused placement weights");
+  }
   state->placementRegistry->registerStrategy(
     "native-observation-aware-v4", std::make_shared<NativeObservationAwarePlacementV4>(
-      32, 4096, nativeParseJson(primary.canonicalJson).at("request").value(
-        "placement_score_mode", std::string("preparation-and-network"))));
+      32, 4096, mode, std::move(weights)));
   if (config.fixedPlacementStrategy) {
     const auto strategyIdentity = config.fixedPlacementStrategy->identity();
     strategyIdentity.validate();

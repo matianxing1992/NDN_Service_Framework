@@ -2124,6 +2124,10 @@ NativePlannedRequest planNativeRequestImpl(
     bool policyBudgetFallback;
   };
   std::optional<ValidatedPlacement> best;
+  std::optional<ValidatedPlacement> modelBest;
+  bool incompleteModel = false;
+  bool shadowModel = true;
+  NativeJson modelScores = NativeJson::array();
   std::optional<std::size_t> firstFeasible;
   std::size_t evaluatedCandidates = 0;
   NativeJson scoredCandidates = NativeJson::array();
@@ -2231,6 +2235,8 @@ NativePlannedRequest planNativeRequestImpl(
       }
     }
     NativeRolePlacementProposalV3 proposal;
+    NativePlacementPrediction prediction;
+    costInput.prediction = &prediction;
     auto expectedPlacementIdentity = ports.placementIdentity;
     const auto placementStart = std::chrono::steady_clock::now();
     const PlanPhaseTiming placementTiming{placementStart, threadCpuTimeNs()};
@@ -2287,20 +2293,30 @@ NativePlannedRequest planNativeRequestImpl(
     // interpreting that proposal as a request-snapshot violation.
     if (policyBudgetFallback) control.requireActive();
     else extensionControl.requireActive();
-    if (!sameStrategyIdentity(proposal.strategy, expectedPlacementIdentity))
-      throw std::invalid_argument("native placement returned a foreign strategy identity");
-    if (!sameOfferBindingContext(proposal.context, context))
-      throw std::invalid_argument("native placement modified the admitted request snapshot");
-    // A legacy strategy need not carry the optional encoding hint. Reattach
-    // our pin only after its actual current context has passed equality.
-    proposal.context.preparedPlanningTemplate = context.preparedPlanningTemplate;
-    try {
-      if (proposal.ackClosedDigest != closure.digest)
+    const auto checkIdentity = [&](NativeRolePlacementProposalV3& choice) {
+      if (!sameStrategyIdentity(choice.strategy, expectedPlacementIdentity))
+        throw std::invalid_argument("native placement returned a foreign strategy identity");
+      if (!sameOfferBindingContext(choice.context, context))
+        throw std::invalid_argument("native placement modified the admitted request snapshot");
+      // A legacy strategy need not carry the optional encoding hint. Reattach
+      // our pin only after its actual current context has passed equality.
+      choice.context.preparedPlanningTemplate = context.preparedPlanningTemplate;
+    };
+    checkIdentity(proposal);
+    if (prediction.proposal)
+      checkIdentity(*prediction.proposal);
+    const auto validateChoice = [&](const NativeRolePlacementProposalV3& choice) {
+      if (choice.ackClosedDigest != closure.digest)
         throw std::invalid_argument("native placement returned a different ACK closure");
       if (previousFixedCore)
-        validateNativeRolePlacementWithFixedCore(proposal, roles, *previousFixedCore, offers, epochMs());
+        validateNativeRolePlacementWithFixedCore(choice, roles, *previousFixedCore, offers, epochMs());
       else
-        validateNativeRolePlacement(proposal, roles, offers, epochMs());
+        validateNativeRolePlacement(choice, roles, offers, epochMs());
+    };
+    try {
+      validateChoice(proposal);
+      if (prediction.proposal)
+        validateChoice(*prediction.proposal);
     }
     catch (const std::invalid_argument& error) {
       if (!compareCandidates) throw;
@@ -2342,6 +2358,25 @@ NativePlannedRequest planNativeRequestImpl(
         {"candidate_digest", candidate.candidateDigest}, {"score_mode", scoreMode},
         {"score_ms", *cost.scoreMs}});
     }
+    if (prediction.proposal) {
+      auto& model = *prediction.proposal;
+      const auto& decision = model.placementDecisionV4.value();
+      const auto modelCost = nativeCandidateCostFromDecision(decision);
+      const auto mode = decision.at("score_mode").get<std::string>();
+      if (!cost.complete || !modelCost.complete || (mode != "learned-cost" &&
+          mode != "linear-rank") || (modelBest && modelBest->scoreMode != mode))
+        throw std::invalid_argument("invalid placement model comparison");
+      shadowModel = prediction.shadow;
+      modelScores.push_back(NativeJson{{"index", candidateIndex},
+        {"candidate_digest", candidate.candidateDigest}, {"score_mode", mode},
+        {"score_ms", *modelCost.scoreMs}});
+      if (!modelBest || preferCandidateCost(modelCost, modelBest->cost))
+        modelBest = ValidatedPlacement{candidateIndex, candidate, roles, std::move(model),
+          previousFixedCore, modelCost, mode, std::nullopt, policyBudgetFallback};
+    }
+    else if (cost.complete) {
+      incompleteModel = true;
+    }
     std::optional<double> peerRtt;
     if (proposal.placementDecisionV4) {
       const auto& decision = *proposal.placementDecisionV4;
@@ -2376,6 +2411,19 @@ NativePlannedRequest planNativeRequestImpl(
         std::make_shared<const NativeOfferBindingContext>(std::move(context));
     logPlanPhase(control.requestId, "execution_prepare", executionPrepareTiming);
     return deferred;
+  }
+  if (modelBest && best) {
+    const bool adopt = !shadowModel && !incompleteModel &&
+                       std::chrono::steady_clock::now() < strategyDeadline;
+    logRuntimeEvidence("NDNSF_DI_PLACEMENT_MODEL requestId=" + control.requestId +
+      " analytical=" + std::to_string(best->index) +
+      " predicted=" + std::to_string(modelBest->index) +
+      " status=" + (adopt ? "APPLIED" : incompleteModel ? "INCOMPLETE" :
+                    shadowModel ? "SHADOW" : "DEADLINE"));
+    if (adopt) {
+      best = std::move(modelBest);
+      scoredCandidates = std::move(modelScores);
+    }
   }
   if (compareCandidates) {
     logRuntimeEvidence("NDNSF_DI_PLAN_CANDIDATE_COMPARISON requestId=" +

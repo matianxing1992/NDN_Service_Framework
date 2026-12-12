@@ -713,14 +713,92 @@ def cpu_calibration(pairs, cpu, input_limit, context_limit):
                       for degree, series in sorted(timings.items())])
 
 
+PLACEMENT_FEATURES = ('input_tokens', 'generated_tokens', 'roles', 'control_ms', 'prepare_ms',
+                      'prefill_ms', 'decode_ms', 'peer_rtt_ms', 'missing_link')
+
+
+def fit_placement_weights(data: bytes, mode: str, calibration: bytes) -> dict:
+    """Fit ridge residuals or pairwise ranking on aligned training measurements only."""
+    import itertools
+    import statistics
+
+    rows = json.loads(data)
+    if mode not in ('learned-cost', 'linear-rank') or not isinstance(rows, list) or len(rows) < 2:
+        raise ValueError('insufficient placement training data')
+    cal = 'sha256:' + hashlib.sha256(calibration).hexdigest()
+    rank = mode == 'linear-rank'
+    samples = []
+    for row in rows:
+        if (row['fold'] != 'train' or row['status'] != 'verified' or
+                row['calibration_digest'] != cal or not row['group'] or not row['mapping']):
+            raise ValueError('unverified or mismatched placement training data')
+        features = [row['features'][key] for key in PLACEMENT_FEATURES]
+        times = [row['measured_ms'], row['predicted_ms']]
+        if (any(type(x) not in (int, float) or not math.isfinite(x) or x < 0
+                for x in features + times) or not min(times)):
+            raise ValueError('invalid training sample')
+        samples.append(features)
+
+    columns = list(zip(*samples))
+    mean = list(map(statistics.mean, columns))
+    scale = [statistics.pstdev(col) or 1.0 for col in columns]
+    normalized = [[(x - m) / s for x, m, s in zip(row, mean, scale)] for row in samples]
+    if rank:
+        # A group binds the same snapshot, layout, workload and prefix depth.
+        design, labels = [], []
+        for i, j in itertools.combinations(range(len(rows)), 2):
+            a, b = rows[i], rows[j]
+            if (a['group'] != b['group'] or a['mapping'] == b['mapping'] or
+                    a['measured_ms'] == b['measured_ms']):
+                continue
+            design.append([x - y for x, y in zip(normalized[i], normalized[j])])
+            labels.append(1.0 if a['measured_ms'] > b['measured_ms'] else -1.0)
+        if not design:
+            raise ValueError('no aligned placement ranking pairs')
+        intercept = low = high = 0.0
+    else:
+        design = normalized
+        residuals = [math.log(row['measured_ms'] / row['predicted_ms']) for row in rows]
+        intercept = statistics.mean(residuals)
+        low, high = min(residuals), max(residuals)
+        labels = [value - intercept for value in residuals]
+
+    # Full-batch deterministic ridge regression with lambda=1.
+    import numpy as np
+    matrix = np.asarray(design, dtype=float)
+    weights = np.linalg.solve(matrix.T @ matrix + np.eye(len(columns)), matrix.T @ labels)
+    if not np.isfinite(weights).all():
+        raise ValueError('non-finite placement weights')
+    return dict(schema='ndnsf-di-placement-linear-v1', mode=mode, calibration_digest=cal,
+                training_digest='sha256:' + hashlib.sha256(data).hexdigest(),
+                features=[dict(name=name, mean=m, scale=s, min=min(col), max=max(col),
+                               weight=float(weight))
+                          for name, m, s, col, weight in
+                          zip(PLACEMENT_FEATURES, mean, scale, columns, weights)],
+                intercept=intercept, minimum_log_ratio=low, maximum_log_ratio=high)
+
+
 if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser(description='Summarize verified CPU calibration pairs')
-    parser.add_argument('--pair', nargs=2, type=Path, action='append', required=True,
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--fit', choices=['linear-rank', 'learned-cost'])
+    parser.add_argument('--training', type=Path)
+    parser.add_argument('--calibration', type=Path)
+    source.add_argument('--pair', nargs=2, type=Path, action='append',
                         metavar=('DEPLOYMENT_ROOT', 'VERIFICATION_LOG'))
-    parser.add_argument('--cpu', required=True)
-    parser.add_argument('--max-input', type=int, required=True)
-    parser.add_argument('--max-context', type=int, required=True)
+    parser.add_argument('--cpu')
+    parser.add_argument('--max-input', type=int)
+    parser.add_argument('--max-context', type=int)
     args = parser.parse_args()
-    print(json.dumps(cpu_calibration(args.pair, args.cpu, args.max_input, args.max_context),
+    if args.fit:
+        if not args.training or not args.calibration:
+            parser.error('--fit requires --training and --calibration')
+        result = fit_placement_weights(args.training.read_bytes(), args.fit,
+                                       args.calibration.read_bytes())
+    else:
+        if not args.cpu or not args.max_input or not args.max_context:
+            parser.error('--pair requires --cpu, --max-input and --max-context')
+        result = cpu_calibration(args.pair, args.cpu, args.max_input, args.max_context)
+    print(json.dumps(result,
                      allow_nan=False, sort_keys=True, separators=(',', ':')))

@@ -30,6 +30,7 @@
 #include <boost/property_tree/exceptions.hpp>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <fstream>
 #include <cstdlib>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeAuthenticatedGrantClient.hpp"
@@ -7181,6 +7182,57 @@ BOOST_AUTO_TEST_CASE(RefreshBudgetSerializesAndBoundsWarmedTrains)
   BOOST_CHECK(budget.admit(true, start + 2min, start + 121s));
 }
 
+static NativeJson
+placementWeightsFixture(const std::string& mode)
+{
+  NativeJson features = NativeJson::array();
+  for (const std::string name : {"input_tokens", "generated_tokens", "roles", "control_ms",
+       "prepare_ms", "prefill_ms", "decode_ms", "peer_rtt_ms", "missing_link"}) {
+    features.push_back({{"name", name}, {"mean", 0.0}, {"scale", 2.0}, {"min", 0.0},
+                        {"max", 100000.0}, {"weight", name == "peer_rtt_ms" ? 0.4 : 0.0}});
+  }
+  return {{"schema", "ndnsf-di-placement-linear-v1"}, {"mode", mode},
+          {"training_digest", nativePlanningDigest("train")},
+          {"calibration_digest", nativePlanningDigest("calibration")},
+          {"features", features}, {"intercept", 0.0}, {"minimum_log_ratio", -2.0},
+          {"maximum_log_ratio", 2.0}};
+}
+
+BOOST_AUTO_TEST_CASE(RequestCostLinearWeightsAreBoundedAndAuthenticated)
+{
+  auto data = placementWeightsFixture("learned-cost");
+  const auto parse = [&](const NativeJson& value) {
+    const auto wire = nativeCanonicalJson(value);
+    return NativePlacementWeights::parse(wire, nativePlanningDigest(wire), "learned-cost",
+                                         nativePlanningDigest("calibration"), true);
+  };
+  const auto weights = parse(data);
+  std::vector<double> input(9, 0);
+  input[7] = 2;
+  BOOST_CHECK_CLOSE(predictPlacementValue(weights, input).value(), std::exp(0.4), 0.0001);
+  input[7] = 100;
+  BOOST_CHECK_CLOSE(predictPlacementValue(weights, input).value(), std::exp(2.0), 0.0001);
+  input[7] = 100001;
+  BOOST_CHECK(!predictPlacementValue(weights, input));
+  input[7] = std::numeric_limits<double>::infinity();
+  BOOST_CHECK(!predictPlacementValue(weights, input));
+  BOOST_CHECK(!predictPlacementValue(weights, {}));
+  for (const auto& wire : {nativeCanonicalJson(data) + " ", std::string(65537, 'x')}) {
+    const auto hash = wire.size() > 65536 ? nativePlanningDigest(wire) : weights.digest;
+    BOOST_CHECK_THROW(NativePlacementWeights::parse(wire, hash, "learned-cost",
+                      weights.calibrationDigest, true), std::invalid_argument);
+  }
+  for (const auto& key : {"schema", "mode", "calibration_digest", "training_digest"}) {
+    auto changed = data;
+    changed[key] = "mismatch";
+    BOOST_CHECK_THROW(parse(changed), std::invalid_argument);
+  }
+  data["features"][0]["scale"] = 0;
+  BOOST_CHECK_THROW(parse(data), std::invalid_argument);
+  data["features"].erase(0);
+  BOOST_CHECK_THROW(parse(data), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(RequestCostReservesCompleteProbeBundles)
 {
   using Bundle = ndnsf::di::detail::PlacementProbeBundle;
@@ -7413,6 +7465,49 @@ BOOST_AUTO_TEST_CASE(RequestCostEnumeratesTheSixLayerDomainAndPricesFeedback)
   shape[1] = std::string("total_sequence_length");
   BOOST_CHECK(joined(3).placementDecisionV4->at("score_ms").is_null());
   input.split.executionPlan.steps.clear();
+  input.roles = originalRoles;
+  cost.generatedTokens = 3;
+  cost.visit = {};
+  select(domain(3, 1000000));
+  const auto analytical = joined(3);
+  for (const std::string mode : {"learned-cost", "linear-rank"}) {
+    const auto wire = nativeCanonicalJson(placementWeightsFixture(mode));
+    const auto weights = std::make_shared<NativePlacementWeights>(NativePlacementWeights::parse(
+      wire, nativePlanningDigest(wire), mode, nativePlanningDigest("calibration"), false));
+    NativeObservationAwarePlacementV4 experiment(32, 64, mode, weights);
+    BOOST_CHECK_NE(experiment.identity().configurationDigest, strategy.identity().configurationDigest);
+    NativePlacementPrediction prediction;
+    cost.prediction = &prediction;
+    const auto baseline = experiment.proposeRoles(input.context, input.ackDigest, input.roles,
+                                                  input.offers, 200, control);
+    BOOST_CHECK(baseline.providerByRole == analytical.providerByRole);
+    BOOST_REQUIRE(prediction.proposal);
+    BOOST_CHECK(!prediction.shadow);
+    const auto& proposed = *prediction.proposal;
+    BOOST_CHECK_NO_THROW(validateNativeRolePlacement(proposed, input.roles, input.offers, 200));
+    BOOST_CHECK_EQUAL(proposed.placementDecisionV4->at("score_mode"), mode);
+    if (mode == "linear-rank") {
+      BOOST_CHECK(proposed.providerByRole == analytical.providerByRole);
+    }
+    else {
+      BOOST_CHECK(proposed.providerByRole != analytical.providerByRole);
+      BOOST_CHECK_EQUAL(proposed.providerByRole.at(first), pool[1]);
+    }
+    const auto oldDigest = experiment.identity().configurationDigest;
+    auto narrow = placementWeightsFixture(mode);
+    narrow["features"][0]["max"] = 0.0;
+    const auto restricted = nativeCanonicalJson(narrow);
+    auto outside = std::make_shared<NativePlacementWeights>(NativePlacementWeights::parse(
+      restricted, nativePlanningDigest(restricted), mode, weights->calibrationDigest, true));
+    NativeObservationAwarePlacementV4 fallback(32, 64, mode, outside);
+    BOOST_CHECK_NE(fallback.identity().configurationDigest, oldDigest);
+    prediction = {};
+    auto original = fallback.proposeRoles(input.context, input.ackDigest, input.roles,
+                                          input.offers, 200, control);
+    BOOST_CHECK(!prediction.proposal);
+    BOOST_CHECK(original.providerByRole == analytical.providerByRole);
+    cost.prediction = nullptr;
+  }
   cost.inputTokens = 12;
   const auto unknown = select(domain(3, 1024));
   BOOST_CHECK_EQUAL(unknown.placementDecisionV4->at("status"), "BASELINE_FALLBACK");

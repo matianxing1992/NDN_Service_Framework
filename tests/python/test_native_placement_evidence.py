@@ -6,7 +6,9 @@ behaviours a report depends on: request identity is taken from the receipt
 markers in log order, and a report without exactly one identifiable request is
 a FAIL for both boundaries instead of a silently empty PASS.
 """
+import hashlib
 import importlib.util
+import math
 import json
 import pathlib
 import unittest
@@ -20,6 +22,31 @@ def load_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+class PlacementTrainingTest(unittest.TestCase):
+    def test_fit_uses_verified_training_pairs_only(self):
+        module = load_module()
+        calibration = b"calibration"
+        rows = [dict(fold="train", group="snapshot-layout-depth", mapping=key,
+                     calibration_digest="sha256:" + hashlib.sha256(calibration).hexdigest(),
+                     features=dict(dict.fromkeys(module.PLACEMENT_FEATURES, 1), peer_rtt_ms=delay),
+                     measured_ms=delay, predicted_ms=1, status="verified")
+                for key, delay in [("a", 1), ("b", 3)]]
+
+        def fit(mode):
+            return module.fit_placement_weights(json.dumps(rows).encode(), mode, calibration)
+
+        learned = fit("learned-cost")
+        self.assertAlmostEqual(learned["intercept"], math.log(3) / 2)
+        self.assertAlmostEqual(learned["features"][7]["weight"], math.log(3) / 3)
+        self.assertAlmostEqual(fit("linear-rank")["features"][7]["weight"], 0.4)
+        rows[0]["group"] = "other"
+        with self.assertRaisesRegex(ValueError, "no aligned"):
+            fit("linear-rank")
+        rows[0]["fold"] = "held-out"
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            fit("learned-cost")
 
 
 class CalibrationTimingTest(unittest.TestCase):
