@@ -20520,24 +20520,19 @@ namespace ndn_service_framework
         bool scheduleTimer = false;
         {
             std::lock_guard<std::mutex> lock(m_pendingCleanupDeadlineMutex);
-            const auto existing = m_pendingCleanupDeadlines.find(pendingKey);
-            if (existing == m_pendingCleanupDeadlines.end()) {
-                scheduleTimer = true;
-            }
-            else if (!authoritative ||
-                     m_authoritativePendingCleanupDeadlines.find(pendingKey) !=
-                         m_authoritativePendingCleanupDeadlines.end()) {
+            auto [entry, inserted] = m_pendingCleanupDeadlines.try_emplace(pendingKey);
+            scheduleTimer = inserted;
+            if (!inserted && (!authoritative ||
+                              m_authoritativePendingCleanupDeadlines.count(pendingKey) != 0)) {
                 // Duplicate Request traffic cannot extend the provisional
                 // horizon, and duplicate ACKs cannot extend the first
                 // Provider-authorized horizon.
                 return;
             }
-            const auto deadline = std::chrono::steady_clock::now() +
+            entry->second = std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(total.count());
-            const auto expiry = nowMilliseconds() +
+            m_pendingCleanupExpiryUnixMs[pendingKey] = nowMilliseconds() +
                 static_cast<uint64_t>(std::max<int64_t>(1, total.count()));
-            m_pendingCleanupDeadlines[pendingKey] = deadline;
-            m_pendingCleanupExpiryUnixMs[pendingKey] = expiry;
             if (authoritative) {
                 m_authoritativePendingCleanupDeadlines.insert(pendingKey);
             }
@@ -27033,11 +27028,14 @@ opaque_selection_committed:
         }
 
         auto& byName = m_publicationSeqMap[basePrefix];
-        const auto publicationIt = byName.find(subscription.name);
-        if (publicationIt != byName.end() && subscription.seqNo <= publicationIt->second) {
+        auto [publication, inserted] = byName.try_emplace(subscription.name, subscription.seqNo);
+        if (inserted) {
+            return true;
+        }
+        if (subscription.seqNo <= publication->second) {
             return false;
         }
-        byName[subscription.name] = subscription.seqNo;
+        publication->second = subscription.seqNo;
         return true;
     }
 

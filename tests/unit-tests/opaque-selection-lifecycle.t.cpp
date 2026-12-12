@@ -437,6 +437,12 @@ BOOST_AUTO_TEST_CASE(ServiceProviderSeamCommitsBeforeProjectionAndReplays)
       provider.pendingCleanupExpiryUnixMsForTest(
           requester, service, requestId),
       authoritativeExpiry);
+  provider.schedulePendingRequestCleanupForTest(
+      requester, service, requestId, ndn::time::seconds(10));
+  BOOST_CHECK_EQUAL(
+      provider.pendingCleanupExpiryUnixMsForTest(
+          requester, service, requestId),
+      authoritativeExpiry);
   ServiceSelectionMessage selection;
   selection.setProviderToken("provider-token");
   selection.setAssignmentPayload(bytes("opaque-work-order"));

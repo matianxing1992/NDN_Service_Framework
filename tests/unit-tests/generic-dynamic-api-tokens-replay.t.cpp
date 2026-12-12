@@ -217,6 +217,31 @@ BOOST_AUTO_TEST_CASE(CompactSelectionUsesProviderBoundTokenProof)
   BOOST_CHECK_EQUAL(providerHandlerCallCount, 1);
 }
 
+BOOST_AUTO_TEST_CASE(PublicationSequenceIsScopedToProducerSessionAndName)
+{
+  ndn::security::KeyChain keys("pib-memory:", "tpm-memory:");
+  ndn::DummyClientFace face(keys);
+  auto cert = makeRsaIdentity(keys, ndn::Name("/test/provider"));
+  auto authority = makeRsaIdentity(keys, ndn::Name("/test/authority"));
+  LocalServiceProvider provider(face, ndn::Name("/test/group"), cert, authority);
+  auto accept = [&] (const ndn::Name& producer, const ndn::Name& name, uint64_t seq) {
+    return provider.isFresh({name, {}, producer, seq, std::nullopt});
+  };
+
+  const ndn::Name a("/item/1");
+  const ndn::Name b("/item/32=1"); // Same value bytes, different component type.
+  BOOST_CHECK(accept("/alice/1", a, 9));
+  BOOST_CHECK(!accept("/alice/1", a, 9));
+  BOOST_CHECK(!accept("/alice/1", a, 8));
+  BOOST_CHECK(accept("/alice/1", b, 7));
+  BOOST_CHECK(accept("/alice/1", a, 10));
+  BOOST_CHECK(accept("/bob/1", a, 3));
+  BOOST_CHECK(accept("/alice/2", a, 1));
+  BOOST_CHECK(accept("/alice/2", b, 2));
+  BOOST_CHECK(!accept("/alice/1", a, 11));
+  BOOST_CHECK(!accept("/bob/1", a, 3));
+}
+
 BOOST_AUTO_TEST_CASE(ReplayedRuntimeMessagesOnlyTakeEffectOnce)
 {
   ndn::security::KeyChain keyChain("pib-memory:runtime-replay",
