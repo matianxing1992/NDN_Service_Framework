@@ -7409,8 +7409,7 @@ namespace ndn_service_framework
             publicationFinished(true, "");
         }
         else {
-            PublishMessage(requestName, requestNameWithoutPrefix, requestMessage,
-                           std::move(publicationFinished));
+            publishPreparedMessage(requestName, preparedRequest, std::move(publicationFinished));
         }
         NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=REQUEST_PUBLISH_RETURN timestamp_us="
                   << nowMicroseconds()
@@ -17649,9 +17648,6 @@ void ServiceUser::finishRequestAckOnEventLoop(
         ndn::Name serviceSelectionName =
             makeServiceSelectionNameV2(identity, providerName,
                                        serviceName, requestId);
-        ndn::Name serviceSelectionNameWithoutPrefix =
-            makeServiceSelectionNameWithoutPrefixV2(providerName,
-                                                    serviceName, requestId);
         const std::string selectionDigest = computeSelectionDigest(selectionMessage);
 
         if (pendingIt != m_pendingCalls.end() &&
@@ -17758,7 +17754,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
         pendingIt->second.preparedSelectionsByProvider.emplace(providerName.toUri(), selectionMessage);
         pendingIt->second.selectionPreparationContextsByProvider.emplace(providerName.toUri(),
             selectionRetryContext(requestId, providerName));
-        PublishMessage(serviceSelectionName, serviceSelectionNameWithoutPrefix, selectionMessage,
+        publishPreparedMessage(serviceSelectionName, preparedSelection,
             [this, providerName, serviceName, requestId, selectionDigest, serviceSelectionName, onPublished]
             (bool accepted, const std::string& error) {
                 auto pendingIt = m_pendingCalls.find(requestId);
@@ -18624,7 +18620,13 @@ void ServiceUser::finishRequestAckOnEventLoop(
                                            AbstractMessage& message,
                                             std::function<void(bool, const std::string&)> onPublished)
     {
-        const auto plaintextBlock = message.WireEncode();
+        postHybridMessage(messageName, message.WireEncode(), std::move(onPublished));
+    }
+
+    void
+    ServiceUser::postHybridMessage(const ndn::Name& messageName, const ndn::Block& plaintextBlock,
+                                   std::function<void(bool, const std::string&)> onPublished)
+    {
         auto plaintext = ndn::Buffer(plaintextBlock.begin(), plaintextBlock.end());
         std::string expectedSelectionContext;
         std::optional<ControllerVersion> expectedControllerVersion;
@@ -19355,16 +19357,24 @@ void ServiceUser::finishRequestAckOnEventLoop(
         return true;
     }
 
-    void ServiceUser::PublishMessage(const ndn::Name &messageName, const ndn::Name &messageNameWithoutPrefix,AbstractMessage &message,
-                                      std::function<void(bool, const std::string&)> onPublished)
+    void
+    ServiceUser::PublishMessage(const ndn::Name& messageName, const ndn::Name&,
+                                AbstractMessage& message,
+                                std::function<void(bool, const std::string&)> onPublished)
     {
-        // log message
+        // Preserve the no-publisher path without invoking the message encoder.
+        const auto wire = m_svsps || m_localPublicationHandler ? message.WireEncode() : ndn::Block{};
+        publishPreparedMessage(messageName, wire, std::move(onPublished));
+    }
+
+    void
+    ServiceUser::publishPreparedMessage(const ndn::Name& messageName, const ndn::Block& wire,
+                                        std::function<void(bool, const std::string&)> onPublished)
+    {
         NDN_LOG_DEBUG("PublishMessage: " << messageName.toUri());
         if (m_svsps == nullptr) {
             if (m_localPublicationHandler) {
-                const auto wireBlock = message.WireEncode();
-                const ndn::Buffer wire(wireBlock.data(), wireBlock.size());
-                m_localPublicationHandler(messageName, wire);
+                m_localPublicationHandler(messageName, ndn::Buffer(wire.data(), wire.size()));
                 if (onPublished) onPublished(true, "");
             }
             else if (onPublished) onPublished(false, "SVS publisher unavailable");
@@ -19372,8 +19382,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
             return;
         }
 
-        publishHybridMessage(messageName, messageNameWithoutPrefix, message, std::move(onPublished));
-        return;
+        postHybridMessage(messageName, wire, std::move(onPublished));
     }
 
     void ServiceUser::registerNDNSFMessages()

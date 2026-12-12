@@ -1683,6 +1683,14 @@ namespace ndn_service_framework{
             
 
         private:
+            void
+            publishPreparedMessage(const ndn::Name& messageName, const ndn::Block& wire,
+                                   std::function<void(bool, const std::string&)> onPublished);
+
+            void
+            postHybridMessage(const ndn::Name& messageName, const ndn::Block& plaintextBlock,
+                              std::function<void(bool, const std::string&)> onPublished);
+
             void PublishRequestV2(const std::vector<ndn::Name>& serviceProviderNames,
                                   const ndn::Name& serviceName,
                                   const ndn::Name& requestId,
