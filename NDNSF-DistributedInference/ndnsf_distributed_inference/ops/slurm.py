@@ -574,8 +574,11 @@ def up(config, source, root, timeout, debug=False, timing=False, repo_benchmark=
                     state['status'] = 'AWAITING_NODE_AUDIT'
                     _save(root, state)
                     closed = snapshot(state, timeout=min(30, _remaining(deadline)))
-                    if (config.get('operation') == 'prepare' and
-                            closed['status'] == 'PREPARED' and closed['actor_cleanup'] == 'ZERO'):
+                    prepared = config.get('operation') == 'prepare' and closed['status'] == 'PREPARED'
+                    measured = (config.get('operation') == 'repo-benchmark' and
+                                closed['status'] == 'COMPLETE' and
+                                closed.get('execution') == 'REPO_BENCHMARK_COMPLETE')
+                    if (prepared or measured) and closed['actor_cleanup'] == 'ZERO':
                         state.update(status='STOPPED', needs_closeout=False)
                         _save(root, state)
                         closed['operation_stage'] = 'STOPPED'

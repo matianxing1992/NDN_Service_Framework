@@ -1198,6 +1198,18 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
     config = (load_deployment(source) if repo_benchmark is not None else
               load_deployment(source, prepare_only=True) if prepare_only
               else load_deployment(source))
+    if repo_benchmark is not None and repo_benchmark.get('phase') != 'read':
+        # The allocation materializes and verifies a frozen source recipe on
+        # its own /tmp. The submitting host has a different filesystem.
+        generated = (config['platform']['kind'] == 'slurm-apptainer' and
+                     config.get('operation') == 'repo-benchmark' and
+                     'source_recipe' in config['repo_benchmark'])
+        if not generated:
+            input_path = Path(repo_benchmark.get('source', ''))
+            file_bytes = repo_benchmark.get('file_bytes', 500_000_000)
+            if (not input_path.is_absolute() or input_path.is_symlink() or
+                    not input_path.is_file() or input_path.stat().st_size != file_bytes):
+                raise ClusterError(f'Repo benchmark requires a regular {file_bytes}-byte input')
     if performance_only:
         requester = config.get('requester', {})
         if (config['platform']['kind'] != 'minindn' or not requester.get('fixed_placement') or
@@ -1599,12 +1611,7 @@ def run_cluster(action, path, timeout=1800, *, debug=False, timing=False, actor_
         if ('manifest-read-total-window' in repo_benchmark and
                 'manifest-read-pipeline' not in repo_benchmark):
             raise ClusterError('manifest-read-total-window requires manifest-read-pipeline')
-        if phase != 'read':
-            input_path = Path(repo_benchmark.get('source', ''))
-            if (not input_path.is_absolute() or input_path.is_symlink() or
-                    not input_path.is_file() or input_path.stat().st_size != file_bytes):
-                raise ClusterError(f'Repo benchmark requires a regular {file_bytes}-byte input')
-        elif 'source' in repo_benchmark:
+        if phase == 'read' and 'source' in repo_benchmark:
             raise ClusterError('independent Repo benchmark read uses a reference file')
         if phase == 'write-read':
             if 'reference' in repo_benchmark:

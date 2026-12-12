@@ -108,12 +108,16 @@ def test_repo_file_benchmark_delegates_to_owned_cluster(ops, monkeypatch, authen
     assert received[0][1]['timing']
 
 
-def test_repo_file_benchmark_rejects_small_input_before_launch(ops, tmp_path):
+@pytest.mark.parametrize('extra', [False, True])
+def test_repo_file_benchmark_rejects_small_input_before_launch(ops, minindn_deployment, extra):
+    tmp_path, config = minindn_deployment
     cluster = importlib.import_module('_spec217_ops.cluster')
+    if extra:
+        config['repo_benchmark'] = dict(source_recipe='shake256-v1')
     source = tmp_path / 'small.bin'
     source.write_bytes(b'bad')
     with pytest.raises(cluster.ClusterError, match='500000000-byte'):
-        cluster.run_cluster('benchmark-repo', tmp_path / 'absent.json',
+        cluster.run_cluster('benchmark-repo', write_config(tmp_path, config),
                             repo_benchmark=dict(source=str(source), sha256='a' * 64))
 
 
@@ -293,11 +297,71 @@ def test_repo_file_benchmark_reads_installed_manifest_before_launch(ops, tmp_pat
     def stop_before_mutation(unused):
         raise RuntimeError('manifest passed before mutation')
     monkeypatch.setattr(cluster, '_private_directory', stop_before_mutation)
+    source = tmp_path / 'input.bin'
+    with source.open('wb') as stream:
+        stream.truncate(500_000_000)
     reason = 'manifest passed before mutation' if matches else 'installed release manifest'
     with pytest.raises(RuntimeError, match=reason):
         cluster._up(tmp_path / 'deployment.json', tmp_path / 'state', 30,
-                    repo_benchmark=dict(source='/input.bin', sha256='a' * 64))
+                    repo_benchmark=dict(source=str(source), sha256='a' * 64))
     assert not (tmp_path / 'state').exists()
+
+
+@pytest.mark.parametrize('case', ['complete', 'missing-file', 'wrong-path', 'failed', 'unclean'])
+def test_slurm_benchmark_cli_defers_only_frozen_recipe_and_requires_closeout(
+        ops, monkeypatch, tmp_path, case):
+    _, cli = ops
+    slurm = importlib.import_module('_spec217_ops.slurm')
+    source = str(tmp_path / 'job-local.bin')
+    spec = dict(source=source, sha256='a' * 64, bytes=500_000_000, repetitions=1)
+    if case != 'missing-file':
+        spec['source_recipe'] = 'shake256-v1'
+    manifest = tmp_path / 'manifest'
+    manifest.write_text('{}')
+    config = dict(schema='ndnsf-di-deployment-v1', deployment_id='benchmark',
+                  platform=dict(kind='slurm-apptainer'), operation='repo-benchmark',
+                  storage=dict(state_root=str(tmp_path / 'state'),
+                               evidence_root=str(tmp_path / 'evidence')),
+                  release=dict(manifest=str(manifest)), repo_benchmark=spec)
+    path = write_config(tmp_path, config)
+    monkeypatch.setattr(slurm.cluster, 'load_deployment', lambda path: config)
+    submitted = []
+
+    class Scheduler:
+        def prepare_deployment(self, config, script, **kwargs):
+            return dict(job_id='12345')
+
+        def submit_deployment(self, config, reference, **kwargs):
+            submitted.append(reference)
+            return reference
+
+        def deployment_status(self, reference, **kwargs):
+            return dict(terminal=True, reference=reference)
+
+    def snapshot(state, **kwargs):
+        return dict(schema=slurm.SCHEMA, operation_stage=state['status'],
+                    status='FAILED' if case == 'failed' else 'COMPLETE',
+                    execution='REPO_BENCHMARK_COMPLETE', failure=None,
+                    actor_cleanup='UNVERIFIED' if case == 'unclean' else 'ZERO')
+
+    monkeypatch.setattr(slurm, 'SlurmApptainerAdapter', Scheduler)
+    monkeypatch.setattr(slurm, 'snapshot', snapshot)
+    args = ['cluster', 'benchmark-repo', '--config', str(path),
+            '--source', source + ('.other' if case == 'wrong-path' else ''),
+            '--expected-sha256', spec['sha256']]
+    if case in ('missing-file', 'wrong-path'):
+        with pytest.raises(SystemExit) as exc, contextlib.redirect_stderr(io.StringIO()) as err:
+            cli.main(args)
+        assert exc.value.code == 2 and not submitted
+        assert ('500000000-byte' if case == 'missing-file' else
+                'BENCHMARK_CLI_CONFIGURATION_MISMATCH') in err.getvalue()
+    else:
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cli.main(args) == (0 if case == 'complete' else 1)
+        assert len(submitted) == 1
+        status = slurm.cluster._read_state(tmp_path / 'state' / 'benchmark')
+        assert status['needs_closeout'] == (case != 'complete')
+    assert not Path(source).exists()
 
 
 def test_repo_file_benchmark_rejects_slurm_size_mismatch_before_launch(ops, tmp_path):
