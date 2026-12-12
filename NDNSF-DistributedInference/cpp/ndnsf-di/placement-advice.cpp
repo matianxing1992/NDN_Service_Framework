@@ -146,8 +146,14 @@ makeAdviceTable(const std::vector<const NativeRolePlacementProposalV3*>& choices
 }
 
 NativePlacementAdviceResult
-parseAdviceResponse(const NativeJson& table, const std::string& stream)
+parseAdviceResponse(const NativeJson& table, const std::string& stream,
+                    NativeJson* rejection)
 {
+  // Only local classifications and numeric usage may leave a rejected stream.
+  const auto stage = [&](const char* label) {
+    if (rejection) (*rejection)["stage"] = label;
+  };
+  stage("STREAM");
   validateAdviceTable(table);
   require(stream.size() <= 65536);
   std::istringstream input(stream);
@@ -178,6 +184,25 @@ parseAdviceResponse(const NativeJson& table, const std::string& stream)
       }
       const auto frame = nativeParseJson(data, 32);
       const auto type = frame.at("type").get<std::string>();
+      stage("EVENT");
+      if (type == "response.incomplete")
+        stage("INCOMPLETE");
+      if (type == "response.completed" || type == "response.incomplete") {
+        const auto& response = frame.at("response");
+        if (response.contains("usage") && response.at("usage").is_object()) {
+          const auto& usage = response.at("usage");
+          for (auto key : {"input_tokens", "output_tokens"}) {
+            if (usage.contains(key) && usage.at(key).is_number_unsigned())
+              result.usage[key] = usage.at(key);
+          }
+          if (usage.contains("input_tokens_details")) {
+            const auto& details = usage.at("input_tokens_details");
+            if (details.contains("cached_tokens") && details.at("cached_tokens").is_number_unsigned())
+              result.usage["cached_tokens"] = details.at("cached_tokens");
+          }
+        }
+        if (rejection) (*rejection)["usage"] = result.usage;
+      }
       require((event.empty() || event == type) && !result.choice &&
               type.compare(0, 9, "response.") == 0 && type != "response.failed" &&
               type != "response.incomplete" && type != "response.error" &&
@@ -186,37 +211,31 @@ parseAdviceResponse(const NativeJson& table, const std::string& stream)
       event.clear();
       if (type != "response.completed") continue;
       const auto& response = frame.at("response");
+      stage("MODEL");
+      require(response.at("model") == "deepseek-v4.1-flash");
+      stage("COMPLETION");
       require(response.at("status") == "completed" &&
-              response.at("model") == "deepseek-v4.1-flash" &&
               (!response.contains("error") || response.at("error").is_null()) &&
               response.at("output").is_array());
+      stage("MESSAGE");
       for (const auto& item : response.at("output")) {
         if (item.at("type") == "reasoning") continue;
         require(!result.choice && item.at("type") == "message" &&
                 item.at("role") == "assistant" && item.at("status") == "completed");
         const auto& content = item.at("content");
         require(content.is_array() && content.size() == 1 && content.at(0).at("type") == "output_text");
+        stage("ANSWER");
         const auto answer = nativeParseJson(content.at(0).at("text").get<std::string>(), 2);
         require(answer.is_object() && answer.size() == 1 && answer.at("choice").is_string());
         const auto id = answer.at("choice").get<std::string>();
+        stage("CHOICE");
         require(containsId(table, id));
         result.choice = id;
       }
       require(result.choice.has_value());
       result.status = "ACCEPTED";
       result.http = 200;
-      if (response.contains("usage") && response.at("usage").is_object()) {
-        const auto& usage = response.at("usage");
-        for (auto key : {"input_tokens", "output_tokens"}) {
-          if (usage.contains(key) && usage.at(key).is_number_unsigned())
-            result.usage[key] = usage.at(key);
-        }
-        if (usage.contains("input_tokens_details")) {
-          const auto& details = usage.at("input_tokens_details");
-          if (details.contains("cached_tokens") && details.at("cached_tokens").is_number_unsigned())
-            result.usage["cached_tokens"] = details.at("cached_tokens");
-        }
-      }
+      stage("TRAILER");
     }
     else {
       require(line.front() == ':');
@@ -276,11 +295,14 @@ exchange(const NativeJson& table, const ExtensionControl& control)
     auto* pos = static_cast<char*>(buffer);
     while (bytes != 0) {
       control.requireActive();
-      const auto left = duration_cast<milliseconds>(control.deadline - Clock::now()).count();
+      // Truncating the final fraction of a millisecond would classify an
+      // expired receive as malformed IPC. Recheck the deadline after poll.
+      const auto left = ceil<milliseconds>(control.deadline - Clock::now()).count();
       require(left > 0);
       pollfd watch{fd, static_cast<short>(writing ? POLLOUT : POLLIN), 0};
       const auto ready = poll(&watch, 1, static_cast<int>(std::min<long>(left, 10)));
       if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+      control.requireActive();
       require(ready == 1);
       const auto n = writing ? send(fd, pos, bytes, MSG_NOSIGNAL) : recv(fd, pos, bytes, 0);
       if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;

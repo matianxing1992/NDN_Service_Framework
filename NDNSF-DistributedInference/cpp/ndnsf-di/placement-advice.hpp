@@ -46,7 +46,8 @@ void
 validateAdviceTable(const NativeJson& table);
 
 NativePlacementAdviceResult
-parseAdviceResponse(const NativeJson& table, const std::string& stream);
+parseAdviceResponse(const NativeJson& table, const std::string& stream,
+                    NativeJson* rejection = nullptr);
 
 NativePlacementAdviceResult
 requestPlacementAdvice(const NativeJson& table, NativePlacementAdviceState& state,

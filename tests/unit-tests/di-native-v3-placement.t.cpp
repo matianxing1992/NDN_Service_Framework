@@ -7233,6 +7233,12 @@ BOOST_AUTO_TEST_CASE(AdviceConsumesOnlyOneCompletedAnonymousChoice)
   BOOST_REQUIRE(result.choice);
   BOOST_CHECK_EQUAL(*result.choice, "c12345679");
   BOOST_CHECK_EQUAL(result.usage.at("input_tokens"), 42U);
+  NativeJson rejection;
+  BOOST_CHECK_THROW(parseAdviceResponse(table, stream("untrusted", model), &rejection),
+                    std::invalid_argument);
+  BOOST_CHECK_EQUAL(rejection.at("stage"), "ANSWER");
+  BOOST_CHECK_EQUAL(rejection.at("usage").at("output_tokens"), 9U);
+  BOOST_CHECK(rejection.dump().find("untrusted") == std::string::npos);
   for (const auto& invalid : {valid + valid, valid.substr(0, valid.size()/2),
                               stream(answer, "wrong"), stream(R"({"choice":"c12345670"})", model),
                               stream(R"({"choice":"c12345678","choice":"c12345679"})", model),
@@ -7554,6 +7560,14 @@ BOOST_AUTO_TEST_CASE(RequestCostEnumeratesTheSixLayerDomainAndPricesFeedback)
   BOOST_CHECK_CLOSE(joined(3).placementDecisionV4->at("score_ms").get<double>(), 38.5, 0.0001);
   shape[1] = std::string("total_sequence_length");
   BOOST_CHECK(joined(3).placementDecisionV4->at("score_ms").is_null());
+  shape[1] = std::string("unk__3");
+  cost.elementsPerToken[{"right", "partial"}] = 16;
+  BOOST_CHECK(joined(3).placementDecisionV4->at("score_ms").is_null());
+  cost.elementsPerToken[{"left", "partial"}] = UINT64_MAX;
+  BOOST_CHECK(joined(3).placementDecisionV4->at("score_ms").is_null());
+  cost.elementsPerToken[{"left", "partial"}] = 16;
+  BOOST_CHECK_CLOSE(joined(3).placementDecisionV4->at("score_ms").get<double>(), 38.5, 0.0001);
+  cost.elementsPerToken.clear();
   input.split.executionPlan.steps.clear();
   input.roles = originalRoles;
   cost.generatedTokens = 3;

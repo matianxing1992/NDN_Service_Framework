@@ -98,13 +98,14 @@ post(const NativeJson& table, const std::string& key)
   if (parser.get()[http::field::content_type].find("text/event-stream") != 0)
     return reply("INVALID", code);
   http::read(socket, buffer, parser);
+  auto rejection = reply("INVALID", code);
   try {
-    const auto result = parseAdviceResponse(table, parser.get().body());
+    const auto result = parseAdviceResponse(table, parser.get().body(), &rejection);
     return {{"status", result.status}, {"http", code}, {"usage", result.usage},
             {"choice", result.choice.value()}};
   }
   catch (...) {
-    return reply("INVALID", code);
+    return rejection;
   }
 }
 
@@ -269,6 +270,7 @@ serve(const std::string& config, const std::string& key, int ledger, unsigned re
     timeval timeout{1, 500000};
     require(setsockopt(peer.value, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
     require(setsockopt(peer.value, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0);
+    bool replied = false;
     try {
       if (!authorized(peer.value, dir + "/requester")) continue;
       writeFrame(peer.value, "READY");
@@ -292,11 +294,16 @@ serve(const std::string& config, const std::string& key, int ledger, unsigned re
       else {
         result = ask(table, key, ledger, 'O', peer.value);
       }
-      std::cout << result.dump() << std::endl;
-      writeFrame(peer.value, result.dump());
+      const auto wire = result.dump();
+      std::cout << wire << std::endl;
+      replied = true;
+      writeFrame(peer.value, wire);
     }
     catch (...) {
-      std::cout << "REJECTED" << std::endl;
+      // A caller that timed out has already closed the socket. Its outcome
+      // above is the only event for this call.
+      if (!replied)
+        std::cout << "REJECTED" << std::endl;
     }
   }
 }

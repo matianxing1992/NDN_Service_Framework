@@ -2267,6 +2267,16 @@ NativePlannedRequest planNativeRequestImpl(
         if (placementControl.costInput) {
           const auto& plan = candidate.executionPlan;
           costInput.plan = &plan;
+          costInput.elementsPerToken.clear();
+          for (const auto& edge : plan.dependencies) {
+            const auto fact = candidate.estimatedCosts.find("elements_per_token/" +
+                                                           edge.dependencyId);
+            if (fact == candidate.estimatedCosts.end() || edge.producerSlotId.empty())
+              continue;
+            const auto elements = std::get_if<std::uint64_t>(&fact->second);
+            if (elements && *elements > 0)
+              costInput.elementsPerToken[{edge.producerStepId, edge.producerSlotId}] = *elements;
+          }
           costInput.outputRole = candidate.resultEgressRole;
           costInput.tokenConsumers.clear();
           if (plan.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 || plan.tensorDegree > 1) {

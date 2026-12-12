@@ -83,6 +83,8 @@ struct NativePlacementCostInput
   std::string tokenName;
   std::string outputRole;
   std::vector<std::string> tokenConsumers;
+  // Cardinality from the candidate, keyed by the exact producing port.
+  std::map<std::pair<std::string, std::string>, std::uint64_t> elementsPerToken;
   // The bounded exact oracle observes complete assignments, without replacing
   // the strategy or authorizing an assignment.
   std::function<void(const std::map<std::string, std::string>&,

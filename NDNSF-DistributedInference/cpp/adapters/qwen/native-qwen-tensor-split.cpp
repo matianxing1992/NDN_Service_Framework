@@ -3519,6 +3519,43 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
     {"stage_count", std::uint64_t(windows.size())},
     {"decoder_layers", std::uint64_t(shape.layers)},
   };
+  if (regionPort && !sourceMetadata.is_null()) {
+    // ONNX Reshape preserves cardinality. The output can have anonymous axes
+    // even when the input has a known number of elements per token. Carry only
+    // the estimate, keeping the original shape contract for execution.
+    const auto& producers = sourceMetadata.at("tensorProducers");
+    const auto& tensors = sourceMetadata.at("tensors");
+    for (const auto& edge : candidate.executionPlan.dependencies) {
+      if (edge.tensors.size() != 1 || !producers.contains(edge.tensors.front()))
+        continue;
+      const auto& name = edge.tensors.front();
+      const auto& node = sourceMetadata.at("nodes").at(producers.at(name).get<std::size_t>());
+      if (node.at("opType") != "Reshape" || node.at("inputs").size() != 2)
+        continue;
+      const auto& data = node.at("inputs").front().get_ref<const std::string&>();
+      if (!tensors.contains(data) || !tensors.contains(name))
+        continue;
+      const auto& src = tensors.at(data);
+      const auto& dst = tensors.at(name);
+      const auto& dims = src.at("shape");
+      if (src.at("dtype") != dst.at("dtype") || !dst.at("shape").is_array() ||
+          dst.at("shape").empty() || !dims.is_array() || dims.size() < 2 ||
+          (dims.at(0) != "batch_size" && dims.at(0) != "batch") ||
+          (dims.at(1) != "sequence_length" && dims.at(1) != "sequence"))
+        continue;
+      std::uint64_t elements = 1;
+      for (std::size_t i = 2; i < dims.size(); ++i) {
+        const auto& dim = dims.at(i);
+        if (!dim.is_number_unsigned() || dim == 0 || dim > INT64_MAX / elements) {
+          elements = 0;
+          break;
+        }
+        elements *= dim.get<std::uint64_t>();
+      }
+      if (elements > 0)
+        candidate.estimatedCosts["elements_per_token/" + edge.dependencyId] = elements;
+    }
+  }
   candidate.candidateDigest = candidate.computedDigest();
   return candidate;
 }

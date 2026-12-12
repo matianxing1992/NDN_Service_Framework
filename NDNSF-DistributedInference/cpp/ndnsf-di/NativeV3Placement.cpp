@@ -1324,7 +1324,8 @@ void makeUnscoreable(V4AssignmentEvaluation& evaluation, const std::string& reas
 }
 
 std::optional<std::uint64_t>
-stepBundleBytes(const NativeStepSlotSpec& slot, std::uint64_t sequence)
+stepBundleBytes(const NativeStepSlotSpec& slot, std::uint64_t sequence,
+                const NativePlacementCostInput& input)
 {
   try {
     std::vector<std::int64_t> shape;
@@ -1342,12 +1343,19 @@ stepBundleBytes(const NativeStepSlotSpec& slot, std::uint64_t sequence)
         else if ((variable == "sequence" || variable == "sequence_length") &&
                  sequence > 0 && sequence <= INT64_MAX)
           shape.push_back(static_cast<std::int64_t>(sequence));
-        else
-          return std::nullopt;
+        else {
+          const auto fact = input.elementsPerToken.find({slot.producerStepId, slot.producerSlotId});
+          if (fact == input.elementsPerToken.end() || !sequence || !fact->second ||
+              sequence > INT64_MAX / fact->second)
+            return std::nullopt;
+          // Only the payload uses cardinality. The bundle includes the true wire rank.
+          shape = {static_cast<std::int64_t>(sequence * fact->second)};
+          break;
+        }
       }
     }
     const auto bytes = tensorStorageByteSize(tensorElementTypeFromName(slot.dtype), shape);
-    return tensorBundleEncodedSize({{slot.producerSlotId.size(), shape.size(), bytes}});
+    return tensorBundleEncodedSize({{slot.producerSlotId.size(), slot.shape.size(), bytes}});
   }
   catch (const std::exception&) {
     return std::nullopt;
@@ -1482,7 +1490,7 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
           const auto& source = owners.at(slot.producerStepId);
           std::optional<std::uint64_t> bytes;
           if (source != step.unitId) {
-            bytes = stepBundleBytes(slot, sequence);
+            bytes = stepBundleBytes(slot, sequence, input);
             if (!bytes && !result.unpricedSlot)
               result.unpricedSlot = &slot;
           }
