@@ -1437,7 +1437,8 @@ BOOST_AUTO_TEST_CASE(FrameworkSvsPackingDefaultsRespectExplicitBounds)
   {
     std::map<std::string, std::optional<std::string>> values;
     Restore() {
-      for (const auto* name : {"NDNSF_SVS_MAX_APP_PARAMS_BYTES", "NDNSF_SVS_PERIODIC_SYNC_MS"}) {
+      for (const auto* name : {"NDNSF_SVS_MAX_APP_PARAMS_BYTES", "NDNSF_SVS_PERIODIC_SYNC_MS",
+                               "NDNSF_SVS_SUPPRESS_UNSOLICITED_DATA"}) {
         const auto* value = std::getenv(name);
         values[name] = value ? std::optional<std::string>(value) : std::nullopt;
         ::unsetenv(name);
@@ -1467,6 +1468,22 @@ BOOST_AUTO_TEST_CASE(FrameworkSvsPackingDefaultsRespectExplicitBounds)
   configureSvsPubSubOptionsFromEnvironment(options);
   BOOST_CHECK_EQUAL(options.maxApplicationParametersSize, 3072);
   BOOST_CHECK(*options.syncProtocol.periodicTimeout == ndn::time::milliseconds(250));
+  const auto* setting = "NDNSF_SVS_SUPPRESS_UNSOLICITED_DATA";
+#ifdef NDNSF_SVS_HAS_SUPPRESS_UNSOLICITED_DATA
+  BOOST_CHECK(!options.suppressUnsolicitedData);
+  ::setenv(setting, "1", 1);
+  configureSvsPubSubOptionsFromEnvironment(options);
+  BOOST_CHECK(options.suppressUnsolicitedData);
+  BOOST_CHECK(options.useMappingPiggyback);
+  ::setenv(setting, "0", 1);
+  configureSvsPubSubOptionsFromEnvironment(options);
+  BOOST_CHECK(!options.suppressUnsolicitedData);
+#else
+  ::setenv(setting, "1", 1);
+  BOOST_CHECK_THROW(configureSvsPubSubOptionsFromEnvironment(options), std::invalid_argument);
+#endif
+  ::setenv(setting, "yes", 1);
+  BOOST_CHECK_THROW(configureSvsPubSubOptionsFromEnvironment(options), std::invalid_argument);
 }
 
 BOOST_FIXTURE_TEST_CASE(CompactResponseRecipientMetadataRetainsOriginalWire, ProfileFixture)

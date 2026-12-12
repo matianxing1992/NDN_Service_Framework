@@ -1775,6 +1775,7 @@ def app_env(output_dir, session_base, args):
             "NDNSF_SVS_ISOLATED_TRANSPORT",
             "NDNSF_SVS_ISOLATED_VALIDATION",
             "NDNSF_SVS_VALIDATION_LANES",
+            "NDNSF_SVS_SUPPRESS_UNSOLICITED_DATA",
             "NDNSF_SVS_VALIDATION_TRACE",
             "NDNSF_SVS_ASYNC_SELECTION",
             "NDNSF_PROVIDER_ASYNC_SCOPED_UNWRAP",

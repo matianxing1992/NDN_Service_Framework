@@ -1101,40 +1101,25 @@ int main() {
     if capacity_error_available:
         conf.env.append_value('DEFINES', ['NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR'])
 
-    mapping_option_available = bool(conf.check(
-        features='cxx cxxprogram', use='NDN_SVS NDN_CXX', mandatory=False,
-        msg='Checking NDN-SVS mapping piggyback option',
-        fragment='''
+    for member, define in (
+            ('useMappingPiggyback', 'NDNSF_SVS_HAS_MAPPING_PIGGYBACK_OPTION'),
+            ('parallelInlineValidation', 'NDNSF_SVS_HAS_PARALLEL_INLINE_VALIDATION'),
+            ('suppressUnsolicitedData', 'NDNSF_SVS_HAS_SUPPRESS_UNSOLICITED_DATA')):
+        available = conf.check(
+            features='cxx cxxprogram', use='NDN_SVS NDN_CXX', mandatory=False,
+            msg='Checking NDN-SVS option ' + member,
+            fragment='''
 #include <ndn-svs/svspubsub.hpp>
 int main() {
   ndn::svs::SVSPubSubOptions options;
-  options.useMappingPiggyback = true;
+  options.%s = true;
   return 0;
 }
-'''))
-    conf.env.DEFINES = [
-        define for define in Utils.to_list(conf.env.DEFINES)
-        if define != 'NDNSF_SVS_HAS_MAPPING_PIGGYBACK_OPTION']
-    if mapping_option_available:
-        conf.env.append_value(
-            'DEFINES', ['NDNSF_SVS_HAS_MAPPING_PIGGYBACK_OPTION'])
-
-    parallel_validation_available = bool(conf.check(
-        features='cxx cxxprogram', use='NDN_SVS NDN_CXX', mandatory=False,
-        msg='Checking NDN-SVS parallel inline validation option',
-        fragment='''
-#include <ndn-svs/svspubsub.hpp>
-int main() {
-  ndn::svs::SVSPubSubOptions options;
-  options.parallelInlineValidation = true;
-  return 0;
-}
-'''))
-    conf.env.DEFINES = [
-        define for define in Utils.to_list(conf.env.DEFINES)
-        if define != 'NDNSF_SVS_HAS_PARALLEL_INLINE_VALIDATION']
-    if parallel_validation_available:
-        conf.env.append_value('DEFINES', ['NDNSF_SVS_HAS_PARALLEL_INLINE_VALIDATION'])
+''' % member)
+        conf.env.DEFINES = [
+            item for item in Utils.to_list(conf.env.DEFINES) if item != define]
+        if available:
+            conf.env.append_value('DEFINES', [define])
 
     publication_callback_available = bool(conf.check(
         features='cxx cxxprogram', use='NDN_SVS NDN_CXX', mandatory=False,

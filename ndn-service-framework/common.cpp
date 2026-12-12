@@ -97,7 +97,7 @@ private:
 };
 
 bool
-readSvsIsolationSetting(const char* name)
+readSvsFlag(const char* name)
 {
   const char* setting = std::getenv(name);
   if (setting == nullptr || setting[0] == '\0' || std::strcmp(setting, "0") == 0) {
@@ -238,7 +238,7 @@ makeSvsTransportPubSub(const ndn::Name& group, const ndn::Name& node, ndn::Face&
                        const ndn::svs::SVSPubSubOptions& options,
                        const ndn::svs::SecurityOptions& security)
 {
-  if (!readSvsIsolationSetting("NDNSF_SVS_ISOLATED_TRANSPORT")) {
+  if (!readSvsFlag("NDNSF_SVS_ISOLATED_TRANSPORT")) {
     return std::make_shared<ndn::svs::SVSPubSub>(
       group, node, face, std::move(onUpdate), options, security);
   }
@@ -650,12 +650,12 @@ configureSvsValidation(ndn::svs::SecurityOptions& security, ndn::Face& applicati
 {
   security.validator = applicationValidator;
   security.encapsulatedDataValidator = applicationValidator->makeEncapsulatedValidator();
-  if (!readSvsIsolationSetting("NDNSF_SVS_ISOLATED_VALIDATION")) {
+  if (!readSvsFlag("NDNSF_SVS_ISOLATED_VALIDATION")) {
     return;
   }
 
 #ifdef NDNSF_SVS_HAS_ISOLATED_TRANSPORT
-  if (!readSvsIsolationSetting("NDNSF_SVS_ISOLATED_TRANSPORT")) {
+  if (!readSvsFlag("NDNSF_SVS_ISOLATED_TRANSPORT")) {
     throw std::invalid_argument(
       "NDNSF_SVS_ISOLATED_VALIDATION=1 requires NDNSF_SVS_ISOLATED_TRANSPORT=1");
   }
@@ -1175,12 +1175,20 @@ signDataEcdsaPreferred(ndn::KeyChain& keyChain,
 void
 configureSvsPubSubOptionsFromEnvironment(ndn::svs::SVSPubSubOptions& options)
 {
+  const bool suppress = readSvsFlag("NDNSF_SVS_SUPPRESS_UNSOLICITED_DATA");
+#ifdef NDNSF_SVS_HAS_SUPPRESS_UNSOLICITED_DATA
+  options.suppressUnsolicitedData = suppress;
+#else
+  if (suppress) {
+    throw std::invalid_argument("NDNSF_SVS_SUPPRESS_UNSOLICITED_DATA requires SDK support");
+  }
+#endif
   // Authenticated mappings can include small publications. Named retrieval remains available.
 #if defined(NDNSF_SVS_HAS_PARALLEL_INLINE_VALIDATION) && defined(NDNSF_SVS_HAS_ISOLATED_TRANSPORT)
   options.parallelInlineValidation =
     options.syncProtocol.version == ndn::svs::SvsProtocolVersion::V3 &&
-    readSvsIsolationSetting("NDNSF_SVS_ISOLATED_TRANSPORT") &&
-    readSvsIsolationSetting("NDNSF_SVS_ISOLATED_VALIDATION") && getSvsValidationLaneCount() > 1;
+    readSvsFlag("NDNSF_SVS_ISOLATED_TRANSPORT") &&
+    readSvsFlag("NDNSF_SVS_ISOLATED_VALIDATION") && getSvsValidationLaneCount() > 1;
 #endif
 #ifdef NDNSF_SVS_HAS_MAPPING_PIGGYBACK_OPTION
   options.useMappingPiggyback = true;
