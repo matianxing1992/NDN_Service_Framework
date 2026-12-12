@@ -249,6 +249,15 @@ topology and config digests, both Repo PIDs, complete native records, and nonfor
 Use one write and read as a restart check. A throughput comparison additionally needs repeated
 matched trials and bare NFD replay of the same original wire in each applicable direction.
 
+For the default 500 MB throughput gate, use the same preparation projection with a fresh
+Repo root and deployment ID. Omit `--phase`, `--reference`, `--signing-certificate` and all
+tuning options so the benchmark runs both directions. Set `NDNSF_REPO_BENCHMARK_EVIDENCE`
+to the resulting directory containing `configuration.json` and `repo-file-statistics.jsonl`.
+Run `python -m pytest -q tests/minindn/test_repo_benchmark.py` from the checkout. The profile
+check uses the fixture digest above, automatic signer selection and default manifest settings.
+The two speed checks account for every group and require at least 400 Mbps each. Older
+reports without the signer selection and INSERT mode cannot establish the default profile.
+
 For the local 20 GB test, set `repo_file_bytes=20000000000` before generating the input.
 Reserve space for the dense input and its original-wire Repo store. Set
 `storage.repo_root` in both configs to a new private directory for this trial.

@@ -355,6 +355,7 @@ run(int argc, char** argv)
   bootstrap["authentication"] = authentication;
   bootstrap["keyAlgorithm"] = keyType == ndn::KeyType::EC ? "ECDSA" : "RSA";
   bootstrap["signingCertificate"] = certificate.getName().toUri();
+  bootstrap["explicitSigningCertificate"] = !explicitCertificate.empty();
   bootstrap["publicationIncludesReadback"] = false;
   bootstrap["publicationMode"] = "bounded-pipeline";
   bootstrap["publicationMaxActiveCommits"] = writeCapacity;
@@ -566,7 +567,7 @@ run(int argc, char** argv)
       published.update(Json{{"phase", "publication-total"}, {"payloadBytes", payloadBytes},
         {"wireBytes", wireBytes}, {"sha256", expected}, {"groups", groups.size()},
         {"publicationIncludesReadback", false}, {"publicationMode", "bounded-pipeline"},
-        {"sourceGroupLimit", maxSourcePackets},
+        {"sourceGroupLimit", maxSourcePackets}, {"compactManifestInsert", compactInsert},
         {"publicationMaxActiveCommits", writeCapacity}});
       record(std::move(published));
       if (phaseOption == "write") {
