@@ -961,6 +961,15 @@ def _translate_native(config, by_kind, resolve):
                 request["probe_refresh"] not in ("off", "periodic", "short-period")):
             _fail("requester.request.probe_refresh", "invalid MiniNDN refresh policy")
         mode = request.get("placement_score_mode", "preparation-and-network")
+        advisor = request.get("placement_advisor", "off")
+        if advisor not in ("off", "shadow", "online") or (
+                advisor != "off" and (
+                    config["platform"]["kind"] != "minindn" or mode != "request-cost" or
+                    request.get("placement_strategy") != "native-observation-aware-v4" or
+                    request.get("independent_requests") is not True or
+                    type(request.get("max_candidates")) is not int or request["max_candidates"] < 2 or
+                    any(row["resources"]["gpu_devices"] for row in by_kind["provider"]))):
+            _fail("requester.request.placement_advisor", "requires independent CPU placement")
         learned = mode in ("learned-cost", "linear-rank")
         if ((not learned and mode not in ("preparation-and-network", "network-only", "request-cost")) or
                 (mode != "preparation-and-network" and

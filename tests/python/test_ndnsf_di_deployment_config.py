@@ -2814,6 +2814,45 @@ def test_linear_placement_weights_are_local_bounded_and_pinned(ops, minindn_depl
         parser.load_deployment(write_config(root, config))
 
 
+def test_advice_key_stays_out_of_deployment(ops, monkeypatch, tmp_path):
+    cluster = importlib.import_module("_spec217_ops.cluster")
+    sentinel = uuid.uuid4().hex
+    monkeypatch.setenv("OPEN_DESIGN_API_KEY", sentinel)
+    state = dict(boot_id=uuid.uuid4().hex, configuration_sha256="a" * 64)
+    for actor in ("requester", "provider", "nfd", "repo"):
+        env = cluster._environment(tmp_path, tmp_path / "nfd.sock", actor, state)
+        assert "OPEN_DESIGN_API_KEY" not in env
+        assert sentinel not in json.dumps([env, state])
+
+
+@pytest.mark.parametrize("advisor", ["online", "shadow"])
+def test_advice_requires_independent_cpu_placement(ops, minindn_deployment, advisor):
+    parser, _ = ops
+    base, config = minindn_deployment
+    _independent_deployment(base, config)
+    request = config["requester"]["request"]
+    path = base / "cal.json"
+    path.write_bytes(b"{}")
+    request.update(placement_strategy="native-observation-aware-v4", max_candidates=2,
+                   independent_requests=True, placement_score_mode="request-cost",
+                   require_resource_evidence=True, placement_advisor=advisor,
+                   placement_calibration=dict(path=path.name,
+                       sha256="sha256:" + hashlib.sha256(b"{}").hexdigest()))
+    for row in config["actors"]:
+        if row["kind"] == "provider":
+            row["resources"]["gpu_devices"] = []
+    assert parser.load_deployment(write_config(base, config))["requester"]["request"]["placement_advisor"] == advisor
+    for field, value in [("max_candidates", 1), ("independent_requests", False),
+                         ("placement_advisor", {"endpoint": "bad"}),
+                         ("placement_score_mode", "network-only")]:
+        changed = copy.deepcopy(config)
+        changed["requester"]["request"][field] = value
+        if field == "independent_requests":
+            changed["requester"]["turns"] = changed["requester"]["turns"][:1]
+        with pytest.raises(parser.DeploymentConfigError, match="placement_advisor"):
+            parser.load_deployment(write_config(base, changed))
+
+
 def test_minindn_binds_each_link_direction_once(ops, minindn_deployment):
     parser, _ = ops
     base, config = minindn_deployment

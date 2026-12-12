@@ -130,6 +130,10 @@ def freeze(args):
                                          for row in rows]
     elif args.swap:
         raise ValueError('Swap requires directional rates')
+    if args.advisor != 'off':
+        if args.fixed or args.score != 'request-cost' or len(specs) < 2 or not args.calibration:
+            raise ValueError('Advice requires calibrated independent dynamic requests')
+        profile['placementAdvisor'] = args.advisor
     learned = args.score in ('learned-cost', 'linear-rank')
     if (learned != bool(args.weights) or (learned and (args.fixed or not args.calibration))
             or (args.apply_weights and not learned)):
@@ -163,6 +167,7 @@ if __name__ == '__main__':
                                            'learned-cost', 'linear-rank'],
                         default='preparation-and-network')
     parser.add_argument('--calibration', type=Path)
+    parser.add_argument('--advisor', choices=['off', 'shadow', 'online'], default='off')
     parser.add_argument('--weights', type=Path)
     parser.add_argument('--apply-weights', action='store_true')
     options = parser.parse_args()

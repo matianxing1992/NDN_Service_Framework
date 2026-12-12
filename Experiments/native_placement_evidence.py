@@ -476,7 +476,14 @@ def native_candidate_comparison_rows(user_text: str) -> list[dict[str, Any]]:
     candidates, which may be empty if every candidate had an incomplete score.
     """
     rows: list[dict[str, Any]] = []
+    pending = {}
     for line in user_text.splitlines():
+        if "NDNSF_DI_ADVICE " in line:
+            fields = _evidence_fields(line[line.index("NDNSF_DI_ADVICE "):])
+            request = fields["requestId"]
+            if request in pending:
+                raise ValueError("duplicate placement advice")
+            pending[request] = fields
         if _CANDIDATE_COMPARISON_MARKER not in line:
             continue
         fields = _evidence_fields(line[line.index(_CANDIDATE_COMPARISON_MARKER):])
@@ -495,6 +502,15 @@ def native_candidate_comparison_rows(user_text: str) -> list[dict[str, Any]]:
         }
         if "scoredCandidatesJson" in fields:
             row["scoredCandidates"] = json.loads(fields["scoredCandidatesJson"])
+        advice = pending.pop(request, None)
+        if advice:
+            if advice["selected"] != row["comparedWinner"]:
+                raise ValueError("advice does not match final winner")
+            row["localWinner"] = advice["localWinner"]
+            row["advice"] = {key: advice[key] for key in
+                             ("version", "choice", "http", "status", "elapsedUs", "digest")}
+            row["advice"]["usage"] = json.loads(advice["usage"])
+            row["advice"]["permutation"] = json.loads(advice["permutation"])
         rows.append(row)
     return rows
 

@@ -1554,7 +1554,7 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
     {"schema", "contract", "requester_identity", "protection_epoch", "input_layout_digest",
      "security", "budget", "state_mapping", "no_progress_ms", "max_segments"}, "runtime",
     {"options_transport", "segment_manifest_dependency_id", "require_resource_evidence",
-     "probe_refresh", "placement_calibration"});
+     "probe_refresh", "placement_calibration", "placement_advisor"});
   if (!root.at("schema").is_string() ||
       root.at("schema").get<std::string>() != "ndnsf-di-native-request-runtime-v1")
     throw std::invalid_argument("unsupported native request runtime schema");
@@ -1566,6 +1566,7 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
      "tokenizer_digest"}, "runtime.contract");
   NativeRequestRuntime runtime;
   runtime.requireResourceEvidence = root.value("require_resource_evidence", false);
+  runtime.advisor = parsePlacementAdvisor(root.value("placement_advisor", "off"));
   if (root.contains("placement_calibration"))
     runtime.placementCalibration = std::make_shared<const NativePlacementCalibration>(
       NativePlacementCalibration::parse(root.at("placement_calibration")));
@@ -2019,6 +2020,12 @@ NativePlannedRequest planNativeRequestImpl(
   if (placementProbeRound && placementProbeRound->placementDeadline !=
       std::chrono::steady_clock::time_point{})
     strategyDeadline = std::min(strategyDeadline, placementProbeRound->placementDeadline);
+  if (runtime.advice) {
+    auto& first = runtime.advice->deadline;
+    if (first == std::chrono::steady_clock::time_point{} || strategyDeadline < first)
+      first = strategyDeadline;
+    strategyDeadline = first;
+  }
   const auto snapshotCheckedAtMs = epochMs();
   if (!context.placementObservationSnapshotDigest.empty()) {
     const auto nowMs = snapshotCheckedAtMs;
@@ -2124,6 +2131,10 @@ NativePlannedRequest planNativeRequestImpl(
     bool policyBudgetFallback;
   };
   std::optional<ValidatedPlacement> best;
+  bool collectAdvice = runtime.advisor != NativePlacementAdvisorMode::Off &&
+    runtime.advice && placementControl.costInput && !conversationTurn && compareCandidates &&
+    !observationFallback && candidateCount >= 2 && candidateCount <= 8;
+  std::vector<ValidatedPlacement> alternatives;
   std::optional<ValidatedPlacement> modelBest;
   bool incompleteModel = false;
   bool shadowModel = true;
@@ -2386,13 +2397,23 @@ NativePlannedRequest planNativeRequestImpl(
         if (std::isfinite(ms) && ms > 0) peerRtt = ms;
       }
     }
+    if (collectAdvice && cost.complete &&
+        (scoreMode != "request-cost" || proposal.placementDecisionV4->value("truncated", true)))
+      collectAdvice = false;
     const bool lowerPeerRtt = best && cost.scoreMs == best->cost.scoreMs &&
       scoreMode == best->scoreMode && peerRtt && best->peerRtt && *peerRtt < *best->peerRtt;
     if (!best || lowerPeerRtt || ((!best->cost.complete || scoreMode == best->scoreMode) &&
                                  preferCandidateCost(cost, best->cost))) {
+      if (collectAdvice && best && best->cost.complete)
+        alternatives.push_back(std::move(*best));
       best = ValidatedPlacement{candidateIndex, std::move(candidate), std::move(roles),
         std::move(proposal), std::move(previousFixedCore), cost, scoreMode, peerRtt,
         policyBudgetFallback};
+    }
+    else if (collectAdvice && cost.complete) {
+      alternatives.push_back({candidateIndex, std::move(candidate), std::move(roles),
+        std::move(proposal), std::move(previousFixedCore), cost, scoreMode, peerRtt,
+        policyBudgetFallback});
     }
     if (!compareCandidates)
       break;
@@ -2411,6 +2432,81 @@ NativePlannedRequest planNativeRequestImpl(
         std::make_shared<const NativeOfferBindingContext>(std::move(context));
     logPlanPhase(control.requestId, "execution_prepare", executionPrepareTiming);
     return deferred;
+  }
+  if (collectAdvice && best && best->cost.complete && !alternatives.empty() &&
+      evaluatedCandidates == candidateCount && !runtime.advice->attempted &&
+      !context.placementObservationSnapshotDigest.empty() && placementSnapshot &&
+      std::chrono::steady_clock::now() < strategyDeadline) {
+    const auto localWinner = best->index;
+    std::vector<const NativeRolePlacementProposalV3*> choices{&best->proposal};
+    for (const auto& alternative : alternatives)
+      choices.push_back(&alternative.proposal);
+    std::optional<NativeAdviceTable> table;
+    try {
+      table = makeAdviceTable(choices, costInput.inputTokens, costInput.generatedTokens);
+    }
+    catch (const std::exception&) {
+      logRuntimeEvidence("NDNSF_DI_ADVICE_REJECTED requestId=" + control.requestId +
+                         " reason=UNSUPPORTED_TABLE");
+    }
+    if (table) {
+      using namespace std::chrono;
+      auto& state = *runtime.advice;
+      const auto start = steady_clock::now();
+      const auto now = epochMs();
+      auto expiry = std::min(placementSnapshot->expiresAtMs, context.deadlineMs);
+      for (const auto& offer : offers)
+        expiry = std::min(expiry, offer.observation().expiresAtMs);
+      const auto remaining = std::min(runtime.noProgressMs, expiry > now ? expiry - now : 0);
+      const auto until = std::min(start + milliseconds(1500),
+        std::min(strategyDeadline, start + milliseconds(remaining)) - milliseconds(500));
+      NativePlacementAdviceResult advice;
+      if (runtime.advisor == NativePlacementAdvisorMode::Shadow) {
+        state.attempted = true;
+        advice.status = "SHADOW";
+      }
+      else if (until > steady_clock::now()) {
+        const ExtensionControl budget{until, control.cancelled};
+        advice = requestPlacementAdvice(table->values, state, budget);
+      }
+      else {
+        state.attempted = true;
+        advice.status = "SKIPPED";
+      }
+      control.requireActive();
+      requireFreshObservation();
+      auto permutation = NativeJson::array();
+      for (const auto i : table->indices)
+        permutation.push_back(i == 0 ? localWinner : alternatives.at(i - 1).index);
+      if (advice.choice) {
+        const auto& rows = table->values.at("choices");
+        const auto row = std::find_if(rows.begin(), rows.end(), [&](const auto& item) {
+          return item.at("id") == *advice.choice;
+        });
+        const auto index = table->indices.at(row - rows.begin());
+        if (index != 0) best = std::move(alternatives.at(index - 1));
+        const auto& chosen = best->proposal;
+        if (epochMs() >= expiry || chosen.ackClosedDigest != closure.digest ||
+            chosen.context.placementCandidateDigest != best->candidate.candidateDigest ||
+            chosen.context.placementObservationSnapshotDigest !=
+              context.placementObservationSnapshotDigest ||
+            !sameStrategyIdentity(chosen.strategy, ports.placementIdentity))
+          throw std::runtime_error("DI_NATIVE_ADVICE_BINDING_EXPIRED");
+        if (best->previousFixedCore)
+          validateNativeRolePlacementWithFixedCore(chosen, best->roles, *best->previousFixedCore,
+                                                   offers, epochMs());
+        else
+          validateNativeRolePlacement(chosen, best->roles, offers, epochMs());
+      }
+      const auto wire = nativeCanonicalJson(table->values);
+      logRuntimeEvidence("NDNSF_DI_ADVICE requestId=" + control.requestId +
+        " localWinner=" + std::to_string(localWinner) + " selected=" + std::to_string(best->index) +
+        " status=" + advice.status + " http=" + std::to_string(advice.http) +
+        " elapsedUs=" + std::to_string(duration_cast<microseconds>(steady_clock::now()-start).count()) +
+        " choice=" + advice.choice.value_or("none") + " usage=" + nativeCanonicalJson(advice.usage) +
+        " version=v1 permutation=" + nativeCanonicalJson(permutation) +
+        " digest=" + nativePlanningDigest(wire) + " table=" + wire);
+    }
   }
   if (modelBest && best) {
     const bool adopt = !shadowModel && !incompleteModel &&

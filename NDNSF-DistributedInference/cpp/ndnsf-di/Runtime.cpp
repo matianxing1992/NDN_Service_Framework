@@ -1232,6 +1232,8 @@ NativeJson requestRuntimeConfiguration(const FrozenConfig& frozen,
       throw std::invalid_argument("placement calibration identity or admission policy invalid");
     result["placement_calibration"] = nativeParseJson(wire);
   }
+  if (request.contains("placement_advisor"))
+    result["placement_advisor"] = request.at("placement_advisor");
   if (request.contains("probe_refresh"))
     result["probe_refresh"] = request.at("probe_refresh");
   if (request.contains("require_resource_evidence"))
@@ -3364,6 +3366,12 @@ std::shared_ptr<Runtime> Runtime::open(RuntimeConfig config)
     "native-pre-split-first", std::make_shared<NativePreSplitFirstPlacement>());
   const auto request = nativeParseJson(primary.canonicalJson).at("request");
   const auto mode = request.value("placement_score_mode", std::string("preparation-and-network"));
+  const auto advisor = parsePlacementAdvisor(request.value("placement_advisor", "off"));
+  if (advisor != NativePlacementAdvisorMode::Off &&
+      (mode != "request-cost" || request.value("max_candidates", 0) < 2 ||
+       !request.value("independent_requests", false) ||
+       request.value("placement_strategy", "") != "native-observation-aware-v4"))
+    throw std::invalid_argument("incompatible placement advice request");
   std::shared_ptr<const NativePlacementWeights> weights;
   if (mode == "learned-cost" || mode == "linear-rank") {
     const auto start = std::chrono::steady_clock::now();
@@ -3384,7 +3392,7 @@ std::shared_ptr<Runtime> Runtime::open(RuntimeConfig config)
   }
   state->placementRegistry->registerStrategy(
     "native-observation-aware-v4", std::make_shared<NativeObservationAwarePlacementV4>(
-      32, 4096, mode, std::move(weights)));
+      32, 4096, mode, std::move(weights), advisor));
   if (config.fixedPlacementStrategy) {
     const auto strategyIdentity = config.fixedPlacementStrategy->identity();
     strategyIdentity.validate();

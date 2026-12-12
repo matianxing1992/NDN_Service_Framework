@@ -602,6 +602,13 @@ def load_local_profile(path):
                 raise ValueError("DEPLOYMENT_LOCAL_PROFILE_CALIBRATION_SIZE")
             placement_options["placement_calibration"] = {
                 "path": str(source), "sha256": "sha256:" + row["sha256"]}
+    advisor = profile.get("placementAdvisor", "off")
+    if advisor != "off":
+        if (advisor not in ("shadow", "online") or not dynamic or kind != "minindn" or
+                profile.get("placementScoreMode") != "request-cost" or not grouped_layouts or
+                len(split["layouts"]) < 2 or any(p.get("gpu_devices") for p in profile["providers"])):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ADVISOR_INVALID")
+        placement_options["placement_advisor"] = advisor
     if profile.get("placementScoreMode") in ("learned-cost", "linear-rank"):
         row = profile.get("placementWeights")
         shadow = profile.get("placementShadow", True)

@@ -7198,6 +7198,96 @@ placementWeightsFixture(const std::string& mode)
           {"maximum_log_ratio", 2.0}};
 }
 
+BOOST_AUTO_TEST_CASE(AdviceConsumesOnlyOneCompletedAnonymousChoice)
+{
+  const auto option = [](const std::string& id) {
+    return NativeJson{{"id", id}, {"roles", {{1U, 0U, 12U, 1U}, {2U, 12U, 16U, 1U}}},
+      {"links", {{1U, 2U, 10U, 6U, 3U}}}, {"timing", {{6U, 4U, 2U}}}};
+  };
+  NativeJson table{{"input", 5U}, {"output", 6U},
+                   {"choices", {option("c12345678"), option("c12345679")}}};
+  BOOST_REQUIRE_NO_THROW(validateAdviceTable(table));
+  auto injected = table;
+  injected["choices"][1]["roles"][0][0] = "/provider/secret";
+  BOOST_CHECK_THROW(validateAdviceTable(injected), std::invalid_argument);
+  injected = table;
+  injected["choices"][0]["token"] = 42U;
+  BOOST_CHECK_THROW(validateAdviceTable(injected), std::invalid_argument);
+  injected = table;
+  injected["choices"][0]["id"] = "c12345679";
+  BOOST_CHECK_THROW(validateAdviceTable(injected), std::invalid_argument);
+  const auto stream = [](std::string answer, std::string model) {
+    NativeJson text{{"type", "output_text"}, {"text", answer}};
+    NativeJson message{{"type", "message"}, {"role", "assistant"}, {"status", "completed"},
+                       {"content", NativeJson::array({text})}};
+    NativeJson response{{"status", "completed"}, {"model", model}, {"output", {message}},
+                        {"usage", {{"input_tokens", 42U}, {"output_tokens", 9U}}}};
+    NativeJson event{{"type", "response.completed"}, {"response", response}};
+    return "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ignored\"}\r\n\r\n"
+           "event: response.completed\ndata: " + event.dump() + "\n\ndata: [DONE]\n\n";
+  };
+  const auto model = "deepseek-v4.1-flash";
+  const auto answer = R"({"choice":"c12345679"})";
+  const auto valid = stream(answer, model);
+  auto result = parseAdviceResponse(table, valid);
+  BOOST_REQUIRE(result.choice);
+  BOOST_CHECK_EQUAL(*result.choice, "c12345679");
+  BOOST_CHECK_EQUAL(result.usage.at("input_tokens"), 42U);
+  for (const auto& invalid : {valid + valid, valid.substr(0, valid.size()/2),
+                              stream(answer, "wrong"), stream(R"({"choice":"c12345670"})", model),
+                              stream(R"({"choice":"c12345678","choice":"c12345679"})", model),
+                              stream(R"({"choice":"c12345678","score":5})", model),
+                              std::string("data: {\"type\":\"response.failed\"}\n\n") + valid,
+                              std::string(65537, 'x')})
+    BOOST_CHECK_THROW(parseAdviceResponse(table, invalid), std::exception);
+
+  NativePlacementAdviceState state;
+  unsigned calls = 0;
+  state.transport = [&](const auto& input, const ExtensionControl&) {
+    ++calls;
+    return parseAdviceResponse(input, valid);
+  };
+  ExtensionControl budget{std::chrono::steady_clock::now() + std::chrono::seconds(2), {}};
+  BOOST_CHECK(requestPlacementAdvice(table, state, budget).choice);
+  BOOST_CHECK(!requestPlacementAdvice(table, state, budget).choice);
+  BOOST_CHECK_EQUAL(calls, 1U);
+  for (unsigned status : {401U, 403U, 429U, 500U}) {
+    NativePlacementAdviceState rejected;
+    rejected.transport = [status](const auto&, const auto&) {
+      return NativePlacementAdviceResult{"HTTP", {}, nullptr, status};
+    };
+    const auto failure = requestPlacementAdvice(table, rejected, budget);
+    BOOST_CHECK(!failure.choice);
+    BOOST_CHECK_EQUAL(failure.http, status);
+  }
+  NativePlacementAdviceState foreign;
+  foreign.transport = [](const auto&, const auto&) {
+    return NativePlacementAdviceResult{"ACCEPTED", "c00000000", nullptr, 200};
+  };
+  BOOST_CHECK(!requestPlacementAdvice(table, foreign, budget).choice);
+  ExtensionControl shortBudget = budget;
+  NativePlacementAdviceState late;
+  late.transport = [&](const auto& input, const ExtensionControl&) {
+    shortBudget.deadline = std::chrono::steady_clock::now();
+    return parseAdviceResponse(input, valid);
+  };
+  const auto expired = requestPlacementAdvice(table, late, shortBudget);
+  BOOST_CHECK(!expired.choice);
+  BOOST_CHECK_EQUAL(expired.status, "TIMEOUT");
+  NativePlacementAdviceState skipped;
+  skipped.transport = state.transport;
+  BOOST_CHECK_EQUAL(requestPlacementAdvice(table, skipped, shortBudget).status, "TIMEOUT");
+  BOOST_CHECK_EQUAL(calls, 1U);
+  bool cancelled = false;
+  budget.cancelled = [&] { return cancelled; };
+  NativePlacementAdviceState interrupted;
+  interrupted.transport = [&](const auto&, const auto&) {
+    cancelled = true;
+    return result;
+  };
+  BOOST_CHECK_THROW(requestPlacementAdvice(table, interrupted, budget), std::runtime_error);
+}
+
 BOOST_AUTO_TEST_CASE(RequestCostLinearWeightsAreBoundedAndAuthenticated)
 {
   auto data = placementWeightsFixture("learned-cost");
@@ -7470,6 +7560,23 @@ BOOST_AUTO_TEST_CASE(RequestCostEnumeratesTheSixLayerDomainAndPricesFeedback)
   cost.visit = {};
   select(domain(3, 1000000));
   const auto analytical = joined(3);
+  const NativeObservationAwarePlacementV4 online(32, 64, "request-cost", nullptr,
+                                                NativePlacementAdvisorMode::Online);
+  BOOST_CHECK(!online.identity().deterministic);
+  BOOST_CHECK_NE(online.identity().configurationDigest, parallel.identity().configurationDigest);
+  const auto candidate = online.proposeRoles(input.context, input.ackDigest, input.roles,
+                                             input.offers, 200, control);
+  select(domain(4, 1000000));
+  const auto other = online.proposeRoles(input.context, input.ackDigest, input.roles,
+                                         input.offers, 200, control);
+  const auto table = makeAdviceTable({&candidate, &other}, 24, 2);
+  const auto encoded = nativeCanonicalJson(table.values);
+  BOOST_CHECK_EQUAL(table.indices.size(), 2U);
+  BOOST_CHECK(encoded.find("/provider/") == std::string::npos);
+  BOOST_CHECK(encoded.find("sha256:") == std::string::npos);
+  BOOST_CHECK(encoded.find("score") == std::string::npos);
+  BOOST_CHECK(encoded.find("input_ids") == std::string::npos);
+  select(domain(3, 1000000));
   for (const std::string mode : {"learned-cost", "linear-rank"}) {
     const auto wire = nativeCanonicalJson(placementWeightsFixture(mode));
     const auto weights = std::make_shared<NativePlacementWeights>(NativePlacementWeights::parse(

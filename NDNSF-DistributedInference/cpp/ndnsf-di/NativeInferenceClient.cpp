@@ -882,6 +882,8 @@ struct NativeInferenceHandle::Operation
   std::uint64_t wireDeadlineMs = 0;
   std::optional<NativeEncodedRequest> encodedRequest;
   std::shared_ptr<ndn_service_framework::OperationRuntime> operationRuntime;
+  std::shared_ptr<ndn_service_framework::OperationRuntime> adviceWorker;
+  std::shared_ptr<NativePlacementAdviceState> advice;
   std::shared_ptr<ndn_service_framework::OperationState<NativeInferenceResult,
                                                         NativeInferenceEvent>> coreState;
   ndn_service_framework::OperationSubscription deadlineSubscription;
@@ -1596,12 +1598,19 @@ cancelOperation(const std::shared_ptr<NativeInferenceHandle::Operation>& operati
 
 void enqueueOperation(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
                       std::function<void()> work, const std::string& boundary,
-                      std::uint64_t expectedAttempt = 0)
+                      std::uint64_t expectedAttempt = 0,
+                      std::shared_ptr<ndn_service_framework::OperationRuntime> worker = nullptr)
 {
   try {
-    auto ticket = operation->operationRuntime->acquire();
-    operation->operationRuntime->post(ticket, [operation, work = std::move(work), boundary,
-                                                expectedAttempt] {
+    // The main client must not drain while an isolated planning task is active.
+    using Ticket = ndn_service_framework::OperationRuntime::WorkTicket;
+    std::shared_ptr<Ticket> hold;
+    if (worker)
+      hold = std::make_shared<Ticket>(operation->operationRuntime->acquire());
+    else
+      worker = operation->operationRuntime;
+    auto ticket = worker->acquire();
+    worker->post(ticket, [operation, work = std::move(work), boundary, hold, expectedAttempt] {
       if (operation->cancelled->load()) return;
       try { work(); }
       catch (const NativeDiError& error) { failOperation(operation, error, expectedAttempt); }
@@ -3393,6 +3402,10 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
               return queryLlamaChatCacheHint(user, *runtime, token, offers, role, requestControl);
             };
           }
+          if (operation->advice) {
+            if (!planningRuntime) planningRuntime.emplace(*runtime);
+            planningRuntime->advice = operation->advice;
+          }
           auto planned = planNativeRequestCooperative(planningRuntime ? *planningRuntime : *runtime,
             coreOptions, *inspected, encoded,
             *cooperativeSplitter, *cooperativePlacement, *preparation, *admission,
@@ -3581,7 +3594,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
               "NATIVE_REQUEST_COMMIT_FAILED", "runtime", "commit", "Core plan commit failed",
               operation->requestId, sourceAttempt), sourceAttempt); }
           });
-          }, "ACK_CLOSED");
+          }, "ACK_CLOSED", sourceAttempt, operation->adviceWorker);
         };
         (*resume)(nullptr);
       };
@@ -4591,6 +4604,10 @@ NativeInferenceClient::NativeInferenceClient(
                                           recipient, boot, expires, control);
     };
   }
+  if (configured.advisor == NativePlacementAdvisorMode::Online) {
+    m_adviceWorker = ndn_service_framework::OperationRuntime::create();
+    m_adviceWorker->deferJoinOnDestroy();
+  }
   m_runtime = std::make_shared<const NativeRequestRuntime>(std::move(configured));
   m_conversations = std::move(conversations);
 }
@@ -4726,6 +4743,10 @@ NativeInferenceClient::requestCooperative(
     operation->ioCleanupState = m_ioCleanupState;
     operation->conversations = m_conversations;
     operation->operationRuntime = m_operationRuntime;
+    if (m_runtime && m_runtime->advisor != NativePlacementAdvisorMode::Off) {
+      operation->adviceWorker = m_adviceWorker;
+      operation->advice = std::make_shared<NativePlacementAdviceState>();
+    }
     operation->coreState = std::make_shared<ndn_service_framework::OperationState<
       NativeInferenceResult, NativeInferenceEvent>>(
         m_operationRuntime, ndn_service_framework::OperationState<
@@ -5685,6 +5706,8 @@ void NativeInferenceClient::close() noexcept
   // The Core runtime owns the request worker, timers, and notification
   // deliveries.  Closing it rejects new work and lets existing callbacks
   // converge through its join/drain barrier.
+  if (m_adviceWorker)
+    m_adviceWorker->close();
   m_operationRuntime->close();
 }
 
@@ -5740,6 +5763,8 @@ void NativeInferenceClient::failIo(const std::string& reason) noexcept
       // delivery or synchronous cleanup is itself unavailable.
     }
   }
+  if (m_adviceWorker)
+    m_adviceWorker->close();
   m_operationRuntime->close();
 }
 
@@ -5755,6 +5780,15 @@ bool NativeInferenceClient::drain(std::chrono::milliseconds timeout)
       std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
     if (!m_operationRuntime || !m_operationRuntime->drain(remaining))
       return false;
+    if (m_adviceWorker) {
+      const auto left = [&] {
+        return std::max(std::chrono::milliseconds(0),
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()));
+      };
+      if (!m_adviceWorker->drain(left()) || !m_adviceWorker->joinAfterDrain(left()))
+        return false;
+    }
     std::vector<DepartureWatchLifecycle> watches;
     {
       std::lock_guard<std::mutex> lock(m_mutex);
@@ -5821,12 +5855,15 @@ void NativeInferenceClient::setDrainNotifier(std::function<void()> notifier)
     std::lock_guard<std::mutex> lock(m_ioCleanupState->mutex);
     m_ioCleanupState->notifyOwner = notifier;
   }
+  if (m_adviceWorker)
+    m_adviceWorker->setNotifyCallback(notifier);
   m_operationRuntime->setNotifyCallback(std::move(notifier));
 }
 
 bool NativeInferenceClient::isQuiescent() const noexcept
 {
   if ((m_operationRuntime && !m_operationRuntime->isQuiescent()) ||
+      (m_adviceWorker && !m_adviceWorker->isQuiescent()) ||
       (m_ioCleanupState &&
        m_ioCleanupState->pending.load(std::memory_order_acquire) != 0))
     return false;
@@ -5841,7 +5878,8 @@ bool NativeInferenceClient::isQuiescent() const noexcept
 
 bool NativeInferenceClient::isWorkerThread() const noexcept
 {
-  return m_operationRuntime && m_operationRuntime->isWorkerThread();
+  return (m_operationRuntime && m_operationRuntime->isWorkerThread()) ||
+         (m_adviceWorker && m_adviceWorker->isWorkerThread());
 }
 
 std::shared_ptr<NativeConversationCoordinator>

@@ -1957,6 +1957,31 @@ BOOST_AUTO_TEST_CASE(NativeRequesterThroughMiniNdn)
 }
 #endif
 
+BOOST_AUTO_TEST_CASE(PlacementAdviceRejectsIncompatibleRuntimeBeforeSubmission)
+{
+  RuntimeFixture fixture;
+  auto config = nativeParseJson(readTextFile(fixture.configPath));
+  auto& request = config.at("request");
+  request["placement_strategy"] = "native-observation-aware-v4";
+  request["placement_score_mode"] = "request-cost";
+  request["placement_advisor"] = "online";
+  request["independent_requests"] = true;
+  const auto launch = [&] {
+    std::ofstream(fixture.configPath) << nativeCanonicalJson(config);
+    return Runtime::open(runtimeConfig(fixture));
+  };
+  const auto invalid = [](const std::invalid_argument& error) {
+    return std::string(error.what()) == "incompatible placement advice request";
+  };
+  BOOST_CHECK_EXCEPTION(launch(), std::invalid_argument, invalid);
+  request["max_candidates"] = 2U;
+  request["independent_requests"] = false;
+  BOOST_CHECK_EXCEPTION(launch(), std::invalid_argument, invalid);
+  request["independent_requests"] = true;
+  request["placement_score_mode"] = "network-only";
+  BOOST_CHECK_EXCEPTION(launch(), std::invalid_argument, invalid);
+}
+
 BOOST_AUTO_TEST_CASE(PreparedRequestsSharePackageButAllocateIndependentIds)
 {
   RuntimeFixture fixture;

@@ -19,7 +19,7 @@ import uuid
 
 from .deployment_config import (REPO_BENCHMARK_AUTHENTICATION, REPO_BENCHMARK_FILE_SIZES,
                                 REPO_MANIFEST_BENCHMARK_OPTIONS, REPO_MANIFEST_SERVER_OPTIONS,
-                                _identifier, _object, _read_json, _string, _name,
+                                _identifier, _object, _read_json, _string, _name, _digest_file,
                                 actor_file_keyring, invalid_repo_manifest_benchmark_option,
                                 is_split_wan_host,
                                 load_deployment, provider_cache_path,
@@ -500,6 +500,38 @@ def _warmup_requester_launch(config, actor, directory, state):
     return dict(actor, id=_WARMUP_REQUESTER_ID), argv, env
 
 
+def _attest_advice_requester(state, proof):
+    """Publish only the exec-checked requester PID and start time to the host helper."""
+    directory = "/tmp/ndnsf-advice-" + state["configuration_sha256"]
+    if os.geteuid() != 0 or proof["uid"] != 0 or proof["exe"] != state["advice_executable"]:
+        raise ClusterError("unverified advisory requester")
+    try:
+        folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    except FileNotFoundError:
+        return  # helper absent, analytical placement remains available
+    try:
+        info = os.fstat(folder)
+        if info.st_uid == 0 or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ClusterError("invalid placement advice directory")
+        with open("/proc/" + str(proof["pid"]) + "/exe", "rb") as live, open(proof["exe"], "rb") as installed:
+            if (not os.path.samestat(os.fstat(live.fileno()), os.fstat(installed.fileno())) or
+                    os.fstat(installed.fileno()).st_uid != 0 or
+                    os.fstat(installed.fileno()).st_mode & 0o022):
+                raise ClusterError("untrusted requester executable")
+            live_path = Path("/proc/self/fd") / str(live.fileno())
+            if _digest_file(live_path) != _digest_file(Path(proof["exe"])):
+                raise ClusterError("changed requester executable")
+        record = dict(pid=proof["pid"], start=proof["start_ticks"], boot=state["boot_id"])
+        file = os.open("requester", os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY,
+                       0o400, dir_fd=folder)
+        with os.fdopen(file, "w") as output:
+            json.dump(record, output)
+            output.flush()
+            os.fchmod(file, 0o444)
+    finally:
+        os.close(folder)
+
+
 def _spawn(state, root, actor_id, kind, argv, env, guard, *, launcher=None,
            network_namespace=None, cpu_affinity=None, separate_stderr=False, log_root=None):
     log_directory = Path(state['evidence_root']) if log_root is None else log_root
@@ -574,6 +606,8 @@ def _spawn(state, root, actor_id, kind, argv, env, guard, *, launcher=None,
                     if actual_cpus != cpu_affinity:
                         raise ClusterError('native process CPU placement mismatch: ' + actor_id)
                     row['cpu_affinity'] = actual_cpus
+                if kind == "requester" and "advice_executable" in state:
+                    _attest_advice_requester(state, proof)
                 write_json(root / 'state.json', state)
                 return child, row
             if time.monotonic() >= capture_deadline:
@@ -1318,6 +1352,9 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                  'operation': 'prepare' if prepare_only else 'run',
                  'status': 'STARTING', 'launches': [], 'source': str(source),
                  **({'cache_lease': str(lease)} if lease is not None else {})}
+        if config.get("requester", {}).get("request", {}).get("placement_advisor") == "online":
+            state["advice_executable"] = str(Path(config["release"]["prefix"]) / "bin" /
+                                             "DI_NativeRequester")
         if performance_only:
             state['performance_only'] = True
         if repo_benchmark is not None:

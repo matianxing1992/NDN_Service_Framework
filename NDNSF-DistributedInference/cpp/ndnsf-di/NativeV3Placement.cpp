@@ -1841,12 +1841,15 @@ NativeObservationAwarePlacementV4::NativeObservationAwarePlacementV4(
 
 NativeObservationAwarePlacementV4::NativeObservationAwarePlacementV4(
   std::size_t beamWidth, std::size_t maxAssignmentStates, std::string scoreMode,
-  std::shared_ptr<const NativePlacementWeights> weights)
+  std::shared_ptr<const NativePlacementWeights> weights, NativePlacementAdvisorMode advisor)
   : m_beamWidth(beamWidth)
   , m_maxAssignmentStates(maxAssignmentStates)
   , m_scoreMode(std::move(scoreMode))
   , m_weights(std::move(weights))
+  , m_advisor(advisor)
 {
+  if (advisor != NativePlacementAdvisorMode::Off && m_scoreMode != "request-cost")
+    throw std::invalid_argument("placement advice requires analytical scoring");
   if (m_weights) {
     if ((m_scoreMode != "linear-rank" && m_scoreMode != "learned-cost") ||
         m_weights->mode != m_scoreMode || m_weights->features.size() != 9)
@@ -1872,6 +1875,12 @@ NativeStrategyIdentity NativeObservationAwarePlacementV4::identity() const
     configuration["features"] = "ndnsf-di-placement-linear-v1";
     configuration["calibration"] = m_weights->calibrationDigest;
     configuration["shadow"] = m_weights->shadow;
+  }
+  if (m_advisor != NativePlacementAdvisorMode::Off) {
+    result.deterministic = m_advisor != NativePlacementAdvisorMode::Online;
+    configuration["advisor"] = {{"provider", "open-design"}, {"model", "deepseek-v4.1-flash"},
+      {"mode", result.deterministic ? "shadow" : "online"}, {"template", "v1"},
+      {"timeout_ms", 1500}};
   }
   result.configurationDigest = nativePlanningDigest(nativeCanonicalJson(configuration));
   result.validate();
@@ -2703,6 +2712,13 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
       m_maxAssignmentStates, statesExamined,
       assignmentRows(state, roleOrder, keyByLogicalRole, &evaluation),
       evaluation.scoreable ? &evaluation : nullptr, chirps, mode);
+    if (m_advisor != NativePlacementAdvisorMode::Off && evaluation.scoreable) {
+      auto& decision = *result.placementDecisionV4;
+      decision["truncated"] = truncated;
+      decision["prepare_ms"] = evaluation.prepareMs;
+      decision["prefill_ms"] = evaluation.prefillMs;
+      decision["decode_ms"] = evaluation.decodeMs;
+    }
     if (evaluation.peerRttMaxMs)
       (*result.placementDecisionV4)["peer_rtt_max_ms"] = *evaluation.peerRttMaxMs;
     if (!context.placementCandidateDigest.empty())

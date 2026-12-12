@@ -131,6 +131,18 @@ class RequestIdentityTest(unittest.TestCase):
 
 
 class CandidateComparisonRowsTest(unittest.TestCase):
+    def test_advice_preserves_local_and_selected_winner(self):
+        text = ("NDNSF_DI_ADVICE requestId=/r localWinner=0 selected=1 status=ACCEPTED "
+                "http=200 elapsedUs=42 choice=c12345678 usage=null version=v1 "
+                "permutation=[1,0] digest=sha256:demo\n"
+                "NDNSF_DI_PLAN_CANDIDATE_COMPARISON requestId=/r comparedWinner=1")
+        module = load_module()
+        row, = module.native_candidate_comparison_rows(text)
+        self.assertEqual((row["localWinner"], row["comparedWinner"]), ("0", "1"))
+        self.assertEqual(row["advice"]["permutation"], [1, 0])
+        with self.assertRaisesRegex(ValueError, "final winner"):
+            module.native_candidate_comparison_rows(text.replace("selected=1", "selected=0"))
+
     def test_rows_report_the_planner_comparison_fields(self):
         module = load_module()
         text = '\n'.join([

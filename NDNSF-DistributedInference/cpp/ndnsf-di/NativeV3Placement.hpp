@@ -1,4 +1,5 @@
 #pragma once
+#include "placement-advice.hpp"
 #include <stdexcept>
 #include <array>
 #include <cstdint>
@@ -177,7 +178,8 @@ public:
     std::size_t beamWidth = 32, std::size_t maxAssignmentStates = 4096,
     std::string scoreMode = "preparation-and-network");
   NativeObservationAwarePlacementV4(std::size_t beamWidth, std::size_t maxAssignmentStates,
-    std::string scoreMode, std::shared_ptr<const NativePlacementWeights> weights);
+    std::string scoreMode, std::shared_ptr<const NativePlacementWeights> weights,
+    NativePlacementAdvisorMode advisor = NativePlacementAdvisorMode::Off);
 
   NativeStrategyIdentity identity() const override;
   NativeRolePlacementProposalV3 proposeRoles(
@@ -201,6 +203,7 @@ private:
   std::size_t m_maxAssignmentStates;
   std::string m_scoreMode;
   std::shared_ptr<const NativePlacementWeights> m_weights;
+  NativePlacementAdvisorMode m_advisor;
 };
 
 /** Policy-neutral validation: feasible custom assignments need not equal the default ranking. */

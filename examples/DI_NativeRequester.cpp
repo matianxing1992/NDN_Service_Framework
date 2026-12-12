@@ -1696,6 +1696,11 @@ run(int argc, char** argv, bool& drainFailed)
         "request.placement_strategy cannot be combined with fixed_placement");
     requestPlacementStrategyId = *placement;
   }
+  const auto advisor = request.get<std::string>("placement_advisor", "off");
+  if (advisor != "off" && ((advisor != "online" && advisor != "shadow") ||
+      placementScoreMode != "request-cost" || request.get<unsigned>("max_candidates", 1) < 2 ||
+      !request.get<bool>("independent_requests", false)))
+    throw std::invalid_argument("incompatible request.placement_advisor");
   if (placementScoreMode != "preparation-and-network" &&
       placementScoreMode != "network-only" && placementScoreMode != "request-cost" &&
       placementScoreMode != "learned-cost" && placementScoreMode != "linear-rank")

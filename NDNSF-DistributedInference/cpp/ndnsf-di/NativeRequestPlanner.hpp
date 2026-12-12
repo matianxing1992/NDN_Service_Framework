@@ -40,6 +40,8 @@ struct NativeRequestRuntime
   NativeCandidateBudget budget;
   bool requireResourceEvidence = false;
   std::shared_ptr<const NativePlacementCalibration> placementCalibration;
+  NativePlacementAdvisorMode advisor = NativePlacementAdvisorMode::Off;
+  std::shared_ptr<NativePlacementAdviceState> advice;
   enum class ProbeRefresh { Off, Periodic, ShortPeriod };
   ProbeRefresh probeRefresh = ProbeRefresh::Off;
   std::shared_ptr<const NativeAuthenticatedGrantClient> grants;
