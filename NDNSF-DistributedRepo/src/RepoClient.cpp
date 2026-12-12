@@ -4114,9 +4114,8 @@ RepoClient::fetchData(const RepoDataFetch& input,
       verifyPacket, std::max(1, remainingMs(options.deadline)), limits,
       options.requireCurrent, scope);
     RepoDataFetchResult result;
-    result.wireBytes = 0;
-    for (const auto& wire : verified.packetWires())
-      result.wireBytes += wire.size();
+    // fetchOwnerPacketSet checked the spool's actual wire length against this manifest.
+    result.wireBytes = verified.manifest().size;
     result.digestVerified = true;
     result.wireDigest = canonicalSha256Digest("sha256:" + verified.manifest().sha256);
     result.ownerPacketSet = std::shared_ptr<const VerifiedRepoUserStoragePacketSetV1>(

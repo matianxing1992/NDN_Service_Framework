@@ -122,6 +122,19 @@ struct Group
   uint64_t maximumWireBytes = 0;
 };
 
+// The v1 reference hashes the concatenated lowercase hex digests in file order.
+std::string
+orderedWireDigest(const std::vector<Group>& groups)
+{
+  ndn::util::Sha256 hash;
+  for (const auto& group : groups) {
+    require(group.wireDigest.size() == 64, "benchmark reference wire digest length invalid");
+    hash.update(ndn::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(group.wireDigest.data()), group.wireDigest.size()));
+  }
+  return digest(hash);
+}
+
 ndn_service_framework::SegmentManifestScope
 manifestScope(const ndn::Name& producer, const ndn::Name& prefix)
 {
@@ -344,7 +357,7 @@ run(int argc, char** argv)
   bootstrap["publicationMaxActiveCommits"] = writeCapacity;
   record(std::move(bootstrap));
   auto work = std::async(std::launch::async, [&] {
-    std::string phase = "publication";
+    std::string phase = phaseOption == "read" ? "reference" : "publication";
     uint64_t payloadBytes = 0, wireBytes = 0;
     size_t groupIndex = 0;
     try {
@@ -396,6 +409,7 @@ run(int argc, char** argv)
                 reference.at("schema") == "ndnsf-repo-file-benchmark-reference-v1" &&
                 reference.at("fileBytes") == fileBytes &&
                 reference.at("sha256") == expected &&
+                reference.at("groups").is_array() &&
                 reference.value("authentication", "") == authentication &&
                 reference.at("signingCertificate") == certificate.getName().toUri() &&
                 reference.at("contentSegmentBytes") == contentBytes,
@@ -409,15 +423,20 @@ run(int argc, char** argv)
           group.wireBytes = item.at("wireBytes").get<uint64_t>();
           require(group.packetCount > 0 &&
                   group.packetCount <= maxSourcePackets &&
-                  group.payloadBytes > 0 && group.payloadBytes <= group.packetCount * contentBytes &&
-                  group.payloadBytes <= fileBytes - payloadBytes &&
-                  group.wireBytes >= group.payloadBytes,
+                  group.payloadBytes > 0 &&
+                  group.payloadBytes == std::min<uint64_t>(group.packetCount * contentBytes,
+                                                           fileBytes - payloadBytes) &&
+                  group.packetCount == (group.payloadBytes + contentBytes - 1) / contentBytes &&
+                  group.wireBytes >= group.payloadBytes &&
+                  group.wireBytes <= repo::REPO_USER_STORAGE_OBJECT_MAX_BYTES,
                   "benchmark reference group invalid");
           payloadBytes += group.payloadBytes;
           wireBytes += group.wireBytes;
           groups.push_back(std::move(group));
         }
         require(payloadBytes == fileBytes, "benchmark reference payload size mismatch");
+        require(reference.value("orderedWireSha256", "") == orderedWireDigest(groups),
+                "benchmark reference ordered wire digest mismatch");
       }
       if (phaseOption != "read") {
       ndn::KeyChain packetKeys;
@@ -545,20 +564,18 @@ run(int argc, char** argv)
         // The reference is an input record for a later independent reader, not
         // a second Repo or publication authority. Write it atomically and sync
         // before claiming the staged write complete.
-        ndn::util::Sha256 orderedWire;
+        const auto orderedWire = orderedWireDigest(groups);
         Json referenceGroups = Json::array();
         for (const auto& group : groups) {
           referenceGroups.push_back(Json{{"prefix", group.prefix.toUri(ndn::name::UriFormat::CANONICAL)},
             {"packetCount", group.packetCount}, {"payloadBytes", group.payloadBytes},
             {"wireBytes", group.wireBytes}, {"wireSha256", group.wireDigest}});
-          orderedWire.update(ndn::span<const uint8_t>(
-            reinterpret_cast<const uint8_t*>(group.wireDigest.data()), group.wireDigest.size()));
         }
         const auto referencePath = options.at("--reference");
         const auto temporary = referencePath + ".tmp";
         Json reference{{"schema", "ndnsf-repo-file-benchmark-reference-v1"},
           {"fileBytes", fileBytes}, {"sha256", expected}, {"contentSegmentBytes", contentBytes},
-          {"orderedWireSha256", digest(orderedWire)}, {"groups", referenceGroups}};
+          {"orderedWireSha256", orderedWire}, {"groups", std::move(referenceGroups)}};
         reference["authentication"] = authentication;
         reference["signingCertificate"] = certificate.getName().toUri();
         {
@@ -580,7 +597,7 @@ run(int argc, char** argv)
         require(::fsync(directory) == 0, "benchmark reference directory sync failed");
         auto referenceRow = total.result();
         referenceRow.update(Json{{"phase", "reference"}, {"groups", groups.size()},
-          {"orderedWireSha256", digest(orderedWire)},
+          {"orderedWireSha256", orderedWire},
           {"status", "REFERENCE_WRITTEN"}});
         record(std::move(referenceRow));
         auto written = total.result();
@@ -621,13 +638,15 @@ run(int argc, char** argv)
           repo::RepoOperationOptions operation;
           operation.deadline = deadline;
           operation.requireCurrent = current;
-          auto result = client.fetchData(request, operation).ownerPacketSet;
-          require(result && result->manifest().sha256 == group.wireDigest,
+          auto result = client.fetchData(request, operation);
+          require(result.ownerPacketSet &&
+                  result.ownerPacketSet->manifest().sha256 == group.wireDigest,
                   "benchmark signed retrieval did not verify the current Owner claim");
+          require(result.wireBytes == group.wireBytes, "benchmark group wire size mismatch");
           auto row = fetchTime.result();
           row.update(Json{{"phase", "retrieval-fetch"}, {"group", index}});
           record(std::move(row));
-          return result;
+          return std::move(result.ownerPacketSet);
         }
         catch (...) {
           std::lock_guard lock(readFailureMutex);
@@ -675,6 +694,7 @@ run(int argc, char** argv)
           // one completed group alongside the bounded fetches for the oracle.
           if (overlapNext)
             submitRead(next);
+          const auto groupStart = restoredBytes;
           for (size_t index = 0; index < packets.size(); ++index) {
             const auto& wire = packets[index];
             wireHash.update(ndn::span<const uint8_t>(wire.data(), wire.size()));
@@ -688,6 +708,8 @@ run(int argc, char** argv)
             restoredBytes += content.value_size();
           }
           require(digest(wireHash) == group.wireDigest, "benchmark original wire changed");
+          require(restoredBytes - groupStart == group.payloadBytes,
+                  "benchmark group payload size mismatch");
           auto row = groupTime.result();
           row.update(Json{{"phase", phase}, {"group", groupIndex},
             {"payloadBytes", group.payloadBytes}, {"wireBytes", group.wireBytes},
@@ -735,8 +757,10 @@ run(int argc, char** argv)
     }
     catch (const std::exception& error) {
       auto failure = total.result();
+      // In a standalone read both counters came from the reference, not a local write.
       failure.update(Json{{"phase", phase}, {"group", groupIndex}, {"pass", false},
-        {"generatedPayloadBytes", payloadBytes}, {"committedWireBytes", wireBytes},
+        {"generatedPayloadBytes", phaseOption == "read" ? 0 : payloadBytes},
+        {"committedWireBytes", phaseOption == "read" ? 0 : wireBytes},
         {"error", error.what()}});
       record(std::move(failure));
       throw;

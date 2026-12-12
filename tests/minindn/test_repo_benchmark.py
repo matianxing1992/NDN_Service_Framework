@@ -31,11 +31,14 @@ def _phase_row(rows: list[dict[str, object]], phase: str) -> dict[str, object]:
     return matches[0]
 
 
-def _throughput_mbps(row: dict[str, object], source_digest: object) -> float:
+def _throughput_mbps(row: dict[str, object], complete: dict[str, object]) -> float:
     assert row["payloadBytes"] == PAYLOAD_BYTES
-    assert row["sha256"] == source_digest
-    seconds = float(row["wallSeconds"])
-    assert math.isfinite(seconds) and seconds > 0
+    assert row["sha256"] == complete["sha256"]
+    assert row["wireBytes"] == complete["wireBytes"] >= PAYLOAD_BYTES
+    start, end = row["startMonotonicNs"], row["endMonotonicNs"]
+    assert complete["startMonotonicNs"] <= start < end <= complete["endMonotonicNs"]
+    seconds = (end - start) / 1_000_000_000
+    assert math.isclose(seconds, row["wallSeconds"], rel_tol=0, abs_tol=1e-9)
     return PAYLOAD_BYTES * BITS_PER_BYTE / MEGABIT / seconds
 
 
@@ -73,5 +76,5 @@ def test_repo_benchmark_meets_1gbps_read_and_write_gate(phase: str, minimum: flo
     complete = _phase_row(rows, "complete")
     assert complete["pass"] is True and complete["stagedPhase"] == "write-read"
     assert complete["fileBytes"] == PAYLOAD_BYTES
-    speed = _throughput_mbps(_phase_row(rows, phase), complete["sha256"])
+    speed = _throughput_mbps(_phase_row(rows, phase), complete)
     assert speed >= minimum, f"Repo {phase} {speed:.1f} Mbps < {minimum} Mbps"

@@ -230,8 +230,12 @@ sudo -n /usr/local/bin/ndnsf-di cluster benchmark-repo --config "$read_config" \
   --expected-sha256 "$input_sha256"
 ```
 
-The write creates an exclusive reference. The independent read checks each group's original
-wire digest and the reconstructed file SHA-256. Record the installed binary and wheel identities,
+The write creates an exclusive reference. Before fetching groups, the independent reader
+checks the group sizes and the SHA-256 of the ordered group digests. It compares each
+group's original wire digest, wire length and payload length with the retrieved packets,
+then verifies the reconstructed file against the supplied SHA-256. Keep the reference private.
+Its internal checksum detects inconsistency and cannot authenticate a replacement reference.
+Record the installed binary and wheel identities,
 topology and config digests, both Repo PIDs, complete native records, and nonforced cleanup.
 Use one write and read as a restart check. A throughput comparison additionally needs repeated
 matched trials and bare NFD replay of the same original wire in each applicable direction.

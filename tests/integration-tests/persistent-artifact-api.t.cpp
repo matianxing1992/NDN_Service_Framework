@@ -3114,6 +3114,7 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
   BOOST_CHECK(verified.packetWires() == expectedWires);
   BOOST_CHECK_EQUAL(verified.claim().object.wireSha256, reference.expectedSha256);
   BOOST_CHECK_EQUAL(verified.manifest().size, aggregate.size());
+  BOOST_CHECK_EQUAL(ownerRead.wireBytes, aggregate.size());
   std::vector<ndn::Buffer> recoveredWires;
   for (const auto& wire : verified.packetWires())
     recoveredWires.emplace_back(wire.begin(), wire.end());
@@ -3338,11 +3339,13 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
       manifestGrantReply.ownerEpoch});
   manifestInsert.schemaVersion = 4;
   std::vector<std::vector<uint8_t>> manifestWires;
+  std::size_t manifestWireBytes = 0;
   std::size_t ordinaryNameBytes = 0;
   std::size_t sourceFullNameBytes = 0;
   for (const auto& packet : manifestPublication.packets()) {
     const auto& wire = packet.wireEncode();
     manifestWires.emplace_back(wire.begin(), wire.end());
+    manifestWireBytes += wire.size();
     ordinaryNameBytes += packet.getName().toUri(ndn::name::UriFormat::CANONICAL).size();
     if (packet.getName()[-1].isSegment()) {
       sourceFullNameBytes += packet.getFullName().toUri(ndn::name::UriFormat::CANONICAL).size();
@@ -3632,11 +3635,13 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
   const auto reopened = readManifest(manifestScope);
   BOOST_REQUIRE(reopened.ownerPacketSet);
   BOOST_CHECK(reopened.ownerPacketSet->packetWires() == manifestWires);
+  BOOST_CHECK_EQUAL(reopened.wireBytes, manifestWireBytes);
   BOOST_CHECK_EQUAL(reopened.ownerPacketSet->manifest().toJson(),
                     node->core().getManifest(manifestObject).toJson());
   const auto targetedRead = readManifest(manifestScope, 0, true);
   BOOST_REQUIRE(targetedRead.ownerPacketSet);
   BOOST_CHECK(targetedRead.packetWires() == manifestWires);
+  BOOST_CHECK_EQUAL(targetedRead.wireBytes, manifestWireBytes);
 
   // The ordinary read entry, not the Owner claim: the caller holds the committed
   // manifest and asks for exactly its packets. With the Producer scope attached the
