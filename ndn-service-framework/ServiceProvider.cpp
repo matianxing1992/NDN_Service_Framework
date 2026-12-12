@@ -8878,16 +8878,18 @@ namespace ndn_service_framework
                   << " selectionLagUs=" << status.selectionLagUs
                   << " finalStatus="
                   << (status.finalStatus.empty() ? "-" : status.finalStatus));
-        logControlTiming("provider",
-                         providerRequestLifecycleStateToString(state),
-                         requestId,
-                         {{"serviceName", status.serviceName.empty() ? "-" : status.serviceName.toUri()},
-                          {"providerName", identity.toUri()},
-                          {"suppressionReason", status.suppressionReason.empty() ? "-" : status.suppressionReason},
-                          {"pendingAtDecision", std::to_string(status.providerPendingCountAtDecision)},
-                          {"selectionLagUs", std::to_string(status.selectionLagUs)},
-                          {"eventLoopLagUs", std::to_string(status.eventLoopLagUs)},
-                          {"finalStatus", status.finalStatus.empty() ? "-" : status.finalStatus}});
+        if (controlTimingEnvEnabled()) {
+            logControlTiming("provider",
+                             providerRequestLifecycleStateToString(state),
+                             requestId,
+                             {{"serviceName", status.serviceName.empty() ? "-" : status.serviceName.toUri()},
+                              {"providerName", identity.toUri()},
+                              {"suppressionReason", status.suppressionReason.empty() ? "-" : status.suppressionReason},
+                              {"pendingAtDecision", std::to_string(status.providerPendingCountAtDecision)},
+                              {"selectionLagUs", std::to_string(status.selectionLagUs)},
+                              {"eventLoopLagUs", std::to_string(status.eventLoopLagUs)},
+                              {"finalStatus", status.finalStatus.empty() ? "-" : status.finalStatus}});
+        }
         return status;
     }
 
@@ -9407,12 +9409,14 @@ namespace ndn_service_framework
                                       {"queueDepth", std::to_string(
                                            m_ackPool.getQueueSize())}});
                 }
-                logControlTiming("provider", "ack_handler_start", requestId,
-                                 {{"providerName", identity.toUri()},
-                                  {"requesterName", requesterIdentity.toUri()},
-                                  {"serviceName", serviceName.toUri()},
-                                  {"queueDepth", std::to_string(
-                                       m_ackPool.getQueueSize())}});
+                if (controlTimingEnvEnabled()) {
+                    logControlTiming("provider", "ack_handler_start", requestId,
+                                     {{"providerName", identity.toUri()},
+                                      {"requesterName", requesterIdentity.toUri()},
+                                      {"serviceName", serviceName.toUri()},
+                                      {"queueDepth", std::to_string(
+                                           m_ackPool.getQueueSize())}});
+                }
                 AckDecision decision;
                 if (registrationState && registrationState->closed) {
                     // spec182: the scoped registration retired while the ack
@@ -9445,10 +9449,12 @@ namespace ndn_service_framework
                                       {"serviceName", serviceName.toUri()},
                                       {"status", decision.status ? "true" : "false"}});
                 }
-                logControlTiming("provider", "ack_handler_done", requestId,
-                                 {{"providerName", identity.toUri()},
-                                  {"serviceName", serviceName.toUri()},
-                                  {"status", decision.status ? "true" : "false"}});
+                if (controlTimingEnvEnabled()) {
+                    logControlTiming("provider", "ack_handler_done", requestId,
+                                     {{"providerName", identity.toUri()},
+                                      {"serviceName", serviceName.toUri()},
+                                      {"status", decision.status ? "true" : "false"}});
+                }
 
                 // Queued callbacks acquire ownership only when dispatched by the Face.
                 {
@@ -9479,9 +9485,11 @@ namespace ndn_service_framework
                                      {{"providerName", identity.toUri()},
                                       {"serviceName", serviceName.toUri()}});
                 }
-                logControlTiming("provider", "ack_finish_posted", requestId,
-                                 {{"providerName", identity.toUri()},
-                                  {"serviceName", serviceName.toUri()}});
+                if (controlTimingEnvEnabled()) {
+                    logControlTiming("provider", "ack_finish_posted", requestId,
+                                     {{"providerName", identity.toUri()},
+                                      {"serviceName", serviceName.toUri()}});
+                }
             });
 
         if (!queued) {
@@ -9652,11 +9660,13 @@ namespace ndn_service_framework
                               {"serviceName", serviceName.toUri()},
                               {"status", decision.status ? "true" : "false"}});
         }
-        logControlTiming("provider", "ack_finish_enter", requestId,
-                         {{"providerName", identity.toUri()},
-                          {"requesterName", requesterIdentity.toUri()},
-                          {"serviceName", serviceName.toUri()},
-                          {"status", decision.status ? "true" : "false"}});
+        if (controlTimingEnvEnabled()) {
+            logControlTiming("provider", "ack_finish_enter", requestId,
+                             {{"providerName", identity.toUri()},
+                              {"requesterName", requesterIdentity.toUri()},
+                              {"serviceName", serviceName.toUri()},
+                              {"status", decision.status ? "true" : "false"}});
+        }
         ndn::Name pendingKey = ndn::Name(requesterIdentity.toUri())
                                    .append(serviceName)
                                    .append(requestId);
@@ -20132,15 +20142,17 @@ namespace ndn_service_framework
                           << " contentBytes=" << contentBlock.value_size()
                           << " eventLoopLagUs=" << (beginUs >= queuedAtUs ? beginUs - queuedAtUs : 0)
                           << " mode=hybrid-message-crypto");
-                logControlTiming("provider", "SVS_PUBLISH_BEGIN", requestId,
-                                 {{"serviceName", serviceName.toUri()},
-                                  {"providerName", identity.toUri()},
-                                  {"messageType", messageType},
-                                  {"messageName", messageName.toUri()},
-                                  {"contentBytes", std::to_string(contentBlock.value_size())},
-                                  {"eventLoopLagUs", std::to_string(beginUs >= queuedAtUs ?
-                                                                    beginUs - queuedAtUs : 0)},
-                                  {"mode", "hybrid-message-crypto"}});
+                if (controlTimingEnvEnabled()) {
+                    logControlTiming("provider", "SVS_PUBLISH_BEGIN", requestId,
+                                     {{"serviceName", serviceName.toUri()},
+                                      {"providerName", identity.toUri()},
+                                      {"messageType", messageType},
+                                      {"messageName", messageName.toUri()},
+                                      {"contentBytes", std::to_string(contentBlock.value_size())},
+                                      {"eventLoopLagUs", std::to_string(beginUs >= queuedAtUs ?
+                                                                        beginUs - queuedAtUs : 0)},
+                                      {"mode", "hybrid-message-crypto"}});
+                }
                 if (m_timelineTrace) {
                     const auto& rid = requestId;
                     const auto& svc = serviceName;
@@ -20196,13 +20208,15 @@ namespace ndn_service_framework
                                   << " messageName=" << messageName.toUri()
                                   << " seqNo=" << publishedSeqNo
                                   << " mode=hybrid-message-crypto");
-                    logControlTiming("provider", "SVS_PUBLISH_DONE", requestId,
-                                     {{"serviceName", serviceName.toUri()},
-                                      {"providerName", producer.toUri()},
-                                      {"messageType", messageType},
-                                      {"messageName", messageName.toUri()},
-                                      {"contentBytes", std::to_string(contentBytes)},
-                                      {"mode", "hybrid-message-crypto"}});
+                    if (controlTimingEnvEnabled()) {
+                        logControlTiming("provider", "SVS_PUBLISH_DONE", requestId,
+                                         {{"serviceName", serviceName.toUri()},
+                                          {"providerName", producer.toUri()},
+                                          {"messageType", messageType},
+                                          {"messageName", messageName.toUri()},
+                                          {"contentBytes", std::to_string(contentBytes)},
+                                          {"mode", "hybrid-message-crypto"}});
+                    }
                     if (timelineTrace) {
                         const auto& rid = requestId;
                         const auto& svc = serviceName;
@@ -20367,23 +20381,27 @@ namespace ndn_service_framework
                 const bool ok = hybridAesGcmDecrypt(
                     key, envelope, ndn::span<const uint8_t>(ad.data(), ad.size()), plaintext);
                 const auto aesDoneUs = timelineSteadyMicroseconds();
-                logHybridCryptoTiming("provider", "hybrid_decrypt_aes_done", requestId,
-                                      {{"messageType", envelope.getMessageType()},
-                                       {"aesUs", std::to_string(aesDoneUs - aesStartUs)},
-                                       {"entryToKeyReadyUs", std::to_string(keyReadyUs - decryptEntryUs)},
-                                       {"keyReadyToAesStartUs", std::to_string(aesStartUs - keyReadyUs)},
-                                       {"cipherBytes", std::to_string(envelope.getCipherText().size())},
-                                       {"ok", ok ? "true" : "false"}});
+                if (hybridCryptoTimingEnvEnabled()) {
+                    logHybridCryptoTiming("provider", "hybrid_decrypt_aes_done", requestId,
+                                          {{"messageType", envelope.getMessageType()},
+                                           {"aesUs", std::to_string(aesDoneUs - aesStartUs)},
+                                           {"entryToKeyReadyUs", std::to_string(keyReadyUs - decryptEntryUs)},
+                                           {"keyReadyToAesStartUs", std::to_string(aesStartUs - keyReadyUs)},
+                                           {"cipherBytes", std::to_string(envelope.getCipherText().size())},
+                                           {"ok", ok ? "true" : "false"}});
+                }
                 boost::asio::post(m_face.getIoContext(),
                     [this, ok, envelope, plaintext = std::move(plaintext), requestId,
                      aesDoneUs,
                      onSuccess = std::move(onSuccess),
                      onError = std::move(onError)]() mutable {
                     const auto callbackUs = timelineSteadyMicroseconds();
-                    logHybridCryptoTiming("provider", "hybrid_decrypt_callback_dispatch", requestId,
-                                          {{"messageType", envelope.getMessageType()},
-                                           {"aesDoneToCallbackUs", std::to_string(callbackUs - aesDoneUs)},
-                                           {"ok", ok ? "true" : "false"}});
+                    if (hybridCryptoTimingEnvEnabled()) {
+                        logHybridCryptoTiming("provider", "hybrid_decrypt_callback_dispatch", requestId,
+                                              {{"messageType", envelope.getMessageType()},
+                                               {"aesDoneToCallbackUs", std::to_string(callbackUs - aesDoneUs)},
+                                               {"ok", ok ? "true" : "false"}});
+                    }
                     if (!ok) {
                         ++m_hybridCryptoCounters.auth_decrypt_failure_count;
                         if (onError) {
@@ -20415,11 +20433,13 @@ namespace ndn_service_framework
         ndn::Buffer key;
         if (m_hybridMessageCrypto.findReceiveKey(envelope.getKeyId(), key,
                                                  m_hybridCryptoCounters)) {
-            logHybridCryptoTiming("provider", "hybrid_decrypt_key_cache", requestId,
-                                  {{"messageType", envelope.getMessageType()},
-                                   {"hit", "true"},
-                                   {"entryToCacheLookupUs",
-                                    std::to_string(timelineSteadyMicroseconds() - decryptEntryUs)}});
+            if (hybridCryptoTimingEnvEnabled()) {
+                logHybridCryptoTiming("provider", "hybrid_decrypt_key_cache", requestId,
+                                      {{"messageType", envelope.getMessageType()},
+                                       {"hit", "true"},
+                                       {"entryToCacheLookupUs",
+                                        std::to_string(timelineSteadyMicroseconds() - decryptEntryUs)}});
+            }
             finish(key);
             return true;
         }
@@ -20716,12 +20736,14 @@ namespace ndn_service_framework
                       << " requestId=" << requestV2->requestId.toUri()
                       << " serviceName=" << requestV2->serviceName.toUri()
                       << " requestName=" << subscription.name.toUri());
-            logControlTiming("provider", "REQUEST_RECEIVED", requestV2->requestId,
-                             {{"serviceName", requestV2->serviceName.toUri()},
-                              {"providerName", identity.toUri()},
-                              {"requesterName", requestV2->requesterName.toUri()},
-                              {"requestName", subscription.name.toUri()},
-                              {"contentBytes", std::to_string(subscription.data.size())}});
+            if (controlTimingEnvEnabled()) {
+                logControlTiming("provider", "REQUEST_RECEIVED", requestV2->requestId,
+                                 {{"serviceName", requestV2->serviceName.toUri()},
+                                  {"providerName", identity.toUri()},
+                                  {"requesterName", requestV2->requesterName.toUri()},
+                                  {"requestName", subscription.name.toUri()},
+                                  {"contentBytes", std::to_string(subscription.data.size())}});
+            }
             if (m_timelineTrace) {
                 logTimelineTrace("provider", "request_observed", requestV2->requestId,
                                  {{"serviceName", requestV2->serviceName.toUri()},
@@ -24039,12 +24061,14 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                               << " selectionName=" << selectionName.toUri()
                               << " dataName=" << data.getName().toUri()
                               << " contentBytes=" << data.getContent().value_size());
-                logControlTiming("provider", "SELECTION_TARGETED_PREFETCH_DATA", requestId,
-                                 {{"serviceName", serviceName.toUri()},
-                                  {"requesterName", requesterIdentity.toUri()},
-                                  {"providerName", identity.toUri()},
-                                  {"selectionName", selectionName.toUri()},
-                                  {"contentBytes", std::to_string(data.getContent().value_size())}});
+                if (controlTimingEnvEnabled()) {
+                    logControlTiming("provider", "SELECTION_TARGETED_PREFETCH_DATA", requestId,
+                                     {{"serviceName", serviceName.toUri()},
+                                      {"requesterName", requesterIdentity.toUri()},
+                                      {"providerName", identity.toUri()},
+                                      {"selectionName", selectionName.toUri()},
+                                      {"contentBytes", std::to_string(data.getContent().value_size())}});
+                }
                 if (!validator) return;
                 validator->validateData(data,
                     [this, requesterIdentity](const ndn::Data& validated) {
@@ -24177,14 +24201,16 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                 }
                 m_selectionDecryptsInFlight.insert(selectionKey);
             }
-            logControlTiming("provider", "SELECTION_OBSERVED",
-                             selectionV2->requestId,
-                             {{"serviceName", selectionV2->serviceName.toUri()},
-                              {"requesterName", selectionV2->requesterName.toUri()},
-                              {"providerName", selectionV2->providerName.toUri()},
-                              {"selectionName", subscription.name.toUri()},
-                              {"contentBytes", std::to_string(subscription.data.size())},
-                              {"compactSelection", "0"}});
+            if (controlTimingEnvEnabled()) {
+                logControlTiming("provider", "SELECTION_OBSERVED",
+                                 selectionV2->requestId,
+                                 {{"serviceName", selectionV2->serviceName.toUri()},
+                                  {"requesterName", selectionV2->requesterName.toUri()},
+                                  {"providerName", selectionV2->providerName.toUri()},
+                                  {"selectionName", subscription.name.toUri()},
+                                  {"contentBytes", std::to_string(subscription.data.size())},
+                                  {"compactSelection", "0"}});
+            }
 
             if(subscription.data.size() > 0){
                 const auto decryptStartUs = nowMicroseconds();

@@ -4276,15 +4276,17 @@ namespace ndn_service_framework
         if (m_requestLifecycleCallback) {
             m_requestLifecycleCallback(status);
         }
-        logControlTiming("user",
-                         requestLifecycleStateToString(state),
-                         requestId,
-                         {{"serviceName", status.serviceName.empty() ? "-" : status.serviceName.toUri()},
-                          {"selectedProvider", status.selectedProviderName.empty() ? "-" : status.selectedProviderName.toUri()},
-                          {"queuedDurationMs", std::to_string(status.queuedDurationMs)},
-                          {"inflightDurationMs", std::to_string(status.inflightDurationMs)},
-                          {"endToEndLatencyMs", std::to_string(status.endToEndLatencyMs)},
-                          {"cleanupReason", status.finalCleanupReason.empty() ? "-" : status.finalCleanupReason}});
+        if (controlTimingEnvEnabled()) {
+            logControlTiming("user",
+                             requestLifecycleStateToString(state),
+                             requestId,
+                             {{"serviceName", status.serviceName.empty() ? "-" : status.serviceName.toUri()},
+                              {"selectedProvider", status.selectedProviderName.empty() ? "-" : status.selectedProviderName.toUri()},
+                              {"queuedDurationMs", std::to_string(status.queuedDurationMs)},
+                              {"inflightDurationMs", std::to_string(status.inflightDurationMs)},
+                              {"endToEndLatencyMs", std::to_string(status.endToEndLatencyMs)},
+                              {"cleanupReason", status.finalCleanupReason.empty() ? "-" : status.finalCleanupReason}});
+        }
     }
 
     void ServiceUser::setPendingCallTimeoutGrace(ndn::time::milliseconds grace)
@@ -16254,11 +16256,13 @@ namespace ndn_service_framework
             recordObservedAckProvider(ackV2->serviceName,
                                       ackV2->providerName,
                                       ackReceiveUs);
-            logControlTiming("user", "ACK_OBSERVED", ackV2->requestId,
-                             {{"providerName", ackV2->providerName.toUri()},
-                              {"serviceName", ackV2->serviceName.toUri()},
-                              {"ackName", subscription.name.toUri()},
-                              {"contentBytes", std::to_string(subscription.data.size())}});
+            if (controlTimingEnvEnabled()) {
+                logControlTiming("user", "ACK_OBSERVED", ackV2->requestId,
+                                 {{"providerName", ackV2->providerName.toUri()},
+                                  {"serviceName", ackV2->serviceName.toUri()},
+                                  {"ackName", subscription.name.toUri()},
+                                  {"contentBytes", std::to_string(subscription.data.size())}});
+            }
             auto pendingCall = m_pendingCalls.find(ackV2->requestId);
             traceSpec192StatusAck(ackV2->serviceName,
                 pendingCall == m_pendingCalls.end() ?
@@ -16798,11 +16802,13 @@ namespace ndn_service_framework
                   << " serviceName=" << ServiceName.toUri()
                   << " responseName=" << responseName.toUri()
                   << " contentBytes=" << subscription.data.size());
-        logControlTiming("user", "RESPONSE_OBSERVED", RequestId,
-                         {{"providerName", providerName.toUri()},
-                          {"serviceName", ServiceName.toUri()},
-                          {"responseName", responseName.toUri()},
-                          {"contentBytes", std::to_string(subscription.data.size())}});
+        if (controlTimingEnvEnabled()) {
+            logControlTiming("user", "RESPONSE_OBSERVED", RequestId,
+                             {{"providerName", providerName.toUri()},
+                              {"serviceName", ServiceName.toUri()},
+                              {"responseName", responseName.toUri()},
+                              {"contentBytes", std::to_string(subscription.data.size())}});
+        }
         if (m_timelineTrace) {
             logTimelineTrace("user", "response_observed", RequestId,
                              {{"providerName", providerName.toUri()},
@@ -18961,14 +18967,16 @@ void ServiceUser::finishRequestAckOnEventLoop(
                           << " contentBytes=" << contentBlock.value_size()
                           << " eventLoopLagUs=" << (beginUs >= queuedAtUs ? beginUs - queuedAtUs : 0)
                           << " mode=hybrid-message-crypto");
-                logControlTiming("user", "SVS_PUBLISH_BEGIN", requestId,
-                                 {{"serviceName", serviceName.toUri()},
-                                  {"messageType", messageType},
-                                  {"messageName", messageName.toUri()},
-                                  {"contentBytes", std::to_string(contentBlock.value_size())},
-                                  {"eventLoopLagUs", std::to_string(beginUs >= queuedAtUs ?
-                                                                    beginUs - queuedAtUs : 0)},
-                                  {"mode", "hybrid-message-crypto"}});
+                if (controlTimingEnvEnabled()) {
+                    logControlTiming("user", "SVS_PUBLISH_BEGIN", requestId,
+                                     {{"serviceName", serviceName.toUri()},
+                                      {"messageType", messageType},
+                                      {"messageName", messageName.toUri()},
+                                      {"contentBytes", std::to_string(contentBlock.value_size())},
+                                      {"eventLoopLagUs", std::to_string(beginUs >= queuedAtUs ?
+                                                                        beginUs - queuedAtUs : 0)},
+                                      {"mode", "hybrid-message-crypto"}});
+                }
                 if (m_timelineTrace) {
                     const auto& rid = requestId;
                     const auto& svc = serviceName;
@@ -18983,12 +18991,14 @@ void ServiceUser::finishRequestAckOnEventLoop(
                 const auto logCommitted = [messageName, requestId, serviceName, messageType,
                                            contentBytes = contentBlock.value_size(),
                                            timelineTrace = m_timelineTrace, producer = identity] {
-                    logControlTiming("user", "SVS_PUBLISH_DONE", requestId,
-                                     {{"serviceName", serviceName.toUri()},
-                                      {"messageType", messageType},
-                                      {"messageName", messageName.toUri()},
-                                      {"contentBytes", std::to_string(contentBytes)},
-                                      {"mode", "hybrid-message-crypto"}});
+                    if (controlTimingEnvEnabled()) {
+                        logControlTiming("user", "SVS_PUBLISH_DONE", requestId,
+                                         {{"serviceName", serviceName.toUri()},
+                                          {"messageType", messageType},
+                                          {"messageName", messageName.toUri()},
+                                          {"contentBytes", std::to_string(contentBytes)},
+                                          {"mode", "hybrid-message-crypto"}});
+                    }
                     if (timelineTrace) {
                         const auto& rid = requestId;
                         const auto& svc = serviceName;
@@ -19247,23 +19257,27 @@ void ServiceUser::finishRequestAckOnEventLoop(
                 const bool ok = hybridAesGcmDecrypt(
                     key, envelope, ndn::span<const uint8_t>(ad.data(), ad.size()), plaintext);
                 const auto aesDoneUs = timelineSteadyMicroseconds();
-                logHybridCryptoTiming("user", "hybrid_decrypt_aes_done", requestId,
-                                      {{"messageType", envelope.getMessageType()},
-                                       {"aesUs", std::to_string(aesDoneUs - aesStartUs)},
-                                       {"entryToKeyReadyUs", std::to_string(keyReadyUs - decryptEntryUs)},
-                                       {"keyReadyToAesStartUs", std::to_string(aesStartUs - keyReadyUs)},
-                                       {"cipherBytes", std::to_string(envelope.getCipherText().size())},
-                                       {"ok", ok ? "true" : "false"}});
+                if (hybridCryptoTimingEnvEnabled()) {
+                    logHybridCryptoTiming("user", "hybrid_decrypt_aes_done", requestId,
+                                          {{"messageType", envelope.getMessageType()},
+                                           {"aesUs", std::to_string(aesDoneUs - aesStartUs)},
+                                           {"entryToKeyReadyUs", std::to_string(keyReadyUs - decryptEntryUs)},
+                                           {"keyReadyToAesStartUs", std::to_string(aesStartUs - keyReadyUs)},
+                                           {"cipherBytes", std::to_string(envelope.getCipherText().size())},
+                                           {"ok", ok ? "true" : "false"}});
+                }
                 boost::asio::post(m_face.getIoContext(),
                     [this, ok, envelope, plaintext = std::move(plaintext), requestId,
                      aesDoneUs,
                      onSuccess = std::move(onSuccess),
                      onError = std::move(onError)]() mutable {
                     const auto callbackUs = timelineSteadyMicroseconds();
-                    logHybridCryptoTiming("user", "hybrid_decrypt_callback_dispatch", requestId,
-                                          {{"messageType", envelope.getMessageType()},
-                                           {"aesDoneToCallbackUs", std::to_string(callbackUs - aesDoneUs)},
-                                           {"ok", ok ? "true" : "false"}});
+                    if (hybridCryptoTimingEnvEnabled()) {
+                        logHybridCryptoTiming("user", "hybrid_decrypt_callback_dispatch", requestId,
+                                              {{"messageType", envelope.getMessageType()},
+                                               {"aesDoneToCallbackUs", std::to_string(callbackUs - aesDoneUs)},
+                                               {"ok", ok ? "true" : "false"}});
+                    }
                     if (!ok) {
                         ++m_hybridCryptoCounters.auth_decrypt_failure_count;
                         if (onError) {
@@ -19298,11 +19312,13 @@ void ServiceUser::finishRequestAckOnEventLoop(
         ndn::Buffer key;
         if (m_hybridMessageCrypto.findReceiveKey(envelope.getKeyId(), key,
                                                  m_hybridCryptoCounters)) {
-            logHybridCryptoTiming("user", "hybrid_decrypt_key_cache", requestId,
-                                  {{"messageType", envelope.getMessageType()},
-                                   {"hit", "true"},
-                                   {"entryToCacheLookupUs",
-                                    std::to_string(timelineSteadyMicroseconds() - decryptEntryUs)}});
+            if (hybridCryptoTimingEnvEnabled()) {
+                logHybridCryptoTiming("user", "hybrid_decrypt_key_cache", requestId,
+                                      {{"messageType", envelope.getMessageType()},
+                                       {"hit", "true"},
+                                       {"entryToCacheLookupUs",
+                                        std::to_string(timelineSteadyMicroseconds() - decryptEntryUs)}});
+            }
             finish(key);
             return true;
         }
