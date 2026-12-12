@@ -4254,6 +4254,19 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       stageAttemptEpoch = selectionProjection
         ? std::to_string(selectionProjection->attempt) : "";
       auto groupCoordinator = config.groupCoordinator;
+      const auto independentRanks = [&] {
+        const auto degree = executionPlan.degreeForRole(role);
+        if (degree < 2 || assignment.providerByRole.size() != degree ||
+            executionPlan.stageLayout.size() > 1)
+          return false;
+        std::set<std::string> providers;
+        for (const auto& [unit, provider] : assignment.providerByRole) {
+          if (provider.empty() || !providers.insert(provider).second ||
+              qwen::usesQwenFullKProjection(executionPlan.steps, unit))
+            return false;
+        }
+        return true;
+      };
       const bool compileTpOnnx = config.compileTpOnnx && selectionProjection &&
         authenticatedGeneration.enabled && !selectionProjection->automaticShapeSeed &&
         !selectionProjection->protectedKvRestore && !localPipelineDispatch &&
@@ -4261,10 +4274,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         selectionProjection->assemblyContract().adapterId == "qwen" &&
         (selectionProjection->assemblyContract().backend == "onnxruntime-cpu" ||
          selectionProjection->assemblyContract().backend == "onnxruntime-cuda") &&
-        selectionProjection->plan.degreeForRole(role) > 1 &&
-        assignment.providerByRole.size() == 2 &&
-        std::count_if(assignment.providerByRole.begin(), assignment.providerByRole.end(),
-          [&] (const auto& assigned) { return assigned.second == ctx.localProvider().toUri(); }) == 1;
+        independentRanks();
       const bool needsDedicatedRole = !authenticatedGeneration.enabled ||
         (selectionProjection && selectionProjection->protectedKvRestore) || compileTpOnnx;
       const bool shareReadyCompletions = !needsDedicatedRole &&
@@ -4946,7 +4956,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             };
             if (runnerReuseLookup) {
               auto runner = runnerReuseLookup(projection, protectedRuntime);
-              if (runner) {
+              if (runner && (runner->stepInterval() != nullptr) == compileTpOnnx) {
                 logRuntimeEvidence(
                   std::string("NDNSF_DI_PROVIDER_PREPARATION phase=RUNNER_REUSE_HIT") +
                   " requestId=" + projection.requestId +

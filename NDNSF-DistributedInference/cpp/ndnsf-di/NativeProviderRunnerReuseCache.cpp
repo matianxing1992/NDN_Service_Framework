@@ -216,6 +216,12 @@ public:
   std::map<std::string, TensorBundle>
   run(const RoleExecutionContext& context) final { return m_inner->run(context); }
 
+  // Forward the exact resident interval pointer.  The lease wraps a runner
+  // prepared for an earlier request; returning the base class nullptr would
+  // hide the compiled suffix from ProviderRoleWorker on every cache hit.
+  const NativeStepInterval*
+  stepInterval() const noexcept final { return m_inner->stepInterval(); }
+
   std::optional<std::map<std::string, TensorBundle>>
   runStreamed(const RoleExecutionContext& context) final
   { return m_inner->runStreamed(context); }
