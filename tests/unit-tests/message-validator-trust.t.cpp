@@ -388,6 +388,18 @@ BOOST_AUTO_TEST_CASE(SvsGroupAcceptsRootSignedActorsButRejectsOtherRoles)
                                  {otherCert, rootCert});
   BOOST_CHECK_EQUAL(rejected.success, 0U);
   BOOST_CHECK_EQUAL(rejected.failure, 1U);
+
+  // A group signer cannot sign another actor's Input or use a group component
+  // to escape the producer check on NDNSF runtime Data.
+  for (const auto* name : {"/example/hello/provider/A/NDNSF-DI/input/request",
+                           "/example/hello/provider/A/NDNSF/group",
+                           "/example/hello/group/NDNSF/RESPONSE"}) {
+    BOOST_CHECK_EQUAL(validate(fixture.face, *validator, makeData(keys, userCert, ndn::Name(name)),
+                               {userCert, rootCert}).failure, 1U);
+  }
+  const auto input = makeData(keys, userCert,
+                              ndn::Name("/example/hello/user/NDNSF-DI/input/request"));
+  BOOST_CHECK_EQUAL(validate(fixture.face, *validator, input, {userCert, rootCert}).success, 1U);
 }
 
 BOOST_AUTO_TEST_CASE(ValidChainAndRepeatedDataUseTheConfiguredRoot)
