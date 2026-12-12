@@ -10478,9 +10478,8 @@ namespace ndn_service_framework
         }
         const ndn::Name providerServiceName =
             makePermissionFullServiceName(providerName, serviceName);
-        return m_authorizations.contains(providerServiceName.toUri(),
-                                         serviceName.toUri(),
-                                         tlv::UserPermission);
+        return m_authorizations.containsNames(providerServiceName, serviceName,
+                                              tlv::UserPermission);
     }
 
     bool ServiceUser::hasUserPermissionForRequest(

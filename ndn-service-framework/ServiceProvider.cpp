@@ -1603,20 +1603,6 @@ namespace ndn_service_framework
             return response.WireDecode(block);
         }
 
-        bool
-        hasProviderPermission(const ndn::Name& providerIdentity,
-                              const ndn::Name& serviceName,
-                              const ServiceAuthorizationTable& permissionTable)
-        {
-            const ndn::Name fullServiceName =
-                providerIdentity.isPrefixOf(serviceName)
-                    ? serviceName
-                    : ndn::Name(providerIdentity.toUri()).append(serviceName);
-            return permissionTable.contains(fullServiceName.toUri(),
-                                            serviceName.toUri(),
-                                            tlv::ProviderPermission);
-        }
-
         ndn::Name
         makePermissionFullServiceName(const ndn::Name& providerName,
                                       const ndn::Name& serviceName)
@@ -1627,6 +1613,16 @@ namespace ndn_service_framework
             ndn::Name fullName(providerName);
             fullName.append(serviceName);
             return fullName;
+        }
+
+        bool
+        hasProviderPermission(const ndn::Name& providerIdentity,
+                              const ndn::Name& serviceName,
+                              const ServiceAuthorizationTable& permissionTable)
+        {
+            return permissionTable.containsNames(
+                makePermissionFullServiceName(providerIdentity, serviceName),
+                serviceName, tlv::ProviderPermission);
         }
 
         ndn::Name
@@ -20757,11 +20753,7 @@ namespace ndn_service_framework
                                   {"requesterName", requestV2->requesterName.toUri()},
                                   {"requestName", subscription.name.toUri()}});
             }
-            const ndn::Name fullServiceName =
-                makePermissionFullServiceName(identity, requestV2->serviceName);
-            if (!m_authorizations.contains(fullServiceName.toUri(),
-                                           requestV2->serviceName.toUri(),
-                                           tlv::ProviderPermission))
+            if (!hasProviderPermission(identity, requestV2->serviceName, m_authorizations))
             {
                 NDN_LOG_INFO("[ServiceProvider] OnRequest missing permission provider="
                           << identity.toUri()

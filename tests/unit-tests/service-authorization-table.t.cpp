@@ -45,6 +45,26 @@ BOOST_AUTO_TEST_CASE(ExactKindAndServiceLookup)
   BOOST_CHECK(table.contains("/provider/CAMERA", "/CAMERA", tlv::ProviderPermission));
 }
 
+BOOST_AUTO_TEST_CASE(TypedLookupUsesCanonicalPermissionAndCurrentSnapshot)
+{
+  ServiceAuthorizationTable table;
+  const ndn::Name service("/camera/%00%2F");
+  ndn::Name full("/provider");
+  full.appendVersion(7).append(service);
+  const auto providerUri = full.toUri(ndn::name::UriFormat::CANONICAL);
+  BOOST_REQUIRE(table.upsert(makeRecord(providerUri, "/camera/%00%2F", tlv::UserPermission, 3)));
+  BOOST_CHECK(table.contains(full.toUri(), service.toUri(), tlv::UserPermission));
+  BOOST_CHECK(table.containsNames(full, service, tlv::UserPermission));
+  BOOST_CHECK(!table.containsNames(full, service, tlv::ProviderPermission));
+  BOOST_CHECK(!table.containsNames(full, "/camera", tlv::UserPermission));
+  const ndn::Name generic("/provider/8=v%3D7/camera/%00%2F");
+  BOOST_CHECK(!table.containsNames(generic, service, tlv::UserPermission));
+  BOOST_CHECK(!table.containsNames({}, service, tlv::UserPermission));
+  BOOST_CHECK(!table.containsNames(full, {}, tlv::UserPermission));
+  BOOST_REQUIRE(table.replacePermissions(tlv::UserPermission, 4, {}));
+  BOOST_CHECK(!table.containsNames(full, service, tlv::UserPermission));
+}
+
 BOOST_AUTO_TEST_CASE(ReplacesRoleSnapshotAndRejectsOlderEpoch)
 {
   ServiceAuthorizationTable table;

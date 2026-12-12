@@ -106,10 +106,18 @@ public:
            const std::string& serviceName,
            size_t permissionKind) const
   {
-    auto record = find(providerServiceName);
-    const auto canonical = canonicalName(serviceName);
-    return record && canonical && record->serviceName == *canonical &&
-           record->permissionKind == permissionKind;
+    const auto provider = canonicalName(providerServiceName);
+    const auto service = canonicalName(serviceName);
+    return provider && service && containsCanonical(*provider, *service, permissionKind);
+  }
+
+  bool
+  containsNames(const ndn::Name& providerServiceName, const ndn::Name& serviceName,
+                size_t permissionKind) const
+  {
+    return !providerServiceName.empty() && !serviceName.empty() &&
+           containsCanonical(providerServiceName.toUri(ndn::name::UriFormat::CANONICAL),
+                             serviceName.toUri(ndn::name::UriFormat::CANONICAL), permissionKind);
   }
 
   std::vector<ServiceAuthorizationRecord>
@@ -137,6 +145,16 @@ public:
   }
 
 private:
+  bool
+  containsCanonical(const std::string& provider, const std::string& service,
+                    size_t permissionKind) const
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto it = m_records.find(provider);
+    return it != m_records.end() && it->second.serviceName == service &&
+           it->second.permissionKind == permissionKind;
+  }
+
   static std::optional<std::string> canonicalName(const std::string& value)
   {
     try {
