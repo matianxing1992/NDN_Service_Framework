@@ -1547,7 +1547,7 @@ class RegressionRunnerTab(ttk.Frame):
         self.status_callbacks: dict[str, Callable[[str], None]] = {}
         self.queue: queue.Queue[str | tuple[str, str] | tuple[str, str, str]] = queue.Queue()
         self._build()
-        self.after(200, self._drain_queue)
+        self._drain_after_id = self.after(200, self._drain_queue)
 
     def _build(self) -> None:
         self.columnconfigure(1, weight=1)
@@ -1692,7 +1692,11 @@ class RegressionRunnerTab(ttk.Frame):
                     callback(str(status))
             else:
                 self._append(str(item))
-        self.after(200, self._drain_queue)
+        self._drain_after_id = self.after(200, self._drain_queue)
+
+    def destroy(self) -> None:
+        self.after_cancel(self._drain_after_id)
+        super().destroy()
 
     def _append(self, text: str) -> None:
         self.log.text.insert("end", text)
@@ -3504,36 +3508,9 @@ class DistributedInferenceGui(tk.Tk):
         self.qwen_minindn.stop_experiment()
         self.runner.stop_processes()
 
-    def _cancel_role_callbacks(self) -> None:
-        for tab in (self.controller_tab, self.provider_tab, self.user_tab):
-            tab.cancel_periodic_callbacks()
-        self.qwen_minindn.cancel_periodic_callbacks()
-
-    def _cancel_pending_after_callbacks(self) -> None:
-        try:
-            pending = self.tk.call("after", "info")
-        except Exception:
-            return
-        if isinstance(pending, str):
-            after_ids = pending.split()
-        else:
-            after_ids = list(pending)
-        for after_id in after_ids:
-            try:
-                self.after_cancel(after_id)
-            except Exception:
-                pass
-
     def _on_close(self) -> None:
         self.stop_all_roles()
-        self.runner.stop_processes()
-        self._cancel_role_callbacks()
         self.destroy()
-
-    def destroy(self) -> None:
-        self._cancel_role_callbacks()
-        self._cancel_pending_after_callbacks()
-        super().destroy()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

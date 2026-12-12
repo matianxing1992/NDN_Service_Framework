@@ -703,6 +703,8 @@ namespace ndn_service_framework{
                 CollaborationRole role() const;
                 ndn::Name localProvider() const;
                 const CollaborationAssignment& assignment() const;
+                /** The handler may shorten its local deadline before dispatching worker tasks. */
+                void limitWorkDeadline(std::chrono::steady_clock::time_point deadline);
                 /**
                  * Fetch and admit the complete declared input set on this
                  * handler worker. The result retains the admitted packet owner;

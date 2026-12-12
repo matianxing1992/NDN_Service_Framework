@@ -84,7 +84,7 @@ def configure_conflict_fixture(profile, work, output, prefix, folder, claims, re
     binding = {"scope": "/conflicts/toy", "epoch": 1, "authority_identity": authority["identity"],
                "boot_epoch": "toy-boot"}
     conflict = {key: binding[key] for key in ("scope", "epoch", "boot_epoch")}
-    conflict.update(max_permit_ms=24000, boot_state_dir=str(marks), signing_key_file=str(key_file),
+    conflict.update(max_permit_ms=45000, boot_state_dir=str(marks), signing_key_file=str(key_file),
                     resources=resources)
     request_policy = {"authority": binding, "verification_key_file": str(public_file),
         "providers": {folder["BASE"] + "/" + actor: claim for actor, claim in claims.items()}}

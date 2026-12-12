@@ -34,6 +34,8 @@ parser.add_argument('--memory-cut-pair', action='store_true',
                     help='repeat the two-cut request after reducing the Suffix Provider RAM cap')
 parser.add_argument('--cross-candidate-links', action='store_true',
                     help='give each Conv cut a different feasible Provider direction')
+parser.add_argument('--ndnping-reference', action='store_true',
+                    help='record standard peer ndnping after the cross-candidate request')
 parser.add_argument('--whole-model-tp', action='store_true',
                     help='tensor-parallelize the full Conv graph across two Providers')
 parser.add_argument('--int8-weights', action='store_true',
@@ -43,6 +45,12 @@ parser.add_argument('--central-permit', action='store_true',
 parser.add_argument('--hybrid-providers', type=int, choices=[3, 4],
                     help='place the four hybrid roles on three or four independent Providers')
 args=parser.parse_args()
+if args.ndnping_reference and not args.cross_candidate_links:
+ parser.error('--ndnping-reference requires --cross-candidate-links')
+if args.ndnping_reference:
+ for program in ('ndnping', 'ndnpingserver', 'nfdc'):
+  if not shutil.which(program):
+   parser.error('standard NDN diagnostics require ' + program)
 if args.central_permit and (not (args.whole_model_tp or args.hybrid_providers) or args.restart_provider2):
  parser.error('--central-permit requires a fixed-boot TP or hybrid layout')
 if args.hybrid_providers and (args.whole_model_tp or args.restart_provider2 or args.compare_cuts or
@@ -69,6 +77,8 @@ if args.hybrid_providers:
  owners = provider_tags if len(provider_tags) == 4 else provider_tags + [provider_tags[0]]
  hybrid_placement = dict(zip(('Prefix', 'Rank0', 'Rank1', 'Suffix'), owners))
 BUILD=args.build.resolve()
+if uses_repo:
+ repo_bin=b.native_program(BUILD,'DistributedRepoServer',source_subdir='NDNSF-DistributedRepo')
 CONTROLLER=b.native_program(BUILD, 'App_ServiceController'); AUTHORITY=b.native_program(BUILD, 'DI_NativeArtifactAuthority'); PROVIDER=b.native_program(BUILD, 'di-native-provider'); REQUESTER=b.native_program(BUILD, 'DI_NativeRequester'); WORKER=b.native_program(BUILD, "DI_NativeOnnxAssemblyWorker", source_subdir="", installed_subdir="libexec/ndnsf-di")
 # make descriptor/catalog.  These helpers are deliberately pure Python fixture
 # metadata; the process driver must not import the native Python wrapper when
@@ -494,7 +504,6 @@ try:
   keyring=run_root/'requester-store/model.keyring'
   b.write(keyring,'requester-model '+os.urandom(32).hex()+'\n',0o600)
   re['NDNSF_FILE_KEYRING']=str(keyring)
-  repo_bin=b.native_program(BUILD,'DistributedRepoServer',source_subdir='NDNSF-DistributedRepo')
   repo_env=penv(run_root/'repo-store','authority')
   repo_env['NDNSF_DEPLOYMENT_BOOT_ID']='spec261-component-cuts'
   repo_command=[str(repo_bin),'--repo-node',repo_target['repo_node'],'--provider-identity',
@@ -567,7 +576,7 @@ try:
   marks = run_root / 'authority' / 'boots'
   marks.mkdir()
   ac['conflict_admission'] = {'scope': conflict_authority['scope'], 'epoch': conflict_authority['epoch'],
-    'boot_epoch': conflict_authority['boot_epoch'], 'max_permit_ms': 24000,
+    'boot_epoch': conflict_authority['boot_epoch'], 'max_permit_ms': 30000,
     'boot_state_dir': str(marks), 'signing_key_file': str(authpriv), 'resources': resources}
   (run_root/'authority/authority.json').write_text(json.dumps(ac))
   start_authority('NATIVE_CONFLICT_AUTHORITY_READY')
@@ -616,12 +625,24 @@ try:
    if count != int(args.central_permit):
     raise RuntimeError('the request did not follow the configured central admission mode')
    permit_counts[marker.lower()] = count
+  # Independent TP Providers have no startup rank. Check the actual decision
+  # against the expected rank set, then compare each execution to that decision.
+  expected_roles = {identity: roles.split(',') for identity, roles, _, _ in providers}
+  if args.whole_model_tp:
+   marker = f'NDNSF_DI_NATIVE_PLACEMENT_DECISION requestId={request_id} '
+   decision, = (json.loads(line.split('decisionJson=', 1)[1])
+                for line in text.splitlines() if marker in line)
+   assignments = decision['selected_assignments']
+   if (sorted(row['provider'] for row in assignments) != sorted(expected_roles) or
+       sorted(row['role_key'] for row in assignments) != ['Rank0', 'Rank1']):
+    raise RuntimeError('TP requires one distinct rank on each independent Provider')
+   expected_roles = {row['provider']: [row['role_key']] for row in assignments}
   completed_roles = {}
-  for identity, owned_roles, tag, _ in providers:
+  for identity, _, tag, _ in providers:
    text = (run_root / (tag + '.log')).read_text()
    completed = regex.findall(r'stage=EXECUTION_COMPLETED status=observed '
                              rf'requestId={regex.escape(request_id)} .*? role=(\S+) ', text)
-   if (sorted(completed) != sorted(owned_roles.split(',')) or
+   if (sorted(completed) != sorted(expected_roles[identity]) or
        text.count(f'NDNSF_DI_NATIVE_PROVIDER_READY provider={identity} activeRoles=0') != 1):
     raise RuntimeError(f'{tag} did not start independently and complete precisely its selected roles')
    completed_roles[identity] = completed
@@ -642,6 +663,28 @@ try:
   print('requester after restart rc',rq2.returncode)
   if rq2.returncode != 0:
    raise SystemExit(rq2.returncode)
+ if args.ndnping_reference:
+  # Run after inference so the independent diagnostic cannot warm the planner's links.
+  for observer, target in (('provider', 'provider2'), ('provider2', 'provider')):
+   prefix = provider_ids[target] + '/reference/' + os.urandom(8).hex()
+   target_env = penv(run_root/(target + '-store'), target)
+   server = launch(['ndnpingserver', '-p', '3', prefix], target_env,
+                   'ndnpingserver-' + target, target)
+   children.append(server)
+   deadline = time.monotonic() + 5
+   while True:
+    routes = subprocess.run(wrap_for(target) + ['nfdc', 'route', 'list'], env=target_env,
+                            text=True, capture_output=True, timeout=3, check=True)
+    if prefix + '/ping' in routes.stdout:
+     break
+    if server.poll() is not None or time.monotonic() >= deadline:
+     raise RuntimeError('ndnpingserver route missing on ' + target)
+    time.sleep(0.05)
+   client = launch(['ndnping', '-c', '3', '-i', '200', '-o', '1000', prefix],
+                   penv(run_root/(observer + '-store'), observer), 'ndnping-' + observer, observer)
+   children.append(client)
+   if client.wait(timeout=8) or server.wait(timeout=4):
+    raise RuntimeError('ndnping reference failed from ' + observer + ' to ' + target)
  print('ROOT',run_root)
  # This script owns process startup, scheduled revocation and cleanup only.
  # Business success/failure, grant identity and Provider execution are

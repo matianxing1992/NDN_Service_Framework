@@ -4864,6 +4864,10 @@ BOOST_AUTO_TEST_CASE(CandidateComparisonPrefersLowestCompleteEstimate)
   const std::vector<NativeCandidateCostObservation> missingScore{
     {std::nullopt, true}, {40.0, true}};
   BOOST_CHECK_EQUAL(*chooseNativePlanningCandidate(missingScore), 1U);
+  const std::vector<NativeCandidateCostObservation> invalid{
+    {std::numeric_limits<double>::quiet_NaN(), true}, {-1.0, true},
+    {std::numeric_limits<double>::infinity(), true}, {0.0, true}};
+  BOOST_CHECK_EQUAL(*chooseNativePlanningCandidate(invalid), 3U);
 
   // No comparable estimate anywhere falls back to the first feasible candidate.
   const std::vector<NativeCandidateCostObservation> unmeasured{

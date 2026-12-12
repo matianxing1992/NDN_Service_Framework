@@ -7,6 +7,7 @@ markers in log order, and a report without exactly one identifiable request is
 a FAIL for both boundaries instead of a silently empty PASS.
 """
 import importlib.util
+import json
 import pathlib
 import unittest
 
@@ -22,6 +23,30 @@ def load_module():
 
 
 class EvidenceFieldParsingTest(unittest.TestCase):
+    def test_peer_rtt_has_a_direction_and_a_sample_identity(self):
+        module = load_module()
+        digest = 'sha256:' + 'a' * 64
+        row = dict(reported_by='/a', src_provider='/a', dst_provider='/b')
+
+        def read(**fields):
+            rows = json.dumps([dict(row, **fields)], separators=(',', ':'))
+            text = (
+                'NDNSF_DI_NATIVE_PLACEMENT_PROBE_DISPATCH requestId=/r observer=/a '
+                'invocation=NDNSF_Targeted rttCount=1 goodputEdgeCount=0 goodputEdges=[] '
+                'rttPairs=[{"src_provider":"/a","dst_provider":"/b"}]\n'
+                'NDNSF_DI_NATIVE_PLACEMENT_PROBE_RESPONSE requestId=/r observer=/a status=accepted\n'
+                'NDNSF_DI_NATIVE_PLACEMENT_OBSERVATION_SNAPSHOT requestId=/r status=accepted '
+                f'snapshotDigest={digest} ageMs=0 expiresInMs=20 activeProbeRttRows={rows} '
+                'activeProbeGoodputRows=[]')
+            return module.validate_native_probe_evidence(text, '/r')['activeProbeRttSamples']
+
+        self.assertEqual(read(), [])  # Historical endpoint-only receipts.
+        self.assertEqual(read(rtt_ms=3.5, sample_digest=digest), [('/a', '/b', 3.5, digest)])
+        for changes in ({'rtt_ms': -1}, {'sample_digest': None}, {'reported_by': '/b'},
+                        {'dst_provider': None}):
+            with self.subTest(changes), self.assertRaisesRegex(RuntimeError, 'SPEC236_INVALID_PEER_RTT'):
+                read(**dict({'rtt_ms': 3.5, 'sample_digest': digest}, **changes))
+
     def test_fields_split_on_whitespace_and_keep_manifest_json(self):
         module = load_module()
         line = ('NDNSF_DI_NATIVE_PLACEMENT_DECISION requestId=/req/1 attempt=2 '

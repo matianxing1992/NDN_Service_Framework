@@ -6628,6 +6628,13 @@ namespace ndn_service_framework
         return m_assignment;
     }
 
+    void
+    ServiceProvider::CollaborationContext::limitWorkDeadline(
+        std::chrono::steady_clock::time_point deadline)
+    {
+        m_assignment.workDeadline = std::min(m_assignment.workDeadline, deadline);
+    }
+
     bool ServiceProvider::CollaborationContext::hasArtifact(const ndn::Name& artifactName) const
     {
         std::lock_guard<std::mutex> lock(m_provider.m_collaborationMutex);

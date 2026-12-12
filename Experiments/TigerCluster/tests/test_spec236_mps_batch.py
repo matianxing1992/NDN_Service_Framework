@@ -132,3 +132,36 @@ def test_missing_mps_binary_records_failure_and_cleans_private_scratch(
     }
     assert not scratch.exists()
     assert (attempt / 'mps-logs').is_dir()
+
+
+@pytest.mark.parametrize('invalid', ['3.json', 'publish.json'])
+def test_preflight_rejects_invalid_deployment_before_review(runner, monkeypatch, tmp_path, invalid):
+    from ndnsf_distributed_inference.ops import deployment_config
+
+    profiles = [tmp_path / f'{count}.json' for count in (2, 3, 4)]
+    review = tmp_path / 'review.json'
+    args = [str(RUNNER), 'check', *map(str, profiles), '--review', str(review)]
+    if invalid == 'publish.json':
+        profiles.append(tmp_path / invalid)
+        args += ['--model-path', 'repo', '--publish-profile', str(profiles[-1])]
+    for path in profiles:
+        path.write_text('{"schema":"invalid"}')
+    validate = deployment_config.load_deployment
+    checked = []
+
+    def admit_prior_profiles(path):
+        checked.append(path)
+        if path.name == invalid:
+            return validate(path)
+        return {}
+
+    monkeypatch.setattr(deployment_config, 'load_deployment', admit_prior_profiles)
+    monkeypatch.setattr(sys, 'argv', args)
+    previous = runner.os.umask(0o077)
+    try:
+        with pytest.raises(deployment_config.DeploymentConfigError):
+            runner.main()
+    finally:
+        runner.os.umask(previous)
+    assert checked == profiles[:profiles.index(tmp_path / invalid) + 1]
+    assert not review.exists()

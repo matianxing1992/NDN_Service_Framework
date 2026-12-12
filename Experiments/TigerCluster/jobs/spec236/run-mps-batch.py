@@ -457,14 +457,22 @@ def main():
             'setup and round timeouts must be bounded')
     paths = [path.resolve(strict=True) for path in args.profiles]
     os.umask(0o077)
-    profiles = check_batch(paths, args.model_path)
     require(args.model_path == 'repo' or args.publish_profile is None,
             'Repo publication requires explicit --model-path repo')
+    from ndnsf_distributed_inference.ops.deployment_config import load_deployment
+
+    publish = args.publish_profile.resolve(strict=True) if args.publish_profile else None
+    # Use the same Ops validator as the allocation before issuing a review.
+    # Keep the raw inputs for cross-round checks and byte-for-byte review binding.
+    inputs = paths + ([publish] if publish else [])
+    digests = {path: file_digest(path) for path in inputs}
+    for path in inputs:
+        load_deployment(path)
+    profiles = check_batch(paths, args.model_path)
     publication = None
     cache_marker = None
     if args.model_path == 'repo':
-        publication = check_publication(
-            args.publish_profile.resolve(strict=True) if args.publish_profile else None, profiles[0])
+        publication = check_publication(publish, profiles[0])
     else:
         request = profiles[0]['requester']
         model_input = request['model_input']
@@ -487,6 +495,8 @@ def main():
               'publication': publication, 'modelPath': args.model_path, 'cacheMarkerSha256': cache_marker,
               'gpuCount': 1, 'providerCounts': [2, 3, 4],
               'setupSeconds': args.setup_seconds, 'roundSeconds': args.round_seconds}
+    require(all(file_digest(path) == digest for path, digest in digests.items()),
+            'deployment configuration changed during preflight')
     if args.mode == 'check':
         write(args.review, review)
         print(json.dumps(review))

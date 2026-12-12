@@ -165,6 +165,12 @@ public:
           const std::string& requesterName, const std::string& idempotencyKey,
           uint64_t nowMs);
 
+  /** Remote cleanup cannot free a reservation while the Provider is executing it. */
+  ExecutionLeaseResult
+  releaseCommitted(const std::string& leaseId, const std::string& providerEpoch,
+                   const std::string& requesterName, const std::string& idempotencyKey,
+                   uint64_t nowMs);
+
   size_t
   cleanupExpired(uint64_t nowMs);
 
@@ -185,6 +191,11 @@ public:
   counters(uint64_t nowMs);
 
 private:
+  ExecutionLeaseResult
+  releaseImpl(const std::string& leaseId, const std::string& providerEpoch,
+              const std::string& requesterName, const std::string& idempotencyKey,
+              uint64_t nowMs, bool localCompletion);
+
   ExecutionLeaseResult
   prepareImpl(GenericExecutionLease lease, uint64_t nowMs, const std::string& fingerprint,
               const std::function<std::vector<std::string>()>& resolveKeys);

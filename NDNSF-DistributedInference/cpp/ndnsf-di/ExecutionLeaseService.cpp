@@ -625,9 +625,8 @@ ExecutionLeaseService::handle(const ExecutionLeaseRequestContext& context,
                                         request.expiresAtMs);
   }
   else {
-    result = m_sharedState->table.release(request.leaseId, request.providerEpoch,
-                                          context.requesterIdentity,
-                                          request.idempotencyKey, nowMs);
+    result = m_sharedState->table.releaseCommitted(
+      request.leaseId, request.providerEpoch, context.requesterIdentity, request.idempotencyKey, nowMs);
   }
   return encodeLeaseOperationResponse(fromCore(request.operation, result));
 }
@@ -647,8 +646,9 @@ ExecutionLeaseService::fromCore(
   response.status = result.status;
   response.operation = operation;
   response.reasonCode = result.reasonCode;
-  // A conflicting key can name a different requester's reservation.
-  if (result.reasonCode == ndn_service_framework::execution_lease_reason::IDEMPOTENCY_CONFLICT)
+  // Neither a replay conflict nor a foreign ID authorizes reading the reservation.
+  if (result.reasonCode == ndn_service_framework::execution_lease_reason::IDEMPOTENCY_CONFLICT ||
+      result.reasonCode == ndn_service_framework::execution_lease_reason::REQUESTER_MISMATCH)
     return response;
   response.leaseId = result.lease.leaseId;
   response.providerEpoch = result.lease.providerEpoch;

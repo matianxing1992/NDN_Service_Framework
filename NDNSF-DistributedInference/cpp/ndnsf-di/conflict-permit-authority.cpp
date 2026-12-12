@@ -174,6 +174,9 @@ ConflictPermitAuthority::process(std::string_view requester, const NativeJson& r
   const RequestKey key{std::string(requester), requestId, attemptNumber};
   auto entry = m_attempts.find(key);
   if (entry == m_attempts.end()) {
+    // A whole-plan client cannot use a shorter grant. Do not queue it or take capacity.
+    if (request.value("requireFullDeadline", false) && ttl < deadline - now)
+      return {{"admitted", false}, {"state", "PERMIT_TOO_SHORT"}};
     if (m_attempts.size() >= MAX_PENDING_ATTEMPTS)
       return {{"admitted", false}, {"state", "CAPACITY"}};
     entry = m_attempts.emplace(

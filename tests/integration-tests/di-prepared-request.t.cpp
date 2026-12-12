@@ -3420,6 +3420,9 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
     input >> config;
     config["request"]["generation_defaults"]["generationId"] = std::string(32, '0');
     config["conversation"]["turn"]["retention_duration_ms"] = 600000;
+    // Every turn, including a pinned continuation, requires fresh signed NIC capacity.
+    for (auto& role : config["catalog"]["splitter"]["resources_by_role"])
+      role["nic_bytes_per_second"] = 1000U;
     std::ofstream output(fixture.configPath);
     output << nativeCanonicalJson(config);
   }
@@ -3562,17 +3565,43 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
   environment.provider().addCollaborationHandler(
     ndn::Name(serviceName),
     [offerConfig, ackCount] (const ndn_service_framework::RequestMessage& request) {
-      ackCount->fetch_add(1, std::memory_order_relaxed);
+      const auto sequence = ackCount->fetch_add(1, std::memory_order_relaxed) + 1;
       const auto payload = request.getPayload();
-      const auto issued = issueNativeProviderOfferV3(
-        std::vector<std::uint8_t>(payload.begin(), payload.end()), offerConfig,
-        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::system_clock::now().time_since_epoch()).count()));
+      const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+      const std::vector<std::uint8_t> wire(payload.begin(), payload.end());
+      const auto issued = issueNativeProviderOfferV3(wire, offerConfig, now);
       ndn_service_framework::ServiceProvider::AckDecision decision;
       if (!issued || !issued->status) {
         decision.message = issued ? issued->message : "DI_NATIVE_REQUEST_NOT_V3";
         return decision;
       }
+      NativeProviderOfferV4Config config;
+      config.provider = offerConfig.provider;
+      config.service = offerConfig.service;
+      config.bootEpoch = offerConfig.bootEpoch;
+      config.signerKeyId = offerConfig.signerKeyId;
+      config.signDigest = offerConfig.signDigest;
+      NativeProviderTelemetrySnapshot telemetry;
+      telemetry.sequence = sequence;
+      telemetry.sampledAtMs = now;
+      telemetry.capacity.workerCount = 1;
+      telemetry.capacity.readyQueueCapacity = 1;
+      auto& resources = telemetry.resources;
+      resources.status = ResourceProbeStatus::Measured;
+      resources.source = "conversation-fixture";
+      resources.providerName = config.provider;
+      resources.providerBootId = config.bootEpoch;
+      resources.sequence = sequence;
+      resources.measuredAtMs = now;
+      resources.hostTotalMemoryBytes = resources.hostAvailableMemoryBytes = 64U << 20;
+      resources.limits.nicBytesPerSecond = 1000;
+      resources.networkInterface = ProviderResourceSnapshot::NetworkInterface{"eth0", 2, 1000};
+      const auto observation = issueNativeProviderOfferV4(wire, config, telemetry, now);
+      if (!observation)
+        return decision;
+      decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_FIELD] =
+        observation->capabilityFieldValue;
       decision.status = true;
       decision.message = issued->message;
       decision.payload = ndn::Buffer(issued->payload.begin(), issued->payload.end());
@@ -3647,6 +3676,7 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
         }();
         if (!context.isStreamed() || !projection.conversationTurnBinding)
           throw std::runtime_error("Di T007 conversation stream projection missing");
+        BOOST_CHECK_EQUAL(projection.selectedRoleContract().nicBytesPerSecond, 1000U);
         const auto binding = *projection.conversationTurnBinding;
         if (binding.parentContextEpoch == 1)
           BOOST_CHECK_EQUAL(projection.deadlineMs + 1, binding.retentionDeadlineMs);
@@ -3825,6 +3855,7 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
   // valid turn is not made dependent on compiler-specific sanitizer macros.
   constexpr auto conversationTimeout = std::chrono::seconds(180);
   constexpr auto conversationResultWait = std::chrono::seconds(120);
+  options.providerNames = {providerName};
   options.timeout = conversationTimeout;
   options.ackTimeout = std::chrono::seconds(3);
   options.generation = GenerationOptions{8};

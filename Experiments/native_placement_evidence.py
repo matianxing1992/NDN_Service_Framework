@@ -198,6 +198,19 @@ def _validate_native_probe_evidence(user_text: _EvidenceSnapshot, request_id: st
     rtt_rows = {(str(row.get("reported_by", "")),
                  str(row.get("src_provider", "")),
                  str(row.get("dst_provider", ""))) for row in observed_rtt}
+    rtt_samples = []
+    for row in observed_rtt:
+        if "rtt_ms" not in row and "sample_digest" not in row:
+            continue  # Historical summaries recorded only the endpoints.
+        ms = row.get("rtt_ms")
+        digest = row.get("sample_digest")
+        source, target = row.get("src_provider"), row.get("dst_provider")
+        if (not isinstance(source, str) or not source or source != row.get("reported_by") or
+                not isinstance(target, str) or not target or source == target or
+                type(ms) not in (int, float) or not math.isfinite(ms) or ms <= 0 or
+                not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)):
+            raise RuntimeError("SPEC236_INVALID_PEER_RTT")
+        rtt_samples.append((source, target, ms, digest))
     goodput_rows = {(str(row.get("reported_by", "")),
                      str(row.get("src_provider", "")),
                      str(row.get("dst_provider", ""))) for row in observed_goodput}
@@ -311,6 +324,7 @@ def _validate_native_probe_evidence(user_text: _EvidenceSnapshot, request_id: st
         "sampleSources": sorted({row.get("source_kind", "TARGETED_RESPONSE")
                                  for row in observed_rtt + observed_goodput}),
         "activeProbeRttRows": sorted(rtt_rows),
+        "activeProbeRttSamples": sorted(rtt_samples),
         "activeProbeGoodputRows": sorted(goodput_rows),
         "activeProbeGoodputSamples": sorted(goodput_samples),
         "activeCachedAckGoodputSamples": sorted({

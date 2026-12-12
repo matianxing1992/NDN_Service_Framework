@@ -248,6 +248,11 @@ BOOST_AUTO_TEST_CASE(SignedResourceProofFencesPreviousProviderBoot)
   other["requesterIdentity"] = "/other";
   BOOST_CHECK_THROW(authority.process("/other", other, 1000), std::invalid_argument);
 
+  auto full = first;
+  full["requireFullDeadline"] = true;
+  full["permitMs"] = 1300U;
+  BOOST_CHECK_EQUAL(authority.process("/user", full, 1000).at("state"), "PERMIT_TOO_SHORT");
+  // Refusal must leave both the immutable attempt ID and its capacity available.
   const auto held = authority.process("/user", first, 1000);
   BOOST_REQUIRE(held.at("admitted").get<bool>());
   const auto oldQueue = request("/old-queue", "700000");

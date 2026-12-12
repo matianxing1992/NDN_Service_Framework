@@ -589,6 +589,23 @@ ProviderExecutionLeaseTable::release(const std::string& leaseId,
                                      const std::string& idempotencyKey,
                                      uint64_t nowMs)
 {
+  return releaseImpl(leaseId, providerEpoch, requesterName, idempotencyKey, nowMs, true);
+}
+
+ExecutionLeaseResult
+ProviderExecutionLeaseTable::releaseCommitted(
+  const std::string& leaseId, const std::string& providerEpoch,
+  const std::string& requesterName, const std::string& idempotencyKey, uint64_t nowMs)
+{
+  return releaseImpl(leaseId, providerEpoch, requesterName, idempotencyKey, nowMs, false);
+}
+
+ExecutionLeaseResult
+ProviderExecutionLeaseTable::releaseImpl(
+  const std::string& leaseId, const std::string& providerEpoch,
+  const std::string& requesterName, const std::string& idempotencyKey,
+  uint64_t nowMs, bool localCompletion)
+{
   std::lock_guard<std::mutex> lock(m_mutex);
   cleanupExpiredLocked(nowMs);
   const auto fingerprint = operationFingerprint(leaseId, providerEpoch) + '\n' +
@@ -616,7 +633,7 @@ ProviderExecutionLeaseTable::release(const std::string& leaseId,
     return result;
   }
   if (lease.state != ExecutionLeaseState::Committed &&
-      lease.state != ExecutionLeaseState::Executing) {
+      (!localCompletion || lease.state != ExecutionLeaseState::Executing)) {
     return reject("RELEASE", "LEASE_INVALID_TRANSITION", &lease);
   }
   lease.state = ExecutionLeaseState::Released;

@@ -4527,6 +4527,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         binding.resourceBindingProof = ndn::Buffer(
           reinterpret_cast<const uint8_t*>(bindingProofText.data()),
           bindingProofText.size());
+        const auto activationStart = std::chrono::steady_clock::now();
         const auto now = static_cast<uint64_t>(std::max<long long>(0, epochMs()));
         if (config.requireExecutionActivation) {
           const auto activationDigest = nativeProviderFieldValue(
@@ -4564,6 +4565,10 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         activatedRequester = binding.requesterName;
         activatedRole = role;
         activatedLeaseDeadline = activated.lease.executionDeadlineMs;
+        // All material access, adapter work and child rounds share the tighter
+        // local/authority execution fence, including for older Requesters.
+        ctx.limitWorkDeadline(activationStart +
+          std::chrono::milliseconds(activatedLeaseDeadline - now));
         if (!config.selectionProvisionedRoles && localPipelineDispatch) expectedProviderRoles = 2;
         if (!config.selectionProvisionedRoles && !providerRoleCountText.empty()) {
           try {

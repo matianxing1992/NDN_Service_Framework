@@ -6983,9 +6983,18 @@ BOOST_AUTO_TEST_CASE(ScoredV4PlacementAccountsForCoLocatedResourceCharges)
   BOOST_CHECK_EQUAL(enough.providerByRole.at(first), "/provider/a");
   BOOST_CHECK_EQUAL(enough.providerByRole.at(second), "/provider/a");
 
+  // A custom strategy may return the same complete mapping on a later turn.
+  // The planner must independently apply the current, cumulative charges.
+  BOOST_CHECK_NO_THROW(validateNativeRolePlacement(enough, input.roles, input.offers, 200));
   for (auto facts : {makeSnapshot(24575, 8192), makeSnapshot(24576, 8191),
                      makeSnapshot(24576, 8192, 1999)}) {
     const auto limited = choose(facts);
+    auto pinned = enough;
+    pinned.context = input.context;
+    BOOST_CHECK_EXCEPTION(validateNativeRolePlacement(pinned, input.roles, input.offers, 200),
+      std::invalid_argument, [] (const auto& error) {
+        return std::string(error.what()) == "placement exceeds Provider host, staging or CPU capacity";
+      });
     BOOST_REQUIRE(limited.placementDecisionV4);
     BOOST_CHECK_EQUAL(limited.placementDecisionV4->at("status").get<std::string>(), "SCORED");
     BOOST_CHECK_EQUAL(limited.providerByRole.at(first), "/provider/a");
@@ -7016,7 +7025,47 @@ BOOST_AUTO_TEST_CASE(ScoredV4PlacementAccountsForCoLocatedResourceCharges)
     if (offer.at("provider") == "/provider/a")
       offer["values"]["resources"]["network_interface"]["link_bytes_per_second"] = 1999U;
   }
+  // Only A survived admission. The signed observation still covers A and B.
+  auto eligible = input.offers;
+  eligible.erase(std::remove_if(eligible.begin(), eligible.end(), [] (const auto& item) {
+    return item.observation().provider != "/provider/a";
+  }), eligible.end());
+  BOOST_REQUIRE_EQUAL(eligible.size(), 1U);
+  const auto filtered = policy.proposeRoles(input.context, input.ackDigest, input.roles, eligible, 200);
+  BOOST_REQUIRE(filtered.placementDecisionV4);
+  BOOST_CHECK_EQUAL(filtered.placementDecisionV4->at("status"), "SCORED");
+  BOOST_CHECK(filtered.providerByRole == exactNic.providerByRole);
+  BOOST_CHECK_NO_THROW(validateNativeRolePlacement(filtered, input.roles, eligible, 200));
+  const auto direct = NativePreSplitFirstPlacement().proposeRoles(
+    input.context, input.ackDigest, input.roles, eligible, 200);
+  BOOST_CHECK(direct.providerByRole == exactNic.providerByRole);
+  auto fallbackContext = input.context;
+  fallbackContext.placementObservationSnapshot["prepared_role_graph"] = NativeJson::array();
+  fallbackContext.placementObservationSnapshotDigest = nativePlanningDigest(
+    nativeCanonicalJson(fallbackContext.placementObservationSnapshot));
+  const auto filteredFallback = policy.proposeRoles(
+    fallbackContext, input.ackDigest, input.roles, eligible, 200);
+  BOOST_CHECK(filteredFallback.providerByRole == exactNic.providerByRole);
+  for (const auto& field : {"provider", "boot_epoch", "expires_at_ms"}) {
+    auto broken = fallbackContext;
+    auto& row = broken.placementObservationSnapshot["provider_offers"][0];
+    BOOST_REQUIRE_EQUAL(row.at("provider"), "/provider/a");
+    if (std::string(field) == "provider") row[field] = "/provider/b";
+    else if (std::string(field) == "boot_epoch") row[field] = "stale";
+    else row[field] = 200U;
+    broken.placementObservationSnapshotDigest = nativePlanningDigest(
+      nativeCanonicalJson(broken.placementObservationSnapshot));
+    BOOST_CHECK_THROW(policy.proposeRoles(broken, input.ackDigest, input.roles, eligible, 200),
+                      NativeNoFeasiblePlacement);
+  }
+
   const auto splitNic = choose(downgraded);
+  auto pinned = exactNic;
+  pinned.context = input.context;
+  BOOST_CHECK_EXCEPTION(validateNativeRolePlacement(pinned, input.roles, input.offers, 200),
+    std::invalid_argument, [] (const auto& error) {
+      return std::string(error.what()) == "placement exceeds Provider NIC capacity or lacks its offer";
+    });
   BOOST_CHECK_NE(splitNic.providerByRole.at(first), splitNic.providerByRole.at(second));
   downgraded["eligible_link_observations"] = NativeJson::array();
   const auto fallbackNic = choose(downgraded);
@@ -7176,8 +7225,15 @@ BOOST_AUTO_TEST_CASE(Spec197DataFetchCannotScoreOrSuppressDedicatedProbe)
     const auto proposal = NativeObservationAwarePlacementV4(32, 4096, "network-only")
       .proposeRoles(input.context, input.ackDigest, input.roles, input.offers, 200);
     BOOST_REQUIRE(proposal.placementProbeIntent);
-    BOOST_REQUIRE_EQUAL(proposal.placementProbeIntent->observers.size(), 1U);
-    BOOST_CHECK_EQUAL(proposal.placementProbeIntent->observers.front().goodputEdges.size(), 1U);
+    // A may ping B. Only B may request the A -> B data train.
+    const auto& observers = proposal.placementProbeIntent->observers;
+    BOOST_REQUIRE_EQUAL(observers.size(), 2U);
+    BOOST_CHECK_EQUAL(observers.front().observerProvider, "/provider/a");
+    BOOST_CHECK_EQUAL(observers.front().rttPairs.size(), 1U);
+    BOOST_CHECK(observers.front().goodputEdges.empty());
+    BOOST_CHECK_EQUAL(observers.back().observerProvider, "/provider/b");
+    BOOST_CHECK_EQUAL(observers.back().goodputEdges.size(), 1U);
+    BOOST_CHECK(observers.back().rttPairs.empty());
     BOOST_CHECK(!proposal.placementDecisionV4 ||
       proposal.placementDecisionV4->at("status") != "SCORED");
   }
@@ -7218,14 +7274,18 @@ BOOST_AUTO_TEST_CASE(Spec196PlacementRequestsOnlyItsMissingDirectedGoodputEdges)
   assignedProbe.providerByRole.emplace("/LLM/Pipeline/Stage/0", "/provider/a");
   BOOST_CHECK_THROW(validateNativeRolePlacement(
     assignedProbe, input.roles, input.offers, 200), std::invalid_argument);
-  BOOST_REQUIRE_EQUAL(firstPass.placementProbeIntent->observers.size(), 1U);
-  const auto& requested = firstPass.placementProbeIntent->observers.front();
+  BOOST_REQUIRE_EQUAL(firstPass.placementProbeIntent->observers.size(), 2U);
+  const auto& pingOnly = firstPass.placementProbeIntent->observers.front();
+  BOOST_REQUIRE_EQUAL(pingOnly.rttPairs.size(), 1U);
+  BOOST_CHECK_EQUAL(pingOnly.observerProvider, "/provider/a");
+  BOOST_CHECK(pingOnly.goodputEdges.empty());
+  const auto& requested = firstPass.placementProbeIntent->observers.back();
+  BOOST_REQUIRE_EQUAL(requested.goodputEdges.size(), 1U);
   BOOST_REQUIRE_EQUAL(requested.rttPairs.size(), 1U);
   BOOST_CHECK_EQUAL(requested.rttPairs.front().sourceProvider,
                     requested.observerProvider);
   BOOST_CHECK_EQUAL(requested.rttPairs.front().destinationProvider,
                     requested.goodputEdges.front().sourceProvider);
-  BOOST_REQUIRE_EQUAL(requested.goodputEdges.size(), 1U);
   BOOST_CHECK_EQUAL(requested.observerProvider,
                     requested.goodputEdges.front().destinationProvider);
   BOOST_CHECK_NE(requested.goodputEdges.front().sourceProvider,
@@ -7258,6 +7318,8 @@ BOOST_AUTO_TEST_CASE(Spec196PlacementRequestsOnlyItsMissingDirectedGoodputEdges)
   };
   NativePlacementProbeRoundV1 round;
   round.intent = *firstPass.placementProbeIntent;
+  // No response from the RTT-only observer must leave that direction unknown.
+  round.intentNonceByObserver.emplace(pingOnly.observerProvider, "spec196-ping-only-nonce");
   round.intentNonceByObserver.emplace(requested.observerProvider, nonce);
   round.responseByObserver.emplace(requested.observerProvider, NativeJson{
     {"schema", "ndnsf-di-placement-probe-response-v1"},
@@ -7547,6 +7609,54 @@ BOOST_AUTO_TEST_CASE(CompetingV4PlacementsMeasureBothDirectionsAndFollowGoodput)
   BOOST_CHECK_EQUAL(second.providerByRole.at(rank0), "/provider/b");
   BOOST_CHECK_EQUAL(second.placementDecisionV4->at("data_flow_critical_path_ms"), 2000.0);
   BOOST_CHECK(!second.placementProbeIntent);
+
+  // At equal rates the transfer estimate exceeds either RTT. Ping must still
+  // break the tie without double-counting the packet train or using ACK RTT.
+  setGoodput(observations.front(), 4.0);
+  input.context.allowedRttPairs = input.context.allowedGoodputEdges;
+  input.context.placementProbeRoundCompleted = false;
+  const auto pingOnly = choose(measured);
+  BOOST_REQUIRE(pingOnly.placementProbeIntent);
+  BOOST_REQUIRE_EQUAL(pingOnly.placementProbeIntent->observers.size(), 2U);
+  for (const auto& observer : pingOnly.placementProbeIntent->observers) {
+    BOOST_CHECK(observer.goodputEdges.empty());
+    BOOST_REQUIRE_EQUAL(observer.rttPairs.size(), 1U);
+    BOOST_CHECK_EQUAL(observer.rttPairs.front().sourceProvider, observer.observerProvider);
+  }
+  input.context.placementProbeRoundCompleted = true;
+  const auto ping = [&](std::size_t observer, std::size_t target, double ms) {
+    const auto& from = measured.at("provider_offers").at(observer);
+    const auto& to = measured.at("provider_offers").at(target);
+    return NativeJson{{"reported_by", from.at("provider")}, {"row", {
+      {"kind", "ACTIVE_PROBE_RTT"}, {"direction_semantics", "REQUESTER_RESPONDER_ROUND_TRIP"},
+      {"observer_peer", from.at("provider")}, {"observer_boot_epoch", from.at("boot_epoch")},
+      {"src_peer", from.at("provider")}, {"src_boot_epoch", from.at("boot_epoch")},
+      {"dst_peer", to.at("provider")}, {"dst_boot_epoch", to.at("boot_epoch")},
+      {"captured_at_ms", 190U}, {"expires_at_ms", 300U}, {"rtt_ms", ms},
+      {"source_digest", nativePlanningDigest("peer-ping-" + std::to_string(observer))}}}};
+  };
+  observations.push_back(ping(0, 1, 3.0));
+  observations.push_back(ping(1, 0, 30.0));
+  const auto lower = choose(measured);
+  BOOST_CHECK_EQUAL(lower.providerByRole.at(rank0), "/provider/b");
+  BOOST_REQUIRE(lower.placementDecisionV4);
+  BOOST_CHECK_EQUAL(lower.placementDecisionV4->at("peer_rtt_max_ms"), 3.0);
+  BOOST_CHECK_EQUAL(lower.placementDecisionV4->at("edge_costs")[0].at("round_trip_ms"), 3.0);
+  auto pingWithoutRate = measured;
+  auto& rows = pingWithoutRate["eligible_link_observations"];
+  rows.erase(rows.begin(), rows.end() - 2);
+  const auto degraded = choose(pingWithoutRate);
+  BOOST_CHECK_EQUAL(degraded.providerByRole.at(rank0), "/provider/b");
+  BOOST_REQUIRE(degraded.placementDecisionV4);
+  BOOST_CHECK_EQUAL(degraded.placementDecisionV4->at("status"), "BASELINE_FALLBACK");
+  BOOST_CHECK(degraded.placementDecisionV4->at("score_ms").is_null());
+  observations.back()["row"]["rtt_ms"] = 1.0;
+  BOOST_CHECK_EQUAL(choose(measured).providerByRole.at(rank0), "/provider/a");
+  observations.back()["row"]["dst_boot_epoch"] = "old-boot";
+  BOOST_CHECK_EQUAL(choose(measured).providerByRole.at(rank0), "/provider/b");
+  observations.back() = ping(1, 0, 1.0);
+  observations.back()["row"]["expires_at_ms"] = 200U;
+  BOOST_CHECK_EQUAL(choose(measured).providerByRole.at(rank0), "/provider/b");
 }
 
 BOOST_AUTO_TEST_CASE(Spec194V4ExpandsStageDependenciesAcrossRanks)

@@ -1240,7 +1240,9 @@ logPlacementObservationSnapshot(const std::string& requestId,
             activeProbeRttRows.push_back(provenance(NativeJson{
               {"reported_by", observation.value("reported_by", std::string{})},
               {"src_provider", observation["row"].value("src_peer", std::string{})},
-              {"dst_provider", observation["row"].value("dst_peer", std::string{})}}));
+              {"dst_provider", row.value("dst_peer", std::string{})},
+              {"rtt_ms", row.value("rtt_ms", NativeJson(nullptr))},
+              {"sample_digest", row.value("source_digest", std::string{})}}));
           }
           else if (kind == "ACTIVE_PROBE_GOODPUT") {
             ++goodputCount;
@@ -1682,6 +1684,18 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
 
 namespace {
 
+bool
+preferCandidateCost(const NativeCandidateCostObservation& candidate,
+                    const NativeCandidateCostObservation& incumbent)
+{
+  const auto comparable = [] (const auto& cost) {
+    return cost.complete && cost.scoreMs && std::isfinite(*cost.scoreMs) && *cost.scoreMs >= 0;
+  };
+  // Keep the first feasible split for ties or when every score is unknown.
+  return comparable(candidate) &&
+         (!comparable(incumbent) || *candidate.scoreMs < *incumbent.scoreMs);
+}
+
 struct NativeStrategyPorts
 {
   const CooperativeModelSplitStrategy& splitter;
@@ -1895,7 +1909,8 @@ NativePlannedRequest planNativeRequestImpl(
       }
     }
   }
-  if (!reusePinnedConversationPlacement && !observationFallback && !encoded.recovery && runtime.planningCache &&
+  // A conversation pins ownership only. Each turn must use its own signed resource facts.
+  if (!observationFallback && !encoded.recovery && runtime.planningCache &&
       sameStrategyIdentity(runtime.planningCache->splitter, ports.splitterIdentity)) {
     const auto decodeReusesBefore = decodeCache ? decodeCache->decodeReuseCount() : 0;
     placementSnapshot = trySelectNativePlacementObservationSnapshotV4(
@@ -1912,9 +1927,6 @@ NativePlannedRequest planNativeRequestImpl(
       // These checks consume context's scope fields, not its snapshot payload.
       context.placementObservationSnapshotDigest = placementSnapshot->digest;
     }
-  }
-  else if (reusePinnedConversationPlacement) {
-    snapshotUnavailableReason = "PINNED_CONVERSATION_PLAN_REUSED";
   }
   else if (observationFallback) {
     snapshotUnavailableReason = "SNAPSHOT_STALE";
@@ -2025,6 +2037,7 @@ NativePlannedRequest planNativeRequestImpl(
     std::shared_ptr<const NativeFixedPlacementCoreV1> previousFixedCore;
     NativeCandidateCostObservation cost;
     std::string scoreMode;
+    std::optional<double> peerRtt;
     bool policyBudgetFallback;
   };
   std::optional<ValidatedPlacement> best;
@@ -2230,11 +2243,22 @@ NativePlannedRequest planNativeRequestImpl(
         {"candidate_digest", candidate.candidateDigest}, {"score_mode", scoreMode},
         {"score_ms", *cost.scoreMs}});
     }
-    if (!best || (cost.complete &&
-        (!best->cost.complete || (scoreMode == best->scoreMode &&
-                                 *cost.scoreMs < *best->cost.scoreMs)))) {
+    std::optional<double> peerRtt;
+    if (proposal.placementDecisionV4) {
+      const auto& decision = *proposal.placementDecisionV4;
+      const auto value = decision.find("peer_rtt_max_ms");
+      if (value != decision.end() && value->is_number()) {
+        const auto ms = value->get<double>();
+        if (std::isfinite(ms) && ms > 0) peerRtt = ms;
+      }
+    }
+    const bool lowerPeerRtt = best && cost.scoreMs == best->cost.scoreMs &&
+      scoreMode == best->scoreMode && peerRtt && best->peerRtt && *peerRtt < *best->peerRtt;
+    if (!best || lowerPeerRtt || ((!best->cost.complete || scoreMode == best->scoreMode) &&
+                                 preferCandidateCost(cost, best->cost))) {
       best = ValidatedPlacement{candidateIndex, std::move(candidate), std::move(roles),
-        std::move(proposal), std::move(previousFixedCore), cost, scoreMode, policyBudgetFallback};
+        std::move(proposal), std::move(previousFixedCore), cost, scoreMode, peerRtt,
+        policyBudgetFallback};
     }
     if (!compareCandidates)
       break;
@@ -2970,23 +2994,12 @@ chooseNativePlanningCandidate(const std::vector<NativeCandidateCostObservation>&
 {
   if (candidates.empty())
     return std::nullopt;
-  std::optional<std::size_t> best;
-  std::optional<double> bestScore;
-  for (std::size_t index = 0; index < candidates.size(); ++index) {
-    const auto& row = candidates[index];
-    if (!row.complete || !row.scoreMs)
-      continue;
-    // Strictly smaller wins, so equal estimates keep the splitter order.
-    if (!bestScore || *row.scoreMs < *bestScore) {
+  std::size_t best = 0;
+  for (std::size_t index = 1; index < candidates.size(); ++index) {
+    if (preferCandidateCost(candidates[index], candidates[best]))
       best = index;
-      bestScore = row.scoreMs;
-    }
   }
-  if (best)
-    return best;
-  // No comparable estimate: the first feasible candidate is the degraded but
-  // documented choice, and the caller records the missing-cost reason.
-  return std::size_t{0};
+  return best;
 }
 
 

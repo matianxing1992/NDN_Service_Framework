@@ -1278,6 +1278,9 @@ BOOST_AUTO_TEST_CASE(Spec182SharedLeaseTargetBinding)
                                           1300);
   BOOST_REQUIRE(!wrongRequester.status);
   BOOST_CHECK_EQUAL(wrongRequester.reasonCode, "LEASE_REQUESTER_MISMATCH");
+  BOOST_CHECK(wrongRequester.leaseId.empty());
+  BOOST_CHECK(wrongRequester.state.empty());
+  BOOST_CHECK(wrongRequester.conflictKeys.empty());
   const auto staleEpoch = leaseHandle(serviceA, "/user/one", "route-a1",
                                       leaseIdOperation(LeaseOperation::Commit, leaseA,
                                                        "com-stale", MODEL_A_NAME,
@@ -1286,14 +1289,15 @@ BOOST_AUTO_TEST_CASE(Spec182SharedLeaseTargetBinding)
   BOOST_REQUIRE(!staleEpoch.status);
   BOOST_CHECK_EQUAL(staleEpoch.reasonCode, "LEASE_STALE_EPOCH");
 
-  // Legitimate cleanup by the owning target at the executing lease's safe
-  // release point; the other target is still refused on the Released row.
-  const auto releasedA = leaseHandle(serviceA, "/user/one", "route-a1",
-                                     leaseIdOperation(LeaseOperation::Release, leaseA,
-                                                      "rel-a1", MODEL_A_NAME, HOST_EPOCH),
-                                     1400);
-  BOOST_REQUIRE(releasedA.status);
-  BOOST_CHECK_EQUAL(releasedA.state, "RELEASED");
+  // Remote cleanup cannot race activation and free a running Provider's slot.
+  const auto early = leaseHandle(serviceA, "/user/one", "route-a1",
+                                 leaseIdOperation(LeaseOperation::Release, leaseA,
+                                                  "rel-a1", MODEL_A_NAME, HOST_EPOCH),
+                                 1400);
+  BOOST_REQUIRE(!early.status);
+  BOOST_CHECK_EQUAL(early.reasonCode, "LEASE_INVALID_TRANSITION");
+  BOOST_CHECK_EQUAL(early.state, "EXECUTING");
+  BOOST_REQUIRE(serviceA.table().release(leaseA, HOST_EPOCH, "/user/one", "rel-a1", 1450).status);
 
   // Same-target idempotent replay of the release is still served (row kept in
   // the recorded Released state) — Core replay tombstones are not bypassed by
@@ -1380,14 +1384,15 @@ BOOST_AUTO_TEST_CASE(Spec182ClosingServicePreservesSharedLeaseOwner)
   BOOST_REQUIRE(!waitlistedA2.status);
   BOOST_CHECK_EQUAL(waitlistedA2.reasonCode, "LEASE_CAPACITY_REJECTED");
 
-  // The A-target owner flow still routes cleanup of the old record: the
-  // executing lease returns at its safe release point.
-  const auto releasedA = leaseHandle(serviceA2, "/user/one", "route-a1",
-                                     leaseIdOperation(LeaseOperation::Release, leaseA,
-                                                      "rel-a1", MODEL_A_NAME, HOST_EPOCH),
-                                     1500);
-  BOOST_REQUIRE(releasedA.status);
-  BOOST_CHECK_EQUAL(releasedA.state, "RELEASED");
+  // Re-registering the target does not authorize a remote release either.
+  const auto early = leaseHandle(serviceA2, "/user/one", "route-a1",
+                                 leaseIdOperation(LeaseOperation::Release, leaseA,
+                                                  "rel-a1", MODEL_A_NAME, HOST_EPOCH),
+                                 1500);
+  BOOST_REQUIRE(!early.status);
+  BOOST_CHECK_EQUAL(early.reasonCode, "LEASE_INVALID_TRANSITION");
+  BOOST_CHECK_EQUAL(early.state, "EXECUTING");
+  BOOST_REQUIRE(shared->table.release(leaseA, HOST_EPOCH, "/user/one", "rel-a1", 1550).status);
 
   // The freed slot serves B normally: closing A never blocks B's execution.
   const auto preparedB = leaseHandle(serviceB, "/user/two", "route-b1",
@@ -1461,6 +1466,28 @@ makeHostService(const std::string& serviceName,
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec182ProviderHost)
+
+BOOST_AUTO_TEST_CASE(Spec236LeaseCanOnlyShortenHandlerWork)
+{
+  ndn::security::KeyChain keyChain("pib-memory:spec236-lease-time", "tpm-memory:spec236-lease-time");
+  ndn::DummyClientFace face(keyChain);
+  auto providerCert = makeRsaIdentity(keyChain, ndn::Name(HOST_PROVIDER_NAME));
+  auto aaCert = makeRsaIdentity(keyChain, ndn::Name("/spec236/authority"));
+  RegistrationCollabProvider provider(face, ndn::Name("/spec236/group"), providerCert, aaCert);
+  const auto now = std::chrono::steady_clock::now();
+  ServiceProvider::CollaborationAssignment assignment;
+  assignment.service = ndn::Name(HOST_SERVICE_A);
+  assignment.workDeadline = now + std::chrono::seconds(45);
+  ServiceProvider::CollaborationContext context(
+    provider, ndn::Name("/spec236/requester"), ndn::Name("/spec236/request"),
+    makeRequestMessageWithUserToken("short-lease"), assignment);
+  const auto limit = now + std::chrono::seconds(24);
+  context.limitWorkDeadline(limit);
+  context.limitWorkDeadline(assignment.workDeadline);
+  BOOST_CHECK(context.assignment().workDeadline == limit);
+  context.limitWorkDeadline(now);
+  BOOST_CHECK(!context.hasCurrentWorkAuthority());
+}
 
 BOOST_AUTO_TEST_CASE(Spec236RoleFreeHostRequiresProtectedSelection)
 {

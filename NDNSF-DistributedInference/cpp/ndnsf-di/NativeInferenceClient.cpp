@@ -438,7 +438,6 @@ public:
       request.expiresAtMs = core.expiresAtMs;
       if (m_conflictAdmission) {
         request.attempt = core.attempt;
-        request.expiresAtMs = std::min(request.expiresAtMs, m_permitDeadline);
         request.conflictPermit = m_permit;
       }
       request.resourceBindingSchema = NATIVE_EXECUTION_RESOURCE_SCHEMA;
@@ -584,6 +583,7 @@ private:
     NativeJson request{{"operation", "ACQUIRE"}, {"requesterIdentity", core.requesterIdentity},
       {"requestId", core.requestId}, {"attempt", core.attempt}, {"planDigest", planned.sealed.planDigest},
       {"absoluteDeadline", core.expiresAtMs}, {"permitMs", core.expiresAtMs - now},
+      {"requireFullDeadline", true},
       {"claims", std::move(claims)}};
     auto proofs = NativeJson::object();
     for (const auto& ack : closure.candidates) {
@@ -613,6 +613,9 @@ private:
           throw NativeDiError("STALE_PROVIDER_BOOT", "authority", "conflict-admission",
             "Provider restarted while conflict admission was pending", control.requestId,
             control.attempt);
+        if (reply.at("state") == "PERMIT_TOO_SHORT")
+          throw NativeDiError("DI_CONFLICT_PERMIT_TOO_SHORT", "authority", "conflict-admission",
+            "Authority TTL cannot cover the selected plan", control.requestId, control.attempt);
         if (reply.at("state") != "QUEUED")
           throw std::runtime_error("Authority rejected conflict admission");
         if (!queued) {
@@ -632,10 +635,9 @@ private:
           planned.executionLeaseBootByProvider.at(provider)};
         const auto verified = detail::verifyNativeConflictPermit(permit,
           *m_conflictAdmission->publicKey, binding, planned.sealed.planDigest, epochNow());
-        if (verified.quantity != claim.quantity || verified.expiresAt > core.expiresAtMs)
+        if (verified.quantity != claim.quantity || verified.expiresAt != core.expiresAtMs)
           throw std::runtime_error("Authority returned a mismatched conflict claim");
         m_permitId = verified.permitId;
-        m_permitDeadline = verified.expiresAt;
       }
       m_permit = nativeCanonicalJson(permit);
       logRuntimeEvidence("NDNSF_DI_CONFLICT_PERMIT_ACQUIRED requestId=" + control.requestId);
@@ -671,7 +673,6 @@ private:
   std::map<std::string, LeaseOperationRequest> m_requests;
   std::string m_permit;
   std::string m_permitId;
-  std::uint64_t m_permitDeadline = 0;
   bool m_submitted = false;
 };
 
