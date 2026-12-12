@@ -2,6 +2,7 @@
 #include "CertificateBootstrap.hpp"
 #include "detail/controller-lease-budget.hpp"
 #include "detail/controller-version-floor.hpp"
+#include "detail/digest.hpp"
 #include "detail/TargetedRequestRouting.hpp"
 #include "detail/ProtectedTargetedRequest.hpp"
 #include "detail/OriginalPacketFile.hpp"
@@ -2105,32 +2106,7 @@ namespace ndn_service_framework
             return token;
         }
 
-        std::string
-        sha256DigestString(ndn::span<const uint8_t> payload,
-                           const std::function<void()>& requireActive = {})
-        {
-            ndn::util::Sha256 digest;
-            constexpr size_t chunkSize = 1024 * 1024;
-            for (size_t offset = 0; offset < payload.size();) {
-                if (requireActive) requireActive();
-                const auto chunk = std::min(chunkSize, payload.size() - offset);
-                digest << payload.subspan(offset, chunk);
-                offset += chunk;
-            }
-            auto hex = digest.toString();
-            std::transform(hex.begin(), hex.end(), hex.begin(),
-                           [] (unsigned char value) {
-                               return static_cast<char>(std::tolower(value));
-                           });
-            return "sha256:" + hex;
-        }
-
-        std::string
-        sha256DigestString(const ndn::Buffer& payload)
-        {
-            return sha256DigestString(
-                ndn::span<const uint8_t>(payload.data(), payload.size()));
-        }
+        using detail::sha256DigestString;
 
         std::vector<uint8_t>
         encodeVarNumber(uint64_t value)

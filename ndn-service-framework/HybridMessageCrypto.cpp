@@ -1,13 +1,13 @@
 #include "HybridMessageCrypto.hpp"
 #include "utils.hpp"
 #include "ProducerDataNaming.hpp"
+#include "detail/digest.hpp"
 #include "ProtectedBlobManifest.hpp"
 #include <ndn-cxx/util/segmenter.hpp>
 #include <ndn-cxx/util/segment-fetcher.hpp>
 #include <ndn-cxx/util/scheduler.hpp>
 #include <ndn-cxx/util/scope.hpp>
 #include <ndn-cxx/util/sha256.hpp>
-#include <ndn-cxx/util/string-helper.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/scope_exit.hpp>
@@ -38,17 +38,7 @@ randomBuffer(size_t size)
     return buffer;
 }
 
-std::string
-hexEncode(ndn::span<const uint8_t> bytes)
-{
-  std::string result;
-  result.reserve(bytes.size() * 2);
-  for (uint8_t b : bytes) {
-    result.push_back(ndn::toHexChar(b >> 4, false));
-    result.push_back(ndn::toHexChar(b, false));
-  }
-  return result;
-}
+using detail::hexEncode;
 
 std::string
 wrappedCipherDigest(ndn::span<const uint8_t> cipher)

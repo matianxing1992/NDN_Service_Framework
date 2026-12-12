@@ -1,18 +1,17 @@
 #include "RequestConfidentiality.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
+#include "detail/digest.hpp"
 #include "utils.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <iomanip>
 #include <limits>
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
 #include <openssl/rand.h>
 #include <openssl/crypto.h>
 #include <openssl/sha.h>
-#include <sstream>
 #include <stdexcept>
 #include <tuple>
 
@@ -126,17 +125,6 @@ isHexDigest(const std::string& value)
   return std::all_of(value.begin() + 7, value.end(), [] (unsigned char c) {
     return std::isxdigit(c) != 0;
   });
-}
-
-std::string
-hexEncode(ndn::span<const uint8_t> bytes)
-{
-  std::ostringstream stream;
-  stream << std::hex << std::setfill('0');
-  for (const auto byte : bytes) {
-    stream << std::setw(2) << static_cast<unsigned>(byte);
-  }
-  return stream.str();
 }
 
 ndn::Buffer
@@ -540,9 +528,7 @@ RequestSecurityBinding::canonicalAad() const
 std::string
 RequestSecurityBinding::digestHex() const
 {
-  const auto aad = canonicalAad();
-  const auto digest = sha256(ndn::span<const uint8_t>(aad.data(), aad.size()));
-  return "sha256:" + hexEncode(ndn::span<const uint8_t>(digest.data(), digest.size()));
+  return detail::sha256DigestString(canonicalAad());
 }
 
 bool
@@ -859,7 +845,7 @@ generateRequestKeyBundle(uint64_t nowMs, uint64_t expiresAtMs)
   RequestKeyBundle keys;
   keys.inputKey = randomBytes(HybridMessageCrypto::MESSAGE_KEY_SIZE);
   keys.responseKey = randomBytes(HybridMessageCrypto::MESSAGE_KEY_SIZE);
-  keys.keyId = hexEncode(randomBytes(16));
+  keys.keyId = detail::hexEncode(randomBytes(16));
   keys.createdAtMs = nowMs;
   keys.expiresAtMs = expiresAtMs;
   return keys;
@@ -1385,7 +1371,7 @@ deriveRequestKeyBundle(const ndn::Buffer& sessionSecret,
   RequestKeyBundle keys;
   keys.inputKey.assign(okm.begin(), okm.begin() + 32);
   keys.responseKey.assign(okm.begin() + 32, okm.end());
-  keys.keyId = "sess-" + hexEncode(ndn::span<const uint8_t>(keyIdDigest, 16));
+  keys.keyId = "sess-" + detail::hexEncode(ndn::span<const uint8_t>(keyIdDigest, 16));
   keys.createdAtMs = createdAtMs;
   keys.expiresAtMs = expiresAtMs;
   OPENSSL_cleanse(okm.data(), okm.size());

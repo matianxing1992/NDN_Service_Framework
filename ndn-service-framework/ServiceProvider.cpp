@@ -2,6 +2,7 @@
 #include "CertificateBootstrap.hpp"
 #include "detail/controller-lease-budget.hpp"
 #include "detail/controller-version-floor.hpp"
+#include "detail/digest.hpp"
 #include "ServiceUser.hpp"
 #include "detail/collaboration-envelope.hpp"
 #include "detail/collaboration-input-budget.hpp"
@@ -93,7 +94,7 @@ namespace ndn_service_framework
   constexpr std::size_t MAX_RETAINED_PACKET_REQUESTS = 256;
   constexpr std::uint64_t MAX_IN_MEMORY_RESPONSE_SEGMENTS = 256;
 
-  std::string sha256DigestString(ndn::span<const std::uint8_t> payload);
+  using detail::sha256DigestString;
   }
 
   class ScopedProtectedObjectKeys
@@ -721,25 +722,6 @@ namespace ndn_service_framework
             return std::max<size_t>(1, std::min<size_t>(
                 static_cast<size_t>(configured),
                 std::max<size_t>(1, thresholdBytes)));
-        }
-
-        std::string
-        sha256DigestString(ndn::span<const std::uint8_t> payload)
-        {
-            ndn::util::Sha256 digest;
-            if (!payload.empty()) {
-                digest.update(payload);
-            }
-            // Canonical NDNSF digest strings are lowercase.  ServiceUser's
-            // digest helper emits the same canonical form, so an uppercase
-            // hex value here breaks every cross-role comparison (for example
-            // the externalized collaboration-assignment digest check).
-            auto hex = digest.toString();
-            std::transform(hex.begin(), hex.end(), hex.begin(),
-                           [] (unsigned char value) {
-                               return static_cast<char>(std::tolower(value));
-                           });
-            return "sha256:" + hex;
         }
 
   ndn::Name
