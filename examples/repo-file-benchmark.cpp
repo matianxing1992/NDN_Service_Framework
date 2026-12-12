@@ -100,12 +100,14 @@ struct Measurement
   std::clock_t cpu = std::clock();
   Json result() const
   {
-    return Json{{"wallSeconds", std::chrono::duration<double>(Clock::now() - wall).count()},
+    const auto end = Clock::now();
+    const auto endCpu = std::clock();
+    return Json{{"wallSeconds", std::chrono::duration<double>(end - wall).count()},
                 {"startMonotonicNs", std::chrono::duration_cast<std::chrono::nanoseconds>(
                   wall.time_since_epoch()).count()},
                 {"endMonotonicNs", std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  Clock::now().time_since_epoch()).count()},
-                {"processCpuSeconds", double(std::clock() - cpu) / CLOCKS_PER_SEC}};
+                  end.time_since_epoch()).count()},
+                {"processCpuSeconds", double(endCpu - cpu) / CLOCKS_PER_SEC}};
   }
 };
 

@@ -58,7 +58,11 @@ def _check_topology(evidence: Path) -> None:
         assert len(speeds) == 1 and float(speeds[0]) == 1000, "expected 1 Gbps links"
 
 
-def test_repo_benchmark_meets_1gbps_read_and_write_gate() -> None:
+@pytest.mark.parametrize(("phase", "minimum"), [
+    pytest.param("publication-total", WRITE_MBPS_MIN, id="write"),
+    pytest.param("retrieval-total", READ_MBPS_MIN, id="read"),
+])
+def test_repo_benchmark_meets_1gbps_read_and_write_gate(phase: str, minimum: float) -> None:
     evidence = os.environ.get("NDNSF_REPO_BENCHMARK_EVIDENCE")
     if not evidence:
         pytest.skip("set NDNSF_REPO_BENCHMARK_EVIDENCE to a benchmark evidence directory")
@@ -69,8 +73,5 @@ def test_repo_benchmark_meets_1gbps_read_and_write_gate() -> None:
     complete = _phase_row(rows, "complete")
     assert complete["pass"] is True and complete["stagedPhase"] == "write-read"
     assert complete["fileBytes"] == PAYLOAD_BYTES
-    source_digest = complete["sha256"]
-    read = _throughput_mbps(_phase_row(rows, "retrieval-total"), source_digest)
-    write = _throughput_mbps(_phase_row(rows, "publication-total"), source_digest)
-    assert read >= READ_MBPS_MIN, f"Repo read {read:.1f} Mbps < {READ_MBPS_MIN} Mbps"
-    assert write >= WRITE_MBPS_MIN, f"Repo write {write:.1f} Mbps < {WRITE_MBPS_MIN} Mbps"
+    speed = _throughput_mbps(_phase_row(rows, phase), complete["sha256"])
+    assert speed >= minimum, f"Repo {phase} {speed:.1f} Mbps < {minimum} Mbps"
