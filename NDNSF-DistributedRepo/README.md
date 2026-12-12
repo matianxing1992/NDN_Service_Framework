@@ -89,7 +89,10 @@ rebuilds offsets from the original wires, and checks the complete stored manifes
 revalidating the current Owner claim. Other modes retain the full index transfer. The file
 benchmark independently verifies the complete restored original wire and reconstructed file.
 The shared commit pipeline defaults to five simultaneous writes per pipeline.
-The file benchmark uses compact INSERT with 8,400-byte segments, up to 3,840
+New file benchmark writes cap content at 7,000 bytes per segment. The complete
+encoded packet must still fit within 8,800 bytes. For an existing 8,400-byte
+reference, use `--phase read --manifest-segment-bytes 8400`.
+The file benchmark uses compact INSERT with up to 3,840
 source packets per group, and targeted exact Owner claims. Its four concurrent
 reads divide a total window of 64 Interests equally. To reduce the footprint,
 select `--manifest-write-slots 3`, `--manifest-read-pipeline serial|paired` and

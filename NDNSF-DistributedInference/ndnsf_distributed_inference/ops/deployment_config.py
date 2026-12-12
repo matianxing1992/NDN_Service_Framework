@@ -47,6 +47,8 @@ def _native_assembly_limit_ms():
 
 
 def invalid_repo_manifest_benchmark_option(options, phase):
+    if phase != 'read' and options.get('manifest-segment-bytes') == '8400':
+        return 'manifest-segment-bytes'
     for option, (choices, phase_limit) in REPO_MANIFEST_BENCHMARK_OPTIONS.items():
         if option in options and (options[option] not in choices or
                 (phase_limit is not None and phase not in (phase_limit, 'write-read'))):

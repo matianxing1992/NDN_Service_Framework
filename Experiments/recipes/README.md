@@ -270,8 +270,8 @@ reference record. A process restart can still benefit from the OS page cache.
 For the local 20 GB test, set `repo_file_bytes=20000000000` before generating the input.
 Reserve space for the dense input and its original-wire Repo store. Set
 `storage.repo_root` in both configs to a new private directory for this trial.
-Allow `--timeout 1800` for each phase. For the tuned long run, use the 8,400 B settings
-below with write windows `manifest-fetch-window=20` and `manifest-source-window=24`,
+Allow `--timeout 1800` for each phase. For the tuned long run, use the default segment size
+with write windows `manifest-fetch-window=20` and `manifest-source-window=24`,
 `request-timeout-ms=5000`, and `manifest-spool=bounded-memory`. Set read-side
 `manifest-spool=file` and `cache-bytes=1`; the read opens the written store in a separate
 Repo process. The 1-byte limit applies to the Repo's object cache. Record the Repo process's
@@ -292,11 +292,11 @@ the Requester starts. Report startup and native read times separately. Keep the 
 until both reads finish, then apply the per-trial cleanup above.
 
 The [Repo defaults](../../NDNSF-DistributedRepo/README.md#default-repo-concurrency-and-storage)
-use five commit slots, compact INSERT, 8,400 B segments, 3,840 segments per group,
+use five commit slots, compact INSERT, 7,000 B segments, 3,840 segments per group,
 four reads sharing 64 Interests and targeted Owner claims. Reserve at least five CPUs
 for the Repo actor to use all five default handlers. Leave the Repo actor's manifest
-options unset. To read an older 7,000 B reference, pass `--manifest-segment-bytes 7000`
-on the independent read. Keep the segment size consistent between phases.
+options unset. New writes accept only 7,000 B segments. To read an existing
+8,400 B reference, pass `--manifest-segment-bytes 8400` on the independent read.
 
 For the split-core comparison, pass
 `--cpu-placement Experiments/profiles/repo-wired-star-split.json` to both Repo and NFD

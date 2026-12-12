@@ -147,8 +147,8 @@ def test_repo_benchmark_default_profile(benchmark_rows: tuple[list[dict], list[d
         assert bootstrap["authentication"] == complete["authentication"] == "manifest"
         assert bootstrap["explicitSigningCertificate"] is False
         assert bootstrap["keyAlgorithm"] in ("ECDSA", "RSA") and bootstrap["signingCertificate"]
-        assert bootstrap["contentSegmentBytes"] == complete["contentSegmentBytes"] == 8400
-        assert write["groups"] == complete["groups"] == math.ceil(PAYLOAD_BYTES / (8400 * 3840))
+        assert bootstrap["contentSegmentBytes"] == complete["contentSegmentBytes"] == 7000
+        assert write["groups"] == complete["groups"] == math.ceil(PAYLOAD_BYTES / (7000 * 3840))
         assert bootstrap["endMonotonicNs"] <= total["startMonotonicNs"]
     if writer is not reader:
         assert write["wireBytes"] == read["wireBytes"]
@@ -164,6 +164,10 @@ def test_repo_benchmark_default_profile(benchmark_rows: tuple[list[dict], list[d
             hashes = [group["originalWireSha256"] for group in groups]
             assert all(len(value) == 64 for value in hashes)
             assert hashlib.sha256("".join(hashes).encode()).hexdigest() == reference["orderedWireSha256"]
+    for group in (r for r in writer if r["phase"] == "publication"):
+        assert 0 < group["packets"] <= 3840
+        assert group["packets"] == math.ceil(group["payloadBytes"] / 7000)
+        assert 0 < group["minimumWireBytes"] <= group["maximumWireBytes"] <= 8800
     assert write["publicationMaxActiveCommits"] == 5 and write["sourceGroupLimit"] == 3840
     assert write["compactManifestInsert"] is True and write["publicationIncludesReadback"] is False
     assert read["readMaxGroups"] == 4 and read["manifestReadWindowPerGroup"] == 16

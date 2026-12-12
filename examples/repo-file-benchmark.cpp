@@ -53,7 +53,7 @@ using Clock = std::chrono::steady_clock;
 using Json = di::NativeJson;
 constexpr uint64_t DEFAULT_FILE_BYTES = 500'000'000;
 constexpr uint64_t LARGE_FILE_BYTES = 20'000'000'000;
-constexpr size_t DEFAULT_CONTENT_BYTES = 8400;
+constexpr size_t DEFAULT_CONTENT_BYTES = 7000;
 // Leave room in the Repo's 4096-packet named fetch for the root and index pages.
 constexpr uint32_t MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS = 3840;
 static_assert(1 + MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS +
@@ -175,7 +175,8 @@ run(int argc, char** argv)
                  "[--manifest-segment-bytes 7000|8400] "
                  "[--manifest-group-segments 2048|2560|3840] [--manifest-write-slots 3|5] ";
     std::cout << "\nPacket authentication uses a signed manifest.\n"
-                 "Defaults to compact INSERT, 8400 bytes per segment, 3840 segments per group, "
+                 "Writes use at most 7000 bytes per segment. 8400 is for legacy --phase read only.\n"
+                 "Defaults to compact INSERT, 3840 segments per group, "
                  "targeted Owner claims, four read groups sharing 64 Interests, "
                  "500000000 input bytes and "
               << di::NativeModelCommitPipeline::MAX_ACTIVE_COMMITS
@@ -211,11 +212,11 @@ run(int argc, char** argv)
   require(authentication == "manifest",
           "Repo file benchmark requires signed manifest authentication");
   const auto configuredSegmentBytes = options.find("--manifest-segment-bytes");
+  const bool legacyRead = phaseOption == "read" && configuredSegmentBytes != options.end() &&
+                          configuredSegmentBytes->second == "8400";
   require(configuredSegmentBytes == options.end() || configuredSegmentBytes->second == "7000" ||
-          configuredSegmentBytes->second == "8400",
-          "manifest segment bytes require manifest mode and a payload of 7000 or 8400 bytes");
-  const auto contentBytes = configuredSegmentBytes == options.end()
-    ? DEFAULT_CONTENT_BYTES : std::stoul(configuredSegmentBytes->second);
+          legacyRead, "manifest segments require 7000 bytes (8400 only for legacy reads)");
+  const size_t contentBytes = legacyRead ? 8400 : DEFAULT_CONTENT_BYTES;
   const auto insertMode = options.find("--manifest-insert");
   require(insertMode == options.end() || (phaseOption != "read" &&
           (insertMode->second == "indexed" || insertMode->second == "compact")),

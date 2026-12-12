@@ -157,7 +157,7 @@ def test_repo_file_benchmark_forwards_independent_native_phase(ops, tmp_path, mo
     if tuned:
         arguments += ['--authentication', 'manifest']
         expected['authentication'] = 'manifest'
-        tuning = {'manifest-segment-bytes': '8400'}
+        tuning = {'manifest-segment-bytes': '7000' if phase == 'write' else '8400'}
         if phase == 'write':
             tuning.update({'manifest-group-segments': '3840', 'manifest-insert': 'compact',
                            'manifest-write-slots': '5'})
@@ -192,6 +192,14 @@ def test_repo_file_benchmark_rejects_invalid_independent_read(ops, tmp_path, opt
     with pytest.raises(cluster.ClusterError, match=message):
         cluster.run_cluster('benchmark-repo', tmp_path / 'absent.json',
                             repo_benchmark=dict(sha256='a' * 64, **options))
+
+
+@pytest.mark.parametrize('phase', ['write', 'write-read'])
+def test_repo_benchmark_rejects_legacy_size_before_publication(ops, tmp_path, phase):
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    options = {'phase': phase, 'sha256': 'a' * 64, 'manifest-segment-bytes': '8400'}
+    with pytest.raises(cluster.ClusterError, match='invalid manifest benchmark option.*segment-bytes'):
+        cluster.run_cluster('benchmark-repo', tmp_path / 'absent.json', repo_benchmark=options)
 
 
 def test_repo_benchmark_placement_checks_available_cpu_and_owned_process(ops, monkeypatch):
@@ -1347,6 +1355,10 @@ def test_slurm_repo_benchmark_defaults_to_one_job_local_store(ops, deployment):
     config['requester'].pop('model_input', None)
     config['repo_benchmark'] = dict(source='/tmp/input.bin', sha256='a' * 64,
                                     bytes=500_000_000, repetitions=1)
+    config['repo_benchmark']['manifest-segment-bytes'] = '8400'
+    with pytest.raises(parser.DeploymentConfigError, match='repo_benchmark.manifest-segment-bytes'):
+        parser.load_deployment(write_config(root, config))
+    del config['repo_benchmark']['manifest-segment-bytes']
     previous = config['storage'].pop('repo_root')
     frozen = parser.load_deployment(write_config(root, config))
     expected = Path('/tmp') / ('ndnsf-repo-' + config['deployment_id'])
@@ -1955,7 +1967,7 @@ def test_frozen_repo_benchmark_translates_only_current_phase_options(
                           'manifest-source-window': 40}
     settings = {
         'source': str(root / 'input.bin'), 'sha256': 'a' * 64, 'bytes': file_bytes,
-        'repetitions': rounds, 'manifest-segment-bytes': '8400',
+        'repetitions': rounds, 'manifest-segment-bytes': '7000',
         'manifest-insert': 'compact', 'manifest-write-slots': '5',
         'manifest-read-pipeline': 'quad', 'manifest-read-total-window': '64',
         'manifest-owner-claims': 'targeted',
@@ -1978,7 +1990,7 @@ def test_frozen_repo_benchmark_translates_only_current_phase_options(
     is_write = phase == 'write'
     assert argv[argv.index('--authentication') + 1] == 'manifest'
     assert argv[argv.index('--file-bytes') + 1] == str(file_bytes)
-    assert argv[argv.index('--manifest-segment-bytes') + 1] == '8400'
+    assert argv[argv.index('--manifest-segment-bytes') + 1] == '7000'
     assert argv[argv.index('--phase') + 1] == ('write' if is_write else 'read')
     for option in ('source', 'manifest-insert', 'manifest-write-slots'):
         assert ('--' + option in argv) is is_write

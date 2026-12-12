@@ -54,7 +54,9 @@ def build_parser():
                                  help='packet authentication (manifest is used by default)')
             command.add_argument('--signing-certificate', help='data signing certificate NDN name')
             for flag, (choices, _) in REPO_MANIFEST_BENCHMARK_OPTIONS.items():
-                command.add_argument('--' + flag, choices=choices)
+                help_text = ('7000 for new files, 8400 only for legacy --phase read'
+                             if flag == 'manifest-segment-bytes' else None)
+                command.add_argument('--' + flag, choices=choices, help=help_text)
         if name == 'down':
             command.add_argument('--actor', help='stop one managed local Provider; does not save KV state')
     return parser
