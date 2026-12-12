@@ -1446,6 +1446,16 @@ BOOST_AUTO_TEST_CASE(CandidateInventoryUsesPreparedPrefixAndRejectsIncompleteOrO
   BOOST_CHECK_EQUAL(prefix->identities.front().at("rank").get<std::uint64_t>(), 0U);
   BOOST_CHECK_EQUAL(prefix->digest,
     nativePlanningDigest(nativeCanonicalJson(NativeJson(prefix->identities))));
+  const auto publication = nativePlanningDigest("publication");
+  const auto published = buildNativeCandidateArtifactInventoryV4(cache, 1, publication);
+  BOOST_REQUIRE(published);
+  BOOST_CHECK_NE(prefix->digest, published->digest);
+  auto expected = prefix->identities;
+  expected.front()["model_manifest_digest"] = publication;
+  BOOST_CHECK(published->identities == expected);
+  BOOST_CHECK_EQUAL(cache.candidates.front().roles.front().modelManifestDigest,
+                    nativePlanningDigest("manifest"));
+  BOOST_CHECK(!buildNativeCandidateArtifactInventoryV4(cache, 1, "invalid"));
   BOOST_CHECK(!buildNativeCandidateArtifactInventoryV4(cache, 33));
 
   auto incomplete = cache;
@@ -2028,6 +2038,14 @@ BOOST_AUTO_TEST_CASE(OnnxSessionResidencyQueryRequiresExactIdentityAndIsReadOnly
     "sha256:" + std::string(64, 'b'),
     "sha256:" + std::string(64, 'c'),
     "encoder", 3, "onnxruntime-cpu", "plaintext-v1", {"cpu"}};
+  BOOST_REQUIRE(identity.isValid());
+  identity.deviceSet.clear();
+  BOOST_REQUIRE(identity.isValid());
+  auto ambiguous = identity;
+  ambiguous.backend = "onnxruntime";
+  BOOST_CHECK(!ambiguous.isValid());
+  ambiguous.backend = "onnxruntime-cuda";
+  BOOST_CHECK(!ambiguous.isValid());
   const std::vector<NativeJson> candidates{identity.candidateArtifact()};
   const auto before = cache.counters();
   auto empty = cache.queryPlacementResidencyV4(candidates, "boot-a", 1000, 5000);
@@ -2043,6 +2061,8 @@ BOOST_AUTO_TEST_CASE(OnnxSessionResidencyQueryRequiresExactIdentityAndIsReadOnly
   BOOST_CHECK(loaded.complete);
   BOOST_REQUIRE_EQUAL(loaded.rows.size(), 1U);
   BOOST_CHECK_EQUAL(loaded.rows.front().at("state").get<std::string>(), "EXACT_LOADED");
+  BOOST_CHECK(loaded.rows.front().at("device_set").empty());
+  BOOST_CHECK_EQUAL(loaded.rows.front().at("process_epoch").get<std::string>(), "boot-a");
   BOOST_CHECK_EQUAL(loaded.rows.front().at("runtime_generation").get<std::string>(),
                     "boot-a:session-a");
   const auto after = cache.counters();

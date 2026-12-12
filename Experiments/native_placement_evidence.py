@@ -617,6 +617,28 @@ def _backend_ms(epoch):
     return total / 1e6
 
 
+def _verified_cpu_pair(directory, transcript, boots):
+    """Bind an offline reference receipt to a unique, frozen deployment."""
+    prefix = 'SPEC220_CPP_MODEL_REFERENCE_PASS '
+    receipt, = [json.loads(line[len(prefix):]) for line in transcript.read_text().splitlines()
+                if line.startswith(prefix)]
+    state, = (directory / 'state').glob('*/state.json')
+    state = json.loads(state.read_text())
+    evidence = (directory / 'evidence' / state['deployment_id'] / state['boot_id'])
+    if (state['boot_id'] != receipt['bootId'] or receipt['bootId'] in boots or
+            state['configuration_sha256'] != receipt['configurationSha256'] or
+            receipt['cleanup'] != 'ZERO_NONFORCED' or
+            receipt['modelReference']['executionProvider'] != 'CPUExecutionProvider' or
+            evidence.resolve() != Path(state['evidence_root']).resolve()):
+        raise ValueError('unmatched calibration receipt')
+    boots.add(receipt['bootId'])
+    config = json.loads((evidence / 'configuration.json').read_text())
+    frozen = json.dumps(config, sort_keys=True, separators=(',', ':')).encode()
+    if hashlib.sha256(frozen).hexdigest() != receipt['configurationSha256']:
+        raise ValueError('calibration configuration mismatch')
+    return receipt, evidence, config
+
+
 def cpu_calibration(pairs, cpu, input_limit, context_limit):
     """Aggregate already qualified fixed cold/warm pairs, never live offers."""
     from statistics import median
@@ -626,23 +648,7 @@ def cpu_calibration(pairs, cpu, input_limit, context_limit):
     timings = {}
     results = []
     for directory, transcript in pairs:
-        prefix = 'SPEC220_CPP_MODEL_REFERENCE_PASS '
-        receipt, = [json.loads(line[len(prefix):]) for line in transcript.read_text().splitlines()
-                    if line.startswith(prefix)]
-        state, = (directory / 'state').glob('*/state.json')
-        state = json.loads(state.read_text())
-        evidence = (directory / 'evidence' / state['deployment_id'] / state['boot_id'])
-        if (state['boot_id'] != receipt['bootId'] or receipt['bootId'] in boots or
-                state['configuration_sha256'] != receipt['configurationSha256'] or
-                receipt['cleanup'] != 'ZERO_NONFORCED' or
-                receipt['modelReference']['executionProvider'] != 'CPUExecutionProvider' or
-                evidence.resolve() != Path(state['evidence_root']).resolve()):
-            raise ValueError('unmatched calibration receipt')
-        boots.add(receipt['bootId'])
-        config = json.loads((evidence / 'configuration.json').read_text())
-        frozen = json.dumps(config, sort_keys=True, separators=(',', ':')).encode()
-        if hashlib.sha256(frozen).hexdigest() != receipt['configurationSha256']:
-            raise ValueError('calibration configuration mismatch')
+        receipt, evidence, config = _verified_cpu_pair(directory, transcript, boots)
         requester = config['requester']
         if (config['platform']['kind'] != 'minindn' or
                 'placement_strategy' in requester['request'] or
@@ -733,6 +739,65 @@ PLACEMENT_FEATURES = ('input_tokens', 'generated_tokens', 'roles', 'control_ms',
                       'prefill_ms', 'decode_ms', 'peer_rtt_ms', 'missing_link')
 
 
+def _cost_sample(log, turn, calibration_digest):
+    """Read the selected candidate only. Never assign its label to other mappings."""
+    request = turn['requestId']
+    event, = log.rows('NDNSF_DI_NATIVE_PLACEMENT_DECISION ', request)
+    decision = json.loads(event['decisionJson'])
+    snapshot, = log.rows('NDNSF_DI_NATIVE_PLACEMENT_OBSERVATION_SNAPSHOT ', request)
+    if (snapshot['status'] != 'accepted' or snapshot['snapshotDigest'] != decision['snapshot_digest']
+            or decision['score_mode'] != 'request-cost' or decision['status'] != 'SCORED'
+            or decision['truncated']):
+        raise ValueError('incomplete analytical placement')
+    prices = [row for row in log.rows('NDNSF_DI_REQUEST_COST ', request)
+              if row['candidate'] == decision['candidate_digest'] and row['status'] == 'SCORED']
+    tokens = len(turn['tokenIds'])
+    if not prices or not tokens or any(int(row['tokens']) != tokens for row in prices):
+        raise ValueError('generation length differs from the analytical prediction')
+    mapping = {role: item['provider'] for role, item in turn['selectedRoles'].items()}
+    assignments = decision['selected_assignments']
+    if (not mapping or len(assignments) != len(mapping) or
+            {a['role_key']: a['provider'] for a in assignments} != mapping or
+            any(a['backend'] != 'onnxruntime-cpu' for a in assignments)):
+        raise ValueError('selected roles differ from reference')
+    measured = _elapsed_ms(log, 'NDNSF_PHASE_TIMING ', request, 'phase',
+                           'selectionCommitted', 'finalResponseProcessingEnd')
+    features = dict(input_tokens=turn['inputTokens'], generated_tokens=tokens, roles=len(mapping),
+                    control_ms=decision['control_path_ms'], prepare_ms=decision['prepare_ms'],
+                    prefill_ms=decision['prefill_ms'], decode_ms=decision['decode_ms'],
+                    peer_rtt_ms=decision['peer_rtt_max_ms'], missing_link=0)
+    return dict(fold='train', status='verified', calibration_digest=calibration_digest,
+                group=[decision['snapshot_digest'], decision['candidate_digest']],
+                mapping=mapping, request_id=request, plan_digest=turn['planDigest'],
+                measured_ms=measured, predicted_ms=decision['score_ms'], features=features)
+
+
+def cost_training_rows(pairs, calibration):
+    """Extract new training deployments with exact native prices, before fitting."""
+    digest = 'sha256:' + hashlib.sha256(calibration).hexdigest()
+    source = json.loads(calibration)['source_digest']
+    boots, rows = set(), []
+    for directory, transcript in pairs:
+        receipt, evidence, config = _verified_cpu_pair(directory, transcript, boots)
+        requester = config['requester']
+        settings = requester['request']
+        if (config['platform']['kind'] != 'minindn' or not settings['independent_requests'] or
+                settings.get('placement_advisor') != 'shadow' or
+                settings.get('placement_score_mode') != 'request-cost' or
+                settings['placement_calibration']['sha256'] != digest or
+                requester['catalog']['model']['content_digest'] != source):
+            raise ValueError('training profile mismatch')
+        first, second = receipt['modelReference']['rounds']
+        if (first['requestId'] == second['requestId'] or first['tokenIds'] != second['tokenIds']
+                or first['inputTokens'] != second['inputTokens']):
+            raise ValueError('incompatible training pair')
+        log = _EvidenceSnapshot((evidence / 'requester.log').read_text())
+        for turn in (first, second):
+            row = _cost_sample(log, turn, digest)
+            rows.append(dict(row, boot=receipt['bootId'], config=receipt['configurationSha256']))
+    return rows
+
+
 def fit_placement_weights(data: bytes, mode: str, calibration: bytes) -> dict:
     """Fit ridge residuals or pairwise ranking on aligned training measurements only."""
     import itertools
@@ -801,13 +866,19 @@ if __name__ == '__main__':
     source.add_argument('--fit', choices=['linear-rank', 'learned-cost'])
     parser.add_argument('--training', type=Path)
     parser.add_argument('--calibration', type=Path)
+    source.add_argument('--training-pair', nargs=2, type=Path, action='append',
+                        metavar=('DEPLOYMENT_ROOT', 'VERIFICATION_LOG'))
     source.add_argument('--pair', nargs=2, type=Path, action='append',
                         metavar=('DEPLOYMENT_ROOT', 'VERIFICATION_LOG'))
     parser.add_argument('--cpu')
     parser.add_argument('--max-input', type=int)
     parser.add_argument('--max-context', type=int)
     args = parser.parse_args()
-    if args.fit:
+    if args.training_pair:
+        if not args.calibration:
+            parser.error('--training-pair requires --calibration')
+        result = cost_training_rows(args.training_pair, args.calibration.read_bytes())
+    elif args.fit:
         if not args.training or not args.calibration:
             parser.error('--fit requires --training and --calibration')
         result = fit_placement_weights(args.training.read_bytes(), args.fit,

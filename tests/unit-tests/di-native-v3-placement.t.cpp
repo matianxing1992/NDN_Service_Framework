@@ -7156,6 +7156,33 @@ BOOST_AUTO_TEST_CASE(RefreshUsesOnlySelectedDirectedEdgesAndBacksOff)
   BOOST_CHECK(train.next()->period == 2s);
 }
 
+BOOST_AUTO_TEST_CASE(RefreshLeavesRoomForAnOverlappingTrain)
+{
+  using namespace std::chrono_literals;
+  using Queue = detail::PlacementProbeRefresh;
+  const auto start = Queue::Clock::time_point{};
+  const std::map<std::string, std::string> boots{{"/a", "1"}, {"/b", "2"}};
+  const NativeJson ab = {{"src_provider", "/a"}, {"dst_provider", "/b"}};
+  const NativeJson ba = {{"src_provider", "/b"}, {"dst_provider", "/a"}};
+  for (unsigned seed = 0; seed < 32; ++seed) {
+    Queue queue(boots, {ab, ba}, {ab, ba}, true, start, seed);
+    auto* first = queue.next();
+    BOOST_REQUIRE(first);
+    const auto sent = first->due;
+    const bool rtt = !first->observer.rttPairs.empty();
+    queue.finish(*first, sent, true);
+    const auto* second = queue.next();
+    BOOST_REQUIRE(second);
+    BOOST_CHECK(second->due >= sent + 1500ms);
+    if (rtt)
+      BOOST_CHECK(!second->observer.goodputEdges.empty());
+    else {
+      BOOST_CHECK(!second->observer.rttPairs.empty());
+      BOOST_CHECK(first->due >= sent + 46s);
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(RefreshNonceFencesBothBoots)
 {
   using Scope = detail::PlacementRefreshScope;
@@ -7460,6 +7487,32 @@ BOOST_AUTO_TEST_CASE(RequestCostEnumeratesTheSixLayerDomainAndPricesFeedback)
     }
     return view;
   };
+  auto distinct = calibration;
+  distinct["rows"][0]["cold_ms"] = 5000.0;
+  const auto priced = NativePlacementCalibration::parse(distinct);
+  cost.calibration = &priced;
+  auto partial = domain(3, 1000000);
+  for (auto& row : partial["provider_offers"][0]["values"]["residency"]) {
+    row["state"] = "ASSEMBLED";
+    row["runtime_generation"] = nullptr;
+    row["estimated_load_ms"] = 0.0;
+  }
+  const auto warm = select(partial);
+  BOOST_CHECK_NE(warm.providerByRole.at(first), pool[0]);
+  BOOST_CHECK_NE(warm.providerByRole.at(last), pool[0]);
+  // Only the two rows bound to the verified publication are still warm.
+  visited.clear();
+  input.context.residencyManifestDigest = nativePlanningDigest("published");
+  auto published = domain(3, 1000000);
+  for (const auto index : {1, 2}) {
+    for (auto& row : published["provider_offers"][index]["values"]["residency"])
+      row["model_manifest_digest"] = input.context.residencyManifestDigest;
+  }
+  const auto rebound = select(published);
+  BOOST_CHECK_NE(rebound.providerByRole.at(first), pool[0]);
+  BOOST_CHECK_NE(rebound.providerByRole.at(last), pool[0]);
+  input.context.residencyManifestDigest.clear();
+  cost.calibration = &profile;
   for (unsigned cut = 1; cut < 6; ++cut) {
     visited.clear();
     const auto selected = select(domain(cut, 1000000));

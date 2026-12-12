@@ -25,6 +25,43 @@ def load_module():
 
 
 class PlacementTrainingTest(unittest.TestCase):
+    def test_cost_sample_binds_winner_workload_and_monotonic_interval(self):
+        module = load_module()
+        turn = dict(requestId='/r', inputTokens=16, tokenIds=[1, 2], planDigest='plan',
+                    selectedRoles={'stage': {'provider': '/a'}})
+        choice = dict(role_key='stage', provider='/a', backend='onnxruntime-cpu')
+        decision = dict(snapshot_digest='s', score_mode='request-cost', status='SCORED',
+                        truncated=False, candidate_digest='c', selected_assignments=[choice],
+                        control_path_ms=1, prepare_ms=2, prefill_ms=3, decode_ms=4,
+                        peer_rtt_max_ms=5, score_ms=11)
+        snapshot = ('NDNSF_DI_NATIVE_PLACEMENT_OBSERVATION_SNAPSHOT requestId=/r '
+                    'status=accepted snapshotDigest=s')
+        timing = 'NDNSF_PHASE_TIMING requestId=/r phase='
+
+        def sample():
+            events = [snapshot, 'NDNSF_DI_NATIVE_PLACEMENT_DECISION requestId=/r decisionJson=' +
+                      json.dumps(decision, separators=(',', ':')),
+                      'NDNSF_DI_REQUEST_COST requestId=/r candidate=c status=SCORED tokens=2',
+                      timing + 'planEnd steady_us=100', timing + 'planEnd steady_us=200',
+                      timing + 'selectionCommitted steady_us=300',
+                      timing + 'finalResponseProcessingEnd steady_us=12300']
+            return module._cost_sample(module._EvidenceSnapshot('\n'.join(events)), turn, 'cal')
+
+        row = sample()
+        self.assertEqual(row['measured_ms'], 12)
+        self.assertEqual(row['predicted_ms'], 11)
+        self.assertEqual(tuple(row['features']), module.PLACEMENT_FEATURES)
+        choice['provider'] = '/b'
+        with self.assertRaisesRegex(ValueError, 'roles differ'):
+            sample()
+        choice['provider'] = '/a'
+        turn['tokenIds'].pop()
+        with self.assertRaisesRegex(ValueError, 'generation length'):
+            sample()
+        decision['snapshot_digest'] = 'other'
+        with self.assertRaisesRegex(ValueError, 'incomplete analytical'):
+            sample()
+
     def test_fit_uses_verified_training_pairs_only(self):
         module = load_module()
         calibration = b"calibration"

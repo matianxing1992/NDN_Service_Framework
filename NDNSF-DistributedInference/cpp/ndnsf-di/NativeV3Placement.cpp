@@ -348,6 +348,7 @@ std::uint64_t residentWarmDeviceMemoryChargeMb(
 Reuse v4FallbackReuseCost(const NativeSelectionRoleV3& role,
                           const NativeObservedProviderOfferV3& offer,
                           const std::string& device, const std::string& backend,
+                          const std::string& manifest,
                           const NativeJson& providerOffer, std::uint64_t nowMs,
                           const ExtensionControl* control)
 {
@@ -368,8 +369,7 @@ Reuse v4FallbackReuseCost(const NativeSelectionRoleV3& role,
     if (!row.is_object() || row.value("artifact_digest", std::string{}) != role.artifactDigest ||
         row.value("role", std::string{}) != role.role ||
         row.value("rank", std::uint64_t{std::numeric_limits<std::uint64_t>::max()}) != role.rank ||
-        (!role.modelManifestDigest.empty() &&
-         row.value("model_manifest_digest", std::string{}) != role.modelManifestDigest) ||
+        (!manifest.empty() && row.value("model_manifest_digest", std::string{}) != manifest) ||
         row.value("graph_digest", std::string{}) != expectedGraph ||
         row.value("protection_epoch", std::string{}) != role.protectionEpoch ||
         !row.contains("device_set") || !row.at("device_set").is_array())
@@ -449,7 +449,7 @@ chargedDeviceMemoryMb(const NativeSelectionRoleV3& role, const NativeObservedPro
 
 std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
   const NativeObservedProviderOfferV3& offer,
-  const std::vector<std::string>& requiredCapabilities, std::uint64_t nowMs,
+  const NativeOfferBindingContext& context, std::uint64_t nowMs,
   const ExtensionControl* control, const NativeJson* v4FallbackOffer = nullptr,
   const NativeOfferBindingContext* pinned = nullptr)
 {
@@ -457,6 +457,7 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
   if (control) control->requireActive();
   if (!role.tensorShardV1.empty() && !contains(offer.capabilities, NATIVE_TENSOR_SHARD_CAPABILITY_V1))
     return choices;
+  const auto& requiredCapabilities = context.requiredExecutionCapabilities;
   if (!std::all_of(requiredCapabilities.begin(), requiredCapabilities.end(),
         [&offer] (const auto& capability) { return contains(offer.capabilities, capability); }))
     return choices;
@@ -493,8 +494,10 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
         }
         const auto reuse = v4FallbackOffer == nullptr ?
           reuseCost(role, offer, device, backend, nowMs, control) :
-          v4FallbackReuseCost(role, offer, device, backend, *v4FallbackOffer,
-                              nowMs, control);
+          v4FallbackReuseCost(role, offer, device, backend,
+            context.residencyManifestDigest.empty() ? role.modelManifestDigest :
+                                                      context.residencyManifestDigest,
+            *v4FallbackOffer, nowMs, control);
         const bool exact = std::get<0>(reuse) <= 1;
         if ((!exact && offer.executionDisposition != "ACCEPT_WITH_PREPARATION") ||
             (offer.executionDisposition == "ACCEPT_IF_EXACT_REUSE" && !exact)) continue;
@@ -653,7 +656,7 @@ NativeFixedProviderPlacement::proposeRolesImpl(
     if (admitted == offers.end())
       throw NativeNoFeasiblePlacement("fixed placement Provider was not admitted: " + fixed->second);
     const auto choices = feasibleChoices(role, admitted->observation(),
-      context.requiredExecutionCapabilities, nowMs, control, nullptr, &context);
+      context, nowMs, control, nullptr, &context);
     if (choices.empty())
       throw NativeNoFeasiblePlacement("fixed placement Provider is not feasible for role " + key);
     const auto selected = *std::min_element(choices.begin(), choices.end());
@@ -760,7 +763,7 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
       const auto v4Offer = v4OfferByProvider.find(offer.provider);
       const auto* facts = v4Offer == v4OfferByProvider.end() ? nullptr : v4Offer->second;
       const auto usage = providerResourceUsage(resourceUsageByProvider, offer.provider);
-      const auto eligible = feasibleChoices(role, offer, context.requiredExecutionCapabilities,
+      const auto eligible = feasibleChoices(role, offer, context,
         nowMs, control, v4ProviderOffers ? facts : nullptr);
       for (const auto& choice : eligible) {
         if (control) control->requireActive();
@@ -885,7 +888,7 @@ void validateRolePlacementReferences(
     });
     if (admitted == offers.end()) throw std::invalid_argument("V3 proposal Provider was not admitted");
     const auto choices = feasibleChoices(**original, admitted->observation(),
-      proposal.context.requiredExecutionCapabilities, nowMs, nullptr, nullptr, &proposal.context);
+      proposal.context, nowMs, nullptr, nullptr, &proposal.context);
     const auto device = role.deviceSet.empty() ? "cpu" : role.deviceSet.front();
     if (device != "cpu" && !usedDevices.insert(std::make_pair(assignment->second, device)).second)
       throw std::invalid_argument("V3 proposal reuses an exclusive Provider device");
@@ -1519,10 +1522,12 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
     makeUnscoreable(result, "PLACEMENT_SCORE_OVERFLOW");
 }
 
-std::optional<double> residencyPreparationMs(
-  const NativeJson& providerOffer, const NativeSelectionRoleV3& role,
-  const V4RoleChoice& choice)
+std::optional<double>
+residencyPreparationMs(const NativeJson& providerOffer, const NativeSelectionRoleV3& role,
+                       const V4RoleChoice& choice, const std::string& manifest,
+                       bool& exactLoaded)
 {
+  exactLoaded = false;
   const auto& values = providerOffer.at("values");
   if (!values.contains("residency") || !values.at("residency").is_array())
     return std::nullopt;
@@ -1532,7 +1537,7 @@ std::optional<double> residencyPreparationMs(
     if (!row.is_object() || row.value("artifact_digest", std::string{}) != role.artifactDigest ||
         row.value("role", std::string{}) != role.role ||
         row.value("rank", std::uint64_t{std::numeric_limits<std::uint64_t>::max()}) != role.rank ||
-        row.value("model_manifest_digest", std::string{}) != role.modelManifestDigest ||
+        row.value("model_manifest_digest", std::string{}) != manifest ||
         row.value("graph_digest", std::string{}) != role.graphDigest ||
         row.value("backend", std::string{}) != choice.backend ||
         row.value("protection_epoch", std::string{}) != role.protectionEpoch ||
@@ -1546,8 +1551,10 @@ std::optional<double> residencyPreparationMs(
     if (devices != expectedDevices)
       continue;
     const auto state = row.value("state", std::string{});
-    if (state == "EXACT_LOADED")
+    if (state == "EXACT_LOADED") {
+      exactLoaded = true;
       return 0.0;
+    }
     const auto assembly = row.contains("estimated_assembly_ms") ?
       jsonNonnegativeNumber(row.at("estimated_assembly_ms")) : std::nullopt;
     const auto load = row.contains("estimated_load_ms") ?
@@ -2176,7 +2183,10 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         makeUnscoreable(result, "PROVIDER_ROSTER_MISMATCH");
         continue;
       }
-      const auto prep = residencyPreparationMs(*offerIt->second, role, choice);
+      bool exactLoaded = false;
+      const auto& manifest = context.residencyManifestDigest.empty() ?
+        role.modelManifestDigest : context.residencyManifestDigest;
+      const auto prep = residencyPreparationMs(*offerIt->second, role, choice, manifest, exactLoaded);
       if (!prep && m_scoreMode == "preparation-and-network")
         makeUnscoreable(result, "PREPARATION_COST_UNKNOWN");
       double waitMs = 0.0;
@@ -2204,8 +2214,8 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         const auto& profile = *control->costInput->calibration;
         const auto bucket = profile.byDegree.find(control->costInput->plan->degreeForRole(key));
         if (bucket != profile.byDegree.end()) {
-          localCost = waitMs + (prep && *prep == 0 ? bucket->second.warmMs :
-                                                     bucket->second.coldMs);
+          // A zero load estimate for an assembled artifact is not a live session.
+          localCost = waitMs + (exactLoaded ? bucket->second.warmMs : bucket->second.coldMs);
         }
         if (waitValue.is_null() && (!values.contains("queue_depth") ||
             values.at("queue_depth") != 0))
@@ -2464,7 +2474,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         const auto* facts = offerV4ByProvider.at(offer.provider);
         const auto usage = providerResourceUsage(state.resourceUsageByProvider, offer.provider);
         const auto feasible = feasibleChoices(role, offer,
-          context.requiredExecutionCapabilities, nowMs, nullptr);
+          context, nowMs, nullptr);
         for (const auto& choice : feasible) {
           if (!usage.fits(role, std::get<10>(choice), facts, context.requireResourceEvidence))
             continue;

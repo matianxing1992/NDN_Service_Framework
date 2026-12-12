@@ -1569,6 +1569,8 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
   const auto runtimeJson = requestRuntimeConfiguration(registration->second, *package);
   auto runtime = nativeRequestRuntimeFromJson(
     nativeCanonicalJson(runtimeJson), package->catalog, state->grants);
+  if (package->preparedPublication)
+    runtime.residencyManifestDigest = package->preparedPublication->manifestDigest;
   runtime.conflictAdmission = registration->second.conflictAdmission;
   runtime.chatCacheHints = registration->second.chatCacheHints;
   runtime.conversationOwner = state->conversations;

@@ -409,7 +409,7 @@ OnnxRuntimeSessionCache::queryPlacementResidencyV4(
       if (!matches)
         continue;
       auto row = residencyIdentity.makeRow(
-        "EXACT_LOADED", processEpoch + ":" + item.first, capturedAtMs, expiresAtMs,
+        "EXACT_LOADED", processEpoch, capturedAtMs, expiresAtMs,
         std::uint64_t{0}, 0.0, 0.0, processEpoch + ":" + item.first);
       if (std::find(result.rows.begin(), result.rows.end(), row) == result.rows.end())
         result.rows.push_back(std::move(row));

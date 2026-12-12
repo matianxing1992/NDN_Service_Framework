@@ -103,6 +103,9 @@ def freeze(args):
                        'limit-disk-mib': 4096,
                        'limit-nic-mbps': 1000, 'disk-media': 'ssd', 'nic-interface': name + '-eth0',
                    }) for name in names])
+    if args.provider_lease_ms is not None:
+        for provider in profile['providers']:
+            provider['resources']['admission-lease-ttl-ms'] = args.provider_lease_ms
     if args.first_memory_mib is not None:
         profile['providers'][0]['resources']['limit-memory-mib'] = args.first_memory_mib
     if args.fixed is not None:
@@ -166,6 +169,8 @@ if __name__ == '__main__':
     parser.add_argument('--score', choices=['network-only', 'preparation-and-network', 'request-cost',
                                            'learned-cost', 'linear-rank'],
                         default='preparation-and-network')
+    parser.add_argument('--provider-lease-ms', type=int,
+                        help='Explicit local Provider execution lease, default from the Provider')
     parser.add_argument('--calibration', type=Path)
     parser.add_argument('--advisor', choices=['off', 'shadow', 'online'], default='off')
     parser.add_argument('--weights', type=Path)

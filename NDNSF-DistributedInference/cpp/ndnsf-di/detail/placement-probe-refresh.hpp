@@ -22,6 +22,7 @@ namespace ndnsf::di::detail {
  * Keep the suffix (16 fresh random bytes in hex) separate from scheduling jitter. */
 struct PlacementRefreshScope
 {
+  static constexpr std::chrono::milliseconds WINDOW{1500};
   static constexpr char TAG[] = "refresh1.";
   static constexpr std::size_t BOOT_LENGTH = 24;
   std::map<std::string, std::string> boots;
@@ -42,6 +43,50 @@ struct PlacementRefreshScope
            nonce.compare(start + (peer ? BOOT_LENGTH : 0), BOOT_LENGTH,
                          bootTag(localBoot)) == 0;
   }
+};
+
+/** Shared by all users of one Provider's registered probe handler. Charge both
+ * directions before granting a maintenance scope, including failed exchanges.
+ * The warmed train contains 16 Interest/Data pairs, not the legacy four. */
+class PlacementRefreshBudget
+{
+public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr std::uint64_t BURST = 192 * 1024;
+  static constexpr std::uint64_t PER_MINUTE = 128 * 1024;
+  static constexpr std::uint64_t CONTROL = 2 * ndn::MAX_NDN_PACKET_SIZE;
+  static constexpr std::uint64_t TRAIN =
+    ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS * (2048 + 6144);
+  static_assert(CONTROL + TRAIN <= BURST);
+
+  // Even starting with a full bucket, two trains need this much refill time.
+  static constexpr auto TRAIN_SPACING = std::chrono::milliseconds(
+    ((2 * (CONTROL + TRAIN) - BURST) * 60000 + PER_MINUTE - 1) / PER_MINUTE);
+
+  bool
+  admit(bool throughput, Clock::time_point now, Clock::time_point deadline)
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (deadline <= now || now < m_busyUntil)
+      return false;
+    if (m_updated && now > *m_updated) {
+      const auto seconds = std::chrono::duration<double>(now - *m_updated).count();
+      m_balance = std::min<double>(BURST, m_balance + seconds * PER_MINUTE / 60);
+    }
+    m_updated = now;
+    const auto charge = CONTROL + (throughput ? TRAIN : CONTROL);
+    if (m_balance < charge)
+      return false;
+    m_balance -= charge;
+    m_busyUntil = deadline;
+    return true;
+  }
+
+private:
+  std::mutex m_mutex;
+  Clock::time_point m_busyUntil{};
+  std::optional<Clock::time_point> m_updated;
+  double m_balance = BURST;
 };
 
 /** Serial, operation-owned queue. Only completion of one item arms its successor. */
@@ -79,6 +124,18 @@ public:
     Duration period;
     Clock::time_point due;
     unsigned failures = 0;
+
+    bool
+    overlaps(const Item& other) const
+    {
+      const auto& a = observer.rttPairs.empty() ? observer.goodputEdges.front()
+                                                : observer.rttPairs.front();
+      const auto& b = other.observer.rttPairs.empty() ? other.observer.goodputEdges.front()
+                                                      : other.observer.rttPairs.front();
+      return a.sourceProvider == b.sourceProvider || a.sourceProvider == b.destinationProvider ||
+             a.destinationProvider == b.sourceProvider ||
+             a.destinationProvider == b.destinationProvider;
+    }
   };
 
   Item*
@@ -86,9 +143,21 @@ public:
   {
     if (m_items.empty())
       return nullptr;
-    return &*std::min_element(m_items.begin(), m_items.end(), [](const auto& a, const auto& b) {
+    auto first = std::min_element(m_items.begin(), m_items.end(), [](const auto& a, const auto& b) {
       return a.due < b.due;
     });
+    // An RTT grant would fence the same endpoints until its deadline. Let
+    // an imminent train use its own jittered slot instead of starving it.
+    auto chosen = first;
+    if (!first->observer.rttPairs.empty()) {
+      for (auto it = m_items.begin(); it != m_items.end(); ++it) {
+        if (it->failures == 0 && !it->observer.goodputEdges.empty() && first->overlaps(*it) &&
+            it->due < first->due + PlacementRefreshScope::WINDOW &&
+            (chosen == first || it->due < chosen->due))
+          chosen = it;
+      }
+    }
+    return &*chosen;
   }
 
   void
@@ -97,6 +166,16 @@ public:
     item.failures = success ? 0 : std::min(2U, item.failures + 1);
     item.due = now + std::min(item.period * 4,
                               jitter(item.period, false) * (1 << item.failures));
+    // Completion does not revoke either Provider's accepted scope.
+    for (auto& pending : m_items) {
+      if (!pending.overlaps(item))
+        continue;
+      const bool twoTrains = success && !item.observer.goodputEdges.empty() &&
+                             !pending.observer.goodputEdges.empty();
+      const auto gap = twoTrains ? PlacementRefreshBudget::TRAIN_SPACING :
+                                   PlacementRefreshScope::WINDOW;
+      pending.due = std::max(pending.due, now + gap);
+    }
   }
 
 private:
@@ -110,46 +189,6 @@ private:
 
   std::mt19937 m_random;
   std::vector<Item> m_items;
-};
-
-/** Shared by all users of one Provider's registered probe handler. Charge both
- * directions before granting a maintenance scope, including failed exchanges.
- * The warmed train contains 16 Interest/Data pairs, not the legacy four. */
-class PlacementRefreshBudget
-{
-public:
-  using Clock = std::chrono::steady_clock;
-  static constexpr std::uint64_t BURST = 192 * 1024;
-  static constexpr std::uint64_t PER_MINUTE = 128 * 1024;
-  static constexpr std::uint64_t CONTROL = 2 * ndn::MAX_NDN_PACKET_SIZE;
-  static constexpr std::uint64_t TRAIN =
-    ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS * (2048 + 6144);
-  static_assert(CONTROL + TRAIN <= BURST);
-
-  bool
-  admit(bool throughput, Clock::time_point now, Clock::time_point deadline)
-  {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (deadline <= now || now < m_busyUntil)
-      return false;
-    if (m_updated && now > *m_updated) {
-      const auto seconds = std::chrono::duration<double>(now - *m_updated).count();
-      m_balance = std::min<double>(BURST, m_balance + seconds * PER_MINUTE / 60);
-    }
-    m_updated = now;
-    const auto charge = CONTROL + (throughput ? TRAIN : CONTROL);
-    if (m_balance < charge)
-      return false;
-    m_balance -= charge;
-    m_busyUntil = deadline;
-    return true;
-  }
-
-private:
-  std::mutex m_mutex;
-  Clock::time_point m_busyUntil{};
-  std::optional<Clock::time_point> m_updated;
-  double m_balance = BURST;
 };
 
 } // namespace ndnsf::di::detail

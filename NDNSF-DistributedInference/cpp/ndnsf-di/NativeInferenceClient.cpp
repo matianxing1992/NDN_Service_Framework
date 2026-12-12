@@ -734,7 +734,7 @@ candidateArtifactInventoryFor(const NativeRequestRuntime* runtime,
       prepared.deterministic != splitter.deterministic)
     return std::nullopt;
   return buildNativeCandidateArtifactInventoryV4(
-    *runtime->planningCache, runtime->budget.maxCandidates);
+    *runtime->planningCache, runtime->budget.maxCandidates, runtime->residencyManifestDigest);
 }
 
 std::optional<NativePlacementProbeAllowlistV4>
@@ -1920,7 +1920,8 @@ void dispatchPlacementProbeIntentOnce(
       roster.push_back(entry.first);
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
-    deadlineMs = std::min<std::uint64_t>(deadlineMs, nowMs + 1500);
+    deadlineMs = std::min<std::uint64_t>(deadlineMs,
+      nowMs + detail::PlacementRefreshScope::WINDOW.count());
   }
   const auto service = runtime->contract.serviceName;
   const auto requester = runtime->requesterIdentity;
@@ -2529,7 +2530,7 @@ scheduleProbeRefresh(const std::shared_ptr<NativeInferenceHandle::Operation>& op
           current->cancelProbeRefresh = {};
         }
         const auto until = std::min(current->deadline,
-                                    Clock::now() + std::chrono::milliseconds(1500));
+                                    Clock::now() + Scope::WINDOW);
         dispatchPlacementProbeIntentOnce(current, {{item->observer}}, nullptr, until,
           attempt, false, [weak, attempt, queue, item](NativePlacementProbeRoundV1 result) {
             const auto active = weak.lock();

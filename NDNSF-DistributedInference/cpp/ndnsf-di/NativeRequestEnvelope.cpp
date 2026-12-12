@@ -508,9 +508,11 @@ NativeGenerationExecutionContractV1 nativeGenerationFromOptions(
 
 std::optional<NativeCandidateArtifactInventoryV4>
 buildNativeCandidateArtifactInventoryV4(
-  const NativePreparedPlanningCache& planningCache, std::size_t maxCandidates)
+  const NativePreparedPlanningCache& planningCache, std::size_t maxCandidates,
+  const std::string& residencyManifestDigest)
 {
-  if (maxCandidates == 0 || planningCache.candidates.empty())
+  if (maxCandidates == 0 || planningCache.candidates.empty() ||
+      (!residencyManifestDigest.empty() && !digest(residencyManifestDigest)))
     return std::nullopt;
   const auto count = std::min(planningCache.candidates.size(), maxCandidates);
   std::vector<NativeJson> identities;
@@ -521,7 +523,8 @@ buildNativeCandidateArtifactInventoryV4(
           !digest(role.graphDigest))
         return std::nullopt;
       identities.push_back(NativeJson{{"artifact_digest", role.artifactDigest},
-        {"model_manifest_digest", role.modelManifestDigest},
+        {"model_manifest_digest", residencyManifestDigest.empty() ?
+          role.modelManifestDigest : residencyManifestDigest},
         {"graph_digest", role.graphDigest}, {"role", role.role},
         {"rank", role.rank}, {"backend", role.backend},
         {"protection_epoch", role.protectionEpoch}});

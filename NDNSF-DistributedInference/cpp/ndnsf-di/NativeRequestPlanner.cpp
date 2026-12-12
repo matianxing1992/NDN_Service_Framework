@@ -477,6 +477,7 @@ bool sameOfferBindingContext(const NativeOfferBindingContext& left,
     left.candidateSetDigest == right.candidateSetDigest &&
     left.candidateArtifactSetDigest == right.candidateArtifactSetDigest &&
     left.requesterIdentity == right.requesterIdentity &&
+    left.residencyManifestDigest == right.residencyManifestDigest &&
     left.candidateArtifacts == right.candidateArtifacts &&
     left.candidateProviders == right.candidateProviders &&
     left.probeScopeDigest == right.probeScopeDigest &&
@@ -1854,6 +1855,7 @@ NativePlannedRequest planNativeRequestImpl(
   context.modelDigest = encoded.modelIntentDigest;
   context.graphDigest = model.graph.graphDigest;
   context.deadlineMs = wireDeadlineMs;
+  context.residencyManifestDigest = runtime.residencyManifestDigest;
   context.candidateArtifacts = encoded.candidateArtifacts;
   context.candidateArtifactSetDigest = encoded.candidateArtifactSetDigest;
   context.candidateProviders = encoded.candidateProviders;
@@ -2706,6 +2708,9 @@ NativePlannedRequest planNativeRequestImpl(
     phaseStarted = planPhaseStarted();
     publicationStarted = true;
     sealing.artifacts = preparation.ensureArtifacts(model, candidate, proposal, control);
+    if (!runtime.residencyManifestDigest.empty() &&
+        sealing.artifacts.manifestDigest != runtime.residencyManifestDigest)
+      throw std::runtime_error("DI_NATIVE_RESIDENCY_PUBLICATION_MISMATCH");
     logPlanPhase(control.requestId, "artifact_binding", phaseStarted);
     const auto sealingInputTiming = planPhaseStarted();
     sealing.requesterIdentity = runtime.requesterIdentity;
@@ -3610,7 +3615,7 @@ buildNativePlacementObservationSnapshotV4(
     throw std::invalid_argument("V4 tensor byte source has a foreign graph digest");
 
   const auto preparedInventory = buildNativeCandidateArtifactInventoryV4(
-    planningCache, maxCandidates);
+    planningCache, maxCandidates, context.residencyManifestDigest);
   if (!preparedInventory || preparedInventory->digest != context.candidateArtifactSetDigest)
     throw std::invalid_argument("V4 prepared graph differs from the advertised inventory");
 

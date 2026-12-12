@@ -844,6 +844,16 @@ queryNativeProviderResidencyOwnersV4(
         candidateArtifacts, processEpoch, capturedAtMs, expiresAtMs)
     : NativeProviderResidencyOwnerResultV4{
         NativeProviderResidencyOwnerV4::PersistentRecipeCache, false, {}});
+  if (isRuntimeEvidenceEnabled()) {
+    // Report counts only. Cache keys and unselected material stay local.
+    const auto summary = [](const auto& owner) {
+      return owner.complete ? std::to_string(owner.rows.size()) : std::string("unknown");
+    };
+    logRuntimeEvidence("NDNSF_DI_RESIDENCY_QUERY candidates=" +
+      std::to_string(candidateArtifacts.size()) + " artifact=" + summary(owners[0]) +
+      " runner=" + summary(owners[1]) + " session=" + summary(owners[2]) +
+      " plaintext=" + summary(owners[3]) + " recipe=" + summary(owners[4]));
+  }
   return combineNativeProviderResidencyOwnersV4(owners);
 }
 
@@ -1424,7 +1434,15 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
     candidate["signature"] = signature;
     const auto wire = nativeCanonicalJson(candidate);
     if (wire.size() <= MAX_V4_OFFER_BYTES) {
-      if (wires.empty()) primaryLinkRowCount = rows.size();
+      if (wires.empty()) {
+        primaryLinkRowCount = rows.size();
+        if (isRuntimeEvidenceEnabled()) {
+          logRuntimeEvidence("NDNSF_DI_RESIDENCY_OFFER requestId=" + requestId +
+            " state=" + activeResidencyState + " requested=" +
+            std::to_string(residency.rows.size()) + " included=" +
+            std::to_string(residencyRows.size()) + " bytes=" + std::to_string(wire.size()));
+        }
+      }
       wires.push_back(wire);
     }
     if (!rows.empty()) {

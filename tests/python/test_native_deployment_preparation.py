@@ -709,6 +709,12 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
             self.assertEqual(list(cache.iterdir()), [])
 
             provider = profile["providers"][0]
+            for lease in (True, 999, "120000", profile["budgets"]["requestTimeoutMs"] + 1):
+                provider["resources"]["admission-lease-ttl-ms"] = lease
+                target.write_text(json.dumps(profile))
+                with self.assertRaisesRegex(ValueError, "PROVIDER_LEASE_INVALID: provider-0"):
+                    prepare.load_local_profile(target)
+            del provider["resources"]["admission-lease-ttl-ms"]
             provider["roles"] = [roles[0]]
             target.write_text(json.dumps(profile))
             with self.assertRaisesRegex(ValueError, "FIELDS_INVALID: providers"):
@@ -768,6 +774,7 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
                 catalog["recipe"] = dict(max_source_bytes=1024, max_assembled_bytes=2048,
                                          artifact_profile_digest="sha256:" + "d" * 64)
                 if mode == "dynamic-qwen":
+                    profile["providers"][0]["resources"]["admission-lease-ttl-ms"] = 120000
                     profile["model"]["family"] = "qwen"
                     catalog["splitter"] = {"kind": "QWEN", "layouts": [
                         {"roles": ["/PP/0", "/PP/1"], "tensor_degrees": [1, 1]},
@@ -860,7 +867,9 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
 
                     self.assertEqual([actor["resources"]["cpus"] for actor in providers],
                                      list(range(1, len(providers) + 1)))
-                    for actor in providers:
+                    for i, actor in enumerate(providers):
+                        expected = 120000 if mode == "dynamic-qwen" and i == 0 else None
+                        self.assertEqual(actor["parameters"].get("admission-lease-ttl-ms"), expected)
                         self.assertNotIn("roles", actor["parameters"])
                         self.assertTrue(actor["parameters"]["selection-provisioned"])
                         self.assertEqual(actor["parameters"]["limit-nic-mbps"], 250)

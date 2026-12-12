@@ -60,6 +60,8 @@ struct NativeOfferBindingContext {
   std::string placementCandidateDigest;
   /** Local admission policy. No strategy, offer or fallback may relax this requirement. */
   bool requireResourceEvidence = false;
+  /** Trusted publication receipt for residency only. Prepared roles retain package identity. */
+  std::string residencyManifestDigest;
 };
 /** Only the admission owner constructs verified observations; no lease authority. */
 class NativeAdmittedOfferV3 {

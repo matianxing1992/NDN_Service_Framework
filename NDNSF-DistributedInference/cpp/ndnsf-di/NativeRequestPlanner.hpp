@@ -75,6 +75,8 @@ struct NativeRequestRuntime
     const NativePreparedInput&,
     const std::optional<NativeGenerationExecutionContractV1>&,
     const NativeRequestControl&)> automaticShapeSeedFactory;
+  /** Trusted publication receipt for residency only. Prepared roles retain package identity. */
+  std::string residencyManifestDigest;
 };
 
 std::shared_ptr<const ndn_service_framework::ParticipantSelectionPolicy>

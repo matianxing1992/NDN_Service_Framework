@@ -635,7 +635,14 @@ def load_local_profile(path):
             resource_limits = _local_object(
                 row["resources"], "providers.resources",
                 ("cpus", "limit-memory-mib", "limit-disk-mib", "limit-nic-mbps", "disk-media"),
-                ("limit-cpu-millicores", "nic-interface"))
+                ("limit-cpu-millicores", "nic-interface", "admission-lease-ttl-ms"))
+            # The native Provider clamps execution leases to at least one second.
+            # A requester timeout must never silently extend Provider authority.
+            if "admission-lease-ttl-ms" in resource_limits:
+                lease = resource_limits["admission-lease-ttl-ms"]
+                if type(lease) is not int or not 1000 <= lease <= min(
+                        budgets["requestTimeoutMs"], 3600000):
+                    raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_LEASE_INVALID: " + actor)
             cpus = resource_limits["cpus"]
             if (any(type(value) is not int or value <= 0
                     for field, value in resource_limits.items()
