@@ -926,6 +926,13 @@ def _translate_native(config, by_kind, resolve):
                       'requester.model_input.repo_target.repo_node', name=True)
         known_providers = {_name(actor["identity"], "provider.identity") for actor in by_kind["provider"]}
         request = requester["request"]
+        if ("require_resource_evidence" in request and
+                type(request["require_resource_evidence"]) is not bool):
+            _fail("requester.request.require_resource_evidence", "expected boolean")
+        if "probe_refresh" in request and (
+                config["platform"]["kind"] != "minindn" or
+                request["probe_refresh"] not in ("off", "periodic", "short-period")):
+            _fail("requester.request.probe_refresh", "invalid MiniNDN refresh policy")
         if "placement_strategy" in request:
             field = "requester.request.placement_strategy"
             strategy = _string(request["placement_strategy"], field)

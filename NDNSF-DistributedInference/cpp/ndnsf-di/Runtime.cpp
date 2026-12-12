@@ -1214,6 +1214,10 @@ NativeJson requestRuntimeConfiguration(const FrozenConfig& frozen,
     {"no_progress_ms", request.value("no_progress_ms", 5000)},
     {"max_segments", request.value("max_segments", 4096)},
   };
+  if (request.contains("probe_refresh"))
+    result["probe_refresh"] = request.at("probe_refresh");
+  if (request.contains("require_resource_evidence"))
+    result["require_resource_evidence"] = request.at("require_resource_evidence");
   if (request.value("options_transport", std::string("INLINE")) != "INLINE")
     result["options_transport"] = request.at("options_transport");
   if (request.contains("segment_manifest_dependency_id"))

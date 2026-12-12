@@ -228,6 +228,8 @@ public:
   NativeServiceRegistration serve(const NativeServiceDefinition& service,
                                   const NativeProviderHandlerConfig& config);
   NativeWithdrawalHandle withdraw(const NativeWithdrawalOptionsV1& options);
+  /** Account for all services sharing this boot, without modifying the sampled probe. */
+  std::vector<NativeLeaseResourceCharge> activeLeaseCharges();
   void stop() noexcept;
   bool drain(std::chrono::milliseconds timeout);
 

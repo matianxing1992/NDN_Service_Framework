@@ -2014,6 +2014,22 @@ main(int argc, char** argv)
         std::function<void(std::chrono::milliseconds)>>();
       auto executionEvidenceObserver = std::make_shared<
         std::function<void(const ExecutionEvidence&)>>();
+      // spec182 CD-014: the shared NativeInferenceProvider host owns the
+      // single fixed execution-lease entry, the host-wide shared lease
+      // table, and one routed ExecutionLeaseService per served target.  The
+      // collaboration registration below is installed by host->serve inside
+      // the installTask; the main thread waits for that registration before
+      // starting the event loop, so serve always lands on the Face event
+      // thread or before the event loop starts (the Core scoped-registration
+      // constraint), and the executable keeps exactly one registration path.
+      auto providerHost = std::make_shared<ndnsf::di::NativeInferenceProvider>(
+        provider, std::make_shared<ndnsf::di::NativeAdapterRegistry>());
+      const auto leaseCharges = [weakHost = std::weak_ptr<NativeInferenceProvider>(providerHost)] {
+        const auto host = weakHost.lock();
+        if (!host)
+          throw std::runtime_error("execution lease owner is closed");
+        return host->activeLeaseCharges();
+      };
       std::shared_ptr<const NativeLeaseDeviceSampler> executionDeviceSampler;
       if (nativeOfferConfig) {
         if (ackStatisticsOutput) {
@@ -2070,9 +2086,15 @@ main(int argc, char** argv)
             }
             return resources;
           };
-        nativeOfferConfig->observeResources = [observeDevices] (
+        nativeOfferConfig->observeResources = [observeDevices, leaseCharges] (
             std::uint64_t now, const std::shared_ptr<NativeWorkStatistics>& work) {
-          return observeDevices(now, work, true);
+          auto devices = observeDevices(now, work, true);
+          if (!devices.empty()) {
+            for (const auto& charge : leaseCharges())
+              for (auto& device : devices)
+                charge.deductFrom(device);
+          }
+          return devices;
         };
         if (needsGpuResources) {
           executionDeviceSampler = std::make_shared<const NativeLeaseDeviceSampler>(
@@ -2082,16 +2104,6 @@ main(int argc, char** argv)
       provisioningState->setTelemetrySnapshotProvider(
         [telemetryCollector] { return telemetryCollector->snapshot(); });
 
-      // spec182 CD-014: the shared NativeInferenceProvider host owns the
-      // single fixed execution-lease entry, the host-wide shared lease
-      // table, and one routed ExecutionLeaseService per served target.  The
-      // collaboration registration below is installed by host->serve inside
-      // the installTask; the main thread waits for that registration before
-      // starting the event loop, so serve always lands on the Face event
-      // thread or before the event loop starts (the Core scoped-registration
-      // constraint), and the executable keeps exactly one registration path.
-      auto providerHost = std::make_shared<ndnsf::di::NativeInferenceProvider>(
-        provider, std::make_shared<ndnsf::di::NativeAdapterRegistry>());
       ndnsf::di::NativeServiceRegistration nativeRegistration;
       ndnsf::di::NativeServiceDefinition nativeService;
       nativeService.serviceName = options.serviceName;
@@ -2393,7 +2405,12 @@ main(int argc, char** argv)
         v4Config.signDigest = nativeOfferConfig->signDigest;
         nativeService.asyncAckHandler = makeNativeProviderObservationAckHandlerV4(
           makeBaseAckDecision, std::move(v4Config),
-          [telemetryCollector] { return telemetryCollector->snapshot(); },
+          [telemetryCollector, leaseCharges] {
+            auto sample = telemetryCollector->snapshot();
+            for (const auto& charge : leaseCharges())
+              charge.deductFrom(sample.resources);
+            return sample;
+          },
           [weakArtifactCache = std::weak_ptr<ProviderArtifactCache>(artifactCache),
            weakRunnerCache = std::weak_ptr<NativeProviderRunnerReuseCache>(runnerReuseCache),
            weakSessionCache = std::weak_ptr<OnnxRuntimeSessionCache>(sessionCache),

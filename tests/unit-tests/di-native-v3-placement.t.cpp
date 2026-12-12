@@ -15,6 +15,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-step-template-json.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-refresh.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePlacementObservationExpired.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeTensorTransportDeclaration.hpp"
 #include "tests/fixtures/spec182/native-model-fixture.hpp"
@@ -7073,6 +7074,130 @@ BOOST_AUTO_TEST_CASE(ScoredV4PlacementAccountsForCoLocatedResourceCharges)
   for (auto& offer : downgraded["provider_offers"])
     offer["values"]["resources"].erase("network_interface");
   BOOST_CHECK_THROW(choose(downgraded), NativeNoFeasiblePlacement);
+}
+
+BOOST_AUTO_TEST_CASE(RefreshUsesOnlySelectedDirectedEdgesAndBacksOff)
+{
+  using namespace std::chrono_literals;
+  using Queue = detail::PlacementProbeRefresh;
+  const auto start = Queue::Clock::time_point{};
+  const std::map<std::string, std::string> boots{{"/a", "1"}, {"/b", "2"}};
+  const NativeJson ab = {{"src_provider", "/a"}, {"dst_provider", "/b"}};
+  const NativeJson ac = {{"src_provider", "/a"}, {"dst_provider", "/c"}};
+  Queue unselected(boots, {ac}, {ac}, false, start, 0);
+  BOOST_CHECK(!unselected.next());
+  Queue one(boots, {ab}, {}, false, start, 1);
+  Queue two(boots, {ab}, {}, false, start, 2);
+  auto* item = one.next();
+  BOOST_REQUIRE(item && two.next());
+  BOOST_CHECK(item->due != two.next()->due);
+  BOOST_CHECK(item->due >= start && item->due <= start + 30s);
+  BOOST_CHECK_EQUAL(item->observer.observerProvider, "/a");
+  BOOST_CHECK_EQUAL(item->observer.rttPairs.size(), 1U);
+  const auto later = start + 300s;
+  one.finish(*item, later, false);
+  BOOST_CHECK(item->due >= later + 48s && item->due <= later + 72s);
+  one.finish(*item, later, false);
+  BOOST_CHECK(item->due >= later + 96s && item->due <= later + 120s);
+  one.finish(*item, later, true);
+  BOOST_CHECK(item->due >= later + 24s && item->due <= later + 36s);
+  Queue train(boots, {}, {ab}, true, start, 3);
+  BOOST_REQUIRE(train.next());
+  BOOST_CHECK_EQUAL(train.next()->observer.observerProvider, "/b");
+  BOOST_CHECK_EQUAL(train.next()->observer.goodputEdges.front().sourceProvider, "/a");
+  BOOST_CHECK(train.next()->period == 2s);
+}
+
+BOOST_AUTO_TEST_CASE(RefreshNonceFencesBothBoots)
+{
+  using Scope = detail::PlacementRefreshScope;
+  const auto nonce = Scope::TAG + Scope::bootTag("123") + Scope::bootTag("456") +
+                     std::string(32, 'a');
+  BOOST_CHECK(Scope::matches(nonce, "123", false));
+  BOOST_CHECK(Scope::matches(nonce, "456", true));
+  BOOST_CHECK(!Scope::matches(nonce, "456", false));
+  BOOST_CHECK(!Scope::matches(nonce, "457", true));
+  BOOST_CHECK(!Scope::matches(nonce.substr(0, 88), "123", false));
+}
+
+BOOST_AUTO_TEST_CASE(RefreshBudgetSerializesAndBoundsWarmedTrains)
+{
+  using namespace std::chrono_literals;
+  detail::PlacementRefreshBudget budget;
+  const auto start = detail::PlacementRefreshBudget::Clock::time_point{};
+  BOOST_CHECK(!budget.admit(true, start, start));
+  BOOST_REQUIRE(budget.admit(true, start, start + 1s));
+  BOOST_CHECK(!budget.admit(false, start, start + 1s));
+  BOOST_CHECK(!budget.admit(true, start + 1s, start + 2s));
+  BOOST_CHECK(budget.admit(false, start + 2s, start + 3s));
+  BOOST_CHECK(!budget.admit(true, start + 3s, start + 4s));
+  BOOST_CHECK(budget.admit(true, start + 2min, start + 121s));
+}
+
+BOOST_AUTO_TEST_CASE(StrictResourceEvidenceRejectsPartialAndStaleOffers)
+{
+  const auto f = oracle();
+  const auto& samples = f.at("seal_cases");
+  const auto cpu = std::find_if(samples.begin(), samples.end(),
+    [](const auto& value) { return value.at("name") == "cpu"; });
+  BOOST_REQUIRE(cpu != samples.end());
+  Input input(f, *cpu);
+  auto& role = input.roles.front();
+  role.maxSourceBytes = 8192;
+  role.maxAssembledBytes = 4096;
+  role.requiredDeviceMemoryMb = 2;
+  input.context.requireResourceEvidence = true;
+  constexpr std::uint64_t mib = 1024 * 1024;
+  const NativeJson limits{{"cpu_millicores", 1000U}, {"disk_bytes", 4096U},
+                          {"host_memory_bytes", 2 * mib}};
+  const NativeJson complete{{"host_total_memory_bytes", 4 * mib},
+                            {"host_available_memory_bytes", 2 * mib},
+                            {"staging_available_bytes", 4096U}, {"limits", limits}};
+  const NativeObservationAwarePlacementV4 policy(32, 4096, "network-only");
+  const auto bind = [&](const NativeJson& resources, bool fallback) {
+    auto snapshot = makeV4PlacementSnapshot(input, input.roles, nullptr, false);
+    for (auto& offer : snapshot["provider_offers"])
+      offer["values"]["resources"] = resources;
+    if (fallback)
+      snapshot["requester_provider_samples"] = NativeJson::array();
+    input.context.placementObservationSnapshotDigest =
+      nativePlanningDigest(nativeCanonicalJson(snapshot));
+    input.context.placementObservationSnapshot = std::move(snapshot);
+  };
+  const auto choose = [&] {
+    return policy.proposeRoles(input.context, input.ackDigest, input.roles, input.offers, 200);
+  };
+  for (bool fallback : {false, true}) {
+    bind(complete, fallback);
+    const auto accepted = choose();
+    BOOST_CHECK_NO_THROW(validateNativeRolePlacement(accepted, input.roles, input.offers, 200));
+    for (unsigned bad = 0; bad < 6; ++bad) {
+      auto resources = complete;
+      switch (bad) {
+        case 0: resources.erase("host_available_memory_bytes"); break;
+        case 1: resources["limits"].erase("cpu_millicores"); break;
+        case 2: resources["limits"]["cpu_millicores"] = 0U; break;
+        case 3:
+          resources.erase("staging_available_bytes");
+          resources["limits"].erase("disk_bytes");
+          break;
+        case 4: resources["host_available_memory_bytes"] = 2 * mib - 1; break;
+        case 5: resources["staging_available_bytes"] = 4095U; break;
+      }
+      bind(resources, fallback);
+      BOOST_CHECK_THROW(choose(), NativeNoFeasiblePlacement);
+      auto forged = accepted;
+      forged.context = input.context;
+      BOOST_CHECK_EXCEPTION(validateNativeRolePlacement(forged, input.roles, input.offers, 200),
+        std::invalid_argument, [](const auto& error) {
+          return std::string(error.what()) == "placement exceeds Provider host, staging or CPU capacity";
+        });
+    }
+    auto stale = accepted;
+    stale.context.placementObservationSnapshot["expires_at_ms"] = 200U;
+    BOOST_CHECK_THROW(validateNativeRolePlacement(stale, input.roles, input.offers, 200),
+                      std::invalid_argument);
+  }
 }
 
 BOOST_AUTO_TEST_CASE(CpuPlacementAndLeaseUseTheSelectedBackendMemoryBudget)

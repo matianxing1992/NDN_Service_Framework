@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceClient.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-refresh.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Conversation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
@@ -916,6 +917,7 @@ struct NativeInferenceHandle::Operation
   std::function<void()> cancelDeadline;
   std::function<void()> cancelBootstrapRetry;
   std::function<void()> cancelRecoveryRetry;
+  std::function<void()> cancelProbeRefresh;
   std::shared_ptr<const std::map<std::string, NativeConversationRecoveryExpectationV1>> recoveryExpectations;
   std::map<std::string, NativeConversationStateReadyV2> recoveryReadyByRole;
   bool recoveryPending = false;
@@ -1235,6 +1237,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
   std::function<void()> cancelBootstrapRetry;
   bool cancelCore = false;
   std::function<void()> cancelRecoveryRetry;
+  std::function<void()> cancelProbeRefresh;
   RecoveryExpectations cancelledRecovery;
   NativeCancellationTargets cancellationTargets;
   bool fenceBeforeRemote = false;
@@ -1336,6 +1339,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
     cancelDeadline = std::move(operation->cancelDeadline);
     cancelBootstrapRetry = std::move(operation->cancelBootstrapRetry);
     cancelRecoveryRetry = std::move(operation->cancelRecoveryRetry);
+    cancelProbeRefresh = std::move(operation->cancelProbeRefresh);
   }
   // Conversation rollback is part of the internal terminal transition. It
   // must finish before either the event reader or result waiter can observe a
@@ -1434,6 +1438,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
   if (cancelDeadline) cancelDeadline();
   if (cancelBootstrapRetry) cancelBootstrapRetry();
   if (cancelRecoveryRetry) cancelRecoveryRetry();
+  if (cancelProbeRefresh) cancelProbeRefresh();
   if (cancelCore && !deferConversationCleanup) {
     const auto user = operation->user;
     const auto id = ndn::Name(operation->coreRequestId);
@@ -1854,7 +1859,8 @@ void dispatchPlacementProbeIntentOnce(
   const std::chrono::steady_clock::time_point probeDeadline,
   const std::uint64_t sourceAttempt,
   const bool remeasurement,
-  std::function<void(NativePlacementProbeRoundV1)> onComplete)
+  std::function<void(NativePlacementProbeRoundV1)> onComplete,
+  const detail::PlacementRefreshScope& refresh = {})
 {
   struct FanIn
   {
@@ -1875,17 +1881,33 @@ void dispatchPlacementProbeIntentOnce(
 
   const auto user = operation->user;
   const auto runtime = operation->runtime;
-  const auto encoded = operation->encodedRequest;
-  if (!runtime || !encoded) {
+  std::string requestId;
+  std::uint64_t deadlineMs = 0;
+  std::vector<std::string> roster;
+  {
+    std::lock_guard<std::mutex> lock(operation->mutex);
+    if (operation->attempt == sourceAttempt && !operation->cancelled->load() &&
+        operation->phase != DiRequestPhase::Terminal && operation->encodedRequest) {
+      requestId = operation->coreRequestId;
+      deadlineMs = operation->wireDeadlineMs;
+      roster = operation->encodedRequest->candidateProviders;
+    }
+  }
+  if (!runtime || roster.empty()) {
     auto complete = std::move(fanIn->complete);
     if (complete) complete(std::move(fanIn->round));
     return;
   }
+  if (!refresh.boots.empty()) {
+    roster.clear();
+    for (const auto& entry : refresh.boots)
+      roster.push_back(entry.first);
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+    deadlineMs = std::min<std::uint64_t>(deadlineMs, nowMs + 1500);
+  }
   const auto service = runtime->contract.serviceName;
   const auto requester = runtime->requesterIdentity;
-  const auto requestId = operation->coreRequestId;
-  const auto deadlineMs = operation->wireDeadlineMs;
-  const auto roster = encoded->candidateProviders;
   const auto rosterDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson(roster)));
 
   // Core owns the Interest request ID and generates one fresh targeted Interest
@@ -1893,15 +1915,15 @@ void dispatchPlacementProbeIntentOnce(
   // the exact attempt-scoped measurement request.
   for (const auto& requested : intent.observers) {
     const auto observer = requested.observerProvider;
-    const auto nonce = processRequestOwnerScope();
+    const auto nonce = refresh.prefix + processRequestOwnerScope();
     fanIn->round.intentNonceByObserver.emplace(observer, nonce);
   }
 
   try {
-    user->postToIo([operation, user, runtime, encoded, intent, fanIn, cacheContext,
+    user->postToIo([operation, user, intent, fanIn, cacheContext,
                     sourceAttempt, service, requester, requestId, deadlineMs,
-                    roster, rosterDigest, probeDeadline, remeasurement] {
-      NativeJson currentBoots = NativeJson::object();
+                    roster, rosterDigest, probeDeadline, remeasurement, boots = refresh.boots] {
+      NativeJson currentBoots = boots;
       try {
         const auto now = static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1957,13 +1979,15 @@ void dispatchPlacementProbeIntentOnce(
         };
 
         try {
+          bool staleAttempt;
           {
             std::lock_guard<std::mutex> lock(operation->mutex);
-            if (operation->cancelled->load() || operation->phase == DiRequestPhase::Terminal ||
-                operation->attempt != sourceAttempt) {
-              completeOne(std::nullopt);
-              continue;
-            }
+            staleAttempt = operation->cancelled->load() ||
+              operation->phase == DiRequestPhase::Terminal || operation->attempt != sourceAttempt;
+          }
+          if (staleAttempt) {
+            completeOne(std::nullopt);
+            continue;
           }
           const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::min(operation->deadline, probeDeadline) - std::chrono::steady_clock::now()).count();
@@ -2044,7 +2068,8 @@ void dispatchPlacementProbeIntentOnce(
                 (std::optional<NativeJson> response) mutable {
                   if (!once->exchange(true)) completion(std::move(response));
                 };
-              const std::string recordPrefix = cacheOnly
+              const std::string recordPrefix = nonce.rfind(detail::PlacementRefreshScope::TAG, 0) == 0
+                ? "NDNSF_DI_NATIVE_PLACEMENT_REFRESH" : cacheOnly
                 ? "NDNSF_DI_NATIVE_PLACEMENT_CACHE" : (remeasurement
                     ? "NDNSF_DI_NATIVE_PLACEMENT_PROBE_REMEASURE"
                     : "NDNSF_DI_NATIVE_PLACEMENT_PROBE");
@@ -2433,6 +2458,82 @@ void dispatchPlacementProbeIntentOnce(
       }
       if (complete && round) complete(std::move(*round));
     }
+  }
+}
+
+// Maintenance never resumes the planner. Each tick has its own nonce, signed
+// authorization and deadline, and only updates the Provider's dedicated cache.
+void
+scheduleProbeRefresh(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
+                     std::uint64_t attempt,
+                     std::shared_ptr<detail::PlacementProbeRefresh> queue = {}) noexcept
+{
+  using Clock = std::chrono::steady_clock;
+  using Mode = NativeRequestRuntime::ProbeRefresh;
+  try {
+    std::lock_guard<std::mutex> lock(operation->mutex);
+    if (!operation->runtime || operation->runtime->probeRefresh == Mode::Off ||
+        operation->cancelled->load() || operation->attempt != attempt ||
+        operation->phase != DiRequestPhase::Committed || !operation->planned ||
+        !operation->encodedRequest)
+      return;
+    const auto& boots = operation->planned->executionLeaseBootByProvider;
+    if (boots.size() < 2)
+      return;
+    if (!queue) {
+      const auto& input = *operation->encodedRequest;
+      queue = std::make_shared<detail::PlacementProbeRefresh>(
+        boots, input.allowedRttPairs, input.allowedGoodputEdges,
+        operation->runtime->probeRefresh == Mode::ShortPeriod,
+        Clock::now(), std::random_device{}());
+    }
+    auto* item = queue->next();
+    if (!item || item->due >= operation->deadline)
+      return;
+    const auto& observer = item->observer;
+    const auto& peer = observer.rttPairs.empty() ? observer.goodputEdges.front().sourceProvider
+                                                : observer.rttPairs.front().destinationProvider;
+    using Scope = detail::PlacementRefreshScope;
+    const auto& localBoot = boots.at(observer.observerProvider);
+    const auto& peerBoot = boots.at(peer);
+    const Scope scope{{{observer.observerProvider, localBoot}, {peer, peerBoot}},
+                      Scope::TAG + Scope::bootTag(localBoot) + Scope::bootTag(peerBoot)};
+    auto ticket = operation->operationRuntime->acquire();
+    const auto weak = std::weak_ptr<NativeInferenceHandle::Operation>(operation);
+    operation->cancelProbeRefresh = operation->operationRuntime->scheduleAt(
+      ticket, item->due, [weak, attempt, queue, item, scope] {
+        auto current = weak.lock();
+        if (!current)
+          return;
+        {
+          std::lock_guard<std::mutex> guard(current->mutex);
+          if (current->attempt != attempt || current->cancelled->load() ||
+              current->phase != DiRequestPhase::Committed)
+            return;
+          current->cancelProbeRefresh = {};
+        }
+        const auto until = std::min(current->deadline,
+                                    Clock::now() + std::chrono::milliseconds(1500));
+        dispatchPlacementProbeIntentOnce(current, {{item->observer}}, nullptr, until,
+          attempt, false, [weak, attempt, queue, item](NativePlacementProbeRoundV1 result) {
+            const auto active = weak.lock();
+            if (!active)
+              return;
+            const auto row = result.responseByObserver.find(item->observer.observerProvider);
+            const bool ok = row != result.responseByObserver.end() &&
+              row->second.contains("observations") && row->second.at("observations").is_array() &&
+              row->second.at("observations").size() == 1;
+            queue->finish(*item, Clock::now(), ok);
+            logRuntimeEvidence("NDNSF_DI_PROBE_REFRESH observer=" + item->observer.observerProvider +
+              " kind=" + (item->observer.rttPairs.empty() ? "goodput" : "rtt") +
+              " status=" + (ok ? "observed" : "unavailable"));
+            scheduleProbeRefresh(active, attempt, queue);
+          }, scope);
+      });
+  }
+  catch (const std::exception&) {
+    // A stopping scheduler cannot invalidate an already committed request.
+    logRuntimeEvidence("NDNSF_DI_PROBE_REFRESH status=stopped");
   }
 }
 
@@ -2966,6 +3067,7 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
   std::string oldRequest;
   RecoveryExpectations oldRecovery;
   std::function<void()> cancelOldRecovery;
+  std::function<void()> cancelOldRefresh;
   std::optional<NativeConversationTurn> oldConversationTurn;
   std::optional<NativeConversationTurn> replacementConversationTurn;
   std::shared_ptr<NativeConversationCoordinator> conversations;
@@ -3035,6 +3137,7 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
       operation->phase = DiRequestPhase::New;
       oldRecovery = operation->recoveryExpectations;
       cancelOldRecovery = std::move(operation->cancelRecoveryRetry);
+      cancelOldRefresh = std::move(operation->cancelProbeRefresh);
       operation->recoveryExpectations.reset();
       operation->recoveryReadyByRole.clear();
       operation->recoveryPending = false;
@@ -3063,6 +3166,7 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
     " acceptedPrefixTokens=" + std::to_string(acceptedPrefixSize));
   const auto user = operation->user;
   if (cancelOldRecovery) cancelOldRecovery();
+  if (cancelOldRefresh) cancelOldRefresh();
   user->postToIo([user, owner = operation->ownerLease, oldRequest, oldRecovery,
                   oldScopes = std::move(oldScopes)] {
     const ndn::Name id(oldRequest);
@@ -3422,6 +3526,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                   }
                 }
               }
+              scheduleProbeRefresh(operation, sourceAttempt);
               if (recover) enqueueOperation(operation, [operation, sourceAttempt] {
                 pollConversationRecovery(operation, sourceAttempt);
               }, "recovery-ready");

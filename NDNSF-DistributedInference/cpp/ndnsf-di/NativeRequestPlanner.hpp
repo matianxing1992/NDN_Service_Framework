@@ -38,6 +38,9 @@ struct NativeRequestRuntime
   std::string inputLayoutDigest;
   NativeSecurityPolicySnapshot security;
   NativeCandidateBudget budget;
+  bool requireResourceEvidence = false;
+  enum class ProbeRefresh { Off, Periodic, ShortPeriod };
+  ProbeRefresh probeRefresh = ProbeRefresh::Off;
   std::shared_ptr<const NativeAuthenticatedGrantClient> grants;
   std::shared_ptr<const detail::ConflictAdmissionConfig> conflictAdmission;
   std::shared_ptr<const LlamaChatCacheKey> chatCacheHints;

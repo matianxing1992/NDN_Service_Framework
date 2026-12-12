@@ -170,21 +170,33 @@ struct ProviderResourceUsage
   }
 
   bool
-  fits(const NativeSelectionRoleV3& role, std::string_view backend, const NativeJson* offer) const
+  fits(const NativeSelectionRoleV3& role, std::string_view backend, const NativeJson* offer,
+       bool requireEvidence) const
   {
-    const auto unlimited = std::numeric_limits<std::uint64_t>::max();
-    const auto hostLimit = offer
-      ? detail::advertisedHostMemoryBytes(*offer).value_or(unlimited) : unlimited;
-    const auto stagingLimit = offer
-      ? detail::advertisedDiskBytes(*offer).value_or(unlimited) : unlimited;
-    const auto cpuLimit = offer
-      ? detail::advertisedCpuMillicores(*offer).value_or(unlimited) : unlimited;
     const auto host = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
-                                                   backend, role.requiredDeviceMemoryMb);
-    return fitsNic(role, offer) &&
-           host && hostBytes <= hostLimit && *host <= hostLimit - hostBytes &&
-           stagingBytes <= stagingLimit && role.maxAssembledBytes <= stagingLimit - stagingBytes &&
-           cpuMillicores <= cpuLimit && detail::roleCpuMillicores(backend) <= cpuLimit - cpuMillicores;
+                                                  backend, role.requiredDeviceMemoryMb);
+    if (!host || !fitsNic(role, offer))
+      return false;
+
+    // A legacy offer may omit a dimension. Even there, reject addition overflow.
+    const auto fitsLimit = [requireEvidence](std::uint64_t used, std::uint64_t requested,
+                                             std::optional<std::uint64_t> capacity) {
+      if (requested == 0)
+        return true;
+      if (!capacity && requireEvidence)
+        return false;
+      const auto limit = capacity.value_or(std::numeric_limits<std::uint64_t>::max());
+      return used <= limit && requested <= limit - used;
+    };
+    const auto cpu = detail::roleCpuMillicores(backend);
+    if (requireEvidence && (!offer || *host == 0 || cpu == 0))
+      return false;
+    return fitsLimit(hostBytes, *host,
+                     offer ? detail::advertisedHostMemoryBytes(*offer) : std::nullopt) &&
+           fitsLimit(stagingBytes, role.maxAssembledBytes,
+                     offer ? detail::advertisedDiskBytes(*offer) : std::nullopt) &&
+           fitsLimit(cpuMillicores, cpu,
+                     offer ? detail::advertisedCpuMillicores(*offer) : std::nullopt);
   }
 
   void
@@ -749,7 +761,9 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
         nowMs, control, v4ProviderOffers ? facts : nullptr);
       for (const auto& choice : eligible) {
         if (control) control->requireActive();
-        if (!usage.fits(role, std::get<10>(choice), facts) || !fitsReservation(choice)) continue;
+        if (!usage.fits(role, std::get<10>(choice), facts, context.requireResourceEvidence) ||
+            !fitsReservation(choice))
+          continue;
         const auto device = std::get<9>(choice);
         if (device != "cpu" && usedDevices.count(std::make_pair(offer.provider, device))) continue;
         choices.push_back(choice);
@@ -884,7 +898,7 @@ void validateRolePlacementReferences(
       if (found != providerFacts->end()) facts = &*found;
     }
     auto& usage = usageByProvider[assignment->second];
-    if (!usage.fits(**original, role.backend, facts)) {
+    if (!usage.fits(**original, role.backend, facts, proposal.context.requireResourceEvidence)) {
       if (!usage.fitsNic(**original, facts))
         throw std::invalid_argument("placement exceeds Provider NIC capacity or lacks its offer");
       throw std::invalid_argument("placement exceeds Provider host, staging or CPU capacity");
@@ -2000,7 +2014,8 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         const auto feasible = feasibleChoices(role, offer,
           context.requiredExecutionCapabilities, nowMs, nullptr);
         for (const auto& choice : feasible) {
-          if (!usage.fits(role, std::get<10>(choice), facts)) continue;
+          if (!usage.fits(role, std::get<10>(choice), facts, context.requireResourceEvidence))
+            continue;
           const auto& device = std::get<9>(choice);
           if (device != "cpu" && state.usedDevices.count(
                 std::make_pair(offer.provider, device)) != 0)

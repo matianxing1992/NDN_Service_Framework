@@ -20,6 +20,8 @@ inline constexpr char NATIVE_EXECUTION_LEASE_CAPABILITY[] = "execution-lease-tra
 inline constexpr char NATIVE_EXECUTION_RESOURCE_SCHEMA[] = "ndnsf-di-selection-resources-v1";
 
 struct NativeSelectionRoleV3;
+struct ProviderResourceSnapshot;
+struct NativeDeviceResourceObservationV3;
 namespace detail {
 struct ConflictLeasePolicy;
 } // namespace detail
@@ -31,6 +33,10 @@ struct NativeLeaseResourceCharge
   std::map<std::string, std::uint64_t> deviceMemoryMiB;
   std::uint64_t cpuMillicores = 0;
   std::uint64_t nicBytesPerSecond = 0;
+
+  /** Deduct this live commitment from a copy of a measured ACK sample. */
+  void deductFrom(ProviderResourceSnapshot& available) const;
+  void deductFrom(NativeDeviceResourceObservationV3& device) const;
 };
 
 struct NativeLeaseResourceProof

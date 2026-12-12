@@ -3766,6 +3766,19 @@ def test_gguf_chat_uses_role_free_native_launch_and_local_source(ops, deployment
         parser.load_deployment(write_config(root, config))
 
 
+@pytest.mark.parametrize('field, value', [
+    ('require_resource_evidence', 'false'),
+    ('probe_refresh', 'always'),
+    ('probe_refresh', 'short-period'),  # The default fixture is a host deployment.
+])
+def test_reject_invalid_resource_or_refresh_policy(ops, deployment, field, value):
+    parser, _ = ops
+    root, config = deployment
+    config['requester'].setdefault('request', {})[field] = value
+    with pytest.raises(parser.DeploymentConfigError, match=field):
+        parser.load_deployment(write_config(root, config))
+
+
 @pytest.mark.parametrize('constraint', [None, 'fixed_placement', 'roles'])
 def test_dynamic_placement_config_requires_a_role_free_provider_pool(ops, deployment, constraint):
     parser, _ = ops

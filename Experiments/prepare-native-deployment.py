@@ -569,6 +569,15 @@ def load_local_profile(path):
     if dynamic:
         placement_options.update(placement_strategy="native-observation-aware-v4",
                                  max_candidates=len(split["layouts"]) if grouped_layouts else 2)
+    if "requireResourceEvidence" in profile:
+        if type(profile["requireResourceEvidence"]) is not bool:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_RESOURCE_EVIDENCE_INVALID")
+        placement_options["require_resource_evidence"] = profile["requireResourceEvidence"]
+    if "probeRefresh" in profile:
+        refresh = profile["probeRefresh"]
+        if kind != "minindn" or refresh not in ("off", "periodic", "short-period"):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROBE_REFRESH_INVALID")
+        placement_options["probe_refresh"] = refresh
     if "placementScoreMode" in profile:
         score_mode = profile["placementScoreMode"]
         if not dynamic or score_mode not in ("preparation-and-network", "network-only"):

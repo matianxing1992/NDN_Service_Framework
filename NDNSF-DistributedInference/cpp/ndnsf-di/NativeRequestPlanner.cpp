@@ -487,6 +487,7 @@ bool sameOfferBindingContext(const NativeOfferBindingContext& left,
     left.placementProbeRoundCompleted == right.placementProbeRoundCompleted &&
     left.requiredExecutionCapabilities == right.requiredExecutionCapabilities &&
     left.distinctProviderPairs == right.distinctProviderPairs &&
+    left.requireResourceEvidence == right.requireResourceEvidence &&
     left.placementCandidateDigest == right.placementCandidateDigest;
 }
 
@@ -1535,7 +1536,8 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
   requireExactKeys(root,
     {"schema", "contract", "requester_identity", "protection_epoch", "input_layout_digest",
      "security", "budget", "state_mapping", "no_progress_ms", "max_segments"}, "runtime",
-    {"options_transport", "segment_manifest_dependency_id"});
+    {"options_transport", "segment_manifest_dependency_id", "require_resource_evidence",
+     "probe_refresh"});
   if (!root.at("schema").is_string() ||
       root.at("schema").get<std::string>() != "ndnsf-di-native-request-runtime-v1")
     throw std::invalid_argument("unsupported native request runtime schema");
@@ -1546,6 +1548,14 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
      "adapter_composition_digest", "task_descriptor_digest", "generation_mode",
      "tokenizer_digest"}, "runtime.contract");
   NativeRequestRuntime runtime;
+  runtime.requireResourceEvidence = root.value("require_resource_evidence", false);
+  const auto refresh = root.value("probe_refresh", std::string("off"));
+  if (refresh == "periodic")
+    runtime.probeRefresh = NativeRequestRuntime::ProbeRefresh::Periodic;
+  else if (refresh == "short-period")
+    runtime.probeRefresh = NativeRequestRuntime::ProbeRefresh::ShortPeriod;
+  else if (refresh != "off")
+    throw std::invalid_argument("unsupported placement probe refresh policy");
   runtime.contract.serviceName = readString(contract.at("service_name"), "runtime.contract.service_name");
   runtime.contract.taskName = readString(contract.at("task_name"), "runtime.contract.task_name");
   runtime.contract.adapterName = readString(contract.at("adapter_name"), "runtime.contract.adapter_name");
@@ -1796,6 +1806,7 @@ NativePlannedRequest planNativeRequestImpl(
   context.candidateSetDigest = encoded.candidateSetDigest;
   context.probeScopeDigest = encoded.probeScopeDigest;
   context.requesterIdentity = encoded.requesterIdentity;
+  context.requireResourceEvidence = runtime.requireResourceEvidence;
   context.allowedRttPairs = encoded.allowedRttPairs;
   context.allowedGoodputEdges = encoded.allowedGoodputEdges;
   context.placementProbeRoundCompleted = placementProbeRound != nullptr || observationFallback;
@@ -1848,6 +1859,10 @@ NativePlannedRequest planNativeRequestImpl(
     else if (conflictPermitRequired) {
       continue;
     }
+    if (runtime.requireResourceEvidence &&
+        std::find(capabilities.begin(), capabilities.end(),
+                  NATIVE_EXECUTION_LEASE_CAPABILITY) == capabilities.end())
+      continue;
     if (runtime.requiresStoredModelParts &&
         std::find(capabilities.begin(), capabilities.end(),
                   NATIVE_STORED_MODEL_PARTS_CAPABILITY) == capabilities.end())
