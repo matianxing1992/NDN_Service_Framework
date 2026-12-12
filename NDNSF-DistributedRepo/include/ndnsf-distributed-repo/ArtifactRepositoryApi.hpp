@@ -111,6 +111,10 @@ public:
                  std::chrono::steady_clock::time_point deadline) const;
 
 private:
+  friend class RepoClient;
+  /** Collect authenticated capabilities before an application has an object to publish. */
+  RepoCandidateSet discoverCapabilities(int timeoutMs) const;
+
   struct Impl;
 
   PublishOperationHandle

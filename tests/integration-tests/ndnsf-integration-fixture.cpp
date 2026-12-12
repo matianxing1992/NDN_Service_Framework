@@ -108,9 +108,11 @@ pumpFaces(ndn::DummyClientFace& userFace,
     // Face::processEvents(timeout) calls io.stop() at the batch boundary.
     // Concurrent production workers interpret that as shutdown, not yielding.
     // Keep idle loops alive and yield without exposing a false cancellation.
-    io.run_for(std::chrono::milliseconds(5));
+    // A window of packets needs a full circuit of these serial Face loops.
+    // Yield frequently while keeping the one-second budget per Face.
+    io.run_for(std::chrono::milliseconds(1));
   };
-  for (int i = 0; i < 200 && !done(); ++i) {
+  for (int i = 0; i < 1000 && !done(); ++i) {
     // NAC-ABE Producers request the Attribute Authority public parameters as
     // soon as they are constructed. Process the authority first so its Data is
     // available before the User/Provider event loops are pumped in this round.

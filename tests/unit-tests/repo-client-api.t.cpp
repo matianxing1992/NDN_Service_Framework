@@ -422,7 +422,7 @@ BOOST_AUTO_TEST_CASE(DeclaredOptionsThatCannotBeHonouredAreRefused) {
     [&] (const RepoClientError& error) { return refused(error, "list"); });
 }
 
-BOOST_AUTO_TEST_CASE(DiscoveryHonoursTheRequestedProviderScope) {
+BOOST_AUTO_TEST_CASE(InAppDiscoveryRejectsUnsupportedWindowAndTransport) {
   // A declared scope must constrain the answer: being handed a Repo the caller excluded is
   // a silent security-relevant substitution.
   TemporaryDirectory temporary("discover-scope");
@@ -436,31 +436,10 @@ BOOST_AUTO_TEST_CASE(DiscoveryHonoursTheRequestedProviderScope) {
       return error.code() == "UNSUPPORTED" && error.phase() == "discover";
     });
 
-  RepoDiscoveryRequest unscoped;
-  RepoCandidateSet all;
-  try {
-    all = client.discover(unscoped, makeOptions());
-  }
-  catch (const std::exception& exception) {
-    // Discovery is a persistent-mode capability; an in-app client refuses it before the
-    // scope check can be asked.
-    BOOST_TEST_MESSAGE(std::string("scope case skipped: ") + exception.what());
-    return;
-  }
-  if (all.candidates.empty()) {
-    BOOST_TEST_MESSAGE("scope case skipped: in-app discovery returned no candidates");
-    return;
-  }
-  RepoDiscoveryRequest scoped;
-  scoped.providerScope = "/someone/else";
-  BOOST_CHECK_EXCEPTION(client.discover(scoped, makeOptions()), RepoClientError,
+  BOOST_CHECK_EXCEPTION(client.discover({}, makeOptions()), RepoClientError,
     [] (const RepoClientError& error) {
-      return error.code() == "NO_MATCHING_PROVIDER" && error.phase() == "discover";
+      return error.code() == "UNSUPPORTED" && error.phase() == "discover";
     });
-  // A scope that names an actual candidate keeps it.
-  scoped.providerScope = all.candidates.front().providerIdentity.toUri();
-  const auto kept = client.discover(scoped, makeOptions());
-  BOOST_CHECK_EQUAL(kept.candidates.size(), 1U);
 }
 
 BOOST_AUTO_TEST_CASE(PublishFileRefusesACancellationItCannotPropagate) {
@@ -716,6 +695,19 @@ BOOST_AUTO_TEST_CASE(RepublishingTheSameObjectReportsDeduplication) {
   const auto replay = client.publishFile(publication, makeOptions());
   BOOST_CHECK(replay.state == RepoPublishState::COMMITTED);
   BOOST_CHECK(replay.deduplicated);
+}
+
+BOOST_AUTO_TEST_CASE(MovedClientRejectsWorkBeforeTouchingTheEngine)
+{
+  TemporaryDirectory directory("moved-client");
+  auto original = RepoClient::makeInApp(makeConfig(directory.path()));
+  auto destination = std::move(original);
+  const auto closed = [](const RepoClientError& error) { return error.code() == "CLOSED"; };
+  BOOST_CHECK_EXCEPTION(original.fetchData(RepoDataFetch{}, makeOptions()), RepoClientError, closed);
+  BOOST_CHECK_EXCEPTION(original.publishFile(RepoFilePublication{}, makeOptions()),
+                        RepoClientError, closed);
+  BOOST_CHECK(original.close(std::chrono::steady_clock::now()));
+  BOOST_CHECK(destination.close(std::chrono::steady_clock::now()));
 }
 
 BOOST_AUTO_TEST_CASE(AClosedClientReportsClosedForEveryOperation) {

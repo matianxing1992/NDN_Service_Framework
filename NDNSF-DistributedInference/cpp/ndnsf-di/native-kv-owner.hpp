@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationCoordinator.hpp"
 
 #include <cstdint>
+#include <memory>
 
 namespace ndn_service_framework {
 class ServiceUser;
@@ -28,7 +29,7 @@ struct NativeKvOwnerKeyOperations
 };
 
 NativeDurableStorageGrantRoleSubmissionV1
-nativeGrantKvRoleStorage(ndn_service_framework::ServiceUser& user,
+nativeGrantKvRoleStorage(const std::shared_ptr<ndn_service_framework::ServiceUser>& user,
   const std::string& operationId, const NativeDurableStorageGrantRoleChallengeV1& challenge,
   std::uint64_t expiresAtMs, std::chrono::steady_clock::time_point deadline);
 

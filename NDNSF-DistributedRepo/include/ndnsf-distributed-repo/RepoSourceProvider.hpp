@@ -57,8 +57,8 @@ class RepoSourceProvider final : public ndnsf::di::RepositorySourceProvider,
     std::vector<std::uint8_t> read(std::uint64_t offset,
                                    std::uint64_t length) const override
     {
-      constexpr std::uint64_t kWindow = 1U << 20;
-      if (offset > size() || length > size() - offset || length > kWindow)
+      if (offset > size() || length > size() - offset ||
+          length > ndnsf::di::NativeCanonicalMaterialBundleMaxBytes)
         throw std::out_of_range("Repo source range exceeds bounded window");
       if (length == 0)
         return {};

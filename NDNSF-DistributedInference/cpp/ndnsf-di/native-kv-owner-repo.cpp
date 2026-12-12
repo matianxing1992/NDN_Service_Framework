@@ -113,32 +113,28 @@ NativeKvHandoffOwner::validateReadBudget(std::uint64_t roleCount,
 }
 
 NativeDurableStorageGrantRoleSubmissionV1
-nativeGrantKvRoleStorage(User& user, const std::string& operationId,
+nativeGrantKvRoleStorage(const std::shared_ptr<User>& user, const std::string& operationId,
   const NativeDurableStorageGrantRoleChallengeV1& challenge, std::uint64_t expiresAtMs,
   std::chrono::steady_clock::time_point deadline)
 {
-  const repo::RepoArtifactTarget target{challenge.repoTarget.repoNode,
-    challenge.repoTarget.providerIdentity, challenge.repoTarget.servicePrefix};
-  repo::RepoUserStorageGrantRequest request;
+  repo::RepoWriteAuthorization request;
+  request.target = {challenge.repoTarget.repoNode, challenge.repoTarget.providerIdentity,
+                    challenge.repoTarget.servicePrefix};
   request.grantId = operationId + "-" + nativePlanningDigest(challenge.roleName).substr(7);
   request.writerIdentity = challenge.writerIdentity;
   request.objectName = challenge.manifestName;
   request.expiresAtMs = expiresAtMs;
-  const auto encoded = request.toJson();
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
     deadline - std::chrono::steady_clock::now()).count();
   require(remaining > 1 && remaining <= 10 * 60 * 1000, "handoff grant deadline expired");
-  const auto budget = static_cast<int>(remaining);
-  const auto wire = repo::RepoClientCompat::requestTargeted(user,
-    ndn::Name(target.providerIdentity), repo::makeRepoServiceName(
-      ndn::Name(target.servicePrefix), "USER_STORAGE_GRANT"),
-    std::vector<std::uint8_t>(encoded.begin(), encoded.end()), budget);
-  const auto granted = repo::RepoUserStorageGrantReply::fromJson(
-    std::string(wire.begin(), wire.end()));
-  granted.validateExpected(target, user.getName().toUri(ndn::name::UriFormat::ALTERNATE), request);
-  return {challenge.roleName, target.repoNode, granted.grant.ownerIdentity,
-    granted.grant.writerIdentity, granted.grant.objectName, granted.grant.grantId,
-    granted.grant.ownerEpoch};
+  repo::PersistentRepoClientConfig config;
+  config.dataOnly = true;
+  auto client = repo::RepoClient::makePersistent(user, std::move(config));
+  repo::RepoOperationOptions options;
+  options.deadline = deadline;
+  const auto grant = client.authorizeWrite(request, options);
+  return {challenge.roleName, grant.target.repoNode, grant.ownerIdentity,
+          grant.writerIdentity, grant.objectName, grant.grantId, grant.ownerEpoch};
 }
 
 NativeConversationRecord

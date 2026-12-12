@@ -513,6 +513,11 @@ BOOST_AUTO_TEST_CASE(CatalogDeltaRequiresSnapshotAfterByteBudgetEviction)
   RepoCore reopened(capability, makeSqliteRepoStore(database));
   BOOST_CHECK(reopened.get(object) == payload);
   BOOST_CHECK(!reopened.has(removed));
+  BOOST_CHECK_EXCEPTION(reopened.catalogDelta(5), std::runtime_error, [] (const auto& error) {
+    return std::string_view(error.what()) == "repo-catalog-delta-history-unavailable";
+  });
+  for (const auto* cursor : {"-1", "0tail", "18446744073709551616"})
+    BOOST_CHECK_THROW(reopened.handleCatalogDelta(toBytes(cursor)), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(PersistentModeRejectsNonPersistentAndUnknownValues)
@@ -3253,6 +3258,22 @@ BOOST_AUTO_TEST_CASE(OwnedInsertValidatesPacketsCommitsClaimAndReopensOriginalWi
   BOOST_CHECK_EQUAL(result.operationId, fixture.request.operationId);
   BOOST_CHECK_EQUAL(result.completedSegments, fixture.packets.size());
   BOOST_CHECK_EQUAL(fixture.fetches, 1U);
+  const auto& packetNames = fixture.request.reference.packetSetMetadata->packetNames;
+  const auto& child = packetNames.back();
+  BOOST_CHECK(fixture.node->hasDataPacket(child));
+  BOOST_CHECK(fixture.node->handleFetch(toBytes(child)) == fixture.packets.back());
+  const auto& lastWire = fixture.packets.back();
+  BOOST_CHECK(fixture.node->handleFetchRange(encodeRangeReadRequest(child,
+    {1, lastWire.size() - 1})) == std::vector<uint8_t>(lastWire.begin() + 1, lastWire.end()));
+  BOOST_CHECK_THROW(fixture.node->getRange(child, {1, lastWire.size()}), std::out_of_range);
+  BOOST_CHECK_EQUAL(parseManifestJson(toString(
+    fixture.node->handleManifest(toBytes(child)))).sha256, sha256(fixture.packets.back()));
+  const auto entry = parseCatalogEntryJson(toString(
+    fixture.node->handleCatalogLookup(toBytes(packetNames.front()))));
+  BOOST_CHECK_EQUAL(entry.sourceRepo, "/repo/a");
+  BOOST_CHECK(entry.manifest.replicaNodes.empty());
+  BOOST_CHECK_NO_THROW(fixture.node->handleCatalogSnapshot());
+  BOOST_CHECK_NO_THROW(fixture.node->handleCatalogDelta(encodeCatalogDeltaRequest(0)));
   const auto stored = fixture.node->getManifest(fixture.request.reference.objectName);
   BOOST_CHECK(fixture.node->getRange(stored.objectName, {0, stored.size}) == fixture.original);
   BOOST_CHECK(fixture.node->getRange(fixture.request.reference.objectName,
@@ -4210,6 +4231,7 @@ BOOST_AUTO_TEST_CASE(OwnedManifestConfirmationRechecksDeleteAfterReadingCommitte
     std::vector<uint8_t> getRange(const std::string& name, RepoByteRange range) const override
     {
       auto bytes = files.getRange(name, range);
+      if (appendTrailingByte) bytes.push_back(0);
       if (auto pause = std::exchange(afterRead, {}))
         pause();
       return bytes;
@@ -4217,6 +4239,7 @@ BOOST_AUTO_TEST_CASE(OwnedManifestConfirmationRechecksDeleteAfterReadingCommitte
 
     FilesystemRepoStoreBackend files;
     mutable std::function<void()> afterRead;
+    bool appendTrailingByte = false;
   };
 
   OwnedPacketFixture fixture;
@@ -4238,6 +4261,16 @@ BOOST_AUTO_TEST_CASE(OwnedManifestConfirmationRechecksDeleteAfterReadingCommitte
                       query.manifestSha256);
 
   using namespace std::chrono_literals;
+  store->appendTrailingByte = true;
+  const auto badLength = [] (const auto& error) {
+    return std::string_view(error.what()) == "repo-original-packet-length-mismatch";
+  };
+  BOOST_CHECK_EXCEPTION(fixture.node->getDataPacket("/provider/a/kv/seg=0"), std::runtime_error,
+                        badLength);
+  ndn::Interest prefix(ndn::Name("/provider/a/kv"));
+  prefix.setCanBePrefix(true);
+  BOOST_CHECK_EXCEPTION(fixture.node->getDataPacket(prefix), std::runtime_error, badLength);
+  store->appendTrailingByte = false;
   std::promise<void> rangeChecked;
   auto reachedRead = rangeChecked.get_future();
   std::promise<void> resume;
@@ -4570,6 +4603,13 @@ BOOST_AUTO_TEST_CASE(ManifestWriteWithStaleProofRemainsHiddenAfterReopen)
   const ndn::Data packet{ndn::Block(ndn::span<const uint8_t>(first))};
   BOOST_CHECK_THROW(fixture.node->getDataPacket(ndn::Interest(packet.getName())), std::exception);
   BOOST_CHECK_THROW(fixture.node->getDataPacket(ndn::Interest(packet.getFullName())), std::exception);
+  const auto& child = fixture.request.reference.packetSetMetadata->packetNames.back();
+  BOOST_CHECK(!fixture.node->hasDataPacket(child));
+  BOOST_CHECK_THROW(fixture.node->getDataPacket(child), std::runtime_error);
+  BOOST_CHECK_THROW(fixture.node->get(child), std::out_of_range);
+  BOOST_CHECK_THROW(fixture.node->handleFetch(toBytes(child)), std::out_of_range);
+  BOOST_CHECK_THROW(fixture.node->handleManifest(toBytes(child)), std::out_of_range);
+  BOOST_CHECK_THROW(fixture.node->handleCatalogLookup(toBytes(child)), std::out_of_range);
   const RepoUserStorageDeleteRequest cleanup{1, "cleanup", name,
     fixture.request.storageBinding.ownerEpoch};
   const auto erased = RepoUserStorageDeleteReply::fromJson(toString(
@@ -4858,6 +4898,11 @@ BOOST_AUTO_TEST_CASE(PersistentOriginalReadUsesAcceptedHolderAndStandardInterest
   ndn::Interest bootstrap(packet.getFullName());
   bootstrap.setCanBePrefix(true);
   BOOST_CHECK(fixture.node->getDataPacket(bootstrap) == wire);
+  BOOST_CHECK(fixture.node->hasDataPacket(keyName));
+  BOOST_CHECK(fixture.node->getDataPacket(keyName) == wire);
+  BOOST_CHECK(fixture.node->handleFetch(toBytes(keyName)) == wire);
+  BOOST_CHECK_NO_THROW(fixture.node->handleManifest(toBytes(keyName)));
+  BOOST_CHECK_NO_THROW(fixture.node->handleCatalogLookup(toBytes(keyName)));
   ndn::Name wrong = packet.getName();
   const std::vector<uint8_t> digest(32, 0);
   wrong.appendImplicitSha256Digest(ndn::span<const uint8_t>(digest.data(), digest.size()));
@@ -4871,6 +4916,12 @@ BOOST_AUTO_TEST_CASE(PersistentOriginalReadUsesAcceptedHolderAndStandardInterest
   BOOST_CHECK_EQUAL(fixture.erase("/owner/a", "reader-cleanup",
     fixture.request.storageBinding.ownerEpoch).state, "DELETED");
   BOOST_CHECK(fixture.node->core().hasDataPacket(keyName));
+  BOOST_CHECK(!fixture.node->hasDataPacket(keyName));
+  BOOST_CHECK_THROW(fixture.node->getDataPacket(keyName), std::runtime_error);
+  BOOST_CHECK_THROW(fixture.node->handleFetch(toBytes(keyName)), std::out_of_range);
+  BOOST_CHECK_THROW(fixture.node->getRange(keyName, {0, 1}), std::out_of_range);
+  BOOST_CHECK_THROW(fixture.node->handleManifest(toBytes(keyName)), std::out_of_range);
+  BOOST_CHECK_THROW(fixture.node->handleCatalogLookup(toBytes(keyName)), std::out_of_range);
   BOOST_CHECK_THROW(fixture.node->getDataPacket(ndn::Interest(ndn::Name(keyName))),
     std::runtime_error);
 }

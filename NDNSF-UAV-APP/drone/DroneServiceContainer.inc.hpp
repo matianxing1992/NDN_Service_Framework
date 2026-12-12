@@ -2980,9 +2980,8 @@ private:
     m_localRegistry.localInvokeRawInto(
       m_localArchivedPacketServiceName, makeRequest(objectName), response,
       droneIdentity(m_config, m_droneId));
-    const auto responsePayload = response.getPayload();
-    std::vector<uint8_t> payload(responsePayload.begin(), responsePayload.end());
-    if (payload.empty()) {
+    const auto payload = response.getPayload();
+    if (!response.getStatus() || payload.empty()) {
       NDN_LOG_DEBUG("CAMERA_ARCHIVED_PACKET_MISS object=" << objectName);
       return;
     }
@@ -2991,7 +2990,7 @@ private:
       ndn::Block wire(ndn::span<const uint8_t>(payload.data(), payload.size()));
       wire.parse();
       ndn::Data data(wire);
-      if (data.getName() != interest.getName()) {
+      if (wire.size() != payload.size() || data.getName() != interest.getName()) {
         NDN_LOG_WARN("CAMERA_ARCHIVE_NAME_MISMATCH requested=" << interest.getName()
                      << " stored=" << data.getName());
         return;
@@ -5011,7 +5010,7 @@ private:
           NDN_LOG_INFO("CAMERA_CANONICAL_MANIFEST_RESPONSE type="
                        << fieldOr(responseFields, "type", "missing")
                        << " fields=" << responseFields.size()
-                       << " bytes=" << response.getPayload().size());
+                       << " bytes=" << response.getPayloadSize());
           return response;
         }),
       ServiceInvocationMode::NormalOnly);

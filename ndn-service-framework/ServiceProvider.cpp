@@ -345,19 +345,6 @@ namespace ndn_service_framework
             }
         }
 
-        std::string
-        formatAttributesForLog(const std::vector<std::string>& attributes)
-        {
-            std::ostringstream os;
-            for (size_t i = 0; i < attributes.size(); ++i) {
-                if (i > 0) {
-                    os << ",";
-                }
-                os << attributes[i];
-            }
-            return os.str();
-        }
-
         ndn::security::Certificate
         getExistingSigningCertificateOrFallback(ndn::KeyChain& keyChain,
                                                 const ndn::security::Certificate& encryptionCert)
@@ -1500,20 +1487,6 @@ namespace ndn_service_framework
         cryptoDiagEnabled()
         {
             return envFlagEnabled("NDNSF_CRYPTO_DIAG");
-        }
-
-        bool
-        plaintextAckDiagEnabled()
-        {
-            return cryptoDiagEnabled() &&
-                   envFlagEnabled("NDNSF_DIAG_PLAINTEXT_ACK");
-        }
-
-        bool
-        plaintextResponseDiagEnabled()
-        {
-            return cryptoDiagEnabled() &&
-                   envFlagEnabled("NDNSF_DIAG_PLAINTEXT_RESPONSE");
         }
 
         std::string
@@ -23831,8 +23804,8 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                      << serviceName.toUri() << requestId.toUri());
         NDN_LOG_DEBUG("[ServiceProvider] ACK publish requestId="
                   << requestId.toUri()
-                  << " userToken=" << userToken
-                  << " providerToken=" << providerToken);
+                  << " userTokenPresent=" << !userToken.empty()
+                  << " providerTokenPresent=" << !providerToken.empty());
         NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=ACK_PUBLISHED timestamp_us="
                   << nowMicroseconds()
                   << " requestId=" << requestId.toUri()

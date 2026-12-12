@@ -614,6 +614,19 @@ encodeCatalogDeltaRequest(uint64_t sinceEpoch)
   return toBytes(std::to_string(sinceEpoch));
 }
 
+uint64_t
+decodeCatalogDeltaRequest(const std::vector<uint8_t>& request)
+{
+  if (request.empty()) return 0;
+  const auto* begin = reinterpret_cast<const char*>(request.data());
+  const auto* end = begin + request.size();
+  uint64_t epoch = 0;
+  const auto parsed = std::from_chars(begin, end, epoch);
+  if (parsed.ec != std::errc{} || parsed.ptr != end)
+    throw std::invalid_argument("repo-catalog-delta-invalid-epoch");
+  return epoch;
+}
+
 std::vector<uint8_t>
 encodeCatalogLookupRequest(const std::string& objectName)
 {

@@ -18,7 +18,7 @@ from ndnsf import (
     AckDecision, CollaborationRole, ProviderCapabilityHint, ServiceProvider, ServiceUser,
     encode_provider_capability_ack,
 )
-from py_repoclient import ArtifactHandle, RepoClient
+from py_repoclient import ArtifactHandle, ArtifactRepositoryApi, PersistentRepoClientConfig
 
 
 SERVICE = "/Spec192/DI/Infer"
@@ -76,7 +76,7 @@ def _make_bindings(args: argparse.Namespace) -> int:
     return 0
 
 
-def _fetch(repo: RepoClient, identity: str, handle: ArtifactHandle, destination: Path) -> dict:
+def _fetch(repo: ArtifactRepositoryApi, identity: str, handle: ArtifactHandle, destination: Path) -> dict:
     reference = _identity(handle)
     _event("SPEC193_DI_REPO_FETCH_BEGIN", {"identity": identity, "digest": reference["sha256"],
                                            "size": reference["size"]})
@@ -171,8 +171,11 @@ def _serve_provider(args: argparse.Namespace) -> int:
     provider.add_collaboration_handler(SERVICE, [ROLE], inspect, ack_handler=acknowledge)
     repo_user.start()
     try:
-        repo = RepoClient(user=repo_user, repo_service_name=args.repo_service,
-                          ack_timeout_ms=1500, timeout_ms=30000)
+        config = PersistentRepoClientConfig()
+        config.service_prefix = args.repo_service
+        repo = ArtifactRepositoryApi.make_persistent(
+            repo_user, config, ack_timeout_ms=1500, timeout_ms=30000
+        )
         provider.start()
         _event("SPEC192_DI_PROVIDER_SERVING", {
             "provider": provider.provider_identity, "boot_epoch": provider.provider_boot_epoch,

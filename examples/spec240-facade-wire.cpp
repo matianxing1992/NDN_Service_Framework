@@ -605,38 +605,33 @@ runMain(int argc, char** argv)
     const auto published = client.publishFile(publication, operation);
     std::fprintf(stderr, "FACADE_ARTIFACT_PUBLISH state=%d handle=%d\n",
                  static_cast<int>(published.state), published.committedHandle ? 1 : 0);
-    if (published.committedHandle) {
-      std::fprintf(stderr, "FACADE_ARTIFACT_HANDLE targets=%zu commits=%zu receipts=%zu\n",
-                   published.committedHandle->selectedTargets.size(),
-                   published.committedHandle->replicaCommits.size(),
-                   published.committedHandle->commitReceiptIds.size());
-      if (const auto* file = std::get_if<repo::FileReference>(
-            &published.committedHandle->reference)) {
-        std::fprintf(stderr,
-                     "FACADE_ARTIFACT_REFERENCE logical=[%s] root=[%s] bytes=%llu digest=[%s]\n",
-                     file->logicalName.c_str(), file->rootManifestName.c_str(),
-                     static_cast<unsigned long long>(file->sizeBytes),
-                     file->contentDigest.c_str());
-      }
-      else {
-        std::fprintf(stderr, "FACADE_ARTIFACT_REFERENCE not-a-file-reference\n");
-      }
-    }
     if (!published.committedHandle)
       return 1;
-    if (options.count("reference-out") != 0 && published.committedHandle &&
-        std::get_if<repo::FileReference>(&published.committedHandle->reference) != nullptr) {
-      const auto& file = std::get<repo::FileReference>(published.committedHandle->reference);
-      std::ofstream out(arg(options, "reference-out"), std::ios::trunc);
-      out << "logical=" << file.logicalName << "\n"
-          << "root=" << file.rootManifestName << "\n"
-          << "digest=" << file.contentDigest << "\n"
-          << "size=" << file.sizeBytes << "\n"
-          << "format=" << file.formatVersion << "\n"
-          << "epoch=" << file.policyEpoch << "\n"
-          << "publisher=" << file.publisherIdentity << "\n";
+    std::fprintf(stderr, "FACADE_ARTIFACT_HANDLE targets=%zu commits=%zu receipts=%zu\n",
+                 published.committedHandle->selectedTargets.size(),
+                 published.committedHandle->replicaCommits.size(),
+                 published.committedHandle->commitReceiptIds.size());
+    const auto* file = std::get_if<repo::FileReference>(&published.committedHandle->reference);
+    if (!file) {
+      std::fprintf(stderr, "FACADE_ARTIFACT_REFERENCE not-a-file-reference\n");
+      return 1;
     }
-    if (options.count("handle-out") != 0 && published.committedHandle)
+    std::fprintf(stderr,
+                 "FACADE_ARTIFACT_REFERENCE logical=[%s] root=[%s] bytes=%llu digest=[%s]\n",
+                 file->logicalName.c_str(), file->rootManifestName.c_str(),
+                 static_cast<unsigned long long>(file->sizeBytes),
+                 file->contentDigest.c_str());
+    if (options.count("reference-out") != 0) {
+      std::ofstream out(arg(options, "reference-out"), std::ios::trunc);
+      out << "logical=" << file->logicalName << "\n"
+          << "root=" << file->rootManifestName << "\n"
+          << "digest=" << file->contentDigest << "\n"
+          << "size=" << file->sizeBytes << "\n"
+          << "format=" << file->formatVersion << "\n"
+          << "epoch=" << file->policyEpoch << "\n"
+          << "publisher=" << file->publisherIdentity << "\n";
+    }
+    if (options.count("handle-out") != 0)
       writeHandleFile(*published.committedHandle, arg(options, "handle-out"));
     repo::RepoFileFetch fetch;
     fetch.handle = published.committedHandle;
@@ -649,7 +644,7 @@ runMain(int argc, char** argv)
   }
   if (mode == "discover") {
     repo::RepoDiscoveryRequest request;
-    request.providerScope = repository;
+    request.providerScope = provider.toUri();
     try {
       const auto found = client.discover(request, operation);
       std::fprintf(stderr, "FACADE_DISCOVER candidates=%zu\n", found.candidates.size());
@@ -692,36 +687,6 @@ runMain(int argc, char** argv)
       std::fprintf(stderr, "FACADE_LIST_FAILED what=%s\n", error.what());
       return 1;
     }
-  }
-  if (mode == "artifact") {
-    // Probe for the artifact (MANIFEST) path. Kept behind its own mode until the discovery
-    // boundary is resolved.
-    const auto content = readBytes(arg(options, "source"));
-    ndn::util::Sha256 sha;
-    sha.update(content);
-    repo::FileReference reference;
-    reference.logicalName = ndn::Name(identity).append("artifact")
-      .appendSegment(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count())).toUri();
-    reference.contentDigest = sha.toString();
-    for (auto& character : reference.contentDigest)
-      character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
-    reference.sizeBytes = content.size();
-    reference.rootManifestName = reference.logicalName + "/manifest";
-    reference.policyEpoch = "1";
-    reference.publisherIdentity = identity.toUri();
-    repo::RepoFilePublication publication;
-    publication.reference = reference;
-    publication.sourcePath = arg(options, "source");
-    publication.selectedTargets.push_back(
-      repo::RepoTarget{repository, provider.toUri(), servicePrefix.toUri()});
-    publication.idempotencyKey = "spec240-artifact-" + std::to_string(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-    const auto published = client.publishFile(publication, operation);
-    std::fprintf(stderr, "FACADE_ARTIFACT_PUBLISH state=%d handle=%d\n",
-                 static_cast<int>(published.state), published.committedHandle ? 1 : 0);
-    return published.state == repo::RepoPublishState::COMMITTED ? 0 : 1;
   }
   if (mode == "concurrency") {
     // Four publications at once against one client: close() must report the truth while they
@@ -852,14 +817,14 @@ runMain(int argc, char** argv)
     try {
       const auto result = client.fetchData(claimRequest, operation);
       std::ofstream output(arg(options, "destination"), std::ios::binary);
-      for (const auto& wire : result.packets) {
+      for (const auto& wire : result.packetWires()) {
         const ndn::Block block(wire);
         const ndn::Data packet(block);
         const auto& content = packet.getContent();
         output.write(reinterpret_cast<const char*>(content.value()), content.value_size());
       }
       std::fprintf(stderr, "FACADE_CLAIM packets=%zu wireBytes=%llu digestVerified=%d proof=%d\n",
-                   result.packets.size(), static_cast<unsigned long long>(result.wireBytes),
+                   result.packetWires().size(), static_cast<unsigned long long>(result.wireBytes),
                    result.digestVerified ? 1 : 0, result.ownerPacketSet ? 1 : 0);
       return 0;
     }

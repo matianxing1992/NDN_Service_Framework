@@ -452,51 +452,22 @@ different thread; synchronous API calls release the Python GIL while waiting.
 Timeouts bound the wait and do not cancel an outstanding network operation.
 Destroy the API before stopping and destroying its `ServiceUser`.
 
-The recommended C++ object API is similarly object-oriented:
+Use the installed [RepoClient](include/ndnsf-distributed-repo/RepoClient.hpp)
+for original Data. Create the client with `makePersistent`, set an absolute
+operation deadline and use `authorizeWrite` followed by `publishData` or
+`publishPreparedManifest`. For retrieval set exactly one source in
+`RepoDataFetch`. For an Owner read, set `ownerClaim` and provide the expected
+signed manifest scope or a packet verifier. The result owns its wires.
 
 ```cpp
-#include "ndnsf-distributed-repo/FilesystemRepoStoreBackend.hpp"
-#include "ndnsf-distributed-repo/RepoNode.hpp"
-
-using namespace ndnsf_distributed_repo;
-
-auto store = makeFilesystemRepoStore("./repo-data");
-RepoNode node(ndn::Name(RepoClient::DEFAULT_SERVICE_NAME), capability, store);
-StoreOptions options;
-options.objectType = "binary-blob";
-options.replicationFactor = 2;
-
-auto manifest = RepoClient::put(
-  node,
-  "/example/repo/user/NDNSF-DISTRIBUTED-REPO/OBJECT/APP/Generic/BinaryBlob/demo",
-  payload,
-  options);
-auto fetched = RepoClient::get(node, manifest.objectName);
-auto objects = RepoClient::list(node);
-RepoClient::remove(node, manifest.objectName);
+auto result = client.fetchData(request, options);
+const auto& wires = result.packetWires();
 ```
 
-For callers that intentionally store arbitrary opaque bytes as object-level
-chunks, the legacy segmented C++ helper stores each chunk as a separate repo
-object named `<object>/seg/<N>` and stores a manifest-only parent object.
-Callers should still fetch through the object-level
-manifest-aware helper; it automatically reassembles segmented objects and
-verifies size/hash metadata. The repo stores opaque bytes and does not perform
-APP trust, signature, or hash validation while storing; applications verify the
-manifest/hash after fetching.
-
-```cpp
-auto manifest = RepoClient::putSegmented(
-  node,
-  "/example/repo/user/NDNSF-DISTRIBUTED-REPO/OBJECT/model/yolo-stage0",
-  payload,
-  options,
-  6000);
-auto verifiedPayload = RepoClient::getObject(node, manifest);
-```
-
-`RepoClient::getSegmented(...)` remains available for tests and low-level code
-that explicitly needs to exercise the segmented-object path.
+See the [file benchmark](../examples/repo-file-benchmark.cpp) for the complete
+grant, publication and verified Owner read. Python artifact clients now use
+`ArtifactRepositoryApi.make_persistent` directly with a versioned service prefix.
+The former Python `RepoClient` wrapper has been removed.
 
 ## Persistent Repo Node Runtime
 
@@ -543,8 +514,7 @@ trusted in-process invocation. The in-process repo path still uses the normal
 `LocalServiceRegistry::localInvokeRawInto(...)` Request/Response message path; the
 important implementation detail is that NDNSF message payloads are carried as
 payload TLV `ndn::Block`s internally instead of being passed through a separate
-raw byte local API. Applications should still call the typed `RepoClient::local*`
-helpers rather than building repo service names or message wrappers by hand.
+raw byte local API.
 For a trusted same-process C++ call, register the local service handlers
 directly. `RepoDeploymentMode` parser/helper values do not perform registration:
 
@@ -560,26 +530,8 @@ ndn_service_framework::LocalServiceRegistry localRegistry;
 node.registerLocalServices(localRegistry);
 ```
 
-Embedded callers should use the local `RepoClient` helpers instead of hand
-building repo service names or raw `RequestMessage` objects:
-
-```cpp
-StoreOptions options;
-options.objectType = "model";
-options.replicationFactor = 1;
-options.replicaNodes = {"/repo/embedded"};
-
-auto manifest = RepoClient::localPut(
-  localRegistry,
-  servicePrefix,
-  "/app/user/NDNSF-DISTRIBUTED-REPO/OBJECT/model/yolo-stage0",
-  payload,
-  options);
-auto payloadAgain = RepoClient::localGet(
-  localRegistry,
-  servicePrefix,
-  manifest.objectName);
-```
+The source-only `RepoStoreApi` and `RepoClientCompat` adapters are internal.
+Use the installed `RepoNode` interface for embedded storage.
 
 The C++ `RepoDeploymentMode` parser/helper aliases do not register services and
 are not a standalone server configuration interface. Remote callers continue through
@@ -751,22 +703,9 @@ one known exact name, and packet-backed `FETCH_PREPARE` returns the original
 versioned Data name plus `packetNames`. The producer returns the original wire
 without re-signing, renaming, re-segmenting, or reconstructing it.
 
-`RepoClient::putSegmented/getSegmented` remains a compatibility helper for
-chunking arbitrary opaque bytes under logical `<object>/seg/N` names. It is not
-the canonical NDN Data packet path. SegmentFetcher is a consumer-side retrieval
-and reassembly helper over the original names; it does not authorize the Repo
-to replace those names.
-
-The logical manifest name remains under the authenticated publisher namespace,
-but packet names may use an application-owned namespace such as `/data/...`.
-The packet API validates every wire name against the declared original Data
-prefix; authorization to insert remains an NDNSF service permission decision.
-
-Packet-backed consumers should use the manifest index instead of deriving names:
-
-```cpp
-auto wires = RepoClient::getDataPackets(node, manifest);
-```
+For packet-backed objects, use `RepoClient::fetchData` with the authenticated
+manifest index. The caller supplies the trusted Producer identity. The Repo
+forwards original packets without changing their name or signature.
 
 The manifest index must be non-empty and contain unique names. Its length must
 match the declared segment count. The native client fetches each original name

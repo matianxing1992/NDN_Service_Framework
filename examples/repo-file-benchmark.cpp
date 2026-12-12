@@ -348,20 +348,13 @@ run(int argc, char** argv)
     try {
       const repo::RepoTarget packetTarget{target.repoNode, target.providerIdentity,
                                           target.servicePrefix};
-      const auto verifyData = [certificate](const ndn::Data& packet) {
-        return ndn::security::verifySignature(packet, certificate);
-      };
       const auto rootName = [&](const Group& group) {
         return manifestScope(identity, group.prefix).rootName();
       };
-      std::optional<repo::RepoClient> packetClient;
-      if (phaseOption != "read") {
-        packetClient.emplace(makePacketClient(user, target));
-      }
+      auto client = makePacketClient(user, target);
       const auto commitSecured = [&](repo::PacketSource packetSource,
                                      repo::RepoPreparedManifest& manifest,
                                      const Group& group, const std::function<void()>& active) {
-        auto& client = *packetClient;
         const repo::RepoOperationOptions operation{deadline, active, {}};
         repo::RepoDataPublication publication;
         publication.compactSegmentManifestInsert = compactInsert;
@@ -602,7 +595,7 @@ run(int argc, char** argv)
       const Measurement retrievalTime;
       ndn::util::Sha256 restored;
       uint64_t restoredBytes = 0;
-      using OwnerPacketSet = repo::VerifiedRepoUserStoragePacketSetV1;
+      using OwnerPacketSet = std::shared_ptr<const repo::VerifiedRepoUserStoragePacketSetV1>;
       std::array<std::future<OwnerPacketSet>, MAX_MANIFEST_READ_GROUPS> pending;
       std::mutex readFailureMutex;
       std::exception_ptr readFailure;
@@ -612,25 +605,22 @@ run(int argc, char** argv)
         const auto& group = groups[index];
         try {
           current();
-          repo::RepoUserStoragePacketSetFetchLimits limits;
-          const repo::RepoOwnerClaimFetch defaults;
-          limits.ackCollectionTimeMs = defaults.ackCollectionTimeMs;
-          limits.maxPacketCount = defaults.maxPacketCount;
-          limits.maxPacketWireBytes = defaults.maxPacketWireBytes;
-          limits.maxManifestWireBytes = defaults.maxManifestWireBytes;
-          const auto scope = manifestScope(identity, group.prefix);
-          limits.targetedExactOwnerClaims = targetedOwnerClaims;
+          repo::RepoDataFetch request;
+          auto& claim = request.ownerClaim.emplace();
+          claim.objectName = rootName(group).toUri(ndn::name::UriFormat::ALTERNATE);
+          claim.target = packetTarget;
+          claim.segmentManifest = std::make_shared<const ndn_service_framework::SegmentManifestScope>(
+            manifestScope(identity, group.prefix));
+          claim.targetedExactOwnerClaims = targetedOwnerClaims;
           if (boundedRead) {
-            limits.manifestFetchWindow = readWindow;
-            limits.maxPacketWireBytes = group.wireBytes;
+            claim.manifestFetchWindow = readWindow;
+            claim.maxPacketWireBytes = group.wireBytes;
           }
-          const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - Clock::now()).count();
-          // The typed Owner result owns the verified wires used by the file oracle.
-          auto result = repo::RepoClient::fetchOriginalDataPacketSetFromUserStorage(
-            *user, target, rootName(group).toUri(ndn::name::UriFormat::ALTERNATE),
-            verifyData, static_cast<int>(std::max<int64_t>(1, remaining)), limits, current, scope);
-          require(result.manifest().sha256 == group.wireDigest,
+          repo::RepoOperationOptions operation;
+          operation.deadline = deadline;
+          operation.requireCurrent = current;
+          auto result = client.fetchData(request, operation).ownerPacketSet;
+          require(result && result->manifest().sha256 == group.wireDigest,
                   "benchmark signed retrieval did not verify the current Owner claim");
           auto row = fetchTime.result();
           row.update(Json{{"phase", "retrieval-fetch"}, {"group", index}});
@@ -674,7 +664,7 @@ run(int argc, char** argv)
           ndn::util::Sha256 wireHash;
           current();
           auto ownerPackets = pending[groupIndex % readGroups].get();
-          const auto& packets = ownerPackets.packetWires();
+          const auto& packets = ownerPackets->packetWires();
           current();
           require(packets.size() == names.size(), "benchmark packet count changed");
           const auto next = groupIndex + readGroups;

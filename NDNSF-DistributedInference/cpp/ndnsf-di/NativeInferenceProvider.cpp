@@ -1873,6 +1873,19 @@ struct NativeServiceRegistration::State
   std::weak_ptr<Target> target;
   std::mutex withdrawalMutex;
   std::shared_ptr<NativeLocalWithdrawalState> withdrawal;
+
+  bool
+  drainUntil(HandoffClock::time_point deadline) const
+  {
+    const auto remaining = [deadline] {
+      const auto now = HandoffClock::now();
+      return now >= deadline ? std::chrono::milliseconds::zero()
+        : std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    };
+    return (!targetedHandlerDrain || targetedHandlerDrain(remaining())) &&
+           (!collaborationHandlerDrain || collaborationHandlerDrain(remaining())) &&
+           (!handoffRegistry || handoffRegistry->drain(remaining()));
+  }
 };
 
 namespace {
@@ -3326,17 +3339,7 @@ NativeServiceRegistration::withdrawPrepared(
             std::unique_lock<std::mutex> guard(operation->mutex);
             operation->changed.wait_for(guard, std::chrono::milliseconds(10));
           }
-          const auto remaining = [&] {
-            const auto now = HandoffClock::now();
-            return now >= operation->options.drainDeadline
-              ? std::chrono::milliseconds::zero()
-              : std::chrono::duration_cast<std::chrono::milliseconds>(
-                  operation->options.drainDeadline - now);
-          };
-          if ((state->handoffRegistry &&
-               !state->handoffRegistry->drain(remaining())) ||
-              (state->targetedHandlerDrain &&
-               !state->targetedHandlerDrain(remaining()))) {
+          if (!state->drainUntil(operation->options.drainDeadline)) {
             drainFailed();
             return;
           }
@@ -3411,6 +3414,11 @@ NativeServiceRegistration::withdrawPrepared(
             state->draining->store(true, std::memory_order_relaxed);
             if (state->handoffRegistry)
               state->handoffRegistry->requestStop();
+            if (!state->drainUntil(operation->options.drainDeadline)) {
+              result.reason = "DRAIN_TIMEOUT";
+              operation->finish(NativeWithdrawalStatusV1::Failed, std::move(result), true);
+              return;
+            }
             state->core->close();
             result.closed = true;
             result.reason = "EMPTY";
@@ -3618,24 +3626,7 @@ NativeServiceRegistration::withdrawPrepared(
             return;
           }
           state->draining->store(true, std::memory_order_relaxed);
-          const auto now = HandoffClock::now();
-          const auto drainRemaining = now >= operation->options.drainDeadline
-            ? std::chrono::milliseconds::zero()
-            : std::chrono::duration_cast<std::chrono::milliseconds>(
-                operation->options.drainDeadline - now);
-          if (!state->handoffRegistry->drain(drainRemaining)) {
-            result.reason = "DRAIN_TIMEOUT";
-            operation->finish(NativeWithdrawalStatusV1::Failed,
-                              std::move(result), true);
-            return;
-          }
-          const auto beforeReplyDrain = HandoffClock::now();
-          const auto replyDrainRemaining = beforeReplyDrain >= operation->options.drainDeadline
-            ? std::chrono::milliseconds::zero()
-            : std::chrono::duration_cast<std::chrono::milliseconds>(
-                operation->options.drainDeadline - beforeReplyDrain);
-          if (state->targetedHandlerDrain &&
-              !state->targetedHandlerDrain(replyDrainRemaining)) {
+          if (!state->drainUntil(operation->options.drainDeadline)) {
             result.reason = "DRAIN_TIMEOUT";
             operation->finish(NativeWithdrawalStatusV1::Failed,
                               std::move(result), true);
@@ -3715,29 +3706,7 @@ NativeServiceRegistration::drain(std::chrono::milliseconds timeout)
   if (withdrawal && withdrawal->worker &&
       !withdrawal->worker->drain(timeout))
     return false;
-  const auto nowAfterWithdrawal = HandoffClock::now();
-  const auto targetedRemaining = nowAfterWithdrawal >= deadline
-    ? std::chrono::milliseconds::zero()
-    : std::chrono::duration_cast<std::chrono::milliseconds>(
-        deadline - nowAfterWithdrawal);
-  if (m_state->targetedHandlerDrain &&
-      !m_state->targetedHandlerDrain(targetedRemaining))
-    return false;
-  const auto nowAfterTargeted = HandoffClock::now();
-  const auto collaborationRemaining = nowAfterTargeted >= deadline
-    ? std::chrono::milliseconds::zero()
-    : std::chrono::duration_cast<std::chrono::milliseconds>(deadline - nowAfterTargeted);
-  if (m_state->collaborationHandlerDrain &&
-      !m_state->collaborationHandlerDrain(collaborationRemaining)) {
-    return false;
-  }
-  if (!m_state->handoffRegistry)
-    return true;
-  const auto now = HandoffClock::now();
-  const auto remaining = now >= deadline
-    ? std::chrono::milliseconds::zero()
-    : std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-  return m_state->handoffRegistry->drain(remaining);
+  return m_state->drainUntil(deadline);
 }
 
 bool
@@ -4164,9 +4133,8 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
   state->providerBootId = host->providerBootId;
   state->ownerContextResolver = service.handoffOwnerContextResolver;
   state->producer = m_provider;
-  if (core)
-    state->targetedHandlerDrain = core->makeTargetedHandlerDrainWaiter();
-    state->collaborationHandlerDrain = core->makeCollaborationHandlerDrainWaiter();
+  state->targetedHandlerDrain = servedTarget->targetedHandlerDrain;
+  state->collaborationHandlerDrain = servedTarget->collaborationHandlerDrain;
   state->core = std::move(core);
   state->runtime = std::move(servedRuntime);
   state->draining = std::move(draining);

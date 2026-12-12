@@ -299,6 +299,9 @@ BOOST_AUTO_TEST_CASE(RangeOnlyInitializerLoadsPublishesAndReopensWithoutFallback
   });
   BOOST_CHECK_EQUAL(calls, 1U);
   BOOST_CHECK(!loaded.initializerBytes);
+  BOOST_REQUIRE(loaded.initializerRangeSource);
+  BOOST_CHECK(loaded.initializerRangeSource->read(0, bytes.size()) == bytes);
+  BOOST_CHECK_THROW(loaded.initializerRangeSource->read(bytes.size() - 1, 2), std::out_of_range);
   BOOST_CHECK_EQUAL(nativeCanonicalInitializerDigest(loaded, control),
                     input.model.canonicalInitializerObjectDigest);
   BOOST_CHECK(fixture.repo->getRange(receipt.initializerDataName, {bytes.size() - 3, 3}) ==

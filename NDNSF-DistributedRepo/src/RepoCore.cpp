@@ -67,6 +67,27 @@ decodeOwnedPacketWire(std::vector<uint8_t>& wire)
   return ndn::Data(block);
 }
 
+ndn::Data
+readPacketWire(const RepoStoreBackend& store, const RepoObjectManifest& manifest,
+               size_t index, const ndn::Name& name, std::vector<uint8_t>* originalWire)
+{
+  const bool single = manifest.objectType == "ndn-data-wire";
+  const auto length = single ? manifest.size :
+    manifest.packetOffsets[index + 1] - manifest.packetOffsets[index];
+  auto wire = single ? store.get(manifest.objectName).payload :
+    store.getRange(manifest.objectName, {manifest.packetOffsets[index], length});
+  if (wire.size() != length)
+    throw std::runtime_error("repo-original-packet-length-mismatch");
+  auto data = originalWire ? ndn::Data(ndn::Block(ndn::span<const uint8_t>(wire))) :
+    decodeOwnedPacketWire(wire);
+  if (data.wireEncode().size() != length)
+    throw std::runtime_error("repo-original-packet-length-mismatch");
+  if (data.getName() != name)
+    throw std::runtime_error("repo-original-packet-name-mismatch");
+  if (originalWire) *originalWire = std::move(wire);
+  return data;
+}
+
 void
 validatePacketIndex(const RepoObjectManifest& manifest,
   const std::function<void(size_t, const ndn::name::Component&, const std::string&)>& onName = {})
@@ -465,7 +486,27 @@ RepoCore::resolveObjectKey(const std::string& objectName) const
 RepoObjectManifest
 RepoCore::getManifest(const std::string& objectName) const
 {
-  return parseManifestJson(toString(handleManifest(toBytes(objectName))));
+  return getManifest(objectName, {});
+}
+
+RepoObjectManifest
+RepoCore::getManifest(const std::string& objectName,
+  const std::function<bool(const RepoObjectManifest&)>& acceptObject) const
+{
+  const auto key = resolveObjectKey(objectName);
+  if (!m_store->supportsManifestLookup() || m_store->has(key)) {
+    auto stored = m_store->getManifest(key);
+    if (!acceptObject || acceptObject(stored))
+      return stored;
+    if (stored.objectType != "ndn-data-wire")
+      throw std::out_of_range("repo-artifact-not-accepted: no durable local commit receipt");
+    // An unclaimed standalone copy must not hide an admitted packet set.
+  }
+  // Authorize the physical holder before projecting a segment as a wire object.
+  auto record = findPacketRecord(ndn::Name(key), acceptObject);
+  if (!record)
+    throw std::out_of_range("repo-original-packet-not-found");
+  return describeDataPacket(key, std::move(record->first), record->second, acceptObject);
 }
 
 RepoObjectMetadataProbe
@@ -1260,19 +1301,9 @@ RepoCore::readExactDataPacket(const ndn::Name& name,
   std::vector<uint8_t>* originalWire) const
 {
   const auto readPacket = [&](const RepoObjectManifest& manifest, size_t index) {
-    auto wire = manifest.objectType == "ndn-data-wire"
-      ? m_store->get(manifest.objectName).payload
-      : m_store->getRange(manifest.objectName,
-          {manifest.packetOffsets[index],
-           manifest.packetOffsets[index + 1] - manifest.packetOffsets[index]});
-    auto data = originalWire
-      ? ndn::Data(ndn::Block(ndn::span<const uint8_t>(wire.data(), wire.size())))
-      : decodeOwnedPacketWire(wire);
-    if (data.getName() != name)
-      throw std::runtime_error("repo-original-packet-name-mismatch");
+    auto data = readPacketWire(*m_store, manifest, index, name, originalWire);
     if (acceptObject && !acceptObject(manifest))
       throw std::runtime_error("repo-original-packet-admission-changed");
-    if (originalWire) *originalWire = std::move(wire);
     return data;
   };
   if (acceptObject) {
@@ -1376,13 +1407,7 @@ RepoCore::getDataPacketObject(
         }
         admitted = true;
       }
-      auto wire = packetSet ? m_store->getRange(manifest.objectName,
-          {manifest.packetOffsets[index], manifest.packetOffsets[index + 1] - manifest.packetOffsets[index]})
-        : m_store->get(manifest.objectName).payload;
-      const ndn::Data data(ndn::Block(ndn::span<const uint8_t>(wire.data(), wire.size())));
-      if (data.getName() != name) {
-        throw std::runtime_error("repo-original-packet-name-mismatch");
-      }
+      const auto data = readPacketWire(*m_store, manifest, index, name, nullptr);
       if (acceptObject && !acceptObject(manifest))
         break;
       if (interest.matchesData(data)) {
@@ -1664,10 +1689,17 @@ RepoCore::getDataPacketReceipt(const std::string& dataName,
 bool
 RepoCore::hasDataPacket(const std::string& dataName) const
 {
+  return hasDataPacket(dataName, {});
+}
+
+bool
+RepoCore::hasDataPacket(const std::string& dataName,
+  const std::function<bool(const RepoObjectManifest&)>& acceptObject) const
+{
   ndn::Name name;
   try { name = ndn::Name(dataName); }
   catch (const std::exception&) { return false; }
-  return findPacketRecord(name).has_value();
+  return findPacketRecord(name, acceptObject).has_value();
 }
 
 std::optional<std::pair<RepoObjectManifest, size_t>>
@@ -1889,14 +1921,16 @@ RepoCore::getPacketIndexProof(const RepoObjectManifest& manifest,
 }
 
 RepoObjectManifest
-RepoCore::describeDataPacket(const std::string& name) const
+RepoCore::describeDataPacket(const std::string& name, RepoObjectManifest result,
+  size_t index, const std::function<bool(const RepoObjectManifest&)>& acceptObject) const
 {
-  const auto record = findPacketRecord(ndn::Name(name));
-  if (!record) throw std::runtime_error("repo-original-packet-not-found");
-  if (record->first.objectType == "ndn-data-wire") return record->first;
-  const auto wire = getDataPacket(name);
-  auto result = record->first;
-  result.objectName = ndn::Name(name).toUri(ndn::name::UriFormat::CANONICAL);
+  if (result.objectType == "ndn-data-wire") return result;
+  const ndn::Name packetName(name);
+  std::vector<uint8_t> wire;
+  readPacketWire(*m_store, result, index, packetName, &wire);
+  if (acceptObject && !acceptObject(result))
+    throw std::runtime_error("repo-original-packet-admission-changed");
+  result.objectName = packetName.toUri(ndn::name::UriFormat::CANONICAL);
   result.objectType = "ndn-data-wire";
   result.sha256 = sha256Hex(wire);
   result.size = wire.size();
@@ -2407,12 +2441,7 @@ RepoCore::handleFetchRange(const std::vector<uint8_t>& request) const
 std::vector<uint8_t>
 RepoCore::handleManifest(const std::vector<uint8_t>& request) const
 {
-  const auto objectName = resolveObjectKey(toString(request));
-  if (!m_store->supportsManifestLookup()) return toBytes(m_store->getManifest(objectName).toJson());
-  if (m_store->has(objectName) && m_store->getManifest(objectName).objectType == "original-packet-set")
-    return toBytes(m_store->getManifest(objectName).toJson());
-  if (hasDataPacket(objectName)) return toBytes(describeDataPacket(objectName).toJson());
-  return toBytes(m_store->getManifest(objectName).toJson());
+  return toBytes(getManifest(toString(request)).toJson());
 }
 
 std::vector<uint8_t>
@@ -2478,7 +2507,7 @@ RepoCore::catalogDelta(uint64_t sinceEpoch) const
   std::lock_guard<std::mutex> lock(m_mutex);
   const auto historyFloor = m_catalogChanges.empty() ? m_catalogEpoch :
     m_catalogChanges.front().entry.catalogEpoch - 1;
-  if (sinceEpoch < historyFloor)
+  if (sinceEpoch < historyFloor || sinceEpoch > m_catalogEpoch)
     throw std::runtime_error("repo-catalog-delta-history-unavailable");
   RepoCatalogDelta delta;
   delta.repoNode = m_capability.repoNode;
@@ -2497,10 +2526,14 @@ RepoCore::catalogDelta(uint64_t sinceEpoch) const
 RepoCatalogEntry
 RepoCore::catalogLookup(const std::string& objectName) const
 {
-  const auto key = resolveObjectKey(objectName);
-  const auto manifest = m_store->has(key) ? m_store->getManifest(key)
-    : hasDataPacket(objectName) ? describeDataPacket(objectName)
-    : m_store->getManifest(resolveObjectKey(objectName));
+  return catalogLookup(objectName, {});
+}
+
+RepoCatalogEntry
+RepoCore::catalogLookup(const std::string& objectName,
+  const std::function<bool(const RepoObjectManifest&)>& acceptObject) const
+{
+  const auto manifest = getManifest(objectName, acceptObject);
   std::lock_guard<std::mutex> lock(m_mutex);
   return makeCatalogEntry(manifest, "AVAILABLE", m_catalogEpoch);
 }
@@ -2520,8 +2553,7 @@ RepoCore::handleCatalogSnapshot() const
 std::vector<uint8_t>
 RepoCore::handleCatalogDelta(const std::vector<uint8_t>& request) const
 {
-  const auto text = toString(request);
-  const auto sinceEpoch = text.empty() ? 0 : static_cast<uint64_t>(std::stoull(text));
+  const auto sinceEpoch = decodeCatalogDeltaRequest(request);
   return toBytes(catalogDelta(sinceEpoch).toJson());
 }
 
@@ -2621,7 +2653,9 @@ RepoCore::makeCatalogEntry(const RepoObjectManifest& manifest,
   entry.repoMode = m_capability.repoMode;
   entry.state = std::move(state);
   entry.catalogEpoch = epoch;
-  if (entry.manifest.replicaNodes.empty() && !m_capability.repoNode.empty()) {
+  // Owner accounting compares the original manifest, including replicaNodes.
+  if (manifest.objectType != "original-packet-set" && entry.manifest.replicaNodes.empty() &&
+      !m_capability.repoNode.empty()) {
     entry.manifest.replicaNodes.push_back(m_capability.repoNode);
   }
   return entry;

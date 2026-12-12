@@ -112,7 +112,8 @@ commitPacketGroup(ndn_service_framework::ServiceUser& writer,
   reference.validateExactPacketSet();
   const auto timeout = budget();
   require(timeout > 1, "MODEL_REPO_STORE_DEADLINE");
-  repo::RepoUserStorageGrantRequest request;
+  repo::RepoWriteAuthorization request;
+  request.target = {target.repoNode, target.providerIdentity, target.servicePrefix};
   request.grantId = "model-" + digest + "-" + std::to_string(ndn::random::generateWord64());
   request.writerIdentity = writer.getName().toUri(ndn::name::UriFormat::ALTERNATE);
   request.objectName = reference.objectName;
@@ -120,14 +121,10 @@ commitPacketGroup(ndn_service_framework::ServiceUser& writer,
     std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()) +
     static_cast<std::uint64_t>(timeout);
   const auto grantStarted = std::chrono::steady_clock::now();
-  const auto encoded = request.toJson();
-  const auto replyWire = repo::RepoClientCompat::requestTargeted(writer,
-    ndn::Name(target.providerIdentity), repo::makeRepoServiceName(
-      ndn::Name(target.servicePrefix), "USER_STORAGE_GRANT"),
-    std::vector<std::uint8_t>(encoded.begin(), encoded.end()), timeout);
-  const auto reply = repo::RepoUserStorageGrantReply::fromJson(
-    std::string(replyWire.begin(), replyWire.end()));
-  reply.validateExpected(target, request.writerIdentity, request);
+  repo::RepoOperationOptions grantOptions;
+  grantOptions.deadline = grantStarted + std::chrono::milliseconds(timeout);
+  grantOptions.requireCurrent = current;
+  const auto grant = facade->authorizeWrite(request, grantOptions);
   try {
     if (ndn_service_framework::controlTimingEnvEnabled()) {
       const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -165,10 +162,10 @@ commitPacketGroup(ndn_service_framework::ServiceUser& writer,
       publication.packetSetManifest =
         std::make_shared<const repo::RepoObjectManifest>(*reference.packetSetMetadata);
     publication.producerIdentity = writer.getName().toUri();
-    publication.target = {target.repoNode, target.providerIdentity, target.servicePrefix};
-    publication.ownerIdentity = reply.grant.ownerIdentity;
-    publication.grantId = reply.grant.grantId;
-    publication.ownerEpoch = reply.grant.ownerEpoch;
+    publication.target = request.target;
+    publication.ownerIdentity = grant.ownerIdentity;
+    publication.grantId = grant.grantId;
+    publication.ownerEpoch = grant.ownerEpoch;
     publication.generation = 1;
     publication.idempotencyKey = request.grantId;
     publication.verifyWire = std::make_shared<const std::function<bool(const std::vector<std::uint8_t>&)>>(
@@ -247,13 +244,11 @@ nativeStoredModelRepositoryIo(std::shared_ptr<ndn_service_framework::ServiceUser
       // this same Face to run. Worker-side checks alone would miss that deadlock.
       require(!user->isOnIoThread(), "MODEL_REPO_STORE_ON_FACE_THREAD");
     };
+    // Share a single bounded commit queue for this publication scope.
+    io.commitPipeline = std::make_shared<ndnsf_distributed_repo::RepoCommitPipeline>(
+      io.requireCurrent, io.publicationGroupWireBytes != 0
+        ? io.publicationGroupWireBytes : NATIVE_STORED_MODEL_UPLOAD_WIRE);
   }
-  // One scheduler for the whole publication scope: its three-commit cap and its drain
-  // belong to the scope, not to each commitPackets call. Created here, on the thread that
-  // will submit, because the pipeline rejects a different owner thread.
-  io.commitPipeline = std::make_shared<ndnsf_distributed_repo::RepoCommitPipeline>(
-    io.requireCurrent, io.publicationGroupWireBytes != 0
-      ? io.publicationGroupWireBytes : NATIVE_STORED_MODEL_UPLOAD_WIRE);
   using WireVerifier = std::function<bool(const std::vector<uint8_t>&)>;
   const auto fetch = [user, target, budget, current, acquireOperationLifetime] (
     const std::vector<ndn::Name>& names, std::uint64_t maxWireBytes, WireVerifier verifyWire) {
@@ -262,7 +257,7 @@ nativeStoredModelRepositoryIo(std::shared_ptr<ndn_service_framework::ServiceUser
     auto config = repo::PersistentRepoClientConfig{};
     config.servicePrefix = ndn::Name(target.servicePrefix);
     config.providerScope = {ndn::Name(target.providerIdentity)};
-    config.ackCollectionTimeMs = 2000;
+    config.dataOnly = true;
     auto client = repo::RepoClient::makePersistent(user, std::move(config));
     repo::RepoDataFetch request;
     if (acquireOperationLifetime)
@@ -395,7 +390,6 @@ nativeStoredModelRepositoryIo(std::shared_ptr<ndn_service_framework::ServiceUser
       commitConfig.servicePrefix = ndn::Name(target.servicePrefix);
       commitConfig.providerScope = {ndn::Name(target.providerIdentity)};
       commitConfig.dataOnly = true;
-      commitConfig.ackCollectionTimeMs = 2000;
       auto commitFacade = std::make_shared<repo::RepoClient>(
         repo::RepoClient::makePersistent(user, std::move(commitConfig)));
       const auto verifyOriginal = [verify, verifyProof, producer, repoName = ndn::Name(target.repoNode)](
@@ -487,7 +481,6 @@ nativeStorePreparedModelPublication(ndn_service_framework::ServiceUser& writer,
   publicationConfig.servicePrefix = ndn::Name(repository.servicePrefix);
   publicationConfig.providerScope = {ndn::Name(repository.providerIdentity)};
   publicationConfig.dataOnly = true;
-  publicationConfig.ackCollectionTimeMs = 2000;
   auto publicationClient = std::make_shared<repo::RepoClient>(repo::RepoClient::makePersistent(
     std::shared_ptr<ndn_service_framework::ServiceUser>(&writer,
       [] (ndn_service_framework::ServiceUser*) {}),

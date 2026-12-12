@@ -46,6 +46,8 @@ public:
   bool has(const std::string& objectName) const;
 
   RepoObjectManifest getManifest(const std::string& objectName) const;
+  RepoObjectManifest getManifest(const std::string& objectName,
+    const std::function<bool(const RepoObjectManifest&)>& acceptObject) const;
 
   RepoObjectMetadataProbe probeObjectMetadata(
     const std::string& objectName) const;
@@ -137,6 +139,8 @@ public:
                                         const std::string& wireSha256) const;
 
   bool hasDataPacket(const std::string& dataName) const;
+  bool hasDataPacket(const std::string& dataName,
+    const std::function<bool(const RepoObjectManifest&)>& acceptObject) const;
 
   bool supportsConcurrentCommittedReads() const noexcept
   {
@@ -198,6 +202,8 @@ public:
   RepoCatalogDelta catalogDelta(uint64_t sinceEpoch) const;
 
   RepoCatalogEntry catalogLookup(const std::string& objectName) const;
+  RepoCatalogEntry catalogLookup(const std::string& objectName,
+    const std::function<bool(const RepoObjectManifest&)>& acceptObject) const;
 
   std::vector<uint8_t> handleCatalogStatus() const;
 
@@ -222,7 +228,8 @@ public:
 private:
   friend struct RepoCorePacketIndexTestAccess;
   struct PacketIndexProof;
-  RepoObjectManifest describeDataPacket(const std::string& name) const;
+  RepoObjectManifest describeDataPacket(const std::string& name, RepoObjectManifest holder,
+    size_t index, const std::function<bool(const RepoObjectManifest&)>& acceptObject) const;
   void validateReadPacketIndex(const RepoObjectManifest& manifest) const;
   void warmCommittedPacketSet(const RepoObjectManifest& manifest,
                               const std::function<void()>& requireCurrent) const noexcept;

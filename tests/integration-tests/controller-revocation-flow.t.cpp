@@ -687,6 +687,50 @@ struct TerminalLedger
 BOOST_AUTO_TEST_SUITE(ControllerRevocationFlow,
   *boost::unit_test::fixture<ndn_service_framework::test::ControllerSealFixture>())
 
+BOOST_AUTO_TEST_CASE(PermissionLogOmitsTokenWithoutChangingWire)
+{
+  PermissionEntry entry;
+  entry.setProviderName("/example/provider");
+  entry.setServiceName("/example/service");
+  entry.setToken("private-permission-test-token");
+  PermissionEntry decoded;
+  BOOST_REQUIRE(decoded.WireDecode(entry.WireEncode()));
+  BOOST_CHECK_EQUAL(decoded.getToken(), entry.getToken());
+  BOOST_CHECK_EQUAL(decoded.toString().find(entry.getToken()), std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(ResponseQueueSaturationPreservesTerminalDelivery)
+{
+  struct User : ServiceUser
+  {
+    using ServiceUser::ServiceUser;
+    using ServiceUser::dispatchResponseHandler;
+    using ServiceUser::m_handlerPool;
+  };
+  ndn::KeyChain keys("pib-memory:queue", "tpm-memory:queue");
+  ndn::DummyClientFace face(keys);
+  const auto cert = [&] (const char* name) {
+    return keys.createIdentity(ndn::Name(name), ndn::RsaKeyParams(2048))
+      .getDefaultKey().getDefaultCertificate();
+  };
+  const auto userCert = cert("/queue/user");
+  const auto controller = cert("/queue/controller");
+  ndn_service_framework::test::IsolatedTestTrust trust{userCert, controller};
+  User user(ServiceUser::LocalMockTag{}, face, ndn::Name("/queue"), userCert, userCert,
+            controller, trust.schemaPath());
+  user.setHandlerThreads(1);
+  size_t reserved = 0;
+  while (user.m_handlerPool.reserveContinuation())
+    ++reserved;
+  size_t delivered = 0;
+  user.dispatchResponseHandler([&] (const ResponseMessage&) { ++delivered; },
+                               ndn::Name("/queue/request"), ResponseMessage{});
+  for (size_t i = 0; i < reserved; ++i)
+    user.m_handlerPool.releaseContinuation();
+  BOOST_CHECK_GT(reserved, 0U);
+  BOOST_CHECK_EQUAL(delivered, 1U);
+}
+
 // Selected explicitly by the bounded mount-namespace fixture, never on a shared /tmp.
 BOOST_AUTO_TEST_CASE(DefaultControllersWithoutOverrideRemainIndependent,
                      *boost::unit_test::disabled())

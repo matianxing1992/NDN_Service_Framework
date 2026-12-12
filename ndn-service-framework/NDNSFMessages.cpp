@@ -2645,7 +2645,7 @@ size_t PermissionEntry::getVersion() const {
 std::string PermissionEntry::toString() const {
     return "PermissionEntry{providerName=" + providerName_ +
            ", serviceName=" + serviceName_ +
-           ", token=" + token_ +
+           ", tokenPresent=" + std::to_string(!token_.empty()) +
            ", ttl=" + std::to_string(ttl_) +
            ", version=" + std::to_string(version_) + "}";
 }
