@@ -10944,8 +10944,6 @@ namespace ndn_service_framework
         if (!scopedState.keys.isValid(nowMs) ||
             scopedState.binding.serviceName != serviceName ||
             scopedState.binding.requestId != requestId) {
-            auto keys = generateRequestKeyBundle(nowMs, nowMs + lifetimeMs);
-
             const auto userAdvertisement =
                 makeEncryptionCertificateAdvertisement(identityCert);
             RequestSecurityBinding binding;
@@ -10972,6 +10970,7 @@ namespace ndn_service_framework
 
             bool establishingSession = false;
             RequestSessionMaterial sessionMaterial;
+            RequestKeyBundle keys;
             if (requestSessionKeysEnabled()) {
                 // The session outlives one invocation: it is bounded by the configured maximum lifetime, not by
                 // the per-request key lifetime.
@@ -10980,6 +10979,9 @@ namespace ndn_service_framework
                     REQUEST_SESSION_MAX_LIFETIME_MS, sessionMaterial);
                 keys = deriveRequestKeyBundle(sessionMaterial.secret, sessionMaterial.sessionId,
                                               binding, nowMs, sessionMaterial.expiresAtMs);
+            }
+            else {
+                keys = generateRequestKeyBundle(nowMs, nowMs + lifetimeMs);
             }
 
             const auto& plaintext = pendingCall.requestScopedPlaintext;

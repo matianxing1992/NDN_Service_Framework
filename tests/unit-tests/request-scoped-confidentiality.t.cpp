@@ -64,6 +64,17 @@ sha256Hex(const ndn::Block& block)
 
 BOOST_AUTO_TEST_SUITE(RequestScopedConfidentiality)
 
+BOOST_AUTO_TEST_CASE(SelectionHexRequiresTwoDigitsPerByte)
+{
+  const auto bytes = selectionGatedUnhex("000fA5ff");
+  BOOST_CHECK_EQUAL(selectionGatedHex(bytes), "000fa5ff");
+  BOOST_CHECK(selectionGatedUnhex("abc").empty());
+  BOOST_CHECK(selectionGatedUnhex("00g0").empty());
+  BOOST_CHECK(selectionGatedUnhex("+1").empty());
+  BOOST_CHECK(selectionGatedUnhex(" 1").empty());
+  BOOST_CHECK(selectionGatedUnhex(std::string("a\0", 2)).empty());
+}
+
 BOOST_AUTO_TEST_CASE(ResponseFetchRenewalKeepsSlowProgressAlive)
 {
   constexpr std::int64_t window = 10000;
