@@ -3714,6 +3714,33 @@ hybridCatalogFixture(const std::string& protectionEpoch = "fixture",
 
 } // namespace
 
+BOOST_AUTO_TEST_CASE(ExpandedRankBudgetChargesOnlyItsOwnPackedWeights)
+{
+  auto [configuration, source] = hybridCatalogFixture();
+  NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(30),
+    [] {}, 8U << 20, 8U << 20};
+  // The first stage owns layer 0 of four-layer-decode.onnx. Both ranks
+  // need the embedding and rotary tables. Each takes half of the seven
+  // packed projections and their scales, including O and down.
+  constexpr std::uint64_t normsAndAxes = 2 * (256 + 4) + 4 * 8;
+  constexpr std::uint64_t rankBytes = 16384 + 2 * 1024 + normsAndAxes + 23040 / 2;
+  auto loadWithBudget = [&] (std::uint64_t bytes) {
+    auto& split = configuration["splitter"];
+    split["weight_bytes_by_role"]["first"] = bytes;
+    split["resources_by_role"]["first"]["weight_bytes"] = bytes;
+    return NativeRequestCatalog::load(nativeCanonicalJson(configuration), source, control);
+  };
+  const auto loaded = loadWithBudget(rankBytes);
+  BOOST_REQUIRE(loaded.planningCache);
+  BOOST_REQUIRE_EQUAL(loaded.planningCache->candidates.size(), 1U);
+  BOOST_CHECK_EQUAL(loaded.planningCache->candidates.front().roles.size(), 3U);
+  BOOST_CHECK_EXCEPTION(loadWithBudget(rankBytes - 1), std::invalid_argument,
+    [] (const std::invalid_argument& error) {
+      return std::string(error.what()) ==
+             "native role weight budget is below its consumed initializers";
+    });
+}
+
 BOOST_AUTO_TEST_CASE(HybridCatalogBindsRealSourceStateBeforePreparingRoles)
 {
   const auto fixture = hybridCatalogFixture();

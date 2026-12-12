@@ -152,6 +152,21 @@ assembledArtifactCoordinate(const NativeSplitCandidate& candidate,
   return coordinate.toUri(ndn::name::UriFormat::ALTERNATE);
 }
 
+qwen::QwenTpRankRange
+qwenRankRangeFromShard(const std::string& wire, const qwen::QwenTpShape& shape)
+{
+  const auto shard = parseNativeTensorShardV1(wire);
+  const auto& axes = shard.at("axes");
+  if (axes.size() != 2 || axes[0].at("axis") != "ffn-channel" ||
+      axes[1].at("axis") != "kv-group" || axes[0].at("extent") != shape.ffn ||
+      axes[1].at("extent") != shape.kvHeads)
+    throw std::invalid_argument("Qwen tensor shard axes differ from its graph");
+  return {axes[1].at("begin").get<std::uint64_t>(),
+          axes[1].at("end").get<std::uint64_t>(),
+          axes[0].at("begin").get<std::uint64_t>(),
+          axes[0].at("end").get<std::uint64_t>()};
+}
+
 std::string roleKind(std::string name)
 {
   std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
@@ -504,6 +519,16 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
       return item.second.size() > 1;
     });
   std::optional<qwen::QwenTpShape> qwenShape;
+  const auto qwenTpShape = [&]() -> const qwen::QwenTpShape& {
+    if (!qwenShape) {
+      const auto totalLayers = std::count_if(m_model.graph.topologicalOrder.begin(),
+        m_model.graph.topologicalOrder.end(),
+        [&](const auto& node) { return std::regex_match(node, layerPattern); });
+      qwenShape = qwen::deriveQwenTpShapeFromGraphMetadata(m_sourceGraph.graphMetadataJson,
+        static_cast<std::uint64_t>(totalLayers), m_sourceGraph.initializerConsumers);
+    }
+    return *qwenShape;
+  };
   std::vector<NativeSelectionRoleV3> result;
   for (const auto& name : candidate.executionPlan.roles) {
     control.requireActive();
@@ -778,6 +803,43 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
     }
     else if (degree == 1 && !(name == candidate.resultEgressRole &&
                         candidate.mergeKind == "NATIVE_POSTPROCESS")) {
+      std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> slices;
+      if (shardDegree > 1 && model.descriptor.adapterId == "qwen") {
+        // One Provider hosts this preexpanded rank, so its placement degree is one.
+        // Assembly still narrows every packed projection to the sealed shard, so
+        // charging the full model weight would reject an otherwise feasible rank.
+        const auto& shape = qwenTpShape();
+        const auto range = tensorIdentity->second.tensorShardV1.empty()
+          ? qwen::resolveQwenTpRankRanges(shape,
+              std::vector<std::uint64_t>(shardDegree, 1)).at(shardRank)
+          : qwenRankRangeFromShard(tensorIdentity->second.tensorShardV1, shape);
+        if (!indexedLayers.second && layers.empty())
+          throw std::invalid_argument("Qwen tensor rank has no sealed layer interval");
+        const auto layerBegin = indexedLayers.second ? indexedLayers.first : *layers.begin();
+        const auto layerEnd = indexedLayers.second ? indexedLayers.second : *layers.rbegin() + 1;
+        const auto fullK = qwen::usesQwenFullKProjection(candidate.executionPlan.steps, name);
+        const auto localOutput = fullK &&
+          qwen::usesQwenLocalProjectionOutput(candidate.executionPlan.steps, name);
+        const auto kvWidth = range.kvEnd - range.kvBegin;
+        const auto ffnWidth = range.ffnEnd - range.ffnBegin;
+        for (const auto& layer : qwen::planQwenTensorSlices(shape, range, layerBegin, layerEnd)) {
+          for (const auto& slice : layer.initializers) {
+            // A full-K local-output projection is replicated over its output
+            // width. A full-K reduction keeps only the output channels of its KV
+            // groups, so its output width rather than its input axis is sliced.
+            const bool inputAxis = slice.axis == qwen::QwenSliceAxis::InputChannels;
+            if (localOutput && inputAxis) continue;
+            const bool byKvGroup = (fullK && inputAxis) ||
+              slice.name.find(".attn.") != std::string::npos;
+            const auto extent = byKvGroup ? shape.kvHeads : shape.ffn;
+            const auto width = byKvGroup ? kvWidth : ffnWidth;
+            for (const auto suffix : {"_Q4", "_scales"}) {
+              if (!slices.emplace(slice.name + suffix, std::make_pair(extent, width)).second)
+                throw std::invalid_argument("Qwen tensor rank recipe repeats an initializer");
+            }
+          }
+        }
+      }
       std::uint64_t consumedBytes = 0;
       for (const auto& initializer : initializers) {
         const auto& initializerConsumers = m_sourceGraph.initializerConsumers;
@@ -792,11 +854,18 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         const auto& bytes = metadata.at("tensors").at(initializer).at("sizeBytes");
         if (!bytes.is_number_unsigned())
           throw std::invalid_argument("native role initializer memory is unknown");
-        const auto count = bytes.get<std::uint64_t>();
+        auto count = bytes.get<std::uint64_t>();
+        if (const auto slice = slices.find(initializer); slice != slices.end()) {
+          const auto& [extent, width] = slice->second;
+          count = nativeFfnSliceBytes(count, extent, width);
+          slices.erase(slice);
+        }
         if (count > std::numeric_limits<std::uint64_t>::max() - consumedBytes)
           throw std::overflow_error("native role initializer memory exceeds uint64");
         consumedBytes += count;
       }
+      if (!slices.empty())
+        throw std::invalid_argument("Qwen tensor rank recipe omits a sliced initializer");
       if (!requirement.weightBytes || *requirement.weightBytes < consumedBytes)
         throw std::invalid_argument("native role weight budget is below its consumed initializers");
     }
@@ -882,14 +951,7 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         }
         std::optional<qwen::QwenTpRankRange> uniformSlice;
         if (role.adapterId == "qwen" && role.tensorParallelDegree > 1 && role.tensorShardV1.empty()) {
-          if (!qwenShape) {
-            const auto totalLayers = std::count_if(m_model.graph.topologicalOrder.begin(),
-              m_model.graph.topologicalOrder.end(),
-              [&](const auto& node) { return std::regex_match(node, layerPattern); });
-            qwenShape = qwen::deriveQwenTpShapeFromGraphMetadata(m_sourceGraph.graphMetadataJson,
-              static_cast<std::uint64_t>(totalLayers), m_sourceGraph.initializerConsumers);
-          }
-          const auto ranges = qwen::resolveQwenTpRankRanges(*qwenShape,
+          const auto ranges = qwen::resolveQwenTpRankRanges(qwenTpShape(),
             std::vector<std::uint64_t>(role.tensorParallelDegree, 1));
           uniformSlice = ranges.at(role.tensorParallelRank);
         }

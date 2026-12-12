@@ -1254,12 +1254,11 @@ validateNativeRoleDataflowContractV3(const NativeRoleDataflowContractV3& dataflo
         range.operationStride == 0 || range.operationStride > (1U << 20))
       throw std::invalid_argument("invalid compact generation endpoint range");
     for (const auto* endpoints : {&dataflow.mayPublish, &dataflow.mustFetch}) {
-      std::size_t logicalSlots = 0;
+      // Compact roles retain one base endpoint per port. Epochs are derived
+      // on demand. The transport separately bounds the logical operation count.
+      if (endpoints->size() > (1U << 20) / 128)
+        throw std::invalid_argument("generation endpoint template exceeds wire bounds");
       for (const auto& endpoint : *endpoints) {
-        const auto count = endpoint.sourceKind == "ROLE" ? range.epochCount : 1;
-        if (count > ((1U << 20) / 128) - logicalSlots)
-          throw std::invalid_argument("generation endpoint expansion exceeds wire bounds");
-        logicalSlots += count;
         if (endpoint.sourceKind == "ROLE" &&
             (endpoint.namingOperationStride != range.operationStride ||
              endpoint.round >= range.operationStride || range.epochCount - 1 >
@@ -2225,8 +2224,10 @@ NativeSelectionProjectionV3 decodeSelectionProjectionV3(
           throw std::invalid_argument("legacy Selection cannot carry automatic role fields");
     }
   }
-  const bool rangeInvocation = schema == "ndnsf-di-selection-invocation-v3" || encoding == "range";
-  const auto invocationVersion = automatic ? 4 : rangeInvocation ? 3 : 1;
+  const bool lazyRange = schema == "ndnsf-di-selection-invocation-v5";
+  const bool rangeInvocation = lazyRange || schema == "ndnsf-di-selection-invocation-v3" ||
+                               encoding == "range";
+  const auto invocationVersion = automatic ? 4 : lazyRange ? 5 : rangeInvocation ? 3 : 1;
   if (fixedAssignment) {
     if (automatic != !fixedAssignment->roleOwner()->automaticContractDigest.empty())
       throw std::invalid_argument("invocation version differs from its fixed automatic role");
@@ -2270,7 +2271,8 @@ NativeSelectionProjectionV3 decodeSelectionProjectionV3(
   }
   if (root.get<std::string>("schema", "") !=
         (automatic ? (fixedAssignment ? "ndnsf-di-selection-invocation-v4" : "ndnsf-di-selection-v4") :
-         fixedAssignment ? (rangeInvocation ? "ndnsf-di-selection-invocation-v3" :
+         fixedAssignment ? (lazyRange ? "ndnsf-di-selection-invocation-v5" :
+                            rangeInvocation ? "ndnsf-di-selection-invocation-v3" :
                                              "ndnsf-di-selection-invocation-v1") :
          explicitShard ? NATIVE_TENSOR_SHARD_SELECTION_SCHEMA : "ndnsf-di-selection-v3") ||
       root.get<int>("schema_version", 0) != (automatic ? 4 : fixedAssignment ? invocationVersion :
@@ -3774,10 +3776,11 @@ NativeJson expandInvocationBindings(const NativeJson& value,
   return expanded;
 }
 
-std::size_t
-rangeInvocationLogicalSize(const NativeJson& value)
+// V3/V4 admission charges the hypothetical V1 representation, including
+// every repeated binding and comma. The first occurrence is already in legacy.
+bool
+fitsExpandedRange(const NativeJson& value)
 {
-  constexpr std::size_t LIMIT = 4U << 20;
   auto legacy = value;
   if (automaticInvocationEncoding(value) == "range")
     legacy["binding_encoding"] = "explicit";
@@ -3785,41 +3788,26 @@ rangeInvocationLogicalSize(const NativeJson& value)
     legacy["schema"] = "ndnsf-di-selection-invocation-v1";
     legacy["schema_version"] = 1;
   }
-  const auto epochs = unsignedBinding(legacy.at("dataflow").at("endpoint_range"), "epoch_count");
-  legacy["dataflow"].erase("endpoint_range");
+  auto& flow = legacy.at("dataflow");
+  const auto epochs = unsignedBinding(flow.at("endpoint_range"), "epoch_count");
+  flow.erase("endpoint_range");
   auto size = nativeCanonicalJson(legacy).size();
-  if (size > LIMIT)
-    throw std::invalid_argument("expanded invocation exceeds wire bound");
+  if (size > MAX_INVOCATION_WIRE_BYTES || epochs < 2) return false;
   for (const auto* key : {"may_publish", "must_fetch"}) {
-    const auto& bindings = legacy.at("dataflow").at(key);
-    const auto baseBytes = nativeCanonicalJson(bindings).size();
-    std::size_t expandedBytes = 2;
-    std::size_t entries = 0;
-    const auto add = [&](std::size_t bytes, std::uint64_t count = 1) {
-      if (count && bytes > (LIMIT - expandedBytes) / count)
-        throw std::invalid_argument("expanded endpoint bindings exceed wire bound");
-      expandedBytes += bytes * count;
-    };
-    for (const auto& binding : bindings) {
+    std::size_t slots = 0;
+    for (auto& binding : flow.at(key)) {
       const auto count = binding.contains("tensor_digest") ? 1 : epochs;
-      add(nativeCanonicalJson(binding).size());
-      if (count > 1) {
-        auto later = binding;
-        later.erase("prefetch_bundle_bytes");
-        later.erase("prefetch_segment_bytes");
-        add(nativeCanonicalJson(later).size(), count - 1);
-      }
-      if (count > LIMIT - entries)
-        throw std::invalid_argument("expanded endpoint count exceeds wire bound");
-      entries += count;
+      if (count > (1U << 20) / 128 - slots) return false;
+      slots += count;
+      if (count == 1) continue;
+      binding.erase("prefetch_bundle_bytes");
+      binding.erase("prefetch_segment_bytes");
+      const auto bytes = nativeCanonicalJson(binding).size() + 1;
+      if (bytes > (MAX_INVOCATION_WIRE_BYTES - size) / (count - 1)) return false;
+      size += bytes * (count - 1);
     }
-    if (entries) add(entries - 1);
-    size -= baseBytes;
-    if (expandedBytes > LIMIT - size)
-      throw std::invalid_argument("expanded invocation exceeds wire bound");
-    size += expandedBytes;
   }
-  return size;
+  return true;
 }
 } // namespace
 
@@ -3874,10 +3862,13 @@ void validateNativeSelectionInvocationBindingShapeV1(const NativeJson& value)
     validateNativeSelectionInvocationBindingShapeV1(expandInvocationBindings(value, limit));
     return;
   }
-  const bool rangeInvocation = value.value("schema", std::string{}) ==
-    "ndnsf-di-selection-invocation-v3" || automaticEncoding == "range";
+  const auto schema = value.value("schema", std::string{});
+  const bool lazyRange = schema == "ndnsf-di-selection-invocation-v5";
+  const bool rangeInvocation = lazyRange || schema == "ndnsf-di-selection-invocation-v3" ||
+                               automaticEncoding == "range";
   if (rangeInvocation && automaticEncoding.empty() && (!value.contains("schema_version") ||
-      !value.at("schema_version").is_number_integer() || value.at("schema_version") != 3))
+      !value.at("schema_version").is_number_integer() ||
+      value.at("schema_version") != (lazyRange ? 5 : 3)))
     throw std::invalid_argument("invalid range invocation transport version");
   const auto& dependencies = value.at("dependencies");
   if (!dependencies.is_array()) throw std::invalid_argument("invocation dependencies must be an array");
@@ -3968,9 +3959,25 @@ void validateNativeSelectionInvocationBindingShapeV1(const NativeJson& value)
       "sampling_temperature", "sampling_top_k", "sampling_top_p", "sampling_repetition_penalty", "sampling_seed",
       "stop_strings", "generation_id", "committed_prefix_token_ids"});
   if (rangeInvocation) {
-    if (nativeCanonicalJson(value).size() > (4U << 20))
+    if (nativeCanonicalJson(value).size() > MAX_INVOCATION_WIRE_BYTES)
       throw std::invalid_argument("range invocation exceeds wire bound");
-    (void)rangeInvocationLogicalSize(value);
+    if (lazyRange) {
+      // V5 requires the fixed template and a group capability. Only the base
+      // ports are stored. Bound cumulative work before any fixed-source I/O,
+      // using the same operation limit as the signed capability decoder.
+      if (!isSha256Digest(value.value("fixed_role_ref", std::string{})) ||
+          value.value("group_capability_v1", std::string{}).empty())
+        throw std::invalid_argument("lazy range requires fixed group authority");
+      const auto epochs = unsignedBinding(flow.at("endpoint_range"), "epoch_count");
+      for (const auto* key : {"may_publish", "must_fetch"}) {
+        const auto slots = flow.at(key).size();
+        if (slots > (1U << 20) / 128 || slots > (1U << 20) / epochs)
+          throw std::invalid_argument("lazy range operation count exceeds bound");
+      }
+    }
+    else if (!fitsExpandedRange(value)) {
+      throw std::invalid_argument("expanded invocation exceeds wire bound");
+    }
   }
 }
 
@@ -4511,6 +4518,12 @@ makeSelectionInvocationValue(
     validateFixedRoleSource(*source);
     root["fixed_role_source"] = {{"data_name", source->dataName},
       {"plaintext_digest", source->plaintextDigest}, {"plaintext_size", source->plaintextSize}};
+  }
+  // Preserve the existing wire version wherever the legacy allocation fits.
+  if (projection.dataflow.endpointRange && !projection.automaticShapeSeed &&
+      !fitsExpandedRange(root)) {
+    root["schema"] = "ndnsf-di-selection-invocation-v5";
+    root["schema_version"] = 5;
   }
   // No role expansion or typed role parse on this path.
   decodeSelectionProjectionV3(root, legacyTreeFromValue(root),

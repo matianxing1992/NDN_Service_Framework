@@ -273,6 +273,9 @@ class NativePreparationBoundaryTest(unittest.TestCase):
     def test_source_cache_preparer_requires_matching_installed_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             prefix, receipt, _ = self.fixture_prefix(Path(tmp), prepare_source_cache=True)
+            (prefix / "bin/DistributedRepoServer").unlink()
+            with self.assertRaisesRegex(ValueError, "DEPLOYMENT_INSTALL"):
+                prepare.installed_inputs(prefix)
             self.assertEqual(prepare.installed_inputs(prefix, prepare_source_cache=True), receipt)
             (prefix / 'bin/di-prepare-model-cache').write_bytes(b'changed executable')
             with self.assertRaisesRegex(ValueError, 'INSTALLED_FILE_MISMATCH.*di-prepare-model-cache'):
@@ -354,7 +357,7 @@ def _decode_bundle(payload):
 
 class LocalProfileProjectionTest(unittest.TestCase):
     def fixture(self, root, *, platform=None, providers=None, turns=None,
-                nodes=None, budgets=None, generation=None):
+                nodes=None, budgets=None, generation=None, catalog=None, model=None):
         def commit(name, value):
             payload = json.dumps(value).encode()
             (root / name).write_bytes(payload)
@@ -365,7 +368,7 @@ class LocalProfileProjectionTest(unittest.TestCase):
             canonicalGraph=dict(path="graph.onnx", bytes=1, sha256="0" * 64),
             canonicalWeights=dict(path="weights.bin", bytes=1, sha256="0" * 64),
             tokenizer=tokenizer))
-        catalog = dict(
+        catalog = catalog if catalog is not None else dict(
             model=dict(model_name="deepseek-v41-toy", source_revision="frozen",
                        precision="float32"),
             splitter=dict(kind="DEEPSEEK_V41",
@@ -379,9 +382,10 @@ class LocalProfileProjectionTest(unittest.TestCase):
             assetRecipe=commit("asset-recipe.json", recipe),
             catalog=commit("catalog.json", catalog),
             generationOptions=commit("generation-options.json", options),
-            model=dict(name="deepseek-v41-toy", family="deepseek",
-                       repository="deepseek-v41-toy", revision="frozen",
-                       precision="float32", quantization="none"),
+            model=model if model is not None else dict(
+                name="deepseek-v41-toy", family="deepseek",
+                repository="deepseek-v41-toy", revision="frozen",
+                precision="float32", quantization="none"),
             budgets=budgets if budgets is not None else dict(
                 maxPreparedBytes=1 << 30, conversationRetentionMs=600000,
                 requestTimeoutMs=300000, permissionWaitMs=30000, noProgressMs=30000,
@@ -407,6 +411,88 @@ class LocalProfileProjectionTest(unittest.TestCase):
         target = root / "profile.json"
         target.write_text(json.dumps(profile))
         return target, profile
+
+    def qwen_single_stage(self, *, degree, weights=None):
+        base = "/LLM/Pipeline/Stage/0"
+        splitter = dict(kind="QWEN", roles=[base], tensor_degrees=[degree])
+        if degree > 1:
+            splitter["rank_artifact_digests_by_role"] = {base: [
+                "sha256:" + hashlib.sha256(f"rank-{rank}".encode()).hexdigest()
+                for rank in range(degree)]}
+        if weights is not None:
+            splitter["tensor_rank_weights_by_role"] = {base: weights}
+        return (dict(model=dict(model_name="/Model/Qwen/Toy", source_revision="frozen",
+                                precision="float32"),
+                     splitter=splitter),
+                dict(name="/Model/Qwen/Toy", family="qwen", repository="/Model/Qwen/Toy",
+                     revision="frozen", precision="float32", quantization="none"),
+                base)
+
+    def test_local_profile_keeps_qwen_pipeline_stage_roles(self):
+        path = ROOT / "Experiments/profiles/qwen3-4b-pp2-local/profile.json"
+        _, _, catalog, _, roles, projection = prepare.load_local_profile(path)
+        self.assertEqual(roles, catalog["splitter"]["roles"])
+        self.assertEqual(projection["stage_providers"], [0, 1])
+
+    def test_local_profile_expands_one_qwen_tensor_stage_for_each_degree(self):
+        for degree in (2, 3, 4):
+            with self.subTest(degree=degree), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                weights = list(range(1, degree + 1))
+                catalog, model, base = self.qwen_single_stage(degree=degree, weights=weights)
+                roles = [base + "/Tensor/Rank/" + str(rank) for rank in range(degree)]
+                target, _ = self.fixture(
+                    root, catalog=catalog, model=model,
+                    providers=[dict(roles=[role], node="local", gpu_devices=[str(index)])
+                               for index, role in enumerate(roles)])
+                _, _, loaded, _, expanded, projection = prepare.load_local_profile(target)
+                self.assertEqual(expanded, roles)
+                self.assertEqual(loaded["splitter"]["roles"], [base])
+                self.assertEqual(loaded["splitter"]["tensor_degrees"], [degree])
+                self.assertEqual(loaded["splitter"]["tensor_rank_weights_by_role"],
+                                 {base: weights})
+                self.assertEqual(projection["stage_providers"], list(range(degree)))
+                self.assertEqual([row["roles"] for row in
+                                  json.loads(target.read_text())["providers"]],
+                                 [[role] for role in roles])
+
+    def test_local_profile_rejects_unsupported_qwen_tensor_degrees(self):
+        for degree in (0, True, 1025):
+            with self.subTest(degree=degree), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                catalog, model, base = self.qwen_single_stage(degree=1)
+                catalog["splitter"]["tensor_degrees"] = [degree]
+                roles = [base]
+                target, _ = self.fixture(
+                    root, catalog=catalog, model=model,
+                    providers=[dict(roles=[role], node="local", gpu_devices=[str(index)])
+                               for index, role in enumerate(roles)])
+                with self.assertRaisesRegex(ValueError, "SPLITTER_INVALID"):
+                    prepare.load_local_profile(target)
+
+    def test_minindn_profile_permits_four_tensor_parallel_providers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hosts = ["node-" + str(index) for index in range(4)]
+            topology = root / "toy-topology.conf"
+            topology.write_text("[nodes]\n" + "".join(host + ": _\n" for host in hosts))
+            commitment = dict(path="toy-topology.conf", bytes=topology.stat().st_size,
+                              sha256=hashlib.sha256(topology.read_bytes()).hexdigest())
+            catalog, model, base = self.qwen_single_stage(degree=4)
+            roles = [base + "/Tensor/Rank/" + str(rank) for rank in range(4)]
+            target, _ = self.fixture(
+                root, catalog=catalog, model=model,
+                platform={"kind": "minindn", "topology": commitment},
+                providers=[dict(roles=[role], node=host, gpu_devices=["0"])
+                           for role, host in zip(roles, hosts)],
+                nodes=[dict(id=host, host=host, gpu_devices=["0"]) for host in hosts])
+            _, _, _, _, expanded, projection = prepare.load_local_profile(target)
+            self.assertEqual(expanded, roles)
+            self.assertEqual(projection["platform"], "minindn")
+            self.assertEqual(projection["node_order"], hosts)
+            self.assertEqual(projection["provider_nodes"], hosts)
+            self.assertEqual(projection["stage_providers"], [0, 1, 2, 3])
+            self.assertEqual(projection["default_node"], hosts[0])
 
     def test_local_profile_projects_per_role_devices_and_frozen_turns(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -570,6 +656,31 @@ class LocalProfileProjectionTest(unittest.TestCase):
                 prepare.load_explicit_profile(target)
 
 
+def fixture_native_command(argv, env, cwd, *, binary=False):
+    if argv[1] == "key-gen":
+        return b"fixture certificate"
+    if argv[1] == "--credential-metadata":
+        identity = argv[-1]
+        return json.dumps(dict(identity=identity, keyName=identity + "/KEY/key",
+                               certificateName=identity + "/KEY/key/issuer/v=1"))
+    if argv[1] == "--tokenizer":
+        text = Path(argv[argv.index("--text-file") + 1]).read_text()
+        digest = argv[argv.index("--tokenizer-digest") + 1]
+        return json.dumps(dict(
+            tokenIds=[1], decodedText=text, addSpecialTokens=False,
+            tensorBundleHex=prepare.encode_native_input_bundle([1]).hex(),
+            tokenizerDigest=digest))
+    if argv[1] in ("cluster", "-I"):
+        return "{}"
+    raise AssertionError("unexpected preparation command: " + repr(argv))
+
+def fixture_ed25519_key(openssl, stem, public, env, cwd):
+    private = stem.with_suffix(".pem")
+    private.write_bytes(b"fixture private key")
+    public.write_bytes(b"fixture public key")
+    return private, public, prepare.digest(str(stem).encode())
+
+
 class LocalProfilePlanEntryTest(unittest.TestCase):
     def build(self, root):
         def commit(name, payload):
@@ -633,19 +744,22 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
             root = Path(tmp).resolve()
             target, manifest = self.build(root)
             prefix, _, _ = NativePreparationBoundaryTest.fixture_prefix(
-                NativePreparationBoundaryTest(), root / "delivery")
+                NativePreparationBoundaryTest(), root / "delivery", prepare_source_cache=True)
             work = root / "work"
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
-                result = prepare.main([
-                    "--local-profile-file", str(target), "--prefix", str(prefix),
+            cache = root / ".cache/ndnsf-di/models"
+            args = ["--local-profile-file", str(target), "--prefix", str(prefix),
                     "--asset-manifest", str(manifest), "--work-root", str(work),
-                    "--namespace", "/portable/local-toy", "--plan"])
-            self.assertEqual(result, 0, output.getvalue())
-            plan = json.loads(output.getvalue())
-            self.assertEqual(plan["profile"], "deepseek-toy-plan")
-            self.assertFalse(plan["actors_launched"])
-            self.assertFalse(work.exists())
+                    "--namespace", "/portable/local-toy", "--plan"]
+            for flags in ([], ["--use-repo"]):
+                output = io.StringIO()
+                with patch.object(Path, "home", return_value=root), contextlib.redirect_stdout(output):
+                    self.assertEqual(prepare.main(args + flags), 0)
+                plan = json.loads(output.getvalue())
+                self.assertEqual(plan["profile"], "deepseek-toy-plan")
+                self.assertEqual(plan.get("model_cache_dir"), None if flags else str(cache))
+                self.assertFalse(plan["actors_launched"])
+                self.assertFalse(cache.exists())
+                self.assertFalse(work.exists())
 
     def test_dynamic_profile_plan_keeps_roster_independent_of_model_roles(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -698,23 +812,6 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
 
     def test_local_deployment_renders_fixed_and_dynamic_provider_contracts(self):
         from qwen_catalog_layout import SCHEMA
-
-        def native_command(argv, env, cwd, *, binary=False):
-            if argv[1] == "key-gen":
-                return b"fixture certificate"
-            if argv[1] == "--credential-metadata":
-                identity = argv[-1]
-                return json.dumps(dict(identity=identity, keyName=identity + "/KEY/key",
-                                       certificateName=identity + "/KEY/key/issuer/v=1"))
-            if argv[1] in ("cluster", "-I"):
-                return "{}"
-            self.fail(f"unexpected preparation command: {argv}")
-
-        def make_key(openssl, stem, public, env, cwd):
-            private = stem.with_suffix(".pem")
-            private.write_bytes(b"fixture private key")
-            public.write_bytes(b"fixture public key")
-            return private, public, prepare.digest(str(stem).encode())
 
         for mode in ("fixed", "fixed-provisioned", "dynamic", "dynamic-qwen", "dynamic-slurm"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
@@ -775,8 +872,8 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
                 work = root / "work"
                 work.mkdir()
                 with contextlib.ExitStack() as mocks:
-                    mocks.enter_context(patch.object(prepare, "run", side_effect=native_command))
-                    mocks.enter_context(patch.object(prepare, "ed25519_key", side_effect=make_key))
+                    mocks.enter_context(patch.object(prepare, "run", side_effect=fixture_native_command))
+                    mocks.enter_context(patch.object(prepare, "ed25519_key", side_effect=fixture_ed25519_key))
                     output = prepare.prepare(
                         profile, None, recipe, assets, manifest, prefix, work, "/toy",
                         receipt, "ndnsec", "openssl", {}, root, "python3", {}, placement=placement,
@@ -851,6 +948,191 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
                     self.assertEqual(policy.count("/Inference/Control/Lease"), len(providers) + 1)
                 else:
                     self.assertEqual([actor["parameters"]["roles"] for actor in providers], roles)
+
+
+class SourceCacheRepoOmissionTest(unittest.TestCase):
+    """Cover the local source directory and explicit Repo modes."""
+
+    def qwen_inputs(self, resources, *, degree=2, weights=None):
+        from qwen_catalog_layout import SCHEMA, planning_graph_digest
+        base = "/LLM/Pipeline/Stage/0"
+        identity = planning_graph_digest("/Model/Qwen/Toy", "frozen", "float32", [[0, 2]])
+        splitter = dict(kind="QWEN", roles=[base], layer_ranges=[[0, 2]],
+                        tensor_degrees=[degree],
+                        artifact_digests_by_role={base: "sha256:" + "e" * 64},
+                        weight_bytes_by_role={base: 1},
+                        resources_by_role={base: dict(backends=["onnxruntime"])},
+                        input_ingress_role=base, result_egress_role=base)
+        if degree > 1:
+            splitter["rank_artifact_digests_by_role"] = {base: [
+                "sha256:" + hashlib.sha256(f"rank-{rank}".encode()).hexdigest()
+                for rank in range(degree)]}
+        if weights is not None:
+            splitter["tensor_rank_weights_by_role"] = {base: weights}
+        catalog = dict(
+            schema=SCHEMA,
+            model=dict(model_name="/Model/Qwen/Toy", source_revision="frozen",
+                       precision="float32", quantization_subtype="weight_only_int4",
+                       graph_digest=identity, content_digest="sha256:" + "c" * 64),
+            node_mapping={"layer-0": [0], "layer-1": [1]},
+            recipe=dict(max_source_bytes=1024, max_assembled_bytes=2048,
+                        artifact_profile_digest="sha256:" + "d" * 64),
+            splitter=splitter)
+        options = dict(maxNewTokens=2, outputMode="TOKEN_STREAMING", useCache=True,
+                       sampling={"mode": "Greedy"})
+        (resources / "catalog.json").write_text(json.dumps(catalog))
+        (resources / "options.json").write_text(json.dumps(options))
+        (resources / "topology.conf").write_text(
+            "[nodes]\ncontrol: _\nworker: _\n[links]\ncontrol:worker delay=0.05ms\n")
+        return catalog, options, identity, base
+
+    def builtin_profile(self, *, wired):
+        profile = dict(
+            schema="ndnsf-experiment-profile-v1",
+            id=prepare.WIRED_TP if wired else "qwen06b-toy-tp-cpu",
+            providerSigning="rsa", backend="onnxruntime-cpu",
+            catalog="catalog.json", generationOptions="options.json",
+            topology="topology.conf", canonicalGraphIdentity=None,
+            model=dict(name="/Model/Qwen/Toy", family="qwen", repository="/Model/Qwen/Toy",
+                       revision="frozen", precision="float32",
+                       quantization="weight_only_int4"),
+            budgets=dict(maxPreparedBytes=1 << 30, conversationRetentionMs=600000,
+                         requestTimeoutMs=300000, permissionWaitMs=30000,
+                         noProgressMs=30000, publicationMarginBytes=1 << 20,
+                         storageBytes=1 << 30, bootstrapMs=60000, largeDataImsLimit=64,
+                         journalBytes=1 << 20),
+            requestIdentities={field: "sha256:" + "a" * 64 for field in
+                               ("taskDescriptor", "adapterComposition", "inputLayout")},
+            turns=["first", "next"],
+            rendering=dict(userPrefix="", priorTurnSuffix="", assistantSuffix="",
+                           inputTokens=[1, 1], maxNewTokens=[2, 2],
+                           expectedCommittedPrefix=[3, 5], addSpecialTokens=False,
+                           bos="none", sampling="Greedy"),
+            providerDevices=[[], []])
+        if wired:
+            profile.update(providers=2, nodes=["control", "worker"],
+                           actorNodes={"controller": "control", "authority": "control",
+                                       "requester": "control", "repo": "control",
+                                       "provider-0": "control", "provider-1": "worker"})
+        else:
+            profile.update(providerNodes=["control", "worker"])
+        return profile
+
+    def prepare_once(self, root, *, mode, model_cache, degree=2, weights=None):
+        if mode == "local":
+            target, manifest = LocalProfilePlanEntryTest.build(
+                LocalProfilePlanEntryTest(), root)
+            catalog, options, identity, base = self.qwen_inputs(
+                root, degree=degree, weights=weights)
+            profile = json.loads(target.read_text())
+            roles = [base + "/Tensor/Rank/" + str(rank) for rank in range(degree)]
+            profile["catalog"] = dict(
+                path="catalog.json", bytes=(root / "catalog.json").stat().st_size,
+                sha256=hashlib.sha256((root / "catalog.json").read_bytes()).hexdigest())
+            profile["generationOptions"] = dict(
+                path="options.json", bytes=(root / "options.json").stat().st_size,
+                sha256=hashlib.sha256((root / "options.json").read_bytes()).hexdigest())
+            profile["canonicalGraphIdentity"] = identity
+            profile["model"] = dict(name="/Model/Qwen/Toy", family="qwen",
+                                    repository="/Model/Qwen/Toy", revision="frozen",
+                                    precision="float32", quantization="weight_only_int4")
+            profile["providers"] = [
+                dict(roles=[role], node="local", gpu_devices=[str(index)])
+                for index, role in enumerate(roles)]
+            profile["nodes"] = [dict(id="local", cpus=8,
+                                     gpu_devices=[str(index) for index in range(degree)])]
+            target.write_text(json.dumps(profile))
+            profile, recipe, catalog, options, roles, projection = prepare.load_local_profile(target)
+            assets = {label: root / row["path"] for label, row in recipe["files"].items()}
+            explicit, layout, resources = (catalog, options, roles), None, root
+        else:
+            _, manifest = LocalProfilePlanEntryTest.build(LocalProfilePlanEntryTest(), root)
+            recipe = json.loads((root / "asset-recipe.json").read_text())
+            resources = root / "resources"
+            resources.mkdir()
+            catalog, options, identity, _ = self.qwen_inputs(resources)
+            profile = self.builtin_profile(wired=mode == "wired")
+            profile["canonicalGraphIdentity"] = identity
+            assets = {label: root / row["path"] for label, row in recipe["files"].items()}
+            explicit, layout, projection = None, None, None
+        prefix, receipt, _ = NativePreparationBoundaryTest.fixture_prefix(
+            NativePreparationBoundaryTest(), root / "delivery")
+        work = root / "work"
+        work.mkdir()
+        with contextlib.ExitStack() as mocks:
+            mocks.enter_context(patch.object(prepare, "run", side_effect=fixture_native_command))
+            mocks.enter_context(patch.object(prepare, "ed25519_key", side_effect=fixture_ed25519_key))
+            output = prepare.prepare(
+                profile, layout, recipe, assets, manifest, prefix, work, "/toy",
+                receipt, "ndnsec", "openssl", {}, resources,
+                "python3", {}, model_cache=model_cache, explicit_inputs=explicit,
+                local_projection=projection)
+        return json.loads(output.read_text()), work
+
+    def assert_no_repo(self, config, work, model_cache):
+        ids = [actor["id"] for actor in config["actors"]]
+        self.assertNotIn("repo", ids)
+        self.assertNotIn("repo_service", config["network"])
+        self.assertEqual(config["requester"]["model_input"], model_cache)
+        self.assertFalse((work / "credentials/repo").exists())
+        policy = Path(config["security"]["controller_policy"]).read_text()
+        self.assertNotIn("/repo-service", policy)
+        self.assertNotIn("/toy/repo", policy)
+        trust = Path(config["security"]["trust_schema"]).read_text()
+        self.assertNotIn("/toy/repo", trust)
+        for route in config["network"].get("routes", []):
+            self.assertNotEqual(route["prefix"], "/toy/repo")
+        for actor in config["actors"]:
+            if actor["kind"] == "provider":
+                self.assertEqual(actor["parameters"]["cache-compatibility-source-dir"],
+                                 model_cache["source_directory"])
+
+    def test_local_source_cache_omits_repo_actor_grants_and_service(self):
+        for mode in ("local", "built-in", "wired"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                cache = root / "model-cache"
+                cache.mkdir()
+                model_cache = dict(mode="source-cache", source_directory=str(cache),
+                                   source_namespace="sha256:" + "f" * 64)
+                config, work = self.prepare_once(root, mode=mode, model_cache=model_cache)
+                self.assert_no_repo(config, work, model_cache)
+                self.assertEqual(len([actor for actor in config["actors"]
+                                      if actor["kind"] == "provider"]), 2)
+
+    def test_local_catalog_tensor_rank_weights_need_no_cli_option(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cache = root / "model-cache"
+            cache.mkdir()
+            model_cache = dict(mode="source-cache", source_directory=str(cache),
+                               source_namespace="sha256:" + "f" * 64)
+            config, _ = self.prepare_once(
+                root, mode="local", model_cache=model_cache, degree=3,
+                weights=[3, 3, 2])
+            base = "/LLM/Pipeline/Stage/0"
+            splitter = config["requester"]["catalog"]["splitter"]
+            self.assertEqual(splitter["tensor_rank_weights_by_role"],
+                             {base: [3, 3, 2]})
+            provider_roles = sorted(
+                role for actor in config["actors"] if actor["kind"] == "provider"
+                for role in actor["parameters"]["roles"].split(","))
+            self.assertEqual(provider_roles,
+                             [base + "/Tensor/Rank/" + str(rank) for rank in range(3)])
+
+    def test_local_repo_source_still_keeps_repo_actor_and_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config, work = self.prepare_once(root, mode="local", model_cache=None)
+            ids = [actor["id"] for actor in config["actors"]]
+            self.assertIn("repo", ids)
+            self.assertEqual(config["network"]["repo_service"], "/toy/repo-service")
+            model_input = config["requester"]["model_input"]
+            self.assertEqual(model_input["mode"], "source")
+            self.assertEqual(model_input["repo_target"]["repo_node"], "/toy/repo")
+            self.assertTrue((work / "credentials/repo").is_dir())
+            policy = Path(config["security"]["controller_policy"]).read_text()
+            self.assertIn("/toy/repo-service", policy)
 
 
 class SingleNodeSlurmProjectionTest(LocalProfilePlanEntryTest):

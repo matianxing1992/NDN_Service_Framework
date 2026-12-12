@@ -274,7 +274,8 @@ decodeNativeProviderAssignment(const ndn::Buffer& payload,
     const bool referenced = (schema == "ndnsf-di-selection-invocation-v1" && schemaVersion == 1) ||
       (schema == "ndnsf-di-selection-invocation-v2" && schemaVersion == 2) ||
       (schema == "ndnsf-di-selection-invocation-v3" && schemaVersion == 3) ||
-      (schema == "ndnsf-di-selection-invocation-v4" && schemaVersion == 4);
+      (schema == "ndnsf-di-selection-invocation-v4" && schemaVersion == 4) ||
+      (schema == "ndnsf-di-selection-invocation-v5" && schemaVersion == 5);
     if (!referenced && !((schema == "ndnsf-di-selection-v3" && schemaVersion == 3) ||
                          (schema == "ndnsf-di-selection-v4" && schemaVersion == 4) ||
                          (schema == NATIVE_TENSOR_SHARD_SELECTION_SCHEMA &&
@@ -3990,9 +3991,11 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       if (jsonAssignment) {
         const auto invocationSchema = header.value("schema", std::string{});
         const bool automaticInvocation = invocationSchema == "ndnsf-di-selection-invocation-v4";
+        const bool lazyRangeInvocation = invocationSchema == "ndnsf-di-selection-invocation-v5";
         const bool compactInvocation = invocationSchema == "ndnsf-di-selection-invocation-v2" ||
           (automaticInvocation && header.value("binding_encoding", NativeJson{}) == "compact");
         const bool rangeInvocation = invocationSchema == "ndnsf-di-selection-invocation-v3" ||
+          lazyRangeInvocation ||
           (automaticInvocation && header.value("binding_encoding", NativeJson{}) == "range");
         if (invocationSchema == "ndnsf-di-selection-invocation-v1" || compactInvocation ||
             rangeInvocation || automaticInvocation) {
@@ -4000,7 +4003,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           const auto ref = header.at("fixed_role_ref").get<std::string>();
           if (!header.at("schema_version").is_number_integer() ||
               header.at("schema_version") != NativeJson(automaticInvocation ? 4 :
-                rangeInvocation ? 3 : compactInvocation ? 2 : 1) ||
+                lazyRangeInvocation ? 5 : rangeInvocation ? 3 : compactInvocation ? 2 : 1) ||
               header.at("provider").get<std::string>() != ctx.localProvider().toUri() ||
               header.at("request_id").get<std::string>() != ctx.sessionId() ||
               !header.at("execution_role").is_object() || header.at("execution_role").size() != 1 ||

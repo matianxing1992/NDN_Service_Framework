@@ -1,7 +1,7 @@
 # Native Qwen experiments
 
-Use the same installed C++ applications on MiniNDN, a host and Tiger: Controller,
-ArtifactAuthority, DistributedRepoServer, Provider and Requester. The deployment
+MiniNDN, host and Tiger deployments use the installed Controller,
+ArtifactAuthority, Provider and Requester applications. The deployment
 JSON uses `schema: ndnsf-di-deployment-v1`. Model, grants, role placement, backend,
 resources and conversation turns are configuration inputs. Python manages network
 facilities and processes; it does not implement inference or the request protocol.
@@ -9,8 +9,13 @@ facilities and processes; it does not implement inference or the request protoco
 To use another model size or quantization, supply a matched asset recipe, catalog,
 and generation options through `--local-profile-file` or `--profile-file`. The
 preparer verifies their pinned identities and matches the model revision, precision,
-and quantization against the catalog. Use `--model-cache-dir` for local runs that
-should prepare and read a reusable source cache.
+and quantization against the catalog. Local inference experiments prepare and
+reuse a source cache in `~/.cache/ndnsf-di/models` by default. Use
+`--model-cache-dir /absolute/directory` to select an existing cache root.
+The Requester and Providers use the same sealed entry. Inter-Provider traffic
+still uses NDN. Select `--use-repo` for experiments that exercise publication
+and retrieval through DistributedRepoServer. Slurm uses the material mode
+declared in its placement.
 
 For an ONNX YOLO export with a three-scale one-to-one distance head, set
 `splitter.postprocessing.identity` to `YOLO-one2one-distance-rows-v1` and set

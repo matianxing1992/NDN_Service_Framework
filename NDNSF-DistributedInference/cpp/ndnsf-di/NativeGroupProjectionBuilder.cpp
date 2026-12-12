@@ -200,15 +200,19 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
         core.executionPlan.streamingOperationStride != stride || generation.maxGeneratedTokens > (1U << 20))))
       throw std::invalid_argument("group generation operation stride or count is invalid");
     const std::uint64_t epochs = generation.enabled ? generation.maxGeneratedTokens + 1 : 1;
-    // Apply the early expansion bound to streaming epochs. Stateless plans
-    // already have one entry per operation and use the capability codec's
-    // logical size bound and the actual Selection wire size below.
-    if (generation.enabled &&
-        (group.operations.size() > ((1U << 20) / 128) / epochs ||
-         (epochs > 1 &&
+    // The 8192-slot estimate bounds materialized generation endpoints only.
+    // Compact generations carry a signed epoch range instead, so their real
+    // logical and encoded bounds are enforced on the capability runs below.
+    // The stride overflow guard protects both representations.
+    if (generation.enabled) {
+      if (!context.compactGenerationEndpoints &&
+          group.operations.size() > ((1U << 20) / 128) / epochs)
+        throw std::invalid_argument("group operation expansion exceeds wire bounds");
+      if (epochs > 1 &&
           stride > (std::numeric_limits<std::uint64_t>::max() - group.operations.size()) /
-                     (epochs - 1))))
-      throw std::invalid_argument("group operation expansion exceeds wire bounds");
+                     (epochs - 1))
+        throw std::invalid_argument("group operation expansion exceeds wire bounds");
+    }
     std::uint64_t index = 0;
     std::set<std::uint64_t> reserved;
     for (const auto& item : group.operations)

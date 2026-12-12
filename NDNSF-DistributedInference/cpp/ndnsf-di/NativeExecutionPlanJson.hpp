@@ -360,14 +360,16 @@ nativeSelectionInvocationV2ToJson(
   const NativeFixedRoleAssignmentV1& fixedAssignment,
   const NativeFixedRoleSourceV1* source = nullptr);
 
-/** Encode a fixed-template generation recipe without future endpoint bindings. */
+/** Encode fixed generation ranges. V5 carries a bounded lazy template when
+ *  the expanded V3 accounting would exceed the allocation budget.
+ */
 std::string
 nativeSelectionInvocationV3ToJson(
   const NativeSelectionProjectionV3& projection,
   const NativeFixedRoleAssignmentV1& fixedAssignment,
   const NativeFixedRoleSourceV1* source = nullptr);
 
-/** Decode owner bindings from V1, V2 or V3 invocation transport. */
+/** Decode fixed owner bindings from versioned invocation transport. */
 NativeSelectionProjectionV3 nativeSelectionInvocationV1FromJson(
   std::istream& input, const std::string& selectedRole,
   const NativeFixedRoleAssignmentV1& fixedAssignment);

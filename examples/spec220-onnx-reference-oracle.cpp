@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <map>
 #include <set>
 #include <sstream>
@@ -148,14 +149,18 @@ class CompleteKvReplay
 public:
   void
   loadEvidence(const NativeJson& catalog, const std::vector<CompleteKvCapture>& captures,
-               const std::map<std::string, std::string>& referenceSuccessors)
+               const std::map<std::string, std::string>& referenceSuccessors, bool independent)
   {
     if (captures.empty())
       return;
+    m_independent = independent;
     const auto& splitter = catalog.at("splitter");
     const auto& stages = splitter.at("roles");
     const auto& degrees = splitter.at("tensor_degrees");
     const auto& stateInputs = catalog.at("state_inputs");
+    const auto splitterWeights = splitter.find("tensor_rank_weights_by_role");
+    if (splitterWeights != splitter.end() && !splitterWeights->is_object())
+      reject("complete-kv-rank-weights");
     const auto layout = catalog.at("recipe").at("layout").get<std::string>();
     // Qwen's recipe describes native assembly layout. The independent
     // reference tensors below still have to prove the BNSH state geometry.
@@ -170,6 +175,18 @@ public:
       const auto degree = degrees.at(stage).get<std::size_t>();
       if (stageName.empty() || degree == 0 || degree > captures.size() - allRoles.size())
         reject("complete-kv-degree");
+      std::vector<std::uint64_t> stageWeights(degree, 1);
+      if (splitterWeights != splitter.end() && splitterWeights->contains(stageName)) {
+        const auto& weights = splitterWeights->at(stageName);
+        if (!weights.is_array() || weights.size() != degree)
+          reject("complete-kv-rank-weights");
+        for (std::size_t i = 0; i < degree; ++i) {
+          if (!weights[i].is_number_integer() || weights[i] <= 0 ||
+              weights[i] > std::numeric_limits<std::uint32_t>::max())
+            reject("complete-kv-rank-weights");
+          stageWeights[i] = weights[i].get<std::uint64_t>();
+        }
+      }
       std::vector<std::string> roles;
       for (std::size_t rank = 0; rank < degree; ++rank) {
         // The rank component is what marks a role as a sharded unit; a name without it is read
@@ -187,17 +204,24 @@ public:
       }
       if (degree > 1 && layout != "BNSH" && !qwenNativeLayout)
         reject("complete-kv-shard-axis");
+      const auto bindWeights = [&] (const std::string& input) {
+        if (!m_weights.emplace(input, stageWeights).second)
+          reject("complete-kv-duplicate-owner");
+      };
       if (qwenNativeLayout && stages.size() == 1) {
         // One source-defined Qwen stage owns all verified ONNX KV inputs.
         // Older catalog hints may list only the initial subset of layers.
-        for (const auto& successor : referenceSuccessors)
+        for (const auto& successor : referenceSuccessors) {
           m_owners.emplace(successor.first, roles);
+          bindWeights(successor.first);
+        }
       }
       else {
         for (const auto& group : stateInputs.at(stageName)) {
           for (const auto& input : group) {
             if (!m_owners.emplace(input.get<std::string>(), roles).second)
               reject("complete-kv-duplicate-owner");
+            bindWeights(input.get<std::string>());
           }
         }
       }
@@ -206,6 +230,8 @@ public:
       reject("complete-kv-role-cover");
     std::uintmax_t totalBytes = 0;
     for (const auto& capture : captures) {
+      if (m_independent && capture.captureLogits)
+        reject("independent-capture-logits");
       m_requireLogits = m_requireLogits || capture.captureLogits;
       struct stat directory{};
       const auto& path = capture.directory;
@@ -243,17 +269,16 @@ public:
     if (owner == m_owners.end())
       reject("complete-kv-missing-owner:" + input);
     const auto info = value.GetTensorTypeAndShapeInfo();
-    auto shape = info.GetShape();
-    const auto degree = static_cast<std::int64_t>(owner->second.size());
-    if (degree > 1) {
-      if (shape.size() != 4 || shape.front() != 1 || shape[1] <= 0 || shape[1] % degree != 0 ||
-          shape[2] <= 0 || static_cast<std::uint64_t>(shape[2]) != prefixTokens || shape[3] <= 0)
-        reject("complete-kv-head-cover:" + input);
-      shape.at(1) /= degree;
-    }
-    const auto extent = info.GetElementCount() / owner->second.size();
-    if (extent == 0 || extent > MAX_COMPLETE_ONNX_KV_ELEMENTS)
-      reject("complete-kv-value-bound");
+    const auto shape = info.GetShape();
+    const auto degree = owner->second.size();
+    const auto& weights = m_weights.at(input);
+    const auto total = std::accumulate(weights.begin(), weights.end(), std::uint64_t{0});
+    const auto count = info.GetElementCount();
+    if (degree > 1 && (shape.size() != 4 || shape.front() != 1 || shape[1] <= 0 ||
+        shape[2] <= 0 || static_cast<std::uint64_t>(shape[2]) != prefixTokens ||
+        shape[3] <= 0 || count % shape[1] != 0))
+      reject("complete-kv-head-cover:" + input);
+    std::size_t offset = 0;
     const auto type = info.GetElementType();
     const char* elementType = type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ? "float32" :
       type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ? "float16" :
@@ -269,12 +294,28 @@ public:
         reject("complete-kv-missing-shard" + context);
       const auto& tensor = found->second;
       const auto& scalars = tensor.values;
-      if (tensor.shape != shape || tensor.elementType != elementType || scalars.size() != extent)
+      auto rankShape = shape;
+      auto extent = count;
+      if (degree > 1) {
+        // Independent BNSH oracle. Weights partition the head axis in rank
+        // order. Each share must be integral, without rounding or padding.
+        const auto heads = static_cast<std::uint64_t>(shape[1]);
+        if (heads > std::numeric_limits<std::uint64_t>::max() / weights[rank] ||
+            heads * weights[rank] % total != 0)
+          reject("complete-kv-head-proportional:" + input);
+        const auto share = heads * weights[rank] / total;
+        rankShape[1] = static_cast<std::int64_t>(share);
+        extent = count / heads * share;
+      }
+      if (extent == 0 || extent > MAX_COMPLETE_ONNX_KV_ELEMENTS || extent > count - offset)
+        reject("complete-kv-value-bound");
+      if (tensor.shape != rankShape || tensor.elementType != elementType ||
+          scalars.size() != extent)
         reject("complete-kv-shape-or-type" + context);
       std::size_t overTolerance = 0;
       double shardMaxError = 0;
       for (std::size_t i = 0; i < extent; ++i) {
-        const auto index = rank * extent + i;
+        const auto index = offset + i;
         const double actual = scalars[i];
         double reference;
         switch (type) {
@@ -316,8 +357,10 @@ public:
                                      {"values", extent}, {"overTolerance", overTolerance},
                                      {"maxAbsoluteError", shardMaxError}});
       }
+      offset += extent;
       m_tensors.erase(found);
     }
+    if (offset != count) reject("complete-kv-head-cover:" + input);
   }
 
   void
@@ -420,7 +463,10 @@ private:
         record.at("logicalPrefixTokenCount") != request->at("cacheObservations").at(epoch)
           .at("representedPrefixTokenCount") ||
         record.at("transitionKind") !=
-          (epoch == 0 ? "PREFILL" : epoch + 1 == count ? "CHECKPOINT_FINALIZE" : "DECODE"))
+          (m_independent
+            ? (epoch == 0 ? "PREFILL" : "DECODE")
+            : (epoch == 0 ? "PREFILL" : epoch + 1 == count
+                ? "CHECKPOINT_FINALIZE" : "DECODE")))
       reject("complete-kv-epoch-binding");
     if (measured == capture.requests.end()) {
       return;
@@ -470,9 +516,11 @@ private:
 
   using TensorKey = std::tuple<std::size_t, std::size_t, std::string, std::size_t>;
   std::map<std::string, std::vector<std::string>> m_owners;
+  std::map<std::string, std::vector<std::uint64_t>> m_weights;
   std::map<TensorKey, ObservedState> m_tensors;
   std::map<std::pair<std::size_t, std::size_t>, NativeJson> m_logits;
   bool m_requireLogits = false;
+  bool m_independent = false;
 };
 
 } // namespace
@@ -491,7 +539,7 @@ validateOnnxReference(const NativeJson& requester,
   const auto request = requester.find("request");
   const bool independent = request != requester.end() &&
                            request->value("independent_requests", false);
-  if (independent && (requester.contains("conversation") || !captures.empty()))
+  if (independent && requester.contains("conversation"))
     reject("independent-reference-configuration");
   const bool grouped = turns.at(0).contains("conversation_id");
   std::set<std::string> declaredConversations;
@@ -657,7 +705,7 @@ validateOnnxReference(const NativeJson& requester,
   sessionOptions.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_BASIC);
   if (cudaDevice) {
 #if ORT_API_VERSION >= 24
-    if (*cudaDevice < 0 || !captures.empty()) reject("cuda-reference-options");
+    if (*cudaDevice < 0 || (!independent && !captures.empty())) reject("cuda-reference-options");
     OrtCUDAProviderOptions cudaOptions;
     cudaOptions.device_id = *cudaDevice;
     sessionOptions.AppendExecutionProvider_CUDA(cudaOptions);
@@ -758,7 +806,7 @@ validateOnnxReference(const NativeJson& requester,
     }
     if (states.size() != successors.size()) reject("missing-state-input");
     if (round == 0)
-      completeKv.loadEvidence(catalog, captures, successors);
+      completeKv.loadEvidence(catalog, captures, successors, independent);
     const auto raw = readSmall(turn.at("input_file").get<std::string>());
     const auto tensors = decodeTensorBundle(std::vector<std::uint8_t>(raw.begin(), raw.end()));
     if (tensors.size() != 1 || tensors.front().name != tokenName ||
@@ -853,7 +901,10 @@ validateOnnxReference(const NativeJson& requester,
         if (static_cast<std::int64_t>(best) != expected[step]) {
           reject("token-mismatch:round=" + std::to_string(round) +
                  ":step=" + std::to_string(step) + ":reference=" + std::to_string(best) +
-                 ":observed=" + std::to_string(expected[step]));
+                 ":observed=" + std::to_string(expected[step]) +
+                 ":bestLogit=" + std::to_string(score(best)) +
+                 ":observedLogit=" + (expected[step] < vocab
+                   ? std::to_string(score(expected[step])) : "out-of-range"));
         }
         generated.push_back(best);
         if (step + 1 < expected.size() && std::find(eos.begin(), eos.end(), best) != eos.end())
