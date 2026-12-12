@@ -18793,7 +18793,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
                                plaintext = std::move(plaintext),
                                envelope = std::move(envelope)]() mutable {
             const auto aesStartUs = timelineSteadyMicroseconds();
-            ndn::Buffer buffer;
+            ndn::Block contentBlock;
             size_t ciphertextBytes = 0;
             bool wrappedKeyAttached = envelope.hasWrappedMessageKey();
             std::string error;
@@ -18803,11 +18803,10 @@ void ServiceUser::finishRequestAckOnEventLoop(
                     ndn::span<const uint8_t>(plaintext.data(), plaintext.size()),
                     ndn::span<const uint8_t>(ad.data(), ad.size()));
                 envelope.setNonce(encrypted.nonce);
-                envelope.setCipherText(encrypted.ciphertext);
-                envelope.setAuthTag(encrypted.tag);
                 ciphertextBytes = encrypted.ciphertext.size();
-                auto envelopeBlock = envelope.WireEncode();
-                buffer = ndn::Buffer(envelopeBlock.begin(), envelopeBlock.end());
+                envelope.setCipherText(std::move(encrypted.ciphertext));
+                envelope.setAuthTag(encrypted.tag);
+                contentBlock = envelope.WireEncode();
             }
             catch (const std::exception& e) {
                 error = e.what();
@@ -18821,7 +18820,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
                  wrappingVersion,
                  keyId, epochId, aesStartUs, aesEndUs, wrappedKeyAttached,
                  ciphertextBytes, error = std::move(error),
-                 buffer = std::move(buffer), weakPublish, cryptoReported = false
+                 contentBlock = std::move(contentBlock), weakPublish, cryptoReported = false
 #ifdef NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR
                  , capacityRetries = 0
 #endif
@@ -18934,7 +18933,6 @@ void ServiceUser::finishRequestAckOnEventLoop(
                               << " epochId=" << epochId
                               << " wrappedKeyAttached=" << wrappedKeyAttached
                               << " ciphertextBytes=" << ciphertextBytes);
-                ndn::Block contentBlock(buffer);
                 const auto beginUs = nowMicroseconds();
                 NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=SVS_PUBLISH_BEGIN timestamp_us="
                           << beginUs
@@ -18992,7 +18990,8 @@ void ServiceUser::finishRequestAckOnEventLoop(
                     const bool checkOwner = bool(m_identityRegistration);
                     try {
                         if (!m_svsps) throw std::runtime_error("SVS publisher unavailable");
-                        m_svsps->publishAsync(messageName, std::move(buffer),
+                        m_svsps->publishAsync(messageName,
+                            ndn::Buffer(contentBlock.begin(), contentBlock.end()),
                             [onPublished, logCommitted, owner, checkOwner]
                             (ndn::svs::SeqNo, std::exception_ptr failure) {
                                 if (checkOwner && owner.expired())
@@ -19015,11 +19014,9 @@ void ServiceUser::finishRequestAckOnEventLoop(
                     }
 #ifdef NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR
                     catch (const ndn::svs::PublicationCapacityError& cause) {
-                        // The SDK refused before reserving a sequence number. Restore
-                        // the moved ciphertext and re-enter through the original checks.
+                        // No sequence was reserved. Recheck the owner before retrying.
                         if (capacityRetries < 2) {
                             if (const auto retry = weakPublish.lock()) {
-                                buffer.assign(contentBlock.begin(), contentBlock.end());
                                 m_scheduler.schedule(ndn::time::milliseconds(++capacityRetries),
                                     [retry] { (*retry)(); });
                                 return;
@@ -19092,11 +19089,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
                     };
                     try {
                         m_svsps->publishAsync(messageName,
-#ifdef NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR
-                            buffer,
-#else
-                            std::move(buffer),
-#endif
+                            ndn::Buffer(contentBlock.begin(), contentBlock.end()),
                             [this, owner, permit, requestId, onPublished, finish]
                             (ndn::svs::SeqNo seq, std::exception_ptr failure) {
                                 const auto state = owner.lock();
@@ -19171,7 +19164,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
                         // SVS measures both signed envelopes and retains its
                         // existing transactional segmented publication path.
                         publishedSeqNo = m_svsps->publish(messageName,
-                            ndn::span<const uint8_t>(buffer.data(), buffer.size()),
+                            ndn::span<const uint8_t>(contentBlock.data(), contentBlock.size()),
                             ndn::Name(), ndn::time::milliseconds(10000));
                     }
                     else publishedSeqNo = publishSvs(m_svsps, messageName, contentBlock);

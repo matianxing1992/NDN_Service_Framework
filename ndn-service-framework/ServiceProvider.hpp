@@ -2267,7 +2267,7 @@ namespace ndn_service_framework{
                 std::optional<ResponseNameV2> responseContext = std::nullopt,
                 std::function<bool()> retryCurrent = {});
             void submitRetryableControlPublication(
-                const ndn::Name& messageName, ndn::Buffer buffer,
+                const ndn::Name& messageName, ndn::Block contentBlock,
                 std::function<void(uint64_t, std::exception_ptr)> completion,
                 std::function<bool()> retryCurrent,
                 std::chrono::steady_clock::time_point retryDeadline, unsigned retries = 0);

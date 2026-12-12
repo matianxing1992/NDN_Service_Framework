@@ -20045,7 +20045,7 @@ namespace ndn_service_framework
                                plaintext = std::move(plaintextCandidates.front()),
                                envelope = std::move(envelope)]() mutable {
             const auto aesStartUs = timelineSteadyMicroseconds();
-            ndn::Buffer buffer;
+            ndn::Block contentBlock;
             size_t ciphertextBytes = 0;
             bool wrappedKeyAttached = envelope.hasWrappedMessageKey();
             std::string error;
@@ -20055,11 +20055,10 @@ namespace ndn_service_framework
                     ndn::span<const uint8_t>(plaintext.data(), plaintext.size()),
                     ndn::span<const uint8_t>(ad.data(), ad.size()));
                 envelope.setNonce(encrypted.nonce);
-                envelope.setCipherText(encrypted.ciphertext);
-                envelope.setAuthTag(encrypted.tag);
                 ciphertextBytes = encrypted.ciphertext.size();
-                auto envelopeBlock = envelope.WireEncode();
-                buffer = ndn::Buffer(envelopeBlock.begin(), envelopeBlock.end());
+                envelope.setCipherText(std::move(encrypted.ciphertext));
+                envelope.setAuthTag(encrypted.tag);
+                contentBlock = envelope.WireEncode();
             }
             catch (const std::exception& e) {
                 error = e.what();
@@ -20077,7 +20076,7 @@ namespace ndn_service_framework
                  keyId, epochId, aesStartUs, aesEndUs, wrappedKeyAttached,
                  ciphertextBytes, error = std::move(error),
                  retryCurrent = std::move(retryCurrent),
-                 buffer = std::move(buffer)]() mutable {
+                 contentBlock = std::move(contentBlock)]() mutable {
                 if (getControllerVersion(serviceName) != wrappingVersion ||
                     !authorizeControllerTransition(serviceName, ProtectedTransition::PROVIDER_EXECUTION,
                                                    true))
@@ -20118,7 +20117,6 @@ namespace ndn_service_framework
                               << " epochId=" << epochId
                               << " wrappedKeyAttached=" << wrappedKeyAttached
                               << " ciphertextBytes=" << ciphertextBytes);
-                ndn::Block contentBlock(buffer);
                 const auto beginUs = nowMicroseconds();
                 NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=SVS_PUBLISH_BEGIN timestamp_us="
                           << beginUs
@@ -20218,7 +20216,7 @@ namespace ndn_service_framework
                     if (!m_svsps) throw std::runtime_error("SVS publisher unavailable");
                     if (callbackPublish) {
 #ifdef NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR
-                        if (retryCurrent && buffer.size() <= 8192) {
+                        if (retryCurrent && contentBlock.size() <= 8192) {
                             auto mayRetry = [this, serviceName, wrappingVersion,
                                              retryCurrent = std::move(retryCurrent)] {
                                 return retryCurrent() &&
@@ -20226,14 +20224,15 @@ namespace ndn_service_framework
                                     authorizeControllerTransition(
                                         serviceName, ProtectedTransition::PROVIDER_EXECUTION, true);
                             };
-                            submitRetryableControlPublication(messageName, std::move(buffer),
+                            submitRetryableControlPublication(messageName, std::move(contentBlock),
                                 publishFinished, std::move(mayRetry),
                                 std::chrono::steady_clock::now() + std::chrono::milliseconds(40));
                             return;
                         }
 #endif
 #ifdef NDNSF_SVS_HAS_PUBLICATION_CALLBACK
-                        m_svsps->publishAsync(messageName, std::move(buffer), publishFinished);
+                        m_svsps->publishAsync(messageName,
+                            ndn::Buffer(contentBlock.begin(), contentBlock.end()), publishFinished);
 #else
                         publishFinished(publishSvs(m_svsps, messageName, contentBlock), {});
 #endif
@@ -20264,16 +20263,17 @@ namespace ndn_service_framework
 
     void
     ServiceProvider::submitRetryableControlPublication(
-        const ndn::Name& messageName, ndn::Buffer buffer,
+        const ndn::Name& messageName, ndn::Block contentBlock,
         std::function<void(uint64_t, std::exception_ptr)> completion,
         std::function<bool()> retryCurrent,
         std::chrono::steady_clock::time_point retryDeadline, unsigned retries)
     {
         try {
+            ndn::Buffer payload(contentBlock.begin(), contentBlock.end());
 #ifdef NDNSF_SVS_HAS_PUBLICATION_CALLBACK
-            m_svsps->publishAsync(messageName, buffer, completion);
+            m_svsps->publishAsync(messageName, std::move(payload), completion);
 #else
-            completion(publishSvsBytes(m_svsps, messageName, buffer, 60000), {});
+            completion(publishSvsBytes(m_svsps, messageName, payload, 60000), {});
 #endif
         }
 #ifdef NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR
@@ -20296,7 +20296,8 @@ namespace ndn_service_framework
             }
             std::weak_ptr<RegistrationControl> weak = m_registrationControl;
             m_scheduler.schedule(ndn::time::milliseconds(delay.count()),
-                [weak, messageName, buffer = std::move(buffer), completion = std::move(completion),
+                [weak, messageName, contentBlock = std::move(contentBlock),
+                 completion = std::move(completion),
                  retryCurrent = std::move(retryCurrent), retryDeadline, retries]() mutable {
                     const auto control = weak.lock();
                     auto* owner = control ? control->acquireOwner() : nullptr;
@@ -20314,7 +20315,7 @@ namespace ndn_service_framework
                             std::runtime_error("SVS publication retry owner is no longer current")));
                         return;
                     }
-                    owner->submitRetryableControlPublication(messageName, std::move(buffer),
+                    owner->submitRetryableControlPublication(messageName, std::move(contentBlock),
                         std::move(completion), std::move(retryCurrent), retryDeadline, retries + 1);
                 });
             ++m_controlPublicationRetries;
