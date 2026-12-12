@@ -27,13 +27,6 @@ namespace ndnsf_distributed_repo {
 
 class RepoNode;
 
-struct OriginalDataReplica
-{
-  std::string repoNode;
-  ndn::Name providerIdentity;
-  ndn::Name servicePrefix;
-};
-
 struct RepoUserStoragePacketSetFetchLimits
 {
   uint32_t listingPageSize = 100;
@@ -87,14 +80,6 @@ private:
   friend class RepoClient;
 };
 
-struct StoreOptions
-{
-  std::string objectType = "object";
-  uint32_t replicationFactor = 1;
-  std::vector<std::string> replicaNodes;
-  std::string policyEpoch;
-};
-
 /** Own a locally prepared manifest and its ordered original-wire SHA-256. */
 class RepoPreparedManifest
 {
@@ -115,6 +100,8 @@ private:
 class RepoClient
 {
 public:
+  static constexpr const char* DEFAULT_SERVICE_NAME = "/NDNSF/DistributedRepo/Object/v1";
+
   /* Unified Repo client facade. The nine operations below are the whole business surface;
    * the statics in this class are factories plus the Owner proof minter, and the migration
    * helpers live in headers that are deliberately not installed. */
@@ -136,9 +123,7 @@ public:
   /** Publish a file as a chunked artifact with its manifest.
    *
    * Selected targets are validated against fresh authenticated discovery, so the Repo must
-   * advertise an artifact capability that satisfies the reference. **Not qualified against the
-   * maintained Repo**: its current advertisement is rejected by that check, which is why this
-   * operation has only fixture-level evidence. */
+   * advertise a capability satisfying the full reference, including its policy epoch. */
   RepoPublishResult publishFile(const RepoFilePublication& input,
                                 const RepoOperationOptions& options);
 
@@ -221,37 +206,6 @@ private:
   explicit RepoClient(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> m_impl;
 
-public:
-  static constexpr const char* DEFAULT_SERVICE_NAME = "/NDNSF/DistributedRepo/Object/v1";
-
-  /** Target tuple is frozen by selection; user supplies the authenticated owner. */
-  /** Query each Repo's stored Data receipt and current location before an
-   * original-name Interest. Producer trust is mandatory and caller-owned.
-   */
-
-  /** Fetch one exact packet from a current user-storage packet set.
-   * The caller must bind the complete set to the Owner listing and verify its
-   * aggregate wire digest. Producer trust is mandatory and caller-owned.
-   * This uses the Owner's existing Face, blocks outside its I/O thread, and
-   * requires the Owner Face event loop to remain active during the fetch.
-   */
-
-  /** Retrieve an explicitly indexed immutable set through the existing User Face.
-   * Reference routing/byte commitments do not grant storage or execution authority.
-   * Checks the complete ordered digest, then verifies standard certificates before
-   * ordinary Data with the caller's configured Producer policy. Returned order and
-   * wire bytes are unchanged. Call off Face and retain its owner until callbacks drain.
-   * The original deadline bounds an in-progress fetch; current-work checks gate
-   * admission, packet validation and return. No Owner claim is minted by this API. */
-
-  /** Fetch explicitly named original packets with a byte upper bound, without an Owner listing.
-   * The caller pins application commitments separately and supplies packet verification.
-   * No exact size/digest or authorization proof is fabricated. Uses the existing Face window,
-   * retry and spool owner. Caller keeps its event loop running until cancellation/drain completes;
-   * the operation retains the User and its Face lease while callbacks remain pending, and can
-   * retain an additional operation owner through that same callback drain.
-   */
-
   /**
    * Page the authenticated Owner listing for one exact claim, fetch its Repo
    * manifest and every original packet from the selected Provider, then
@@ -259,7 +213,7 @@ public:
    * use the Owner's existing Face; this blocks outside its I/O thread and
    * requires the Owner Face event loop to remain active during the fetch.
    */
-  static VerifiedRepoUserStoragePacketSetV1 fetchOriginalDataPacketSetFromUserStorage(
+  static VerifiedRepoUserStoragePacketSetV1 fetchOwnerPacketSet(
     ndn_service_framework::ServiceUser& owner,
     const RepoArtifactTarget& target,
     const std::string& objectName,
@@ -268,208 +222,6 @@ public:
     RepoUserStoragePacketSetFetchLimits limits = {},
     const std::function<void()>& requireCurrent = {},
     const std::optional<ndn_service_framework::SegmentManifestScope>& segmentManifest = {});
-
-  /** Re-read one exact Owner claim after caller-side semantic validation.
-   * Returns only when the complete committed claim tuple is unchanged. This is
-   * a bounded observation, not a durability lease, and must not run on the
-   * ServiceUser Face I/O thread.
-   */
-
-  /** Commit an exact signed packet set using a current Owner grant.
-   * Serves a bounded private spool only through the writer's existing route.
-   * Confirms durable INSERT by a current writer-bound manifest after withdrawing
-   * the temporary Producer. Retrieval is a separate operation.
-   * The caller keeps writer and its running Face alive; never call on that Face.
-   * On ambiguous failure the Owner retains cleanup/reconciliation responsibility.
-   */
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  /** Store one signed Data packet under the exact name encoded in its wire. */
-  
-
-  /** Retrieve the original packet wire by its complete NDN Data name. */
-  
-
-  /**
-   * Retrieve an application-produced packet set by the manifest's ordered exact
-   * Data names. The operation validates the complete name encoded in every wire
-   * and throws before returning if the packet index is incomplete or invalid.
-   */
-  
-
-  
-
-  /**
-   * Convenience INSERT adapter for callers that have payload bytes instead of
-   * pre-published Data. The adapter segments and signs the payload under
-   * objectName using ndn-cxx Segmenter, then stores the resulting Data wire
-   * packets under their exact encoded Data names through insert().
-   */
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  /**
-   * Legacy opaque-byte helper: store a large object as object-level chunks named
-   * <objectName>/seg/<index>, then store a manifest-only parent object.
-   *
-   * This is not the canonical NDN Data packet API. Repo storage is opaque here:
-   * the repo does not perform APP trust, signature, or
-   * hash verification while storing. Use getSegmented() on the APP side to
-   * reassemble and verify size/hash against the returned manifest.
-   */
-  
-
-  /**
-   * Fetch chunks described by manifest, reassemble them, and verify APP-side
-   * size/hash metadata. Throws std::runtime_error on mismatch.
-   */
-  
-
-  /**
-   * Fetch one logical repo object described by manifest. This is the preferred
-   * object-level API for callers that do not care whether the object was stored
-   * as one payload or as object-level chunks.
-   */
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  /**
-   * Same as putSegmented(), but invokes a repo registered in the same trusted
-   * LocalServiceRegistry instead of using NDNSF network messages.
-   */
-  
-
-  /**
-   * Same as getSegmented(), but fetches chunks from the local registry.
-   */
-  
-
-  /**
-   * Local trusted equivalent of getObject().
-   */
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  /**
-   * Run one request through the normal ACK/selection/Response path while
-   * restricting both ACK collection and final selection to one application-
-   * selected Provider identity.
-   * The same timeout covers authorization bootstrap and the invocation.
-   * Readiness checks run on the existing Face context without blocking it;
-   * deadline/cancellation before readiness abandons bootstrap without emission.
-   * The caller keeps User and Face alive and running while queued work drains.
-   * The optional emission latch is caller-owned: clear it once before a
-   * multi-request target attempt; this helper only sets it.
-   */
-
-
-  /** Check caller-owned cancellation before dispatch and while waiting.
-   * A thrown probe abandons the local request; an emitted operation may still
-   * have committed remotely and must not be treated as rolled back.
-   */
-
-
-  
-
-  
-
-  
-
-  
-
-  
-
-
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-  
-
-
 };
 
 } // namespace ndnsf_distributed_repo

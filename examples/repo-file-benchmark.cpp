@@ -3,6 +3,7 @@
 #include "ndnsf-distributed-repo/repo-commit-pipeline.hpp"
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
+#include "ndn-service-framework/common.hpp"
 #include "ndn-service-framework/controller-certificate.hpp"
 #include "ndn-service-framework/segment-manifest.hpp"
 #include "ndnsf-distributed-repo/RepoClient.hpp"
@@ -53,16 +54,13 @@ using Json = di::NativeJson;
 constexpr uint64_t DEFAULT_FILE_BYTES = 500'000'000;
 constexpr uint64_t LARGE_FILE_BYTES = 20'000'000'000;
 constexpr size_t DEFAULT_CONTENT_BYTES = 7000;
-constexpr size_t LARGE_CONTENT_BYTES = 8400;
-constexpr uint32_t CERTIFICATE_GROUP_SEGMENTS = 2048;
-constexpr uint32_t LARGE_MANIFEST_GROUP_SEGMENTS = 2560;
 // Leave room in the Repo's 4096-packet named fetch for the root and index pages.
 constexpr uint32_t MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS = 3840;
 static_assert(1 + MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS +
   ndn_service_framework::SegmentManifestVerifier::pageCountFor(
     MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS)
   <= 4096);
-constexpr uint32_t MANIFEST_READ_WINDOW = 32;
+constexpr uint32_t MANIFEST_READ_WINDOW = 64;
 constexpr size_t MAX_MANIFEST_READ_GROUPS = 4;
 
 void
@@ -100,12 +98,14 @@ struct Measurement
   std::clock_t cpu = std::clock();
   Json result() const
   {
-    return Json{{"wallSeconds", std::chrono::duration<double>(Clock::now() - wall).count()},
+    const auto end = Clock::now();
+    const auto endCpu = std::clock();
+    return Json{{"wallSeconds", std::chrono::duration<double>(end - wall).count()},
                 {"startMonotonicNs", std::chrono::duration_cast<std::chrono::nanoseconds>(
                   wall.time_since_epoch()).count()},
                 {"endMonotonicNs", std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  Clock::now().time_since_epoch()).count()},
-                {"processCpuSeconds", double(std::clock() - cpu) / CLOCKS_PER_SEC}};
+                  end.time_since_epoch()).count()},
+                {"processCpuSeconds", double(endCpu - cpu) / CLOCKS_PER_SEC}};
   }
 };
 
@@ -119,6 +119,19 @@ struct Group
   uint64_t minimumWireBytes = ndn::MAX_NDN_PACKET_SIZE;
   uint64_t maximumWireBytes = 0;
 };
+
+// The v1 reference hashes the concatenated lowercase hex digests in file order.
+std::string
+orderedWireDigest(const std::vector<Group>& groups)
+{
+  ndn::util::Sha256 hash;
+  for (const auto& group : groups) {
+    require(group.wireDigest.size() == 64, "benchmark reference wire digest length invalid");
+    hash.update(ndn::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(group.wireDigest.data()), group.wireDigest.size()));
+  }
+  return digest(hash);
+}
 
 ndn_service_framework::SegmentManifestScope
 manifestScope(const ndn::Name& producer, const ndn::Name& prefix)
@@ -162,8 +175,10 @@ run(int argc, char** argv)
                  "[--manifest-segment-bytes 7000|8400] "
                  "[--manifest-group-segments 2048|2560|3840] [--manifest-write-slots 3|5] ";
     std::cout << "\nPacket authentication uses a signed manifest.\n"
-                 "Uses existing HOME/PIB/TPM credentials; bounded 4096-packet commits and "
-                 "whole-group reads, with a default input of 500000000 bytes and "
+                 "Writes use at most 7000 bytes per segment. 8400 is for legacy --phase read only.\n"
+                 "Defaults to compact INSERT, 3840 segments per group, "
+                 "targeted Owner claims, four read groups sharing 64 Interests, "
+                 "500000000 input bytes and "
               << di::NativeModelCommitPipeline::MAX_ACTIVE_COMMITS
               << " concurrent native commits. Deadline 1800 seconds. Report must not exist.\n";
     return 0;
@@ -197,49 +212,47 @@ run(int argc, char** argv)
   require(authentication == "manifest",
           "Repo file benchmark requires signed manifest authentication");
   const auto configuredSegmentBytes = options.find("--manifest-segment-bytes");
+  const bool legacyRead = phaseOption == "read" && configuredSegmentBytes != options.end() &&
+                          configuredSegmentBytes->second == "8400";
   require(configuredSegmentBytes == options.end() || configuredSegmentBytes->second == "7000" ||
-          configuredSegmentBytes->second == "8400",
-          "manifest segment bytes require manifest mode and a payload of 7000 or 8400 bytes");
-  const auto contentBytes = configuredSegmentBytes != options.end() &&
-                            configuredSegmentBytes->second == "8400"
-    ? LARGE_CONTENT_BYTES : DEFAULT_CONTENT_BYTES;
+          legacyRead, "manifest segments require 7000 bytes (8400 only for legacy reads)");
+  const size_t contentBytes = legacyRead ? 8400 : DEFAULT_CONTENT_BYTES;
   const auto insertMode = options.find("--manifest-insert");
   require(insertMode == options.end() || (phaseOption != "read" &&
           (insertMode->second == "indexed" || insertMode->second == "compact")),
           "manifest INSERT mode requires manifest publication");
-  const bool compactInsert = insertMode != options.end() && insertMode->second == "compact";
+  const bool compactInsert = insertMode == options.end() || insertMode->second == "compact";
   const auto writeSlots = options.find("--manifest-write-slots");
   require(writeSlots == options.end() || (phaseOption != "read" &&
           (writeSlots->second == "3" || writeSlots->second == "5")),
           "manifest write slots require manifest publication and a capacity of 3 or 5");
-  const auto writeCapacity = writeSlots != options.end() && writeSlots->second == "5"
-    ? di::NativeModelCommitPipeline::MAX_CONFIGURED_COMMITS
-    : di::NativeModelCommitPipeline::MAX_ACTIVE_COMMITS;
+  const auto writeCapacity = writeSlots == options.end()
+    ? di::NativeModelCommitPipeline::MAX_ACTIVE_COMMITS : std::stoul(writeSlots->second);
   const auto readPipeline = options.find("--manifest-read-pipeline");
-  const bool boundedRead = readPipeline != options.end();
-  size_t readGroups = 1;
-  if (boundedRead) {
+  size_t readGroups = MAX_MANIFEST_READ_GROUPS;
+  if (readPipeline != options.end()) {
     const auto& mode = readPipeline->second;
     require(phaseOption != "write" &&
             (mode == "serial" || mode == "paired" || mode == "quad"),
             "a bounded read pipeline requires manifest read and serial, paired or quad mode");
+    if (mode == "serial") readGroups = 1;
     if (mode == "paired") readGroups = 2;
-    if (mode == "quad") readGroups = MAX_MANIFEST_READ_GROUPS;
   }
   const auto configuredReadWindow = options.find("--manifest-read-total-window");
   auto totalReadWindow = MANIFEST_READ_WINDOW;
   if (configuredReadWindow != options.end()) {
     const auto& value = configuredReadWindow->second;
-    require(boundedRead && (value == "32" || value == "48" || value == "64"),
+    require(readPipeline != options.end() &&
+            (value == "32" || value == "48" || value == "64"),
             "manifest read total window requires a bounded manifest pipeline and 32, 48 or 64");
     totalReadWindow = static_cast<uint32_t>(std::stoul(value));
   }
-  const auto readWindow = boundedRead ? totalReadWindow / readGroups : 0;
+  const auto readWindow = totalReadWindow / readGroups;
   const auto claimMode = options.find("--manifest-owner-claims");
   require(claimMode == options.end() || (phaseOption != "write" &&
           (claimMode->second == "selected" || claimMode->second == "targeted")),
           "manifest Owner claim mode requires a manifest read");
-  const bool targetedOwnerClaims = claimMode != options.end() && claimMode->second == "targeted";
+  const bool targetedOwnerClaims = claimMode == options.end() || claimMode->second == "targeted";
 
   const auto selectedCertificate = options.find("--signing-certificate");
   const auto groupSize = options.find("--manifest-group-segments");
@@ -247,11 +260,8 @@ run(int argc, char** argv)
           (groupSize->second == "2048" || groupSize->second == "2560" ||
            groupSize->second == "3840")),
           "manifest group size requires manifest publication and 2048, 2560 or 3840 segments");
-  auto manifestGroupSize = CERTIFICATE_GROUP_SEGMENTS;
-  if (groupSize != options.end()) {
-    if (groupSize->second == "2560") manifestGroupSize = LARGE_MANIFEST_GROUP_SEGMENTS;
-    if (groupSize->second == "3840") manifestGroupSize = MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS;
-  }
+  const auto manifestGroupSize = groupSize == options.end()
+    ? MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS : std::stoul(groupSize->second);
   const size_t maxSourcePackets = phaseOption == "read"
     ? MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS : manifestGroupSize;
   require(phaseOption == "write" || phaseOption == "read" || phaseOption == "write-read",
@@ -296,18 +306,20 @@ run(int argc, char** argv)
   const ndn::Name identity(options.at("--user-identity"));
   const auto producer = keys.getPib().getIdentity(identity);
   keys.setDefaultIdentity(producer);
-  const auto serviceKey = producer.getDefaultKey();
-  const auto serviceCertificate = serviceKey.getDefaultCertificate();
+  const auto serviceCertificate = ndn_service_framework::getRsaEncryptionCertificateOrThrow(
+    keys, producer.getDefaultKey().getDefaultCertificate());
   const auto explicitCertificate = selectedCertificate == options.end() ? ndn::Name{} :
     ndn::Name(selectedCertificate->second);
   require(selectedCertificate == options.end() ||
           ndn::security::Certificate::isValidName(explicitCertificate),
           "benchmark signing certificate name is invalid");
-  const auto dataKey = explicitCertificate.empty() ? serviceKey :
-    producer.getKey(ndn::security::extractKeyNameFromCertName(explicitCertificate));
-  const auto certificate = explicitCertificate.empty() ? serviceCertificate :
-    dataKey.getCertificate(explicitCertificate);
-  const auto keyType = dataKey.getKeyType();
+  const auto certificate = explicitCertificate.empty()
+    ? ndn_service_framework::getEcdsaSigningCertificateOrFallback(keys, serviceCertificate)
+    : producer.getKey(ndn::security::extractKeyNameFromCertName(explicitCertificate))
+        .getCertificate(explicitCertificate);
+  require(certificate.isValid() && keys.getTpm().hasKey(certificate.getKeyName()),
+          "benchmark signing certificate or private key unavailable");
+  const auto keyType = ndn_service_framework::getCertificateKeyType(certificate);
   require(keyType == ndn::KeyType::RSA || keyType == ndn::KeyType::EC,
           "benchmark certificate mode requires an RSA or ECDSA signing identity");
   const ndn::Name controller(options.at("--controller-identity"));
@@ -337,31 +349,25 @@ run(int argc, char** argv)
   bootstrap["authentication"] = authentication;
   bootstrap["keyAlgorithm"] = keyType == ndn::KeyType::EC ? "ECDSA" : "RSA";
   bootstrap["signingCertificate"] = certificate.getName().toUri();
+  bootstrap["explicitSigningCertificate"] = !explicitCertificate.empty();
   bootstrap["publicationIncludesReadback"] = false;
   bootstrap["publicationMode"] = "bounded-pipeline";
   bootstrap["publicationMaxActiveCommits"] = writeCapacity;
   record(std::move(bootstrap));
   auto work = std::async(std::launch::async, [&] {
-    std::string phase = "publication";
+    std::string phase = phaseOption == "read" ? "reference" : "publication";
     uint64_t payloadBytes = 0, wireBytes = 0;
     size_t groupIndex = 0;
     try {
       const repo::RepoTarget packetTarget{target.repoNode, target.providerIdentity,
                                           target.servicePrefix};
-      const auto verifyData = [certificate](const ndn::Data& packet) {
-        return ndn::security::verifySignature(packet, certificate);
-      };
       const auto rootName = [&](const Group& group) {
         return manifestScope(identity, group.prefix).rootName();
       };
-      std::optional<repo::RepoClient> packetClient;
-      if (phaseOption != "read") {
-        packetClient.emplace(makePacketClient(user, target));
-      }
+      auto client = makePacketClient(user, target);
       const auto commitSecured = [&](repo::PacketSource packetSource,
                                      repo::RepoPreparedManifest& manifest,
                                      const Group& group, const std::function<void()>& active) {
-        auto& client = *packetClient;
         const repo::RepoOperationOptions operation{deadline, active, {}};
         repo::RepoDataPublication publication;
         publication.compactSegmentManifestInsert = compactInsert;
@@ -401,6 +407,7 @@ run(int argc, char** argv)
                 reference.at("schema") == "ndnsf-repo-file-benchmark-reference-v1" &&
                 reference.at("fileBytes") == fileBytes &&
                 reference.at("sha256") == expected &&
+                reference.at("groups").is_array() &&
                 reference.value("authentication", "") == authentication &&
                 reference.at("signingCertificate") == certificate.getName().toUri() &&
                 reference.at("contentSegmentBytes") == contentBytes,
@@ -414,15 +421,20 @@ run(int argc, char** argv)
           group.wireBytes = item.at("wireBytes").get<uint64_t>();
           require(group.packetCount > 0 &&
                   group.packetCount <= maxSourcePackets &&
-                  group.payloadBytes > 0 && group.payloadBytes <= group.packetCount * contentBytes &&
-                  group.payloadBytes <= fileBytes - payloadBytes &&
-                  group.wireBytes >= group.payloadBytes,
+                  group.payloadBytes > 0 &&
+                  group.payloadBytes == std::min<uint64_t>(group.packetCount * contentBytes,
+                                                           fileBytes - payloadBytes) &&
+                  group.packetCount == (group.payloadBytes + contentBytes - 1) / contentBytes &&
+                  group.wireBytes >= group.payloadBytes &&
+                  group.wireBytes <= repo::REPO_USER_STORAGE_OBJECT_MAX_BYTES,
                   "benchmark reference group invalid");
           payloadBytes += group.payloadBytes;
           wireBytes += group.wireBytes;
           groups.push_back(std::move(group));
         }
         require(payloadBytes == fileBytes, "benchmark reference payload size mismatch");
+        require(reference.value("orderedWireSha256", "") == orderedWireDigest(groups),
+                "benchmark reference ordered wire digest mismatch");
       }
       if (phaseOption != "read") {
       ndn::KeyChain packetKeys;
@@ -491,6 +503,12 @@ run(int argc, char** argv)
           ndn::security::signingByCertificate(certificate), manifestScope(identity, group.prefix),
           {manifestGroupSize, repo::REPO_USER_STORAGE_OBJECT_MAX_BYTES,
            static_cast<uint32_t>(groupPackets)}, manifestContent, {}, ndn::time::seconds(60)));
+        const auto& root = manifest->publication().packets().front();
+        const auto signatureType = keyType == ndn::KeyType::EC
+          ? ndn::tlv::SignatureSha256WithEcdsa : ndn::tlv::SignatureSha256WithRsa;
+        require(root.getSignatureType() == signatureType &&
+                root.getSignatureInfo().getKeyLocator().getName() == certificate.getName(),
+                "benchmark manifest root signer mismatch");
         for (const auto& packet : manifest->publication().packets()) {
           appendOriginal(packet);
         }
@@ -543,27 +561,25 @@ run(int argc, char** argv)
       published.update(Json{{"phase", "publication-total"}, {"payloadBytes", payloadBytes},
         {"wireBytes", wireBytes}, {"sha256", expected}, {"groups", groups.size()},
         {"publicationIncludesReadback", false}, {"publicationMode", "bounded-pipeline"},
-        {"sourceGroupLimit", maxSourcePackets},
+        {"sourceGroupLimit", maxSourcePackets}, {"compactManifestInsert", compactInsert},
         {"publicationMaxActiveCommits", writeCapacity}});
       record(std::move(published));
       if (phaseOption == "write") {
         // The reference is an input record for a later independent reader, not
         // a second Repo or publication authority. Write it atomically and sync
         // before claiming the staged write complete.
-        ndn::util::Sha256 orderedWire;
+        const auto orderedWire = orderedWireDigest(groups);
         Json referenceGroups = Json::array();
         for (const auto& group : groups) {
           referenceGroups.push_back(Json{{"prefix", group.prefix.toUri(ndn::name::UriFormat::CANONICAL)},
             {"packetCount", group.packetCount}, {"payloadBytes", group.payloadBytes},
             {"wireBytes", group.wireBytes}, {"wireSha256", group.wireDigest}});
-          orderedWire.update(ndn::span<const uint8_t>(
-            reinterpret_cast<const uint8_t*>(group.wireDigest.data()), group.wireDigest.size()));
         }
         const auto referencePath = options.at("--reference");
         const auto temporary = referencePath + ".tmp";
         Json reference{{"schema", "ndnsf-repo-file-benchmark-reference-v1"},
           {"fileBytes", fileBytes}, {"sha256", expected}, {"contentSegmentBytes", contentBytes},
-          {"orderedWireSha256", digest(orderedWire)}, {"groups", referenceGroups}};
+          {"orderedWireSha256", orderedWire}, {"groups", std::move(referenceGroups)}};
         reference["authentication"] = authentication;
         reference["signingCertificate"] = certificate.getName().toUri();
         {
@@ -585,13 +601,14 @@ run(int argc, char** argv)
         require(::fsync(directory) == 0, "benchmark reference directory sync failed");
         auto referenceRow = total.result();
         referenceRow.update(Json{{"phase", "reference"}, {"groups", groups.size()},
-          {"orderedWireSha256", digest(orderedWire)},
+          {"orderedWireSha256", orderedWire},
           {"status", "REFERENCE_WRITTEN"}});
         record(std::move(referenceRow));
         auto written = total.result();
         written.update(Json{{"phase", "complete"}, {"pass", true}, {"fileBytes", fileBytes},
           {"sha256", expected}, {"wireBytes", wireBytes}, {"groups", groups.size()},
           {"contentSegmentBytes", contentBytes}, {"stagedPhase", "write"},
+          {"authentication", authentication},
           {"publicationMode", "bounded-pipeline"},
           {"publicationMaxActiveCommits", writeCapacity}});
         record(written);
@@ -602,7 +619,7 @@ run(int argc, char** argv)
       const Measurement retrievalTime;
       ndn::util::Sha256 restored;
       uint64_t restoredBytes = 0;
-      using OwnerPacketSet = repo::VerifiedRepoUserStoragePacketSetV1;
+      using OwnerPacketSet = std::shared_ptr<const repo::VerifiedRepoUserStoragePacketSetV1>;
       std::array<std::future<OwnerPacketSet>, MAX_MANIFEST_READ_GROUPS> pending;
       std::mutex readFailureMutex;
       std::exception_ptr readFailure;
@@ -612,30 +629,27 @@ run(int argc, char** argv)
         const auto& group = groups[index];
         try {
           current();
-          repo::RepoUserStoragePacketSetFetchLimits limits;
-          const repo::RepoOwnerClaimFetch defaults;
-          limits.ackCollectionTimeMs = defaults.ackCollectionTimeMs;
-          limits.maxPacketCount = defaults.maxPacketCount;
-          limits.maxPacketWireBytes = defaults.maxPacketWireBytes;
-          limits.maxManifestWireBytes = defaults.maxManifestWireBytes;
-          const auto scope = manifestScope(identity, group.prefix);
-          limits.targetedExactOwnerClaims = targetedOwnerClaims;
-          if (boundedRead) {
-            limits.manifestFetchWindow = readWindow;
-            limits.maxPacketWireBytes = group.wireBytes;
-          }
-          const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - Clock::now()).count();
-          // The typed Owner result owns the verified wires used by the file oracle.
-          auto result = repo::RepoClient::fetchOriginalDataPacketSetFromUserStorage(
-            *user, target, rootName(group).toUri(ndn::name::UriFormat::ALTERNATE),
-            verifyData, static_cast<int>(std::max<int64_t>(1, remaining)), limits, current, scope);
-          require(result.manifest().sha256 == group.wireDigest,
+          repo::RepoDataFetch request;
+          auto& claim = request.ownerClaim.emplace();
+          claim.objectName = rootName(group).toUri(ndn::name::UriFormat::ALTERNATE);
+          claim.target = packetTarget;
+          claim.segmentManifest = std::make_shared<const ndn_service_framework::SegmentManifestScope>(
+            manifestScope(identity, group.prefix));
+          claim.targetedExactOwnerClaims = targetedOwnerClaims;
+          claim.manifestFetchWindow = readWindow;
+          claim.maxPacketWireBytes = group.wireBytes;
+          repo::RepoOperationOptions operation;
+          operation.deadline = deadline;
+          operation.requireCurrent = current;
+          auto result = client.fetchData(request, operation);
+          require(result.ownerPacketSet &&
+                  result.ownerPacketSet->manifest().sha256 == group.wireDigest,
                   "benchmark signed retrieval did not verify the current Owner claim");
+          require(result.wireBytes == group.wireBytes, "benchmark group wire size mismatch");
           auto row = fetchTime.result();
           row.update(Json{{"phase", "retrieval-fetch"}, {"group", index}});
           record(std::move(row));
-          return result;
+          return std::move(result.ownerPacketSet);
         }
         catch (...) {
           std::lock_guard lock(readFailureMutex);
@@ -674,7 +688,7 @@ run(int argc, char** argv)
           ndn::util::Sha256 wireHash;
           current();
           auto ownerPackets = pending[groupIndex % readGroups].get();
-          const auto& packets = ownerPackets.packetWires();
+          const auto& packets = ownerPackets->packetWires();
           current();
           require(packets.size() == names.size(), "benchmark packet count changed");
           const auto next = groupIndex + readGroups;
@@ -683,6 +697,7 @@ run(int argc, char** argv)
           // one completed group alongside the bounded fetches for the oracle.
           if (overlapNext)
             submitRead(next);
+          const auto groupStart = restoredBytes;
           for (size_t index = 0; index < packets.size(); ++index) {
             const auto& wire = packets[index];
             wireHash.update(ndn::span<const uint8_t>(wire.data(), wire.size()));
@@ -695,10 +710,14 @@ run(int argc, char** argv)
             restored.update(ndn::span<const uint8_t>(content.value(), content.value_size()));
             restoredBytes += content.value_size();
           }
-          require(digest(wireHash) == group.wireDigest, "benchmark original wire changed");
+          const auto receivedDigest = digest(wireHash);
+          require(receivedDigest == group.wireDigest, "benchmark original wire changed");
+          require(restoredBytes - groupStart == group.payloadBytes,
+                  "benchmark group payload size mismatch");
           auto row = groupTime.result();
           row.update(Json{{"phase", phase}, {"group", groupIndex},
             {"payloadBytes", group.payloadBytes}, {"wireBytes", group.wireBytes},
+            {"originalWireSha256", receivedDigest},
             {"authentication", authentication}, {"manifestControlPackets", firstSource},
             {"status", "VERIFIED"}});
           record(std::move(row));
@@ -743,8 +762,10 @@ run(int argc, char** argv)
     }
     catch (const std::exception& error) {
       auto failure = total.result();
+      // In a standalone read both counters came from the reference, not a local write.
       failure.update(Json{{"phase", phase}, {"group", groupIndex}, {"pass", false},
-        {"generatedPayloadBytes", payloadBytes}, {"committedWireBytes", wireBytes},
+        {"generatedPayloadBytes", phaseOption == "read" ? 0 : payloadBytes},
+        {"committedWireBytes", phaseOption == "read" ? 0 : wireBytes},
         {"error", error.what()}});
       record(std::move(failure));
       throw;

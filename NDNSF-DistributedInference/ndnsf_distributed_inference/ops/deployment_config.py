@@ -47,6 +47,8 @@ def _native_assembly_limit_ms():
 
 
 def invalid_repo_manifest_benchmark_option(options, phase):
+    if phase != 'read' and options.get('manifest-segment-bytes') == '8400':
+        return 'manifest-segment-bytes'
     for option, (choices, phase_limit) in REPO_MANIFEST_BENCHMARK_OPTIONS.items():
         if option in options and (options[option] not in choices or
                 (phase_limit is not None and phase not in (phase_limit, 'write-read'))):
@@ -539,10 +541,15 @@ def load_deployment(path, *, prepare_only=False):
                     else {"plan", "manifest", "tokenizer"})
     for key in model:
         model[key] = resolve(model[key], "model." + key, exists=True)
-    storage = _object(config["storage"], "storage", {
-        "state_root", "evidence_root", "scratch_root", "cache_root", "repo_root", "max_bytes",
-        "actor_log_root"},
-        {"state_root", "evidence_root", "scratch_root", "cache_root", "repo_root", "max_bytes"})
+    required_roots = {"state_root", "evidence_root", "scratch_root", "cache_root", "max_bytes"}
+    job_repo = benchmark and not local
+    storage = _object(config["storage"], "storage",
+                      required_roots | {"repo_root", "actor_log_root"},
+                      required_roots if job_repo else required_roots | {"repo_root"})
+    if job_repo:
+        # The benchmark restarts the Repo inside this one allocation. Long-lived
+        # deployments must supply a durable root outside job scratch.
+        storage.setdefault('repo_root', '/tmp/ndnsf-repo-' + config['deployment_id'])
     if local and "actor_log_root" in storage:
         _fail("storage.actor_log_root", "requires slurm-apptainer")
     _integer(storage["max_bytes"], "storage.max_bytes")

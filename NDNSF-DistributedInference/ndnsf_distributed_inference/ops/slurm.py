@@ -65,6 +65,96 @@ def _result_configuration(state, reference):
     return root, config, digest, boot
 
 
+def _benchmark_closeout(args, config, value, roles):
+    """Bind every completed phase and retired Repo to its original Slurm step."""
+    from .allocation import (_private_json, benchmark_phase_id, benchmark_phases,
+                             benchmark_reference_path, read_role)
+
+    plan = benchmark_phases(config)
+    rows = value.get('benchmark_phases', [])
+    finished = value['execution'] == 'COMPLETE'
+    if (not isinstance(rows, list) or len(rows) > len(plan) or
+            (finished and len(rows) != len(plan))):
+        raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_PHASES')
+    owners = {role['kind']: role for role in roles}
+    steps = set()
+    latest = {}
+    receipts = {}
+
+    def closed(role, phase_id):
+        receipt = read_role(args, role, job_id=value['job_id'], phase_id=phase_id)
+        requester = role['kind'] == 'requester'
+        if (not receipt or receipt['status'] != 'STOPPED' or receipt['failure'] or
+                receipt['execution'] != ('COMPLETE' if requester else 'SERVICE_STOPPED') or
+                type(receipt['exit_code']) is not int or
+                receipt['exit_code'] not in ((0,) if requester else (0, -15, 143)) or
+                not any(item['id'] == role['id'] and item.get('proof')
+                        for item in receipt['launches'])):
+            raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_PHASE_NOT_CLOSED:' +
+                                       (phase_id or role['id']))
+        _closed_groups(receipt, args.boot_id, args.configuration_sha256)
+        if receipt['step_id'] in steps:
+            raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_STEP_REUSED')
+        steps.add(receipt['step_id'])
+        return receipt
+
+    for index, (item, row) in enumerate(zip(plan, rows)):
+        phase_id = benchmark_phase_id(item)
+        if (not isinstance(row, dict) or row.get('id', phase_id) != phase_id or
+                any(row.get(key) != expected or type(row[key]) is not type(expected)
+                    for key, expected in item.items())):
+            raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_PHASES')
+        path = Path(value['evidence_root']) / 'benchmark-phases' / (phase_id + '.json')
+        requester = owners['requester']
+        receipt = closed(requester, phase_id)
+        if row['receipt'] != str(path) or _private_json(path) != dict(receipt, benchmark=item):
+            raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_RECEIPT:' + phase_id)
+        argv = next(launch['argv'] for launch in receipt['launches']
+                    if launch['id'] == requester['id'])
+        reference = benchmark_reference_path(
+            config, item, args.deployment.parent / 'actors' / requester['id'])
+        phase = 'write' if item['phase'] == 'write' else 'read'
+        executable = Path(config['release']['prefix']) / 'bin' / 'ndnsf-repo-file-benchmark'
+        if (not isinstance(argv, list) or argv[:1] != [str(executable)] or
+                argv.count('--phase') != 1 or argv.count('--reference') != 1 or
+                argv[-1] in ('--phase', '--reference') or
+                argv[argv.index('--phase') + 1] != phase or
+                argv[argv.index('--reference') + 1] != str(reference)):
+            raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_COMMAND:' + phase_id)
+        latest[requester['id']] = phase_id
+        if finished:
+            receipts[requester['id']] = receipt
+        if item['phase'] == 'write':
+            repo = owners['repo']
+            # A failed attempt can stop between a successful write and its restart.
+            if not finished and index + 1 == len(rows) and 'repoRestarted' not in row:
+                continue
+            if row.get('repoRestarted') is not True:
+                raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_RESTART:' + phase_id)
+            closed(repo, latest.get(repo['id']))
+            latest[repo['id']] = 'incarnation-{}'.format(item['round'])
+
+    # Older allocations only persisted the phase list. Never take a path
+    # component from an unverified closeout, including on a failed attempt.
+    phase_roles = value.get('benchmark_role_phases', latest)
+    if phase_roles != latest:
+        # A failed launch may have entered the next owner before it could
+        # publish a phase or restart completion.
+        if finished or len(rows) == len(plan):
+            raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_OWNER')
+        pending = dict(latest)
+        if rows and rows[-1]['phase'] == 'write' and 'repoRestarted' not in rows[-1]:
+            pending[owners['repo']['id']] = 'incarnation-{}'.format(rows[-1]['round'])
+        else:
+            pending[owners['requester']['id']] = benchmark_phase_id(plan[len(rows)])
+        if phase_roles != pending:
+            raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_OWNER')
+    if finished:
+        repo = owners['repo']
+        receipts[repo['id']] = closed(repo, latest[repo['id']])
+    return phase_roles, receipts
+
+
 def _allocation_result(state, result):
     """Consume original closeout receipts; no image/model access or native result inference."""
     from .allocation import _job_cgroup, _native_match, _private_json, _roles, read_role
@@ -87,32 +177,6 @@ def _allocation_result(state, result):
         raise cluster.ClusterError('SLURM_RESULT_EXTERNAL_REFERENCE_BINDING')
     result.update(execution=value['execution'], failure=value['failure'] or state.get('failure'),
                   oracle='NOT_RUN', readiness=value.get('readiness', 'UNVERIFIED'))
-    if config.get('operation') == 'repo-benchmark':
-        from .allocation import benchmark_phase_id, benchmark_phases
-        complete = value['execution'] == 'COMPLETE'
-        plan = benchmark_phases(config)
-        observed = value.get('benchmark_phases', [] if not complete else None)
-        if not isinstance(observed, list) or not all(isinstance(row, dict) for row in observed):
-            raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_PHASES')
-        if any(row.get('id') is not None for row in observed):
-            expected_keys = [benchmark_phase_id(item) for item in plan]
-            observed_keys = [row.get('id') for row in observed]
-        else:
-            expected_keys = [(item['round'], item['phase']) for item in plan]
-            observed_keys = [(row.get('round'), row.get('phase')) for row in observed]
-        if observed_keys != (expected_keys if complete else expected_keys[:len(observed)]):
-            raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_PHASES')
-        for row in observed:
-            receipt = Path(row['receipt'])
-            if not receipt.is_file() or receipt.is_symlink():
-                raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_RECEIPT')
-            phase = json.loads(receipt.read_text(encoding='utf-8'))
-            if (phase.get('status') != 'STOPPED' or phase.get('execution') != 'COMPLETE' or
-                    any(item.get('status') != 'ZERO' for item in phase.get('cleanup', ()))):
-                raise cluster.ClusterError('SLURM_RESULT_BENCHMARK_PHASE_NOT_CLOSED:' +
-                                           str(row.get('id')))
-        if value['execution'] == 'COMPLETE' and not value['failure']:
-            result['execution'] = 'REPO_BENCHMARK_COMPLETE'
     _closed_groups(value, boot, digest)
     if value['execution'] not in ('COMPLETE', 'FAILED', 'INTERRUPTED'):
         raise cluster.ClusterError('SLURM_RESULT_EXECUTION_UNKNOWN')
@@ -130,33 +194,26 @@ def _allocation_result(state, result):
     args = SimpleNamespace(deployment=root / 'configuration.json', boot_id=boot,
                            configuration_sha256=digest, release_sha256=reference['release_sha256'])
     requesters = []
-    phase_roles = value.get('benchmark_role_phases') or {}
-    benchmark_phases_value = value.get('benchmark_phases') or []
-    if not phase_roles and benchmark_phases_value:
-        # Older SIFs record only the ordered phase list; derive each bounded
-        # role's latest phase/incarnation from it rather than the base paths.
-        last = benchmark_phases_value[-1]
-        last_requester = (last.get('id') or
-                          'round-{}.{}'.format(last.get('round'), last.get('phase')))
-        last_write = next((row for row in reversed(benchmark_phases_value)
-                           if row.get('phase') == 'write'), None)
-        phase_roles = {'requester': last_requester}
-        if last_write is not None:
-            phase_roles['repo'] = 'incarnation-{}'.format(last_write.get('round'))
+    phase_roles, receipts = {}, {}
+    benchmark = config.get('operation') == 'repo-benchmark'
+    if benchmark:
+        phase_roles, receipts = _benchmark_closeout(args, config, value, roles)
     edge = config.get('requester_edge')
     edge_receipt = None
     for role in value['roles']:
-        receipt = read_role(args, role, job_id=reference['job_id'],
-                            phase_id=phase_roles.get(role['id']))
+        phase_id = phase_roles.get(role['id'])
+        receipt = receipts.get(role['id']) or read_role(
+            args, role, job_id=reference['job_id'], phase_id=phase_id)
         if receipt is None and not finished:
-            from .container import management_role_id
-            attempt = next((row for row in value['launches']
-                            if row['id'] == management_role_id('step', role['id'])), {})
+            from .allocation import role_step_id
+            step_id = role_step_id(role, phase_id)
+            attempt = next((row for row in value['launches'] if row['id'] == step_id), {})
             if attempt.get('proof') or attempt.get('spawn_failed') is True:
                 continue
         if receipt is None or receipt['status'] != 'STOPPED':
             raise cluster.ClusterError('SLURM_RESULT_ROLE_NOT_CLOSED:' + role['id'])
-        _closed_groups(receipt, boot, digest)
+        if role['id'] not in receipts:
+            _closed_groups(receipt, boot, digest)
         if receipt['exit_code'] is not None and type(receipt['exit_code']) is not int:
             raise cluster.ClusterError('SLURM_RESULT_EXIT_CODE:' + role['id'])
         if finished and not receipt['launches']:
@@ -238,6 +295,8 @@ def _allocation_result(state, result):
     result['status'] = ('COMPLETE' if complete and not value['external_references'] else
                         'EXTERNAL_UNVERIFIED' if complete else
                         'INTERRUPTED' if value['execution'] == 'INTERRUPTED' else 'FAILED')
+    if result['status'] == 'COMPLETE' and benchmark:
+        result['execution'] = 'REPO_BENCHMARK_COMPLETE'
     if result['status'] == 'COMPLETE' and config.get('operation') == 'prepare':
         result['status'] = 'PREPARED'
         result['execution'] = 'PREPARED'
@@ -515,8 +574,11 @@ def up(config, source, root, timeout, debug=False, timing=False, repo_benchmark=
                     state['status'] = 'AWAITING_NODE_AUDIT'
                     _save(root, state)
                     closed = snapshot(state, timeout=min(30, _remaining(deadline)))
-                    if (config.get('operation') == 'prepare' and
-                            closed['status'] == 'PREPARED' and closed['actor_cleanup'] == 'ZERO'):
+                    prepared = config.get('operation') == 'prepare' and closed['status'] == 'PREPARED'
+                    measured = (config.get('operation') == 'repo-benchmark' and
+                                closed['status'] == 'COMPLETE' and
+                                closed.get('execution') == 'REPO_BENCHMARK_COMPLETE')
+                    if (prepared or measured) and closed['actor_cleanup'] == 'ZERO':
                         state.update(status='STOPPED', needs_closeout=False)
                         _save(root, state)
                         closed['operation_stage'] = 'STOPPED'

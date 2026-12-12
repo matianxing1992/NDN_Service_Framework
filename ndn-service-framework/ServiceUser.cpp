@@ -322,19 +322,6 @@ namespace ndn_service_framework
             }
         }
 
-        std::string
-        formatAttributesForLog(const std::vector<std::string>& attributes)
-        {
-            std::ostringstream os;
-            for (size_t i = 0; i < attributes.size(); ++i) {
-                if (i > 0) {
-                    os << ",";
-                }
-                os << attributes[i];
-            }
-            return os.str();
-        }
-
         ndn::Block
         makeNacInlineContentBlock(const ndn::Buffer& payload)
         {
@@ -433,80 +420,16 @@ namespace ndn_service_framework
         }
 
         ndn::security::Certificate
-        getExistingSigningCertificateOrFallback(ndn::KeyChain& keyChain,
-                                                const ndn::security::Certificate& encryptionCert)
+        getExistingSigningCertificateOrFallback(const ndn::security::Certificate& identityCert)
         {
-            if (const char* value = std::getenv("NDNSF_DISABLE_SPLIT_SIGNING")) {
-                std::string text(value);
-                std::transform(text.begin(), text.end(), text.begin(),
-                               [] (unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                if (!(text.empty() || text == "0" || text == "false" ||
-                      text == "no" || text == "off")) {
-                    return encryptionCert;
-                }
-            }
-            const auto identityName = encryptionCert.getIdentity();
-            try {
-                auto identity = keyChain.getPib().getIdentity(identityName);
-                for (const auto& key : identity.getKeys()) {
-                    if (key.getKeyType() == ndn::KeyType::EC) {
-                        try {
-                            return key.getDefaultCertificate();
-                        }
-                        catch (const std::exception&) {
-                            continue;
-                        }
-                    }
-                }
-            }
-            catch (const std::exception&) {
-                return encryptionCert;
-            }
-            return encryptionCert;
-        }
-
-        ndn::KeyType
-        getCertificateKeyType(const ndn::security::Certificate& cert)
-        {
-            ndn::security::transform::PublicKey publicKey;
-            publicKey.loadPkcs8(cert.getPublicKey());
-            return publicKey.getKeyType();
+            ndn::KeyChain keyChain;
+            return getEcdsaSigningCertificateOrFallback(keyChain, identityCert);
         }
 
         bool
         isRsaCertificate(const ndn::security::Certificate& cert)
         {
             return getCertificateKeyType(cert) == ndn::KeyType::RSA;
-        }
-
-        ndn::security::Certificate
-        getExistingEncryptionCertificateOrThrow(const ndn::security::Certificate& identityHintCert)
-        {
-            if (isRsaCertificate(identityHintCert)) {
-                return identityHintCert;
-            }
-
-            ndn::KeyChain keyChain;
-            const auto identityName = identityHintCert.getIdentity();
-            try {
-                auto identity = keyChain.getPib().getIdentity(identityName);
-                for (const auto& key : identity.getKeys()) {
-                    if (key.getKeyType() == ndn::KeyType::RSA) {
-                        return key.getDefaultCertificate();
-                    }
-                }
-            }
-            catch (const std::exception&) {
-            }
-
-            throw std::invalid_argument("ServiceUser requires an RSA encryption certificate for NAC-ABE");
-        }
-
-        ndn::security::Certificate
-        getExistingSigningCertificateOrFallback(const ndn::security::Certificate& encryptionCert)
-        {
-            ndn::KeyChain keyChain;
-            return getExistingSigningCertificateOrFallback(keyChain, encryptionCert);
         }
 
         void
@@ -2937,7 +2860,7 @@ namespace ndn_service_framework
                              std::string trustSchemaPath)
         : ServiceUser(ExternalKeyChainTag{}, face,
                       std::move(group_prefix),
-                      getExistingEncryptionCertificateOrThrow(identityCert),
+                      getRsaEncryptionCertificateOrThrow(identityCert),
                       getExistingSigningCertificateOrFallback(identityCert),
                       std::move(attrAuthorityCertificate),
                       std::move(trustSchemaPath), nullptr)
@@ -3243,7 +3166,7 @@ namespace ndn_service_framework
         : ServiceUser(LocalMockTag{},
                       face,
                       std::move(group_prefix),
-                      getExistingEncryptionCertificateOrThrow(identityCert),
+                      getRsaEncryptionCertificateOrThrow(identityCert),
                       getExistingSigningCertificateOrFallback(identityCert),
                       std::move(attrAuthorityCertificate),
                       std::move(trustSchemaPath))
@@ -7423,7 +7346,7 @@ namespace ndn_service_framework
         }
         NDN_LOG_DEBUG(" selected serviceName=" << serviceName.toUri()
                   << " final request name=" << requestName.toUri()
-                  << " userToken=" << requestMessage.getUserToken());
+                  << " userTokenPresent=" << !requestMessage.getUserToken().empty());
         NDN_LOG_DEBUG("PublishRequestV2 selected serviceName=" << serviceName.toUri()
                      << " final request name=" << requestName.toUri());
 
@@ -10198,19 +10121,7 @@ namespace ndn_service_framework
         SelectionStatusTimeoutHandler statusTimeoutHandler,
         SelectionStatusOptions statusOptions)
     {
-        // The base RequestMessage overload enters here directly, while the
-        // typed/Targeted wrappers also prepare before reaching this boundary.
-        // Keep every publication path behind the same readiness/status gate.
-        // Every publication path passes here, so this is the one place that must refuse a caller whose
-        // authority for the service is gone. Without it a revoked User reached this function, published a
-        // Request and waited for a terminal event that no Provider would produce.
-        if (const auto status = m_revocationStates.find(serviceName.toUri());
-            status != m_revocationStates.end() && status->second.hasCurrentStatus() &&
-            !authorizeControllerTransition(serviceName, ProtectedTransition::DISCOVERY)) {
-            NDN_LOG_ERROR("Reject request under revoked Controller status service="
-                          << serviceName.toUri() << " requestId=" << requestId.toUri());
-            return ndn::Name();
-        }
+        // prepareRequestControllerVersion authorizes DISCOVERY under the status lock.
         if (!prepareRequestControllerVersion(requestMessage, serviceName, requestId)) {
             return ndn::Name();
         }
@@ -12531,7 +12442,7 @@ namespace ndn_service_framework
             NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=CALLBACK_SKIPPED_NO_PENDING timestamp_us="
                       << nowMicroseconds()
                       << " requestId=" << requestId.toUri()
-                      << " userToken=" << responseMessage.getUserToken());
+                      << " userTokenPresent=" << !responseMessage.getUserToken().empty());
             return;
         }
         if (isSpec192StatusService(pendingCall->second.serviceName)) {
@@ -12600,7 +12511,7 @@ namespace ndn_service_framework
 
         NDN_LOG_TRACE("[ServiceUser] RESPONSE accepted requestId="
                   << requestId.toUri()
-                  << " userToken=" << responseMessage.getUserToken());
+                  << " userTokenPresent=" << !responseMessage.getUserToken().empty());
         NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=CALLBACK_FIRED timestamp_us="
                   << nowMicroseconds()
                   << " requestId=" << requestId.toUri()
@@ -12619,20 +12530,25 @@ namespace ndn_service_framework
             return;
         }
 
-        const bool queued = m_handlerPool.post(
-            [responseHandler = std::move(responseHandler),
-             responseMessage = std::move(responseMessage),
-             requestId,
-             traceEnabled = m_timelineTrace]() mutable {
-                responseHandler(responseMessage);
-                if (traceEnabled) {
-                    logTimelineTrace("user", "callback_done", requestId);
-                }
-            });
-        if (!queued) {
+        // A terminal response has already retired the pending call. Preserve
+        // one delivery if the bounded pool rejects the work before enqueueing.
+        std::function<void()> deliver = [handler = std::move(responseHandler),
+                        message = std::move(responseMessage),
+                        requestId, traceEnabled = m_timelineTrace] {
+            handler(message);
+            if (traceEnabled) {
+                logTimelineTrace("user", "callback_done", requestId);
+            }
+        };
+        if (!m_handlerPool.tryPost(deliver)) {
             NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=CALLBACK_QUEUE_FULL timestamp_us="
-                      << nowMicroseconds()
-                      << " requestId=" << requestId.toUri());
+                          << nowMicroseconds() << " requestId=" << requestId.toUri());
+            try {
+                deliver();
+            }
+            catch (...) {
+                NDN_LOG_ERROR("User response callback failed during inline delivery");
+            }
         }
     }
 
@@ -15222,9 +15138,7 @@ namespace ndn_service_framework
             if (!validateCollaborationSelection(pendingCall.collaborationPlan,
                                                 selectedParticipants,
                                                 validationError)) {
-                NDN_LOG_ERROR("Reject collaboration selection for request "
-                              << pendingCall.requestMessage.getUserToken()
-                              << ": " << validationError);
+                NDN_LOG_ERROR("Reject collaboration selection: " << validationError);
                 return false;
             }
             for (const auto& participant : selectedParticipants) {
@@ -17086,19 +17000,14 @@ void ServiceUser::finishRequestAckOnEventLoop(
                      << providerName.toUri() << " "
                      << serviceName.toUri() << " "
                      << requestID.toUri());
-        const auto ackPayload = AckMessage.getPayload();
-        const std::string ackPayloadText(
-            reinterpret_cast<const char*>(ackPayload.data()),
-            ackPayload.size());
         NDN_LOG_DEBUG("[ServiceUser] ACK received timestampMs="
                   << nowMilliseconds()
                   << " requestId=" << requestID.toUri()
                   << " providerName=" << providerName.toUri()
                   << " status=" << AckMessage.getStatus()
-                  << " message=" << AckMessage.getMessage()
-                  << " userToken=" << AckMessage.getUserToken()
-                  << " providerToken=" << AckMessage.getProviderToken()
-                  << " payload=" << ackPayloadText);
+                  << " userTokenPresent=" << !AckMessage.getUserToken().empty()
+                  << " providerTokenPresent=" << !AckMessage.getProviderToken().empty()
+                  << " payloadBytes=" << AckMessage.getPayloadSize());
         const ndn::Name ackName =
             ndn_service_framework::makeRequestAckNameV2(providerName, identity,
                                                         serviceName, requestID);

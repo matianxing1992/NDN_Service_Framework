@@ -88,8 +88,7 @@ isOwnedInsertRequest(const std::vector<uint8_t>& request, bool allowManifest = f
 std::vector<uint8_t>
 payloadOf(const ndn_service_framework::RequestMessage& request)
 {
-  const auto payload = request.getPayload();
-  return std::vector<uint8_t>(payload.begin(), payload.end());
+  return request.getPayload();
 }
 
 std::string
@@ -1528,6 +1527,8 @@ RepoNode::putManifest(const RepoObjectManifest& manifest)
 bool
 RepoNode::isPersistentArtifactVisible(const RepoObjectManifest& manifest) const
 {
+  if (m_artifactMetadataStore && manifest.objectType == "ndn-data-wire")
+    return false;
   if (m_artifactMetadataStore && manifest.objectType == "original-packet-set") {
     if (manifest.generation == 0 || manifest.operationId.empty() ||
         manifest.lifecycleState != "COMMITTED") {
@@ -1563,7 +1564,9 @@ RepoNode::requirePersistentArtifactVisible(const RepoObjectManifest& manifest) c
 std::vector<uint8_t>
 RepoNode::get(const std::string& objectName) const
 {
-  requirePersistentArtifactVisible(m_core.getManifest(objectName));
+  const auto manifest = getManifest(objectName);
+  if (manifest.objectType == "ndn-data-wire" || manifest.objectType == "original-packet-set")
+    return getDataPacket(objectName);
   return m_core.get(objectName);
 }
 
@@ -1593,17 +1596,25 @@ RepoNode::abortRanges(const std::string& objectName)
 std::vector<uint8_t>
 RepoNode::getRange(const std::string& objectName, RepoByteRange range) const
 {
-  const auto manifest = m_core.getManifest(objectName);
-  requirePersistentArtifactVisible(manifest);
+  const auto manifest = getManifest(objectName);
+  if (manifest.objectType == "ndn-data-wire") {
+    // A projected packet can have a same-name standalone copy in the store.
+    // Resolve its admitted holder again instead of reading that copy by key.
+    const auto wire = getDataPacket(objectName);
+    if (range.offsetBytes > wire.size() || range.lengthBytes > wire.size() - range.offsetBytes)
+      throw std::out_of_range("repo-file-range-read-out-of-bounds");
+    const auto first = wire.begin() + range.offsetBytes;
+    return {first, first + range.lengthBytes};
+  }
   return m_core.getRange(manifest.objectName, range);
 }
 
 RepoObjectManifest
 RepoNode::getManifest(const std::string& objectName) const
 {
-  auto manifest = m_core.getManifest(objectName);
-  requirePersistentArtifactVisible(manifest);
-  return manifest;
+  return m_core.getManifest(objectName, [this] (const auto& holder) {
+    return isPersistentArtifactVisible(holder);
+  });
 }
 
 std::vector<RepoObjectManifest>
@@ -1653,7 +1664,9 @@ RepoNode::importLegacyDataPacketReceipt(const std::string& dataName)
 std::vector<uint8_t>
 RepoNode::getDataPacket(const std::string& dataName) const
 {
-  return m_core.getDataPacket(dataName);
+  return m_core.getDataPacket(dataName, [this] (const auto& holder) {
+    return isPersistentArtifactVisible(holder);
+  });
 }
 
 ndn::Data
@@ -1684,7 +1697,9 @@ RepoNode::getDataPacket(const ndn::Interest& interest) const
 bool
 RepoNode::hasDataPacket(const std::string& dataName) const
 {
-  return m_core.hasDataPacket(dataName);
+  return m_core.hasDataPacket(dataName, [this] (const auto& holder) {
+    return isPersistentArtifactVisible(holder);
+  });
 }
 
 void
@@ -3371,8 +3386,7 @@ RepoNode::handleStoreManifest(const std::vector<uint8_t>& request)
 std::vector<uint8_t>
 RepoNode::handleFetch(const std::vector<uint8_t>& request) const
 {
-  requirePersistentArtifactVisible(m_core.getManifest(toString(request)));
-  return m_core.handleFetch(request);
+  return get(toString(request));
 }
 
 std::vector<uint8_t>
@@ -3507,8 +3521,7 @@ RepoNode::handleManifest(const std::vector<uint8_t>& request,
     }
     return wire;
   }
-  requirePersistentArtifactVisible(m_core.getManifest(toString(request)));
-  return m_core.handleManifest(request);
+  return toBytes(getManifest(toString(request)).toJson());
 }
 
 std::vector<uint8_t>
@@ -3652,9 +3665,13 @@ RepoNode::handleCatalogSnapshot() const
 std::vector<uint8_t>
 RepoNode::handleCatalogDelta(const std::vector<uint8_t>& request) const
 {
-  const auto text = toString(request);
-  const auto sinceEpoch = text.empty() ? 0 : static_cast<uint64_t>(std::stoull(text));
+  const auto sinceEpoch = decodeCatalogDeltaRequest(request);
   auto delta = m_core.catalogDelta(sinceEpoch);
+  for (const auto& entry : delta.entries) {
+    if (m_artifactMetadataStore && entry.state == "DELETED" &&
+        entry.manifest.objectType == "original-packet-set")
+      throw std::runtime_error("repo-catalog-delta-history-unavailable");
+  }
   delta.entries.erase(std::remove_if(
     delta.entries.begin(), delta.entries.end(), [this] (const auto& entry) {
       return !isPersistentArtifactVisible(entry.manifest);
@@ -3665,8 +3682,9 @@ RepoNode::handleCatalogDelta(const std::vector<uint8_t>& request) const
 std::vector<uint8_t>
 RepoNode::handleCatalogLookup(const std::vector<uint8_t>& request) const
 {
-  auto entry = m_core.catalogLookup(toString(request));
-  requirePersistentArtifactVisible(entry.manifest);
+  auto entry = m_core.catalogLookup(toString(request), [this] (const auto& holder) {
+    return isPersistentArtifactVisible(holder);
+  });
   return toBytes(entry.toJson());
 }
 

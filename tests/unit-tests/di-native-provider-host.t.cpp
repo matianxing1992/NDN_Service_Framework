@@ -2455,12 +2455,37 @@ struct Spec231ScopedCleanup
 };
 
 void
-runSpec231HostScopedDrainCase(bool reServe)
+enableTestWithdrawal(NativeServiceDefinition& definition)
+{
+  definition.withdrawalPersistencePolicyId = "empty-service-policy";
+  definition.handoffOwnerContextResolver = [](
+    const ndn::Name&, const ndn::Name&, const std::string&)
+    -> ndnsf::di::NativeConversationHandoffOwnerContextV1 {
+    throw std::runtime_error("empty withdrawal must not resolve an Owner");
+  };
+}
+
+ndnsf::di::NativeWithdrawalOptionsV1
+testWithdrawalOptions()
+{
+  ndnsf::di::NativeWithdrawalOptionsV1 options;
+  options.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  options.drainDeadline = options.deadline + std::chrono::milliseconds(250);
+  options.maxConversations = 1;
+  options.maxTotalBytes = 1024;
+  options.persistencePolicyId = "empty-service-policy";
+  return options;
+}
+
+void
+runSpec231HostScopedDrainCase(bool reServe, bool withdraw = false)
 {
   Spec231ScopedFixture fixture(reServe ? "host-replace" : "host-stop");
   auto host = std::make_shared<NativeInferenceProvider>(
     fixture.provider, std::make_shared<NativeAdapterRegistry>());
   auto definition = makeHostService(fixture.serviceName.toUri(), makeAcceptingAckHandler());
+  if (withdraw)
+    enableTestWithdrawal(definition);
   auto config = makeHostConfig(fixture.serviceName.toUri());
   std::atomic<bool> observerEntered{false};
   std::string observedFailure;
@@ -2483,6 +2508,13 @@ runSpec231HostScopedDrainCase(bool reServe)
   fixture.dispatch(ndn::Buffer{'{', '}'}, "/Backbone");
   BOOST_REQUIRE(fixture.pumpUntil([&] { return observerEntered.load(std::memory_order_acquire); }));
   BOOST_CHECK(!observedFailure.empty());
+  if (withdraw) {
+    const auto handle = registration->withdraw(testWithdrawalOptions());
+    const auto result = handle.result(std::chrono::seconds(3));
+    BOOST_CHECK(!result.closed);
+    BOOST_CHECK_EQUAL(result.reason, "DRAIN_TIMEOUT");
+    BOOST_CHECK(handle.status() == ndnsf::di::NativeWithdrawalStatusV1::Failed);
+  }
   registration->close();
   BOOST_CHECK(!registration->drain(std::chrono::milliseconds::zero()));
   if (reServe) {
@@ -2745,6 +2777,28 @@ BOOST_AUTO_TEST_CASE(RejectedQueueAndThrowingHandlerReleaseTheirLeases)
       return fixture.waitForHandlers(std::chrono::milliseconds::zero());
     }));
   }
+}
+
+BOOST_AUTO_TEST_CASE(EmptyWithdrawalWaitsForOrdinaryHandler)
+{
+  runSpec231HostScopedDrainCase(false, true);
+}
+
+BOOST_AUTO_TEST_CASE(EmptyWithdrawalClosesAnIdleRegistration)
+{
+  Spec231ScopedFixture fixture("withdraw-idle");
+  auto host = std::make_shared<NativeInferenceProvider>(
+    fixture.provider, std::make_shared<NativeAdapterRegistry>());
+  auto definition = makeHostService(fixture.serviceName.toUri(), makeAcceptingAckHandler());
+  enableTestWithdrawal(definition);
+  auto registration = host->serve(definition, makeHostConfig(fixture.serviceName.toUri()));
+  const auto handle = registration.withdraw(testWithdrawalOptions());
+  const auto result = handle.result(std::chrono::seconds(3));
+  BOOST_CHECK(result.closed);
+  BOOST_CHECK(!result.forced);
+  BOOST_CHECK_EQUAL(result.reason, "EMPTY");
+  BOOST_CHECK(registration.closed());
+  BOOST_CHECK(host->drain(std::chrono::seconds(2)));
 }
 
 BOOST_AUTO_TEST_CASE(NativeServiceAndHostDrainWaitForOrdinaryHandler)

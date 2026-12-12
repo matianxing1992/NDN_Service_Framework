@@ -100,22 +100,14 @@ class DIRepoArtifactResolver:
 
     def __init__(self, repo_client: Any):
         try:
-            from py_repoclient import ArtifactRepositoryApi, RepoClient
+            from py_repoclient import ArtifactRepositoryApi
         except ImportError as exc:
             raise RuntimeError(
                 "DI_REPO_NATIVE_BINDING_UNAVAILABLE: install the T008 pybind wrapper"
             ) from exc
 
-        if type(repo_client) is RepoClient:
-            if type(repo_client.artifact_api) is not ArtifactRepositoryApi:
-                raise TypeError("T008 RepoClient does not own its native ArtifactRepositoryApi")
-        elif type(repo_client) is ArtifactRepositoryApi:
-            pass
-        else:
-            raise TypeError(
-                "DI Repo resolver requires an exact T008 RepoClient or "
-                "ArtifactRepositoryApi instance"
-            )
+        if type(repo_client) is not ArtifactRepositoryApi:
+            raise TypeError("DI Repo resolver requires an exact T008 ArtifactRepositoryApi instance")
         self._client = repo_client
 
     def fetch_bytes(

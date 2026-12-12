@@ -1,4 +1,5 @@
-#include "ndnsf-distributed-repo/RepoClient.hpp"
+#include "repo-test-directory.hpp"
+#include "ndnsf-distributed-repo/repo-client-compat.hpp"
 #include "ndnsf-distributed-repo/repo-store-api.hpp"
 #include "ndnsf-distributed-repo/RepoCore.hpp"
 #include "ndnsf-distributed-repo/RepoNode.hpp"
@@ -9,16 +10,17 @@
 #include "ndn-service-framework/LocalServiceRegistry.hpp"
 
 #include <ndn-cxx/security/key-chain.hpp>
-#include <ndn-cxx/util/segmenter.hpp>
 
-#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 #include <unistd.h>
 
 int
 main()
+try
 {
   using namespace ndnsf_distributed_repo;
 
@@ -26,21 +28,10 @@ main()
   ndn::Name signerIdentity("/example/repo/user/smoke");
   signerIdentity.appendNumber(static_cast<uint64_t>(getpid()));
   const auto signingIdentity = keyChain.createIdentity(signerIdentity);
-  const auto tempPrefix = std::filesystem::temp_directory_path() /
-    ("ndnsf-distributed-repo-smoke-" + std::to_string(getpid()));
-  const auto nodeSqlitePath = tempPrefix.string() + "-node.sqlite3";
-  const auto embeddedCoreSqlitePath = tempPrefix.string() + "-core.sqlite3";
-  const auto embeddedNodeSqlitePath = tempPrefix.string() + "-embedded.sqlite3";
-  char packetDirectory[] = "/tmp/ndnsf-repo-smoke-packets-XXXXXX";
-  if (!::mkdtemp(packetDirectory)) throw std::runtime_error("cannot create packet fixture");
-  const std::filesystem::path packetRoot(packetDirectory);
-  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code e; std::filesystem::remove_all(path, e); } } packetCleanup{packetRoot};
-  for (const auto& path : {nodeSqlitePath, embeddedCoreSqlitePath,
-                           embeddedNodeSqlitePath}) {
-    std::filesystem::remove(path);
-    std::filesystem::remove(path + "-wal");
-    std::filesystem::remove(path + "-shm");
-  }
+  const RepoTestDirectory scratch;
+  const auto& packetRoot = scratch.path();
+  const auto embeddedCoreSqlitePath = (packetRoot / "core.sqlite3").string();
+  const auto embeddedNodeSqlitePath = (packetRoot / "embedded.sqlite3").string();
 
   const std::vector<uint8_t> payload = {'n', 'd', 'n', 's', 'f', '-', 'r', 'e', 'p', 'o'};
   std::vector<StorageCapability> candidates = {
@@ -71,7 +62,8 @@ main()
     }
   }
 
-  RepoNode node(ndn::Name(RepoClient::DEFAULT_SERVICE_NAME),
+  const ndn::Name prefix(RepoClient::DEFAULT_SERVICE_NAME);
+  RepoNode node(prefix,
                 {"/repo/A", 1024 * 1024, 0, 0.10, 0.99, "rack-a",
                  {"model", "intermediate"}},
                 makeTieredRepoStore(makeFilesystemRepoStore((packetRoot / "store").string(),
@@ -128,7 +120,7 @@ main()
     return 1;
   }
 
-  const auto clientManifest = RepoClient::makeManifest(
+  const auto clientManifest = RepoClientCompat::makeManifest(
     "/example/repo/user/NDNSF-DISTRIBUTED-REPO/OBJECT/"
     "NDNSF-DI/ARTIFACT/demo/client-object",
     "model",
@@ -206,41 +198,38 @@ main()
   }
 
   const std::string fetchedDataPrefix = insertPrefix.toUri(ndn::name::UriFormat::CANONICAL);
-  ndn::Segmenter segmenter(keyChain, ndn::security::SigningInfo(signingIdentity));
-  std::vector<std::vector<uint8_t>> fakeWirePackets;
-  for (const auto& name : insertPayloadManifest.packetNames)
-    fakeWirePackets.push_back(node.getDataPacket(name));
-  std::vector<uint8_t> fakeConcatenated;
-  for (const auto& packet : fakeWirePackets) {
-    fakeConcatenated.insert(fakeConcatenated.end(), packet.begin(), packet.end());
-  }
-  node.setDataReferenceFetcher([&] (const RepoDataReference& reference) {
-    if (reference.dataPrefix != fetchedDataPrefix) {
-      throw std::runtime_error("unexpected fake data prefix");
-    }
-    return fakeWirePackets;
+  const auto packets = RepoStoreApi::getDataPackets(node, insertPayloadManifest);
+  RepoNode replica(prefix, {"/repo/B", 1U << 20, 0, 0.05, 0.98, "rack-b", {"model"}},
+                   makeFilesystemRepoStore((packetRoot / "replica").string(), 1U << 20, 1U << 20));
+  replica.setDataReferenceFetcher([&] (const RepoDataReference& request) {
+    if (request.dataPrefix != fetchedDataPrefix)
+      throw std::runtime_error("unexpected reference prefix");
+    return packets;
   });
   RepoDataReference reference;
-  reference.objectName =
-    insertPayloadStatus.objectName;
-  reference.dataPrefix =
-    fetchedDataPrefix;
+  reference.objectName = insertPayloadStatus.objectName;
+  reference.dataPrefix = fetchedDataPrefix;
   reference.hasFinalSegment = true;
-  reference.finalSegment = 1;
-  reference.expectedSize = fakeConcatenated.size();
-  reference.expectedSha256 = sha256Hex(fakeConcatenated);
-  reference.objectType = "app-owned-segmented-data";
-  const auto referenceStatus = RepoStoreApi::insert(node, reference);
-  const auto queriedReferenceStatus = RepoStoreApi::status(node, referenceStatus.operationId);
-  const auto referenceManifest = node.getManifest(reference.objectName);
-  if (referenceStatus.state != "DONE" ||
-      queriedReferenceStatus.state != "DONE" ||
-      queriedReferenceStatus.completedSegments != fakeWirePackets.size() ||
-      referenceManifest.segmentCount != fakeWirePackets.size() ||
-      referenceManifest.packetNames.size() != fakeWirePackets.size() ||
-      node.getDataPacket(referenceManifest.packetNames[0]) != fakeWirePackets[0] ||
-      node.getDataPacket(referenceManifest.packetNames[1]) != fakeWirePackets[1]) {
-    std::cerr << "repo store-from-reference wire packet path mismatch\n";
+  reference.finalSegment = packets.size() - 1;
+  reference.expectedSize = insertPayloadManifest.size;
+  reference.expectedSha256 = insertPayloadManifest.sha256;
+  reference.objectType = insertPayloadManifest.objectType;
+
+  auto truncated = reference;
+  --truncated.finalSegment;
+  const auto rejected = RepoStoreApi::insert(replica, truncated);
+  if (rejected.state != "FAILED" ||
+      rejected.message.find("packet count does not match requested segment range") ==
+        std::string::npos || !RepoStoreApi::list(replica).empty()) {
+    std::cerr << "repo did not reject a mismatched reference before storing packets\n";
+    return 1;
+  }
+  const auto stored = RepoStoreApi::insert(replica, reference);
+  const auto observed = RepoStoreApi::status(replica, stored.operationId);
+  if (stored.state != "DONE" || observed.state != "DONE" ||
+      observed.completedSegments != packets.size() ||
+      RepoStoreApi::getDataPackets(replica, replica.getManifest(reference.objectName)) != packets) {
+    std::cerr << "repo store-from-reference wire packet path mismatch " << stored.message << "\n";
     return 1;
   }
 
@@ -261,55 +250,37 @@ main()
 
   ndn_service_framework::LocalServiceRegistry localRegistry;
   RepoNode embeddedNode(
-    ndn::Name(RepoClient::DEFAULT_SERVICE_NAME),
+    prefix,
     {"/repo/in-app", 1024 * 1024, 0, 0.0, 1.0, "local", {"embedded"}},
     makeTieredRepoStore(embeddedNodeSqlitePath, 4096));
   embeddedNode.registerLocalServices(localRegistry);
-  if (!localRegistry.hasService(
-        makeRepoServiceName(ndn::Name(RepoClient::DEFAULT_SERVICE_NAME), "STORE")) ||
-      !localRegistry.hasService(
-        makeRepoServiceName(ndn::Name(RepoClient::DEFAULT_SERVICE_NAME), "CATALOG_STATUS")) ||
-      !localRegistry.hasService(
-        makeRepoServiceName(ndn::Name(RepoClient::DEFAULT_SERVICE_NAME), "CACHE_STATUS"))) {
+  if (!localRegistry.hasService(makeRepoServiceName(prefix, "STORE")) ||
+      !localRegistry.hasService(makeRepoServiceName(prefix, "CATALOG_STATUS")) ||
+      !localRegistry.hasService(makeRepoServiceName(prefix, "CACHE_STATUS"))) {
     std::cerr << "embedded repo block local services not registered\n";
     return 1;
   }
-  const auto localManifest = RepoClient::localPut(
-    localRegistry,
-    ndn::Name(RepoClient::DEFAULT_SERVICE_NAME),
-    "/example/repo/user/NDNSF-DISTRIBUTED-REPO/OBJECT/local/block-object",
-    payload,
-    segmentedOptions);
-  const auto localCatalogStatus = RepoClient::localCatalogStatus(
-    localRegistry, ndn::Name(RepoClient::DEFAULT_SERVICE_NAME));
-  const auto localCacheStatus = RepoClient::localCacheStatus(
-    localRegistry, ndn::Name(RepoClient::DEFAULT_SERVICE_NAME));
-  const auto localCatalogLookup = RepoClient::localCatalogLookup(
-    localRegistry, ndn::Name(RepoClient::DEFAULT_SERVICE_NAME),
-    localManifest.objectName);
-  if (RepoClient::localGet(localRegistry,
-                           ndn::Name(RepoClient::DEFAULT_SERVICE_NAME),
-                           localManifest.objectName) != payload ||
-      RepoClient::localGetManifest(localRegistry,
-                                   ndn::Name(RepoClient::DEFAULT_SERVICE_NAME),
-                                   localManifest.objectName).sha256 != localManifest.sha256 ||
-      RepoClient::localList(localRegistry,
-                            ndn::Name(RepoClient::DEFAULT_SERVICE_NAME)).empty() ||
+  const auto localManifest = RepoClientCompat::localPut(
+    localRegistry, prefix, "/example/repo/user/NDNSF-DISTRIBUTED-REPO/OBJECT/local/block-object",
+    payload, segmentedOptions);
+  const auto& name = localManifest.objectName;
+  const auto localCatalogStatus = RepoClientCompat::localCatalogStatus(localRegistry, prefix);
+  const auto localCacheStatus = RepoClientCompat::localCacheStatus(localRegistry, prefix);
+  const auto localCatalogLookup = RepoClientCompat::localCatalogLookup(localRegistry, prefix, name);
+  const auto storedManifest = RepoClientCompat::localGetManifest(localRegistry, prefix, name);
+  if (RepoClientCompat::localGet(localRegistry, prefix, name) != payload ||
+      storedManifest.sha256 != localManifest.sha256 ||
+      RepoClientCompat::localList(localRegistry, prefix).empty() ||
       localCatalogStatus.repoNode != "/repo/in-app" ||
       localCacheStatus.storageBackend != "tiered" ||
       localCacheStatus.authoritativeBackend != "sqlite" ||
-      localCatalogLookup.manifest.objectName != localManifest.objectName ||
-      !RepoClient::localRemove(localRegistry,
-                               ndn::Name(RepoClient::DEFAULT_SERVICE_NAME),
-                               localManifest.objectName)) {
+      localCatalogLookup.manifest.objectName != name ||
+      !RepoClientCompat::localRemove(localRegistry, prefix, name)) {
     std::cerr << "embedded repo block local API mismatch\n";
     return 1;
   }
 
-  const auto sqlitePath = std::filesystem::path(tempPrefix.string() + "-restart.sqlite3");
-  std::filesystem::remove(sqlitePath);
-  std::filesystem::remove(sqlitePath.string() + "-wal");
-  std::filesystem::remove(sqlitePath.string() + "-shm");
+  const auto sqlitePath = packetRoot / "restart.sqlite3";
   const std::string persistentObjectName =
     "/example/repo/user/NDNSF-DISTRIBUTED-REPO/OBJECT/local/persistent-object";
   {
@@ -330,7 +301,7 @@ main()
       makeTieredRepoStore(sqlitePath.string(), 4096));
     const auto restartedCatalog = restartedCore.catalogStatus();
     const auto restartedSnapshot = restartedCore.catalogSnapshot();
-    const auto restartedDelta = restartedCore.catalogDelta(0);
+    const auto restartedDelta = restartedCore.catalogDelta(restartedSnapshot.catalogEpoch);
     if (restartedCore.get(persistentObjectName) != payload ||
         restartedCore.get(persistentObjectName) != payload ||
         restartedCore.getManifest(persistentObjectName).objectType !=
@@ -338,7 +309,7 @@ main()
         restartedCatalog.objectCount != 1 ||
         restartedSnapshot.entries.size() != 1 ||
         restartedSnapshot.entries.front().manifest.objectName != persistentObjectName ||
-        (restartedDelta.entries.empty() && !restartedCatalog.reconciliationRequired) ||
+        !restartedCatalog.reconciliationRequired || !restartedDelta.entries.empty() ||
         restartedCore.cacheStatus().misses != 1 ||
         restartedCore.cacheStatus().hits != 1) {
       std::cerr << "sqlite repo restart fetch mismatch\n";
@@ -348,17 +319,34 @@ main()
       std::cerr << "sqlite repo restart delete mismatch\n";
       return 1;
     }
-    deletedCatalogEpoch = restartedCore.catalogStatus().catalogEpoch;
+    const auto deletion = restartedCore.catalogDelta(restartedSnapshot.catalogEpoch);
+    if (deletion.entries.size() != 1 || deletion.entries.front().state != "DELETED" ||
+        deletion.entries.front().manifest.objectName != persistentObjectName) {
+      std::cerr << "sqlite repo did not report the deletion before restart\n";
+      return 1;
+    }
+    deletedCatalogEpoch = deletion.catalogEpoch;
   }
   {
     RepoCore emptyAfterDelete(
       {"/repo/persistent", 1024 * 1024, 0, 0.0, 1.0, "local", {"persistent"}},
       makeTieredRepoStore(sqlitePath.string(), 4096));
+    // A new process has no journal for the previous process's deletion cursor.
+    try {
+      emptyAfterDelete.catalogDelta(deletedCatalogEpoch);
+      std::cerr << "sqlite repo accepted a stale deletion cursor\n";
+      return 1;
+    }
+    catch (const std::runtime_error& error) {
+      if (std::string_view(error.what()) != "repo-catalog-delta-history-unavailable")
+        throw;
+    }
+    const auto snapshot = emptyAfterDelete.catalogSnapshot();
     if (deletedCatalogEpoch == 0 ||
         emptyAfterDelete.catalogStatus().objectCount != 0 ||
         !emptyAfterDelete.catalogStatus().reconciliationRequired ||
-        !emptyAfterDelete.catalogSnapshot().entries.empty() ||
-        !emptyAfterDelete.catalogDelta(deletedCatalogEpoch).entries.empty()) {
+        !snapshot.entries.empty() ||
+        !emptyAfterDelete.catalogDelta(snapshot.catalogEpoch).entries.empty()) {
       std::cerr << "sqlite repo empty restart lost catalog reconciliation\n";
       return 1;
     }
@@ -367,4 +355,8 @@ main()
   std::cout << "DISTRIBUTED_REPO_SMOKE_OK "
             << toString(manifestResponse) << "\n";
   return 0;
+}
+catch (const std::exception& error) {
+  std::cerr << "DISTRIBUTED_REPO_SMOKE_FAIL " << error.what() << "\n";
+  return 1;
 }

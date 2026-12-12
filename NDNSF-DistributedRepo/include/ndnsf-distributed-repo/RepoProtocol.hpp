@@ -84,6 +84,9 @@ decodeUserStorageInsertRequest(const std::vector<uint8_t>& request);
 std::vector<uint8_t>
 encodeCatalogDeltaRequest(uint64_t sinceEpoch);
 
+uint64_t
+decodeCatalogDeltaRequest(const std::vector<uint8_t>& request);
+
 std::vector<uint8_t>
 encodeCatalogLookupRequest(const std::string& objectName);
 

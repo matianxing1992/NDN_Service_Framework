@@ -1,7 +1,6 @@
 #include "ndnsf-distributed-repo/ArtifactRepositoryApi.hpp"
 
 #include "ndnsf-distributed-repo/repo-client-compat.hpp"
-#include "repo-targeted-request.hpp"
 
 #include "ndnsf-distributed-repo/FilesystemArtifactStore.hpp"
 #include "ndnsf-distributed-repo/RepoClient.hpp"
@@ -580,54 +579,6 @@ canonicalSelectedTargets(const SelectedRepoSet& selected)
   return targets;
 }
 
-std::string
-makePersistentOperationId(const ArtifactReference& reference,
-                          const SelectedRepoSet& selected,
-                          const std::vector<SelectedRepoTarget>& targets)
-{
-  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(
-    makeSha256Context(), EVP_MD_CTX_free);
-  const auto update = [&] (const void* data, size_t size) {
-    if (EVP_DigestUpdate(context.get(), data, size) != 1) {
-      throw std::runtime_error(
-        "repo-artifact-operation-id-failed: SHA-256 update failed");
-    }
-  };
-  const auto updateString = [&] (const std::string& value) {
-    std::array<uint8_t, 8> length{};
-    auto remaining = static_cast<uint64_t>(value.size());
-    for (size_t index = length.size(); index > 0; --index) {
-      length[index - 1] = static_cast<uint8_t>(remaining & 0xff);
-      remaining >>= 8;
-    }
-    update(length.data(), length.size());
-    update(value.data(), value.size());
-  };
-  const auto updateCount = [&] (uint64_t count) {
-    std::array<uint8_t, 8> encoded{};
-    for (size_t index = encoded.size(); index > 0; --index) {
-      encoded[index - 1] = static_cast<uint8_t>(count & 0xff);
-      count >>= 8;
-    }
-    update(encoded.data(), encoded.size());
-  };
-
-  static constexpr char DOMAIN[] =
-    "ndnsf-distributed-repo:persistent-operation:v1";
-  update(DOMAIN, sizeof(DOMAIN)); // include the NUL domain separator
-  updateString(reference.toJson());
-  updateString(selected.seedRepoId);
-  updateString(toString(selected.consistency));
-
-  updateCount(static_cast<uint64_t>(targets.size()));
-  for (const auto& target : targets) {
-    updateString(target.repoNode);
-    updateString(target.providerIdentity.toUri(ndn::name::UriFormat::ALTERNATE));
-    updateString(target.servicePrefix.toUri(ndn::name::UriFormat::ALTERNATE));
-  }
-  return "artifact-v2-" + finishDigest(context.get());
-}
-
 int
 remainingTimeoutMs(std::chrono::steady_clock::time_point deadline)
 {
@@ -1155,8 +1106,7 @@ waitForSignedResponse(ndn_service_framework::ServiceUser& serviceUser,
             ? std::string() : response.getErrorInfo();
           std::vector<uint8_t> payload;
           if (providerMatches && response.getStatus()) {
-            const auto responsePayload = response.getPayload();
-            payload.assign(responsePayload.begin(), responsePayload.end());
+            payload = response.getPayload();
           }
           {
             std::lock_guard<std::mutex> guard(result->mutex);
@@ -1173,7 +1123,7 @@ waitForSignedResponse(ndn_service_framework::ServiceUser& serviceUser,
                 "repo-response-provider-mismatch: authenticated response Provider differs from requested Provider";
             }
             else if (!response.getStatus()) {
-              result->error = responseError;
+              result->error = responseError.empty() ? "repo-request-rejected" : responseError;
             }
             else {
               result->payload = std::move(payload);
@@ -1361,49 +1311,10 @@ runSelectedRepoRequest(ndn_service_framework::ServiceUser& serviceUser,
     throw RepoRequestTimeoutError(
       "repo-request-timeout: remaining deadline cannot exceed the selected request ACK window");
   }
-  // A deployment that names the provider is already addressed to one target, and the maintained
-  // Repo answers targeted requests without running the ACK/Selection exchange. Asking it to
-  // select first costs the ACK window and, for a mutating request, the whole deadline without a
-  // retry: the selection path only replays read-only operations after a timeout.
-  if (!target.providerIdentity.empty()) {
-    return detail::requestTargetedReply(
-      serviceUser, target.providerIdentity, serviceName, requestBytes, timeoutMs, {});
-  }
-  try {
-    return RepoClientCompat::requestSelectedService(
-      serviceUser, target.providerIdentity, serviceName, requestBytes,
-      config.ackCollectionTimeMs, timeoutMs);
-  }
-  catch (const std::runtime_error& failure) {
-    // Only replay what cannot double-execute. A selection/ACK failure means the provider never
-    // ran the handler in that flow, so a targeted retry is safe for any service; a bare timeout
-    // does not, so it is replayed only for read-only services.
-    const auto readOnly = [] (const ndn::Name& name) {
-      if (name.empty())
-        return false;
-      const auto operation = name[-1].toUri();
-      return operation == "STATUS" || operation == "CAPABILITY" || operation == "MANIFEST" ||
-        operation == "DATA_LOCATION" || operation == "DATA_RECEIPT" ||
-        operation == "INVENTORY" || operation == "CACHE_STATUS" ||
-        operation == "CATALOG_LOOKUP" || operation == "CATALOG_STATUS" ||
-        operation == "CATALOG_SNAPSHOT" || operation == "CATALOG_DELTA";
-    };
-    // A Repo that does not run the ACK/Selection exchange either times out or answers the
-    // selection with "no matching ACK". Either way the same request sent to the one selected
-    // target is what it does answer. Retried once only, so a lost ACK against a provider that
-    // does speak the exchange costs at most one duplicate, and every mutating request here
-    // carries its own operation id.
-    // An authentication or selection failure is terminal: the exchange ran and rejected the
-    // provider, so replaying it would only repeat the same rejection. Only a transport timeout
-    // is retried, and only for a read-only operation, where a replay cannot double-execute.
-    const std::string reason = failure.what();
-    const bool timeout = reason.rfind("repo-request-timeout", 0) == 0;
-    if (!timeout || !readOnly(serviceName)) {
-      throw;
-    }
-    return detail::requestTargetedReply(
-      serviceUser, target.providerIdentity, serviceName, requestBytes, timeoutMs, {});
-  }
+  // One ordinary FirstResponding invocation. A transport timeout does not
+  // establish whether a mutation has already committed.
+  return RepoClientCompat::requestSingleProvider(
+    serviceUser, target.providerIdentity, serviceName, requestBytes, timeoutMs);
 }
 
 SelectedRepoTarget
@@ -1603,8 +1514,8 @@ discoverCandidates(ndn_service_framework::ServiceUser& serviceUser,
                 if (requiredCopy) {
                   capability.requireSupport(*requiredCopy, config.limits);
                 }
-                else {
-                  if (!storageCopy || capability.signatureAlgorithms.empty() ||
+                else if (storageCopy) {
+                  if (capability.signatureAlgorithms.empty() ||
                       !capability.supports(*storageCopy, capability.signatureAlgorithms.front()) ||
                       !capability.supportsResume || !capability.supportsReplicaReceipts) {
                     if (traceDiscovery) {
@@ -2624,6 +2535,16 @@ const ArtifactFetchResult&
 ArtifactFetchError::result() const noexcept
 {
   return m_result;
+}
+
+RepoCandidateSet
+ArtifactRepositoryApi::discoverCapabilities(int timeoutMs) const
+{
+  if (!m_impl || !m_impl->serviceUser || !m_impl->persistentConfig)
+    throw std::logic_error("repo-artifact-lifecycle-mismatch: discovery is Persistent only");
+  std::lock_guard<std::mutex> operationGuard(m_impl->operationMutex);
+  return discoverCandidates(*m_impl->serviceUser, *m_impl->persistentConfig,
+                            nullptr, nullptr, timeoutMs);
 }
 
 RepoCandidateSet

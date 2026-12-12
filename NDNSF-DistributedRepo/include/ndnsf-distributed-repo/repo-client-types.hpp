@@ -395,6 +395,8 @@ struct RepoOwnerClaimFetch
   std::shared_ptr<const ndn_service_framework::SegmentManifestScope> segmentManifest;
   /** Per-operation exact Interest cap. Zero preserves the adaptive default. */
   uint32_t manifestFetchWindow = 0;
+  /** Opt in only for Providers supporting targeted Owner queries. */
+  bool targetedExactOwnerClaims = false;
 };
 
 /** Requested original-Data retrieval. */
@@ -432,6 +434,9 @@ struct RepoDataFetchResult
   /** Present only for an Owner-claim fetch; minted by RepoClient after matching
    *  the manifest, every indexed packet and the ordered wire digest. */
   std::shared_ptr<const VerifiedRepoUserStoragePacketSetV1> ownerPacketSet;
+
+  /** Owner reads keep the wires in the proof only. Other reads use packets. */
+  const std::vector<std::vector<uint8_t>>& packetWires() const noexcept;
 };
 
 /** Owner-scoped listing or a Repo inventory page. */

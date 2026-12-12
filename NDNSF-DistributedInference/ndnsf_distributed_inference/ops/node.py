@@ -19,7 +19,7 @@ import time
 
 from . import cluster
 from .allocation_topology import deployment_management_commands
-from .container import (gguf_job_tmp, gguf_staging_inputs, gpu_slots, load_frozen,
+from .container import (job_tmp, gguf_staging_inputs, gpu_slots, load_frozen,
                         load_gpu_allocation, management_role_id, read_gpu_probe,
                         stage_gguf_material, step_visibility)
 from .deployment_config import (REPO_MANIFEST_BENCHMARK_OPTIONS, _check_installed_files,
@@ -694,7 +694,6 @@ def run_role(args):
                                      sha256=config['repo_benchmark']['sha256'],
                                      file_bytes=config['repo_benchmark']['bytes'],
                                      phase=os.environ.get('NDNSF_BENCHMARK_PHASE', 'write-read'),
-                                     under_gdb=os.environ.get('NDNSF_BENCHMARK_UNDER_GDB') == '1',
                                      reference=os.environ.get('NDNSF_BENCHMARK_REFERENCE'),
                                      target=dict(
                                          repo_node=repo_actor['parameters'].get(
@@ -712,7 +711,7 @@ def run_role(args):
                     env.update({key: value for key, value in os.environ.items()
                                 if key.startswith('SLURM_')})
                     if kind == 'provider' and 'gguf_shard_source' in config['platform']:
-                        scratch_mount = gguf_job_tmp()
+                        scratch_mount = job_tmp()
                         staging = gguf_staging_inputs(config, actor)
                         owner = staging[0]
                         cluster._private_directory(owner.parent)

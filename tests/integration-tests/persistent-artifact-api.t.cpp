@@ -3085,14 +3085,36 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
       ready.message = "delayed authenticated Repo ready";
       return ready;
     }));
-  auto verified = runWithFacePump(environment, [&] {
-    return repo::RepoClient::fetchOriginalDataPacketSetFromUserStorage(environment.user(),
-      target, reference.objectName, verify, 15000, handoffLimits);
-  });
+  const auto readClaim = [&](ServiceUser& reader, uint32_t maxPackets) {
+    repo::PersistentRepoClientConfig config;
+    config.dataOnly = true;
+    auto client = repo::RepoClient::makePersistent(
+      std::shared_ptr<ServiceUser>(&reader, [](auto*) {}), config);
+    repo::RepoDataFetch request;
+    auto& claim = request.ownerClaim.emplace();
+    claim.target = {target.repoNode, target.providerIdentity, target.servicePrefix};
+    claim.objectName = reference.objectName;
+    claim.maxPacketCount = maxPackets;
+    claim.maxPacketWireBytes = handoffLimits.maxPacketWireBytes;
+    claim.ackCollectionTimeMs = handoffLimits.ackCollectionTimeMs;
+    request.verifyWire = std::make_shared<const std::function<bool(const std::vector<uint8_t>&)>>(
+      [verify](const auto& wire) { return verify(ndn::Data(ndn::Block(wire))); });
+    return runWithFacePump(environment, [&] {
+      repo::RepoOperationOptions options;
+      options.deadline = std::chrono::steady_clock::now() + 15s;
+      return client.fetchData(request, options);
+    });
+  };
+  auto ownerRead = readClaim(environment.user(), handoffLimits.maxPacketCount);
+  BOOST_REQUIRE(ownerRead.ownerPacketSet);
+  BOOST_CHECK(ownerRead.packets.empty());
+  const auto& verified = *ownerRead.ownerPacketSet;
+  BOOST_CHECK(&ownerRead.packetWires() == &verified.packetWires());
   BOOST_CHECK_EQUAL(originalInsertFetches->load(), sourceSpoolReads);
   BOOST_CHECK(verified.packetWires() == expectedWires);
   BOOST_CHECK_EQUAL(verified.claim().object.wireSha256, reference.expectedSha256);
   BOOST_CHECK_EQUAL(verified.manifest().size, aggregate.size());
+  BOOST_CHECK_EQUAL(ownerRead.wireBytes, aggregate.size());
   std::vector<ndn::Buffer> recoveredWires;
   for (const auto& wire : verified.packetWires())
     recoveredWires.emplace_back(wire.begin(), wire.end());
@@ -3215,10 +3237,8 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
   BOOST_CHECK_EQUAL(shared.operationId, inserted.operationId);
   BOOST_CHECK_NE(shared.operationId, sharedInsert.operationId);
   BOOST_CHECK_EQUAL(node->core().list().size(), 1U);
-  auto otherVerified = runWithFacePump(environment, [&] {
-    return repo::RepoClient::fetchOriginalDataPacketSetFromUserStorage(*secondOwner,
-      target, reference.objectName, verify, 15000, handoffLimits);
-  });
+  auto otherVerified = readClaim(*secondOwner, handoffLimits.maxPacketCount);
+  BOOST_REQUIRE(otherVerified.ownerPacketSet);
   BOOST_CHECK(otherVerified.packetWires() == expectedWires);
   auto changed = verified.claim();
   ++changed.object.generation;
@@ -3226,12 +3246,7 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
     return repo::RepoClientCompat::revalidateCurrentUserStorageClaim(
       environment.user(), target, changed, 15000, handoffLimits);
   }), std::runtime_error);
-  auto limits = handoffLimits;
-  limits.maxPacketCount = 1;
-  BOOST_CHECK_THROW(runWithFacePump(environment, [&] {
-    return repo::RepoClient::fetchOriginalDataPacketSetFromUserStorage(environment.user(),
-      target, reference.objectName, verify, 15000, limits);
-  }), std::runtime_error);
+  BOOST_CHECK_THROW(readClaim(environment.user(), 1), std::runtime_error);
   const repo::RepoUserStorageDeleteRequest cleanup{1, "client-cleanup", reference.objectName,
     granted.grant.ownerEpoch};
   response = ownerCall(environment.user(), [&](auto timeout, auto complete) {
@@ -3324,11 +3339,13 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
       manifestGrantReply.ownerEpoch});
   manifestInsert.schemaVersion = 4;
   std::vector<std::vector<uint8_t>> manifestWires;
+  std::size_t manifestWireBytes = 0;
   std::size_t ordinaryNameBytes = 0;
   std::size_t sourceFullNameBytes = 0;
   for (const auto& packet : manifestPublication.packets()) {
     const auto& wire = packet.wireEncode();
     manifestWires.emplace_back(wire.begin(), wire.end());
+    manifestWireBytes += wire.size();
     ordinaryNameBytes += packet.getName().toUri(ndn::name::UriFormat::CANONICAL).size();
     if (packet.getName()[-1].isSegment()) {
       sourceFullNameBytes += packet.getFullName().toUri(ndn::name::UriFormat::CANONICAL).size();
@@ -3593,12 +3610,14 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
     return node->isOriginalDataServingReady();
   });
   BOOST_REQUIRE(node->isOriginalDataServingReady());
-  const auto readManifest = [&](const SegmentManifestScope& scope, uint32_t window = 8) {
+  const auto readManifest = [&](const SegmentManifestScope& scope, uint32_t window = 8,
+                                bool targeted = false) {
     repo::RepoDataFetch input;
     input.ownerClaim.emplace();
     input.ownerClaim->objectName = manifestObject;
     input.ownerClaim->target = manifestTarget;
     input.ownerClaim->manifestFetchWindow = window;
+    input.ownerClaim->targetedExactOwnerClaims = targeted;
     input.ownerClaim->segmentManifest = std::make_shared<const SegmentManifestScope>(scope);
     return runWithFacePump(environment, [&] {
       repo::RepoOperationOptions options;
@@ -3616,16 +3635,13 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
   const auto reopened = readManifest(manifestScope);
   BOOST_REQUIRE(reopened.ownerPacketSet);
   BOOST_CHECK(reopened.ownerPacketSet->packetWires() == manifestWires);
+  BOOST_CHECK_EQUAL(reopened.wireBytes, manifestWireBytes);
   BOOST_CHECK_EQUAL(reopened.ownerPacketSet->manifest().toJson(),
                     node->core().getManifest(manifestObject).toJson());
-  const auto targetedRead = runWithFacePump(environment, [&] {
-    repo::RepoUserStoragePacketSetFetchLimits limits;
-    limits.targetedExactOwnerClaims = true;
-    return repo::RepoClient::fetchOriginalDataPacketSetFromUserStorage(environment.user(),
-      {manifestTarget.repoNode, manifestTarget.providerIdentity, manifestTarget.servicePrefix},
-      manifestObject, {}, 15000, limits, {}, manifestScope);
-  });
+  const auto targetedRead = readManifest(manifestScope, 0, true);
+  BOOST_REQUIRE(targetedRead.ownerPacketSet);
   BOOST_CHECK(targetedRead.packetWires() == manifestWires);
+  BOOST_CHECK_EQUAL(targetedRead.wireBytes, manifestWireBytes);
 
   // The ordinary read entry, not the Owner claim: the caller holds the committed
   // manifest and asks for exactly its packets. With the Producer scope attached the
@@ -3642,6 +3658,7 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
     input.manifestBound->expectedSha256 = committedManifest.sha256;
     input.manifestBound->expectedWireBytes = committedManifest.size;
     input.manifestBound->producerIdentity = sourceIdentity.toUri();
+    input.target = manifestTarget;
     if (attachScope)
       input.manifestBound->segmentManifest =
         std::make_shared<const SegmentManifestScope>(scope);
@@ -3651,6 +3668,15 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
       return manifestReader.fetchData(input, options);
     });
   };
+  repo::RepoDataFetch ambiguous;
+  ambiguous.manifestBound.emplace();
+  ambiguous.packetNames.push_back(manifestObject);
+  repo::RepoOperationOptions bounded;
+  bounded.deadline = std::chrono::steady_clock::now() + 1s;
+  BOOST_CHECK_EXCEPTION(manifestReader.fetchData(ambiguous, bounded), std::invalid_argument,
+    [] (const auto& error) {
+      return std::string_view(error.what()) == "fetchData requires exactly one packet source";
+    });
   const auto scopedBound = manifestBoundFetch(manifestScope, true);
   BOOST_CHECK(scopedBound.packets == manifestWires);
   BOOST_CHECK(scopedBound.digestVerified);
@@ -4128,6 +4154,86 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
     std::move(multiPart)};
 }
 
+BOOST_AUTO_TEST_CASE(InlineIndexOrderComesFromAuthenticatedRoot)
+{
+  BootstrapProfile profile;
+  profile.providerCount = 2;
+  NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == EnvironmentStatus::Ready);
+  const auto owner = environment.provider(0).getName();
+  const auto certificate = environment.keyChain().getPib().getIdentity(owner)
+    .getDefaultKey().getDefaultCertificate();
+  const auto signer = ndn::security::signingByCertificate(certificate);
+  auto& face = environment.providerFace(1);
+  const repo::detail::FaceDataReferenceFetcher fetch(face, 1s, 10s);
+  const SegmentManifestLimits limits{2, 65536, 2};
+  for (const bool preserve : {false, true}) {
+    SegmentManifestScope scope{owner, ndn::Name(owner).append("NDNSF").append("REPO_TEST")
+      .append(preserve ? "saved" : "generated").appendVersion(1)};
+    scope.bindingDigest[0] = 0x41;
+    const auto publication = [&] {
+      const ndn::Buffer app{1};
+      if (preserve) {
+        std::vector<ndn::Data> sources;
+        for (uint8_t i : {1, 0}) {
+          auto& packet = sources.emplace_back(scope.sourceName(i));
+          packet.setContent(ndn::Buffer{i});
+          environment.keyChain().sign(packet, signer);
+        }
+        return ManifestPublication::preserve(environment.keyChain(), signer, scope, limits,
+                                             sources, app, ndn::time::milliseconds(10000));
+      }
+      std::vector<ndn::ConstBufferPtr> contents;
+      for (uint8_t i : {0, 1})
+        contents.push_back(std::make_shared<const ndn::Buffer>(ndn::Buffer{i}));
+      return ManifestPublication::prepare(environment.keyChain(), signer, scope, limits,
+                                          contents, app, ndn::time::milliseconds(10000));
+    }();
+    auto request = repo::makeManifestInsertRequest(publication, owner, "inline-order", 1,
+      {1, owner.toUri(), "grant", 1});
+    auto& names = request.reference.packetSetMetadata->packetNames;
+    BOOST_REQUIRE_EQUAL(names.size(), 3U);
+    if (!preserve) std::swap(names[1], names[2]);
+    const auto decoded = repo::decodeUserStorageInsertRequest(
+      repo::encodeUserStorageInsertRequest(request));
+    size_t sourcesRequested = 0;
+    ndn::signal::ScopedConnection reply = face.onSendInterest.connect(
+      [&](const ndn::Interest& interest) {
+        for (const auto& packet : publication.packets()) {
+          if (interest.matchesData(packet)) {
+            if (packet.getName() != scope.rootName()) ++sourcesRequested;
+            face.receive(packet);
+            return;
+          }
+        }
+      });
+    const auto receive = [&] {
+      return runWithFacePump(environment, [&] {
+        return fetch.fetchManifest(decoded.reference, scope, std::chrono::steady_clock::now() + 10s,
+          [&](const auto& wire, const auto& expected, auto deadline) {
+            return environment.provider(1).validateManifestRootUntil(wire, expected, deadline);
+          });
+      });
+    };
+    if (!preserve) {
+      BOOST_CHECK_EXCEPTION(receive(), std::invalid_argument, [](const auto& error) {
+        return std::string_view(error.what()) == "repo-manifest-source-name-mismatch";
+      });
+      BOOST_CHECK_EQUAL(sourcesRequested, 0U);
+      continue;
+    }
+    const auto admitted = receive();
+    BOOST_REQUIRE(admitted.proof->preservesOriginalPackets());
+    BOOST_REQUIRE_EQUAL(admitted.packets->packetCount(), 3U);
+    for (size_t i = 0; i < 3; ++i) {
+      const auto& wire = publication.packets()[i].wireEncode();
+      BOOST_CHECK(admitted.packets->readPacket(i) ==
+                  std::vector<uint8_t>(wire.begin(), wire.end()));
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(OwnerClientCommitsAndReadsOriginalPacketsThroughAuthenticatedRepoServices)
 {
   TempRoot temporary;
@@ -4444,6 +4550,30 @@ BOOST_AUTO_TEST_CASE(PersistentApiSelectsProvidersAndCountsOnlyDurableReceipts)
   }
   BOOST_CHECK(discoveredProviders == expectedProviders);
   BOOST_CHECK_EQUAL(discoveredRepos.size(), 3);
+
+  auto borrowedUser = std::shared_ptr<ndn_service_framework::ServiceUser>(
+    &environment.user(), [] (auto*) {});
+  auto facade = repo::RepoClient::makePersistent(borrowedUser, discoveryConfig);
+  const auto discover = [&] (const std::string& scope) {
+    return runWithFacePump(environment, [&] {
+      repo::RepoDiscoveryRequest request;
+      request.providerScope = scope;
+      request.requiredCapabilities = {"raw-file-v1", "require-replica-receipts"};
+      repo::RepoOperationOptions options;
+      options.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+      return facade.discover(request, options);
+    });
+  };
+  const auto allRepos = discover("");
+  BOOST_REQUIRE_EQUAL(allRepos.candidates.size(), 3U);
+  const auto wanted = allRepos.candidates.front().providerIdentity;
+  const auto oneRepo = discover(wanted.toUri());
+  BOOST_REQUIRE_EQUAL(oneRepo.candidates.size(), 1U);
+  BOOST_CHECK(oneRepo.candidates.front().providerIdentity == wanted);
+  BOOST_CHECK(!oneRepo.requestId.empty());
+  BOOST_CHECK_GT(oneRepo.observedAtMs, 0U);
+  BOOST_CHECK_EXCEPTION(discover("/excluded"), repo::RepoClientError,
+    [] (const auto& error) { return error.code() == "NO_MATCHING_PROVIDER"; });
 
   repo::SelectedRepoSet selected;
   for (const auto& candidate : discovered.candidates) {

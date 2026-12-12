@@ -234,6 +234,10 @@ main(int argc, char* argv[])
       authorityCert,
       config.trustSchemaPath.string());
 
+    if (std::getenv("NDNSF_HANDLER_THREADS") == nullptr) {
+      provider.setHandlerThreads(5);
+    }
+
     using ndnsf_distributed_repo::detail::ManifestSourceWindow;
     std::shared_ptr<ManifestSourceWindow> sourceWindow;
     if (config.manifestSourceWindow != 0) {
@@ -343,6 +347,8 @@ main(int argc, char* argv[])
     std::cout << "Persistent Repo serving " << repo->servicePrefix()
               << " as " << config.repoNode << " using "
               << repoStoreRoot << " handlers=" << provider.getHandlerThreads()
+              << " manifestFetchWindow=" << config.manifestFetchWindow
+              << " manifestSourceWindow=" << config.manifestSourceWindow
               << " manifestHandler=" << (config.reserveManifestHandler ? "reserved" : "shared")
               << " manifestFetchFace=" << (manifestFace ? "dedicated" : "shared")
               << " manifestSpool=" << (spoolBudget ? "bounded-memory" : "file")

@@ -816,7 +816,8 @@ struct CoreRuntimeOwner
   // ServiceUser.  Keeping it here prevents a signing certificate from
   // outliving its private key material.
   std::unique_ptr<ndn::KeyChain> keyChain;
-  ndn::security::Certificate requesterCertificate;
+  ndn::security::Certificate requesterEncryptionCertificate;
+  ndn::security::Certificate requesterSigningCertificate;
   ndn::security::Certificate authorityCertificate;
   // The ServiceUser is the sole Core transport owner for Runtime-bound
   // requests. It is declared after Face so destruction releases callbacks
@@ -1246,15 +1247,15 @@ void ensureRuntimeCoreTransport(const std::shared_ptr<detail::RuntimeState>& sta
                   "Runtime Core transport binding is incomplete");
   if ((needsInferenceGrant && (!primary->second.requesterPrivateKey ||
       !primary->second.authorityPublicKey)) || !state->coreOwner->keyChain ||
-      state->coreOwner->requesterCertificate.getName().empty() ||
+      state->coreOwner->requesterEncryptionCertificate.getName().empty() ||
       state->coreOwner->authorityCertificate.getName().empty())
     throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "identity",
                   "Runtime Core identity material is unavailable");
   try {
     auto serviceUser = std::make_shared<ndn_service_framework::ServiceUser>(
       *state->coreOwner->face, ndn::Name(primary->second.group),
-      state->coreOwner->requesterCertificate,
-      state->coreOwner->requesterCertificate,
+      state->coreOwner->requesterEncryptionCertificate,
+      state->coreOwner->requesterSigningCertificate,
       state->coreOwner->authorityCertificate,
       primary->second.trustSchema.string(), *state->coreOwner->keyChain);
     serviceUser->setEncryptedLargeDataRangeStore(state->config.encryptedRangeStore);
@@ -1331,7 +1332,7 @@ std::shared_ptr<const NativeKvOwnerKeyOperations>
 makeKvOwnerKeyOperations(const std::shared_ptr<detail::CoreRuntimeOwner>& owner)
 {
   auto keys = std::make_shared<NativeKvOwnerKeyOperations>();
-  keys->certificate = owner->requesterCertificate;
+  keys->certificate = owner->requesterEncryptionCertificate;
   keys->unwrap = [weakOwner = std::weak_ptr<detail::CoreRuntimeOwner>(owner)](
     const NativeProtectedKvCheckpointReferenceV1& reference, const ndn::Buffer& wrapped,
     std::chrono::steady_clock::time_point deadline, std::function<void()> requireCurrent) {
@@ -1364,7 +1365,7 @@ makeKvOwnerKeyOperations(const std::shared_ptr<detail::CoreRuntimeOwner>& owner)
       [retained, completion, reference, wrapped, current](ndn::Face&) {
         try {
           current();
-          if (reference.ownerIdentity != retained->requesterCertificate.getIdentity())
+          if (reference.ownerIdentity != retained->requesterEncryptionCertificate.getIdentity())
             throw std::invalid_argument("KV encryption Owner differs from Runtime");
           const auto certificate = retained->keyChain->getPib()
             .getIdentity(reference.ownerIdentity)
@@ -1420,7 +1421,7 @@ makeKvOwnerKeyOperations(const std::shared_ptr<detail::CoreRuntimeOwner>& owner)
       [retained, completion, reference, publicKey, binding, current](ndn::Face&) {
         try {
           current();
-          if (reference.ownerIdentity != retained->requesterCertificate.getIdentity())
+          if (reference.ownerIdentity != retained->requesterEncryptionCertificate.getIdentity())
             throw std::invalid_argument("KV encryption Owner differs from Runtime");
           // A durable checkpoint may still name an older certificate of this
           // actual Owner. Resolve it in the owned PIB; never infer another key.
@@ -1474,15 +1475,15 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
     if (primary == state->models.end() || !primary->second.requesterPrivateKey ||
         !primary->second.authorityPublicKey ||
         !state->coreOwner->keyChain ||
-        state->coreOwner->requesterCertificate.getName().empty() ||
+        state->coreOwner->requesterEncryptionCertificate.getName().empty() ||
         state->coreOwner->authorityCertificate.getName().empty())
       throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "identity",
                     "Runtime Core identity material is unavailable");
     try {
       auto serviceUser = std::make_shared<ndn_service_framework::ServiceUser>(
         *state->coreOwner->face, ndn::Name(primary->second.group),
-        state->coreOwner->requesterCertificate,
-        state->coreOwner->requesterCertificate,
+        state->coreOwner->requesterEncryptionCertificate,
+        state->coreOwner->requesterSigningCertificate,
         state->coreOwner->authorityCertificate,
         primary->second.trustSchema.string(), *state->coreOwner->keyChain);
       serviceUser->setEncryptedLargeDataRangeStore(state->config.encryptedRangeStore);
@@ -1548,7 +1549,7 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
   runtime.chatCacheHints = registration->second.chatCacheHints;
   runtime.conversationOwner = state->conversations;
   if (state->conversations && state->coreOwner->keyChain &&
-      !state->coreOwner->requesterCertificate.getName().empty())
+      !state->coreOwner->requesterEncryptionCertificate.getName().empty())
     runtime.kvOwnerKeys = makeKvOwnerKeyOperations(state->coreOwner);
   std::shared_ptr<const NativeModelObjectKeyIndexV1> modelObjectKeyIndex;
   if (package->storedModel) {
@@ -2002,7 +2003,8 @@ User::storePreparedModel(const PreparedModel& model,
       throw DiError("MODEL_REPOSITORY_CANCELLED", "local", "repository-publication",
                     "repository publication owner closed or deadline expired");
   };
-  return nativeStorePreparedModelPublication(*owner->serviceUser, owner->requesterCertificate,
+  return nativeStorePreparedModelPublication(*owner->serviceUser,
+    owner->requesterSigningCertificate,
     *source, *model.m_package->preparedPublication, repository, deadline, current);
 }
 
@@ -2181,15 +2183,15 @@ User::publishStoredModelImpl(detail::StoredModelPreparationOperation& operation,
     ndn::Data proof(name);
     proof.setContent(ndn::span<const std::uint8_t>(content));
     if (!nativeIsStoredModelProducerProof(serviceUser->getName(), repoName, proof) ||
-        owner->requesterCertificate.getIdentity() != serviceUser->getName())
+        owner->requesterSigningCertificate.getIdentity() != serviceUser->getName())
       throw std::runtime_error("MODEL_REPO_PRODUCER_PROOF_SIGNING_INVALID");
     using Wire = std::vector<std::uint8_t>;
     auto task = std::make_shared<std::packaged_task<Wire()>>(
       [owner, current, proof = std::move(proof)]() mutable {
         current();
-        if (!owner->requesterCertificate.getValidityPeriod().isValid())
+        if (!owner->requesterSigningCertificate.getValidityPeriod().isValid())
           throw std::runtime_error("MODEL_REPO_PRODUCER_PROOF_CERTIFICATE_EXPIRED");
-        const auto signer = ndn::security::signingByCertificate(owner->requesterCertificate);
+        const auto signer = ndn::security::signingByCertificate(owner->requesterSigningCertificate);
         owner->keyChain->sign(proof, signer);
         const auto& wire = proof.wireEncode();
         if (wire.size() > ndn::MAX_NDN_PACKET_SIZE)
@@ -3304,7 +3306,12 @@ std::shared_ptr<Runtime> Runtime::open(RuntimeConfig config)
     }
     const auto requesterIdentity = coreOwner->keyChain->createIdentity(
       ndn::Name(primary.requesterIdentity), ndn::RsaKeyParams(2048));
-    coreOwner->requesterCertificate = requesterIdentity.getDefaultKey().getDefaultCertificate();
+    coreOwner->requesterEncryptionCertificate =
+      ndn_service_framework::getRsaEncryptionCertificateOrThrow(
+        *coreOwner->keyChain, requesterIdentity.getDefaultKey().getDefaultCertificate());
+    coreOwner->requesterSigningCertificate =
+      ndn_service_framework::getEcdsaSigningCertificateOrFallback(
+        *coreOwner->keyChain, coreOwner->requesterEncryptionCertificate);
     coreOwner->authorityCertificate = ndn_service_framework::loadControllerCertificate(
       *coreOwner->keyChain, ndn::Name(primary.coreAuthorityIdentity),
       std::getenv("NDNSF_CONTROLLER_CERT_FILE"));

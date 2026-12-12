@@ -1,9 +1,16 @@
 #ifndef NDNSF_DISTRIBUTED_REPO_REPO_CLIENT_COMPAT_HPP
 #define NDNSF_DISTRIBUTED_REPO_REPO_CLIENT_COMPAT_HPP
 
-#include "ndnsf-distributed-repo/RepoClient.hpp"
+#include "ndnsf-distributed-repo/repo-store-api.hpp"
 
 namespace ndnsf_distributed_repo {
+
+struct OriginalDataReplica
+{
+  std::string repoNode;
+  ndn::Name providerIdentity;
+  ndn::Name servicePrefix;
+};
 
 /** Compatibility entry points kept while their consumers migrate to the unified
  *  client. This header is deliberately not installed: nothing new should be built on
@@ -11,13 +18,8 @@ namespace ndnsf_distributed_repo {
 class RepoClientCompat
 {
 public:
-  /** Send one request straight to the named Provider and wait for its signed response.
-   *
-   * The maintained Repo answers targeted requests and never runs the ACK/Selection exchange, so a
-   * caller that already knows its Provider must not pay the ACK window first - and, for a mutating
-   * request, must not lose the whole deadline when the selection path declines to replay it.
-   */
-  static std::vector<uint8_t> requestTargeted(
+  /** Run the normal Request/ACK/Selection/Response flow with one eligible Provider. */
+  static std::vector<uint8_t> requestSingleProvider(
     ndn_service_framework::ServiceUser& user,
     const ndn::Name& providerIdentity,
     const ndn::Name& serviceName,
@@ -322,16 +324,8 @@ public:
     const std::vector<uint8_t>& payload,
     int ackCollectionTimeMs,
     int timeoutMs,
-    std::shared_ptr<std::atomic<bool>> requestMayHaveBeenEmitted = {});
-  static std::vector<uint8_t> requestSelectedService(
-    ndn_service_framework::ServiceUser& user,
-    const ndn::Name& providerIdentity,
-    const ndn::Name& serviceName,
-    const std::vector<uint8_t>& payload,
-    int ackCollectionTimeMs,
-    int timeoutMs,
-    std::shared_ptr<std::atomic<bool>> requestMayHaveBeenEmitted,
-    const std::function<void()>& requireCurrent);
+    std::shared_ptr<std::atomic<bool>> requestMayHaveBeenEmitted = {},
+    const std::function<void()>& requireCurrent = {});
 };
 
 } // namespace ndnsf_distributed_repo

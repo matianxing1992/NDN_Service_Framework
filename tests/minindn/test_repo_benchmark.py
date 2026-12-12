@@ -2,9 +2,10 @@
 
 Run ``ndnsf-di cluster benchmark-repo`` on a deployment whose topology uses
 one-way ``bw=1000`` links, then point this test at the resulting evidence
-directory. The evidence comes from a complete 500 MB write-read run and
-includes the deployment's topology commitment. The test only reads that
-evidence and skips by default.
+directory. Use a complete 500 MB write-read run, or set the variable to the
+write directory and NDNSF_REPO_BENCHMARK_READ_EVIDENCE to the subsequent
+read directory on the same host after restarting the Repo. The test only
+reads evidence and skips by default.
 """
 
 from __future__ import annotations
@@ -31,16 +32,19 @@ def _phase_row(rows: list[dict[str, object]], phase: str) -> dict[str, object]:
     return matches[0]
 
 
-def _throughput_mbps(row: dict[str, object], source_digest: object) -> float:
+def _throughput_mbps(row: dict[str, object], complete: dict[str, object]) -> float:
     assert row["payloadBytes"] == PAYLOAD_BYTES
-    assert row["sha256"] == source_digest
-    seconds = float(row["wallSeconds"])
-    assert math.isfinite(seconds) and seconds > 0
+    assert row["sha256"] == complete["sha256"]
+    assert row["wireBytes"] == complete["wireBytes"] >= PAYLOAD_BYTES
+    start, end = row["startMonotonicNs"], row["endMonotonicNs"]
+    assert complete["startMonotonicNs"] <= start < end <= complete["endMonotonicNs"]
+    seconds = (end - start) / 1_000_000_000
+    assert math.isclose(seconds, row["wallSeconds"], rel_tol=0, abs_tol=1e-9)
     return PAYLOAD_BYTES * BITS_PER_BYTE / MEGABIT / seconds
 
 
-def _check_topology(evidence: Path) -> None:
-    platform = json.loads((evidence / "configuration.json").read_text())["platform"]
+def _check_topology(config: dict) -> None:
+    platform = config["platform"]
     assert platform["kind"] == "minindn"
     topology = Path(platform["topology"]).read_bytes()
     assert platform["topology_sha256"] == "sha256:" + hashlib.sha256(topology).hexdigest()
@@ -56,21 +60,136 @@ def _check_topology(evidence: Path) -> None:
     for options in links:
         speeds = [option.partition("=")[2] for option in options if option.startswith("bw=")]
         assert len(speeds) == 1 and float(speeds[0]) == 1000, "expected 1 Gbps links"
+    hosts = {node["id"]: node["host"] for node in config["nodes"]}
+    requester, = (a for a in config["actors"] if a["kind"] == "requester")
+    target = config["requester"]["model_input"]["repo_target"]
+    repo, = (a for a in config["actors"]
+             if a["kind"] == "repo" and a["identity"] == target["provider_identity"])
+    assert hosts[requester["node"]] != hosts[repo["node"]], "expected a remote Repo"
 
 
-def test_repo_benchmark_meets_1gbps_read_and_write_gate() -> None:
+def _check_groups(rows: list[dict], total: dict, count: int) -> None:
+    writing = total["phase"] == "publication-total"
+    phase, detail = ("publication", "publication-commit") if writing else (
+        "retrieval", "retrieval-fetch")
+    groups = [row for row in rows if row["phase"] == phase]
+    operations = [row for row in rows if row["phase"] == detail]
+    # Commits may finish out of order. Each one still belongs to exactly one group.
+    assert 0 < count == len(groups) == len(operations)
+    for events in (groups, operations):
+        events.sort(key=lambda row: row["group"])
+        assert [row["group"] for row in events] == list(range(count))
+        for row in events:
+            assert (total["startMonotonicNs"] <= row["startMonotonicNs"] <
+                    row["endMonotonicNs"] <= total["endMonotonicNs"]), (detail, row["group"])
+    for group, operation in zip(groups, operations):
+        assert group["authentication"] == "manifest"
+        assert 0 < group["payloadBytes"] <= group["wireBytes"]
+        if writing:
+            assert group["status"] == operation["status"] == "COMMITTED_MANIFEST_VERIFIED"
+            assert group["certificateSignedPackets"] == 1
+            for field in ("objectName", "originalWireSha256", "payloadBytes", "wireBytes"):
+                assert group[field] == operation[field]
+        else:
+            assert group["status"] == "VERIFIED"
+    for field in ("payloadBytes", "wireBytes"):
+        assert sum(row[field] for row in groups) == total[field]
+
+
+def _rows(directory: Path, filename: str) -> list[dict]:
+    return [json.loads(line) for line in (directory / filename).read_text().splitlines() if line]
+
+
+def _repo_pid(directory: Path, rows: list[dict]) -> int:
+    samples = _rows(directory, "repo-file-process-statistics.jsonl")
+    assert samples[0]["boundary"] == "before-requester"
+    assert samples[-1]["boundary"] == "after-requester"
+    assert samples[0]["monotonicNs"] <= _phase_row(rows, "bootstrap")["startMonotonicNs"]
+    assert samples[-1]["monotonicNs"] >= _phase_row(rows, "complete")["endMonotonicNs"]
+    pid, = {sample["actors"]["repo"]["pid"] for sample in samples}
+    assert type(pid) is int and pid > 1
+    return pid
+
+
+@pytest.fixture(scope="module")
+def benchmark_rows() -> tuple[list[dict], list[dict]]:
     evidence = os.environ.get("NDNSF_REPO_BENCHMARK_EVIDENCE")
+    read = os.environ.get("NDNSF_REPO_BENCHMARK_READ_EVIDENCE")
     if not evidence:
+        assert not read, "a staged read requires its write evidence"
         pytest.skip("set NDNSF_REPO_BENCHMARK_EVIDENCE to a benchmark evidence directory")
     directory = Path(evidence)
-    _check_topology(directory)
-    stats = directory / "repo-file-statistics.jsonl"
-    rows = [json.loads(line) for line in stats.read_text().splitlines() if line.strip()]
+    config = json.loads((directory / "configuration.json").read_text())
+    _check_topology(config)
+    writer = _rows(directory, "repo-file-statistics.jsonl")
+    if not read:
+        return writer, writer
+    other = Path(read)
+    config_read = json.loads((other / "configuration.json").read_text())
+    # The installed launcher may give the two deployments distinct IDs.
+    for frozen in (config, config_read):
+        frozen.pop("deployment_id")
+    assert config == config_read, "restart changed the deployment or Repo root"
+    reader = _rows(other, "repo-file-statistics.jsonl")
+    assert _repo_pid(directory, writer) != _repo_pid(other, reader), "expected a restarted Repo"
+    return writer, reader
+
+
+def test_repo_benchmark_default_profile(benchmark_rows: tuple[list[dict], list[dict]]) -> None:
+    """Keep an explicitly tuned run distinguishable from the default fixture."""
+    writer, reader = benchmark_rows
+    write = _phase_row(writer, "publication-total")
+    read = _phase_row(reader, "retrieval-total")
+    for rows, total in ((writer, write), (reader, read)):
+        bootstrap = _phase_row(rows, "bootstrap")
+        complete = _phase_row(rows, "complete")
+        assert complete["sha256"] == "78368e90250b5865c0e7ca1fa7d922bcea90ad0ae85a65f30d10610733abbb6d"
+        assert bootstrap["authentication"] == complete["authentication"] == "manifest"
+        assert bootstrap["explicitSigningCertificate"] is False
+        assert bootstrap["keyAlgorithm"] in ("ECDSA", "RSA") and bootstrap["signingCertificate"]
+        assert bootstrap["contentSegmentBytes"] == complete["contentSegmentBytes"] == 7000
+        assert write["groups"] == complete["groups"] == math.ceil(PAYLOAD_BYTES / (7000 * 3840))
+        assert bootstrap["endMonotonicNs"] <= total["startMonotonicNs"]
+    if writer is not reader:
+        assert write["wireBytes"] == read["wireBytes"]
+        for field in ("keyAlgorithm", "signingCertificate"):
+            assert _phase_row(writer, "bootstrap")[field] == _phase_row(reader, "bootstrap")[field]
+        assert _phase_row(writer, "complete")["endMonotonicNs"] <= (
+            _phase_row(reader, "bootstrap")["startMonotonicNs"])
+        # A new publication of identical payload bytes has different signed original packets.
+        reference = _phase_row(writer, "reference")
+        assert reference["status"] == "REFERENCE_WRITTEN" and reference["groups"] == write["groups"]
+        for rows, phase in ((writer, "publication"), (reader, "retrieval")):
+            groups = sorted((r for r in rows if r["phase"] == phase), key=lambda r: r["group"])
+            hashes = [group["originalWireSha256"] for group in groups]
+            assert all(len(value) == 64 for value in hashes)
+            assert hashlib.sha256("".join(hashes).encode()).hexdigest() == reference["orderedWireSha256"]
+    for group in (r for r in writer if r["phase"] == "publication"):
+        assert 0 < group["packets"] <= 3840
+        assert group["packets"] == math.ceil(group["payloadBytes"] / 7000)
+        assert 0 < group["minimumWireBytes"] <= group["maximumWireBytes"] <= 8800
+    assert write["publicationMaxActiveCommits"] == 5 and write["sourceGroupLimit"] == 3840
+    assert write["compactManifestInsert"] is True and write["publicationIncludesReadback"] is False
+    assert read["readMaxGroups"] == 4 and read["manifestReadWindowPerGroup"] == 16
+    assert read["targetedOwnerClaims"] is True
+    assert write["endMonotonicNs"] <= read["startMonotonicNs"]
+
+
+@pytest.mark.parametrize(("phase", "minimum"), [
+    pytest.param("publication-total", WRITE_MBPS_MIN, id="write"),
+    pytest.param("retrieval-total", READ_MBPS_MIN, id="read"),
+])
+def test_repo_benchmark_meets_1gbps_read_and_write_gate(
+    benchmark_rows: tuple[list[dict], list[dict]], phase: str, minimum: float,
+) -> None:
+    writer, reader = benchmark_rows
+    rows, mode = (writer, "write") if phase == "publication-total" else (reader, "read")
+    if writer is reader:
+        mode = "write-read"
     complete = _phase_row(rows, "complete")
-    assert complete["pass"] is True and complete["stagedPhase"] == "write-read"
+    assert complete["pass"] is True and complete["stagedPhase"] == mode
     assert complete["fileBytes"] == PAYLOAD_BYTES
-    source_digest = complete["sha256"]
-    read = _throughput_mbps(_phase_row(rows, "retrieval-total"), source_digest)
-    write = _throughput_mbps(_phase_row(rows, "publication-total"), source_digest)
-    assert read >= READ_MBPS_MIN, f"Repo read {read:.1f} Mbps < {READ_MBPS_MIN} Mbps"
-    assert write >= WRITE_MBPS_MIN, f"Repo write {write:.1f} Mbps < {WRITE_MBPS_MIN} Mbps"
+    total = _phase_row(rows, phase)
+    _check_groups(rows, total, complete["groups"])
+    speed = _throughput_mbps(total, complete)
+    assert speed >= minimum, f"Repo {phase} {speed:.1f} Mbps < {minimum} Mbps"

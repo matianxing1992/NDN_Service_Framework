@@ -43,7 +43,7 @@ def build_parser():
                                  help='MiniNDN actor-to-CPU JSON (include all managed Providers '
                                       'for inference)')
         if name == 'benchmark-repo':
-            command.add_argument('--source', help='regular file of the selected size for publication')
+            command.add_argument('--source', help='publication file or frozen Slurm source recipe path')
             command.add_argument('--file-bytes', type=int, choices=REPO_BENCHMARK_FILE_SIZES,
                                  help='expected file size in both phases, default 500000000')
             command.add_argument('--expected-sha256', required=True)
@@ -54,7 +54,9 @@ def build_parser():
                                  help='packet authentication (manifest is used by default)')
             command.add_argument('--signing-certificate', help='data signing certificate NDN name')
             for flag, (choices, _) in REPO_MANIFEST_BENCHMARK_OPTIONS.items():
-                command.add_argument('--' + flag, choices=choices)
+                help_text = ('7000 for new files, 8400 only for legacy --phase read'
+                             if flag == 'manifest-segment-bytes' else None)
+                command.add_argument('--' + flag, choices=choices, help=help_text)
         if name == 'down':
             command.add_argument('--actor', help='stop one managed local Provider; does not save KV state')
     return parser
@@ -111,6 +113,12 @@ def main(argv=None):
         parser.error(describe_failure(error))
     print(json.dumps(result, sort_keys=True))
     if args.cluster_command == 'benchmark-repo':
+        from .slurm import SCHEMA as slurm_schema
+        if result.get('schema') == slurm_schema:
+            return 0 if (result.get('status') == 'COMPLETE' and not result.get('failure') and
+                         result.get('execution') == 'REPO_BENCHMARK_COMPLETE' and
+                         result.get('actor_cleanup') == 'ZERO' and
+                         result.get('operation_stage') == 'STOPPED') else 1
         cleanup = result.get('cleanup', [])
         return 0 if (result.get('status') == 'STOPPED' and not result.get('failure') and
                      result.get('execution') == 'REPO_BENCHMARK_COMPLETE' and cleanup and

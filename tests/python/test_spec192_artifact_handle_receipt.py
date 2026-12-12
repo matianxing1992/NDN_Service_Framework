@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from ndnsf import ServiceUser
 from py_repoclient import (
@@ -17,7 +17,6 @@ from py_repoclient import (
     ArtifactReference,
     ArtifactRepositoryApi,
     PersistentRepoClientConfig,
-    RepoClient,
 )
 import py_repoclient
 from native_service_fixture import provision_native_identities
@@ -130,69 +129,24 @@ class Spec192ArtifactBindingTest(unittest.TestCase):
         gc.collect()
         self.assertEqual(sys.getrefcount(owner), initial_references - 1)
 
-    def test_repo_client_is_a_thin_native_artifact_api_facade(self):
+    def test_persistent_factory_replaces_compatibility_client(self):
+        self.assertNotIn("RepoClient", py_repoclient.__all__)
+        self.assertFalse(hasattr(py_repoclient, "RepoClient"))
         service_user = self.make_service_user("/spec192/repo-client")
-        native_factory = ArtifactRepositoryApi.make_persistent
-        captured_configs = []
-
-        def capture_config(user, config):
-            captured_configs.append(config)
-            return native_factory(user, config)
-
+        config = PersistentRepoClientConfig()
+        config.service_prefix = "/spec192/custom-repo/Object/v1"
+        actual = PersistentRepoClientConfig()
         with patch.object(
-            ArtifactRepositoryApi,
-            "make_persistent",
-            side_effect=capture_config,
+            py_repoclient.artifact_api, "PersistentRepoClientConfig", return_value=actual
         ):
-            client = RepoClient(service_user)
-            custom_client = RepoClient(
-                service_user,
-                repo_service_name="/spec192/custom-repo",
-                ack_timeout_ms=11,
-                timeout_ms=13,
+            api = ArtifactRepositoryApi.make_persistent(
+                service_user, config, ack_timeout_ms=11, timeout_ms=13
             )
-
-        self.assertEqual(client.ack_timeout_ms, 1000)
-        self.assertEqual(client.timeout_ms, 30000)
-        self.assertEqual(custom_client.ack_timeout_ms, 11)
-        self.assertEqual(custom_client.timeout_ms, 13)
-        self.assertEqual(len(captured_configs), 2)
-        default_config = captured_configs[0]
-        self.assertEqual(
-            default_config.service_prefix, "/NDNSF/DistributedRepo/Object/v1"
-        )
-        self.assertEqual(default_config.ack_collection_time_ms, 1000)
-        self.assertEqual(default_config.request_timeout_ms, 30000)
-        self.assertEqual(default_config.operation_wait_timeout_ms, 30000)
-        custom_config = captured_configs[1]
-        self.assertEqual(
-            custom_config.service_prefix, "/spec192/custom-repo/Object/v1"
-        )
-        self.assertEqual(custom_config.ack_collection_time_ms, 11)
-        self.assertEqual(custom_config.request_timeout_ms, 13)
-        self.assertEqual(custom_config.operation_wait_timeout_ms, 13)
-        self.assertEqual(
-            client.artifact_api._native.__class__.__name__,
-            "NativeArtifactRepositoryApi",
-        )
-        native_facade = Mock()
-        custom_client._artifact_api = native_facade
-        reference = fixture_reference()
-        selected = object()
-        custom_client.begin_publish_file(
-            "source.bin", reference, selected, "operation-key"
-        )
-        native_facade.begin_publish_file.assert_called_once_with(
-            "source.bin", reference, selected, "operation-key", 13
-        )
-        with self.assertRaisesRegex(RuntimeError, "SPEC192_COMPATIBILITY_V1"):
-            client.insert("/legacy/object", b"legacy")
-        with self.assertRaisesRegex(RuntimeError, "SPEC192_COMPATIBILITY_V1"):
-            client.fetch_file(fixture_reference(), "destination.bin")
-        with self.assertRaisesRegex(RuntimeError, "SPEC192_COMPATIBILITY_V1"):
-            client.lookup_local_commit
-        with self.assertRaises(TypeError):
-            client.publish_file("source.bin", fixture_reference())
+        self.assertEqual(type(api._native).__name__, "NativeArtifactRepositoryApi")
+        self.assertEqual(actual.service_prefix, config.service_prefix)
+        self.assertEqual(actual.ack_collection_time_ms, 11)
+        self.assertEqual(actual.request_timeout_ms, 13)
+        self.assertEqual(actual.operation_wait_timeout_ms, 13)
 
     def test_native_fetch_error_keeps_structured_result(self):
         with tempfile.TemporaryDirectory(prefix="spec192-fetch-error-") as tmp:

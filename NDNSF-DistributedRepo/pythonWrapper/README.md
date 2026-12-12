@@ -72,17 +72,8 @@ api = ArtifactRepositoryApi.make_persistent(
 The standalone Persistent server is the C++ `DistributedRepoServer`. Python
 does not register Repo handlers or own a network backend.
 
-`RepoClient(service_user)` remains as a thin Persistent convenience facade over
-`ArtifactRepositoryApi`. It preserves `ack_timeout_ms=1000` and
-`timeout_ms=30000`, requires explicit native placement for publication, and
-delegates fetch/archive/status calls to the same C++ API. Legacy object-store,
-placement, and backend-injection operations raise a versioned compatibility
-error. The old async upload/fetch helpers are retired because their
-cancellation tokens had no native C++ equivalent.
-
-## Retired Python APIs
-
-`CollaborationArtifactApiBackend` still raises
-`RepoCompatibilityError` with code `SPEC192_COMPATIBILITY_V1`, the operation
-name, and a native replacement path. Use the installed `DistributedRepoServer`
-and the Persistent factory in the example above.
+The former Python `RepoClient` wrapper has been removed. Call
+`ArtifactRepositoryApi.make_persistent` directly with the versioned
+`service_prefix`, default ACK timeout of 1000 ms and request timeout of
+30000 ms. Pass an explicit `SelectedRepoSet` to publish a file. Keep the
+returned `ArtifactHandle` for retrieval.

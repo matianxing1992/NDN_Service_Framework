@@ -19,7 +19,7 @@ import time
 
 from . import cluster
 from .container import (SCRIPTS, gpu_selectors as _gpu_selectors, gpu_slots as _gpu_slots,
-                        load_frozen, management_role_id, read_gpu_probe)
+                        job_tmp, load_frozen, management_role_id, read_gpu_probe)
 from .deployment_config import _read_json
 from .processes import process_identity, write_json
 
@@ -46,6 +46,24 @@ def benchmark_phases(config):
         plan.append(dict(round=round_index, phase='read-repeat',
                          repo_incarnation=round_index))
     return plan
+
+
+def _prepare_benchmark_node(nfd, image_bytes, source, repo_bytes=0):
+    """Check this step's own disk and managed listeners before staging any bytes."""
+    mount = job_tmp()
+    free = shutil.disk_usage('/tmp').free
+    required = image_bytes + repo_bytes + (source['bytes'] if source else 0)
+    print(json.dumps(dict(host=socket.gethostname(), mount=mount, freeBytes=free,
+                          requiredBytes=required, nfd=nfd)), flush=True)
+    if free < required:
+        raise cluster.ClusterError('ALLOCATION_BENCHMARK_SCRATCH_TOO_SMALL')
+    if nfd['mode'] == 'managed':
+        # These checks are advisory. The managed NFD must still acquire its listeners.
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            with socket.socket(socket.AF_INET, kind) as listener:
+                listener.bind(('', nfd['port']))
+    if source:
+        _prepare_benchmark_source(source)
 
 
 def _prepare_benchmark_source(spec):
@@ -105,6 +123,10 @@ def _audit_tag(node_id, role_id=None, *, phase_id=None):
     identity = role_id + '\0' + phase_id if phase_id else role_id
     return _audit_id(node_id) + ('.' + hashlib.sha256(identity.encode()).hexdigest()[:16]
                                 if role_id else '')
+
+
+def role_step_id(role, phase_id):
+    return management_role_id('step', role['id'] + (('.' + phase_id) if phase_id else ''))
 
 
 def _receipt_path(args, role, *, phase_id=None):
@@ -516,10 +538,11 @@ def run_allocation(args, config):
                 state['roles'].append(dict(role))
             # Each bounded phase or incarnation is its own step launch; reusing the
             # role id would duplicate the allocation's launch ids.
-            step_id = role['id'] + (('.' + phase_id) if phase_id else '')
-            child = launch(management_role_id('step', step_id), role['kind'], command,
+            child = launch(role_step_id(role, phase_id), role['kind'], command,
                            extra_env=extra_env)
             role_children[role['id']] = child
+            if phase_id:
+                state.setdefault('benchmark_role_phases', {})[role['id']] = phase_id
             return child
 
         def audit(node_id, role_id=None, *, closeout=False, phase_id=None):
@@ -607,7 +630,7 @@ def run_allocation(args, config):
                 time.sleep(0.05)
 
         def benchmark_sequence():
-            """Run the frozen 9-step plan in the existing owner.
+            """Run the frozen phase plan in the existing owner.
 
             Each requester step is a finite native client with a derived phase
             identity; after every write the same Repo owner is stopped normally
@@ -653,13 +676,7 @@ def run_allocation(args, config):
                 write_json(receipt, dict(value, benchmark=dict(item)))
                 state['benchmark_phases'].append(
                     dict(item, id=phase_id, receipt=str(receipt)))
-                state.setdefault('benchmark_role_phases', {})['requester'] = phase_id
-                if item['phase'] == 'write' and not os.environ.get('NDNSF_BENCHMARK_NO_RESTART'):
-                    # Every write is followed by a normal Repo restart; the next
-                    # phase (read-first of this round) and the next round's write
-                    # reuse that incarnation. The diagnostic no-restart mode is
-                    # only for localizing the write-path crash.
-                    
+                if item['phase'] == 'write':
                     repo_child = role_children[repo_role['id']]
                     services[:] = [row for row in services if row[1]['id'] != repo_role['id']]
                     # Request the owner's normal stop through its cancellation
@@ -672,10 +689,15 @@ def run_allocation(args, config):
                     while repo_child.poll() is None:
                         if time.monotonic() >= deadline:
                             raise cluster.ClusterError('ALLOCATION_BENCHMARK_REPO_STOP_TIMEOUT')
+                        guard()
                         time.sleep(0.05)
                     if repo_child.returncode:
                         raise cluster.ClusterError('ALLOCATION_BENCHMARK_REPO_STOP_EXIT:' +
                                                    str(repo_child.returncode))
+                    stopped = read_role(args, repo_role, phase_id=repo_phase)
+                    if (not stopped or stopped['status'] != 'STOPPED' or stopped['failure'] or
+                            stopped['execution'] != 'SERVICE_STOPPED'):
+                        raise cluster.ClusterError('ALLOCATION_BENCHMARK_REPO_NOT_STOPPED')
                     # The cancellation is consumed by this stop only; a restarted
                     # owner must not inherit it.
                     (cancel_root / 'cancel.json').unlink(missing_ok=True)
@@ -683,7 +705,6 @@ def run_allocation(args, config):
                     restarted = role_step(repo_role, record=False, phase_id=incarnation_id)
                     await_ready(restarted, repo_role, phase_id=incarnation_id)
                     repo_phase = incarnation_id
-                    state.setdefault('benchmark_role_phases', {})['repo'] = incarnation_id
                     state['benchmark_phases'][-1]['repoRestarted'] = True
 
         handler = signal.signal(signal.SIGTERM, terminate)
@@ -701,16 +722,28 @@ def run_allocation(args, config):
                 raise cluster.ClusterError('ALLOCATION_NODE_MEMBERSHIP_MISMATCH')
             if not args.routes_only:
                 benchmark = config.get('repo_benchmark', {})
-                if config.get('operation') == 'repo-benchmark' and 'source_recipe' in benchmark:
+                job_repo = Path('/tmp') in Path(config['storage']['repo_root']).parents
+                if benchmark and ('source_recipe' in benchmark or job_repo):
                     requester = next(role for role in roles if role['kind'] == 'requester')
-                    step = dict(id='benchmark-source', kind='audit', node=requester['node'])
+                    repo = next(role for role in roles if role['kind'] == 'repo')
+                    platform = config['platform']
+                    image_bytes = (0 if platform.get('sif_source') == 'job-tmp'
+                                   else Path(platform['sif']).stat().st_size)
                     prepare = ('from ndnsf_di_launcher import _bind_package_root; _bind_package_root(); '
                                'from ndnsf_distributed_inference.ops.allocation import '
-                               '_prepare_benchmark_source; import json, sys; '
-                               '_prepare_benchmark_source(json.loads(sys.argv[1]))')
-                    child = launch(step['id'], 'preparation', step_arguments(config, step) +
-                                   [sys.executable, '-I', '-c', prepare, json.dumps(benchmark)])
-                    wait(child, step['id'])
+                               '_prepare_benchmark_node; import json, sys; '
+                               '_prepare_benchmark_node(*json.loads(sys.argv[1]))')
+                    for node in config['nodes']:
+                        step = dict(id='benchmark-prep-' + node['id'], kind='audit', node=node['id'])
+                        generate = 'source_recipe' in benchmark and node['id'] == requester['node']
+                        # Minimum payload space. The store still admits the actual wire bytes.
+                        repo_bytes = (benchmark['bytes'] * benchmark['repetitions']
+                                      if job_repo and node['id'] == repo['node'] else 0)
+                        inputs = json.dumps([node['nfd'], image_bytes,
+                                             benchmark if generate else None, repo_bytes])
+                        child = launch(step['id'], 'preparation', step_arguments(config, step) +
+                                       [sys.executable, '-I', '-c', prepare, inputs])
+                        wait(child, step['id'])
                 for node in config['nodes']:
                     if not any(role['node'] == node['id'] and _gpu_selectors(role) for role in roles):
                         continue
@@ -847,11 +880,12 @@ def run_allocation(args, config):
                     closeout_phases = state.get('benchmark_role_phases') or {}
                     for role in state['roles']:
                         try:
-                            value = read_role(args, role,
-                                              phase_id=closeout_phases.get(role['id']))
+                            phase_id = closeout_phases.get(role['id'])
+                            value = read_role(args, role, phase_id=phase_id)
                             if value is None and state['execution'] in ('FAILED', 'INTERRUPTED'):
-                                attempt = next((row for row in state['launches'] if row['id'] ==
-                                                management_role_id('step', role['id'])), {})
+                                step_id = role_step_id(role, phase_id)
+                                attempt = next((row for row in state['launches']
+                                                if row['id'] == step_id), {})
                                 if attempt.get('proof') or attempt.get('spawn_failed') is True:
                                     # Exact group cleanup above and final host audits below
                                     # prove closeout even if the container entry never ran.

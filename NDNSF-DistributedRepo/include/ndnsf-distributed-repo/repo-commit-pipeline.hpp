@@ -37,8 +37,8 @@ class RepoCommitPipeline
 public:
   using CurrentCheck = std::function<void()>;
   using Commit = std::function<void(const CurrentCheck&)>;
-  static constexpr std::size_t MAX_ACTIVE_COMMITS = 3;
   static constexpr std::size_t MAX_CONFIGURED_COMMITS = 5;
+  static constexpr std::size_t MAX_ACTIVE_COMMITS = MAX_CONFIGURED_COMMITS;
   enum class CompletionOrder { SUBMISSION, READY };
 
   RepoCommitPipeline(CurrentCheck requireCurrent, std::uint64_t maxGroupWireBytes);

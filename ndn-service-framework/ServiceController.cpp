@@ -255,17 +255,6 @@ stripTrailingParametersDigest(ndn::Name name)
   return name;
 }
 
-ndn::Name
-stripCertificateBootstrapInterestSuffix(const ndn::Name& name)
-{
-  for (size_t i = 0; i < name.size(); ++i) {
-    if (name[i].isParametersSha256Digest()) {
-      return name.getPrefix(i);
-    }
-  }
-  return stripTrailingParametersDigest(name);
-}
-
 ndn::Block
 makeCertificateBootstrapProofData(const CertificateBootstrapRequest& request)
 {
@@ -2898,6 +2887,9 @@ ServiceController::buildUserPermissionResponse(const ndn::Name& targetIdentity) 
   }
 
   for (const auto& service : allowedServices) {
+    const auto attribute = makeAuthorizationAttribute("/PERMISSION", service);
+    if (isRevoked(targetIdentity, ndn::Name(service), {}, attribute))
+      continue;
     for (const auto& provider : m_providerAllowedServices) {
       const auto& providerName = provider.first;
       const auto& providerServices = provider.second;
@@ -2905,27 +2897,6 @@ ServiceController::buildUserPermissionResponse(const ndn::Name& targetIdentity) 
           providerServices.end()) {
         continue;
       }
-
-      const auto permissionAttribute = makeAuthorizationAttribute("/PERMISSION", service);
-      const bool serviceRevoked =
-        isRevoked(targetIdentity, ndn::Name(service), {}, permissionAttribute);
-      if (service.find("Spec225") != std::string::npos) {
-        // WARN so a deployment run that does not enable diagnostic logging still shows why a service stays in
-        // the record after a revocation named it.
-        NDN_LOG_WARN("NDNSF_USER_PERMISSION_FILTER identity=" << targetIdentity
-                     << " service=" << service << " attribute=" << permissionAttribute
-                     << " revocations=" << m_revocations.size()
-                     << " revoked=" << (serviceRevoked ? 1 : 0));
-        for (const auto& target : m_revocations) {
-          if (target.kind != RevocationKind::SERVICE_AUTHORIZATION)
-            continue;
-          NDN_LOG_WARN("NDNSF_USER_PERMISSION_REVOCATION identity=" << target.targetIdentity
-                       << " service=" << target.serviceName
-                       << " attribute=" << target.authorizationAttribute);
-        }
-      }
-      if (serviceRevoked)
-        continue;
 
       PermissionEntry entry;
       entry.setProviderName(providerName);
@@ -2963,12 +2934,12 @@ ServiceController::buildProviderPermissionResponse(const ndn::Name& targetIdenti
     allowedServices = it->second;
   }
 
-  NDN_LOG_WARN("NDNSF_PROVIDER_RECORD_ALLOWED identity=" << targetIdentity.toUri()
+  NDN_LOG_DEBUG("NDNSF_PROVIDER_RECORD_ALLOWED identity=" << targetIdentity.toUri()
                << " services=" << allowedServices.size() << " revocations=" << m_revocations.size());
   for (const auto& service : allowedServices) {
     const auto attribute = makeAuthorizationAttribute("/SERVICE", service);
     const bool revoked = isRevoked(targetIdentity, ndn::Name(service), {}, attribute);
-    NDN_LOG_WARN("NDNSF_PROVIDER_RECORD_SERVICE name=" << service
+    NDN_LOG_DEBUG("NDNSF_PROVIDER_RECORD_SERVICE name=" << service
                  << " attribute=" << attribute.toUri() << " revoked=" << (revoked ? 1 : 0));
     if (revoked)
       continue;

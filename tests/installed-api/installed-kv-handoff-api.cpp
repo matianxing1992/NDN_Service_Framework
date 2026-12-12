@@ -20,8 +20,8 @@ auto departureWatchMethod = &Conversation::watchProviderDeparture;
 auto providerWithdrawalMethod = &NativeInferenceProvider::withdraw;
 auto serviceWithdrawalMethod = &NativeServiceRegistration::withdraw;
 auto ownerContextResolver = &resolveNativeConversationHandoffOwnerContextV1;
-auto originalPacketFetch =
-  &ndnsf_distributed_repo::RepoClient::fetchOriginalDataPacketSetFromUserStorage;
+auto originalPacketFetch = &ndnsf_distributed_repo::RepoClient::fetchData;
+auto verifiedWires = &ndnsf_distributed_repo::RepoDataFetchResult::packetWires;
 // The original-packet commit moved onto the unified client; the old static lived in
 // repo-client-compat.hpp, which is deliberately not installed.
 using PublishMethod = ndnsf_distributed_repo::RepoPublishResult

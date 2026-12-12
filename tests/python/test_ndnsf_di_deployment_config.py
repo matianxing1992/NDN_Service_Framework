@@ -108,12 +108,16 @@ def test_repo_file_benchmark_delegates_to_owned_cluster(ops, monkeypatch, authen
     assert received[0][1]['timing']
 
 
-def test_repo_file_benchmark_rejects_small_input_before_launch(ops, tmp_path):
+@pytest.mark.parametrize('extra', [False, True])
+def test_repo_file_benchmark_rejects_small_input_before_launch(ops, minindn_deployment, extra):
+    tmp_path, config = minindn_deployment
     cluster = importlib.import_module('_spec217_ops.cluster')
+    if extra:
+        config['repo_benchmark'] = dict(source_recipe='shake256-v1')
     source = tmp_path / 'small.bin'
     source.write_bytes(b'bad')
     with pytest.raises(cluster.ClusterError, match='500000000-byte'):
-        cluster.run_cluster('benchmark-repo', tmp_path / 'absent.json',
+        cluster.run_cluster('benchmark-repo', write_config(tmp_path, config),
                             repo_benchmark=dict(source=str(source), sha256='a' * 64))
 
 
@@ -153,7 +157,7 @@ def test_repo_file_benchmark_forwards_independent_native_phase(ops, tmp_path, mo
     if tuned:
         arguments += ['--authentication', 'manifest']
         expected['authentication'] = 'manifest'
-        tuning = {'manifest-segment-bytes': '8400'}
+        tuning = {'manifest-segment-bytes': '7000' if phase == 'write' else '8400'}
         if phase == 'write':
             tuning.update({'manifest-group-segments': '3840', 'manifest-insert': 'compact',
                            'manifest-write-slots': '5'})
@@ -188,6 +192,14 @@ def test_repo_file_benchmark_rejects_invalid_independent_read(ops, tmp_path, opt
     with pytest.raises(cluster.ClusterError, match=message):
         cluster.run_cluster('benchmark-repo', tmp_path / 'absent.json',
                             repo_benchmark=dict(sha256='a' * 64, **options))
+
+
+@pytest.mark.parametrize('phase', ['write', 'write-read'])
+def test_repo_benchmark_rejects_legacy_size_before_publication(ops, tmp_path, phase):
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    options = {'phase': phase, 'sha256': 'a' * 64, 'manifest-segment-bytes': '8400'}
+    with pytest.raises(cluster.ClusterError, match='invalid manifest benchmark option.*segment-bytes'):
+        cluster.run_cluster('benchmark-repo', tmp_path / 'absent.json', repo_benchmark=options)
 
 
 def test_repo_benchmark_placement_checks_available_cpu_and_owned_process(ops, monkeypatch):
@@ -293,11 +305,71 @@ def test_repo_file_benchmark_reads_installed_manifest_before_launch(ops, tmp_pat
     def stop_before_mutation(unused):
         raise RuntimeError('manifest passed before mutation')
     monkeypatch.setattr(cluster, '_private_directory', stop_before_mutation)
+    source = tmp_path / 'input.bin'
+    with source.open('wb') as stream:
+        stream.truncate(500_000_000)
     reason = 'manifest passed before mutation' if matches else 'installed release manifest'
     with pytest.raises(RuntimeError, match=reason):
         cluster._up(tmp_path / 'deployment.json', tmp_path / 'state', 30,
-                    repo_benchmark=dict(source='/input.bin', sha256='a' * 64))
+                    repo_benchmark=dict(source=str(source), sha256='a' * 64))
     assert not (tmp_path / 'state').exists()
+
+
+@pytest.mark.parametrize('case', ['complete', 'missing-file', 'wrong-path', 'failed', 'unclean'])
+def test_slurm_benchmark_cli_defers_only_frozen_recipe_and_requires_closeout(
+        ops, monkeypatch, tmp_path, case):
+    _, cli = ops
+    slurm = importlib.import_module('_spec217_ops.slurm')
+    source = str(tmp_path / 'job-local.bin')
+    spec = dict(source=source, sha256='a' * 64, bytes=500_000_000, repetitions=1)
+    if case != 'missing-file':
+        spec['source_recipe'] = 'shake256-v1'
+    manifest = tmp_path / 'manifest'
+    manifest.write_text('{}')
+    config = dict(schema='ndnsf-di-deployment-v1', deployment_id='benchmark',
+                  platform=dict(kind='slurm-apptainer'), operation='repo-benchmark',
+                  storage=dict(state_root=str(tmp_path / 'state'),
+                               evidence_root=str(tmp_path / 'evidence')),
+                  release=dict(manifest=str(manifest)), repo_benchmark=spec)
+    path = write_config(tmp_path, config)
+    monkeypatch.setattr(slurm.cluster, 'load_deployment', lambda path: config)
+    submitted = []
+
+    class Scheduler:
+        def prepare_deployment(self, config, script, **kwargs):
+            return dict(job_id='12345')
+
+        def submit_deployment(self, config, reference, **kwargs):
+            submitted.append(reference)
+            return reference
+
+        def deployment_status(self, reference, **kwargs):
+            return dict(terminal=True, reference=reference)
+
+    def snapshot(state, **kwargs):
+        return dict(schema=slurm.SCHEMA, operation_stage=state['status'],
+                    status='FAILED' if case == 'failed' else 'COMPLETE',
+                    execution='REPO_BENCHMARK_COMPLETE', failure=None,
+                    actor_cleanup='UNVERIFIED' if case == 'unclean' else 'ZERO')
+
+    monkeypatch.setattr(slurm, 'SlurmApptainerAdapter', Scheduler)
+    monkeypatch.setattr(slurm, 'snapshot', snapshot)
+    args = ['cluster', 'benchmark-repo', '--config', str(path),
+            '--source', source + ('.other' if case == 'wrong-path' else ''),
+            '--expected-sha256', spec['sha256']]
+    if case in ('missing-file', 'wrong-path'):
+        with pytest.raises(SystemExit) as exc, contextlib.redirect_stderr(io.StringIO()) as err:
+            cli.main(args)
+        assert exc.value.code == 2 and not submitted
+        assert ('500000000-byte' if case == 'missing-file' else
+                'BENCHMARK_CLI_CONFIGURATION_MISMATCH') in err.getvalue()
+    else:
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cli.main(args) == (0 if case == 'complete' else 1)
+        assert len(submitted) == 1
+        status = slurm.cluster._read_state(tmp_path / 'state' / 'benchmark')
+        assert status['needs_closeout'] == (case != 'complete')
+    assert not Path(source).exists()
 
 
 def test_repo_file_benchmark_rejects_slurm_size_mismatch_before_launch(ops, tmp_path):
@@ -1274,6 +1346,42 @@ def test_filesystem_source_cache_only_objects_are_writable_in_requester_containe
     assert str(cache) + ':' + str(cache) + ':rw' not in argv
 
 
+def test_slurm_repo_benchmark_defaults_to_one_job_local_store(ops, deployment):
+    parser, _ = ops
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    root, config = deployment
+    config['operation'] = 'repo-benchmark'
+    _tiger_config(root, config)
+    config['requester'].pop('model_input', None)
+    config['repo_benchmark'] = dict(source='/tmp/input.bin', sha256='a' * 64,
+                                    bytes=500_000_000, repetitions=1)
+    config['repo_benchmark']['manifest-segment-bytes'] = '8400'
+    with pytest.raises(parser.DeploymentConfigError, match='repo_benchmark.manifest-segment-bytes'):
+        parser.load_deployment(write_config(root, config))
+    del config['repo_benchmark']['manifest-segment-bytes']
+    previous = config['storage'].pop('repo_root')
+    frozen = parser.load_deployment(write_config(root, config))
+    expected = Path('/tmp') / ('ndnsf-repo-' + config['deployment_id'])
+    assert frozen['storage']['repo_root'] == str(expected)
+    actor = next(row for row in frozen['actors'] if row['kind'] == 'repo')
+    for cpus in (1, 8):
+        actor['resources']['cpus'] = cpus
+        argv, env = cluster._native_launch(frozen, actor, root,
+            dict(boot_id='a' * 32, configuration_sha256='b' * 64))
+        assert env['NDNSF_HANDLER_THREADS'] == str(min(5, cpus))
+        assert Path(argv[argv.index('--database') + 1]) == expected / (actor['id'] + '.sqlite')
+    config['storage']['repo_root'] = previous
+    assert parser.load_deployment(write_config(root, config))['storage']['repo_root'] == previous
+
+
+def test_durable_deployment_requires_explicit_repo_storage(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    del config['storage']['repo_root']
+    with pytest.raises(parser.DeploymentConfigError, match='storage:missing fields repo_root'):
+        parser.load_deployment(write_config(root, config))
+
+
 @pytest.mark.parametrize('phase', ['write', 'read-first', 'read-repeat'])
 def test_repo_benchmark_container_mounts_only_phase_inputs(node_container, monkeypatch, phase):
     config, _, _, _, _ = node_container
@@ -1859,7 +1967,7 @@ def test_frozen_repo_benchmark_translates_only_current_phase_options(
                           'manifest-source-window': 40}
     settings = {
         'source': str(root / 'input.bin'), 'sha256': 'a' * 64, 'bytes': file_bytes,
-        'repetitions': rounds, 'manifest-segment-bytes': '8400',
+        'repetitions': rounds, 'manifest-segment-bytes': '7000',
         'manifest-insert': 'compact', 'manifest-write-slots': '5',
         'manifest-read-pipeline': 'quad', 'manifest-read-total-window': '64',
         'manifest-owner-claims': 'targeted',
@@ -1882,7 +1990,7 @@ def test_frozen_repo_benchmark_translates_only_current_phase_options(
     is_write = phase == 'write'
     assert argv[argv.index('--authentication') + 1] == 'manifest'
     assert argv[argv.index('--file-bytes') + 1] == str(file_bytes)
-    assert argv[argv.index('--manifest-segment-bytes') + 1] == '8400'
+    assert argv[argv.index('--manifest-segment-bytes') + 1] == '7000'
     assert argv[argv.index('--phase') + 1] == ('write' if is_write else 'read')
     for option in ('source', 'manifest-insert', 'manifest-write-slots'):
         assert ('--' + option in argv) is is_write
@@ -1904,6 +2012,36 @@ def test_slurm_rejects_repo_benchmark_options_outside_frozen_config(ops, tmp_pat
                  repo_benchmark=dict(source, authentication='manifest',
                                      **{'manifest-segment-bytes': '8400'}))
     assert not state.exists()
+
+
+def test_repo_benchmark_preparation_checks_each_job_disk_before_writing(ops, monkeypatch):
+    allocation = importlib.import_module('_spec217_ops.allocation')
+    mount = dict(source='/dev/nvme0n1p1', fsroot='/99/.99/_tmp')
+    monkeypatch.setenv('SLURM_JOB_ID', '99')
+    monkeypatch.setattr(allocation.subprocess, 'check_output',
+                        lambda *a, **kw: json.dumps(dict(filesystems=[mount])))
+    monkeypatch.setattr(allocation.shutil, 'disk_usage', lambda path: SimpleNamespace(free=20))
+    writes = []
+    monkeypatch.setattr(allocation, '_prepare_benchmark_source', writes.append)
+    nfd = dict(mode='managed', port=0)
+    prepare = allocation._prepare_benchmark_node
+    prepare(nfd, 20, None)
+    with pytest.raises(allocation.cluster.ClusterError, match='SCRATCH_TOO_SMALL'):
+        prepare(nfd, 19, None, repo_bytes=2)
+    with pytest.raises(allocation.cluster.ClusterError, match='SCRATCH_TOO_SMALL'):
+        prepare(nfd, 20, dict(bytes=1))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
+        occupied.bind(('', 0))
+        with pytest.raises(OSError) as exc:
+            prepare(dict(nfd, port=occupied.getsockname()[1]), 19, dict(bytes=1))
+        assert exc.value.errno == errno.EADDRINUSE
+    mount['fsroot'] = '/199/.199/_tmp'
+    with pytest.raises(allocation.cluster.ClusterError, match='JOB_TMP_REQUIRED'):
+        prepare(nfd, 19, dict(bytes=1))
+    assert not writes
+    mount['fsroot'] = '/99'
+    prepare(nfd, 19, dict(bytes=1))
+    assert writes == [dict(bytes=1)]
 
 
 def test_repo_benchmark_source_fixture_checks_hash_and_never_replaces(ops, tmp_path):
@@ -6311,7 +6449,7 @@ def test_container_provider_stages_verifies_and_releases_gguf(node_container, mo
     Path(config['model']['manifest']).write_text(json.dumps({'services': [
         {'name': config['network']['service'], 'artifacts': roles}]}))
     mount = dict(source='/dev/nvme0n1[/12345/_tmp]', fsroot='/12345/_tmp', fstype='xfs')
-    monkeypatch.setattr(node, 'gguf_job_tmp', lambda: mount)
+    monkeypatch.setattr(node, 'job_tmp', lambda: mount)
     monkeypatch.setattr(container, 'stage_image', lambda *a, **kw: '/tmp/verified-candidate.sif')
     container.cluster.write_json(frozen, config)
     args = _role_args(config, frozen, actor='p0', timeout=3)
@@ -7842,6 +7980,77 @@ def test_tiger_submit_check_does_not_read_remote_credentials(ops, deployment):
         parser.load_deployment(write_config(root, config))
 
 
+_BENCHMARK_ERRORS = {
+    'bench-no-restart': 'SLURM_RESULT_BENCHMARK_RESTART',
+    'bench-forced': 'SLURM_RESULT_PROCESS_CLEANUP',
+    'bench-reused': 'SLURM_RESULT_BENCHMARK_STEP_REUSED',
+    'bench-no-original': 'SLURM_RESULT_BENCHMARK_PHASE_NOT_CLOSED',
+    'bench-exit': 'SLURM_RESULT_BENCHMARK_PHASE_NOT_CLOSED',
+    'bench-path': 'SLURM_RESULT_BENCHMARK_RECEIPT',
+    'bench-reference': 'SLURM_RESULT_BENCHMARK_COMMAND',
+    'bench-mismatch': 'SLURM_RESULT_BENCHMARK_RECEIPT',
+    'bench-job': 'ALLOCATION_ROLE_RECEIPT_MISMATCH',
+    'bench-incarnation': 'SLURM_RESULT_BENCHMARK_PHASES',
+    'bench-owner': 'SLURM_RESULT_BENCHMARK_OWNER',
+}
+
+
+def _write_benchmark_steps(change, owner, write, args, config, allocation, role, receipt):
+    plan = owner.benchmark_phases(config)
+    latest = allocation.setdefault('benchmark_role_phases', {})
+    rows = allocation.setdefault('benchmark_phases', [])
+    if role['kind'] == 'repo':
+        for index in range(1, 4):
+            phase = 'incarnation-{}'.format(index)
+            original = owner._receipt_path(args, role, phase_id=phase)
+            current = dict(receipt, step_id=str(20 + index))
+            if change == 'bench-reused' and index == 2:
+                current['step_id'] = '21'
+            if change != 'bench-no-original' or index != 1:
+                write(original, current)
+            latest[role['id']] = phase
+        if change == 'bench-owner':
+            latest[role['id']] = 'incarnation-1'
+        receipt.update(current)
+    if role['kind'] == 'requester':
+        for index, item in enumerate(plan):
+            phase = owner.benchmark_phase_id(item)
+            path = Path(allocation['evidence_root']) / 'benchmark-phases' / (phase + '.json')
+            row = dict(item, id=phase, receipt=str(path))
+            if item['phase'] == 'write':
+                row['repoRestarted'] = True
+            current = copy.deepcopy(receipt)
+            current['step_id'] = str(10 + index)
+            reference = args.deployment.parent / 'actors' / role['id'] / 'benchmark-references'
+            current['launches'][0]['argv'] = [
+                str(Path(config['release']['prefix']) / 'bin/ndnsf-repo-file-benchmark'),
+                '--phase', 'write' if item['phase'] == 'write' else 'read',
+                '--reference', str(reference / 'round-{}.reference.json'.format(item['round']))]
+            if index == 3:
+                if change == 'bench-reference':
+                    current['launches'][0]['argv'][-1] = 'wrong.reference.json'
+                if change == 'bench-no-restart':
+                    del row['repoRestarted']
+                if change == 'bench-forced':
+                    current['cleanup'][0]['forced'] = True
+                if change == 'bench-exit':
+                    current['exit_code'] = 7
+                if change == 'bench-path':
+                    row['receipt'] = str(path.with_name('redirect.json'))
+                    write(Path(row['receipt']), dict(current, benchmark=item))
+                if change == 'bench-job':
+                    current['job_id'] = '456'
+                if change == 'bench-incarnation':
+                    row['repo_incarnation'] = 0
+            write(owner._receipt_path(args, role, phase_id=phase), current)
+            if change == 'bench-mismatch' and index == 3:
+                current['step_id'] = '999'
+            write(path, dict(current, benchmark=item))
+            rows.append(row)
+            latest[role['id']] = phase
+        receipt.update(current)
+
+
 @pytest.mark.parametrize('change', ['complete', 'missing-audit', 'foreign-audit', 'wrong-job',
                                   'forced', 'missing-role', 'failed-role', 'wrong-proof',
                                   'survivor', 'external', 'failed-request', 'partial-start',
@@ -7856,7 +8065,8 @@ def test_tiger_submit_check_does_not_read_remote_credentials(ops, deployment):
                                   'early-none-exit', 'early-foreign-owner', 'early-open-role',
                                   'early-complete', 'early-forced', 'early-survivor',
                                   'early-missing-final', 'repo-startup-failure', 'repo-complete-missing',
-                                  'service-window', 'service-window-foreign'])
+                                  'service-window', 'service-window-foreign',
+                                  'bench-ok', 'bench-scheduler', *_BENCHMARK_ERRORS])
 def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_container, monkeypatch, change):
     """Receipt admission only: no assertion about synthetic native inference results."""
     config, container, frozen, _, run = node_container
@@ -7867,7 +8077,10 @@ def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_cont
         next(actor for actor in config['actors'] if actor['kind'] == 'requester')['external'] = True
         config['service_window_seconds'] = 10
         container.cluster.write_json(frozen, config)
-    if change.startswith('repo-'):
+    if change.startswith('bench-'):
+        next(a for a in config['actors'] if a['kind'] == 'repo').update(id='storage')
+        next(a for a in config['actors'] if a['kind'] == 'requester').update(id='bench-user')
+    if change.startswith(('repo-', 'bench-')):
         config['operation'] = 'repo-benchmark'
         config['repo_benchmark'] = {'repetitions': 3}
         container.cluster.write_json(frozen, config)
@@ -7883,6 +8096,8 @@ def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_cont
                  job_reference=reference, failure=None, needs_closeout=True, launches=[])
     scheduler = dict(reference=reference, terminal=True, status='TERMINAL',
                      state='COMPLETED', exit_code='0:0')
+    if change == 'bench-scheduler':
+        scheduler.update(state='FAILED', exit_code='1:0')
     class Adapter:
         def deployment_status(self, ref, **kwargs):
             assert ref == reference
@@ -7960,8 +8175,11 @@ def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_cont
         if not ((change == 'missing-role' and role['id'] == 'p0') or
                 (change in ('not-spawned', 'pre-entry-fail') and role['kind'] == 'controller')):
             container.cluster.write_json(owner._receipt_path(args, role), receipt)
+        if change.startswith('bench-'):
+            _write_benchmark_steps(change, owner, container.cluster.write_json, args, config,
+                                   allocation, role, receipt)
         proof = dict(receipt['launches'][0]['proof'], nspid=[321],
-                     pid_namespace=receipt['pid_namespace'], cgroup='0::/slurm/job_12345/step_3')
+                     pid_namespace=receipt['pid_namespace'], cgroup='0::/slurm/job_12345/step_' + receipt['step_id'])
         observed = dict(binding, schema='ndnsf-di-host-node-audit-v1', node_id=role['node'],
                         role_id=role['id'], status='OBSERVED', native_process=proof)
         if role['kind'] == 'requester' and change.startswith('early-'):
@@ -8014,7 +8232,11 @@ def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_cont
     Path(config['release']['manifest']).unlink()
     result = backend.snapshot(state, timeout=2)
     assert result['oracle'] == 'NOT_RUN'
-    if change == 'service-window':
+    if change in ('bench-ok', 'bench-scheduler'):
+        assert result['status'] == ('COMPLETE' if change == 'bench-ok' else 'FAILED'), result
+        assert (result['execution'] == 'REPO_BENCHMARK_COMPLETE') == (change == 'bench-ok')
+        assert result['actor_cleanup'] == 'ZERO'
+    elif change == 'service-window':
         assert result['status'] == 'EXTERNAL_UNVERIFIED' and result['actor_cleanup'] == 'ZERO'
         assert result['requester'] == dict(completion='EXTERNAL_UNVERIFIED', exit_code=None)
     elif change in ('complete', 'external', 'failed-request', 'early-native-exit') or partial:
@@ -8029,6 +8251,9 @@ def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_cont
     else:
         assert result['status'] == 'UNKNOWN' and result['actor_cleanup'] == 'UNVERIFIED'
         assert result.get('allocation_error')
+        if change in _BENCHMARK_ERRORS:
+            assert result['allocation_error'].startswith(_BENCHMARK_ERRORS[change]), result
+            assert result['execution'] != 'REPO_BENCHMARK_COMPLETE'
     operation = root / 'operation' / config['deployment_id']
     container.cluster._private_directory(operation)
     container.cluster.write_json(operation / 'state.json', state)

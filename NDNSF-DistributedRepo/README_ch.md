@@ -85,19 +85,14 @@ Face event loop 必须在另一个线程运行；同步等待会释放 Python GI
 
 ## 兼容性边界
 
-Spec 192 已移除 Python-owned Repo runtime。`RepoClient` 保留为
-`ArtifactRepositoryApi` 的薄 Persistent facade；它要求调用方提供原生
-`ArtifactReference` 和显式 `SelectedRepoSet`，并沿用 `ack_timeout_ms=1000`、
-`timeout_ms=30000` 默认值。以下其他旧 API 保留 import 名称，并在调用时抛出带有
-`SPEC192_COMPATIBILITY_V1` 的 `RepoCompatibilityError`：
+Python 已移除旧的 `RepoClient` 包装类。持久客户端直接调用
+`ArtifactRepositoryApi.make_persistent`，并将版本化服务前缀放进
+`PersistentRepoClientConfig.service_prefix`。网络发布需要原生 `ArtifactReference` 和
+显式 `SelectedRepoSet`，取回使用 `ArtifactHandle`。独立服务由 C++ `DistributedRepoServer` 提供。
 
-- `FilesystemArtifactApiBackend`、`CollaborationArtifactApiBackend`
-- Python upload/fetch session、async callback、Python server handler
-- Python placement、receipt/location/status、journal、availability 和 retry state
-
-请迁移到 `ArtifactRepositoryApi` 的 In-App/Persistent factory，以及 C++
-`DistributedRepoServer`。这个错误明确标记已移除的 Python 行为，不会提供备用的
-Python 实现。
+C++ `RepoClient` 继续提供统一的原包接口。Owner 读回使用
+`fetchData` 的 `ownerClaim`，以 `result.packetWires()` 访问由结果持有的原包。
+具体迁移示例见 [API 参考](API_REFERENCE_zh.md)。
 
 ## Legacy importer
 

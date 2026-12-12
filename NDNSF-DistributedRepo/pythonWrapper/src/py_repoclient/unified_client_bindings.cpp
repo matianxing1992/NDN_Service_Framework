@@ -206,14 +206,16 @@ bindUnifiedRepoClient(py::module_& m)
           auto config = repo::PersistentRepoClientConfig{};
           config.servicePrefix = ndn::Name(servicePrefix);
           config.providerScope = {ndn::Name(providerIdentity)};
-          config.dataOnly = true;
           auto client = repo::RepoClient::makePersistent(
             serviceUserFromOwner(serviceUserOwner), std::move(config));
           repo::RepoDiscoveryRequest request;
           request.requiredCapabilities = {"artifact-manifest-v2"};
           request.providerScope = providerIdentity;
-          request.ackCollectionMs = 200;
-          const auto candidates = client.discover(request, makeOptions(timeoutMs));
+          const auto options = makeOptions(timeoutMs);
+          const auto candidates = [&] {
+            py::gil_scoped_release release;
+            return client.discover(request, options);
+          }();
           py::list entries;
           for (const auto& candidate : candidates.candidates) {
             py::dict entry;

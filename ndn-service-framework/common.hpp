@@ -383,7 +383,14 @@ namespace ndn_service_framework{
         }
 
         bool
-        post(std::function<void()> task, bool allowGrowth = true);
+        post(std::function<void()> task, bool allowGrowth = true)
+        {
+            return tryPost(task, allowGrowth);
+        }
+
+        /** Consume task only when the bounded queue accepts it. */
+        bool
+        tryPost(std::function<void()>& task, bool allowGrowth = true);
 
         using WorkDeadline = std::chrono::steady_clock::time_point;
         using WorkSource = std::function<WorkDeadline()>;
@@ -568,7 +575,7 @@ namespace ndn_service_framework{
     };
 
     inline bool
-    BoundedWorkerPool::post(std::function<void()> task, bool allowGrowth)
+    BoundedWorkerPool::tryPost(std::function<void()>& task, bool allowGrowth)
     {
         if (!task) return false;
         {

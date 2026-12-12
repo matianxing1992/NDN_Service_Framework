@@ -69,7 +69,7 @@ struct NativeStoredModelPacketIo
    *  applies. */
   std::uint64_t publicationGroupWireBytes = 0;
   /** One scheduler for the whole publication scope. When present, every commit in the
-   *  scope shares its three-commit cap and its drain instead of each call owning a copy. */
+   *  scope shares its per-pipeline commit cap and its drain instead of each call owning a copy. */
   std::shared_ptr<ndnsf_distributed_repo::RepoCommitPipeline> commitPipeline;
   /** Sign with the actual publication owner and return the exact signed Data wire. */
   std::function<std::vector<std::uint8_t>(const ndn::Name&, const std::vector<std::uint8_t>&)>
@@ -89,14 +89,14 @@ bool
 nativeIsStoredModelProducerProof(const ndn::Name& producer, const ndn::Name& repository,
                                  const ndn::Data& proof);
 
-/** Own at most three asynchronous original-packet commits on one caller thread.
+/** Own at most five asynchronous original-packet commits on one caller thread.
  * Tasks must honor their supplied cancellation check. Observers record verified
  * durable successes on the owner thread in submission order, including during
  * failure drain; they must not advance an object/journal or publish a root.
  * All referenced observer inputs must outlive this scope. Destruction cancels
  * and drains without throwing; normal callers explicitly finish before use.
- * Three in-flight groups consume at most 96 MiB of wires. A caller preparing a
- * fourth group can retain another 32 MiB; this is not a total RSS bound.
+ * Five in-flight groups consume at most 160 MiB of wires. A caller preparing a
+ * sixth group can retain another 32 MiB. RSS includes other allocations.
  */
 /** The batching scheduler now belongs to Repo; DI keeps using it under its old
  *  name so model code reads unchanged. */

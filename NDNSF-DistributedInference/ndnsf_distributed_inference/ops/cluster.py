@@ -218,10 +218,6 @@ def _environment(home, socket, actor_id, state):
         env['NDNSF_DEPLOYMENT_RELEASE_SHA256'] = state['release_sha256']
     if state.get('performance_only'):
         env['NDNSF_DI_PERFORMANCE_ONLY'] = '1'
-    elif os.environ.get('NDNSF_BENCHMARK_UNDER_GDB') == '1':
-        # Diagnostic-only: the benchmark request wrapper runs the native
-        # binary under gdb so a crash yields a printable backtrace.
-        env['NDNSF_BENCHMARK_UNDER_GDB'] = '1'
     if state.get('runtime_timing'):
         env.update(NDNSF_DI_RUNTIME_TIMING='1', NDNSF_PHASE_TIMING='1', NDNSF_CONTROL_TIMING='1',
                    NDNSF_HYBRID_CRYPTO_TIMING='1', NDNSF_TIMELINE_TRACE_SAMPLE_RATE='1')
@@ -404,8 +400,9 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
         for option in ('cache-bytes', 'large-object-threshold-bytes', *REPO_MANIFEST_SERVER_OPTIONS):
             if option in params:
                 argv += ['--' + option, str(params[option])]
-        if 'handler-threads' in params:
-            env['NDNSF_HANDLER_THREADS'] = str(params['handler-threads'])
+        # Bound the standalone Repo default to its assigned CPU budget.
+        handlers = params.get('handler-threads', min(5, actor['resources']['cpus']))
+        env['NDNSF_HANDLER_THREADS'] = str(handlers)
     else:
         if 'core-work-timeout-ms' in params:
             env['NDNSF_REQUEST_LARGE_FETCH_TIMEOUT_MS'] = str(params.pop('core-work-timeout-ms'))
@@ -476,10 +473,6 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
             if option in repo_benchmark and (phase_limit in (None, binary_phase) or
                                              binary_phase == 'write-read'):
                 argv += ['--' + option, repo_benchmark[option]]
-        if repo_benchmark.get('under_gdb'):
-            argv = ['/usr/bin/gdb', '-batch', '-ex', 'set pagination off',
-                    '-ex', 'run', '-ex', 'thread apply all bt full',
-                    '--args'] + argv
     return argv, env
 
 
@@ -1206,6 +1199,18 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
     config = (load_deployment(source) if repo_benchmark is not None else
               load_deployment(source, prepare_only=True) if prepare_only
               else load_deployment(source))
+    if repo_benchmark is not None and repo_benchmark.get('phase') != 'read':
+        # The allocation materializes and verifies a frozen source recipe on
+        # its own /tmp. The submitting host has a different filesystem.
+        generated = (config['platform']['kind'] == 'slurm-apptainer' and
+                     config.get('operation') == 'repo-benchmark' and
+                     'source_recipe' in config['repo_benchmark'])
+        if not generated:
+            input_path = Path(repo_benchmark.get('source', ''))
+            file_bytes = repo_benchmark.get('file_bytes', 500_000_000)
+            if (not input_path.is_absolute() or input_path.is_symlink() or
+                    not input_path.is_file() or input_path.stat().st_size != file_bytes):
+                raise ClusterError(f'Repo benchmark requires a regular {file_bytes}-byte input')
     if performance_only:
         requester = config.get('requester', {})
         if (config['platform']['kind'] != 'minindn' or not requester.get('fixed_placement') or
@@ -1607,12 +1612,7 @@ def run_cluster(action, path, timeout=1800, *, debug=False, timing=False, actor_
         if ('manifest-read-total-window' in repo_benchmark and
                 'manifest-read-pipeline' not in repo_benchmark):
             raise ClusterError('manifest-read-total-window requires manifest-read-pipeline')
-        if phase != 'read':
-            input_path = Path(repo_benchmark.get('source', ''))
-            if (not input_path.is_absolute() or input_path.is_symlink() or
-                    not input_path.is_file() or input_path.stat().st_size != file_bytes):
-                raise ClusterError(f'Repo benchmark requires a regular {file_bytes}-byte input')
-        elif 'source' in repo_benchmark:
+        if phase == 'read' and 'source' in repo_benchmark:
             raise ClusterError('independent Repo benchmark read uses a reference file')
         if phase == 'write-read':
             if 'reference' in repo_benchmark:

@@ -1204,24 +1204,48 @@ getCertificateKeyType(const ndn::security::Certificate& cert)
   return publicKey.getKeyType();
 }
 
+namespace {
+
+std::optional<ndn::security::Certificate>
+findLocalSigner(ndn::KeyChain& keyChain, const ndn::Name& name, ndn::KeyType type)
+{
+  try {
+    const auto identity = keyChain.getPib().getIdentity(name);
+    for (const auto& key : identity.getKeys()) {
+      // The PIB also contains trusted public keys for which this actor cannot sign.
+      if (key.getKeyType() != type || !keyChain.getTpm().hasKey(key.getName()))
+        continue;
+      try {
+        const auto& certificate = key.getDefaultCertificate();
+        if (certificate.isValid())
+          return certificate;
+      }
+      catch (const ndn::security::pib::Pib::Error&) {
+        // A key without a default certificate is not provisioned for signing.
+      }
+    }
+  }
+  catch (const ndn::security::pib::Pib::Error&) {
+    // The caller may supply a certificate from a separate KeyChain.
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
 ndn::security::Certificate
 getEcdsaSigningCertificateOrFallback(ndn::KeyChain& keyChain,
                                      const ndn::security::Certificate& fallbackCert)
 {
-  try {
-    auto identity = keyChain.getPib().getIdentity(fallbackCert.getIdentity());
-    for (const auto& key : identity.getKeys()) {
-      if (key.getKeyType() == ndn::KeyType::EC) {
-        try {
-          return key.getDefaultCertificate();
-        }
-        catch (const std::exception&) {
-        }
-      }
-    }
+  if (const auto* value = std::getenv("NDNSF_DISABLE_SPLIT_SIGNING")) {
+    std::string text(value);
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [] (unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (!text.empty() && text != "0" && text != "false" && text != "no" && text != "off")
+      return fallbackCert;
   }
-  catch (const std::exception&) {
-  }
+  if (auto cert = findLocalSigner(keyChain, fallbackCert.getIdentity(), ndn::KeyType::EC))
+    return *cert;
   return fallbackCert;
 }
 
@@ -1254,6 +1278,8 @@ getRsaEncryptionCertificateOrThrow(ndn::KeyChain& keyChain,
 ndn::security::Certificate
 getRsaEncryptionCertificateOrThrow(const ndn::security::Certificate& identityHintCert)
 {
+  if (getCertificateKeyType(identityHintCert) == ndn::KeyType::RSA)
+    return identityHintCert;
   ndn::KeyChain keyChain;
   return getRsaEncryptionCertificateOrThrow(keyChain, identityHintCert);
 }
@@ -1262,28 +1288,9 @@ ndn::security::SigningInfo
 makeEcdsaPreferredSigningInfo(ndn::KeyChain& keyChain,
                               const ndn::Name& identityName)
 {
-  try {
-    auto identity = keyChain.getPib().getIdentity(identityName);
-    for (const auto& key : identity.getKeys()) {
-      if (key.getKeyType() == ndn::KeyType::EC) {
-        try {
-          return ndn::security::signingByCertificate(key.getDefaultCertificate());
-        }
-        catch (const std::exception&) {
-        }
-      }
-    }
-    for (const auto& key : identity.getKeys()) {
-      if (key.getKeyType() == ndn::KeyType::RSA) {
-        try {
-          return ndn::security::signingByCertificate(key.getDefaultCertificate());
-        }
-        catch (const std::exception&) {
-        }
-      }
-    }
-  }
-  catch (const std::exception&) {
+  for (const auto type : {ndn::KeyType::EC, ndn::KeyType::RSA}) {
+    if (auto cert = findLocalSigner(keyChain, identityName, type))
+      return ndn::security::signingByCertificate(*cert);
   }
   return ndn::security::SigningInfo(ndn::security::SigningInfo::SIGNER_TYPE_ID,
                                     identityName);

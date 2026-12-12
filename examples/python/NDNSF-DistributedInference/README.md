@@ -272,7 +272,7 @@ The MiniNDN launchers use the installed Ops entry point to manage process owners
 ## Dynamic Provisioning and Repo-Backed Artifacts
 
 `yolo_2x2/` demonstrates dynamic provisioning. The controller-side deployer
-publishes model shards and runtime bundles through the native `RepoClient`,
+publishes model shards and runtime bundles through the native `ArtifactRepositoryApi`,
 then writes versioned `repoBinding` envelopes with opaque native handles and
 the unchanged DI `ArtifactReference` projection. Pass that file with
 `--artifact-references-file`. Providers resolve each Repo binding through

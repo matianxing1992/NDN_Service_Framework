@@ -40,6 +40,5 @@ from .service_names import (
     repo_service_for_operation,
     repo_versioned_services,
 )
-from .repo_client import RepoClient
 
 __all__ = sorted(name for name in globals() if not name.startswith("_"))

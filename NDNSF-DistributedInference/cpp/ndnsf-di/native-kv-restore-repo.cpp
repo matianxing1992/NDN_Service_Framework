@@ -149,7 +149,6 @@ nativeRestoreKvForInvocation(NativeProviderRuntime& runtime,
     reference.dataPrefix = restore.saved.protection.producerPrefix.toUri();
     reference.expectedSize = restore.saved.originalWireBytes;
     reference.expectedSha256 = restore.saved.originalWireSha256;
-    reference.forwardingHint = ndn::Name(policy.repoProvider).toUri();
     reference.packetSetMetadata = manifest;
     const auto verifier = [writer = policy.storageWriter, current, deadline,
                            producer = restore.saved.protection.producerPrefix](const ndn::Data& data) {
@@ -171,7 +170,7 @@ nativeRestoreKvForInvocation(NativeProviderRuntime& runtime,
     bound.dataPrefix = reference.dataPrefix;
     bound.expectedSha256 = reference.expectedSha256;
     bound.expectedWireBytes = reference.expectedSize;
-    bound.producerIdentity = reference.forwardingHint;
+    bound.producerIdentity = restore.saved.protection.producerPrefix.toUri();
     bound.maxPacketCount = limits.maxPacketCount;
     bound.maxPacketWireBytes = limits.maxPacketWireBytes;
     bound.maxManifestWireBytes = limits.maxManifestWireBytes;

@@ -5,6 +5,14 @@
 
 namespace ndnsf_distributed_repo {
 
+struct StoreOptions
+{
+  std::string objectType = "object";
+  uint32_t replicationFactor = 1;
+  std::vector<std::string> replicaNodes;
+  std::string policyEpoch;
+};
+
 /** Store-side helpers that used to hang off the client class. They take a RepoNode,
  *  so they are server API, not client operations; this header is not installed. */
 class RepoStoreApi

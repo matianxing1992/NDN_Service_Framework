@@ -35,21 +35,32 @@ claim becomes visible after the current grant and Producer proof pass the final 
 After restart, unfinished manifest writes and unclassified older writes stay hidden and charged.
 Use authenticated Owner cleanup for the reserved object and epoch before starting a fresh write.
 Existing committed objects retain their original wire and claims.
-The native `DistributedRepoServer --manifest-fetch-window N` option caps outstanding Interests
-per active manifest fetch. Zero keeps the adaptive window uncapped by this option.
-The optional `--manifest-source-window N` caps outstanding source Interests across
-authenticated manifest INSERTs on the same Repo Face. Each fetch still applies its own
-window and retries. The aggregate cap covers source Interests, including retries, and
-leaves the root and index page fetches on their existing path. The default, zero, disables
-the aggregate cap.
-The native persistent Repo server uses the Provider's default two bounded handler
-threads; `NDNSF_HANDLER_THREADS` remains authoritative. Shutdown drains the same
-owned Provider pool.
-The standalone Repo also supports `--manifest-handler reserved` for a separate MANIFEST worker
-with at most 32 queued requests. The default `shared` uses the regular Provider handler pool.
-`--manifest-fetch-face dedicated` runs authenticated INSERT packet fetches on a second connection
-to the local NFD with one Repo-owned event loop. The Provider continues to validate the signed root
-and authorize the operation. The default `shared` uses the service Face for these fetches.
+
+### Default Repo concurrency and storage
+
+`DistributedRepoServer` starts five ordinary Provider handlers and reserves one
+MANIFEST worker with a 32-request queue. `NDNSF_HANDLER_THREADS` overrides the ordinary
+pool. Managed deployments cap the default at the Repo actor's assigned CPUs. The
+request timeout defaults to 15 seconds. `--manifest-handler shared` puts MANIFEST
+requests back in the ordinary pool.
+
+Authenticated INSERTs fetch on a dedicated NFD Face with its own event loop.
+The Provider validates the root and authorizes each operation. Use
+`--manifest-fetch-face shared` to reuse the service Face. The adaptive window has
+two ceilings. `--manifest-fetch-window` defaults to 28 Interests per fetch and
+`--manifest-source-window` defaults to 40 source Interests across the Face,
+including retries. The aggregate limit excludes root and index pages. Setting
+either ceiling to zero removes that ceiling. `--manifest-spool bounded-memory`
+reserves up to 32 MiB per group and 64 MiB per process. Groups that do not fit
+use a file. `--manifest-spool file` always uses disk.
+
+Place the database on a dedicated local NVMe volume for sustained transfers.
+The original packets live beside the configured database under `<database>.store`.
+Persistent deployments must specify a durable path. The single-allocation
+[Slurm file benchmark](../Experiments/recipes/README.md) defaults to a private
+directory on the job disk when `storage.repo_root` is omitted. Set an explicit
+path to keep the store across allocations.
+
 Validated original-packet INSERT commits use one Node-owned storage worker. Queued and active
 writes share a 64 MiB wire-byte budget (minimum 1 KiB charge per job), with bounded-caller
 backpressure and cancellation checks. The synchronous result waits for durable storage; stopping
@@ -77,9 +88,15 @@ header and full-index digest. The client derives names from the authenticated Pr
 rebuilds offsets from the original wires, and checks the complete stored manifest digest before
 revalidating the current Owner claim. Other modes retain the full index transfer. The file
 benchmark independently verifies the complete restored original wire and reconstructed file.
-With an explicit `--manifest-read-pipeline`, the native file benchmark accepts
-`--manifest-read-total-window 32|48|64`. It divides the Interest limit among the selected
-concurrent groups and defaults to 32. With concurrent reads, a finished fetch frees its
+The shared commit pipeline defaults to five simultaneous writes per pipeline.
+New file benchmark writes cap content at 7,000 bytes per segment. The complete
+encoded packet must still fit within 8,800 bytes. For an existing 8,400-byte
+reference, use `--phase read --manifest-segment-bytes 8400`.
+The file benchmark uses compact INSERT with up to 3,840
+source packets per group, and targeted exact Owner claims. Its four concurrent
+reads divide a total window of 64 Interests equally. To reduce the footprint,
+select `--manifest-write-slots 3`, `--manifest-read-pipeline serial|paired` and
+`--manifest-read-total-window 32|48`. With concurrent reads, a finished fetch frees its
 network slot while the benchmark independently verifies that group in file order.
 The benchmark can retain one completed group alongside the active fetches.
 
@@ -452,51 +469,22 @@ different thread; synchronous API calls release the Python GIL while waiting.
 Timeouts bound the wait and do not cancel an outstanding network operation.
 Destroy the API before stopping and destroying its `ServiceUser`.
 
-The recommended C++ object API is similarly object-oriented:
+Use the installed [RepoClient](include/ndnsf-distributed-repo/RepoClient.hpp)
+for original Data. Create the client with `makePersistent`, set an absolute
+operation deadline and use `authorizeWrite` followed by `publishData` or
+`publishPreparedManifest`. For retrieval set exactly one source in
+`RepoDataFetch`. For an Owner read, set `ownerClaim` and provide the expected
+signed manifest scope or a packet verifier. The result owns its wires.
 
 ```cpp
-#include "ndnsf-distributed-repo/FilesystemRepoStoreBackend.hpp"
-#include "ndnsf-distributed-repo/RepoNode.hpp"
-
-using namespace ndnsf_distributed_repo;
-
-auto store = makeFilesystemRepoStore("./repo-data");
-RepoNode node(ndn::Name(RepoClient::DEFAULT_SERVICE_NAME), capability, store);
-StoreOptions options;
-options.objectType = "binary-blob";
-options.replicationFactor = 2;
-
-auto manifest = RepoClient::put(
-  node,
-  "/example/repo/user/NDNSF-DISTRIBUTED-REPO/OBJECT/APP/Generic/BinaryBlob/demo",
-  payload,
-  options);
-auto fetched = RepoClient::get(node, manifest.objectName);
-auto objects = RepoClient::list(node);
-RepoClient::remove(node, manifest.objectName);
+auto result = client.fetchData(request, options);
+const auto& wires = result.packetWires();
 ```
 
-For callers that intentionally store arbitrary opaque bytes as object-level
-chunks, the legacy segmented C++ helper stores each chunk as a separate repo
-object named `<object>/seg/<N>` and stores a manifest-only parent object.
-Callers should still fetch through the object-level
-manifest-aware helper; it automatically reassembles segmented objects and
-verifies size/hash metadata. The repo stores opaque bytes and does not perform
-APP trust, signature, or hash validation while storing; applications verify the
-manifest/hash after fetching.
-
-```cpp
-auto manifest = RepoClient::putSegmented(
-  node,
-  "/example/repo/user/NDNSF-DISTRIBUTED-REPO/OBJECT/model/yolo-stage0",
-  payload,
-  options,
-  6000);
-auto verifiedPayload = RepoClient::getObject(node, manifest);
-```
-
-`RepoClient::getSegmented(...)` remains available for tests and low-level code
-that explicitly needs to exercise the segmented-object path.
+See the [file benchmark](../examples/repo-file-benchmark.cpp) for the complete
+grant, publication and verified Owner read. Python artifact clients now use
+`ArtifactRepositoryApi.make_persistent` directly with a versioned service prefix.
+The former Python `RepoClient` wrapper has been removed.
 
 ## Persistent Repo Node Runtime
 
@@ -543,8 +531,7 @@ trusted in-process invocation. The in-process repo path still uses the normal
 `LocalServiceRegistry::localInvokeRawInto(...)` Request/Response message path; the
 important implementation detail is that NDNSF message payloads are carried as
 payload TLV `ndn::Block`s internally instead of being passed through a separate
-raw byte local API. Applications should still call the typed `RepoClient::local*`
-helpers rather than building repo service names or message wrappers by hand.
+raw byte local API.
 For a trusted same-process C++ call, register the local service handlers
 directly. `RepoDeploymentMode` parser/helper values do not perform registration:
 
@@ -560,26 +547,8 @@ ndn_service_framework::LocalServiceRegistry localRegistry;
 node.registerLocalServices(localRegistry);
 ```
 
-Embedded callers should use the local `RepoClient` helpers instead of hand
-building repo service names or raw `RequestMessage` objects:
-
-```cpp
-StoreOptions options;
-options.objectType = "model";
-options.replicationFactor = 1;
-options.replicaNodes = {"/repo/embedded"};
-
-auto manifest = RepoClient::localPut(
-  localRegistry,
-  servicePrefix,
-  "/app/user/NDNSF-DISTRIBUTED-REPO/OBJECT/model/yolo-stage0",
-  payload,
-  options);
-auto payloadAgain = RepoClient::localGet(
-  localRegistry,
-  servicePrefix,
-  manifest.objectName);
-```
+The source-only `RepoStoreApi` and `RepoClientCompat` adapters are internal.
+Use the installed `RepoNode` interface for embedded storage.
 
 The C++ `RepoDeploymentMode` parser/helper aliases do not register services and
 are not a standalone server configuration interface. Remote callers continue through
@@ -751,22 +720,9 @@ one known exact name, and packet-backed `FETCH_PREPARE` returns the original
 versioned Data name plus `packetNames`. The producer returns the original wire
 without re-signing, renaming, re-segmenting, or reconstructing it.
 
-`RepoClient::putSegmented/getSegmented` remains a compatibility helper for
-chunking arbitrary opaque bytes under logical `<object>/seg/N` names. It is not
-the canonical NDN Data packet path. SegmentFetcher is a consumer-side retrieval
-and reassembly helper over the original names; it does not authorize the Repo
-to replace those names.
-
-The logical manifest name remains under the authenticated publisher namespace,
-but packet names may use an application-owned namespace such as `/data/...`.
-The packet API validates every wire name against the declared original Data
-prefix; authorization to insert remains an NDNSF service permission decision.
-
-Packet-backed consumers should use the manifest index instead of deriving names:
-
-```cpp
-auto wires = RepoClient::getDataPackets(node, manifest);
-```
+For packet-backed objects, use `RepoClient::fetchData` with the authenticated
+manifest index. The caller supplies the trusted Producer identity. The Repo
+forwards original packets without changing their name or signature.
 
 The manifest index must be non-empty and contain unique names. Its length must
 match the declared segment count. The native client fetches each original name

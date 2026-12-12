@@ -1560,7 +1560,7 @@ commitPackets(const std::vector<std::shared_ptr<ndn::Data>>& packets,
   Bytes digestInput;
   // Take the io's Repo-owned bound when it reports one; the DI constant is only the
   // fallback for generic io without a Repo behind it. A scope-owned pipeline keeps the
-  // three-commit cap for the whole publication instead of per call.
+  // per-pipeline commit cap for the whole publication instead of per call.
   auto localPipeline = std::shared_ptr<NativeModelCommitPipeline>();
   if (!io.commitPipeline) {
     localPipeline = std::make_shared<NativeModelCommitPipeline>(io.requireCurrent,

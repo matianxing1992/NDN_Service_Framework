@@ -48,10 +48,10 @@ namespace ndnsf_distributed_repo {
 
 namespace {
 
-class TargetedReplyFailure : public std::runtime_error
+class SingleProviderFailure : public std::runtime_error
 {
 public:
-  TargetedReplyFailure(const std::string& message, bool deadlineExpired)
+  SingleProviderFailure(const std::string& message, bool deadlineExpired)
     : std::runtime_error(message)
     , deadlineExpired(deadlineExpired)
   {
@@ -60,11 +60,9 @@ public:
   const bool deadlineExpired;
 };
 
-/** Send one request to a known Provider and wait for its response.
- *
- * The packet-set publication and owner operations both use this path. */
+/** Run the ordinary Request/ACK/Selection/Response exchange with one eligible Provider. */
 std::vector<uint8_t>
-requestTargetedReply(ndn_service_framework::ServiceUser& user,
+requestSingleProviderReply(ndn_service_framework::ServiceUser& user,
                      const ndn::Name& providerIdentity,
                      const ndn::Name& serviceName,
                      const std::vector<uint8_t>& payload,
@@ -836,7 +834,7 @@ RepoClientCompat::fetchOriginalDataPackets(
 }
 
 VerifiedRepoUserStoragePacketSetV1
-RepoClient::fetchOriginalDataPacketSetFromUserStorage(
+RepoClient::fetchOwnerPacketSet(
   ndn_service_framework::ServiceUser& owner,
   const RepoArtifactTarget& target,
   const std::string& objectName,
@@ -1572,7 +1570,7 @@ commitOriginalPacketPublication(
   const auto servicePrefix = ndn::Name(target.servicePrefix);
   noteStage("prepare-producer");
   const auto sendInsert = [&] {
-    return toString(requestTargetedReply(writer, provider,
+    return toString(requestSingleProviderReply(writer, provider,
       makeRepoServiceName(servicePrefix, "INSERT"), encoded, remaining(), current,
       "repo-original-publication-insert-timeout", "repo-original-publication-insert-not-confirmed: "));
   };
@@ -1614,9 +1612,7 @@ commitOriginalPacketPublication(
   const auto encodedManifestQuery = detail::encodeOwnedManifestQuery(manifestQuery);
   const auto readManifest = [&] {
     current();
-    // Targeted, not selected: the manifest query grows with the packet count, and a large
-    // query never gets an ACK back through the collaboration exchange.
-    const auto wire = requestTargetedReply(writer, provider,
+    const auto wire = requestSingleProviderReply(writer, provider,
       makeRepoServiceName(servicePrefix, "MANIFEST"), encodedManifestQuery,
       remaining(), current);
     if (expectedManifest) {
@@ -1786,8 +1782,7 @@ localRequest(ndn_service_framework::LocalServiceRegistry& registry,
     throw std::runtime_error("local repo " + operation + " failed: " +
                              response.getErrorInfo());
   }
-  const auto responsePayload = response.getPayload();
-  return std::vector<uint8_t>(responsePayload.begin(), responsePayload.end());
+  return response.getPayload();
 }
 
 std::string
@@ -2510,20 +2505,6 @@ RepoClientCompat::requestSelectedService(
   const std::vector<uint8_t>& payload,
   int ackCollectionTimeMs,
   int timeoutMs,
-  std::shared_ptr<std::atomic<bool>> requestMayHaveBeenEmitted)
-{
-  return RepoClientCompat::requestSelectedService(user, providerIdentity, serviceName, payload,
-    ackCollectionTimeMs, timeoutMs, std::move(requestMayHaveBeenEmitted), {});
-}
-
-std::vector<uint8_t>
-RepoClientCompat::requestSelectedService(
-  ndn_service_framework::ServiceUser& user,
-  const ndn::Name& providerIdentity,
-  const ndn::Name& serviceName,
-  const std::vector<uint8_t>& payload,
-  int ackCollectionTimeMs,
-  int timeoutMs,
   std::shared_ptr<std::atomic<bool>> requestMayHaveBeenEmitted,
   const std::function<void()>& requireCurrent)
 {
@@ -2590,7 +2571,11 @@ requestRepoProvider(ndn_service_framework::ServiceUser& user,
       // Core readiness is Face-owned. A fresh User must receive its NAC
       // material, permissions and service ControllerVersion before Begin.
       // The caller's existing waiter owns bounded reprobes without emitting.
-      if (!user.isRequestBootstrapReady(serviceName, providers)) {
+      using Bootstrap = ndn_service_framework::ServiceUser::RequestBootstrapState;
+      const auto readiness = user.checkRequestBootstrap(serviceName, providers, false);
+      if (readiness == Bootstrap::REVOKED)
+        throw SingleProviderFailure("repo-request-start-failed: Controller revoked permission", false);
+      if (readiness == Bootstrap::WAITING) {
         startState->dispatchState.store(
           SelectedRequestStart::DispatchState::WAITING_FOR_BOOTSTRAP,
           std::memory_order_release);
@@ -2609,7 +2594,6 @@ requestRepoProvider(ndn_service_framework::ServiceUser& user,
       const auto invocationTimeoutMs = static_cast<int>(remainingTimeoutMs);
       auto onResponse = [result, startState, deadline, timeoutError]
       (const ndn_service_framework::ResponseMessage& response) {
-        const auto responsePayload = response.getPayload();
         {
           std::lock_guard<std::mutex> guard(result->mutex);
           if (result->done) return;
@@ -2618,10 +2602,11 @@ requestRepoProvider(ndn_service_framework::ServiceUser& user,
             result->error = timeoutError;
           }
           else if (!response.getStatus()) {
-            result->error = response.getErrorInfo();
+            result->error = response.getErrorInfo().empty() ?
+              "repo-request-rejected" : response.getErrorInfo();
           }
           else {
-            result->payload.assign(responsePayload.begin(), responsePayload.end());
+            result->payload = response.getPayload();
           }
           result->done = true;
         }
@@ -3180,13 +3165,6 @@ requireWireVerifier(
   }
 }
 
-RepoClientError
-unsupported(const char* operation)
-{
-  return RepoClientError("UNSUPPORTED", std::string(operation) + " is not implemented yet",
-                         operation);
-}
-
 int
 remainingMs(std::chrono::steady_clock::time_point deadline)
 {
@@ -3369,6 +3347,8 @@ struct RepoClient::Impl
     explicit Ticket(Impl* value, const char* phase)
       : owner(value)
     {
+      if (!owner)
+        throw RepoClientError("CLOSED", "RepoClient is closed", phase);
       // Registering against the closing flag and close() observing the count must be
       // one decision: otherwise a call can pass the check, close can read zero and
       // report a drain, and then the call registers and runs anyway.
@@ -3380,7 +3360,8 @@ struct RepoClient::Impl
     ~Ticket()
     {
       std::lock_guard<std::mutex> guard(owner->gate);
-      --owner->active;
+      if (--owner->active == 0 && owner->closing)
+        owner->drained.notify_all();
     }
     Ticket(const Ticket&) = delete;
     Ticket& operator=(const Ticket&) = delete;
@@ -3403,6 +3384,7 @@ struct RepoClient::Impl
   std::string servicePrefix;
   bool dataOnly = false;
   std::mutex gate;
+  std::condition_variable drained;
   int active = 0;
   bool closing = false;
 };
@@ -3458,23 +3440,9 @@ RepoClient::close(std::chrono::steady_clock::time_point deadline)
 {
   if (!m_impl)
     return true;
-  // Refuse new work first, then report whether the in-flight ones actually drained.
-  // Releasing the engine here would free state under a running call, so the release
-  // stays with the destructor and the return value states the truth about draining.
-  {
-    std::lock_guard<std::mutex> guard(m_impl->gate);
-    m_impl->closing = true;
-  }
-  while (true) {
-    {
-      std::lock_guard<std::mutex> guard(m_impl->gate);
-      if (m_impl->active == 0)
-        return true;
-    }
-    if (std::chrono::steady_clock::now() >= deadline)
-      return false;
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
+  std::unique_lock<std::mutex> guard(m_impl->gate);
+  m_impl->closing = true;
+  return m_impl->drained.wait_until(guard, deadline, [this] { return m_impl->active == 0; });
 }
 
 RepoPublishResult
@@ -3482,8 +3450,6 @@ RepoClient::publishFile(const RepoFilePublication& input,
                         const RepoOperationOptions& options)
 {
   Impl::Ticket ticket(m_impl.get(), __func__);
-  if (!m_impl)
-    throw RepoClientError("CLOSED", "RepoClient is closed", "publishFile");
   requireLiveDeadline(options.deadline, "publishFile");
   // The file publication entry points take no cancellation check, so a caller's cancellation
   // would be silently ignored - refuse it the way fetchFile does.
@@ -3808,8 +3774,6 @@ RepoClient::publishDataImpl(const RepoDataPublication& input,
                             const std::string* preparedDigest)
 {
   Impl::Ticket ticket(m_impl.get(), __func__);
-  if (!m_impl)
-    throw RepoClientError("CLOSED", "RepoClient is closed", "publishData");
   requireLiveDeadline(options.deadline, "publishData");
   if (!m_impl->user)
     throw RepoClientError("UNSUPPORTED",
@@ -3969,8 +3933,6 @@ RepoClient::fetchFile(const RepoFileFetch& input,
                       const RepoOperationOptions& options) const
 {
   Impl::Ticket ticket(m_impl.get(), __func__);
-  if (!m_impl)
-    throw RepoClientError("CLOSED", "RepoClient is closed", "fetchFile");
   requireLiveDeadline(options.deadline, "fetchFile");
   if (options.requireCurrent)
     throw RepoClientError("UNSUPPORTED",
@@ -4089,13 +4051,17 @@ RepoClient::fetchFile(const RepoFileFetch& input,
   return result;
 }
 
+const std::vector<std::vector<uint8_t>>&
+RepoDataFetchResult::packetWires() const noexcept
+{
+  return ownerPacketSet ? ownerPacketSet->packetWires() : packets;
+}
+
 RepoDataFetchResult
 RepoClient::fetchData(const RepoDataFetch& input,
                       const RepoOperationOptions& options) const
 {
   Impl::Ticket ticket(m_impl.get(), __func__);
-  if (!m_impl)
-    throw RepoClientError("CLOSED", "RepoClient is closed", "fetchData");
   requireLiveDeadline(options.deadline, "fetchData");
   // Inputs this mode cannot honour are refused instead of being ignored: a caller that
   // asked for a range or a segmented object must not receive the whole set silently.
@@ -4110,6 +4076,11 @@ RepoClient::fetchData(const RepoDataFetch& input,
     throw RepoClientError("UNSUPPORTED",
                           "original-Data retrieval requires a persistent client",
                           "fetchData");
+  const unsigned sources = unsigned(input.ownerClaim.has_value()) +
+    unsigned(input.manifestBound.has_value()) + unsigned(input.packets.has_value()) +
+    unsigned(!input.packetNames.empty());
+  if (sources != 1)
+    throw std::invalid_argument("fetchData requires exactly one packet source");
   if (input.operationLifetime && (input.ownerClaim || input.manifestBound))
     throw RepoClientError("UNSUPPORTED", "owner lease requires a named packet read", "fetchData");
   // A caller that supplies the manifest scope asks the client to check the root,
@@ -4131,21 +4102,20 @@ RepoClient::fetchData(const RepoDataFetch& input,
     limits.maxPacketWireBytes = claim.maxPacketWireBytes;
     limits.maxManifestWireBytes = claim.maxManifestWireBytes;
     limits.manifestFetchWindow = claim.manifestFetchWindow;
+    limits.targetedExactOwnerClaims = claim.targetedExactOwnerClaims;
     const auto verifier = input.verifyWire;
     const auto verifyPacket = [verifier](const ndn::Data& packet) {
       const auto& wire = packet.wireEncode();
       return verifier && (*verifier)(std::vector<uint8_t>(wire.begin(), wire.end()));
     };
     const auto scope = claim.segmentManifest ? std::optional(*claim.segmentManifest) : std::nullopt;
-    auto verified = RepoClient::fetchOriginalDataPacketSetFromUserStorage(
+    auto verified = RepoClient::fetchOwnerPacketSet(
       *m_impl->user, m_impl->target(claim.target), claim.objectName,
       verifyPacket, std::max(1, remainingMs(options.deadline)), limits,
       options.requireCurrent, scope);
     RepoDataFetchResult result;
-    result.wireBytes = 0;
-    for (const auto& wire : verified.packetWires())
-      result.wireBytes += wire.size();
-    result.packets = verified.packetWires();
+    // fetchOwnerPacketSet checked the spool's actual wire length against this manifest.
+    result.wireBytes = verified.manifest().size;
     result.digestVerified = true;
     result.wireDigest = canonicalSha256Digest("sha256:" + verified.manifest().sha256);
     result.ownerPacketSet = std::shared_ptr<const VerifiedRepoUserStoragePacketSetV1>(
@@ -4163,7 +4133,8 @@ RepoClient::fetchData(const RepoDataFetch& input,
     reference.dataPrefix = bound.dataPrefix;
     reference.expectedSize = bound.expectedWireBytes;
     reference.expectedSha256 = bound.expectedSha256;
-    reference.forwardingHint = bound.producerIdentity;
+    reference.forwardingHint = input.target.providerIdentity.empty() ?
+      bound.producerIdentity : input.target.providerIdentity;
     reference.packetSetMetadata = *bound.manifest;
     RepoUserStoragePacketSetFetchLimits limits;
     limits.ackCollectionTimeMs = bound.ackCollectionTimeMs;
@@ -4191,39 +4162,22 @@ RepoClient::fetchData(const RepoDataFetch& input,
       *m_impl->user, reference, verifyPacket, remainingMs(options.deadline), limits,
       options.requireCurrent, scope);
     RepoDataFetchResult result;
-    // The caller's own manifest is a commitment, so report what was checked instead of
-    // handing back bytes with no verdict: the ordered-wire digest and the declared size.
-    ndn::util::Sha256 digest;
-    for (auto& wire : wires) {
-      digest.update(wire);
-      result.wireBytes += wire.size();
-      result.packets.push_back(std::move(wire));
-    }
-    result.wireDigest = canonicalSha256Digest("sha256:" + digest.toString());
-    if (bound.expectedWireBytes != 0 && result.wireBytes != bound.expectedWireBytes)
-      throw RepoClientError("SIZE_MISMATCH",
-                            "fetched packet set does not have the declared wire size",
-                            "fetchData");
-    if (!bound.expectedSha256.empty()) {
-      // The manifest carries a bare hex digest; wireDigest is prefixed, so compare the two
-      // in the same spelling.
-      result.digestVerified =
-        result.wireDigest == canonicalSha256Digest("sha256:" + bound.expectedSha256);
-      if (!result.digestVerified)
-        throw RepoClientError("DIGEST_MISMATCH",
-                              "fetched wires do not match the committed manifest digest",
-                              "fetchData");
-    }
+    // fetchOriginalDataPacketSet verified the size and ordered digest before returning.
+    result.packets = std::move(wires);
+    result.wireBytes = reference.expectedSize;
+    result.wireDigest = canonicalSha256Digest("sha256:" + reference.expectedSha256);
+    result.digestVerified = true;
     return result;
   }
 
   std::vector<std::string> orderedNames;
   uint64_t wireBudget = 0;
-  std::string expectedDigest;
   if (input.packets) {
     orderedNames = input.packets->packetNames;
     wireBudget = input.packets->wireBytes;
-    expectedDigest = input.packets->wireDigest;
+    if (!input.packets->objectName.empty() && !orderedNames.empty() &&
+        ndn::Name(input.packets->objectName) != ndn::Name(orderedNames.front()))
+      throw std::invalid_argument("fetchData object name does not match the first packet");
   }
   else {
     orderedNames = input.packetNames;
@@ -4295,8 +4249,6 @@ RepoClient::authorizeWrite(const RepoWriteAuthorization& input,
                            const RepoOperationOptions& options)
 {
   Impl::Ticket ticket(m_impl.get(), __func__);
-  if (!m_impl)
-    throw RepoClientError("CLOSED", "RepoClient is closed", "authorizeWrite");
   requireLiveDeadline(options.deadline, "authorizeWrite");
   if (!m_impl->user)
     throw RepoClientError("UNSUPPORTED",
@@ -4314,12 +4266,12 @@ RepoClient::authorizeWrite(const RepoWriteAuthorization& input,
   const auto target = m_impl->target(input.target);
   std::vector<uint8_t> wire;
   try {
-    wire = requestTargetedReply(*m_impl->user, ndn::Name(target.providerIdentity),
+    wire = requestSingleProviderReply(*m_impl->user, ndn::Name(target.providerIdentity),
       makeRepoServiceName(ndn::Name(target.servicePrefix), "USER_STORAGE_GRANT"),
       toBytes(encoded), std::max(1, remainingMs(options.deadline)), options.requireCurrent,
       "repo-request-timeout: grant response was not delivered");
   }
-  catch (const TargetedReplyFailure& error) {
+  catch (const SingleProviderFailure& error) {
     if (error.deadlineExpired)
       throw RepoClientError("DEADLINE_EXPIRED", "write authorization deadline passed",
                             "authorizeWrite");
@@ -4346,8 +4298,6 @@ RepoClient::inspect(const RepoInspectionRequest& input,
                     const RepoOperationOptions& options) const
 {
   Impl::Ticket ticket(m_impl.get(), __func__);
-  if (!m_impl)
-    throw RepoClientError("CLOSED", "RepoClient is closed", "inspect");
   requireLiveDeadline(options.deadline, "inspect");
   if (options.requireCurrent)
     throw RepoClientError("UNSUPPORTED",
@@ -4496,7 +4446,7 @@ namespace {
  * The maintained Repo answers targeted requests; it does not run the ACK/Selection exchange
  * that requestSelectedService needs. Operations that talk to it directly use this. */
 std::vector<uint8_t>
-requestTargetedReply(ndn_service_framework::ServiceUser& user,
+requestSingleProviderReply(ndn_service_framework::ServiceUser& user,
                      const ndn::Name& providerIdentity,
                      const ndn::Name& serviceName,
                      const std::vector<uint8_t>& payload,
@@ -4511,6 +4461,7 @@ requestTargetedReply(ndn_service_framework::ServiceUser& user,
     bool done = false;
     std::vector<uint8_t> payload;
     std::string failure;
+    bool deadlineExpired = false;
     std::exception_ptr startFailure;
   };
   struct DispatchState
@@ -4519,6 +4470,8 @@ requestTargetedReply(ndn_service_framework::ServiceUser& user,
     bool abandoned = false;
     std::atomic<bool> needsDispatch{true};
   };
+  if (providerIdentity.empty() || serviceName.empty() || timeoutMs <= 0)
+    throw std::invalid_argument("repo-request-invalid: Provider, service, or deadline is invalid");
   if (user.isOnIoThread())
     throw std::logic_error("repo-request-on-io-thread: blocking request cannot run on the Face");
   // A caller that has already cancelled must not put a request on the wire.
@@ -4551,7 +4504,11 @@ requestTargetedReply(ndn_service_framework::ServiceUser& user,
     try {
       // A cold User receives permission, signed service status and its DKEY
       // asynchronously. Recheck on the Face before submitting any Request.
-      if (!userPtr->isRequestBootstrapReady(serviceName, providers)) {
+      using Bootstrap = ndn_service_framework::ServiceUser::RequestBootstrapState;
+      const auto readiness = userPtr->checkRequestBootstrap(serviceName, providers, false);
+      if (readiness == Bootstrap::REVOKED)
+        throw SingleProviderFailure("repo-request-start-failed: Controller revoked permission", false);
+      if (readiness == Bootstrap::WAITING) {
         dispatch->needsDispatch.store(true);
         return;
       }
@@ -4560,18 +4517,26 @@ requestTargetedReply(ndn_service_framework::ServiceUser& user,
         std::max(1, static_cast<int>(remaining.count())),
         [state, timeoutMessage] (const ndn::Name&) {
           std::lock_guard<std::mutex> guard(state->mutex);
+          if (state->done) return;
+          state->deadlineExpired = true;
           state->failure = timeoutMessage;
           state->done = true;
           state->arrived.notify_all();
         },
-        [state, failurePrefix] (const ndn_service_framework::ResponseMessage& response) {
+        [state, failurePrefix, deadline, timeoutMessage]
+        (const ndn_service_framework::ResponseMessage& response) {
           std::lock_guard<std::mutex> guard(state->mutex);
-          if (response.getStatus()) {
-            const auto& bytes = response.getPayload();
-            state->payload.assign(bytes.begin(), bytes.end());
+          if (state->done) return;
+          if (std::chrono::steady_clock::now() >= deadline) {
+            state->deadlineExpired = true;
+            state->failure = timeoutMessage;
+          }
+          else if (response.getStatus()) {
+            state->payload = response.getPayload();
           }
           else {
-            state->failure = failurePrefix + response.getErrorInfo();
+            state->failure = failurePrefix + (response.getErrorInfo().empty()
+              ? std::string("repo-request-rejected") : response.getErrorInfo());
           }
           state->done = true;
           state->arrived.notify_all();
@@ -4596,7 +4561,7 @@ requestTargetedReply(ndn_service_framework::ServiceUser& user,
     if (requireCurrent)
       requireCurrent();
     if (std::chrono::steady_clock::now() >= deadline)
-      throw TargetedReplyFailure(timeoutMessage, true);
+      throw SingleProviderFailure(timeoutMessage, true);
     if (dispatch->needsDispatch.exchange(false))
       user.postToIo(startRequest);
     state->arrived.wait_until(lock, std::min(deadline, std::chrono::steady_clock::now() +
@@ -4605,8 +4570,8 @@ requestTargetedReply(ndn_service_framework::ServiceUser& user,
   if (state->startFailure)
     std::rethrow_exception(state->startFailure);
   if (!state->failure.empty())
-    throw TargetedReplyFailure(state->failure, false);
-  return state->payload;
+    throw SingleProviderFailure(state->failure, state->deadlineExpired);
+  return std::move(state->payload);
 }
 
 } // namespace
@@ -4615,8 +4580,6 @@ RepoPage
 RepoClient::list(const RepoListRequest& input, const RepoOperationOptions& options) const
 {
   Impl::Ticket ticket(m_impl.get(), __func__);
-  if (!m_impl)
-    throw RepoClientError("CLOSED", "RepoClient is closed", "list");
   requireLiveDeadline(options.deadline, "list");
   if (!m_impl->user)
     throw RepoClientError("UNSUPPORTED",
@@ -4638,7 +4601,7 @@ RepoClient::list(const RepoListRequest& input, const RepoOperationOptions& optio
   const auto target = m_impl->target(input.target);
   auto emitted = std::make_shared<std::atomic<bool>>(false);
   const auto wire = withEngineErrorTranslation("list", [&] {
-    return requestTargetedReply(
+    return requestSingleProviderReply(
       *m_impl->user, ndn::Name(target.providerIdentity),
       makeRepoServiceName(ndn::Name(target.servicePrefix), "USER_STORAGE_LIST"),
       std::vector<uint8_t>(encoded.begin(), encoded.end()),
@@ -4673,8 +4636,6 @@ RepoDeleteResult
 RepoClient::remove(const RepoDeleteRequest& input, const RepoOperationOptions& options)
 {
   Impl::Ticket ticket(m_impl.get(), __func__);
-  if (!m_impl)
-    throw RepoClientError("CLOSED", "RepoClient is closed", "remove");
   requireLiveDeadline(options.deadline, "remove");
   // Shape errors are caller mistakes: report them before the mode check, otherwise an
   // in-app client would mask an invalid request as merely unsupported.
@@ -4710,7 +4671,7 @@ RepoClient::remove(const RepoDeleteRequest& input, const RepoOperationOptions& o
   const auto encoded = request.toJson();
   const auto target = m_impl->target(input.targets.front());
   auto emitted = std::make_shared<std::atomic<bool>>(false);
-  const auto wire = requestTargetedReply(
+  const auto wire = requestSingleProviderReply(
     *m_impl->user, ndn::Name(target.providerIdentity),
     makeRepoServiceName(ndn::Name(target.servicePrefix), "USER_STORAGE_DELETE"),
     std::vector<uint8_t>(encoded.begin(), encoded.end()),
@@ -4738,8 +4699,6 @@ RepoClient::discover(const RepoDiscoveryRequest& input,
                      const RepoOperationOptions& options) const
 {
   Impl::Ticket ticket(m_impl.get(), __func__);
-  if (!m_impl)
-    throw RepoClientError("CLOSED", "RepoClient is closed", "discover");
   requireLiveDeadline(options.deadline, "discover");
   if (options.requireCurrent)
     throw RepoClientError("UNSUPPORTED",
@@ -4749,14 +4708,16 @@ RepoClient::discover(const RepoDiscoveryRequest& input,
     throw RepoClientError("UNSUPPORTED",
                           "discover requires a file client; this client was opened data-only",
                           "discover");
-  ArtifactCapabilityRequirements requirements;
+  std::set<std::string> formats;
+  bool resume = false;
+  bool receipts = false;
   for (const auto& capability : input.requiredCapabilities) {
     if (capability == "artifact-manifest-v2" || capability == "raw-file-v1")
-      requirements.artifact.formatVersion = capability;
+      formats.insert(capability);
     else if (capability == "require-resume")
-      requirements.requireResume = true;
+      resume = true;
     else if (capability == "require-replica-receipts")
-      requirements.requireReplicaReceipts = true;
+      receipts = true;
     else
       throw std::invalid_argument("discover received an unknown capability: " + capability);
   }
@@ -4765,27 +4726,32 @@ RepoClient::discover(const RepoDiscoveryRequest& input,
   if (input.ackCollectionMs != RepoDiscoveryRequest{}.ackCollectionMs)
     throw RepoClientError("UNSUPPORTED",
                           "discovery cannot honour a caller-supplied ACK window", "discover");
-  if (requirements.artifact.formatVersion.empty())
-    requirements.artifact.formatVersion = "artifact-manifest-v2";
-  // A declared scope is a constraint, not a comment: a caller that names a Provider must
-  // not be handed candidates from another one.
+  if (!m_impl->user)
+    throw RepoClientError("UNSUPPORTED", "discovery requires a persistent client", "discover");
+  if (formats.empty())
+    formats.insert("artifact-manifest-v2");
   auto candidates = withEngineErrorTranslation("discover", [&] {
-    return m_impl->file->discoverRepoCandidates(
-      requirements, std::max(1, remainingMs(options.deadline)));
+    return m_impl->file->discoverCapabilities(remainingMs(options.deadline));
   });
-  if (input.providerScope.empty())
-    return candidates;
-  const auto scope = ndn::Name(input.providerScope);
-  RepoCandidateSet scoped;
-  for (auto& candidate : candidates.candidates) {
-    if (candidate.providerIdentity == scope)
-      scoped.candidates.push_back(std::move(candidate));
+  auto& rows = candidates.candidates;
+  rows.erase(std::remove_if(rows.begin(), rows.end(), [&] (const RepoCandidate& candidate) {
+    const auto& cap = candidate.capability;
+    return (resume && !cap.supportsResume) || (receipts && !cap.supportsReplicaReceipts) ||
+      std::any_of(formats.begin(), formats.end(), [&] (const std::string& format) {
+        return std::find(cap.formatVersions.begin(), cap.formatVersions.end(), format) ==
+          cap.formatVersions.end();
+      });
+  }), rows.end());
+  if (!input.providerScope.empty() && !rows.empty()) {
+    const ndn::Name scope(input.providerScope);
+    rows.erase(std::remove_if(rows.begin(), rows.end(), [&] (const RepoCandidate& candidate) {
+      return candidate.providerIdentity != scope;
+    }), rows.end());
+    if (rows.empty())
+      throw RepoClientError("NO_MATCHING_PROVIDER",
+                            "no eligible Repo under the requested provider scope", "discover");
   }
-  if (scoped.candidates.empty() && !candidates.candidates.empty())
-    throw RepoClientError("NO_MATCHING_PROVIDER",
-                          "discover found Repos, but none under the requested provider scope",
-                          "discover");
-  return scoped;
+  return candidates;
 }
 
 std::string
@@ -4804,13 +4770,13 @@ canonicalSha256Digest(std::string digest)
 }
 
 std::vector<uint8_t>
-RepoClientCompat::requestTargeted(ndn_service_framework::ServiceUser& user,
+RepoClientCompat::requestSingleProvider(ndn_service_framework::ServiceUser& user,
                                   const ndn::Name& providerIdentity,
                                   const ndn::Name& serviceName,
                                   const std::vector<uint8_t>& payload,
                                   int timeoutMs)
 {
-  return requestTargetedReply(user, providerIdentity, serviceName, payload,
+  return requestSingleProviderReply(user, providerIdentity, serviceName, payload,
                                       timeoutMs, {});
 }
 

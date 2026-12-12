@@ -3746,7 +3746,9 @@ manifest = py_repoclient.make_manifest(
     "/Policy/install-smoke/v1",
 )
 assert manifest.sha256
-assert callable(py_repoclient.RepoClient)
+assert callable(py_repoclient.ArtifactRepositoryApi.make_persistent)
+assert callable(py_repoclient.unified_discover)
+assert not hasattr(py_repoclient, "RepoClient")
 if sys.argv[1] == "1":
     from ndnsf import _ndnsf
 

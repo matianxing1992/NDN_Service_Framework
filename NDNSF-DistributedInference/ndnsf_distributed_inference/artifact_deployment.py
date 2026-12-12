@@ -451,8 +451,7 @@ def materialize_role_artifacts(
 ) -> dict[str, MaterializedArtifact]:
     """Fetch and cache a role's artifacts through the T008 native Repo API.
 
-    ``repo_client`` is retained as an argument name for the thin T008
-    ``RepoClient``. It does not accept a Python-owned Repo implementation.
+    ``repo_client`` accepts a native-backed ``ArtifactRepositoryApi`` instance.
     Repo bindings always fetch through native authorization, including on cache
     hits.
     """

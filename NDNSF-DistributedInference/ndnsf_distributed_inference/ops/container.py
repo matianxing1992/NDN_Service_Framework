@@ -128,7 +128,7 @@ def gguf_staging_inputs(config, actor):
     return owner, source, indexes, metadata, roles
 
 
-def gguf_job_tmp():
+def job_tmp():
     """Record the allocation's separate physical /tmp mount before large writes."""
     try:
         mounts = json.loads(subprocess.check_output(
@@ -142,7 +142,7 @@ def gguf_job_tmp():
             raise ValueError('mount is not backed by this job disk')
         return mount
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        raise cluster.ClusterError('CONTAINER_GGUF_JOB_TMP_REQUIRED') from error
+        raise cluster.ClusterError('CONTAINER_JOB_TMP_REQUIRED') from error
 
 
 def stage_gguf_material(config, args, actor, evidence, home, endpoint, staging, run, require_active):

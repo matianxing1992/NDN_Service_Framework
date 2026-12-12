@@ -526,12 +526,12 @@ BOOST_AUTO_TEST_CASE(ProtectedJournalDoesNotDowngradeAfterLosingItsKeyRing)
 
 BOOST_AUTO_TEST_CASE(CommitPipelineBackpressurePreventsWorkerBeyondCapacity)
 {
-  constexpr auto capacity = NativeModelCommitPipeline::MAX_CONFIGURED_COMMITS;
+  constexpr unsigned capacity = 5;
   std::atomic<unsigned> started{0};
   std::atomic<bool> release{false}, extraAttempt{false};
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   auto owner = std::async(std::launch::async, [&] {
-    NativeModelCommitPipeline pipeline([] {}, 1ULL << 20, capacity);
+    NativeModelCommitPipeline pipeline([] {}, 1ULL << 20);
     for (unsigned i = 0; i <= capacity; ++i) {
       if (i == capacity) extraAttempt = true;
       pipeline.submit(1, [&](const auto& current) {

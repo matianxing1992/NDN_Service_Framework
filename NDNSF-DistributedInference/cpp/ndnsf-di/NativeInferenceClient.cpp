@@ -5250,7 +5250,7 @@ ConversationHandoffHandle NativeInferenceClient::startConversationSave(
               if (isCancelled())
                 throw NativeDiError("CANCELLED", "conversation", "grant",
                   "handoff cancelled before the complete grant set");
-              submission.grants.push_back(nativeGrantKvRoleStorage(*user, operationId, role,
+              submission.grants.push_back(nativeGrantKvRoleStorage(user, operationId, role,
                 deadlineMs, registration->deadline));
             }
             nativeValidateDurableStorageGrantSubmissionV1(challenge, submission, ownerIdentity);

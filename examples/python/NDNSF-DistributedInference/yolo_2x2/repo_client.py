@@ -14,7 +14,8 @@ from ndnsf_distributed_inference.policy import load_or_generate_deployment
 from py_repoclient import (
     ArtifactCapabilityRequirements,
     ArtifactReference,
-    RepoClient,
+    ArtifactRepositoryApi,
+    PersistentRepoClientConfig,
     RepoWriteConsistency,
     SelectedRepoSet,
     SelectedRepoTarget,
@@ -62,11 +63,10 @@ def main() -> int:
 
 
 def publish_and_verify(user, identity, source, args):
-    repo = RepoClient(
-        user=user,
-        repo_service_name=REPO_SERVICE,
-        ack_timeout_ms=args.ack_timeout_ms,
-        timeout_ms=args.timeout_ms,
+    config = PersistentRepoClientConfig()
+    config.service_prefix = f"{REPO_SERVICE}/Object/v1"
+    repo = ArtifactRepositoryApi.make_persistent(
+        user, config, ack_timeout_ms=args.ack_timeout_ms, timeout_ms=args.timeout_ms
     )
     payload = source.read_bytes()
     if args.max_bytes > 0:

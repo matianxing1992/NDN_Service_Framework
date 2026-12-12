@@ -194,8 +194,17 @@ PY
 Generate two configs with `ops.deployment_config.preparation_deployment`. Give them distinct
 `deployment_id` values and keep the same `storage.repo_root`, topology and credentials.
 Place the Repo on `provider1` so that its traffic to and from the Requester crosses the router.
-When choosing an explicit Producer certificate, use the same
-`--signing-certificate` in both phases. Put the reference in the private work root.
+The Requester fixture provisions an EC signing key and an RSA encryption key.
+The default selects an available ECDSA signing certificate for the Producer's
+manifest root, then RSA if no local EC signer is available. When choosing an explicit Producer
+certificate, use the same `--signing-certificate` in both phases. Put the reference in
+the private work root.
+
+This file benchmark always requires a signed segment manifest. A failed signature or
+authorization check ends the operation. For existing signed packet sets whose recovery
+index requires the first original packet name, the Repo API retains per-packet verification.
+DI stored-model handles use their own signed Producer proof and digest chain. Neither
+compatibility path counts as a segment-manifest benchmark.
 
 ```sh
 /usr/bin/python3 -I - "$work_root/deployment.json" <<'PY'
@@ -211,7 +220,9 @@ source = Path(sys.argv[1]).resolve(strict=True)
 for phase in ("write", "read"):
     config = preparation_deployment(json.loads(source.read_bytes()))
     config["deployment_id"] += "-" + phase
-    next(actor for actor in config["actors"] if actor["kind"] == "repo")["node"] = "provider1"
+    repo = next(actor for actor in config["actors"] if actor["kind"] == "repo")
+    repo["node"] = "provider1"
+    repo["resources"]["cpus"] = 5
     with source.with_name("repo-" + phase + ".json").open("x") as output:
         json.dump(config, output, sort_keys=True)
 PY
@@ -230,17 +241,37 @@ sudo -n /usr/local/bin/ndnsf-di cluster benchmark-repo --config "$read_config" \
   --expected-sha256 "$input_sha256"
 ```
 
-The write creates an exclusive reference. The independent read checks each group's original
-wire digest and the reconstructed file SHA-256. Record the installed binary and wheel identities,
+The write creates an exclusive reference. Before fetching groups, the independent reader
+checks the group sizes and the SHA-256 of the ordered group digests. It compares each
+group's original wire digest, wire length and payload length with the retrieved packets,
+then verifies the reconstructed file against the supplied SHA-256. Keep the reference private.
+Its internal checksum detects inconsistency and cannot authenticate a replacement reference.
+Record the installed binary and wheel identities,
 topology and config digests, both Repo PIDs, complete native records, and nonforced cleanup.
 Use one write and read as a restart check. A throughput comparison additionally needs repeated
 matched trials and bare NFD replay of the same original wire in each applicable direction.
 
+For the default 500 MB throughput gate, use the same preparation projection with a fresh
+Repo root and deployment ID. Omit `--phase`, `--reference`, `--signing-certificate` and all
+tuning options so the benchmark runs both directions. Set `NDNSF_REPO_BENCHMARK_EVIDENCE`
+to the resulting directory containing `configuration.json` and `repo-file-statistics.jsonl`.
+Run `python -m pytest -q tests/minindn/test_repo_benchmark.py` from the checkout. The profile
+check uses the fixture digest above, automatic signer selection and default manifest settings.
+The two speed checks account for every group and require at least 400 Mbps each. Older
+reports without the signer selection and INSERT mode cannot establish the default profile.
+
+To apply the same thresholds across a Repo restart, set `NDNSF_REPO_BENCHMARK_EVIDENCE`
+to the staged write directory and `NDNSF_REPO_BENCHMARK_READ_EVIDENCE` to the staged read
+directory. Keep both `repo-file-process-statistics.jsonl` files. Use one MiniNDN host
+and the same frozen deployment except for the deployment ID. The test checks that the
+Repo PID changed and that both sequences of original packet digests match the writer's
+reference record. A process restart can still benefit from the OS page cache.
+
 For the local 20 GB test, set `repo_file_bytes=20000000000` before generating the input.
 Reserve space for the dense input and its original-wire Repo store. Set
 `storage.repo_root` in both configs to a new private directory for this trial.
-Allow `--timeout 1800` for each phase. For the tuned long run, use the 8,400 B settings
-below with write windows `manifest-fetch-window=20` and `manifest-source-window=24`,
+Allow `--timeout 1800` for each phase. For the tuned long run, use the default segment size
+with write windows `manifest-fetch-window=20` and `manifest-source-window=24`,
 `request-timeout-ms=5000`, and `manifest-spool=bounded-memory`. Set read-side
 `manifest-spool=file` and `cache-bytes=1`; the read opens the written store in a separate
 Repo process. The 1-byte limit applies to the Repo's object cache. Record the Repo process's
@@ -260,39 +291,27 @@ sample includes startup inventory verification, which can populate the page cach
 the Requester starts. Report startup and native read times separately. Keep the store only
 until both reads finish, then apply the per-trial cleanup above.
 
-For the 8,400 B tuned comparison, set the Repo actor's `resources.cpus` to at least five
-and give its `parameters` the following native settings. This applies to the new write
-and the independent read.
+The [Repo defaults](../../NDNSF-DistributedRepo/README.md#default-repo-concurrency-and-storage)
+use five commit slots, compact INSERT, 7,000 B segments, 3,840 segments per group,
+four reads sharing 64 Interests and targeted Owner claims. Reserve at least five CPUs
+for the Repo actor to use all five default handlers. Leave the Repo actor's manifest
+options unset. New writes accept only 7,000 B segments. To read an existing
+8,400 B reference, pass `--manifest-segment-bytes 8400` on the independent read.
 
-```json
-{
-  "handler-threads": 5,
-  "manifest-fetch-window": 28,
-  "manifest-source-window": 40,
-  "manifest-handler": "reserved",
-  "manifest-fetch-face": "dedicated"
-}
-```
-
-Use `--manifest-segment-bytes 8400` on both invocations. Add
-`--manifest-group-segments 3840 --manifest-insert compact --manifest-write-slots 5` to the
-write and `--manifest-read-pipeline quad --manifest-read-total-window 64
---manifest-owner-claims targeted` to the read. These settings apply only when explicitly
-selected. For the split-core comparison, pass
+For the split-core comparison, pass
 `--cpu-placement Experiments/profiles/repo-wired-star-split.json` to both Repo and NFD
 commands. The launcher checks the actual native process affinities against this map.
 The bare replay uses the first CPU of each endpoint's list for its corresponding thread.
-For the memory-spool comparison, set the writer Repo actor's `manifest-spool` parameter
-to `bounded-memory`. Authenticated source wires use at most 32 MiB per object and 64 MiB
-per Repo process. Groups without a reservation use the default `file` spool.
+To measure disk-only spooling, set the writer Repo actor's `manifest-spool` to `file`.
 Run `--timing` separately from
 the throughput samples to capture source fetch, spooling and durable confirmation events.
 
 The native file benchmark uses signed manifest authentication on MiniNDN and
-Tiger. Digest-only and per-packet certificate benchmark modes are retired.
-Use a signed-manifest reference for the independent read. For the tuned packet profile on Tiger, set
-`operation` to `repo-benchmark` and add the manifest options above to the
-deployment's `repo_benchmark` object. Use the CLI option names without the leading
+Tiger. A failed signature, authorization or manifest check terminates the operation.
+For original packets that cannot use a manifest, the Repo API retains full
+per-packet verification. The file benchmark does not switch to that path.
+Use a signed-manifest reference for the independent read. On Tiger, set
+`operation` to `repo-benchmark`. Put any client overrides in `repo_benchmark`. Use the CLI option names without the leading
 `--` and string values. Keep the Repo server settings on its actor. The
 allocation passes each option to its applicable native phase and permits a CLI option
 only if it matches the frozen configuration. Set `bytes` to 500000000 or 20000000000
@@ -300,7 +319,13 @@ and `repetitions` to one or three. Each round restarts the Repo after the write 
 performs two reads with fresh clients. Record per-phase goodput and
 the host interface MTU alongside MiniNDN results.
 
-On Tiger, `/tmp` is local to each Slurm allocation. To run the deterministic
+For the Slurm benchmark, omit `storage.repo_root` to use
+`/tmp/ndnsf-repo-<deployment_id>` on the Repo node. Tiger mounts the job's NVMe
+there. The same allocation reopens this directory after the Repo restart.
+Slurm reclaims the contents on exit. Explicit roots take precedence, including
+a durable `/project` root when another job must read the packets. Keep
+`storage.cache_root` and evidence under `/project`. Other deployments require
+an explicit Repo root. To run the deterministic
 fixture there, set `repo_benchmark.source_recipe` to `"shake256-v1"`, reserve
 a fresh absolute `source` path under `/tmp`, and provide the expected size and
 SHA-256 above. Run the frozen deployment with `ndnsf-di cluster up`. The

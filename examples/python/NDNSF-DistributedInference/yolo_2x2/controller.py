@@ -355,7 +355,8 @@ def _deploy_artifacts_to_repo(config: str, generated_policy_dir: str,
                               artifact_references_path: str,
                               replication_factor: int) -> None:
     from py_repoclient import (
-        ArtifactCapabilityRequirements, ArtifactReference, RepoClient,
+        ArtifactCapabilityRequirements, ArtifactReference, ArtifactRepositoryApi,
+        PersistentRepoClientConfig,
         RepoWriteConsistency, SelectedRepoSet, SelectedRepoTarget,
     )
     from yolo_2x2_lib import REPO_SERVICE, build_runner_script, yolo_inference_service
@@ -375,13 +376,11 @@ def _deploy_artifacts_to_repo(config: str, generated_policy_dir: str,
     )
     user.start()
     try:
-        repo = RepoClient(
-            user=user,
-            repo_service_name=REPO_SERVICE,
-            ack_timeout_ms=1500,
-            timeout_ms=60000,
+        repo_config = PersistentRepoClientConfig()
+        repo_config.service_prefix = f"{REPO_SERVICE}/Object/v1"
+        api = ArtifactRepositoryApi.make_persistent(
+            user, repo_config, ack_timeout_ms=1500, timeout_ms=60000
         )
-        api = repo.artifact_api
 
         def publish_binding(source: Path, *, logical_name: str, filename: str,
                             role: str, use: str, object_type: str) -> dict:
@@ -415,7 +414,7 @@ def _deploy_artifacts_to_repo(config: str, generated_policy_dir: str,
             selected.targets = targets
             selected.seed_repo_id = selected.targets[0].repo_node
             selected.consistency = RepoWriteConsistency.ALL
-            result = repo.publish_file(source, reference, selected, timeout_ms=60000)
+            result = api.publish_file(source, reference, selected, timeout_ms=60000)
             if (result.handle is None or result.receipt is None
                     or result.achieved_replicas < replication_factor):
                 raise RuntimeError(f"native Repo publish failed for {logical_name}")
