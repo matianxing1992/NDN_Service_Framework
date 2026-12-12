@@ -744,6 +744,10 @@ NdnsfIntegrationEnvironment::bootstrap()
         false);
     ProducerSubscriptionGuard bootstrapSubscriptionGuard(
       *m_providerPubSub, bootstrapSubscription);
+    // DummyClientFace posts registration replies. Install the receiver's Sync
+    // filter before the bridge can deliver the first announcement synchronously.
+    m_providerIo.restart();
+    m_providerIo.poll();
     const std::string payload = "spec170-bootstrap";
     m_userPubSub->publish(
         publicationName,

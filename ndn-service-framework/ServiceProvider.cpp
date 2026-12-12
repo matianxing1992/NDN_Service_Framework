@@ -12372,7 +12372,14 @@ namespace ndn_service_framework
         auto completed = std::make_shared<std::atomic_bool>(false);
         const ndn::Buffer assignmentPayloadCopy = assignmentPayload;
 
-        const auto finishFailure =
+        // Share immutable callbacks to avoid cloning messages in each continuation.
+        const auto shareCallback = [](auto callback) {
+            auto shared = std::make_shared<const decltype(callback)>(std::move(callback));
+            return [shared = std::move(shared)](auto&&... args) {
+                (*shared)(std::forward<decltype(args)>(args)...);
+            };
+        };
+        const auto finishFailure = shareCallback(
             [this, requesterName, providerName, serviceName, requestId,
              requestMessage, selectionDigest, completed, inputAttempt, acquireOwner](std::string reason) {
                 auto ownerLease = acquireOwner();
@@ -12398,7 +12405,7 @@ namespace ndn_service_framework
                             "request-scoped input unavailable: " + reason,
                             selectionDigest);
                     });
-            };
+            });
 
         if (!requestMessage.hasRequestCapabilities() ||
             !requestMessage.getRequestCapabilities().hasField(
@@ -12454,7 +12461,7 @@ namespace ndn_service_framework
             [this, pendingKey, requesterName, providerName, serviceName, requestId,
              requestMessage, selectionMessage, assignmentPayloadCopy, selectionDigest,
              targetedTokenConsumed, acceptedRegistration, acquireOwner, completed,
-             finishFailure, expected, requireInputManifest]
+             finishFailure, expected, requireInputManifest, shareCallback]
             (RequestKeyBundle keys, bool offloaded) {
             auto ownerLease = acquireOwner();
             if (!ownerLease) {
@@ -12479,7 +12486,7 @@ namespace ndn_service_framework
                     pendingKey, RequestScopedInvocationState{keys, expected});
             }
 
-            const auto dispatchPlaintext =
+            const auto dispatchPlaintext = shareCallback(
                 [this, requesterName, providerName, serviceName, requestId,
                  requestMessage, selectionMessage, assignmentPayloadCopy,
                  selectionDigest, targetedTokenConsumed, acceptedRegistration,
@@ -12692,7 +12699,7 @@ namespace ndn_service_framework
                                         requestId, readyRequest, std::move(response),
                                         selectionDigest, inlineRegistrationState);
                                 });
-                };
+                });
 
             const auto decryptEnvelopes =
                 [this, expected, keys, completed, finishFailure, dispatchPlaintext, acquireOwner]
