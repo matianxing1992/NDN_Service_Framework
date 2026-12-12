@@ -24,6 +24,8 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -52,6 +54,7 @@ except ImportError as e:
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SERVICE = "/HELLO"
 CONNECTIVITY_PREFIX = "/connectivity/providerA"
+RTT_INTERVAL_MS = 500
 SVS_GROUP_PREFIX = "/example/hello/group"
 SVS_SYNC_PREFIX = SVS_GROUP_PREFIX
 SVS_LOG_PATTERNS = [
@@ -252,6 +255,8 @@ def build_parser():
                         help="Enable verbose NDNSF ACK/SVS logging in App_* processes")
     parser.add_argument("--performance-mode", action="store_true",
                         help="Enable App_User reduced per-request benchmark logging")
+    parser.add_argument("--sample-rtt", action="store_true",
+                        help="Measure concurrent ndnping RTT to the first provider in open-loop runs")
     parser.add_argument("--sample-cpu", action="store_true",
                         help=("Sample per-actor/per-thread /proc CPU tick counters "
                               "into cpu-samples.jsonl"))
@@ -334,6 +339,10 @@ def ensure_runtime(args):
     configure_app_targets(args)
     ensure_repo_root()
     ensure_binaries()
+    if getattr(args, "sample_rtt", False) and (
+            args.workload_mode != "open-loop" or args.connectivity_check or args.svs_only_smoke or
+            args.svs_smoke or args.dk_forwarding_check or args.dk_bootstrap_check):
+        raise RuntimeError("--sample-rtt requires an open-loop RPC workload")
     if args.interval_ms <= 0 or args.duration <= 0:
         raise RuntimeError("--duration and --interval-ms must be positive")
     if args.warmup < 0 or args.max_requests <= 0:
@@ -2293,6 +2302,39 @@ def percentile(values, pct):
     return ordered[max(0, min(index, len(ordered) - 1))]
 
 
+def parse_loaded_rtt(path, start_ns, end_ns):
+    """Summarize ndnping replies received inside the observer window."""
+    if type(start_ns) is not int or type(end_ns) is not int or not 0 < start_ns < end_ns:
+        raise ValueError("invalid RTT measurement window")
+    reply = re.compile(r"content from (\S+): seq=(\d+) time=(\d+(?:\.\d+)?) ms")
+    samples = []
+    sequences = set()
+    with path.open() as stream:
+        for number, line in enumerate(stream, 1):
+            stamp, separator, output = line.partition(" ")
+            if not separator or not stamp.isdecimal():
+                raise ValueError("invalid RTT timestamp on line {}".format(number))
+            if not start_ns <= int(stamp) < end_ns or not output.strip():
+                continue
+            match = reply.fullmatch(output.strip())
+            if not match or match[1] != CONNECTIVITY_PREFIX:
+                raise ValueError("unexpected RTT probe output on line {}".format(number))
+            sequence, rtt_ms = int(match[2]), float(match[3])
+            if sequence in sequences or not 0 < rtt_ms < float("inf"):
+                raise ValueError("duplicate or invalid RTT reply on line {}".format(number))
+            sequences.add(sequence)
+            samples.append(rtt_ms)
+    if not samples:
+        raise RuntimeError("no ndnping replies in observer window")
+    return {
+        "samples": len(samples),
+        "mean_ms": statistics.mean(samples),
+        "p50_ms": percentile(samples, 50),
+        "p95_ms": percentile(samples, 95),
+        "p99_ms": percentile(samples, 99),
+    }
+
+
 def parse_key_values(line):
     result = {}
     for part in line.strip().split():
@@ -3874,6 +3916,14 @@ def parse_results(output_dir, app_csv, request_csv, args, readiness=None):
         "requests_csv": str(request_csv),
     }
     summary["achieved_rate_warning"] = achieved_rate_warning(summary)
+    if getattr(args, "sample_rtt", False):
+        start = int(open_loop_summary.get("measurement_start_monotonic_ns", 0))
+        end = int(open_loop_summary.get("measurement_end_monotonic_ns", 0))
+        rtt = parse_loaded_rtt(output_dir / "loaded-ndnping.log", start, end)
+        if abs(rtt["samples"] - (end - start) / (RTT_INTERVAL_MS * 1_000_000)) > 1:
+            raise RuntimeError("Incomplete or inconsistent loaded RTT sampling window")
+        rtt.update(provider=selected_provider_nodes(args)[0], start_ns=start, end_ns=end)
+        summary["loaded_rtt"] = rtt
     summary["failure_breakdown"] = {
         "request_generation_skipped": outstanding_limit_skip_count,
         "request_timeout": timed_out_count,
@@ -4244,6 +4294,10 @@ def write_summary(output_dir, summary):
         "workload notes:",
     ]
     lines.extend("  - {}".format(note) for note in summary["workload_notes"])
+    if "loaded_rtt" in summary:
+        lines.append("Loaded RTT to {provider} over {samples} replies, mean {mean_ms:.3f} ms, "
+                     "p50 {p50_ms:.3f} ms, p95 {p95_ms:.3f} ms, p99 {p99_ms:.3f} ms"
+                     .format(**summary["loaded_rtt"]))
     lines.extend([
         "strategy: {}".format(summary["strategy"]),
         "App_User exit status: {}".format(summary["app_user_exit_status"]),
@@ -4521,10 +4575,45 @@ def benchmark_timeout_seconds(args, remaining_budget_s=None):
     return timeout_s
 
 
+@contextmanager
+def loaded_rtt_probe(ndn, args, output_dir):
+    def record_replies(stream):
+        # Use the same host clock as App_User. RTT itself comes from ndnping.
+        with stream, (output_dir / "loaded-ndnping.log").open("w", buffering=1) as log_file:
+            for line in stream:
+                log_file.write("{} {}".format(time.monotonic_ns(), line.decode()))
+
+    provider = ndn.net[selected_provider_nodes(args)[0]]
+    user = ndn.net[args.user_node]
+    processes = []
+    with ThreadPoolExecutor(max_workers=1) as reader, \
+            (output_dir / "loaded-ndnpingserver.log").open("wb") as server_log, \
+            (output_dir / "loaded-ndnping.err").open("wb") as client_err:
+        try:
+            server = getPopen(provider, ["stdbuf", "-oL", "ndnpingserver", CONNECTIVITY_PREFIX],
+                              stdout=server_log, stderr=subprocess.STDOUT)
+            processes.append((server, server_log))
+            time.sleep(1)
+            client = getPopen(user, ["stdbuf", "-oL", "ndnping", "-i", str(RTT_INTERVAL_MS),
+                                     "-o", "1000", CONNECTIVITY_PREFIX],
+                              stdout=subprocess.PIPE, stderr=client_err)
+            processes.append((client, client_err))
+            observer = reader.submit(record_replies, client.stdout)
+            yield
+            if client_err.tell() or server.poll() is not None or client.poll() is not None:
+                raise RuntimeError("RTT probe failed or exited before the workload finished")
+        finally:
+            stop_processes(processes)
+        observer.result()
+
+
 def run_workload_once(ndn, args, output_dir, label="workload", remaining_budget_s=None):
     processes = []
     cpu_sampler = None
+    probes = ExitStack()
     try:
+        if getattr(args, "sample_rtt", False):
+            probes.enter_context(loaded_rtt_probe(ndn, args, output_dir))
         processes, user_proc, user_log, app_csv, readiness = launch_apps(ndn, args, output_dir)
         write_provider_cert_runtime_diagnostics(output_dir, args, "{}-after-provider-ready".format(label))
         dump_face_counters(ndn, output_dir, "{}-after-app-startup".format(label))
@@ -4570,6 +4659,7 @@ def run_workload_once(ndn, args, output_dir, label="workload", remaining_budget_
             raise RuntimeError("Benchmark CSV was not generated: {}".format(app_csv))
         args.app_user_exit_status = user_proc.returncode
         analyze_app_user_exit(output_dir, user_log, user_proc.returncode, label)
+        probes.close()
 
         request_csv = output_dir / "requests.csv"
         summary = parse_results(output_dir, app_csv, request_csv, args, readiness)
@@ -4589,9 +4679,12 @@ def run_workload_once(ndn, args, output_dir, label="workload", remaining_budget_
             ])
         return summary
     finally:
-        if cpu_sampler is not None:
-            cpu_sampler.close()
-        stop_processes(processes)
+        try:
+            if cpu_sampler is not None:
+                cpu_sampler.close()
+            stop_processes(processes)
+        finally:
+            probes.close()
 
 
 def make_rate_args(args, rate):

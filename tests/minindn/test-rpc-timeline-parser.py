@@ -9,6 +9,8 @@ plain host Python without MiniNDN.
 import ast
 import csv
 import json
+import re
+import statistics
 import tempfile
 import unittest
 from collections import Counter, defaultdict
@@ -21,7 +23,8 @@ PERF = Path(__file__).resolve().parents[2] / "Experiments" / "NDNSF_NewAPI_Minin
 def load_parser():
     tree = ast.parse(PERF.read_text())
     names = {
-        "parse_key_values", "percentile", "current_trace_markers", "logs_contain_marker",
+        "parse_key_values", "percentile", "parse_loaded_rtt",
+        "current_trace_markers", "logs_contain_marker",
         "collect_current_telemetry_events", "current_event_steady_us", "current_event_attempt",
         "group_current_rows_by_attempt", "current_first_steady", "current_interval",
         "current_interval_specs", "collect_current_post_ack_pipeline",
@@ -29,13 +32,19 @@ def load_parser():
     }
     functions = [node for node in tree.body
                  if isinstance(node, ast.FunctionDef) and node.name in names]
-    module = ast.Module(body=functions, type_ignores=[])
+    constants = [node for node in tree.body
+                 if isinstance(node, ast.Assign)
+                 and any(isinstance(target, ast.Name) and target.id == "CONNECTIVITY_PREFIX"
+                         for target in node.targets)]
+    module = ast.Module(body=constants + functions, type_ignores=[])
     ast.fix_missing_locations(module)
     namespace = {
         "Counter": Counter,
         "defaultdict": defaultdict,
         "csv": csv,
         "json": json,
+        "re": re,
+        "statistics": statistics,
     }
     exec(compile(module, str(PERF), "exec"), namespace)
     return namespace
@@ -70,6 +79,38 @@ class RpcTimelineParserTest(unittest.TestCase):
     def rows(self, result):
         with open(result["csv"], newline="") as f:
             return list(csv.DictReader(f))
+
+    def parse_rtt(self, lines, start=100, end=200):
+        self.write_log("rtt.log", lines)
+        return PARSER["parse_loaded_rtt"](self.output / "rtt.log", start, end)
+
+    def test_loaded_rtt_clips_half_open_window(self):
+        reply = "content from /connectivity/providerA: seq={} time={} ms"
+        result = self.parse_rtt(["10 PING /connectivity/providerA",
+                                 "99 " + reply.format(1, 100),
+                                 "100 " + reply.format(2, 1.5),
+                                 "150 ", "160 " + reply.format(3, 2),
+                                 "199 " + reply.format(4, 4),
+                                 "200 " + reply.format(5, 99),
+                                 "300 --- /connectivity/providerA ping statistics ---"])
+        self.assertEqual(result, {"samples": 3, "mean_ms": 2.5,
+                                  "p50_ms": 2, "p95_ms": 4, "p99_ms": 4})
+        with self.assertRaisesRegex(RuntimeError, "no ndnping replies"):
+            self.parse_rtt(["99 " + reply.format(1, 1), "200 " + reply.format(2, 2)])
+
+    def test_loaded_rtt_rejects_bad_reply_or_window(self):
+        good = "150 content from /connectivity/providerA: seq=1 time=8.6 ms"
+        other = "160 content from /connectivity/providerA: seq=2 time={} ms"
+        for line in [good, "160 ndnping failed", "160 PING /connectivity/providerA",
+                     "160 timeout", other.format(0), other.format(-1), other.format("inf"),
+                     other.format("nan"), other.format("timeout"), other.format(1)[:-3],
+                     other.format(1).replace("providerA", "providerB"),
+                     good.replace("150 ", "abc "), good.replace("150 ", "150")]:
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                self.parse_rtt([good, line])
+        for start, end in [(None, 200), (100, None), (100.0, 200), (200, 100), (-1, 200), (0, 200)]:
+            with self.subTest(start=start, end=end), self.assertRaisesRegex(ValueError, "window"):
+                self.parse_rtt([good], start, end)
 
     def test_modern_positive_schema_intervals_and_publish_separation(self):
         user = [
