@@ -1970,6 +1970,34 @@ def test_slurm_rejects_repo_benchmark_options_outside_frozen_config(ops, tmp_pat
     assert not state.exists()
 
 
+def test_repo_benchmark_preparation_checks_each_job_disk_before_writing(ops, monkeypatch):
+    allocation = importlib.import_module('_spec217_ops.allocation')
+    mount = dict(source='/dev/nvme0n1p1', fsroot='/99/.99/_tmp')
+    monkeypatch.setenv('SLURM_JOB_ID', '99')
+    monkeypatch.setattr(allocation.subprocess, 'check_output',
+                        lambda *a, **kw: json.dumps(dict(filesystems=[mount])))
+    monkeypatch.setattr(allocation.shutil, 'disk_usage', lambda path: SimpleNamespace(free=20))
+    writes = []
+    monkeypatch.setattr(allocation, '_prepare_benchmark_source', writes.append)
+    nfd = dict(mode='managed', port=0)
+    prepare = allocation._prepare_benchmark_node
+    prepare(nfd, 20, None)
+    with pytest.raises(allocation.cluster.ClusterError, match='SCRATCH_TOO_SMALL'):
+        prepare(nfd, 20, dict(bytes=1))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
+        occupied.bind(('', 0))
+        with pytest.raises(OSError) as exc:
+            prepare(dict(nfd, port=occupied.getsockname()[1]), 19, dict(bytes=1))
+        assert exc.value.errno == errno.EADDRINUSE
+    mount['fsroot'] = '/199/.199/_tmp'
+    with pytest.raises(allocation.cluster.ClusterError, match='JOB_TMP_REQUIRED'):
+        prepare(nfd, 19, dict(bytes=1))
+    assert not writes
+    mount['fsroot'] = '/99'
+    prepare(nfd, 19, dict(bytes=1))
+    assert writes == [dict(bytes=1)]
+
+
 def test_repo_benchmark_source_fixture_checks_hash_and_never_replaces(ops, tmp_path):
     allocation = importlib.import_module('_spec217_ops.allocation')
     source = tmp_path / 'input' / 'payload.bin'
@@ -6375,7 +6403,7 @@ def test_container_provider_stages_verifies_and_releases_gguf(node_container, mo
     Path(config['model']['manifest']).write_text(json.dumps({'services': [
         {'name': config['network']['service'], 'artifacts': roles}]}))
     mount = dict(source='/dev/nvme0n1[/12345/_tmp]', fsroot='/12345/_tmp', fstype='xfs')
-    monkeypatch.setattr(node, 'gguf_job_tmp', lambda: mount)
+    monkeypatch.setattr(node, 'job_tmp', lambda: mount)
     monkeypatch.setattr(container, 'stage_image', lambda *a, **kw: '/tmp/verified-candidate.sif')
     container.cluster.write_json(frozen, config)
     args = _role_args(config, frozen, actor='p0', timeout=3)

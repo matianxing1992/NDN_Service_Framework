@@ -19,7 +19,7 @@ import time
 
 from . import cluster
 from .container import (SCRIPTS, gpu_selectors as _gpu_selectors, gpu_slots as _gpu_slots,
-                        load_frozen, management_role_id, read_gpu_probe)
+                        job_tmp, load_frozen, management_role_id, read_gpu_probe)
 from .deployment_config import _read_json
 from .processes import process_identity, write_json
 
@@ -46,6 +46,24 @@ def benchmark_phases(config):
         plan.append(dict(round=round_index, phase='read-repeat',
                          repo_incarnation=round_index))
     return plan
+
+
+def _prepare_benchmark_node(nfd, image_bytes, source):
+    """Check this step's own disk and managed listeners before staging any bytes."""
+    mount = job_tmp()
+    free = shutil.disk_usage('/tmp').free
+    required = image_bytes + (source['bytes'] if source else 0)
+    print(json.dumps(dict(host=socket.gethostname(), mount=mount, freeBytes=free,
+                          requiredBytes=required, nfd=nfd)), flush=True)
+    if free < required:
+        raise cluster.ClusterError('ALLOCATION_BENCHMARK_SCRATCH_TOO_SMALL')
+    if nfd['mode'] == 'managed':
+        # These checks are advisory. The managed NFD must still acquire its listeners.
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            with socket.socket(socket.AF_INET, kind) as listener:
+                listener.bind(('', nfd['port']))
+    if source:
+        _prepare_benchmark_source(source)
 
 
 def _prepare_benchmark_source(spec):
@@ -706,14 +724,20 @@ def run_allocation(args, config):
                 benchmark = config.get('repo_benchmark', {})
                 if config.get('operation') == 'repo-benchmark' and 'source_recipe' in benchmark:
                     requester = next(role for role in roles if role['kind'] == 'requester')
-                    step = dict(id='benchmark-source', kind='audit', node=requester['node'])
+                    platform = config['platform']
+                    image_bytes = (0 if platform.get('sif_source') == 'job-tmp'
+                                   else Path(platform['sif']).stat().st_size)
                     prepare = ('from ndnsf_di_launcher import _bind_package_root; _bind_package_root(); '
                                'from ndnsf_distributed_inference.ops.allocation import '
-                               '_prepare_benchmark_source; import json, sys; '
-                               '_prepare_benchmark_source(json.loads(sys.argv[1]))')
-                    child = launch(step['id'], 'preparation', step_arguments(config, step) +
-                                   [sys.executable, '-I', '-c', prepare, json.dumps(benchmark)])
-                    wait(child, step['id'])
+                               '_prepare_benchmark_node; import json, sys; '
+                               '_prepare_benchmark_node(*json.loads(sys.argv[1]))')
+                    for node in config['nodes']:
+                        step = dict(id='benchmark-prep-' + node['id'], kind='audit', node=node['id'])
+                        source = benchmark if node['id'] == requester['node'] else None
+                        inputs = json.dumps([node['nfd'], image_bytes, source])
+                        child = launch(step['id'], 'preparation', step_arguments(config, step) +
+                                       [sys.executable, '-I', '-c', prepare, inputs])
+                        wait(child, step['id'])
                 for node in config['nodes']:
                     if not any(role['node'] == node['id'] and _gpu_selectors(role) for role in roles):
                         continue
