@@ -1,22 +1,16 @@
 #!/usr/bin/env python3
-"""Run a reproducible llama-server provider semantic-cache smoke experiment.
-
-The script exercises the real ``make_llama_server_handler`` path with a fake
-llama-server backend.  It proves that similar OpenAI chat requests can hit the
-provider-local semantic cache and avoid a second backend call.
-"""
+"""Measure cache hits and HTTP calls from the installed native Provider on MiniNDN."""
 
 from __future__ import annotations
 
 import argparse
 import csv
 import json
-import time
+import math
+import os
+import runpy
 from dataclasses import asdict, dataclass
 from pathlib import Path
-
-import provider as provider_mod
-from llama_server_lib import encode_chat_request
 
 
 DEFAULT_PROMPTS = [
@@ -55,30 +49,6 @@ class SmokeSummary:
     p95_latency_ms: float
 
 
-class _FakeState:
-    def require_ready(self) -> None:
-        return None
-
-
-class _FakeNdnsf:
-    def __init__(self) -> None:
-        self.responses: list[bytes] = []
-        self.failures: list[str] = []
-
-    def publish_final_response(self, payload: bytes) -> None:
-        self.responses.append(payload)
-
-    def fail(self, reason: str) -> None:
-        self.failures.append(reason)
-
-
-class _FakeContext:
-    def __init__(self, payload: bytes) -> None:
-        self.request = payload
-        self.role = provider_mod.ROLE
-        self.ndnsf = _FakeNdnsf()
-
-
 def percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
@@ -94,82 +64,45 @@ def percentile(values: list[float], pct: float) -> float:
     return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
 
 
-def _fake_llama_response(payload: bytes, call_index: int) -> bytes:
-    prompt, model, _ = provider_mod._prompt_from_openai_payload(payload)
-    pattern_id, _ = provider_mod.semantic_pattern_for_prompt(prompt)
-    response = {
-        "id": f"fake-llama-server-{call_index}",
-        "object": "chat.completion",
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": f"fresh backend answer for {pattern_id}",
-            },
-            "finish_reason": "stop",
-        }],
+def summarize_cache_smoke(prompts, max_tokens, groups, receipt):
+    rows = receipt["rounds"]
+    counts = receipt["responseCache"]
+    if receipt["status"] != "PASS" or len(rows) != len(prompts):
+        raise RuntimeError("incomplete native cache smoke receipt")
+    patterns = {
+        prompt: label
+        for label, group in zip(("weather-forecast", "semantic-cache", "distributed-inference"),
+                                groups)
+        for prompt in group
     }
-    return json.dumps(response, sort_keys=True).encode("utf-8")
-
-
-def run_provider_semantic_cache_smoke(
-    prompts: list[str],
-    *,
-    backend_delay_ms: float = 5.0,
-    max_tokens: int = 64,
-) -> tuple[list[SmokeRequestResult], SmokeSummary]:
-    calls: list[bytes] = []
-
-    def fake_call(payload: bytes, *, base_url: str):
-        calls.append(payload)
-        time.sleep(max(0.0, backend_delay_ms) / 1000.0)
-        return _fake_llama_response(payload, len(calls))
-
-    original_call = provider_mod.call_llama_server_chat
-    provider_mod.call_llama_server_chat = fake_call
-    cache = provider_mod.LlamaServerSemanticCache(enabled=True)
-    handler = provider_mod.make_llama_server_handler(
-        _FakeState(),
-        "http://fake-llama-server.local:8080",
-        cache,
-    )
-    results: list[SmokeRequestResult] = []
-    try:
-        for index, prompt in enumerate(prompts):
-            payload = encode_chat_request(prompt, max_tokens=max_tokens)
-            key, _, _, _ = cache.key_for_payload(payload)
-            calls_before = len(calls)
-            ctx = _FakeContext(payload)
-            start = time.perf_counter()
-            handler(ctx)
-            latency_ms = (time.perf_counter() - start) * 1000.0
-            if ctx.ndnsf.failures:
-                raise RuntimeError("; ".join(ctx.ndnsf.failures))
-            response_bytes = len(ctx.ndnsf.responses[-1]) if ctx.ndnsf.responses else 0
-            status = "hit" if len(calls) == calls_before else "miss"
-            results.append(SmokeRequestResult(
-                index=index,
-                prompt=prompt,
-                semantic_pattern_id=key.semantic_pattern_id,
-                cache_status=status,
-                provider_backend_calls=len(calls),
-                latency_ms=latency_ms,
-                response_bytes=response_bytes,
-            ))
-    finally:
-        provider_mod.call_llama_server_chat = original_call
+    results = []
+    calls = 0
+    for index, (prompt, row) in enumerate(zip(prompts, rows)):
+        calls += row["cacheStatus"] == "miss"
+        results.append(SmokeRequestResult(
+            index=index,
+            prompt=prompt,
+            semantic_pattern_id=patterns.get(prompt, "general-chat"),
+            cache_status=row["cacheStatus"],
+            provider_backend_calls=calls,
+            latency_ms=row["wallSeconds"] * 1000,
+            response_bytes=row["responseBytes"],
+        ))
+    if calls != counts["backendChatCalls"] or counts["hits"] != len(results) - calls:
+        raise RuntimeError("native cache smoke receipt counts disagree")
     latencies = [item.latency_ms for item in results]
-    hits = sum(1 for item in results if item.cache_status == "hit")
-    misses = sum(1 for item in results if item.cache_status == "miss")
+    # Retain the historical estimate from the requested decode limit and word count.
+    # The toy HTTP peer does not produce token-usage statistics.
+    estimated_tokens = sum(max(1, len(prompt.replace("?", " ").split())) + max_tokens
+                           for prompt in prompts)
     summary = SmokeSummary(
         count=len(results),
-        hits=hits,
-        misses=misses,
-        backend_calls=len(calls),
-        hit_ratio=hits / max(1, len(results)),
-        token_saving_ratio=cache.token_saving_ratio(),
-        avg_latency_ms=sum(latencies) / max(1, len(latencies)),
+        hits=counts["hits"],
+        misses=counts["misses"],
+        backend_calls=counts["backendChatCalls"],
+        hit_ratio=counts["hits"] / len(results),
+        token_saving_ratio=counts["hits"] * max_tokens / estimated_tokens,
+        avg_latency_ms=sum(latencies) / len(latencies),
         p50_latency_ms=percentile(latencies, 0.50),
         p95_latency_ms=percentile(latencies, 0.95),
     )
@@ -186,8 +119,10 @@ def write_metrics_csv(path: str | Path, results: list[SmokeRequestResult]) -> No
             writer.writerow(asdict(item))
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prefix", required=True, type=Path, help="installed native stack prefix")
+    parser.add_argument("--output-dir", required=True, type=Path, help="new evidence directory")
     parser.add_argument(
         "--prompts",
         default="|".join(DEFAULT_PROMPTS),
@@ -197,20 +132,32 @@ def main() -> int:
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--metrics-csv", default="")
     parser.add_argument("--summary-json", default="")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     prompts = [item.strip() for item in args.prompts.split("|") if item.strip()]
-    results, summary = run_provider_semantic_cache_smoke(
-        prompts,
-        backend_delay_ms=args.backend_delay_ms,
-        max_tokens=args.max_tokens,
-    )
+    if not prompts or any("\n" in prompt or "\r" in prompt for prompt in prompts):
+        parser.error("--prompts must contain single-line prompts")
+    if args.max_tokens <= 0:
+        parser.error("--max-tokens must be positive")
+    if not math.isfinite(args.backend_delay_ms) or args.backend_delay_ms < 0:
+        parser.error("--backend-delay-ms must be finite and nonnegative")
+    if os.geteuid() != 0:
+        parser.error("MiniNDN requires root")
+    root = Path(__file__).resolve().parents[4]
+    experiment = runpy.run_path(str(root / "tests/minindn/run-spec236-llama-chat.py"))
+    receipt = experiment["run_cache_smoke"](
+        args.prefix.resolve(strict=True), args.output_dir.resolve(), prompts, args.max_tokens,
+        backend_delay_ms=args.backend_delay_ms)
+    results, summary = summarize_cache_smoke(prompts, args.max_tokens, experiment["CACHE_GROUPS"],
+                                             receipt)
     if args.metrics_csv:
         write_metrics_csv(args.metrics_csv, results)
     if args.summary_json:
         target = Path(args.summary_json)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(asdict(summary), indent=2) + "\n", encoding="utf-8")
+        report = dict(asdict(summary), latency_scope="requester wall time",
+                      token_saving_ratio_basis="estimated from requested decode limit and word count")
+        target.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     for item in results:
         print(
             "LLAMA_SERVER_SEMANTIC_CACHE_PROVIDER_SMOKE_RESULT",

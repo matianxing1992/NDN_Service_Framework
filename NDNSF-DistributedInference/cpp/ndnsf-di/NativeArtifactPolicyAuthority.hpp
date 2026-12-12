@@ -34,6 +34,7 @@ struct NativeGrantPublicationSource
 {
   std::string modelName, modelContentDigest, canonicalSourceDigest;
   std::string initializerObjectDigest, artifactProfileDigest;
+  std::string tokenizerDigest;
 };
 
 struct NativeGrantIssuerConfig
@@ -103,7 +104,7 @@ bool verifyNativeGrantBytes(EVP_PKEY& key, const std::string& bytes,
 NativeKeyGrant issueNativeGrantWire(const NativeSignedGrantRequest& request,
   const std::string& authority, const std::string& keyId, EVP_PKEY& authorityKey,
   EVP_PKEY& recipientKey, const std::vector<std::uint8_t>& contentKey,
-  std::uint64_t nowMs, std::uint64_t expiresAtMs);
+  std::uint64_t nowMs, std::uint64_t expiresAtMs, const std::string& modelName);
 }
 } // namespace ndnsf::di
 #endif

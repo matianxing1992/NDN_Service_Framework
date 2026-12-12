@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 
 namespace ndn_service_framework {
@@ -49,7 +50,8 @@ prepareFingerprint(const GenericExecutionLease& lease)
          << lease.requestId << '\n' << lease.serviceName << '\n'
          << lease.planDigest << '\n' << lease.resourceBindingSchema << '\n'
          << bufferFingerprint(lease.resourceBindingProof) << '\n'
-         << join(lease.conflictKeys) << '\n' << lease.expiresAtMs;
+         << join(lease.conflictKeys) << '\n' << lease.expiresAtMs << '\n'
+         << lease.authorizationDeadlineMs;
   return output.str();
 }
 
@@ -247,8 +249,52 @@ ProviderExecutionLeaseTable::cleanupExpiredLocked(uint64_t nowMs)
 ExecutionLeaseResult
 ProviderExecutionLeaseTable::prepare(GenericExecutionLease lease, uint64_t nowMs)
 {
-  std::lock_guard<std::mutex> lock(m_mutex);
+  const auto fingerprint = prepareFingerprint(lease);
+  return prepareImpl(std::move(lease), nowMs, fingerprint, {});
+}
+
+ExecutionLeaseResult
+ProviderExecutionLeaseTable::prepareWithLocalConflictKeys(
+  GenericExecutionLease lease, uint64_t nowMs, const std::vector<std::string>& assignmentInputs,
+  const std::function<std::vector<std::string>()>& resolveKeys)
+{
+  if (!resolveKeys || !lease.conflictKeys.empty())
+    throw std::invalid_argument("locally resolved lease requires a scheduler");
+  const auto fingerprint = "local\n" + join({prepareFingerprint(lease), join(assignmentInputs)});
+  return prepareImpl(std::move(lease), nowMs, fingerprint, resolveKeys);
+}
+
+ExecutionLeaseResult
+ProviderExecutionLeaseTable::prepareImpl(
+  GenericExecutionLease lease, uint64_t nowMs, const std::string& fingerprint,
+  const std::function<std::vector<std::string>()>& resolveKeys)
+{
+  std::unique_lock<std::mutex> lock(m_mutex);
   cleanupExpiredLocked(nowMs);
+  bool handled = false;
+  auto replay = replayOrConflict("PREPARE", lease.idempotencyKey, fingerprint, handled);
+  if (handled)
+    return replay;
+  if (lease.providerName.empty() || lease.requesterName.empty() ||
+      lease.requestId.empty() || lease.serviceName.empty() ||
+      lease.planDigest.empty() || lease.resourceBindingSchema.empty() ||
+      lease.resourceBindingProof.empty() || lease.expiresAtMs <= nowMs) {
+    return reject("PREPARE", "LEASE_UNAVAILABLE");
+  }
+  if (lease.authorizationDeadlineMs != 0 && lease.expiresAtMs > lease.authorizationDeadlineMs) {
+    return reject("PREPARE", "LEASE_EXPIRED");
+  }
+  if (resolveKeys) {
+    // A scheduler may read this table while choosing a slot.
+    lock.unlock();
+    lease.conflictKeys = resolveKeys();
+    lock.lock();
+    replay = replayOrConflict("PREPARE", lease.idempotencyKey, fingerprint, handled);
+    if (handled)
+      return replay;
+    if (lease.conflictKeys.empty())
+      return reject("PREPARE", "LEASE_CAPACITY_REJECTED");
+  }
   for (auto it = m_waitersByConflictKey.begin();
        it != m_waitersByConflictKey.end();) {
     auto& waiters = it->second;
@@ -272,19 +318,6 @@ ProviderExecutionLeaseTable::prepare(GenericExecutionLease lease, uint64_t nowMs
     else {
       ++it;
     }
-  }
-  const auto fingerprint = prepareFingerprint(lease);
-  bool handled = false;
-  auto replay = replayOrConflict("PREPARE", lease.idempotencyKey,
-                                 fingerprint, handled);
-  if (handled) {
-    return replay;
-  }
-  if (lease.providerName.empty() || lease.requesterName.empty() ||
-      lease.requestId.empty() || lease.serviceName.empty() ||
-      lease.planDigest.empty() || lease.resourceBindingSchema.empty() ||
-      lease.resourceBindingProof.empty() || lease.expiresAtMs <= nowMs) {
-    return reject("PREPARE", "LEASE_UNAVAILABLE");
   }
   const auto waiterKey = lease.requesterName + '\n' + lease.requestId + '\n' +
                          lease.serviceName;
@@ -423,6 +456,9 @@ ProviderExecutionLeaseTable::validateAndActivate(
   if (!bindingMatches(lease, binding, reason)) {
     return reject("VALIDATE_AND_ACTIVATE", reason, &lease);
   }
+  if (lease.authorizationDeadlineMs != 0) {
+    executionDeadlineMs = std::min(executionDeadlineMs, lease.authorizationDeadlineMs);
+  }
   if (executionDeadlineMs <= nowMs) {
     return reject("VALIDATE_AND_ACTIVATE", "LEASE_EXPIRED", &lease);
   }
@@ -534,6 +570,7 @@ ProviderExecutionLeaseTable::renew(const std::string& leaseId,
                   &lease);
   }
   if (expiresAtMs <= nowMs ||
+      (lease.authorizationDeadlineMs != 0 && expiresAtMs > lease.authorizationDeadlineMs) ||
       (lease.state == ExecutionLeaseState::Executing &&
        lease.executionDeadlineMs != 0 && expiresAtMs > lease.executionDeadlineMs)) {
     return reject("RENEW", "LEASE_EXPIRED", &lease);
@@ -551,6 +588,23 @@ ProviderExecutionLeaseTable::release(const std::string& leaseId,
                                      const std::string& requesterName,
                                      const std::string& idempotencyKey,
                                      uint64_t nowMs)
+{
+  return releaseImpl(leaseId, providerEpoch, requesterName, idempotencyKey, nowMs, true);
+}
+
+ExecutionLeaseResult
+ProviderExecutionLeaseTable::releaseCommitted(
+  const std::string& leaseId, const std::string& providerEpoch,
+  const std::string& requesterName, const std::string& idempotencyKey, uint64_t nowMs)
+{
+  return releaseImpl(leaseId, providerEpoch, requesterName, idempotencyKey, nowMs, false);
+}
+
+ExecutionLeaseResult
+ProviderExecutionLeaseTable::releaseImpl(
+  const std::string& leaseId, const std::string& providerEpoch,
+  const std::string& requesterName, const std::string& idempotencyKey,
+  uint64_t nowMs, bool localCompletion)
 {
   std::lock_guard<std::mutex> lock(m_mutex);
   cleanupExpiredLocked(nowMs);
@@ -579,7 +633,7 @@ ProviderExecutionLeaseTable::release(const std::string& leaseId,
     return result;
   }
   if (lease.state != ExecutionLeaseState::Committed &&
-      lease.state != ExecutionLeaseState::Executing) {
+      (!localCompletion || lease.state != ExecutionLeaseState::Executing)) {
     return reject("RELEASE", "LEASE_INVALID_TRANSITION", &lease);
   }
   lease.state = ExecutionLeaseState::Released;
@@ -635,6 +689,19 @@ ProviderExecutionLeaseTable::hasPinnedBindingProof(
     }
   }
   return false;
+}
+
+std::vector<ActiveExecutionResourceBinding>
+ProviderExecutionLeaseTable::activeResourceBindings(const std::string& schema, uint64_t nowMs)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  cleanupExpiredLocked(nowMs);
+  std::vector<ActiveExecutionResourceBinding> bindings;
+  for (const auto& [id, lease] : m_leases) {
+    if (isActive(lease.state) && lease.resourceBindingSchema == schema)
+      bindings.push_back({lease.state, lease.resourceBindingProof});
+  }
+  return bindings;
 }
 
 ExecutionLeaseCounters

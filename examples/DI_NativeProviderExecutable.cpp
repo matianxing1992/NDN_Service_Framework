@@ -1,8 +1,11 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeRequestOptionsTransport.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/llama/llama-cache-hint.hpp"
 #include "ndn-service-framework/configured-actor-name.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/deployment-readiness.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/execution-evidence-aggregation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeArtifactMaterializer.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeArtifactPolicyAuthority.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeArtifactStaging.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalOnnxAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
@@ -204,6 +207,9 @@ public:
   }
 };
 
+ProviderDiskMedia
+parseProviderDiskMedia(const std::string& value);
+
 struct Options
 {
   std::string planPath;
@@ -226,6 +232,7 @@ struct Options
   int artifactCacheEntries = 8;
   int runnerCacheEntries = 8;
   std::string cacheCompatibilitySourceDir;
+  std::string ggufChatRuntimeConfig;
   // Sealed WAN denoise loop for the DiT role. It is part of the deployment
   // configuration, so a sampled run is reproducible from its configuration
   // identity rather than an operator environment variable.
@@ -259,6 +266,7 @@ struct Options
   std::optional<int> runForMs;
   bool checkOnly = false;
   bool serve = false;
+  bool selectionProvisioned = false;
   bool noServeCertificates = false;
   bool disableTokens = false;
   bool wiringCheckOnly = false;
@@ -270,10 +278,19 @@ struct Options
   bool allowSelectionGenerationOptions = false;
   bool segmentManifestEnabled = true;
   bool requireExecutionLease = false;
+  std::string conflictLeasePolicyPath;
   std::string executionPolicy;
   int admissionLeaseTtlMs = 60000;
   std::string selectionOfferKeyFile;
   std::string declaredCpuOps;
+  // Spec 236: operator-declared resource caps. Zero keeps the quantity unknown.
+  std::uint64_t limitCpuMillicores = 0;
+  std::uint64_t limitMemoryMiB = 0;
+  std::uint64_t limitDeviceMemoryMiB = 0;
+  std::uint64_t limitDiskMiB = 0;
+  std::uint64_t limitNicMbps = 0;
+  std::string nicInterface;
+  ProviderDiskMedia limitDiskMedia = ProviderDiskMedia::Unknown;
   std::string cudaArenaStrategy;
   std::string cudaGpuMemLimitMb;
   std::string offerBackend = "onnxruntime-cpu";
@@ -351,6 +368,7 @@ struct NativeOfferSigner
 {
   std::string keyId;
   std::function<std::string(const std::string&)> sign;
+  std::shared_ptr<EVP_PKEY> key;
 };
 
 std::string
@@ -406,6 +424,7 @@ loadNativeOfferSigner(const std::string& path)
 
   NativeOfferSigner result;
   result.keyId = "sha256:" + keyId;
+  result.key = key;
   result.sign = [key = std::move(key)] (const std::string& digest) {
     auto* rawContext = EVP_MD_CTX_new();
     if (rawContext == nullptr) {
@@ -873,6 +892,9 @@ parseArgs(int argc, char** argv)
     else if (arg == "--cache-compatibility-source-dir") {
       options.cacheCompatibilitySourceDir = readValue();
     }
+    else if (arg == "--gguf-chat-runtime-config") {
+      options.ggufChatRuntimeConfig = readValue();
+    }
     else if (arg == "--exact-packet-disk-mib") {
       options.exactPacketDiskMiB = parsePositiveInt(readValue(), arg);
       if (options.exactPacketDiskMiB > (128 << 10))
@@ -995,6 +1017,12 @@ parseArgs(int argc, char** argv)
     else if (arg == "--require-execution-lease") {
       options.requireExecutionLease = true;
     }
+    else if (arg == "--conflict-lease-policy") {
+      options.conflictLeasePolicyPath = readValue();
+    }
+    else if (arg == "--selection-provisioned") {
+      options.selectionProvisioned = true;
+    }
     else if (arg == "--execution-policy") {
       options.executionPolicy = readValue();
     }
@@ -1006,6 +1034,30 @@ parseArgs(int argc, char** argv)
     }
     else if (arg == "--declared-cpu-ops") {
       options.declaredCpuOps = readValue();
+    }
+    else if (arg == "--limit-cpu-millicores") {
+      options.limitCpuMillicores =
+        parsePositiveInt(readValue(), "--limit-cpu-millicores");
+    }
+    else if (arg == "--limit-memory-mib") {
+      options.limitMemoryMiB = parsePositiveInt(readValue(), "--limit-memory-mib");
+    }
+    else if (arg == "--limit-device-memory-mib") {
+      options.limitDeviceMemoryMiB = parsePositiveInt(readValue(), "--limit-device-memory-mib");
+    }
+    else if (arg == "--limit-disk-mib") {
+      options.limitDiskMiB = parsePositiveInt(readValue(), "--limit-disk-mib");
+    }
+    else if (arg == "--limit-nic-mbps") {
+      options.limitNicMbps = parsePositiveInt(readValue(), "--limit-nic-mbps");
+    }
+    else if (arg == "--nic-interface") {
+      options.nicInterface = readValue();
+      if (!isProviderNetworkInterfaceName(options.nicInterface))
+        throw std::invalid_argument("invalid --nic-interface");
+    }
+    else if (arg == "--disk-media") {
+      options.limitDiskMedia = parseProviderDiskMedia(readValue());
     }
     else if (arg == "--cuda-arena-strategy") {
       options.cudaArenaStrategy = readValue();
@@ -1033,13 +1085,29 @@ parseArgs(int argc, char** argv)
     }
   }
 
-  if (options.planPath.empty()) {
+  if (options.selectionProvisioned) {
+    if (!options.serve || options.checkOnly || options.selectionOfferKeyFile.empty() ||
+        !options.planPath.empty() || !options.manifestPath.empty() ||
+        options.roles != "all" || !options.tokenizerJson.empty() ||
+        options.enableAdmissionLease || options.offerHasModel ||
+        !options.kvHandoffConfigPath.empty() ||
+        options.executionPolicy == "LEGACY_READY_SET_V1") {
+      throw std::invalid_argument(
+        "--selection-provisioned requires --serve and a signed offer without startup model roles");
+    }
+    options.offerCanProvision = true;
+    options.requireExecutionLease = true;
+  }
+  else if (options.planPath.empty()) {
     throw std::invalid_argument("--plan is required");
   }
-  if (options.manifestPath.empty()) {
+  if (!options.conflictLeasePolicyPath.empty() && !options.selectionProvisioned) {
+    throw std::invalid_argument("--conflict-lease-policy requires --selection-provisioned");
+  }
+  if (!options.selectionProvisioned && options.manifestPath.empty()) {
     throw std::invalid_argument("--manifest is required");
   }
-  if (options.tokenizerJson.empty()) {
+  if (!options.selectionProvisioned && options.tokenizerJson.empty()) {
     if (const char* tokenizer = std::getenv("NDNSF_DI_TOKENIZER_JSON");
         tokenizer != nullptr && *tokenizer != '\0') {
       options.tokenizerJson = tokenizer;
@@ -1114,6 +1182,81 @@ parseArgs(int argc, char** argv)
       throw std::invalid_argument("invalid --cuda-gpu-mem-limit-mb value");
     if (setenv("NDNSF_DI_CUDA_GPU_MEM_LIMIT_MB", value.c_str(), 1) != 0)
       throw std::runtime_error("cannot export CUDA GPU memory limit");
+  }
+  return options;
+}
+
+Options
+loadLocalProviderConfig(const std::string& path)
+{
+  constexpr std::size_t MaxConfigBytes = 64 * 1024;
+  if (!std::filesystem::is_regular_file(path))
+    throw std::invalid_argument("local Provider config must be a regular file");
+  std::ifstream input(path, std::ios::binary);
+  std::string wire(MaxConfigBytes + 1, '\0');
+  input.read(wire.data(), static_cast<std::streamsize>(wire.size()));
+  const auto length = static_cast<std::size_t>(input.gcount());
+  if (!input.eof() || input.bad() || length == 0 || length > MaxConfigBytes)
+    throw std::invalid_argument("local Provider config is unavailable or exceeds its size limit");
+  wire.resize(length);
+  const auto config = nativeParseJson(wire, 4);
+  if (!config.is_object() || config.size() != 7 ||
+      config.value("schema", std::string{}) != "ndnsf-di-local-provider-v1" ||
+      !config.contains("arguments") || !config.at("arguments").is_array())
+    throw std::invalid_argument("invalid local Provider config schema");
+
+  const auto readString = [&](const char* key) {
+    if (!config.contains(key) || !config.at(key).is_string())
+      throw std::invalid_argument(std::string("local Provider config requires ") + key);
+    auto value = config.at(key).get<std::string>();
+    if (value.empty() || value.find('\0') != std::string::npos)
+      throw std::invalid_argument(std::string("invalid local Provider config field ") + key);
+    return value;
+  };
+  const auto readPath = [&](const char* key, bool directory = false) {
+    const std::filesystem::path value(readString(key));
+    const bool exists = directory ? std::filesystem::is_directory(value)
+                                  : std::filesystem::is_regular_file(value);
+    if (!value.is_absolute() || !exists)
+      throw std::invalid_argument(std::string("invalid local Provider config path ") + key);
+    return value.string();
+  };
+  const auto home = readPath("credential_home", true);
+  const auto transport = readString("client_transport");
+  const auto controllerCert = readPath("controller_certificate_file");
+  const auto authorityHint = readPath("grant_authority_public_key_file");
+  const auto recipientMap = readPath("recipient_key_map_file");
+
+  // This file selects the existing role-free serving mode. Keep the same
+  // parser and runtime admission as a Provider launched by deployment Ops.
+  std::vector<std::string> arguments{"di-native-provider", "--serve", "--selection-provisioned"};
+  for (const auto& arg : config.at("arguments")) {
+    if (!arg.is_string())
+      throw std::invalid_argument("local Provider config arguments must be strings");
+    auto token = arg.get<std::string>();
+    if (token.empty() || token.find('\0') != std::string::npos)
+      throw std::invalid_argument("invalid local Provider config argument");
+    arguments.push_back(std::move(token));
+  }
+  std::vector<char*> argv;
+  for (auto& arg : arguments)
+    argv.push_back(arg.data());
+  auto options = parseArgs(static_cast<int>(argv.size()), argv.data());
+  if (!options.cacheCompatibilitySourceDir.empty())
+    throw std::invalid_argument("local Provider config must use Selection to resolve model material");
+
+  const std::pair<const char*, std::string> environment[] = {
+    {"HOME", home},
+    {"NDN_CLIENT_TRANSPORT", transport},
+    {"NDN_CLIENT_PIB", "pib-sqlite3:" + (std::filesystem::path(home) / ".ndn").string()},
+    {"NDN_CLIENT_TPM", "tpm-file:"},
+    {"NDNSF_CONTROLLER_CERT_FILE", controllerCert},
+    {"SPEC181_GRANT_AUTHORITY_PUBLIC_KEY", authorityHint},
+    {"SPEC181_PROVIDER_RECIPIENT_KEY_MAP", recipientMap},
+  };
+  for (const auto& entry : environment) {
+    if (setenv(entry.first, entry.second.c_str(), 1) != 0)
+      throw std::runtime_error("cannot configure local Provider process environment");
   }
   return options;
 }
@@ -1349,8 +1492,9 @@ void
 printUsage(const char* program)
 {
   std::cerr
-    << "usage: " << program << " --plan <native-execution-plan.json> "
-    << "--manifest <service-manifest.json> [--service <name>] "
+    << "usage: " << program << " --config <local-provider.json>\n"
+    << "       " << program << " (--plan <native-execution-plan.json> "
+    << "--manifest <service-manifest.json> | --selection-provisioned) [--service <name>] "
     << "[--provider <identity>] [--workers <n>] (--check-only | --serve) "
     << "[--run-for-ms <ms>] "
     << "[--roles all|role,...] [--group <prefix>] [--controller <prefix>] "
@@ -1363,6 +1507,7 @@ printUsage(const char* program)
     << "[--artifact-cache-entries <positive-count>] "
     << "[--runner-cache-entries <count>] "
     << "[--cache-compatibility-source-dir <verified-cache-dir>] "
+    << "[--gguf-chat-runtime-config <provider-local-json>] "
     << "[--tokenizer-json <path>] "
     << "[--statistics-file <jsonl-path>] [--sample-kv-state-values | --capture-complete-kv-state] "
     << "[--capture-logits-output <name[,name...]>] "
@@ -1375,12 +1520,41 @@ printUsage(const char* program)
     << "[--kv-handoff-config <operator-json>] [--check-kv-handoff-config] "
     << "[--tracer-deterministic-runner] [--enable-admission-lease] [--disable-segment-manifest] "
     << "[--allow-preassembled-diagnostic] [--allow-selection-generation-options] "
-    << "[--require-execution-lease] "
+    << "[--require-execution-lease] [--conflict-lease-policy <provider-local-json>] "
     << "[--execution-policy DATA_DRIVEN_V2|LEGACY_READY_SET_V1] "
     << "[--admission-lease-ttl-ms <ms>] "
     << "[--selection-offer-key-file <ed25519.pem>] "
     << "[--offer-backend <name>] [--offer-device <device>] "
-    << "[--offer-can-provision] [--offer-has-model]\n";
+    << "[--offer-can-provision] [--offer-has-model]\n"
+    << "[--limit-cpu-millicores <positive>] [--limit-memory-mib <positive-MiB>] "
+    << "[--limit-device-memory-mib <positive-MiB>] "
+    << "[--limit-disk-mib <positive-MiB>] [--limit-nic-mbps <positive>] "
+    << "[--nic-interface <name>] [--disk-media ssd|nvme|hdd|network|memory]\n";
+}
+
+ProviderDiskMedia
+parseProviderDiskMedia(const std::string& value)
+{
+  if (value.empty()) {
+    return ProviderDiskMedia::Unknown;
+  }
+  if (value == "ssd") {
+    return ProviderDiskMedia::Ssd;
+  }
+  if (value == "nvme") {
+    return ProviderDiskMedia::Nvme;
+  }
+  if (value == "hdd") {
+    return ProviderDiskMedia::Hdd;
+  }
+  if (value == "network") {
+    return ProviderDiskMedia::Network;
+  }
+  if (value == "memory") {
+    return ProviderDiskMedia::Memory;
+  }
+  throw std::invalid_argument(
+    "--disk-media must be ssd, nvme, hdd, network or memory");
 }
 
 } // namespace
@@ -1392,7 +1566,17 @@ main(int argc, char** argv)
     std::signal(SIGINT, requestShutdown);
     std::signal(SIGTERM, requestShutdown);
     std::signal(SIGUSR1, [](int) { g_withdrawRequested = 1; });
-    auto options = parseArgs(argc, argv);
+    const bool localConfig = argc > 1 && std::string_view(argv[1]) == "--config";
+    if (localConfig && argc != 3)
+      throw std::invalid_argument("--config requires one local Provider configuration file");
+    auto options = localConfig ? loadLocalProviderConfig(argv[2]) : parseArgs(argc, argv);
+    const auto ggufChat = options.ggufChatRuntimeConfig.empty() ?
+      std::optional<NativeGgufChatDeployment>{} :
+      std::optional<NativeGgufChatDeployment>{
+        loadNativeGgufChatDeployment(options.ggufChatRuntimeConfig)};
+    if ((ggufChat && (!options.selectionProvisioned || options.offerBackend != GGUF_CHAT_CPU_BACKEND)) ||
+        (!ggufChat && options.offerBackend == GGUF_CHAT_CPU_BACKEND))
+      throw std::invalid_argument("GGUF chat runtime requires selection-provisioned CPU offers");
     if (options.serve) {
       ndn_service_framework::validateConfiguredActorName(ndn::Name(options.providerName), "provider");
       ndn_service_framework::validateConfiguredActorName(ndn::Name(options.groupName), "group");
@@ -1458,7 +1642,7 @@ main(int argc, char** argv)
       throw std::invalid_argument("--run-for-ms requires --serve");
     }
 
-    auto plan = loadPlan(options);
+    const auto plan = options.selectionProvisioned ? NativeExecutionPlan{} : loadPlan(options);
     if (!options.executionPolicy.empty() &&
         options.executionPolicy != plan.executionPolicy) {
       throw std::invalid_argument(
@@ -1471,12 +1655,23 @@ main(int argc, char** argv)
     }
     const auto providerStartedAtMs = static_cast<std::uint64_t>(std::max<long long>(0, epochMs()));
     auto providerBootId = options.providerName + "@" + std::to_string(providerStartedAtMs);
-    auto specs = withExecutionEvidenceContext(loadManifestSpecs(options), options,
-                                              providerBootId, providerStartedAtMs);
+    std::map<std::string, NativeModelRunnerSpec> specs;
+    if (!options.selectionProvisioned) {
+      specs = withExecutionEvidenceContext(loadManifestSpecs(options), options,
+                                            providerBootId, providerStartedAtMs);
+    }
     const auto allowedRoles = allowedRolesForOptions(plan, options);
+    const auto conflictLeasePolicy = options.conflictLeasePolicyPath.empty()
+      ? nullptr : ndnsf::di::detail::loadConflictLeasePolicy(options.conflictLeasePolicyPath);
+    if (conflictLeasePolicy && conflictLeasePolicy->advertiseResourceProof &&
+        options.selectionOfferKeyFile.empty())
+      throw std::invalid_argument("conflict resource proof requires a Provider offer signing key");
+    std::shared_ptr<EVP_PKEY> conflictResourceKey;
     std::optional<NativeProviderOfferV3Config> nativeOfferConfig;
     if (!options.selectionOfferKeyFile.empty()) {
       auto signer = loadNativeOfferSigner(options.selectionOfferKeyFile);
+      if (conflictLeasePolicy && conflictLeasePolicy->advertiseResourceProof)
+        conflictResourceKey = signer.key;
       NativeProviderOfferV3Config config;
       config.provider = options.providerName;
       config.service = options.serviceName;
@@ -1502,6 +1697,15 @@ main(int argc, char** argv)
                              NATIVE_SOURCE_ENTRY_PROGRAM_CAPABILITY_V1,
                              NATIVE_SOURCE_ATTENTION_ENTRY_CAPABILITY_V1,
                              NATIVE_SOURCE_TENSOR_LAYOUT_CAPABILITY_V1};
+      if (options.selectionProvisioned) {
+        config.capabilities.emplace_back(NATIVE_SELECTION_ROLE_PREPARATION_V1);
+        config.capabilities.emplace_back(NATIVE_EXECUTION_LEASE_CAPABILITY);
+      }
+      if (ggufChat && ggufChat->responseCache)
+        config.capabilities.emplace_back(LLAMA_CACHE_HINT_CAPABILITY);
+      if (conflictLeasePolicy) {
+        config.capabilities.emplace_back(ndnsf::di::detail::NATIVE_CONFLICT_LEASE_CAPABILITY);
+      }
       if (options.offerBackend == "onnxruntime" || options.offerBackend == "onnxruntime-cpu" ||
           options.offerBackend == "onnxruntime-cuda") {
         config.capabilities.emplace_back(NATIVE_ONNX_ENTRY_CAPABILITY_V1);
@@ -1702,8 +1906,10 @@ main(int argc, char** argv)
       // record to that same epoch instead of inventing a second executable-
       // local identifier that the User must reject.
       providerBootId = provider->getProviderBootEpoch();
-      specs = withExecutionEvidenceContext(
-        std::move(specs), options, providerBootId, providerStartedAtMs);
+      if (!options.selectionProvisioned) {
+        specs = withExecutionEvidenceContext(
+          std::move(specs), options, providerBootId, providerStartedAtMs);
+      }
       const auto tensorSegmentBytes = options.tensorSegmentBytes;
       if (nativeOfferConfig) {
         if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
@@ -1784,6 +1990,17 @@ main(int argc, char** argv)
       ProviderResourceProbeConfig resourceConfig;
       resourceConfig.providerName = options.providerName;
       resourceConfig.providerBootId = providerBootId;
+      resourceConfig.limits.cpuMillicores = options.limitCpuMillicores;
+      resourceConfig.limits.hostMemoryBytes = options.limitMemoryMiB * 1024ULL * 1024ULL;
+      resourceConfig.limits.diskBytes = options.limitDiskMiB * 1024ULL * 1024ULL;
+      // Mbps is decimal: one million bits per second, i.e. 125,000 bytes per second.
+      resourceConfig.limits.nicBytesPerSecond = options.limitNicMbps * 125000ULL;
+      resourceConfig.networkInterface = options.nicInterface;
+      resourceConfig.limits.diskMedia = options.limitDiskMedia;
+      if (options.selectionProvisioned) {
+        std::filesystem::create_directories(options.artifactCacheDir);
+        resourceConfig.stagingDirectory = options.artifactCacheDir;
+      }
       auto resourceProbe = std::make_shared<LinuxProviderResourceProbe>(resourceConfig);
       auto telemetryCollector = std::make_shared<NativeProviderTelemetryCollector>(
         resourceProbe,
@@ -1795,6 +2012,7 @@ main(int argc, char** argv)
         std::function<void(std::chrono::milliseconds)>>();
       auto executionEvidenceObserver = std::make_shared<
         std::function<void(const ExecutionEvidence&)>>();
+      std::shared_ptr<const NativeLeaseDeviceSampler> executionDeviceSampler;
       if (nativeOfferConfig) {
         if (ackStatisticsOutput) {
           nativeOfferConfig->workObserver =
@@ -1828,21 +2046,36 @@ main(int argc, char** argv)
           query->prepare();
           deviceQueries.push_back(std::move(query));
         }
-        nativeOfferConfig->observeResources =
-          [weakTelemetry, deviceQueries = std::move(deviceQueries)] (
-              std::uint64_t nowMs, const std::shared_ptr<NativeWorkStatistics>& statistics) {
+        const auto observeDevices =
+          [weakTelemetry, deviceQueries = std::move(deviceQueries),
+           limitMb = options.limitDeviceMemoryMiB] (
+              std::uint64_t nowMs, const std::shared_ptr<NativeWorkStatistics>& statistics,
+              bool waitForRecovery) {
             const auto telemetry = weakTelemetry.lock();
             if (!telemetry) throw std::runtime_error("GPU_RESOURCE_OWNER_CLOSED");
             const auto snapshot = telemetry->snapshot();
             NativeWorkScope collection(statistics, "gpu-resource-collection", NativeWorkKind::LOCAL);
             std::vector<NativeDeviceResourceObservationV3> resources;
             for (const auto& query : deviceQueries) {
-              resources.push_back(query->query(nowMs,
+              auto resource = query->query(nowMs,
                 std::max<std::uint64_t>(1, snapshot.sequence), snapshot.capacity.activeWorkerCount,
-                statistics));
+                statistics, waitForRecovery);
+              if (limitMb != 0) {
+                resource.totalMemoryMb = std::min(resource.totalMemoryMb, limitMb);
+                resource.freeMemoryMb = std::min(resource.freeMemoryMb, resource.totalMemoryMb);
+              }
+              resources.push_back(std::move(resource));
             }
             return resources;
           };
+        nativeOfferConfig->observeResources = [observeDevices] (
+            std::uint64_t now, const std::shared_ptr<NativeWorkStatistics>& work) {
+          return observeDevices(now, work, true);
+        };
+        if (needsGpuResources) {
+          executionDeviceSampler = std::make_shared<const NativeLeaseDeviceSampler>(
+            [observeDevices] (std::uint64_t now) { return observeDevices(now, {}, false); });
+        }
       }
       provisioningState->setTelemetrySnapshotProvider(
         [telemetryCollector] { return telemetryCollector->snapshot(); });
@@ -1861,6 +2094,14 @@ main(int argc, char** argv)
       ndnsf::di::NativeServiceDefinition nativeService;
       nativeService.serviceName = options.serviceName;
       nativeService.allowedRoles = allowedRoles;
+      if (ggufChat)
+        nativeService.llamaChatCache = ggufChat->responseCache;
+      nativeService.conflictLeasePolicy = conflictLeasePolicy;
+      nativeService.executionLeaseLimits = {
+        resourceConfig.limits.hostMemoryBytes, resourceConfig.limits.diskBytes,
+        {}, resourceConfig.limits.cpuMillicores, resourceConfig.limits.nicBytesPerSecond};
+      nativeService.executionResourceProbe = resourceProbe;
+      nativeService.executionDeviceSampler = std::move(executionDeviceSampler);
       std::shared_ptr<ndn_service_framework::ServiceUser> handoffWriter;
       NativeWithdrawalOptionsV1 withdrawalOptions;
       bool withdrawProviderScope = false;
@@ -2218,7 +2459,8 @@ main(int argc, char** argv)
           };
       }
       nativeService.asyncAckHandler =
-        [telemetryCollector, handler = std::move(nativeService.asyncAckHandler)](
+        [telemetryCollector, conflictLeasePolicy, conflictResourceKey,
+         handler = std::move(nativeService.asyncAckHandler)](
           const ndn_service_framework::ServiceProvider::AckRequestContext& context,
           const ndn_service_framework::RequestMessage& request,
           ndn_service_framework::ServiceProvider::AsyncAckCompletion complete) {
@@ -2236,7 +2478,46 @@ main(int argc, char** argv)
             }
             return;
           }
-          handler(context, request, std::move(complete));
+          if (!conflictResourceKey || !complete) {
+            handler(context, request, std::move(complete));
+            return;
+          }
+          handler(context, request,
+            [policy = conflictLeasePolicy, key = conflictResourceKey, context,
+             complete = std::move(complete)](
+                ndn_service_framework::ServiceProvider::AckDecision decision) mutable {
+              if (decision.status) {
+                try {
+                  const auto offer = decodeNativeProviderOfferV3(bufferText(decision.payload));
+                  if (context.isCancelled() || context.requesterIdentity.empty() ||
+                      offer.requestId != context.requestId.toUri() ||
+                      offer.service != context.serviceName.toUri())
+                    throw std::invalid_argument("conflict resource ACK identity mismatch");
+                  NativeJson proof{{"schema", ndnsf::di::detail::CONFLICT_RESOURCE_PROOF},
+                    {"authority", policy->authority}, {"provider", offer.provider},
+                    {"service", offer.service}, {"provider_boot", offer.bootEpoch},
+                    {"requester", context.requesterIdentity.toUri()},
+                    {"request_id", offer.requestId}, {"attempt", offer.attempt},
+                    {"resource", policy->resource}, {"quantity", policy->quantity},
+                    {"issued_at_ms", offer.capturedAtMs}, {"expires_at_ms", offer.expiresAtMs}};
+                  proof["signature"] = ndnsf::di::detail::signNativeGrantBytes(
+                    *key, nativeCanonicalJson(proof));
+                  const auto wire = nativeCanonicalJson(proof);
+                  decision.providerCapabilityFields.emplace(
+                    ndnsf::di::detail::CONFLICT_RESOURCE_PROOF_FIELD, wire);
+                  for (auto& fields : decision.providerCapabilityFieldFallbacks)
+                    fields.emplace(ndnsf::di::detail::CONFLICT_RESOURCE_PROOF_FIELD, wire);
+                  decision.providerCapabilityFieldFallbacks.push_back(
+                    {{ndnsf::di::detail::CONFLICT_RESOURCE_PROOF_FIELD, wire}});
+                }
+                catch (const std::exception&) {
+                  decision = {};
+                  decision.status = false;
+                  decision.message = "DI_CONFLICT_RESOURCE_PROOF_UNAVAILABLE";
+                }
+              }
+              complete(std::move(decision));
+            });
         };
       // Observation seam invoked by host->serve once the native runtime is
       // assembled, before its collaboration registration is installed: bind
@@ -2248,6 +2529,7 @@ main(int argc, char** argv)
          capacitySnapshot,
          capacitySnapshotMutex,
          telemetryCollector,
+         selectionProvisioned = options.selectionProvisioned,
          stageServiceTimeObserver,
          executionEvidenceObserver](
           const ndnsf::di::NativeProviderCollaborationRuntime& runtime) {
@@ -2260,6 +2542,8 @@ main(int argc, char** argv)
             telemetryCollector->recordStageServiceTime(duration);
           };
           telemetryCollector->refreshBeforeAck(std::chrono::steady_clock::time_point::max());
+          if (selectionProvisioned)
+            telemetryCollector->start();
           std::map<std::string, ExecutionEvidence> executionEvidenceByRole;
           for (const auto& item : runtime.executionEvidence) {
             for (const auto& role : item.roles) {
@@ -2359,6 +2643,7 @@ main(int argc, char** argv)
          plan,
          specs,
          ggufDeployments,
+         ggufChat,
          allowedRoles,
          providerBootId,
          providerStartedAtMs,
@@ -2408,12 +2693,16 @@ main(int argc, char** argv)
             // context adds a request profile and disables the ORT session
             // cache even though the service manifest requested residency.
             std::map<std::string, bool> residentSessionByRole;
+            std::map<std::string, std::string> executionDelayByRole;
             for (const auto& item : specs) {
               const auto found = item.second.metadata.find("residentSession");
               const bool resident =
                 found != item.second.metadata.end() &&
                 (found->second == "true" || found->second == "1");
               residentSessionByRole[item.first] = resident;
+              const auto delay = item.second.metadata.find("executionDelayMs");
+              if (delay != item.second.metadata.end())
+                executionDelayByRole.emplace(item.first, delay->second);
               std::ostringstream record;
               record << "NDNSF_DI_RESIDENT_POLICY role=" << item.first
                      << " manifestResident=" << (resident ? "true" : "false");
@@ -2437,6 +2726,7 @@ main(int argc, char** argv)
               static_cast<std::uint64_t>(options.exactPacketDiskMiB) << 20;
             config.allowSelectionGenerationOptions = options.allowSelectionGenerationOptions;
             config.plan = plan;
+            config.selectionProvisionedRoles = options.selectionProvisioned;
             config.assignment = defaultAssignment(plan, options.providerName, allowedRoles);
             config.runnerFactory = factory;
             config.localProviderName = options.providerName;
@@ -2467,7 +2757,8 @@ main(int argc, char** argv)
                 };
             }
             installNativeProtectedGrantFactory(config);
-            config.planDigest = sha256File(options.planPath);
+            if (!options.selectionProvisioned)
+              config.planDigest = sha256File(options.planPath);
             if (const auto* mutation = std::getenv("SPEC180_YN_MUTATION")) {
               config.spec180YnMutation = mutation;
             }
@@ -2528,7 +2819,9 @@ main(int argc, char** argv)
                cacheCompatibilitySourceDir = options.cacheCompatibilitySourceDir,
                assemblyProviderIdentity,
                residentSessionByRole,
+               executionDelayByRole,
                ggufDeployments,
+               ggufChat,
                assemblyTimeoutMs = options.assemblyTimeoutMs,
                assemblyWorkerLocation,
                providerCert,
@@ -2733,12 +3026,23 @@ main(int argc, char** argv)
                       std::chrono::steady_clock::now() >= ctx.assignment().workDeadline ||
                       (ctx.isStreamed() && ctx.streamCancelled()))
                     throw std::runtime_error("DI_EXECUTION_CANCELLED_OR_EXPIRED");
-                });
+                }, ggufChat, ggufChat && protectedRuntime ?
+                              protectedRuntime->verifiedModelName() : std::string{},
+                   ggufChat && protectedRuntime ? ctx.requesterName().toUri() : std::string{},
+                   [&ctx, &projection] (const ndn::Name& name) {
+                     return nativeFetchAndOpenStoredModelObjectCurrent(
+                       ctx, *projection.storedModelObjectKeyLease, name,
+                       ctx.assignment().workDeadline);
+                   });
                 const auto resident = residentSessionByRole.find(spec.role);
                 const bool residentRequested =
                   resident != residentSessionByRole.end() && resident->second;
                 if (residentRequested)
                   spec.metadata["residentSession"] = "true";
+                // Reapply local experiment timing after loading the immutable role template.
+                const auto delay = executionDelayByRole.find(spec.role);
+                if (spec.kind == "onnx" && delay != executionDelayByRole.end())
+                  spec.metadata["executionDelayMs"] = delay->second;
                 {
                   std::ostringstream record;
                   record << "NDNSF_DI_RESIDENT_BIND role=" << spec.role
@@ -2816,7 +3120,8 @@ main(int argc, char** argv)
                 logProviderPreparationProgress(projection, "FACTORY_DONE", "runner-spec");
                 return spec;
               };
-            config.requireExecutionAttemptBinding = options.requireExecutionLease;
+            config.requireExecutionAttemptBinding =
+              options.requireExecutionLease && !options.selectionProvisioned;
             // Execution leases bind the attempt and resources. They are not a
             // global ReadySet barrier: DATA_DRIVEN_V2 roles start after local
             // preparation and authenticated direct-predecessor data.
@@ -3132,6 +3437,7 @@ main(int argc, char** argv)
         logRuntimeEvidence(record.str());
       }
       const auto serveStartedAt = std::chrono::steady_clock::now();
+      const ndn::Name executionLeaseService(EXECUTION_LEASE_SERVICE_NAME);
       if (statisticsOutput) {
         try {
           statisticsOutput->write(NativeJson{
@@ -3217,6 +3523,8 @@ main(int argc, char** argv)
           // NAC readiness reads Face-owned state; publish only the result to the installer.
           if (!servicePrerequisitesReady->load(std::memory_order_relaxed) &&
               provider->hasProviderPermissionForService(ndn::Name(options.serviceName)) &&
+              (!options.selectionProvisioned ||
+               provider->hasProviderPermissionForService(executionLeaseService)) &&
               provider->isRequestDecryptionReady()) {
             servicePrerequisitesReady->store(true, std::memory_order_release);
           }

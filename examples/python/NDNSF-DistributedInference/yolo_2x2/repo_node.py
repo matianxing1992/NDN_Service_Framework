@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import shutil
 
-from ndnsf_distributed_inference.app_sdk import APPDeployment
+from ndnsf_distributed_inference.policy import load_or_generate_deployment
 
 CONFIG_FILE = "examples/python/NDNSF-DistributedInference/yolo_2x2/yolo_policy.yaml"
 
@@ -26,8 +26,7 @@ def main() -> int:
     parser.add_argument("--ack-threads", type=int, default=1)
     parser.add_argument("--server-binary", default="DistributedRepoServer")
     args = parser.parse_args()
-    deployment = APPDeployment.from_config(
-        args.config, generated_policy_dir=args.generated_policy_dir).deployment
+    deployment = load_or_generate_deployment(args.config, args.generated_policy_dir)
     binary = shutil.which(args.server_binary)
     if binary is None:
         raise RuntimeError("installed native DistributedRepoServer is unavailable")

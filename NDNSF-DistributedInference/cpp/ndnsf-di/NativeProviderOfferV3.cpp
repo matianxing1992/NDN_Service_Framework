@@ -100,8 +100,12 @@ sha256Digest(const std::string& value)
 void
 validateConfig(const NativeProviderOfferV3Config& config)
 {
+  const bool preparesSelectedRoles = std::find(config.capabilities.begin(),
+    config.capabilities.end(), NATIVE_SELECTION_ROLE_PREPARATION_V1) !=
+    config.capabilities.end();
   if (config.provider.empty() || config.service.empty() || config.bootEpoch.empty() ||
-      !isDigest(config.signerKeyId) || config.acceptedRoles.empty() ||
+      !isDigest(config.signerKeyId) || config.acceptedRoles.empty() != preparesSelectedRoles ||
+      (preparesSelectedRoles && !config.canProvision) ||
       config.backends.empty() || !config.signDigest) {
     throw std::invalid_argument("invalid native V3 Provider offer configuration");
   }

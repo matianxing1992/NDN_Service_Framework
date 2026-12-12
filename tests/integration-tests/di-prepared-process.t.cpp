@@ -343,6 +343,12 @@ requireHostStreamProcessOracle(const std::filesystem::path& runRoot, bool cancel
   BOOST_REQUIRE(receipt.at("cleanup_errors").empty());
   BOOST_REQUIRE(receipt.at("drained").get<bool>());
   BOOST_CHECK_EQUAL(receipt.at("completion_callbacks_alive").get<unsigned>(), 0U);
+  const auto& video = receipt.at("video_probe");
+  BOOST_CHECK_EQUAL(video.at("id").get<std::string>(), "invalid-host-video");
+  BOOST_CHECK_EQUAL(video.at("status").get<std::string>(), "FAILED");
+  BOOST_CHECK_EQUAL(video.at("error").at("code").get<std::string>(), "WAN_GENERATION_FAILED");
+  BOOST_CHECK(!video.at("has_result").get<bool>());
+  BOOST_CHECK(!video.at("destination").get<bool>());
   const auto& probes = receipt.at("completion_probes");
   BOOST_REQUIRE_EQUAL(probes.size(), 16U);
   for (const auto& probe : probes) {
@@ -432,23 +438,104 @@ void requireReplacementProcessOracle(const std::filesystem::path& runRoot,
 {
   const bool noBackup = std::find(arguments.begin(), arguments.end(),
                                   "--replacement-no-backup") != arguments.end();
-  requireLogAbsentMarker(runRoot, "provider.log", "NDNSF_DI_EXECUTION_EVIDENCE_OBSERVED");
+  const bool afterFirstEvent = std::find(arguments.begin(), arguments.end(),
+                                        "--replacement-after-first-event") != arguments.end();
+  const auto requester = readFile(runRoot / "requester.log");
+  const std::string marker = "NDNSF_DI_NATIVE_REQUEST_REPLACEMENT ";
+  const auto offset = requester.find(marker);
+  BOOST_REQUIRE_NE(offset, std::string::npos);
+  BOOST_REQUIRE_EQUAL(requester.find(marker, offset + marker.size()), std::string::npos);
+  const auto start = offset + marker.size();
+  std::istringstream replacementRecord(requester.substr(start, requester.find('\n', start) - start));
+  std::string requestField, previousField, replacementField, excludedField, prefixField;
+  BOOST_REQUIRE(static_cast<bool>(replacementRecord >> requestField >> previousField >>
+                                 replacementField >> excludedField >> prefixField));
+  const std::string applicationTag = "requestId=";
+  const std::string replacementTag = "replacementCoreRequestId=";
+  BOOST_REQUIRE_EQUAL(requestField.find(applicationTag), 0U);
+  const auto requestId = requestField.substr(applicationTag.size());
+  BOOST_REQUIRE(!requestId.empty());
+  BOOST_CHECK_EQUAL(previousField, "previousCoreRequestId=" + requestId);
+  BOOST_REQUIRE_EQUAL(replacementField.find(replacementTag + requestId + "/recovery/"), 0U);
+  BOOST_CHECK_EQUAL(excludedField, "excludedProvider=/example/hello/provider-a");
+  BOOST_CHECK_EQUAL(prefixField, afterFirstEvent ? "acceptedPrefixTokens=1" :
+                                                   "acceptedPrefixTokens=0");
+  const auto outputPath = runRoot / "requester/output.bin";
+  if (afterFirstEvent) {
+    const std::string first = "NATIVE_STREAM_FIRST_EVENT_STATUS=PENDING index=0 request=" +
+                              requestId;
+    const auto firstOffset = requester.find(first);
+    BOOST_REQUIRE_NE(firstOffset, std::string::npos);
+    BOOST_CHECK_LT(firstOffset, offset);
+    requireLogMarker(runRoot, "provider.log", "NDNSF_DI_EXECUTION_EVIDENCE_OBSERVED");
+  }
+  else {
+    requireLogAbsentMarker(runRoot, "provider.log", "NDNSF_DI_EXECUTION_EVIDENCE_OBSERVED");
+  }
   if (noBackup) {
     requireLogMarker(runRoot, "requester.log", "NATIVE_REQUEST_STAGE_FAILED");
     requireLogMarker(runRoot, "requester.log", "DI_NATIVE_NO_ADMITTED_PROVIDER");
     requireLogAbsentMarker(runRoot, "requester.log", "NATIVE_REQUEST_SUCCEEDED");
+    BOOST_CHECK(!std::filesystem::exists(outputPath));
+    const std::string terminalMarker = "NDNSF_DI_REQUEST_TERMINAL ";
+    const auto terminalOffset = requester.find(terminalMarker);
+    BOOST_REQUIRE_NE(terminalOffset, std::string::npos);
+    const auto terminalStart = terminalOffset + terminalMarker.size();
+    BOOST_CHECK_EQUAL(requester.find(terminalMarker, terminalStart), std::string::npos);
+    const auto terminal = nativeParseJson(
+      requester.substr(terminalStart, requester.find('\n', terminalStart) - terminalStart));
+    BOOST_CHECK_EQUAL(terminal.at("requestId").get<std::string>(), requestId);
+    BOOST_CHECK_EQUAL(terminal.at("attemptEpoch").get<unsigned>(), 2U);
   }
   else {
     requireLogMarker(runRoot, "requester.log", "NATIVE_STREAM_ORACLE_PASS");
-    requireLogMarker(runRoot, "requester.log", "NATIVE_REQUEST_SUCCEEDED");
+    const std::string success = "NATIVE_REQUEST_SUCCEEDED request=" + requestId + " ";
+    const auto accepted = requester.find(success);
+    BOOST_REQUIRE_NE(accepted, std::string::npos);
+    BOOST_CHECK_EQUAL(requester.find("NATIVE_REQUEST_SUCCEEDED ", accepted + success.size()),
+                      std::string::npos);
+    const auto final = nativeParseJson(readFile(outputPath));
+    const std::vector<std::int64_t> expectedTokens{4, 5, 6, 7, 8, 9, 10, 2};
+    BOOST_CHECK(final.at("tokenIds").get<std::vector<std::int64_t>>() == expectedTokens);
+    BOOST_CHECK_EQUAL(final.at("finishReason").get<std::string>(), "eos");
     requireLogMarker(runRoot, "provider-b.log", "NDNSF_DI_GRANT_VERIFICATION");
     requireLogMarker(runRoot, "provider-b.log", "NDNSF_DI_EXECUTION_EVIDENCE_OBSERVED");
     const auto providerB = readFile(runRoot / "provider-b.log");
+    requireMarker(providerB, "requestId=" + replacementField.substr(replacementTag.size()),
+                  runRoot / "provider-b.log");
     BOOST_REQUIRE_MESSAGE(providerB.find("attempt-2") != std::string::npos ||
                             providerB.find("\"attemptEpoch\":\"2\"") != std::string::npos,
                           "replacement Provider did not expose attempt 2 in " +
                           (runRoot / "provider-b.log").string());
+    if (afterFirstEvent) {
+      const auto replacementId = replacementField.substr(replacementTag.size());
+      std::istringstream lines(readFile(runRoot / "provider-b/statistics.jsonl"));
+      std::string line;
+      unsigned matchingRecords = 0;
+      while (std::getline(lines, line)) {
+        const auto record = nativeParseJson(line);
+        if (record.at("type") != "request" || record.at("requestId") != replacementId)
+          continue;
+        ++matchingRecords;
+        BOOST_CHECK_EQUAL(record.at("attemptEpoch").get<unsigned>(), 2U);
+        BOOST_CHECK(record.at("hasEpochStatistics").get<bool>());
+        BOOST_CHECK(record.at("completionAdmitted").get<bool>());
+        BOOST_CHECK_EQUAL(record.at("prefixTokensRecomputed").get<unsigned>(), 1U);
+        BOOST_CHECK_EQUAL(record.at("epochsExecuted").get<unsigned>(), expectedTokens.size());
+        BOOST_CHECK_EQUAL(record.at("eventsPublished").get<unsigned>(), expectedTokens.size() - 1);
+      }
+      BOOST_CHECK_EQUAL(matchingRecords, 1U);
+    }
   }
+  const auto cleanup = nativeParseJson(readFile(runRoot / "replacement-process-measurements.json"));
+  BOOST_REQUIRE(cleanup.at("first_failure").is_null());
+  BOOST_CHECK(cleanup.at("forced_cleanup").empty());
+  BOOST_CHECK(cleanup.at("cleanup_errors").empty());
+  BOOST_CHECK(cleanup.at("live_processes").empty());
+  const auto& actorExits = cleanup.at("actor_exit_codes");
+  BOOST_REQUIRE_EQUAL(actorExits.size(), noBackup ? 5U : 6U);
+  for (const auto& actor : actorExits.items())
+    BOOST_CHECK_EQUAL(actor.value().get<int>(), noBackup && actor.key() == "requester" ? 1 : 0);
 }
 
 int runProcessCase(const std::string& name, const std::vector<std::string>& arguments,
@@ -765,7 +852,7 @@ BOOST_AUTO_TEST_CASE(RequestTimePreparationUsesReusableStoredModelAndReadyRecove
   runProcessCase("stream", {"--stored-model-reuse", "--request-time-model-preparation"}, {});
 }
 
-BOOST_AUTO_TEST_CASE(ConversationRecoveryAndReplacementRemainTerminal)
+BOOST_AUTO_TEST_CASE(ConversationRecoveryRemainsTerminal)
 {
   runTwice("stream", {"--conversation"}, {
     "NATIVE_CONVERSATION_CHECKPOINT_WRITTEN",
@@ -775,6 +862,10 @@ BOOST_AUTO_TEST_CASE(ConversationRecoveryAndReplacementRemainTerminal)
     "NATIVE_CONVERSATION_CHECKPOINT_WRITTEN",
     "NATIVE_STREAM_FAILED",
     "PROVIDER_CONVERSATION_STATE_MISSING"});
+}
+
+BOOST_AUTO_TEST_CASE(NativeStreamReplacementRetainsOneRequest)
+{
   runTwice("stream", {"--replacement"}, {
     "NATIVE_STREAM_ORACLE_PASS",
     "NATIVE_REQUEST_SUCCEEDED",
@@ -782,6 +873,14 @@ BOOST_AUTO_TEST_CASE(ConversationRecoveryAndReplacementRemainTerminal)
   runTwice("stream", {"--replacement", "--replacement-no-backup"}, {
     "NATIVE_REQUEST_STAGE_FAILED",
     "DI_NATIVE_NO_ADMITTED_PROVIDER"});
+}
+
+BOOST_AUTO_TEST_CASE(NativeStreamReplacementRecomputesDeliveredPrefix)
+{
+  runTwice("stream", {"--replacement", "--replacement-after-first-event"}, {
+    "NATIVE_STREAM_FIRST_EVENT_STATUS=PENDING",
+    "NATIVE_STREAM_ORACLE_PASS",
+    "NATIVE_REQUEST_SUCCEEDED"});
 }
 
 BOOST_AUTO_TEST_CASE(NativeNegativeCacheDeadlineRevokeAndCleanupMatrix)

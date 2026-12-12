@@ -2,7 +2,7 @@ import tempfile
 import unittest
 
 from Experiments.ndnsf_validation.lineage import InvocationIdentity, LineageLedger
-from ndnsf_distributed_inference.app_sdk.client import APPClient
+from ndnsf_distributed_inference.app_sdk.client import RequestJournal
 from ndnsf_distributed_inference.app_sdk.runtime_journal import RuntimeJournal
 
 
@@ -97,11 +97,10 @@ class LineageTests(unittest.TestCase):
 
     def test_application_owned_request_id_is_durable_and_unique(self):
         with tempfile.TemporaryDirectory() as root:
-            client = APPClient(
+            client = RequestJournal(
                 RuntimeJournal.for_test(root, "spec165-user"),
-                executor=lambda payload: payload,
             )
-            handle = client.submit(
+            handle = client.record_request(
                 "local-deployment",
                 "revision-1",
                 b"payload",
@@ -110,7 +109,7 @@ class LineageTests(unittest.TestCase):
             self.assertEqual(
                 handle.request_id, "campaign-prompt-1-token-0")
             with self.assertRaisesRegex(ValueError, "already exists"):
-                client.submit(
+                client.record_request(
                     "local-deployment",
                     "revision-1",
                     b"payload",

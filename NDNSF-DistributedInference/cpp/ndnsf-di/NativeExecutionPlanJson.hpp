@@ -102,6 +102,8 @@ struct NativeSelectionRoleV3
   std::string automaticContractDigest;
   /** Deployment-pinned v2 inventory for a file-backed GGUF pipeline role. */
   std::string ggufMaterialIndexDigest;
+  /** NIC reservation in bytes per second, sealed with the placed role. */
+  std::uint64_t nicBytesPerSecond = 0;
 };
 
 struct NativeGenerationExecutionContractV1

@@ -7,15 +7,16 @@ import json
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest import mock
 
 from ndnsf import SignedAppDataResult
-from ndnsf_distributed_inference.api import (
+from ndnsf_distributed_inference.app_sdk.contracts import (
     DeploymentConstraints, DeploymentDefinitionRef, DeploymentHandleRef, DeploymentProgress,
     DeploymentRef, DeploymentStatus, InferenceOptions, ModelIntent, OptimizationObjective,
     RequestContract,
 )
 from ndnsf_distributed_inference.app_sdk.application import ApplicationDefinitionSigner
-from ndnsf_distributed_inference.app_sdk.client import APPClient, InferenceClient
+from ndnsf_distributed_inference.app_sdk.client import RequestJournal, _SignedRequests
 from ndnsf_distributed_inference.app_sdk.coordinator import (
     InferenceCoordinator, decode_coordinator_request,
     encode_coordinator_request, encode_coordinator_response,
@@ -109,33 +110,18 @@ class _CoordinatorClient:
 
 
 class DeploymentCatalogTest(unittest.TestCase):
-    def test_local_preplanned_starts_with_the_public_network_facade_arguments(self):
+    def test_signed_local_request_requires_prepared_model_without_legacy_fallback(self):
         with tempfile.TemporaryDirectory() as root:
             signer = ApplicationDefinitionSigner.generate("/app/creator")
-            value = definition(signer)
-            calls = []
-
-            def submit(service, payload, *, deployment_revision, timeout_ms,
-                       request_id, on_result, on_error):
-                calls.append((service, deployment_revision, request_id))
-                result = InferenceResult(True, payload.upper(), "", request_id)
-                on_result(result)
-                future = Future()
-                future.set_result(result)
-                return future
-
-            network = SimpleNamespace(encode_input=lambda _, payload: bytes(payload),
-                                      async_distributed_inference=submit)
-            core = APPClient(RuntimeJournal.for_test(root, "local-requester"),
-                             network_client=network, requester_identity=signer.application_identity)
+            core = RequestJournal(RuntimeJournal.for_test(root, "local-requester"),
+                                  requester_identity=signer.application_identity)
             catalog = DeploymentCatalog(owner_identity=core.requester_identity, journal=core.journal)
-            catalog.authorize_application(
-                signer.application_identity, signer.key_id, signer.public_key)
-            client = InferenceClient(core, deployments=catalog)
-            request = client.request_preplanned(
-                catalog.publish_definition(value), input=b"hello", timeout=timedelta(seconds=2))
-            self.assertEqual(request.result().payload, b"HELLO")
-            self.assertEqual(calls, [(value.service, request.ref.revision, request.ref.request_id)])
+            catalog.authorize_application(signer.application_identity, signer.key_id, signer.public_key)
+            client = _SignedRequests(core, deployments=catalog)
+            ref = catalog.publish_definition(definition(signer))
+            with self.assertRaisesRegex(RuntimeError, "NATIVE_COORDINATOR_SERVICE_MISMATCH"):
+                client._request_impl(ref, input=b"hello", timeout=timedelta(seconds=2))
+            self.assertFalse(any(row["kind"] == "request-handle" for row in core.journal.records()))
 
     def test_on_demand_discovery_returns_typed_signed_reference(self):
         with tempfile.TemporaryDirectory() as root:
@@ -444,10 +430,10 @@ class DeploymentCatalogTest(unittest.TestCase):
             value = definition(signer)
             user = _CoordinatorLoopbackUser()
             network = SimpleNamespace(
-                _client=SimpleNamespace(user=user),
+                service_user=user,
                 encode_input=lambda *args, **kwargs: self.fail(
                     "remote input must not use requester-local deployment schema"))
-            core = APPClient(
+            core = RequestJournal(
                 RuntimeJournal.for_test(root, "remote-requester"),
                 network_client=network,
                 requester_identity="/remote/requester")
@@ -456,8 +442,8 @@ class DeploymentCatalogTest(unittest.TestCase):
             catalog.authorize_application(
                 signer.application_identity, signer.key_id, signer.public_key)
             ref = catalog.publish_definition(value)
-            client = InferenceClient(core, deployments=catalog)
-            request = client.request_preplanned(
+            client = _SignedRequests(core, deployments=catalog)
+            request = client._request_impl(
                 ref, input=b"hello", timeout=timedelta(seconds=2))
             self.assertEqual(request.result().payload, b"HELLO")
             self.assertEqual(len(user.calls), 1)
@@ -499,41 +485,42 @@ class DeploymentCatalogTest(unittest.TestCase):
             constraints=DeploymentConstraints(), optimization_profile="default")
         with tempfile.TemporaryDirectory() as root:
             journal = RuntimeJournal.for_test(root, "owner")
-            core = APPClient(journal, requester_identity="/app/owner",
-                             network_client=SimpleNamespace())
-            core._native_client = object()
-            core._native_runtime = SimpleNamespace(
-                contract=SimpleNamespace(service_name=value.service))
-            core._native_model = SimpleNamespace(
-                model_name="native-model", content_digest="sha256:" + "a" * 64,
-                adapter=SimpleNamespace(input_schema_digest=schema))
+            core = RequestJournal(journal, requester_identity="/app/owner")
+            model = SimpleNamespace(
+                service_name=value.service,
+                manifest=SimpleNamespace(model_name="native-model", model_digest="sha256:" + "a" * 64),
+                capabilities=SimpleNamespace(input_schema_json=json.dumps({"digest": schema})))
             admitted = []
 
-            def native_submit(payload, *, options, request_id):
-                self.assertEqual(payload, b"payload")
-                self.assertGreater(options.timeout_ms, options.ack_timeout_ms)
+            def native_submit(prepared, payload, *, options):
+                from ndnsf_distributed_inference import api
+                self.assertIs(prepared, model)
+                self.assertIsInstance(payload, input_type)
+                self.assertGreater(options.timeout_s, options.ack_timeout_s)
+                self.assertTrue(options.enable_remote_cancellation)
                 handle = SimpleNamespace(
-                    request_id=f"/NDNSF/DI/REQUEST/{len(admitted)}",
-                    application_request_id=request_id,
-                    cancel=lambda: admitted[-1].cancelled.append(True),
-                    cancelled=[],
-                )
+                    id=f"/NDNSF/DI/REQUEST/{len(admitted)}",
+                    application_request_id=options.application_request_id,
+                    cancelled=[], detached=[])
+                handle.cancel = lambda: handle.cancelled.append(True)
 
                 def subscribe(callback):
                     handle.callback = callback
-                    return SimpleNamespace(cancel=lambda: None)
+                    return SimpleNamespace(cancel=lambda: handle.detached.append(True))
 
-                handle._on_completion = subscribe
+                handle.on_completion = subscribe
                 admitted.append(handle)
                 return handle
 
-            core.request_native_payload = native_submit
             catalog = DeploymentCatalog(
                 owner_identity="/app/owner", journal=journal,
                 trusted_application_keys={
                     (signer.application_identity, signer.key_id): signer.public_key})
             ref = catalog.publish_definition(value)
-            client = InferenceClient(core, deployments=catalog)
+            coordinator = InferenceCoordinator.from_prepared(
+                value.coordinator_service, journal=core, deployments=catalog,
+                user=SimpleNamespace(request=native_submit), model=model)
+            client = coordinator.client
 
             unsupported = signer.define(
                 deployment_id="unsupported-native-constraints",
@@ -566,23 +553,45 @@ class DeploymentCatalogTest(unittest.TestCase):
                     ref, input=b"payload", deadline=datetime.now(timezone.utc) + timedelta(seconds=5),
                     options=InferenceOptions(), coordinator_service=value.coordinator_service)
 
-            request = submit()
+            from ndnsf_distributed_inference import api
+            input_type = api.Input
+            with mock.patch.object(api, "Input", wraps=input_type) as encoder:
+                request = submit()
+                encoder.inline_bytes.assert_called_once_with(list(b"payload"))
             self.assertEqual(len(admitted), 1, list(request.events()))
-            admitted[0].callback(None, SimpleNamespace(payload=b"native result"))
+            self.assertEqual(admitted[0].application_request_id, request.ref.request_id)
+            admitted[0].callback(None, SimpleNamespace(
+                request_id=admitted[0].id, payload=b"native result"))
+            self.assertEqual(admitted[0].detached, [True])
             self.assertEqual(request.result().payload, b"native result")
             binding, = (record["payload"] for record in journal.records()
                         if record["kind"] == "request-wire-binding")
             self.assertEqual(binding["requestId"], request.ref.request_id)
-            self.assertEqual(binding["nativeRequestId"], admitted[0].request_id)
+            self.assertEqual(binding["nativeRequestId"], admitted[0].id)
             pending = submit()
             self.assertEqual(pending.cancel(), RequestState.CANCELLED)
             self.assertEqual(admitted[1].cancelled, [True])
             admitted[1].callback(None, SimpleNamespace(payload=b"late result"))
             self.assertEqual(pending.status(), RequestState.CANCELLED)
-            core._native_model.model_name = "different-model"
+            self.assertEqual(admitted[1].detached, [True])
+            self.assertFalse(core._network_futures)
+            mismatched = submit()
+            admitted[2].callback(None, SimpleNamespace(request_id="another", payload=b"other"))
+            self.assertEqual(mismatched.status(), RequestState.FAILED)
+            with self.assertRaises(RuntimeError):
+                mismatched.result()
+            model.service_name = "/wrong"
+            with self.assertRaisesRegex(RuntimeError, "NATIVE_COORDINATOR_SERVICE_MISMATCH"):
+                submit()
+            model.service_name = value.service
+            model.capabilities.input_schema_json = json.dumps({"digest": "other"})
+            with self.assertRaisesRegex(RuntimeError, "NATIVE_COORDINATOR_REQUEST_CONTRACT_MISMATCH"):
+                submit()
+            model.capabilities.input_schema_json = json.dumps({"digest": schema})
+            model.manifest.model_name = "different-model"
             with self.assertRaisesRegex(RuntimeError, "NATIVE_MODEL_IDENTITY_MISMATCH"):
                 submit()
-            self.assertEqual(len(admitted), 2)
+            self.assertEqual(len(admitted), 3)
 
     def test_coordinator_reports_signed_projection_before_final_response(self):
         signer = ApplicationDefinitionSigner.generate("/app/creator")

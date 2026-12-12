@@ -18,6 +18,7 @@ import os
 import re
 import shlex
 import shutil
+import secrets
 import signal
 import sqlite3
 import subprocess
@@ -1196,27 +1197,25 @@ def json_event(path: Union[Path, str], marker: str) -> Dict[str, Any]:
 
 
 def start_di_provider(ndn, output: Path, processes: List[Dict[str, Any]],
-                      environment: Dict[str, str], runtime_config: Path,
+                      environment: Dict[str, str],
                       trust_schema: Path, identity_certificates: Dict[str, str],
                       provider_id: str,
                       provider_identity: str, repo_identity: str, label: str,
                       cache_dir: Optional[Path] = None):
-    # APPProvider and its native RepoClient own separate Faces. Keep the
-    # authorized Repo read principal distinct from the service Provider
-    # identity so the two Faces do not contend for one NFD identity prefix.
+    # The inspection Provider and Repo reader own separate native Faces
+    # and authenticate under distinct principals.
     certificate_name = identity_certificates.get(provider_identity)
     if certificate_name is None:
         raise RuntimeError("unknown Spec192 DI provider identity " + provider_identity)
     set_default_identity(ndn.net[APP_HOST], provider_identity, certificate_name)
     peer = str(REPO / "tests/minindn/di_peer.py")
     argv = [
-        sys.executable, peer, "--mode", "provider",
-        "--config", str(runtime_config),
-        "--generated-policy-dir", str(output / "generated-policy"),
+        sys.executable, peer, "provider",
         "--group", GROUP, "--controller", CONTROLLER,
         "--trust-schema", str(trust_schema),
         "--repo-service", SERVICE_PREFIX,
         "--provider-id", provider_id,
+        "--provider-prefix", provider_identity.rsplit("/", 1)[0],
         "--repo-identity", repo_identity,
         "--temp-dir", str(output / "di-provider-state" / provider_id),
     ]
@@ -1416,6 +1415,11 @@ def build_services(ndn, output: Path, runtime_config: Path,
                    durable_mode: Optional[str] = None):
     environments = {name: node_environment(ndn.net[name], repo_root)
                     for name in HOST_ROLES}
+    controller_keys = output / "controller-abe.keyring"
+    with open(controller_keys, "x",
+              opener=lambda filename, flags: os.open(filename, flags, 0o600)) as keyring:
+        keyring.write("controller-abe " + secrets.token_hex(32) + "\n")
+    environments[CONTROLLER_HOST]["NDNSF_FILE_KEYRING"] = str(controller_keys)
     environments[CONTROLLER_HOST]["NDNSF_CONTROLLER_GENERATION_STATE"] = str(
         output / "controller-generation.state")
     controller_argv = [
@@ -1423,6 +1427,7 @@ def build_services(ndn, output: Path, runtime_config: Path,
         str(repo_root / "examples/python/NDNSF-DistributedRepo/generic_object_store/controller.py"),
         "--config", str(runtime_config),
         "--generated-policy-dir", str(output / "generated-policy"),
+        "--controller-binary", str(BUILD_DIR / "examples/App_ServiceController"),
     ]
     controller = spawn(ndn, output, processes, CONTROLLER_HOST,
                        "controller", controller_argv, environments[CONTROLLER_HOST])
@@ -1433,7 +1438,7 @@ def build_services(ndn, output: Path, runtime_config: Path,
         time.sleep(0.2)
     if not trust_schema.exists():
         raise RuntimeError("Controller did not generate trust schema")
-    time.sleep(5)
+    wait_log(controller, "NDNSF_CONTROLLER_READY", 45)
 
     servers = []
     for host_name, repo_node, provider in [
@@ -1709,7 +1714,7 @@ def run_scenario(ndn, output: Path, processes: List[Dict[str, Any]],
     binding_script = str(REPO / "tests/minindn/di_peer.py")
     child = run_child(
         ndn, output, processes, CONSUMER_HOST, "python-build-di-references",
-        [sys.executable, binding_script, "--mode", "bindings",
+        [sys.executable, binding_script, "bindings",
          "--handle-dir", str(handle_dir), "--output", str(artifact_references)],
         environments[CONSUMER_HOST], 30)
     result["children"].append(child)
@@ -1727,14 +1732,13 @@ def run_scenario(ndn, output: Path, processes: List[Dict[str, Any]],
     }
 
     di_request_args = [
-        sys.executable, binding_script, "--mode", "request",
-        "--config", str(runtime_config),
-        "--generated-policy-dir", str(output / "generated-policy"),
-        "--group", GROUP,
+        sys.executable, binding_script, "request",
+        "--group", GROUP, "--controller", CONTROLLER, "--requester", CONSUMER,
+        "--trust-schema", str(trust_schema),
         "--artifact-references", str(artifact_references),
     ]
     authorized_provider, authorized_epoch = start_di_provider(
-        ndn, output, processes, environments[APP_HOST], runtime_config,
+        ndn, output, processes, environments[APP_HOST],
         trust_schema, identity_certificates, DI_PROVIDER_ID, DI_PROVIDER,
         DI_REPO_CLIENT_IDENTITY,
         "spec192-di-provider-authorized")
@@ -1761,7 +1765,7 @@ def run_scenario(ndn, output: Path, processes: List[Dict[str, Any]],
         raise RuntimeError("authorized DI request published transient state into Repo")
 
     unauthorized_provider, unauthorized_epoch = start_di_provider(
-        ndn, output, processes, environments[APP_HOST], runtime_config,
+        ndn, output, processes, environments[APP_HOST],
         trust_schema, identity_certificates, DI_UNAUTHORIZED_ID,
         DI_UNAUTHORIZED_PROVIDER, DI_UNAUTHORIZED_REPO_CLIENT_IDENTITY,
         "spec192-di-provider-unauthorized")
@@ -1774,14 +1778,15 @@ def run_scenario(ndn, output: Path, processes: List[Dict[str, Any]],
         raise RuntimeError("unauthorized Repo read unexpectedly returned an inference result")
     repo_denial = json_event(
         unauthorized_provider["log"], "SPEC192_DI_REPO_FETCH_REJECTED")
-    if repo_denial.get("identity") != DI_UNAUTHORIZED_REPO_CLIENT_IDENTITY:
-        raise RuntimeError("DI Repo fetch used an unexpected authorization identity")
+    if (repo_denial.get("identity") != DI_UNAUTHORIZED_REPO_CLIENT_IDENTITY or
+            repo_denial.get("destination_exists") is not False):
+        raise RuntimeError("denied DI Repo read used the wrong identity or created a destination")
     denial_error = str(repo_denial.get("error", ""))
     if "repo-request-start-failed" not in denial_error or \
             "Core rejected Provider request" not in denial_error:
         raise RuntimeError("unauthorized DI Repo read did not fail at Repo request admission")
     if "SPEC192_DI_PROVIDER_ARTIFACTS" in read_log(unauthorized_provider["log"]):
-        raise RuntimeError("unauthorized DI Provider reached the inference handler")
+        raise RuntimeError("unauthorized DI Provider published an inspection result")
     unauthorized_stop = stop_daemon(unauthorized_provider)
 
     after_denied = {
@@ -7248,7 +7253,7 @@ def run_spec193_seed_outage(ndn, output: Path,
 def run_spec193_di_reuse(ndn, output: Path, processes: List[Dict[str, Any]],
                         environments: Dict[str, Dict[str, str]], repo_client: Path,
                         servers: List[Dict[str, Any]], trust_schema: Path,
-                        runtime_config: Path, identities: Dict[str, Any]) -> Dict[str, Any]:
+                        identities: Dict[str, Any]) -> Dict[str, Any]:
     work = output / "artifacts/p03"
     handles = work / "handles"
     handles.mkdir(parents=True, exist_ok=True)
@@ -7272,7 +7277,7 @@ def run_spec193_di_reuse(ndn, output: Path, processes: List[Dict[str, Any]],
     peer = str(REPO / "tests/minindn/di_peer.py")
     references = work / "references.json"
     children.append(run_child(ndn, output, processes, CONSUMER_HOST, "spec193-p03-bindings",
-        [sys.executable, peer, "--mode", "bindings", "--handle-dir", str(handles),
+        [sys.executable, peer, "bindings", "--handle-dir", str(handles),
          "--output", str(references), "--cache-artifacts"], environments[CONSUMER_HOST], 30))
     def inventories():
         return {item["repo_node"]: repo_artifact_inventory(repo_database_state(item["repo_dir"])) for item in servers}
@@ -7281,15 +7286,15 @@ def run_spec193_di_reuse(ndn, output: Path, processes: List[Dict[str, Any]],
     def files(root):
         return {str(path.relative_to(root)): {"sha256": digest(path), "size": path.stat().st_size}
                 for path in sorted(root.rglob("*")) if path.is_file()} if root.exists() else {}
-    request = [sys.executable, peer, "--mode", "request", "--config", str(runtime_config),
-               "--generated-policy-dir", str(output / "generated-policy"), "--group", GROUP,
+    request = [sys.executable, peer, "request", "--group", GROUP, "--controller", CONTROLLER,
+               "--requester", CONSUMER, "--trust-schema", str(trust_schema),
                "--artifact-references", str(references)]
     cert_names = identities["additional_identities"]["certificate_names"]
     denied = []
     def deny(label):
         before_cache = files(cache)
         provider, ready = start_di_provider(ndn, output, processes, environments[APP_HOST],
-            runtime_config, trust_schema, cert_names, DI_UNAUTHORIZED_ID,
+            trust_schema, cert_names, DI_UNAUTHORIZED_ID,
             DI_UNAUTHORIZED_PROVIDER, DI_UNAUTHORIZED_REPO_CLIENT_IDENTITY,
             "spec193-p04-provider-" + label, cache_dir=cache)
         child = run_child(ndn, output, processes, CONSUMER_HOST, "spec193-p04-request-" + label,
@@ -7313,7 +7318,7 @@ def run_spec193_di_reuse(ndn, output: Path, processes: List[Dict[str, Any]],
                        "repo_rejection": rejection, "stop": stopped, "cache": before_cache})
     deny("cold")
     provider, ready = start_di_provider(ndn, output, processes, environments[APP_HOST],
-        runtime_config, trust_schema, cert_names, DI_PROVIDER_ID, DI_PROVIDER,
+        trust_schema, cert_names, DI_PROVIDER_ID, DI_PROVIDER,
         DI_REPO_CLIENT_IDENTITY, "spec193-p03-authorized-provider", cache_dir=cache)
     child = run_child(ndn, output, processes, CONSUMER_HOST, "spec193-p03-authorized-request",
                       request, environments[CONSUMER_HOST], 100)
@@ -8053,7 +8058,7 @@ def main() -> int:
             if args.campaign_case == "NW_REJECT" else
             "Spec193 public wrapper unauthorized receipt and admitted request timeout"
             if args.campaign_case == "NW_NEGATIVE" else
-            "Spec193 P03/P04 actual DI Provider native Repo authorization and warm cache"
+            "Spec193 P03/P04 Core inspection role native Repo authorization and warm cache"
             if args.campaign_case == "P03_P04" else
             "Spec193 P05 explicit immutable legacy DB/CAS import and independent reads"
             if args.campaign_case == "P05" else
@@ -8453,7 +8458,7 @@ def main() -> int:
                 servers, trust_schema)
         elif args.campaign_case == "P03_P04":
             scenario = run_spec193_di_reuse(ndn, args.output_dir, processes, environments,
-                repo_client, servers, trust_schema, runtime_config, identities)
+                repo_client, servers, trust_schema, identities)
         elif args.campaign_case == "P05":
             scenario = run_spec193_legacy_import(
                 ndn, args.output_dir, processes, environments, repo_client, servers, trust_schema)

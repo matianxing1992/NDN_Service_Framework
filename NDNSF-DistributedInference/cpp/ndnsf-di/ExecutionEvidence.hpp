@@ -82,7 +82,8 @@ struct ExecutionEvidence
   {
     return ((runnerKind == RunnerKind::OnnxRuntimeCpu ||
              runnerKind == RunnerKind::NativeGgufCpu ||
-             runnerKind == RunnerKind::GgufFolderCpu) && deviceKind == "cpu") ||
+             runnerKind == RunnerKind::GgufFolderCpu ||
+             runnerKind == RunnerKind::LlamaServer) && deviceKind == "cpu") ||
            ((runnerKind == RunnerKind::OnnxRuntimeCuda ||
              runnerKind == RunnerKind::NativeGgufCuda ||
              runnerKind == RunnerKind::GgufFolderCuda ||

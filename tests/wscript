@@ -91,6 +91,8 @@ def build(bld):
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderRunnerReuseCache.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalPreparationCatalog.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.cpp',
+                            '../NDNSF-DistributedInference/cpp/adapters/llama/llama-server-runner.cpp',
+                            '../NDNSF-DistributedInference/cpp/adapters/llama/llama-cache-hint.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.cpp',
@@ -1094,6 +1096,8 @@ def build(bld):
             'NDNSF-DistributedInference/cpp/adapters/deepseek/*.cpp',
             excl='**/gguf-cpu-*.cpp') + \
         bld.path.parent.ant_glob(
+            'NDNSF-DistributedInference/cpp/adapters/llama/*.cpp') + \
+        bld.path.parent.ant_glob(
             'NDNSF-DistributedInference/cpp/adapters/wan/*.cpp')
 
     # Run publication counterexamples against the complete production DI
@@ -1113,6 +1117,8 @@ def build(bld):
     # Source-defined state and resource contracts use the maintained native
     # planning/publication fixtures. Sanitize the changed production units.
     model_contract_sources = [
+        'NDNSF-DistributedInference/cpp/adapters/llama/llama-server-runner.cpp',
+        'NDNSF-DistributedInference/cpp/adapters/llama/llama-cache-hint.cpp',
         'NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-preparation.cpp',
         'NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.cpp',
         'NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalArtifactPublisher.cpp',
@@ -1151,6 +1157,7 @@ def build(bld):
                    bld.path.find_node('integration-tests/ndnsf-di-native-assembly.t.cpp'),
                    bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp'),
                    bld.path.find_node('unit-tests/di-native-planning.t.cpp'),
+                   bld.path.find_node('unit-tests/llama-server-runner.t.cpp'),
                    bld.path.find_node('unit-tests/di-native-tokenizer.t.cpp'),
                    bld.path.find_node('unit-tests/wan-source-layout.t.cpp'),
                    bld.path.find_node('fixtures/wan-video/wan-video-fixture.cpp'),
@@ -1327,6 +1334,7 @@ def build(bld):
                 source=di_fixture_local_sources +
                        [bld.path.find_node('unit-tests/distributed-inference-native-plan.t.cpp'),
                         bld.path.find_node('unit-tests/distributed-inference-protected-runtime-grant.t.cpp'),
+                        bld.path.find_node('unit-tests/distributed-inference-stream-recovery.t.cpp'),
                         bld.path.find_node('unit-tests/di-native-plan-sealer.t.cpp'),
                         bld.path.find_node('unit-tests/di-native-v3-placement.t.cpp')],
                 includes=framework_includes,
@@ -1802,6 +1810,14 @@ def build(bld):
                 defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0', '-g0'],
                 linkflags=['-Wl,--no-relax'], rpath=[bld.bldnode.abspath()], install_path=None)
 
+    bld.program(target='../di-execution-lease', name='di-execution-lease',
+                source=[bld.path.parent.find_node('tests/main.cpp'),
+                        bld.path.find_node('unit-tests/di-execution-lease-service.t.cpp')],
+                includes=framework_includes,
+                use='ndnsf-distributed-inference ndn-service-framework ' + framework_use,
+                defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0', '-g0'],
+                linkflags=['-Wl,--no-relax'], rpath=[bld.bldnode.abspath()], install_path=None)
+
     # Small production-estimator oracle; avoids compiling unrelated suites.
     bld.program(target='../network-rate', name='network-rate',
                 source=[bld.path.parent.find_node('tests/main.cpp'),
@@ -2180,6 +2196,7 @@ def build(bld):
     bld.program(target='../native-sampling', name='native-sampling',
                 source=[bld.path.find_node('main.cpp'),
                         bld.path.find_node('unit-tests/distributed-inference-async-runtime.t.cpp'),
+                        bld.path.find_node('unit-tests/native-epoch-text.t.cpp'),
                         bld.path.find_node('unit-tests/di-native-conversation.t.cpp'),
                         bld.path.find_node('unit-tests/native-kv-state-lifecycle.t.cpp'),
                         bld.path.find_node('unit-tests/native-kv-save.t.cpp')],
@@ -2337,6 +2354,7 @@ def build(bld):
                             'NDNSF-DistributedInference/cpp/adapters/yolo/*.cpp',
                             'NDNSF-DistributedInference/cpp/adapters/qwen/*.cpp',
                             'NDNSF-DistributedInference/cpp/adapters/deepseek/*.cpp',
+                            'NDNSF-DistributedInference/cpp/adapters/llama/*.cpp',
                             # The umbrella globs the WAN unit cases, so it must also compile
                             # their adapter closure; the spec235 merge added the cases after
                             # the last aggregate build.
@@ -2720,10 +2738,9 @@ def build(bld):
     # compute for one ONNX file, so a tracked driver never re-implements it.
     bld.program(target='../native-source-inspect', name='native-source-inspect',
                 source=[bld.path.find_node('standalone/native-source-inspect.cpp'),
-                        bld.path.find_node('standalone/native-yolo-tp-checkpoints.cpp')] +
-                       di_integration_sources,
+                        bld.path.find_node('standalone/native-yolo-tp-checkpoints.cpp')],
                 includes=framework_includes,
-                use='ndnsf-distributed-inference ' + di_integration_use + ' ONNXRUNTIME',
+                use='ndnsf-distributed-inference ' + di_integration_use + ' ONNXRUNTIME ONNX PROTOBUF',
                 defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0', '-g0'],
                 linkflags=['-Wl,--no-relax', '-Wl,-rpath,$ORIGIN',
                            '-Wl,-rpath,$ORIGIN/../../lib'],

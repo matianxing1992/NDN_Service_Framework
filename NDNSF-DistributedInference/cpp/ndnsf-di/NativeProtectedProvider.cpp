@@ -227,15 +227,19 @@ void installNativeProtectedGrantFactory(NativeProviderHandlerConfig& config)
   const auto boot = config.providerBootId;
   const auto modelFamily = nativeProtectedModelFamily(config.plan.modelName);
   const auto grantFetcher = config.protectedGrantFetcher;
-  config.protectedRuntimeFactory = [boot, modelFamily, grantFetcher] (
+  config.protectedRuntimeFactory = [boot, modelFamily, grantFetcher,
+                                    selectionProvisioned = config.selectionProvisionedRoles] (
       ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
       const NativeSelectionProjectionV3& projection,
       const std::shared_ptr<ProviderGroupCoordinator>& group,
       const std::shared_ptr<NativeWorkStatistics>& statistics) {
     auto keys = [&] {
       NativeWorkScope configWork(statistics, "protected-grant-config", NativeWorkKind::UNCLASSIFIED);
-      return loadNativeProtectedGrantConfig(ctx.localProvider().toUri(), modelFamily,
-                                            projection.selectedRoleContract().protectionEpoch);
+      const auto& epoch = projection.selectedRoleContract().protectionEpoch;
+      const auto provider = ctx.localProvider().toUri();
+      return selectionProvisioned
+        ? loadNativeProtectedSelectionGrantConfig(provider, epoch)
+        : loadNativeProtectedGrantConfig(provider, modelFamily, epoch);
     }();
     keys.publicationIdentity = ctx.requesterName().toUri(ndn::name::UriFormat::CANONICAL);
     keys.shouldCancel = [&ctx] { return ctx.isStreamed() && ctx.streamCancelled(); };

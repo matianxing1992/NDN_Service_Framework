@@ -2401,7 +2401,8 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
   else {
     localStepContext.emplace(ctx);
     localStepContext->roleSteps = item.role.steps;
-    localStepContext->streamEventSink = {};
+    if (item.role.generationLineage)
+      localStepContext->streamEventSink = {};
     stepContextPtr = &(*localStepContext);
   }
   RoleExecutionContext& stepContext = *stepContextPtr;
@@ -3088,7 +3089,8 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
     if (chunkedPrefill) ctx.inputsByScope = std::move(item.initialInputsByScope);
     if (sealedTemplate && !item.role.captureBackendTensors) {
       ctx.roleSteps = item.role.steps;
-      ctx.streamEventSink = {};
+      if (item.role.generationLineage)
+        ctx.streamEventSink = {};
       item.boundStepContext.emplace(std::move(ctx));
       activeCtx = &(*item.boundStepContext);
     }

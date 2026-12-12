@@ -59,7 +59,7 @@ FINITE_OBJECT_SOURCE_FILES = [
     "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.cpp",
     "Experiments/NDNSF_DI_NativeTracer_Minindn.py",
     "Experiments/NDNSF_DI_LlmPipeline_Smoke.py",
-    "NDNSF-DistributedInference/ndnsf_distributed_inference/gui.py",
+    "NDNSF-DistributedInference/ndnsf_distributed_inference/ui/gui.py",
 ]
 
 FINITE_OBJECT_FORBIDDEN = [

@@ -18,6 +18,8 @@ class ProviderGroupCoordinator;
 NativeProtectedGrantConfig loadNativeProtectedGrantConfig(
   const std::string& provider, const std::string& modelFamily,
   const std::string& protectionEpoch);
+NativeProtectedGrantConfig loadNativeProtectedSelectionGrantConfig(
+  const std::string& provider, const std::string& protectionEpoch);
 // Exact Data transport; authorization remains in ProtectedRuntime's verifier.
 std::string fetchNativeProtectedGrant(
   const std::string& name, int timeoutMs,

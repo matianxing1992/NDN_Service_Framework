@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-generation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <condition_variable>
 #include <csignal>
 #include <exception>
 #include <filesystem>
@@ -40,12 +42,15 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <new>
 #include <cmath>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
 #include <functional>
+#include <future>
 #include <exception>
 #include <optional>
 #include <set>
@@ -79,6 +84,45 @@ constexpr std::uint64_t MAX_NATIVE_INPUT_BYTES = 16 * 1024 * 1024;
 
 static_assert(std::atomic<std::sig_atomic_t>::is_always_lock_free);
 std::atomic<std::sig_atomic_t> interrupted{0};
+
+std::string_view
+requestPhaseName(RequestPhase phase)
+{
+  switch (phase) {
+    case RequestPhase::QUEUED: return "QUEUED";
+    case RequestPhase::PREPARING_INPUT: return "PREPARING_INPUT";
+    case RequestPhase::DISCOVERING: return "DISCOVERING";
+    case RequestPhase::PLANNING: return "PLANNING";
+    case RequestPhase::AWAITING_EXECUTION: return "AWAITING_EXECUTION";
+    case RequestPhase::EXECUTING: return "EXECUTING";
+    case RequestPhase::FINALIZING: return "FINALIZING";
+    case RequestPhase::SUCCEEDED: return "SUCCEEDED";
+    case RequestPhase::FAILED: return "FAILED";
+    case RequestPhase::CANCELLED: return "CANCELLED";
+  }
+  return "UNKNOWN";
+}
+
+void
+logRequestProgress(const std::string& requestId, const RequestProgress& progress,
+                   const char* boundary)
+{
+  NativeJson snapshot = {{"requestId", requestId}, {"boundary", boundary},
+    {"phase", requestPhaseName(progress.phase)},
+    {"completed", progress.completed ? NativeJson(*progress.completed) : NativeJson(nullptr)},
+    {"total", progress.total ? NativeJson(*progress.total) : NativeJson(nullptr)}};
+  if (!progress.failureCode.empty()) {
+    snapshot["failureCode"] = progress.failureCode;
+    snapshot["failureBoundary"] = progress.failureBoundary;
+  }
+  std::cout << "NATIVE_REQUEST_PROGRESS " << nativeCanonicalJson(snapshot) << std::endl;
+}
+
+void
+logRequestProgress(const RequestHandle& handle, const char* boundary)
+{
+  logRequestProgress(handle.id(), handle.progress(), boundary);
+}
 
 void
 onSignal(int)
@@ -465,6 +509,29 @@ struct TurnSpec
   std::optional<std::string> conversationId;
 };
 
+struct RequestWorkload
+{
+  std::size_t concurrency;
+  std::chrono::milliseconds interval;
+  bool openLoop;
+};
+
+std::optional<RequestWorkload>
+readWorkload(const ptree& request)
+{
+  const auto workload = request.get_child_optional("workload");
+  if (!workload)
+    return std::nullopt;
+  const auto mode = workload->get<std::string>("mode");
+  const auto concurrency = workload->get<std::size_t>("concurrency");
+  const auto interval = workload->get<std::int64_t>("interval_ms", 0);
+  if ((mode != "closed-loop" && mode != "open-loop") || concurrency == 0 ||
+      concurrency > 32 || interval < 0 || interval > 60'000 ||
+      (mode == "open-loop" && interval == 0))
+    throw std::invalid_argument("request.workload has invalid mode, concurrency, or interval");
+  return RequestWorkload{concurrency, std::chrono::milliseconds(interval), mode == "open-loop"};
+}
+
 std::filesystem::path
 canonicalTurnPath(const std::filesystem::path& path, const char* failure)
 {
@@ -521,7 +588,7 @@ std::vector<TurnSpec>
 readTurnSpecs(const ptree& config, const std::filesystem::path& base,
              const std::optional<std::filesystem::path>& legacyInput,
              const std::optional<std::filesystem::path>& legacyOutput,
-             bool independentRequests)
+             bool independentRequests, bool workload = false)
 {
   const auto turns = config.get_child_optional("turns");
   if (!turns) {
@@ -533,6 +600,8 @@ readTurnSpecs(const ptree& config, const std::filesystem::path& base,
 
   std::vector<TurnSpec> result;
   for (const auto& item : *turns) {
+    if (workload && result.size() == 1024)
+      throw std::invalid_argument("request.workload exceeds 1024 turns");
     if (!item.first.empty())
       throw std::invalid_argument("turns must be an array");
     const auto input = item.second.get_optional<std::string>("input_file");
@@ -570,13 +639,12 @@ readTurnSpecs(const ptree& config, const std::filesystem::path& base,
     if (turn.conversationId.has_value() != grouped)
       throw std::invalid_argument("turn conversation_id must be present on every turn or none");
   }
-  if (independentRequests) {
-    // The cold and warm requests reuse one PreparedModel but never share
-    // generation state: every turn owns its input, options, and output files.
+  if (independentRequests || workload) {
+    // Each independent request owns its input, options, and output references.
     if (grouped)
       throw std::invalid_argument(
         "independent_requests requires turns without conversation_id");
-    if (result.size() != 2)
+    if (independentRequests && result.size() != 2)
       throw std::invalid_argument("independent_requests requires exactly two turns");
     // A round writes its result with truncation before the later round reloads
     // its own input and options, so every output is compared against every
@@ -703,6 +771,269 @@ writeResult(const Result& result, const std::filesystem::path& path)
     throw std::runtime_error("requester output could not be written");
 }
 
+void
+validateNumericalOracle(const ptree& config, const Result& result)
+{
+  if (const auto oracle = config.get_child_optional("oracle")) {
+    const auto tensor = oracle->get<std::string>("tensor", {});
+    const auto expected = floatArray(*oracle, "float32");
+    const auto tolerance = oracle->get<double>("tolerance", 1e-5);
+    const auto rowWidth = oracle->get<std::uint64_t>("row_width", 0);
+    const bool detections = oracle->get<bool>("detections", false);
+    const auto shape = oracle->get_child_optional("shape");
+    const auto absolute = oracle->get_optional<double>("atol");
+    const auto relative = oracle->get_optional<double>("rtol");
+    bool matched = false;
+    if (shape || oracle->count("atol") || oracle->count("rtol")) {
+      if (!shape || !absolute || !relative || detections || rowWidth != 0 ||
+          oracle->count("tolerance"))
+        throw std::runtime_error(
+          "NATIVE_NUMERICAL_ORACLE_FAILED: shape, atol and rtol require elementwise comparison");
+      matched = result.matchesFloat32Tensor(tensor, expected,
+        integerArray(*oracle, "shape", "NATIVE_NUMERICAL_ORACLE_FAILED"), *absolute, *relative);
+    }
+    else if (detections) {
+      matched = result.matchesFloat32Detections(
+        tensor, expected, rowWidth == 0 ? 6 : rowWidth,
+        oracle->get<double>("coordinate_tolerance", 1e-2),
+        oracle->get<double>("score_tolerance", tolerance),
+        oracle->get<double>("iou_floor", 0.999));
+    }
+    else if (rowWidth == 0) {
+      matched = result.matchesFloat32Tensor(tensor, expected, tolerance);
+    }
+    else {
+      matched = result.matchesFloat32TensorRows(tensor, expected, tolerance, rowWidth);
+    }
+    if (tensor.empty() || expected.empty() || !std::isfinite(tolerance) || tolerance < 0.0 ||
+        !matched)
+      throw std::runtime_error("NATIVE_NUMERICAL_ORACLE_FAILED: tensor value mismatch");
+    if (diagnosticOutputEnabled())
+      std::cout << "NATIVE_NUMERICAL_ORACLE_PASS tensor=" << tensor
+                << " values=" << expected.size() << '\n';
+  }
+}
+
+bool
+runRequestWorkload(const RequestWorkload& workload, const std::vector<TurnSpec>& turns,
+                   const ptree& config, User& user, const PreparedModel& prepared,
+                   const RequestOptions& options,
+                   const std::shared_ptr<ndnsf::di::detail::StatisticsFile>& statistics)
+{
+  using Clock = std::chrono::steady_clock;
+  using Milliseconds = std::chrono::duration<double, std::milli>;
+  using namespace std::chrono_literals;
+  struct Completion
+  {
+    Clock::time_point time;
+    std::exception_ptr error;
+    std::optional<Result> result;
+  };
+  struct Running
+  {
+    RequestHandle handle;
+    Clock::time_point started;
+    std::future<Completion> completion;
+    Subscription subscription;
+    std::shared_ptr<NativeWorkStatistics> workStatistics;
+  };
+  struct Wakeup
+  {
+    std::mutex mutex;
+    std::condition_variable condition;
+    std::size_t completions = 0;
+  };
+  const auto wakeup = std::make_shared<Wakeup>();
+  std::map<std::size_t, Running> running;
+  const auto cancel = [] (const RequestHandle& handle) noexcept {
+    try {
+      handle.cancel();
+    }
+    catch (...) {
+      // The enclosing RuntimeGuard still closes and drains the native owner.
+    }
+  };
+  BOOST_SCOPE_EXIT_ALL(&) {
+    for (const auto& [index, entry] : running)
+      cancel(entry.handle);
+  };
+  const auto start = Clock::now();
+  auto nextArrival = start;
+  std::size_t next = 0;
+  std::size_t succeeded = 0;
+  std::size_t failed = 0;
+  std::size_t dropped = 0;
+  std::size_t peak = 0;
+  const auto mode = workload.openLoop ? "open-loop" : "closed-loop";
+  const auto service = config.get<std::string>("request.service");
+  const auto emit = [] (const char* marker, const NativeJson& row) {
+    // Diagnostics may share the destination with stdout. Frame the compact
+    // receipt in one write, with its own line boundaries.
+    const auto line = "\n" + std::string(marker) + " " + row.dump() + "\n";
+    std::size_t written = 0;
+    while (written < line.size()) {
+      const auto count = ::write(STDOUT_FILENO, line.data() + written, line.size() - written);
+      if (count < 0 && errno == EINTR)
+        continue;
+      if (count <= 0)
+        throw std::runtime_error("NATIVE_WORKLOAD_RECEIPT_WRITE_FAILED");
+      written += static_cast<std::size_t>(count);
+    }
+  };
+  const auto report = [&](std::size_t index, NativeJson row,
+                          const std::shared_ptr<NativeWorkStatistics>& work = {}) {
+    row.update(NativeJson{{"requestIndex", index + 1}, {"requestCount", turns.size()},
+                          {"concurrency", workload.concurrency}, {"mode", mode},
+                          {"service", service}});
+    emit("NDNSF_DI_NATIVE_TRACER_USER_REQUEST", row);
+    if (statistics) {
+      row.update(NativeJson{{"schema", "ndnsf-di-native-requester-statistics-v1"},
+                            {"type", "workload-request"},
+                            {"workStatistics", work
+                              ? ndnsf::di::detail::workStatisticsJsonValue(work->snapshot())
+                              : NativeJson(nullptr)}});
+      statistics->write(row.dump());
+    }
+  };
+  const auto describeError = [] (NativeJson& row, const std::exception& error) {
+    row.update(NativeJson{{"status", "failed"}, {"responseStatus", false},
+                          {"payloadBytes", 0}, {"error", error.what()}});
+    if (const auto* nativeError = dynamic_cast<const DiError*>(&error)) {
+      row.update(NativeJson{{"errorCode", nativeError->code()}, {"domain", nativeError->domain()},
+                            {"boundary", nativeError->boundary()}});
+    }
+  };
+
+  while (next != turns.size() || !running.empty()) {
+    if (interrupted) {
+      for (const auto& [index, entry] : running)
+        cancel(entry.handle);
+      const auto deadline = Clock::now() + 6s;
+      for (const auto& [index, entry] : running) {
+        const auto remaining = std::max(0ms,
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
+        if (!entry.handle.waitForCleanup(remaining))
+          throw std::runtime_error("NATIVE_WORKLOAD_CANCEL_DRAIN_TIMEOUT");
+      }
+      running.clear();
+      throw std::runtime_error("NATIVE_WORKLOAD_INTERRUPTED");
+    }
+    std::size_t observedCompletions = 0;
+    {
+      std::lock_guard<std::mutex> lock(wakeup->mutex);
+      observedCompletions = wakeup->completions;
+    }
+    for (auto it = running.begin(); it != running.end();) {
+      auto& entry = it->second;
+      if (entry.completion.wait_for(0ms) != std::future_status::ready) {
+        ++it;
+        continue;
+      }
+      auto end = entry.completion.get();
+      NativeJson row{{"requestId", entry.handle.id()},
+        {"submittedMs", Milliseconds(entry.started - start).count()},
+        {"elapsedMs", Milliseconds(end.time - entry.started).count()}};
+      try {
+        if (end.error)
+          std::rethrow_exception(end.error);
+        if (!end.result)
+          throw std::runtime_error("native workload completion did not return a result");
+        validateNumericalOracle(config, *end.result);
+        writeResult(*end.result, turns[it->first].output);
+        row.update(NativeJson{{"status", "executed"}, {"responseStatus", true},
+          {"payloadBytes", end.result->payload.size()}, {"planDigest", end.result->planDigest},
+          {"error", ""}});
+        ++succeeded;
+      }
+      catch (const std::exception& error) {
+        describeError(row, error);
+        ++failed;
+      }
+      report(it->first, std::move(row), entry.workStatistics);
+      it = running.erase(it);
+    }
+    if (!interrupted && next != turns.size() && Clock::now() >= nextArrival &&
+        (workload.openLoop || running.size() < workload.concurrency)) {
+      const auto index = next++;
+      const auto due = nextArrival;
+      if (workload.openLoop)
+        nextArrival += workload.interval;
+      if (running.size() == workload.concurrency) {
+        report(index, NativeJson{{"status", "dropped"}, {"responseStatus", false},
+          {"payloadBytes", 0}, {"elapsedMs", 0.0}, {"error", "workload concurrency limit"},
+          {"scheduledMs", Milliseconds(due - start).count()}});
+        ++dropped;
+        continue;
+      }
+      const auto& turn = turns[index];
+      try {
+        auto payload = readBytes(turn.input, MAX_NATIVE_INPUT_BYTES);
+        auto applicationOptions = readBytes(turn.options, 4 * 1024 * 1024);
+        auto localOptions = options;
+        localOptions.enableRemoteCancellation = true;
+        if (statistics) {
+          localOptions.workStatistics = makeNativeWorkStatistics();
+          localOptions.workStatistics->addCount("request.inputPlaintextBytes", payload.size());
+          localOptions.workStatistics->addCount("request.optionsPlaintextBytes",
+                                                applicationOptions.size());
+        }
+        const auto submitted = Clock::now();
+        if (!workload.openLoop)
+          nextArrival = submitted + workload.interval;
+        auto ready = std::make_shared<std::promise<Completion>>();
+        auto completion = ready->get_future();
+        auto handle = user.request(prepared, Input::inlineBytes(
+          std::move(payload), std::move(applicationOptions)), localOptions);
+        bool registered = false;
+        BOOST_SCOPE_EXIT_ALL(&) {
+          if (!registered)
+            cancel(handle);
+        };
+        auto subscription = handle.onCompletion(
+          [ready, wakeup] (std::exception_ptr error, std::optional<Result> result) {
+            ready->set_value({Clock::now(), std::move(error), std::move(result)});
+            {
+              std::lock_guard<std::mutex> lock(wakeup->mutex);
+              ++wakeup->completions;
+            }
+            wakeup->condition.notify_one();
+          });
+        const auto requestId = handle.id();
+        running.emplace(index, Running{handle, submitted, std::move(completion),
+                                      std::move(subscription), localOptions.workStatistics});
+        registered = true;
+        peak = std::max(peak, running.size());
+        emit("NDNSF_DI_NATIVE_TRACER_USER_SUBMIT",
+             NativeJson{{"requestIndex", index + 1}, {"requestId", requestId},
+                        {"requestCount", turns.size()}, {"concurrency", workload.concurrency},
+                        {"scheduledMs", Milliseconds(due - start).count()},
+                        {"submittedMs", Milliseconds(submitted - start).count()}});
+      }
+      catch (const std::exception& error) {
+        NativeJson row = NativeJson::object();
+        describeError(row, error);
+        report(index, std::move(row));
+        ++failed;
+      }
+    }
+    if (next != turns.size() || !running.empty()) {
+      // Completion and arrival events drive scheduling. The bounded wait
+      // also lets the main thread observe a process signal.
+      auto deadline = Clock::now() + 100ms;
+      if (next != turns.size() && (workload.openLoop || running.size() < workload.concurrency))
+        deadline = std::min(deadline, nextArrival);
+      std::unique_lock<std::mutex> lock(wakeup->mutex);
+      wakeup->condition.wait_until(lock, deadline, [&] {
+        return wakeup->completions != observedCompletions;
+      });
+    }
+  }
+  emit("NDNSF_DI_NATIVE_REQUEST_WORKLOAD",
+       NativeJson{{"mode", mode}, {"planned", turns.size()}, {"succeeded", succeeded},
+                  {"failed", failed}, {"dropped", dropped}, {"peakInFlight", peak}});
+  return failed == 0 && succeeded != 0;
+}
+
 wan::WanPromptTokens
 readWanPrompt(const ptree& config)
 {
@@ -759,103 +1090,6 @@ validateWanPlacement(const ptree& text, const ptree& denoiser, const ptree& deco
   if (allDegrees[0] == tp && allDegrees[1] == tp && allDegrees[2] == tp &&
       (allProviders[0] != allProviders[1] || allProviders[0] != allProviders[2]))
     throw std::invalid_argument("Wan component placements must share the same Provider identities");
-}
-
-void
-writeWanClip(const std::filesystem::path& destination, std::uint32_t framesPerSecond,
-             const std::function<void()>& current, std::uint64_t traceMaxBytes,
-             const std::function<wan::WanGenerationResult(const wan::WanRgb24Sink&,
-                                                           const wan::WanTensorObserver&)>& generate)
-{
-  if (std::filesystem::exists(destination) || destination.filename().empty())
-    throw std::invalid_argument("Wan output directory requires a fresh destination");
-  const auto sibling = destination.parent_path() / (destination.filename().string() + "-XXXXXX");
-  auto pattern = sibling.string();
-  const auto* temporaryPath = ::mkdtemp(pattern.data());
-  if (!temporaryPath)
-    throw std::runtime_error("Wan output staging directory could not be created");
-  const std::filesystem::path temporary(temporaryPath);
-  bool committed = false;
-  BOOST_SCOPE_EXIT_ALL(&) {
-    if (!committed) {
-      std::error_code cleanup;
-      std::filesystem::remove_all(temporary, cleanup);
-    }
-  };
-  std::ofstream frames(temporary / "frames.rgb24", std::ios::binary);
-  if (!frames) throw std::runtime_error("Wan RGB24 staging file could not be opened");
-  ndn::util::Sha256 frameDigest;
-  std::uint64_t written = 0;
-  auto trace = NativeJson::array();
-  std::uint64_t traceBytes = 0;
-  wan::WanTensorObserver observe;
-  if (traceMaxBytes != 0) {
-    observe = [&](const std::string& phase, const NamedTensorView& tensor,
-                  const wan::WanChildReceipt* child,
-                  const std::optional<wan::WanSamplingReceipt>& sample) {
-      current();
-      const auto wire = encodeTensorBundleViews({tensor});
-      if (wire.size() > traceMaxBytes - traceBytes)
-        throw std::runtime_error("Wan fixture trace exceeded its byte budget");
-      const auto file = "trace-" + std::to_string(trace.size()) + ".bundle";
-      std::ofstream output(temporary / file, std::ios::binary);
-      output.write(reinterpret_cast<const char*>(wire.data()), wire.size());
-      output.close();
-      if (!output)
-        throw std::runtime_error("Wan fixture trace could not be written");
-      traceBytes += wire.size();
-      NativeJson entry{{"phase", phase}, {"file", file},
-                       {"digest", nativePlanningDigest(wire.data(), wire.size())}};
-      if (child) {
-        entry["request_id"] = child->requestId;
-        entry["plan_digest"] = child->planDigest;
-      }
-      if (sample) {
-        entry["timestep"] = sample->timestep;
-        entry["predictor_order"] = sample->predictorOrder;
-        entry["corrector_order"] = sample->correctorOrder;
-      }
-      trace.push_back(std::move(entry));
-    };
-  }
-  const auto result = generate([&](ndn::span<const std::uint8_t> chunk) {
-    frames.write(reinterpret_cast<const char*>(chunk.data()), chunk.size());
-    if (!frames) throw std::runtime_error("Wan RGB24 output could not be written");
-    frameDigest.update(chunk);
-    written += chunk.size();
-  }, observe);
-  frames.close();
-  if (!frames || written != result.rgb24Bytes)
-    throw std::runtime_error("Wan RGB24 staging file is incomplete");
-  auto children = NativeJson::array();
-  for (const auto& child : result.children) {
-    children.push_back({{"phase", child.label}, {"request_id", child.requestId},
-                        {"plan_digest", child.planDigest}, {"input_digest", child.inputDigest}});
-  }
-  {
-    std::ofstream manifest(temporary / "manifest.json");
-    NativeJson clip{
-      {"schema", "ndnsf-di-wan-rgb24-v1"}, {"format", "rgb24"}, {"file", "frames.rgb24"},
-      {"frames", result.framesHeightWidth[0]}, {"height", result.framesHeightWidth[1]},
-      {"width", result.framesHeightWidth[2]}, {"bytes", written},
-      {"first_pts", 0}, {"time_base", {1, framesPerSecond}}, {"ticks_per_frame", 1},
-      {"digest", "sha256:" + ndn::toHex(*frameDigest.computeDigest(), false)},
-      {"initial_latent_digest", result.initialLatentDigest}, {"children", std::move(children)}};
-    if (traceMaxBytes != 0) {
-      clip["fixture_trace"] = std::move(trace);
-      clip["fixture_trace_bytes"] = traceBytes;
-      clip["fixture_trace_max_bytes"] = traceMaxBytes;
-    }
-    manifest << nativeCanonicalJson(clip);
-    manifest.close();
-    if (!manifest) throw std::runtime_error("Wan clip manifest could not be written");
-  }
-  current();
-  // Directory rename is the visibility boundary for frames and manifest.
-  if (::renameat2(AT_FDCWD, temporary.c_str(), AT_FDCWD, destination.c_str(),
-                  RENAME_NOREPLACE) != 0)
-    throw std::runtime_error("Wan clip output directory could not be committed");
-  committed = true;
 }
 
 PreparedModel
@@ -951,36 +1185,81 @@ runWanRequester(const ptree& config, const std::filesystem::path& base, Runtime&
     if (std::chrono::steady_clock::now() >= options.deadline)
       throw DiError("WAN_GENERATION_TIMEOUT", "local", "wan-generation", "deadline expired");
   };
-  const auto denoiser = prepareWanComponent(user, "wan-denoiser",
-    componentConfigs.at("wan-denoiser"), target, preparationTimeout, options.deadline,
-    runtime, current);
-  const auto decoder = prepareWanComponent(user, "wan-decoder",
-    componentConfigs.at("wan-decoder"), target, preparationTimeout, options.deadline,
-    runtime, current);
-  writeWanClip(destination, framesPerSecond, current, traceMaxBytes,
-               [&](const wan::WanRgb24Sink& sink, const wan::WanTensorObserver& observe) {
-    std::optional<wan::WanGenerationResult> result;
-    std::exception_ptr failure;
+  RequestProgress progress{RequestPhase::PREPARING_INPUT, 0, options.steps, {}, {}};
+  logRequestProgress(options.generationId, progress, "wan-progress");
+  bool closing = false;
+  const auto drain = [&](std::chrono::seconds budget) {
+    closing = true;
+    runtime.close();
+    if (!runtime.drain(budget))
+      throw DiError("WAN_GENERATION_DRAIN_TIMEOUT", "local", "wan-cleanup",
+                    "runtime did not drain");
+  };
+  // Prepared models retain their native clients through the cleanup barrier.
+  std::optional<PreparedModel> denoiser;
+  std::optional<PreparedModel> decoder;
+  try {
+    denoiser.emplace(prepareWanComponent(user, "wan-denoiser",
+      componentConfigs.at("wan-denoiser"), target, preparationTimeout, options.deadline,
+      runtime, current));
+    decoder.emplace(prepareWanComponent(user, "wan-decoder",
+      componentConfigs.at("wan-decoder"), target, preparationTimeout, options.deadline,
+      runtime, current));
+    auto video = user.request(wan::VideoRequest{textEncoder, *denoiser, *decoder,
+      prompts[0], prompts[1], options, destination, framesPerSecond, traceMaxBytes != 0});
+    for (;;) {
+      if (interrupted)
+        video.cancel();
+      const auto next = video.progress();
+      if ((next.phase == RequestPhase::EXECUTING || next.phase == RequestPhase::FINALIZING) &&
+          (progress.phase != next.phase || progress.completed != next.completed)) {
+        progress = next;
+        logRequestProgress(video.id(), progress, "wan-progress");
+      }
+      try {
+        (void)video.result(Milliseconds{10});
+      }
+      catch (const DiError& error) {
+        if (error.code() == "WAIT_TIMEOUT")
+          continue;
+        progress = video.progress();
+        throw;
+      }
+      progress = video.progress();
+      drain(std::chrono::seconds(5));
+      break;
+    }
+  }
+  catch (...) {
     try {
-      result.emplace(wan::runWanGeneration(user, textEncoder, denoiser, decoder,
-                                            prompts[0], prompts[1], options, sink, current, observe));
+      throw;
+    }
+    catch (const DiError& error) {
+      progress.phase = error.code() == "WAN_GENERATION_CANCELLED"
+                         ? RequestPhase::CANCELLED : RequestPhase::FAILED;
+      progress.failureCode = error.code();
+      progress.failureBoundary = error.boundary();
     }
     catch (...) {
-      failure = std::current_exception();
+      if (progress.failureCode.empty()) {
+        progress.failureCode = "WAN_CLIP_DELIVERY_FAILED";
+        progress.failureBoundary = "wan-clip";
+      }
+      progress.phase = RequestPhase::FAILED;
     }
-    runtime.close();
-    try {
-      const auto drainBudget = failure ? std::chrono::seconds(6) : std::chrono::seconds(5);
-      if (!runtime.drain(drainBudget))
-        throw std::runtime_error("WAN_GENERATION_DRAIN_TIMEOUT");
+    logRequestProgress(options.generationId, progress, "wan-result");
+    if (!closing) {
+      try {
+        drain(std::chrono::seconds(6));
+      }
+      catch (const std::exception& error) {
+        std::cerr << "Wan request cleanup: " << error.what() << '\n';
+      }
     }
-    catch (const std::exception& error) {
-      if (!failure) throw;
-      std::cerr << "Wan request cleanup: " << error.what() << '\n';
-    }
-    if (failure) std::rethrow_exception(failure);
-    return std::move(*result);
-  });
+    throw;
+  }
+  progress.phase = RequestPhase::SUCCEEDED;
+  logRequestProgress(options.generationId, progress, "wan-result");
   return 0;
 }
 
@@ -1196,6 +1475,10 @@ run(int argc, char** argv, bool& drainFailed)
     config.get<std::string>("catalog.splitter.kind", ""));
   const auto modelInputMode = modelInput
     ? modelInput->get<std::string>("mode", "") : std::string("source");
+  const bool repositoryGguf = ((modelInputMode == "publish-stored" && prepareOnly) ||
+                               (modelInputMode == "stored" && !prepareOnly)) &&
+    config.get<std::string>("catalog.splitter.kind", "") == GGUF_FOLDER_SPLITTER &&
+    config.get<std::string>("catalog.model.adapter.name", "") == GGUF_CHAT_ADAPTER;
   // A local-cache preparation run keeps source-mode model inspection but writes
   // canonical materials through cache_compatibility instead of a model Repo.
   const bool cachePrepare = prepareOnly &&
@@ -1204,14 +1487,14 @@ run(int argc, char** argv, bool& drainFailed)
   if (modelInputMode != "source" && modelInputMode != "publish-stored" &&
       modelInputMode != "stored")
     throw std::invalid_argument("model_input.mode is unsupported");
-  if (localGguf && (modelInputMode != "source" || wanConfig ||
+  if (localGguf && ((!repositoryGguf && (modelInputMode != "source" ||
+                    config.get_child_optional("model_input.repo_target") ||
+                    config.get_child_optional("model_input.preparation_state_file") ||
+                    config.get_child_optional("model_input.private_handle_file"))) || wanConfig ||
                     config.get_child_optional("repository") ||
                     config.get_child_optional("model_repository") ||
                     config.get_child_optional("encrypted_repository") ||
-                    config.get_child_optional("cache_compatibility") ||
-                    config.get_child_optional("model_input.repo_target") ||
-                    config.get_child_optional("model_input.preparation_state_file") ||
-                    config.get_child_optional("model_input.private_handle_file")))
+                    config.get_child_optional("cache_compatibility")))
     throw std::invalid_argument("local GGUF catalog cannot use model Repo configuration");
   std::optional<std::chrono::milliseconds> publicationTimeout;
   if (const auto value = config.get_optional<std::uint64_t>("limits.publication_ms")) {
@@ -1321,13 +1604,23 @@ run(int argc, char** argv, bool& drainFailed)
   // option: a prepare-only invocation carries no turns and ignores it.
   const bool independentRequests = !prepareOnly && !wanConfig &&
     request.get<bool>("independent_requests", false);
+  const auto workload = prepareOnly ? std::optional<RequestWorkload>{} : readWorkload(request);
+  if (workload &&
+      (independentRequests || wanConfig || !config.get_child_optional("turns") ||
+       config.get_child_optional("conversation") || config.get_child_optional("kv_handoff") ||
+       config.get_child_optional("stream_oracle") ||
+       request.get<std::string>("input_transport", "INLINE") != "INLINE" ||
+       request.get<std::string>("generation_mode", "TOKEN_DIAGNOSTIC") == "TOKEN_STREAMING" ||
+       request.get<std::string>("output_mode", "FULL") != "FULL" ||
+       !request.get<std::string>("application_request_id", {}).empty()))
+    throw std::invalid_argument("request.workload requires independent inline full-result turns");
   const auto turns = prepareOnly || wanConfig ? std::vector<TurnSpec>{} : readTurnSpecs(
     config, base,
     legacyArgs ? std::optional<std::filesystem::path>(
       std::filesystem::absolute(argv[4]).lexically_normal()) : std::nullopt,
     legacyArgs ? std::optional<std::filesystem::path>(
       std::filesystem::absolute(argv[6]).lexically_normal()) : std::nullopt,
-    independentRequests);
+    independentRequests, workload.has_value());
   const bool groupedTurns = !turns.empty() && turns.front().conversationId.has_value();
   if (independentRequests) {
     if (config.get_child_optional("conversation"))
@@ -1340,7 +1633,7 @@ run(int argc, char** argv, bool& drainFailed)
       throw std::invalid_argument(
         "request.independent_requests requires exactly two turns");
   }
-  else if (turns.size() > 1 && !config.get_child_optional("conversation")) {
+  else if (!workload && turns.size() > 1 && !config.get_child_optional("conversation")) {
     throw std::invalid_argument("NATIVE_TURNS_REQUIRES_CONVERSATION");
   }
   if (groupedTurns) {
@@ -1665,6 +1958,15 @@ run(int argc, char** argv, bool& drainFailed)
     request.get<std::uint64_t>("ack_timeout_ms", options.ackTimeout.count()));
   options.applicationRequestId = request.get<std::string>("application_request_id", {});
   options.providerNames = providerNames(request);
+  if (const auto preferences = request.get_child_optional("preferred_providers_by_role")) {
+    if (!preferences->data().empty() || config.get_child_optional("fixed_placement"))
+      throw std::invalid_argument("request.preferred_providers_by_role requires dynamic placement");
+    for (const auto& item : *preferences) {
+      if (item.first.empty() || !item.second.empty() ||
+          !options.preferredProvidersByRole.emplace(item.first, item.second.data()).second)
+        throw std::invalid_argument("request.preferred_providers_by_role must be a role-to-name map");
+    }
+  }
   if (requestPlacementStrategy) {
     options.placement = std::move(requestPlacementStrategy);
   }
@@ -1730,6 +2032,13 @@ run(int argc, char** argv, bool& drainFailed)
   std::signal(SIGTERM, onSignal);
   if (diagnosticOutputEnabled())
     std::cout << "NATIVE_REQUEST_ROUTE=Runtime.open->User.prepare->User.request\n";
+  if (workload) {
+    const bool succeeded = runRequestWorkload(*workload, turns, config, user, prepared, options,
+                                               statisticsOutput);
+    if (!runtimeGuard.close(std::chrono::seconds(5)))
+      throw std::runtime_error("NATIVE_RUNTIME_DRAIN_INCOMPLETE");
+    return succeeded ? 0 : 1;
+  }
 
   std::optional<Conversation> conversation;
   std::optional<std::string> activeConversationId;
@@ -1957,6 +2266,8 @@ run(int argc, char** argv, bool& drainFailed)
 
     const auto cancelAndDrain = [&] {
       handle.cancel();
+      if (diagnosticOutputEnabled())
+        logRequestProgress(handle, "cancel");
       if (!runtimeGuard.close(std::chrono::seconds(6)))
         throw std::runtime_error("NATIVE_REQUEST_CANCEL_DRAIN_TIMEOUT");
       std::cout << "NATIVE_REQUEST_CANCEL_DRAINED request=" << handle.id() << std::endl;
@@ -2054,6 +2365,7 @@ run(int argc, char** argv, bool& drainFailed)
           lastTokenEmittedSteadyNs = emitted;
         }
         if (firstEvent && diagnosticOutputEnabled()) {
+          logRequestProgress(handle, "first-token");
           std::cout << "NATIVE_STREAM_FIRST_EVENT index=" << turnIndex
                     << " request=" << handle.id() << std::endl;
           std::cout << "NATIVE_STREAM_FIRST_EVENT_STATUS="
@@ -2094,47 +2406,12 @@ run(int argc, char** argv, bool& drainFailed)
         }
       }
     }
+    if (diagnosticOutputEnabled())
+      logRequestProgress(handle, "result");
     if (streaming && !terminalSeen)
       throw std::runtime_error("NATIVE_STREAM_ORACLE_FAILED: terminal event missing");
     validateStreamOracle(config, result, observedEvents);
-    if (const auto oracle = config.get_child_optional("oracle")) {
-      const auto tensor = oracle->get<std::string>("tensor", {});
-      const auto expected = floatArray(*oracle, "float32");
-      const auto tolerance = oracle->get<double>("tolerance", 1e-5);
-      const auto rowWidth = oracle->get<std::uint64_t>("row_width", 0);
-      const bool detections = oracle->get<bool>("detections", false);
-      const auto shape = oracle->get_child_optional("shape");
-      const auto absolute = oracle->get_optional<double>("atol");
-      const auto relative = oracle->get_optional<double>("rtol");
-      bool matched = false;
-      if (shape || oracle->count("atol") || oracle->count("rtol")) {
-        if (!shape || !absolute || !relative || detections || rowWidth != 0 ||
-            oracle->count("tolerance"))
-          throw std::runtime_error(
-            "NATIVE_NUMERICAL_ORACLE_FAILED: shape, atol and rtol require elementwise comparison");
-        matched = result.matchesFloat32Tensor(tensor, expected,
-          integerArray(*oracle, "shape", "NATIVE_NUMERICAL_ORACLE_FAILED"), *absolute, *relative);
-      }
-      else if (detections) {
-        matched = result.matchesFloat32Detections(
-          tensor, expected, rowWidth == 0 ? 6 : rowWidth,
-          oracle->get<double>("coordinate_tolerance", 1e-2),
-          oracle->get<double>("score_tolerance", tolerance),
-          oracle->get<double>("iou_floor", 0.999));
-      }
-      else if (rowWidth == 0) {
-        matched = result.matchesFloat32Tensor(tensor, expected, tolerance);
-      }
-      else {
-        matched = result.matchesFloat32TensorRows(tensor, expected, tolerance, rowWidth);
-      }
-      if (tensor.empty() || expected.empty() || !std::isfinite(tolerance) || tolerance < 0.0 ||
-          !matched)
-        throw std::runtime_error("NATIVE_NUMERICAL_ORACLE_FAILED: tensor value mismatch");
-      if (diagnosticOutputEnabled())
-        std::cout << "NATIVE_NUMERICAL_ORACLE_PASS tensor=" << tensor
-                  << " values=" << expected.size() << '\n';
-    }
+    validateNumericalOracle(config, result);
     if (conversation) {
       if (const auto conversationConfig = config.get_child_optional("conversation")) {
         std::optional<std::filesystem::path> path;

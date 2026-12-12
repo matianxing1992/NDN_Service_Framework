@@ -1,10 +1,15 @@
 #ifndef NDNSF_DI_NATIVE_TOKENIZER_HPP
 #define NDNSF_DI_NATIVE_TOKENIZER_HPP
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
+
+namespace ndnsf::di {
+inline constexpr std::size_t NATIVE_TOKENIZER_MAX_BYTES = 32U << 20;
+} // namespace ndnsf::di
 
 namespace ndnsf::di::qwen {
 
@@ -21,6 +26,7 @@ class NativeTokenizer
 public:
   NativeTokenizer(const std::string& tokenizerPath,
                   const std::string& expectedDigest);
+  NativeTokenizer(const std::vector<std::uint8_t>& bytes, const std::string& expectedDigest);
   ~NativeTokenizer();
 
   NativeTokenizer(const NativeTokenizer&) = delete;

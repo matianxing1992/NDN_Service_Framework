@@ -26,6 +26,7 @@ class HostState;
 class NativeLocalWithdrawalState;
 class NativeWithdrawalCommitGate;
 class NativeWithdrawalWireBudget;
+class LlamaChatResponseCache;
 
 enum class NativeWithdrawalFailurePolicyV1 { Abort, ForceUnsaved };
 enum class NativeWithdrawalStatusV1 {
@@ -79,9 +80,14 @@ private:
 };
 
 // Native service definition consumed by NativeInferenceProvider::serve.
-// serviceName/allowedRoles come from a verified native plan; ackHandler
-// preserves the caller's existing offer/provisioning/readiness ACK decision
-// (empty means the host accepts by default).
+// A fixed service restricts the plan's allowed roles. An empty role list
+// registers a service that provisions roles after an authenticated Selection.
+class ProviderResourceProbe;
+struct NativeDeviceResourceObservationV3;
+
+using NativeLeaseDeviceSampler = std::function<
+  std::vector<NativeDeviceResourceObservationV3>(std::uint64_t)>;
+
 struct NativeServiceDefinition
 {
   using AsyncTargetedRequestHandlerFactory =
@@ -91,6 +97,11 @@ struct NativeServiceDefinition
 
   std::string serviceName;
   std::vector<std::string> allowedRoles;
+  // Host-wide operator ceilings for live leases. Zero leaves the dimension undeclared.
+  NativeLeaseResourceCharge executionLeaseLimits;
+  // The same local probe supplies signed offers and dynamic lease admission.
+  std::shared_ptr<ProviderResourceProbe> executionResourceProbe;
+  std::shared_ptr<const NativeLeaseDeviceSampler> executionDeviceSampler;
   // Optional per-service ACK strategy. Empty means the host accepts the
   // collaboration ACK by default; the Core admission/permission gates stay
   // authoritative either way. With a handoffOwnerContextResolver, a canonical
@@ -109,6 +120,7 @@ struct NativeServiceDefinition
   // save-batch operations. Do not install a second targeted registration for
   // the same inference service.
   AsyncTargetedRequestHandlerFactory asyncTargetedRequestHandlerFactory;
+  std::shared_ptr<const LlamaChatResponseCache> llamaChatCache;
   // The factory may use this resolver for authenticated handoff events. It is
   // invoked per event with Core's requester/service identities and the
   // immutable operation ID; it must verify the Owner certificate against the
@@ -130,6 +142,7 @@ struct NativeServiceDefinition
   // caller may capture runtime capacity/evidence snapshots for readiness or
   // telemetry; it must not mutate the runtime or replace its handler.
   std::function<void(const NativeProviderCollaborationRuntime&)> runtimeObserver;
+  std::shared_ptr<const detail::ConflictLeasePolicy> conflictLeasePolicy;
 };
 
 /** Build the bounded async handler for the independent network probe service.
@@ -168,6 +181,8 @@ public:
   bool valid() const noexcept;
   std::uint64_t generation() const noexcept;
   const std::string& serviceName() const noexcept;
+  /** Read the host-wide lease table for this registration's Provider boot. */
+  std::optional<ndn_service_framework::ExecutionLeaseCounters> executionLeaseCounters() const;
 
 private:
   struct State;

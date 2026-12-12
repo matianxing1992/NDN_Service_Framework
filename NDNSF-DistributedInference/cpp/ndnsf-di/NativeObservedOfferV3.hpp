@@ -1,10 +1,28 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace ndnsf::di {
+
+/** Signed capability to prepare compatible roles from an admitted Selection. */
+inline constexpr const char* NATIVE_SELECTION_ROLE_PREPARATION_V1 =
+  "selection-role-preparation-v1";
+
+inline bool
+nativeProviderAcceptsRole(const std::vector<std::string>& acceptedRoles,
+                          const std::vector<std::string>& capabilities,
+                          const std::string& role)
+{
+  if (role.empty())
+    return false;
+  if (!acceptedRoles.empty())
+    return std::find(acceptedRoles.begin(), acceptedRoles.end(), role) != acceptedRoles.end();
+  return std::find(capabilities.begin(), capabilities.end(),
+                   NATIVE_SELECTION_ROLE_PREPARATION_V1) != capabilities.end();
+}
 
 /** Signed Provider capability for exact resident GGUF device-memory credit. */
 inline constexpr const char* NATIVE_GGUF_RESIDENT_DEVICE_MEMORY_V1 =

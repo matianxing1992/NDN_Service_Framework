@@ -1,12 +1,17 @@
 #ifndef NDNSF_DISTRIBUTED_INFERENCE_NATIVE_STANDALONE_TOKENIZER_HPP
 #define NDNSF_DISTRIBUTED_INFERENCE_NATIVE_STANDALONE_TOKENIZER_HPP
 
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeTokenizer.hpp"
+#include "ndn-service-framework/ServiceProvider.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace ndnsf::di {
+
+struct NativeSelectionProjectionV3;
 
 struct NativeStandaloneTokenizerOptions
 {
@@ -33,6 +38,12 @@ NativeGenerationTextDecoders
 makeNativeStandaloneTokenizerDecoders(
   NativeStandaloneTokenizerOptions options,
   std::string expectedDigest);
+
+/** Decode a tokenizer admitted by the current stored model assignment. */
+NativeGenerationTextDecoders
+makeNativeStoredTokenizerDecoders(
+  ndn_service_framework::ServiceProvider::CollaborationContext& context,
+  const NativeSelectionProjectionV3& projection);
 
 } // namespace ndnsf::di
 

@@ -69,6 +69,8 @@ private:
   bool appendToPack(const std::string& digest, ndn::span<const std::uint8_t> bytes) const;
   void flushIndex() const;
   std::optional<std::vector<std::uint8_t>>
+  readPacked(const std::string& digest, const Location& location) const;
+  std::optional<std::vector<std::uint8_t>>
   readLegacy(const std::string& digest, std::uint64_t expectedBytes) const;
 
   std::filesystem::path m_root;

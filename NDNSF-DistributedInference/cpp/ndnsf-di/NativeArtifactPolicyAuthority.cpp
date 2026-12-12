@@ -93,9 +93,11 @@ NativeArtifactGrantIssuer::NativeArtifactGrantIssuer(NativeGrantIssuerConfig con
   for (const auto& source : m_config.publicationSources) {
     const auto& value = source.second;
     if (!m_config.allowedModelManifests.count(source.first) || value.modelName.empty() ||
+        value.modelName.size() > 1024 ||
         !digest(value.modelContentDigest) || !digest(value.canonicalSourceDigest) ||
         !digest(value.artifactProfileDigest) ||
-        (!value.initializerObjectDigest.empty() && !digest(value.initializerObjectDigest)))
+        (!value.initializerObjectDigest.empty() && !digest(value.initializerObjectDigest)) ||
+        (!value.tokenizerDigest.empty() && !digest(value.tokenizerDigest)))
       throw reject("publication source policy is incomplete");
   }
   detail::signNativeGrantBytes(*m_config.authorityPrivateKey, "issuer-key-preflight");
@@ -143,6 +145,8 @@ NativeKeyGrant NativeArtifactGrantIssuer::issue(const NativeSignedGrantRequest& 
     const auto source = m_config.publicationSources.find(keyManifest);
     if (source == m_config.publicationSources.end()) throw reject("published source is not authorized");
     const auto& policy = source->second;
+    if (metadata.value("tokenizerDigest", std::string{}) != policy.tokenizerDigest)
+      throw reject("published tokenizer differs from authorized source");
     if (root.at("schema") != "ndnsf-di-canonical-model-manifest-v1" || root.at("state") != "ACTIVE" ||
         root.at("modelName") != policy.modelName || root.at("modelIdentityDigest") != policy.modelContentDigest ||
         root.at("artifactProfileDigest") != policy.artifactProfileDigest ||
@@ -168,7 +172,9 @@ NativeKeyGrant NativeArtifactGrantIssuer::issue(const NativeSignedGrantRequest& 
   auto secret = m_config.contentKey(keyManifest, request.protectionEpoch);
   struct Cleanse { std::vector<std::uint8_t>& v; ~Cleanse() { OPENSSL_cleanse(v.data(), v.size()); } } guard{secret};
   if (secret.empty() || secret.size() > 256) throw reject("content key is empty or oversized");
+  const auto source = m_config.publicationSources.find(keyManifest);
   return detail::issueNativeGrantWire(request, m_config.authorityIdentity, m_config.keyId,
-    *m_config.authorityPrivateKey, *recipient->second, secret, nowMs, expiresAtMs);
+    *m_config.authorityPrivateKey, *recipient->second, secret, nowMs, expiresAtMs,
+    source == m_config.publicationSources.end() ? std::string{} : source->second.modelName);
 }
 } // namespace ndnsf::di

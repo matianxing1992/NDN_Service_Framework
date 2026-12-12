@@ -426,7 +426,7 @@ def run_minindn_sessions(args, output, work, environments, receipt, *,
                          rounds=(), extra_route_prefixes=(), wait_marker=None,
                          cancel=None, cancel_after_rounds=0, verify=None,
                          actor_cleanup_seconds=15, nfd_cleanup_seconds=5,
-                         nfd_face_protocol="tcp"):
+                         nfd_face_protocol="tcp", nfd_face_permanent=False):
     """Start NFD and the declared actors, run requester rounds, then drain cleanly.
 
     The optional cancel callback runs before the first round by default; a
@@ -499,7 +499,8 @@ def run_minindn_sessions(args, output, work, environments, receipt, *,
                         continue
                     link = interface.link
                     peer = link.intf2 if link.intf1 is interface else link.intf1
-                    face = Nfdc.createFace(node, peer.ip, protocol=nfd_face_protocol)
+                    face = Nfdc.createFace(node, peer.ip, protocol=nfd_face_protocol,
+                                           isPermanent=nfd_face_permanent)
                     if str(face) == "-1":
                         raise RuntimeError(f"could not connect {node.name} to {peer.node.name}")
                     faces[peer.node.name] = str(face)
@@ -527,7 +528,7 @@ def run_minindn_sessions(args, output, work, environments, receipt, *,
                 label = item["label"]
                 receipt["boundary"] = label
                 started = time.monotonic()
-                process, path = start("user", label, item["command"])
+                process, path = start(item.get("requester", "user"), label, item["command"])
                 code = process.wait(timeout=item.get("timeout", 40))
                 row = {"round": label, "exit": code,
                        "wallSeconds": time.monotonic() - started}

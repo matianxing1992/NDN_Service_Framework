@@ -381,7 +381,16 @@ std::set<std::string>
 nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,
                                     const std::vector<std::uint64_t>& nodeIndices)
 {
-  require(index.providerAssemblyMetadataNames.size() == 3 && !index.templatePayloadIds.empty());
+  const bool gguf = !index.ggufFolderIndexName.empty();
+  require((gguf ? index.storedPublication && !index.deferredStoredBundles &&
+                  index.tokenizerName.empty() && nodeIndices.empty() &&
+                  index.providerAssemblyMetadataNames.size() == 1 &&
+                  index.providerAssemblyMetadataNames.count(index.ggufFolderIndexName) == 1
+                : index.providerAssemblyMetadataNames.size() ==
+                    3U + static_cast<unsigned>(!index.tokenizerName.empty())) &&
+          (index.tokenizerName.empty() ||
+           index.providerAssemblyMetadataNames.count(index.tokenizerName) == 1) &&
+          !index.templatePayloadIds.empty());
   std::set<std::string> classifiedNames = index.providerAssemblyMetadataNames;
   for (const auto& item : index.payloadIdsByDataName) {
     require(isCanonicalName(item.first) && !item.second.empty() &&
@@ -446,6 +455,35 @@ nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,
 }
 
 std::shared_ptr<const NativeModelObjectKeyIndexV1>
+nativeBuildStoredGgufObjectKeyIndex(const NativeStoredModelCatalog& objects)
+{
+  auto index = std::make_shared<NativeModelObjectKeyIndexV1>();
+  index->storedPublication = objects.publication();
+  require(objects.manifestId() == "business-root" && objects.objects().size() <= 4096 &&
+          objects.objects().count(objects.catalogId()) == 1 &&
+          objects.objects().count("prepared-metadata") == 1);
+  for (const auto& [id, object] : objects.objects()) {
+    const auto name = object.object.name.toUri(ndn::name::UriFormat::CANONICAL);
+    require(index->storedObjectsByName.emplace(name, object).second);
+    if (id == objects.manifestId()) {
+      index->ggufFolderIndexName = name;
+      index->providerAssemblyMetadataNames.insert(name);
+    }
+    else if (id == objects.catalogId() || id == "prepared-metadata") {
+      index->nonProviderObjectNames.insert(name);
+    }
+    else {
+      require(id.compare(0, 16, "material-bundle-") == 0);
+      index->templatePayloadIds.insert(id);
+      index->payloadIdsByDataName[name].insert(id);
+    }
+  }
+  require(!index->ggufFolderIndexName.empty());
+  (void)nativeSelectModelObjectKeyDataNames(*index, {});
+  return index;
+}
+
+std::shared_ptr<const NativeModelObjectKeyIndexV1>
 nativeBuildStoredModelObjectKeyIndex(const NativeStoredModelReference& publication,
   const NativeStoredModelCatalog& objects,
   const NativePreparedCanonicalPublication& preparedPublication, bool deferredStoredBundles)
@@ -478,6 +516,10 @@ nativeBuildStoredModelObjectKeyIndex(const NativeStoredModelReference& publicati
   addMetadata(preparedPublication.rootDataName, index->providerAssemblyMetadataNames);
   addMetadata(preparedPublication.materialManifestDataName,
               index->providerAssemblyMetadataNames);
+  const auto root = nativeParseJson(preparedPublication.canonicalManifestJson);
+  index->tokenizerName = root.at("metadata").value("tokenizerDataName", std::string{});
+  if (!index->tokenizerName.empty())
+    addMetadata(index->tokenizerName, index->providerAssemblyMetadataNames);
   addMetadata(preparedPublication.materialReceiptDataName,
               index->providerAssemblyMetadataNames);
   addMetadata(preparedPublication.preparedMetadataDataName, index->nonProviderObjectNames);

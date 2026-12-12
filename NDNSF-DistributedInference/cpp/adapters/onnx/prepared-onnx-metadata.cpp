@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-model.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-tensor-layout-json.hpp"
 
 #include <algorithm>
 #include <initializer_list>
@@ -331,12 +332,18 @@ std::string
 encodeNativePreparedOnnxMetadata(const NativeInspectedModel& model,
                                 const NativeOnnxGraphInspection& graph,
                                 const AutomaticOnnxModel* automaticModel,
-                                const NativeAssemblyControl& control)
+                                const NativeAssemblyControl& control,
+                                const std::vector<NativeOnnxNodeLayout>& tensorLayouts)
 {
   active(control);
   if (!automaticModel && model.descriptor.adapter.name == "automatic-onnx")
     rejectMetadata("PREPARED_METADATA_DOWNGRADE");
   auto value = preparedMetadataValue(model, graph);
+  if (!tensorLayouts.empty()) {
+    if (automaticModel || tensorLayouts.size() != graph.graph.nodes.size())
+      rejectMetadata("PREPARED_METADATA_TENSOR_LAYOUT_COVER");
+    value["sourceGraph"]["tensorLayouts"] = encodeNativeOnnxTensorLayouts(tensorLayouts, true);
+  }
   if (automaticModel) {
     if (automaticModel->descriptor.canonicalJson() != model.descriptor.canonicalJson() ||
         automaticModel->opened.modelDigest != model.canonicalSourceDigest ||
@@ -370,6 +377,12 @@ decodeNativePreparedOnnxMetadata(const NativeJson& metadata, const NativeAssembl
   if (automaticVersion(metadata, control))
     result.automaticContract = decodeAutomatic(metadata, control);
   result.graph = sourceGraphFromPreparedMetadata(metadata, control);
+  const auto& graph = metadata.at("sourceGraph");
+  if (graph.contains("tensorLayouts")) {
+    result.tensorLayouts = decodeNativeOnnxTensorLayouts(graph.at("tensorLayouts"), true);
+    if (result.tensorLayouts.empty() || result.tensorLayouts.size() != result.graph.graph.nodes.size())
+      rejectMetadata("PREPARED_METADATA_TENSOR_LAYOUT_COVER");
+  }
   active(control);
   return result;
 }

@@ -1907,8 +1907,10 @@ BOOST_AUTO_TEST_CASE(Spec189MaterialConsumerFetchesOneSelectedBundle)
   }
   BOOST_REQUIRE_EQUAL(bundles.size(), 1U);
   for (auto& item : bundles) {
-    if (item.second.size() <= NativeCanonicalMaterialPublicationMaxBytes - 4)
-      item.second.insert(item.second.end(), {0xde, 0xad, 0xbe, 0xef});
+    // Keep the selected model small while exercising a publication larger
+    // than one initializer read window.
+    item.second.resize(std::max<std::size_t>(item.second.size() + 4,
+      NativeCanonicalMaterialBundleMaxBytes + 1), 0xde);
     BOOST_REQUIRE_GT(item.second.size(), NativeCanonicalMaterialBundleMaxBytes);
     BOOST_REQUIRE_LE(item.second.size(), NativeCanonicalMaterialPublicationMaxBytes);
   }
@@ -1962,7 +1964,7 @@ BOOST_AUTO_TEST_CASE(Spec189MaterialConsumerFetchesOneSelectedBundle)
                                    identity.graphDigest, identity.initializerDigest);
   projection.canonicalArtifactName = rootName.toUri();
   projection.assembly.nodeIndices = certifiedRoleNodes;
-  projection.assembly.maxSourceBytes = 8U << 20;
+  projection.assembly.maxSourceBytes = bundles.begin()->second.size();
   projection.assembly.canonicalInitializerDigest = identity.initializerDigest;
   std::uint64_t selectedPayloadBytes = 0;
   for (const auto& payload : materialSource.materialManifest->payloads)
@@ -2025,7 +2027,7 @@ BOOST_AUTO_TEST_CASE(Spec189MaterialConsumerFetchesOneSelectedBundle)
   const auto materialPeak = retainedMaterialBytes + externalBytes + 2U * finalModelUpper;
   const auto parseReservation = 8U * manifestBytes.size() + 16U * receiptBytes.size();
   const auto fetchBudget = std::max<std::uint64_t>(
-    manifestBytes.size() + receiptBytes.size(), parseReservation) + selectedPayloadBytes;
+    manifestBytes.size() + receiptBytes.size(), parseReservation) + bundles.begin()->second.size();
   const auto requiredBudget = std::max<std::uint64_t>(fetchBudget, materialPeak);
   projection.assembly.maxAssembledBytes = requiredBudget + 1024U;
   projection.assembly.recipeDigest = recipeDigestFor(projection.assembly);

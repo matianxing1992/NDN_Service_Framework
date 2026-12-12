@@ -1,31 +1,22 @@
-"""Application-facing API for NDNSF-DistributedInference.
-
-This module is the API surface intended for AI application developers. It hides
-NDNSF-specific user/provider/controller classes while keeping deployment,
-artifact provisioning, and collaboration generic enough for non-YOLO models.
-"""
+"""Signed deployment materials and historical Provider configuration."""
 
 from __future__ import annotations
 
 import os
 
 import json
-from dataclasses import dataclass, field, replace
-from concurrent.futures import Future
+from dataclasses import dataclass, field
 import hashlib
 import io
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ndnsf import (
-    CollaborationRole,
     LargeDataReference,
     encode_large_data_reference_payload,
 )
 
-from ..client import DistributedInferenceClient, InferenceResult
-from ..client import DeploymentSession
-from .controller import APPController
+from ..client import ArtifactPublisher
 from ..plan import (
     ArtifactSpec,
     DistributedInferencePlan,
@@ -253,11 +244,11 @@ class InferencePlanBuilder:
         return f"{model_prefix}/{normalized_role}"
 
 
-class APPClient:
-    """Simple client facade for AI application code."""
+class DeploymentMaterials:
+    """Describe codecs, material placement and publication for a deployment."""
 
     def __init__(self, deployment: DistributedInferenceDeployment,
-                 client: DistributedInferenceClient, *, optimization_suite=None):
+                 client: ArtifactPublisher, *, optimization_suite=None):
         from .engine import DistributedInferenceEngine
         from ..planner.defaults import DefaultOptimizationSuite
         self.deployment = deployment
@@ -276,10 +267,9 @@ class APPClient:
         generated_policy_dir: str | Path = "/tmp/ndnsf-di-policy",
         group: str = "",
         permission_wait_ms: int = 2500,
-        async_workers: int = 4,
         adaptive_admission: bool = False,
         optimization_suite=None,
-    ) -> "APPClient":
+    ) -> "DeploymentMaterials":
         trace_init = os.environ.get("NDNSF_DI_INIT_TRACE") == "1"
         if trace_init:
             print("NDNSF_DI_INIT_TRACE stage=load_or_generate_deployment_start",
@@ -288,13 +278,12 @@ class APPClient:
         if trace_init:
             print("NDNSF_DI_INIT_TRACE stage=load_or_generate_deployment_done",
                   flush=True)
-        client = DistributedInferenceClient.connect(
+        client = ArtifactPublisher.connect(
             group=group or deployment.group,
             controller=deployment.controller,
             user=deployment.user,
             trust_schema=deployment.trust_schema,
             permission_wait_ms=permission_wait_ms,
-            async_workers=async_workers,
             adaptive_admission=adaptive_admission,
         )
         if trace_init:
@@ -305,114 +294,6 @@ class APPClient:
             optimization_suite=optimization_suite,
         )
 
-    def infer(self, plan: DistributedInferencePlan, payload: bytes, *,
-              ack_timeout_ms: int = 500,
-              timeout_ms: int = 30000,
-              freshness_ms: int = 60000) -> InferenceResult:
-        plan = self._with_service_dependencies(plan)
-        return self._client.infer(
-            plan,
-            payload,
-            ack_timeout_ms=ack_timeout_ms,
-            timeout_ms=timeout_ms,
-            freshness_ms=freshness_ms,
-        )
-
-    def deploy_plan(self, plan: DistributedInferencePlan, *,
-                    freshness_ms: int = 60000) -> DeploymentSession:
-        """Install/cache static plan metadata and return a reusable session."""
-
-        return self._client.deploy_plan(
-            self._with_service_dependencies(plan),
-            freshness_ms=freshness_ms,
-        )
-
-    def invoke_plan(self, session: DeploymentSession, payload: bytes, *,
-                    ack_timeout_ms: int = 500,
-                    timeout_ms: int = 30000) -> InferenceResult:
-        """Invoke one inference against a previously deployed plan session."""
-
-        return self._client.invoke_plan(
-            session,
-            payload,
-            ack_timeout_ms=ack_timeout_ms,
-            timeout_ms=timeout_ms,
-        )
-
-    def preflight_plan(self, session: DeploymentSession, payload: bytes, *,
-                       ack_timeout_ms: int = 500,
-                       timeout_ms: int = 30000) -> InferenceResult:
-        """Warm one deployed plan session without marking it as measured inference."""
-
-        return self._client.preflight_plan(
-            session,
-            payload,
-            ack_timeout_ms=ack_timeout_ms,
-            timeout_ms=timeout_ms,
-        )
-
-    def invoke_plan_async(self, session: DeploymentSession, payload: bytes, *,
-                          ack_timeout_ms: int = 500,
-                          timeout_ms: int = 30000,
-                          on_result: Callable[[InferenceResult], None] | None = None,
-                          on_error: Callable[[BaseException], None] | None = None) -> Future:
-        """Submit one inference against a previously deployed plan session."""
-
-        return self._client.invoke_plan_async(
-            session,
-            payload,
-            ack_timeout_ms=ack_timeout_ms,
-            timeout_ms=timeout_ms,
-            on_result=on_result,
-            on_error=on_error,
-        )
-
-    def distributed_inference(self, service: str, value: Any, *,
-                              ack_timeout_ms: int = 500,
-                              timeout_ms: int = 30000,
-                              freshness_ms: int = 60000,
-                              dynamic_provisioning: bool | None = None,
-                              runtime: RuntimeSpec | None = None,
-                              artifact_references: dict | str | Path | None = None,
-                              local_artifacts: Mapping[str, ArtifactSpec] | None = None,
-                              role_app_requirements: Mapping[str, bytes] | None = None) -> InferenceResult:
-        """Run one distributed inference request for a deployed service.
-
-        The normal application-facing path is service-level: the caller names
-        the service and passes an application object, tensor bundle, or already
-        encoded bytes. The service policy fixes the roles, dependency graph,
-        input codec, and default artifacts. If artifacts are present, the
-        client publishes an execution plan so homogeneous providers can be
-        assigned roles and fetch the needed shard at request time. If no
-        artifacts are present, this falls back to the pre-deployed model path.
-        """
-
-        service_policy = self.deployment.service_policy(service)
-        payload = self.encode_input(service, value)
-        if dynamic_provisioning is None:
-            dynamic_provisioning = bool(service_policy.artifacts or artifact_references)
-        if dynamic_provisioning:
-            return self.infer(
-                self.service_plan(
-                    service,
-                    runtime=runtime,
-                    artifact_references=artifact_references,
-                    local_artifacts=local_artifacts,
-                ),
-                payload,
-                ack_timeout_ms=ack_timeout_ms,
-                timeout_ms=timeout_ms,
-                freshness_ms=freshness_ms,
-            )
-        return self._infer_predeployed_service(
-            service,
-            payload,
-            ack_timeout_ms=ack_timeout_ms,
-            timeout_ms=timeout_ms,
-            freshness_ms=freshness_ms,
-            role_app_requirements=role_app_requirements,
-        )
-
     def service_plan(
         self,
         service: str,
@@ -421,14 +302,6 @@ class APPClient:
         artifact_references: dict | str | Path | None = None,
         local_artifacts: Mapping[str, ArtifactSpec] | None = None,
     ) -> DistributedInferencePlan:
-        """Build a dynamic provisioning plan from a service policy.
-
-        This is the service-level equivalent of manually constructing a
-        ``DistributedInferencePlan``. It is useful when callers want to inspect
-        or reuse the plan, but most applications can call
-        ``distributed_inference`` directly.
-        """
-
         service_policy = self.deployment.service_policy(service)
         if not service_policy.artifacts:
             raise ValueError(
@@ -540,61 +413,6 @@ class APPClient:
         self.deployment.service_policy(service)
         self._service_runtimes[service] = runtime
 
-    def _infer_predeployed_service(
-        self,
-        service: str,
-        payload: bytes,
-        *,
-        ack_timeout_ms: int = 500,
-        timeout_ms: int = 30000,
-        freshness_ms: int = 60000,
-        role_app_requirements: Mapping[str, bytes] | None = None,
-    ) -> InferenceResult:
-        service_policy = self.deployment.service_policy(service)
-        role_names = list(service_policy.roles)
-        dependencies = list(service_policy.dependencies)
-        if len(role_names) == 1 and not dependencies:
-            return self._client.infer_simple_service(
-                service,
-                payload,
-                ack_timeout_ms=ack_timeout_ms,
-                timeout_ms=timeout_ms,
-            )
-        from ..plan import NDNSF_DI_READINESS_SCOPE
-
-        key_scopes: dict[str, set[str]] = {
-            NDNSF_DI_READINESS_SCOPE: set(role_names)
-        }
-        role_scopes: dict[str, list[str]] = {
-            role: [NDNSF_DI_READINESS_SCOPE] for role in role_names
-        }
-        for dep in dependencies:
-            scope_roles = key_scopes.setdefault(dep.key_scope, set())
-            scope_roles.update(dep.producers)
-            scope_roles.update(dep.consumers)
-            for role in dep.producers + dep.consumers:
-                role_scopes.setdefault(role, []).append(dep.key_scope)
-        return self._client.infer_deployed_service(
-            service,
-            payload,
-            roles=[
-                CollaborationRole(
-                    role=role,
-                    service=service,
-                    allow_dynamic_provisioning=False,
-                    app_requirement=bytes((role_app_requirements or {}).get(role, b"")),
-                )
-                for role in role_names
-            ],
-            key_scopes={scope: sorted(roles)
-                        for scope, roles in key_scopes.items()},
-            dependencies=dependencies,
-            role_scopes=role_scopes,
-            ack_timeout_ms=ack_timeout_ms,
-            timeout_ms=timeout_ms,
-            freshness_ms=freshness_ms,
-        )
-
     @staticmethod
     def _load_artifact_references(
         artifact_references: dict | str | Path | None,
@@ -641,7 +459,7 @@ class APPClient:
     def _repo_binding_for_entry(entry: dict) -> dict:
         if not isinstance(entry, dict):
             raise ValueError("artifact reference entry must be a mapping")
-        APPClient._large_data_reference_for_entry(entry)
+        DeploymentMaterials._large_data_reference_for_entry(entry)
         legacy_repo_source = {"repo", "repo-manifest", "repo_manifest"}
         if (entry.get("repoManifest") or entry.get("repo_manifest")
                 or any(str(entry.get(key, "")).lower() in legacy_repo_source
@@ -779,12 +597,7 @@ class APPClient:
         freshness_ms: int = 60000,
         digest: str = "",
     ) -> bytes:
-        """Publish a large payload and return a standard NDNSF reference payload.
-
-        This is the preferred request payload for large application inputs:
-        callers pass the returned bytes to distributed_inference(), while
-        providers parse the reference and fetch the encrypted segmented Data.
-        """
+        """Encode an encrypted large Data reference for signed deployment metadata."""
 
         published = self.publish_large_payload(
             service,
@@ -804,163 +617,8 @@ class APPClient:
             digest=effective_digest,
         ))
 
-    def async_distributed_inference(
-        self,
-        service: str,
-        value: Any,
-        *,
-        ack_timeout_ms: int = 500,
-        timeout_ms: int = 30000,
-        freshness_ms: int = 60000,
-        dynamic_provisioning: bool | None = None,
-        runtime: RuntimeSpec | None = None,
-        artifact_references: dict | str | Path | None = None,
-        local_artifacts: Mapping[str, ArtifactSpec] | None = None,
-        role_app_requirements: Mapping[str, bytes] | None = None,
-        deployment_revision: str = "",
-        on_result: Callable[[InferenceResult], None] | None = None,
-        on_error: Callable[[BaseException], None] | None = None,
-        request_id: str = "",
-    ) -> Future:
-        service_policy = self.deployment.service_policy(service)
-        payload = self.encode_input(service, value)
-        if dynamic_provisioning is None:
-            dynamic_provisioning = bool(service_policy.artifacts or artifact_references)
-        if dynamic_provisioning:
-            plan = self.service_plan(
-                service, runtime=runtime,
-                artifact_references=artifact_references,
-                local_artifacts=local_artifacts)
-            if deployment_revision:
-                plan = replace(plan, roles=[
-                    replace(role, metadata={
-                        **dict(role.metadata),
-                        "deploymentRevision": deployment_revision,
-                    }) for role in plan.roles
-                ], metadata={
-                    **dict(plan.metadata),
-                    "deploymentRevision": deployment_revision,
-                })
-            return self.infer_async(
-                plan,
-                payload,
-                ack_timeout_ms=ack_timeout_ms,
-                timeout_ms=timeout_ms,
-                freshness_ms=freshness_ms,
-                on_result=on_result,
-                on_error=on_error,
-                request_id=request_id,
-            )
-        service_policy = self.deployment.service_policy(service)
-        role_names = list(service_policy.roles)
-        dependencies = list(service_policy.dependencies)
-        role_app_requirements = dict(role_app_requirements or {})
-        if deployment_revision:
-            revision_field = (
-                f"deploymentRevision={deployment_revision};".encode("utf-8"))
-            for role in role_names:
-                role_app_requirements[role] = (
-                    revision_field + bytes(role_app_requirements.get(role, b"")))
-        readiness_binding = deployment_revision or (
-            "sha256:" + hashlib.sha256(json.dumps({
-                "service": service, "roles": sorted(role_names),
-                "dependencies": [str(item) for item in dependencies],
-            }, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
-        readiness_fields = (
-            "executionPolicy=LEGACY_READY_SET_V1;"
-            f"readinessRoleCount={len(role_names)};"
-            f"readinessRoles={','.join(sorted(role_names))};"
-            f"readinessBindingDigest={readiness_binding};"
-        ).encode()
-        for role in role_names:
-            role_app_requirements[role] = (
-                readiness_fields + bytes(role_app_requirements.get(role, b"")))
-        if len(role_names) == 1 and not dependencies:
-            return self._client.infer_simple_service_async(
-                service,
-                payload,
-                ack_timeout_ms=ack_timeout_ms,
-                timeout_ms=timeout_ms,
-                on_result=on_result,
-                on_error=on_error,
-                request_id=request_id,
-            )
-        key_scopes: dict[str, set[str]] = {}
-        role_scopes: dict[str, list[str]] = {role: [] for role in role_names}
-        for dep in dependencies:
-            scope_roles = key_scopes.setdefault(dep.key_scope, set())
-            scope_roles.update(dep.producers)
-            scope_roles.update(dep.consumers)
-            for role in dep.producers + dep.consumers:
-                role_scopes.setdefault(role, []).append(dep.key_scope)
-        return self._client.infer_deployed_service_async(
-            service,
-            payload,
-            roles=[
-                CollaborationRole(
-                    role=role,
-                    service=service,
-                    allow_dynamic_provisioning=False,
-                    app_requirement=bytes(role_app_requirements.get(role, b"")),
-                )
-                for role in role_names
-            ],
-            key_scopes={scope: sorted(roles)
-                        for scope, roles in key_scopes.items()},
-            dependencies=dependencies,
-            role_scopes=role_scopes,
-            ack_timeout_ms=ack_timeout_ms,
-            timeout_ms=timeout_ms,
-            freshness_ms=freshness_ms,
-            on_result=on_result,
-            on_error=on_error,
-            request_id=request_id,
-        )
-
-    def infer_async(self, plan: DistributedInferencePlan, payload: bytes, *,
-                    ack_timeout_ms: int = 500,
-                    timeout_ms: int = 30000,
-                    freshness_ms: int = 60000,
-                    on_result: Callable[[InferenceResult], None] | None = None,
-                    on_error: Callable[[BaseException], None] | None = None,
-                    request_id: str = "") -> Future:
-        """Submit one inference request on the client worker pool."""
-
-        plan = self._with_service_dependencies(plan)
-        return self._client.infer_async(
-            plan,
-            payload,
-            ack_timeout_ms=ack_timeout_ms,
-            timeout_ms=timeout_ms,
-            freshness_ms=freshness_ms,
-            on_result=on_result,
-            on_error=on_error,
-            request_id=request_id,
-        )
-
-    def infer_many_async(
-        self,
-        requests: Iterable[tuple[DistributedInferencePlan, bytes]],
-        *,
-        ack_timeout_ms: int = 500,
-        timeout_ms: int = 30000,
-        freshness_ms: int = 60000,
-    ) -> list[Future]:
-        """Submit multiple inference requests concurrently."""
-
-        return [
-            self.infer_async(
-                plan,
-                payload,
-                ack_timeout_ms=ack_timeout_ms,
-                timeout_ms=timeout_ms,
-                freshness_ms=freshness_ms,
-            )
-            for plan, payload in requests
-        ]
-
-    def shutdown(self, wait: bool = True) -> None:
-        self._client.shutdown(wait=wait)
+    def shutdown(self) -> None:
+        self._client.shutdown()
 
     def collaboration_status(self, request_id: str, *, timeout_ms: int = 500):
         """Return validated Provider-signed status snapshots for one request."""
@@ -1014,19 +672,6 @@ class APPClient:
             service,
             runtime=runtime,
             backend=backend,
-        )
-
-    def _with_service_dependencies(
-        self,
-        plan: DistributedInferencePlan,
-    ) -> DistributedInferencePlan:
-        service_policy = self.deployment.service_policy(plan.service)
-        return DistributedInferencePlan(
-            service=plan.service,
-            model_name=plan.model_name or service_policy.model_name,
-            roles=list(plan.roles),
-            dependencies=list(service_policy.dependencies),
-            metadata=dict(plan.metadata),
         )
 
 

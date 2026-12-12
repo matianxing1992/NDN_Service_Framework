@@ -6,6 +6,9 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Runtime.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Conversation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Provider.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/wan-video-request.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-admission-order.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-app-request-events.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-journal-file.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
@@ -206,6 +209,30 @@ prepareOptionsWithTimeout(di::PrepareOptions options, const py::object& timeout)
 void
 bindDistributedInference(py::module_& module)
 {
+  module.def("_select_di_conflict_admissions", &di::detail::selectConflictAdmissions);
+  py::register_local_exception<di::detail::ConflictPermitSignatureError>(
+    module, "_ConflictPermitSignatureError", PyExc_PermissionError);
+  const auto permitKey = [] (const py::bytes& key) {
+    return std::string_view(PyBytes_AS_STRING(key.ptr()),
+                            static_cast<std::size_t>(PyBytes_GET_SIZE(key.ptr())));
+  };
+  module.def("_sign_di_conflict_permit", [permitKey] (const std::string& body,
+                                                      const py::bytes& key) {
+    return di::detail::signConflictPermit(di::nativeParseJson(body, 8), permitKey(key));
+  });
+  module.def("_verify_di_conflict_permit", [permitKey] (
+      const std::string& envelope, const py::bytes& key, const std::string& authority,
+      const std::tuple<std::string, std::string, std::uint64_t>& request,
+      const std::tuple<std::string, std::string, std::string>& resource, std::uint64_t now) {
+    const auto& [requester, requestId, attempt] = request;
+    const auto& [resourceId, provider, providerBoot] = resource;
+    const di::detail::ConflictPermitBinding binding{
+      di::nativeParseJson(authority, 8), requester, requestId, attempt, resourceId,
+      provider, providerBoot};
+    const auto verified = di::detail::verifyConflictPermit(
+      di::nativeParseJson(envelope, 8), permitKey(key), binding, now);
+    return py::make_tuple(verified.permitId, verified.quantity);
+  });
   module.def("_di_tensor_object_digest", [] (py::bytes wire) {
     return di::computeTensorExecutionObjectDigest(
       di::detail::decodeStandaloneTensorEndpoint(std::string(wire)));
@@ -429,6 +456,25 @@ bindDistributedInference(py::module_& module)
     .value("FAILED", di::RequestStatus::Failed)
     .value("CANCELLED", di::RequestStatus::Cancelled);
 
+  py::enum_<di::RequestPhase>(module, "RequestPhase")
+    .value("QUEUED", di::RequestPhase::QUEUED)
+    .value("PREPARING_INPUT", di::RequestPhase::PREPARING_INPUT)
+    .value("DISCOVERING", di::RequestPhase::DISCOVERING)
+    .value("PLANNING", di::RequestPhase::PLANNING)
+    .value("AWAITING_EXECUTION", di::RequestPhase::AWAITING_EXECUTION)
+    .value("EXECUTING", di::RequestPhase::EXECUTING)
+    .value("FINALIZING", di::RequestPhase::FINALIZING)
+    .value("SUCCEEDED", di::RequestPhase::SUCCEEDED)
+    .value("FAILED", di::RequestPhase::FAILED)
+    .value("CANCELLED", di::RequestPhase::CANCELLED);
+
+  py::class_<di::RequestProgress>(module, "RequestProgress")
+    .def_readonly("phase", &di::RequestProgress::phase)
+    .def_readonly("completed", &di::RequestProgress::completed)
+    .def_readonly("total", &di::RequestProgress::total)
+    .def_readonly("failure_code", &di::RequestProgress::failureCode)
+    .def_readonly("failure_boundary", &di::RequestProgress::failureBoundary);
+
   py::class_<di::ModelRegistration>(module, "ModelRegistration")
     .def(py::init<>())
     .def_readwrite("key", &di::ModelRegistration::key)
@@ -534,6 +580,8 @@ bindDistributedInference(py::module_& module)
         options.placement = std::move(value);
       })
     .def_readwrite("provider_names", &di::RequestOptions::providerNames)
+    .def_readwrite("preferred_providers_by_role", &di::RequestOptions::preferredProvidersByRole)
+    .def_readwrite("enable_remote_cancellation", &di::RequestOptions::enableRemoteCancellation)
     .def_readwrite("application_request_id", &di::RequestOptions::applicationRequestId)
     .def_readwrite("output_mode", &di::RequestOptions::outputMode)
     .def_readwrite("generation", &di::RequestOptions::generation)
@@ -653,6 +701,7 @@ bindDistributedInference(py::module_& module)
   py::class_<di::RequestHandle>(module, "RequestHandle")
     .def_property_readonly("id", &di::RequestHandle::id)
     .def_property_readonly("status", &di::RequestHandle::status)
+    .def_property_readonly("progress", &di::RequestHandle::progress)
     .def_property_readonly("status_name", [] (const di::RequestHandle& handle) {
       switch (handle.status()) {
         case di::RequestStatus::Pending: return std::string("PENDING");
@@ -756,14 +805,50 @@ bindDistributedInference(py::module_& module)
           }
         });
     }, py::arg("callback"))
-    .def("cancel", &di::RequestHandle::cancel, py::call_guard<py::gil_scoped_release>());
+    .def("cancel", &di::RequestHandle::cancel, py::call_guard<py::gil_scoped_release>())
+    .def("wait_for_cleanup", &di::RequestHandle::waitForCleanup, py::arg("timeout"),
+         py::call_guard<py::gil_scoped_release>());
 
   py::class_<di::PreparedModel>(module, "PreparedModel")
+    .def_property_readonly("service_name", &di::PreparedModel::serviceName)
     .def_property_readonly("manifest", &di::PreparedModel::manifest,
                            py::return_value_policy::reference_internal)
     .def_property_readonly("receipt", &di::PreparedModel::receipt,
                            py::return_value_policy::reference_internal)
     .def_property_readonly("capabilities", &di::PreparedModel::capabilities);
+
+  using WanOptions = di::wan::WanGenerationOptions;
+  py::class_<WanOptions>(module, "WanGenerationOptions")
+    .def(py::init<>())
+    .def_readwrite("latent_shape", &WanOptions::latentShape)
+    .def_readwrite("padded_video_tokens", &WanOptions::paddedVideoTokens)
+    .def_readwrite("text_width", &WanOptions::textWidth)
+    .def_readwrite("steps", &WanOptions::steps)
+    .def_readwrite("single_request", &WanOptions::singleRequest)
+    .def_readwrite("shift", &WanOptions::shift)
+    .def_readwrite("guidance", &WanOptions::guidance)
+    .def_readwrite("seed", &WanOptions::seed)
+    .def_readwrite("inline_limit", &WanOptions::inlineLimit)
+    .def_readwrite("generation_id", &WanOptions::generationId)
+    .def_readwrite("child_request", &WanOptions::childRequest)
+    .def_readwrite("vae_spatial_stride", &WanOptions::vaeSpatialStride);
+
+  using WanPrompt = di::wan::WanPromptTokens;
+  py::class_<WanPrompt>(module, "WanPromptTokens")
+    .def(py::init([] (std::vector<std::int64_t> ids, std::size_t validTokens) {
+      return WanPrompt{std::move(ids), validTokens};
+    }), py::arg("ids"), py::arg("valid_tokens"));
+
+  using VideoRequest = di::wan::VideoRequest;
+  py::class_<VideoRequest>(module, "VideoRequest")
+    .def(py::init([] (di::PreparedModel textEncoder, di::PreparedModel denoiser,
+                      di::PreparedModel decoder, WanPrompt positive, WanPrompt negative,
+                      WanOptions options, std::filesystem::path output, std::uint32_t fps) {
+      return VideoRequest{std::move(textEncoder), std::move(denoiser), std::move(decoder),
+        std::move(positive), std::move(negative), std::move(options), std::move(output), fps};
+    }), py::arg("text_encoder"), py::arg("denoiser"), py::arg("decoder"),
+        py::arg("positive"), py::arg("negative"), py::arg("options"),
+        py::arg("output_directory"), py::kw_only(), py::arg("frames_per_second") = 16);
 
   py::class_<di::PreparationHandle>(module, "PreparationHandle")
     .def_property_readonly("status", &di::PreparationHandle::status)
@@ -952,6 +1037,14 @@ bindDistributedInference(py::module_& module)
       return user.request(model, input, options);
     }, py::arg("model"), py::arg("input"), py::kw_only(),
        py::arg("options") = di::RequestOptions{})
+    .def("request", [] (const di::User& user, VideoRequest video, const py::object& timeout) {
+      const auto budget = timeoutMilliseconds(timeout, 300000);
+      if (budget.count() <= 0 || budget > std::chrono::hours(72))
+        throw py::value_error("video timeout_s must be positive and at most 72 hours");
+      video.options.deadline = std::chrono::steady_clock::now() + budget;
+      py::gil_scoped_release release;
+      return user.request(std::move(video));
+    }, py::arg("video"), py::kw_only(), py::arg("timeout_s") = py::none())
     .def("run", [] (const di::User& user, const di::PreparedModel& model,
                      const di::Input& input, const di::RequestOptions& options) {
       py::gil_scoped_release release;

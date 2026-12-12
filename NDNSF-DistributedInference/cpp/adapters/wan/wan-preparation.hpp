@@ -56,8 +56,7 @@ makeWanSplitCandidate(const NativeInspectedModel& model, const NativeOnnxGraphIn
 NativeCanonicalRolePreparer::NodeMap
 makeWanMaterialNodeMap(const NativeOnnxGraphInspection& source);
 
-class NativeWanSplitStrategy final : public NativeModelSplitStrategy,
-                                     public CooperativeModelSplitStrategy
+class NativeWanSplitStrategy final : public CooperativeModelSplitStrategy
 {
 public:
   explicit NativeWanSplitStrategy(NativeSplitCandidate candidate);
@@ -65,7 +64,7 @@ public:
   NativeStrategyIdentity identity() const override;
   std::vector<NativeSplitCandidate>
   enumerate(const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
-            const NativeCandidateBudget& budget) const override;
+            const NativeCandidateBudget& budget) const;
   std::vector<NativeSplitCandidate>
   enumerate(const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
             const NativeCandidateBudget& budget, const ExtensionControl& control) const override;

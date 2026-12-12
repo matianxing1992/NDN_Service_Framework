@@ -1361,11 +1361,11 @@ parallel SVS production. Keep `--performance-mode` aligned with the runtime
 profile above when validating the latency floor, and only set
 `--svs-disable-parallel-production` when an experiment is specifically studying
 single-threaded production behavior.
-# Spec 111 Python optimization and deployment API
 
-New applications construct a process-local suite through
-`ndnsf_distributed_inference.sdk` and use deployment/request APIs from
-`ndnsf_distributed_inference.app_sdk`. Exact model requests expose only exact
-semantic candidates; alternatives require explicit application authorization.
-Models remain external artifacts. Spec 111 uses MiniNDN only; OCI/SIF and
-iTiger execution remain deferred to Spec 110 under a new candidate identity.
+## Distributed inference
+
+Host Python applications open a native `Runtime` through
+`ndnsf_distributed_inference.api` and submit a complete task with `User.request`.
+Each call returns one `RequestHandle` for progress, cancellation and the final
+result. Model substitutions require explicit application authorization.
+See [Native application requests](NDNSF-DistributedInference/README.md#native-application-requests).

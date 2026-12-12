@@ -17,29 +17,19 @@ from pathlib import Path
 
 
 REPO = Path(__file__).resolve().parents[1]
-DI_ROOT = REPO / "NDNSF-DistributedInference"
 GUI_SCRIPT = REPO / "Experiments/NDNSF_DI_GUI.py"
 REGRESSION_RUNNER = REPO / "Experiments/NDNSF_DI_Run_Minindn_Regressions.py"
 DEFAULT_POLICY = REPO / "examples/python/NDNSF-DistributedInference/yolo_2x2/yolo_policy.yaml"
 
 
-def build_env() -> dict[str, str]:
-    env = dict(os.environ)
-    pieces = [str(DI_ROOT)]
-    if env.get("PYTHONPATH"):
-        pieces.append(env["PYTHONPATH"])
-    env["PYTHONPATH"] = ":".join(pieces)
-    return env
-
-
 def run_preflight(env: dict[str, str]) -> None:
     code = (
         "import tkinter\n"
-        "from ndnsf_distributed_inference.app_sdk.gui import "
-        "DistributedInferenceGui, DeploymentRunnerTab, build_arg_parser, run_headless\n"
+        "from ndnsf_distributed_inference.ui.gui import "
+        "DistributedInferenceGui, RegressionRunnerTab, build_arg_parser, run_headless\n"
         "from ndnsf_distributed_inference.policy import load_config\n"
         f"load_config({str(DEFAULT_POLICY)!r})\n"
-        "assert 'yolo-2x2' in DeploymentRunnerTab.REGRESSION_CASES\n"
+        "assert 'qwen06b-native' in RegressionRunnerTab.REGRESSION_CASES\n"
         "args = build_arg_parser().parse_args(['--headless', '--runtime-mode', 'fake', "
         "'--controller-auto-run', '--provider-auto-run', '--user-auto-run', "
         "'--send-user-request'])\n"
@@ -61,10 +51,8 @@ def run_preflight(env: dict[str, str]) -> None:
         raise SystemExit(proc.returncode)
 
 
-def run_regression(case: str, env: dict[str, str]) -> None:
-    command = [sys.executable, str(REGRESSION_RUNNER), "--case", case]
-    if case in {"yolo-2x2", "all"} and os.geteuid() != 0:
-        command = ["sudo", "-E", *command]
+def run_regression(case: str, arguments: list[str], env: dict[str, str]) -> None:
+    command = [sys.executable, str(REGRESSION_RUNNER), "--case", case, *arguments]
     print("$ " + " ".join(command))
     proc = subprocess.Popen(
         command,
@@ -94,23 +82,25 @@ def main() -> int:
         "--case",
         choices=[
             "app-api", "onnx-executor", "yolo-2x2",
-            "yolo-layout-local", "all",
+            "yolo-layout-local", "qwen06b-native", "all",
         ],
         default="app-api",
         help="Regression case used with --run-minindn. Default: app-api; use yolo-2x2 for full MiniNDN.",
     )
     parser.add_argument("--run-minindn", action="store_true",
                         help="Run the selected regression before launching the GUI.")
+    parser.add_argument("--regression-arg", action="append", default=[],
+                        help="Forward one argument to the selected regression")
     parser.add_argument("--preflight-only", action="store_true",
                         help="Only verify imports/config/headless fake run; do not run MiniNDN or launch the GUI.")
     parser.add_argument("--no-gui", action="store_true",
                         help="Do not launch the GUI after preflight/regression.")
     args = parser.parse_args()
 
-    env = build_env()
+    env = dict(os.environ)
     run_preflight(env)
     if args.run_minindn:
-        run_regression(args.case, env)
+        run_regression(args.case, args.regression_arg, env)
     if args.preflight_only or args.no_gui:
         return 0
     return launch_gui(env)

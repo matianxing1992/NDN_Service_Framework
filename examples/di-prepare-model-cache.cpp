@@ -4,17 +4,24 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
+#ifdef NDNSF_DI_PREPARE_CACHE_WITH_REPO
+#include "ndnsf-distributed-repo/ArtifactRepositoryApi.hpp"
+#endif
+
 #include <openssl/evp.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <unistd.h>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -137,11 +144,86 @@ place(const fs::path& target, const fs::path& source, const FileRow& file, std::
     throw std::runtime_error("PREPARE_CACHE_COPY_DIGEST_MISMATCH");
 }
 
+#ifdef NDNSF_DI_PREPARE_CACHE_WITH_REPO
+NativeJson
+transferGgufRepoFolder(const fs::path& manifest, const fs::path& root, const std::string& producer,
+                       bool publish, const fs::path& directory,
+                       const ndnsf::di::NativeGgufFolderAdmission& admission)
+{
+  using ndnsf_distributed_repo::ArtifactReference;
+  using ndnsf_distributed_repo::ArtifactRepositoryApi;
+  if (!fs::is_regular_file(fs::symlink_status(manifest)))
+    throw std::invalid_argument("DI_GGUF_FOLDER_MANIFEST_FILE");
+  const ndn::Name publisher(producer);
+  if (producer.empty() || producer.front() != '/' || publisher.empty())
+    throw std::invalid_argument("GGUF_REPO_PRODUCER_REQUIRED");
+  const auto identity = publisher.toUri(ndn::name::UriFormat::CANONICAL);
+  std::optional<ArtifactRepositoryApi> repo;
+  auto objects = NativeJson::array();
+  const auto transfer = [&] (const std::string& folderDigest, const fs::path& shard,
+                            const std::string& shardDigest, std::uint64_t bytes) {
+    auto name = publisher;
+    name.append("model").append("gguf").append(folderDigest.substr(7))
+      .append(shard.filename().string());
+    ArtifactReference reference;
+    reference.logicalName = name.toUri(ndn::name::UriFormat::CANONICAL);
+    reference.contentDigest = shardDigest.substr(7);
+    reference.sizeBytes = bytes;
+    reference.formatVersion = "raw-file-v1";
+    reference.publisherIdentity = identity;
+    reference.policyEpoch = "gguf-model-cache-v1";
+    if (!repo)
+      repo.emplace(ArtifactRepositoryApi::makeInApp({root, identity, {}}));
+    if (publish) {
+      if (!fs::is_regular_file(fs::symlink_status(shard)))
+        throw std::invalid_argument("DI_GGUF_FOLDER_SHARD_FILE");
+      auto result = repo->publishFile(shard.string(), reference);
+      if (!result.handle || !result.receipt || !result.receipt->localCommit ||
+          result.handle->reference != reference)
+        throw std::runtime_error("GGUF_REPO_SHARD_COMMIT_MISSING");
+      objects.push_back({{"name", reference.logicalName}, {"digest", shardDigest}, {"bytes", bytes}});
+    }
+    else {
+      repo->fetchFile(reference, shard.string());
+    }
+  };
+  if (!publish)
+    return ndnsf::di::stageNativeGgufFolder(readText(manifest, 65'536), directory,
+                                           transfer, admission);
+  ndnsf::di::visitNativeGgufFolderShards(manifest, directory, transfer);
+  return {{"schema", "ndnsf-di-gguf-repo-publication-v1"}, {"objects", std::move(objects)}};
+}
+#endif
+
 } // namespace
 
 int
 main(int argc, char** argv)
 try {
+#ifdef NDNSF_DI_PREPARE_CACHE_WITH_REPO
+  if ((argc == 9 || argc == 13) && std::string(argv[1]) == "--gguf-manifest" &&
+      std::string(argv[3]) == "--gguf-repo-dir" && std::string(argv[5]) == "--producer") {
+    const std::string destination = argv[7];
+    if (destination != "--gguf-source-dir" && destination != "--cache-root")
+      throw std::invalid_argument("GGUF_REPO_REQUIRES_SOURCE_OR_CACHE_DIRECTORY");
+    ndnsf::di::NativeGgufFolderAdmission admission;
+    if (argc == 13) {
+      if (destination != "--cache-root" || std::string_view(argv[9]) != "--source-digest" ||
+          std::string_view(argv[11]) != "--max-source-bytes" || std::string_view(argv[10]).empty())
+        throw std::invalid_argument("GGUF_REPO_INVALID_SOURCE_ADMISSION");
+      admission.expectedDigest = argv[10];
+      const std::string_view bytes(argv[12]);
+      const auto end = bytes.data() + bytes.size();
+      const auto parsed = std::from_chars(bytes.data(), end, admission.maxSourceBytes);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || admission.maxSourceBytes == 0)
+        throw std::invalid_argument("GGUF_REPO_INVALID_SOURCE_ADMISSION");
+    }
+    std::cout << transferGgufRepoFolder(argv[2], argv[4], argv[6],
+                                       destination == "--gguf-source-dir", argv[8], admission).dump()
+              << std::endl;
+    return 0;
+  }
+#endif
   if (argc == 7 && std::string(argv[1]) == "--gguf-manifest" &&
       std::string(argv[3]) == "--gguf-source-dir" && std::string(argv[5]) == "--cache-root") {
     std::cout << ndnsf::di::prepareNativeGgufFolder(argv[2], argv[4], argv[6]).dump()
@@ -153,7 +235,13 @@ try {
     throw std::invalid_argument(
       "usage: di-prepare-model-cache --asset-manifest MANIFEST --recipe RECIPE --cache-root DIR"
       "\n       di-prepare-model-cache --gguf-manifest MANIFEST --gguf-source-dir DIR "
+#ifdef NDNSF_DI_PREPARE_CACHE_WITH_REPO
+      "--cache-root DIR\n       di-prepare-model-cache --gguf-manifest MANIFEST --gguf-repo-dir DIR "
+      "--producer PREFIX (--gguf-source-dir DIR | --cache-root DIR "
+      "[--source-digest DIGEST --max-source-bytes BYTES])");
+#else
       "--cache-root DIR");
+#endif
   const fs::path manifestPath = fs::absolute(argv[2]);
   const fs::path recipePath = fs::absolute(argv[4]);
   const fs::path cacheRoot = fs::absolute(argv[6]);

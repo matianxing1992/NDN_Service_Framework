@@ -225,7 +225,7 @@ For compiled CUDA TP generation, the terminal Provider can copy only the final
 prefill logits row to the host sampler. The model still computes the original
 logits, and full-output observers receive the complete tensor.
 
-## Signed deployment and preplanned requests (Spec 116)
+## Native application requests
 
 Native warm invocations retain their authenticated fixed-role reference.
 Invocation transport V3 retains base endpoints and a signed generation range,
@@ -237,59 +237,32 @@ Small transient Core control publications retain their bounded private files
 and original signed packets instead of adding a copy to the model Repo store.
 Durable publication and model-sized transient publication keep their Repo paths.
 
-The public native `Runtime` owns normal inference requests. The signed-deployment
-interface below serves existing deployment and journal workflows. Import it from
-`ndnsf_distributed_inference.api` and use `request_preplanned` explicitly;
-`InferenceApplication.request` and its positional compatibility shim have retired.
+For an installed deployment with a text-capable model, pass its native Requester
+configuration to the [text request example](../examples/python/NDNSF-DistributedInference/spec116_user_api.py).
+The example opens `Runtime`, prepares the model and submits one complete prompt through
+`User.request`. It writes the native result payload to standard output.
+Import `Runtime`, `User` and `RequestHandle` from `ndnsf_distributed_inference.api`.
 
-```python
-from datetime import timedelta
-from ndnsf_distributed_inference.api import InferenceApplication
+Run this example from the checkout with the installed SDK and a configured text model.
 
-application = InferenceApplication.from_config(
-    "ndnsf-di.yaml",
-    state_root="/var/lib/ndnsf-di/application",
-    envelope_key_file="/run/secrets/ndnsf-di-envelope-key",
-)
-definition = application.define(...)  # typed intent, signed by the Application
-request = application.request_preplanned(
-    definition, input={"prompt": "Hello"}, timeout=timedelta(minutes=5))
-print(request.deployment_status())
-result = request.result()
+```sh
+python3 examples/python/NDNSF-DistributedInference/spec116_user_api.py \
+  --config /path/to/requester.json --model-key default \
+  --prompt "Explain NDN in one sentence." --max-new-tokens 32 --timeout-s 60
 ```
 
-The request may select Providers and prepare a cold model. ACK availability is
-advisory; Selection commits responsibility and leases; signed generic status
-reports observable progress; only exact signed all-role DI readiness permits
-model execution. Remote callers discover typed `ON_DEMAND` or `ACTIVE`
-deployment references with `InferenceClient.deployments`. `deploy(definition)`
-calls the same ensure operation and changes latency only. The older
-`APPClient`/`APPProvider`/`APPDeployment` examples below are maintained
-compatibility surfaces and emit migration guidance where adapted.
+Keep the runtime open while consuming the result. Reuse the prepared model for later
+requests. Each call returns one handle for progress, cancellation and the full result.
+Providers reserve resources through the lease protocol and activate their roles after
+validating Selection. Use `ndnsf-di cluster` to manage the deployment.
 
-### API migration table
+### Historical signed deployments and journals (Spec 116)
 
-| Maintained legacy call | Canonical owner/call |
-|---|---|
-| `APPClient.submit(...)` | `InferenceClient.request_preplanned(deployment, ...)` |
-| `APPClient.distributed_inference(...)` / `APPClient.infer(...)` | `InferenceClient.run(deployment, ...)` |
-| `APPProvider.serve_service(...)` | `InferenceProvider.serve(...)` |
-| Provider `stage/activate/drain/delete` | separately credentialed `ProviderAdminPort` |
-| raw deployment discovery dictionaries | `client.deployments.discover(...)` typed summaries |
-
-`InferenceApplication.request_preplanned` delegates to
-`InferenceClient.request_preplanned`. The durable request handle projects
-validated Provider-signed snapshots for a local creator. For a remote caller, the bound
-deployment-owner coordinator projects the same aggregate through signed
-Collaboration status while its inner request still verifies every Provider.
-A generic `DONE` status without the exact revision, adapter, artifacts, and all
-required roles remains `PREPARING`. Definitions signed by an unknown
-Application key are rejected even when their self-signature is valid.
-
-Preplanned deployment requests retain their ordinary network/coordinator and
-journal paths. Native inference uses the public `Runtime` SDK. The former APP
-native-requester configuration bridge has retired; signed deployment intent
-alone does not establish native backend support.
+A local creator checks signed Provider snapshots. A remote caller receives the
+deployment owner's aggregate through signed Collaboration status. The owner checks
+each Provider. Readiness requires the exact revision, adapter, artifacts and every
+required role. A generic `DONE` alone leaves the deployment in `PREPARING`.
+Definition verification requires an authorized Application key.
 
 Historical APP journals remain readable with the original envelope key. Completed
 requests retain their results, and reopening an active record still checks its
@@ -311,16 +284,11 @@ signed successor names `previous_revision`; activating it increases the
 lifecycle epoch, links the activation records, and fences the old ACTIVE
 revision.
 
-The deployment-owner process registers the advanced
-`app_sdk.coordinator.InferenceCoordinator` as a one-role NDNSF Collaboration
-service. A
-remote requester sends the signed definition reference and input to that bound
-service; it never runs the Application's optimization policy locally. The
-coordinator and `deploy(definition)` bind the same one-shot ensure owner, so
-request-triggered preparation and optional prewarming cannot diverge into two
-lifecycle state machines. Existing signed `SELECTION-STATUS` snapshots expose
-coordinator progress to the remote request handle; no DI-specific status wire
-protocol is added.
+For historical signed deployments, `InferenceCoordinator.from_prepared`
+binds an existing native User and prepared model. The coordinator checks the
+signed service, model and input contract before calling `User.request`.
+The journal links application and native request IDs. Unsupported constraints
+or options fail before submission.
 
 NDNSF-DistributedInference runs planning, preparation, dependency execution,
 streaming and conversation state in C++. Python provides thin SDK calls,
@@ -330,8 +298,6 @@ Normal inference uses the public `Runtime`, `User`, `PreparedModel` and
 result, cancellation, close and drain remain native-owned. The maintained
 [YOLO requester](../examples/python/NDNSF-DistributedInference/yolo_2x2/user.py)
 shows input publication, request options and bounded cleanup on that path.
-Existing `InferenceApplication`/`InferenceClient` deployment and journal
-operations retain their explicit `request_preplanned` entry point.
 
 For the installed `ndnsf-di cluster` path, size the preparation budget separately
 from inference. `requester.limits.bootstrap_ms` bounds native preparation
@@ -419,7 +385,7 @@ version is:
 2. Review identities, users, providers, roles, and artifacts.
 3. Start one controller process.
 4. Start one or more provider processes.
-5. Start a user/client process and call distributed_inference(...).
+5. Start a user/client process and call User.request(...).
 6. Check the result and provider logs.
 ```
 
@@ -444,15 +410,9 @@ NDNSF native runtime are already available in the same checkout.
 
 ### 2. Understand the Main Objects
 
-The following four objects are the legacy APP compatibility layer. New code
-uses `InferenceApplication`, `InferenceClient`, and `InferenceProvider` above:
-
-```text
-APPDeployment   reads the policy and generates deployment files
-APPController   runs the NDNSF service controller for this deployment
-APPProvider     advertises provider capability and executes assigned roles
-APPClient       submits inference requests and receives final outputs
-```
+Use `Runtime`, `User`, `PreparedModel` and `RequestHandle` for inference.
+Each Provider starts independently from its local resource and authorization
+configuration. The Requester chooses a placement from eligible ACKs.
 
 A service policy, such as `yolo_policy.yaml`, is the central contract. It says:
 
@@ -466,14 +426,8 @@ which model/runtime artifacts each role needs
 how request and response payloads are encoded
 ```
 
-For a user, the service call stays simple:
-
-```python
-result = client.distributed_inference("/AI/YOLO/SplitInference", image_tensor)
-```
-
-The policy decides the rest: provider selection, role assignment, artifact
-fetching, activation exchange, and final response collection.
+Call `user.request(model, value, options=options)` on a prepared model.
+Each call returns one handle for the entire task.
 
 `NxM` layout terminology is reserved for the real distributed-inference target:
 `N` vertical model stages and `M` parallel shards inside each stage. Shards in
@@ -920,64 +874,17 @@ Artifact security     whether executable artifacts are allowed
 This is a deployment sanity check. Real authorization still comes from each
 service's exact `users` and `providers` lists.
 
-### 4. Start the Controller
+### 4. Run the installed native deployment
 
-The controller reads the same policy and publishes the NDNSF permission and
-trust material for the deployment:
-
-```bash
-python3 examples/python/NDNSF-DistributedInference/yolo_split/controller.py \
-  --config examples/python/NDNSF-DistributedInference/yolo_split/yolo_policy.yaml
-```
-
-In a MiniNDN script, this process runs on one node. In a real deployment, it
-runs on the node that owns the service-controller identity and trust root.
-
-### 5. Start Providers
-
-Providers register the service and advertise which roles they can run:
-
-```bash
-python3 examples/python/NDNSF-DistributedInference/yolo_split/provider.py \
-  --config examples/python/NDNSF-DistributedInference/yolo_split/yolo_policy.yaml \
-  --provider-id A \
-  --temp-dir /tmp/ndnsf-yolo-provider-A
-```
-
-For homogeneous provider pools, `roles="all"` is normally enough. A provider
-does not need to start with every model shard installed locally. If the policy
-contains artifacts or artifact references, the provider can be selected for a
-role and then download the role-specific model/runtime artifact.
-
-### 6. Start the User
-
-The user process uses `APPClient` and calls the service name:
-
-```bash
-python3 examples/python/NDNSF-DistributedInference/yolo_split/user.py \
-  --config examples/python/NDNSF-DistributedInference/yolo_split/yolo_policy.yaml
-```
-
-Inside the application, the user-facing code looks like:
-
-```python
-client = APPClient.from_config("yolo_policy.yaml")
-service = "/AI/YOLO/SplitInference"
-print(client.describe_input(service))
-print(client.describe_output(service))
-result = client.distributed_inference(service, image_tensor)
-```
-
-If the service input declares `codec: npz`, NDNSF-DI can encode common numpy
-tensor inputs automatically. Register a custom input encoder only when the
-model needs custom preprocessing.
+Use the [native YOLO example](../examples/python/NDNSF-DistributedInference/README.md#running-the-minindn-examples) for source export and a two-Provider MiniNDN run.
 
 ### 7. Run the Full MiniNDN Smoke Tests
 
 The easiest way to exercise the whole network path is MiniNDN:
 
 ```bash
-sudo -E python3 Experiments/NDNSF_DI_PyTorch2x2_Minindn.py
+sudo -E "$ops_python" Experiments/NDNSF_DI_PyTorch2x2_Minindn.py \
+  --deployment "$deployment" --fixture "$fixture"
 ```
 
 For the native YOLO 2x2 network smoke, supply the frozen Spec 201 candidate, its SHA-256 and the matching model.
@@ -1161,212 +1068,24 @@ The GUI is intentionally built on the APP-level APIs and the existing
 `ndnsf-di-policy` validation path. It does not introduce a separate policy
 format or a second authorization mechanism.
 
-## Application-Level API
+## Application requests
 
-The recommended API for application developers is `APPClient`,
-`APPProvider`, `APPController`, and `APPDeployment`.
-These names hide
-NDN-specific concepts such as Face, SVS, trust schema files, permission
-Interests, and artifact Data names. An APP developer describes:
+Open the installed native Runtime through `ndnsf_distributed_inference.api`.
+Prepare a model, submit a complete task with `User.request`, and use its
+`RequestHandle` for progress, cancellation and results. For large inputs, pass
+the reference from `user.publish_input` to `api.Input.repository`. See the
+[YOLO Requester](../examples/python/NDNSF-DistributedInference/yolo_2x2/user.py).
 
-```text
-service name
-model parts / roles
-runtime backend
-local handler logic for each provider role
-```
+Providers start independently from their local resource and permission settings.
+The Requester chooses a feasible partition and placement from authorized offers.
+A fixed placement uses the same request path. Selected Providers check Selection
+and the lease before resolving material from cache or Repo. Inspect the prepared
+model's manifest for its name, revision and digest. Use `model.service_name`
+to check its service binding.
 
-The distributed-inference layer maps that description onto NDNSF service
-invocation, artifact publishing, role assignment, encrypted shared scopes, and
-provider callbacks.
-
-Each service name is unique and corresponds to exactly one model layout: one
-model identity, one role set, and one dependency graph. If the same model is
-split in a different way, it should be published as a different service name.
-The dependency graph therefore lives in the deployment config, not in each
-request.
-
-In the example below, `APPClient` is the application-side client facade. It
-does not ask application code to construct a Face, SVS group, or permission
-fetcher by hand; those lower-level NDNSF runtime objects are derived from the
-configuration file.
-
-`yolo_policy.yaml` is the deployment policy. It can be generated by a model
-splitter or by an application deployment tool. A model splitter is an offline
-deployment-time tool: it reads the original model or model description, decides
-which stages/shards the model should be split into, which artifact each role
-needs, and what dependency graph connects the intermediate results, then emits
-policy YAML that NDNSF-DI can load. The YOLO example includes such a splitter
-script. For a new model family, the application or framework developer can
-write their own splitter as long as it emits the standard service, roles,
-dependencies, and artifacts description.
-
-`APPClient.from_config("yolo_policy.yaml")` reads that YAML, generates the
-corresponding trust schema, controller policy, and service manifest, and uses
-those generated files to connect the lower-level `DistributedInferenceClient`.
-Service packages should ship a default policy config for their service, as the
-YOLO examples do with `yolo_policy.yaml`. Users only need to pass a custom
-config when they change identities, trust roots, provider pools, artifact
-paths, artifact references, or the model split itself.
-
-Client side:
-
-```python
-from ndnsf_distributed_inference.app_sdk import APPClient
-
-client = APPClient.from_config("yolo_policy.yaml")
-service = "/AI/YOLO/SplitInference"
-print(client.describe_input(service))
-print(client.describe_output(service))
-
-# If the policy says codec=npz and declares one tensor field, NDNSF-DI can
-# encode a numpy tensor automatically. Register a custom encoder only when the
-# service needs model-specific preprocessing.
-result = client.distributed_inference(service, image_tensor)
-
-# Multiple requests can be submitted concurrently. Each request still uses the
-# NDNSF runtime for Face/SVS/NAC-ABE work; the APP thread receives a Future.
-future = client.async_distributed_inference(service, image_tensor)
-result = future.result(timeout=30)
-```
-
-The recommended client entry point is `distributed_inference(...)`; the
-asynchronous form is `async_distributed_inference(...)`. These names are
-intentional: this APP layer exposes distributed inference, not a generic NDN
-service invocation API. The caller passes the service name and an application
-object such as `image_tensor`, and NDNSF-DI converts the object to request bytes
-according to the service input description. The service name is a constrained
-application contract, not an arbitrary string:
-`/AI/YOLO/SplitInference` is bound in `yolo_policy.yaml` to one model identity,
-model version, input/output encoding, role set, dependency graph, provider
-identities, and security policy. In other words, the client does not repeat
-the model split, stages, or dependencies on each request; those are looked up
-from the service name.
-
-For the user, this is intentionally the whole request API. Provider selection,
-role assignment, artifact publication, model-shard download, scope-key
-distribution, dependency exchange, and result collection are runtime work
-hidden behind the service call. The default deployment assumption is that
-providers start as homogeneous workers for a service. If the service policy
-contains artifact descriptions, `distributed_inference(...)` automatically builds a
-dynamic provisioning plan: selected providers fetch the executable/runtime
-bundle and the model shard for the role they are assigned. If the service
-policy has no artifacts, the same call falls back to the pre-deployed-model
-path.
-
-`client.describe_input(service)` returns the input description recorded in the
-policy, such as the codec, field names, shape, dtype, and recommended encoder
-name. `client.describe_output(service)` returns the response description, such
-as the output codec and tensor layout. For common tensor payloads, a built-in
-NPZ encoder is available: if the policy declares `codec: npz`, callers may pass
-a numpy tensor, a mapping from field names to tensors, or a tuple/list matching
-the declared fields. Use `register_input_encoder(...)` only for model-specific
-preprocessing that the generic NPZ encoder cannot know. If callers already have
-encoded bytes, they can pass those bytes to the same
-`distributed_inference(...)` or `async_distributed_inference(...)` entry point.
-
-The encoded request bytes are defined by the service contract. They are created
-by built-in or application-level encoding logic. NDNSF-DI does not interpret
-the bytes after encoding; it securely carries them through the distributed
-execution flow for the selected service. The provider handler and client must
-use the same payload schema for a service. If the input shape, dtype,
-preprocessing, or model split changes incompatibly, publish a new service name
-or model version instead of reusing the old name.
-
-Model/runtime artifacts belong to the service definition, not to ad-hoc user
-code. The splitter or deployment tool should write artifact paths or repo
-manifests into the service policy. Application callers normally do not build a
-`DistributedInferencePlan` manually; they call `distributed_inference(...)` and
-let the APP layer derive the plan from the service policy. Advanced deployment
-tools can still call `client.service_plan(service, ...)` when they need to
-inspect or reuse the generated plan. The optional `artifact_references`
-argument to `distributed_inference(...)`, `async_distributed_inference(...)`,
-and `service_plan(...)` refers to model/runtime artifacts stored in
-NDNSF-DistributedRepo, not to input images or activation tensors. The
-`artifact_references` name reflects that the same entry carries both
-`repoManifest` and `largeDataReference` metadata. Inputs and intermediate
-tensors use the service payload contract plus NDNSF large-data or
-dependency-object helpers.
-Repo-backed artifacts still fetch through the manifest-aware repo path, but the
-execution spec also carries the same large-data reference metadata shape used
-by inputs and activations. New planner or executor code should consume that
-reference metadata instead of passing naked Data-name strings.
-The APP plan builder now carries the reference in each artifact spec first; the
-embedded repo manifest remains as fetch metadata for repo-backed providers and
-as a compatibility fallback for older scripts.
-The metadata has a `source` field: `repo-manifest` means the provider should
-use the repo manifest-aware object fetch path, while `ndn-large-data` means the
-provider can fetch the named encrypted large Data directly.
-Generated repo deployment manifest files write both fields explicitly for each
-artifact: `repoManifest` for the manifest-aware fetch path and
-`largeDataReference` for human/planner inspection of source, Data name, hash,
-and size. The runtime execution spec also carries these camelCase fields while
-keeping legacy snake_case aliases for older providers. New provider code should
-prefer `largeDataReference` and only fall back to `repoManifest` or
-`repo_manifest` for compatibility.
-
-Provider side:
-
-```python
-from ndnsf_distributed_inference.app_sdk import APPProvider
-
-provider = APPProvider.from_config("yolo_policy.yaml", provider_id="A")
-provider.serve_service(
-    service="/AI/YOLO/SplitInference",
-    roles="all",
-    handler=handle_assigned_role,
-    backends=["onnxruntime"],
-    temp_dir="/tmp/ndnsf-yolo-provider-A",
-    has_model=False,
-    can_provision=True,
-)
-provider.run()
-```
-
-Providers use one service-level registration. In the common homogeneous-worker
-case, every provider can advertise `roles="all"` with `can_provision=True`.
-The selected provider for a role downloads the role artifact from the
-assignment and becomes capable of executing that role for the request. A
-deployment that has already installed model shards locally can instead pass
-`has_model=True, can_provision=False`.
-
-Provider-side Python handlers can also use a separate worker pool:
-
-```python
-provider = APPProvider.from_config(
-    "yolo_policy.yaml",
-    provider_id="A",
-    handler_workers=4,
-)
-```
-
-The NDNSF callback waits for the worker result so the collaboration context
-remains valid, while expensive Python model logic runs outside the NDNSF
-callback function itself.
-
-Controller side:
-
-```python
-from ndnsf_distributed_inference.app_sdk.controller import APPController
-
-controller = APPController.from_config("yolo_policy.yaml")
-controller.run()
-```
-
-Deployment-only utilities:
-
-```python
-from ndnsf_distributed_inference.app_sdk import APPDeployment
-
-deployment = APPDeployment.from_config("yolo_policy.yaml")
-print(deployment.trust_schema)
-print(deployment.policy_file)
-```
-
-For multi-service deployments, call `provider.serve_service(...)` once per
-service and use `client.async_distributed_inference(...)` for concurrent
-requests across one or more services. The service name still determines the
-fixed role set and dependency graph used for each request.
+Historical signed deployment records use `RequestRef` for durable identity.
+Reopening a record recovers persisted state and results. The native request
+handle controls active inference.
 
 ## Example Families
 
@@ -1388,22 +1107,13 @@ yolo_2x2/
   same dependency-driven role handler regardless of layout.
 
 pytorch_eager_2x2/
-  Four-provider fully connected ONNX example generated from a PyTorch-defined
-  model. The splitter exports a full ONNX reference graph, analyzes candidate
-  cut points, then writes four ONNX shards: two hidden-layer shards and two
-  output-layer shards. It verifies the distributed result against a local
-  full-model reference.
+  Exports one fully connected ONNX graph, a frozen input and an independent
+  NumPy reference. The native MiniNDN deployment partitions the graph into
+  four sequential roles and checks the complete output.
 ```
 
-The ONNX examples represent the preferred portable deployment path when a
-model can be exported to ONNX. The fully connected example shows why some
-model families still need model-specific splitters: a generic sequential ONNX
-cut can find graph boundaries, but horizontal splitting inside a dense layer
-requires knowledge of weight rows, activation offsets, and output merge order.
-
-The lower-level `DistributedInferenceClient`,
-`DistributedInferenceProvider`, and `DistributedInferenceController` remain
-available for framework developers and experiments that need direct control.
+The fully connected toy uses the generic ONNX source partition path. Its
+deployment declares three ordered cuts in the same component candidate.
 
 ## DistributedRepo Integration
 
@@ -1433,82 +1143,47 @@ whether the repo stored it as one Data packet, many segmented Data packets, or
 a replicated object. The planner and dependency graph should therefore talk in
 terms of object references and manifests, not repo segment names.
 
-## Lower-Level API Sketch
+## Reusing a prepared text model
 
-User side:
+Configure the text model under the key `default` in the Requester configuration.
+Prepare it once per runtime. Each prompt below has its own request ID, deadline,
+cancellation and complete result. Use a conversation for turns that share state.
 
 ```python
-from ndnsf_distributed_inference.client import DistributedInferenceClient
-from ndnsf_distributed_inference.policy import load_or_generate_deployment
-from ndnsf import CollaborationRole
+from ndnsf_distributed_inference import api
 
-deployment = load_or_generate_deployment("yolo_policy.yaml", "/tmp/yolo-policy")
-service = deployment.service_policy("/AI/YOLO/SplitInference")
-client = DistributedInferenceClient.connect(
-    group=deployment.group,
-    controller=deployment.controller,
-    user=deployment.user,
-    trust_schema=deployment.trust_schema,
-)
-request_payload = encode_image_for_yolo(image_tensor)
-graph = deployment.dependency_graph_for_service(service.name)
-result = client.infer_deployed_service(
-    service.name,
-    request_payload,
-    roles=[CollaborationRole(role=role, service=service.name)
-           for role in service.roles],
-    key_scopes=graph.key_scopes(),
-    dependencies=list(service.dependencies),
-    role_scopes=graph.role_scopes(),
-)
+config = api.RuntimeConfig()
+config.native_config_path = "/path/to/requester.json"
+options = api.RequestOptions()
+options.timeout_s = 60
+options.output_mode = "TOKEN_STREAMING"
+options.stream = api.StreamOptions()
+generation = api.GenerationOptions()
+generation.max_new_tokens = 32
+options.generation = generation
+
+with api.Runtime.open(config) as runtime:
+    user = runtime.user()
+    model = user.prepare("default", timeout_s=60)
+    for prompt in ("What is NDN?", "What is a Data packet?"):
+        request = user.request(model, api.Input.text(prompt), options=options)
+        try:
+            print(bytes(request.result().payload))
+        except BaseException:
+            request.cancel()
+            raise
 ```
 
-For a generated `DistributedInferencePlan`, prefer the explicit plan-session
-API when running repeated inference against the same deployed layout:
+<a id="controller-setup"></a>
+
+Start the Controller with the generated policy.
 
 ```python
-session = client.deploy_plan(plan)
-
-for image in images:
-    result = client.invoke_plan(
-        session,
-        encode_image_for_yolo(image),
-        ack_timeout_ms=300,
-        timeout_ms=10000,
-    )
-```
-
-`deploy_plan(...)` installs or reuses static model/runtime artifacts, key-scope
-material, role metadata, dependency tensor lists, object-name templates, and
-static segment-count hints. `invoke_plan(...)` sends only the changing input
-payload/reference plus the normal NDNSF collaboration request.
-
-Provider side:
-
-```python
-from ndnsf_distributed_inference.provider import DistributedInferenceProvider
+from ndnsf import ServiceController
 from ndnsf_distributed_inference.policy import load_or_generate_deployment
 
 deployment = load_or_generate_deployment("yolo_policy.yaml", "/tmp/yolo-policy")
-inference = DistributedInferenceProvider.create(
-    provider_id=deployment.provider_id_for_role("/Stage/0"),
-    group=deployment.group,
-    controller=deployment.controller,
-    provider_prefix=deployment.provider_prefix,
-    trust_schema=deployment.trust_schema,
-)
-inference.add_role("/AI/YOLO/SplitInference", "/Stage/0", handle_stage0)
-inference.run()
-```
-
-Controller side:
-
-```python
-from ndnsf_distributed_inference.app_sdk.controller import DistributedInferenceController
-from ndnsf_distributed_inference.policy import load_or_generate_deployment
-
-deployment = load_or_generate_deployment("yolo_policy.yaml", "/tmp/yolo-policy")
-controller = DistributedInferenceController.create(
+controller = ServiceController(
     controller_prefix=deployment.controller,
     policy_file=deployment.policy_file,
     trust_schema=deployment.trust_schema,
@@ -1531,7 +1206,7 @@ For users who are not familiar with NDN, the intended API boundary is:
 
 ```text
 Application code:
-  APPClient / APPProvider / APPController
+  Runtime / User / PreparedModel / RequestHandle
   SplitterOutput or yolo_policy.yaml
   execute_onnx_dependency_chunk(...) for ONNX role handlers
 
@@ -2209,92 +1884,32 @@ against a fake OpenAI-compatible server:
 python3 Experiments/NDNSF_DI_Run_Minindn_Regressions.py --case llama-server-local
 ```
 
-The MiniNDN repo-backed smoke uses `AI_Lab.conf`, stores fake GGUF/runtime
-artifacts in an NDNSF-DistributedRepo node, lets the provider materialize them
-from the repo manifest, starts a managed fake `llama-server`, and invokes the
-LLM inference service through NDNSF:
+Run a native GGUF chat deployment using its installed Ops environment.
+Use a deployment with the GGUF catalog, Provider runtime profiles, and complete
+chat requests in `requester.turns`:
 
 ```bash
-sudo -E env PYTHONPATH="$PWD/NDNSF-DistributedInference:$PWD/pythonWrapper:$PWD/Experiments:${PYTHONPATH:-}" \
-  python3 Experiments/NDNSF_DI_LlamaServer_Minindn.py
+python3 Experiments/NDNSF_DI_Run_Minindn_Regressions.py \
+  --case llama-server-minindn --deployment /path/to/deployment.json
 ```
 
-The same smoke is also available through the DI regression runner:
+For a matched direct llama-server baseline, use the same deployment:
 
 ```bash
-python3 Experiments/NDNSF_DI_Run_Minindn_Regressions.py --case llama-server-minindn
+python3 Experiments/NDNSF_DI_Run_Minindn_Regressions.py \
+  --case llama-server-real-minindn --deployment /path/to/deployment.json \
+  --results-dir /path/to/new-results
 ```
 
-For a real Qwen2.5-0.5B GGUF + real llama.cpp `llama-server` validation run,
-prepare the artifacts first:
+With `requester.model_input.mode=stored`, also supply `--baseline-folder` with
+an independent copy of the pinned GGUF folder. The baseline checks the model
+and llama-server identity, replays the same requests, and writes native and
+local timings and response comparisons to `llama-real-benchmark-summary.json`.
+For multi-request measurements, list the measured requests in the deployment.
+See [local validation](../Experiments/guides/local-validation.md) for publication
+and cold-start setup.
 
-```bash
-python3 examples/python/NDNSF-DistributedInference/llama_server/download_qwen_gguf.py \
-  --dest third_party/qwen
-
-git clone --depth 1 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp-src
-cmake -S third_party/llama.cpp-src -B third_party/llama.cpp-build \
-  -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_SERVER=ON -DLLAMA_CURL=OFF -DGGML_NATIVE=OFF
-cmake --build third_party/llama.cpp-build --target llama-server -j"$(nproc)"
-mkdir -p third_party/llama.cpp-local/bin
-cp -a third_party/llama.cpp-build/bin/llama-server third_party/llama.cpp-local/bin/
-cp -a third_party/llama.cpp-build/bin/lib*.so* third_party/llama.cpp-local/bin/
-```
-
-Then run the MiniNDN real-runtime smoke:
-
-```bash
-python3 Experiments/NDNSF_DI_Run_Minindn_Regressions.py --case llama-server-real-minindn
-```
-
-The recorded run used `AI_Lab.conf`, materialized the real Qwen GGUF model and
-a self-extracting llama-server runtime bundle on the provider, then invoked the
-LLM service through NDNSF-DI:
-
-```text
-LLAMA_SERVER_REAL_MININDN_OK artifact_source=local-reference \
-  local_cold_ms=753.51 local_warm_ms=377.33 distributed_ms=704.77
-```
-
-For steady-state performance comparisons, use repeated requests in one user
-process rather than a single smoke request:
-
-```bash
-sudo -E env PYTHONPATH="$PWD/NDNSF-DistributedInference:$PWD/pythonWrapper:$PWD/Experiments:${PYTHONPATH:-}" \
-  python3 Experiments/NDNSF_DI_LlamaServer_Minindn.py \
-    --real-artifacts \
-    --artifact-source local-reference \
-    --output-dir results/llama_server_real_minindn_simple_quiet_60s_latest \
-    --model-path third_party/qwen/qwen2.5-0.5b-instruct-q4_k_m.gguf \
-    --llama-runtime-dir third_party/llama.cpp-local/bin \
-    --prompt 'Say hello in five words.' \
-    --max-tokens 16 \
-    --provider-start-timeout-s 300 \
-    --timeout-ms 180000 \
-    --ack-timeout-ms 1500 \
-    --local-measured-requests 10 \
-    --warmup-requests 2 \
-    --measured-duration-s 60 \
-    --request-interval-ms 1000 \
-    --llama-server-extra-arg=--ctx-size \
-    --llama-server-extra-arg=512 \
-    --llama-server-extra-arg=--threads \
-    --llama-server-extra-arg=2 \
-    --llama-server-extra-arg=--parallel \
-    --llama-server-extra-arg=1 \
-    --llama-server-extra-arg=--no-webui
-```
-
-The 60-second run writes `llama-user-measured.csv` and
-`llama-real-benchmark-summary.json`. A representative current run is
-`results/llama_server_real_minindn_simple_quiet_60s_20260615_190340`:
-
-```text
-local direct llama-server p50:        351.83 ms
-distributed NDNSF-DI p50:             458.68 ms
-provider llama.cpp p50:               383.88 ms
-estimated NDNSF/provider overhead p50: 83.21 ms
-```
+### Historical llama-server measurements
 
 This is a replicated-provider LLM serving baseline, not transformer-layer
 model parallelism. The provider-side llama.cpp timing still dominates the
@@ -2605,15 +2220,7 @@ It is still a pipeline-parallel proof for one next-token forward pass; it does
 not yet include KV-cache-aware decode, tensor-parallel attention/MLP sharding,
 or an optimized native C++ provider for the Qwen ONNX stages.
 
-The client can publish the manifest through NDNSF:
-
-```python
-client = APPClient.from_config("yolo_policy.yaml")
-result = client.publish_service_manifest("/AI/YOLO/SplitInference")
-print(result.encrypted_data_name)
-```
-
-This uses the same NDNSF encrypted large-Data path as model shards and runtime
+Deployment tools publish signed manifests through NDNSF. This uses the same NDNSF encrypted large-Data path as model shards and runtime
 artifacts: the payload is carried in NDN Data packets signed by the local NDN
 identity, and encrypted when the service policy requires confidentiality. Model
 files, ONNX shards, runner scripts, and executable bundles follow the same
@@ -2640,83 +2247,9 @@ artifact_security:
 If any of these are missing, provider code that asks for
 `allow_executables=True` fails before the provider starts serving requests.
 
-## Historical YOLO ONNX Split Example
+## YOLO ONNX Source Partitioning
 
-For current MiniNDN validation, use the
-[native YOLO regression](#7-run-the-full-minindn-smoke-tests).
-
-The example exports a small Ultralytics YOLO model into two ONNX stages. The
-splitter writes the ONNX shard paths into the generated policy, providers load
-their local shard for their assigned role, and the user requests the service by
-name.
-
-Install Python dependencies:
-
-```bash
-python3 -m pip install -e ./pythonWrapper
-python3 -m pip install -e ./NDNSF-DistributedInference
-python3 -m pip install "ultralytics>=8.4" "onnx>=1.16" "onnxruntime>=1.18"
-```
-
-Generate ONNX shards and a policy from the YOLO splitter:
-
-```bash
-python3 examples/python/NDNSF-DistributedInference/yolo_split/split_model.py \
-  --model yolo26n.pt \
-  --auto-split \
-  --out-dir /tmp/ndnsf-yolo-split \
-  --policy /tmp/ndnsf-yolo-split/yolo_policy.yaml
-```
-
-With `--auto-split`, the splitter first exports a full ONNX model, runs the
-optional graph analyzer and homogeneous-provider planner, maps the recommended
-ONNX cut back to a YOLO module boundary, and then exports the two ONNX stages.
-Without `--auto-split`, the example keeps the fixed YOLO-specific split for
-repeatability. Both paths still emit the same `SplitterOutput` policy format.
-
-After installation, application code can import the distributed inference layer
-from any working directory:
-
-```python
-from ndnsf_distributed_inference.client import DistributedInferenceClient
-```
-
-Run one role per shell or MiniNDN node:
-
-```bash
-python3 examples/python/NDNSF-DistributedInference/yolo_split/controller.py \
-  --config /tmp/ndnsf-yolo-split/yolo_policy.yaml
-python3 examples/python/NDNSF-DistributedInference/yolo_split/provider.py \
-  --config /tmp/ndnsf-yolo-split/yolo_policy.yaml \
-  --temp-dir /tmp/ndnsf-yolo-stage0
-python3 examples/python/NDNSF-DistributedInference/yolo_split/provider.py \
-  --config /tmp/ndnsf-yolo-split/yolo_policy.yaml \
-  --provider-id A --temp-dir /tmp/ndnsf-yolo-stage1
-python3 examples/python/NDNSF-DistributedInference/yolo_split/user.py \
-  --config /tmp/ndnsf-yolo-split/yolo_policy.yaml
-```
-
-For an end-to-end MiniNDN regression that generates the auto-split policy and
-then runs the controller, Stage 0 provider, Stage 1 provider, and user on
-separate MiniNDN nodes:
-
-```bash
-sudo -E python3 Experiments/NDNSF_DI_YoloSplit_Minindn.py
-```
-
-The smoke test succeeds only when the user log contains:
-
-```text
-YOLO_SPLIT_RESULT ... ok=true
-YOLO_SPLIT_MININDN_OK ...
-```
-
-The unified entry also includes a fast local ONNX executor check that does not
-start MiniNDN:
-
-```bash
-python3 Experiments/NDNSF_DI_Run_Minindn_Regressions.py --case onnx-executor
-```
+Use the [native YOLO example](../examples/python/NDNSF-DistributedInference/README.md#running-the-minindn-examples) for source export and a two-Provider MiniNDN run.
 
 ## YOLO Layout Split API Example
 
@@ -2869,12 +2402,14 @@ planned segment and byte counts when the splitter can estimate them. They are
 meant to guide generic dataflow optimizations instead of tuning a single YOLO
 layout by hand.
 
-The executor also has a small non-MiniNDN smoke test that builds a toy ONNX DAG
-with one fan-out edge and one fan-in join:
+The native executor regression runs an ONNX toy with a fan-out and a fan-in
+join on four independently managed MiniNDN Providers. Prepare its source graph,
+input and independent reference, then bind them to the frozen deployment:
 
 ```bash
-PYTHONPATH="NDNSF-DistributedInference:$PYTHONPATH" \
-  python3 Experiments/NDNSF_DI_OnnxExecutor_Smoke.py
+python3 Experiments/NDNSF_DI_OnnxExecutor_Smoke.py --prepare-fixture "$fixture"
+"$ops_python" Experiments/NDNSF_DI_Run_Minindn_Regressions.py \
+  --case onnx-executor --deployment "$deployment" --fixture "$fixture"
 ```
 
 The smoke succeeds only when it prints:
@@ -3468,39 +3003,15 @@ next activation reference. The final chunk publishes the response. The user
 compares that response with a local full YOLO forward pass and prints `ok=true`
 only when the values match.
 
-A provider can advertise all four roles without understanding NDN internals:
+The installed `di-native-provider` accepts roles within local policy and
+resource limits. After validating Selection, it resolves the admitted material
+from its local cache or Repo and executes its assignment.
 
-```python
-provider = APPProvider.from_config("yolo_policy.yaml", provider_id="A")
-provider.serve_service(
-    service="/AI/YOLO/2x2Inference",
-    roles="all",
-    handler=handle_yolo_role,
-    backends=["onnxruntime"],
-    temp_dir="/tmp/provider-A",
-    has_model=False,
-    can_provision=True,
-    allow_executables=True,
-)
-provider.run()
-```
-
-Inside `handle_yolo_role(ctx)`, the APP uses normal Python model logic and the
-provided collaboration context:
-
-```python
-if ctx.role == "/Stage/0/Shard/0":
-    hidden = run_stage0_shard0(ctx.execution.path("model"), ctx.request)
-    ctx.publish_output(hidden, key_scope="stage0-to-stage1",
-                       topic_suffix="Stage-0-Shard-0")
-```
-
-For more complex layouts, the APP changes role names and dependency scopes; the
-NDNSF-facing deployment, artifact, and security mechanics stay the same.
-
-`Experiments/NDNSF_DI_Yolo2x2_Repo_Minindn.py` is still useful, but it is a
-DistributedRepo storage smoke test. Use `Experiments/NDNSF_DI_Yolo2x2_Minindn.py`
-when you want to verify end-to-end split inference and result consistency.
+`Experiments/NDNSF_DI_Yolo2x2_Repo_Minindn.py --model PATH` checks publication
+to two replicas and byte-for-byte readback with three native Repos in MiniNDN.
+Use `--application-python` when MiniNDN and the installed Repo bindings use
+different Python interpreters. Use `Experiments/NDNSF_DI_Yolo2x2_Minindn.py`
+to verify end-to-end split inference and result consistency.
 
 ## iTiger Qwen2.5 scaling (Spec 109)
 
@@ -3551,18 +3062,16 @@ SIF, and measured 32 GB stage-fit gate are required before any live submission.
 
 Install only required distributions under `packaging/python/`. External
 optimizers implement the ten public SDK protocols; omitted hooks resolve to
-named defaults. `RunnerAdapterRegistry` remains independent. `APPDeployment`
-uses external `ArtifactReference` values and `APPClient` provides durable
-submit/reopen/wait/cancel/stream/result handles. The aggregate provides the shared namespace and owner-package dependencies.
-Writing and reopening encrypted APP request records requires the matching
+named defaults. `RunnerAdapterRegistry` remains independent. Signed deployments use external
+`ArtifactReference` values. Writing and reopening encrypted APP request records requires the matching
 installed `ndnsf` binding. The native codec seals each request envelope and
 authenticates its request ID and expiry on read.
 
 For host-only `ndnsf-di cluster` management, install `ndnsf-di-ops`; its normal
-dependency resolver installs the Name codec without App, native bindings or
-the compatibility aggregate. Install `ndnsf-di-ops[app]` when using the legacy
-App commands. The full-stack and compatibility installations already include App.
-These host packaging choices do not require rebuilding the runtime SIF.
+dependency resolver installs the Name codec. Validate with `cluster check`,
+start a local deployment with `cluster up`, and inspect or stop it with
+`cluster status` and `cluster down`. The historical signed-revision journal
+remains available to its fixtures through its implementation module.
 
 On Slurm, `storage.actor_log_root` can place managed actor logs in a private
 directory on the actor's node. Use an absolute directory disjoint from the
@@ -3591,18 +3100,15 @@ while that window remains open. Controller and external actors do not accept thi
 
 An exact-model request sets one candidate with `exact_semantics=True`; an
 alternative-model request supplies an operator-authorized bounded candidate
-set to `ModelVariantPolicy`. Applications construct one process-local
-`DistributedInferenceEngine(DefaultOptimizationSuite())` or inject an explicit
-external `OptimizationSuite` into the authorized deployment coordinator's
-`InferenceClient.from_config(..., optimization=suite)`. Remote requesters do
-not execute that suite. Model execution is registered separately through
+set to `ModelVariantPolicy`. The authorized deployment coordinator runs the configured optimization suite.
+Model execution is registered separately through
 `RunnerAdapterRegistry`, so registering an ONNX/Qwen/llama Runner never selects
 that Runner or weakens Core eligibility. Models and tokenizer weights stay in
 external mounted artifacts, not Python wheels or container images.
 
 ### Durable APP state and request-envelope keys
 
-Production `APPClient.from_config()` and `APPDeployment.from_config()` require
+Production signed deployment journals require
 an operator-selected persistent `state_root` (or `NDNSF_DI_STATE_ROOT`). They
 never fall back to `/tmp`. Durable request submission additionally requires an
 owner-injected `RequestEnvelopeKeyProvider`, an owner-only raw 32-byte

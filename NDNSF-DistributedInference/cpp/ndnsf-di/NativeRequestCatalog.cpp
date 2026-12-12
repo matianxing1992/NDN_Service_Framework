@@ -54,8 +54,63 @@ NativeRequestCatalog::usesLocalGguf(const NativeJson& configuration)
 namespace {
 enum class CatalogRoute { QWEN, LLAMA, ONNX_SOURCE, AUTOMATIC, DEEPSEEK_V41 };
 
-class PreparedGgufPipelineSplit final : public NativeModelSplitStrategy,
-                                        public CooperativeModelSplitStrategy
+qwen::NativeQwenLayerSplit
+transformerLayerSplit(const NativeJson& layout, const std::string& family)
+{
+  using RankArtifacts = std::map<std::string, std::vector<std::string>>;
+  return qwen::NativeQwenLayerSplit(
+    layout.at("layer_ranges").get<std::vector<qwen::NativeQwenLayerSplit::LayerRange>>(),
+    layout.at("artifact_digests_by_role").get<std::map<std::string, std::string>>(),
+    layout.at("weight_bytes_by_role").get<std::map<std::string, std::uint64_t>>(),
+    layout.at("roles").get<std::vector<std::string>>(),
+    layout.at("tensor_degrees").get<std::vector<std::uint64_t>>(),
+    layout.value("input_ingress_role", std::string{}),
+    layout.value("result_egress_role", std::string{}), family,
+    layout.value("rank_artifact_digests_by_role", RankArtifacts{}));
+}
+
+bool
+hasTensorRanks(const NativeJson& layout)
+{
+  const auto& degrees = layout.at("tensor_degrees");
+  return std::any_of(degrees.begin(), degrees.end(),
+    [] (const auto& degree) { return degree.template get<std::uint64_t>() > 1; });
+}
+
+qwen::QwenTpProjection
+tensorProjection(const NativeJson& layout)
+{
+  const auto mode = layout.value("tensor_projection", std::string{"partial-sum"});
+  if (mode == "partial-sum") return qwen::QwenTpProjection::PARTIAL_SUM;
+  if (mode == "full-k") return qwen::QwenTpProjection::FULL_K;
+  if (mode == "full-k-local-output") return qwen::QwenTpProjection::FULL_K_LOCAL_OUTPUT;
+  throw std::invalid_argument("unsupported tensor projection mode");
+}
+
+std::map<std::string, std::vector<std::uint64_t>>
+tensorRankWeights(const NativeJson& layout, bool sourceBound)
+{
+  const auto weights = layout.find("tensor_rank_weights_by_role");
+  if (weights == layout.end())
+    return {};
+  if (!sourceBound || !weights->is_object() || weights->empty())
+    throw std::invalid_argument("tensor rank weights require a source-bound sharded Qwen plan");
+  std::map<std::string, std::vector<std::uint64_t>> result;
+  for (const auto& stage : weights->items()) {
+    if (!stage.value().is_array() || stage.value().empty())
+      throw std::invalid_argument("tensor rank weights require a nonempty array per stage");
+    auto& values = result[stage.key()];
+    for (const auto& weight : stage.value()) {
+      if (!weight.is_number_integer() || weight < 1 ||
+          weight > std::numeric_limits<std::int32_t>::max())
+        throw std::invalid_argument("tensor rank weights must be bounded positive integers");
+      values.push_back(weight.get<std::uint64_t>());
+    }
+  }
+  return result;
+}
+
+class PreparedGgufPipelineSplit final : public CooperativeModelSplitStrategy
 {
 public:
   explicit PreparedGgufPipelineSplit(NativeSplitCandidate candidate)
@@ -67,7 +122,7 @@ public:
 
   std::vector<NativeSplitCandidate>
   enumerate(const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
-            const NativeCandidateBudget& budget) const override
+            const NativeCandidateBudget& budget) const
   {
     budget.validate();
     if (model.canonicalJson() != m_candidate.model.canonicalJson() ||
@@ -626,8 +681,16 @@ NativeRequestCatalog::loadWithTensorLayouts(const std::string& configurationJson
 }
 
 NativeRequestCatalog
+NativeRequestCatalog::loadStoredGgufChat(const std::string& configurationJson,
+  const NativeGgufFolder& folder, const NativeAssemblyControl& control)
+{
+  return loadImpl(configurationJson, {}, control, nullptr, &folder);
+}
+
+NativeRequestCatalog
 NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanonicalSource source,
-  const NativeAssemblyControl& control, std::vector<NativeOnnxNodeLayout>* layouts)
+  const NativeAssemblyControl& control, std::vector<NativeOnnxNodeLayout>* layouts,
+  const NativeGgufFolder* storedGguf)
 {
   control.requireActive();
   if (configurationJson.size() > NATIVE_REQUEST_CATALOG_MAX_BYTES)
@@ -645,6 +708,9 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   auto& model = entry.model;
   model.descriptor = NativeModelDescriptor::fromCanonicalJson(nativeCanonicalJson(root.at("model")));
   const auto& split = root.at("splitter");
+  if (storedGguf && (split.at("kind") != GGUF_FOLDER_SPLITTER ||
+                     model.descriptor.adapterId != GGUF_CHAT_ADAPTER))
+    throw std::invalid_argument("DI_GGUF_STORED_CATALOG_ADAPTER");
   if (usesLocalGguf(root)) {
     const auto& localSource = root.at("source");
     if (layouts || !source.modelBytes.empty() || source.initializerBytes ||
@@ -659,7 +725,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       split.at("roles").get<std::vector<std::string>>(), model.descriptor.adapter.backends);
     auto layout = split.at("kind") == GGUF_FOLDER_SPLITTER
       ? buildNativeGgufFolderCatalog(root, std::move(model.descriptor), std::move(resources),
-                                    control)
+                                    control, storedGguf)
       : deepseek::nativeBuildGgufPipelineCatalogLayout(
           root, std::move(model.descriptor), std::move(resources), control);
     NativeRequestCatalog result;
@@ -669,15 +735,14 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
         layout.roles, std::move(layout.recipeDigest),
         root.at("max_payload_bytes").get<std::size_t>()));
     const auto splitter = std::make_shared<PreparedGgufPipelineSplit>(layout.candidate);
-    result.splitter = splitter;
     result.cooperativeSplitter = splitter;
     std::vector<NativePreparedPlanningCandidate> candidates;
     candidates.push_back({std::move(layout.candidate), std::move(layout.roles)});
+    const auto generation = result.model.descriptor.adapterId == GGUF_CHAT_ADAPTER ? nullptr :
+      std::make_shared<const deepseek::DeepSeekV41GenerationFacts>(std::move(layout.generation));
     auto owned = std::shared_ptr<const NativePreparedPlanningTemplate>(
       new const NativePreparedPlanningTemplate(result.preparation->modelRefFor(
-        result.model.descriptor), result.cooperativeSplitter, candidates,
-        std::make_shared<const deepseek::DeepSeekV41GenerationFacts>(
-          std::move(layout.generation))));
+        result.model.descriptor), result.cooperativeSplitter, candidates, generation));
     result.planningCache = std::shared_ptr<const NativePreparedPlanningCache>(
       new const NativePreparedPlanningCache(splitter->identity(), std::move(candidates),
         NativeJson::array(), std::move(owned)));
@@ -715,15 +780,24 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     throw std::invalid_argument("tensor layout preflight requires ONNX_SOURCE");
   const bool canonicalSteps = route == CatalogRoute::ONNX_SOURCE &&
     split.contains("step_template_v2");
+  const bool sourceTensor = route == CatalogRoute::ONNX_SOURCE && !canonicalSteps &&
+    split.contains("selection_mode") && split.at("selection_mode") == "tensor_parallel";
+  std::vector<NativeOnnxNodeLayout> sourceTensorLayouts;
   const bool physicalDeepSeekRanks = root.contains("rank_source");
   if (physicalDeepSeekRanks &&
       (route != CatalogRoute::DEEPSEEK_V41 || quantized || model.descriptor.precision != "fp32"))
     throw std::invalid_argument("rank_source requires a DeepSeek FP32 catalog");
   const bool sourceDefined = route == CatalogRoute::QWEN || route == CatalogRoute::LLAMA;
+  const auto alternativeLayouts = split.find("layouts");
+  const bool groupedTransformer = alternativeLayouts != split.end();
+  if (groupedTransformer &&
+      (route != CatalogRoute::QWEN || !alternativeLayouts->is_array() ||
+       split.size() != 2 || root.contains("state_inputs") || root.contains("state_outputs")))
+    throw std::invalid_argument("native Qwen layout set requires per-layout contracts");
   using RankArtifacts = std::map<std::string, std::vector<std::string>>;
-  const auto rankArtifacts = sourceDefined
+  const auto rankArtifacts = sourceDefined && !groupedTransformer
     ? split.value("rank_artifact_digests_by_role", RankArtifacts{}) : RankArtifacts{};
-  const auto resourceProfiles = sourceDefined
+  const auto resourceProfiles = sourceDefined && !groupedTransformer
     ? resourceProfilesFromCatalog(split, split.at("roles").get<std::vector<std::string>>(),
                                   model.descriptor.adapter.backends)
     : std::map<std::string, NativeRoleResourceRequirement>{};
@@ -768,6 +842,10 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     model.canonicalInitializerDigest = facts.value("initializer_digest", std::string{});
     entry.sourceGraphInspection = std::move(decodedMetadata.graph);
     automaticContract = std::move(decodedMetadata.automaticContract);
+    sourceTensorLayouts = std::move(decodedMetadata.tensorLayouts);
+    if ((sourceTensor && sourceTensorLayouts.empty()) ||
+        (!sourceTensor && !sourceTensorLayouts.empty()))
+      throw std::invalid_argument("native prepared tensor layout does not match the catalog");
   }
   else {
     model.canonicalSourceBytes = source.modelBytes.size();
@@ -892,22 +970,28 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   std::optional<deepseek::DeepSeekV41Facts> deepseekFacts;
   std::map<std::string, std::string> sourceRoleByUnit;
   std::shared_ptr<qwen::NativeQwenLayerSplit> transformerStrategy;
+  std::vector<qwen::NativeQwenLayerSplit> transformerLayouts;
   if (sourceDefined) {
     const auto modelFamily = route == CatalogRoute::LLAMA ? "llama" : "qwen";
-    // A sharded stage needs one artifact per rank. The catalog accepts the
-    // per-rank map when present and leaves it empty otherwise, in which case the
-    // splitter keeps the legacy single-artifact path for degree-one stages only.
-    transformerStrategy = std::make_shared<qwen::NativeQwenLayerSplit>(
-      split.at("layer_ranges").get<std::vector<qwen::NativeQwenLayerSplit::LayerRange>>(),
-      split.at("artifact_digests_by_role").get<std::map<std::string, std::string>>(),
-      split.at("weight_bytes_by_role").get<std::map<std::string, std::uint64_t>>(),
-      split.at("roles").get<std::vector<std::string>>(), split.at("tensor_degrees").get<std::vector<std::uint64_t>>(),
-      split.value("input_ingress_role", std::string{}), split.value("result_egress_role", std::string{}),
-      modelFamily, rankArtifacts);
+    if (groupedTransformer) {
+      NativeCandidateBudget{alternativeLayouts->size()}.validate();
+      transformerLayouts.reserve(alternativeLayouts->size());
+      for (const auto& layout : *alternativeLayouts) {
+        control.requireActive();
+        if (!layout.is_object() || layout.contains("tensor_local_mlp_layers") ||
+            layout.contains("layouts"))
+          throw std::invalid_argument("native Qwen layout definition is invalid");
+        transformerLayouts.push_back(transformerLayerSplit(layout, modelFamily));
+      }
+      transformerStrategy = std::make_shared<qwen::NativeQwenLayerSplit>(transformerLayouts);
+    }
+    else {
+      transformerStrategy = std::make_shared<qwen::NativeQwenLayerSplit>(
+        transformerLayerSplit(split, modelFamily));
+    }
     model.graph = transformerStrategy->inspectGraph(
       model.descriptor, model.descriptor.sourceRevision, entry.recipe.maxNodes);
     result.cooperativeSplitter = transformerStrategy;
-    result.splitter = transformerStrategy;
   }
   else if (canonicalSteps) {
     if (model.descriptor.modelFormat != "onnx" || model.descriptor.adapterId != "wan" ||
@@ -966,12 +1050,9 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       split.at("service_name").get<std::string>(), std::move(resources), planningControl);
     detail::logNativeWorkPhase(preparationId, "catalog-split-candidate", candidateWork);
     auto strategy = std::make_shared<wan::NativeWanSplitStrategy>(std::move(candidate));
-    result.cooperativeSplitter = strategy;
-    result.splitter = std::move(strategy);
+    result.cooperativeSplitter = std::move(strategy);
   }
   else if (route == CatalogRoute::ONNX_SOURCE) {
-    if (referenceOnly)
-      throw std::invalid_argument("DI_NATIVE_PREPARATION_REFERENCE_RESTORE_UNSUPPORTED");
     if (split.contains("mode"))
       throw std::invalid_argument(
         "ONNX_SOURCE splitter.mode is retired; use selection_mode");
@@ -988,18 +1069,46 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     else if (modeText == "hybrid") mode = NativeSourcePartitionMode::HYBRID;
     else if (modeText == "tensor_parallel") mode = NativeSourcePartitionMode::TENSOR_PARALLEL;
     else throw std::invalid_argument("unsupported ONNX_SOURCE mode");
-    std::vector<NativeOnnxNodeLayout> tensorLayouts;
-    auto* inspectedLayouts = mode == NativeSourcePartitionMode::TENSOR_PARALLEL
-      ? &tensorLayouts : layouts;
-    auto inspection = inspectedLayouts == nullptr
-      ? inspectNativeOnnxPlanningGraph(source, model.descriptor, control)
-      : inspectNativeOnnxTensorParallelGraph(source, model.descriptor, control, *inspectedLayouts);
+    if (referenceOnly && mode != NativeSourcePartitionMode::COMPONENT && !sourceTensor)
+      throw std::invalid_argument("DI_NATIVE_PREPARATION_REFERENCE_RESTORE_UNSUPPORTED");
+    auto* inspectedLayouts = sourceTensor ? &sourceTensorLayouts : layouts;
+    auto inspection = [&] {
+      if (referenceOnly) {
+        auto restored = std::move(entry.sourceGraphInspection.value());
+        auto graph = restoreNativeOnnxPlanningGraph(restored.graphMetadataJson,
+                                                    model.descriptor, control);
+        if (graph.graphDigest != restored.graph.graphDigest ||
+            graph.topologicalOrder != restored.nodeNames)
+          throw std::invalid_argument("prepared ONNX node index differs");
+        restored.graph = std::move(graph);
+        return restored;
+      }
+      return inspectedLayouts == nullptr
+        ? inspectNativeOnnxPlanningGraph(source, model.descriptor, control)
+        : inspectNativeOnnxTensorParallelGraph(source, model.descriptor, control,
+                                               *inspectedLayouts);
+    }();
     model.graph = inspection.graph;
-    if (layouts != nullptr && inspectedLayouts == &tensorLayouts) *layouts = tensorLayouts;
+    if (layouts != nullptr && sourceTensor) *layouts = sourceTensorLayouts;
     NativeSourcePartitionProfile profile;
     profile.mode = mode;
     profile.roles = split.at("roles").get<std::vector<std::string>>();
     profile.boundaryNode = split.value("boundary_node", std::string{});
+    const auto componentCuts = split.find("boundary_nodes");
+    if (componentCuts != split.end() &&
+        (mode != NativeSourcePartitionMode::COMPONENT || split.contains("boundary_node") ||
+         !componentCuts->is_array() || componentCuts->empty() ||
+         componentCuts->size() >= model.graph.topologicalOrder.size()))
+      throw std::invalid_argument("boundary_nodes requires exclusive component cuts in the source graph");
+    const auto pipelineCuts = split.find("pipeline_boundaries");
+    if (pipelineCuts != split.end()) {
+      if (mode != NativeSourcePartitionMode::COMPONENT || split.contains("boundary_node") ||
+          componentCuts != split.end() || !pipelineCuts->is_array() ||
+          profile.roles.size() < 3 || pipelineCuts->size() != profile.roles.size() - 1 ||
+          pipelineCuts->size() >= model.graph.topologicalOrder.size())
+        throw std::invalid_argument("pipeline_boundaries requires one ordered cut per handoff");
+      profile.pipelineBoundaries = pipelineCuts->get<std::vector<std::string>>();
+    }
     profile.inputIngressRole = split.at("input_ingress_role").get<std::string>();
     profile.resultEgressRole = split.at("result_egress_role").get<std::string>();
     profile.postprocessingJson = nativeCanonicalJson(
@@ -1059,7 +1168,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       if (profile.roles.size() != 2 || !profile.boundaryNode.empty() || !ffnAnchors.empty())
         throw std::invalid_argument("tensor_parallel needs two source-derived roles without a cut");
       profile.tensorPlan = std::make_shared<NativeOnnxTensorStepPlan>(
-        buildNativeOnnxTensorStepPlan(inspection, tensorLayouts,
+        buildNativeOnnxTensorStepPlan(inspection, sourceTensorLayouts,
           {profile.roles[0], profile.roles[1]}, model.descriptor.modelName));
       for (const auto& step : profile.tensorPlan->plan.steps) {
         auto& total = profile.denseWeightBytesByRole[step.unitId];
@@ -1252,32 +1361,57 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     }
     else {
       const auto& order = model.graph.topologicalOrder;
-      const auto boundary = mode == NativeSourcePartitionMode::FULL ? order.end() :
-        std::find(order.begin(), order.end(), profile.boundaryNode);
-      if (mode == NativeSourcePartitionMode::COMPONENT &&
-          (boundary == order.begin() || boundary == order.end() || profile.roles.size() != 2))
-        throw std::invalid_argument("component source boundary does not cover two regions");
       if (profile.roles.empty())
         throw std::invalid_argument("source partition has no roles");
-      std::map<std::uint64_t, std::size_t> regionByNode;
-      for (auto node = order.begin(); node != order.end(); ++node)
-        regionByNode.emplace(inspection.canonicalNodeIndices.at(*node), node < boundary ? 0 : 1);
-      for (const auto& role : profile.roles) profile.denseWeightBytesByRole.emplace(role, 0);
-      for (const auto& [name, users] : inspection.initializerConsumers) {
-        std::set<std::size_t> regions;
-        for (const auto user : users) regions.insert(regionByNode.at(user));
-        for (const auto region : regions) {
-          auto& total = profile.denseWeightBytesByRole.at(profile.roles.at(region));
-          const auto bytes = initializerBytes(name);
-          if (bytes > std::numeric_limits<std::uint64_t>::max() - total)
-            throw std::overflow_error("ONNX_SOURCE dense initializer memory exceeds uint64");
-          total += bytes;
+      const auto denseWeightsForCut = [&](const std::vector<std::string>& boundaries) {
+        const auto regions = mapNativeSourceRegions(order, boundaries,
+                                                   [&] { control.requireActive(); });
+        std::map<std::uint64_t, std::size_t> regionByNode;
+        for (const auto& [node, region] : regions) {
+          control.requireActive();
+          regionByNode.emplace(inspection.canonicalNodeIndices.at(node), region);
         }
+        std::map<std::string, std::uint64_t> weights;
+        for (const auto& role : profile.roles) weights.emplace(role, 0);
+        for (const auto& [name, users] : inspection.initializerConsumers) {
+          control.requireActive();
+          std::set<std::size_t> regions;
+          for (const auto user : users) regions.insert(regionByNode.at(user));
+          for (const auto region : regions) {
+            auto& total = weights.at(profile.roles.at(region));
+            const auto bytes = initializerBytes(name);
+            if (bytes > std::numeric_limits<std::uint64_t>::max() - total)
+              throw std::overflow_error("ONNX_SOURCE dense initializer memory exceeds uint64");
+            total += bytes;
+          }
+        }
+        return weights;
+      };
+      if (mode == NativeSourcePartitionMode::FULL) {
+        profile.denseWeightBytesByRole = denseWeightsForCut({});
+      }
+      else if (pipelineCuts != split.end()) {
+        profile.denseWeightBytesByRole = denseWeightsForCut(profile.pipelineBoundaries);
+      }
+      else {
+        if (profile.roles.size() != 2)
+          throw std::invalid_argument("component source boundary does not cover two regions");
+        if (componentCuts != split.end()) {
+          const auto names = componentCuts->get<std::vector<std::string>>();
+          const std::set<std::string> unique(names.begin(), names.end());
+          if (unique.size() != names.size())
+            throw std::invalid_argument("component boundaries are duplicated");
+          profile.boundaryNode = names.front();
+          for (auto cut = std::next(names.begin()); cut != names.end(); ++cut)
+            profile.additionalComponentCuts.push_back({*cut, denseWeightsForCut({*cut})});
+        }
+        profile.denseWeightBytesByRole = denseWeightsForCut({profile.boundaryNode});
       }
     }
+    if (mode == NativeSourcePartitionMode::COMPONENT || sourceTensor)
+      entry.sourceGraphInspection = std::move(inspection);
     auto strategy = std::make_shared<NativeSourcePartitionStrategy>(std::move(profile));
-    result.cooperativeSplitter = strategy;
-    result.splitter = std::move(strategy);
+    result.cooperativeSplitter = std::move(strategy);
   }
   else if (route == CatalogRoute::DEEPSEEK_V41) {
     // C1: an independent DeepSeek branch. The pinned source/weight digests and
@@ -1397,8 +1531,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     // set it here as well so the automatic catalog carries its contract.
     result.automaticContract = std::make_shared<const AutomaticOnnxContract>(
       automaticModel->contract);
-    result.cooperativeSplitter = strategy;
-    result.splitter = std::move(strategy);
+    result.cooperativeSplitter = std::move(strategy);
   }
   result.stateMapping.inputs = root.value("state_inputs", NativeStateTensorMapping::Roles{});
   result.stateMapping.outputs = root.value("state_outputs", NativeStateTensorMapping::Roles{});
@@ -1417,9 +1550,10 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     // C6: the DeepSeek route publishes the same prepared graph facts as the
     // source-defined and canonical-step routes so a source-free reopen can
     // rebuild its layout/candidate without the original ONNX bytes.
-    if (sourceDefined || canonicalSteps || route == CatalogRoute::DEEPSEEK_V41)
+    if (sourceDefined || canonicalSteps || route == CatalogRoute::DEEPSEEK_V41 || sourceTensor ||
+        (route == CatalogRoute::ONNX_SOURCE && split.at("selection_mode") == "component"))
       source.preparedMetadataJson = encodeNativePreparedOnnxMetadata(
-        model, *entry.sourceGraphInspection, nullptr, control);
+        model, *entry.sourceGraphInspection, nullptr, control, sourceTensorLayouts);
     else if (route == CatalogRoute::AUTOMATIC) {
       if (!automaticModel)
         throw std::logic_error("automatic source model was released before metadata");
@@ -1434,46 +1568,27 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   // The projected-plan branch runs after the source is moved into the catalog entry, so
   // the bytes the shape derivation needs are captured here. `deriveQwenTpShape` parses
   // the serialized graph, which only exists before the move.
-  const auto weights = split.find("tensor_rank_weights_by_role");
-  const auto projectionMode = split.value("tensor_projection", std::string{"partial-sum"});
-  const bool fullK = projectionMode == "full-k" || projectionMode == "full-k-local-output";
-  const auto projection = projectionMode == "full-k-local-output"
-    ? qwen::QwenTpProjection::FULL_K_LOCAL_OUTPUT
-    : fullK ? qwen::QwenTpProjection::FULL_K : qwen::QwenTpProjection::PARTIAL_SUM;
-  if (split.contains("tensor_projection") &&
-      (route != CatalogRoute::QWEN || (projectionMode != "partial-sum" && !fullK)))
+  const auto projection = tensorProjection(split);
+  const bool fullK = projection != qwen::QwenTpProjection::PARTIAL_SUM;
+  if (split.contains("tensor_projection") && route != CatalogRoute::QWEN)
     throw std::invalid_argument("unsupported tensor projection mode");
   // Reject the removed field instead of silently accepting work this build does not run.
   if (split.contains("tensor_local_mlp_layers"))
     throw std::invalid_argument("tensor_local_mlp_layers is not supported");
-  const bool sourceBoundTensorPlan = route == CatalogRoute::QWEN &&
-    (split.at("roles").size() > 1 || weights != split.end() || fullK) &&
-    std::any_of(split.at("tensor_degrees").begin(), split.at("tensor_degrees").end(),
-      [] (const auto& degree) { return degree.template get<std::uint64_t>() > 1; });
+  const bool legacyQwen = route == CatalogRoute::QWEN && !groupedTransformer;
+  const bool sourceBoundTensorPlan = legacyQwen &&
+    (split.at("roles").size() > 1 || split.contains("tensor_rank_weights_by_role") || fullK) &&
+    hasTensorRanks(split);
   if (fullK && !sourceBoundTensorPlan)
     throw std::invalid_argument("full-K projection requires a source-bound tensor plan");
-  std::map<std::string, std::vector<std::uint64_t>> rankWeights;
-  if (weights != split.end()) {
-    if (!sourceBoundTensorPlan || !weights->is_object() || weights->empty())
-      throw std::invalid_argument("tensor rank weights require a source-bound sharded Qwen plan");
-    for (const auto& stage : weights->items()) {
-      if (!stage.value().is_array() || stage.value().empty())
-        throw std::invalid_argument("tensor rank weights require a nonempty array per stage");
-      auto& values = rankWeights[stage.key()];
-      for (const auto& weight : stage.value()) {
-        if (!weight.is_number_integer() || weight < 1 ||
-            weight > std::numeric_limits<std::int32_t>::max())
-          throw std::invalid_argument("tensor rank weights must be bounded positive integers");
-        values.push_back(weight.get<std::uint64_t>());
-      }
-    }
-  }
+  const auto rankWeights = tensorRankWeights(split, sourceBoundTensorPlan);
   std::optional<qwen::QwenTpShape> tensorShape;
-  if (route == CatalogRoute::QWEN &&
-      std::any_of(split.at("tensor_degrees").begin(), split.at("tensor_degrees").end(),
-                  [] (const auto& degree) { return degree.template get<std::uint64_t>() > 1; })) {
-    const auto& ranges = split.at("layer_ranges");
-    const auto& last = sourceBoundTensorPlan ? ranges.back() : ranges.front();
+  const bool groupedTensorPlan = groupedTransformer &&
+    std::any_of(alternativeLayouts->begin(), alternativeLayouts->end(), hasTensorRanks);
+  if ((legacyQwen && hasTensorRanks(split)) || groupedTensorPlan) {
+    const auto& ranges = groupedTensorPlan ? alternativeLayouts->front().at("layer_ranges")
+                                          : split.at("layer_ranges");
+    const auto& last = (sourceBoundTensorPlan || groupedTensorPlan) ? ranges.back() : ranges.front();
     const auto layers = last.at(1).get<std::uint64_t>();
     if (!source.modelBytes.empty()) {
       tensorShape = qwen::deriveQwenTpShape(source.modelBytes, layers);
@@ -1486,9 +1601,9 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
         facts.graphMetadataJson, layers, facts.initializerConsumers);
     }
   }
-  const auto planningGraphInspection = sourceBoundTensorPlan
+  const auto planningGraphInspection = sourceBoundTensorPlan || groupedTensorPlan
     ? entry.sourceGraphInspection : std::optional<NativeOnnxGraphInspection>{};
-  const bool shareLegacyQwenEmbedding = route == CatalogRoute::QWEN && !sourceBoundTensorPlan &&
+  const bool shareLegacyQwenEmbedding = legacyQwen && !sourceBoundTensorPlan &&
     split.at("tensor_degrees").at(0).get<std::uint64_t>() > 1 &&
     entry.sourceGraphInspection && qwen::supportsQwenSharedInitEmbedding(
       *entry.sourceGraphInspection, split.at("layer_ranges").at(0).at(1).get<std::uint64_t>());
@@ -1525,7 +1640,6 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
         return preparation->sourceRegion(*ownedModel, nodeIds, additionalOutputs, regionControl);
       });
     result.cooperativeSplitter = strategy;
-    result.splitter = strategy;
     deepseekFacts = deepseekLayout->facts;
     result.stateMapping = std::move(deepseekLayout->stateMapping);
     deepseekLayout.reset();
@@ -1548,7 +1662,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   // The stage list still describes the topology, but each stage's ranks are separate
   // units with their own plan, so the candidate is built from the projection instead of
   // from the splitter's per-stage enumeration.
-  if (tensorShape) {
+  if (tensorShape && !groupedTransformer) {
     // Existing single-stage catalogs retain the V1 projection. Explicit rank weights
     // use the source-bound V2 plan, even when the catalog declares one stage.
     const auto& degrees = split.at("tensor_degrees");
@@ -1644,7 +1758,50 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     projectedCandidate->splitter = result.cooperativeSplitter->identity();
     }
   }
-  const auto enumerated = projectedCandidate
+  if (groupedTransformer) {
+    preparedCandidates.reserve(transformerLayouts.size());
+    const qwen::QwenTpSourceRegionPort region = [&] (const auto& nodes, const auto& outputs) {
+      return result.preparation->sourceRegion(result.model, nodes, outputs, planningControl);
+    };
+    for (std::size_t index = 0; index < transformerLayouts.size(); ++index) {
+      extensionControl.requireActive();
+      const auto& layout = alternativeLayouts->at(index);
+      const auto stageRoles = layout.at("roles").get<std::vector<std::string>>();
+      auto resources = resourceProfilesFromCatalog(layout, stageRoles,
+        result.model.descriptor.adapter.backends);
+      NativeStateTensorMapping mapping{
+        layout.at("state_inputs").get<NativeStateTensorMapping::Roles>(),
+        layout.at("state_outputs").get<NativeStateTensorMapping::Roles>()};
+      const auto mode = tensorProjection(layout);
+      const bool sharded = hasTensorRanks(layout);
+      const auto weights = tensorRankWeights(layout, sharded);
+      NativeSplitCandidate candidate;
+      if (sharded) {
+        if (!planningGraphInspection || !tensorShape)
+          throw std::invalid_argument("sharded Qwen layout requires inspected source port facts");
+        auto [projected, unitStages] = transformerLayouts[index].lowerSourceHybrid(
+          result.model.descriptor, result.model.graph, *tensorShape, resources,
+          *planningGraphInspection, region, mapping, extensionControl, weights, mode);
+        candidate = std::move(projected);
+        mapping = detail::remapNativeStateRoles(mapping, unitStages);
+      }
+      else {
+        if (mode != qwen::QwenTpProjection::PARTIAL_SUM)
+          throw std::invalid_argument("full-K projection requires a source-bound tensor plan");
+        auto candidates = transformerLayouts[index].enumerate(
+          result.model.descriptor, result.model.graph, preparationBudget, extensionControl);
+        candidate = std::move(candidates.front());
+        candidate.requirementsByRole = std::move(resources);
+      }
+      candidate.splitter = transformerStrategy->identity();
+      candidate.candidateDigest = candidate.computedDigest();
+      auto bound = result.preparation->bindCatalogStateContracts(
+        result.model, candidate, mapping, planningControl);
+      auto roles = result.preparation->prepareRoles(result.model, bound, planningControl);
+      preparedCandidates.push_back({std::move(bound), std::move(roles)});
+    }
+  }
+  const auto enumerated = projectedCandidate || groupedTransformer
     ? std::vector<NativeSplitCandidate>{}
     : result.cooperativeSplitter->enumerate(
         result.model.descriptor, result.model.graph, preparationBudget, extensionControl);
@@ -1671,7 +1828,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   const std::vector<NativeSplitCandidate> selectedCandidates =
     route == CatalogRoute::AUTOMATIC && enumerated.size() > 1 ?
       std::vector<NativeSplitCandidate>{enumerated.front()} : enumerated;
-  preparedCandidates.reserve(selectedCandidates.size());
+  preparedCandidates.reserve(preparedCandidates.size() + selectedCandidates.size());
   for (auto candidate : selectedCandidates) {
     if (route == CatalogRoute::AUTOMATIC) {
       // The assembly budget is an explicit upper bound, not a measurement:

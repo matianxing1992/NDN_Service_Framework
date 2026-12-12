@@ -25,6 +25,7 @@
 namespace ndnsf::di {
 
 class ModelPreparationCache;
+namespace wan { struct VideoRequest; }
 
 class RepositorySourceProvider;
 class RepositoryArtifactPublisher;
@@ -354,6 +355,9 @@ public:
   /** Submit one request on behalf of this User using a prepared model. */
   RequestHandle request(const PreparedModel& model, const Input& input,
                         const RequestOptions& options = {}) const;
+
+  /** Submit one complete video with a single result and cancellation handle. */
+  RequestHandle request(wan::VideoRequest video) const;
 
   /** Submit one request and wait on behalf of this User. */
   Result run(const PreparedModel& model, const Input& input,

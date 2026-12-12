@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ndnsf::di {
@@ -43,6 +45,64 @@ toString(ResourceProbeStatus status) noexcept
   return "unsupported";
 }
 
+/** Storage medium the Provider declares for its artifact/state directory. The
+ * category is an operator fact: it changes cost grouping but is never measured. */
+enum class ProviderDiskMedia
+{
+  Unknown,
+  Ssd,
+  Nvme,
+  Hdd,
+  Network,
+  Memory
+};
+
+inline const char*
+toString(ProviderDiskMedia media) noexcept
+{
+  switch (media) {
+  case ProviderDiskMedia::Unknown:
+    return "unknown";
+  case ProviderDiskMedia::Ssd:
+    return "ssd";
+  case ProviderDiskMedia::Nvme:
+    return "nvme";
+  case ProviderDiskMedia::Hdd:
+    return "hdd";
+  case ProviderDiskMedia::Network:
+    return "network";
+  case ProviderDiskMedia::Memory:
+    return "memory";
+  }
+  return "unknown";
+}
+
+/** Per-Provider resource caps declared by the operator at startup.
+ *
+ * Units are explicit and fixed by the contract: CPU is thousandths of a core
+ * (the cgroup quota unit), memory/disk/NIC are the stated byte or byte-per-second
+ * quantities. A zero field means "not declared", which keeps the observed value
+ * authoritative instead of inventing a limit.
+ */
+struct ProviderResourceLimits
+{
+  std::uint64_t cpuMillicores = 0;
+  std::uint64_t hostMemoryBytes = 0;
+  std::uint64_t diskBytes = 0;
+  std::uint64_t nicBytesPerSecond = 0;
+  ProviderDiskMedia diskMedia = ProviderDiskMedia::Unknown;
+
+  bool
+  isDeclared() const noexcept
+  {
+    return cpuMillicores != 0 || hostMemoryBytes != 0 || diskBytes != 0 ||
+           nicBytesPerSecond != 0 || diskMedia != ProviderDiskMedia::Unknown;
+  }
+
+  /** Reject values the offer contract cannot carry in its declared units. */
+  void validate() const;
+};
+
 struct ProviderResourceSnapshot
 {
   ResourceProbeStatus status = ResourceProbeStatus::Unsupported;
@@ -60,6 +120,43 @@ struct ProviderResourceSnapshot
   // is represented by the other measured fields.
   std::vector<std::string> visibleDevices;
   std::string topologyDigest;
+  /** Tightest observed finite cgroup memory ceiling, independent of usage. */
+  std::optional<std::uint64_t> cgroupMemoryLimitBytes;
+  /** Bytes available to this process on the configured artifact cache filesystem. */
+  std::optional<std::uint64_t> stagingAvailableBytes;
+  /** Configured caps; CPU also intersects observed affinity and quota. */
+  ProviderResourceLimits limits;
+  struct NetworkInterface
+  {
+    std::string name;
+    std::uint32_t index = 0;
+    std::optional<std::uint64_t> linkBytesPerSecond;
+  };
+  /** Identity observed in this Provider's network namespace. */
+  std::optional<NetworkInterface> networkInterface;
+
+  /** Memory a placement may admit: the declared cap intersected with the value
+   * the kernel currently reports. Zero means the quantity is unknown. */
+  std::uint64_t
+  effectiveAvailableMemoryBytes() const noexcept
+  {
+    if (hostAvailableMemoryBytes == 0) {
+      return 0;
+    }
+    if (limits.hostMemoryBytes == 0) {
+      return hostAvailableMemoryBytes;
+    }
+    return hostAvailableMemoryBytes < limits.hostMemoryBytes
+             ? hostAvailableMemoryBytes
+             : limits.hostMemoryBytes;
+  }
+
+  /** CPU capacity in millicores after intersecting configured and observed caps. */
+  std::uint64_t
+  effectiveCpuMillicores() const noexcept
+  {
+    return limits.cpuMillicores;
+  }
 
   bool
   hasValidTopology() const noexcept
@@ -113,7 +210,13 @@ struct ProviderResourceProbeConfig
   std::chrono::milliseconds readTimeout{250};
   std::chrono::milliseconds maximumAge{2000};
   std::vector<std::string> visibleDevices;
+  ProviderResourceLimits limits;
+  std::string stagingDirectory;
+  std::string networkInterface;
 };
+
+bool
+isProviderNetworkInterfaceName(std::string_view name);
 
 class ProviderResourceProbe
 {

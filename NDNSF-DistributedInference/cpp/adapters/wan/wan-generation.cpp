@@ -7,6 +7,11 @@
 #include "ndn-service-framework/RequestConfidentiality.hpp"
 
 #include <algorithm>
+#include <boost/scope_exit.hpp>
+#include <fcntl.h>
+#include <fstream>
+#include <ndn-cxx/util/sha256.hpp>
+#include <ndn-cxx/util/string-helper.hpp>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -174,8 +179,11 @@ planWanGenerationTraceBytes(const WanGenerationOptions& options,
     throw std::invalid_argument("Wan fixture latent exceeds its byte budget");
   // Prediction has the longest name among the three observed tensors per step.
   const auto latentRecord = tensorBundleEncodedSize({{10, 5, latentCells * sizeof(float)}});
-  for (unsigned record = 0; record < 3; ++record)
-    charge(latentRecord, options.steps);
+  if (options.singleRequest)
+    charge(latentRecord);
+  else
+    for (unsigned record = 0; record < 3; ++record)
+      charge(latentRecord, options.steps);
   return options.traceMaxBytes - remaining;
 }
 
@@ -206,21 +214,17 @@ writeWanRgb24(ndn::span<const std::uint8_t> planarRgb, const WanRgb24Sink& sink,
   requireActive();
 }
 
-WanGenerationResult
-runWanGeneration(const User& user, const PreparedModel& textEncoder,
+static WanGenerationResult
+runWanGenerationImpl(const User& user, const PreparedModel& textEncoder,
                  const PreparedModel& denoiser, const PreparedModel& decoder,
                  const WanPromptTokens& positive, const WanPromptTokens& negative,
                  const WanGenerationOptions& options,
                  const WanRgb24Sink& sink,
-                 const std::function<void()>& requireActive,
-                 const WanTensorObserver& observe)
+                 const std::function<void()>& current,
+                 const WanTensorObserver& observe,
+                 const std::function<void(RequestPhase, std::uint64_t)>& report,
+                 const std::function<void(const RequestHandle&)>& cleanupChild)
 {
-  const auto current = [&] {
-    requireActive();
-    if (options.deadline <= std::chrono::steady_clock::now())
-      throw DiError("WAN_GENERATION_TIMEOUT", "local", "wan-generation",
-                    "generation deadline expired");
-  };
   current();
   validatePrompt(positive);
   validatePrompt(negative);
@@ -228,10 +232,9 @@ runWanGeneration(const User& user, const PreparedModel& textEncoder,
   const std::vector<std::int64_t> latentShape{1, channels, frames, height, width};
   const auto latentCells = elementCount(latentShape);
   if (height % 2 != 0 || width % 2 != 0 || options.textWidth <= 0 ||
-      options.inlineLimit == 0 || options.generationId.empty() ||
-      options.generationId.size() > 96 || options.generationId.find('\0') != std::string::npos ||
+      options.inlineLimit == 0 ||
       positive.ids.size() != negative.ids.size() ||
-      !options.childRequest.placement || options.childRequest.stream ||
+      options.childRequest.stream ||
       options.childRequest.generation || options.childRequest.outputMode != "FULL" ||
       !std::isfinite(options.guidance) || !sink)
     throw std::invalid_argument("invalid Wan generation geometry, identity or request policy");
@@ -253,19 +256,29 @@ runWanGeneration(const User& user, const PreparedModel& textEncoder,
   auto noise = initialNoise(latentCells, options.seed, current);
   const auto initialBytes = bytesOf<float>(noise);
   WanGenerationResult result;
+  result.requestId = options.generationId;
   result.initialLatentDigest = nativePlanningDigest(initialBytes.data(), initialBytes.size());
   result.framesHeightWidth = clipOutput.framesHeightWidth;
   result.rgb24Bytes = clipOutput.rgb24Bytes;
   WanUniPc sampler(options.steps, options.shift, std::move(noise));
+  report(RequestPhase::PREPARING_INPUT, 0);
 
   auto submit = [&](const PreparedModel& model, const std::string& label,
-                    std::vector<std::uint8_t> payload) {
+                    std::vector<std::uint8_t> payload, bool denoiseProgress = false) {
     current();
     const auto inputDigest = nativePlanningDigest(payload.data(), payload.size());
     const auto identity = options.generationId + "/" + label + "/" + inputDigest.substr(7);
     auto request = options.childRequest;
     request.maxInlineInputBytes = options.inlineLimit;
     request.requireTensorSegmentManifests = true;
+    if (denoiseProgress) {
+      request.outputMode = FULL_WITH_PROGRESS;
+      // A complete sampler step can include two long backend calls. Use the
+      // bounded Core event wait and its existing signed Provider milestones.
+      request.stream.emplace();
+      request.stream->interestLifetimeMs = 5000;
+      request.stream->maxEventRetries = 8;
+    }
     const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
       options.deadline - std::chrono::steady_clock::now());
     request.timeout = std::min(request.timeout, remaining);
@@ -277,11 +290,45 @@ runWanGeneration(const User& user, const PreparedModel& textEncoder,
     auto handle = user.request(model, Input::inlineBytes(std::move(payload)), request);
     try {
       const auto id = handle.id();
+      std::uint64_t completed = 0;
+      if (denoiseProgress) {
+        auto events = handle.events();
+        while (true) {
+          current();
+          std::optional<Event> event;
+          try {
+            event = events.next(WAIT_SLICE);
+          }
+          catch (const DiError& error) {
+            if (error.code() == "WAIT_TIMEOUT") continue;
+            throw;
+          }
+          if (!event || event->terminal) break;
+          if (event->requestId != id || event->payload.size() > 256)
+            throw DiError("WAN_CHILD_PROGRESS_BINDING", "provider", "wan-progress",
+                          "denoise progress does not match the active child");
+          const auto progress = nativeParseJson(
+            std::string(event->payload.begin(), event->payload.end()));
+          if (!progress.is_object() || progress.size() != 3 ||
+              progress.value("schema", std::string{}) != "ndnsf-di-wan-denoise-progress-v1" ||
+              !progress.contains("completed") || !progress.at("completed").is_number_unsigned() ||
+              !progress.contains("total") || !progress.at("total").is_number_unsigned() ||
+              progress.at("completed") != completed + 1 ||
+              progress.at("total") != options.steps || completed >= options.steps)
+            throw DiError("WAN_CHILD_PROGRESS_BINDING", "provider", "wan-progress",
+                          "denoise progress is out of sequence or has the wrong step count");
+          ++completed;
+          report(RequestPhase::EXECUTING, completed);
+        }
+      }
       for (;;) {
         current();
         try {
           auto child = handle.result(WAIT_SLICE);
           current();
+          if (denoiseProgress && completed != options.steps)
+            throw DiError("WAN_CHILD_PROGRESS_INCOMPLETE", "provider", "wan-progress",
+                          "denoise stream ended before all sampler steps were observed");
           if (id.empty() || child.requestId != id ||
               child.modelDigest != modelIntent || child.planDigest.empty())
             throw DiError("WAN_CHILD_RESULT_BINDING", "local", "wan-result",
@@ -296,7 +343,7 @@ runWanGeneration(const User& user, const PreparedModel& textEncoder,
       }
     }
     catch (...) {
-      if (handle.status() == RequestStatus::Pending) handle.cancel();
+      cleanupChild(handle);
       throw;
     }
   };
@@ -326,6 +373,7 @@ runWanGeneration(const User& user, const PreparedModel& textEncoder,
   // cannot disagree about whether the loop is active.
   const bool singleRequest = options.singleRequest;
   std::vector<float> finalLatent;
+  report(RequestPhase::EXECUTING, 0);
   if (singleRequest) {
     auto bundle = submit(denoiser, "denoise/all", encodeTensorBundleViews({
       {"latent", TensorElementType::Float32, latentShape, bytesOf<float>(sampler.latent())},
@@ -338,11 +386,17 @@ runWanGeneration(const User& user, const PreparedModel& textEncoder,
        negativeContext.payload},
       {"timestep", TensorElementType::Int64, {1},
        bytesOf<std::int64_t>({sampler.timestep()})},
-      {"video-valid", TensorElementType::Bool, {1, 1, 1, options.paddedVideoTokens}, videoMask}}));
+      {"video-valid", TensorElementType::Bool, {1, 1, 1, options.paddedVideoTokens}, videoMask}}),
+      true);
     const auto latent = singleDenoiseOutput(bundle, latentShape);
     requireFinite(latent, current);
+    if (observe) {
+      const NamedTensorView finalView{"latent", latent.elementType, latent.shape, latent.payload};
+      observeChild(finalView);
+    }
     finalLatent.assign(latentCells, 0.0f);
     std::memcpy(finalLatent.data(), latent.payload.data(), latent.payload.size());
+    report(RequestPhase::EXECUTING, options.steps);
   }
   else while (!sampler.finished()) {
     const auto step = sampler.stepIndex();
@@ -365,6 +419,7 @@ runWanGeneration(const User& user, const PreparedModel& textEncoder,
     const auto conditioned = predict(positiveContext, "positive");
     const auto unconditioned = predict(negativeContext, "negative");
     const auto order = sampler.advance(step, conditioned, unconditioned, options.guidance, current);
+    report(RequestPhase::EXECUTING, sampler.stepIndex());
     if (observe) {
       observe("latent/" + std::to_string(step),
               {"latent", TensorElementType::Float32, latentShape, bytesOf<float>(sampler.latent())},
@@ -374,6 +429,7 @@ runWanGeneration(const User& user, const PreparedModel& textEncoder,
   }
 
   if (!singleRequest) finalLatent = sampler.latent();
+  report(RequestPhase::FINALIZING, options.steps);
   const auto clip = submit(decoder, "decode", encodeTensorBundleViews({
     {"latent-clip", TensorElementType::Float32, latentShape, bytesOf<float>(finalLatent)}}));
   const auto [rgbFrames, rgbHeight, rgbWidth] = clipOutput.framesHeightWidth;
@@ -384,6 +440,122 @@ runWanGeneration(const User& user, const PreparedModel& textEncoder,
   }
   writeWanRgb24(rgb.payload, sink, current);
   return result;
+}
+
+Result
+executeVideo(const User& user, const VideoRequest& request,
+             const std::function<void()>& current,
+             const std::function<void(RequestPhase, std::uint64_t)>& report,
+             const std::function<void(const RequestHandle&)>& cleanupChild,
+             const std::function<void(const std::function<void()>&)>& commit)
+{
+  current();
+  const auto& destination = request.outputDirectory;
+  const auto traceMaxBytes = request.captureFixtureTrace ? request.options.traceMaxBytes : 0;
+  if (std::filesystem::exists(destination) || destination.filename().empty())
+    throw std::invalid_argument("Wan output directory requires a fresh destination");
+  const auto sibling = destination.parent_path() / (destination.filename().string() + "-XXXXXX");
+  auto pattern = sibling.string();
+  const auto* temporaryPath = ::mkdtemp(pattern.data());
+  if (!temporaryPath)
+    throw std::runtime_error("Wan output staging directory could not be created");
+  const std::filesystem::path temporary(temporaryPath);
+  bool committed = false;
+  BOOST_SCOPE_EXIT_ALL(&) {
+    if (!committed) {
+      std::error_code cleanup;
+      std::filesystem::remove_all(temporary, cleanup);
+    }
+  };
+  std::ofstream frames(temporary / "frames.rgb24", std::ios::binary);
+  if (!frames) throw std::runtime_error("Wan RGB24 staging file could not be opened");
+  ndn::util::Sha256 frameDigest;
+  std::uint64_t written = 0;
+  auto trace = NativeJson::array();
+  std::uint64_t traceBytes = 0;
+  wan::WanTensorObserver observe;
+  if (traceMaxBytes != 0) {
+    observe = [&](const std::string& phase, const NamedTensorView& tensor,
+                  const wan::WanChildReceipt* child,
+                  const std::optional<wan::WanSamplingReceipt>& sample) {
+      const auto wire = encodeTensorBundleViews({tensor});
+      if (wire.size() > traceMaxBytes - traceBytes)
+        throw std::runtime_error("Wan fixture trace exceeded its byte budget");
+      const auto file = "trace-" + std::to_string(trace.size()) + ".bundle";
+      std::ofstream output(temporary / file, std::ios::binary);
+      output.write(reinterpret_cast<const char*>(wire.data()), wire.size());
+      output.close();
+      if (!output)
+        throw std::runtime_error("Wan fixture trace could not be written");
+      traceBytes += wire.size();
+      NativeJson entry{{"phase", phase}, {"file", file},
+                       {"digest", nativePlanningDigest(wire.data(), wire.size())}};
+      if (child) {
+        entry["request_id"] = child->requestId;
+        entry["plan_digest"] = child->planDigest;
+      }
+      if (sample) {
+        entry["timestep"] = sample->timestep;
+        entry["predictor_order"] = sample->predictorOrder;
+        entry["corrector_order"] = sample->correctorOrder;
+      }
+      trace.push_back(std::move(entry));
+    };
+  }
+  const auto result = runWanGenerationImpl(user, request.textEncoder, request.denoiser,
+    request.decoder, request.positive, request.negative, request.options, [&](ndn::span<const std::uint8_t> chunk) {
+    frames.write(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+    if (!frames) throw std::runtime_error("Wan RGB24 output could not be written");
+    frameDigest.update(chunk);
+    written += chunk.size();
+  }, current, observe, report, cleanupChild);
+  frames.close();
+  if (!frames || written != result.rgb24Bytes)
+    throw std::runtime_error("Wan RGB24 staging file is incomplete");
+  auto children = NativeJson::array();
+  for (const auto& child : result.children) {
+    children.push_back({{"phase", child.label}, {"request_id", child.requestId},
+                        {"plan_digest", child.planDigest}, {"input_digest", child.inputDigest}});
+  }
+  auto childPlans = NativeJson::array();
+  for (const auto& child : result.children)
+    childPlans.push_back({child.label, child.planDigest});
+  const auto models = nativeCanonicalJson(NativeJson::array({request.textEncoder.modelIntentDigest(),
+    request.denoiser.modelIntentDigest(), request.decoder.modelIntentDigest()}));
+  const auto plans = nativeCanonicalJson(childPlans);
+  Result response;
+  response.requestId = result.requestId;
+  response.modelDigest = nativePlanningDigest(models);
+  response.planDigest = nativePlanningDigest(plans);
+  {
+    std::ofstream manifest(temporary / "manifest.json");
+    NativeJson clip{
+      {"schema", "ndnsf-di-wan-rgb24-v1"}, {"format", "rgb24"}, {"file", "frames.rgb24"},
+      {"frames", result.framesHeightWidth[0]}, {"height", result.framesHeightWidth[1]},
+      {"width", result.framesHeightWidth[2]}, {"bytes", written},
+      {"first_pts", 0}, {"time_base", {1, request.framesPerSecond}}, {"ticks_per_frame", 1},
+      {"digest", "sha256:" + ndn::toHex(*frameDigest.computeDigest(), false)},
+      {"request_id", result.requestId},
+      {"initial_latent_digest", result.initialLatentDigest}, {"children", std::move(children)}};
+    if (traceMaxBytes != 0) {
+      clip["fixture_trace"] = std::move(trace);
+      clip["fixture_trace_bytes"] = traceBytes;
+      clip["fixture_trace_max_bytes"] = traceMaxBytes;
+    }
+    const auto encoded = nativeCanonicalJson(clip);
+    response.payload.assign(encoded.begin(), encoded.end());
+    manifest << encoded;
+    manifest.close();
+    if (!manifest) throw std::runtime_error("Wan clip manifest could not be written");
+  }
+  commit([&] {
+    if (::renameat2(AT_FDCWD, temporary.c_str(), AT_FDCWD, destination.c_str(),
+                    RENAME_NOREPLACE) != 0)
+      throw DiError("WAN_CLIP_DELIVERY_FAILED", "local", "wan-clip",
+                    "Wan clip output directory could not be committed");
+    committed = true;
+  });
+  return response;
 }
 
 } // namespace ndnsf::di::wan

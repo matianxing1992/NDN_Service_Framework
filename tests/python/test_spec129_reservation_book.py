@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+import runpy
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from ndnsf_distributed_inference.core import (
     AtomicReservationBook, DeploymentIntent, PreparationCallbacks,
@@ -10,6 +16,44 @@ from ndnsf_distributed_inference.provider import DistributedInferenceProvider
 
 
 class ReservationBookTest(unittest.TestCase):
+    def test_echo_script_registers_core_reservation_and_release_handlers(self):
+        entry = Path(__file__).resolve().parents[2] / "Experiments" / (
+            "NDNSF_DI_SelectionGatedDeployment_Minindn.py")
+        script = runpy.run_path(str(entry))
+        native = mock.Mock()
+
+        def exercise():
+            service, ack = native.set_ack_context_handler.call_args.args
+            self.assertEqual(service, script["SERVICE"])
+            ordinary = ack({"request_capabilities": {"SelectionGatedInputV1": "required"}}, b"")
+            self.assertTrue(ordinary.status)
+            self.assertFalse(ordinary.reservation_lease)
+            intent = {"requestId": "r1", "requesterIdentity": "/denied"}
+            context = {"request_capabilities": {"DIReservationSelectionV1": "required"},
+                       "deployment_intent": intent}
+            self.assertFalse(ack(context, b"").status)
+            intent["requesterIdentity"] = "/example/hello/user"
+            lease = ack(context, b"").reservation_lease["reservationId"]
+            decide = native.set_r1_selection_decision_handler.call_args.args[1]
+            receipt = decide({"decision": "SELECTED", "reservationId": lease})
+            self.assertEqual(receipt["state"], "COMMITTED")
+            self.assertEqual(native.add_handler.call_args.args[1](b"payload"), b"R1:payload")
+            release = native.set_r1_reservation_terminal_handler.call_args.args[1]
+            release(lease, "LOCAL_COMPLETE")
+
+        native.start_background.side_effect = exercise
+        with tempfile.TemporaryDirectory() as root, mock.patch(
+                "ndnsf.ServiceProvider", return_value=native), mock.patch(
+                "signal.signal", side_effect=lambda sig, fn: fn(sig, None)):
+            args = SimpleNamespace(provider_id="A", status=Path(root) / "status.json")
+            result = script["provider_node"](args)
+            status = json.loads(args.status.read_text())
+            self.assertEqual(result, 0, status)
+            self.assertEqual(status["executions"], 1)
+            self.assertEqual(status["liveUnits"], 0)
+            self.assertEqual(status["releaseCounters"]["LOCAL_COMPLETE"], 1)
+            native.stop.assert_called_once_with()
+
     def make_book(self) -> AtomicReservationBook:
         return AtomicReservationBook(
             "/provider/a", "boot-1", capacity=4,

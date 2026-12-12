@@ -9,6 +9,7 @@ using the same artifact deployment and ACK readiness lifecycle as ONNX/YOLO.
 from __future__ import annotations
 
 import json
+import struct
 import subprocess
 import time
 from dataclasses import dataclass
@@ -64,6 +65,27 @@ def encode_openai_chat_request(
 
 def decode_openai_chat_response(payload: bytes) -> dict[str, Any]:
     return json.loads(payload.decode("utf-8"))
+
+
+def encode_chat_tensor(name: str, payload: bytes) -> bytes:
+    """Wrap one JSON byte string for the native GGUF chat runner."""
+    field = name.encode()
+    return (b"NDITB001" + struct.pack("<II", 1, len(field)) + field +
+            struct.pack("<IIqQ", 5, 1, len(payload), len(payload)) + payload)
+
+
+def decode_chat_tensor(data: bytes, name: str, limit: int) -> bytes:
+    """Read one bounded UInt8 tensor from a native GGUF chat result or input."""
+    field = name.encode()
+    prefix = b"NDITB001" + struct.pack("<II", 1, len(field)) + field
+    header_size = len(prefix) + struct.calcsize("<IIqQ")
+    if not data.startswith(prefix) or len(data) < header_size:
+        raise ValueError(f"invalid {name} tensor")
+    dtype, rank, extent, size = struct.unpack_from("<IIqQ", data, len(prefix))
+    if (dtype != 5 or rank != 1 or extent != size or not 0 < size <= limit or
+            len(data) != header_size + size):
+        raise ValueError(f"invalid {name} payload")
+    return data[header_size:]
 
 
 class OpenAICompatibleChatRuntime:

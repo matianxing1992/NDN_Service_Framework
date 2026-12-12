@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ndnsf_distributed_inference.app_sdk import APPDeployment
+from ndnsf_distributed_inference.policy import load_or_generate_deployment
 
 
 SERVICE = "/AI/YOLO/2x2Inference"
@@ -13,19 +13,16 @@ CONFIG_FILE = str(Path(__file__).with_name("yolo_policy.yaml"))
 
 
 def inspect_yolo_2x2_policy():
-    deployment = APPDeployment.from_config(
-        CONFIG_FILE,
-        generated_policy_dir="/tmp/ndnsf-di-yolo-2x2-policy",
-    )
-    service = deployment.deployment.service_policy(SERVICE)
+    deployment = load_or_generate_deployment(CONFIG_FILE, "/tmp/ndnsf-di-yolo-2x2-policy")
+    service = deployment.service_policy(SERVICE)
     return service, deployment
 
 
 def main() -> int:
     service, deployment = inspect_yolo_2x2_policy()
-    print("APP API service policy smoke")
+    print("YOLO service policy smoke")
     print("service:", service.name)
-    print("policy trust schema:", deployment.deployment.trust_schema)
+    print("policy trust schema:", deployment.trust_schema)
     print("roles:")
     for role in service.roles:
         print(" ", role)
@@ -36,7 +33,7 @@ def main() -> int:
         print(f"  {dep.key_scope}: {producers} -> {consumers} "
               f"topic={dep.topic_prefix}")
     print("provider role dependency views:")
-    dependency_graph = deployment.deployment.dependency_graph_for_service(SERVICE)
+    dependency_graph = deployment.dependency_graph_for_service(SERVICE)
     for role in service.roles:
         view = dependency_graph.for_role(role)
         print(f"  {role}: "

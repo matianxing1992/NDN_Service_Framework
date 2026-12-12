@@ -14,6 +14,28 @@ from ndnsf import _ndnsf
 from ndnsf_distributed_inference import api
 
 
+def probe_video_request(user, model, directory):
+    options = api.WanGenerationOptions()
+    options.generation_id = "invalid-host-video"
+    destination = directory / "invalid-host-clip"
+    prompt = api.WanPromptTokens([], 0)
+    video = api.VideoRequest(model, model, model, prompt, prompt, options, destination)
+    request = user.request(video, timeout_s=5)
+    delivered = Event()
+    callback_result = {}
+
+    def record(error, result):
+        callback_result.update(error=error, has_result=result is not None)
+        delivered.set()
+
+    subscription = request.result_async(timeout_s=2, callback=record)
+    if not delivered.wait(3):
+        raise RuntimeError("native video completion callback did not arrive")
+    subscription.cancel()
+    return {"id": request.id, "status": request.status_name, "destination": destination.exists(),
+            **callback_result}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -41,6 +63,9 @@ def main():
         runtime = api.Runtime.open(config)
         user = runtime.user()
         model = user.prepare(timeout_s=30)
+        if model.service_name != request["service"]:
+            raise RuntimeError("prepared service differs from the requester configuration")
+        receipt["video_probe"] = probe_video_request(user, model, args.output.parent)
         options = api.RequestOptions()
         options.timeout_s = int(request["timeout_ms"]) / 1000.0
         options.ack_timeout_s = int(request["ack_timeout_ms"]) / 1000.0

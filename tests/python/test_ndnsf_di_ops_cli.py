@@ -8,18 +8,26 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest import mock
 
-from ndnsf_distributed_inference.app_sdk import (
-    DeploymentPlan, ProviderActionReceipt, ProviderEvidenceSigner,
-    ProviderReadiness,
-)
-from ndnsf_distributed_inference.ops.cli import definition_from_json, main
+from ndnsf_distributed_inference.ops.cli import main
 
 
 class OpsCliTest(unittest.TestCase):
+    def test_retired_commands_do_not_create_a_journal(self):
+        retired = ("request", "validate", "resolve", "plan", "apply", "status", "wait",
+                   "rollback", "drain", "delete")
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root) / "state"
+            for command in retired:
+                with self.subTest(command=command), contextlib.redirect_stderr(io.StringIO()) as errors:
+                    with self.assertRaises(SystemExit) as exit_status:
+                        main([command, str(state)])
+                    self.assertEqual(exit_status.exception.code, 2)
+                    self.assertIn(f"invalid choice: '{command}'", errors.getvalue())
+            self.assertFalse(state.exists())
+
     def test_help_does_not_import_application_or_native_runtime(self):
         package_root = Path(__file__).resolve().parents[2] / "NDNSF-DistributedInference"
         code = """
@@ -45,46 +53,14 @@ main(['--help'])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("usage: ndnsf-di", result.stdout)
 
-    def test_validate_resolve_apply_status_delegate_to_app(self):
-        with tempfile.TemporaryDirectory() as root, mock.patch(
-            "ndnsf_distributed_inference.app_sdk.runtime_journal._is_volatile_state_root",
-            return_value=False,
-        ):
-            definition=Path(root)/"deployment.json"
-            definition.write_text(json.dumps({"deploymentId":"d","modelId":"qwen","roles":["r"],"artifacts":[{"uri":"file:///m","digest":"sha256:"+"a"*64,"size_bytes":1}]}))
-            resolved = DeploymentPlan.resolve(definition_from_json(definition))
-            signer = ProviderEvidenceSigner.generate()
-            now_ms = int(time.time() * 1000)
-            readiness = ProviderReadiness.issue(
-                signer=signer, provider="/provider", role="r",
-                revision=resolved.plan_digest, boot_epoch="boot-1",
-                artifact_digests=("sha256:" + "a" * 64,),
-                adapter_name="runner", adapter_version="1", capacity=1,
-                permission_ready=True, observed_at_ms=now_ms,
-                expires_at_ms=now_ms + 30_000, ready=True,
-                signer_key_id=signer.key_id, reason="")
-            activation = ProviderActionReceipt.issue(
-                signer=signer, provider="/provider", role="r",
-                revision=resolved.plan_digest, boot_epoch="boot-1",
-                action="ACTIVATE", state="ACTIVE", observed_at_ms=now_ms,
-                expires_at_ms=now_ms + 30_000,
-                signer_key_id=signer.key_id, reason="")
-            evidence = Path(root) / "evidence.json"
-            evidence.write_text(json.dumps({
-                "schema": "ndnsf-di-provider-evidence-bundle-v1",
-                "trustedProviderKeys": {
-                    signer.key_id: signer.public_pem().decode("ascii")},
-                "readiness": [readiness.to_dict()],
-                "actionReceipts": [activation.to_dict()],
-            }))
-            for command in ("validate","resolve","apply"):
-                output=io.StringIO()
-                argv = ["--state-root",root,"--identity","op",command,str(definition)]
-                if command == "apply":
-                    argv.extend(["--evidence", str(evidence)])
-                with contextlib.redirect_stdout(output):
-                    self.assertEqual(main(argv),0)
-                self.assertTrue(output.getvalue().strip())
+    def test_cluster_check_still_routes_to_deployment_validation(self):
+        result = {"status": "CONFIGURATION_CHECKED"}
+        with mock.patch("ndnsf_distributed_inference.ops.deployment_config.check_deployment",
+                        return_value=result) as check, contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["cluster", "check", "--config", "deployment.json"]), 0)
+        check.assert_called_once_with("deployment.json")
+        self.assertEqual(json.loads(output.getvalue()), result)
 
 
-if __name__=="__main__": unittest.main()
+if __name__ == "__main__":
+    unittest.main()

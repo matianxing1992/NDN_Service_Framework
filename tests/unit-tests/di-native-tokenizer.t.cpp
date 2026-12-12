@@ -130,6 +130,21 @@ compareVectorCase(const TokenizerFixture& fixture,
 
 BOOST_AUTO_TEST_SUITE(Spec182NativeTokenizer)
 
+BOOST_AUTO_TEST_CASE(VerifiedTokenizerBytesUseTheSameDecodingEngine)
+{
+  for (const auto& fixture : loadFixtures()) {
+    const std::vector<std::uint8_t> bytes(fixture.tokenizerJson.begin(), fixture.tokenizerJson.end());
+    const auto expected = "sha256:" + fixture.sha256;
+    const ndnsf::di::qwen::NativeTokenizer tokenizer(bytes, expected);
+    for (const auto& row : fixture.cases)
+      compareVectorCase(fixture, tokenizer, row.second);
+    auto changed = bytes;
+    BOOST_REQUIRE(!changed.empty());
+    changed.front() ^= 1;
+    BOOST_CHECK_THROW(ndnsf::di::qwen::NativeTokenizer(changed, expected), std::invalid_argument);
+  }
+}
+
 BOOST_AUTO_TEST_CASE(MissingArtifactIsRejectedBeforeEngineCreate)
 {
   BOOST_CHECK_THROW(

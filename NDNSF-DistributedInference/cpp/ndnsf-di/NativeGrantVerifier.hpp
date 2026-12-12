@@ -38,6 +38,8 @@ struct NativeGrantVerificationResult
   std::vector<std::uint8_t> contentKey;
   std::uint64_t expiresAtMs = 0;
   std::vector<std::string> allowedResidencyTiers;
+  // Optional Authority-owned model label, covered by the same signature.
+  std::string modelName;
 };
 
 std::string canonicalNativeGrantName(

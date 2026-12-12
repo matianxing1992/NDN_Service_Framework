@@ -5,9 +5,11 @@ import unittest
 import json
 
 from ndnsf_distributed_inference.app_sdk import (
-    APPDeployment, APPProvider, ArtifactReference, DeploymentDefinition,
-    DeploymentPlan, ProviderEvidenceSigner, ProviderEvidenceVerifier,
-    ProviderReadiness,
+    ArtifactReference, DeploymentDefinition, DeploymentPlan,
+)
+from ndnsf_distributed_inference.app_sdk.deployment import APPDeployment
+from ndnsf_distributed_inference.app_sdk.provider import (
+    APPProvider, ProviderEvidenceSigner, ProviderEvidenceVerifier, ProviderReadiness,
 )
 from ndnsf_distributed_inference.app_sdk.runtime_journal import (
     RuntimeJournal as RuntimeJournalImpl,

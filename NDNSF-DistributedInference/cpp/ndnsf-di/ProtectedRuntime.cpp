@@ -325,6 +325,10 @@ ProtectedRuntime::verifyGrant(const ProtectedRuntimeBindingV1& observedBinding,
     if (result.keyId.empty()) {
       throw std::runtime_error("DI_PROTECTED_GRANT_REJECTED: verified grant key identity is missing");
     }
+    if (config.allowsSignedModel &&
+        (result.modelName.empty() || !config.allowsSignedModel(result.modelName))) {
+      throw std::runtime_error("DI_PROTECTED_GRANT_REJECTED: signed model is not allowed by Provider policy");
+    }
     NativeProtectedKeyReferenceV1 keyReference{
       config.authorityIdentity, m_binding.provider,
       config.modelManifestDigest, m_binding.protectionEpoch, result.keyId};
@@ -342,6 +346,7 @@ ProtectedRuntime::verifyGrant(const ProtectedRuntimeBindingV1& observedBinding,
         cancelled(config)) {
       throw std::runtime_error("DI_PROTECTED_GRANT_REJECTED: grant acquisition expired or cancelled");
     }
+    m_verifiedModelName = std::move(result.modelName);
     m_state = ProtectedRuntimeState::GrantVerified;
     recordVerification("VERIFIED", "");
     NativeWorkScope diagnosticWork(statistics, "protected-grant-diagnostic",
@@ -679,6 +684,7 @@ ProtectedRuntime::drainLocked()
   OPENSSL_cleanse(m_contentKey.data(), m_contentKey.size());
   m_contentKey.clear();
   m_keyReference.reset();
+  m_verifiedModelName.clear();
   m_compactVerifiedPublish.clear();
   m_compactVerifiedFetch.clear();
   const auto drain = [&failed] (auto& leases) {
@@ -749,6 +755,13 @@ ProtectedRuntime::keyReference() const
     return std::nullopt;
   }
   return m_keyReference;
+}
+
+std::string
+ProtectedRuntime::verifiedModelName() const
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return authorizedStateLocked() ? m_verifiedModelName : std::string{};
 }
 
 void

@@ -1,11 +1,14 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Runtime.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-model.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeStandaloneTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/llama/llama-cache-hint.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeOfferAdmission.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeAuthenticatedGrantClient.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
@@ -23,6 +26,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/RuntimeTestAccess.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/private-buffer-wiper.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/wan-video-request.hpp"
 #include "ndn-service-framework/OperationRuntime.hpp"
 #include "ndn-service-framework/ProtectedBlobManifest.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
@@ -78,6 +82,8 @@ struct FrozenConfig
   std::shared_ptr<EVP_PKEY> authorityPublicKey;
   std::shared_ptr<ndn_service_framework::MessageValidator> trustValidator;
   std::shared_ptr<const NativeOfferAdmission> offerAdmission;
+  std::shared_ptr<const ConflictAdmissionConfig> conflictAdmission;
+  std::shared_ptr<const LlamaChatCacheKey> chatCacheHints;
 };
 } // namespace detail
 
@@ -473,16 +479,21 @@ FrozenConfig freezeConfig(const std::filesystem::path& path,
   };
   const auto& catalog = requiredObject(root, "catalog");
   const auto& source = requiredObject(catalog, "source");
-  if (NativeRequestCatalog::usesLocalGguf(catalog)) {
+  const bool openGguf = modelInputMode == "stored" &&
+    catalog.at("splitter").at("kind") == GGUF_FOLDER_SPLITTER &&
+    catalog.at("model").at("adapter").at("name") == GGUF_CHAT_ADAPTER;
+  if (NativeRequestCatalog::usesLocalGguf(catalog) && !openGguf) {
     const auto modelInput = root.value("model_input", NativeJson::object());
-    if (modelInputMode != "source" || modelInput.contains("repo_target") ||
-        modelInput.contains("private_handle_file") || modelInput.contains("preparation_state_file") ||
+    const auto folder = catalog.at("splitter").at("kind") == GGUF_FOLDER_SPLITTER;
+    const bool publishGguf = folder && publishOnly &&
+      catalog.at("model").at("adapter").at("name") == GGUF_CHAT_ADAPTER;
+    if ((!publishGguf && (modelInputMode != "source" || modelInput.contains("repo_target") ||
+        modelInput.contains("private_handle_file") || modelInput.contains("preparation_state_file"))) ||
         root.contains("repository") || root.contains("model_repository") ||
         root.contains("encrypted_repository") || root.contains("cache_compatibility") ||
         source.contains("file") || source.contains("initializer_file"))
       throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "catalog",
                     "local GGUF requires source mode and the pinned metadata paths");
-    const auto folder = catalog.at("splitter").at("kind") == GGUF_FOLDER_SPLITTER;
     const auto paths = folder ? std::vector<const char*>{"gguf_folder"} :
       std::vector<const char*>{"gguf_material_index", "gguf_role_index", "gguf_metadata_directory"};
     for (const auto* field : paths) {
@@ -498,7 +509,8 @@ FrozenConfig freezeConfig(const std::filesystem::path& path,
     }
   }
   else if (modelInputMode == "stored") {
-    if (source.contains("file") || source.contains("initializer_file"))
+    if (source.contains("file") || source.contains("initializer_file") ||
+        source.contains("gguf_folder"))
       throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "model-input",
                     "stored model registration must not contain source file locators");
     (void)requiredString(source, "data_name");
@@ -722,12 +734,58 @@ FrozenConfig freezeConfig(const std::filesystem::path& path,
   }
   const auto canonicalJson = nativeCanonicalJson(normalized);
 
+  std::shared_ptr<detail::ConflictAdmissionConfig> conflictAdmission;
+  if (!publishOnly && root.contains("conflict_admission")) {
+    const auto& config = requiredObject(root, "conflict_admission");
+    const auto& authority = requiredObject(config, "authority");
+    const auto& providers = requiredObject(config, "providers");
+    const auto identity = requiredString(authority, "authority_identity");
+    const auto scope = requiredString(authority, "scope");
+    if (config.size() != 3 || authority.size() != 4 || !absoluteName(identity) ||
+        !absoluteName(scope) || requiredString(authority, "boot_epoch").empty() ||
+        positiveUnsigned(authority, "epoch") == 0 || providers.empty() || providers.size() > 16) {
+      throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "conflict-admission",
+                    "invalid conflict Authority or Provider declarations");
+    }
+    auto key = loadEd25519PublicKey(canonicalPath.parent_path() /
+      requiredString(config, "verification_key_file"));
+    conflictAdmission = std::make_shared<detail::ConflictAdmissionConfig>();
+    conflictAdmission->authority = authority;
+    conflictAdmission->authorityIdentity = ndn::Name(identity).toUri();
+    conflictAdmission->publicKey = std::move(key);
+    std::set<std::string> resources;
+    for (const auto& item : providers.items()) {
+      const auto& claim = item.value();
+      const auto resource = requiredString(claim, "resource");
+      if (!absoluteName(item.key()) || claim.size() != 3 ||
+          !claim.at("exclusive").is_boolean() || resource.empty() ||
+          !resources.emplace(resource).second ||
+          !conflictAdmission->providers.emplace(ndn::Name(item.key()).toUri(),
+            detail::ConflictAdmissionConfig::Claim{resource, positiveUnsigned(claim, "quantity"),
+                                                   claim.at("exclusive").get<bool>()}).second) {
+        throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "conflict-admission",
+                      "invalid or duplicate conflict resource declaration");
+      }
+    }
+  }
+  std::shared_ptr<const LlamaChatCacheKey> chatCacheHints;
+  if (request.contains("chat_cache_hints")) {
+    const auto& hints = requiredObject(request, "chat_cache_hints");
+    if (hints.size() != 2 || publishOnly ||
+        catalog.at("model").at("adapter").at("name") != GGUF_CHAT_ADAPTER)
+      throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "chat-cache-hints",
+                    "cache hints require a GGUF chat request and a private Requester key");
+    const auto keyPath = canonicalPath.parent_path() / requiredString(hints, "key_file");
+    chatCacheHints = std::make_shared<const LlamaChatCacheKey>(
+      hints.at("equivalent_prompts").get<std::vector<std::vector<std::string>>>(), keyPath);
+  }
   return FrozenConfig{canonicalPath, canonicalJson,
                       nativePlanningDigest(canonicalJson), modelInputMode, requesterIdentity,
                       coreAuthorityIdentity, group, trustSchema, authorityIdentity,
                       authorityService, protectionEpoch, std::move(requesterPrivate),
                       std::move(authorityPublic), std::move(trustValidator),
-                      std::move(verifiedOfferAdmission)};
+                      std::move(verifiedOfferAdmission), std::move(conflictAdmission),
+                      std::move(chatCacheHints)};
 }
 
 bool sameTrustDomain(const FrozenConfig& a, const FrozenConfig& b)
@@ -1046,6 +1104,7 @@ struct RuntimeState
   // reserved for DI-owned preparation/request tickets added by later batches;
   // it is never used as a substitute for the Core ticket barrier.
   std::size_t inFlight = 0;
+  std::weak_ptr<void> videoAdmission;
   // Declared first so models/trust validators are destroyed before Face/IO.
   std::shared_ptr<CoreRuntimeOwner> coreOwner;
   std::shared_ptr<ModelPreparationCache> preparationCache;
@@ -1485,24 +1544,27 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
   const auto runtimeJson = requestRuntimeConfiguration(registration->second, *package);
   auto runtime = nativeRequestRuntimeFromJson(
     nativeCanonicalJson(runtimeJson), package->catalog, state->grants);
+  runtime.conflictAdmission = registration->second.conflictAdmission;
+  runtime.chatCacheHints = registration->second.chatCacheHints;
   runtime.conversationOwner = state->conversations;
   if (state->conversations && state->coreOwner->keyChain &&
       !state->coreOwner->requesterCertificate.getName().empty())
     runtime.kvOwnerKeys = makeKvOwnerKeyOperations(state->coreOwner);
   std::shared_ptr<const NativeModelObjectKeyIndexV1> modelObjectKeyIndex;
   if (package->storedModel) {
-    if (!package->preparedPublication || !package->storedModel->repositoryTarget)
+    const bool gguf = package->catalog.model.descriptor.adapterId == GGUF_CHAT_ADAPTER;
+    if ((!gguf && !package->preparedPublication) || !package->storedModel->repositoryTarget)
       throw DiError("STORED_MODEL_PREPARATION_INVALID", "local", "request",
                     "stored model package has no prepared publication receipt");
     const auto storedModel = package->storedModel;
     const bool multipart = !storedModel->handle.parts.empty();
-    if (multipart && storedModel->bundleReceipts.empty())
+    if (multipart && (gguf || storedModel->bundleReceipts.empty()))
       throw DiError("STORED_MODEL_PREPARATION_INVALID", "local", "request",
                     "multipart model has no authenticated bundle receipts");
     runtime.requiresStoredModelParts = multipart;
-    modelObjectKeyIndex = nativeBuildStoredModelObjectKeyIndex(
-      storedModel->objects.publication(), storedModel->objects, *package->preparedPublication,
-      multipart);
+    modelObjectKeyIndex = gguf ? nativeBuildStoredGgufObjectKeyIndex(storedModel->objects) :
+      nativeBuildStoredModelObjectKeyIndex(storedModel->objects.publication(),
+        storedModel->objects, *package->preparedPublication, multipart);
     runtime.modelObjectKeyPublisher = [user = state->coreUser,
       service = runtime.contract.serviceName, storedModel, multipart,
       owner = std::weak_ptr<detail::CoreRuntimeOwner>(state->coreOwner)](
@@ -1771,9 +1833,7 @@ User::publishInput(const PreparedModel& model, const std::vector<std::uint8_t>& 
         model.m_package->catalog.model.descriptor))
     throw DiError("INVALID_INPUT", "local", "input-publication",
                   "input payload is empty or exceeds the verified adapter bound");
-  const auto service = ndn::Name(nativeParseJson(
-    model.m_package->registration->configurationJson).at("request").at("service")
-      .get<std::string>());
+  const auto service = ndn::Name(model.serviceName());
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   std::shared_ptr<detail::CoreRuntimeOwner> owner;
   detail::PreparationTicket ticket(m_state);
@@ -1852,12 +1912,46 @@ RequestHandle User::request(const PreparedModel& model, const Input& input,
   return model.requestInternal(input, options);
 }
 
+RequestHandle
+User::request(wan::VideoRequest video) const
+{
+  requirePreparedModel(video.textEncoder, "wan-generation");
+  requirePreparedModel(video.denoiser, "wan-generation");
+  requirePreparedModel(video.decoder, "wan-generation");
+  const auto remaining = video.options.deadline - std::chrono::steady_clock::now();
+  if (remaining <= Milliseconds::zero() || remaining > std::chrono::hours(72) ||
+      video.outputDirectory.empty() || video.framesPerSecond == 0)
+    throw DiError("INVALID_ARGUMENT", "local", "wan-generation",
+                  "video requires a destination, frame rate and bounded deadline");
+  const auto& id = video.options.generationId;
+  if (id.empty() || id.size() > 96 || id.find('\0') != std::string::npos)
+    throw DiError("INVALID_ARGUMENT", "local", "wan-generation", "invalid video request ID");
+
+  auto admission = std::make_shared<int>(0);
+  std::shared_ptr<ndn_service_framework::OperationRuntime> runtime;
+  {
+    std::lock_guard lock(m_state->mutex);
+    if (m_state->phase != detail::RuntimeState::Phase::Open ||
+        !m_state->coreOwner || !m_state->coreOwner->operationRuntime)
+      throw DiError("RUNTIME_CLOSED", "local", "wan-generation", "Runtime is closed");
+    if (!m_state->videoAdmission.expired())
+      throw DiError("VIDEO_REQUEST_BUSY", "local", "wan-generation",
+                    "Runtime already owns an active video request");
+    m_state->videoAdmission = admission;
+    runtime = m_state->coreOwner->operationRuntime;
+  }
+  auto isOpen = [state = m_state] {
+    std::lock_guard lock(state->mutex);
+    return state->phase == detail::RuntimeState::Phase::Open;
+  };
+  return RequestHandle::startVideo(*this, std::move(video), std::move(runtime),
+                                   std::move(isOpen), std::move(admission));
+}
+
 Result User::run(const PreparedModel& model, const Input& input,
                  const RequestOptions& options) const
 {
-  requirePreparedModel(model, "request");
-  auto handle = model.requestInternal(input, options);
-  return handle.result();
+  return request(model, input, options).result();
 }
 
 Conversation User::openConversation(const PreparedModel& model,
@@ -1968,7 +2062,12 @@ struct StoredModelPreparationOperation
         throw DiError("MODEL_INPUT_MODE_MISMATCH", "local", boundary,
                       std::string("operation requires model_input.mode=") + mode);
       const auto configuration = nativeParseJson(frozen.canonicalJson);
-      if (NativeRequestCatalog::usesLocalGguf(configuration.at("catalog")))
+      const auto& catalog = configuration.at("catalog");
+      const bool repositoryGguf = (frozen.modelInputMode == "publish-stored" ||
+                                   frozen.modelInputMode == "stored") &&
+        catalog.at("splitter").at("kind") == GGUF_FOLDER_SPLITTER &&
+        catalog.at("model").at("adapter").at("name") == GGUF_CHAT_ADAPTER;
+      if (NativeRequestCatalog::usesLocalGguf(catalog) && !repositoryGguf)
         throw DiError("MODEL_INPUT_MODE_MISMATCH", "local", boundary,
                       "local GGUF model preparation uses User::prepare");
       owner = state->coreOwner;
@@ -2059,7 +2158,7 @@ User::publishStoredModelImpl(detail::StoredModelPreparationOperation& operation,
     current();
     if (!admission)
       admission.emplace(cache->reserveMemory(spec, spec.key));
-    auto source = spec.loadSource(spec, control.deadline);
+    auto source = spec.loadSource ? spec.loadSource(spec, control.deadline) : NativeCanonicalSource{};
     current();
     control.requireActive();
     return NativeRequestCatalog::load(spec.catalogConfigurationJson, std::move(source), control);
@@ -2105,10 +2204,27 @@ User::publishStoredModelImpl(detail::StoredModelPreparationOperation& operation,
     current();
     return signedWire.get();
   };
+  std::function<std::vector<std::uint8_t>()> loadTokenizer;
+  const auto modelConfig = nativeParseJson(spec.configurationJson);
+  const auto tokenizerDigest = modelConfig.at("catalog").value("publication", NativeJson::object())
+    .value("tokenizer_digest", std::string{});
+  if (!tokenizerDigest.empty()) {
+    const auto& request = modelConfig.at("request");
+    if (!isDigest(tokenizerDigest) || tokenizerDigest != requiredString(request, "tokenizer_digest"))
+      throw std::invalid_argument("DI_STORED_PREPARATION_TOKENIZER_MISMATCH");
+    const auto path = spec.baseDirectory / requiredString(request, "tokenizer_file");
+    loadTokenizer = [path, current] {
+      current();
+      auto bytes = readOperatorBytes(path, NATIVE_TOKENIZER_MAX_BYTES);
+      current();
+      return bytes;
+    };
+  }
   const NativeStoredModelHandleOutput output{handlePath, *fileProtection};
   const auto publication = nativePublishStoredPreparedModel(*owner->keyChain,
     serviceUser->getName(), ndn::Name(repository.repoNode), legacyJournalPrefix, loadCatalog,
-    spec.catalogConfigurationJson, io, statePath, !legacyJournalPrefix.empty(), &output);
+    spec.catalogConfigurationJson, io, statePath, !legacyJournalPrefix.empty(), &output,
+    loadTokenizer);
   current();
 
   NativeStoredModelPreparationReceipt receipt;
@@ -2214,11 +2330,8 @@ User::openStoredModelImpl(detail::StoredModelPreparationOperation& operation,
       },
       currentSpec.maxSourceBytes,
       currentSpec.maxAssembledBytes};
-    auto opened = nativeOpenStoredPreparedModel(*handle, io, control,
-      nativeStoredCatalogReadLimit(configuration.size()));
-    if (opened.configurationJson != nativeStoredModelConfigurationIdentity(configuration))
-      throw std::runtime_error("DI_STORED_MODEL_LOCAL_POLICY_MISMATCH");
-    return opened;
+    return nativeOpenStoredPreparedModel(*handle, io, control,
+      nativeStoredCatalogReadLimit(configuration.size()), configuration);
   };
   spec.clientFactory = [state = state] (
     const std::shared_ptr<const PreparedModelPackage>& package) {

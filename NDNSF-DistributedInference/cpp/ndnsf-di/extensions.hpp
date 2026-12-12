@@ -8,7 +8,8 @@
 
 namespace ndnsf::di {
 
-inline constexpr std::uint32_t kPreparedModelRuntimeExtensionsApiVersion = 1;
+// Built-in strategies implement only the cooperative extension interfaces.
+inline constexpr std::uint32_t kPreparedModelRuntimeExtensionsApiVersion = 2;
 
 } // namespace ndnsf::di
 

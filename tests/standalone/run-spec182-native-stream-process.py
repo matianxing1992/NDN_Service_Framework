@@ -38,6 +38,8 @@ parser.add_argument('--replacement', action='store_true',
                     help='fail the first Provider after ACK and require a second Provider replacement')
 parser.add_argument('--replacement-no-backup', action='store_true',
                     help='fail the only Provider and require one terminal native failure')
+parser.add_argument('--replacement-after-first-event', action='store_true',
+                    help='pause the primary after the requester emits its first token')
 parser.add_argument('--stored-model-reuse', action='store_true',
                     help='A publishes to real Repo, then independent B/C use the stored model')
 parser.add_argument('--request-time-model-preparation', action='store_true',
@@ -57,6 +59,8 @@ if args.recovery and not args.conversation:
  parser.error('--recovery requires --conversation')
 if args.replacement_no_backup and not args.replacement:
  parser.error('--replacement-no-backup requires --replacement')
+if args.replacement_after_first_event and (not args.replacement or args.replacement_no_backup):
+ parser.error('--replacement-after-first-event requires replacement with a backup')
 if args.replacement and args.conversation:
  parser.error('--replacement cannot be combined with --conversation')
 if args.stored_model_reuse and (args.conversation or args.recovery or args.replacement):
@@ -301,6 +305,11 @@ if args.four_stage:
   role_artifacts.append(artifact_row)
  manifest['services'][0].update(roles=stream_roles,artifacts=role_artifacts)
 (run_root/'requester/options.json').write_text(json.dumps(options)); rc['request']['options_file']='options.json'; rc['stream_oracle']={'token_ids':[4,5,6,7,8,9,10,2]}
+if args.replacement_after_first_event:
+ first_event=run_root/'requester/first-event'
+ resume_reader=run_root/'requester/resume-reader'
+ rc['test_only']=True
+ rc['test_stream_barrier']={'ready_file':str(first_event), 'release_file':str(resume_reader)}
 if args.repository_input:
  rc['request']['input_transport']='REPO_REF'
 if args.conversation or args.stored_model_reuse:
@@ -352,7 +361,13 @@ if args.stored_model_reuse:
  ac['authority']['requester_public_key_files']=requester_keys
  (run_root/'authority/authority.json').write_text(json.dumps(ac))
 for dirname,_ in provider_dirs:
- (run_root/dirname/'plan.json').write_text(json.dumps(plan)); (run_root/dirname/'manifest.json').write_text(json.dumps(manifest))
+ provider_manifest=manifest
+ if args.replacement_after_first_event and dirname == provider_keys[provider_a]['dir']:
+  provider_manifest=copy.deepcopy(manifest)
+  # Space apart actual ONNX epochs so the fault lands before the second token.
+  provider_manifest['services'][0]['artifacts'][0]['metadata']['executionDelayMs']='500'
+ (run_root/dirname/'plan.json').write_text(json.dumps(plan))
+ (run_root/dirname/'manifest.json').write_text(json.dumps(provider_manifest))
 # input bundle
 payload=struct.pack('<q',3); outb=b'NDITB001'+struct.pack('<I',1)+struct.pack('<I',9)+b'input_ids'+struct.pack('<I',3)+struct.pack('<I',2)+struct.pack('<q',1)+struct.pack('<q',1)+struct.pack('<Q',len(payload))+payload;(run_root/'requester/input.bin').write_bytes(outb)
 if args.stored_model_reuse:
@@ -377,6 +392,8 @@ measurements={'scope':'native tiny causal-LM stored-model process qualification'
               'cleanup_errors':[],'live_processes':[]}
 if args.four_stage:
  measurements['scope']='native canonical four-stage CPU process qualification'
+if args.replacement:
+ measurements['scope']='native tiny causal-LM stream replacement process qualification'
 def wait_phase(process,timeout=60):
  name,started=starts[process.pid]
  try:
@@ -501,6 +518,8 @@ try:
   pe=penv(store); pe['SPEC181_GRANT_AUTHORITY_PUBLIC_KEY']=str(provider_dir/'authority-public.pem'); pe['SPEC181_PROVIDER_RECIPIENT_KEY_MAP']=str(provider_dir/'recipient-key-map.json'); pe['NDNSF_DI_WORKER_BINARY']=str(WORKER)
   provider_log=data['dir'] if args.four_stage else ('provider' if index == 0 else 'provider-b')
   command=provider_command(name)
+  if args.replacement_after_first_event:
+   command+=['--statistics-file',str(provider_dir/'statistics.jsonl')]
   if args.stored_model_reuse:
    command[command.index('--run-for-ms')+1]='180000'
   process=launch(command,pe,provider_log); children.append(process); wait_ready(process,run_root/(provider_log+'.log'),'NDNSF_DI_NATIVE_PROVIDER_READY',45)
@@ -537,16 +556,21 @@ try:
  rq=launch(requester_command,re,'requester');children.append(rq)
  stopped_provider_a=False
  if args.replacement:
-  # Wait until the requester has received A's authenticated ACK.  Pausing A
-  # after ACK collection keeps it in the admitted candidate set while making
-  # the first Selection/stream attempt time out; B must satisfy recovery.
-  wait_ready(rq,run_root/'requester.log','providerName='+provider_a+' status=true',30)
+  if args.replacement_after_first_event:
+   wait_ready(rq,first_event,'first-event-flushed',30)
+  else:
+   # Pause between A's authenticated ACK and the first Selection/stream attempt.
+   wait_ready(rq,run_root/'requester.log','providerName='+provider_a+' status=true',30)
   os.kill(p.pid,signal.SIGSTOP); stopped_provider_a=True
+  if args.replacement_after_first_event:
+   resume_reader.touch()
  if args.stored_model_reuse or args.four_stage:
   wait_phase(rq)
  else:
   rq.wait()
  print('requester rc',rq.returncode)
+ if args.replacement and rq.returncode != int(args.replacement_no_backup):
+  raise RuntimeError('unexpected native requester exit; see requester.log')
  if args.conversation and (run_root/'requester/conversation-state.json').is_file():
   state_path=run_root/'requester/conversation-state.json'
   if args.recovery:
@@ -595,7 +619,7 @@ finally:
  if 'stopped_provider_a' in locals() and stopped_provider_a and p.poll() is None:
   os.kill(p.pid,signal.SIGCONT)
  active_failure=sys.exc_info()[0] is not None
- strict_cleanup=args.stored_model_reuse or args.four_stage
+ strict_cleanup=args.stored_model_reuse or args.four_stage or args.replacement
  for p in reversed(children):
   try:
    b.stop(p)
@@ -617,13 +641,20 @@ finally:
    for name,code in measurements['actor_exit_codes'].items():
     if code != 0:
      measurements['cleanup_errors'].append(name+' exited '+str(code))
+  if args.replacement:
+   for name,code in measurements['actor_exit_codes'].items():
+    expected = int(name == 'requester' and args.replacement_no_backup)
+    if code != expected:
+     measurements['cleanup_errors'].append(name+' exited '+str(code))
   measurements['live_processes']=[p.pid for p in children if p.poll() is None]
   measurements['total_wall_seconds']=time.monotonic()-driver_started
   cleanup_failed=(measurements['forced_cleanup'] or measurements['cleanup_errors']
                   or measurements['live_processes'])
   if cleanup_failed and measurements['first_failure'] is None:
    measurements['first_failure']='owned process cleanup failed'
-  receipt='four-stage-process-measurements.json' if args.four_stage else 'stored-process-measurements.json'
+  receipt=('replacement-process-measurements.json' if args.replacement else
+           'four-stage-process-measurements.json' if args.four_stage else
+           'stored-process-measurements.json')
   (run_root/receipt).write_text(json.dumps(measurements,indent=2)+'\n')
   if not active_failure and cleanup_failed:
    raise RuntimeError('owned process cleanup was not clean; see '+receipt)

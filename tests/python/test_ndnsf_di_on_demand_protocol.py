@@ -7,7 +7,7 @@ import unittest
 
 class OnDemandProtocolContractTest(unittest.TestCase):
     def test_multi_role_ack_offer_round_trip_is_advisory(self):
-        from ndnsf_distributed_inference.api import (
+        from ndnsf_distributed_inference.app_sdk.contracts import (
             ProviderDeploymentOffer, ProviderDeploymentOffers,
         )
 
@@ -44,7 +44,7 @@ class OnDemandProtocolContractTest(unittest.TestCase):
         from ndnsf_distributed_inference.app_sdk.application import (
             ApplicationDefinitionSigner,
         )
-        from ndnsf_distributed_inference.api import (
+        from ndnsf_distributed_inference.app_sdk.contracts import (
             ArtifactReference, DeploymentConstraints, ModelIntent,
             OptimizationObjective, RequestContract,
         )

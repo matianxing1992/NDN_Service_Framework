@@ -146,11 +146,14 @@ def load_cache_entry(path, source_revision, architecture):
             "sourceBytes": source_bytes, "sourceRevision": source_revision}
 
 
-def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, options):
+def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, options,
+                    *, extra_requesters=None):
     roles_by_actor = (SPEC273_MODULE["ROLES"] if options.cut else {"provider": "Whole"})
     roles = list(roles_by_actor.values())
     actors = dict(CONTROL_ACTORS, **{actor: SPEC273_MODULE["ACTORS"][actor]
                                      for actor in roles_by_actor})
+    extra_requesters = extra_requesters or {}
+    actors.update(extra_requesters)
     if options.strata_profile:
         backend_abi = STRATA_RANGE_ABI if options.cut else STRATA_ABI
     else:
@@ -308,11 +311,24 @@ def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, op
             command += ["--capture-complete-kv-state", "--capture-logits-output", "logits",
                         "--capture-max-request-bytes", str(3 * 1024**3)]
         commands[actor] = command
+    requesters = ("user", *extra_requesters)
     policy.write_text(
         f"name {BASE}/controller/NDNSF/ControllerPolicy/v1\n"
         "provider-policies\n{\n" + "".join(provider_policy) + "}\n"
-        "user-policies\n{\n" + policy_entry("user", BASE + "/user",
-                                             [SERVICE, "/HELLO"]) + "}\n")
+        "user-policies\n{\n" + "".join(policy_entry("user", BASE + "/" + actor,
+                                                    [SERVICE, "/HELLO"])
+                                      for actor in requesters) + "}\n")
+    requester_fields = {"requester_identity": BASE + "/user",
+                        "requester_public_key_file": str(requester_public)}
+    requester_keys = {"user": requester_private}
+    if extra_requesters:
+        registry = {BASE + "/user": str(requester_public)}
+        for actor in extra_requesters:
+            private, public = SPEC273_MODULE["generate_ed25519_keys"](
+                work / actor, "requester", environments[actor])
+            requester_keys[actor] = private
+            registry[BASE + "/" + actor] = str(public)
+        requester_fields = {"requester_public_key_files": registry}
     authority_config = work / "authority/authority.json"
     save(authority_config, {
         "schema": "ndnsf-di-native-authority-v1", "run_for_ms": options.run_for_ms,
@@ -320,12 +336,11 @@ def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, op
         "max_grant_ttl_ms": max(90000, options.timeout_ms),
         "authority": {"identity": BASE + "/authority", "service": "/HELLO", "group": GROUP,
                       "controller_identity": BASE + "/controller",
-                      "requester_identity": BASE + "/user",
+                      **requester_fields,
                       "protection_epoch": PROTECTION_EPOCH,
                       "content_key_id": "qwen4-gguf-key",
                       "trust_schema_file": "trust-schema.conf",
                       "authority_private_key_file": str(authority_private),
-                      "requester_public_key_file": str(requester_public),
                       "content_key_file": str(content),
                       "allowed_model_manifests": [source_digest],
                       "recipient_public_key_files": recipients,
@@ -387,7 +402,8 @@ def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, op
         "stream_oracle": {"token_ids": reference["tokenIds"]}})
     return {"environments": environments, "commands": commands, "requester": requester,
             "input": input_bundle, "plan": plan, "manifests": manifests,
-            "actors": actors, "roles": roles_by_actor, "backendAbi": backend_abi,
+            "actors": actors, "roles": roles_by_actor, "requesterKeys": requester_keys,
+            "backendAbi": backend_abi,
             "authority": authority_config, "catalog": catalog_path,
             "metadata": metadata, "sourceDigest": source_digest,
             "sourceBytes": cache["sourceBytes"], "maxSourceBytes": max_source_bytes,

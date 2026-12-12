@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 import unittest
 
-from ndnsf_distributed_inference.app_sdk import APPDeploymentLifecycleStore
+from ndnsf_distributed_inference.app_sdk.deployment import APPDeploymentLifecycleStore
 from ndnsf_distributed_inference.core import DeploymentLifecycleRecord
 
 

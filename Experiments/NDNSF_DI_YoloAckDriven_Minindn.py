@@ -4333,10 +4333,7 @@ def _run_live_case_once(case: str, output: Path, inputs: Mapping[str, Any], *,
         if Path(site.getusersitepackages()).is_dir() else "",
         env.get("PYTHONPATH", ""),
     )))
-    # APPDeployment/APPClient use a durable journal even for this bounded
-    # qualification.  Give every process the same case-scoped persistent
-    # root; requester namespaces keep client records distinct, while the
-    # controller/repository construction remains read-compatible.
+    # Keep the case-scoped state root consistent across deployment processes.
     env["NDNSF_DI_STATE_ROOT"] = str(
         runtime_inputs.get("state_root") or os.environ.get("NDNSF_DI_STATE_ROOT", ""))
     if spec187_native_mode:

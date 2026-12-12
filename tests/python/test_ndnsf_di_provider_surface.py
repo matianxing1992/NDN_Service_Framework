@@ -5,9 +5,8 @@ import json
 import unittest
 from unittest.mock import Mock
 
-from ndnsf_distributed_inference.api import InferenceProvider
 from ndnsf_distributed_inference.app_sdk.provider import (
-    APPProvider, ProviderAdminPort,
+    APPProvider, InferenceProvider, ProviderAdminPort,
 )
 from ndnsf_distributed_inference.artifact_deployment import (
     ExecutionArtifactSpec, ExecutionContext,

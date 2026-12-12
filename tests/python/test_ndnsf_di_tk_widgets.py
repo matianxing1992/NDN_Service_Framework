@@ -12,7 +12,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from ndnsf_distributed_inference.app_sdk.gui import (
+from ndnsf_distributed_inference.ui.gui import (
     ControllerTabConfig,
     DistributedInferenceGui,
     FakeRuntimeFactory,
@@ -47,9 +47,8 @@ class DistributedInferenceGuiWidgetTests(unittest.TestCase):
         try:
             self.app.stop_all_roles()
             self.app.update()
+        finally:
             self.app.destroy()
-        except Exception:
-            pass
 
     def test_primary_tabs_are_user_provider_controller(self) -> None:
         tab_names = [

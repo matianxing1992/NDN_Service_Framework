@@ -11,7 +11,7 @@ namespace ndnsf::di {
 deepseek::GgufPipelineCatalogLayout
 buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descriptor,
   std::map<std::string, NativeRoleResourceRequirement> resources,
-  const NativeAssemblyControl& control)
+  const NativeAssemblyControl& control, const NativeGgufFolder* storedGguf)
 {
   control.requireActive();
   const auto& source = root.at("source");
@@ -23,14 +23,17 @@ buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descr
       pipeline != split.contains("cuts") || recipe.contains("backend_abi_by_role"))
     throw std::invalid_argument("DI_GGUF_FOLDER_ROLE_COVER");
   const auto backendAbi = recipe.at("backend_abi").get<std::string>();
+  const bool chat = backendAbi == GGUF_CHAT_ABI;
   const bool strataRange = backendAbi == GGUF_STRATA_RANGE_ABI;
   const bool strata = strataRange || backendAbi == GGUF_STRATA_WHOLE_ABI;
   if (pipeline ? !isGgufFolderRangeAbi(backendAbi) :
-                 (backendAbi != GGUF_STRATA_WHOLE_ABI && backendAbi != GGUF_FOLDER_WHOLE_ABI))
+                 (!chat && backendAbi != GGUF_STRATA_WHOLE_ABI && backendAbi != GGUF_FOLDER_WHOLE_ABI))
     throw std::invalid_argument("DI_GGUF_FOLDER_ABI");
   for (const auto& name : roleNames) {
     const auto& budget = resources.at(name);
-    if (budget.backends.size() != 1 || !isGgufFolderBackend(budget.backends.front()) ||
+    if (budget.backends.size() != 1 ||
+        (chat ? budget.backends.front() != GGUF_CHAT_CPU_BACKEND :
+                !isGgufFolderBackend(budget.backends.front())) ||
         (budget.backends.front() == GGUF_STRATA_CUDA_BACKEND) != strata ||
         !budget.estimatedPeakGpuMemoryBytes())
       throw std::invalid_argument("DI_GGUF_FOLDER_ROLE_RESOURCES");
@@ -44,16 +47,24 @@ buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descr
   model.modelManifestDigest = source.at("model_manifest_digest").get<std::string>();
   model.canonicalGraphDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
     {"schema", "ndnsf-di-gguf-folder-graph-v1"}, {"manifest", model.canonicalSourceDigest}}));
-  if (model.descriptor.adapterId != GGUF_FOLDER_ADAPTER ||
+  if (model.descriptor.adapterId != (chat ? GGUF_CHAT_ADAPTER : GGUF_FOLDER_ADAPTER) ||
       model.descriptor.modelFormat != "gguf" ||
       model.descriptor.contentDigest != model.canonicalSourceDigest ||
       model.descriptor.graphDigest != model.canonicalGraphDigest ||
       source.at("canonical_graph_digest") != model.canonicalGraphDigest ||
       model.modelManifestDigest != model.canonicalSourceDigest)
     throw std::invalid_argument("DI_GGUF_FOLDER_CATALOG_IDENTITY");
-  const auto folder = openNativeGgufFolder(
-    source.at("gguf_folder").get<std::string>(), model.canonicalSourceDigest,
-    control.maxSourceBytes, false, [&] { control.requireActive(); });
+  if (storedGguf && (!chat || pipeline || source.contains("gguf_folder") ||
+                     storedGguf->digest != model.canonicalSourceDigest ||
+                     storedGguf->sourceBytes == 0 ||
+                     storedGguf->sourceBytes > control.maxSourceBytes))
+    throw std::invalid_argument("DI_GGUF_STORED_CATALOG_IDENTITY");
+  std::optional<NativeGgufFolder> localFolder;
+  if (!storedGguf)
+    localFolder = openNativeGgufFolder(
+      source.at("gguf_folder").get<std::string>(), model.canonicalSourceDigest,
+      control.maxSourceBytes, false, [&] { control.requireActive(); });
+  const auto& folder = storedGguf ? *storedGguf : *localFolder;
   model.canonicalSourceBytes = folder.sourceBytes;
   std::optional<GgufStrataGeometry> strataGeometry;
   if (strataRange)
@@ -62,15 +73,23 @@ buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descr
   if (!recipe.at("context_tokens").is_number_unsigned() || contextBudget == 0 ||
       contextBudget > folder.contextTokens)
     throw std::invalid_argument("DI_GGUF_FOLDER_CATALOG_CONTEXT");
-  result.generation = {"input_ids", folder.vocabSize, {folder.eosTokenId}, {}, contextBudget,
-                       folder.tokenizerDigest};
+  if (!chat) {
+    result.generation = {"input_ids", folder.vocabSize, {folder.eosTokenId}, {}, contextBudget,
+                         folder.tokenizerDigest};
+  }
 
   auto& graph = model.graph;
   graph.graphDigest = model.canonicalGraphDigest;
   const std::string tokens = "tokens";
   const auto vocabulary = static_cast<std::int64_t>(folder.vocabSize);
-  graph.modelInputs = {{"input_ids", "int64", {std::int64_t{1}, tokens}, {}}};
-  graph.modelOutputs = {{"logits", "float32", {std::int64_t{1}, std::int64_t{1}, vocabulary}, {}}};
+  if (chat) {
+    graph.modelInputs = {{"chat_request", "uint8", {std::string{"request_bytes"}}, {}}};
+    graph.modelOutputs = {{"chat_response", "uint8", {std::string{"response_bytes"}}, {}}};
+  }
+  else {
+    graph.modelInputs = {{"input_ids", "int64", {std::int64_t{1}, tokens}, {}}};
+    graph.modelOutputs = {{"logits", "float32", {std::int64_t{1}, std::int64_t{1}, vocabulary}, {}}};
+  }
 
   std::vector<std::uint64_t> ranges{0};
   if (pipeline) {
@@ -93,9 +112,9 @@ buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descr
   result.recipeDigest = nativePlanningDigest(nativeCanonicalJson(recipe));
   auto& plan = candidate.executionPlan;
   plan.modelName = model.descriptor.modelName;
-  plan.modelFamily = GGUF_FOLDER_ADAPTER;
+  plan.modelFamily = model.descriptor.adapterId;
   plan.modelFormat = "gguf";
-  plan.plannerKind = pipeline ? "gguf-folder-pp" : "gguf-folder-whole";
+  plan.plannerKind = chat ? GGUF_CHAT_ADAPTER : (pipeline ? "gguf-folder-pp" : "gguf-folder-whole");
   plan.roles = roleNames;
   candidate.splitter = {plan.plannerKind, "1", nativePlanningDigest(nativeCanonicalJson(
     NativeJson{{"graph", graph.graphDigest}, {"split", split}, {"recipe", result.recipeDigest}}))};
@@ -165,13 +184,15 @@ buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descr
       role.expectedInputs.push_back({port.name, port.dtype, port.shape});
     for (const auto& port : outputs)
       role.expectedOutputs.push_back({port.name, port.dtype, port.shape});
-    auto [stateInput, stateOutput] = deepseek::ggufPipelineStatePorts(begin);
-    role.expectedInputs.push_back({stateInput.name, stateInput.dtype, stateInput.shape});
-    role.expectedOutputs.push_back({stateOutput.name, stateOutput.dtype, stateOutput.shape});
-    candidate.roleStateInputsByRole.emplace(roleName,
-      std::vector<NativeTensorContract>{std::move(stateInput)});
-    candidate.roleStateOutputsByRole.emplace(roleName,
-      std::vector<NativeTensorContract>{std::move(stateOutput)});
+    if (!chat) {
+      auto [stateInput, stateOutput] = deepseek::ggufPipelineStatePorts(begin);
+      role.expectedInputs.push_back({stateInput.name, stateInput.dtype, stateInput.shape});
+      role.expectedOutputs.push_back({stateOutput.name, stateOutput.dtype, stateOutput.shape});
+      candidate.roleStateInputsByRole.emplace(roleName,
+        std::vector<NativeTensorContract>{std::move(stateInput)});
+      candidate.roleStateOutputsByRole.emplace(roleName,
+        std::vector<NativeTensorContract>{std::move(stateOutput)});
+    }
     role.precision = model.descriptor.precision;
     role.quantization = recipe.at("quantization").get<std::string>();
     role.layout = "native";

@@ -8,6 +8,7 @@ revocation, and cross-binding failures.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import sys
 import time
@@ -88,6 +89,22 @@ class ProtectedGrantRoundTripTest(unittest.TestCase):
         self.assertEqual(grant.grant_digest, grant.computed_grant_digest())
         grant.verify(self.authority.public_key, now_ms=_now_ms())
         self.assertEqual(self.unwrap(grant), self.content_key)
+
+    def test_optional_authority_model_name_is_signed(self):
+        legacy = self.issue(self.signed_request())
+        self.assertNotIn("modelName", legacy.payload())
+        grant = replace(legacy, model_name="/Model/toy")
+        grant = replace(
+            grant,
+            grant_digest=grant.computed_grant_digest(),
+            authority_signature=self.authority_key.sign(grant.signing_bytes()).hex(),
+        )
+        wire = dict(grant.payload(), grantDigest=grant.grant_digest,
+                    authoritySignature=grant.authority_signature)
+        self.assertEqual(self.unwrap(KeyGrantV1.from_dict(wire)), self.content_key)
+        with self.assertRaisesRegex(ValueError, "digest is inconsistent"):
+            KeyGrantV1.from_dict(dict(wire, modelName="/Model/another")).verify(
+                self.authority.public_key, now_ms=_now_ms())
 
     def test_grant_digest_is_non_circular_and_covers_every_field(self):
         grant = self.issue(self.signed_request())

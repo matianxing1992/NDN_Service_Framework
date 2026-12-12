@@ -108,6 +108,41 @@ BOOST_AUTO_TEST_CASE(ConflictKeyIsExclusiveUntilOneTimeExpiryCleanup)
   BOOST_CHECK_EQUAL(counters.expired, 1);
 }
 
+BOOST_AUTO_TEST_CASE(AuthorityDeadlineBoundsPrepareRenewAndExecution)
+{
+  ProviderExecutionLeaseTable table("epoch-A");
+  auto lease = makeLease();
+  lease.authorizationDeadlineMs = 4500;
+  auto refused = table.prepare(lease, 1000);
+  BOOST_REQUIRE(!refused.status);
+  BOOST_CHECK_EQUAL(refused.reasonCode, "LEASE_EXPIRED");
+  BOOST_CHECK_EQUAL(table.counters(1000).prepared, 0);
+
+  lease.expiresAtMs = 4000;
+  const auto prepared = table.prepare(lease, 1000);
+  BOOST_REQUIRE(prepared.status);
+  const auto& id = prepared.lease.leaseId;
+  auto changed = lease;
+  changed.authorizationDeadlineMs = 4900;
+  const auto replay = table.prepare(changed, 1000);
+  BOOST_REQUIRE(!replay.status);
+  BOOST_CHECK_EQUAL(replay.reasonCode, "LEASE_IDEMPOTENCY_CONFLICT");
+
+  BOOST_REQUIRE(table.commit(id, "epoch-A", lease.requesterName, "commit", 1200).status);
+  const auto tooLate = table.renew(id, "epoch-A", lease.requesterName, "renew-late", 1500, 4501);
+  BOOST_REQUIRE(!tooLate.status);
+  BOOST_CHECK_EQUAL(tooLate.reasonCode, "LEASE_EXPIRED");
+  BOOST_REQUIRE(table.renew(id, "epoch-A", lease.requesterName, "renew-valid", 1500, 4500).status);
+
+  const auto active = table.validateAndActivate(id, "epoch-A", makeBinding(),
+                                               "activate", 1600, 10000);
+  BOOST_REQUIRE(active.status);
+  BOOST_CHECK_EQUAL(active.lease.executionDeadlineMs, 4500);
+  BOOST_CHECK(table.hasActiveConflictKey("compute-slot:0", 4499));
+  BOOST_CHECK_EQUAL(table.cleanupExpired(4500), 1);
+  BOOST_CHECK(!table.hasActiveConflictKey("compute-slot:0", 4500));
+}
+
 BOOST_AUTO_TEST_CASE(IdempotencyReplaysOnlyIdenticalOperation)
 {
   ProviderExecutionLeaseTable table("epoch-A");

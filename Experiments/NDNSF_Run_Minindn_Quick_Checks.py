@@ -11,7 +11,7 @@ import site
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 
@@ -62,6 +62,10 @@ def fidelity_declaration(check: QuickCheck) -> dict[str, object]:
         tier = "FIXTURE"
         real = ["Python control flow"]
         simulated = ["MiniNDN", "NDN transport", "model execution"]
+    elif check.name == "di-llama-server":
+        tier = "HOST_PROCESS"
+        real = ["installed native Requester and Provider", "MiniNDN/NFD", "persistent Repo storage"]
+        simulated = ["toy GGUF materials and HTTP model backend"]
     elif check.name in {
         "ndnsf-python-hello",
         "di-minindn-native",
@@ -103,11 +107,15 @@ def checks() -> dict[str, QuickCheck]:
                 "Experiments/NDNSF_DI_QwenPipeline_LocalProof.py "
                 "Experiments/NDNSF_DI_LlamaServer_Smoke.py "
                 "Experiments/NDNSF_DI_LlamaServer_Minindn.py "
+                "tests/minindn/run-spec236-llama-chat.py "
+                "Experiments/NDNSF_DI_NativeTracer_Minindn.py "
+                "tests/minindn/run-spec236-native-workload.py "
                 "Experiments/NDNSF_Python_Hello_Minindn.py "
                 "Experiments/NDNSF_Python_Minindn_Perf.py "
                 "Experiments/NDNSF_TextToImage_Status_Minindn.py "
                 "Experiments/NDNSF_UAV_GUI_Minindn.py "
                 "Experiments/NDNSF_Run_Minindn_Quick_Checks.py && "
+                "bash -n Experiments/run_deployment_lifecycle_experiment.sh && "
                 "echo NDNSF_MININDN_SCRIPT_SANITY_OK",
             ),
             marker="NDNSF_MININDN_SCRIPT_SANITY_OK",
@@ -210,8 +218,8 @@ def checks() -> dict[str, QuickCheck]:
                 "--case", "llama-server-local",
             ),
             marker="NDNSF_DI_REGRESSION_SUITE_OK case=llama-server-local",
-            timeout_s=60,
-            description="DI Qwen GGUF + llama-server policy/native-plan/provider-adapter smoke",
+            timeout_s=300,
+            description="Installed native GGUF chat and persistent Repo cache smoke",
         ),
         "uav-quick": QuickCheck(
             name="uav-quick",
@@ -286,7 +294,8 @@ def run_check(check: QuickCheck) -> None:
     )
 
 
-def selected_checks(selection: str, include_di_minindn: bool) -> list[QuickCheck]:
+def selected_checks(selection: str, include_di_minindn: bool,
+                    include_llama_server: bool = False) -> list[QuickCheck]:
     all_checks = checks()
     if selection != "all":
         return [all_checks[selection]]
@@ -298,10 +307,11 @@ def selected_checks(selection: str, include_di_minindn: bool) -> list[QuickCheck
         "di-llm-pipeline",
         "di-transformers-pipeline-local",
         "di-native-readiness-unit",
-        "di-llama-server",
         "di-local",
         "uav-quick",
     ]
+    if include_llama_server:
+        names.append("di-llama-server")
     if include_di_minindn:
         names.append("di-minindn-native")
         names.append("di-llama-server-minindn")
@@ -315,10 +325,14 @@ def main() -> int:
         "--case",
         choices=[*all_checks.keys(), "all"],
         default="all",
-        help="Quick check to run. Default excludes the slower DI MiniNDN native smoke.",
+        help="Quick check to run. Pass the native prefix and results directory to include LlamaServer.",
     )
     parser.add_argument("--include-di-minindn", action="store_true",
                         help="With --case all, also run the slower DI native-provider MiniNDN smoke.")
+    parser.add_argument("--native-install-prefix", type=Path,
+                        help="installed stack used by the LlamaServer smoke")
+    parser.add_argument("--results-dir", type=Path,
+                        help="new evidence directory for the LlamaServer smoke")
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
 
@@ -331,7 +345,17 @@ def main() -> int:
             )
         return 0
 
-    for check in selected_checks(args.case, args.include_di_minindn):
+    llama_paths = bool(args.native_install_prefix and args.results_dir)
+    if ((args.case == "di-llama-server" or args.native_install_prefix or args.results_dir)
+            and not llama_paths):
+        parser.error("LlamaServer requires --native-install-prefix and --results-dir")
+    if llama_paths and args.case not in ("all", "di-llama-server"):
+        parser.error("--native-install-prefix and --results-dir apply to the LlamaServer smoke")
+    for check in selected_checks(args.case, args.include_di_minindn, llama_paths):
+        if check.name == "di-llama-server":
+            check = replace(check, command=(*check.command,
+                "--native-install-prefix", str(args.native_install_prefix.resolve()),
+                "--results-dir", str(args.results_dir.resolve())))
         run_check(check)
     print(f"NDNSF_QUICK_CHECK_SUITE_OK case={args.case}", flush=True)
     return 0

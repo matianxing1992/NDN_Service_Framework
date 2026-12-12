@@ -1,5 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceProvider.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/llama/llama-server-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeObservedOfferV3.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/portable-kv-checkpoint.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-publication.hpp"
@@ -1841,6 +1843,9 @@ struct HostState
   std::string providerName;
   std::string providerBootId;
   std::size_t workerSlots = 1;
+  NativeLeaseResourceCharge executionLeaseLimits;
+  std::shared_ptr<const NativeLeaseDeviceSampler> executionDeviceSampler;
+  std::shared_ptr<ProviderResourceProbe> executionResourceProbe;
   std::shared_ptr<SharedExecutionLeaseState> sharedLease;
   std::shared_ptr<ServiceProvider::ServiceRegistration> fixedLease;
   std::mutex routerMutex;
@@ -2283,16 +2288,126 @@ encodePlacementProbeCollection(
 // saturated.  All targets of the same host serialize through the shared
 // prepare mutex inside ExecutionLeaseService.
 ExecutionLeaseService::ConflictKeyResolver
-makeHostSlotResolver(const std::shared_ptr<HostState>& host)
+makeHostSlotResolver(const std::shared_ptr<HostState>& host, bool selectionProvisionedRoles)
 {
   const std::weak_ptr<HostState> weakHost = host;
-  return [weakHost](const LeaseOperationRequest&,
-                    const ExecutionLeaseRequestContext&) {
+  return [weakHost, selectionProvisionedRoles](const LeaseOperationRequest& request,
+                                             const ExecutionLeaseRequestContext& context) {
     const auto host = weakHost.lock();
     if (!host) {
       return std::vector<std::string>{};
     }
     const auto now = hostEpochMs();
+    if (selectionProvisionedRoles) {
+      if (request.resourceBindingSchema != NATIVE_EXECUTION_RESOURCE_SCHEMA)
+        return std::vector<std::string>{};
+      const auto proof = NativeLeaseResourceProof::decode(std::string(
+        request.resourceBindingProof.begin(), request.resourceBindingProof.end()));
+      std::vector<std::string> roles;
+      for (const auto& [role, charge] : proof.charges)
+        roles.push_back(role);
+      if (roles != request.roles || proof.binding != nativeExecutionLeaseProof(
+          context.requesterIdentity, host->providerName, request.targetServiceName,
+          request.requestId, request.planDigest, host->providerBootId, roles))
+        return std::vector<std::string>{};
+
+      const auto limits = host->executionLeaseLimits;
+      std::optional<std::uint64_t> memoryHeadroom;
+      std::optional<std::uint64_t> stagingHeadroom;
+      std::optional<std::uint64_t> cpuHeadroom;
+      std::optional<std::uint64_t> nicHeadroom;
+      if (limits.hostBytes != 0)
+        memoryHeadroom = limits.hostBytes;
+      if (limits.stagingBytes != 0)
+        stagingHeadroom = limits.stagingBytes;
+      if (limits.cpuMillicores != 0)
+        cpuHeadroom = limits.cpuMillicores;
+      const auto narrow = [](std::optional<std::uint64_t>& headroom, std::uint64_t available) {
+        headroom = std::min(headroom.value_or(available), available);
+      };
+      if (host->executionResourceProbe) {
+        const auto snapshot = host->executionResourceProbe->latest();
+        if (!snapshot.isMeasured() ||
+            !snapshot.matchesIdentity(host->providerName, host->providerBootId))
+          return std::vector<std::string>{};
+        narrow(memoryHeadroom, snapshot.cgroupMemoryLimitBytes.value_or(
+          snapshot.hostTotalMemoryBytes));
+        narrow(memoryHeadroom, snapshot.effectiveAvailableMemoryBytes());
+        if (snapshot.stagingAvailableBytes)
+          narrow(stagingHeadroom, *snapshot.stagingAvailableBytes);
+        if (const auto cpu = snapshot.effectiveCpuMillicores(); cpu != 0)
+          narrow(cpuHeadroom, cpu);
+        if (snapshot.networkInterface && snapshot.limits.nicBytesPerSecond != 0 &&
+            limits.nicBytesPerSecond != 0) {
+          narrow(nicHeadroom, limits.nicBytesPerSecond);
+          narrow(nicHeadroom, snapshot.limits.nicBytesPerSecond);
+          if (snapshot.networkInterface->linkBytesPerSecond)
+            narrow(nicHeadroom, *snapshot.networkInterface->linkBytesPerSecond);
+        }
+      }
+      const auto requested = proof.total();
+      if (requested.nicBytesPerSecond != 0 && !nicHeadroom)
+        return std::vector<std::string>{};
+      if (requested.nicBytesPerSecond == 0)
+        nicHeadroom.reset();
+      std::map<std::string, std::uint64_t> deviceHeadroom;
+      if (!requested.deviceMemoryMiB.empty()) {
+        if (!host->executionDeviceSampler)
+          return std::vector<std::string>{};
+        std::vector<NativeDeviceResourceObservationV3> samples;
+        try {
+          samples = (*host->executionDeviceSampler)(now);
+        }
+        catch (const std::exception&) {
+          return std::vector<std::string>{};
+        }
+        for (const auto& sample : samples) {
+          if (sample.totalMemoryMb == 0 || sample.freeMemoryMb > sample.totalMemoryMb ||
+              sample.capturedAtMs != now || sample.resourceSequence == 0 ||
+              sample.device.rfind("cuda:", 0) != 0)
+            return std::vector<std::string>{};
+          const auto cap = limits.deviceMemoryMiB.find(sample.device);
+          const auto available = cap == limits.deviceMemoryMiB.end()
+            ? sample.freeMemoryMb : std::min(sample.freeMemoryMb, cap->second);
+          if (!deviceHeadroom.emplace(sample.device, available).second)
+            return std::vector<std::string>{};
+        }
+      }
+      const auto chargeFits = [&](const NativeLeaseResourceCharge& charge) {
+        if ((memoryHeadroom && charge.hostBytes > *memoryHeadroom) ||
+            (stagingHeadroom && charge.stagingBytes > *stagingHeadroom) ||
+            (cpuHeadroom && charge.cpuMillicores > *cpuHeadroom) ||
+            (nicHeadroom && charge.nicBytesPerSecond > *nicHeadroom))
+          return false;
+        if (memoryHeadroom) *memoryHeadroom -= charge.hostBytes;
+        if (stagingHeadroom) *stagingHeadroom -= charge.stagingBytes;
+        if (cpuHeadroom) *cpuHeadroom -= charge.cpuMillicores;
+        if (nicHeadroom) *nicHeadroom -= charge.nicBytesPerSecond;
+        for (const auto& [device, amount] : charge.deviceMemoryMiB) {
+          // An existing reservation on a device this request will not share
+          // cannot make the request's selected devices unavailable.
+          if (requested.deviceMemoryMiB.count(device) == 0)
+            continue;
+          const auto it = deviceHeadroom.find(device);
+          if (it == deviceHeadroom.end() || it->second < amount)
+            return false;
+          it->second -= amount;
+        }
+        return true;
+      };
+      if (!chargeFits(requested))
+        return std::vector<std::string>{};
+      // Entering Executing does not prove how much of a reservation is
+      // already reflected in the resource sample. Keep the commitment
+      // until release unless usage can be attributed to this lease.
+      for (const auto& reserved : host->sharedLease->table.activeResourceBindings(
+             NATIVE_EXECUTION_RESOURCE_SCHEMA, now)) {
+        const auto charge = NativeLeaseResourceProof::decode(
+          std::string(reserved.proof.begin(), reserved.proof.end())).total();
+        if (!chargeFits(charge))
+          return std::vector<std::string>{};
+      }
+    }
     for (std::size_t slot = 0; slot < host->workerSlots; ++slot) {
       const auto key =
         host->providerName + ":compute-slot:" + std::to_string(slot);
@@ -2313,6 +2428,61 @@ acceptingAckHandler(std::string message)
     decision.status = true;
     decision.message = message;
     return decision;
+  };
+}
+
+bool
+hasLlamaCacheHintCapability(const ndn_service_framework::RequestMessage& request)
+{
+  if (!request.hasRequestCapabilities())
+    return false;
+  const auto& fields = request.getRequestCapabilities();
+  return fields.hasField(LLAMA_CACHE_HINT_CAPABILITY) &&
+         fields.getField(LLAMA_CACHE_HINT_CAPABILITY) == "required" &&
+         fields.hasField("RequestScopedConfidentialityV1") &&
+         fields.getField("RequestScopedConfidentialityV1") == "required";
+}
+
+ServiceProvider::AsyncTargetedRequestHandler
+makeLlamaCacheHintHandler(std::shared_ptr<const LlamaChatResponseCache> cache,
+                          std::string providerBoot)
+{
+  return [cache = std::move(cache), boot = std::move(providerBoot)](
+    const ndn::Name& requester, const ndn::Name& provider, const ndn::Name& service,
+    const ndn::Name&, const ndn_service_framework::RequestMessage& request,
+    ServiceProvider::AsyncTargetedCompletion complete) {
+    ndn_service_framework::ResponseMessage response;
+    try {
+      const auto payload = request.getPayload();
+      if (requester.empty() || service.empty() || request.getTargetProvider() != provider ||
+          !hasLlamaCacheHintCapability(request) || payload.empty() || payload.size() > 4096)
+        throw std::invalid_argument("invalid cache hint target or payload");
+      auto query = nativeParseJson(std::string(payload.begin(), payload.end()), 4);
+      const auto& scope = query.at("scope");
+      const auto token = query.at("token").get<std::string>();
+      if (query.size() != 6 || !scope.is_array() || scope.size() != 4 ||
+          !std::all_of(scope.begin(), scope.end(), [] (const auto& value) {
+            return value.is_string() && !value.template get_ref<const std::string&>().empty();
+          }) || !query.at("request_id").is_string() || !query.at("attempt").is_number_unsigned() ||
+          query.at("boot") != boot || !query.at("nonce").is_string() ||
+          !isLlamaCacheHintToken(token))
+        throw std::invalid_argument("invalid cache hint binding");
+      const auto key = llamaChatHintScope(requester.toUri(), service.toUri(),
+        scope.at(0).get<std::string>(), scope.at(1).get<std::string>(),
+        scope.at(2).get<std::string>(), scope.at(3).get<std::string>());
+      query["hit"] = hasLlamaChatCacheHint(*cache, key, token);
+      query.erase("scope");
+      query.erase("token");
+      const auto wire = nativeCanonicalJson(query);
+      ndn::Buffer payloadWire(wire.begin(), wire.end());
+      response.setPayload(payloadWire, payloadWire.size());
+      response.setStatus(true);
+    }
+    catch (const std::exception&) {
+      response.setStatus(false);
+      response.setErrorInfo("LLAMA_CHAT_CACHE_HINT_REJECTED");
+    }
+    complete(std::move(response));
   };
 }
 
@@ -2420,7 +2590,8 @@ makeLeaseRouter(const std::shared_ptr<HostState>& host)
       // routing so in-flight records finish their cleanup.
       if (target->draining->load(std::memory_order_relaxed) &&
           operation.operation != LeaseOperation::Abort &&
-          operation.operation != LeaseOperation::Release) {
+          operation.operation != LeaseOperation::Release &&
+          operation.operation != LeaseOperation::Inspect) {
         LeaseOperationResponse failure;
         failure.status = false;
         failure.operation = operation.operation;
@@ -3594,6 +3765,15 @@ NativeServiceRegistration::serviceName() const noexcept
   return m_state ? m_state->serviceName : empty;
 }
 
+std::optional<ndn_service_framework::ExecutionLeaseCounters>
+NativeServiceRegistration::executionLeaseCounters() const
+{
+  const auto target = m_state ? m_state->target.lock() : nullptr;
+  if (!target)
+    return std::nullopt;
+  return target->lease->table().counters(hostEpochMs());
+}
+
 NativeInferenceProvider::NativeInferenceProvider(
   std::shared_ptr<ndn_service_framework::ServiceProvider> provider,
   std::shared_ptr<const NativeAdapterRegistry> adapters)
@@ -3623,9 +3803,19 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
     throw std::invalid_argument(
       "native service definition requires a serviceName");
   }
-  if (service.allowedRoles.empty()) {
+  const bool selectionProvisionedRoles = service.allowedRoles.empty();
+  if (service.conflictLeasePolicy && config.executionLeaseTargetService != service.serviceName) {
+    throw std::invalid_argument("conflict permit policy requires the native execution lease");
+  }
+  if (selectionProvisionedRoles &&
+      ((!service.ackHandler && !service.asyncAckHandler) ||
+       !config.runnerPreparationFactory || !config.protectedRuntimeFactory ||
+       config.executionLeaseTargetService != service.serviceName ||
+       config.executionPolicy != "DATA_DRIVEN_V2" ||
+       !config.plan.roles.empty() || !config.assignment.providerByRole.empty() ||
+       !config.runnerSpecs.empty() || config.allowPreassembledV3Compatibility)) {
     throw std::invalid_argument(
-      "native service definition requires allowedRoles");
+      "role-free service requires a capability ACK, protected Selection, assembly and lease");
   }
 
   // The identity advertised in offers, execution evidence, leases, and
@@ -3672,6 +3862,9 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
     host->providerName = canonicalProviderName;
     host->providerBootId = config.providerBootId;
     host->workerSlots = std::max<std::size_t>(1, config.workerCount);
+    host->executionLeaseLimits = service.executionLeaseLimits;
+    host->executionResourceProbe = service.executionResourceProbe;
+    host->executionDeviceSampler = service.executionDeviceSampler;
     host->sharedLease =
       std::make_shared<SharedExecutionLeaseState>(host->providerBootId);
     try {
@@ -3718,6 +3911,15 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
         "native service config workerCount conflicts with the host's "
         "compute-slot range");
     }
+    if (service.executionLeaseLimits.hostBytes != host->executionLeaseLimits.hostBytes ||
+        service.executionLeaseLimits.stagingBytes != host->executionLeaseLimits.stagingBytes ||
+        service.executionLeaseLimits.deviceMemoryMiB != host->executionLeaseLimits.deviceMemoryMiB ||
+        service.executionLeaseLimits.cpuMillicores != host->executionLeaseLimits.cpuMillicores ||
+        service.executionLeaseLimits.nicBytesPerSecond !=
+          host->executionLeaseLimits.nicBytesPerSecond ||
+        service.executionResourceProbe != host->executionResourceProbe ||
+        service.executionDeviceSampler != host->executionDeviceSampler)
+      throw std::invalid_argument("native service lease limits conflict with host limits");
 
     // A closed target keeps ownership of its Core work until both handler
     // classes drain. Never hide a live predecessor by replacing its map entry.
@@ -3748,6 +3950,10 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
     // self-cycle, while the Core handler retains the host until its runtime
     // state has been detached and no longer needs the table.
     NativeProviderHandlerConfig effectiveConfig = config;
+    effectiveConfig.selectionProvisionedRoles = selectionProvisionedRoles;
+    if (selectionProvisionedRoles) {
+      effectiveConfig.plan.serviceName = service.serviceName;
+    }
     // Runtime evidence must use the same canonical identity as the shared
     // host state; do not let alternate URI spellings split a Provider's
     // cross-machine bindings.
@@ -3807,6 +4013,12 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
       targetedRequestHandler = makeNativeConversationHandoffHandler(
         runtime, service.handoffOwnerContextResolver, handoffRegistry, m_provider);
     }
+    if (service.llamaChatCache) {
+      if (targetedRequestHandler)
+        throw std::invalid_argument("multiple native targeted handlers for one service");
+      targetedRequestHandler = makeLlamaCacheHintHandler(service.llamaChatCache,
+                                                        m_provider->getProviderBootEpoch());
+    }
 
     draining = std::make_shared<std::atomic<bool>>(false);
     admissionStopped = std::make_shared<std::atomic<bool>>(false);
@@ -3852,27 +4064,35 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
       ? service.ackHandler
       : acceptingAckHandler("native provider ready");
     auto asyncAckHandler = service.asyncAckHandler;
-    if (service.handoffOwnerContextResolver) {
+    if (service.handoffOwnerContextResolver || service.llamaChatCache) {
+      const auto controlBootstrap = [handoff = bool(service.handoffOwnerContextResolver),
+                                     cache = bool(service.llamaChatCache)](
+          const ndn_service_framework::RequestMessage& request) {
+        return (handoff && isNativeConversationHandoffBootstrap(request)) ||
+               (cache && request.getRequestMode() == ndn_service_framework::tlv::TargetedBootstrapRequest &&
+                request.getPayload().empty() && hasLlamaCacheHintCapability(request));
+      };
       const auto modelAckHandler = ackHandler;
-      ackHandler = [modelAckHandler](const ndn_service_framework::RequestMessage& request) {
-        if (isNativeConversationHandoffBootstrap(request)) {
+      ackHandler = [modelAckHandler, controlBootstrap](
+          const ndn_service_framework::RequestMessage& request) {
+        if (controlBootstrap(request)) {
           ServiceProvider::AckDecision decision;
           decision.status = true;
-          decision.message = "native conversation handoff control";
+          decision.message = "native targeted control";
           return decision;
         }
         return modelAckHandler(request);
       };
       if (asyncAckHandler) {
         const auto modelAsyncAckHandler = asyncAckHandler;
-        asyncAckHandler = [modelAsyncAckHandler](
+        asyncAckHandler = [modelAsyncAckHandler, controlBootstrap](
             const ServiceProvider::AckRequestContext& context,
             const ndn_service_framework::RequestMessage& request,
             ServiceProvider::AsyncAckCompletion completion) {
-          if (isNativeConversationHandoffBootstrap(request)) {
+          if (controlBootstrap(request)) {
             ServiceProvider::AckDecision decision;
             decision.status = true;
-            decision.message = "native conversation handoff control";
+            decision.message = "native targeted control";
             completion(std::move(decision));
             return;
           }
@@ -3904,7 +4124,8 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
     target->handoffRegistry = handoffRegistry;
     target->lease = std::make_shared<ExecutionLeaseService>(
       host->providerName, service.serviceName,
-      makeHostSlotResolver(host), host->sharedLease);
+      makeHostSlotResolver(host, selectionProvisionedRoles), host->sharedLease,
+      service.conflictLeasePolicy);
     {
       std::lock_guard<std::mutex> routerLock(host->routerMutex);
       host->targets[service.serviceName] = std::move(target);

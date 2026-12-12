@@ -22,6 +22,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProtectedProvider.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModelPackage.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Conversation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/wan-video-request.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/RuntimeTestAccess.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-whole-region-entry.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
@@ -1964,6 +1965,7 @@ BOOST_AUTO_TEST_CASE(PreparedRequestsSharePackageButAllocateIndependentIds)
   binding = bindInProcessRuntime(fixture, runtime);
   auto user = runtime->user();
   auto prepared = prepareWithInProcessPump(runtime, *binding.environment);
+  BOOST_CHECK_EQUAL(prepared.serviceName(), "/Inference");
   // This request goes through Runtime::prepare's production client factory;
   // the immediate cancellation keeps this identity probe independent of a
   // Provider response while still using the fixture-owned real Face.
@@ -1973,6 +1975,9 @@ BOOST_AUTO_TEST_CASE(PreparedRequestsSharePackageButAllocateIndependentIds)
   options.ackTimeout = std::chrono::milliseconds(50);
   auto first = user.request(prepared, bytes, options);
   auto second = user.request(prepared, bytes, options);
+  const auto progress = first.progress();
+  BOOST_CHECK(!progress.completed);
+  BOOST_CHECK(!progress.total);
   BOOST_REQUIRE(!first.id().empty());
   BOOST_REQUIRE(!second.id().empty());
   BOOST_CHECK(first.id() != second.id());
@@ -2009,6 +2014,39 @@ BOOST_AUTO_TEST_CASE(PreparedRequestsSharePackageButAllocateIndependentIds)
   BOOST_CHECK(drainWithInProcessPump(binding, runtime, testDrainTimeout()));
 }
 
+BOOST_AUTO_TEST_CASE(VideoUsesTheRuntimeBoundRequestHandle)
+{
+  RuntimeFixture fixture;
+  auto runtime = Runtime::open(runtimeConfig(fixture));
+  auto binding = bindInProcessRuntime(fixture, runtime);
+  const auto model = prepareWithInProcessPump(runtime, *binding.environment);
+  using namespace std::chrono_literals;
+  wan::WanGenerationOptions options;
+  options.generationId = "invalid-toy-video";
+  options.deadline = std::chrono::steady_clock::now() + 3s;
+  const auto destination = fixture.root / "invalid-toy-clip";
+  const wan::VideoRequest request{model, model, model, {}, {}, options, destination};
+  auto foreign = Runtime::open(runtimeConfig(fixture));
+  BOOST_CHECK_EXCEPTION(foreign->user().request(request), DiError, [] (const DiError& error) {
+    return error.code() == "MODEL_RUNTIME_MISMATCH";
+  });
+  foreign->close();
+  BOOST_REQUIRE(foreign->drain(2s));
+
+  const auto handle = runtime->user().request(request);
+  BOOST_CHECK_EQUAL(handle.id(), options.generationId);
+  BOOST_CHECK_EXCEPTION(handle.result(2s), DiError, [] (const DiError& error) {
+    return error.code() == "WAN_GENERATION_FAILED" && error.boundary() == "wan-generation";
+  });
+  BOOST_CHECK(handle.status() == RequestStatus::Failed);
+  BOOST_CHECK(handle.progress().phase == RequestPhase::FAILED);
+  BOOST_CHECK(!std::filesystem::exists(destination));
+  handle.cancel();
+  BOOST_CHECK(handle.status() == RequestStatus::Failed);
+  runtime->close();
+  BOOST_CHECK(drainWithInProcessPump(binding, runtime, testDrainTimeout()));
+}
+
 BOOST_AUTO_TEST_CASE(StreamingRequestReaderPreservesTerminalEventAcrossCancel)
 {
   RuntimeFixture fixture(true);
@@ -2021,6 +2059,12 @@ BOOST_AUTO_TEST_CASE(StreamingRequestReaderPreservesTerminalEventAcrossCancel)
   options.ackTimeout = std::chrono::milliseconds(50);
   options.stream = StreamOptions{true};
   auto handle = runtime->user().request(prepared, Input::inlineBytes({0x01, 0x02, 0x03}), options);
+  const auto pending = handle.progress();
+  BOOST_REQUIRE(pending.completed);
+  BOOST_REQUIRE(pending.total);
+  BOOST_CHECK_EQUAL(*pending.completed, 0U);
+  BOOST_CHECK_EQUAL(*pending.total, 32U);
+  BOOST_CHECK(pending.failureCode.empty());
   auto reader = handle.events();
   BOOST_CHECK_EXCEPTION(reader.next(std::chrono::milliseconds(0)), DiError,
                         [] (const DiError& error) {
@@ -2053,6 +2097,10 @@ BOOST_AUTO_TEST_CASE(StreamingRequestReaderPreservesTerminalEventAcrossCancel)
   BOOST_CHECK(terminal->terminal);
   BOOST_CHECK_EQUAL(terminal->requestId, handle.id());
   BOOST_CHECK_EQUAL(terminal->sequence, 1U);
+  const auto cancelled = handle.progress();
+  BOOST_CHECK(cancelled.phase == RequestPhase::CANCELLED);
+  BOOST_CHECK_EQUAL(cancelled.failureCode, "CANCELLED");
+  BOOST_CHECK_EQUAL(cancelled.failureBoundary, "request");
   BOOST_CHECK_EQUAL(cancelledCallbacks->load(std::memory_order_relaxed), 0U);
   BOOST_CHECK_EXCEPTION(movedReader.next(std::chrono::milliseconds(0)), DiError,
                         [] (const DiError& error) {
@@ -2109,9 +2157,10 @@ BOOST_AUTO_TEST_CASE(OnnxSourceHybridPreparesThroughRuntime)
   auto prepared = prepareWithInProcessPump(runtime, *binding.environment);
   const auto package = ndnsf::di::DiPreparedModelTestAccess::package(prepared);
   BOOST_REQUIRE(package);
-  BOOST_REQUIRE(package->catalog.splitter);
-  const auto candidates = package->catalog.splitter->enumerate(
-    package->catalog.model.descriptor, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1});
+  BOOST_REQUIRE(package->catalog.cooperativeSplitter);
+  const auto candidates = package->catalog.cooperativeSplitter->enumerate(
+    package->catalog.model.descriptor, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   BOOST_CHECK_EQUAL(candidates.front().executionPlan.roles.size(), 4U);
   BOOST_CHECK_EQUAL(candidates.front().sourceTransformByRole.size(), 3U);
@@ -2191,8 +2240,9 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughCoreCollaborationFixture)
   const auto package = ndnsf::di::DiPreparedModelTestAccess::package(prepared);
 
   const auto model = package->catalog.model.descriptor;
-  const auto candidates = package->catalog.splitter->enumerate(
-    model, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1});
+  const auto candidates = package->catalog.cooperativeSplitter->enumerate(
+    model, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   const auto roles = candidates.front().executionPlan.roles;
   BOOST_REQUIRE(!roles.empty());
@@ -2818,8 +2868,9 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
 #endif
   const auto package = ndnsf::di::DiPreparedModelTestAccess::package(prepared);
   const auto model = package->catalog.model.descriptor;
-  const auto candidates = package->catalog.splitter->enumerate(
-    model, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1});
+  const auto candidates = package->catalog.cooperativeSplitter->enumerate(
+    model, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   const auto roles = candidates.front().executionPlan.roles;
   BOOST_REQUIRE(!roles.empty());
@@ -3369,6 +3420,9 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
     input >> config;
     config["request"]["generation_defaults"]["generationId"] = std::string(32, '0');
     config["conversation"]["turn"]["retention_duration_ms"] = 600000;
+    // Every turn, including a pinned continuation, requires fresh signed NIC capacity.
+    for (auto& role : config["catalog"]["splitter"]["resources_by_role"])
+      role["nic_bytes_per_second"] = 1000U;
     std::ofstream output(fixture.configPath);
     output << nativeCanonicalJson(config);
   }
@@ -3441,8 +3495,9 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
   auto prepared = prepareWithInProcessPump(runtime, environment);
   const auto package = ndnsf::di::DiPreparedModelTestAccess::package(prepared);
   const auto model = package->catalog.model.descriptor;
-  const auto candidates = package->catalog.splitter->enumerate(
-    model, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1});
+  const auto candidates = package->catalog.cooperativeSplitter->enumerate(
+    model, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   const auto roles = candidates.front().executionPlan.roles;
   BOOST_REQUIRE(!roles.empty());
@@ -3505,27 +3560,56 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
 
   auto ackCount = std::make_shared<std::atomic<unsigned>>(0);
   auto completedTurns = std::make_shared<std::atomic<unsigned>>(0);
+  std::promise<void> allowSecondToken;
+  const auto secondTokenAllowed = allowSecondToken.get_future().share();
   environment.provider().addCollaborationHandler(
     ndn::Name(serviceName),
     [offerConfig, ackCount] (const ndn_service_framework::RequestMessage& request) {
-      ackCount->fetch_add(1, std::memory_order_relaxed);
+      const auto sequence = ackCount->fetch_add(1, std::memory_order_relaxed) + 1;
       const auto payload = request.getPayload();
-      const auto issued = issueNativeProviderOfferV3(
-        std::vector<std::uint8_t>(payload.begin(), payload.end()), offerConfig,
-        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::system_clock::now().time_since_epoch()).count()));
+      const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+      const std::vector<std::uint8_t> wire(payload.begin(), payload.end());
+      const auto issued = issueNativeProviderOfferV3(wire, offerConfig, now);
       ndn_service_framework::ServiceProvider::AckDecision decision;
       if (!issued || !issued->status) {
         decision.message = issued ? issued->message : "DI_NATIVE_REQUEST_NOT_V3";
         return decision;
       }
+      NativeProviderOfferV4Config config;
+      config.provider = offerConfig.provider;
+      config.service = offerConfig.service;
+      config.bootEpoch = offerConfig.bootEpoch;
+      config.signerKeyId = offerConfig.signerKeyId;
+      config.signDigest = offerConfig.signDigest;
+      NativeProviderTelemetrySnapshot telemetry;
+      telemetry.sequence = sequence;
+      telemetry.sampledAtMs = now;
+      telemetry.capacity.workerCount = 1;
+      telemetry.capacity.readyQueueCapacity = 1;
+      auto& resources = telemetry.resources;
+      resources.status = ResourceProbeStatus::Measured;
+      resources.source = "conversation-fixture";
+      resources.providerName = config.provider;
+      resources.providerBootId = config.bootEpoch;
+      resources.sequence = sequence;
+      resources.measuredAtMs = now;
+      resources.hostTotalMemoryBytes = resources.hostAvailableMemoryBytes = 64U << 20;
+      resources.limits.nicBytesPerSecond = 1000;
+      resources.networkInterface = ProviderResourceSnapshot::NetworkInterface{"eth0", 2, 1000};
+      const auto observation = issueNativeProviderOfferV4(wire, config, telemetry, now);
+      if (!observation)
+        return decision;
+      decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_FIELD] =
+        observation->capabilityFieldValue;
       decision.status = true;
       decision.message = issued->message;
       decision.payload = ndn::Buffer(issued->payload.begin(), issued->payload.end());
       decision.pendingStateTtlMs = issued->pendingStateTtlMs;
       return decision;
     },
-    [model, serviceName, providerName, policyDigest, terminalRole, completedTurns] (
+    [model, serviceName, providerName, policyDigest, terminalRole, completedTurns,
+     secondTokenAllowed] (
       ndn_service_framework::ServiceProvider::CollaborationContext& context,
       const ndn_service_framework::RequestMessage&) {
       try {
@@ -3592,6 +3676,7 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
         }();
         if (!context.isStreamed() || !projection.conversationTurnBinding)
           throw std::runtime_error("Di T007 conversation stream projection missing");
+        BOOST_CHECK_EQUAL(projection.selectedRoleContract().nicBytesPerSecond, 1000U);
         const auto binding = *projection.conversationTurnBinding;
         if (binding.parentContextEpoch == 1)
           BOOST_CHECK_EQUAL(projection.deadlineMs + 1, binding.retentionDeadlineMs);
@@ -3620,6 +3705,9 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
           }
           else {
             publishToken(1, 1, "1", "a", "NONE");
+            if (secondTokenAllowed.wait_for(std::chrono::seconds(20)) !=
+                std::future_status::ready)
+              throw std::runtime_error("Di T007 progress observation timed out");
             publishToken(2, 2, "1,2", "b", "EOS");
           }
           const auto final = nativeCanonicalJson(NativeJson{
@@ -3767,6 +3855,7 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
   // valid turn is not made dependent on compiler-specific sanitizer macros.
   constexpr auto conversationTimeout = std::chrono::seconds(180);
   constexpr auto conversationResultWait = std::chrono::seconds(120);
+  options.providerNames = {providerName};
   options.timeout = conversationTimeout;
   options.ackTimeout = std::chrono::seconds(3);
   options.generation = GenerationOptions{8};
@@ -3823,10 +3912,36 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
   // sanitizer observes the production exception boundary without coupling it
   // to this integration test's large stack frame.
   BOOST_CHECK(conversationRejectsBusyTurn(conversation, options));
+  const auto initialProgress = first.progress();
+  BOOST_REQUIRE(initialProgress.total);
+  BOOST_CHECK_EQUAL(*initialProgress.total, 8U);
+  BOOST_REQUIRE(initialProgress.completed);
+  BOOST_CHECK_EQUAL(*initialProgress.completed, 0U);
+  RequestProgress liveProgress;
+  const auto liveDeadline = std::chrono::steady_clock::now() + conversationResultWait;
+  const auto observedExecution = [&] {
+    liveProgress = first.progress();
+    return liveProgress.phase == RequestPhase::EXECUTING ||
+           first.status() != RequestStatus::Pending;
+  };
+  while (std::chrono::steady_clock::now() < liveDeadline && !observedExecution())
+    environment.pumpUntil(observedExecution);
+  allowSecondToken.set_value();
+  BOOST_CHECK(liveProgress.phase == RequestPhase::EXECUTING);
+  BOOST_REQUIRE(liveProgress.completed);
+  BOOST_CHECK_EQUAL(*liveProgress.completed, 1U);
   pumpUntilRequestTerminal(environment, first, conversationTimeout);
   Result firstResult;
   firstResult = first.result(std::chrono::milliseconds(0));
   BOOST_CHECK(!firstResult.payload.empty());
+  const auto firstProgress = first.progress();
+  const auto firstOutput = nativeParseJson(
+    std::string(firstResult.payload.begin(), firstResult.payload.end()));
+  BOOST_CHECK(firstProgress.phase == RequestPhase::SUCCEEDED);
+  BOOST_REQUIRE(firstProgress.completed);
+  BOOST_CHECK_EQUAL(*firstProgress.completed, firstOutput.at("tokenIds").size());
+  BOOST_CHECK_GE(*firstProgress.completed, *liveProgress.completed);
+  BOOST_CHECK(firstProgress.failureCode.empty());
   // A successful result is already visible to the caller here. Submit the
   // next turn immediately, before any explicit Face pump, and let the normal
   // two-turn path below verify that it commits and remains usable.

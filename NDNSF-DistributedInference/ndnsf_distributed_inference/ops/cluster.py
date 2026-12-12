@@ -261,6 +261,9 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
     controller = next(a['identity'] for a in config['actors'] if a['kind'] == 'controller')
     node = next(n for n in config['nodes'] if n['id'] == actor['node'])
     env = _environment(actor['credential_home'], node['nfd']['socket'], actor['id'], state)
+    if config['platform']['kind'] in ('host', 'minindn'):
+        # Select the checked release before an executable's configured global RUNPATH.
+        env['LD_LIBRARY_PATH'] = str(prefix.parent / 'lib')
     keyring = actor_file_keyring(config, actor)
     if keyring:
         env['NDNSF_FILE_KEYRING'] = keyring
@@ -425,9 +428,10 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
             env['CUBLAS_WORKSPACE_CONFIG'] = ':16:8'
         argv = [str(prefix / 'di-native-provider'), '--serve', '--provider', actor['identity'],
                 '--group', network['group'], '--controller', controller,
-                '--service', network['service'], '--trust-schema', security['trust_schema'],
-                '--plan', config['model']['plan'], '--manifest', config['model']['manifest'],
-                '--tokenizer-json', config['model']['tokenizer']]
+                '--service', network['service'], '--trust-schema', security['trust_schema']]
+        if not params.get('selection-provisioned'):
+            argv += ['--plan', config['model']['plan'], '--manifest', config['model']['manifest'],
+                     '--tokenizer-json', config['model']['tokenizer']]
         if 'repo_service' in network:
             argv += ['--repo-service', network['repo_service']]
         if params.get('enable-segment-manifest') is False:
@@ -1209,6 +1213,7 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                 requester.get('model_input', {}).get('mode') not in ('source', 'stored') or
                 requester.get('request', {}).get('generation_mode') != 'TOKEN_STREAMING' or
                 requester.get('request', {}).get('independent_requests') or
+                requester.get('request', {}).get('workload') or
                 any('conversation_id' in t for t in requester.get('turns', [])) or
                 any(a['external'] or a.get('resources', {}).get('gpu_devices')
                     for a in config['actors'])):
@@ -1226,7 +1231,8 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
         turns = requester.get('turns', [])
         if (config['platform']['kind'] != 'minindn' or 'fixed_placement' not in requester or
                 request.get('generation_mode') != 'TOKEN_STREAMING' or
-                request.get('independent_requests') or request.get('application_request_id') or
+                request.get('independent_requests') or request.get('workload') or
+                request.get('application_request_id') or
                 requester.get('model_input', {}).get('mode') not in ('source', 'stored') or
                 not conversation.get('journal') or initial.get('mode') != 'FULL_CONTEXT' or
                 'parent_state_file' in initial or 'parent_checkpoint_digest' in initial or

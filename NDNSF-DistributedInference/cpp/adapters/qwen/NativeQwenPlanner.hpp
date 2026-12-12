@@ -32,8 +32,7 @@ enum class QwenTpProjection
  * The adapter consumes an already inspected, digest-bound graph.  It does not
  * read model files, contact a Provider, or choose a placement.
  */
-class NativeQwenLayerSplit final : public NativeModelSplitStrategy,
-                                   public CooperativeModelSplitStrategy
+class NativeQwenLayerSplit final : public CooperativeModelSplitStrategy
 {
 public:
   using LayerRange = std::pair<std::uint64_t, std::uint64_t>;
@@ -55,6 +54,9 @@ public:
      * the same artifact identity. Empty keeps the legacy single-artifact path.
      */
     std::map<std::string, std::vector<std::string>> rankArtifactDigestsByRole = {});
+
+  /** Compare alternative layouts that cover the same decoder graph. */
+  explicit NativeQwenLayerSplit(std::vector<NativeQwenLayerSplit> layouts);
 
   NativeStrategyIdentity identity() const override;
 
@@ -78,7 +80,7 @@ public:
   std::vector<NativeSplitCandidate> enumerate(
     const NativeModelDescriptor& model,
     const NativeGraphSnapshot& graph,
-    const NativeCandidateBudget& budget) const override;
+    const NativeCandidateBudget& budget) const;
 
   std::vector<NativeSplitCandidate> enumerate(
     const NativeModelDescriptor& model,
@@ -102,6 +104,7 @@ private:
   std::string m_inputIngressRole;
   std::string m_resultEgressRole;
   std::string m_modelFamily;
+  std::vector<NativeQwenLayerSplit> m_layouts;
 };
 
 } // namespace ndnsf::di::qwen

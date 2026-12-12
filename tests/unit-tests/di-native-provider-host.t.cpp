@@ -190,6 +190,7 @@ public:
     assignment.role = role;
     assignment.service = serviceName;
     assignment.assignmentPayload = assignmentPayload;
+    assignment.selectionDigest = selectionDigest;
     assignment.scopeKeyDataNames = std::move(scopeKeyDataNames);
     BOOST_REQUIRE(dispatchCollaborationExecutionAsync(
       requesterName, identity, serviceName, requestId,
@@ -1044,6 +1045,61 @@ makeModelBService(const std::shared_ptr<SharedExecutionLeaseState>& shared)
 
 BOOST_AUTO_TEST_SUITE(Spec182SharedLease)
 
+BOOST_AUTO_TEST_CASE(PrepareReplaysBeforeSelectingAnAvailableSlot)
+{
+  const auto shared = sharedHostLeaseState();
+  unsigned resolutions = 0;
+  uint64_t nowMs = 1000;
+  ExecutionLeaseService service(HOST_PROVIDER_NAME, MODEL_A_NAME,
+    [&](const auto&, const auto&) {
+      ++resolutions;
+      return shared->table.hasActiveConflictKey("compute-slot:0", nowMs)
+        ? std::vector<std::string>{} : std::vector<std::string>{"compute-slot:0"};
+    }, shared);
+  const auto handle = [&](const LeaseOperationRequest& request) {
+    return leaseHandle(service, "/user/one", "route-a1", request, nowMs);
+  };
+  auto original = prepareFor("req-a1", "plan-a1", "prep-a1", MODEL_A_NAME, PROOF_A);
+  original.providerEpoch = "retired-boot";
+  BOOST_CHECK_EQUAL(handle(original).reasonCode, "LEASE_STALE_EPOCH");
+  BOOST_CHECK_EQUAL(resolutions, 0U);
+  BOOST_CHECK_EQUAL(shared->table.counters(nowMs).activePrepared, 0U);
+  original.providerEpoch = HOST_EPOCH;
+  const auto prepared = handle(original);
+  BOOST_REQUIRE(prepared.status);
+  BOOST_CHECK_EQUAL(resolutions, 1U);
+
+  ++nowMs;
+  const auto replay = handle(original);
+  BOOST_REQUIRE(replay.status);
+  BOOST_CHECK_EQUAL(replay.leaseId, prepared.leaseId);
+  BOOST_CHECK_EQUAL(resolutions, 1U);
+  BOOST_CHECK_EQUAL(shared->table.counters(nowMs).activePrepared, 1U);
+
+  auto changed = original;
+  changed.roles = {"/different-role"};
+  const auto conflict = handle(changed);
+  BOOST_CHECK(!conflict.status);
+  BOOST_CHECK_EQUAL(conflict.reasonCode, "LEASE_IDEMPOTENCY_CONFLICT");
+  BOOST_CHECK(conflict.leaseId.empty());
+  BOOST_CHECK(conflict.conflictKeys.empty());
+  const auto foreign = leaseHandle(service, "/user/two", "route-a1", original, nowMs);
+  BOOST_CHECK_EQUAL(foreign.reasonCode, "LEASE_IDEMPOTENCY_CONFLICT");
+  BOOST_CHECK(foreign.leaseId.empty());
+  BOOST_CHECK_EQUAL(resolutions, 1U);
+
+  const auto another = prepareFor("req-a2", "plan-a2", "prep-a2", MODEL_A_NAME, PROOF_A);
+  BOOST_CHECK_EQUAL(handle(another).reasonCode, "LEASE_CAPACITY_REJECTED");
+  const auto aborted = handle(leaseIdOperation(LeaseOperation::Abort, prepared.leaseId,
+                                              "abort-a1", MODEL_A_NAME, HOST_EPOCH));
+  BOOST_REQUIRE(aborted.status);
+  BOOST_CHECK_EQUAL(shared->table.counters(nowMs).activePrepared, 0U);
+  BOOST_CHECK_EQUAL(handle(original).reasonCode, "LEASE_INVALID_TRANSITION");
+  BOOST_CHECK_EQUAL(resolutions, 2U);
+  BOOST_CHECK(handle(another).status);
+  BOOST_CHECK_EQUAL(resolutions, 3U);
+}
+
 // 两个 targets 争同一槽只允许一个 Prepare 成功；host epoch 共享，任一 target
 // 不能通过单独重置表绕过预留；槽释放后另一 target 的等待者续订成功。
 BOOST_AUTO_TEST_CASE(Spec182SharedLeaseCrossServiceConflict)
@@ -1222,6 +1278,9 @@ BOOST_AUTO_TEST_CASE(Spec182SharedLeaseTargetBinding)
                                           1300);
   BOOST_REQUIRE(!wrongRequester.status);
   BOOST_CHECK_EQUAL(wrongRequester.reasonCode, "LEASE_REQUESTER_MISMATCH");
+  BOOST_CHECK(wrongRequester.leaseId.empty());
+  BOOST_CHECK(wrongRequester.state.empty());
+  BOOST_CHECK(wrongRequester.conflictKeys.empty());
   const auto staleEpoch = leaseHandle(serviceA, "/user/one", "route-a1",
                                       leaseIdOperation(LeaseOperation::Commit, leaseA,
                                                        "com-stale", MODEL_A_NAME,
@@ -1230,14 +1289,15 @@ BOOST_AUTO_TEST_CASE(Spec182SharedLeaseTargetBinding)
   BOOST_REQUIRE(!staleEpoch.status);
   BOOST_CHECK_EQUAL(staleEpoch.reasonCode, "LEASE_STALE_EPOCH");
 
-  // Legitimate cleanup by the owning target at the executing lease's safe
-  // release point; the other target is still refused on the Released row.
-  const auto releasedA = leaseHandle(serviceA, "/user/one", "route-a1",
-                                     leaseIdOperation(LeaseOperation::Release, leaseA,
-                                                      "rel-a1", MODEL_A_NAME, HOST_EPOCH),
-                                     1400);
-  BOOST_REQUIRE(releasedA.status);
-  BOOST_CHECK_EQUAL(releasedA.state, "RELEASED");
+  // Remote cleanup cannot race activation and free a running Provider's slot.
+  const auto early = leaseHandle(serviceA, "/user/one", "route-a1",
+                                 leaseIdOperation(LeaseOperation::Release, leaseA,
+                                                  "rel-a1", MODEL_A_NAME, HOST_EPOCH),
+                                 1400);
+  BOOST_REQUIRE(!early.status);
+  BOOST_CHECK_EQUAL(early.reasonCode, "LEASE_INVALID_TRANSITION");
+  BOOST_CHECK_EQUAL(early.state, "EXECUTING");
+  BOOST_REQUIRE(serviceA.table().release(leaseA, HOST_EPOCH, "/user/one", "rel-a1", 1450).status);
 
   // Same-target idempotent replay of the release is still served (row kept in
   // the recorded Released state) — Core replay tombstones are not bypassed by
@@ -1324,14 +1384,15 @@ BOOST_AUTO_TEST_CASE(Spec182ClosingServicePreservesSharedLeaseOwner)
   BOOST_REQUIRE(!waitlistedA2.status);
   BOOST_CHECK_EQUAL(waitlistedA2.reasonCode, "LEASE_CAPACITY_REJECTED");
 
-  // The A-target owner flow still routes cleanup of the old record: the
-  // executing lease returns at its safe release point.
-  const auto releasedA = leaseHandle(serviceA2, "/user/one", "route-a1",
-                                     leaseIdOperation(LeaseOperation::Release, leaseA,
-                                                      "rel-a1", MODEL_A_NAME, HOST_EPOCH),
-                                     1500);
-  BOOST_REQUIRE(releasedA.status);
-  BOOST_CHECK_EQUAL(releasedA.state, "RELEASED");
+  // Re-registering the target does not authorize a remote release either.
+  const auto early = leaseHandle(serviceA2, "/user/one", "route-a1",
+                                 leaseIdOperation(LeaseOperation::Release, leaseA,
+                                                  "rel-a1", MODEL_A_NAME, HOST_EPOCH),
+                                 1500);
+  BOOST_REQUIRE(!early.status);
+  BOOST_CHECK_EQUAL(early.reasonCode, "LEASE_INVALID_TRANSITION");
+  BOOST_CHECK_EQUAL(early.state, "EXECUTING");
+  BOOST_REQUIRE(shared->table.release(leaseA, HOST_EPOCH, "/user/one", "rel-a1", 1550).status);
 
   // The freed slot serves B normally: closing A never blocks B's execution.
   const auto preparedB = leaseHandle(serviceB, "/user/two", "route-b1",
@@ -1405,6 +1466,87 @@ makeHostService(const std::string& serviceName,
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec182ProviderHost)
+
+BOOST_AUTO_TEST_CASE(Spec236LeaseCanOnlyShortenHandlerWork)
+{
+  ndn::security::KeyChain keyChain("pib-memory:spec236-lease-time", "tpm-memory:spec236-lease-time");
+  ndn::DummyClientFace face(keyChain);
+  auto providerCert = makeRsaIdentity(keyChain, ndn::Name(HOST_PROVIDER_NAME));
+  auto aaCert = makeRsaIdentity(keyChain, ndn::Name("/spec236/authority"));
+  RegistrationCollabProvider provider(face, ndn::Name("/spec236/group"), providerCert, aaCert);
+  const auto now = std::chrono::steady_clock::now();
+  ServiceProvider::CollaborationAssignment assignment;
+  assignment.service = ndn::Name(HOST_SERVICE_A);
+  assignment.workDeadline = now + std::chrono::seconds(45);
+  ServiceProvider::CollaborationContext context(
+    provider, ndn::Name("/spec236/requester"), ndn::Name("/spec236/request"),
+    makeRequestMessageWithUserToken("short-lease"), assignment);
+  const auto limit = now + std::chrono::seconds(24);
+  context.limitWorkDeadline(limit);
+  context.limitWorkDeadline(assignment.workDeadline);
+  BOOST_CHECK(context.assignment().workDeadline == limit);
+  context.limitWorkDeadline(now);
+  BOOST_CHECK(!context.hasCurrentWorkAuthority());
+}
+
+BOOST_AUTO_TEST_CASE(Spec236RoleFreeHostRequiresProtectedSelection)
+{
+  ndn::security::KeyChain keyChain("pib-memory:spec236-role-free",
+                                   "tpm-memory:spec236-role-free");
+  ndn::DummyClientFace face(keyChain);
+  const ndn::Name providerName(HOST_PROVIDER_NAME);
+  const ndn::Name serviceName(HOST_SERVICE_A);
+  const ndn::Name requesterName("/spec236/requester");
+  auto providerCert = makeRsaIdentity(keyChain, providerName);
+  auto aaCert = makeRsaIdentity(keyChain, ndn::Name("/spec236/authority"));
+  auto provider = std::make_shared<RegistrationCollabProvider>(
+    face, ndn::Name("/spec236/group"), providerCert, aaCert);
+  auto host = std::make_shared<NativeInferenceProvider>(
+    provider, std::make_shared<NativeAdapterRegistry>());
+  auto service = makeHostService(HOST_SERVICE_A, makeAcceptingAckHandler());
+  service.allowedRoles.clear();
+
+  auto config = makeHostConfig(HOST_SERVICE_A, 1, true);
+  BOOST_CHECK_THROW(host->serve(service, config), std::invalid_argument);
+  std::atomic<unsigned> preparations{0};
+  std::atomic<unsigned> grantVerifications{0};
+  config.runnerPreparationFactory = [&](auto&, const auto&, const auto&) {
+    ++preparations;
+    return ndnsf::di::NativeModelRunnerSpec{};
+  };
+  config.protectedRuntimeFactory = [&](auto&, const auto&, const auto&, const auto&) {
+    ++grantVerifications;
+    return std::shared_ptr<ndnsf::di::ProtectedRuntime>{};
+  };
+  auto preconfigured = config;
+  preconfigured.plan.roles = {"startup-role"};
+  BOOST_CHECK_THROW(host->serve(service, preconfigured), std::invalid_argument);
+  auto registration = host->serve(service, config);
+  BOOST_REQUIRE(registration.valid());
+  BOOST_CHECK_EQUAL(preparations.load(), 0U);
+  BOOST_CHECK_EQUAL(grantVerifications.load(), 0U);
+
+  const auto checkRejected = [&](const std::string& label, const std::string& reason) {
+    const auto requestId = ndn::Name("/spec236/request").append(label);
+    const auto digest = selectionDigestFor(makeSelectionBuffer(requestId, "spec236-token"));
+    BOOST_REQUIRE(!digest.empty());
+    provider->dispatchCollabForTest(requesterName, requestId, serviceName,
+      ndn::Name("/spec236/legacy"), "selected-role", digest);
+    BOOST_REQUIRE(waitUntil([&] {
+      pumpFace(face, ndn::time::milliseconds(1));
+      const auto status = provider->getSelectionExecutionStatus(digest);
+      return status && status->state == SelectionExecutionState::Failed;
+    }, std::chrono::seconds(2)));
+    BOOST_CHECK_NE(provider->getSelectionExecutionStatus(digest)->message.find(reason),
+                   std::string::npos);
+  };
+  checkRejected("unauthorized", "lacks controller-authorized service");
+  provider->applyPermissionResponse(makePermissionResponse(
+    providerName, tlv::ProviderPermission, providerName, serviceName));
+  checkRejected("no-projection", "DI_PROTECTED_SELECTION_REQUIRED");
+  BOOST_CHECK_EQUAL(preparations.load(), 0U);
+  BOOST_CHECK_EQUAL(grantVerifications.load(), 0U);
+}
 
 // host.serve 通过真实 addScopedService/addScopedCollaborationHandler 安装：
 // 双 target 同 host 共存、各自 registration 有效；active 同名重复 serve 被

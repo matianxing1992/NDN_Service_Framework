@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -43,6 +44,12 @@ enum class ExecutionLeaseState
 const char*
 toString(ExecutionLeaseState state) noexcept;
 
+struct ActiveExecutionResourceBinding
+{
+  ExecutionLeaseState state;
+  ndn::Buffer proof;
+};
+
 struct GenericExecutionLease
 {
   std::string schema = "ndnsf-execution-lease-v1";
@@ -60,6 +67,8 @@ struct GenericExecutionLease
   uint64_t expiresAtMs = 0;
   uint64_t executionDeadlineMs = 0;
   std::string idempotencyKey;
+  /** Optional authority deadline for reservation, renewals and execution. */
+  uint64_t authorizationDeadlineMs = 0;
 };
 
 struct ExecutionLeaseBinding
@@ -112,6 +121,15 @@ public:
   ExecutionLeaseResult
   prepare(GenericExecutionLease lease, uint64_t nowMs);
 
+  /** Prepare using conflict keys assigned by the local scheduler.
+   * Replay is checked before calling the resolver. The assignment inputs
+   * bind any additional request fields used by the resolver.
+   */
+  ExecutionLeaseResult
+  prepareWithLocalConflictKeys(GenericExecutionLease lease, uint64_t nowMs,
+                               const std::vector<std::string>& assignmentInputs,
+                               const std::function<std::vector<std::string>()>& resolveKeys);
+
   ExecutionLeaseResult
   commit(const std::string& leaseId, const std::string& providerEpoch,
          const std::string& requesterName, const std::string& idempotencyKey,
@@ -147,6 +165,12 @@ public:
           const std::string& requesterName, const std::string& idempotencyKey,
           uint64_t nowMs);
 
+  /** Remote cleanup cannot free a reservation while the Provider is executing it. */
+  ExecutionLeaseResult
+  releaseCommitted(const std::string& leaseId, const std::string& providerEpoch,
+                   const std::string& requesterName, const std::string& idempotencyKey,
+                   uint64_t nowMs);
+
   size_t
   cleanupExpired(uint64_t nowMs);
 
@@ -159,10 +183,23 @@ public:
   bool
   hasPinnedBindingProof(const ndn::Buffer& resourceBindingProof, uint64_t nowMs);
 
+  /** Snapshot the active charges and their states for an application-owned resource schema. */
+  std::vector<ActiveExecutionResourceBinding>
+  activeResourceBindings(const std::string& schema, uint64_t nowMs);
+
   ExecutionLeaseCounters
   counters(uint64_t nowMs);
 
 private:
+  ExecutionLeaseResult
+  releaseImpl(const std::string& leaseId, const std::string& providerEpoch,
+              const std::string& requesterName, const std::string& idempotencyKey,
+              uint64_t nowMs, bool localCompletion);
+
+  ExecutionLeaseResult
+  prepareImpl(GenericExecutionLease lease, uint64_t nowMs, const std::string& fingerprint,
+              const std::function<std::vector<std::string>()>& resolveKeys);
+
   struct ReplayRecord
   {
     std::string fingerprint;

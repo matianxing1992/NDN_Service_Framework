@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import runpy
 import signal
 import statistics
 import subprocess
@@ -20,6 +21,14 @@ from pathlib import Path
 from typing import Any, Optional
 
 REPO = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["native-workload"]:
+        from native_deployment_entrypoint import run_deployment
+        raise SystemExit(run_deployment(sys.argv[2:], require_workload=True))
+    if sys.argv[1:2] == ["native-workload-toy"]:
+        fixture = REPO / "tests/minindn/run-spec236-native-workload.py"
+        raise SystemExit(runpy.run_path(str(fixture))["main"](sys.argv[2:]))
+
 PREFER_INSTALLED_NATIVE = os.environ.get("NDNSF_PREFER_INSTALLED_NATIVE") == "1"
 sys.path.insert(0, str(REPO / "NDNSF-DistributedInference"))
 sys.path.insert(0, str(REPO / "Experiments"))

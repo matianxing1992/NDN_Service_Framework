@@ -46,7 +46,7 @@ from .core import (
     DIRequestEnvelopeV2, DISelectionAssignmentV2, DISelectionParticipant,
     GpuMiBAdmissionLedger,
     ExecutionActivateMessage, ProviderCapabilityOffer, PreparationCallbacks,
-    ReservationDecisionAuthority, SelectionDecision, SelectionGatedProvider,
+    SelectionGatedProvider,
 )
 from .plan import DependencyEdge, RoleDependencyView
 from .adapters.base import MAX_INLINE_INPUT_BYTES
@@ -2014,81 +2014,16 @@ class DistributedInferenceProvider:
             and str(local_artifacts[role].get("path", "")).strip())
         local_preparation_available = bool(local_preparation_roles)
 
-        def attach_negotiated_reservation(
-            context: Mapping[str, object], decision: AckDecision,
-        ) -> AckDecision:
-            if context.get("_selected_execution") is True:
-                return decision
-            capabilities = dict(context.get("request_capabilities", {}) or {})
-            if capabilities.get("DIReservationSelectionV1") != "required":
-                return decision
-            if not decision.status:
-                return decision
-            if reservation_book is None or reservation_authorizer is None:
-                return AckDecision(status=False, message="DI_RESERVATION_UNAVAILABLE")
-            intent = dict(context.get("deployment_intent", {}) or {})
-            conflict_fields: dict[str, object] = {}
-            conflict_required = capabilities.get("DIConflictAdmissionV1") == "required"
-            if require_conflict_admission and not conflict_required:
-                return AckDecision(
-                    status=False, message="DI_CONFLICT_ADMISSION_REQUIRED")
-            if conflict_required:
-                if conflict_admission_gate is None:
-                    return AckDecision(
-                        status=False, message="DI_CONFLICT_ADMISSION_UNAVAILABLE")
-                try:
-                    gate_result = conflict_admission_gate(context)
-                    if isinstance(gate_result, Mapping):
-                        conflict_fields = dict(gate_result)
-                        admitted = bool(conflict_fields.get("admitted", True))
-                    else:
-                        admitted = bool(gate_result)
-                    if not admitted:
-                        return AckDecision(
-                            status=False, message="DI_CONFLICT_ADMISSION_REJECTED")
-                    canonical_resource_id = str(
-                        conflict_fields.get("canonicalResourceId", ""))
-                    resource_sequence = int(
-                        conflict_fields.get("resourceSequence", 0))
-                    if not canonical_resource_id or resource_sequence <= 0:
-                        return AckDecision(
-                            status=False, message="DI_CONFLICT_ADMISSION_INVALID")
-                    if (reservation_resource_id and
-                            canonical_resource_id != reservation_resource_id):
-                        return AckDecision(
-                            status=False, message="DI_CONFLICT_RESOURCE_MISMATCH")
-                except Exception as exc:  # fail closed before local reserve
-                    return AckDecision(
-                        status=False,
-                        message=f"DI_CONFLICT_ADMISSION_REJECTED:{exc}")
-            else:
-                canonical_resource_id = str(reservation_resource_id)
-                resource_sequence = int(reservation_resource_sequence)
-            try:
-                lease = reservation_book.reserve(
-                    requester=str(intent["requesterIdentity"]), service=service,
-                    request_id=str(intent["requestId"]),
-                    attempt=int(intent.get("attempt", "1")),
-                    units=int(reservation_units), now_ms=int(time() * 1000),
-                    requested_lease_ms=int(reservation_lease_ms),
-                    authorized=bool(reservation_authorizer(context)),
-                    signature=reservation_signature,
-                    canonical_resource_id=canonical_resource_id,
-                    resource_sequence=resource_sequence)
-            except PermissionError:
-                return AckDecision(status=False, message="DI_RESERVATION_UNAUTHORIZED")
-            except (KeyError, TypeError, ValueError, RuntimeError) as exc:
-                return AckDecision(status=False, message=f"DI_RESERVATION_REJECTED:{exc}")
-            lease_fields = dict(lease.fields)
-            if conflict_fields:
-                for target, source in (
-                        ("conflictPermitId", "permitId"),
-                        ("conflictAuthorityEpoch", "authorityEpoch"),
-                        ("conflictAuthorityDigest", "authorityDigest")):
-                    value = str(conflict_fields.get(source, ""))
-                    if value:
-                        lease_fields[target] = value
-            return replace(decision, reservation_lease=lease_fields)
+        from .deployment import bind_reservation_handlers
+        attach_negotiated_reservation = bind_reservation_handlers(
+            self.provider, service,
+            reservation_book=reservation_book, reservation_authorizer=reservation_authorizer,
+            conflict_admission_gate=conflict_admission_gate,
+            require_conflict_admission=require_conflict_admission,
+            reservation_resource_id=reservation_resource_id,
+            reservation_resource_sequence=reservation_resource_sequence,
+            reservation_units=reservation_units, reservation_lease_ms=reservation_lease_ms,
+            reservation_signature=reservation_signature)
 
         def ack(context: Mapping[str, object], _payload: bytes) -> AckDecision:
             v2_request = False
@@ -2377,26 +2312,6 @@ class DistributedInferenceProvider:
                 payload=encode_provider_capability_ack(capability_hint),
             ))
 
-        decision_authority = (ReservationDecisionAuthority(reservation_book)
-                              if reservation_book is not None else None)
-
-        def register_decision_authority() -> None:
-            if decision_authority is None:
-                return
-
-            def apply_decision(fields: Mapping[str, str]) -> Mapping[str, str]:
-                receipt = decision_authority.apply(
-                    SelectionDecision(dict(fields)), now_ms=int(time() * 1000))
-                return receipt.fields
-
-            self.provider.set_r1_selection_decision_handler(
-                service, apply_decision)
-            self.provider.set_r1_reservation_terminal_handler(
-                service,
-                lambda reservation_id, cause: reservation_book.release(
-                    reservation_id, reason=str(cause),
-                    now_ms=int(time() * 1000)))
-
         class SimpleResponseContext:
             session_id = "simple-service"
 
@@ -2441,7 +2356,6 @@ class DistributedInferenceProvider:
 
             self.provider.add_handler(service, simple_handler)
             self.provider.set_ack_context_handler(service, ack)
-            register_decision_authority()
             return
 
         def execute_with_leases(ctx: CollaborationContext, request: bytes,
@@ -2878,7 +2792,6 @@ class DistributedInferenceProvider:
             self.provider.add_collaboration_handler(
                 service, role_list, wrapped,
                 lambda payload: ack({}, payload))
-        register_decision_authority()
 
     def run(self) -> int:
         return self.provider.run()

@@ -80,7 +80,8 @@ public:
 
   NativeDeviceResourceObservationV3
   query(std::uint64_t capturedAtMs, std::uint64_t sequence, std::uint64_t activeRequests,
-        const std::shared_ptr<NativeWorkStatistics>& statistics = {})
+        const std::shared_ptr<NativeWorkStatistics>& statistics = {},
+        bool waitForRecovery = true)
   {
     NativeWorkScope wrapper(statistics, "gpu-resource-wrapper", NativeWorkKind::LOCAL);
     NativeWorkScope lockWait(statistics, "gpu-resource-lock", NativeWorkKind::WAIT);
@@ -100,7 +101,7 @@ public:
     // the next offer is built. An idle provider waits a short bounded window
     // for the recovered capacity instead of advertising a stale low value that
     // makes the next role unplaceable.
-    if (status == 0 && memory.total != 0) {
+    if (waitForRecovery && status == 0 && memory.total != 0) {
       constexpr std::uint64_t MIB_WAIT = 1024 * 1024;
       constexpr std::uint64_t RECOVERED_MB = 8192;
       std::uint64_t lastFreeMb = memory.free / MIB_WAIT;

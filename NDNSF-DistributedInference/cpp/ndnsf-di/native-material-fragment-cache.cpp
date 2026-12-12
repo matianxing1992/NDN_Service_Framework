@@ -1,5 +1,6 @@
 #include "native-material-fragment-cache.hpp"
 
+#include <ndn-cxx/util/scope.hpp>
 #include <ndn-cxx/util/sha256.hpp>
 
 #include <algorithm>
@@ -90,7 +91,7 @@ NativeMaterialFragmentCache::loadIndex() const
   std::uint64_t pack = 0, offset = 0, length = 0;
   while (index >> hex >> pack >> offset >> length) {
     if (hex.size() == 64)
-      m_index.emplace("sha256:" + hex, Location{pack, offset, length});
+      m_index.insert_or_assign("sha256:" + hex, Location{pack, offset, length});
   }
 }
 
@@ -150,9 +151,14 @@ NativeMaterialFragmentCache::appendToPack(const std::string& digest,
         return false;
     }
   }
-  if (!writeAll(m_packFd, bytes.data(), bytes.size()))
+  if (!writeAll(m_packFd, bytes.data(), bytes.size())) {
+    // A partial write must not shift the indexed offsets of later objects.
+    flushIndex();
+    ::close(m_packFd);
+    m_packFd = -1;
     return false;
-  m_index.emplace(digest, Location{m_packSequence, m_packBytes, bytes.size()});
+  }
+  m_index.insert_or_assign(digest, Location{m_packSequence, m_packBytes, bytes.size()});
   m_pendingIndex += digest.substr(7) + ' ' + std::to_string(m_packSequence) + ' ' +
     std::to_string(m_packBytes) + ' ' + std::to_string(bytes.size()) + '\n';
   m_packBytes += bytes.size();
@@ -188,27 +194,7 @@ NativeMaterialFragmentCache::read(const std::string& digest,
     if (found != m_index.end()) {
       if (found->second.length != expectedBytes)
         return std::nullopt;
-      const int fd = ::open(packPath(found->second.pack).c_str(),
-                            O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-      if (fd < 0)
-        return std::nullopt;
-      std::vector<std::uint8_t> bytes(static_cast<std::size_t>(expectedBytes));
-      std::size_t offset = 0;
-      while (offset < bytes.size()) {
-        const auto count = ::pread(fd, bytes.data() + offset, bytes.size() - offset,
-                                   static_cast<off_t>(found->second.offset + offset));
-        if (count <= 0) {
-          if (count < 0 && errno == EINTR)
-            continue;
-          ::close(fd);
-          return std::nullopt;
-        }
-        offset += static_cast<std::size_t>(count);
-      }
-      ::close(fd);
-      if (sha256Hex(ndn::span<const std::uint8_t>(bytes.data(), bytes.size())) != digest)
-        return std::nullopt;
-      return bytes;
+      return readPacked(digest, found->second);
     }
   }
   return readLegacy(digest, expectedBytes);
@@ -226,27 +212,7 @@ NativeMaterialFragmentCache::readAny(const std::string& digest, std::uint64_t ma
     if (found != m_index.end()) {
       if (found->second.length == 0 || found->second.length > maxBytes)
         return std::nullopt;
-      const int fd = ::open(packPath(found->second.pack).c_str(),
-                            O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-      if (fd < 0)
-        return std::nullopt;
-      std::vector<std::uint8_t> bytes(static_cast<std::size_t>(found->second.length));
-      std::size_t offset = 0;
-      while (offset < bytes.size()) {
-        const auto count = ::pread(fd, bytes.data() + offset, bytes.size() - offset,
-                                   static_cast<off_t>(found->second.offset + offset));
-        if (count <= 0) {
-          if (count < 0 && errno == EINTR)
-            continue;
-          ::close(fd);
-          return std::nullopt;
-        }
-        offset += static_cast<std::size_t>(count);
-      }
-      ::close(fd);
-      if (sha256Hex(ndn::span<const std::uint8_t>(bytes.data(), bytes.size())) != digest)
-        return std::nullopt;
-      return bytes;
+      return readPacked(digest, found->second);
     }
   }
   std::error_code error;
@@ -258,6 +224,38 @@ NativeMaterialFragmentCache::readAny(const std::string& digest, std::uint64_t ma
   if (error || size == 0 || size > maxBytes)
     return std::nullopt;
   return readLegacy(digest, size);
+}
+
+std::optional<std::vector<std::uint8_t>>
+NativeMaterialFragmentCache::readPacked(const std::string& digest, const Location& location) const
+{
+  const int fd = ::open(packPath(location.pack).c_str(),
+                        O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0)
+    return std::nullopt;
+  const auto close = ndn::make_scope_exit([fd] { ::close(fd); });
+  struct stat info{};
+  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0)
+    return std::nullopt;
+  const auto size = static_cast<std::uint64_t>(info.st_size);
+  if (location.offset > size || location.length > size - location.offset)
+    return std::nullopt;
+
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(location.length));
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    const auto count = ::pread(fd, bytes.data() + offset, bytes.size() - offset,
+                               static_cast<off_t>(location.offset + offset));
+    if (count <= 0) {
+      if (count < 0 && errno == EINTR)
+        continue;
+      return std::nullopt;
+    }
+    offset += static_cast<std::size_t>(count);
+  }
+  if (sha256Hex(ndn::span<const std::uint8_t>(bytes.data(), bytes.size())) != digest)
+    return std::nullopt;
+  return bytes;
 }
 
 std::optional<std::vector<std::uint8_t>>
@@ -305,7 +303,9 @@ NativeMaterialFragmentCache::write(const std::string& digest,
     return false;
   std::lock_guard<std::mutex> lock(m_mutex);
   loadIndex();
-  if (m_index.find(digest) != m_index.end())
+  const auto indexed = m_index.find(digest);
+  if (indexed != m_index.end() && indexed->second.length == bytes.size() &&
+      readPacked(digest, indexed->second))
     return true;
   return appendToPack(digest, bytes);
 }

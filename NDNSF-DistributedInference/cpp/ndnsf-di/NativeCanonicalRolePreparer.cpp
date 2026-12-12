@@ -493,7 +493,13 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
       if (step.operation == "CALL_SUBGRAPH") callsByRole[step.unitId].push_back(&step);
     }
   }
-  const bool sourceProgram = std::any_of(callsByRole.begin(), callsByRole.end(),
+  std::set<std::string> sourceProgramRoles;
+  for (const auto& [role, transform] : candidate.sourceTransformByRole) {
+    if (nativeParseJson(transform).value("schema", std::string{}) == NATIVE_SOURCE_ENTRY_PROGRAM_V1)
+      sourceProgramRoles.insert(role);
+  }
+  const bool sourceProgram = !sourceProgramRoles.empty() ||
+    std::any_of(callsByRole.begin(), callsByRole.end(),
     [] (const auto& item) {
       return item.second.size() > 1;
     });
@@ -546,14 +552,9 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
       if (position == callsByRole.end())
         throw std::invalid_argument("source program role is missing its executable CALL");
       const auto& calls = position->second;
-      if (calls.size() > 1) {
-        const auto recipe = candidate.sourceTransformByRole.find(name);
-        if (recipe == candidate.sourceTransformByRole.end() ||
-            nativeParseJson(recipe->second).value("schema", std::string{}) !=
-              NATIVE_SOURCE_ENTRY_PROGRAM_V1)
+      if (sourceProgramRoles.count(name) == 0) {
+        if (calls.size() > 1)
           throw std::invalid_argument("source program role is missing its entry recipe");
-      }
-      else {
         const auto matches = [] (const auto& ports, const auto& slots) {
           return ports.size() == slots.size() && std::all_of(slots.begin(), slots.end(),
             [&ports] (const auto& slot) {
@@ -827,6 +828,7 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         role.layerEnd = layers.empty() ? planningIndices.size() : *layers.rbegin() + 1;
       }
       role.backend = requirement.backends.front(); role.requiredDeviceMemoryMb = *peak / 1048576 + (*peak % 1048576 != 0);
+      role.nicBytesPerSecond = requirement.nicBytesPerSecond;
       role.customOpDomains = candidate.customOpDomains;
       role.artifactDigest = digests.at(rank); role.adapterId = model.descriptor.adapterId;
       role.adapterVersion = model.descriptor.adapterVersion; role.modelManifestDigest = model.modelManifestDigest;

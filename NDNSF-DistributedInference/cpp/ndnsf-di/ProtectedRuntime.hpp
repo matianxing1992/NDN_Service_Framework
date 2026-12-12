@@ -51,6 +51,8 @@ struct NativeProtectedGrantConfig
   std::function<bool()> shouldCancel;
   // Authenticated Core assignment requester, the actual outer grant Data publisher.
   std::string publicationIdentity;
+  // Selection-provisioned services apply local policy to the Authority's model identity.
+  std::function<bool(const std::string&)> allowsSignedModel;
 };
 
 /** Non-secret, stable identity of the protected key used for one artifact. */
@@ -255,6 +257,7 @@ public:
   const std::string& terminalReason() const noexcept;
   const ProtectedRuntimeBindingV1& binding() const noexcept;
   std::optional<NativeProtectedKeyReferenceV1> keyReference() const;
+  std::string verifiedModelName() const;
 
 private:
   struct Lease
@@ -288,6 +291,7 @@ private:
   const ProtectedRuntimeBindingV1 m_binding;
   std::optional<NativeProtectedGrantConfig> m_grantConfig;
   std::optional<NativeProtectedKeyReferenceV1> m_keyReference;
+  std::string m_verifiedModelName;
   std::vector<std::uint8_t> m_contentKey;
   std::uint64_t m_grantExpiresAtMs = 0;
   mutable std::mutex m_mutex;

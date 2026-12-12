@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import hashlib
-import hmac
 import json
 from threading import RLock
 from typing import Any, Iterable, Mapping
@@ -193,6 +192,8 @@ def issue_permit_envelope(permit: AdmissionPermit, signing_key: bytes) -> dict[s
     """Create an application-level permit that Providers can verify offline."""
     if not signing_key:
         raise ValueError("permit signing key must be non-empty")
+    from ndnsf import _ndnsf
+
     body = {
         "schema": "ndnsf-di-conflict-permit-v1",
         "permitId": permit.permit_id,
@@ -209,9 +210,7 @@ def issue_permit_envelope(permit: AdmissionPermit, signing_key: bytes) -> dict[s
                     "quantity": claim.quantity}
                    for claim in permit.request.claims],
     }
-    signature = hmac.new(bytes(signing_key), json.dumps(
-        body, sort_keys=True, separators=(",", ":")).encode(),
-        hashlib.sha256).hexdigest()
+    signature = _ndnsf._sign_di_conflict_permit(json.dumps(body), bytes(signing_key))
     return {**body, "signature": signature}
 
 
@@ -221,35 +220,21 @@ def verify_permit_envelope(envelope: Mapping[str, Any], signing_key: bytes, *,
                            expected_resource: CanonicalResourceKey,
                            now: int) -> dict[str, Any]:
     """Validate one target claim without contacting the coordinator in ACK."""
-    value = dict(envelope); signature = str(value.pop("signature", ""))
-    expected_signature = hmac.new(bytes(signing_key), json.dumps(
-        value, sort_keys=True, separators=(",", ":")).encode(),
-        hashlib.sha256).hexdigest()
-    if not signature or not hmac.compare_digest(signature, expected_signature):
-        raise PermissionError("conflict permit signature mismatch")
-    if value.get("schema") != "ndnsf-di-conflict-permit-v1":
-        raise ValueError("conflict permit schema mismatch")
-    if dict(value.get("authority") or {}) != asdict(expected_authority):
-        raise RuntimeError("conflict permit authority epoch mismatch")
-    identity = (str(value.get("requesterIdentity", "")),
-                str(value.get("requestId", "")), int(value.get("attempt", 0)))
-    if identity != expected_request_identity:
-        raise RuntimeError("conflict permit request binding mismatch")
-    if now < int(value.get("issuedAt", 0)) or now >= int(value.get("expiresAt", 0)):
-        raise RuntimeError("conflict permit is not live")
-    claims = [dict(item) for item in value.get("claims", ())]
-    matches = [item for item in claims
-               if item.get("resource") == expected_resource.stable_id
-               and item.get("providerIdentity") == expected_resource.provider_identity
-               and item.get("providerBootEpoch") == expected_resource.provider_boot_epoch]
-    if len(matches) != 1 or int(matches[0].get("quantity", 0)) <= 0:
-        raise RuntimeError("conflict permit lacks exact target claim")
-    return {"admitted": True, "permitId": str(value["permitId"]),
+    from ndnsf import _ndnsf
+
+    permit_id, quantity = _ndnsf._verify_di_conflict_permit(
+        json.dumps(dict(envelope)), bytes(signing_key), json.dumps(asdict(expected_authority)),
+        expected_request_identity,
+        (expected_resource.stable_id, expected_resource.provider_identity,
+         expected_resource.provider_boot_epoch),
+        now,
+    )
+    return {"admitted": True, "permitId": permit_id,
             "authorityEpoch": expected_authority.epoch,
             "authorityDigest": expected_authority.digest,
             "canonicalResourceId": expected_resource.stable_id,
             "resourceSequence": 1,
-            "quantity": int(matches[0]["quantity"])}
+            "quantity": quantity}
 
 
 class ConflictAdmissionCoordinator:
@@ -374,15 +359,6 @@ class ConflictAdmissionCoordinator:
                          request_identity=request.identity)
             return "QUEUED"
 
-    def _requests_conflict(self, left: RequestAttempt, right: RequestAttempt) -> bool:
-        right_by_key = {claim.key: claim for claim in right.claims}
-        for claim in left.claims:
-            other = right_by_key.get(claim.key)
-            if other is not None and declarations_conflict(
-                    claim, other, self._declarations[claim.key]):
-                return True
-        return False
-
     def grant_next(self, authority: AuthorityEpoch, *, now: int,
                    permit_ms: int) -> tuple[AdmissionPermit, ...]:
         with self._lock:
@@ -393,7 +369,7 @@ class ConflictAdmissionCoordinator:
             if permit_ms <= 0:
                 raise ValueError("permit_ms must be positive")
             self.expire(now=now)
-            selected: list[tuple[int, RequestAttempt]] = []
+            queued: list[tuple[int, RequestAttempt]] = []
             live = [permit.request for permit in self._permits.values()
                     if permit.state in {"GRANTED", "ACTIVE"}]
             for sequence, request in sorted(
@@ -406,12 +382,25 @@ class ConflictAdmissionCoordinator:
                                  subject=request.digest,
                                  request_identity=request.identity)
                     continue
-                if any(self._requests_conflict(request, other)
-                       for other in live + [item[1] for item in selected]):
-                    continue
-                selected.append((sequence, request))
+                queued.append((sequence, request))
+            if not queued:
+                return ()
+
+            from ndnsf import _ndnsf
+
+            def claims_for(request: RequestAttempt):
+                return [(claim.key.stable_id, claim.quantity, claim.exclusive)
+                        for claim in request.claims]
+
+            selected = _ndnsf._select_di_conflict_admissions(
+                [claims_for(request) for _, request in queued],
+                [claims_for(request) for request in live],
+                {key.stable_id: (declaration.capacity, declaration.exclusive)
+                 for key, declaration in self._declarations.items()},
+            )
             result = []
-            for sequence, request in selected:
+            for index in selected:
+                sequence, request = queued[index]
                 permit_id = _digest({"authority": authority.digest,
                                      "request": request.digest,
                                      "submission": sequence})[:32]
@@ -457,11 +446,13 @@ class ConflictAdmissionCoordinator:
                          request_identity=permit.request.identity)
             return permit
 
-    def release(self, permit_id: str, *, now: int, reason: str) -> bool:
+    def release(self, permit_id: str, *, now: int, reason: str,
+                requester_identity: str | None = None) -> bool:
         with self._lock:
             permit = self._permits.get(permit_id)
-            if permit is None or permit.state in {"RELEASED", "REJECTED",
-                                                  "DEADLINE_EXPIRED"}:
+            if (permit is None or permit.state in {"RELEASED", "REJECTED", "DEADLINE_EXPIRED"}
+                    or (requester_identity is not None
+                        and permit.request.requester_identity != requester_identity)):
                 return False
             permit.state = "RELEASED"
             permit.released_at = now

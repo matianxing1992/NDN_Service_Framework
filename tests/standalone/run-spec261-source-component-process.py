@@ -123,7 +123,10 @@ try:
   controller_command += ['--revoke-after-ms',str(revoke_after_ms),'--revoke-kind','identity','--revoke-identity','/example/hello/provider']
  controller_command += ['--run-for-ms','120000']
  controller_started_at=time.monotonic()
- c=launch(controller_command,penv(run_root/'controller-store'),'controller');children.append(c); b.wait_marker(c,run_root/'controller.log','ServiceController started...',30)
+ controller_env = b.controller_environment(base, run_root/'controller-store')
+ c = launch(controller_command, controller_env, 'controller')
+ children.append(c)
+ b.wait_marker(c, run_root/'controller.log', 'NDNSF_CONTROLLER_READY', 30)
  a=launch([str(AUTHORITY),'--config',str(run_root/'authority/authority.json')],penv(run_root/'authority-store'),'authority');children.append(a); b.wait_marker(a,run_root/'authority.log','NATIVE_GRANT_AUTHORITY_READY',30)
  pe=penv(run_root/'provider-store')
  shutil.copy2(offerpriv,run_root/'provider/offer-private.pem')

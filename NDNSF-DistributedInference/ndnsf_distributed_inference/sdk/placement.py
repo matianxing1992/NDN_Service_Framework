@@ -54,6 +54,8 @@ def _plain(value: Any) -> Any:
                     result.pop(name, None)
         if isinstance(value, ProviderOfferV3) and value.capabilities is None:
             result.pop("capabilities", None)
+        if isinstance(value, RoleAssemblySpec) and not value.nic_bytes_per_second:
+            result.pop("nic_bytes_per_second", None)
         return result
     if isinstance(value, (tuple, list)):
         return [_plain(item) for item in value]
@@ -1401,11 +1403,14 @@ class RoleAssemblySpec:
     postprocess_output_name: str = ""
     postprocess_confidence_threshold: float = 0.0
     postprocess_sort: str = ""
+    nic_bytes_per_second: int = 0
 
     def __post_init__(self) -> None:
         if (not self.role or self.rank < 0 or self.layer_begin < 0
                 or self.layer_end < 0 or not self.backend
                 or self.required_device_memory_mb < 0
+                or type(self.nic_bytes_per_second) is not int
+                or not 0 <= self.nic_bytes_per_second < 2**64
                 or not self.protection_epoch):
             raise ValueError("invalid role assembly spec")
         _require_digest(self.recipe_digest, "recipe_digest")

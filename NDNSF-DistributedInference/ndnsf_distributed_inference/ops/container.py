@@ -21,7 +21,7 @@ from . import cluster
 from .deployment_config import (GGUF_REQUESTER_INDEX_PATHS, GGUF_REQUESTER_METADATA_DIRECTORY,
                                 _digest_file, _name, _read_json, actor_file_keyring,
                                 provider_cache_path, provider_recipient_map, track_wan_component_paths,
-                                uses_local_gguf)
+                                uses_gguf_folder, uses_local_gguf)
 from .trust_resources import TrustResourceError, describe_failure
 
 
@@ -753,11 +753,24 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
         if handoff:
             add(handoff)
     elif kind == 'provider':
-        for path in config['model'].values():
-            add(path)
+        params = actor['parameters']
+        if not params.get('selection-provisioned'):
+            for path in config['model'].values():
+                add(path)
         if uses_local_gguf(requester):
             _mount_gguf_provider_material(config, actor, add)
-        params = actor['parameters']
+        if 'gguf-chat-runtime-config' in params:
+            runtime = _canonical(params['gguf-chat-runtime-config'])
+            if runtime.stat().st_size > 4096:
+                raise cluster.ClusterError('CONTAINER_GGUF_CHAT_RUNTIME_CONFIG_INVALID')
+            spec = _read_json(runtime)
+            if not isinstance(spec, dict) or spec.get('schema') != 'ndnsf-di-gguf-chat-runtime-v1':
+                raise cluster.ClusterError('CONTAINER_GGUF_CHAT_RUNTIME_CONFIG_INVALID')
+            add(runtime)
+            for key in ('executable', 'cache_root'):
+                if not isinstance(spec.get(key), str) or not Path(spec[key]).is_absolute():
+                    raise cluster.ClusterError('CONTAINER_GGUF_CHAT_RUNTIME_CONFIG_INVALID:' + key)
+                add(spec[key], directory=key == 'cache_root')
         add(params['grant-authority-public-key'])
         # NativeProtectedGrantCredentials reads the registry beside this hint,
         # then the declared public key relative to the registry's parent root.
@@ -852,6 +865,8 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
             for key in GGUF_REQUESTER_INDEX_PATHS:
                 add(catalog['source'][key])
             add(catalog['source'][GGUF_REQUESTER_METADATA_DIRECTORY], directory=True)
+        if uses_gguf_folder(requester):
+            add(catalog['source']['gguf_folder'], directory=True)
         for obj in (catalog, catalog.get('source', {})):
             for key in ('file', 'initializer_file'):
                 if key in obj:
@@ -1189,6 +1204,26 @@ def execute(args):
         env['SLURM_STEP_GPUS'] = os.environ['SLURM_STEP_GPUS']
     env['CUDA_VISIBLE_DEVICES'] = visibility
     env['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
+    if actor and 'mps_active_thread_percentage' in actor['resources']:
+        raw_pipe = os.environ.get('CUDA_MPS_PIPE_DIRECTORY')
+        job = os.environ['SLURM_JOB_ID']
+        if (not raw_pipe or not re.fullmatch(r'GPU-[a-fA-F0-9-]{36}', visibility) or
+                visibility != os.environ.get('NDNSF_MPS_GPU_UUID')):
+            raise cluster.ClusterError('CONTAINER_MPS_DEVICE_BINDING_REQUIRED')
+        pipe = _canonical(raw_pipe)
+        if pipe.parent != Path('/tmp') or not pipe.name.startswith(f'ndnsf-mps-{job}-'):
+            raise cluster.ClusterError('CONTAINER_MPS_PIPE_NOT_JOB_PRIVATE')
+        info = pipe.stat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or
+                stat.S_IMODE(info.st_mode) != 0o700 or
+                not (pipe / 'nvidia-cuda-mps-control.pid').is_file()):
+            raise cluster.ClusterError('CONTAINER_MPS_PIPE_NOT_READY')
+        mounts[pipe] = 'rw'
+        env['CUDA_MPS_PIPE_DIRECTORY'] = str(pipe)
+        env['CUDA_MPS_ACTIVE_THREAD_PERCENTAGE'] = str(
+            actor['resources']['mps_active_thread_percentage'])
+        limit = actor['parameters']['limit-device-memory-mib']
+        env['CUDA_MPS_PINNED_DEVICE_MEM_LIMIT'] = f'{visibility}={limit}M'
     if any('\n' in value or '\r' in value for value in env.values()):
         raise cluster.ClusterError('CONTAINER_ENVIRONMENT_INVALID')
     # --env parses commas as assignment separators. A private env file preserves

@@ -5,7 +5,9 @@ import tempfile
 import unittest
 from dataclasses import replace
 
-from ndnsf_distributed_inference.app_sdk import APPClient, RequestState
+from ndnsf_distributed_inference.app_sdk import RequestState
+from ndnsf_distributed_inference.client import InferenceResult
+from ndnsf_distributed_inference.app_sdk.client import RequestJournal
 from ndnsf_distributed_inference.app_sdk.client import RequestRecoveryError
 from ndnsf_distributed_inference.app_sdk.runtime_journal import RuntimeJournal
 from ndnsf_distributed_inference.core import ExecutionActivateMessage, ReadySetMember
@@ -30,10 +32,10 @@ class HistoricalActivationJournalTest(unittest.TestCase):
 
     def test_active_historical_request_reopens_and_control_rejects_without_writes(self):
         with tempfile.TemporaryDirectory() as root:
-            writer = APPClient(RuntimeJournal.for_test(root, "alice"))
+            writer = RequestJournal(RuntimeJournal.for_test(root, "alice"))
             historical = self._write_activation_record(
-                writer, writer.submit("deployment", "revision", b"prompt"))
-            reader = APPClient(RuntimeJournal.for_test(root, "alice"))
+                writer, writer.record_request("deployment", "revision", b"prompt"))
+            reader = RequestJournal(RuntimeJournal.for_test(root, "alice"))
             reopened = reader.open_request(historical.request_id)
             self.assertEqual(reopened.activation_digest, historical.activation_digest)
             self.assertEqual(reopened.execution_activation_wire, historical.execution_activation_wire)
@@ -51,17 +53,17 @@ class HistoricalActivationJournalTest(unittest.TestCase):
 
     def test_historical_request_still_rejects_wrong_attempt_and_requester(self):
         with tempfile.TemporaryDirectory() as root:
-            writer = APPClient(RuntimeJournal.for_test(root, "alice"))
+            writer = RequestJournal(RuntimeJournal.for_test(root, "alice"))
             historical = self._write_activation_record(
-                writer, writer.submit("deployment", "revision", b"prompt"))
-            reader = APPClient(RuntimeJournal.for_test(root, "alice"))
+                writer, writer.record_request("deployment", "revision", b"prompt"))
+            reader = RequestJournal(RuntimeJournal.for_test(root, "alice"))
             before_wire = reader.journal.path.read_bytes()
             with self.assertRaisesRegex(RequestRecoveryError, "ATTEMPT_EPOCH_MISMATCH"):
                 reader.open_request(historical.request_id,
                                     attempt_epoch=historical.attempt_epoch + 1)
             with self.assertRaisesRegex(RequestRecoveryError, "ATTEMPT_EPOCH_MISMATCH"):
                 reader.cancel(historical, attempt_epoch=historical.attempt_epoch + 1)
-            outsider = APPClient(RuntimeJournal.for_test(root, "alice"), requester_identity="bob")
+            outsider = RequestJournal(RuntimeJournal.for_test(root, "alice"), requester_identity="bob")
             with self.assertRaisesRegex(RequestRecoveryError, "REQUESTER_IDENTITY_MISMATCH"):
                 outsider.open_request(historical.request_id)
             with self.assertRaisesRegex(RequestRecoveryError, "REQUESTER_IDENTITY_MISMATCH"):
@@ -70,10 +72,11 @@ class HistoricalActivationJournalTest(unittest.TestCase):
 
     def test_completed_historical_request_keeps_result_and_idempotent_cancel(self):
         with tempfile.TemporaryDirectory() as root:
-            writer = APPClient(RuntimeJournal.for_test(root, "alice"), executor=bytes.upper)
-            historical = self._write_activation_record(
-                writer, writer.submit("deployment", "revision", b"prompt"))
-            reader = APPClient(RuntimeJournal.for_test(root, "alice"))
+            writer = RequestJournal(RuntimeJournal.for_test(root, "alice"))
+            ref = writer.record_request("deployment", "revision", b"prompt")
+            writer._network_result(ref, InferenceResult(True, b"PROMPT", request_id=ref.request_id))
+            historical = self._write_activation_record(writer, ref)
+            reader = RequestJournal(RuntimeJournal.for_test(root, "alice"))
             reopened = reader.open_request(historical.request_id)
             self.assertEqual(reader.status(reopened), RequestState.COMPLETED)
             self.assertEqual(reader.result(reopened), b"PROMPT")

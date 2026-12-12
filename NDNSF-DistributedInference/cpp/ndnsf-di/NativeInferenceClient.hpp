@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationCoordinator.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModelTypes.hpp"
 #include "ndn-service-framework/InvocationStream.hpp"
 #include "ndn-service-framework/OperationState.hpp"
 
@@ -33,7 +34,6 @@ class NativeGrantClient;
 class NativeRequestPreparation;
 class NativeOfferAdmission;
 struct NativeRequestRuntime;
-struct NativeStrategyPorts;
 
 struct NativeModelRef : NativeModelDescriptor
 {
@@ -82,6 +82,8 @@ struct NativeRequestOptions
   std::shared_ptr<class NativeWorkStatistics> workStatistics;
   std::optional<std::size_t> maxInlineInputBytes;
   bool requireTensorSegmentManifests = false;
+  std::map<std::string, std::string> preferredProvidersByRole;
+  bool enableRemoteCancellation = false;
 };
 
 /** Pinned service/task metadata supplied by the application's catalog owner.
@@ -167,9 +169,12 @@ public:
   // request, an in-flight turn, or a failed/cancelled turn has no checkpoint.
   std::optional<std::string> conversationCheckpoint() const;
   NativeRequestStatus status() const;
+  RequestProgress progress() const;
   NativeInferenceResult result(std::chrono::milliseconds waitTimeout) const;
   NativeInferenceDiagnostics diagnostics() const;
   void cancel();
+  /** Wait for a non-conversation request's terminal Core cleanup. */
+  bool waitForCleanup(std::chrono::milliseconds timeout) const;
   /** Retain an owner (used by PreparedModel for its package lease) through
    * terminal cleanup even when the public handle is released. */
   void retain(std::shared_ptr<void> owner);
@@ -229,16 +234,7 @@ public:
     std::shared_ptr<NativeRequestPreparation> preparation,
     std::shared_ptr<const NativeOfferAdmission> admission);
 
-  NativeInferenceHandle request(
-    const NativeModelRef& model,
-    const NativeApplicationInput& input,
-    std::shared_ptr<const NativeModelSplitStrategy> splitStrategy,
-    std::shared_ptr<const NativePlacementStrategy> placementStrategy,
-    const NativeRequestOptions& options);
-
-  /** Submit through the cooperative strategy ports used by PreparedModel.
-   * The operation owner and Core request path are identical to request();
-   * only the strategy extension contract differs. */
+  /** Submit a request using the same cooperative strategies as PreparedModel. */
   NativeInferenceHandle requestCooperative(
     const NativeModelRef& model,
     const NativeApplicationInput& input,
@@ -358,16 +354,6 @@ private:
     std::shared_ptr<NativeConversationCoordinator> conversations = nullptr,
     std::shared_ptr<NativeRequestPreparation> preparation = nullptr,
     std::shared_ptr<const NativeOfferAdmission> admission = nullptr);
-
-  NativeInferenceHandle requestImpl(
-    const NativeModelRef& model,
-    const NativeApplicationInput& input,
-    NativeStrategyPorts strategies,
-    std::shared_ptr<const NativeModelSplitStrategy> legacySplitter,
-    std::shared_ptr<const NativePlacementStrategy> legacyPlacement,
-    std::shared_ptr<const CooperativeModelSplitStrategy> cooperativeSplitter,
-    std::shared_ptr<const CooperativePlacementStrategy> cooperativePlacement,
-    const NativeRequestOptions& options);
 
   std::shared_ptr<ndn_service_framework::ServiceUser> m_user;
   std::shared_ptr<void> m_ownerLease;

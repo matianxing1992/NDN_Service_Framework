@@ -14,30 +14,17 @@ namespace ndnsf::di {
 struct NativeConversationTurn;
 struct NativeKvOwnerKeyOperations;
 class NativeConversationCoordinator;
+class LlamaChatCacheKey;
 struct NativeRecipientKeyMaterialV1;
 
 namespace detail {
+struct ConflictAdmissionConfig;
 
 /** Merge compatible partial edges after the Planner has admitted all participating offers. */
 void
 coalesceSharedTensorPartials(NativeExecutionPlan& plan);
 
 } // namespace detail
-
-/** Type-erased cooperative ports captured by one request operation. */
-struct NativeStrategyPorts
-{
-  NativeStrategyIdentity splitterIdentity;
-  NativeStrategyIdentity placementIdentity;
-  std::function<std::vector<NativeSplitCandidate>(
-    const NativeModelDescriptor&, const NativeGraphSnapshot&,
-    const NativeCandidateBudget&, const ExtensionControl&)> enumerate;
-  std::function<NativeRolePlacementProposalV3(
-    const NativeOfferBindingContext&, const std::string&,
-    const std::vector<NativeSelectionRoleV3>&,
-    const std::vector<NativeAdmittedOfferV3>&, std::uint64_t,
-    const ExtensionControl&)> proposeRoles;
-};
 
 /** Operator-owned request runtime policy. Cryptographic/key owners are concrete
  * native clients; caller strategies cannot replace admission or grant checks. */
@@ -52,6 +39,11 @@ struct NativeRequestRuntime
   NativeSecurityPolicySnapshot security;
   NativeCandidateBudget budget;
   std::shared_ptr<const NativeAuthenticatedGrantClient> grants;
+  std::shared_ptr<const detail::ConflictAdmissionConfig> conflictAdmission;
+  std::shared_ptr<const LlamaChatCacheKey> chatCacheHints;
+  std::function<std::optional<std::string>(
+    const std::vector<NativeAdmittedOfferV3>&, const NativeSelectionRoleV3&,
+    const NativeRequestControl&)> queryChatCacheHint;
   std::shared_ptr<const NativeCanonicalPreparationCatalog> catalog;
   std::shared_ptr<const NativePreparedPlanningCache> planningCache;
   std::shared_ptr<const NativeKvOwnerKeyOperations> kvOwnerKeys;
@@ -102,6 +94,7 @@ struct NativePlannedRequest
   NativeSealedPlan sealed;
   ndn_service_framework::CollaborationPlan corePlan;
   std::string terminalProvider;
+  std::map<std::string, std::string> executionLeaseBootByProvider;
   std::optional<NativeGrantLease> grantLease;
   /** Set on the first pass to suspend planning before artifact publication. */
   std::optional<NativePlacementProbeIntentV1> placementProbeIntent;
@@ -188,6 +181,32 @@ bool isCompleteNativePlacementProbeCacheResponseV1(
   const std::string& nonce, const NativeJson& response,
   std::uint64_t nowMs);
 
+/** One feasible candidate's comparable cost, as recorded by its proposal.
+ *
+ * Spec 236 D3 keeps the splitter's enumeration order as the tie-break and as
+ * the fallback when no candidate carries a complete estimate: a missing score
+ * is unknown, never a zero-cost win. */
+struct NativeCandidateCostObservation
+{
+  std::optional<double> scoreMs;
+  bool complete = false;
+};
+
+/** Comparable cost of one candidate, read from its recorded placement decision.
+ *
+ * Only a SCORED decision with a numeric `score_ms` is comparable; anything
+ * else stays unknown so the caller never treats a missing estimate as free. */
+NativeCandidateCostObservation
+nativeCandidateCostFromDecision(const NativeJson& decision);
+
+/** Index of the candidate a plan must seal, or nullopt when none is feasible.
+ *
+ * Complete estimates compare by `scoreMs`; equal scores keep the splitter
+ * order. When no candidate is complete the first feasible one wins, which is
+ * the historical behaviour and the documented degraded path. */
+std::optional<std::size_t>
+chooseNativePlanningCandidate(const std::vector<NativeCandidateCostObservation>& candidates);
+
 /** Freeze one exact, authenticated V4 roster and only those link rows whose
  * endpoint boots and observer topology still match the signed provider offers. */
 NativePlacementObservationSnapshotV4 buildNativePlacementObservationSnapshotV4(
@@ -199,7 +218,8 @@ NativePlacementObservationSnapshotV4 buildNativePlacementObservationSnapshotV4(
   std::size_t maxCandidates,
   std::uint64_t nowMs,
   const NativeGraphSnapshot* modelGraph = nullptr,
-  const NativeJson* requestTransferProfile = nullptr);
+  const NativeJson* requestTransferProfile = nullptr,
+  const NativeEncodedRequest* initialRequest = nullptr);
 
 /** Select the optional V4 observation profile atomically from one complete
  * authenticated ACK roster. Any missing, duplicate, stale, or invalid offer
@@ -216,20 +236,8 @@ trySelectNativePlacementObservationSnapshotV4(
   std::string* unavailableReason = nullptr,
   const NativeJson* requestTransferProfile = nullptr);
 
-/** Worker-only ACK-closed planning. No plan is committed here; the operation
- * owner rechecks cancellation/deadline before posting the returned Core plan. */
-NativePlannedRequest planNativeRequest(
-  const NativeRequestRuntime& runtime, const NativeRequestOptions& options,
-  const NativeInspectedModel& model, const NativeEncodedRequest& encoded,
-  const NativeModelSplitStrategy& splitter, const NativePlacementStrategy& placement,
-  const NativeRequestPreparation& preparation, const NativeOfferAdmission& admission,
-  const ndn_service_framework::CollaborationAckClosure& closure,
-  const NativeRequestControl& control, std::uint64_t wireDeadlineMs,
-  std::shared_ptr<const std::atomic<bool>> cancelled,
-  const NativeConversationTurn* conversationTurn = nullptr,
-  const NativePlacementProbeRoundV1* placementProbeRound = nullptr);
-
-/** Cooperative strategy entry used by the prepared Runtime. */
+/** Worker-only ACK-closed planning using cooperative strategies. No plan is committed
+ * here; the operation owner rechecks cancellation and deadline before posting it. */
 NativePlannedRequest planNativeRequestCooperative(
   const NativeRequestRuntime& runtime, const NativeRequestOptions& options,
   const NativeInspectedModel& model, const NativeEncodedRequest& encoded,
@@ -251,19 +259,8 @@ trySelectNativePlacementObservationSnapshotV4(
   const NativePreparedPlanningCache& planningCache,
   std::size_t maxCandidates, std::uint64_t nowMs,
   const NativeGraphSnapshot* modelGraph, std::string* unavailableReason,
-  const NativeJson* requestTransferProfile, NativeOfferDecodeCache* decodeCache);
-
-NativePlannedRequest planNativeRequest(
-  const NativeRequestRuntime& runtime, const NativeRequestOptions& options,
-  const NativeInspectedModel& model, const NativeEncodedRequest& encoded,
-  const NativeModelSplitStrategy& splitter, const NativePlacementStrategy& placement,
-  const NativeRequestPreparation& preparation, const NativeOfferAdmission& admission,
-  const ndn_service_framework::CollaborationAckClosure& closure,
-  const NativeRequestControl& control, std::uint64_t wireDeadlineMs,
-  std::shared_ptr<const std::atomic<bool>> cancelled,
-  const NativeConversationTurn* conversationTurn,
-  const NativePlacementProbeRoundV1* placementProbeRound,
-  NativeOfferDecodeCache* decodeCache);
+  const NativeJson* requestTransferProfile, NativeOfferDecodeCache* decodeCache,
+  const NativeEncodedRequest* initialRequest = nullptr);
 
 NativePlannedRequest planNativeRequestCooperative(
   const NativeRequestRuntime& runtime, const NativeRequestOptions& options,

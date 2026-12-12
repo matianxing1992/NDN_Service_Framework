@@ -23,10 +23,6 @@ class Client:
         self.calls = []
         self.requests = object()
 
-    def request_preplanned(self, deployment, **kwargs):
-        self.calls.append(("preplanned", deployment, kwargs))
-        return "preplanned-handle"
-
 
 class Spec168DeferredPlanningTest(unittest.TestCase):
     def setUp(self):
@@ -63,14 +59,9 @@ class Spec168DeferredPlanningTest(unittest.TestCase):
                 ApplicationRuntimeConfig.from_mapping(payload)
 
 
-    def test_preplanned_path_forwards_explicit_deployment(self):
-        deployment = object()
-        result = self.application.request_preplanned(
-            deployment, input=b"prompt", timeout=5)
-        self.assertEqual(result, "preplanned-handle")
-        self.assertEqual(self.client.calls, [
-            ("preplanned", deployment, {"input": b"prompt", "timeout": 5,
-                                       "deadline": None, "options": None})])
+    def test_definition_authority_cannot_invoke_an_explicit_plan(self):
+        self.assertFalse(hasattr(self.application, "request_preplanned"))
+        self.assertFalse(self.client.calls)
 
 
 if __name__ == "__main__":

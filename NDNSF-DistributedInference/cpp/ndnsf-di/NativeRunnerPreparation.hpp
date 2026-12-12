@@ -10,6 +10,7 @@ namespace ndnsf::di {
 
 class OnnxKvStateObserver;
 class OnnxRuntimeSessionCache;
+class LlamaChatResponseCache;
 
 namespace deepseek { class GgufResidentSlot; }
 
@@ -41,11 +42,31 @@ struct NativeGgufPipelineDeployment
 std::map<std::string, NativeGgufPipelineDeployment>
 nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>& specs);
 
+/** Provider-local GGUF cache and CPU chat backend. No model is bound at startup. */
+struct NativeGgufChatDeployment
+{
+  std::filesystem::path cacheRoot;
+  std::filesystem::path executable;
+  std::string executableDigest;
+  std::uint32_t contextTokens = 0;
+  std::shared_ptr<LlamaChatResponseCache> responseCache;
+};
+
+NativeGgufChatDeployment
+loadNativeGgufChatDeployment(const std::filesystem::path& path);
+
+/** Worker-side read of an exact stored model object under the current Selection key lease. */
+using NativeStoredObjectReader = std::function<std::optional<ndn::Buffer>(const ndn::Name&)>;
+
 /** Dispatch after authorization. The Provider owns local paths and pins. */
 NativeModelRunnerSpec prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
   const std::function<NativeModelRunnerSpec()>& prepareOnnxRole,
   const std::map<std::string, NativeGgufPipelineDeployment>& ggufDeployments = {},
-  const std::function<void()>& requireActive = {});
+  const std::function<void()>& requireActive = {},
+  const std::optional<NativeGgufChatDeployment>& ggufChat = {},
+  const std::string& verifiedModelName = {},
+  const std::string& verifiedRequester = {},
+  const NativeStoredObjectReader& readStoredObject = {});
 
 /** Decode the explicit input=successor map, rejecting malformed or duplicate bindings. */
 std::vector<std::pair<std::string, std::string>>

@@ -3360,7 +3360,7 @@ runPlannerGenerationGate(const NativeRequestCatalog& catalog,
     std::chrono::steady_clock::now() + std::chrono::seconds(30),
     [cancelled] { return cancelled->load(); }};
   try {
-    (void)planNativeRequest(runtime, options, model, encoded, *catalog.splitter, placement,
+    (void)planNativeRequestCooperative(runtime, options, model, encoded, *catalog.cooperativeSplitter, placement,
                             preparation, admission, closure, control, wireDeadlineMs,
                             cancelled, nullptr, nullptr);
     return {};

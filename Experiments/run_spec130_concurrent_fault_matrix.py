@@ -204,6 +204,95 @@ def expected_availability(cell: dict[str, Any], manifest: dict[str, Any]) -> str
     return str(cell["expectedAvailability"])
 
 
+def reservation_ledger_state(boot, events):
+    active = {}
+    seen = set()
+    violations = 0
+    for sequence, event in enumerate(events, 1):
+        if event["sequence"] != sequence or event["provider_boot_epoch"] != boot:
+            raise ValueError("Provider ledger has a gap or a wrong boot binding")
+        kind = event["kind"]
+        reservation = event["reservation_id"]
+        if kind == "ACQUIRE":
+            if not reservation or reservation in seen or event["units"] != 1:
+                raise ValueError("invalid capacity-one reservation acquisition")
+            seen.add(reservation)
+            active[reservation] = (event["request_identity"], "TENTATIVE")
+            violations += len(active) > 1
+        elif kind in {"COMMIT", "RELEASE", "EXPIRE"}:
+            if reservation not in active or active[reservation][0] != event["request_identity"]:
+                raise ValueError("reservation transition lacks its matching acquisition")
+            if kind == "COMMIT":
+                if active[reservation][1] != "TENTATIVE":
+                    raise ValueError("reservation was committed more than once")
+                active[reservation] = (event["request_identity"], "COMMITTED")
+            else:
+                del active[reservation]
+        else:
+            raise ValueError("unknown Provider ledger event")
+    return active, violations
+
+
+def reservation_safety(providers, observations, expected_providers):
+    """Read Provider capacity from event order and expiry from pre-shutdown state."""
+    expected = set(expected_providers)
+    if len(observations) != len(expected) or {item["provider"] for item in observations} != expected:
+        raise ValueError("pre-shutdown Provider observations are incomplete")
+
+    ledgers = {}
+    for snapshot in [*providers, *observations]:
+        identity = (snapshot["provider"], snapshot["bootEpoch"])
+        events = snapshot["ledgerEvents"]
+        if identity[0] not in expected or not identity[1] or not isinstance(events, list):
+            raise ValueError("invalid Provider ledger identity")
+        previous = ledgers.get(identity, [])
+        short, long = sorted((previous, events), key=len)
+        if short != long[:len(short)]:
+            raise ValueError("inconsistent snapshots of one Provider boot")
+        ledgers[identity] = long
+
+    violations = sum(reservation_ledger_state(boot, events)[1]
+                     for (_, boot), events in ledgers.items())
+    orphans = 0
+    for snapshot in observations:
+        checked_at = snapshot["observedAtMs"]
+        if checked_at <= 0 or snapshot["reason"] == "STOPPED":
+            raise ValueError("expiry evidence was captured after shutdown")
+        if not 0 < snapshot["leaseHorizonMs"] <= checked_at <= snapshot["collectedAtMs"]:
+            raise ValueError("Provider snapshot does not cover the declared lease horizon")
+        active, _ = reservation_ledger_state(snapshot["bootEpoch"], snapshot["ledgerEvents"])
+        reservations = snapshot["reservations"]
+        if not isinstance(reservations, list):
+            raise ValueError("Provider reservation snapshot is not a list")
+        for item in reservations:
+            state = item["state"]
+            if state == "RELEASED":
+                continue
+            if state == "TENTATIVE":
+                deadline = item["tentative_expires_at_ms"]
+            elif state == "COMMITTED":
+                deadline = item["committed_expires_at_ms"]
+            else:
+                raise ValueError("invalid state in Provider capacity snapshot")
+            if deadline <= 0:
+                raise ValueError("live reservation lacks a deadline")
+            binding = active.pop(item["reservation_id"], None)
+            if binding != ([item["requester"], item["request_id"], item["attempt"]], state):
+                raise ValueError("live reservation disagrees with its ledger")
+            orphans += checked_at >= deadline
+        if active:
+            raise ValueError("live reservations are missing from the Provider snapshot")
+    return violations, orphans
+
+
+def stale_reject_count(providers):
+    """Count distinct old permits rejected at a new boot, ignoring repeated snapshots."""
+    return len({(item["provider"], item["bootEpoch"], event["requestId"], event["permitId"])
+                for item in providers for event in item.get("staleRejections", [])
+                if event["previousBoot"] != item["bootEpoch"] and
+                event["requestId"] and event["permitId"]})
+
+
 def analyze_cell(cell: dict[str, Any], raw: dict[str, Any], return_code: int,
                  manifest: dict[str, Any], *, manifest_digest: str) -> dict[str, Any]:
     metrics = dict(raw.get("metrics") or {})
@@ -214,12 +303,25 @@ def analyze_cell(cell: dict[str, Any], raw: dict[str, Any], return_code: int,
     ratio_matches = abs(float(metrics.get("returnedNewMappingRatio", -1)) - ratio) < 1e-9
     availability = "unavailable" if int(metrics.get("unavailableCount", 0)) else "available"
     stochastic = cell["fault"] == "seeded-contention"
+    stale = None
+    try:
+        stale = stale_reject_count(raw["providers"])
+        safety = reservation_safety(raw["providers"], raw["providerObservations"],
+                                    (f"/spec130/provider/{value}" for value in "ABC"))
+    except (KeyError, TypeError, ValueError):
+        safety = None
     checks = dict(raw.get("checks") or {})
     checks.update({
         "launcherExitZero": return_code == 0,
         "scenarioMatches": raw.get("scenario") == cell["id"],
         "manifestBound": raw.get("manifestDigest") == manifest_digest,
         "metricSchemaComplete": not missing,
+        "staleEvidenceMatches": stale is not None and stale == metrics.get("staleRejectCount")
+            and (cell["fault"] != "provider-restart" or cell["mode"] != "centralized" or stale > 0),
+        "requesterHarnessHealthy": not any(item.get("harnessError")
+                                          for item in raw.get("requesters", [])),
+        "reservationEvidenceMatches": safety is not None and safety == (
+            metrics.get("safetyViolationCount"), metrics.get("orphanBeyondBoundCount")),
         "singleInvocation": int(raw.get("invocationCount", 0)) == 1,
         "zeroSafetyViolation": int(metrics.get("safetyViolationCount", -1)) == 0,
         "zeroOrphanBeyondBound": int(metrics.get("orphanBeyondBoundCount", -1)) == 0,
@@ -268,7 +370,57 @@ def write_analysis(path: Path, rows: list[dict[str, Any]]) -> None:
                     encoding="utf-8")
 
 
+def run_native_toy(argv) -> int:
+    parser = argparse.ArgumentParser(description="Compare native admission modes on local toy inputs.")
+    parser.add_argument("--prefix", type=Path, required=True)
+    parser.add_argument("--output-root", type=Path, required=True)
+    args = parser.parse_args(argv)
+    if os.geteuid() != 0:
+        parser.error("MiniNDN requires root")
+    os.umask(0o077)
+    prefix = args.prefix.resolve(strict=True)
+    output = args.output_root.resolve()
+    output.mkdir()
+    summary = {"schema": "ndnsf-di-native-admission-toy-v1", "status": "UNQUALIFIED", "cases": []}
+    try:
+        for relationship in ("shared-resource", "disjoint-resources", "provider-restart"):
+            matched = None
+            for mode in ("lease-only", "centralized"):
+                run = output / f"{relationship}-{mode}"
+                row = {"relationship": relationship, "mode": mode, "evidence": str(run)}
+                summary["cases"].append(row)
+                command = [sys.executable, str(LAUNCHER), "native-pair", "--prefix", str(prefix),
+                           "--output-dir", str(run), "--mode", mode, "--relationship", relationship]
+                row["command"] = command
+                with (output / (run.name + ".log")).open("w") as log:
+                    row["exit"] = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
+                                                 timeout=150, check=False).returncode
+                if row["exit"]:
+                    raise RuntimeError(f"native admission case failed: {run.name}")
+                receipt = load_manifest(run / "result.json")
+                if (receipt["status"], receipt["mode"], receipt["relationship"]) != (
+                        "PASS", mode, relationship):
+                    raise RuntimeError(f"native admission receipt does not match {run.name}")
+                identity = {key: receipt[key] for key in ("artifacts", "inputs", "references",
+                                                         "sources", "fixture", "topology")}
+                if matched is not None and identity != matched:
+                    raise RuntimeError(f"native admission inputs differ within {relationship}")
+                matched = identity
+                row["beforeHolderRelease"] = receipt["beforeHolderRelease"]
+                row["requests"] = receipt["requests"]
+                if relationship == "provider-restart":
+                    row["restart"] = receipt["restart"]
+                row["cleanupCount"] = len(receipt["cleanup"])
+        summary["status"] = "PASS"
+    finally:
+        (output / "campaign-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"SPEC236_NATIVE_ADMISSION_TOY_OK evidence={output}")
+    return 0
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["native-toy"]:
+        return run_native_toy(sys.argv[2:])
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", type=Path, required=True,
                         help="explicit original v2 campaign manifest; synthetic fixtures are rejected")

@@ -12,7 +12,7 @@ from ndnsf_distributed_inference.app_sdk.contracts import (
     ArtifactReference as DIArtifactReference,
     DIRepoArtifactBinding,
 )
-from ndnsf_distributed_inference.app_sdk.facades import APPClient, APPProvider
+from ndnsf_distributed_inference.app_sdk.facades import DeploymentMaterials, APPProvider
 from ndnsf_distributed_inference.client import _plan_fingerprint
 from ndnsf_distributed_inference.artifact_deployment import (
     ExecutionArtifact,
@@ -140,7 +140,7 @@ def test_service_plan_transports_repo_model_input_and_output_bindings(tmp_path):
                 )],
             )
 
-    client = APPClient.__new__(APPClient)
+    client = DeploymentMaterials.__new__(DeploymentMaterials)
     client.deployment = Deployment()
     client._service_runtimes = {}
     plan = client.service_plan(
@@ -563,7 +563,7 @@ def test_repo_binding_does_not_mask_retired_manifest_fields(tmp_path, monkeypatc
     ]
     for entry in entries:
         with pytest.raises(RuntimeError, match="SPEC192_COMPATIBILITY_V1"):
-            APPClient._repo_binding_for_entry(entry)
+            DeploymentMaterials._repo_binding_for_entry(entry)
         with pytest.raises(RuntimeError, match="SPEC192_COMPATIBILITY_V1"):
             materialize_role_artifacts(
                 {"roles": {"Detect": {"model": entry}}},
@@ -663,7 +663,7 @@ def test_conflicting_repo_binding_aliases_fail_closed(tmp_path, monkeypatch):
     (tmp_path / "generic-fallback.bin").write_bytes(payload)
 
     with pytest.raises(ValueError, match="conflicting Repo binding aliases"):
-        APPClient._repo_binding_for_entry(entry)
+        DeploymentMaterials._repo_binding_for_entry(entry)
     with pytest.raises(ValueError, match="conflicting Repo binding aliases"):
         materialize_role_artifacts(
             {"roles": {"Detect": {"model": entry}}},
@@ -678,7 +678,7 @@ def test_conflicting_repo_binding_aliases_fail_closed(tmp_path, monkeypatch):
         "artifactReference": asdict(_di_reference(digest, len(payload))),
         "localPayloadPath": str(tmp_path / "generic-fallback.bin"),
     }
-    assert APPClient._repo_binding_for_entry(empty_generic) == {}
+    assert DeploymentMaterials._repo_binding_for_entry(empty_generic) == {}
     materialized = materialize_role_artifacts(
         {"roles": {"Detect": {"model": empty_generic}}},
         "Detect",

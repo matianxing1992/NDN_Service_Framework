@@ -1,4 +1,4 @@
-"""Journal-backed durable APP request handles."""
+"""Durable envelopes and event projections for signed deployments."""
 
 from __future__ import annotations
 
@@ -7,23 +7,22 @@ import json
 import os
 import time
 import uuid
-import asyncio
 from concurrent.futures import Future
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ..client import InferenceResult
 from .contracts import (
+    DeploymentConstraints,
     DeploymentProgress,
     DeploymentStatus,
     ApplicationRuntimeConfig,
-    InferenceRequestHandle as RequestRecord,
     InferenceOptions,
     RequestTiming,
     RequestableDeployment,
     RequestEnvelopeReference,
-    RequestHandle,
+    RequestRef,
     ResultRendezvousRecord,
 )
 from .runtime_journal import (
@@ -41,22 +40,21 @@ class RequestRecoveryError(RuntimeError):
     """Typed fail-closed request recovery error."""
 
 
-class APPClient:
-    def __init__(self, journal: RuntimeJournal, *, executor=None, engine=None,
+class RequestJournal:
+    def __init__(self, journal: RuntimeJournal, *, engine=None,
                  observers=None, network_client=None,
                  requester_identity: str = ""):
         if not journal.has_envelope_key:
             raise RuntimeJournalKeyError(
-                "APPClient requires an owner-injected request-envelope key provider")
+                "RequestJournal requires an owner-injected request-envelope key provider")
         self.journal = journal
-        self.executor = executor
         self.engine = engine
         self.observers = observers
         self._network_client = network_client
         self._network_futures = {}
         self._result_cache: dict[str, bytes] = {}
         self.requester_identity = requester_identity or journal.root.name
-        self._request_handles: dict[str, RequestHandle] = {}
+        self._request_handles: dict[str, RequestRef] = {}
         from ndnsf import _ndnsf
 
         self._request_events = _ndnsf._AppRequestEvents()
@@ -64,7 +62,7 @@ class APPClient:
         for record in self.journal.records():
             payload = record["payload"]
             if record["kind"] in {"request-handle", "request-handle-update"}:
-                handle = RequestRecord.from_record(payload)
+                handle = RequestRef.from_record(payload)
                 self._request_handles[handle.request_id] = handle
             elif record["kind"] == "request-event":
                 self._request_events.restore(
@@ -84,11 +82,11 @@ class APPClient:
         envelope_key_file: str | Path | None = None,
         optimization_suite=None,
         **network_options,
-    ) -> "APPClient":
+    ) -> "RequestJournal":
         """Connect from identity/routing config without generating a plan."""
-        from ..client import DistributedInferenceClient
+        from ..client import ArtifactPublisher
         from ..policy import DistributedInferenceDeployment
-        from .facades import APPClient as NetworkAPPClient
+        from .facades import DeploymentMaterials
 
         if envelope_key_provider is not None and envelope_key_file is not None:
             raise RuntimeJournalKeyError(
@@ -112,22 +110,21 @@ class APPClient:
             trust_schema=runtime.trust_schema,
             policy_file="",
         )
-        native = DistributedInferenceClient.connect(
-            group=runtime.group,
-            controller=runtime.controller,
-            user=runtime.identity,
-            trust_schema=runtime.trust_schema,
-            permission_wait_ms=int(network_options.pop(
-                "permission_wait_ms", 2500)),
-            async_workers=int(network_options.pop("async_workers", 4)),
-            adaptive_admission=bool(network_options.pop(
-                "adaptive_admission", False)),
-        )
+        permission_wait_ms = int(network_options.pop("permission_wait_ms", 2500))
+        adaptive_admission = bool(network_options.pop("adaptive_admission", False))
         if network_options:
             raise TypeError(
                 "unknown application runtime options: "
                 + ",".join(sorted(network_options)))
-        facade = NetworkAPPClient(
+        native = ArtifactPublisher.connect(
+            group=runtime.group,
+            controller=runtime.controller,
+            user=runtime.identity,
+            trust_schema=runtime.trust_schema,
+            permission_wait_ms=permission_wait_ms,
+            adaptive_admission=adaptive_admission,
+        )
+        facade = DeploymentMaterials(
             deployment, native, optimization_suite=optimization_suite)
         return cls(
             journal,
@@ -147,23 +144,14 @@ class APPClient:
         envelope_key_file: str | Path | None = None,
         test_only_allow_ephemeral_state_root: bool = False,
         **network_options,
-    ) -> "APPClient":
-        """Construct the canonical client over the existing NDNSF runtime.
+    ) -> "RequestJournal":
+        """Open protected signed-deployment records from the operator configuration."""
+        from .facades import DeploymentMaterials
 
-        ``facades.APPClient`` remains an internal network adapter.  Returning a
-        canonical instance here prevents applications and MiniNDN roles from
-        selecting a second public APPClient implementation.
-        """
-        from .facades import APPClient as NetworkAPPClient
-
-        network_client = NetworkAPPClient.from_config(config, **network_options)
-        requester = identity or str(network_client.deployment.user)
-        namespace = "requester-" + hashlib.sha256(
-            requester.encode("utf-8")).hexdigest()[:24]
         state_root = state_root or os.environ.get("NDNSF_DI_STATE_ROOT")
         if state_root is None:
             raise RuntimeJournalUnsafeRootError(
-                "APPClient requires an explicit operator persistent state root")
+                "RequestJournal requires an explicit operator persistent state root")
         root = Path(state_root)
         envelope_key_file = (
             envelope_key_file or os.environ.get("NDNSF_DI_ENVELOPE_KEY_FILE"))
@@ -173,77 +161,36 @@ class APPClient:
         if envelope_key_file is not None:
             envelope_key_provider = FileRequestEnvelopeKeyProvider(
                 envelope_key_file)
-        if test_only_allow_ephemeral_state_root:
-            if envelope_key_provider is None:
-                journal = RuntimeJournal.for_test(root, namespace)
+        network_client = DeploymentMaterials.from_config(config, **network_options)
+        try:
+            requester = identity or str(network_client.deployment.user)
+            namespace = "requester-" + hashlib.sha256(
+                requester.encode("utf-8")).hexdigest()[:24]
+            if test_only_allow_ephemeral_state_root:
+                if envelope_key_provider is None:
+                    journal = RuntimeJournal.for_test(root, namespace)
+                else:
+                    journal = RuntimeJournal(
+                        root,
+                        namespace,
+                        envelope_key_provider=envelope_key_provider,
+                        test_only_allow_ephemeral_state_root=True,
+                    )
             else:
                 journal = RuntimeJournal(
                     root,
                     namespace,
                     envelope_key_provider=envelope_key_provider,
-                    test_only_allow_ephemeral_state_root=True,
                 )
-        else:
-            journal = RuntimeJournal(
-                root,
-                namespace,
-                envelope_key_provider=envelope_key_provider,
+            return cls(
+                journal,
+                engine=network_client.optimization_engine,
+                network_client=network_client,
+                requester_identity=requester,
             )
-        return cls(
-            journal,
-            engine=network_client.optimization_engine,
-            network_client=network_client,
-            requester_identity=requester,
-        )
-
-    @classmethod
-    def for_deployment(
-        cls,
-        deployment,
-        *,
-        client=None,
-        state_root: str | Path | None = None,
-        identity: str = "offline-app-client",
-        optimization_suite=None,
-        envelope_key_provider: RequestEnvelopeKeyProvider | None = None,
-        envelope_key_file: str | Path | None = None,
-        test_only_allow_ephemeral_state_root: bool = False,
-    ) -> "APPClient":
-        """Build the canonical APP owner over an injected/offline network adapter."""
-        from .facades import APPClient as NetworkAPPClient
-
-        network_client = NetworkAPPClient(
-            deployment, client, optimization_suite=optimization_suite)
-        state_root = state_root or os.environ.get("NDNSF_DI_STATE_ROOT")
-        if state_root is None:
-            raise RuntimeJournalUnsafeRootError(
-                "APPClient requires an explicit operator persistent state root")
-        envelope_key_file = (
-            envelope_key_file or os.environ.get("NDNSF_DI_ENVELOPE_KEY_FILE"))
-        if envelope_key_provider is not None and envelope_key_file is not None:
-            raise RuntimeJournalKeyError(
-                "configure either an envelope key provider or key file, not both")
-        if envelope_key_file is not None:
-            envelope_key_provider = FileRequestEnvelopeKeyProvider(
-                envelope_key_file)
-        journal = (
-            RuntimeJournal.for_test(state_root, identity)
-            if test_only_allow_ephemeral_state_root and
-            envelope_key_provider is None
-            else RuntimeJournal(
-                state_root,
-                identity,
-                envelope_key_provider=envelope_key_provider,
-                test_only_allow_ephemeral_state_root=(
-                    test_only_allow_ephemeral_state_root),
-            )
-        )
-        return cls(
-            journal,
-            engine=network_client.optimization_engine,
-            network_client=network_client,
-            requester_identity=identity,
-        )
+        except BaseException:
+            network_client.shutdown()
+            raise
 
     @property
     def deployment(self):
@@ -255,198 +202,17 @@ class APPClient:
     def optimization_engine(self):
         return self.engine
 
-
-    def __getattr__(self, name):
-        network_client = self.__dict__.get("_network_client")
-        if network_client is not None:
-            return getattr(network_client, name)
-        raise AttributeError(name)
-
     def decide(self, requests):
         if self.engine is None:
-            raise RuntimeError("APPClient requires an explicit optimization engine")
+            raise RuntimeError("RequestJournal requires an explicit optimization engine")
         return self.engine.run_decision_graph(requests)
-
 
     def emit_outcome(self, outcome, *, idempotency_key: str, timeout_ms: int = 100):
         if self.observers is None:
             return {}
         return self.observers.deliver(outcome, idempotency_key, timeout_ms)
 
-    def distributed_inference(
-        self,
-        service,
-        value,
-        *,
-        deployment_revision: str,
-        ack_timeout_ms: int = 500,
-        timeout_ms: int = 30_000,
-        freshness_ms: int = 60_000,
-        dynamic_provisioning=None,
-        runtime=None,
-        artifact_references=None,
-        local_artifacts=None,
-        role_app_requirements=None,
-        request_id: str = "",
-    ) -> InferenceResult:
-        """Synchronous compatibility view over the durable submit identity."""
-        return self.async_distributed_inference(
-            service,
-            value,
-            deployment_revision=deployment_revision,
-            ack_timeout_ms=ack_timeout_ms,
-            timeout_ms=timeout_ms,
-            freshness_ms=freshness_ms,
-            dynamic_provisioning=dynamic_provisioning,
-            runtime=runtime,
-            artifact_references=artifact_references,
-            local_artifacts=local_artifacts,
-            role_app_requirements=role_app_requirements,
-            request_id=request_id,
-        ).result(timeout=max(1.0, (timeout_ms + 1_000) / 1000.0))
-
-    def async_distributed_inference(
-        self,
-        service,
-        value,
-        *,
-        deployment_revision: str,
-        ack_timeout_ms: int = 500,
-        timeout_ms: int = 30_000,
-        freshness_ms: int = 60_000,
-        dynamic_provisioning=None,
-        runtime=None,
-        artifact_references=None,
-        local_artifacts=None,
-        role_app_requirements=None,
-        on_result=None,
-        on_error=None,
-        request_id: str = "",
-    ) -> Future:
-        """Process-local Future adapter over one durable request handle."""
-        options = {
-            "ack_timeout_ms": ack_timeout_ms,
-            "timeout_ms": timeout_ms,
-            "freshness_ms": freshness_ms,
-            "dynamic_provisioning": dynamic_provisioning,
-            "runtime": runtime,
-            "artifact_references": artifact_references,
-            "local_artifacts": dict(local_artifacts) if local_artifacts is not None else None,
-            "role_app_requirements": role_app_requirements,
-            "deployment_revision": deployment_revision,
-        }
-        options = {key: item for key, item in options.items()
-                   if item is not None}
-        public_future = Future()
-        try:
-            handle = self.submit(
-                service=service,
-                input=value,
-                deployment_revision=deployment_revision,
-                deadline=(timeout_ms + 1_000) / 1000.0,
-                inference_options=options,
-                request_id=request_id,
-            )
-            native_future = self._network_futures.get(handle.request_id)
-
-            def finish(_native=None):
-                if public_future.cancelled():
-                    self.cancel(handle)
-                    return
-                state = self.status(handle)
-                if state == RequestState.COMPLETED:
-                    result = self._completed_inference_result(handle)
-                else:
-                    events = self._events(handle.request_id)
-                    reason = (events[-1].get("reasonCode", state.value)
-                              if events else state.value)
-                    result = InferenceResult(
-                        False, b"", reason, handle.request_id)
-                public_future.set_result(result)
-                if on_result is not None:
-                    on_result(result)
-
-            if native_future is None:
-                finish()
-            else:
-                native_future.add_done_callback(finish)
-            public_future.add_done_callback(
-                lambda item: self.cancel(handle) if item.cancelled() else None)
-        except Exception as exc:
-            public_future.set_exception(exc)
-            if on_error is not None:
-                on_error(exc)
-        return public_future
-
-    def infer(
-        self, plan, payload, *, deployment_revision: str,
-        ack_timeout_ms: int = 500, timeout_ms: int = 30_000,
-        freshness_ms: int = 60_000,
-    ) -> InferenceResult:
-        """Plan-level synchronous adapter over one durable request identity."""
-        return self.infer_async(
-            plan, payload, deployment_revision=deployment_revision,
-            ack_timeout_ms=ack_timeout_ms, timeout_ms=timeout_ms,
-            freshness_ms=freshness_ms,
-        ).result(timeout=max(1.0, (timeout_ms + 1_000) / 1000.0))
-
-    def infer_async(
-        self, plan, payload, *, deployment_revision: str,
-        ack_timeout_ms: int = 500, timeout_ms: int = 30_000,
-        freshness_ms: int = 60_000, on_result=None, on_error=None,
-    ) -> Future:
-        """Plan-level Future adapter over one durable request identity."""
-        if self._network_client is None:
-            raise RuntimeError("network infer requires APPClient.from_config")
-        service = str(getattr(plan, "service", ""))
-        if not service:
-            raise ValueError("inference plan requires a service identity")
-        public_future = Future()
-        try:
-            handle = self.submit(
-                service=service,
-                input=payload,
-                deployment_revision=deployment_revision,
-                deadline=(timeout_ms + 1_000) / 1000.0,
-                inference_options={
-                    "ack_timeout_ms": ack_timeout_ms,
-                    "timeout_ms": timeout_ms,
-                    "freshness_ms": freshness_ms,
-                },
-                _network_submitter=lambda encoded, **options:
-                    self._network_client.infer_async(plan, encoded, **options),
-            )
-            native_future = self._network_futures.get(handle.request_id)
-
-            def finish(_native=None):
-                if public_future.cancelled():
-                    self.cancel(handle)
-                    return
-                state = self.status(handle)
-                if state == RequestState.COMPLETED:
-                    result = self._completed_inference_result(handle)
-                else:
-                    events = self._events(handle.request_id)
-                    reason = (events[-1].get("reasonCode", state.value)
-                              if events else state.value)
-                    result = InferenceResult(False, b"", reason, handle.request_id)
-                public_future.set_result(result)
-                if on_result is not None:
-                    on_result(result)
-
-            if native_future is None:
-                finish()
-            else:
-                native_future.add_done_callback(finish)
-            public_future.add_done_callback(
-                lambda item: self.cancel(handle) if item.cancelled() else None)
-        except Exception as exc:
-            public_future.set_exception(exc)
-            if on_error is not None:
-                on_error(exc)
-        return public_future
-
-    def submit(
+    def record_request(
         self,
         deployment_id: str = "",
         revision: str = "",
@@ -458,17 +224,11 @@ class APPClient:
         objective=None,
         deadline=None,
         ttl_ms: int = 60_000,
-        inference_options: dict | None = None,
         request_id: str = "",
-        _network_submitter=None,
+        transport=None,
         _encoded_input: bytes | None = None,
-    ) -> RequestHandle:
-        """Durably bind one APP request to one NDNSF wire request identity.
-
-        The positional form remains the bounded local compatibility adapter.
-        The canonical keyword form requires a configured network client and
-        injects the durable request ID into the existing NDNSF request path.
-        """
+    ) -> RequestRef:
+        """Persist the envelope before handing bytes to the signed transport."""
         now = int(time.time() * 1000)
         request_id = str(request_id or uuid.uuid4().hex)
         if (
@@ -502,8 +262,8 @@ class APPClient:
 
         network_submission = bool(service)
         if network_submission:
-            if self._network_client is None:
-                raise RuntimeError("network submit requires APPClient.from_config")
+            if transport is None:
+                raise RuntimeError("a signed request requires an explicit transport")
             revision = deployment_revision or revision
             if not revision:
                 raise ValueError("network submit requires deployment_revision")
@@ -540,7 +300,7 @@ class APPClient:
         initial_states = [RequestState.CREATED, RequestState.PLANNING]
         if network_submission:
             initial_states.append(RequestState.PREPARING)
-        handle = RequestRecord(
+        handle = RequestRef(
             request_id=request_id,
             deployment_id=deployment_id,
             revision=revision,
@@ -561,43 +321,23 @@ class APPClient:
             prepared_envelope=prepared_envelope,
         )
         if network_submission:
-            options = dict(inference_options or {})
-            options.setdefault("timeout_ms", max(1, expires_at_ms - now))
-            options.update({
+            options = {
+                "timeout_ms": max(1, expires_at_ms - now),
                 "request_id": request_id,
                 "on_result": lambda result, **binding: self._network_result(
                     handle, result, **binding),
                 "on_error": lambda error: self._event(
                     handle, RequestState.FAILED, reason=type(error).__name__),
-            })
+            }
             try:
-                if _network_submitter is None:
-                    future = self._network_client.async_distributed_inference(
-                        service, payload_bytes, **options)
-                else:
-                    future = _network_submitter(payload_bytes, **options)
+                future = transport(service, payload_bytes, **options)
                 self._network_futures[request_id] = future
-            except Exception as exc:
-                self._event(handle, RequestState.FAILED, reason=type(exc).__name__)
-        elif self.executor is not None:
-            try:
-                self._event(handle, RequestState.EXECUTING)
-                result = bytes(self.executor(payload))
-                prepared_result = self.journal.prepare_envelope(
-                    request_id + "-result", result,
-                    expires_at_ms=now+ttl_ms)
-                self._complete_request(
-                    handle, result, prepared_result.wire_digest,
-                    wire_request_id=request_id,
-                    transitions=(RequestState.COMPLETED,),
-                    network_result=None,
-                    prepared_envelope=prepared_result)
-                self._result_cache[request_id] = result
+                future.add_done_callback(lambda _: self._network_futures.pop(request_id, None))
             except Exception as exc:
                 self._event(handle, RequestState.FAILED, reason=type(exc).__name__)
         return handle
 
-    def _network_result(self, handle: RequestHandle, result, *, native_request_id="") -> None:
+    def _network_result(self, handle: RequestRef, result, *, native_request_id="") -> None:
         # The callback closes over the initially submitted handle.  Certificate
         # binding may advance the durable handle while the request is in flight,
         # so terminal processing must use the latest journal-backed identity.
@@ -625,7 +365,7 @@ class APPClient:
                 handle,
                 [(RequestState.FAILED, "", str(getattr(
                     result, "error", "NETWORK_FAILURE"))[:160])],
-                extra_entries=(("request-wire-binding", binding),),
+                extra_entries=(("request-wire-binding", binding),) if handle.service_name else (),
                 allow_terminal_winner=True,
             )
             return
@@ -639,17 +379,15 @@ class APPClient:
                 handle, RequestState.FAILED,
                 reason="RESULT_PERSISTENCE_FAILED")
             return
-        transitions = (
-            RequestState.CERTIFIED,
-            RequestState.EXECUTING,
-            RequestState.COMPLETED,
-        )
+        transitions = (RequestState.EXECUTING, RequestState.COMPLETED)
+        if handle.service_name:
+            transitions = (RequestState.CERTIFIED, *transitions)
         try:
             committed = self._complete_request(
                 handle, payload, prepared_result.wire_digest,
                 wire_request_id=wire_request_id,
                 transitions=transitions,
-                extra_entries=(("request-wire-binding", binding),),
+                extra_entries=(("request-wire-binding", binding),) if handle.service_name else (),
                 network_result=result,
                 prepared_envelope=prepared_result,
                 allow_terminal_winner=True,
@@ -717,7 +455,7 @@ class APPClient:
 
     def open_request(
         self, request_id: str, attempt_epoch: int = None,
-    ) -> RequestHandle:
+    ) -> RequestRef:
         try:
             handle = self._request_handles[request_id]
         except KeyError as exc:
@@ -746,10 +484,10 @@ class APPClient:
                     "REQUEST_ENVELOPE_UNAVAILABLE") from exc
         return self._request_handles[request_id]
 
-    def status(self, handle: RequestHandle) -> RequestState:
+    def status(self, handle: RequestRef) -> RequestState:
         return RequestState(self._request_events.status(handle.request_id))
 
-    def wait(self, handle: RequestHandle, timeout_ms: int = 1000) -> RequestState:
+    def wait(self, handle: RequestRef, timeout_ms: int = 1000) -> RequestState:
         deadline = time.monotonic()+timeout_ms/1000
         terminal = {RequestState.COMPLETED, RequestState.FAILED,
                     RequestState.CANCELLED, RequestState.EXPIRED}
@@ -759,7 +497,7 @@ class APPClient:
             time.sleep(.01)
         return self.status(handle)
 
-    def result(self, handle: RequestHandle) -> bytes:
+    def result(self, handle: RequestRef) -> bytes:
         if self.status(handle) != RequestState.COMPLETED:
             raise RuntimeError("request has no successful result")
         cached = self._result_cache.get(handle.request_id)
@@ -779,7 +517,7 @@ class APPClient:
             raise RequestRecoveryError("RESULT_DIGEST_MISMATCH")
         return payload
 
-    def _completed_inference_result(self, handle: RequestHandle) -> InferenceResult:
+    def _completed_inference_result(self, handle: RequestRef) -> InferenceResult:
         payload = self.result(handle)
         rendezvous = self._result_rendezvous_by_id.get(handle.request_id, {})
         return InferenceResult(
@@ -793,7 +531,7 @@ class APPClient:
         )
 
     def cancel(
-        self, handle: RequestHandle, reason: str = "",
+        self, handle: RequestRef, reason: str = "",
         attempt_epoch: int = None,
     ) -> None:
         current = self._request_handles.get(handle.request_id, handle)
@@ -833,17 +571,10 @@ class APPClient:
         if future is not None:
             future.cancel()
 
-    def stream(self, handle: RequestHandle):
+    def stream(self, handle: RequestRef):
         for event in self._events(handle.request_id): yield RequestEvent(
             handle.request_id, event["sequence"], RequestState(event["state"]),
             event["timestampMs"], event.get("resultDigest", ""), event.get("reasonCode", ""))
-
-    def prepare_session(self, plan, *args, **kwargs):
-        if self._network_client is not None:
-            return self._network_client.deploy_plan(plan, *args, **kwargs)
-        if self.executor is None or not hasattr(self.executor, "deploy_plan"):
-            return plan
-        return self.executor.deploy_plan(plan, *args, **kwargs)
 
     def collaboration_status(self, request_id: str, *, timeout_ms: int = 500):
         if self._network_client is None:
@@ -901,14 +632,14 @@ class APPClient:
         return committed_handle if persisted else None
 
 
-class RequestCatalog:
+class _RequestCatalog:
     """Rebind durable request identities to the existing APP journal."""
 
-    def __init__(self, client: "InferenceClient"):
+    def __init__(self, client: "_SignedRequests"):
         self._client = client
 
-    def get(self, ref: RequestRecord) -> "InferenceRequestHandle":
-        if not isinstance(ref, RequestRecord):
+    def get(self, ref: RequestRef) -> "_JournalRequest":
+        if not isinstance(ref, RequestRef):
             raise TypeError("request reference must be RequestRef")
         record = self._client._core.open_request(
             ref.request_id, attempt_epoch=ref.attempt_epoch)
@@ -923,20 +654,20 @@ class RequestCatalog:
                    for name in immutable):
                 raise RequestRecoveryError("REQUEST_REFERENCE_BINDING_MISMATCH")
         deployment = self._client._deployment_for_record(record)
-        return InferenceRequestHandle(self._client, record, deployment)
+        return _JournalRequest(self._client, record, deployment)
 
 
-class InferenceRequestHandle:
-    """Bound user view over one durable APPClient request record."""
+class _JournalRequest:
+    """Bound user view over one durable RequestJournal request record."""
 
-    def __init__(self, client: "InferenceClient", record: RequestRecord,
+    def __init__(self, client: "_SignedRequests", record: RequestRef,
                  deployment):
         self._client = client
         self._record = record
         self._deployment = deployment
 
     @property
-    def ref(self) -> RequestRecord:
+    def ref(self) -> RequestRef:
         return self._client._core._request_handles.get(
             self._record.request_id, self._record)
 
@@ -954,7 +685,7 @@ class InferenceRequestHandle:
                 yield event
 
     @staticmethod
-    def _wait_ms(wait_timeout, record: RequestRecord) -> int:
+    def _wait_ms(wait_timeout, record: RequestRef) -> int:
         if wait_timeout is None:
             return max(1, record.expires_at_ms - int(time.time() * 1000))
         if not isinstance(wait_timeout, timedelta):
@@ -973,35 +704,26 @@ class InferenceRequestHandle:
             raise RuntimeError(f"inference request terminated as {state.value}")
         return self._client._core._completed_inference_result(self.ref)
 
-    async def result_async(
-        self, *, wait_timeout: timedelta | None = None,
-    ) -> InferenceResult:
-        return await asyncio.to_thread(self.result, wait_timeout=wait_timeout)
-
     def cancel(self, reason: str = "user-requested") -> RequestState:
         self._client._core.cancel(self.ref, reason=reason)
         return self.status()
 
 
-class InferenceClient:
-    """Requester-only canonical NDNSF-DI API.
+class _SignedRequests:
+    """Resolve signed records against a prepared model or their authorized coordinator."""
 
-    This class is composition, not a second client implementation: request
-    persistence, wire publication, cancellation, and result recovery remain in
-    the existing ``APPClient`` owner.
-    """
-
-    def __init__(self, core: APPClient, *, deployments=None,
-                 request_submitter=None):
+    def __init__(self, core: RequestJournal, *, deployments=None,
+                 user=None, prepared_model=None):
         from .deployment import DeploymentCatalog
 
         self._core = core
         self._deployments = deployments or DeploymentCatalog(
             owner_identity=core.requester_identity, journal=core.journal)
-        self._request_submitter = request_submitter
+        self._user = user
+        self._model = prepared_model
         self._request_deployments = {}
         self._request_definitions = {}
-        self._requests = RequestCatalog(self)
+        self._requests = _RequestCatalog(self)
 
     @classmethod
     def from_application_config(
@@ -1009,7 +731,7 @@ class InferenceClient:
         envelope_key_file=None, envelope_key_provider=None,
         optimization=None, **network_options,
     ):
-        core = APPClient.from_application_runtime(
+        core = RequestJournal.from_application_runtime(
             runtime,
             state_root=state_root,
             envelope_key_file=envelope_key_file,
@@ -1023,7 +745,7 @@ class InferenceClient:
     def from_config(cls, config, *, state_root,
                     envelope_key_file=None, envelope_key_provider=None,
                     optimization=None):
-        core = APPClient.from_config(
+        core = RequestJournal.from_config(
             config, state_root=state_root,
             envelope_key_file=envelope_key_file,
             envelope_key_provider=envelope_key_provider,
@@ -1032,7 +754,7 @@ class InferenceClient:
             DeploymentCatalog, NetworkDeploymentCatalogTransport,
         )
 
-        service_user = core._network_client._client.user
+        service_user = core._network_client.service_user
         transport = NetworkDeploymentCatalogTransport(service_user)
         catalog = DeploymentCatalog(
             owner_identity=core.requester_identity,
@@ -1055,12 +777,11 @@ class InferenceClient:
     def requests(self):
         return self._requests
 
-
     def deploy(self, definition):
         return self._deployments.ensure(definition)
 
     @staticmethod
-    def _encode_remote_input(value) -> bytes:
+    def _encode_input(value) -> bytes:
         if isinstance(value, bytes):
             return value
         if isinstance(value, (bytearray, memoryview)):
@@ -1072,16 +793,91 @@ class InferenceClient:
                 value, sort_keys=True, separators=(",", ":")).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise TypeError(
-                "remote coordinator input must be bytes, text, or JSON-compatible") from exc
+                "signed request input must be bytes, text, or JSON-compatible") from exc
+
+    def _prepared_submitter(self, definition, deadline, options):
+        """Bind signed intent to the prepared model before committing a journal entry."""
+        from .. import api
+
+        model = self._model
+        user = self._user
+        if model is None or user is None or definition.service != model.service_name:
+            raise RequestRecoveryError("NATIVE_COORDINATOR_SERVICE_MISMATCH")
+        manifest = model.manifest
+        allowed = (definition.model_intent.allowed if definition.model_intent is not None
+                   else (definition.model_id,))
+        if not set(allowed).intersection((manifest.model_name, manifest.model_digest)):
+            raise RequestRecoveryError("NATIVE_MODEL_IDENTITY_MISMATCH")
+        if any(item.digest != manifest.model_digest for item in definition.artifacts):
+            raise RequestRecoveryError("NATIVE_COORDINATOR_ARTIFACT_MISMATCH")
+        contract = definition.request_contract
+        if contract is not None and (
+                contract.continuous_output or contract.output_schema != "application/octet-stream" or
+                contract.input_schema != json.loads(model.capabilities.input_schema_json)["digest"]):
+            raise RequestRecoveryError("NATIVE_COORDINATOR_REQUEST_CONTRACT_MISMATCH")
+        if definition.constraints not in (None, DeploymentConstraints()):
+            raise RequestRecoveryError("NATIVE_COORDINATOR_CONSTRAINTS_UNSUPPORTED")
+        if options != InferenceOptions():
+            raise RequestRecoveryError("NATIVE_COORDINATOR_OPTIONS_UNSUPPORTED")
+
+        def submit(service, payload, *, request_id, on_result, on_error, **_):
+            remaining = (deadline - datetime.now(timezone.utc)).total_seconds()
+            if remaining < 0.002:
+                raise TimeoutError("native coordinator request deadline expired")
+            settings = api.RequestOptions()
+            settings.timeout_s = remaining
+            settings.ack_timeout_s = min(5.0, remaining / 2)
+            settings.application_request_id = request_id
+            settings.enable_remote_cancellation = True
+            handle = user.request(model, api.Input.inline_bytes(list(payload)), options=settings)
+            native_id = handle.id
+            future = Future()
+
+            def finish(error, result):
+                if not future.set_running_or_notify_cancel():
+                    return
+                try:
+                    if not native_id or (error is None and result.request_id != native_id):
+                        raise RequestRecoveryError("NATIVE_COORDINATOR_REQUEST_MISMATCH")
+                    if error is None:
+                        reply = InferenceResult(True, bytes(result.payload), "", request_id)
+                    else:
+                        reason = error.get("message", "") if isinstance(error, dict) else str(error)
+                        reply = InferenceResult(False, b"", reason, request_id)
+                    on_result(reply, native_request_id=native_id)
+                    future.set_result(reply)
+                except Exception as exc:
+                    try:
+                        on_error(exc)
+                    finally:
+                        future.set_exception(exc)
+
+            try:
+                subscription = handle.on_completion(finish)
+            except BaseException:
+                handle.cancel()
+                raise
+
+            def release(done):
+                try:
+                    if done.cancelled():
+                        handle.cancel()
+                finally:
+                    subscription.cancel()
+
+            future.add_done_callback(release)
+            return future
+
+        return submit
 
     def _remote_coordinator_submitter(
         self, definition_ref, deadline_utc, effective_options,
     ):
         from .coordinator import submit_via_coordinator
 
-        service_user = self._core._network_client._client.user
+        service_user = self._core._network_client.service_user
 
-        def submit(payload: bytes, **network_options):
+        def submit(service, payload: bytes, **network_options):
             on_result = network_options.get("on_result")
             on_error = network_options.get("on_error")
             future = submit_via_coordinator(
@@ -1110,19 +906,10 @@ class InferenceClient:
 
         return submit
 
-
-    def request_preplanned(
-        self, deployment: RequestableDeployment, *, input,
-        timeout=None, deadline=None, options: InferenceOptions | None = None,
-    ) -> InferenceRequestHandle:
-        return self._request_impl(
-            deployment, input=input, timeout=timeout, deadline=deadline,
-            options=options, authorized_coordinator="")
-
     def _request_as_coordinator(
         self, deployment: RequestableDeployment, *, input,
         deadline, options: InferenceOptions, coordinator_service: str,
-    ) -> InferenceRequestHandle:
+    ) -> _JournalRequest:
         return self._request_impl(
             deployment, input=input, deadline=deadline, options=options,
             authorized_coordinator=coordinator_service)
@@ -1131,7 +918,7 @@ class InferenceClient:
         self, deployment: RequestableDeployment, *, input,
         timeout=None, deadline=None, options: InferenceOptions | None = None,
         authorized_coordinator: str = "",
-    ) -> InferenceRequestHandle:
+    ) -> _JournalRequest:
         timing = RequestTiming(timeout=timeout, deadline=deadline)
         definition, revision = self._deployments.resolve_definition(deployment)
         if (authorized_coordinator and
@@ -1141,42 +928,23 @@ class InferenceClient:
         if not isinstance(effective_options, InferenceOptions):
             raise TypeError("options must be InferenceOptions")
         deadline_utc = timing.deadline_utc()
-        submitter = None
-        if self._request_submitter is None:
-            remote = (
-                definition.application_identity != self._core.requester_identity and
-                definition.coordinator_service != authorized_coordinator)
-            if remote:
-                definition_ref = self._deployments.definition_ref(definition)
-                submitter = self._remote_coordinator_submitter(
-                    definition_ref, deadline_utc, effective_options)
-            elif effective_options != InferenceOptions():
-                raise RequestRecoveryError("PREPLANNED_NETWORK_OPTIONS_UNSUPPORTED")
-        deployment_handle = self._deployments.ensure(deployment)
-        if self._request_submitter is None:
-            record = self._core.submit(
-                service=definition.service,
-                input=input,
-                deployment_id=definition.deployment_id,
-                deployment_revision=revision,
-                deadline=deadline_utc,
-                objective=definition.objective,
-                inference_options={"deployment_revision": revision} if submitter is None else None,
-                _encoded_input=(
-                    self._encode_remote_input(input) if submitter is not None else None),
-                _network_submitter=submitter,
-            )
+        if (definition.application_identity != self._core.requester_identity and
+                definition.coordinator_service != authorized_coordinator):
+            submitter = self._remote_coordinator_submitter(
+                self._deployments.definition_ref(definition), deadline_utc, effective_options)
         else:
-            record = self._request_submitter(
-                self._core, definition, revision, input, deadline_utc,
-                effective_options)
-        if not isinstance(record, RequestRecord):
-            raise TypeError("request path did not return the durable request record")
+            submitter = self._prepared_submitter(definition, deadline_utc, effective_options)
+        encoded = self._encode_input(input)
+        deployment_handle = self._deployments.ensure(deployment)
+        record = self._core.record_request(
+            service=definition.service, deployment_id=definition.deployment_id,
+            deployment_revision=revision, deadline=deadline_utc,
+            objective=definition.objective, _encoded_input=encoded, transport=submitter)
         self._request_deployments[record.request_id] = deployment_handle.handle_ref
         self._request_definitions[record.request_id] = definition
-        return InferenceRequestHandle(self, record, deployment_handle)
+        return _JournalRequest(self, record, deployment_handle)
 
-    def _refresh_deployment_status(self, record: RequestRecord, handle) -> None:
+    def _refresh_deployment_status(self, record: RequestRef, handle) -> None:
         current = handle.status()
         if current.state in {"ACTIVE", "READY", "FAILED", "CANCELLED", "EXPIRED"}:
             return
@@ -1324,21 +1092,7 @@ class InferenceClient:
                     item.role, item.provider))),
                 digest, coordinator_epoch=coordinator_epoch))
 
-    def run(self, deployment: RequestableDeployment, *, input,
-            timeout=None, deadline=None,
-            options: InferenceOptions | None = None) -> InferenceResult:
-        return self.request_preplanned(
-            deployment, input=input, timeout=timeout, deadline=deadline,
-            options=options).result()
-
-    async def run_async(self, deployment: RequestableDeployment, *, input,
-                        timeout=None, deadline=None,
-                        options: InferenceOptions | None = None) -> InferenceResult:
-        return await self.request_preplanned(
-            deployment, input=input, timeout=timeout, deadline=deadline,
-            options=options).result_async()
-
-    def _deployment_for_record(self, record: RequestRecord):
+    def _deployment_for_record(self, record: RequestRef):
         ref = self._request_deployments.get(record.request_id)
         if ref is None:
             from .contracts import DeploymentHandleRef
@@ -1355,6 +1109,5 @@ class InferenceClient:
 
 
 __all__ = [
-    "APPClient", "InferenceClient", "InferenceRequestHandle",
     "RequestCatalog", "RequestRecoveryError",
 ]

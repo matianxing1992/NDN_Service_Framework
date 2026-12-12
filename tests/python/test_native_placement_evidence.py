@@ -1,0 +1,139 @@
+"""Offline evidence reader: request identity and the ambiguous-request gate.
+
+`Experiments/native_placement_evidence.py` is the only consumer of the native
+placement receipts for T004, and nothing exercised it. These checks pin the two
+behaviours a report depends on: request identity is taken from the receipt
+markers in log order, and a report without exactly one identifiable request is
+a FAIL for both boundaries instead of a silently empty PASS.
+"""
+import importlib.util
+import json
+import pathlib
+import unittest
+
+MODULE_PATH = (pathlib.Path(__file__).resolve().parents[2]
+               / 'Experiments' / 'native_placement_evidence.py')
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location('native_placement_evidence', MODULE_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class EvidenceFieldParsingTest(unittest.TestCase):
+    def test_peer_rtt_has_a_direction_and_a_sample_identity(self):
+        module = load_module()
+        digest = 'sha256:' + 'a' * 64
+        row = dict(reported_by='/a', src_provider='/a', dst_provider='/b')
+
+        def read(**fields):
+            rows = json.dumps([dict(row, **fields)], separators=(',', ':'))
+            text = (
+                'NDNSF_DI_NATIVE_PLACEMENT_PROBE_DISPATCH requestId=/r observer=/a '
+                'invocation=NDNSF_Targeted rttCount=1 goodputEdgeCount=0 goodputEdges=[] '
+                'rttPairs=[{"src_provider":"/a","dst_provider":"/b"}]\n'
+                'NDNSF_DI_NATIVE_PLACEMENT_PROBE_RESPONSE requestId=/r observer=/a status=accepted\n'
+                'NDNSF_DI_NATIVE_PLACEMENT_OBSERVATION_SNAPSHOT requestId=/r status=accepted '
+                f'snapshotDigest={digest} ageMs=0 expiresInMs=20 activeProbeRttRows={rows} '
+                'activeProbeGoodputRows=[]')
+            return module.validate_native_probe_evidence(text, '/r')['activeProbeRttSamples']
+
+        self.assertEqual(read(), [])  # Historical endpoint-only receipts.
+        self.assertEqual(read(rtt_ms=3.5, sample_digest=digest), [('/a', '/b', 3.5, digest)])
+        for changes in ({'rtt_ms': -1}, {'sample_digest': None}, {'reported_by': '/b'},
+                        {'dst_provider': None}):
+            with self.subTest(changes), self.assertRaisesRegex(RuntimeError, 'SPEC236_INVALID_PEER_RTT'):
+                read(**dict({'rtt_ms': 3.5, 'sample_digest': digest}, **changes))
+
+    def test_fields_split_on_whitespace_and_keep_manifest_json(self):
+        module = load_module()
+        line = ('NDNSF_DI_NATIVE_PLACEMENT_DECISION requestId=/req/1 attempt=2 '
+                'score_mode=CONTROL_PLUS_DATA_FLOW manifestJson={"a":1}')
+        fields = module._evidence_fields(line)
+        self.assertEqual(fields['requestId'], '/req/1')
+        self.assertEqual(fields['attempt'], '2')
+        self.assertEqual(fields['manifestJson'], '{"a":1}')
+
+
+class RequestIdentityTest(unittest.TestCase):
+    def test_ids_follow_log_order_and_are_deduplicated(self):
+        module = load_module()
+        text = '\n'.join([
+            'NDNSF_DI_NATIVE_PLACEMENT_DECISION requestId=/req/b',
+            'noise requestId=/req/noise',
+            'NDNSF_DI_NATIVE_PLACEMENT_PROBE_DISPATCH requestId=/req/a',
+            'NDNSF_DI_NATIVE_PLACEMENT_CACHE_DISPATCH requestId=/req/b',
+        ])
+        self.assertEqual(module.native_placement_request_ids(text), ['/req/b', '/req/a'])
+
+    def test_no_receipts_yields_no_identities(self):
+        module = load_module()
+        self.assertEqual(module.native_placement_request_ids('plain log line'), [])
+
+
+class CandidateComparisonRowsTest(unittest.TestCase):
+    def test_rows_report_the_planner_comparison_fields(self):
+        module = load_module()
+        text = '\n'.join([
+            'noise line',
+            'NDNSF_DI_PLAN_CANDIDATE_COMPARISON requestId=/req/a candidates=2 '
+            'evaluated=2 policyDeadlineReached=0 scoreAvailable=1 '
+            'firstFeasible=0 comparedWinner=1 agree=0 scoredCandidatesJson='
+            '[{"index":0,"candidate_digest":"sha256:a","score_mode":"network-only","score_ms":125.5},'
+            '{"index":1,"candidate_digest":"sha256:b","score_mode":"network-only","score_ms":110.0}]',
+            'NDNSF_DI_PLAN_CANDIDATE_COMPARISON requestId=/req/b candidates=1 '
+            'firstFeasible=0 comparedWinner=0 agree=1',
+        ])
+        rows = module.native_candidate_comparison_rows(text)
+        self.assertEqual([row['requestId'] for row in rows], ['/req/a', '/req/b'])
+        self.assertEqual(rows[0]['comparedWinner'], '1')
+        self.assertEqual(rows[0]['evaluated'], '2')
+        self.assertEqual(rows[0]['policyDeadlineReached'], '0')
+        self.assertEqual(rows[0]['scoreAvailable'], '1')
+        self.assertEqual(rows[0]['agree'], '0')
+        self.assertEqual(rows[0]['scoredCandidates'], [
+            {'index': 0, 'candidate_digest': 'sha256:a', 'score_mode': 'network-only', 'score_ms': 125.5},
+            {'index': 1, 'candidate_digest': 'sha256:b', 'score_mode': 'network-only', 'score_ms': 110.0},
+        ])
+        self.assertEqual(rows[1]['evaluated'], '')
+        self.assertEqual(rows[1]['agree'], '1')
+        self.assertNotIn('scoredCandidates', rows[1])
+
+    def test_no_receipt_means_no_rows(self):
+        module = load_module()
+        self.assertEqual(module.native_candidate_comparison_rows('plain log'), [])
+
+    def test_a_row_without_a_request_id_is_dropped(self):
+        module = load_module()
+        text = 'NDNSF_DI_PLAN_CANDIDATE_COMPARISON candidates=2 firstFeasible=0'
+        self.assertEqual(module.native_candidate_comparison_rows(text), [])
+
+
+class AmbiguousRequestGateTest(unittest.TestCase):
+    def test_two_requests_without_a_selection_fail_both_boundaries(self):
+        module = load_module()
+        user_text = '\n'.join([
+            'NDNSF_DI_NATIVE_PLACEMENT_DECISION requestId=/req/a',
+            'NDNSF_DI_NATIVE_PLACEMENT_DECISION requestId=/req/b',
+        ])
+        report = module.collect_native_placement_evidence(
+            user_text, '', ['/Stage/0'], expected_manifest_digest='sha256:' + '0' * 64)
+        self.assertEqual(report['status'], 'FAIL')
+        for boundary in ('probe', 'placement'):
+            self.assertEqual(report['boundaries'][boundary]['status'], 'FAIL')
+            self.assertEqual(report['boundaries'][boundary]['reason'],
+                             'SPEC196_NATIVE_REQUEST_ID_AMBIGUOUS')
+
+    def test_explicit_request_must_appear_in_the_evidence(self):
+        module = load_module()
+        user_text = 'NDNSF_DI_NATIVE_PLACEMENT_DECISION requestId=/req/a'
+        report = module.collect_native_placement_evidence(
+            user_text, '', ['/Stage/0'], expected_manifest_digest='sha256:' + '0' * 64,
+            request_id='/req/missing')
+        self.assertEqual(report['status'], 'FAIL')
+
+
+if __name__ == '__main__':
+    unittest.main()

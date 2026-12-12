@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "native-tensor-layout-json.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -331,7 +332,8 @@ NativeOnnxSourceTransformV1::parse(const std::string& wire)
 void
 NativeOnnxSourceEntryProgramV1::validate() const
 {
-  if (entries.size() < 2)
+  if (entries.empty() ||
+      (entries.size() == 1 && entries.front().transform.kind != TENSOR_LAYOUT_ENTRY))
     throw std::invalid_argument("source entry program requires multiple derived graphs");
   std::set<std::string> entryIds;
   std::set<std::string> sourceNodes;
@@ -602,6 +604,73 @@ NativeOnnxSourceEntryProgramV1::validateRank(const NativeExecutionPlan& plan,
     throw std::invalid_argument("source entry program carries a graph with no CALL");
 }
 
+NativeJson
+encodeNativeOnnxTensorLayouts(const std::vector<NativeOnnxNodeLayout>& tensorLayouts, bool planning)
+{
+  NativeJson layouts = NativeJson::array();
+  for (const auto& layout : tensorLayouts) {
+    auto& value = layouts.emplace_back(NativeJson::object());
+    if (planning && !layout.reconstructInputs.empty())
+      value["reconstructInputs"] = layout.reconstructInputs;
+    if (!layout.outputs.empty()) {
+      auto& outputs = value["outputs"] = NativeJson::object();
+      for (const auto& [name, split] : layout.outputs)
+        outputs[name] = {split.axis, split.split};
+    }
+    if (layout.convolution) {
+      auto& conv = value["conv"] = NativeJson::array();
+      for (const auto& shard : *layout.convolution)
+        conv.push_back({shard.inputBegin, shard.inputEnd, shard.outputBegin,
+                        shard.outputEnd, shard.groups});
+    }
+    if (!layout.concatPieces.empty()) {
+      auto& concat = value["concat"] = NativeJson::array();
+      for (const auto& piece : layout.concatPieces)
+        concat.push_back({piece.input, piece.producer, piece.consumer,
+                          piece.begin, piece.end, piece.outputBegin});
+    }
+  }
+  return layouts;
+}
+
+std::vector<NativeOnnxNodeLayout>
+decodeNativeOnnxTensorLayouts(const NativeJson& layouts, bool planning)
+{
+  std::vector<NativeOnnxNodeLayout> result;
+  if (!layouts.is_array())
+    throw std::invalid_argument("source operator layouts must be an array");
+  for (const auto& row : layouts) {
+    auto& layout = result.emplace_back();
+    if (!row.is_object())
+      throw std::invalid_argument("source operator layout must be an object");
+    if (planning && row.contains("reconstructInputs"))
+      layout.reconstructInputs = row.at("reconstructInputs").get<std::vector<std::string>>();
+    if (row.contains("outputs")) {
+      for (const auto& [name, coordinates] : row.at("outputs").items()) {
+        const auto axes = coordinates.get<std::array<std::uint64_t, 2>>();
+        layout.outputs.emplace(name, NativeOnnxTwoRankLayout{axes[0], axes[1]});
+      }
+    }
+    if (row.contains("conv")) {
+      const auto shards = row.at("conv").get<std::array<std::array<std::uint64_t, 5>, 2>>();
+      layout.convolution.emplace();
+      for (std::size_t rank = 0; rank < shards.size(); ++rank) {
+        const auto& v = shards[rank];
+        layout.convolution->at(rank) = {v[0], v[1], v[2], v[3], v[4]};
+      }
+    }
+    if (row.contains("concat")) {
+      for (const auto& piece : row.at("concat")) {
+        const auto v = piece.get<std::array<std::uint64_t, 6>>();
+        layout.concatPieces.push_back({v[0], v[1], v[2], v[3], v[4], v[5]});
+      }
+    }
+  }
+  if (encodeNativeOnnxTensorLayouts(result, planning) != layouts)
+    throw std::invalid_argument("source operator layouts have unexpected fields");
+  return result;
+}
+
 std::string
 NativeOnnxSourceEntryProgramV1::canonicalJson() const
 {
@@ -626,29 +695,8 @@ NativeOnnxSourceEntryProgramV1::canonicalJson() const
         port["slice"] = {binding.range->axis, binding.range->begin, binding.range->end};
     }
   }
-  if (!tensorLayouts.empty()) {
-    auto& layouts = result["tensorLayouts"] = NativeJson::array();
-    for (const auto& layout : tensorLayouts) {
-      auto& value = layouts.emplace_back(NativeJson::object());
-      if (!layout.outputs.empty()) {
-        auto& outputs = value["outputs"] = NativeJson::object();
-        for (const auto& [name, split] : layout.outputs)
-          outputs[name] = {split.axis, split.split};
-      }
-      if (layout.convolution) {
-        auto& conv = value["conv"] = NativeJson::array();
-        for (const auto& shard : *layout.convolution)
-          conv.push_back({shard.inputBegin, shard.inputEnd, shard.outputBegin,
-                          shard.outputEnd, shard.groups});
-      }
-      if (!layout.concatPieces.empty()) {
-        auto& concat = value["concat"] = NativeJson::array();
-        for (const auto& piece : layout.concatPieces)
-          concat.push_back({piece.input, piece.producer, piece.consumer,
-                            piece.begin, piece.end, piece.outputBegin});
-      }
-    }
-  }
+  if (!tensorLayouts.empty())
+    result["tensorLayouts"] = encodeNativeOnnxTensorLayouts(tensorLayouts, false);
   return nativeCanonicalJson(result);
 }
 
@@ -731,34 +779,8 @@ NativeOnnxSourceEntryProgramV1::parse(const std::string& wire)
       program.tensorPorts.emplace(item.key(), std::move(binding));
     }
   }
-  if (value.contains("tensorLayouts")) {
-    const auto& layouts = value.at("tensorLayouts");
-    if (!layouts.is_array())
-      throw std::invalid_argument("source operator layouts must be an array");
-    for (const auto& row : layouts) {
-      auto& layout = program.tensorLayouts.emplace_back();
-      if (row.contains("outputs")) {
-        for (const auto& [name, coordinates] : row.at("outputs").items()) {
-          const auto axes = coordinates.get<std::array<std::uint64_t, 2>>();
-          layout.outputs.emplace(name, NativeOnnxTwoRankLayout{axes[0], axes[1]});
-        }
-      }
-      if (row.contains("conv")) {
-        const auto shards = row.at("conv").get<std::array<std::array<std::uint64_t, 5>, 2>>();
-        layout.convolution.emplace();
-        for (std::size_t rank = 0; rank < shards.size(); ++rank) {
-          const auto& v = shards[rank];
-          layout.convolution->at(rank) = {v[0], v[1], v[2], v[3], v[4]};
-        }
-      }
-      if (row.contains("concat")) {
-        for (const auto& piece : row.at("concat")) {
-          const auto v = piece.get<std::array<std::uint64_t, 6>>();
-          layout.concatPieces.push_back({v[0], v[1], v[2], v[3], v[4], v[5]});
-        }
-      }
-    }
-  }
+  if (value.contains("tensorLayouts"))
+    program.tensorLayouts = decodeNativeOnnxTensorLayouts(value.at("tensorLayouts"), false);
   program.validate();
   if (program.canonicalJson() != nativeCanonicalJson(value))
     throw std::invalid_argument("source entry program has unexpected fields");

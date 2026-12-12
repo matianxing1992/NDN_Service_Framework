@@ -52,7 +52,7 @@ intermittent_reliability.py
 intermittent_controller.py / intermittent_provider.py / intermittent_user.py
   Role-specific entry points for the intermittent-provider reliability example.
 
-yolo_split_controller.py / yolo_split_provider.py / yolo_split_user.py
+NDNSF-DistributedInference/yolo_split/split_model.py
   Compatibility launchers for the YOLO distributed-inference example in
   `examples/python/NDNSF-DistributedInference/yolo_split/`.
 ```
@@ -97,10 +97,6 @@ python3 examples/python/intermittent_reliability.py --dry-run
 python3 examples/python/intermittent_controller.py --dry-run
 python3 examples/python/intermittent_provider.py --provider-id A --dry-run
 python3 examples/python/intermittent_user.py --dry-run
-python3 examples/python/yolo_split_controller.py --dry-run
-python3 examples/python/yolo_split_provider.py --dry-run
-python3 examples/python/yolo_split_provider.py --provider-id A --dry-run
-python3 examples/python/yolo_split_user.py --dry-run
 ```
 
 ## Real-Machine Single-Host Run
@@ -156,24 +152,9 @@ python3 examples/python/intermittent_provider.py --provider-id B
 python3 examples/python/intermittent_provider.py --provider-id C
 python3 examples/python/intermittent_user.py
 
-python3 examples/python/yolo_split_controller.py
-python3 examples/python/yolo_split_provider.py \
-  --temp-dir /tmp/ndnsf-yolo-stage0
-python3 examples/python/yolo_split_provider.py --provider-id A \
-  --temp-dir /tmp/ndnsf-yolo-stage1
-python3 examples/python/yolo_split_user.py
 ```
 
-The canonical distributed-inference scripts are:
-
-```bash
-python3 examples/python/NDNSF-DistributedInference/yolo_split/controller.py
-python3 examples/python/NDNSF-DistributedInference/yolo_split/provider.py \
-  --temp-dir /tmp/ndnsf-yolo-stage0
-python3 examples/python/NDNSF-DistributedInference/yolo_split/provider.py --provider-id A \
-  --temp-dir /tmp/ndnsf-yolo-stage1
-python3 examples/python/NDNSF-DistributedInference/yolo_split/user.py
-```
+Run the [native MiniNDN YOLO example](NDNSF-DistributedInference/README.md#running-the-minindn-examples) for inference.
 
 The YOLO split example requires CPU Python inference dependencies:
 

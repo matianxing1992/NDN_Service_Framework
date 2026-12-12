@@ -4484,7 +4484,7 @@ BOOST_AUTO_TEST_CASE(ConnectedVideoBlockRunsAttentionAndFeedForwardBeforeTheirRe
       BOOST_CHECK(source->modelBytes.empty());
       BOOST_CHECK_EQUAL(materialReads, 0);
       const auto keyIndex = nativeBuildStoredModelObjectKeyIndex(
-        reopened.objects.publication(), reopened.objects, reopened.publication);
+        reopened.objects.publication(), reopened.objects, reopened.publication.value());
       BOOST_REQUIRE_EQUAL(frozen.roles.size(), 2);
       const auto firstKeys = nativeSelectModelObjectKeyDataNames(*keyIndex,
                                                                  frozen.roles[0].nodeIndices);

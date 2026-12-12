@@ -18,6 +18,7 @@ inline constexpr std::size_t NATIVE_RUNTIME_CONFIG_MAX_BYTES =
 class NativePreparedPlanningTemplate;
 struct AutomaticOnnxContract;
 struct NativeOnnxNodeLayout;
+struct NativeGgufFolder;
 namespace deepseek { struct DeepSeekV41GenerationFacts; }
 /** Exact legacy snapshot bytes, with verified immutable subtree reuse. */
 std::string nativePlacementObservationCanonicalJson(const NativeJson& snapshot,
@@ -136,7 +137,6 @@ struct NativeRequestCatalog
 
   NativeInspectedModel model;
   std::shared_ptr<const NativeCanonicalPreparationCatalog> preparation;
-  std::shared_ptr<const NativeModelSplitStrategy> splitter;
   std::shared_ptr<const CooperativeModelSplitStrategy> cooperativeSplitter;
   NativeStateTensorMapping stateMapping;
   /** Prepare-time candidate/role analysis reused by every request. */
@@ -149,6 +149,10 @@ struct NativeRequestCatalog
   static NativeRequestCatalog load(const std::string& configurationJson,
     NativeCanonicalSource source, const NativeAssemblyControl& control);
 
+  /** Rebuild the same chat role using already authenticated whole-folder facts. */
+  static NativeRequestCatalog loadStoredGgufChat(const std::string& configurationJson,
+    const NativeGgufFolder& folder, const NativeAssemblyControl& control);
+
   /** Compute TP layouts during native catalog admission for source preflight.
    * The returned catalog retains its configured execution mode. */
   static NativeRequestCatalog loadWithTensorLayouts(const std::string& configurationJson,
@@ -158,6 +162,7 @@ struct NativeRequestCatalog
 private:
   static NativeRequestCatalog
   loadImpl(const std::string& configurationJson, NativeCanonicalSource source,
-           const NativeAssemblyControl& control, std::vector<NativeOnnxNodeLayout>* layouts);
+           const NativeAssemblyControl& control, std::vector<NativeOnnxNodeLayout>* layouts,
+           const NativeGgufFolder* storedGguf = nullptr);
 };
 } // namespace ndnsf::di

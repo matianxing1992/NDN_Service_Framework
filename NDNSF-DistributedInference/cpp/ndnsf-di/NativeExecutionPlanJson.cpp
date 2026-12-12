@@ -125,6 +125,8 @@ void visitRoleFields(const NativeSelectionRoleV3& value, Sink&& sink)
   sink("backend", value.backend);
   sink("device_set", value.deviceSet);
   sink("required_device_memory_mb", value.requiredDeviceMemoryMb);
+  if (value.nicBytesPerSecond != 0)
+    sink("nic_bytes_per_second", value.nicBytesPerSecond);
   sink("artifact_digest", value.artifactDigest);
   sink("recipe_digest", value.recipeDigest);
   if (!value.automaticContractDigest.empty())
@@ -767,13 +769,23 @@ validateSelectionRoleFields(const NativeSelectionRoleV3& role,
     isSha256Digest(role.artifactProfileDigest) && isSha256Digest(role.graphDigest) &&
     isSha256Digest(role.adapterDescriptorDigest);
   const bool ggufFolder = isGgufFolderBackend(role.backend);
+  const bool ggufChat = role.backend == GGUF_CHAT_CPU_BACKEND;
   const bool ggufStrata = role.backend == GGUF_STRATA_CUDA_BACKEND;
-  const bool ggufBackend = ggufFolder || role.backend == "deepseek-v41-gguf-cpu" ||
+  const bool ggufBackend = ggufFolder || ggufChat || role.backend == "deepseek-v41-gguf-cpu" ||
                            role.backend == "deepseek-v41-gguf-cuda";
+  const auto matchesChatPort = [] (const auto& ports, const auto& name, const auto& dimension) {
+    return ports.size() == 1 && ports.front().name == name && ports.front().dtype == "uint8" &&
+      ports.front().shape.size() == 1 &&
+      ports.front().shape.front() == std::variant<std::int64_t, std::string>(std::string(dimension));
+  };
   if (ggufBackend || !role.ggufMaterialIndexDigest.empty()) {
     if (!isSha256Digest(role.ggufMaterialIndexDigest) || !completeNativeIdentity ||
-        role.adapterId != (ggufFolder ? GGUF_FOLDER_ADAPTER : "deepseek-v41") ||
+        role.adapterId != (ggufChat ? GGUF_CHAT_ADAPTER :
+                          (ggufFolder ? GGUF_FOLDER_ADAPTER : "deepseek-v41")) ||
         role.roleKind != "PIPELINE_RANGE" ||
+        (ggufChat && (role.backendAbi != GGUF_CHAT_ABI || role.layerBegin != 0 ||
+                     !matchesChatPort(role.expectedInputs, "chat_request", "request_bytes") ||
+                     !matchesChatPort(role.expectedOutputs, "chat_response", "response_bytes"))) ||
         (ggufStrata && role.backendAbi != GGUF_STRATA_RANGE_ABI &&
          (role.backendAbi != GGUF_STRATA_WHOLE_ABI || role.layerBegin != 0)) ||
         (ggufFolder && !ggufStrata && role.backendAbi != GGUF_FOLDER_RANGE_ABI &&
@@ -835,6 +847,7 @@ selectionRoleFromV3Json(const boost::property_tree::ptree& node,
   role.deviceSet = stringArrayFromJson(node, "device_set");
   role.requiredDeviceMemoryMb =
     node.get<std::uint64_t>("required_device_memory_mb", 0);
+  role.nicBytesPerSecond = node.get<std::uint64_t>("nic_bytes_per_second", 0);
   role.artifactDigest = node.get<std::string>("artifact_digest", "");
   role.recipeDigest = node.get<std::string>("recipe_digest", "");
   role.automaticContractDigest = node.get<std::string>("automatic_contract_digest", "");
@@ -900,6 +913,7 @@ sameAssembly(const NativeSelectionRoleV3& left,
          left.deviceSet == right.deviceSet &&
          left.protectionEpoch == right.protectionEpoch &&
          left.requiredDeviceMemoryMb == right.requiredDeviceMemoryMb &&
+         left.nicBytesPerSecond == right.nicBytesPerSecond &&
          left.artifactDigest == right.artifactDigest &&
          left.tensorParallelDegree == right.tensorParallelDegree &&
          left.tensorParallelRank == right.tensorParallelRank &&

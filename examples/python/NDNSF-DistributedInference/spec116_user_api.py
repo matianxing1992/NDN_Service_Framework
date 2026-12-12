@@ -1,39 +1,50 @@
 #!/usr/bin/env python3
-"""Canonical Spec 116 creator flow; configuration supplies the NDN runtime."""
+"""Submit one complete text request through the installed NDNSF-DI SDK."""
 
-from datetime import timedelta
+from __future__ import annotations
 
-from ndnsf_distributed_inference.api import (
-    ArtifactReference, DeploymentConstraints, InferenceApplication,
-    ModelIntent, OptimizationObjective, RequestContract,
-)
+import argparse
+from pathlib import Path
+import sys
 
-
-def build_definition(application: InferenceApplication):
-    return application.define(
-        deployment_id="qwen-demo",
-        deployment_owner="/ndnsf/apps/qwen/deployment-owner",
-        service="/LLM/Qwen/Generate",
-        model_intent=ModelIntent(("Qwen/approved-v1",)),
-        artifacts=(ArtifactReference(
-            "repo:/models/qwen", "sha256:" + "a" * 64, 0),),
-        request_contract=RequestContract("prompt/v1", "generated-text/v1"),
-        objective=OptimizationObjective("latency"),
-        constraints=DeploymentConstraints(
-            minimum_providers=2,
-            allowed_partition_kinds=("layer-range",)),
-        optimization_profile="default")
+from ndnsf_distributed_inference import api
 
 
-def run(config: str, state_root: str, envelope_key_file: str):
-    application = InferenceApplication.from_config(
-        config, state_root=state_root,
-        envelope_key_file=envelope_key_file)
-    request = application.request_preplanned(
-        build_definition(application),
-        input={"prompt": "Explain NDN in one sentence."},
-        timeout=timedelta(minutes=6))
-    return request.result()
+def run(config: Path, value: api.Input, options: api.RequestOptions,
+        *, model_key: str = "default", preparation_timeout_s: float = 60) -> api.Result:
+    runtime_config = api.RuntimeConfig()
+    runtime_config.native_config_path = str(config.resolve(strict=True))
+    with api.Runtime.open(runtime_config) as runtime:
+        user = runtime.user()
+        model = user.prepare(model_key, timeout_s=preparation_timeout_s)
+        request = user.request(model, value, options=options)
+        try:
+            return request.result()
+        except BaseException:
+            request.cancel()
+            raise
 
 
-__all__ = ["build_definition", "run"]
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--model-key", default="default")
+    parser.add_argument("--prompt", default="Explain NDN in one sentence.")
+    parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument("--timeout-s", type=float, default=60)
+    args = parser.parse_args()
+
+    options = api.RequestOptions()
+    options.timeout_s = args.timeout_s
+    options.output_mode = "TOKEN_STREAMING"
+    options.stream = api.StreamOptions()
+    generation = api.GenerationOptions()
+    generation.max_new_tokens = args.max_new_tokens
+    options.generation = generation
+    result = run(args.config, api.Input.text(args.prompt), options, model_key=args.model_key)
+    sys.stdout.buffer.write(bytes(result.payload))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

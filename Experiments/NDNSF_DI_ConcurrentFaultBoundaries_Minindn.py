@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shlex
 import signal
 import subprocess
@@ -31,6 +32,9 @@ PERMIT_KEY = b"spec130-test-permit-key-20260721"
 PRIVATE_INPUT = b"SPEC130_PRIVATE_INPUT_0f8a7c1e"
 PROVIDERS = ("A", "B", "C")
 REQUESTERS = ("A", "B", "C")
+TENTATIVE_LEASE_MS = 1200
+COMMITTED_LEASE_MS = 2500
+PROVIDER_SNAPSHOT_INTERVAL_MS = 30
 
 
 def write_json(path: Path, value: Any) -> None:
@@ -101,22 +105,26 @@ def authority_node(args) -> int:
             "bootEpoch": args.authority_boot, "reason": reason,
             "counters": counters, "snapshot": coordinator.snapshot()})
 
-    def handler(payload: bytes) -> bytes:
+    def handler(context: dict[str, str], payload: bytes) -> bytes:
         counters["requests"] += 1
         try:
             value = json.loads(bytes(payload).decode("utf-8"))
             operation = value.get("operation")
+            requester = context["requesterIdentity"]
             now = int(time.time() * 1000)
             if args.response_delay_ms:
                 time.sleep(args.response_delay_ms / 1000.0)
             if operation == "RELEASE":
                 changed = coordinator.release(str(value["permitId"]), now=now,
-                                              reason=str(value.get("reason", "COMPLETE")))
+                                              reason=str(value.get("reason", "COMPLETE")),
+                                              requester_identity=requester)
                 counters["releases"] += int(changed); snapshot("RELEASE")
                 return json.dumps({"released": changed}).encode()
+            if operation != "ACQUIRE" or value.get("requesterIdentity") != requester:
+                raise PermissionError("conflict permit requester binding mismatch")
             claims = tuple(ResourceClaim(resource_key(item), 1, True)
                            for item in value["claimProviders"])
-            request = RequestAttempt(str(value["requesterIdentity"]),
+            request = RequestAttempt(requester,
                 str(value["requestId"]), int(value["attempt"]),
                 int(value["absoluteDeadline"]), claims)
             coordinator.submit(request, now=now)
@@ -146,7 +154,7 @@ def authority_node(args) -> int:
                                provider_prefix=AUTHORITY_PREFIX,
                                trust_schema="examples/trust-schema.conf",
                                serve_certificates=True)
-    provider.add_handler(AUTHORITY_SERVICE, handler)
+    provider.add_context_handler(AUTHORITY_SERVICE, handler)
     try:
         provider.start_background(); snapshot("STARTED")
         while not state["stop"]:
@@ -157,13 +165,14 @@ def authority_node(args) -> int:
 
 
 def provider_node(args) -> int:
-    from ndnsf import ServiceProvider
+    from ndnsf import AckDecision, ServiceProvider
     from ndnsf_distributed_inference.core import (
         AtomicReservationBook, AuthorityEpoch, verify_permit_envelope,
     )
-    from ndnsf_distributed_inference.deployment import JournaledReservationBook
+    from ndnsf_distributed_inference.deployment import (
+        JournaledReservationBook, bind_reservation_handlers,
+    )
     from ndnsf_distributed_inference.app_sdk.runtime_journal import RuntimeJournal
-    from ndnsf_distributed_inference.provider import DistributedInferenceProvider
 
     provider_id = args.provider_id; boot = args.provider_boot
     identity = f"/spec130/provider/{provider_id}"
@@ -171,11 +180,13 @@ def provider_node(args) -> int:
     journal = RuntimeJournal.for_test(args.journal_root, f"provider-{provider_id}")
     book = JournaledReservationBook(AtomicReservationBook(
         identity, key.provider_boot_epoch, capacity=1, per_requester_limit=1,
-        per_service_limit=1, max_lease_ms=1200, committed_lease_ms=2500),
+        per_service_limit=1, max_lease_ms=TENTATIVE_LEASE_MS,
+        committed_lease_ms=COMMITTED_LEASE_MS),
         journal, now_ms=int(time.time() * 1000))
     authority = AuthorityEpoch("/spec130/conflicts", "/spec130/authority-a", 1,
                                "authority-boot-a")
     state = stop_flag(); executions = 0; execution_events = []
+    stale_rejections = []
 
     def permitted(context: dict[str, object]) -> bool:
         intent = dict(context.get("deployment_intent", {}) or {})
@@ -185,12 +196,32 @@ def provider_node(args) -> int:
     def gate(context: dict[str, object]) -> dict[str, object]:
         intent = dict(context.get("deployment_intent", {}) or {})
         envelope = json.loads(str(intent.get("conflictPermit", "{}")))
-        return verify_permit_envelope(
-            envelope, PERMIT_KEY, expected_authority=authority,
-            expected_request_identity=(str(intent["requesterIdentity"]),
-                                       str(intent["requestId"]),
-                                       int(intent.get("attempt", "1"))),
-            expected_resource=key, now=int(time.time() * 1000))
+        binding = (str(intent["requesterIdentity"]), str(intent["requestId"]),
+                   int(intent.get("attempt", "1")))
+        now = int(time.time() * 1000)
+
+        def verify(resource):
+            return verify_permit_envelope(
+                envelope, PERMIT_KEY, expected_authority=authority,
+                expected_request_identity=binding, expected_resource=resource, now=now)
+
+        try:
+            return verify(key)
+        except RuntimeError:
+            if boot == "2":
+                # Only a live, signed permit valid for this exact previous boot
+                # can explain a stale rejection. Never admit it on the new boot.
+                previous = resource_key(provider_id, "1")
+                try:
+                    verified = verify(previous)
+                except RuntimeError:
+                    pass
+                else:
+                    stale_rejections.append({
+                        "previousBoot": previous.provider_boot_epoch,
+                        "requestId": binding[1], "permitId": verified["permitId"],
+                        "atMs": now})
+            raise
 
     native = ServiceProvider(group=GROUP, controller=CONTROLLER,
         provider_prefix=identity, trust_schema="examples/trust-schema.conf",
@@ -200,41 +231,51 @@ def provider_node(args) -> int:
         "deploymentInstanceId": f"instance-{provider_id}",
         "operationId": f"prepare-{provider_id}"})
 
-    def execute(context) -> None:
+    def execute(request: bytes) -> bytes:
         nonlocal executions
         executions += 1
         execution_events.append({"sequence": executions,
             "provider": identity, "atMs": int(time.time() * 1000),
-            "payloadDigest": hashlib.sha256(context.request).hexdigest()})
+            "payloadDigest": hashlib.sha256(request).hexdigest()})
         time.sleep(.08)
-        context.ndnsf.publish_final_response(b"SPEC130:" + context.request)
+        return b"SPEC130:" + request
 
     require_conflict = args.mode == "centralized"
-    DistributedInferenceProvider(native).add_capability_handler(
-        WORK_SERVICE, [f"role-{provider_id}"], execute,
-        has_model=True, ready_without_model=True, reservation_book=book,
-        reservation_authorizer=permitted,
+    native.add_handler(WORK_SERVICE, execute)
+    reserve = bind_reservation_handlers(
+        native, WORK_SERVICE, reservation_book=book, reservation_authorizer=permitted,
         conflict_admission_gate=gate if require_conflict else None,
         require_conflict_admission=require_conflict,
         reservation_resource_id=key.stable_id, reservation_resource_sequence=1,
-        reservation_lease_ms=1200, register_simple_service=True)
+        reservation_lease_ms=TENTATIVE_LEASE_MS)
+
+    def acknowledge(context, _payload):
+        if context.get("request_capabilities", {}).get("DIReservationSelectionV1") != "required":
+            return AckDecision(status=False, message="DI_RESERVATION_REQUIRED")
+        return reserve(context, AckDecision())
+
+    native.set_ack_context_handler(WORK_SERVICE, acknowledge)
 
     def snapshot(reason: str) -> None:
+        observed_at = int(time.time() * 1000)
         raw = book.snapshot()
         write_json(args.status, {"role": "provider", "provider": identity,
             "bootEpoch": key.provider_boot_epoch, "pid": os.getpid(),
-            "reason": reason, "executions": executions,
+            "reason": reason, "observedAtMs": observed_at, "executions": executions,
             "executionEvents": execution_events,
-            "liveUnits": book.live_units(now_ms=int(time.time() * 1000)),
+            "staleRejections": list(stale_rejections),
+            "liveUnits": sum(item["units"] for item in raw["items"]
+                             if item["state"] in {"TENTATIVE", "COMMITTED"}),
             "releaseCounters": dict(book.release_counters),
             "ledgerEvents": raw.get("ledger_events", []),
+            "reservations": raw["items"],
             "ownershipIntervals": book.ownership_intervals()})
 
     try:
         native.start_background(); snapshot("STARTED")
         while not state["stop"]:
             book.expire(now_ms=int(time.time() * 1000)); snapshot("RUNNING")
-            time.sleep(.03)
+            time.sleep(PROVIDER_SNAPSHOT_INTERVAL_MS / 1000)
         return 0
     finally:
         try: book.shutdown()
@@ -303,12 +344,15 @@ def requester_node(args) -> int:
             available = {str(value.provider_name) for value in candidates if value.status}
             return sorted(expected_names) if expected_names <= available else []
 
+        payload = PRIVATE_INPUT + b":" + requester_id.encode()
         response = user.request_service_select(
-            WORK_SERVICE, PRIVATE_INPUT + b":" + requester_id.encode(), select,
+            WORK_SERVICE, payload, select,
             ack_timeout_ms=550, timeout_ms=3500,
             request_strategy="all-selected", deployment_intent=intent,
             request_capabilities=capabilities)
-        completed = bool(response.status and response.payload.startswith(b"SPEC130:"))
+        if response.status and response.payload != b"SPEC130:" + payload:
+            raise ValueError("unexpected work response bytes")
+        completed = bool(response.status)
         if not completed: timeouts += int("timeout" in response.error.lower())
         outcome.update(passed=(completed or args.expected_availability == "unavailable"),
             completed=completed, unavailable=not completed,
@@ -317,10 +361,9 @@ def requester_node(args) -> int:
         time.sleep(.3)
         return 0 if outcome["passed"] else 2
     except Exception as exc:  # noqa: BLE001
-        outcome.update(passed=args.expected_availability == "unavailable",
-            completed=False, unavailable=True,
+        outcome.update(passed=False, completed=False, unavailable=False, harnessError=True,
             terminalReason=f"{type(exc).__name__}:{exc}")
-        return 0 if outcome["passed"] else 2
+        return 2
     finally:
         if permit is not None:
             try:
@@ -433,7 +476,9 @@ def process_record(name: str, node: str, identity: str, process) -> dict[str, An
 
 
 def run_cell(args) -> int:
-    from run_spec130_concurrent_fault_matrix import frozen_cells, validate_manifest
+    from run_spec130_concurrent_fault_matrix import (
+        frozen_cells, reservation_safety, stale_reject_count, validate_manifest,
+    )
 
     if args.experiment_manifest is None:
         raise ValueError("--experiment-manifest is required for a campaign cell")
@@ -483,6 +528,8 @@ def run_cell(args) -> int:
     (key_root / "tpm").mkdir(parents=True); (output / "journals").mkdir()
     ndn = None; processes = []; records = []; fault_events = []; capture = None
     status_paths: dict[str, Path] = {}; started = time.monotonic(); error = ""
+    provider_status_names = {value: [f"provider-{value}"] for value in PROVIDERS}
+    provider_observations = []
 
     def start(node_name: str, name: str, role: str, identity: str, **values):
         status = output / f"{name}-status.json"; status_paths[name] = status
@@ -548,8 +595,7 @@ def run_cell(args) -> int:
                   authority_boot="authority-boot-b", bad_signing_key=True)
             time.sleep(.5)
 
-        provider_processes = {}; provider_status_names = {
-            value: [f"provider-{value}"] for value in PROVIDERS}
+        provider_processes = {}
         for value in PROVIDERS:
             provider_processes[value] = start(
                 f"provider{value.lower()}", f"provider-{value}", "provider",
@@ -586,7 +632,8 @@ def run_cell(args) -> int:
                 if any(any(event.get("kind") == "ACQUIRE"
                            for event in read_json(status_paths[f"provider-{value}"]).get(
                                "ledgerEvents", [])) for value in PROVIDERS):
-                    stop_process(requester_processes["B"], force=True)
+                    if stop_process(requester_processes["B"], force=True) != -signal.SIGKILL:
+                        raise RuntimeError("requester B did not receive the injected kill")
                     fault_events.append({"fault": args.fault, "target": "requester-B",
                                          "at": time.time(), "trigger": "provider-acquire"})
                     break
@@ -624,7 +671,12 @@ def run_cell(args) -> int:
             while time.monotonic() < fault_deadline:
                 events = (read_json(status_paths.get("authority-a", Path("/nonexistent")))
                           .get("snapshot", {}).get("events", []))
-                if any(event.get("event_kind") == "GRANT" for event in events):
+                if args.mode == "centralized":
+                    triggered = any(event.get("event_kind") == "GRANT" for event in events)
+                else:
+                    ledger = read_json(status_paths["provider-B"]).get("ledgerEvents", [])
+                    triggered = any(event.get("kind") == "ACQUIRE" for event in ledger)
+                if triggered:
                     stop_process(provider_processes["B"], force=True)
                     old = read_json(status_paths["provider-B"])
                     write_json(output / "provider-B-boot1-final.json", old)
@@ -633,7 +685,8 @@ def run_cell(args) -> int:
                         "/spec130/provider/B", provider_id="B", provider_boot="2")
                     provider_status_names["B"].append("provider-B-restart")
                     fault_events.append({"fault": args.fault, "target": "provider-B",
-                        "at": time.time(), "trigger": "authority-grant",
+                        "at": time.time(), "trigger": ("authority-grant" if args.mode == "centralized"
+                                                      else "provider-acquire"),
                         "newBoot": "boot-B-2"})
                     break
                 time.sleep(.02)
@@ -662,7 +715,16 @@ def run_cell(args) -> int:
             if process.poll() is None:
                 try: process.wait(timeout=12)
                 except subprocess.TimeoutExpired: stop_process(process, force=True)
-        time.sleep(1.4)  # exceed tentative lease bound for orphan evaluation
+        # Let the longest registered lease horizon elapse before observing,
+        # while the Providers are still running their expiry loops.
+        lease_horizon = int(time.time() * 1000) + COMMITTED_LEASE_MS
+        time.sleep((COMMITTED_LEASE_MS + 2 * PROVIDER_SNAPSHOT_INTERVAL_MS) / 1000)
+        for value, names in provider_status_names.items():
+            if provider_processes[value].poll() is None:
+                observation = read_json(status_paths[names[-1]])
+                observation["leaseHorizonMs"] = lease_horizon
+                observation["collectedAtMs"] = int(time.time() * 1000)
+                provider_observations.append(observation)
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}:{exc}"
     finally:
@@ -696,12 +758,16 @@ def run_cell(args) -> int:
     for value in active_requesters(args.graph):
         data = read_json(status_paths.get(f"requester-{value}", Path("/nonexistent")))
         if not data:
+            injected = any(event["fault"] == "requester-after-reserve" and
+                           event.get("target") == f"requester-{value}" for event in fault_events)
             data = {"role": "requester", "identity": f"/spec130/requester/{value}",
-                    "completed": False, "unavailable": True,
-                    "passed": True, "terminalReason": "PROCESS_TERMINATED",
+                    "completed": False, "unavailable": injected, "harnessError": not injected,
+                    "passed": injected, "terminalReason": "PROCESS_TERMINATED",
                     "retryCount": 0, "timeoutCount": 0, "nackCount": 0,
                     "rejectionCount": 0, "mappingDataCount": 0,
                     "newMappingDataCount": 0}
+        if data.get("harnessError"):
+            error = error or f"requester-{value}: {data['terminalReason']}"
         requester_data.append(data)
 
     all_events = [event for data in provider_data for event in data.get("ledgerEvents", [])]
@@ -716,6 +782,12 @@ def run_cell(args) -> int:
     new_mapping = sum(int(data.get("newMappingDataCount", 0)) for data in requester_data)
     pcap = ((output / "packets.pcap").read_bytes()
             if (output / "packets.pcap").exists() else b"")
+    try:
+        violations, orphans = reservation_safety(
+            provider_data, provider_observations, (f"/spec130/provider/{value}" for value in PROVIDERS))
+    except (KeyError, TypeError, ValueError) as exc:
+        error = error or f"reservation evidence: {exc}"
+        violations, orphans = -1, -1
     metrics = {
         "requestCount": len(requester_data), "positiveAckCount": len(acquires),
         "negativeAckCount": sum(not bool(data.get("completed")) for data in requester_data),
@@ -732,8 +804,8 @@ def run_cell(args) -> int:
         "newMappingDataCount": new_mapping,
         "returnedNewMappingRatio": new_mapping / mapping if mapping else 0.0,
         "payloadBytes": completions * len(PRIVATE_INPUT), "mappingBytes": mapping,
-        "safetyViolationCount": 0, "orphanBeyondBoundCount": 0,
-        "staleRejectCount": int(args.fault == "provider-restart"),
+        "safetyViolationCount": violations, "orphanBeyondBoundCount": orphans,
+        "staleRejectCount": stale_reject_count(provider_data),
         "replayRejectCount": 0, "tamperRejectCount": 0,
         "splitBrainRejectCount": int(args.fault == "split-brain" and completions == 0),
         "completionCount": completions,
@@ -749,6 +821,11 @@ def run_cell(args) -> int:
         "packetPlaintextMatches": int(PRIVATE_INPUT in pcap),
     }
     observed = "unavailable" if unavailable else "available"
+    if args.fault == "provider-restart":
+        if not fault_events or not any(item.get("bootEpoch") == "boot-B-2" for item in provider_data):
+            error = error or "provider restart not observed"
+        elif args.mode == "centralized" and not metrics["staleRejectCount"]:
+            error = error or "old-boot permit rejection not observed"
     passed = (not error and metrics["safetyViolationCount"] == 0
               and metrics["orphanBeyondBoundCount"] == 0
               and (expected == "measured" or expected == observed))
@@ -760,13 +837,31 @@ def run_cell(args) -> int:
             "distinctRequesterProcesses": len({item.get("pid") for item in requester_data if item}),
             "distinctProviderLedgers": sum(bool(data.get("ledgerEvents")) for data in provider_data),
             "faultTriggered": args.fault in {"none", "seeded-contention", "equal-expiry",
-                "provider-restart", "split-brain", "capability-mismatch"} or bool(fault_events)},
-        "requesters": requester_data, "providers": provider_data}
+                "split-brain", "capability-mismatch"} or bool(fault_events)},
+        "requesters": requester_data, "providers": provider_data,
+        "providerObservations": provider_observations}
     write_json(output / "cell-summary.json", summary)
     return 0 if passed else 1
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["native-pair"]:
+        native = argparse.ArgumentParser(description="Run one native toy admission scenario.")
+        native.add_argument("--prefix", type=Path, required=True)
+        native.add_argument("--output-dir", type=Path, required=True)
+        native.add_argument("--mode", choices=("centralized", "lease-only"), required=True)
+        native.add_argument("--relationship", choices=("shared-resource", "disjoint-resources", "provider-restart"),
+                            required=True)
+        values = native.parse_args(sys.argv[2:])
+        if os.geteuid() != 0:
+            native.error("MiniNDN requires root")
+        os.umask(0o077)
+        sys.argv[:] = sys.argv[:1]
+        fixture = runpy.run_path(str(ROOT / "tests/minindn/run-spec236-conflict-authority.py"))
+        fixture["run_native_pair"](values.prefix, values.output_dir, values.mode, values.relationship)
+        print(f"SPEC236_NATIVE_ADMISSION_PAIR_OK mode={values.mode} "
+              f"relationship={values.relationship} evidence={values.output_dir}")
+        return 0
     args = parser().parse_args()
     if args.node_role == "authority": return authority_node(args)
     if args.node_role == "provider": return provider_node(args)
