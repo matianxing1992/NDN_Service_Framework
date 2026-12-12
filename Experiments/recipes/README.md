@@ -194,7 +194,10 @@ PY
 Generate two configs with `ops.deployment_config.preparation_deployment`. Give them distinct
 `deployment_id` values and keep the same `storage.repo_root`, topology and credentials.
 Place the Repo on `provider1` so that its traffic to and from the Requester crosses the router.
-When choosing an explicit Producer certificate, use the same
+The Requester fixture provisions an EC signing key and an RSA encryption key.
+The default selects an available ECDSA signing certificate for the Producer's
+manifest root, then RSA if no local EC signer is available. When choosing an explicit Producer
+certificate, use the same
 `--signing-certificate` in both phases. Put the reference in the private work root.
 
 ```sh
@@ -293,7 +296,9 @@ Run `--timing` separately from
 the throughput samples to capture source fetch, spooling and durable confirmation events.
 
 The native file benchmark uses signed manifest authentication on MiniNDN and
-Tiger. Digest-only and per-packet certificate benchmark modes are retired.
+Tiger. A failed signature, authorization or manifest check terminates the operation.
+For original packets that cannot use a manifest, the Repo API retains full
+per-packet verification. The file benchmark does not switch to that path.
 Use a signed-manifest reference for the independent read. For the tuned packet profile on Tiger, set
 `operation` to `repo-benchmark` and add the manifest options above to the
 deployment's `repo_benchmark` object. Use the CLI option names without the leading

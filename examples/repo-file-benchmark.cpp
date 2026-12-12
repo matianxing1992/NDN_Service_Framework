@@ -3,6 +3,7 @@
 #include "ndnsf-distributed-repo/repo-commit-pipeline.hpp"
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
+#include "ndn-service-framework/common.hpp"
 #include "ndn-service-framework/controller-certificate.hpp"
 #include "ndn-service-framework/segment-manifest.hpp"
 #include "ndnsf-distributed-repo/RepoClient.hpp"
@@ -311,18 +312,20 @@ run(int argc, char** argv)
   const ndn::Name identity(options.at("--user-identity"));
   const auto producer = keys.getPib().getIdentity(identity);
   keys.setDefaultIdentity(producer);
-  const auto serviceKey = producer.getDefaultKey();
-  const auto serviceCertificate = serviceKey.getDefaultCertificate();
+  const auto serviceCertificate = ndn_service_framework::getRsaEncryptionCertificateOrThrow(
+    keys, producer.getDefaultKey().getDefaultCertificate());
   const auto explicitCertificate = selectedCertificate == options.end() ? ndn::Name{} :
     ndn::Name(selectedCertificate->second);
   require(selectedCertificate == options.end() ||
           ndn::security::Certificate::isValidName(explicitCertificate),
           "benchmark signing certificate name is invalid");
-  const auto dataKey = explicitCertificate.empty() ? serviceKey :
-    producer.getKey(ndn::security::extractKeyNameFromCertName(explicitCertificate));
-  const auto certificate = explicitCertificate.empty() ? serviceCertificate :
-    dataKey.getCertificate(explicitCertificate);
-  const auto keyType = dataKey.getKeyType();
+  const auto certificate = explicitCertificate.empty()
+    ? ndn_service_framework::getEcdsaSigningCertificateOrFallback(keys, serviceCertificate)
+    : producer.getKey(ndn::security::extractKeyNameFromCertName(explicitCertificate))
+        .getCertificate(explicitCertificate);
+  require(certificate.isValid() && keys.getTpm().hasKey(certificate.getKeyName()),
+          "benchmark signing certificate or private key unavailable");
+  const auto keyType = ndn_service_framework::getCertificateKeyType(certificate);
   require(keyType == ndn::KeyType::RSA || keyType == ndn::KeyType::EC,
           "benchmark certificate mode requires an RSA or ECDSA signing identity");
   const ndn::Name controller(options.at("--controller-identity"));
@@ -505,6 +508,12 @@ run(int argc, char** argv)
           ndn::security::signingByCertificate(certificate), manifestScope(identity, group.prefix),
           {manifestGroupSize, repo::REPO_USER_STORAGE_OBJECT_MAX_BYTES,
            static_cast<uint32_t>(groupPackets)}, manifestContent, {}, ndn::time::seconds(60)));
+        const auto& root = manifest->publication().packets().front();
+        const auto signatureType = keyType == ndn::KeyType::EC
+          ? ndn::tlv::SignatureSha256WithEcdsa : ndn::tlv::SignatureSha256WithRsa;
+        require(root.getSignatureType() == signatureType &&
+                root.getSignatureInfo().getKeyLocator().getName() == certificate.getName(),
+                "benchmark manifest root signer mismatch");
         for (const auto& packet : manifest->publication().packets()) {
           appendOriginal(packet);
         }

@@ -26,6 +26,7 @@ def prepare_identities(root, prefix, namespace, group, actors, *,
     ca.mkdir(mode=0o700)
     environments = {}
     certificates = {}
+    signing_certificates = []
 
     def environment(home):
         return dict(PATH=os.environ["PATH"], HOME=str(home),
@@ -49,29 +50,38 @@ def prepare_identities(root, prefix, namespace, group, actors, *,
         home = root / "homes" / actor_id
         home.mkdir(mode=0o700, parents=True)
         env = environment(home)
-        run(["ndnsec", "key-gen", "-t", "r", identity], env)
-        request = root / (actor_id + ".req")
-        request.write_bytes(run(["ndnsec", "sign-req", identity], env))
-        certificate = root / (actor_id + ".cert")
-        certificate.write_bytes(run(["ndnsec", "cert-gen", "--sign-id", namespace,
+        # Issue the Requester's separate signing key first. Keep the RSA credential
+        # as the identity default for NAC-ABE and for consumers of the actor map.
+        for key_type in (("e", "r") if actor["kind"] == "requester" else ("r",)):
+            request = root / (actor_id + ".req")
+            request.write_bytes(run(["ndnsec", "key-gen", "-t", key_type, identity], env))
+            suffix = ".signing.cert" if key_type == "e" else ".cert"
+            certificate = root / (actor_id + suffix)
+            certificate.write_bytes(run(["ndnsec", "cert-gen", "--sign-id", namespace,
                                          "--issuer-id", "spec242", "--not-before", not_before,
                                          "--not-after", not_after, "--request", str(request)],
-                                    ca_env, (request,)))
-        request.unlink()
-        run(["ndnsec", "cert-install", "--key-default", str(certificate)], env, (certificate,))
+                                        ca_env, (request,)))
+            request.unlink()
+            run(["ndnsec", "cert-install", "--identity-default", str(certificate)],
+                env, (certificate,))
+            if key_type == "e":
+                signing_certificates.append(str(certificate))
+            else:
+                certificates[actor_id] = str(certificate)
         actor["credential_home"] = str(home)
         environments[actor_id] = env
-        certificates[actor_id] = str(certificate)
+    # Public-only peers use the first imported key as the identity default.
+    anchors = [*certificates.values(), *signing_certificates]
     for actor in actors:
         home = Path(actor["credential_home"])
         run([str(prefix / "bin/public-trust-installer"), str(home / ".ndn"),
-             "tpm-file:", *certificates.values()], environments[actor["id"]], certificates.values())
+             "tpm-file:", *anchors], environments[actor["id"]], anchors)
         run([str(prefix / "bin/ndnsf-identity-check"), str(home), actor["identity"]],
             environments[actor["id"]])
     from native_probe_validation_links import render_anchored_probe_validation_schema
     trust = root / "trust-schema.conf"
     trust.write_text(render_anchored_probe_validation_schema(
-        namespace, certificates.values(), sync_prefix=group), encoding="utf-8")
+        namespace, anchors, sync_prefix=group), encoding="utf-8")
     return environments, certificates, trust
 
 

@@ -70,6 +70,7 @@ BOOST_FIXTURE_TEST_SUITE(Core, TestCoreFixture)
 
 BOOST_AUTO_TEST_CASE(EcdsaPreferredSigningInfoFallsBackToRsa)
 {
+  ScopedEnvironmentVariable enableSplit("NDNSF_DISABLE_SPLIT_SIGNING", "0");
   ndn::KeyChain keyChain("pib-memory:ndnsf-signing-selection",
                          "tpm-memory:ndnsf-signing-selection");
   const ndn::Name dualIdentity("/test/ndnsf/signing/dual");
@@ -104,6 +105,15 @@ BOOST_AUTO_TEST_CASE(EcdsaPreferredSigningInfoFallsBackToRsa)
   keyChain.sign(signedRsaOnly, makeEcdsaPreferredSigningInfo(keyChain, rsaOnlyIdentity));
   BOOST_CHECK_EQUAL(signedRsaOnly.getSignatureInfo().getKeyLocator().getName(),
                     rsaOnly.getName());
+
+  {
+    ScopedEnvironmentVariable disableSplit("NDNSF_DISABLE_SPLIT_SIGNING", "1");
+    BOOST_CHECK_EQUAL(getEcdsaSigningCertificateOrFallback(keyChain, dualRsa).getName(),
+                      dualRsa.getName());
+  }
+  keyChain.deleteCertificate(dual.getKey(dualEc.getKeyName()), dualEc.getName());
+  BOOST_CHECK_EQUAL(getEcdsaSigningCertificateOrFallback(keyChain, dualRsa).getName(),
+                    dualRsa.getName());
 }
 
 BOOST_AUTO_TEST_CASE(ConfiguredPiggybackLimitOverridesSvsDefault)

@@ -434,6 +434,7 @@ def build(bld):
                 rpath=[bld.bldnode.abspath()], install_path=None)
     bld.program(target='../profile-tests', name='profile-tests',
                 source=[bld.path.find_node('main.cpp'),
+                        bld.path.find_node('unit-tests/core.t.cpp'),
                         bld.path.find_node('unit-tests/security-profile.t.cpp'),
                         bld.path.find_node('unit-tests/svs-loss.t.cpp')],
                 includes=['..', '../ndn-service-framework'],

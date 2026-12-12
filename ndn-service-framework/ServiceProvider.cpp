@@ -346,80 +346,16 @@ namespace ndn_service_framework
         }
 
         ndn::security::Certificate
-        getExistingSigningCertificateOrFallback(ndn::KeyChain& keyChain,
-                                                const ndn::security::Certificate& encryptionCert)
-        {
-            if (const char* value = std::getenv("NDNSF_DISABLE_SPLIT_SIGNING")) {
-                std::string text(value);
-                std::transform(text.begin(), text.end(), text.begin(),
-                               [] (unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                if (!(text.empty() || text == "0" || text == "false" ||
-                      text == "no" || text == "off")) {
-                    return encryptionCert;
-                }
-            }
-            const auto identityName = encryptionCert.getIdentity();
-            try {
-                auto identity = keyChain.getPib().getIdentity(identityName);
-                for (const auto& key : identity.getKeys()) {
-                    if (key.getKeyType() == ndn::KeyType::EC) {
-                        try {
-                            return key.getDefaultCertificate();
-                        }
-                        catch (const std::exception&) {
-                            continue;
-                        }
-                    }
-                }
-            }
-            catch (const std::exception&) {
-                return encryptionCert;
-            }
-            return encryptionCert;
-        }
-
-        ndn::security::Certificate
-        getExistingSigningCertificateOrFallback(const ndn::security::Certificate& encryptionCert)
+        getExistingSigningCertificateOrFallback(const ndn::security::Certificate& identityCert)
         {
             ndn::KeyChain keyChain;
-            return getExistingSigningCertificateOrFallback(keyChain, encryptionCert);
-        }
-
-        ndn::KeyType
-        getCertificateKeyType(const ndn::security::Certificate& cert)
-        {
-            ndn::security::transform::PublicKey publicKey;
-            publicKey.loadPkcs8(cert.getPublicKey());
-            return publicKey.getKeyType();
+            return getEcdsaSigningCertificateOrFallback(keyChain, identityCert);
         }
 
         bool
         isRsaCertificate(const ndn::security::Certificate& cert)
         {
             return getCertificateKeyType(cert) == ndn::KeyType::RSA;
-        }
-
-        ndn::security::Certificate
-        getExistingEncryptionCertificateOrThrow(const ndn::security::Certificate& identityHintCert)
-        {
-            if (isRsaCertificate(identityHintCert)) {
-                return identityHintCert;
-            }
-
-            ndn::KeyChain keyChain;
-            const auto identityName = identityHintCert.getIdentity();
-            try {
-                auto identity = keyChain.getPib().getIdentity(identityName);
-                for (const auto& key : identity.getKeys()) {
-                    if (key.getKeyType() == ndn::KeyType::RSA) {
-                        return key.getDefaultCertificate();
-                    }
-                }
-            }
-            catch (const std::exception&) {
-            }
-
-            throw std::invalid_argument("ServiceProvider requires an RSA encryption certificate for NAC-ABE");
         }
 
         void
@@ -4167,7 +4103,7 @@ namespace ndn_service_framework
                                      std::string trustSchemaPath)
         : ServiceProvider(face,
                           std::move(group_prefix),
-                          getExistingEncryptionCertificateOrThrow(identityCert),
+                          getRsaEncryptionCertificateOrThrow(identityCert),
                           getExistingSigningCertificateOrFallback(identityCert),
                           std::move(attrAuthorityCertificate),
                           std::move(trustSchemaPath))
@@ -4461,7 +4397,7 @@ namespace ndn_service_framework
         : ServiceProvider(LocalMockTag{},
                           face,
                           std::move(group_prefix),
-                          getExistingEncryptionCertificateOrThrow(identityCert),
+                          getRsaEncryptionCertificateOrThrow(identityCert),
                           getExistingSigningCertificateOrFallback(identityCert),
                           std::move(attrAuthorityCertificate),
                           std::move(trustSchemaPath))
