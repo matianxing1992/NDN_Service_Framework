@@ -124,7 +124,22 @@ BOOST_AUTO_TEST_CASE(ManifestInsertBindsBinaryScopeAndCanonicalPacketOrder)
     auto wrongOrder = request;
     auto& names = wrongOrder.reference.packetSetMetadata->packetNames;
     std::iter_swap(names.end() - 2, names.end() - 1);
-    BOOST_CHECK_THROW(encodeUserStorageInsertRequest(wrongOrder), std::invalid_argument);
+    if (count == 129) {
+      // Two index pages prove this is a generated layout. Three permit
+      // preserved source names in the order authenticated by the root.
+      BOOST_CHECK_EXCEPTION(encodeUserStorageInsertRequest(wrongOrder), std::invalid_argument,
+        [](const auto& e) {
+          return std::string(e.what()) == "repo-segment-manifest-insert-source-name-invalid";
+        });
+      auto preserved = wrongOrder;
+      auto& index = preserved.reference.packetSetMetadata->packetNames;
+      index.insert(index.begin() + 3, reference.objectName + "/PAGE/2");
+      const auto decoded = decodeUserStorageInsertRequest(encodeUserStorageInsertRequest(preserved));
+      BOOST_REQUIRE(decoded.reference.packetSetMetadata);
+      BOOST_CHECK(decoded.reference.packetSetMetadata->packetNames == index);
+    }
+    // The signed-root boundary for an inline v3 index is exercised by
+    // InlineIndexOrderComesFromAuthenticatedRoot. Compact always has generated names.
     auto compact = request;
     compact.schemaVersion = 4;
     auto& compactMetadata = *compact.reference.packetSetMetadata;

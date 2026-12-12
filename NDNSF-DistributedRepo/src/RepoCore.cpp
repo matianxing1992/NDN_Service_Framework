@@ -194,6 +194,44 @@ packetBaseName(const std::string& alternatePacket)
   return alternatePacket.substr(0, slash);
 }
 
+// A proof indexes every numeric segment. The number alone is not the name:
+// e.g. two encodings of zero may occur under the same parent.
+template<typename Positions, typename Matches>
+std::optional<size_t>
+findPacketPosition(const ndn::Name& name, const Positions* positions,
+                   bool hasProof, size_t count, const Matches& matches)
+{
+  std::optional<uint64_t> segment;
+  if (hasProof && !name.empty() && name[-1].isSegment()) {
+    try {
+      segment = name[-1].toSegment();
+    }
+    catch (const ndn::tlv::Error&) {
+      // Keep exact matching for non-numeric encodings.
+    }
+  }
+  if (!segment) {
+    for (size_t i = 0; i < count; ++i) {
+      if (matches(i)) return i;
+    }
+    return std::nullopt;
+  }
+  if (!positions || positions->empty()) return std::nullopt;
+
+  const auto first = positions->front().segment;
+  if (*segment >= first && *segment - first < positions->size()) {
+    const auto& dense = (*positions)[static_cast<size_t>(*segment - first)];
+    if (dense.segment == *segment && matches(dense.packetIndex))
+      return dense.packetIndex;
+  }
+  auto it = std::lower_bound(positions->begin(), positions->end(), *segment,
+    [](const auto& item, uint64_t wanted) { return item.segment < wanted; });
+  for (; it != positions->end() && it->segment == *segment; ++it) {
+    if (matches(it->packetIndex)) return it->packetIndex;
+  }
+  return std::nullopt;
+}
+
 size_t
 packetBaseKeyCharge(const std::string& base)
 {
@@ -376,55 +414,17 @@ RepoCore::findIndexedOriginalPacket(const ndn::Name& name, const std::string& ca
       continue;
     if (!m_store->hasCommittedPayload(*manifest)) continue;
     const auto proof = getPacketIndexProof(*manifest, manifest);
-    auto index = manifest->packetNames.size();
-    const auto matches = [&](size_t candidate) {
-      return candidate < manifest->packetNames.size() &&
-        (manifest->packetNames[candidate] == canonical ||
-         manifest->packetNames[candidate] == alternate);
-    };
-    bool numeric = false;
-    if (proof && !name.empty() && name[-1].isSegment()) {
-      try {
-        const auto segment = name[-1].toSegment();
-        numeric = true;
-        const auto table = proof->segments.find(base);
-        if (table != proof->segments.end() && !table->second.empty()) {
-          const auto& positions = table->second;
-          const auto first = positions.front().segment;
-          // Dense segments use one ordinal access. No allocation depends on the
-          // numeric value; sparse/high values use the same bounded sorted table.
-          if (segment >= first && segment - first < positions.size()) {
-            const auto& position = positions[static_cast<size_t>(segment - first)];
-            if (position.segment == segment && matches(position.packetIndex))
-              index = position.packetIndex;
-          }
-          if (index == manifest->packetNames.size()) {
-            auto position = std::lower_bound(positions.begin(), positions.end(), segment,
-              [](const auto& item, uint64_t wanted) { return item.segment < wanted; });
-            for (; position != positions.end() && position->segment == segment; ++position) {
-              if (matches(position->packetIndex)) {
-                index = position->packetIndex;
-                break;
-              }
-            }
-          }
-        }
-      }
-      catch (const ndn::tlv::Error&) {
-        // Unusual typed components retain exact-name lookup without numeric conversion.
-      }
+    const std::vector<PacketIndexProof::SegmentPosition>* positions = nullptr;
+    if (proof) {
+      const auto table = proof->segments.find(base);
+      if (table != proof->segments.end()) positions = &table->second;
     }
-    if (!numeric) {
-      auto found = std::find(manifest->packetNames.begin(), manifest->packetNames.end(), canonical);
-      if (found == manifest->packetNames.end() && alternate != canonical)
-        found = std::find(manifest->packetNames.begin(), manifest->packetNames.end(), alternate);
-      if (found != manifest->packetNames.end())
-        index = static_cast<size_t>(found - manifest->packetNames.begin());
-    }
-    if (index != manifest->packetNames.size()) {
-      if (!acceptObject || acceptObject(*manifest))
-        return std::make_pair(std::move(manifest), index);
-    }
+    const auto index = findPacketPosition(name, positions, proof != nullptr,
+      manifest->packetNames.size(), [&](size_t i) {
+        return manifest->packetNames[i] == canonical || manifest->packetNames[i] == alternate;
+      });
+    if (index && (!acceptObject || acceptObject(*manifest)))
+      return std::make_pair(std::move(manifest), *index);
   }
   return std::nullopt;
 }
@@ -1431,6 +1431,7 @@ RepoCore::tryGetDataPacketBatch(const std::vector<ndn::Interest>& interests,
     return std::nullopt;
 
   std::vector<ndn::Name> names;
+  names.reserve(interests.size());
   for (const auto& interest : interests) {
     requireActive();
     if (interest.getCanBePrefix() || interest.wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
@@ -1441,13 +1442,102 @@ RepoCore::tryGetDataPacketBatch(const std::vector<ndn::Interest>& interests,
     names.push_back(std::move(name));
   }
 
-  std::shared_ptr<const RepoObjectManifest> manifest;
-  std::shared_ptr<const PacketIndexProof> packetProof;
+  requireActive();
+  bool rejected = false;
+  const auto admitHolder = [&](const RepoObjectManifest& candidate) {
+    const bool accepted = acceptObject(candidate);
+    rejected = rejected || !accepted;
+    return accepted;
+  };
+  const auto canonical = names.front().toUri(ndn::name::UriFormat::CANONICAL);
+  const auto alternate = names.front().toUri(ndn::name::UriFormat::ALTERNATE);
+  auto record = findIndexedOriginalPacket(names.front(), canonical, alternate, admitHolder);
+  if (!record) {
+    // Restart's base index initially knows root prefixes only. Reuse the
+    // authoritative candidate filter for heterogeneous packet-set prefixes.
+    for (const auto& candidate : detail::findPacketManifests(
+           *m_store, canonical, alternate, false)) {
+      requireActive();
+      if (candidate.objectType != "original-packet-set") continue;
+      std::shared_ptr<const RepoObjectManifest> current;
+      try {
+        current = detail::readManifestSnapshot(*m_store, candidate.objectName);
+      }
+      catch (const std::out_of_range&) {
+        continue;
+      }
+      if (!current->hasSameMetadata(candidate))
+        throw std::runtime_error("repo-original-packet-batch-metadata-changed");
+      if (!m_store->hasCommittedPayload(*current)) continue;
+      (void)getPacketIndexProof(*current, current);
+      auto position = std::find(current->packetNames.begin(), current->packetNames.end(),
+                                canonical);
+      if (position == current->packetNames.end() && alternate != canonical)
+        position = std::find(current->packetNames.begin(), current->packetNames.end(), alternate);
+      if (position != current->packetNames.end() && admitHolder(*current)) {
+        record = std::make_pair(current,
+          static_cast<std::size_t>(position - current->packetNames.begin()));
+        break;
+      }
+    }
+  }
+  if (!record) {
+    if (rejected)
+      throw std::runtime_error("repo-original-packet-batch-admission-rejected");
+    return std::nullopt;
+  }
+  const auto& manifest = record->first;
+  const auto packetProof = getPacketIndexProof(*manifest, manifest);
   std::optional<ndn::Name> indexedPrefix;
   std::string canonicalBase;
   std::string alternateBase;
   const std::vector<PacketIndexProof::SegmentPosition>* indexedPositions = nullptr;
   std::vector<std::size_t> indices;
+  indices.reserve(names.size());
+  indices.push_back(record->second);
+  for (size_t i = 1; i < names.size(); ++i) {
+    requireActive();
+    const auto& name = names[i];
+    // Reuse the table for consecutive Interests under the same typed prefix.
+    // Exact name checks still distinguish URI aliases and segment encodings.
+    if (!indexedPrefix || indexedPrefix->size() + 1 != name.size() ||
+        !indexedPrefix->isPrefixOf(name)) {
+      indexedPrefix = name.getPrefix(-1);
+      canonicalBase = indexedPrefix->empty() ? std::string{} :
+        indexedPrefix->toUri(ndn::name::UriFormat::CANONICAL);
+      alternateBase = indexedPrefix->empty() ? std::string{} :
+        indexedPrefix->toUri(ndn::name::UriFormat::ALTERNATE);
+      indexedPositions = nullptr;
+      if (packetProof) {
+        const auto table = packetProof->segments.find(canonicalBase);
+        if (table != packetProof->segments.end())
+          indexedPositions = &table->second;
+      }
+    }
+    const auto canonicalSuffix = name[-1].toUri(ndn::name::UriFormat::CANONICAL);
+    std::optional<std::string> alternateSuffix;
+    const auto matchesName = [&](std::size_t candidate) {
+      const std::string_view stored(manifest->packetNames[candidate]);
+      const auto slash = stored.find_last_of('/');
+      if (slash == std::string_view::npos)
+        return false;
+      const auto base = stored.substr(0, slash);
+      const auto suffix = stored.substr(slash + 1);
+      if (base == canonicalBase && suffix == canonicalSuffix)
+        return true;
+      if (base != alternateBase)
+        return false;
+      if (!alternateSuffix)
+        alternateSuffix = name[-1].toUri(ndn::name::UriFormat::ALTERNATE);
+      return suffix == *alternateSuffix;
+    };
+    const auto index = findPacketPosition(name, indexedPositions, packetProof != nullptr,
+                                          manifest->packetNames.size(), matchesName);
+    // A batch spanning objects falls back to independently admitted exact reads.
+    if (!index) return std::nullopt;
+    indices.push_back(*index);
+  }
+
   const auto requireSameManifest = [&] {
     requireActive();
     const auto current = detail::readManifestSnapshot(*m_store, manifest->objectName);
@@ -1457,152 +1547,6 @@ RepoCore::tryGetDataPacketBatch(const std::vector<ndn::Interest>& interests,
       throw std::runtime_error("repo-original-packet-batch-payload-missing");
     return current;
   };
-  for (const auto& name : names) {
-    requireActive();
-    if (manifest) {
-      // Reuse the table for consecutive Interests under the same typed prefix.
-      // Exact name checks still distinguish URI aliases and segment encodings.
-      auto prefix = name.getPrefix(-1);
-      if (!indexedPrefix || prefix != *indexedPrefix) {
-        indexedPrefix = std::move(prefix);
-        canonicalBase = indexedPrefix->empty() ? std::string{} :
-          indexedPrefix->toUri(ndn::name::UriFormat::CANONICAL);
-        alternateBase = indexedPrefix->empty() ? std::string{} :
-          indexedPrefix->toUri(ndn::name::UriFormat::ALTERNATE);
-        indexedPositions = nullptr;
-        if (packetProof) {
-          const auto table = packetProof->segments.find(canonicalBase);
-          if (table != packetProof->segments.end())
-            indexedPositions = &table->second;
-        }
-      }
-      const auto canonicalSuffix = name[-1].toUri(ndn::name::UriFormat::CANONICAL);
-      std::optional<std::string> alternateSuffix;
-      const auto matchesName = [&](std::size_t candidate) {
-        if (candidate >= manifest->packetNames.size())
-          return false;
-        const std::string_view stored(manifest->packetNames[candidate]);
-        const auto slash = stored.find_last_of('/');
-        if (slash == std::string_view::npos)
-          return false;
-        const auto base = stored.substr(0, slash);
-        const auto suffix = stored.substr(slash + 1);
-        if (base == canonicalBase && suffix == canonicalSuffix)
-          return true;
-        if (base != alternateBase)
-          return false;
-        if (!alternateSuffix)
-          alternateSuffix = name[-1].toUri(ndn::name::UriFormat::ALTERNATE);
-        return suffix == *alternateSuffix;
-      };
-      std::optional<std::size_t> index;
-      bool indexedSegment = false;
-      if (packetProof) {
-        try {
-          const auto segment = name[-1].toSegment();
-          indexedSegment = true;
-          if (indexedPositions && !indexedPositions->empty()) {
-            const auto& positions = *indexedPositions;
-            const auto first = positions.front().segment;
-            // Dense segments use one ordinal access; sparse or high values use
-            // the bounded sorted table, exactly as the exact-read lookup does.
-            if (segment >= first && segment - first < positions.size()) {
-              const auto& position = positions[static_cast<std::size_t>(segment - first)];
-              if (position.segment == segment && matchesName(position.packetIndex))
-                index = position.packetIndex;
-            }
-            if (!index) {
-              auto position = std::lower_bound(positions.begin(), positions.end(), segment,
-                [](const auto& item, uint64_t wanted) { return item.segment < wanted; });
-              for (; position != positions.end() && position->segment == segment; ++position) {
-                if (matchesName(position->packetIndex)) {
-                  index = position->packetIndex;
-                  break;
-                }
-              }
-            }
-          }
-        }
-        catch (const ndn::tlv::Error&) {
-          // Non-numeric segments fall back to the exact name comparison below.
-        }
-      }
-      // A numeric name is fully covered by the proof. Only an absent proof or
-      // a non-numeric Segment component needs the linear exact-name fallback.
-      if (!index && !indexedSegment) {
-        for (std::size_t candidate = 0; candidate < manifest->packetNames.size(); ++candidate) {
-          if (matchesName(candidate)) {
-            index = candidate;
-            break;
-          }
-        }
-      }
-      // A name outside the already admitted object means this batch spans
-      // objects. That is not an admission or integrity failure: the batch is
-      // simply not applicable and the caller falls back to exact reads, which
-      // repeat the full per-packet validation.
-      if (!index)
-        return std::nullopt;
-      indices.push_back(*index);
-      continue;
-    }
-    bool rejected = false;
-    const auto sameHolder = [&](const RepoObjectManifest& candidate) {
-      if (!manifest) {
-        // Preserve lookup across rejected holders; an admitted holder supplies
-        // the batch's pre-read admission without caching that decision.
-        const bool accepted = acceptObject(candidate);
-        rejected = rejected || !accepted;
-        return accepted;
-      }
-      if (candidate.objectName != manifest->objectName) return false;
-      if (&candidate != manifest.get() && !candidate.hasSameMetadata(*manifest))
-        throw std::runtime_error("repo-original-packet-batch-metadata-changed");
-      return true;
-    };
-    const auto canonical = name.toUri(ndn::name::UriFormat::CANONICAL);
-    const auto alternate = name.toUri(ndn::name::UriFormat::ALTERNATE);
-    auto record = findIndexedOriginalPacket(name, canonical, alternate, sameHolder);
-    if (!record && !manifest) {
-      // Restart's base index initially knows root prefixes only. Reuse the
-      // authoritative candidate filter for heterogeneous packet-set prefixes.
-      for (const auto& candidate : detail::findPacketManifests(
-             *m_store, canonical, alternate, false)) {
-        requireActive();
-        if (candidate.objectType != "original-packet-set") continue;
-        std::shared_ptr<const RepoObjectManifest> current;
-        try {
-          current = detail::readManifestSnapshot(*m_store, candidate.objectName);
-        }
-        catch (const std::out_of_range&) {
-          continue;
-        }
-        if (!current->hasSameMetadata(candidate))
-          throw std::runtime_error("repo-original-packet-batch-metadata-changed");
-        if (!m_store->hasCommittedPayload(*current)) continue;
-        (void)getPacketIndexProof(*current, current);
-        auto position = std::find(current->packetNames.begin(), current->packetNames.end(),
-                                  canonical);
-        if (position == current->packetNames.end() && alternate != canonical)
-          position = std::find(current->packetNames.begin(), current->packetNames.end(), alternate);
-        if (position != current->packetNames.end() && sameHolder(*current)) {
-          record = std::make_pair(current,
-            static_cast<std::size_t>(position - current->packetNames.begin()));
-          break;
-        }
-      }
-    }
-    if (!record) {
-      if (!manifest && rejected)
-        throw std::runtime_error("repo-original-packet-batch-admission-rejected");
-      if (manifest) (void)requireSameManifest();
-      return std::nullopt;
-    }
-    manifest = record->first;
-    packetProof = getPacketIndexProof(*manifest, manifest);
-    indices.push_back(record->second);
-  }
-
   // From this point failures are authoritative. A caller must discard the
   // entire prepared batch rather than downgrade to individually admitted reads.
   (void)requireSameManifest();

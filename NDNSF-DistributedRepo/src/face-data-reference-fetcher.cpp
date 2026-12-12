@@ -1530,16 +1530,16 @@ FaceDataReferenceFetcher::fetchManifest(const RepoDataReference& reference,
   }
   if (names) {
     for (uint32_t i = 0; i < proof->sourceCount(); ++i) {
-      // A preserved manifest names the Producer's packet, so the index must match the
-      // name the root recorded; a generated manifest uses the synthesised segment name.
-      const auto expected = proof->preservesOriginalPackets()
-        ? proof->sourceFullName(i) : scope.sourceName(i);
-      const auto candidate = ndn::Name((*names)[1 + proof->pageCount() + i]);
-      const auto matched = proof->preservesOriginalPackets()
-        ? candidate == expected.getPrefix(-1) || candidate == expected
-        : matchesIndexedName((*names)[1 + proof->pageCount() + i], expected);
-      if (!matched)
+      const auto& text = (*names)[1 + proof->pageCount() + i];
+      if (proof->preservesOriginalPackets()) {
+        const auto expected = proof->sourceFullName(i);
+        const ndn::Name candidate(text);
+        if (candidate != expected && candidate != expected.getPrefix(-1))
+          throw std::invalid_argument("repo-manifest-source-name-mismatch");
+      }
+      else if (!matchesIndexedName(text, scope.sourceName(i))) {
         throw std::invalid_argument("repo-manifest-source-name-mismatch");
+      }
     }
   }
   // A verified index determines unique source names. Only the active Interest

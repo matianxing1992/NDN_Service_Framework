@@ -27,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <ctime>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -861,6 +862,22 @@ BOOST_AUTO_TEST_CASE(PacketBatchUnsupportedShapesRetainExactReadCompatibility)
   BOOST_CHECK_EQUAL(store->rangeReads, 0U);
   BOOST_CHECK(repo.getDataPacket(interests[0], accept) == first.packets[1].second);
   BOOST_CHECK(repo.getDataPacket(interests[1], accept) == second.packets[1].second);
+
+  // The typed segment value 1 with a different width is not the admitted Name.
+  const std::vector<uint8_t> wideOne{0, 1};
+  auto otherEncoding = first.packets[1].first.getPrefix(-1);
+  otherEncoding.append(ndn::name::Component(ndn::tlv::SegmentNameComponent,
+                                            ndn::span<const uint8_t>(wideOne)));
+  const ndn::Interest absent(otherEncoding);
+  store->rangeReads = 0;
+  BOOST_CHECK(!repo.tryGetDataPacketBatch({interests[0], absent}, accept, [] {}));
+  BOOST_CHECK(!repo.tryGetDataPacketBatch({absent, interests[0]}, accept, [] {}));
+  BOOST_CHECK_EXCEPTION(repo.getDataPacket(absent, accept), std::runtime_error,
+    [](const auto& error) {
+      return std::string_view(error.what()).find("not an exact NDN Data packet") !=
+             std::string_view::npos;
+    });
+  BOOST_CHECK_EQUAL(store->rangeReads, 0U);
   interests[0].setCanBePrefix(true);
   BOOST_CHECK(!repo.tryGetDataPacketBatch(interests, accept, [] {}));
   BOOST_CHECK(repo.getDataPacket(interests[0], accept) == first.packets[1].second);

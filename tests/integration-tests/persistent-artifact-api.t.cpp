@@ -4149,6 +4149,86 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
     std::move(multiPart)};
 }
 
+BOOST_AUTO_TEST_CASE(InlineIndexOrderComesFromAuthenticatedRoot)
+{
+  BootstrapProfile profile;
+  profile.providerCount = 2;
+  NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == EnvironmentStatus::Ready);
+  const auto owner = environment.provider(0).getName();
+  const auto certificate = environment.keyChain().getPib().getIdentity(owner)
+    .getDefaultKey().getDefaultCertificate();
+  const auto signer = ndn::security::signingByCertificate(certificate);
+  auto& face = environment.providerFace(1);
+  const repo::detail::FaceDataReferenceFetcher fetch(face, 1s, 10s);
+  const SegmentManifestLimits limits{2, 65536, 2};
+  for (const bool preserve : {false, true}) {
+    SegmentManifestScope scope{owner, ndn::Name(owner).append("NDNSF").append("REPO_TEST")
+      .append(preserve ? "saved" : "generated").appendVersion(1)};
+    scope.bindingDigest[0] = 0x41;
+    const auto publication = [&] {
+      const ndn::Buffer app{1};
+      if (preserve) {
+        std::vector<ndn::Data> sources;
+        for (uint8_t i : {1, 0}) {
+          auto& packet = sources.emplace_back(scope.sourceName(i));
+          packet.setContent(ndn::Buffer{i});
+          environment.keyChain().sign(packet, signer);
+        }
+        return ManifestPublication::preserve(environment.keyChain(), signer, scope, limits,
+                                             sources, app, ndn::time::milliseconds(10000));
+      }
+      std::vector<ndn::ConstBufferPtr> contents;
+      for (uint8_t i : {0, 1})
+        contents.push_back(std::make_shared<const ndn::Buffer>(ndn::Buffer{i}));
+      return ManifestPublication::prepare(environment.keyChain(), signer, scope, limits,
+                                          contents, app, ndn::time::milliseconds(10000));
+    }();
+    auto request = repo::makeManifestInsertRequest(publication, owner, "inline-order", 1,
+      {1, owner.toUri(), "grant", 1});
+    auto& names = request.reference.packetSetMetadata->packetNames;
+    BOOST_REQUIRE_EQUAL(names.size(), 3U);
+    if (!preserve) std::swap(names[1], names[2]);
+    const auto decoded = repo::decodeUserStorageInsertRequest(
+      repo::encodeUserStorageInsertRequest(request));
+    size_t sourcesRequested = 0;
+    ndn::signal::ScopedConnection reply = face.onSendInterest.connect(
+      [&](const ndn::Interest& interest) {
+        for (const auto& packet : publication.packets()) {
+          if (interest.matchesData(packet)) {
+            if (packet.getName() != scope.rootName()) ++sourcesRequested;
+            face.receive(packet);
+            return;
+          }
+        }
+      });
+    const auto receive = [&] {
+      return runWithFacePump(environment, [&] {
+        return fetch.fetchManifest(decoded.reference, scope, std::chrono::steady_clock::now() + 10s,
+          [&](const auto& wire, const auto& expected, auto deadline) {
+            return environment.provider(1).validateManifestRootUntil(wire, expected, deadline);
+          });
+      });
+    };
+    if (!preserve) {
+      BOOST_CHECK_EXCEPTION(receive(), std::invalid_argument, [](const auto& error) {
+        return std::string_view(error.what()) == "repo-manifest-source-name-mismatch";
+      });
+      BOOST_CHECK_EQUAL(sourcesRequested, 0U);
+      continue;
+    }
+    const auto admitted = receive();
+    BOOST_REQUIRE(admitted.proof->preservesOriginalPackets());
+    BOOST_REQUIRE_EQUAL(admitted.packets->packetCount(), 3U);
+    for (size_t i = 0; i < 3; ++i) {
+      const auto& wire = publication.packets()[i].wireEncode();
+      BOOST_CHECK(admitted.packets->readPacket(i) ==
+                  std::vector<uint8_t>(wire.begin(), wire.end()));
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(OwnerClientCommitsAndReadsOriginalPacketsThroughAuthenticatedRepoServices)
 {
   TempRoot temporary;

@@ -445,14 +445,22 @@ validateSegmentManifestInsert(const RepoDataReference& reference, bool compact =
     checkName(metadata.packetNames[1 + i], names.pageName(i),
               "repo-segment-manifest-insert-page-name-invalid");
   }
-  const auto sourcePrefix = names.sourceName(0).getPrefix(-1).toUri(canonical) + '/';
+  // An indexed layout can preserve arbitrary Producer names. If the page count
+  // fits both layouts, only the authenticated root can determine their order.
+  const bool generated = compact || pages != SegmentManifestVerifier::pageCountFor(count, true);
+  const auto sourcePrefix = generated
+    ? names.sourceName(0).getPrefix(-1).toUri(canonical) + '/' : std::string{};
   for (uint32_t i = 0; i < count; ++i) {
-    const auto encoded = sourcePrefix + ndn::name::Component::fromSegment(i).toUri(canonical);
     const auto& text = metadata.packetNames[1 + pages + i];
-    if (compact && text != encoded && ndn::Name(text) != names.sourceName(i)) {
-      throw std::invalid_argument("repo-segment-manifest-insert-source-name-invalid");
+    if (generated) {
+      const auto encoded = sourcePrefix + ndn::name::Component::fromSegment(i).toUri(canonical);
+      if (text != encoded && ndn::Name(text) != names.sourceName(i))
+        throw std::invalid_argument("repo-segment-manifest-insert-source-name-invalid");
+      chargeName(std::max(text.size(), encoded.size()));
     }
-    chargeName(text.size());
+    else {
+      chargeName(text.size());
+    }
   }
   return count;
 }
