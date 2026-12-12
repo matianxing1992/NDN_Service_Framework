@@ -106,6 +106,11 @@ function runDsh({ workspace, task, model, timeoutMs }) {
       try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already gone */ }
       setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ } }, 3000);
     }, timeoutMs);
+    // The "-" argument tells the headless runner to read the task through EOF.
+    // A failed spawn or early exit can close the pipe before write completes.
+    let inputFailed = false;
+    child.stdin.on('error', () => { inputFailed = true; });
+    child.stdin.end(task);
     child.stdout.on('data', (chunk) => { out += chunk.toString(); if (out.length > 4 * STDOUT_TAIL) out = out.slice(-2 * STDOUT_TAIL); });
     child.stderr.on('data', (chunk) => { err += chunk.toString(); if (err.length > 8 * STDERR_TAIL) err = err.slice(-4 * STDERR_TAIL); });
     child.on('error', (error) => {
@@ -119,10 +124,12 @@ function runDsh({ workspace, task, model, timeoutMs }) {
       // DSH reports a missing provider credential on stderr and still exits 0;
       // surface that as a failed run instead of an empty success.
       const missingCredential = /MISSING_CREDENTIAL|no credential for provider route/.test(err);
+      const reason = missingCredential ? 'PROVIDER_CREDENTIAL_MISSING'
+        : inputFailed ? 'TASK_DELIVERY_FAILED'
+        : code === 0 && !out.trim() ? 'EMPTY_WORKER_RESPONSE' : undefined;
       resolve({
-        status: missingCredential ? 'failed'
-          : killed ? 'timeout' : code === 0 ? 'completed' : 'failed',
-        ...(missingCredential ? { reason: 'PROVIDER_CREDENTIAL_MISSING' } : {}),
+        status: killed ? 'timeout' : code === 0 && !reason ? 'completed' : 'failed',
+        reason,
         exitCode: code,
         signal,
         durationSeconds: Math.round((Date.now() - started) / 100) / 10,
@@ -182,14 +189,6 @@ async function callTool(name, args = {}) {
   if (!ALLOWED_MODELS.has(model)) throw new Error('MODEL_NOT_ALLOWED:' + model);
   if (!(timeoutMs >= 60000 && timeoutMs <= MAX_TIMEOUT_MS)) throw new Error('TIMEOUT_OUT_OF_RANGE');
 
-  // Fail fast with the remedy instead of spawning a run that cannot answer.
-  if (!process.env.OPEN_DESIGN_API_KEY) {
-    return {
-      status: 'failed',
-      reason: 'OPEN_DESIGN_API_KEY_MISSING',
-      remedy: 'Export OPEN_DESIGN_API_KEY for headless runs, or store an open-design credential DSH can resolve. The web profile does not share env credentials with the headless profile.',
-    };
-  }
   if (!acquireLock()) return { status: 'busy', reason: 'ANOTHER_DELEGATE_RUNNING' };
   try {
     return await runDsh({ workspace, task, model, timeoutMs });

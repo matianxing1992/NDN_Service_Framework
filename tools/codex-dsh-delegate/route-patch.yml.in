@@ -24,3 +24,6 @@
   config:
     provider: open-design
     model: __MODEL__
+- id: credentials
+  name: "@deepseek-ai/dsh-credentials-local"
+  disabled: false
