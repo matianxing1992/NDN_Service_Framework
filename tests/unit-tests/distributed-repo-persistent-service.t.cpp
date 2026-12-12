@@ -646,32 +646,34 @@ BOOST_AUTO_TEST_CASE(PersistentOperationWorkerTimeoutsAreParsedAndBounded)
     static_cast<int>(argv.size()), argv.data());
   BOOST_CHECK_EQUAL(parsed.ackCollectionTimeMs, 400);
   BOOST_CHECK_EQUAL(parsed.requestTimeoutMs, 7000);
-  BOOST_CHECK_EQUAL(parsed.manifestFetchWindow, 0U);
-  BOOST_CHECK(!parsed.reserveManifestHandler);
-  BOOST_CHECK(!parsed.dedicatedManifestFetchFace);
-  BOOST_CHECK(!parsed.memoryManifestSpool);
+  BOOST_CHECK_EQUAL(PersistentRepoServerConfig{}.requestTimeoutMs, 15000);
+  BOOST_CHECK_EQUAL(parsed.manifestFetchWindow, 28U);
+  BOOST_CHECK_EQUAL(parsed.manifestSourceWindow, 40U);
+  BOOST_CHECK(parsed.reserveManifestHandler);
+  BOOST_CHECK(parsed.dedicatedManifestFetchFace);
+  BOOST_CHECK(parsed.memoryManifestSpool);
   auto spoolArguments = arguments;
-  spoolArguments.insert(spoolArguments.end(), {"--manifest-spool", "bounded-memory"});
+  spoolArguments.insert(spoolArguments.end(), {"--manifest-spool", "file"});
   auto spoolArgv = mutableArgv(spoolArguments);
-  BOOST_CHECK(PersistentRepoServerConfig::fromArguments(
+  BOOST_CHECK(!PersistentRepoServerConfig::fromArguments(
     static_cast<int>(spoolArgv.size()), spoolArgv.data()).memoryManifestSpool);
   spoolArguments.back() = "invalid";
   spoolArgv = mutableArgv(spoolArguments);
   BOOST_CHECK_THROW(PersistentRepoServerConfig::fromArguments(
     static_cast<int>(spoolArgv.size()), spoolArgv.data()), std::invalid_argument);
   auto fetchFaceArguments = arguments;
-  fetchFaceArguments.insert(fetchFaceArguments.end(), {"--manifest-fetch-face", "dedicated"});
+  fetchFaceArguments.insert(fetchFaceArguments.end(), {"--manifest-fetch-face", "shared"});
   auto fetchFaceArgv = mutableArgv(fetchFaceArguments);
-  BOOST_CHECK(PersistentRepoServerConfig::fromArguments(
+  BOOST_CHECK(!PersistentRepoServerConfig::fromArguments(
     static_cast<int>(fetchFaceArgv.size()), fetchFaceArgv.data()).dedicatedManifestFetchFace);
   fetchFaceArguments.back() = "invalid";
   fetchFaceArgv = mutableArgv(fetchFaceArguments);
   BOOST_CHECK_THROW(PersistentRepoServerConfig::fromArguments(
     static_cast<int>(fetchFaceArgv.size()), fetchFaceArgv.data()), std::invalid_argument);
   auto executorArguments = arguments;
-  executorArguments.insert(executorArguments.end(), {"--manifest-handler", "reserved"});
+  executorArguments.insert(executorArguments.end(), {"--manifest-handler", "shared"});
   auto executorArgv = mutableArgv(executorArguments);
-  BOOST_CHECK(PersistentRepoServerConfig::fromArguments(
+  BOOST_CHECK(!PersistentRepoServerConfig::fromArguments(
     static_cast<int>(executorArgv.size()), executorArgv.data()).reserveManifestHandler);
   executorArguments.back() = "invalid";
   executorArgv = mutableArgv(executorArguments);

@@ -48,11 +48,11 @@ def benchmark_phases(config):
     return plan
 
 
-def _prepare_benchmark_node(nfd, image_bytes, source):
+def _prepare_benchmark_node(nfd, image_bytes, source, repo_bytes=0):
     """Check this step's own disk and managed listeners before staging any bytes."""
     mount = job_tmp()
     free = shutil.disk_usage('/tmp').free
-    required = image_bytes + (source['bytes'] if source else 0)
+    required = image_bytes + repo_bytes + (source['bytes'] if source else 0)
     print(json.dumps(dict(host=socket.gethostname(), mount=mount, freeBytes=free,
                           requiredBytes=required, nfd=nfd)), flush=True)
     if free < required:
@@ -722,8 +722,10 @@ def run_allocation(args, config):
                 raise cluster.ClusterError('ALLOCATION_NODE_MEMBERSHIP_MISMATCH')
             if not args.routes_only:
                 benchmark = config.get('repo_benchmark', {})
-                if config.get('operation') == 'repo-benchmark' and 'source_recipe' in benchmark:
+                job_repo = Path('/tmp') in Path(config['storage']['repo_root']).parents
+                if benchmark and ('source_recipe' in benchmark or job_repo):
                     requester = next(role for role in roles if role['kind'] == 'requester')
+                    repo = next(role for role in roles if role['kind'] == 'repo')
                     platform = config['platform']
                     image_bytes = (0 if platform.get('sif_source') == 'job-tmp'
                                    else Path(platform['sif']).stat().st_size)
@@ -733,8 +735,12 @@ def run_allocation(args, config):
                                '_prepare_benchmark_node(*json.loads(sys.argv[1]))')
                     for node in config['nodes']:
                         step = dict(id='benchmark-prep-' + node['id'], kind='audit', node=node['id'])
-                        source = benchmark if node['id'] == requester['node'] else None
-                        inputs = json.dumps([node['nfd'], image_bytes, source])
+                        generate = 'source_recipe' in benchmark and node['id'] == requester['node']
+                        # Minimum payload space. The store still admits the actual wire bytes.
+                        repo_bytes = (benchmark['bytes'] * benchmark['repetitions']
+                                      if job_repo and node['id'] == repo['node'] else 0)
+                        inputs = json.dumps([node['nfd'], image_bytes,
+                                             benchmark if generate else None, repo_bytes])
                         child = launch(step['id'], 'preparation', step_arguments(config, step) +
                                        [sys.executable, '-I', '-c', prepare, inputs])
                         wait(child, step['id'])

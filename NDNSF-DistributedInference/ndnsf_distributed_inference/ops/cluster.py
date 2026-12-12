@@ -400,8 +400,9 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
         for option in ('cache-bytes', 'large-object-threshold-bytes', *REPO_MANIFEST_SERVER_OPTIONS):
             if option in params:
                 argv += ['--' + option, str(params[option])]
-        if 'handler-threads' in params:
-            env['NDNSF_HANDLER_THREADS'] = str(params['handler-threads'])
+        # Bound the standalone Repo default to its assigned CPU budget.
+        handlers = params.get('handler-threads', min(5, actor['resources']['cpus']))
+        env['NDNSF_HANDLER_THREADS'] = str(handlers)
     else:
         if 'core-work-timeout-ms' in params:
             env['NDNSF_REQUEST_LARGE_FETCH_TIMEOUT_MS'] = str(params.pop('core-work-timeout-ms'))

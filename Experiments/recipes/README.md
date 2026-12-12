@@ -220,7 +220,9 @@ source = Path(sys.argv[1]).resolve(strict=True)
 for phase in ("write", "read"):
     config = preparation_deployment(json.loads(source.read_bytes()))
     config["deployment_id"] += "-" + phase
-    next(actor for actor in config["actors"] if actor["kind"] == "repo")["node"] = "provider1"
+    repo = next(actor for actor in config["actors"] if actor["kind"] == "repo")
+    repo["node"] = "provider1"
+    repo["resources"]["cpus"] = 5
     with source.with_name("repo-" + phase + ".json").open("x") as output:
         json.dump(config, output, sort_keys=True)
 PY
@@ -289,31 +291,18 @@ sample includes startup inventory verification, which can populate the page cach
 the Requester starts. Report startup and native read times separately. Keep the store only
 until both reads finish, then apply the per-trial cleanup above.
 
-For the 8,400 B tuned comparison, set the Repo actor's `resources.cpus` to at least five
-and give its `parameters` the following native settings. This applies to the new write
-and the independent read.
+The [Repo defaults](../../NDNSF-DistributedRepo/README.md#default-repo-concurrency-and-storage)
+use five commit slots, compact INSERT, 8,400 B segments, 3,840 segments per group,
+four reads sharing 64 Interests and targeted Owner claims. Reserve at least five CPUs
+for the Repo actor to use all five default handlers. Leave the Repo actor's manifest
+options unset. To read an older 7,000 B reference, pass `--manifest-segment-bytes 7000`
+on the independent read. Keep the segment size consistent between phases.
 
-```json
-{
-  "handler-threads": 5,
-  "manifest-fetch-window": 28,
-  "manifest-source-window": 40,
-  "manifest-handler": "reserved",
-  "manifest-fetch-face": "dedicated"
-}
-```
-
-Use `--manifest-segment-bytes 8400` on both invocations. Add
-`--manifest-group-segments 3840 --manifest-insert compact --manifest-write-slots 5` to the
-write and `--manifest-read-pipeline quad --manifest-read-total-window 64
---manifest-owner-claims targeted` to the read. These settings apply only when explicitly
-selected. For the split-core comparison, pass
+For the split-core comparison, pass
 `--cpu-placement Experiments/profiles/repo-wired-star-split.json` to both Repo and NFD
 commands. The launcher checks the actual native process affinities against this map.
 The bare replay uses the first CPU of each endpoint's list for its corresponding thread.
-For the memory-spool comparison, set the writer Repo actor's `manifest-spool` parameter
-to `bounded-memory`. Authenticated source wires use at most 32 MiB per object and 64 MiB
-per Repo process. Groups without a reservation use the default `file` spool.
+To measure disk-only spooling, set the writer Repo actor's `manifest-spool` to `file`.
 Run `--timing` separately from
 the throughput samples to capture source fetch, spooling and durable confirmation events.
 
@@ -321,9 +310,8 @@ The native file benchmark uses signed manifest authentication on MiniNDN and
 Tiger. A failed signature, authorization or manifest check terminates the operation.
 For original packets that cannot use a manifest, the Repo API retains full
 per-packet verification. The file benchmark does not switch to that path.
-Use a signed-manifest reference for the independent read. For the tuned packet profile on Tiger, set
-`operation` to `repo-benchmark` and add the manifest options above to the
-deployment's `repo_benchmark` object. Use the CLI option names without the leading
+Use a signed-manifest reference for the independent read. On Tiger, set
+`operation` to `repo-benchmark`. Put any client overrides in `repo_benchmark`. Use the CLI option names without the leading
 `--` and string values. Keep the Repo server settings on its actor. The
 allocation passes each option to its applicable native phase and permits a CLI option
 only if it matches the frozen configuration. Set `bytes` to 500000000 or 20000000000
@@ -331,7 +319,13 @@ and `repetitions` to one or three. Each round restarts the Repo after the write 
 performs two reads with fresh clients. Record per-phase goodput and
 the host interface MTU alongside MiniNDN results.
 
-On Tiger, `/tmp` is local to each Slurm allocation. To run the deterministic
+For the Slurm benchmark, omit `storage.repo_root` to use
+`/tmp/ndnsf-repo-<deployment_id>` on the Repo node. Tiger mounts the job's NVMe
+there. The same allocation reopens this directory after the Repo restart.
+Slurm reclaims the contents on exit. Explicit roots take precedence, including
+a durable `/project` root when another job must read the packets. Keep
+`storage.cache_root` and evidence under `/project`. Other deployments require
+an explicit Repo root. To run the deterministic
 fixture there, set `repo_benchmark.source_recipe` to `"shake256-v1"`, reserve
 a fresh absolute `source` path under `/tmp`, and provide the expected size and
 SHA-256 above. Run the frozen deployment with `ndnsf-di cluster up`. The

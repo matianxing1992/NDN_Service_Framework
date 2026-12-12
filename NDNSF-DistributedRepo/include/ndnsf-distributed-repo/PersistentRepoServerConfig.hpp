@@ -31,12 +31,12 @@ struct PersistentRepoServerConfig
   uint64_t memoryCacheBytes = 1ULL << 30;
   uint64_t largeObjectThresholdBytes = 32ULL << 20;
   int ackCollectionTimeMs = 250;
-  int requestTimeoutMs = 5000;
-  uint32_t manifestFetchWindow = 0;
-  uint32_t manifestSourceWindow = 0;
-  bool reserveManifestHandler = false;
-  bool dedicatedManifestFetchFace = false;
-  bool memoryManifestSpool = false;
+  int requestTimeoutMs = 15000;
+  uint32_t manifestFetchWindow = 28;
+  uint32_t manifestSourceWindow = 40;
+  bool reserveManifestHandler = true;
+  bool dedicatedManifestFetchFace = true;
+  bool memoryManifestSpool = true;
   uint64_t availabilityFreshnessMs = 5000;
   std::string failureDomain;
 

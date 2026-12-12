@@ -35,21 +35,32 @@ claim becomes visible after the current grant and Producer proof pass the final 
 After restart, unfinished manifest writes and unclassified older writes stay hidden and charged.
 Use authenticated Owner cleanup for the reserved object and epoch before starting a fresh write.
 Existing committed objects retain their original wire and claims.
-The native `DistributedRepoServer --manifest-fetch-window N` option caps outstanding Interests
-per active manifest fetch. Zero keeps the adaptive window uncapped by this option.
-The optional `--manifest-source-window N` caps outstanding source Interests across
-authenticated manifest INSERTs on the same Repo Face. Each fetch still applies its own
-window and retries. The aggregate cap covers source Interests, including retries, and
-leaves the root and index page fetches on their existing path. The default, zero, disables
-the aggregate cap.
-The native persistent Repo server uses the Provider's default two bounded handler
-threads; `NDNSF_HANDLER_THREADS` remains authoritative. Shutdown drains the same
-owned Provider pool.
-The standalone Repo also supports `--manifest-handler reserved` for a separate MANIFEST worker
-with at most 32 queued requests. The default `shared` uses the regular Provider handler pool.
-`--manifest-fetch-face dedicated` runs authenticated INSERT packet fetches on a second connection
-to the local NFD with one Repo-owned event loop. The Provider continues to validate the signed root
-and authorize the operation. The default `shared` uses the service Face for these fetches.
+
+### Default Repo concurrency and storage
+
+`DistributedRepoServer` starts five ordinary Provider handlers and reserves one
+MANIFEST worker with a 32-request queue. `NDNSF_HANDLER_THREADS` overrides the ordinary
+pool. Managed deployments cap the default at the Repo actor's assigned CPUs. The
+request timeout defaults to 15 seconds. `--manifest-handler shared` puts MANIFEST
+requests back in the ordinary pool.
+
+Authenticated INSERTs fetch on a dedicated NFD Face with its own event loop.
+The Provider validates the root and authorizes each operation. Use
+`--manifest-fetch-face shared` to reuse the service Face. The adaptive window has
+two ceilings. `--manifest-fetch-window` defaults to 28 Interests per fetch and
+`--manifest-source-window` defaults to 40 source Interests across the Face,
+including retries. The aggregate limit excludes root and index pages. Setting
+either ceiling to zero removes that ceiling. `--manifest-spool bounded-memory`
+reserves up to 32 MiB per group and 64 MiB per process. Groups that do not fit
+use a file. `--manifest-spool file` always uses disk.
+
+Place the database on a dedicated local NVMe volume for sustained transfers.
+The original packets live beside the configured database under `<database>.store`.
+Persistent deployments must specify a durable path. The single-allocation
+[Slurm file benchmark](../Experiments/recipes/README.md) defaults to a private
+directory on the job disk when `storage.repo_root` is omitted. Set an explicit
+path to keep the store across allocations.
+
 Validated original-packet INSERT commits use one Node-owned storage worker. Queued and active
 writes share a 64 MiB wire-byte budget (minimum 1 KiB charge per job), with bounded-caller
 backpressure and cancellation checks. The synchronous result waits for durable storage; stopping
@@ -77,9 +88,12 @@ header and full-index digest. The client derives names from the authenticated Pr
 rebuilds offsets from the original wires, and checks the complete stored manifest digest before
 revalidating the current Owner claim. Other modes retain the full index transfer. The file
 benchmark independently verifies the complete restored original wire and reconstructed file.
-With an explicit `--manifest-read-pipeline`, the native file benchmark accepts
-`--manifest-read-total-window 32|48|64`. It divides the Interest limit among the selected
-concurrent groups and defaults to 32. With concurrent reads, a finished fetch frees its
+The shared commit pipeline defaults to five simultaneous writes per pipeline.
+The file benchmark uses compact INSERT with 8,400-byte segments, up to 3,840
+source packets per group, and targeted exact Owner claims. Its four concurrent
+reads divide a total window of 64 Interests equally. To reduce the footprint,
+select `--manifest-write-slots 3`, `--manifest-read-pipeline serial|paired` and
+`--manifest-read-total-window 32|48`. With concurrent reads, a finished fetch frees its
 network slot while the benchmark independently verifies that group in file order.
 The benchmark can retain one completed group alongside the active fetches.
 

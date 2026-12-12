@@ -1338,6 +1338,38 @@ def test_filesystem_source_cache_only_objects_are_writable_in_requester_containe
     assert str(cache) + ':' + str(cache) + ':rw' not in argv
 
 
+def test_slurm_repo_benchmark_defaults_to_one_job_local_store(ops, deployment):
+    parser, _ = ops
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    root, config = deployment
+    config['operation'] = 'repo-benchmark'
+    _tiger_config(root, config)
+    config['requester'].pop('model_input', None)
+    config['repo_benchmark'] = dict(source='/tmp/input.bin', sha256='a' * 64,
+                                    bytes=500_000_000, repetitions=1)
+    previous = config['storage'].pop('repo_root')
+    frozen = parser.load_deployment(write_config(root, config))
+    expected = Path('/tmp') / ('ndnsf-repo-' + config['deployment_id'])
+    assert frozen['storage']['repo_root'] == str(expected)
+    actor = next(row for row in frozen['actors'] if row['kind'] == 'repo')
+    for cpus in (1, 8):
+        actor['resources']['cpus'] = cpus
+        argv, env = cluster._native_launch(frozen, actor, root,
+            dict(boot_id='a' * 32, configuration_sha256='b' * 64))
+        assert env['NDNSF_HANDLER_THREADS'] == str(min(5, cpus))
+        assert Path(argv[argv.index('--database') + 1]) == expected / (actor['id'] + '.sqlite')
+    config['storage']['repo_root'] = previous
+    assert parser.load_deployment(write_config(root, config))['storage']['repo_root'] == previous
+
+
+def test_durable_deployment_requires_explicit_repo_storage(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    del config['storage']['repo_root']
+    with pytest.raises(parser.DeploymentConfigError, match='storage:missing fields repo_root'):
+        parser.load_deployment(write_config(root, config))
+
+
 @pytest.mark.parametrize('phase', ['write', 'read-first', 'read-repeat'])
 def test_repo_benchmark_container_mounts_only_phase_inputs(node_container, monkeypatch, phase):
     config, _, _, _, _ = node_container
@@ -1982,6 +2014,8 @@ def test_repo_benchmark_preparation_checks_each_job_disk_before_writing(ops, mon
     nfd = dict(mode='managed', port=0)
     prepare = allocation._prepare_benchmark_node
     prepare(nfd, 20, None)
+    with pytest.raises(allocation.cluster.ClusterError, match='SCRATCH_TOO_SMALL'):
+        prepare(nfd, 19, None, repo_bytes=2)
     with pytest.raises(allocation.cluster.ClusterError, match='SCRATCH_TOO_SMALL'):
         prepare(nfd, 20, dict(bytes=1))
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:

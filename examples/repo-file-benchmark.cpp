@@ -53,17 +53,14 @@ using Clock = std::chrono::steady_clock;
 using Json = di::NativeJson;
 constexpr uint64_t DEFAULT_FILE_BYTES = 500'000'000;
 constexpr uint64_t LARGE_FILE_BYTES = 20'000'000'000;
-constexpr size_t DEFAULT_CONTENT_BYTES = 7000;
-constexpr size_t LARGE_CONTENT_BYTES = 8400;
-constexpr uint32_t CERTIFICATE_GROUP_SEGMENTS = 2048;
-constexpr uint32_t LARGE_MANIFEST_GROUP_SEGMENTS = 2560;
+constexpr size_t DEFAULT_CONTENT_BYTES = 8400;
 // Leave room in the Repo's 4096-packet named fetch for the root and index pages.
 constexpr uint32_t MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS = 3840;
 static_assert(1 + MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS +
   ndn_service_framework::SegmentManifestVerifier::pageCountFor(
     MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS)
   <= 4096);
-constexpr uint32_t MANIFEST_READ_WINDOW = 32;
+constexpr uint32_t MANIFEST_READ_WINDOW = 64;
 constexpr size_t MAX_MANIFEST_READ_GROUPS = 4;
 
 void
@@ -178,8 +175,9 @@ run(int argc, char** argv)
                  "[--manifest-segment-bytes 7000|8400] "
                  "[--manifest-group-segments 2048|2560|3840] [--manifest-write-slots 3|5] ";
     std::cout << "\nPacket authentication uses a signed manifest.\n"
-                 "Uses existing HOME/PIB/TPM credentials; bounded 4096-packet commits and "
-                 "whole-group reads, with a default input of 500000000 bytes and "
+                 "Defaults to compact INSERT, 8400 bytes per segment, 3840 segments per group, "
+                 "targeted Owner claims, four read groups sharing 64 Interests, "
+                 "500000000 input bytes and "
               << di::NativeModelCommitPipeline::MAX_ACTIVE_COMMITS
               << " concurrent native commits. Deadline 1800 seconds. Report must not exist.\n";
     return 0;
@@ -216,46 +214,44 @@ run(int argc, char** argv)
   require(configuredSegmentBytes == options.end() || configuredSegmentBytes->second == "7000" ||
           configuredSegmentBytes->second == "8400",
           "manifest segment bytes require manifest mode and a payload of 7000 or 8400 bytes");
-  const auto contentBytes = configuredSegmentBytes != options.end() &&
-                            configuredSegmentBytes->second == "8400"
-    ? LARGE_CONTENT_BYTES : DEFAULT_CONTENT_BYTES;
+  const auto contentBytes = configuredSegmentBytes == options.end()
+    ? DEFAULT_CONTENT_BYTES : std::stoul(configuredSegmentBytes->second);
   const auto insertMode = options.find("--manifest-insert");
   require(insertMode == options.end() || (phaseOption != "read" &&
           (insertMode->second == "indexed" || insertMode->second == "compact")),
           "manifest INSERT mode requires manifest publication");
-  const bool compactInsert = insertMode != options.end() && insertMode->second == "compact";
+  const bool compactInsert = insertMode == options.end() || insertMode->second == "compact";
   const auto writeSlots = options.find("--manifest-write-slots");
   require(writeSlots == options.end() || (phaseOption != "read" &&
           (writeSlots->second == "3" || writeSlots->second == "5")),
           "manifest write slots require manifest publication and a capacity of 3 or 5");
-  const auto writeCapacity = writeSlots != options.end() && writeSlots->second == "5"
-    ? di::NativeModelCommitPipeline::MAX_CONFIGURED_COMMITS
-    : di::NativeModelCommitPipeline::MAX_ACTIVE_COMMITS;
+  const auto writeCapacity = writeSlots == options.end()
+    ? di::NativeModelCommitPipeline::MAX_ACTIVE_COMMITS : std::stoul(writeSlots->second);
   const auto readPipeline = options.find("--manifest-read-pipeline");
-  const bool boundedRead = readPipeline != options.end();
-  size_t readGroups = 1;
-  if (boundedRead) {
+  size_t readGroups = MAX_MANIFEST_READ_GROUPS;
+  if (readPipeline != options.end()) {
     const auto& mode = readPipeline->second;
     require(phaseOption != "write" &&
             (mode == "serial" || mode == "paired" || mode == "quad"),
             "a bounded read pipeline requires manifest read and serial, paired or quad mode");
+    if (mode == "serial") readGroups = 1;
     if (mode == "paired") readGroups = 2;
-    if (mode == "quad") readGroups = MAX_MANIFEST_READ_GROUPS;
   }
   const auto configuredReadWindow = options.find("--manifest-read-total-window");
   auto totalReadWindow = MANIFEST_READ_WINDOW;
   if (configuredReadWindow != options.end()) {
     const auto& value = configuredReadWindow->second;
-    require(boundedRead && (value == "32" || value == "48" || value == "64"),
+    require(readPipeline != options.end() &&
+            (value == "32" || value == "48" || value == "64"),
             "manifest read total window requires a bounded manifest pipeline and 32, 48 or 64");
     totalReadWindow = static_cast<uint32_t>(std::stoul(value));
   }
-  const auto readWindow = boundedRead ? totalReadWindow / readGroups : 0;
+  const auto readWindow = totalReadWindow / readGroups;
   const auto claimMode = options.find("--manifest-owner-claims");
   require(claimMode == options.end() || (phaseOption != "write" &&
           (claimMode->second == "selected" || claimMode->second == "targeted")),
           "manifest Owner claim mode requires a manifest read");
-  const bool targetedOwnerClaims = claimMode != options.end() && claimMode->second == "targeted";
+  const bool targetedOwnerClaims = claimMode == options.end() || claimMode->second == "targeted";
 
   const auto selectedCertificate = options.find("--signing-certificate");
   const auto groupSize = options.find("--manifest-group-segments");
@@ -263,11 +259,8 @@ run(int argc, char** argv)
           (groupSize->second == "2048" || groupSize->second == "2560" ||
            groupSize->second == "3840")),
           "manifest group size requires manifest publication and 2048, 2560 or 3840 segments");
-  auto manifestGroupSize = CERTIFICATE_GROUP_SEGMENTS;
-  if (groupSize != options.end()) {
-    if (groupSize->second == "2560") manifestGroupSize = LARGE_MANIFEST_GROUP_SEGMENTS;
-    if (groupSize->second == "3840") manifestGroupSize = MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS;
-  }
+  const auto manifestGroupSize = groupSize == options.end()
+    ? MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS : std::stoul(groupSize->second);
   const size_t maxSourcePackets = phaseOption == "read"
     ? MAX_BENCHMARK_MANIFEST_GROUP_SEGMENTS : manifestGroupSize;
   require(phaseOption == "write" || phaseOption == "read" || phaseOption == "write-read",
@@ -642,10 +635,8 @@ run(int argc, char** argv)
           claim.segmentManifest = std::make_shared<const ndn_service_framework::SegmentManifestScope>(
             manifestScope(identity, group.prefix));
           claim.targetedExactOwnerClaims = targetedOwnerClaims;
-          if (boundedRead) {
-            claim.manifestFetchWindow = readWindow;
-            claim.maxPacketWireBytes = group.wireBytes;
-          }
+          claim.manifestFetchWindow = readWindow;
+          claim.maxPacketWireBytes = group.wireBytes;
           repo::RepoOperationOptions operation;
           operation.deadline = deadline;
           operation.requireCurrent = current;

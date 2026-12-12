@@ -7,6 +7,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <stdexcept>
 #include <string>
@@ -459,41 +460,30 @@ BOOST_AUTO_TEST_CASE(PublishFileRefusesACancellationItCannotPropagate) {
 }
 
 BOOST_AUTO_TEST_CASE(TheCommitCapIsPerPipelineNotPerClient) {
-  // Two scopes run two pipelines; each may hold three commits, so six overlap. The bound is
-  // per pipeline by design, and this records that rather than a global limit.
+  // Independent callers may each saturate the five-slot default.
   RepoCommitPipeline first([] {}, 1U << 20);
   RepoCommitPipeline second([] {}, 1U << 20);
-  std::atomic<int> active{0};
-  std::atomic<int> peakPerPipeline{0};
-  std::atomic<int> peakTotal{0};
-  const auto commit = [&] (const RepoCommitPipeline::CurrentCheck& current) {
+  std::atomic<int> started{0};
+  std::promise<void> release;
+  const auto gate = release.get_future().share();
+  const auto commit = [&](const RepoCommitPipeline::CurrentCheck& current) {
     current();
-    const auto now = ++active;
-    auto previous = peakTotal.load();
-    while (previous < now && !peakTotal.compare_exchange_weak(previous, now)) {
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
-    --active;
+    ++started;
+    if (gate.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+      throw std::runtime_error("concurrent Repo pipelines stalled");
   };
-  for (int index = 0; index < 3; ++index) {
+  for (int index = 0; index < 5; ++index) {
     first.submit(1024, commit);
     second.submit(1024, commit);
   }
-  // Track the per-pipeline peak by sampling, which is enough to show three each.
-  std::thread sampler([&] {
-    while (peakTotal.load() < 6 && peakTotal.load() > 0) {
-      peakPerPipeline.store(std::max(peakPerPipeline.load(), active.load()));
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-  });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (started < 10 && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const auto overlapping = started.load();
+  release.set_value();
   first.finish();
   second.finish();
-  sampler.join();
-  // More than one pipeline's worth proves the bound is not global; six is the most two
-  // pipelines may hold at once.
-  BOOST_CHECK_GT(peakTotal.load(), static_cast<int>(RepoCommitPipeline::MAX_ACTIVE_COMMITS));
-  BOOST_CHECK_LE(peakTotal.load(), 2 * static_cast<int>(RepoCommitPipeline::MAX_ACTIVE_COMMITS));
-  BOOST_TEST_MESSAGE("peak concurrent commits across two pipelines: " << peakTotal.load());
+  BOOST_CHECK_EQUAL(overlapping, 10);
 }
 
 BOOST_AUTO_TEST_CASE(FetchFileNeedsExactlyOneTargetDescription) {
@@ -510,10 +500,9 @@ BOOST_AUTO_TEST_CASE(FetchFileNeedsExactlyOneTargetDescription) {
   BOOST_CHECK_THROW(client.fetchFile(both, options), std::invalid_argument);
 }
 
-BOOST_AUTO_TEST_CASE(TheCommitSchedulerNeverRunsMoreThanThreeAtOnce) {
-  // The audit asked for the three-commit cap to be observable rather than assumed. Submit more
-  // than the cap and record how many commits overlap.
-  RepoCommitPipeline pipeline([] {}, 1U << 20);
+BOOST_AUTO_TEST_CASE(ExplicitThreeSlotLimitStillApplies) {
+  // The smaller publication budget remains available on constrained hosts.
+  RepoCommitPipeline pipeline([] {}, 1U << 20, 3);
   std::atomic<int> active{0};
   std::atomic<int> peak{0};
   std::atomic<int> completed{0};
