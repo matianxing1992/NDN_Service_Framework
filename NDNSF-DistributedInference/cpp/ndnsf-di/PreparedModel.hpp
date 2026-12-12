@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -24,6 +25,7 @@ struct PreparedModelPackage;
 class NativeInferenceClient;
 class CooperativePlacementStrategy;
 class User;
+namespace wan { struct VideoRequest; }
 struct NativeApplicationInput;
 struct NativeRequestOptions;
 class DiError;
@@ -131,6 +133,10 @@ struct RequestOptions
   std::optional<std::size_t> maxInlineInputBytes;
   /** Require a signed segment manifest for every multi-segment remote tensor. */
   bool requireTensorSegmentManifests = false;
+  /** Optional requester-local affinity for placement among currently eligible offers. */
+  std::map<std::string, std::string> preferredProvidersByRole;
+  /** Establish the native cancellation scope for a non-conversation operation. */
+  bool enableRemoteCancellation = false;
 };
 
 struct Result
@@ -252,15 +258,22 @@ public:
   /** Register a best-effort diagnostic observer. */
   Subscription observe(std::function<void(const Event&)> callback) const;
   void cancel() const;
+  /** Wait for request-owned cleanup while the Runtime is still open. */
+  bool waitForCleanup(std::chrono::milliseconds timeout) const;
 
 private:
   struct State;
+  static RequestHandle
+  startVideo(User user, wan::VideoRequest request,
+             std::shared_ptr<ndn_service_framework::OperationRuntime> runtime,
+             std::function<bool()> isRuntimeOpen, std::shared_ptr<void> admission);
   explicit RequestHandle(std::shared_ptr<State> state)
     : m_state(std::move(state))
   {
   }
   std::shared_ptr<State> m_state;
   friend class PreparedModel;
+  friend class User;
 };
 
 /** Receipt for one caller's preparation operation. */
@@ -280,6 +293,8 @@ public:
   PreparedModel() = delete;
 
   const ModelManifest& manifest() const noexcept;
+  /** Service bound by the Runtime's frozen requester configuration. */
+  std::string serviceName() const;
   /** Identity used by Result::modelDigest to bind the verified model intent. */
   std::string modelIntentDigest() const;
   const PreparationReceipt& receipt() const noexcept;

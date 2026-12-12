@@ -47,7 +47,7 @@ def static_probe() -> dict[str, object]:
         "ndnsf_distributed_inference.app_sdk",
         "ndnsf_distributed_inference.app_sdk.provider",
         "ndnsf_distributed_inference.app_sdk.client",
-        "ndnsf_distributed_inference.app_sdk.controller",
+        "ndnsf_distributed_inference.api",
         "ndnsf_distributed_inference.deployment",
         "ndnsf_distributed_inference.retry",
         "ndnsf_distributed_inference.runtime_v1",

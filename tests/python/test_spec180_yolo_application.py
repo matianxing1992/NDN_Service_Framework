@@ -79,12 +79,6 @@ def test_spec180_runtime_publication_user_keeps_serving_after_readback(
         group = "/example/group"
         trust_schema = "/tmp/fake-trust-schema"
 
-    class FakeDeploymentLoader:
-        def from_config(self, *args, **kwargs):
-            return self
-
-    FakeDeploymentLoader.deployment = FakeDeployment()
-
     published = {}
 
     class FakeResult:
@@ -146,7 +140,7 @@ def test_spec180_runtime_publication_user_keeps_serving_after_readback(
         "json": json,
         "Path": Path,
         "hashlib": hashlib,
-        "APPDeployment": FakeDeploymentLoader(),
+        "load_or_generate_deployment": lambda *_args: FakeDeployment(),
         "ServiceUser": FakeUser,
         "_decode_spec180_publication": decode,
         "RuntimeError": RuntimeError,

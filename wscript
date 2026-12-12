@@ -1141,7 +1141,7 @@ def build(bld):
             di_library_use += ' ONNXRUNTIME'
         di_compile_use = di_library_use + (' TOKENIZER_BRIDGE' if bld.env.enable_shared else '')
         di_source_groups = [('ndnsf-di-core-objects', di_core_sources)]
-        for adapter in ('onnx', 'yolo', 'qwen', 'deepseek', 'wan'):
+        for adapter in ('onnx', 'yolo', 'qwen', 'deepseek', 'wan', 'llama'):
             di_source_groups.append((
                 'ndnsf-di-adapter-' + adapter + '-objects',
                 bld.path.ant_glob('NDNSF-DistributedInference/cpp/adapters/' + adapter + '/*.cpp',
@@ -1444,10 +1444,13 @@ def build(bld):
                     cxxflags=['-std=c++17'], rpath=[bld.env.LIBDIR],
                     linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
 
+        cache_repo = 'repo' in bld.env.NDNSF_COMPONENTS
         bld.program(name='di-prepare-model-cache', target='di-prepare-model-cache',
                     source=['examples/di-prepare-model-cache.cpp'], includes=['.'],
-                    use='ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '
-                        'BOOST NAC-ABE NDNSD OPENSSL DL',
+                    use=('ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '
+                         'BOOST NAC-ABE NDNSD OPENSSL DL' +
+                         (' ndnsf-distributed-repo' if cache_repo else '')),
+                    defines=['NDNSF_DI_PREPARE_CACHE_WITH_REPO'] if cache_repo else [],
                     cxxflags=['-std=c++17'], rpath=[bld.env.LIBDIR],
                     linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
 

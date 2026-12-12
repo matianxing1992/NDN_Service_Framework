@@ -7,13 +7,14 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest import mock
 
-from ndnsf_distributed_inference.app_sdk import APPClient
+from ndnsf_distributed_inference.client import InferenceResult
+from ndnsf_distributed_inference.app_sdk.client import RequestJournal
 from ndnsf_distributed_inference.app_sdk.runtime_journal import (
     RuntimeJournal as RuntimeJournalImpl,
     RuntimeJournalError,
 )
 from ndnsf_distributed_inference.app_sdk.contracts import (
-    InferenceRequestHandle, RequestEnvelopeReference,
+    RequestRef, RequestEnvelopeReference,
 )
 from ndnsf_distributed_inference.app_sdk.client import RequestRecoveryError
 from ndnsf_distributed_inference.core.ports import (
@@ -30,9 +31,10 @@ def RuntimeJournal(state_root, identity, *, quota_bytes=64 << 20):
 class RequestHandleTest(unittest.TestCase):
     def test_submit_reopen_status_wait_result_stream_across_restart(self):
         with tempfile.TemporaryDirectory() as root:
-            client=APPClient(RuntimeJournal(root,"alice"),executor=lambda p:p.upper())
-            handle=client.submit("d","r",b"hello")
-            restarted=APPClient(RuntimeJournal(root,"alice"))
+            client=RequestJournal(RuntimeJournal(root,"alice"))
+            handle=client.record_request("d","r",b"hello")
+            client._network_result(handle, InferenceResult(True, b"HELLO", request_id=handle.request_id))
+            restarted=RequestJournal(RuntimeJournal(root,"alice"))
             reopened=restarted.open_request(handle.request_id)
             self.assertEqual(restarted.wait(reopened),RequestState.SUCCEEDED)
             self.assertEqual(restarted.result(reopened),b"HELLO")
@@ -42,22 +44,25 @@ class RequestHandleTest(unittest.TestCase):
 
     def test_missing_handle_and_cancel(self):
         with tempfile.TemporaryDirectory() as root:
-            client=APPClient(RuntimeJournal(root,"alice"))
+            client=RequestJournal(RuntimeJournal(root,"alice"))
             with self.assertRaises(KeyError): client.open_request("missing")
 
     def test_optional_outcome_hooks_and_local_cancel(self):
         with tempfile.TemporaryDirectory() as root:
-            client=APPClient(RuntimeJournal(root,"requester"))
+            client=RequestJournal(RuntimeJournal(root,"requester"))
             self.assertEqual(client.emit_outcome(
                 ExecutionOutcome("request",1,"SUCCEEDED","sha256:result"),
                 idempotency_key="outcome"),{})
-            handle=client.submit("d","r",b"hello"); client.cancel(handle)
+            handle=client.record_request("d","r",b"hello")
+            client.cancel(handle)
             self.assertEqual(client.status(handle),RequestState.CANCELLED)
 
-    def test_prepare_session_and_deploy_plan_alias_match(self):
+    def test_request_ref_round_trips_without_a_live_client(self):
         with tempfile.TemporaryDirectory() as root:
-            client=APPClient(RuntimeJournal(root,"alice"))
-            marker=object(); self.assertIs(client.prepare_session(marker),marker)
+            client = RequestJournal(RuntimeJournal(root, "alice"))
+            ref = client.record_request("d", "r", b"input")
+            self.assertEqual(RequestRef.from_json(ref.to_json()), ref)
+            self.assertFalse(hasattr(client, "prepare_session"))
 
     def test_canonical_submit_binds_durable_and_wire_request_identity(self):
         with tempfile.TemporaryDirectory() as root:
@@ -79,19 +84,19 @@ class RequestHandleTest(unittest.TestCase):
                 future = Future(); future.set_result(result)
                 return future
 
-            network.async_distributed_inference = mock.Mock(
+            network.send = mock.Mock(
                 side_effect=submit_network)
-            client = APPClient(
+            client = RequestJournal(
                 RuntimeJournal(root, "alice"), network_client=network)
-            handle = client.submit(
-                service="/LLM/Qwen",
+            handle = client.record_request(
+                transport=network.send, service="/LLM/Qwen",
                 input={"prompt": "hello"},
                 deployment_revision="sha256:" + "a" * 64,
                 deadline=60,
             )
 
             self.assertEqual(client.wait(handle), RequestState.COMPLETED)
-            self.assertIsInstance(handle, InferenceRequestHandle)
+            self.assertIsInstance(handle, RequestRef)
             self.assertEqual(handle.requester_identity, "alice")
             self.assertEqual(handle.attempt_epoch, 1)
             self.assertIsInstance(
@@ -100,7 +105,7 @@ class RequestHandleTest(unittest.TestCase):
                 handle.envelope_reference.wire_digest,
                 handle.envelope_digest)
             self.assertEqual(client.result(handle), b"network-result")
-            kwargs = network.async_distributed_inference.call_args.kwargs
+            kwargs = network.send.call_args.kwargs
             self.assertEqual(kwargs["request_id"], handle.request_id)
             self.assertNotIn(b"encoded-prompt", client.journal.path.read_bytes())
             self.assertFalse(
@@ -138,11 +143,11 @@ class RequestHandleTest(unittest.TestCase):
                 future.set_result(result)
                 return future
 
-            network.async_distributed_inference = submit_network
+            network.send = submit_network
             journal = RuntimeJournal(root, "alice")
-            client = APPClient(journal, network_client=network)
-            handle = client.submit(
-                service="/LLM/Qwen",
+            client = RequestJournal(journal, network_client=network)
+            handle = client.record_request(
+                transport=network.send, service="/LLM/Qwen",
                 input=b"prompt",
                 deployment_revision="sha256:" + "a" * 64,
                 deadline=60,
@@ -162,8 +167,8 @@ class RequestHandleTest(unittest.TestCase):
     def test_native_event_transition_is_visible_only_after_commit(self):
         with tempfile.TemporaryDirectory() as root:
             journal = RuntimeJournal(root, "alice")
-            client = APPClient(journal)
-            handle = client.submit("d", "r", b"payload")
+            client = RequestJournal(journal)
+            handle = client.record_request("d", "r", b"payload")
             original_bytes = journal.path.read_bytes()
             original_events = list(client.stream(handle))
 
@@ -184,7 +189,7 @@ class RequestHandleTest(unittest.TestCase):
                 client._event(handle, RequestState.FAILED)
             self.assertEqual(journal.path.read_bytes(), terminal_bytes)
 
-            reopened = APPClient(RuntimeJournal(root, "alice"))
+            reopened = RequestJournal(RuntimeJournal(root, "alice"))
             current = reopened.open_request(handle.request_id)
             self.assertEqual(reopened.status(current), RequestState.CANCELLED)
             self.assertEqual([event.sequence for event in reopened.stream(current)],
@@ -193,17 +198,17 @@ class RequestHandleTest(unittest.TestCase):
     def test_stale_writer_cannot_change_request_journal(self):
         with tempfile.TemporaryDirectory() as root:
             journal = RuntimeJournal(root, "alice")
-            client = APPClient(journal)
-            stale = APPClient(RuntimeJournal(root, "alice"))
-            handle = client.submit("d", "r", b"original", request_id="same")
+            client = RequestJournal(journal)
+            stale = RequestJournal(RuntimeJournal(root, "alice"))
+            handle = client.record_request("d", "r", b"original", request_id="same")
             original_bytes = journal.path.read_bytes()
 
             with self.assertRaisesRegex(ValueError, "request_id already exists"):
-                stale.submit("d", "r", b"replacement", request_id="same")
+                stale.record_request("d", "r", b"replacement", request_id="same")
             self.assertEqual(journal.path.read_bytes(), original_bytes)
             self.assertEqual(journal.read_envelope(handle.request_id), b"original")
 
-            peer = APPClient(RuntimeJournal(root, "alice"))
+            peer = RequestJournal(RuntimeJournal(root, "alice"))
             earlier = peer.open_request(handle.request_id)
             client._event(handle, RequestState.EXECUTING)
             executing_bytes = journal.path.read_bytes()
@@ -212,7 +217,7 @@ class RequestHandleTest(unittest.TestCase):
             self.assertEqual(journal.path.read_bytes(), executing_bytes)
             self.assertEqual(peer.status(earlier), RequestState.PLANNING)
 
-            reopened = APPClient(RuntimeJournal(root, "alice"))
+            reopened = RequestJournal(RuntimeJournal(root, "alice"))
             current = reopened.open_request(handle.request_id)
             reopened.cancel(current)
             terminal = reopened.open_request(handle.request_id)
@@ -222,9 +227,9 @@ class RequestHandleTest(unittest.TestCase):
 
     def test_reopen_is_identity_attempt_and_envelope_fenced(self):
         with tempfile.TemporaryDirectory() as root:
-            client = APPClient(RuntimeJournal(root, "alice"))
-            handle = client.submit("d", "r", b"payload")
-            restarted = APPClient(RuntimeJournal(root, "alice"))
+            client = RequestJournal(RuntimeJournal(root, "alice"))
+            handle = client.record_request("d", "r", b"payload")
+            restarted = RequestJournal(RuntimeJournal(root, "alice"))
             self.assertEqual(
                 restarted.open_request(handle.request_id, attempt_epoch=1),
                 handle,
@@ -234,7 +239,7 @@ class RequestHandleTest(unittest.TestCase):
 
             target = restarted.journal.spool / f"{handle.request_id}.json"
             target.write_bytes(b"tampered")
-            tampered = APPClient(RuntimeJournal(root, "alice"))
+            tampered = RequestJournal(RuntimeJournal(root, "alice"))
             with self.assertRaisesRegex(RequestRecoveryError, "ENVELOPE"):
                 tampered.open_request(handle.request_id, attempt_epoch=1)
             self.assertEqual(
@@ -244,8 +249,8 @@ class RequestHandleTest(unittest.TestCase):
 
     def test_cancellation_is_idempotent_and_attempt_fenced(self):
         with tempfile.TemporaryDirectory() as root:
-            client = APPClient(RuntimeJournal(root, "alice"))
-            handle = client.submit("d", "r", b"payload")
+            client = RequestJournal(RuntimeJournal(root, "alice"))
+            handle = client.record_request("d", "r", b"payload")
             with self.assertRaisesRegex(RequestRecoveryError, "ATTEMPT_EPOCH"):
                 client.cancel(handle, reason="operator", attempt_epoch=2)
             client.cancel(handle, reason="operator", attempt_epoch=1)
@@ -256,7 +261,7 @@ class RequestHandleTest(unittest.TestCase):
                 if event.state == RequestState.CANCELLED
             ]
             self.assertEqual(len(cancelled), 1)
-            reopened = APPClient(RuntimeJournal(root, "alice")).open_request(
+            reopened = RequestJournal(RuntimeJournal(root, "alice")).open_request(
                 handle.request_id, attempt_epoch=1)
             self.assertEqual(reopened.cancellation_reason, "operator")
 
@@ -271,16 +276,16 @@ class RequestHandleTest(unittest.TestCase):
                 future = Future(); future.set_result(result)
                 return future
 
-            network.async_distributed_inference = submit_network
-            client = APPClient(
+            network.send = submit_network
+            client = RequestJournal(
                 RuntimeJournal(root, "alice"), network_client=network)
-            handle = client.submit(
-                service="/svc", input=b"request", deployment_revision="r")
+            handle = client.record_request(
+                transport=network.send, service="/svc", input=b"request", deployment_revision="r")
             self.assertEqual(client.wait(handle), RequestState.FAILED)
             with self.assertRaises(RuntimeError):
                 client.result(handle)
 
-    def test_synchronous_distributed_inference_delegates_to_durable_submit(self):
+    def test_journal_preserves_result_identity_and_signer(self):
         with tempfile.TemporaryDirectory() as root:
             network = SimpleNamespace(encode_input=lambda service, value: bytes(value))
 
@@ -295,13 +300,13 @@ class RequestHandleTest(unittest.TestCase):
                 future = Future(); future.set_result(result)
                 return future
 
-            network.async_distributed_inference = mock.Mock(
+            network.send = mock.Mock(
                 side_effect=submit_network)
-            client = APPClient(
+            client = RequestJournal(
                 RuntimeJournal(root, "alice"), network_client=network)
-            result = client.distributed_inference(
-                "/svc", b"request", deployment_revision="sha256:" + "a" * 64,
-                timeout_ms=1000)
+            ref = client.record_request(transport=network.send, service="/svc", input=b"request",
+                                deployment_revision="sha256:" + "a" * 64, deadline=1)
+            result = client._completed_inference_result(ref)
             self.assertTrue(result.status)
             self.assertEqual(result.payload, b"response")
             self.assertEqual(result.data_name, "/provider/result")
@@ -309,7 +314,7 @@ class RequestHandleTest(unittest.TestCase):
             self.assertEqual(result.wire_digest, "sha256:" + "c" * 64)
             self.assertEqual(
                 result.request_id,
-                network.async_distributed_inference.call_args.kwargs["request_id"])
+                network.send.call_args.kwargs["request_id"])
 
     def test_synchronous_result_uses_callback_payload_without_spool_reread(self):
         with tempfile.TemporaryDirectory() as root:
@@ -323,18 +328,18 @@ class RequestHandleTest(unittest.TestCase):
                 future = Future(); future.set_result(result)
                 return future
 
-            network.async_distributed_inference = submit_network
+            network.send = submit_network
             journal = RuntimeJournal(root, "alice")
-            client = APPClient(journal, network_client=network)
+            client = RequestJournal(journal, network_client=network)
             with mock.patch.object(
                     journal, "read_envelope",
                     side_effect=AssertionError("same-process result reread")):
-                result = client.distributed_inference(
-                    "/svc", b"request", deployment_revision="revision",
-                    timeout_ms=1000)
+                ref = client.record_request(transport=network.send, service="/svc", input=b"request",
+                                    deployment_revision="revision", deadline=1)
+                result = client._completed_inference_result(ref)
             self.assertEqual(result.payload, b"response")
 
-            restarted = APPClient(RuntimeJournal(root, "alice"))
+            restarted = RequestJournal(RuntimeJournal(root, "alice"))
             handle = restarted.open_request(result.request_id)
             self.assertEqual(restarted.result(handle), b"response")
 
@@ -348,7 +353,7 @@ class RequestHandleTest(unittest.TestCase):
                 submitted.update(kwargs)
                 return native_future
 
-            network.async_distributed_inference = submit_network
+            network.send = submit_network
             journal = RuntimeJournal(root, "alice")
             original_commit = journal.commit_prepared_envelope
 
@@ -358,24 +363,22 @@ class RequestHandleTest(unittest.TestCase):
                 return original_commit(prepared, entries, **kwargs)
 
             journal.commit_prepared_envelope = fail_result_commit
-            client = APPClient(journal, network_client=network)
-            public_future = client.async_distributed_inference(
-                "/svc", b"request", deployment_revision="revision",
-                timeout_ms=1000)
+            client = RequestJournal(journal, network_client=network)
+            ref = client.record_request(transport=network.send, service="/svc", input=b"request",
+                                deployment_revision="revision", deadline=1)
             wire_result = SimpleNamespace(
                 status=True, payload=b"response", error="",
                 request_id=submitted["request_id"])
 
             submitted["on_result"](wire_result)
             native_future.set_result(wire_result)
-            result = public_future.result(timeout=1)
-
-            self.assertFalse(result.status)
-            self.assertEqual(result.error, "RESULT_PERSISTENCE_FAILED")
-            handle = client.open_request(result.request_id)
+            self.assertEqual(list(client.stream(ref))[-1].reason_code, "RESULT_PERSISTENCE_FAILED")
+            with self.assertRaises(RuntimeError):
+                client.result(ref)
+            handle = client.open_request(ref.request_id)
             self.assertEqual(client.status(handle), RequestState.FAILED)
 
-    def test_future_distributed_inference_uses_the_same_durable_identity(self):
+    def test_future_completion_uses_the_same_durable_identity(self):
         with tempfile.TemporaryDirectory() as root:
             network = SimpleNamespace(encode_input=lambda service, value: bytes(value))
 
@@ -387,23 +390,24 @@ class RequestHandleTest(unittest.TestCase):
                 future = Future(); future.set_result(result)
                 return future
 
-            network.async_distributed_inference = mock.Mock(
+            network.send = mock.Mock(
                 side_effect=submit_network)
-            client = APPClient(
+            client = RequestJournal(
                 RuntimeJournal(root, "alice"), network_client=network)
-            result = client.async_distributed_inference(
-                "/svc", b"request", deployment_revision="revision",
-                timeout_ms=1000).result(timeout=1)
+            ref = client.record_request(transport=network.send, service="/svc", input=b"request",
+                                deployment_revision="revision", deadline=1)
+            self.assertEqual(client.wait(ref), RequestState.COMPLETED)
+            result = client._completed_inference_result(ref)
             self.assertEqual(result.payload, b"future-response")
             self.assertEqual(
                 result.request_id,
-                network.async_distributed_inference.call_args.kwargs["request_id"])
+                network.send.call_args.kwargs["request_id"])
 
-    def test_plan_infer_delegates_to_durable_submit_identity(self):
+    def test_signed_transport_preserves_deadline_and_durable_identity(self):
         with tempfile.TemporaryDirectory() as root:
             network = SimpleNamespace(encode_input=lambda service, value: bytes(value))
 
-            def infer_network(plan, payload, **kwargs):
+            def infer_network(service, payload, **kwargs):
                 result = SimpleNamespace(
                     status=True, payload=b"plan-response", error="",
                     request_id=kwargs["request_id"])
@@ -411,25 +415,28 @@ class RequestHandleTest(unittest.TestCase):
                 future = Future(); future.set_result(result)
                 return future
 
-            network.infer_async = mock.Mock(side_effect=infer_network)
-            client = APPClient(
+            network.send = mock.Mock(side_effect=infer_network)
+            client = RequestJournal(
                 RuntimeJournal(root, "alice"), network_client=network)
-            plan = SimpleNamespace(service="/svc")
-            result = client.infer(
-                plan, b"request", deployment_revision="revision", timeout_ms=1000)
-            self.assertEqual(result.payload, b"plan-response")
-            self.assertEqual(
-                result.request_id, network.infer_async.call_args.kwargs["request_id"])
+            ref = client.record_request(
+                transport=network.send, service="/svc", input=b"request", deployment_revision="revision",
+                deadline=1)
+            self.assertEqual(client.result(ref), b"plan-response")
+            call = network.send.call_args
+            self.assertEqual(call.args, ("/svc", b"request"))
+            self.assertEqual(call.kwargs["request_id"], ref.request_id)
+            self.assertEqual(call.kwargs["timeout_ms"], 1000)
 
     def test_request_hot_path_does_not_rescan_all_journal_records(self):
         with tempfile.TemporaryDirectory() as root:
             journal = RuntimeJournal(root, "alice")
             with mock.patch.object(
                     journal, "records", wraps=journal.records) as records:
-                client = APPClient(journal, executor=lambda payload: payload)
+                client = RequestJournal(journal)
                 initial_scans = records.call_count
                 for _ in range(20):
-                    handle = client.submit("d", "r", b"payload")
+                    handle = client.record_request("d", "r", b"payload")
+                    client._network_result(handle, InferenceResult(True, b"payload", request_id=handle.request_id))
                     self.assertEqual(client.result(handle), b"payload")
                 self.assertEqual(records.call_count, initial_scans)
 

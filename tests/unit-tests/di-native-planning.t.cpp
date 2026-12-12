@@ -742,10 +742,11 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
   BOOST_TEST_CHECKPOINT("before Smol catalog load");
   const auto loaded = NativeRequestCatalog::load(configuration.dump(), source, control);
   BOOST_TEST_CHECKPOINT("after Smol catalog load");
-  BOOST_REQUIRE(loaded.splitter);
-  BOOST_CHECK_EQUAL(loaded.splitter->identity().name, "native-llama-layer-split");
-  const auto candidates = loaded.splitter->enumerate(loaded.model.descriptor, loaded.model.graph,
-                                                      NativeCandidateBudget{2, 1024, 1});
+  BOOST_REQUIRE(loaded.cooperativeSplitter);
+  BOOST_CHECK_EQUAL(loaded.cooperativeSplitter->identity().name, "native-llama-layer-split");
+  const auto candidates = loaded.cooperativeSplitter->enumerate(loaded.model.descriptor, loaded.model.graph,
+                                                      NativeCandidateBudget{2, 1024, 1},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   BOOST_CHECK_EQUAL(candidates.front().executionPlan.modelFamily, "llama");
   BOOST_CHECK_EQUAL(candidates.front().executionPlan.dependencies.front().topicPrefix,
@@ -893,7 +894,7 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
     return tokenizerObject.name.isPrefixOf(packetName);
   }));
   const auto tokenizerKeys = nativeBuildStoredModelObjectKeyIndex(withTokenizer.handle,
-    openedTokenizer.objects, openedTokenizer.publication);
+    openedTokenizer.objects, openedTokenizer.publication.value());
   BOOST_REQUIRE(openedTokenizer.catalog.planningCache);
   const auto& tokenizerRole = openedTokenizer.catalog.planningCache->candidates.front().roles.front();
   const auto selectedTokenizerObjects = nativeSelectModelObjectKeyDataNames(
@@ -1004,11 +1005,11 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
     [] (const auto& error) {
       return std::string_view(error.what()) == "DI_STORED_MODEL_LOCAL_POLICY_MISMATCH";
     });
-  BOOST_CHECK(!reopened.publication.ownerRecoverableObjects);
+  BOOST_CHECK(!reopened.publication.value().ownerRecoverableObjects);
   std::map<std::string, std::string> bundleByPayload;
-  for (std::size_t i = 0; i < reopened.publication.materialPayloadIds.size(); ++i)
-    bundleByPayload.emplace(reopened.publication.materialPayloadIds[i],
-                           reopened.publication.materialDataNames[i]);
+  for (std::size_t i = 0; i < reopened.publication.value().materialPayloadIds.size(); ++i)
+    bundleByPayload.emplace(reopened.publication.value().materialPayloadIds[i],
+                           reopened.publication.value().materialDataNames[i]);
   const auto& templateBundle = bundleByPayload.at(referenceMaterials->templatePayloadId);
   std::map<std::uint64_t, std::string> nodeBundles;
   for (const auto& item : referenceMaterials->references) {
@@ -2095,14 +2096,15 @@ BOOST_AUTO_TEST_CASE(RequestCatalogLoadsPinnedSourceAndRejectsConfigurationDrift
   BOOST_CHECK_THROW(NativeRequestCatalog::load(
     nativeCanonicalJson(profiledConfiguration), source, control), std::invalid_argument);
   BOOST_REQUIRE(loaded.preparation);
-  BOOST_REQUIRE(loaded.splitter);
+  BOOST_REQUIRE(loaded.cooperativeSplitter);
   BOOST_CHECK(loaded.preparation->adapters()->frozen());
   BOOST_CHECK_EQUAL(loaded.preparation->maxPayloadBytesFor(descriptor), 32U);
   auto foreignDescriptor = descriptor;
   foreignDescriptor.adapterVersion += "-unregistered";
   BOOST_CHECK_THROW(loaded.preparation->maxPayloadBytesFor(foreignDescriptor),
                     std::invalid_argument);
-  const auto candidates = loaded.splitter->enumerate(loaded.model.descriptor, loaded.model.graph, {});
+  const auto candidates = loaded.cooperativeSplitter->enumerate(loaded.model.descriptor, loaded.model.graph, {},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1);
   BOOST_CHECK_EQUAL(candidates.front().inputIngressRole, "FullModel");
   BOOST_CHECK_EQUAL(candidates.front().resultEgressRole, "FullModel");
@@ -2519,6 +2521,47 @@ BOOST_AUTO_TEST_CASE(SourcePartitionStrategyBuildsFullAndComponentPlans)
   BOOST_CHECK_THROW(bad.enumerate(sourceModel, sourceGraph, {}), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(SourcePartitionStrategyBuildsOneFourRolePipeline)
+{
+  const auto graphDigest = digest("source-four-role-pipeline");
+  const auto sourceGraph = graph(graphDigest, {"input", "layer-00", "layer-01", "head"});
+  const auto sourceModel = model("onnx", "GenericSource", graphDigest);
+  NativeSourcePartitionProfile profile;
+  profile.mode = NativeSourcePartitionMode::COMPONENT;
+  profile.roles = {"First", "Second", "Third", "Last"};
+  profile.inputIngressRole = profile.roles.front();
+  profile.resultEgressRole = profile.roles.back();
+  profile.pipelineBoundaries = {"layer-00", "layer-01", "head"};
+  const auto candidates = NativeSourcePartitionStrategy(profile).enumerate(sourceModel,
+                                                                           sourceGraph, {});
+  BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
+  const auto& candidate = candidates.front();
+  BOOST_CHECK_EQUAL(candidate.nodeRoles.at("input"), "First");
+  BOOST_CHECK_EQUAL(candidate.nodeRoles.at("layer-00"), "Second");
+  BOOST_CHECK_EQUAL(candidate.nodeRoles.at("layer-01"), "Third");
+  BOOST_CHECK_EQUAL(candidate.nodeRoles.at("head"), "Last");
+  BOOST_CHECK_EQUAL(candidate.crossPartitionTensors.size(), 3U);
+  BOOST_CHECK_EQUAL(candidate.executionPlan.dependencies.size(), 3U);
+
+  auto branched = sourceGraph;
+  branched.edges.front().consumers.push_back("head");
+  const auto branchedCandidates = NativeSourcePartitionStrategy(profile).enumerate(sourceModel,
+                                                                                   branched, {});
+  BOOST_REQUIRE_EQUAL(branchedCandidates.size(), 1U);
+  const auto& branchedPlan = branchedCandidates.front().executionPlan;
+  BOOST_CHECK_EQUAL(branchedPlan.steps.front().outputSlots.size(), 1U);
+  BOOST_CHECK_EQUAL(branchedPlan.steps.back().inputSlots.size(), 2U);
+  BOOST_CHECK_EQUAL(branchedPlan.dependencies.size(), 4U);
+
+  auto reversed = profile;
+  std::swap(reversed.pipelineBoundaries[0], reversed.pipelineBoundaries[1]);
+  BOOST_CHECK_THROW(NativeSourcePartitionStrategy(reversed).enumerate(sourceModel, sourceGraph, {}),
+                    std::invalid_argument);
+  profile.pipelineBoundaries[0] = "input";
+  BOOST_CHECK_THROW(NativeSourcePartitionStrategy(profile).enumerate(sourceModel, sourceGraph, {}),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(SourcePartitionStrategyBuildsHybridGeometry)
 {
   const auto graphDigest = digest("generic-source-hybrid");
@@ -2624,8 +2667,9 @@ BOOST_AUTO_TEST_CASE(RequestCatalogLoadsOnnxSourceFullProfile)
       {"postprocessing", NativeJson::object()}}}
   };
   const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(configuration), source, control);
-  BOOST_REQUIRE(loaded.splitter);
-  const auto candidates = loaded.splitter->enumerate(loaded.model.descriptor, loaded.model.graph, {});
+  BOOST_REQUIRE(loaded.cooperativeSplitter);
+  const auto candidates = loaded.cooperativeSplitter->enumerate(loaded.model.descriptor, loaded.model.graph, {},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   BOOST_CHECK_EQUAL(candidates.front().executionPlan.roles.size(), 1U);
   BOOST_CHECK_NO_THROW(candidates.front().validate(loaded.model.graph));
@@ -2670,7 +2714,8 @@ BOOST_AUTO_TEST_CASE(RequestCatalogLoadsOnnxSourceFullProfile)
       canonicalOnnxSourceIdentity(multiportSource, control).graphDigest;
     const auto full = NativeRequestCatalog::load(nativeCanonicalJson(multiport),
                                                  multiportSource, control);
-    const auto plans = full.splitter->enumerate(full.model.descriptor, full.model.graph, {});
+    const auto plans = full.cooperativeSplitter->enumerate(full.model.descriptor, full.model.graph, {},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
     BOOST_REQUIRE_EQUAL(plans.size(), 1U);
     const auto& step = plans.front().executionPlan.steps.front();
     BOOST_REQUIRE_EQUAL(step.inputSlots.size(), 2U);
@@ -2763,8 +2808,9 @@ BOOST_AUTO_TEST_CASE(OnnxSourceHybridPlanPreparesTransformedRoles)
       {"conv_dilations", {1, 1}}}}
   };
   const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(configuration), source, control);
-  BOOST_REQUIRE(loaded.splitter);
-  const auto candidates = loaded.splitter->enumerate(loaded.model.descriptor, loaded.model.graph, {});
+  BOOST_REQUIRE(loaded.cooperativeSplitter);
+  const auto candidates = loaded.cooperativeSplitter->enumerate(loaded.model.descriptor, loaded.model.graph, {},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   BOOST_REQUIRE_EQUAL(candidates.front().sourceTransformByRole.size(), 3U);
   BOOST_REQUIRE(candidates.front().requirementsByRole.at("Rank0").weightBytes);
@@ -2879,7 +2925,8 @@ BOOST_AUTO_TEST_CASE(OnnxSourceHybridPlanPreparesTransformedRoles)
     }
   }
 
-  const auto bounded = multi.splitter->enumerate(multi.model.descriptor, multi.model.graph, {});
+  const auto bounded = multi.cooperativeSplitter->enumerate(multi.model.descriptor, multi.model.graph, {},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(bounded.size(), 1U);
   BOOST_CHECK_EQUAL(bounded.front().candidateDigest, prepared.front().candidate.candidateDigest);
   auto duplicate = component;
@@ -2889,6 +2936,24 @@ BOOST_AUTO_TEST_CASE(OnnxSourceHybridPlanPreparesTransformedRoles)
     std::invalid_argument, [](const auto& error) {
       return std::string(error.what()) == "component boundaries are duplicated";
     });
+
+  auto pipeline = component;
+  const auto& lastCut = inspected.graph.topologicalOrder.at(3);
+  pipeline["splitter"] = {{"kind", "ONNX_SOURCE"}, {"selection_mode", "component"},
+    {"roles", {"First", "Second", "Third", "Last"}},
+    {"input_ingress_role", "First"}, {"result_egress_role", "Last"},
+    {"pipeline_boundaries", {boundary, afterConv, lastCut}}};
+  const auto four = NativeRequestCatalog::load(nativeCanonicalJson(pipeline), source, control);
+  BOOST_REQUIRE(four.planningCache);
+  BOOST_REQUIRE_EQUAL(four.planningCache->candidates.size(), 1U);
+  const auto& preparedPipeline = four.planningCache->candidates.front();
+  BOOST_CHECK_EQUAL(preparedPipeline.roles.size(), 4U);
+  BOOST_CHECK_EQUAL(preparedPipeline.candidate.nodeRoles.at(lastCut), "Last");
+  BOOST_CHECK_NO_THROW(NativeRequestPreparation::validateRoles(
+    four.model, preparedPipeline.candidate, preparedPipeline.roles));
+  pipeline["splitter"]["boundary_nodes"] = {boundary, afterConv};
+  BOOST_CHECK_THROW(NativeRequestCatalog::load(nativeCanonicalJson(pipeline), source, control),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(NativeConvInputChannelRangesAreContiguous)
@@ -4281,8 +4346,9 @@ BOOST_AUTO_TEST_CASE(NativeOnnxSourceTransformShardsBothFfnProjections)
   };
   const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(configuration),
                                                   canonicalSource, control);
-  BOOST_REQUIRE(loaded.splitter);
-  const auto candidates = loaded.splitter->enumerate(loaded.model.descriptor, loaded.model.graph, {});
+  BOOST_REQUIRE(loaded.cooperativeSplitter);
+  const auto candidates = loaded.cooperativeSplitter->enumerate(loaded.model.descriptor, loaded.model.graph, {},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   const auto& candidate = candidates.front();
   BOOST_CHECK_EQUAL(candidate.executionPlan.stageLayout.size(), 3U);
@@ -4354,7 +4420,9 @@ BOOST_AUTO_TEST_CASE(NativeOnnxSourceTransformShardsBothFfnProjections)
                            {{"up_node", "onnx-node-5"}, {"down_node", "onnx-node-7"}}};
   const auto multi = NativeRequestCatalog::load(nativeCanonicalJson(multiConfig),
                                                  canonicalSource, control);
-  const auto multiCandidates = multi.splitter->enumerate(multi.model.descriptor, multi.model.graph, {});
+  const auto multiCandidates = multi.cooperativeSplitter->enumerate(
+    multi.model.descriptor, multi.model.graph, {},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(multiCandidates.size(), 1U);
   const auto& composed = multiCandidates.front();
   BOOST_REQUIRE_EQUAL(composed.executionPlan.stageLayout.size(), 3U);
@@ -4481,8 +4549,9 @@ BOOST_AUTO_TEST_CASE(NativeOnnxSourceTransformShardsBothFfnProjections)
     {"input_ingress_role", "Prefix"}, {"result_egress_role", "Prefix"}};
   const auto fullCatalog = NativeRequestCatalog::load(nativeCanonicalJson(fullConfig),
                                                         canonicalSource, control);
-  const auto dense = fullCatalog.splitter->enumerate(fullCatalog.model.descriptor,
-                                                     fullCatalog.model.graph, {});
+  const auto dense = fullCatalog.cooperativeSplitter->enumerate(fullCatalog.model.descriptor,
+                                                     fullCatalog.model.graph, {},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(dense.size(), 1U);
   BOOST_CHECK_EQUAL(*dense.front().requirementsByRole.at("Prefix").weightBytes, 376U);
   BOOST_CHECK_NO_THROW(fullCatalog.preparation->prepareRoles(fullCatalog.model, dense.front(),

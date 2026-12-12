@@ -53,6 +53,54 @@ def test_deployment_execution_bypasses_historical_build_and_stage_inputs(monkeyp
     assert result == 7 and calls == [arguments]
 
 
+@pytest.mark.parametrize('deployment_status', [0, 7])
+def test_verify_uses_independent_model_replay_and_preserves_exit_status(
+        monkeypatch, tmp_path, deployment_status):
+    spec = importlib.util.spec_from_file_location(
+        'native_deployment_entrypoint', ROOT / 'Experiments/native_deployment_entrypoint.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setitem(sys.modules, 'ndnsf_di_launcher',
+                        SimpleNamespace(_bind_package_root=lambda: None))
+    deployment = str(tmp_path / 'deployment.json')
+    oracle = tmp_path / 'bin/multiturn-oracle'
+    oracle.parent.mkdir()
+    oracle.touch()
+    reference = tmp_path / 'reference.json'
+    reference.touch()
+    state = tmp_path / 'operation'
+    calls = []
+
+    def start(command):
+        calls.append(command)
+        return deployment_status
+
+    def replay(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=9)
+
+    ops = 'ndnsf_distributed_inference.ops.'
+    monkeypatch.setitem(sys.modules, ops + 'deployment_config', SimpleNamespace(
+        load_deployment=lambda path: {'platform': {'kind': 'minindn'},
+                                      'release': {'prefix': tmp_path}}))
+    monkeypatch.setitem(sys.modules, ops + 'cli', SimpleNamespace(main=start))
+    monkeypatch.setitem(sys.modules, ops + 'cluster', SimpleNamespace(
+        _locator=lambda path: (None, state)))
+    monkeypatch.setattr(module.subprocess, 'run', replay)
+
+    status = module.run_deployment(['run', '--deployment', deployment, '--verify',
+                                    '--model-reference-source', str(reference)])
+    assert calls[0] == ['cluster', 'up', '--config', deployment, '--timeout', '1800',
+                        '--timing']
+    if deployment_status:
+        assert len(calls) == 1 and status == deployment_status
+    else:
+        assert calls[1:] == [[str(oracle), '--require-multi-token', '--model-reference',
+                              '--model-reference-source', str(reference),
+                              '--deployment-state', str(state / 'state.json')]]
+        assert status == 9
+
+
 @pytest.mark.parametrize("configured,expected", [
     (None, "*=WARN"), ("", "*=WARN"), ("*=ERROR:ndnsf.di.RuntimeEvidence=WARN",
                                            "*=ERROR:ndnsf.di.RuntimeEvidence=WARN"),

@@ -54,9 +54,9 @@ def parser() -> argparse.ArgumentParser:
 
 
 def provider_node(args) -> int:
-    from ndnsf import ServiceProvider
+    from ndnsf import AckDecision, ServiceProvider
     from ndnsf_distributed_inference.core import AtomicReservationBook
-    from ndnsf_distributed_inference.provider import DistributedInferenceProvider
+    from ndnsf_distributed_inference.deployment import bind_reservation_handlers
 
     identity = f"/example/hello/provider/{args.provider_id}"
     native = ServiceProvider(
@@ -74,18 +74,18 @@ def provider_node(args) -> int:
         max_lease_ms=4_000, committed_lease_ms=8_000)
     state = {"executions": 0, "observedInputSha256": "", "error": ""}
 
-    def execute(context) -> None:
+    def execute(request: bytes) -> bytes:
         state["executions"] += 1
-        state["observedInputSha256"] = hashlib.sha256(context.request).hexdigest()
-        context.ndnsf.publish_final_response(b"R1:" + context.request)
+        state["observedInputSha256"] = hashlib.sha256(request).hexdigest()
+        return b"R1:" + request
 
-    DistributedInferenceProvider(native).add_capability_handler(
-        SERVICE, ["primary"], execute, has_model=True,
-        ready_without_model=True, reservation_book=book,
+    native.add_handler(SERVICE, execute)
+    reserve = bind_reservation_handlers(
+        native, SERVICE, reservation_book=book,
         reservation_authorizer=lambda context:
             str((context.get("deployment_intent") or {}).get(
-                "requesterIdentity", "")) == "/example/hello/user",
-        register_simple_service=True)
+                "requesterIdentity", "")) == "/example/hello/user")
+    native.set_ack_context_handler(SERVICE, lambda context, _: reserve(context, AckDecision()))
     stopped = False
 
     def stop(_signum, _frame):

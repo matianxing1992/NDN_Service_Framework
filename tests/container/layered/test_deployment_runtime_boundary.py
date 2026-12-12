@@ -53,6 +53,13 @@ class DeploymentRuntimeBoundaryTests(unittest.TestCase):
         self.assertIn("onnxruntime", probe)
         self.assertIn("tokenizers", probe)
 
+    def test_di_import_checks_follow_the_public_api(self):
+        for relative in ("scripts/probe-runtime.py", "layered/Dockerfile.app"):
+            path = OCI / relative
+            text = path.read_text()
+            self.assertIn("ndnsf_distributed_inference.api", text, path)
+            self.assertNotIn("ndnsf_distributed_inference.app_sdk.controller", text, path)
+
 
 if __name__ == "__main__":
     unittest.main()

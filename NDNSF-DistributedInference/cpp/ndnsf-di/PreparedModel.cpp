@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModel.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/wan/wan-generation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModelPackage.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
@@ -7,6 +8,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Runtime.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include "ndn-service-framework/OperationState.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -15,6 +17,7 @@
 #include <limits>
 #include <ndn-cxx/name.hpp>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace ndnsf::di {
@@ -581,6 +584,7 @@ struct RequestHandle::State
   std::function<RequestProgress()> progress;
   std::function<Result(std::chrono::milliseconds)> result;
   std::function<void()> cancel;
+  std::function<bool(std::chrono::milliseconds)> waitForCleanup;
   std::function<EventReader()> events;
   std::function<RequestDiagnostics()> diagnostics;
   std::function<Subscription(std::function<void(std::exception_ptr,
@@ -599,6 +603,167 @@ struct RequestHandle::State
   // the PreparedModel wrapper itself is released by the caller.
   std::shared_ptr<void> packageLease;
 };
+
+RequestHandle
+RequestHandle::startVideo(User user, wan::VideoRequest request,
+                          std::shared_ptr<ndn_service_framework::OperationRuntime> runtime,
+                          std::function<bool()> isRuntimeOpen, std::shared_ptr<void> admission)
+{
+  struct Control
+  {
+    std::mutex mutex;
+    RequestProgress progress;
+    bool cancelled = false;
+    bool committed = false;
+    bool settled = false;
+  };
+  using CoreState = ndn_service_framework::OperationState<Result, Event>;
+  const auto control = std::make_shared<Control>();
+  control->progress = {RequestPhase::PREPARING_INPUT, 0, request.options.steps, {}, {}};
+  std::shared_ptr<CoreState> core;
+  try {
+    core = std::make_shared<CoreState>(std::move(runtime));
+  }
+  catch (const ndn_service_framework::OperationError& error) {
+    throw mapWaitError(error);
+  }
+  const auto id = request.options.generationId;
+  const auto deadline = request.options.deadline;
+  auto state = std::make_shared<State>();
+  state->deadline = deadline;
+  state->id = [id] { return id; };
+  state->progress = [control] {
+    std::lock_guard lock(control->mutex);
+    return control->progress;
+  };
+  state->status = [core, control] {
+    if (!core->isTerminal())
+      return RequestStatus::Pending;
+    std::lock_guard lock(control->mutex);
+    if (control->progress.phase == RequestPhase::CANCELLED)
+      return RequestStatus::Cancelled;
+    return core->succeeded() ? RequestStatus::Succeeded : RequestStatus::Failed;
+  };
+  state->result = [core](std::chrono::milliseconds timeout) {
+    try {
+      return core->result(timeout);
+    }
+    catch (const ndn_service_framework::OperationError& error) {
+      throw mapWaitError(error);
+    }
+  };
+  state->cancel = [control] {
+    std::lock_guard lock(control->mutex);
+    if (!control->committed && !control->settled)
+      control->cancelled = true;
+  };
+  state->events = [] () -> EventReader {
+    throw DiError("STREAM_UNAVAILABLE", "local", "events", "video returns a complete clip");
+  };
+  state->diagnostics = [] { return RequestDiagnostics{}; };
+  state->observe = [core](std::function<void(const Event&)> callback) {
+    return core->observe(std::move(callback));
+  };
+  state->onCompletion = [core](
+      std::function<void(std::exception_ptr, std::optional<Result>)> callback) {
+    return core->onCompletion([core, callback = std::move(callback)] {
+      std::optional<Result> result;
+      std::exception_ptr failure;
+      try {
+        result.emplace(core->result(std::chrono::milliseconds::zero()));
+      }
+      catch (...) {
+        failure = mapPublicWaitCallbackError(std::current_exception());
+      }
+      callback(std::move(failure), std::move(result));
+    });
+  };
+  state->resultAsync = [core](std::chrono::milliseconds timeout,
+      std::function<void(std::exception_ptr, std::optional<Result>)> callback) {
+    return core->resultAsync(timeout,
+      [callback = std::move(callback)](std::optional<Result> result, std::exception_ptr failure) {
+        callback(mapPublicWaitCallbackError(std::move(failure)), std::move(result));
+      });
+  };
+
+  // Waiting for child requests requires a blocking continuation outside the Core worker.
+  // The Core ticket and Runtime admission stay owned until that continuation settles.
+  std::thread([control, core, user = std::move(user), request = std::move(request),
+               isRuntimeOpen = std::move(isRuntimeOpen), admission = std::move(admission),
+               id, deadline]() mutable {
+    const auto cancelled = [&] {
+      return DiError("WAN_GENERATION_CANCELLED", "local", "wan-generation",
+                     "generation cancelled", id);
+    };
+    const auto requireActive = [&] {
+      if (control->cancelled || !isRuntimeOpen())
+        throw cancelled();
+      if (std::chrono::steady_clock::now() >= deadline)
+        throw DiError("WAN_GENERATION_TIMEOUT", "local", "wan-generation",
+                      "generation deadline expired", id);
+    };
+    const auto current = [&] {
+      std::lock_guard lock(control->mutex);
+      requireActive();
+    };
+    const auto commit = [&](const std::function<void()>& publish) {
+      std::lock_guard lock(control->mutex);
+      requireActive();
+      publish();
+      control->committed = true;
+    };
+    const auto report = [&](RequestPhase phase, std::uint64_t completed) {
+      std::lock_guard lock(control->mutex);
+      control->progress.phase = phase;
+      control->progress.completed = completed;
+    };
+    const auto cleanupChild = [&](const RequestHandle& child) {
+      if (child.status() == RequestStatus::Pending)
+        child.cancel();
+      if (!child.m_state->waitForCleanup(std::chrono::seconds(6)))
+        throw DiError("WAN_CHILD_CLEANUP_TIMEOUT", "local", "wan-cleanup",
+                      "child cleanup did not settle", id);
+    };
+    std::optional<Result> result;
+    std::exception_ptr failure;
+    try {
+      result.emplace(wan::executeVideo(user, request, current, report, cleanupChild, commit));
+    }
+    catch (const DiError&) {
+      failure = std::current_exception();
+    }
+    catch (const std::exception& error) {
+      failure = std::make_exception_ptr(DiError("WAN_GENERATION_FAILED", "local",
+                                               "wan-generation", error.what(), id));
+    }
+    catch (...) {
+      failure = std::make_exception_ptr(DiError("WAN_GENERATION_FAILED", "local",
+                                               "wan-generation", "unknown failure", id));
+    }
+    {
+      std::lock_guard lock(control->mutex);
+      control->settled = true;
+      control->progress.phase = RequestPhase::SUCCEEDED;
+      if (failure) {
+        try {
+          std::rethrow_exception(failure);
+        }
+        catch (const DiError& error) {
+          control->progress.phase = error.code() == "WAN_GENERATION_CANCELLED"
+                                    ? RequestPhase::CANCELLED : RequestPhase::FAILED;
+          control->progress.failureCode = error.code();
+          control->progress.failureBoundary = error.boundary();
+        }
+      }
+    }
+    admission.reset();
+    if (failure)
+      core->fail(std::move(failure));
+    else
+      core->complete(std::move(*result));
+  }).detach();
+  return RequestHandle(std::move(state));
+}
 
 std::string RequestHandle::id() const
 {
@@ -649,6 +814,30 @@ Result RequestHandle::result(std::chrono::milliseconds timeout) const
 void RequestHandle::cancel() const
 {
   if (m_state && m_state->cancel) m_state->cancel();
+}
+
+bool
+RequestHandle::waitForCleanup(std::chrono::milliseconds timeout) const
+{
+  if (!m_state || timeout.count() < 0)
+    throw DiError("INVALID_ARGUMENT", "local", "cleanup", "invalid request cleanup wait");
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  if (status() == RequestStatus::Pending) {
+    try {
+      (void)result(timeout);
+    }
+    catch (const DiError& error) {
+      if (error.code() == "LOCAL_WAIT_TIMEOUT" && status() == RequestStatus::Pending)
+        return false;
+      if (status() == RequestStatus::Pending)
+        throw;
+    }
+  }
+  if (!m_state->waitForCleanup)
+    return true;
+  return m_state->waitForCleanup(std::max(std::chrono::milliseconds(0),
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      deadline - std::chrono::steady_clock::now())));
 }
 
 EventReader RequestHandle::events() const
@@ -751,6 +940,15 @@ const ModelManifest& PreparedModel::manifest() const noexcept
 {
   static const ModelManifest empty;
   return m_package ? m_package->manifest : empty;
+}
+
+std::string
+PreparedModel::serviceName() const
+{
+  if (!m_package || !m_package->registration)
+    throw DiError("INVALID_HANDLE", "local", "model", "prepared model has no registration");
+  return nativeParseJson(m_package->registration->configurationJson)
+    .at("request").at("service").get<std::string>();
 }
 
 std::string
@@ -867,6 +1065,19 @@ NativeRequestOptions PreparedModel::projectOptions(const RequestOptions& options
   native.applicationRequestId = options.applicationRequestId;
   native.maxInlineInputBytes = options.maxInlineInputBytes;
   native.requireTensorSegmentManifests = options.requireTensorSegmentManifests;
+  native.preferredProvidersByRole = options.preferredProvidersByRole;
+  native.enableRemoteCancellation = options.enableRemoteCancellation;
+  for (auto& [role, provider] : native.preferredProvidersByRole) {
+    try {
+      const ndn::Name parsed(provider);
+      if (provider.empty() || provider.front() != '/' || parsed.empty())
+        throw std::invalid_argument("preferred Provider identity must be an absolute NDN name");
+      provider = parsed.toUri();
+    }
+    catch (const std::exception& error) {
+      throw DiError("INVALID_ARGUMENT", "local", "request", error.what());
+    }
+  }
   for (const auto& providerName : options.providerNames) {
     try {
       const ndn::Name parsed(providerName);
@@ -1126,6 +1337,9 @@ RequestHandle PreparedModel::requestInternal(
                     std::move(value.modelDigest), std::move(value.planDigest)};
     };
     state->cancel = [native] { native->cancel(); };
+    state->waitForCleanup = [native](std::chrono::milliseconds timeout) {
+      return native->waitForCleanup(timeout);
+    };
     state->deadline = native->deadline();
     state->events = [native, deadline = state->deadline] {
       auto reader = std::make_shared<NativeEventReader>(native->events());

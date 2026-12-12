@@ -82,11 +82,14 @@ void validateSpecIdentity(const PreparationSpec& spec)
   if (nativePlanningDigest(spec.configurationJson) != spec.configurationDigest)
     throw std::invalid_argument("preparation configuration digest differs from pinned identity");
   if (spec.sourceFreeStoredModel) {
-    if (NativeRequestCatalog::usesLocalGguf(catalog))
-      throw std::invalid_argument("DI_GGUF_PIPELINE_MODEL_PUBLICATION");
     // Request-time source preparation opens the same stored package; its frozen mode stays source.
     const auto mode = runtime.value("model_input", NativeJson::object()).value(
       "mode", std::string{"source"});
+    if (NativeRequestCatalog::usesLocalGguf(catalog) &&
+        (mode != "stored" || catalog.at("splitter").at("kind") != GGUF_FOLDER_SPLITTER ||
+         catalog.at("model").at("adapter").at("name") != GGUF_CHAT_ADAPTER ||
+         catalog.at("source").contains("gguf_folder")))
+      throw std::invalid_argument("DI_GGUF_PIPELINE_MODEL_PUBLICATION");
     if (!spec.loadStoredModel || !spec.storedModelHandle || !spec.storedRepositoryTarget ||
         !digest(spec.storedModelHandle->rootWireDigest) ||
         (mode != "stored" && mode != "source") ||
@@ -628,7 +631,8 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
   if (spec.sourceFreeStoredModel) {
     logSpec220PreparationStage("stored-open.begin");
     storedModel = spec.loadStoredModel(spec, deadline);
-    storedModel->publication.validate();
+    if (storedModel->publication)
+      storedModel->publication->validate();
     preparedPublication = std::move(storedModel->publication);
     logSpec220PreparationStage("stored-open.complete");
   }
@@ -651,7 +655,10 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
      !preparedPublication->preparedMetadataJson.empty());
   NativeCanonicalSource source;
   NativeRequestCatalog catalog;
-  if (localGguf) {
+  if (storedModel) {
+    catalog = std::move(storedModel->catalog);
+  }
+  else if (localGguf) {
     logSpec220PreparationStage("gguf-catalog-load.begin");
     catalog = NativeRequestCatalog::load(spec.catalogConfigurationJson, {}, control);
     logSpec220PreparationStage("gguf-catalog-load.complete");
@@ -664,15 +671,10 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
     // root. Canonical model and initializer bytes are not reread.
     source.materialManifest = preparedPublication->materialManifest;
     source.preparedMetadataJson = preparedPublication->preparedMetadataJson;
-    if (storedModel) {
-      catalog = std::move(storedModel->catalog);
-    }
-    else {
-      logSpec220PreparationStage("catalog-load-reference-hit.begin");
-      catalog = NativeRequestCatalog::load(spec.catalogConfigurationJson,
-                                           std::move(source), control);
-      logSpec220PreparationStage("catalog-load-reference-hit.complete");
-    }
+    logSpec220PreparationStage("catalog-load-reference-hit.begin");
+    catalog = NativeRequestCatalog::load(spec.catalogConfigurationJson,
+                                         std::move(source), control);
+    logSpec220PreparationStage("catalog-load-reference-hit.complete");
     memory.sourceBytes = 0;
     memory.initializerBytes = 0;
     updatePeak();
@@ -707,7 +709,7 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
     memory.splitCount = 1;
   }
   requireActive(deadline, spec.cancelled);
-  if (!catalog.preparation || !catalog.splitter || !catalog.cooperativeSplitter)
+  if (!catalog.preparation || !catalog.cooperativeSplitter)
     throw std::runtime_error("DI_NATIVE_PREPARATION_UNSUPPORTED_CAPABILITY");
   const auto& descriptor = catalog.model.descriptor;
   if (descriptor.modelName.empty() || catalog.model.canonicalSourceName.empty() ||
@@ -803,7 +805,7 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
   // A complete reference-only hit carries logical source identity but no
   // canonical source or initializer bytes. Do not charge those absent bytes
   // as retained process memory or let them evict an unrelated package.
-  if (!completePreparedHit && catalog.model.descriptor.adapterId != GGUF_FOLDER_ADAPTER) {
+  if (!completePreparedHit && !isGgufFolderAdapter(catalog.model.descriptor.adapterId)) {
     addSize(retained, catalog.model.canonicalSourceBytes);
     addSize(retained, catalog.model.canonicalInitializerBytes);
   }

@@ -998,9 +998,10 @@ harness 悄悄关闭 parallel SVS production，benchmark 也会显得很慢。�
 latency floor 时应保持 `--performance-mode` 与上面的 runtime profile 一致；
 只有在实验明确研究单线程 production 行为时，才设置
 `--svs-disable-parallel-production`。
-# Spec 111 Python 优化与部署 API
 
-新应用通过 `ndnsf_distributed_inference.sdk` 构造进程内策略套件，并从
-`ndnsf_distributed_inference.app_sdk` 使用部署和持久请求 API。精确模型请求
-只暴露语义一致候选；替代模型必须由应用明确授权。模型始终是外部制品。
-Spec 111 只用 MiniNDN；OCI/SIF 与 iTiger 执行留给 Spec 110 的新候选身份。
+## 分布式推理
+
+宿主 Python 应用从 `ndnsf_distributed_inference.api` 打开原生 `Runtime`，
+用 `User.request` 提交完整任务。每次提交返回一个 `RequestHandle`，用于读取进度、
+取消和获取最终结果。模型替换需要应用明确授权。
+参见[原生应用请求](NDNSF-DistributedInference/README_ch.md#原生应用请求)。

@@ -1,56 +1,33 @@
 #!/bin/bash
-# Run the deployment lifecycle experiment.
-# Requires MiniNDN + coordinator + providers to be set up first
-# (e.g., by running NDNSF_DI_NativeTracer_Minindn.py in the background).
+# Verify native request admission, cancellation, capacity reuse and cache leases.
 
 set -euo pipefail
 
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="${1:-/tmp/ndnsf-lifecycle-experiment}"
-REQUESTS="${2:-3}"
+if [[ $# != 4 || $1 != --prefix || $3 != --output-dir ]]; then
+    echo "Usage: $0 --prefix INSTALLED_PREFIX --output-dir NEW_EVIDENCE_DIRECTORY" >&2
+    exit 2
+fi
 
-export PYTHONPATH="$REPO/NDNSF-DistributedInference:$REPO/pythonWrapper:$REPO/Experiments"
+repo=$(cd "$(dirname "$0")/.." && pwd)
+prefix=$(realpath -e -- "$2")
+output=$(realpath -m -- "$4")
+cache_test="$prefix/libexec/ndnsf-tests/di-provider-assembly"
+if [[ ! -x $cache_test ]]; then
+    echo "Missing installed native cache test: $cache_test" >&2
+    exit 2
+fi
 
-echo "=== Starting MiniNDN harness (background) ==="
-sudo -n python3 "$REPO/Experiments/NDNSF_DI_NativeTracer_Minindn.py" \
-  --out "$OUT" \
-  --runtime-aware-user-planner \
-  --requests "$REQUESTS" \
-  --concurrency 1 \
-  --full-network \
-  --tracer-deterministic-runner \
-  --enable-native-admission-lease \
-  --assignment capacity-pool \
-  --provider-check-timeout 60 &
+if [[ $EUID != 0 ]]; then
+    exec sudo -n -- "$repo/Experiments/run_deployment_lifecycle_experiment.sh" \
+        --prefix "$prefix" --output-dir "$output"
+fi
 
-HARNESS_PID=$!
-echo "Harness PID: $HARNESS_PID"
-
-# Wait for providers to be ready (check for provision-ready marker)
-echo "=== Waiting for providers ==="
-for i in $(seq 1 30); do
-    if grep -q "PROVISION_READY" "$OUT/logs/"*.log 2>/dev/null; then
-        echo "Providers ready after ${i}s"
-        break
-    fi
-    sleep 1
-done
-
-# Wait for coordinator
-sleep 3
-
-echo "=== Running lifecycle experiment ==="
-python3 "$REPO/Experiments/NDNSF_DI_Deployment_Lifecycle_Experiment.py" \
-  --out "$OUT" \
-  --requests "$REQUESTS" \
-  --permission-wait-ms 5000
-
-EXIT_CODE=$?
-
-echo "=== Experiment exit code: $EXIT_CODE ==="
-
-# Cleanup
-kill $HARNESS_PID 2>/dev/null || true
-wait $HARNESS_PID 2>/dev/null || true
-
-exit $EXIT_CODE
+umask 077
+env -u PYTHONPATH -u PYTHONHOME /usr/bin/python3 \
+    "$repo/Experiments/NDNSF_DI_NativeTracer_Minindn.py" native-workload-toy \
+    --prefix "$prefix" --output-dir "$output"
+cache_suite=DiProviderAssembly/Spec188ProviderReferenceAssembly
+LD_LIBRARY_PATH="$prefix/lib" "$cache_test" \
+    --run_test="$cache_suite/ProviderArtifactCacheStopPreservesActiveLeaseUntilRelease,MemoryLifecycleAlternatesModelsAndReclaimsEvictedArtifacts" \
+    --report_level=detailed 2>&1 | tee "$output/native-cache-lease.log"
+echo "NDNSF_DI_DEPLOYMENT_LIFECYCLE_TOY_OK evidence=$output"

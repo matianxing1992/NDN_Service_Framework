@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceProvider.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/llama/llama-server-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeObservedOfferV3.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
@@ -2431,6 +2432,61 @@ acceptingAckHandler(std::string message)
 }
 
 bool
+hasLlamaCacheHintCapability(const ndn_service_framework::RequestMessage& request)
+{
+  if (!request.hasRequestCapabilities())
+    return false;
+  const auto& fields = request.getRequestCapabilities();
+  return fields.hasField(LLAMA_CACHE_HINT_CAPABILITY) &&
+         fields.getField(LLAMA_CACHE_HINT_CAPABILITY) == "required" &&
+         fields.hasField("RequestScopedConfidentialityV1") &&
+         fields.getField("RequestScopedConfidentialityV1") == "required";
+}
+
+ServiceProvider::AsyncTargetedRequestHandler
+makeLlamaCacheHintHandler(std::shared_ptr<const LlamaChatResponseCache> cache,
+                          std::string providerBoot)
+{
+  return [cache = std::move(cache), boot = std::move(providerBoot)](
+    const ndn::Name& requester, const ndn::Name& provider, const ndn::Name& service,
+    const ndn::Name&, const ndn_service_framework::RequestMessage& request,
+    ServiceProvider::AsyncTargetedCompletion complete) {
+    ndn_service_framework::ResponseMessage response;
+    try {
+      const auto payload = request.getPayload();
+      if (requester.empty() || service.empty() || request.getTargetProvider() != provider ||
+          !hasLlamaCacheHintCapability(request) || payload.empty() || payload.size() > 4096)
+        throw std::invalid_argument("invalid cache hint target or payload");
+      auto query = nativeParseJson(std::string(payload.begin(), payload.end()), 4);
+      const auto& scope = query.at("scope");
+      const auto token = query.at("token").get<std::string>();
+      if (query.size() != 6 || !scope.is_array() || scope.size() != 4 ||
+          !std::all_of(scope.begin(), scope.end(), [] (const auto& value) {
+            return value.is_string() && !value.template get_ref<const std::string&>().empty();
+          }) || !query.at("request_id").is_string() || !query.at("attempt").is_number_unsigned() ||
+          query.at("boot") != boot || !query.at("nonce").is_string() ||
+          !isLlamaCacheHintToken(token))
+        throw std::invalid_argument("invalid cache hint binding");
+      const auto key = llamaChatHintScope(requester.toUri(), service.toUri(),
+        scope.at(0).get<std::string>(), scope.at(1).get<std::string>(),
+        scope.at(2).get<std::string>(), scope.at(3).get<std::string>());
+      query["hit"] = hasLlamaChatCacheHint(*cache, key, token);
+      query.erase("scope");
+      query.erase("token");
+      const auto wire = nativeCanonicalJson(query);
+      ndn::Buffer payloadWire(wire.begin(), wire.end());
+      response.setPayload(payloadWire, payloadWire.size());
+      response.setStatus(true);
+    }
+    catch (const std::exception&) {
+      response.setStatus(false);
+      response.setErrorInfo("LLAMA_CHAT_CACHE_HINT_REJECTED");
+    }
+    complete(std::move(response));
+  };
+}
+
+bool
 isNativeConversationHandoffBootstrap(
   const ndn_service_framework::RequestMessage& request)
 {
@@ -2534,7 +2590,8 @@ makeLeaseRouter(const std::shared_ptr<HostState>& host)
       // routing so in-flight records finish their cleanup.
       if (target->draining->load(std::memory_order_relaxed) &&
           operation.operation != LeaseOperation::Abort &&
-          operation.operation != LeaseOperation::Release) {
+          operation.operation != LeaseOperation::Release &&
+          operation.operation != LeaseOperation::Inspect) {
         LeaseOperationResponse failure;
         failure.status = false;
         failure.operation = operation.operation;
@@ -3747,6 +3804,9 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
       "native service definition requires a serviceName");
   }
   const bool selectionProvisionedRoles = service.allowedRoles.empty();
+  if (service.conflictLeasePolicy && config.executionLeaseTargetService != service.serviceName) {
+    throw std::invalid_argument("conflict permit policy requires the native execution lease");
+  }
   if (selectionProvisionedRoles &&
       ((!service.ackHandler && !service.asyncAckHandler) ||
        !config.runnerPreparationFactory || !config.protectedRuntimeFactory ||
@@ -3953,6 +4013,12 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
       targetedRequestHandler = makeNativeConversationHandoffHandler(
         runtime, service.handoffOwnerContextResolver, handoffRegistry, m_provider);
     }
+    if (service.llamaChatCache) {
+      if (targetedRequestHandler)
+        throw std::invalid_argument("multiple native targeted handlers for one service");
+      targetedRequestHandler = makeLlamaCacheHintHandler(service.llamaChatCache,
+                                                        m_provider->getProviderBootEpoch());
+    }
 
     draining = std::make_shared<std::atomic<bool>>(false);
     admissionStopped = std::make_shared<std::atomic<bool>>(false);
@@ -3998,27 +4064,35 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
       ? service.ackHandler
       : acceptingAckHandler("native provider ready");
     auto asyncAckHandler = service.asyncAckHandler;
-    if (service.handoffOwnerContextResolver) {
+    if (service.handoffOwnerContextResolver || service.llamaChatCache) {
+      const auto controlBootstrap = [handoff = bool(service.handoffOwnerContextResolver),
+                                     cache = bool(service.llamaChatCache)](
+          const ndn_service_framework::RequestMessage& request) {
+        return (handoff && isNativeConversationHandoffBootstrap(request)) ||
+               (cache && request.getRequestMode() == ndn_service_framework::tlv::TargetedBootstrapRequest &&
+                request.getPayload().empty() && hasLlamaCacheHintCapability(request));
+      };
       const auto modelAckHandler = ackHandler;
-      ackHandler = [modelAckHandler](const ndn_service_framework::RequestMessage& request) {
-        if (isNativeConversationHandoffBootstrap(request)) {
+      ackHandler = [modelAckHandler, controlBootstrap](
+          const ndn_service_framework::RequestMessage& request) {
+        if (controlBootstrap(request)) {
           ServiceProvider::AckDecision decision;
           decision.status = true;
-          decision.message = "native conversation handoff control";
+          decision.message = "native targeted control";
           return decision;
         }
         return modelAckHandler(request);
       };
       if (asyncAckHandler) {
         const auto modelAsyncAckHandler = asyncAckHandler;
-        asyncAckHandler = [modelAsyncAckHandler](
+        asyncAckHandler = [modelAsyncAckHandler, controlBootstrap](
             const ServiceProvider::AckRequestContext& context,
             const ndn_service_framework::RequestMessage& request,
             ServiceProvider::AsyncAckCompletion completion) {
-          if (isNativeConversationHandoffBootstrap(request)) {
+          if (controlBootstrap(request)) {
             ServiceProvider::AckDecision decision;
             decision.status = true;
-            decision.message = "native conversation handoff control";
+            decision.message = "native targeted control";
             completion(std::move(decision));
             return;
           }
@@ -4050,7 +4124,8 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
     target->handoffRegistry = handoffRegistry;
     target->lease = std::make_shared<ExecutionLeaseService>(
       host->providerName, service.serviceName,
-      makeHostSlotResolver(host, selectionProvisionedRoles), host->sharedLease);
+      makeHostSlotResolver(host, selectionProvisionedRoles), host->sharedLease,
+      service.conflictLeasePolicy);
     {
       std::lock_guard<std::mutex> routerLock(host->routerMutex);
       host->targets[service.serviceName] = std::move(target);

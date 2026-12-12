@@ -67,6 +67,8 @@ struct GenericExecutionLease
   uint64_t expiresAtMs = 0;
   uint64_t executionDeadlineMs = 0;
   std::string idempotencyKey;
+  /** Optional authority deadline for reservation, renewals and execution. */
+  uint64_t authorizationDeadlineMs = 0;
 };
 
 struct ExecutionLeaseBinding

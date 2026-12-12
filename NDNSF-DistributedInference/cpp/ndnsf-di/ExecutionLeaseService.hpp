@@ -20,6 +20,9 @@ inline constexpr char NATIVE_EXECUTION_LEASE_CAPABILITY[] = "execution-lease-tra
 inline constexpr char NATIVE_EXECUTION_RESOURCE_SCHEMA[] = "ndnsf-di-selection-resources-v1";
 
 struct NativeSelectionRoleV3;
+namespace detail {
+struct ConflictLeasePolicy;
+} // namespace detail
 
 struct NativeLeaseResourceCharge
 {
@@ -57,6 +60,7 @@ enum class LeaseOperation
   Abort,
   Renew,
   Release,
+  Inspect,
 };
 
 struct LeaseOperationRequest
@@ -72,6 +76,8 @@ struct LeaseOperationRequest
   ndn::Buffer resourceBindingProof;
   std::vector<std::string> roles;
   uint64_t expiresAtMs = 0;
+  uint64_t attempt = 0;
+  std::string conflictPermit;
 };
 
 struct LeaseOperationResponse
@@ -143,6 +149,12 @@ public:
                         ConflictKeyResolver conflictKeyResolver,
                         std::shared_ptr<SharedExecutionLeaseState> sharedState);
 
+  ExecutionLeaseService(std::string providerName,
+                        std::string targetServiceName,
+                        ConflictKeyResolver conflictKeyResolver,
+                        std::shared_ptr<SharedExecutionLeaseState> sharedState,
+                        std::shared_ptr<const detail::ConflictLeasePolicy> conflictPolicy);
+
   std::string
   handle(const ExecutionLeaseRequestContext& context,
          const std::string& payload,
@@ -161,6 +173,7 @@ private:
   std::string m_targetServiceName;
   ConflictKeyResolver m_conflictKeyResolver;
   std::shared_ptr<SharedExecutionLeaseState> m_sharedState;
+  std::shared_ptr<const detail::ConflictLeasePolicy> m_conflictPolicy;
 };
 
 } // namespace ndnsf::di

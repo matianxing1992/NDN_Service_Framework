@@ -684,7 +684,6 @@ BOOST_AUTO_TEST_CASE(LegalCatalogSealsTheTwoStageLayoutAndHandoff)
 {
   const auto fixture = makeCatalog(toySchedule(), {4}, 4);
   const auto loaded = loadCatalog(fixture);
-  BOOST_REQUIRE(loaded.splitter);
   BOOST_REQUIRE(loaded.cooperativeSplitter);
   BOOST_CHECK_EQUAL(loaded.cooperativeSplitter->identity().name, "native-deepseek-v41-split");
   BOOST_CHECK_EQUAL(loaded.model.descriptor.adapterId, "deepseek-v41");
@@ -788,9 +787,10 @@ BOOST_AUTO_TEST_CASE(LegalCatalogSealsTheTwoStageLayoutAndHandoff)
   BOOST_CHECK(!boundary.identityDigest.empty());
 
   // The catalog's own splitter re-enumerates the sealed candidate.
-  BOOST_REQUIRE(loaded.splitter);
-  const auto enumerated = loaded.splitter->enumerate(
-    loaded.model.descriptor, loaded.model.graph, NativeCandidateBudget{8, 1000, 1});
+  BOOST_REQUIRE(loaded.cooperativeSplitter);
+  const auto enumerated = loaded.cooperativeSplitter->enumerate(
+    loaded.model.descriptor, loaded.model.graph, NativeCandidateBudget{8, 1000, 1},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(enumerated.size(), 1U);
   // The splitter re-enumerates its own sealed (pre-binding) candidate; the
   // catalog's prepared candidate is that same layout after the facts-derived
@@ -1011,8 +1011,9 @@ BOOST_AUTO_TEST_CASE(OfficialFortyLayerCatalogSealsAnotherAllowedCut)
   BOOST_CHECK_EQUAL(upstream.layerEnd, 8U);
   BOOST_CHECK_EQUAL(downstream.layerBegin, 8U);
   BOOST_CHECK_EQUAL(downstream.layerEnd, 40U);
-  const auto enumerated = loaded.splitter->enumerate(
-    loaded.model.descriptor, loaded.model.graph, NativeCandidateBudget{8, 1000, 1});
+  const auto enumerated = loaded.cooperativeSplitter->enumerate(
+    loaded.model.descriptor, loaded.model.graph, NativeCandidateBudget{8, 1000, 1},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(enumerated.size(), 1U);
   BOOST_CHECK_EQUAL(enumerated.front().candidateDigest,
                     enumerated.front().computedDigest());
@@ -1273,9 +1274,10 @@ BOOST_AUTO_TEST_CASE(OnnxSourceCatalogStillLoads)
                   {"postprocessing", NativeJson::object()}}}};
   const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(configuration),
                                                 source, control);
-  BOOST_REQUIRE(loaded.splitter);
-  const auto candidates = loaded.splitter->enumerate(loaded.model.descriptor,
-                                                     loaded.model.graph, {});
+  BOOST_REQUIRE(loaded.cooperativeSplitter);
+  const auto candidates = loaded.cooperativeSplitter->enumerate(loaded.model.descriptor,
+                                                     loaded.model.graph, {},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   BOOST_CHECK_EQUAL(candidates.front().executionPlan.roles.size(), 1U);
   BOOST_CHECK_NO_THROW(candidates.front().validate(loaded.model.graph));

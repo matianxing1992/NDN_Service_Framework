@@ -347,12 +347,6 @@ BOOST_AUTO_TEST_CASE(CooperativePlacementRejectsExpiredControlBeforeSelection)
     {}, "", {}, {}, 0, expired), std::runtime_error);
 }
 
-BOOST_AUTO_TEST_CASE(LegacyPlacementVtableCannotEnterCooperativeRuntime)
-{
-  BOOST_CHECK((!std::is_base_of<CooperativePlacementStrategy, NativePlacementStrategy>::value));
-  BOOST_CHECK((!std::is_convertible<NativePlacementStrategy*, CooperativePlacementStrategy*>::value));
-}
-
 BOOST_AUTO_TEST_CASE(AdapterRegistryUsesExplicitReplaceBeforeFreeze)
 {
   NativeAdapterRegistry registry;

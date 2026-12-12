@@ -62,7 +62,7 @@ public:
   }
 };
 
-class CoreDelegationSplit final : public NativeModelSplitStrategy
+class CoreDelegationSplit final : public CooperativeModelSplitStrategy
 {
 public:
   NativeStrategyIdentity identity() const override
@@ -72,9 +72,9 @@ public:
 
   std::vector<NativeSplitCandidate> enumerate(
     const NativeModelDescriptor&, const NativeGraphSnapshot&,
-    const NativeCandidateBudget&) const override
+    const NativeCandidateBudget&, const ExtensionControl& control) const override
   {
-    return {};
+    control.requireActive(); return {};
   }
 };
 
@@ -163,7 +163,7 @@ submitUnlinkedRequest(NativeInferenceClient& client, const NativeModelRef& model
   NativeRequestOptions options;
   options.timeoutMs = 2'000;
   options.ackTimeoutMs = 100;
-  return client.request(model, input,
+  return client.requestCooperative(model, input,
                         std::make_shared<CoreDelegationSplit>(),
                         std::make_shared<NativePreSplitFirstPlacement>(), options);
 }

@@ -1213,6 +1213,7 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                 requester.get('model_input', {}).get('mode') not in ('source', 'stored') or
                 requester.get('request', {}).get('generation_mode') != 'TOKEN_STREAMING' or
                 requester.get('request', {}).get('independent_requests') or
+                requester.get('request', {}).get('workload') or
                 any('conversation_id' in t for t in requester.get('turns', [])) or
                 any(a['external'] or a.get('resources', {}).get('gpu_devices')
                     for a in config['actors'])):
@@ -1230,7 +1231,8 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
         turns = requester.get('turns', [])
         if (config['platform']['kind'] != 'minindn' or 'fixed_placement' not in requester or
                 request.get('generation_mode') != 'TOKEN_STREAMING' or
-                request.get('independent_requests') or request.get('application_request_id') or
+                request.get('independent_requests') or request.get('workload') or
+                request.get('application_request_id') or
                 requester.get('model_input', {}).get('mode') not in ('source', 'stored') or
                 not conversation.get('journal') or initial.get('mode') != 'FULL_CONTEXT' or
                 'parent_state_file' in initial or 'parent_checkpoint_digest' in initial or

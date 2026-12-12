@@ -5,11 +5,13 @@
 
 namespace ndnsf::di {
 
+struct NativeGgufFolder;
+
 /** Derive a whole-model role from the prepared directory, independently of its location. */
 deepseek::GgufPipelineCatalogLayout
 buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descriptor,
   std::map<std::string, NativeRoleResourceRequirement> resources,
-  const NativeAssemblyControl& control);
+  const NativeAssemblyControl& control, const NativeGgufFolder* storedGguf = nullptr);
 
 } // namespace ndnsf::di
 

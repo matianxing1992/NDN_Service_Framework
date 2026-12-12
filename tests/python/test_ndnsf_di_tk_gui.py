@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ndnsf_distributed_inference.app_sdk.gui import (
+from ndnsf_distributed_inference.ui.gui import (
     ControllerTabConfig,
     FakeRuntimeFactory,
     NdnsfSvsEnvConfig,
@@ -18,6 +18,7 @@ from ndnsf_distributed_inference.app_sdk.gui import (
     RoleRuntimeController,
     RoleProcessState,
     ThreeRoleGuiProfile,
+    UserDirectTab,
     UserRequestConfig,
     UserTabConfig,
     apply_role_config_file,
@@ -38,7 +39,7 @@ class TkGuiHelperTests(unittest.TestCase):
     def test_yolo_smoke_starts_installed_native_roles(self) -> None:
         runner = mock.Mock()
         runner.REGRESSION_CASES = RegressionRunnerTab.REGRESSION_CASES
-        runner.yolo_args_var.get.return_value = (
+        runner.regression_args_var.get.return_value = (
             '--spec201-candidate "/tmp/test candidate.json" --spec201-candidate-sha256 digest'
         )
         RegressionRunnerTab.run_yolo_2x2_smoke(runner)
@@ -58,11 +59,38 @@ class TkGuiHelperTests(unittest.TestCase):
         runner.run_yolo_2x2_smoke.assert_called_once_with()
         runner._start.assert_not_called()
 
+    def test_qwen_selection_forwards_native_deployment(self) -> None:
+        runner = mock.Mock()
+        runner.REGRESSION_CASES = RegressionRunnerTab.REGRESSION_CASES
+        runner.regression_case_var.get.return_value = "qwen06b-native"
+        runner.regression_args_var.get.return_value = '--deployment "/tmp/frozen profile.json"'
+        RegressionRunnerTab.run_selected_regression(runner)
+        args, kwargs = runner._start.call_args
+        self.assertEqual(args[0][1:], [
+            "Experiments/NDNSF_DI_Run_Minindn_Regressions.py", "--case", "qwen06b-native",
+            "--deployment", "/tmp/frozen profile.json",
+        ])
+        self.assertEqual(kwargs["success_markers"], ("SPEC220_CPP_MODEL_REFERENCE_PASS", ""))
+
+    def test_core_collaboration_calls_generic_runtime(self) -> None:
+        tab = mock.Mock()
+        runtime = tab.controller.runtime
+        runtime.request_collaboration.return_value = mock.Mock(status=True, payload=b"out")
+        request = UserRequestConfig(service_name="/Inspect", payload="bound")
+        roles = [{"role": "Inspect"}]
+        UserDirectTab._send_collaboration_thread(tab, request, {"roles": roles, "key_scopes": {}})
+        runtime.request_collaboration.assert_called_once_with(
+            "/Inspect", b"bound", roles=roles, key_scopes={},
+            ack_timeout_ms=request.ack_timeout_ms, timeout_ms=request.timeout_ms)
+        self.assertIn("out", tab.queue.put.call_args.args[0][1])
+        with self.assertRaisesRegex(ValueError, "native deployment"):
+            UserRequestConfig.from_mapping({"deployment_id": "legacy-plan"})
+
     def test_yolo_candidate_arguments_are_needed_before_launch(self) -> None:
         for value, message in (("", "--spec201-candidate"), ('"', "Invalid YOLO")):
             with self.subTest(value=value):
                 runner = mock.Mock()
-                runner.yolo_args_var.get.return_value = value
+                runner.regression_args_var.get.return_value = value
                 RegressionRunnerTab.run_yolo_2x2_smoke(runner)
                 runner._start.assert_not_called()
                 self.assertIn(message, runner._append.call_args.args[0])
@@ -314,7 +342,7 @@ class TkGuiHelperTests(unittest.TestCase):
                 str(out_dir),
             ])
             with mock.patch(
-                "ndnsf_distributed_inference.app_sdk.gui.subprocess.run",
+                "ndnsf_distributed_inference.ui.gui.subprocess.run",
                 return_value=mock.Mock(returncode=0, stdout="ok"),
             ):
                 summary = run_headless_qwen_minindn(args)

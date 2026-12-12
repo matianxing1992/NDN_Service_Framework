@@ -110,8 +110,7 @@ tensorRankWeights(const NativeJson& layout, bool sourceBound)
   return result;
 }
 
-class PreparedGgufPipelineSplit final : public NativeModelSplitStrategy,
-                                        public CooperativeModelSplitStrategy
+class PreparedGgufPipelineSplit final : public CooperativeModelSplitStrategy
 {
 public:
   explicit PreparedGgufPipelineSplit(NativeSplitCandidate candidate)
@@ -123,7 +122,7 @@ public:
 
   std::vector<NativeSplitCandidate>
   enumerate(const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
-            const NativeCandidateBudget& budget) const override
+            const NativeCandidateBudget& budget) const
   {
     budget.validate();
     if (model.canonicalJson() != m_candidate.model.canonicalJson() ||
@@ -682,8 +681,16 @@ NativeRequestCatalog::loadWithTensorLayouts(const std::string& configurationJson
 }
 
 NativeRequestCatalog
+NativeRequestCatalog::loadStoredGgufChat(const std::string& configurationJson,
+  const NativeGgufFolder& folder, const NativeAssemblyControl& control)
+{
+  return loadImpl(configurationJson, {}, control, nullptr, &folder);
+}
+
+NativeRequestCatalog
 NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanonicalSource source,
-  const NativeAssemblyControl& control, std::vector<NativeOnnxNodeLayout>* layouts)
+  const NativeAssemblyControl& control, std::vector<NativeOnnxNodeLayout>* layouts,
+  const NativeGgufFolder* storedGguf)
 {
   control.requireActive();
   if (configurationJson.size() > NATIVE_REQUEST_CATALOG_MAX_BYTES)
@@ -701,6 +708,9 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   auto& model = entry.model;
   model.descriptor = NativeModelDescriptor::fromCanonicalJson(nativeCanonicalJson(root.at("model")));
   const auto& split = root.at("splitter");
+  if (storedGguf && (split.at("kind") != GGUF_FOLDER_SPLITTER ||
+                     model.descriptor.adapterId != GGUF_CHAT_ADAPTER))
+    throw std::invalid_argument("DI_GGUF_STORED_CATALOG_ADAPTER");
   if (usesLocalGguf(root)) {
     const auto& localSource = root.at("source");
     if (layouts || !source.modelBytes.empty() || source.initializerBytes ||
@@ -715,7 +725,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       split.at("roles").get<std::vector<std::string>>(), model.descriptor.adapter.backends);
     auto layout = split.at("kind") == GGUF_FOLDER_SPLITTER
       ? buildNativeGgufFolderCatalog(root, std::move(model.descriptor), std::move(resources),
-                                    control)
+                                    control, storedGguf)
       : deepseek::nativeBuildGgufPipelineCatalogLayout(
           root, std::move(model.descriptor), std::move(resources), control);
     NativeRequestCatalog result;
@@ -725,15 +735,14 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
         layout.roles, std::move(layout.recipeDigest),
         root.at("max_payload_bytes").get<std::size_t>()));
     const auto splitter = std::make_shared<PreparedGgufPipelineSplit>(layout.candidate);
-    result.splitter = splitter;
     result.cooperativeSplitter = splitter;
     std::vector<NativePreparedPlanningCandidate> candidates;
     candidates.push_back({std::move(layout.candidate), std::move(layout.roles)});
+    const auto generation = result.model.descriptor.adapterId == GGUF_CHAT_ADAPTER ? nullptr :
+      std::make_shared<const deepseek::DeepSeekV41GenerationFacts>(std::move(layout.generation));
     auto owned = std::shared_ptr<const NativePreparedPlanningTemplate>(
       new const NativePreparedPlanningTemplate(result.preparation->modelRefFor(
-        result.model.descriptor), result.cooperativeSplitter, candidates,
-        std::make_shared<const deepseek::DeepSeekV41GenerationFacts>(
-          std::move(layout.generation))));
+        result.model.descriptor), result.cooperativeSplitter, candidates, generation));
     result.planningCache = std::shared_ptr<const NativePreparedPlanningCache>(
       new const NativePreparedPlanningCache(splitter->identity(), std::move(candidates),
         NativeJson::array(), std::move(owned)));
@@ -983,7 +992,6 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     model.graph = transformerStrategy->inspectGraph(
       model.descriptor, model.descriptor.sourceRevision, entry.recipe.maxNodes);
     result.cooperativeSplitter = transformerStrategy;
-    result.splitter = transformerStrategy;
   }
   else if (canonicalSteps) {
     if (model.descriptor.modelFormat != "onnx" || model.descriptor.adapterId != "wan" ||
@@ -1042,8 +1050,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       split.at("service_name").get<std::string>(), std::move(resources), planningControl);
     detail::logNativeWorkPhase(preparationId, "catalog-split-candidate", candidateWork);
     auto strategy = std::make_shared<wan::NativeWanSplitStrategy>(std::move(candidate));
-    result.cooperativeSplitter = strategy;
-    result.splitter = std::move(strategy);
+    result.cooperativeSplitter = std::move(strategy);
   }
   else if (route == CatalogRoute::ONNX_SOURCE) {
     if (split.contains("mode"))
@@ -1093,6 +1100,15 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
          !componentCuts->is_array() || componentCuts->empty() ||
          componentCuts->size() >= model.graph.topologicalOrder.size()))
       throw std::invalid_argument("boundary_nodes requires exclusive component cuts in the source graph");
+    const auto pipelineCuts = split.find("pipeline_boundaries");
+    if (pipelineCuts != split.end()) {
+      if (mode != NativeSourcePartitionMode::COMPONENT || split.contains("boundary_node") ||
+          componentCuts != split.end() || !pipelineCuts->is_array() ||
+          profile.roles.size() < 3 || pipelineCuts->size() != profile.roles.size() - 1 ||
+          pipelineCuts->size() >= model.graph.topologicalOrder.size())
+        throw std::invalid_argument("pipeline_boundaries requires one ordered cut per handoff");
+      profile.pipelineBoundaries = pipelineCuts->get<std::vector<std::string>>();
+    }
     profile.inputIngressRole = split.at("input_ingress_role").get<std::string>();
     profile.resultEgressRole = split.at("result_egress_role").get<std::string>();
     profile.postprocessingJson = nativeCanonicalJson(
@@ -1347,16 +1363,13 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       const auto& order = model.graph.topologicalOrder;
       if (profile.roles.empty())
         throw std::invalid_argument("source partition has no roles");
-      const auto denseWeightsForCut = [&](const std::string& boundaryNode) {
-        const auto boundary = mode == NativeSourcePartitionMode::FULL ? order.end() :
-          std::find(order.begin(), order.end(), boundaryNode);
-        if (mode == NativeSourcePartitionMode::COMPONENT &&
-            (boundary == order.begin() || boundary == order.end() || profile.roles.size() != 2))
-          throw std::invalid_argument("component source boundary does not cover two regions");
+      const auto denseWeightsForCut = [&](const std::vector<std::string>& boundaries) {
+        const auto regions = mapNativeSourceRegions(order, boundaries,
+                                                   [&] { control.requireActive(); });
         std::map<std::uint64_t, std::size_t> regionByNode;
-        for (auto node = order.begin(); node != order.end(); ++node) {
+        for (const auto& [node, region] : regions) {
           control.requireActive();
-          regionByNode.emplace(inspection.canonicalNodeIndices.at(*node), node < boundary ? 0 : 1);
+          regionByNode.emplace(inspection.canonicalNodeIndices.at(node), region);
         }
         std::map<std::string, std::uint64_t> weights;
         for (const auto& role : profile.roles) weights.emplace(role, 0);
@@ -1374,22 +1387,31 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
         }
         return weights;
       };
-      if (componentCuts != split.end()) {
-        const auto names = componentCuts->get<std::vector<std::string>>();
-        const std::set<std::string> unique(names.begin(), names.end());
-        if (unique.size() != names.size())
-          throw std::invalid_argument("component boundaries are duplicated");
-        profile.boundaryNode = names.front();
-        for (auto cut = std::next(names.begin()); cut != names.end(); ++cut)
-          profile.additionalComponentCuts.push_back({*cut, denseWeightsForCut(*cut)});
+      if (mode == NativeSourcePartitionMode::FULL) {
+        profile.denseWeightBytesByRole = denseWeightsForCut({});
       }
-      profile.denseWeightBytesByRole = denseWeightsForCut(profile.boundaryNode);
+      else if (pipelineCuts != split.end()) {
+        profile.denseWeightBytesByRole = denseWeightsForCut(profile.pipelineBoundaries);
+      }
+      else {
+        if (profile.roles.size() != 2)
+          throw std::invalid_argument("component source boundary does not cover two regions");
+        if (componentCuts != split.end()) {
+          const auto names = componentCuts->get<std::vector<std::string>>();
+          const std::set<std::string> unique(names.begin(), names.end());
+          if (unique.size() != names.size())
+            throw std::invalid_argument("component boundaries are duplicated");
+          profile.boundaryNode = names.front();
+          for (auto cut = std::next(names.begin()); cut != names.end(); ++cut)
+            profile.additionalComponentCuts.push_back({*cut, denseWeightsForCut({*cut})});
+        }
+        profile.denseWeightBytesByRole = denseWeightsForCut({profile.boundaryNode});
+      }
     }
     if (mode == NativeSourcePartitionMode::COMPONENT || sourceTensor)
       entry.sourceGraphInspection = std::move(inspection);
     auto strategy = std::make_shared<NativeSourcePartitionStrategy>(std::move(profile));
-    result.cooperativeSplitter = strategy;
-    result.splitter = std::move(strategy);
+    result.cooperativeSplitter = std::move(strategy);
   }
   else if (route == CatalogRoute::DEEPSEEK_V41) {
     // C1: an independent DeepSeek branch. The pinned source/weight digests and
@@ -1509,8 +1531,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     // set it here as well so the automatic catalog carries its contract.
     result.automaticContract = std::make_shared<const AutomaticOnnxContract>(
       automaticModel->contract);
-    result.cooperativeSplitter = strategy;
-    result.splitter = std::move(strategy);
+    result.cooperativeSplitter = std::move(strategy);
   }
   result.stateMapping.inputs = root.value("state_inputs", NativeStateTensorMapping::Roles{});
   result.stateMapping.outputs = root.value("state_outputs", NativeStateTensorMapping::Roles{});
@@ -1619,7 +1640,6 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
         return preparation->sourceRegion(*ownedModel, nodeIds, additionalOutputs, regionControl);
       });
     result.cooperativeSplitter = strategy;
-    result.splitter = strategy;
     deepseekFacts = deepseekLayout->facts;
     result.stateMapping = std::move(deepseekLayout->stateMapping);
     deepseekLayout.reset();

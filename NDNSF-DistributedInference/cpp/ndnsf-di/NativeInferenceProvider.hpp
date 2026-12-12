@@ -26,6 +26,7 @@ class HostState;
 class NativeLocalWithdrawalState;
 class NativeWithdrawalCommitGate;
 class NativeWithdrawalWireBudget;
+class LlamaChatResponseCache;
 
 enum class NativeWithdrawalFailurePolicyV1 { Abort, ForceUnsaved };
 enum class NativeWithdrawalStatusV1 {
@@ -119,6 +120,7 @@ struct NativeServiceDefinition
   // save-batch operations. Do not install a second targeted registration for
   // the same inference service.
   AsyncTargetedRequestHandlerFactory asyncTargetedRequestHandlerFactory;
+  std::shared_ptr<const LlamaChatResponseCache> llamaChatCache;
   // The factory may use this resolver for authenticated handoff events. It is
   // invoked per event with Core's requester/service identities and the
   // immutable operation ID; it must verify the Owner certificate against the
@@ -140,6 +142,7 @@ struct NativeServiceDefinition
   // caller may capture runtime capacity/evidence snapshots for readiness or
   // telemetry; it must not mutate the runtime or replace its handler.
   std::function<void(const NativeProviderCollaborationRuntime&)> runtimeObserver;
+  std::shared_ptr<const detail::ConflictLeasePolicy> conflictLeasePolicy;
 };
 
 /** Build the bounded async handler for the independent network probe service.

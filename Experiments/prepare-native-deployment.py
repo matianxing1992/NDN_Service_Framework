@@ -90,13 +90,15 @@ def write_json(path, value):
         stream.write("\n")
 
 
-def installed_inputs(prefix, profile_resources=()):
+def installed_inputs(prefix, profile_resources=(), *, prepare_source_cache=False):
     """Early delivery check against the installer's existing receipt, before key creation."""
     receipt = prefix / "share/ndnsf/stack-install-manifest.json"
     ledger = read_json(receipt, max_bytes=64 * 1024 * 1024)
     if ledger.get("schema") != 1 or not isinstance(ledger.get("files"), dict):
         raise ValueError("DEPLOYMENT_INSTALL_RECEIPT_INVALID")
     paths = [prefix / "bin" / name for name in NATIVE_PROGRAMS]
+    if prepare_source_cache:
+        paths.append(prefix / "bin/di-prepare-model-cache")
     paths += [prefix / "libexec/ndnsf-di/DI_NativeOnnxAssemblyWorker"]
     paths += [prefix / "lib" / name for name in (
         "libndn-service-framework.so", "libndnsf-distributed-inference.so")]
@@ -967,12 +969,12 @@ def allocation_device_index(device, gpu_count):
 
 
 def validate_single_node_placement(placement):
-    """Bind one, two, four or eight Providers to distinct allocation GPUs of one
-    Slurm node.
+    """Bind Providers to one Slurm node's allocated devices.
 
     The A-route bounded component runs as one Provider on one exclusive GPU;
     the two-Provider form keeps its exact device-mutual-exclusion contract; the
     4/8 rank forms are the multi-rank geometries once their catalog exists.
+    An explicit MPS placement shares one RTX 5000 across bounded clients.
     The frozen two-turn token fixture belongs to the explicit local profile;
     this projection must not declare its own rendered turns.
     """
@@ -1004,13 +1006,16 @@ def validate_single_node_placement(placement):
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: slurm.gpu.type")
     if node.get("cpus", 6) > slurm["tasksPerNode"] * slurm["cpusPerTask"]:
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: node.cpus")
-    # The reserved GPU count and the Provider count must agree, and only the
-    # declared Provider IDs of that count are accepted.  Compare the counts
-    # before device-index bounds so a mismatched placement is reported as such.
-    if not isinstance(providers, list) or len(providers) != count:
+    mps = placement.get("mps", False)
+    if type(mps) is not bool or (mps and (count != 1 or gpu_type != "rtx_5000")):
+        raise ValueError("DEPLOYMENT_SLURM_MPS_REQUIRES_ONE_RTX_5000")
+    # Ordinary bindings reserve one device per Provider. Check roster size
+    # before checking device indices so the rejection identifies the mismatch.
+    allowed_count = range(2, 5) if mps else (count,)
+    if not isinstance(providers, list) or len(providers) not in allowed_count:
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: provider count")
     if {row.get("id") for row in providers if isinstance(row, dict)} != set(
-            SINGLE_NODE_PROVIDER_IDS[:count]):
+            SINGLE_NODE_PROVIDER_IDS[:len(providers)]):
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PROVIDERS_INVALID")
     devices = node.get("gpu_devices")
     if not isinstance(devices, list) or len(set(devices)) != len(devices):
@@ -1018,7 +1023,21 @@ def validate_single_node_placement(placement):
     for device in devices:
         allocation_device_index(device, count)
     claimed = {}
+    caps = []
+    shares = []
     for row in providers:
+        if mps:
+            if row.get("gpu_devices") == [] and set(row) == {"id", "gpu_devices"}:
+                continue
+            if (set(row) != {"id", "gpu_devices", "active_threads_percent", "device_memory_mib"} or
+                    row.get("gpu_devices") != ["allocated:0"] or
+                    type(row["active_threads_percent"]) is not int or
+                    not 0 < row["active_threads_percent"] <= 100 or
+                    type(row["device_memory_mib"]) is not int or row["device_memory_mib"] <= 0):
+                raise ValueError("DEPLOYMENT_SLURM_MPS_PROVIDER_LIMIT_INVALID")
+            caps.append(row["device_memory_mib"])
+            shares.append(row["active_threads_percent"])
+            continue
         if (set(row) != {"id", "gpu_devices"} or
                 not isinstance(row["gpu_devices"], list) or len(row["gpu_devices"]) != 1):
             raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PROVIDERS_INVALID")
@@ -1027,6 +1046,11 @@ def validate_single_node_placement(placement):
         if device in claimed:
             raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_DEVICE_REUSED")
         claimed[device] = row["id"]
+    if mps:
+        if (devices != ["allocated:0"] or len(caps) < 2 or sum(shares) > 100 or
+                sum(caps) >= GPU_GRES_MEMORY_MIB[gpu_type]):
+            raise ValueError("DEPLOYMENT_SLURM_MPS_DEVICE_BUDGET_INVALID")
+        return
     # Every declared allocation device is owned by exactly one Provider.
     if set(devices) != set(claimed):
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: node devices")
@@ -1085,7 +1109,7 @@ def load_slurm_placement(path):
         raise ValueError("DEPLOYMENT_SLURM_PLACEMENT_FIELDS_INVALID")
     required = {"platform", "release", "nodes", "model_input"}
     single_node = single_node_slurm_placement(placement)
-    optional = {"providers"} if single_node else {"turns", "provider_slots"}
+    optional = {"providers", "mps"} if single_node else {"turns", "provider_slots"}
     # Slot errors are the actionable boundary when both the slot list and the
     # remaining fields are wrong; check them before the field-set comparison.
     if not single_node and "provider_slots" in placement:
@@ -1197,7 +1221,7 @@ def apply_slurm_single_node_projection(local_projection, placement):
     same Provider count and IDs as the placement, and the frozen turns stay
     exactly as the local profile validated them.
     """
-    if local_projection.get("placement_mode") == "dynamic":
+    if local_projection.get("placement_mode") == "dynamic" and not placement.get("mps"):
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_REQUIRES_FIXED_PLACEMENT")
     node = placement["nodes"][0]
     rows = placement["providers"]
@@ -1206,6 +1230,8 @@ def apply_slurm_single_node_projection(local_projection, placement):
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PROVIDER_COUNT_MISMATCH")
     projection = dict(local_projection)
     projection["provider_devices"] = {row["id"]: list(row["gpu_devices"]) for row in rows}
+    if placement.get("mps"):
+        projection["allow_sharing"] = True
     projection["provider_nodes"] = [node["id"]] * len(rows)
     projection["nodes"] = [dict(id=node["id"], host=node["host"], cpus=node.get("cpus", 6),
                                 gpu_devices=list(node["gpu_devices"]))]
@@ -1216,7 +1242,7 @@ def apply_slurm_single_node_projection(local_projection, placement):
 
 
 def apply_slurm_single_node_placement(config, placement):
-    """Bind the prepared Providers to distinct GPUs of the single allocation node."""
+    """Bind the prepared Providers to the devices of the single allocation node."""
     node = placement["nodes"][0]
     device_rows = {row["id"]: list(row["gpu_devices"]) for row in placement["providers"]}
     config_nodes = {row["id"]: row for row in config["nodes"]}
@@ -1227,16 +1253,22 @@ def apply_slurm_single_node_placement(config, placement):
     if sorted(actor["id"] for actor in providers) != sorted(device_rows):
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PROVIDER_COUNT_MISMATCH")
     claimed = set()
+    mps = placement.get("mps", False)
+    provider_rows = {row["id"]: row for row in placement["providers"]}
     for actor in config["actors"]:
         devices = device_rows.get(actor["id"], []) if actor["kind"] == "provider" else []
         if actor["kind"] == "provider":
-            if claimed & set(devices):
+            if not mps and claimed & set(devices):
                 raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_DEVICE_REUSED")
             claimed.update(devices)
             actor["parameters"]["offer-backend"] = (
                 "onnxruntime-cuda" if devices else "onnxruntime-cpu")
         actor["node"] = node["id"]
-        actor["resources"].update(gpu_devices=devices, allow_sharing=False)
+        actor["resources"].update(gpu_devices=devices, allow_sharing=bool(mps and devices))
+        if mps and devices:
+            row = provider_rows[actor["id"]]
+            actor["resources"]["mps_active_thread_percentage"] = row["active_threads_percent"]
+            actor["parameters"]["limit-device-memory-mib"] = row["device_memory_mib"]
     config.update(platform=placement["platform"], release=placement["release"])
     # One allocation node has no inter-node route to configure.
     config["network"]["routes"] = []
@@ -1520,6 +1552,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             explicit_inputs=None, image_tools=False, local_projection=None, *, provider_cpus=None,
             model_cache=None):
     dynamic = local_projection is not None and local_projection.get("placement_mode") == "dynamic"
+    use_conversation = local_projection is None or bool(placement and placement.get("mps"))
     selection_providers = local_projection.get("provider_resources", {}) if local_projection else {}
     inputs = root / "inputs"
     inputs.mkdir(mode=0o700)
@@ -1719,7 +1752,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     content_key = homes["authority"] / "content-key.bin"
     content_key.write_bytes(secrets.token_bytes(32))
     journal_key = homes["requester"] / "conversation.key"
-    if local_projection is None:
+    if use_conversation:
         journal_key.write_bytes(secrets.token_bytes(32))
     content_key_id = "content-" + secrets.token_hex(16)
     recipients, offers, parameters = {}, {}, {}
@@ -1912,6 +1945,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             write_json(options_path, options)
             turns.append(dict(input_file=str(input_path), options_file=str(options_path),
                               output_file=str(output_root / ("turn-" + str(index) + "-output.json"))))
+            if use_conversation:
+                turns[-1]["checkpoint_output_file"] = str(
+                    output_root / ("turn-" + str(index) + "-checkpoint.json"))
             frozen.append(dict(token_ids=fixture["input_tokens"],
                                input_sha256=file_digest(input_path),
                                options_sha256=file_digest(options_path)))
@@ -1958,7 +1994,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         request["tokenizer_file"] = str(assets["tokenizer"])
     if local_projection is not None:
         # One Runtime/PreparedModel, two sequential independent requests.
-        request["independent_requests"] = True
+        if not use_conversation:
+            request["independent_requests"] = True
         request.update(local_projection["placement_options"])
     actors = []
     for actor, identity in identities.items():
@@ -2024,10 +2061,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         offer_admission=dict(candidate_digest=candidate_digest, public_key_files={key[2]: str(key[1]) for key in offers.values()},
             policy=dict(schema="spec180-provider-offer-trust-v1", candidateId=candidate_digest[7:],
                 candidateDigest=candidate_digest, trustSchema=namespace + "/trust", entries=admission_entries)))
-    if local_projection is not None:
-        # Independent requests own no conversation journal or checkpoint.
-        pass
-    else:
+    if use_conversation:
         requester["conversation"] = dict(schema="ndnsf-di-native-conversation-v1",
             owner=dict(requester_identity=identities["requester"], service_name=network["service"], security_domain_digest=security_digest),
             journal=dict(identity=profile["id"] if explicit_inputs is not None
@@ -2242,7 +2276,8 @@ def main(argv=None):
             resources = Path(__file__).resolve().parent
             receipt = check_slurm_image_inputs(placement, resources, env)
         else:
-            receipt = installed_inputs(prefix, extra)
+            receipt = installed_inputs(prefix, extra,
+                                       prepare_source_cache=args.model_cache_dir is not None)
         explicit_inputs = None
         local_projection = None
         if args.profile_file is not None:
@@ -2294,7 +2329,8 @@ def main(argv=None):
                            "--recipe", str(recipe_file),
                            "--cache-root", str(cache_root)]
                 completed = subprocess.run(command, stdin=subprocess.DEVNULL,
-                                           capture_output=True, text=True, timeout=3600)
+                                           capture_output=True, text=True, timeout=3600,
+                                           env=dict(env, LD_LIBRARY_PATH=str(prefix / "lib")))
                 if completed.returncode != 0:
                     raise ValueError("DEPLOYMENT_MODEL_CACHE_PREPARE_FAILED: " +
                                      completed.stderr.strip())
@@ -2346,6 +2382,10 @@ def main(argv=None):
             required_mib = (max(row["peakMiB"] for row in provider_budgets.values())
                             if provider_budgets else None)
             minimum_mib = GPU_PREFLIGHT_MIN_MEMORY_MIB
+            if placement.get("mps"):
+                required_mib = sum(row.get("device_memory_mib", 0)
+                                   for row in placement["providers"]) + 1
+                minimum_mib = required_mib
             model = profile["model"]
             if (model["name"], model["family"], model["precision"], model["quantization"]) == (
                     "spec272-deepseek-v41-toy", "deepseek", "fp32", "none"):

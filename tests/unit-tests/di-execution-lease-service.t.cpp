@@ -1,6 +1,11 @@
 #include "tests/boost-test.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeArtifactPolicyAuthority.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit-authority.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
+
+#include <array>
 
 namespace ndnsf::di::test {
 
@@ -77,6 +82,185 @@ BOOST_AUTO_TEST_CASE(MalformedAndUnknownVersionFailClosed)
   BOOST_CHECK_THROW(
     decodeLeaseOperationRequest("{\"schema\":\"future-v2\"}"),
     std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(CenterPermitBindsPrepareToOneAuthorizedLease)
+{
+  const std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> keys(
+    EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr), EVP_PKEY_CTX_free);
+  BOOST_REQUIRE(keys);
+  BOOST_REQUIRE_EQUAL(EVP_PKEY_keygen_init(keys.get()), 1);
+  EVP_PKEY* rawPrivate = nullptr;
+  BOOST_REQUIRE_EQUAL(EVP_PKEY_keygen(keys.get(), &rawPrivate), 1);
+  const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> privateKey(rawPrivate, EVP_PKEY_free);
+  std::array<unsigned char, 32> publicBytes{};
+  std::size_t publicSize = publicBytes.size();
+  BOOST_REQUIRE_EQUAL(EVP_PKEY_get_raw_public_key(privateKey.get(), publicBytes.data(),
+                                                &publicSize), 1);
+  const std::shared_ptr<EVP_PKEY> publicKey(EVP_PKEY_new_raw_public_key(
+    EVP_PKEY_ED25519, nullptr, publicBytes.data(), publicSize), EVP_PKEY_free);
+  BOOST_REQUIRE(publicKey);
+  const NativeJson authority{{"scope", "/conflicts"}, {"authority_identity", "/authority"},
+                             {"epoch", 2}, {"boot_epoch", "authority-boot"}};
+  const auto policy = std::make_shared<const detail::ConflictLeasePolicy>(
+    detail::ConflictLeasePolicy{authority, publicKey, "slot/A", 1});
+  const auto state = std::make_shared<SharedExecutionLeaseState>("epoch-A");
+  auto resolverCalls = 0;
+  ExecutionLeaseService service("/provider/A", "/inference",
+    [&] (const auto&, const auto&) {
+      ++resolverCalls;
+      return std::vector<std::string>{"compute-slot:0"};
+    }, state, policy);
+  const ExecutionLeaseRequestContext context{
+    "/user/A", "/provider/A", EXECUTION_LEASE_SERVICE_NAME, "/control/prepare"};
+  LeaseOperationRequest prepare;
+  prepare.requestId = "request-1";
+  prepare.planDigest = "sha256:" + std::string(64, 'a');
+  prepare.idempotencyKey = "client-prepare";
+  prepare.targetServiceName = "/inference";
+  prepare.providerEpoch = "epoch-A";
+  prepare.resourceBindingProof = ndn::Buffer{1, 2, 3};
+  prepare.roles = {"/role"};
+  prepare.expiresAtMs = 5000;
+  prepare.attempt = 1;
+
+  const NativeJson body{{"schema", detail::NATIVE_CONFLICT_PERMIT_SCHEMA}, {"authority", authority},
+                        {"permitId", "permit-1"}, {"requesterIdentity", context.requesterIdentity},
+                        {"requestId", prepare.requestId}, {"attempt", prepare.attempt},
+                        {"planDigest", prepare.planDigest}, {"issuedAt", 900}, {"expiresAt", 1800},
+                        {"claims", NativeJson::array({{{"resource", "slot/A"}, {"quantity", 1},
+                          {"providerIdentity", "/provider/A"}, {"providerBootEpoch", "epoch-A"}}})}};
+  auto sign = [&] (NativeJson value) {
+    value["signature"] = detail::signNativeConflictPermit(value, *privateKey);
+    return nativeCanonicalJson(value);
+  };
+  const auto send = [&] (const LeaseOperationRequest& request, const auto& actor, uint64_t now) {
+    return decodeLeaseOperationResponse(service.handle(actor, encodeLeaseOperationRequest(request),
+                                                        now));
+  };
+  const auto reject = [&] (const auto& value, const auto& actor, uint64_t now) {
+    const auto response = send(value, actor, now);
+    BOOST_CHECK(!response.status);
+    BOOST_CHECK_EQUAL(response.reasonCode, "DI_CONFLICT_PERMIT_REJECTED");
+  };
+  reject(prepare, context, 1000);
+  for (const auto* field : {"providerBootEpoch", "resource", "quantity"}) {
+    auto wrong = body;
+    wrong["claims"][0][field] = std::string_view(field) == "quantity" ?
+      NativeJson(2) : NativeJson("wrong");
+    prepare.conflictPermit = sign(std::move(wrong));
+    reject(prepare, context, 1000);
+  }
+  auto oldAuthority = body;
+  oldAuthority["authority"]["epoch"] = 1;
+  prepare.conflictPermit = sign(std::move(oldAuthority));
+  reject(prepare, context, 1000);
+  prepare.conflictPermit = sign(body);
+  auto other = context;
+  other.requesterIdentity = "/user/B";
+  reject(prepare, other, 1000);
+  auto different = prepare;
+  different.planDigest.back() = 'b';
+  reject(different, context, 1000);
+  different = prepare;
+  different.attempt = 2;
+  reject(different, context, 1000);
+  reject(prepare, context, 1800);
+  BOOST_CHECK_EQUAL(resolverCalls, 0);
+  BOOST_CHECK_EQUAL(state->table.counters(1000).prepared, 0);
+
+  const auto admitted = send(prepare, context, 1000);
+  BOOST_REQUIRE(admitted.status);
+  BOOST_CHECK_EQUAL(admitted.expiresAtMs, 1800);
+  prepare.idempotencyKey = "client-retry";
+  const auto retry = send(prepare, context, 1001);
+  BOOST_REQUIRE(retry.status);
+  BOOST_CHECK_EQUAL(retry.leaseId, admitted.leaseId);
+  BOOST_CHECK_EQUAL(resolverCalls, 1);
+
+  prepare.conflictPermit.clear();
+  prepare.leaseId = admitted.leaseId;
+  prepare.operation = LeaseOperation::Inspect;
+  BOOST_CHECK_EQUAL(send(prepare, other, 1050).reasonCode, "LEASE_BINDING_MISMATCH");
+  const auto inspected = send(prepare, context, 1050);
+  BOOST_REQUIRE(inspected.status);
+  BOOST_CHECK_EQUAL(inspected.state, "PREPARED");
+  auto wrongPlan = prepare;
+  wrongPlan.planDigest.back() = 'b';
+  BOOST_CHECK_EQUAL(send(wrongPlan, context, 1050).reasonCode, "LEASE_BINDING_MISMATCH");
+  prepare.operation = LeaseOperation::Commit;
+  BOOST_REQUIRE(send(prepare, context, 1100).status);
+  prepare.operation = LeaseOperation::Renew;
+  BOOST_CHECK_EQUAL(send(prepare, context, 1200).reasonCode, "LEASE_EXPIRED");
+  const ndn_service_framework::ExecutionLeaseBinding binding{
+    context.requesterIdentity, prepare.requestId, prepare.targetServiceName, prepare.planDigest,
+    prepare.resourceBindingSchema, prepare.resourceBindingProof};
+  const auto executing = state->table.validateAndActivate(admitted.leaseId, "epoch-A", binding,
+                                                          "activate", 1300, 4000);
+  BOOST_REQUIRE(executing.status);
+  BOOST_CHECK_EQUAL(executing.lease.executionDeadlineMs, 1800);
+  BOOST_CHECK_EQUAL(state->table.cleanupExpired(1800), 1);
+}
+
+BOOST_AUTO_TEST_CASE(SignedResourceProofFencesPreviousProviderBoot)
+{
+  const std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> keys(
+    EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr), EVP_PKEY_CTX_free);
+  BOOST_REQUIRE(keys);
+  BOOST_REQUIRE_EQUAL(EVP_PKEY_keygen_init(keys.get()), 1);
+  EVP_PKEY* rawKey = nullptr;
+  BOOST_REQUIRE_EQUAL(EVP_PKEY_keygen(keys.get(), &rawKey), 1);
+  const std::shared_ptr<EVP_PKEY> privateKey(rawKey, EVP_PKEY_free);
+  std::array<unsigned char, 32> bytes{};
+  auto size = bytes.size();
+  BOOST_REQUIRE_EQUAL(EVP_PKEY_get_raw_public_key(privateKey.get(), bytes.data(), &size), 1);
+  const std::shared_ptr<EVP_PKEY> publicKey(
+    EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr, bytes.data(), size), EVP_PKEY_free);
+  BOOST_REQUIRE(publicKey);
+
+  const NativeJson identity{{"scope", "/toy"}, {"authority_identity", "/authority"},
+                            {"epoch", 1}, {"boot_epoch", "authority-boot"}};
+  const NativeJson config{{"scope", "/toy"}, {"epoch", 1U}, {"boot_epoch", "authority-boot"},
+    {"max_permit_ms", 600U}, {"resources", {{"A", {
+      {"provider", "/provider"}, {"service", "/model"}, {"capacity", 1U},
+      {"exclusive", true}}}}}};
+  detail::ConflictPermitAuthority authority(config, "/authority", privateKey, {{"A", publicKey}});
+  const auto request = [&] (const std::string& id, const std::string& boot) {
+    NativeJson proof{{"schema", detail::CONFLICT_RESOURCE_PROOF}, {"authority", identity},
+      {"provider", "/provider"}, {"service", "/model"}, {"provider_boot", boot},
+      {"requester", "/user"}, {"request_id", id}, {"attempt", 1U},
+      {"resource", "A"}, {"quantity", 1U}, {"issued_at_ms", 900U}, {"expires_at_ms", 2500U}};
+    proof["signature"] = detail::signNativeGrantBytes(*privateKey, nativeCanonicalJson(proof));
+    return NativeJson{{"operation", "ACQUIRE"}, {"requesterIdentity", "/user"}, {"requestId", id},
+      {"attempt", 1U}, {"planDigest", "sha256:" + std::string(64, 'a')},
+      {"absoluteDeadline", 2300U}, {"permitMs", 600U},
+      {"claims", NativeJson::array({{{"resource", "A"}, {"quantity", 1U}, {"exclusive", true}}})},
+      {"resourceProofs", {{"A", proof}}}};
+  };
+  const auto first = request("/first", "700000");
+  auto missing = first;
+  missing.erase("resourceProofs");
+  BOOST_CHECK_THROW(authority.process("/user", missing, 1000), std::invalid_argument);
+  auto tampered = first;
+  tampered["resourceProofs"]["A"]["provider_boot"] = "850000";
+  BOOST_CHECK_THROW(authority.process("/user", tampered, 1000), std::invalid_argument);
+  auto other = first;
+  other["requesterIdentity"] = "/other";
+  BOOST_CHECK_THROW(authority.process("/other", other, 1000), std::invalid_argument);
+
+  const auto held = authority.process("/user", first, 1000);
+  BOOST_REQUIRE(held.at("admitted").get<bool>());
+  const auto oldQueue = request("/old-queue", "700000");
+  BOOST_CHECK_EQUAL(authority.process("/user", oldQueue, 1010).at("state"), "QUEUED");
+  const auto newQueue = request("/new-queue", "800000");
+  BOOST_CHECK_EQUAL(authority.process("/user", newQueue, 1020).at("state"), "QUEUED");
+  BOOST_CHECK_EQUAL(authority.process("/user", oldQueue, 1030).at("state"), "STALE_PROVIDER_BOOT");
+  BOOST_CHECK_EQUAL(authority.process("/user", first, 1040).at("state"), "STALE_PROVIDER_BOOT");
+  BOOST_CHECK_EQUAL(authority.process("/user", newQueue, 1100).at("state"), "QUEUED");
+  const auto next = authority.process("/user", newQueue, 1600);
+  BOOST_REQUIRE(next.at("admitted").get<bool>());
+  BOOST_CHECK_EQUAL(next.at("permit").at("claims").at(0).at("providerBootEpoch"), "800000");
+  BOOST_CHECK_EQUAL(authority.process("/user", oldQueue, 1601).at("state"), "STALE_PROVIDER_BOOT");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -20,7 +20,8 @@ nativeStoredModelConfigurationIdentity(const std::string& configurationJson);
 struct NativeStoredPreparedModel
 {
   NativeRequestCatalog catalog;
-  NativePreparedCanonicalPublication publication;
+  /** Canonical graph material receipt, present for ONNX-backed publications. */
+  std::optional<NativePreparedCanonicalPublication> publication;
   NativeStoredModelCatalog objects;
   std::string configurationJson;
   NativeStoredModelBundleReceipts bundleReceipts;

@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable, Mapping, Protocol
 
 from ndnsf import (
     AckCandidate,
+    AckDecision,
     ExecutionLeaseBinding,
     GenericExecutionLease,
     ProviderCapabilityHint,
@@ -31,8 +32,9 @@ from .core.runtime_contracts import (
     PlanFeasibilityRequirementsV1,
     evaluate_plan_feasibility,
 )
-from .core.contracts import AssignmentContext, canonical_digest
-from .core.deployment_control import AtomicReservationBook
+from .core.deployment_control import (
+    AtomicReservationBook, ReservationDecisionAuthority, SelectionDecision,
+)
 from .core.conflict_coordination import ConflictAdmissionCoordinator
 from .core.recovery import (
     BoundedRecoveryController,
@@ -48,6 +50,112 @@ LEASE_SERVICE_NAME = "/Inference/Control/Lease"
 LEASE_CODEC_SCHEMA = "ndnsf-di-execution-lease-operation-v1"
 RESERVATION_JOURNAL_KIND = "spec129-reservation-book-v1"
 CONFLICT_COORDINATOR_JOURNAL_KIND = "spec130-conflict-coordinator-v1"
+
+
+def bind_reservation_handlers(
+    provider, service: str, *,
+    reservation_book: AtomicReservationBook | None = None,
+    reservation_authorizer: Callable[[Mapping[str, object]], bool] | None = None,
+    conflict_admission_gate: Callable[[Mapping[str, object]], Mapping[str, object] | bool] | None = None,
+    require_conflict_admission: bool = False,
+    reservation_resource_id: str = "",
+    reservation_resource_sequence: int = 0,
+    reservation_units: int = 1,
+    reservation_lease_ms: int = 5000,
+    reservation_signature: str = "provider-reservation-signature",
+) -> Callable[[Mapping[str, object], AckDecision], AckDecision]:
+    """Bind R1 decisions and terminal release to the book used for authorized ACKs."""
+    def attach_negotiated_reservation(
+        context: Mapping[str, object], decision: AckDecision,
+    ) -> AckDecision:
+        capabilities = dict(context.get("request_capabilities", {}) or {})
+        if capabilities.get("DIReservationSelectionV1") != "required":
+            return decision
+        if not decision.status:
+            return decision
+        if reservation_book is None or reservation_authorizer is None:
+            return AckDecision(status=False, message="DI_RESERVATION_UNAVAILABLE")
+        intent = dict(context.get("deployment_intent", {}) or {})
+        conflict_fields: dict[str, object] = {}
+        conflict_required = capabilities.get("DIConflictAdmissionV1") == "required"
+        if require_conflict_admission and not conflict_required:
+            return AckDecision(
+                status=False, message="DI_CONFLICT_ADMISSION_REQUIRED")
+        if conflict_required:
+            if conflict_admission_gate is None:
+                return AckDecision(
+                    status=False, message="DI_CONFLICT_ADMISSION_UNAVAILABLE")
+            try:
+                gate_result = conflict_admission_gate(context)
+                if isinstance(gate_result, Mapping):
+                    conflict_fields = dict(gate_result)
+                    admitted = bool(conflict_fields.get("admitted", True))
+                else:
+                    admitted = bool(gate_result)
+                if not admitted:
+                    return AckDecision(
+                        status=False, message="DI_CONFLICT_ADMISSION_REJECTED")
+                canonical_resource_id = str(
+                    conflict_fields.get("canonicalResourceId", ""))
+                resource_sequence = int(
+                    conflict_fields.get("resourceSequence", 0))
+                if not canonical_resource_id or resource_sequence <= 0:
+                    return AckDecision(
+                        status=False, message="DI_CONFLICT_ADMISSION_INVALID")
+                if (reservation_resource_id and
+                        canonical_resource_id != reservation_resource_id):
+                    return AckDecision(
+                        status=False, message="DI_CONFLICT_RESOURCE_MISMATCH")
+            except Exception as exc:  # fail closed before local reserve
+                return AckDecision(
+                    status=False,
+                    message=f"DI_CONFLICT_ADMISSION_REJECTED:{exc}")
+        else:
+            canonical_resource_id = str(reservation_resource_id)
+            resource_sequence = int(reservation_resource_sequence)
+        try:
+            lease = reservation_book.reserve(
+                requester=str(intent["requesterIdentity"]), service=service,
+                request_id=str(intent["requestId"]),
+                attempt=int(intent.get("attempt", "1")),
+                units=int(reservation_units), now_ms=int(time.time() * 1000),
+                requested_lease_ms=int(reservation_lease_ms),
+                authorized=bool(reservation_authorizer(context)),
+                signature=reservation_signature,
+                canonical_resource_id=canonical_resource_id,
+                resource_sequence=resource_sequence)
+        except PermissionError:
+            return AckDecision(status=False, message="DI_RESERVATION_UNAUTHORIZED")
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            return AckDecision(status=False, message=f"DI_RESERVATION_REJECTED:{exc}")
+        lease_fields = dict(lease.fields)
+        if conflict_fields:
+            for target, source in (
+                    ("conflictPermitId", "permitId"),
+                    ("conflictAuthorityEpoch", "authorityEpoch"),
+                    ("conflictAuthorityDigest", "authorityDigest")):
+                value = str(conflict_fields.get(source, ""))
+                if value:
+                    lease_fields[target] = value
+        return replace(decision, reservation_lease=lease_fields)
+
+    if reservation_book is not None:
+        decision_authority = ReservationDecisionAuthority(reservation_book)
+
+        def apply_decision(fields: Mapping[str, str]) -> Mapping[str, str]:
+            receipt = decision_authority.apply(
+                SelectionDecision(dict(fields)), now_ms=int(time.time() * 1000))
+            return receipt.fields
+
+        provider.set_r1_selection_decision_handler(
+            service, apply_decision)
+        provider.set_r1_reservation_terminal_handler(
+            service,
+            lambda reservation_id, cause: reservation_book.release(
+                reservation_id, reason=str(cause),
+                now_ms=int(time.time() * 1000)))
+
+    return attach_negotiated_reservation
 
 
 class JournaledReservationBook:
@@ -1126,67 +1234,3 @@ def wait_deployment(
             return deployment
         time.sleep(0.1)
     return get_deployment(service_user, deployment_id)
-
-
-def deployment_role_provider_preference(
-    service_user: Any, deployment_id: str
-) -> str:
-    deployment = get_deployment(service_user, deployment_id)
-    if not deployment or str(deployment.get("status", "")) not in {"ACTIVE", "DEGRADED"}:
-        return ""
-    preferences: list[str] = []
-    fragment_map = deployment.get("fragmentMap", deployment.get("fragment_map", {}))
-    for role, providers in dict(fragment_map).items():
-        if not providers:
-            continue
-        first = providers[0]
-        provider = str(first.get("provider", "")) if isinstance(first, dict) else str(first)
-        if provider:
-            preferences.append(f"{role}=>{provider}")
-    return ";".join(preferences) + (";" if preferences else "")
-
-
-def deployment_assignment_context(service_user: Any, deployment_id: str, *,
-                                  request_id: str = "legacy-deployment-call",
-                                  attempt_epoch: int = 1,
-                                  original_deadline_ms: int = 60_000) -> AssignmentContext | None:
-    """Translate a deployment record into explicit request-scoped placement."""
-    deployment = get_deployment(service_user, deployment_id)
-    if not deployment or str(deployment.get("status", "")) not in {"ACTIVE", "DEGRADED"}:
-        return None
-    pairs = []
-    fragment_map = deployment.get("fragmentMap", deployment.get("fragment_map", {}))
-    for role, providers in sorted(dict(fragment_map).items()):
-        if providers:
-            first = providers[0]
-            provider = str(first.get("provider", "")) if isinstance(first, dict) else str(first)
-            if provider:
-                pairs.append((str(role), provider))
-    if not pairs:
-        return None
-    plan_digest = str(deployment.get("planDigest", "")) or canonical_digest({
-        "deploymentId": deployment_id, "roleProviders": pairs})
-    variant = str(deployment.get("modelVariantId", "legacy-exact"))
-    return AssignmentContext(
-        request_id, attempt_epoch, plan_digest, variant, tuple(pairs),
-        original_deadline_ms)
-
-
-def request_collaboration_with_deployment(
-    service_user: Any,
-    service_name: str,
-    payload: bytes,
-    *,
-    deployment_id: str = "",
-    **kwargs: Any,
-) -> Any:
-    """Apply descriptive deployment placement, then call generic collaboration."""
-
-    assignment_context = (
-        deployment_assignment_context(service_user, deployment_id)
-        if deployment_id
-        else None
-    )
-    if assignment_context is not None:
-        kwargs["assignment_context"] = assignment_context
-    return service_user.request_collaboration(service_name, payload, **kwargs)

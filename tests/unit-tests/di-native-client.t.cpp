@@ -99,11 +99,16 @@ public:
   std::vector<std::uint8_t> decodeResult(const std::vector<std::uint8_t>& x) const override
   { return x; }
 };
-class ClientTestSplit final : public NativeModelSplitStrategy {
+class ClientTestSplit final : public CooperativeModelSplitStrategy {
 public:
   NativeStrategyIdentity identity() const override { return {"test", "1", nativePlanningDigest("{}")} ; }
-  std::vector<NativeSplitCandidate> enumerate(const NativeModelDescriptor&,
-      const NativeGraphSnapshot&, const NativeCandidateBudget&) const override { return {}; }
+  std::vector<NativeSplitCandidate>
+  enumerate(const NativeModelDescriptor&, const NativeGraphSnapshot&,
+            const NativeCandidateBudget&, const ExtensionControl& control) const override
+  {
+    control.requireActive();
+    return {};
+  }
 };
 struct ClientStateFixture {
   ndn::security::KeyChain keyChain{"pib-memory:", "tpm-memory:"};
@@ -154,7 +159,7 @@ struct ClientStateFixture {
   NativeInferenceHandle request(NativeInferenceClient& client, NativeRequestOptions options = {}) {
     NativeApplicationInput input;
     input.payload = {1};
-    return client.request(model, input, std::make_shared<ClientTestSplit>(),
+    return client.requestCooperative(model, input, std::make_shared<ClientTestSplit>(),
                           std::make_shared<NativePreSplitFirstPlacement>(), options);
   }
 };
@@ -623,7 +628,7 @@ BOOST_AUTO_TEST_CASE(ConfiguredClientClosesEmptyAckAndCancelsActualCorePendingCa
   NativeInferenceClient diagnosticClient(user, configuredAdapters, runtime,
                                          preparation, admission);
   BOOST_CHECK_EXCEPTION(
-    diagnosticClient.request(model, application,
+    diagnosticClient.requestCooperative(model, application,
       std::make_shared<ClientTestSplit>(),
       std::make_shared<NativePreSplitFirstPlacement>(), diagnosticGeneration),
     NativeDiError,
@@ -642,7 +647,7 @@ BOOST_AUTO_TEST_CASE(ConfiguredClientClosesEmptyAckAndCancelsActualCorePendingCa
   mismatchedGeneration.generation = NativeGenerationExecutionContractV1{};
   mismatchedGeneration.generation->generationId = std::string(32, '2');
   BOOST_CHECK_EXCEPTION(
-    streamingClient.request(model, application,
+    streamingClient.requestCooperative(model, application,
       std::make_shared<ClientTestSplit>(),
       std::make_shared<NativePreSplitFirstPlacement>(), mismatchedGeneration),
     NativeDiError,
@@ -669,7 +674,7 @@ BOOST_AUTO_TEST_CASE(ConfiguredClientClosesEmptyAckAndCancelsActualCorePendingCa
                         const ndn_service_framework::RequestMessage& message, size_t) {
         publishedBytes->fetch_add(message.WireEncode().size());
       });
-    auto handle = client.request(model, application, std::make_shared<ClientTestSplit>(),
+    auto handle = client.requestCooperative(model, application, std::make_shared<ClientTestSplit>(),
       std::make_shared<NativePreSplitFirstPlacement>(), requestOptions);
     const auto terminalObserved = std::make_shared<std::promise<bool>>();
     auto terminalFuture = terminalObserved->get_future();
@@ -777,8 +782,8 @@ BOOST_AUTO_TEST_CASE(SubmissionOwnsInputsAndStrategiesBeforeWorkerPreparation)
   NativeRequestOptions options;
   options.taskName = input.taskName;
   auto split = std::make_shared<ClientTestSplit>();
-  std::weak_ptr<const NativeModelSplitStrategy> retained = split;
-  auto handle = client->request(model, input, split,
+  std::weak_ptr<const CooperativeModelSplitStrategy> retained = split;
+  auto handle = client->requestCooperative(model, input, split,
     std::make_shared<NativePreSplitFirstPlacement>(), options);
   split.reset();
   input.payload = {9};
@@ -817,7 +822,7 @@ BOOST_AUTO_TEST_CASE(RepositoryReferenceReachesNativePreparationBoundary)
   });
   NativeRequestOptions options;
   options.taskName = input.taskName;
-  auto handle = client->request(model, input, std::make_shared<ClientTestSplit>(),
+  auto handle = client->requestCooperative(model, input, std::make_shared<ClientTestSplit>(),
     std::make_shared<NativePreSplitFirstPlacement>(), options);
   BOOST_REQUIRE_EQUAL(work.size(), 1U);
   auto dispatch = std::move(work.front());
@@ -846,7 +851,7 @@ BOOST_AUTO_TEST_CASE(DeadlineDuringAdapterEncodingDoesNotRequireTimerDelivery)
   input.inputSchemaDigest = nativePlanningDigest("input-schema");
   input.optionsSchemaDigest = nativePlanningDigest("options-schema");
   input.payload = {1};
-  auto handle = client->request(model, input, std::make_shared<ClientTestSplit>(),
+  auto handle = client->requestCooperative(model, input, std::make_shared<ClientTestSplit>(),
     std::make_shared<NativePreSplitFirstPlacement>(), {});
   adapter->onEncode = [&](const auto&) { now += std::chrono::seconds(31); };
   BOOST_REQUIRE_EQUAL(work.size(), 1U);
@@ -872,7 +877,7 @@ BOOST_AUTO_TEST_CASE(CancellationDuringAdapterEncodingDiscardsLatePreparation)
   input.inputSchemaDigest = nativePlanningDigest("input-schema");
   input.optionsSchemaDigest = nativePlanningDigest("options-schema");
   input.payload = {1};
-  auto handle = client->request(model, input, std::make_shared<ClientTestSplit>(),
+  auto handle = client->requestCooperative(model, input, std::make_shared<ClientTestSplit>(),
     std::make_shared<NativePreSplitFirstPlacement>(), {});
   unsigned calls = 0;
   adapter->onEncode = [&](const auto&) { ++calls; handle.cancel(); };
@@ -957,7 +962,7 @@ BOOST_AUTO_TEST_CASE(SubmitHookFailureRecoversInlineAndPreservesPreparationFailu
   input.inputSchemaDigest = nativePlanningDigest("input-schema");
   input.optionsSchemaDigest = nativePlanningDigest("options-schema");
   input.payload = {1};
-  auto handle = client->request(model, input, std::make_shared<ClientTestSplit>(),
+  auto handle = client->requestCooperative(model, input, std::make_shared<ClientTestSplit>(),
     std::make_shared<NativePreSplitFirstPlacement>(), {});
   BOOST_CHECK_EXCEPTION(handle.result(std::chrono::milliseconds(0)), NativeDiError,
                         [] (const NativeDiError& e) {
@@ -1085,8 +1090,8 @@ BOOST_AUTO_TEST_CASE(PlacementRosterBoundsAreRejectedBeforeSubmission)
   NativeApplicationInput input;
   input.payload = {1};
   const auto submit = [&](NativeRequestOptions options,
-                          std::shared_ptr<const NativePlacementStrategy> placement) {
-    return client->request(model, input, std::make_shared<ClientTestSplit>(),
+                          std::shared_ptr<const CooperativePlacementStrategy> placement) {
+    return client->requestCooperative(model, input, std::make_shared<ClientTestSplit>(),
                            std::move(placement), options);
   };
 
@@ -1100,6 +1105,12 @@ BOOST_AUTO_TEST_CASE(PlacementRosterBoundsAreRejectedBeforeSubmission)
   options.providerNames.clear();
   for (int index = 0; index < 17; ++index)
     options.providerNames.emplace_back("/provider/" + std::to_string(index));
+  BOOST_CHECK_EXCEPTION(
+    submit(options, std::make_shared<NativePreSplitFirstPlacement>()),
+    NativeDiError,
+    [](const NativeDiError& error) { return error.code() == "INVALID_REQUEST"; });
+  options.providerNames.clear();
+  options.preferredProvidersByRole = {{"Whole", "not-an-absolute-provider"}};
   BOOST_CHECK_EXCEPTION(
     submit(options, std::make_shared<NativePreSplitFirstPlacement>()),
     NativeDiError,

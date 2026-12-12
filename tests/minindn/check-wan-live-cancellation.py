@@ -281,8 +281,11 @@ def main():
                 f'unexpected submitted child requests: {sorted(issued)}')
         if args.fail_clip_commit:
             failures = [line for line in lines
-                        if 'Wan clip output directory could not be committed' in line]
-            require(failures, 'the owned requester did not fail at clip commit')
+                        if 'NATIVE_REQUEST_STAGE_FAILED code=WAN_CLIP_DELIVERY_FAILED '
+                           'boundary=wan-clip' in line]
+            require(failures and any('Wan clip output directory could not be committed' in line
+                                     for line in lines),
+                    'the owned requester did not fail at clip commit')
         else:
             expected = (('WAN_GENERATION_TIMEOUT', 'NATIVE_REQUEST_TIMEOUT')
                         if args.expire_inflight else ('WAN_GENERATION_CANCELLED',))
@@ -301,12 +304,15 @@ def main():
                 require(any('event=CANCELLED_OR_DROPPED' in line for line in child_events),
                         'the selected child did not reach the Core cancellation boundary')
             if args.cancel_after_first_step:
+                parent_terminal = next(index for index, line in enumerate(lines)
+                                       if '"boundary":"wan-result"' in line)
                 receipts = [re.search(r' expected=(\d+) fenced=(\d+) drained=(\d+)$', line)
-                            for line in child_events
-                            if 'NDNSF_DI_NATIVE_CANCELLATION_RECEIPT' in line]
+                            for line in lines[:parent_terminal]
+                            if request_field in line and
+                            'NDNSF_DI_NATIVE_CANCELLATION_RECEIPT' in line]
                 require(any(receipt and int(receipt[1]) > 0 and
                             receipt[1] == receipt[2] == receipt[3] for receipt in receipts),
-                        'the active child has no complete Provider cancellation receipt')
+                        'the parent terminated before a complete child cancellation receipt')
         if args.cancel_after_first_step or args.fail_clip_commit:
             progress_prefix = 'NATIVE_REQUEST_PROGRESS '
             snapshots = [json.loads(line[len(progress_prefix):]) for line in lines

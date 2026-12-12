@@ -1,11 +1,13 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceClient.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Conversation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/llama/llama-cache-hint.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeRequestOptionsTransport.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-cancellation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
@@ -163,9 +165,11 @@ dispatchHandoffWire(
     throw NativeDiError("HANDOFF_DEADLINE_EXPIRED", "conversation", "handoff",
                         "conversation handoff deadline expired before targeted dispatch");
   if (wire.empty() || wire.size() > (128U << 10) ||
-      (capability == nullptr ? service != ndn::Name(EXECUTION_LEASE_SERVICE_NAME) :
+      (capability == nullptr ? (service != ndn::Name(EXECUTION_LEASE_SERVICE_NAME) &&
+                                service != ndn::Name(detail::NATIVE_CONFLICT_SERVICE_NAME)) :
        std::string_view(capability) != "NativeConversationHandoffV1" &&
-       std::string_view(capability) != "NativeConversationHandoffV2"))
+       std::string_view(capability) != "NativeConversationHandoffV2" &&
+       std::string_view(capability) != LLAMA_CACHE_HINT_CAPABILITY))
     throw NativeDiError("INVALID_HANDOFF_WIRE", "local", "handoff",
                         "targeted handoff control has invalid wire or capability");
   auto pending = std::make_shared<NativeHandoffPendingResponse>();
@@ -306,18 +310,81 @@ awaitHandoffResponse(const std::shared_ptr<NativeHandoffPendingResponse>& pendin
   return std::string(pending->payload.begin(), pending->payload.end());
 }
 
+std::optional<std::string>
+queryLlamaChatCacheHint(const std::shared_ptr<ndn_service_framework::ServiceUser>& user,
+                       const NativeRequestRuntime& runtime, const std::string& token,
+                       const std::vector<NativeAdmittedOfferV3>& offers,
+                       const NativeSelectionRoleV3& role, const NativeRequestControl& control)
+{
+  using namespace std::chrono;
+  const auto deadline = std::min(control.deadline, steady_clock::now() + milliseconds(750));
+  const ndn::Name service(runtime.contract.serviceName);
+  const auto scope = NativeJson::array({runtime.security.policyDigest, runtime.protectionEpoch,
+    role.ggufMaterialIndexDigest, role.artifactProfileDigest});
+  struct Query
+  {
+    std::string provider;
+    NativeJson binding;
+    std::shared_ptr<NativeHandoffPendingResponse> pending;
+  };
+  std::vector<Query> queries;
+  for (const auto& admitted : offers) {
+    if (queries.size() == 8 || steady_clock::now() >= deadline ||
+        (control.cancelled && control.cancelled()))
+      break;
+    const auto& offer = admitted.observation();
+    if (std::find(offer.capabilities.begin(), offer.capabilities.end(),
+                  LLAMA_CACHE_HINT_CAPABILITY) == offer.capabilities.end())
+      continue;
+    try {
+      NativeJson binding = {{"request_id", control.requestId}, {"attempt", control.attempt},
+        {"boot", offer.bootEpoch}, {"nonce", newHandoffOperationId()}};
+      auto wire = binding;
+      wire["scope"] = scope;
+      wire["token"] = token;
+      auto pending = dispatchHandoffWire(user, ndn::Name(offer.provider), service,
+        nativeCanonicalJson(wire), LLAMA_CACHE_HINT_CAPABILITY, deadline);
+      queries.push_back({offer.provider, std::move(binding), std::move(pending)});
+    }
+    catch (const std::exception&) {
+      // The signed model offer remains eligible when its optional hint is unavailable.
+    }
+  }
+  for (const auto& query : queries) {
+    try {
+      auto response = nativeParseJson(
+        awaitHandoffResponse(query.pending, deadline, control.cancelled), 4);
+      const auto hit = response.at("hit").get<bool>();
+      response.erase("hit");
+      if (response == query.binding) {
+        logRuntimeEvidence(std::string("NDNSF_DI_LLAMA_CACHE_HINT status=") +
+          (hit ? "hit" : "miss") + " requestId=" +
+          control.requestId + " provider=" + query.provider);
+        if (hit)
+          return query.provider;
+      }
+    }
+    catch (const std::exception&) {
+      // Placement continues with its ordinary observations.
+    }
+  }
+  return std::nullopt;
+}
+
 class NativeExecutionLeaseTransaction
 {
 public:
   explicit
-  NativeExecutionLeaseTransaction(std::shared_ptr<ndn_service_framework::ServiceUser> user)
+  NativeExecutionLeaseTransaction(std::shared_ptr<ndn_service_framework::ServiceUser> user,
+      std::shared_ptr<const detail::ConflictAdmissionConfig> conflictAdmission)
     : m_user(std::move(user))
+    , m_conflictAdmission(std::move(conflictAdmission))
   {
   }
 
   ~NativeExecutionLeaseTransaction()
   {
-    if (m_requests.empty())
+    if (m_submitted || m_requests.empty())
       return;
     try {
       m_user->postToIo([weakUser = std::weak_ptr<ndn_service_framework::ServiceUser>(m_user),
@@ -358,6 +425,8 @@ public:
   {
     const auto& core = planned.sealed.core;
     auto& plan = planned.corePlan;
+    if (m_conflictAdmission)
+      acquirePermit(planned, closure, control);
     for (const auto& [provider, boot] : planned.executionLeaseBootByProvider) {
       LeaseOperationRequest request;
       request.requestId = core.requestId;
@@ -367,6 +436,11 @@ public:
       request.targetServiceName = core.executionPlan.serviceName;
       request.providerEpoch = boot;
       request.expiresAtMs = core.expiresAtMs;
+      if (m_conflictAdmission) {
+        request.attempt = core.attempt;
+        request.expiresAtMs = std::min(request.expiresAtMs, m_permitDeadline);
+        request.conflictPermit = m_permit;
+      }
       request.resourceBindingSchema = NATIVE_EXECUTION_RESOURCE_SCHEMA;
       NativeLeaseResourceProof proof;
       for (const auto& [role, owner] : core.assignment.providerByRole) {
@@ -380,6 +454,7 @@ public:
       const auto wire = proof.encode();
       request.resourceBindingProof = ndn::Buffer(wire.begin(), wire.end());
       request.leaseId = call(provider, request, "PREPARED", control).leaseId;
+      request.conflictPermit.clear();
       m_requests.emplace(provider, std::move(request));
     }
     for (const auto& [provider, prepared] : m_requests) {
@@ -419,10 +494,155 @@ public:
   void
   submitted() noexcept
   {
-    m_requests.clear();
+    m_submitted = true;
+    if (!m_conflictAdmission)
+      m_requests.clear();
+  }
+
+  void
+  releaseCompletedPermit(const NativeRequestControl& control) noexcept
+  {
+    if (m_permitId.empty())
+      return;
+    try {
+      const auto deadline = std::min(control.deadline,
+        std::chrono::steady_clock::now() + std::chrono::seconds(2));
+      for (const auto& [provider, lease] : m_requests) {
+        auto query = lease;
+        query.operation = LeaseOperation::Inspect;
+        query.resourceBindingProof.clear();
+        query.roles.clear();
+        for (;;) {
+          control.requireActive();
+          const auto pending = dispatchHandoffWire(m_user, ndn::Name(provider),
+            ndn::Name(EXECUTION_LEASE_SERVICE_NAME), encodeLeaseOperationRequest(query), nullptr,
+            deadline);
+          const auto response = decodeLeaseOperationResponse(
+            awaitHandoffResponse(pending, deadline, control.cancelled));
+          if (!response.status || response.leaseId != lease.leaseId ||
+              response.providerEpoch != lease.providerEpoch ||
+              response.operation != LeaseOperation::Inspect)
+            throw std::runtime_error("Provider did not confirm lease state");
+          if (response.state == "RELEASED" || response.state == "ABORTED")
+            break;
+          if (response.state == "EXPIRED")
+            throw std::runtime_error("lease expired before Provider confirmed cleanup");
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+      }
+      const auto result = authorityCall({{"operation", "RELEASE"}, {"permitId", m_permitId}},
+                                        deadline, control);
+      if (!result.at("released").get<bool>())
+        throw std::runtime_error("Authority did not release the permit");
+      logRuntimeEvidence("NDNSF_DI_CONFLICT_PERMIT_RELEASED requestId=" + control.requestId);
+    }
+    catch (...) {
+      // If any Provider's drain is unconfirmed, the Authority keeps its original deadline.
+      try {
+        logRuntimeEvidence("NDNSF_DI_CONFLICT_PERMIT_EXPIRY_FALLBACK requestId=" + control.requestId);
+      }
+      catch (...) {
+      }
+    }
   }
 
 private:
+  NativeJson
+  authorityCall(const NativeJson& message, std::chrono::steady_clock::time_point deadline,
+                const NativeRequestControl& control)
+  {
+    const auto pending = dispatchHandoffWire(m_user, ndn::Name(m_conflictAdmission->authorityIdentity),
+      ndn::Name(detail::NATIVE_CONFLICT_SERVICE_NAME), nativeCanonicalJson(message), nullptr,
+      deadline);
+    return nativeParseJson(awaitHandoffResponse(pending, deadline, control.cancelled), 8);
+  }
+
+  void
+  acquirePermit(const NativePlannedRequest& planned,
+                const ndn_service_framework::CollaborationAckClosure& closure,
+                const NativeRequestControl& control)
+  {
+    const auto epochNow = [] {
+      return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    };
+    const auto& core = planned.sealed.core;
+    std::set<std::string> providers;
+    for (const auto& [role, provider] : core.assignment.providerByRole)
+      providers.insert(provider);
+    if (providers.empty() || providers.size() != planned.executionLeaseBootByProvider.size())
+      throw std::runtime_error("selected plan lacks conflict-capable Provider lease bindings");
+    auto claims = NativeJson::array();
+    for (const auto& provider : providers) {
+      const auto& claim = m_conflictAdmission->providers.at(provider);
+      claims.push_back({{"resource", claim.resource}, {"quantity", claim.quantity},
+                        {"exclusive", claim.exclusive}});
+    }
+    const auto now = epochNow();
+    if (core.expiresAtMs <= now)
+      throw std::runtime_error("plan deadline reached before conflict admission");
+    NativeJson request{{"operation", "ACQUIRE"}, {"requesterIdentity", core.requesterIdentity},
+      {"requestId", core.requestId}, {"attempt", core.attempt}, {"planDigest", planned.sealed.planDigest},
+      {"absoluteDeadline", core.expiresAtMs}, {"permitMs", core.expiresAtMs - now},
+      {"claims", std::move(claims)}};
+    auto proofs = NativeJson::object();
+    for (const auto& ack : closure.candidates) {
+      const auto provider = ack.providerName.toUri();
+      if (!providers.count(provider) || !ack.ack.getStatus() ||
+          !ack.ack.hasProviderCapabilityOffer())
+        continue;
+      const auto& fields = ack.ack.getProviderCapabilityOffer();
+      if (fields.hasField(detail::CONFLICT_RESOURCE_PROOF_FIELD)) {
+        const auto wire = fields.getField(detail::CONFLICT_RESOURCE_PROOF_FIELD);
+        if (wire.size() > 4096)
+          throw std::invalid_argument("conflict resource proof exceeds its wire bound");
+        const auto& resource = m_conflictAdmission->providers.at(provider).resource;
+        if (!proofs.emplace(resource, nativeParseJson(wire, 4)).second)
+          throw std::invalid_argument("more than one selected proof for a conflict resource");
+      }
+    }
+    if (!proofs.empty())
+      request["resourceProofs"] = std::move(proofs);
+    bool queued = false;
+    for (;;) {
+      control.requireActive();
+      const auto reply = authorityCall(request, std::min(control.deadline,
+        std::chrono::steady_clock::now() + std::chrono::seconds(5)), control);
+      if (!reply.at("admitted").get<bool>()) {
+        if (reply.at("state") == "STALE_PROVIDER_BOOT")
+          throw NativeDiError("STALE_PROVIDER_BOOT", "authority", "conflict-admission",
+            "Provider restarted while conflict admission was pending", control.requestId,
+            control.attempt);
+        if (reply.at("state") != "QUEUED")
+          throw std::runtime_error("Authority rejected conflict admission");
+        if (!queued) {
+          logRuntimeEvidence("NDNSF_DI_CONFLICT_PERMIT_QUEUED requestId=" + control.requestId);
+          queued = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        continue;
+      }
+      const auto& permit = reply.at("permit");
+      if (permit.at("claims").size() != providers.size())
+        throw std::runtime_error("conflict permit does not cover the complete selected plan");
+      for (const auto& provider : providers) {
+        const auto& claim = m_conflictAdmission->providers.at(provider);
+        const detail::ConflictPermitBinding binding{m_conflictAdmission->authority,
+          core.requesterIdentity, core.requestId, core.attempt, claim.resource, provider,
+          planned.executionLeaseBootByProvider.at(provider)};
+        const auto verified = detail::verifyNativeConflictPermit(permit,
+          *m_conflictAdmission->publicKey, binding, planned.sealed.planDigest, epochNow());
+        if (verified.quantity != claim.quantity || verified.expiresAt > core.expiresAtMs)
+          throw std::runtime_error("Authority returned a mismatched conflict claim");
+        m_permitId = verified.permitId;
+        m_permitDeadline = verified.expiresAt;
+      }
+      m_permit = nativeCanonicalJson(permit);
+      logRuntimeEvidence("NDNSF_DI_CONFLICT_PERMIT_ACQUIRED requestId=" + control.requestId);
+      return;
+    }
+  }
+
   LeaseOperationResponse
   call(const std::string& provider, const LeaseOperationRequest& request,
        const char* expectedState, const NativeRequestControl& control)
@@ -447,7 +667,12 @@ private:
   }
 
   std::shared_ptr<ndn_service_framework::ServiceUser> m_user;
+  std::shared_ptr<const detail::ConflictAdmissionConfig> m_conflictAdmission;
   std::map<std::string, LeaseOperationRequest> m_requests;
+  std::string m_permit;
+  std::string m_permitId;
+  std::uint64_t m_permitDeadline = 0;
+  bool m_submitted = false;
 };
 
 std::string
@@ -473,6 +698,16 @@ validateNativePlacementRoster(const NativeRequestOptions& options,
   if (std::adjacent_find(providers.begin(), providers.end()) != providers.end())
     throw NativeDiError("INVALID_REQUEST", "local", "placement",
                         "native provider roster contains duplicate names");
+  if (options.preferredProvidersByRole.size() > 128 ||
+      std::any_of(options.preferredProvidersByRole.begin(), options.preferredProvidersByRole.end(),
+        [] (const auto& item) {
+          const auto& [role, provider] = item;
+          return role.empty() || role.size() > 256 || provider.empty() || provider.front() != '/' ||
+                 provider.size() > 1024 || ndn::Name(provider).empty() ||
+                 ndn::Name(provider).toUri() != provider;
+        }))
+    throw NativeDiError("INVALID_REQUEST", "local", "placement",
+                        "native preferred Provider map is invalid");
   if (placement.name == "native-observation-aware-v4" && providers.size() < 2)
     throw NativeDiError("INVALID_REQUEST", "local", "placement",
                         "observation-aware placement requires 2-16 providers");
@@ -625,18 +860,14 @@ struct NativeInferenceHandle::Operation
   NativeApplicationInput input;
   NativeRequestOptions options;
   std::shared_ptr<ndn_service_framework::ControlByteStatistics> controlStatistics;
-  // Exactly one strategy-port bundle is captured by an operation.  The
-  // concrete owner pointers below only keep the selected vtable alive for the
-  // legacy/cooperative adapters; planning consumes the single type-erased
-  // bundle and never maintains a second strategy state machine.
-  NativeStrategyPorts strategies;
-  std::shared_ptr<const NativeModelSplitStrategy> legacySplitter;
-  std::shared_ptr<const NativePlacementStrategy> legacyPlacement;
+  // Bind the initial splitter identity for request encoding and retain both
+  // strategies for planning after ACK closure and on replacement.
+  NativeStrategyIdentity splitterIdentity;
   std::shared_ptr<const CooperativeModelSplitStrategy> cooperativeSplitter;
   std::shared_ptr<const CooperativePlacementStrategy> cooperativePlacement;
-  bool cooperativeStrategies = false;
   std::shared_ptr<NativeRequestPreparation> preparation;
   std::optional<NativePreparedInput> preparedInput;
+  std::string chatCacheHint;
   std::shared_ptr<void> inputServingLease;
   std::shared_ptr<const NativeRequestContract> requestContract;
   std::uint64_t wireDeadlineMs = 0;
@@ -647,11 +878,14 @@ struct NativeInferenceHandle::Operation
   ndn_service_framework::OperationSubscription deadlineSubscription;
   std::vector<ndn_service_framework::OperationSubscription> observerSubscriptions;
   std::shared_ptr<const NativeRequestRuntime> runtime;
+  std::shared_ptr<NativeExecutionLeaseTransaction> conflictLeaseTransaction;
   std::shared_ptr<const NativeOfferAdmission> admission;
   std::shared_ptr<const NativeAdapterRegistry> adapters;
   std::weak_ptr<NativeOperationRegistry> registry;
   std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
   std::shared_ptr<NativeIoCleanupState> ioCleanupState;
+  std::condition_variable cleanupChanged;
+  bool cleanupPending = false;
   NativeRequestOptions coreOptions;
   // Own one immutable inspection snapshot across ACK and targeted-probe
   // planning continuations; none of them needs another graph copy.
@@ -1095,6 +1329,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
       operation->cancellationReceipt.cancellationExpectedRoles = cancellationTargets.size();
       operation->cancellationReceipt.cancellationUnconfirmed = true;
     }
+    operation->cleanupPending = cancelCore && !deferConversationCleanup;
     operation->phase = DiRequestPhase::Terminal;
     retiredInputServingLease = std::move(operation->inputServingLease);
     cancelDeadline = std::move(operation->cancelDeadline);
@@ -1205,8 +1440,17 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
     const auto operationRuntime = operation->operationRuntime;
     if (cleanupState)
       cleanupState->pending.fetch_add(1, std::memory_order_acq_rel);
-    auto cleanup = [user, id, scopes = std::move(releaseScopes), cleanupState, cancelledRecovery,
-                    operationRuntime] {
+    const auto settle = [operation, cleanupState, operationRuntime] {
+      notifyIoCleanupSettled(cleanupState);
+      if (operationRuntime)
+        operationRuntime->notifyWaiters();
+      {
+        std::lock_guard lock(operation->mutex);
+        operation->cleanupPending = false;
+      }
+      operation->cleanupChanged.notify_all();
+    };
+    auto cleanup = [user, id, scopes = std::move(releaseScopes), cancelledRecovery, settle] {
       try {
         publishRecoveryCancellation(user, cancelledRecovery);
         user->CancelCollaboration(id);
@@ -1221,15 +1465,13 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
         // task has finished so Runtime cannot mistake a throwing cleanup for
         // an empty Face queue.
       }
-      notifyIoCleanupSettled(cleanupState);
-      if (operationRuntime)
-        operationRuntime->notifyWaiters();
+      settle();
     };
     if (!cancellationTargets.empty() && !inlineCoreCleanup && operationRuntime) {
       try {
         auto ticket = operationRuntime->acquire();
         operationRuntime->post(ticket,
-          [operation, targets = std::move(cancellationTargets), cleanup, cleanupState,
+          [operation, targets = std::move(cancellationTargets), cleanup, settle,
            fenceBeforeRemote] {
             try { awaitNativeCancellation(operation, targets, fenceBeforeRemote); }
             catch (...) {
@@ -1237,7 +1479,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
               operation->cancellationReceipt.cancellationUnconfirmed = true;
             }
             try { operation->user->postToIo(cleanup); }
-            catch (...) { notifyIoCleanupSettled(cleanupState); }
+            catch (...) { settle(); }
           });
         return true;
       }
@@ -1256,12 +1498,30 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
         user->postToIo(std::move(cleanup));
       }
       catch (...) {
-        notifyIoCleanupSettled(cleanupState);
+        settle();
         throw;
       }
     }
   }
   return true;
+}
+
+void
+releaseCompletedConflictLease(
+  const std::shared_ptr<NativeInferenceHandle::Operation>& operation, std::uint64_t attempt)
+{
+  std::shared_ptr<NativeExecutionLeaseTransaction> transaction;
+  NativeRequestControl control;
+  {
+    std::lock_guard lock(operation->mutex);
+    if (operation->cancelled->load() || operation->attempt != attempt)
+      return;
+    transaction = std::move(operation->conflictLeaseTransaction);
+    control = {operation->coreRequestId, attempt, operation->deadline,
+               [flag = operation->cancelled] { return flag->load(); }, {}, operation->publicRequestId};
+  }
+  if (transaction)
+    transaction->releaseCompletedPermit(control);
 }
 
 // Bounded observer delivery (M09/CD-007): appends one non-secret event to the
@@ -2735,9 +2995,9 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
   }
   const auto providers = candidateProviderUris(operation->options.providerNames);
   const auto inventory = candidateArtifactInventoryFor(
-    operation->runtime.get(), operation->strategies.splitterIdentity);
+    operation->runtime.get(), operation->splitterIdentity);
   const auto probeAllowlist = candidateProbeAllowlistFor(
-    operation->runtime.get(), operation->strategies.splitterIdentity,
+    operation->runtime.get(), operation->splitterIdentity,
     operation->options.providerNames);
   auto encoded = detail::encodeNativeRequestEnvelopeForRuntime(operation->model, input, *operation->requestContract,
     recovery.recoveryRequestId, 2, operation->wireDeadlineMs, recovery,
@@ -2745,6 +3005,8 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
     operation->runtime ? operation->runtime->requesterIdentity : std::string{},
     operation->runtime ? operation->runtime->optionsTransport : std::string("INLINE"),
     operation->options.workStatistics, automaticShapeSeed);
+  const auto replacementRequest = recovery.recoveryRequestId;
+  const auto acceptedPrefixSize = recovery.committedTokenIds.size();
   if (oldConversationTurn && conversations) {
     try {
       replacementConversationTurn = conversations->replaceAttempt(
@@ -2794,6 +3056,10 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
     }
     return false;
   }
+  logRuntimeEvidence("NDNSF_DI_NATIVE_REQUEST_REPLACEMENT requestId=" + operation->requestId +
+    " previousCoreRequestId=" + oldRequest + " replacementCoreRequestId=" + replacementRequest +
+    " excludedProvider=" + error.providerName.toUri() +
+    " acceptedPrefixTokens=" + std::to_string(acceptedPrefixSize));
   const auto user = operation->user;
   if (cancelOldRecovery) cancelOldRecovery();
   user->postToIo([user, owner = operation->ownerLease, oldRequest, oldRecovery,
@@ -2940,12 +3206,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           std::shared_ptr<const NativeRequestRuntime> runtime;
           NativeRequestOptions coreOptions;
           std::shared_ptr<const NativeInspectedModel> inspected;
-          NativeStrategyPorts strategies;
-          std::shared_ptr<const NativeModelSplitStrategy> legacySplitter;
-          std::shared_ptr<const NativePlacementStrategy> legacyPlacement;
           std::shared_ptr<const CooperativeModelSplitStrategy> cooperativeSplitter;
           std::shared_ptr<const CooperativePlacementStrategy> cooperativePlacement;
-          bool cooperativeStrategies = false;
           std::shared_ptr<NativeRequestPreparation> preparation;
           std::shared_ptr<const NativeOfferAdmission> admission;
           std::shared_ptr<NativeConversationCoordinator> conversations;
@@ -2965,12 +3227,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
             runtime = operation->runtime;
             coreOptions = operation->coreOptions;
             inspected = operation->inspected;
-            strategies = operation->strategies;
-            legacySplitter = operation->legacySplitter;
-            legacyPlacement = operation->legacyPlacement;
             cooperativeSplitter = operation->cooperativeSplitter;
             cooperativePlacement = operation->cooperativePlacement;
-            cooperativeStrategies = operation->cooperativeStrategies;
             preparation = operation->preparation;
             admission = operation->admission;
             conversations = operation->conversations;
@@ -2989,9 +3247,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           NativeRequestControl control{coreRequestId, sourceAttempt, operation->deadline,
             [flag = operation->cancelled] { return flag->load(); },
             operation->options.workStatistics, operation->publicRequestId};
-          if (!runtime || !inspected || !strategies.enumerate || !strategies.proposeRoles ||
-              (cooperativeStrategies ? (!cooperativeSplitter || !cooperativePlacement) :
-                                       (!legacySplitter || !legacyPlacement)) ||
+          if (!runtime || !inspected || !cooperativeSplitter || !cooperativePlacement ||
               !preparation || !admission)
             throw NativeDiError("NATIVE_REQUEST_PLANNING_INPUT_MISSING", "planning", "ACK_CLOSED",
               "native planning inputs were not published before ACK closure", operation->requestId,
@@ -3016,15 +3272,20 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                 sourceAttempt);
             return *operation->encodedRequest;
           }();
-          auto planned = cooperativeStrategies
-            ? planNativeRequestCooperative(*runtime, coreOptions, *inspected, encoded,
-                *cooperativeSplitter, *cooperativePlacement, *preparation, *admission,
-                closure, control, operation->wireDeadlineMs, operation->cancelled,
-                conversationTurn ? &*conversationTurn : nullptr, probeRound.get(), decodeCache.get())
-            : planNativeRequest(*runtime, coreOptions, *inspected, encoded,
-                *legacySplitter, *legacyPlacement, *preparation, *admission,
-                closure, control, operation->wireDeadlineMs, operation->cancelled,
-                conversationTurn ? &*conversationTurn : nullptr, probeRound.get(), decodeCache.get());
+          std::optional<NativeRequestRuntime> planningRuntime;
+          if (!operation->chatCacheHint.empty()) {
+            planningRuntime.emplace(*runtime);
+            planningRuntime->queryChatCacheHint = [user = operation->user, runtime,
+                token = operation->chatCacheHint](const auto& offers, const auto& role,
+                                                   const auto& requestControl) {
+              return queryLlamaChatCacheHint(user, *runtime, token, offers, role, requestControl);
+            };
+          }
+          auto planned = planNativeRequestCooperative(planningRuntime ? *planningRuntime : *runtime,
+            coreOptions, *inspected, encoded,
+            *cooperativeSplitter, *cooperativePlacement, *preparation, *admission,
+            closure, control, operation->wireDeadlineMs, operation->cancelled,
+            conversationTurn ? &*conversationTurn : nullptr, probeRound.get(), decodeCache.get());
           logRuntimePhase("di-cli", "planEnd", operation->requestId,
                           std::to_string(sourceAttempt), planPhaseFields);
           if (planned.placementProbeIntent) {
@@ -3041,8 +3302,9 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
             return;
           }
           std::shared_ptr<NativeExecutionLeaseTransaction> executionLeases;
-          if (!planned.executionLeaseBootByProvider.empty()) {
-            executionLeases = std::make_shared<NativeExecutionLeaseTransaction>(operation->user);
+          if (!planned.executionLeaseBootByProvider.empty() || runtime->conflictAdmission) {
+            executionLeases = std::make_shared<NativeExecutionLeaseTransaction>(
+              operation->user, runtime->conflictAdmission);
             executionLeases->acquire(planned, closure, control);
           }
           std::optional<NativeConversationTurn> plannedConversationTurn = conversationTurn;
@@ -3107,6 +3369,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           operation->user->postToIo([operation, sourceAttempt, coreRequestId,
                                     digest = closure.digest, plan = corePlan,
                                     sealedPlanDigest, manifestDigest, manifestJson,
+                                    usesConflictAdmission = bool(runtime->conflictAdmission),
                                     executionLeases = std::move(executionLeases)] {
             try {
               {
@@ -3138,6 +3401,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                 std::lock_guard<std::mutex> lock(operation->mutex);
                 if (!operation->cancelled->load() && operation->attempt == sourceAttempt) {
                   operation->phase = DiRequestPhase::Committed;
+                  if (usesConflictAdmission)
+                    operation->conflictLeaseTransaction = executionLeases;
                   recover = operation->recoveryPending;
                   if (std::any_of(plan.keyScopes.begin(), plan.keyScopes.end(), [](const auto& key) {
                         return key.name == detail::NATIVE_EXACT_RETENTION_SCOPE;
@@ -3229,6 +3494,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           result.payload = adapter->decodeResult(message.getPayload());
           result.modelDigest = std::move(modelDigest);
           result.planDigest = std::move(planDigest);
+          releaseCompletedConflictLease(operation, sourceAttempt);
           markTerminal(operation, NativeRequestStatus::Succeeded, nullptr, &result, sourceAttempt);
         }, "response", sourceAttempt);
       };
@@ -3377,6 +3643,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           if (needsConversationCommit) {
             commitConversationTurn(operation);
           }
+          releaseCompletedConflictLease(operation, sourceAttempt);
           markTerminal(operation, NativeRequestStatus::Succeeded, nullptr, &result);
         }, "stream-final");
       };
@@ -3520,6 +3787,30 @@ dispatchOperation(const std::shared_ptr<NativeInferenceHandle::Operation>& opera
           operation->model, options.taskName.empty() ? input.taskName : options.taskName,
           input.inputSchemaDigest, input.optionsSchemaDigest, input.payload,
           input.repositoryReference, operation->deadline);
+        if (operation->runtime && operation->runtime->chatCacheHints &&
+            prepared.repositoryReference.empty()) {
+          auto tensors = decodeTensorBundle(prepared.payload, options.workStatistics);
+          if (tensors.size() != 1 || tensors.front().name != "chat_request" ||
+              tensors.front().elementType != TensorElementType::UInt8 ||
+              tensors.front().shape.size() != 1 || tensors.front().payload.size() > (1U << 20))
+            throw std::invalid_argument("LLAMA_CHAT_CACHE_HINT_INPUT_INVALID");
+          auto& tensor = tensors.front();
+          auto chat = nativeParseJson(std::string(tensor.payload.begin(), tensor.payload.end()), 32);
+          if (!chat.is_object() || chat.contains(LLAMA_CACHE_HINT_INPUT_FIELD))
+            throw std::invalid_argument("LLAMA_CHAT_CACHE_HINT_INPUT_INVALID");
+          auto normalized = chat;
+          const auto& runtime = *operation->runtime;
+          if (runtime.chatCacheHints->normalize(normalized)) {
+            const auto scope = NativeJson::array({runtime.requesterIdentity,
+                                                  runtime.contract.serviceName});
+            operation->chatCacheHint = runtime.chatCacheHints->fingerprint(scope, normalized);
+            chat[LLAMA_CACHE_HINT_INPUT_FIELD] = operation->chatCacheHint;
+            const auto wire = nativeCanonicalJson(chat);
+            tensor.payload.assign(wire.begin(), wire.end());
+            tensor.shape.front() = static_cast<std::int64_t>(wire.size());
+            prepared.payload = encodeTensorBundle(tensors, options.workStatistics);
+          }
+        }
         if (needsProtectedInputPublication(*operation, prepared)) {
           // Prepare once on the worker, then wait on the Face for the matching
           // authorization and Producer parameters before publishing.
@@ -3600,9 +3891,9 @@ dispatchOperation(const std::shared_ptr<NativeInferenceHandle::Operation>& opera
         operation->wireDeadlineMs, operation->recovery,
         candidateProviderUris(operation->options.providerNames),
         candidateArtifactInventoryFor(operation->runtime.get(),
-                                      operation->strategies.splitterIdentity),
+                                      operation->splitterIdentity),
         candidateProbeAllowlistFor(operation->runtime.get(),
-                                   operation->strategies.splitterIdentity,
+                                   operation->splitterIdentity,
                                    operation->options.providerNames),
         operation->runtime ? operation->runtime->requesterIdentity : std::string{},
     operation->runtime ? operation->runtime->optionsTransport : std::string("INLINE"),
@@ -3918,6 +4209,17 @@ void NativeInferenceHandle::cancel()
   cancelOperation(m_operation);
 }
 
+bool
+NativeInferenceHandle::waitForCleanup(std::chrono::milliseconds timeout) const
+{
+  if (!m_operation)
+    return true;
+  std::unique_lock lock(m_operation->mutex);
+  return m_operation->cleanupChanged.wait_for(lock, timeout, [&] {
+    return !m_operation->cleanupPending;
+  });
+}
+
 void NativeInferenceHandle::retain(std::shared_ptr<void> owner)
 {
   if (!m_operation)
@@ -4196,17 +4498,19 @@ NativeInferenceClient::~NativeInferenceClient() noexcept
   close();
 }
 
-NativeInferenceHandle NativeInferenceClient::requestImpl(
+NativeInferenceHandle
+NativeInferenceClient::requestCooperative(
   const NativeModelRef& model,
   const NativeApplicationInput& input,
-  NativeStrategyPorts strategies,
-  std::shared_ptr<const NativeModelSplitStrategy> legacySplitter,
-  std::shared_ptr<const NativePlacementStrategy> legacyPlacement,
   std::shared_ptr<const CooperativeModelSplitStrategy> cooperativeSplitter,
   std::shared_ptr<const CooperativePlacementStrategy> cooperativePlacement,
   const NativeRequestOptions& options)
 {
-  validateNativePlacementRoster(options, strategies.placementIdentity);
+  if (!cooperativeSplitter || !cooperativePlacement)
+    throw NativeDiError("INVALID_REQUEST", "local", "request",
+                        "cooperative request strategies are required");
+  auto splitterIdentity = cooperativeSplitter->identity();
+  validateNativePlacementRoster(options, cooperativePlacement->identity());
   std::shared_ptr<NativeInferenceHandle::Operation> operation;
   {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -4214,7 +4518,7 @@ NativeInferenceHandle NativeInferenceClient::requestImpl(
       throw NativeDiError("CLIENT_CLOSED", "local", "request",
                           "native inference client is closed");
     }
-    if (!strategies.enumerate || !strategies.proposeRoles || options.timeoutMs == 0 ||
+    if (options.timeoutMs == 0 ||
         options.ackTimeoutMs == 0 || options.ackTimeoutMs >= options.timeoutMs ||
         options.timeoutMs > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
         options.applicationRequestId.size() > 256 ||
@@ -4275,12 +4579,9 @@ NativeInferenceHandle NativeInferenceClient::requestImpl(
         options.workStatistics->addCount("core.controlInventoryComplete", 0);
       }
     }
-    operation->strategies = std::move(strategies);
-    operation->legacySplitter = std::move(legacySplitter);
-    operation->legacyPlacement = std::move(legacyPlacement);
+    operation->splitterIdentity = std::move(splitterIdentity);
     operation->cooperativeSplitter = std::move(cooperativeSplitter);
     operation->cooperativePlacement = std::move(cooperativePlacement);
-    operation->cooperativeStrategies = static_cast<bool>(operation->cooperativeSplitter);
     operation->preparation = m_preparation;
     operation->requestContract = m_requestContract;
     operation->runtime = m_runtime;
@@ -4479,75 +4780,6 @@ NativeInferenceHandle NativeInferenceClient::requestImpl(
       "native request dispatch failed", operation->requestId, operation->attempt));
   }
   return NativeInferenceHandle(std::move(operation));
-}
-
-NativeInferenceHandle NativeInferenceClient::request(
-  const NativeModelRef& model,
-  const NativeApplicationInput& input,
-  std::shared_ptr<const NativeModelSplitStrategy> splitStrategy,
-  std::shared_ptr<const NativePlacementStrategy> placementStrategy,
-  const NativeRequestOptions& options)
-{
-  if (!splitStrategy || !placementStrategy)
-    throw NativeDiError("INVALID_REQUEST", "local", "request",
-                        "native request strategies are required");
-  NativeStrategyPorts ports;
-  ports.splitterIdentity = splitStrategy->identity();
-  ports.placementIdentity = placementStrategy->identity();
-  ports.enumerate = [splitStrategy](const NativeModelDescriptor& descriptor,
-                                    const NativeGraphSnapshot& graph,
-                                    const NativeCandidateBudget& budget,
-                                    const ExtensionControl& extension) {
-    extension.requireActive();
-    auto result = splitStrategy->enumerate(descriptor, graph, budget);
-    extension.requireActive();
-    return result;
-  };
-  ports.proposeRoles = [placementStrategy](const NativeOfferBindingContext& context,
-                                            const std::string& ackClosedDigest,
-                                            const std::vector<NativeSelectionRoleV3>& roles,
-                                            const std::vector<NativeAdmittedOfferV3>& offers,
-                                            std::uint64_t nowMs,
-                                            const ExtensionControl& extension) {
-    extension.requireActive();
-    auto result = placementStrategy->proposeRoles(context, ackClosedDigest, roles, offers, nowMs);
-    extension.requireActive();
-    return result;
-  };
-  return requestImpl(model, input, std::move(ports), std::move(splitStrategy),
-                     std::move(placementStrategy), nullptr, nullptr, options);
-}
-
-NativeInferenceHandle NativeInferenceClient::requestCooperative(
-  const NativeModelRef& model,
-  const NativeApplicationInput& input,
-  std::shared_ptr<const CooperativeModelSplitStrategy> splitStrategy,
-  std::shared_ptr<const CooperativePlacementStrategy> placementStrategy,
-  const NativeRequestOptions& options)
-{
-  if (!splitStrategy || !placementStrategy)
-    throw NativeDiError("INVALID_REQUEST", "local", "request",
-                        "cooperative request strategies are required");
-  NativeStrategyPorts ports;
-  ports.splitterIdentity = splitStrategy->identity();
-  ports.placementIdentity = placementStrategy->identity();
-  ports.enumerate = [splitStrategy](const NativeModelDescriptor& descriptor,
-                                    const NativeGraphSnapshot& graph,
-                                    const NativeCandidateBudget& budget,
-                                    const ExtensionControl& extension) {
-    return splitStrategy->enumerate(descriptor, graph, budget, extension);
-  };
-  ports.proposeRoles = [placementStrategy](const NativeOfferBindingContext& context,
-                                            const std::string& ackClosedDigest,
-                                            const std::vector<NativeSelectionRoleV3>& roles,
-                                            const std::vector<NativeAdmittedOfferV3>& offers,
-                                            std::uint64_t nowMs,
-                                            const ExtensionControl& extension) {
-    return placementStrategy->proposeRoles(context, ackClosedDigest, roles, offers, nowMs,
-                                            extension);
-  };
-  return requestImpl(model, input, std::move(ports), nullptr, nullptr,
-                     std::move(splitStrategy), std::move(placementStrategy), options);
 }
 
 NativeWithdrawalQueryReplyV1 NativeInferenceClient::queryProviderWithdrawalIntent(

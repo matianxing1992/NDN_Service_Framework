@@ -8167,7 +8167,7 @@ struct Spec196ProbePlacementTrace
   bool finalSawAuthenticatedRtt = false;
 };
 
-class Spec196ProbeFeedbackPlacement final : public NativePlacementStrategy
+class Spec196ProbeFeedbackPlacement final : public CooperativePlacementStrategy
 {
 public:
   explicit Spec196ProbeFeedbackPlacement(
@@ -8185,7 +8185,7 @@ public:
     const NativeOfferBindingContext& context, const std::string& ackClosedDigest,
     const std::vector<NativeSelectionRoleV3>& roles,
     const std::vector<NativeAdmittedOfferV3>& offers,
-    std::uint64_t nowMs) const override
+    std::uint64_t nowMs, const ExtensionControl& control) const override
   {
     if (!context.placementProbeRoundCompleted) {
       if (context.candidateProviders.size() != 2 || context.allowedRttPairs.empty())
@@ -8211,7 +8211,7 @@ public:
         context, ackClosedDigest, identity(), {}, {}, {}, std::nullopt, std::nullopt};
       deferred.placementProbeIntent = std::move(intent);
       const auto baseline = NativePreSplitFirstPlacement(identity()).proposeRoles(
-        context, ackClosedDigest, roles, offers, nowMs);
+        context, ackClosedDigest, roles, offers, nowMs, control);
       {
         std::lock_guard<std::mutex> lock(m_trace->mutex);
         m_trace->baselineProviders = baseline.providerByRole;
@@ -8261,7 +8261,7 @@ public:
         }), candidates.end());
     }
     auto final = NativePreSplitFirstPlacement(identity()).proposeRoles(
-      context, ackClosedDigest, roles, candidates, nowMs);
+      context, ackClosedDigest, roles, candidates, nowMs, control);
     {
       std::lock_guard<std::mutex> lock(m_trace->mutex);
       m_trace->finalSawAuthenticatedRtt = sawAuthenticatedRtt;
@@ -9198,7 +9198,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   // graph with symbolic Qwen state shapes, so canonical preparation remains a
   // real source identity check rather than a mock transport shortcut.
   std::shared_ptr<NativeRequestCatalog> configuredCatalog;
-  std::shared_ptr<const NativeModelSplitStrategy> configuredSplitter;
+  std::shared_ptr<const CooperativeModelSplitStrategy> configuredSplitter;
   std::shared_ptr<const NativeAdapterRegistry> configuredRegistry;
   std::string configuredSourceDigest;
   if (nativeConfigQwen) {
@@ -9253,10 +9253,11 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     model = configuredCatalog->model.descriptor;
     graph = configuredCatalog->model.graph;
     inspected = configuredCatalog->model;
-    candidate = configuredCatalog->splitter->enumerate(
-      model, graph, NativeCandidateBudget{1, 1000, 1}).front();
+    candidate = configuredCatalog->cooperativeSplitter->enumerate(
+      model, graph, NativeCandidateBudget{1, 1000, 1},
+      ExtensionControl{std::chrono::steady_clock::time_point::max(), {}}).front();
     configuredRegistry = configuredCatalog->preparation->adapters();
-    configuredSplitter = configuredCatalog->splitter;
+    configuredSplitter = configuredCatalog->cooperativeSplitter;
   }
 
   std::string repositoryReference;
@@ -10148,20 +10149,25 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     configuredRegistry ? configuredRegistry : registry;
   NativeInferenceClient client(user, requestRegistry, runtime, conversations,
                                preparation, admission);
-  class R4B6Splitter final : public NativeModelSplitStrategy {
+  class R4B6Splitter final : public CooperativeModelSplitStrategy {
   public:
     explicit R4B6Splitter(NativeSplitCandidate value) : m_value(std::move(value)) {}
     NativeStrategyIdentity identity() const override { return m_value.splitter; }
     std::vector<NativeSplitCandidate> enumerate(const NativeModelDescriptor&, const NativeGraphSnapshot&,
-                                                const NativeCandidateBudget&) const override { return {m_value}; }
+                                                const NativeCandidateBudget&,
+                                                const ExtensionControl& control) const override
+    {
+      control.requireActive();
+      return {m_value};
+    }
   private:
     NativeSplitCandidate m_value;
   };
-  std::shared_ptr<const NativeModelSplitStrategy> splitter = configuredSplitter ?
+  std::shared_ptr<const CooperativeModelSplitStrategy> splitter = configuredSplitter ?
     configuredSplitter : std::make_shared<R4B6Splitter>(candidate);
   auto probeTrace = spec196TargetedPlacement
     ? std::make_shared<Spec196ProbePlacementTrace>() : nullptr;
-  std::shared_ptr<const NativePlacementStrategy> placement;
+  std::shared_ptr<const CooperativePlacementStrategy> placement;
   if (spec196TargetedPlacement) {
     const bool requestGoodput =
       spec196ProbeResponseFault == Spec196ProbeResponseFault::DuplicateDataName ||
@@ -10279,7 +10285,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     BOOST_REQUIRE(counters);
     BOOST_CHECK_EQUAL(counters->activePrepared, 0U);
   }
-  auto first = client.request(modelRef, application,
+  auto first = client.requestCooperative(modelRef, application,
                               splitter, placement, options);
   if (spec231) {
     const auto await = [&](const std::function<bool()>& ready,
@@ -10563,7 +10569,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
         nextOptions.workStatistics = std::make_shared<NativeWorkStatistics>();
         nextOptions.stream->generationId.fill(0x22);
         nextOptions.generation = nativeGenerationFromOptions(application.options, std::string(32, '2'));
-        auto next = client.request(modelRef, application, splitter, placement, nextOptions);
+        auto next = client.requestCooperative(modelRef, application, splitter, placement, nextOptions);
         await([&] { return next.status() != NativeRequestStatus::Pending; }, "reuse-released-slot");
         BOOST_REQUIRE_NE(next.requestId(), first.requestId());
         NativeInferenceResult nextOutcome;
@@ -10677,7 +10683,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
       BOOST_REQUIRE(spec231->remoteCancellationConfirmed);
       BOOST_REQUIRE_EQUAL(spec231->oldPackets.size(), 1U);
       spec231->restartRequested.store(true);
-      auto second = client.request(modelRef, application, splitter, placement, options);
+      auto second = client.requestCooperative(modelRef, application, splitter, placement, options);
       BOOST_REQUIRE(first.requestId() != second.requestId());
       spec231->restartRequestId = second.requestId();
       await([&] { return spec231->restartHeld.load() && spec231->restartManifestRequested; });
@@ -10918,7 +10924,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     serviceName, roleMapDigest, record->checkpoint.checkpointDigest, {},
     record->retentionDeadlineMs,
     "APPEND_DELTA", record->checkpoint.wire, std::string(32, '1'), {1, 2, 3}, {role}};
-  const auto second = client.request(modelRef, application,
+  const auto second = client.requestCooperative(modelRef, application,
                                      std::make_shared<R4B6Splitter>(candidate), placement,
                                      secondOptions);
   for (int i = 0; i < 20 && second.status() == NativeRequestStatus::Pending; ++i) {

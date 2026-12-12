@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import Future
+from types import SimpleNamespace
 import json
 import tempfile
 import unittest
 
-from ndnsf_distributed_inference.api import (
+from ndnsf_distributed_inference.app_sdk.contracts import (
     ArtifactReference, DeploymentConstraints, DeploymentProgress,
-    DeploymentRef, DeploymentStatus, InferenceApplication, InferenceClient,
+    DeploymentRef, DeploymentStatus,
     ModelIntent, OptimizationObjective, RequestContract,
 )
-from ndnsf_distributed_inference.app_sdk.application import ApplicationDefinitionSigner
-from ndnsf_distributed_inference.app_sdk.client import APPClient
+from ndnsf_distributed_inference.app_sdk.application import ApplicationDefinitionSigner, InferenceApplication
+from ndnsf_distributed_inference.app_sdk.client import RequestJournal, _SignedRequests
 from ndnsf_distributed_inference.app_sdk.deployment import DeploymentCatalog
 from ndnsf_distributed_inference.app_sdk.runtime_journal import RuntimeJournal
 from ndnsf_distributed_inference.app_sdk.status import RequestState
@@ -32,13 +34,23 @@ def definition(signer):
         optimization_profile="default")
 
 
+def loopback_transport(transform):
+    def send(service, payload, *, request_id, on_result, **_):
+        result = SimpleNamespace(status=True, request_id=request_id, payload=transform(payload))
+        on_result(result)
+        done = Future()
+        done.set_result(result)
+        return done
+    return send
+
+
 class UserJourneyTest(unittest.TestCase):
     def test_application_binds_one_explicit_ensure_owner(self):
         with tempfile.TemporaryDirectory() as root:
-            core = APPClient(RuntimeJournal.for_test(root, "requester"))
+            core = RequestJournal(RuntimeJournal.for_test(root, "requester"))
             catalog = DeploymentCatalog(
                 owner_identity="/requester", journal=core.journal)
-            client = InferenceClient(core, deployments=catalog)
+            client = _SignedRequests(core, deployments=catalog)
             signer = ApplicationDefinitionSigner.generate("/app/creator")
             calls = []
 
@@ -56,7 +68,7 @@ class UserJourneyTest(unittest.TestCase):
     def test_cold_request_uses_same_ensure_as_prewarm_and_recovers(self):
         with tempfile.TemporaryDirectory() as root:
             journal = RuntimeJournal.for_test(root, "requester")
-            core = APPClient(journal, executor=lambda payload: payload.upper())
+            core = RequestJournal(journal)
             ensure_calls = []
 
             def ensure(value, revision):
@@ -87,23 +99,19 @@ class UserJourneyTest(unittest.TestCase):
                 owner_identity="/requester", journal=journal,
                 ensure_deployment=ensure)
 
-            def submit(core, value, revision, input_value, deadline, options):
-                payload = json.dumps(input_value, sort_keys=True).encode()
-                return core.submit(value.deployment_id, revision, payload)
-
-            client = InferenceClient(
-                core, deployments=catalog, request_submitter=submit)
+            client = _SignedRequests(core, deployments=catalog)
+            client._remote_coordinator_submitter = lambda *_: loopback_transport(bytes.upper)
             signer = ApplicationDefinitionSigner.generate("/app/creator")
             app = InferenceApplication(signer, client)
             value = definition(signer)
 
-            request = app.request_preplanned(
+            request = client._request_impl(
                 value, input={"prompt": "hello"},
                 timeout=timedelta(seconds=5))
             self.assertEqual(request.status(), RequestState.COMPLETED)
             self.assertEqual(request.deployment_status().state, "ACTIVE")
             self.assertEqual(request.result().payload,
-                             b'{"PROMPT": "HELLO"}')
+                             b'{"PROMPT":"HELLO"}')
             self.assertEqual(len(ensure_calls), 1)
 
             prewarm = app.deploy(value)
@@ -111,52 +119,48 @@ class UserJourneyTest(unittest.TestCase):
                 timeout=timedelta(seconds=1)).status().state, "ACTIVE")
             self.assertEqual(len(ensure_calls), 2)
 
-            restarted_core = APPClient(
+            restarted_core = RequestJournal(
                 RuntimeJournal.for_test(root, "requester"))
             restarted_catalog = DeploymentCatalog(
                 owner_identity="/requester", journal=restarted_core.journal)
-            restarted = InferenceClient(
+            restarted = _SignedRequests(
                 restarted_core, deployments=restarted_catalog)
             rebound = restarted.requests.get(request.ref)
             self.assertEqual(rebound.status(), RequestState.COMPLETED)
             self.assertEqual(rebound.result().payload,
-                             b'{"PROMPT": "HELLO"}')
+                             b'{"PROMPT":"HELLO"}')
 
     def test_request_rejects_unsigned_and_ambiguous_timing_before_ensure(self):
         with tempfile.TemporaryDirectory() as root:
-            core = APPClient(RuntimeJournal.for_test(root, "requester"))
-            client = InferenceClient(core)
+            core = RequestJournal(RuntimeJournal.for_test(root, "requester"))
+            client = _SignedRequests(core)
             signer = ApplicationDefinitionSigner.generate("/app/creator")
             value = definition(signer)
             with self.assertRaises(ValueError):
-                client.request_preplanned(value, input=b"x")
+                client._request_impl(value, input=b"x")
             with self.assertRaises(ValueError):
-                client.request_preplanned(
+                client._request_impl(
                     value, input=b"x", timeout=timedelta(seconds=1),
                     deadline=__import__("datetime").datetime.now(
                         __import__("datetime").timezone.utc) + timedelta(seconds=1))
             with self.assertRaises(ValueError):
-                client.request_preplanned(
+                client._request_impl(
                     __import__("dataclasses").replace(value, signature=""),
                     input=b"x", timeout=timedelta(seconds=1))
 
     def test_provider_signed_exact_snapshots_project_to_ready(self):
         with tempfile.TemporaryDirectory() as root:
-            core = APPClient(
-                RuntimeJournal.for_test(root, "requester"),
-                executor=lambda payload: payload)
+            core = RequestJournal(
+                RuntimeJournal.for_test(root, "requester"))
             catalog = DeploymentCatalog(
                 owner_identity="/requester", journal=core.journal)
 
-            def submit(core, value, revision, input_value, deadline, options):
-                return core.submit(value.deployment_id, revision, bytes(input_value))
-
-            client = InferenceClient(
-                core, deployments=catalog, request_submitter=submit)
+            client = _SignedRequests(core, deployments=catalog)
+            client._remote_coordinator_submitter = lambda *_: loopback_transport(bytes)
             signer = ApplicationDefinitionSigner.generate("/app/creator")
             app = InferenceApplication(signer, client)
             value = definition(signer)
-            request = app.request_preplanned(
+            request = client._request_impl(
                 value, input=b"hello", timeout=timedelta(seconds=5))
             revision = request.ref.revision
 
@@ -195,21 +199,17 @@ class UserJourneyTest(unittest.TestCase):
 
     def test_owner_signed_coordinator_snapshot_projects_remote_progress(self):
         with tempfile.TemporaryDirectory() as root:
-            core = APPClient(
-                RuntimeJournal.for_test(root, "remote"),
-                executor=lambda payload: payload)
+            core = RequestJournal(
+                RuntimeJournal.for_test(root, "remote"))
             catalog = DeploymentCatalog(
                 owner_identity="/remote", journal=core.journal)
 
-            def submit(core, value, revision, input_value, deadline, options):
-                return core.submit(value.deployment_id, revision, bytes(input_value))
-
-            client = InferenceClient(
-                core, deployments=catalog, request_submitter=submit)
+            client = _SignedRequests(core, deployments=catalog)
+            client._remote_coordinator_submitter = lambda *_: loopback_transport(bytes)
             signer = ApplicationDefinitionSigner.generate("/app/creator")
             app = InferenceApplication(signer, client)
             value = definition(signer)
-            request = app.request_preplanned(
+            request = client._request_impl(
                 value, input=b"hello", timeout=timedelta(seconds=5))
             revision = request.ref.revision
             progress = DeploymentProgress(

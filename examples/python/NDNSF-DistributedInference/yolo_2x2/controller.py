@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from ndnsf import (FileSegmentedObjectProducer, SegmentedObjectProducer,
-                   ServiceUser, make_content_data_prefix)
+                   ServiceController, ServiceUser, make_content_data_prefix)
 from ndn.encoding import Component, Name
 from ndnsf_distributed_inference.app_sdk.canonical_artifacts import canonical_model_object_name
 from ndnsf_distributed_inference.naming import (
@@ -23,21 +23,9 @@ from ndnsf_distributed_inference.naming import (
     make_naming_digest_component,
     make_semantic_content_prefix,
 )
-from ndnsf_distributed_inference.app_sdk.controller import APPController
-from ndnsf_distributed_inference.app_sdk import (
-    APPDeployment,
-)
 from ndnsf_distributed_inference.app_sdk.contracts import ArtifactReference as DIArtifactReference
+from ndnsf_distributed_inference.policy import load_or_generate_deployment
 from ndnsf_distributed_inference.repo_artifact_resolver import binding_from_native_handle
-from py_repoclient import (
-    ArtifactCapabilityRequirements,
-    ArtifactReference,
-    RepoClient,
-    RepoWriteConsistency,
-    SelectedRepoSet,
-    SelectedRepoTarget,
-)
-from yolo_2x2_lib import REPO_SERVICE, build_runner_script, yolo_inference_service
 
 
 CONFIG_FILE = "examples/python/NDNSF-DistributedInference/yolo_2x2/yolo_policy.yaml"
@@ -145,9 +133,13 @@ def main() -> int:
         print("YOLO_2X2_CONTROLLER_REPO_DEPLOYED", args.deploy_artifact_references, flush=True)
         return 0
 
-    controller = APPController.from_config(
-        args.config,
-        generated_policy_dir=args.generated_policy_dir,
+    deployment = load_or_generate_deployment(args.config, args.generated_policy_dir)
+    controller = ServiceController(
+        controller_prefix=deployment.controller,
+        policy_file=deployment.policy_file,
+        trust_schema=deployment.trust_schema,
+        bootstrap_identities=list(deployment.bootstrap_identities),
+        serve_certificates=True,
     )
     # Spec180's candidate-bound APP publication is a controller-owned runtime
     # operation, not a repository deployment. Keep it usable without a deploy
@@ -157,7 +149,7 @@ def main() -> int:
             and not args.spec180_runtime_publication_file):
         return controller.run()
 
-    controller._controller.start_background()
+    controller.start()
     # This marker means the controller process has entered its serving loop;
     # the Spec180 runner uses it to release the repository startup barrier.
     # The signed catalogue publication has a separate receipt barrier below.
@@ -166,6 +158,7 @@ def main() -> int:
     # log above.  The fallback is used only when no publication receipt is
     # configured, and must not be released by a pre-readiness substring.
     print("SPEC180_CONTROLLER_READY", flush=True)
+    runtime_publication_user = None
     try:
         if args.spec180_runtime_publication_file:
             # spec181 T005 repair: the readiness probe's PUBPARAMS Data (named
@@ -200,11 +193,9 @@ def main() -> int:
 
             signal.signal(signal.SIGINT, request_shutdown)
             signal.signal(signal.SIGTERM, request_shutdown)
-            while runtime_publication_user is not None and not shutdown.wait(3600):
+            while not shutdown.wait(3600):
                 pass
-            if shutdown.is_set():
-                controller.stop()
-                return 0
+            return 0
         if not args.deploy_artifact_references:
             raise RuntimeError(
                 "artifact references are required when runtime publication is absent")
@@ -218,7 +209,11 @@ def main() -> int:
         while True:
             time.sleep(3600)
     finally:
-        controller.stop()
+        try:
+            if runtime_publication_user is not None:
+                runtime_publication_user.stop()
+        finally:
+            controller.stop()
 
 
 def _publish_spec180_runtime(config: str, generated_policy_dir: str,
@@ -237,8 +232,7 @@ def _publish_spec180_runtime(config: str, generated_policy_dir: str,
         raise RuntimeError("invalid Spec180 runtime publication file") from exc
     data_name, signer, catalogue_payload, artifacts = \
         _decode_spec180_publication(document)
-    deployment = APPDeployment.from_config(
-        config, generated_policy_dir=generated_policy_dir).deployment
+    deployment = load_or_generate_deployment(config, generated_policy_dir)
     if signer != deployment.controller:
         raise RuntimeError("Spec180 catalogue signer is not controller identity")
     user = ServiceUser(
@@ -360,12 +354,15 @@ def _store_original_repo_file(repo, *, path: Path, publisher: str,
 def _deploy_artifacts_to_repo(config: str, generated_policy_dir: str,
                               artifact_references_path: str,
                               replication_factor: int) -> None:
+    from py_repoclient import (
+        ArtifactCapabilityRequirements, ArtifactReference, RepoClient,
+        RepoWriteConsistency, SelectedRepoSet, SelectedRepoTarget,
+    )
+    from yolo_2x2_lib import REPO_SERVICE, build_runner_script, yolo_inference_service
+
     print("YOLO_2X2_CONTROLLER_REPO_DEPLOY_BEGIN",
           artifact_references_path, flush=True)
-    deployment = APPDeployment.from_config(
-        config,
-        generated_policy_dir=generated_policy_dir,
-    ).deployment
+    deployment = load_or_generate_deployment(config, generated_policy_dir)
     user = ServiceUser(
         group=deployment.group,
         controller=deployment.controller,

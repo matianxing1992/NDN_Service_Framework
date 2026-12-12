@@ -6,21 +6,14 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import Future
 import json
-from pathlib import Path
 import statistics
-import sys
 import tempfile
 import time
 from types import SimpleNamespace
 
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [
-    str(ROOT / "NDNSF-DistributedInference"),
-    str(ROOT / "pythonWrapper"),
-]
-
-from ndnsf_distributed_inference.app_sdk import APPClient, RuntimeJournal
+from ndnsf_distributed_inference.app_sdk.runtime_journal import RuntimeJournal
+from ndnsf_distributed_inference.app_sdk.client import RequestJournal
 
 
 def percentile(samples: list[float], fraction: float) -> float:
@@ -62,24 +55,22 @@ def main() -> int:
         future.set_result(result)
         return future
 
-    network.async_distributed_inference = submit_network
+    network.send = submit_network
     samples: list[float] = []
     with tempfile.TemporaryDirectory(prefix="spec111-durable-benchmark-") as root:
-        client = APPClient(
+        client = RequestJournal(
             RuntimeJournal.for_test(root, "benchmark-requester"),
             network_client=network,
             requester_identity="/benchmark/requester",
         )
         for index in range(args.warmup + args.requests):
             started = time.perf_counter_ns()
-            result = client.distributed_inference(
-                "/benchmark/service",
-                b"benchmark-payload",
-                deployment_revision="sha256:" + "b" * 64,
-                timeout_ms=1_000,
-            )
+            ref = client.record_request(
+                transport=network.send, service="/benchmark/service", input=b"benchmark-payload",
+                deployment_revision="sha256:" + "b" * 64, deadline=1)
+            result = client.result(ref)
             elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000
-            if not result.status or result.payload != b"benchmark-payload":
+            if result != b"benchmark-payload":
                 raise SystemExit("durable benchmark request failed")
             if index >= args.warmup:
                 samples.append(elapsed_ms)

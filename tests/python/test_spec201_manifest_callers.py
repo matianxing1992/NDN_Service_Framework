@@ -1,6 +1,5 @@
 """SDK caller wiring with mock metadata; native name checks use Core oracle."""
 from types import SimpleNamespace
-from concurrent.futures import Future
 import tempfile
 import unittest
 from unittest import mock
@@ -8,13 +7,11 @@ from unittest import mock
 from ndnsf import parse_large_data_reference_payload
 from ndnsf_distributed_inference.artifact_deployment import (
     ExecutionArtifactSpec, publish_execution_artifact_spec)
-from ndnsf_distributed_inference.client import DistributedInferenceClient, _artifact_fingerprint
-from ndnsf_distributed_inference.app_sdk.facades import APPClient, InferencePlanBuilder
+from ndnsf_distributed_inference.client import ArtifactPublisher, _artifact_fingerprint
+from ndnsf_distributed_inference.app_sdk.facades import DeploymentMaterials, InferencePlanBuilder
 from publication_fixture import publication_result
 from ndnsf_distributed_inference.naming import canonical_name_uri, parse_producer_data_name
-from ndnsf_distributed_inference.plan import ArtifactSpec
-from ndnsf_distributed_inference.app_sdk.client import APPClient as DurableAPPClient
-from ndnsf_distributed_inference.app_sdk.runtime_journal import RuntimeJournal
+from ndnsf_distributed_inference.plan import ArtifactSpec, NDNSF_DI_READINESS_SCOPE
 
 
 def model_artifact(payload, filename, model_name="model"):
@@ -47,7 +44,7 @@ class ManifestCallerTest(unittest.TestCase):
                                    backend="onnx", metadata={})
         policy = SimpleNamespace(name="/inference", model_name="model",
                                  artifacts=(artifact,), dependencies=())
-        facade = APPClient.__new__(APPClient)
+        facade = DeploymentMaterials.__new__(DeploymentMaterials)
         facade.deployment = SimpleNamespace(service_policy=lambda service: policy)
         facade._service_runtimes = {}
         with self.assertRaisesRegex(ValueError, "explicit ArtifactSpec"):
@@ -67,44 +64,28 @@ class ManifestCallerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incompatible model context"):
             facade.service_plan("/inference", local_artifacts={"worker": wrong})
         user = User()
-        client = DistributedInferenceClient.__new__(DistributedInferenceClient)
-        client.user = user
-        client.publish_plan_artifacts(plan)
+        user.start = mock.Mock()
+        user.stop = mock.Mock()
+        publisher = ArtifactPublisher(user)
+        self.addCleanup(publisher.shutdown)
+        references = publisher._published_plan_references(plan, freshness_ms=33000)
+        again = facade.service_plan("/inference", local_artifacts=local)
+        self.assertIs(publisher._published_plan_references(again, freshness_ms=33000), references)
+        self.assertEqual(len(user.calls), 3)
+        model, manifest, key = user.calls
+        self.assertIn(model[1].manifest_name.encode(), manifest[0])
+        self.assertEqual(len(key[0]), 32)
+        self.assertEqual(model[0], owned.payload)
         self.assertEqual(user.options[0]["content_name"], dict(owned.content_name))
-        for method, endpoint in (("distributed_inference", "infer"),
-                                 ("async_distributed_inference", "infer_async")):
-            with mock.patch.object(facade, "encode_input", return_value=b"input"), \
-                    mock.patch.object(facade, endpoint, return_value="submitted") as invoke:
-                self.assertEqual(getattr(facade, method)(
-                    "/inference", b"input", local_artifacts=local), "submitted")
-                self.assertEqual(invoke.call_args[0][0].roles[0].model_artifact.payload, b"abc")
-        def submit_network(plan, payload, **options):
-            self.assertEqual(plan.roles[0].model_artifact.payload, owned.payload)
-            self.assertEqual(dict(plan.roles[0].model_artifact.content_name), dict(owned.content_name))
-            result = SimpleNamespace(
-                status=True, payload=b"result", error="", request_id=options["request_id"],
-                data_name="/provider/NDNSF/RESPONSE/result", signer_certificate="/provider/KEY/cert",
-                wire_digest="sha256:" + "b" * 64)
-            options["on_result"](result)
-            future = Future()
-            future.set_result(result)
-            return future
-        with tempfile.TemporaryDirectory() as root, \
-                mock.patch.object(facade, "encode_input", return_value=b"input"), \
-                mock.patch.object(facade, "infer_async", side_effect=submit_network):
-            public = DurableAPPClient(RuntimeJournal.for_test(root, "requester"),
-                                      network_client=facade, requester_identity="/requester")
-            for method in ("distributed_inference", "async_distributed_inference"):
-                result = getattr(public, method)(
-                    "/inference", b"input", deployment_revision="rev", local_artifacts=local)
-                if isinstance(result, Future):
-                    result = result.result(timeout=1)
-                self.assertTrue(result.status)
+        self.assertEqual(user.options[0]["freshness_ms"], 33000)
+        self.assertEqual(references.artifact_data_names, {"worker": manifest[1].manifest_name})
+        self.assertEqual(references.scope_key_data_names,
+                         {NDNSF_DI_READINESS_SCOPE: key[1].manifest_name})
 
     def test_application_builder_forwards_owned_model_metadata_to_publisher(self):
         for grid in (False, True):
             user = User()
-            client = DistributedInferenceClient.__new__(DistributedInferenceClient)
+            client = ArtifactPublisher.__new__(ArtifactPublisher)
             client.user = user
             fields = model_artifact(b"x", "model.bin")["content_name"]
             builder = InferencePlanBuilder(service="/inference", model_name="model")
@@ -137,7 +118,7 @@ class ManifestCallerTest(unittest.TestCase):
             deployment=SimpleNamespace(
                 services=[SimpleNamespace(name="/inference")],
                 service_manifest_payload=lambda: payload))
-        result = APPClient.publish_service_manifest(facade)
+        result = DeploymentMaterials.publish_service_manifest(facade)
         self.assertEqual(user.options[0]["content_name"],
                          {"kind": "material", "label": "service-manifest"})
         self.assertEqual(user.calls[0][0], payload)
@@ -207,7 +188,7 @@ class ManifestCallerTest(unittest.TestCase):
             self.assertNotEqual(_artifact_fingerprint(first), _artifact_fingerprint(second))
     def test_client_scope_keys_use_exact_manifests(self):
         user = User()
-        client = DistributedInferenceClient.__new__(DistributedInferenceClient)
+        client = ArtifactPublisher.__new__(ArtifactPublisher)
         client.user = user
         names = client.publish_scope_keys_for_scopes("/inference", {"one": ["worker"]})
         self.assertEqual(names["one"], user.calls[-1][1].manifest_name)
@@ -217,7 +198,7 @@ class ManifestCallerTest(unittest.TestCase):
 
     def test_client_plan_and_facade_input_use_exact_manifests(self):
         user = User()
-        client = DistributedInferenceClient.__new__(DistributedInferenceClient)
+        client = ArtifactPublisher.__new__(ArtifactPublisher)
         client.user = user
         role = SimpleNamespace(
             role="worker", backend="onnx", metadata={},
@@ -237,18 +218,18 @@ class ManifestCallerTest(unittest.TestCase):
         self.assertEqual(user.calls, [])
         result = publication_result(b"input", "/inference")
         actual_facade = SimpleNamespace(_client=SimpleNamespace(user=user))
-        APPClient.publish_large_payload(actual_facade, "/inference", b"input",
+        DeploymentMaterials.publish_large_payload(actual_facade, "/inference", b"input",
                                        object_label="image")
         self.assertEqual(user.options[-1]["content_name"], {
             "kind": "input", "label": "image", "input_kind": "application"})
         facade = SimpleNamespace(publish_large_payload=lambda *args, **kwargs: result)
-        wire = APPClient.publish_large_payload_reference(facade, "/inference", b"input")
+        wire = DeploymentMaterials.publish_large_payload_reference(facade, "/inference", b"input")
         self.assertEqual(canonical_name_uri(parse_large_data_reference_payload(wire).data_name),
                          canonical_name_uri(result.manifest_name))
 
     def test_incomplete_binding_metadata_does_not_fall_back_to_data_prefix(self):
         user = User(legacy=True)
-        client = DistributedInferenceClient.__new__(DistributedInferenceClient)
+        client = ArtifactPublisher.__new__(ArtifactPublisher)
         client.user = user
         with self.assertRaisesRegex(ValueError, "canonical manifest"):
             client.publish_scope_keys_for_scopes("/inference", {"one": ["worker"]})

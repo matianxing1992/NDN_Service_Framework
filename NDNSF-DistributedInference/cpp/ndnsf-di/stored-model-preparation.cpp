@@ -4,9 +4,11 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeStandaloneTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/material-receipt.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-multi-publication.hpp"
 
 #include <algorithm>
+#include <fstream>
 #include <set>
 #include <stdexcept>
 
@@ -192,7 +194,10 @@ sourceFreeConfiguration(const std::string& configuration)
   // Only the source-process payload (model/initializer bytes, loader locations
   // and request transfer estimates) is dropped here; the facts are never
   // rebuilt from a compatibility default on reopen.
-  require(kind == "QWEN" || kind == "LLAMA" || kind == "DEEPSEEK_V41" || restorableOnnx);
+  const bool storedGgufChat = kind == GGUF_FOLDER_SPLITTER &&
+    value.at("model").at("adapter").at("name") == GGUF_CHAT_ADAPTER;
+  require(kind == "QWEN" || kind == "LLAMA" || kind == "DEEPSEEK_V41" ||
+          restorableOnnx || storedGgufChat);
   const auto& original = value.at("source");
   NativeJson source = NativeJson::object();
   for (const auto* key : {"data_name", "digest", "model_manifest_digest",
@@ -202,6 +207,113 @@ sourceFreeConfiguration(const std::string& configuration)
   // Per-request transfer estimates are not immutable model preparation facts.
   value.erase("request_transfer_profiles");
   return nativeCanonicalJson(value);
+}
+
+NativeStoredModelPublication
+publishStoredGgufChat(ndn::KeyChain& keyChain, const ndn::Name& producer,
+  const ndn::Name& repository, const ndn::Name& publicationPrefix,
+  const std::function<NativeRequestCatalog()>& loadCatalog, const NativeJson& sourceConfig,
+  const std::string& configuration, const std::string& catalogId,
+  const NativeStoredModelPacketIo& io, const std::filesystem::path& preparationState,
+  bool importLegacyJournal, const NativeStoredModelHandleOutput* output)
+{
+  namespace fs = std::filesystem;
+  struct Chunk
+  {
+    std::string id;
+    fs::path file;
+    std::uint64_t offset;
+    std::uint64_t size;
+    std::size_t shard;
+  };
+  require(!sourceConfig.contains("publication") ||
+          sourceConfig.at("publication").empty());
+  const auto model = NativeModelDescriptor::fromCanonicalJson(
+    nativeCanonicalJson(sourceConfig.at("model")));
+  const auto& source = sourceConfig.at("source");
+  const auto facts = nativeModelPathFacts(model, GGUF_CHAT_ADAPTER, {});
+  const NativeStoredModelSemanticContext semantic{
+    facts.family, facts.size, facts.quantization, facts.revisionLabel};
+  const fs::path directory(source.at("gguf_folder").get<std::string>());
+  std::vector<Chunk> chunks;
+  std::vector<deepseek::GgufFileIdentity> identities;
+  std::vector<NativeStoredModelInput> metadata;
+  std::size_t nextChunk = 0;
+  std::size_t nextMetadata = 0;
+  const auto bindPrefix = [&](const ndn::Name& prefix) {
+    io.requireCurrent();
+    const auto catalog = loadCatalog();
+    require(catalog.model.descriptor.modelDigest() == model.modelDigest());
+    const auto& pin = catalog.model.canonicalSourceDigest;
+    const auto folder = openNativeGgufFolder(directory, pin, catalog.model.canonicalSourceBytes,
+                                             true, io.requireCurrent, &identities);
+    require(folder.sourceBytes == catalog.model.canonicalSourceBytes);
+    const auto manifestPath = directory / "cache-identity.json";
+    const auto manifestSize = fs::file_size(manifestPath);
+    require(manifestSize > 0 && manifestSize <= 65'536 &&
+            fs::is_regular_file(fs::symlink_status(manifestPath)));
+    std::string manifestWire(manifestSize, '\0');
+    std::ifstream file(manifestPath, std::ios::binary);
+    require(static_cast<bool>(file.read(manifestWire.data(), manifestWire.size())) &&
+            file.peek() == std::char_traits<char>::eof());
+    const auto manifest = nativeParseJson(manifestWire, 4);
+    require(nativePlanningDigest(nativeCanonicalJson(manifest)) == pin);
+    auto files = NativeJson::object();
+    for (std::size_t index = 0; index < folder.shards.size(); ++index) {
+      const auto& shard = folder.shards[index];
+      const fs::path path(shard.path);
+      auto names = NativeJson::array();
+      for (std::uint64_t offset = 0; offset < shard.fileSize;) {
+        io.requireCurrent();
+        require(chunks.size() < MAX_OBJECTS - 3);
+        const auto size = std::min(shard.fileSize - offset, STORED_MODEL_PART_BUNDLE_LIMIT);
+        auto id = "material-bundle-" + std::to_string(chunks.size());
+        names.push_back(nativeStoredModelObjectName(prefix, id).toUri(ndn::name::UriFormat::CANONICAL));
+        chunks.push_back({std::move(id), path, offset, size, index});
+        offset += size;
+      }
+      files[path.filename().string()] = std::move(names);
+    }
+    const auto index = nativeCanonicalJson(NativeJson{
+      {"schema", STORED_GGUF_INDEX_SCHEMA}, {"manifest", manifest},
+      {"files", std::move(files)}});
+    require(index.size() <= MAX_STORED_GGUF_INDEX_BYTES);
+    const auto ggufFacts = nativeCanonicalJson(NativeJson{
+      {"schema", "ndnsf-di-stored-gguf-facts-v1"}, {"sourceDigest", pin},
+      {"sourceBytes", folder.sourceBytes}, {"layerCount", folder.layerCount},
+      {"contextTokens", folder.contextTokens}, {"vocabSize", folder.vocabSize},
+      {"tokenizerDigest", folder.tokenizerDigest}});
+    metadata = {{catalogId, bytes(configuration)}, {"business-root", bytes(index)},
+                {"prepared-metadata", bytes(ggufFacts)}};
+    std::vector<std::pair<std::string, std::uint64_t>> sizes;
+    sizes.reserve(chunks.size() + metadata.size());
+    for (const auto& chunk : chunks)
+      sizes.emplace_back(chunk.id, chunk.size);
+    for (const auto& object : metadata)
+      sizes.emplace_back(object.id, object.plaintext.size());
+    (void)nativePreflightStoredModelPublication(keyChain, producer, prefix, model.modelDigest(),
+                                                catalogId, "business-root", sizes);
+  };
+  const auto next = [&]() -> std::optional<NativeStoredModelInput> {
+    io.requireCurrent();
+    if (nextChunk == chunks.size()) {
+      if (nextMetadata == metadata.size()) return std::nullopt;
+      return std::move(metadata[nextMetadata++]);
+    }
+    const auto& chunk = chunks[nextChunk++];
+    const auto& identity = identities.at(chunk.shard);
+    require(deepseek::nativeGgufFileIdentity(chunk.file) == identity);
+    std::ifstream input(chunk.file, std::ios::binary);
+    std::vector<std::uint8_t> payload(chunk.size);
+    input.seekg(chunk.offset);
+    require(static_cast<bool>(input.read(reinterpret_cast<char*>(payload.data()), payload.size())) &&
+            deepseek::nativeGgufFileIdentity(chunk.file) == identity);
+    io.requireCurrent();
+    return NativeStoredModelInput{chunk.id, std::move(payload)};
+  };
+  return nativePublishStoredModel(keyChain, producer, repository, publicationPrefix,
+    model.modelDigest(), catalogId, "business-root", next, io, preparationState, bindPrefix,
+    semantic, importLegacyJournal, output);
 }
 
 } // namespace
@@ -246,6 +358,12 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
   const auto configuration = sourceFreeConfiguration(configurationJson);
   const auto catalogId = "catalog-" + nativePlanningDigest(configuration).substr(7);
   const auto config = nativeParseJson(configuration);
+  if (config.at("splitter").at("kind") == GGUF_FOLDER_SPLITTER) {
+    require(!loadTokenizer);
+    return publishStoredGgufChat(keyChain, producer, repository, publicationPrefix, loadCatalog,
+      nativeParseJson(configurationJson), configuration, catalogId, io, preparationState,
+      importLegacyJournal, output);
+  }
   const auto& publicationConfig = config.at("publication");
   const auto tokenizerDigest = publicationConfig.value("tokenizer_digest", std::string{});
   require(tokenizerDigest.empty() == !loadTokenizer);
@@ -653,20 +771,7 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
   }
   else {
     require(catalogId.size() == 72 && catalogId.compare(0, 8, "catalog-") == 0 &&
-            objects.manifestId() == "business-root" && objects.objects().size() > METADATA_OBJECTS);
-  }
-  for (const auto& item : objects.objects()) {
-    const auto& id = item.first;
-    if (manifest && id == STORED_MODEL_MANIFEST_OBJECT_ID)
-      continue; // The manifest opener owns its size, schema and identity checks.
-    const auto limit = id == catalogId ? maxCatalogBytes :
-      id == "business-root" ? 4096 : id == "prepared-metadata" ?
-      NATIVE_PREPARED_METADATA_MAX_BYTES : id == "tokenizer" ?
-      NATIVE_TOKENIZER_MAX_BYTES : NativeCanonicalMaterialPublicationMaxBytes;
-    require(item.second.object.plaintextBytes <= limit &&
-      (id == catalogId || id == "business-root" || id == "prepared-metadata" ||
-       id == "material-manifest" || id == "material-receipt" || id == "tokenizer" ||
-       id.compare(0, 16, "material-bundle-") == 0));
+            objects.manifestId() == "business-root");
   }
   const auto read = [&](const std::string& id) {
     control.requireActive();
@@ -674,6 +779,7 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
     control.requireActive();
     return std::string(value.begin(), value.end());
   };
+  require(objects.objects().at(catalogId).object.plaintextBytes <= maxCatalogBytes);
   const auto configuration = read(catalogId);
   require(configuration == sourceFreeConfiguration(configuration) &&
           catalogId == "catalog-" + nativePlanningDigest(configuration).substr(7));
@@ -681,6 +787,67 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
       configuration != nativeStoredModelConfigurationIdentity(localConfigurationJson))
     throw std::runtime_error("DI_STORED_MODEL_LOCAL_POLICY_MISMATCH");
   const auto config = nativeParseJson(configuration);
+  const bool gguf = config.at("splitter").at("kind") == GGUF_FOLDER_SPLITTER;
+  require(gguf || manifest || objects.objects().size() > METADATA_OBJECTS);
+  for (const auto& item : objects.objects()) {
+    const auto& id = item.first;
+    if (manifest && id == STORED_MODEL_MANIFEST_OBJECT_ID)
+      continue; // The manifest opener owns its size, schema and identity checks.
+    const auto limit = id == catalogId ? maxCatalogBytes :
+      id == "business-root" ? (gguf ? MAX_STORED_GGUF_INDEX_BYTES : 4096) :
+      id == "prepared-metadata" ?
+      NATIVE_PREPARED_METADATA_MAX_BYTES : id == "tokenizer" ?
+      NATIVE_TOKENIZER_MAX_BYTES : NativeCanonicalMaterialPublicationMaxBytes;
+    require(item.second.object.plaintextBytes <= limit &&
+      (id == catalogId || id == "business-root" || id == "prepared-metadata" ||
+       id == "material-manifest" || id == "material-receipt" || id == "tokenizer" ||
+       id.compare(0, 16, "material-bundle-") == 0));
+  }
+  if (gguf) {
+    require(!manifest && (!config.contains("publication") || config.at("publication").empty()));
+    const auto& indexName = objects.objects().at("business-root").object.name;
+    const auto expectedDigest = config.at("source").at("digest").get<std::string>();
+    std::map<ndn::Name, std::uint64_t> chunkBytes;
+    for (const auto& [id, entry] : objects.objects()) {
+      control.requireActive();
+      if (id != catalogId && id != "business-root" && id != "prepared-metadata") {
+        require(id.compare(0, 16, "material-bundle-") == 0 &&
+                chunkBytes.emplace(entry.object.name, entry.object.plaintextBytes).second);
+      }
+    }
+    const auto index = parseNativeStoredGgufIndex(read("business-root"), indexName,
+      [&] (const ndn::Name& name) -> std::optional<std::uint64_t> {
+        const auto it = chunkBytes.find(name);
+        if (it == chunkBytes.end())
+          return std::nullopt;
+        const auto size = it->second;
+        chunkBytes.erase(it);
+        return size;
+      }, {expectedDigest, control.maxSourceBytes, [&] { control.requireActive(); }});
+    require(chunkBytes.empty());
+    const auto facts = nativeParseJson(read("prepared-metadata"), 4);
+    require(facts.is_object() && facts.size() == 7 &&
+            facts.at("schema") == "ndnsf-di-stored-gguf-facts-v1" &&
+            facts.at("sourceDigest") == expectedDigest &&
+            facts.at("sourceBytes") == index.sourceBytes &&
+            facts.at("tokenizerDigest") == index.tokenizerDigest);
+    for (const auto* key : {"sourceBytes", "layerCount", "contextTokens", "vocabSize"})
+      require(facts.at(key).is_number_unsigned());
+    NativeGgufFolder folder;
+    folder.digest = expectedDigest;
+    folder.sourceBytes = index.sourceBytes;
+    folder.tokenizerDigest = index.tokenizerDigest;
+    folder.layerCount = facts.at("layerCount").get<std::uint64_t>();
+    folder.contextTokens = facts.at("contextTokens").get<std::uint64_t>();
+    folder.vocabSize = facts.at("vocabSize").get<std::uint64_t>();
+    require(folder.layerCount > 0 && folder.layerCount <= 4096 &&
+            folder.contextTokens > 0 && folder.vocabSize > 0 &&
+            folder.contextTokens <= std::numeric_limits<std::int32_t>::max() &&
+            folder.vocabSize <= std::numeric_limits<std::int32_t>::max());
+    auto catalog = NativeRequestCatalog::loadStoredGgufChat(configuration, folder, control);
+    require(catalog.model.descriptor.modelDigest() == objects.modelDigest());
+    return {std::move(catalog), std::nullopt, std::move(objects), configuration, {}};
+  }
   const auto& publicationConfig = config.at("publication");
   const bool canonicalLayout = publicationConfig.contains("stored_part_material_bytes");
   const auto partBudget = publicationConfig.value("stored_part_material_bytes", std::uint64_t{0});

@@ -13,10 +13,11 @@ namespace ndnsf::di::detail {
 
 inline constexpr int ONNX_RUNTIME_ROLE_THREADS = 1;
 
-/** Reserved host scheduling capacity of the maintained ORT executor. */
+/** Reserved host scheduling capacity of the maintained single-thread executors. */
 inline std::uint64_t
 roleCpuMillicores(std::string_view backend)
 {
+  if (backend == "llama-server-cpu") return 1000U;
   return backend == "onnxruntime" || backend == "onnxruntime-cpu" ||
          backend == "onnxruntime-cuda" ? 1000U * ONNX_RUNTIME_ROLE_THREADS : 0U;
 }

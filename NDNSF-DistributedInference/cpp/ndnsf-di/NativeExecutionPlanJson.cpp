@@ -769,13 +769,23 @@ validateSelectionRoleFields(const NativeSelectionRoleV3& role,
     isSha256Digest(role.artifactProfileDigest) && isSha256Digest(role.graphDigest) &&
     isSha256Digest(role.adapterDescriptorDigest);
   const bool ggufFolder = isGgufFolderBackend(role.backend);
+  const bool ggufChat = role.backend == GGUF_CHAT_CPU_BACKEND;
   const bool ggufStrata = role.backend == GGUF_STRATA_CUDA_BACKEND;
-  const bool ggufBackend = ggufFolder || role.backend == "deepseek-v41-gguf-cpu" ||
+  const bool ggufBackend = ggufFolder || ggufChat || role.backend == "deepseek-v41-gguf-cpu" ||
                            role.backend == "deepseek-v41-gguf-cuda";
+  const auto matchesChatPort = [] (const auto& ports, const auto& name, const auto& dimension) {
+    return ports.size() == 1 && ports.front().name == name && ports.front().dtype == "uint8" &&
+      ports.front().shape.size() == 1 &&
+      ports.front().shape.front() == std::variant<std::int64_t, std::string>(std::string(dimension));
+  };
   if (ggufBackend || !role.ggufMaterialIndexDigest.empty()) {
     if (!isSha256Digest(role.ggufMaterialIndexDigest) || !completeNativeIdentity ||
-        role.adapterId != (ggufFolder ? GGUF_FOLDER_ADAPTER : "deepseek-v41") ||
+        role.adapterId != (ggufChat ? GGUF_CHAT_ADAPTER :
+                          (ggufFolder ? GGUF_FOLDER_ADAPTER : "deepseek-v41")) ||
         role.roleKind != "PIPELINE_RANGE" ||
+        (ggufChat && (role.backendAbi != GGUF_CHAT_ABI || role.layerBegin != 0 ||
+                     !matchesChatPort(role.expectedInputs, "chat_request", "request_bytes") ||
+                     !matchesChatPort(role.expectedOutputs, "chat_response", "response_bytes"))) ||
         (ggufStrata && role.backendAbi != GGUF_STRATA_RANGE_ABI &&
          (role.backendAbi != GGUF_STRATA_WHOLE_ABI || role.layerBegin != 0)) ||
         (ggufFolder && !ggufStrata && role.backendAbi != GGUF_FOLDER_RANGE_ABI &&

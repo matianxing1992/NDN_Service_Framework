@@ -7,14 +7,16 @@
 #include "ndn-service-framework/RequestConfidentiality.hpp"
 
 #include <algorithm>
+#include <boost/scope_exit.hpp>
+#include <fcntl.h>
+#include <fstream>
+#include <ndn-cxx/util/sha256.hpp>
+#include <ndn-cxx/util/string-helper.hpp>
 #include <cmath>
-#include <condition_variable>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <random>
 #include <stdexcept>
-#include <thread>
 
 namespace ndnsf::di::wan {
 namespace {
@@ -218,17 +220,11 @@ runWanGenerationImpl(const User& user, const PreparedModel& textEncoder,
                  const WanPromptTokens& positive, const WanPromptTokens& negative,
                  const WanGenerationOptions& options,
                  const WanRgb24Sink& sink,
-                 const std::function<void()>& requireActive,
+                 const std::function<void()>& current,
                  const WanTensorObserver& observe,
                  const std::function<void(RequestPhase, std::uint64_t)>& report,
-                 const std::function<void(RequestHandle)>& setActiveChild)
+                 const std::function<void(const RequestHandle&)>& cleanupChild)
 {
-  const auto current = [&] {
-    requireActive();
-    if (options.deadline <= std::chrono::steady_clock::now())
-      throw DiError("WAN_GENERATION_TIMEOUT", "local", "wan-generation",
-                    "generation deadline expired");
-  };
   current();
   validatePrompt(positive);
   validatePrompt(negative);
@@ -236,10 +232,9 @@ runWanGenerationImpl(const User& user, const PreparedModel& textEncoder,
   const std::vector<std::int64_t> latentShape{1, channels, frames, height, width};
   const auto latentCells = elementCount(latentShape);
   if (height % 2 != 0 || width % 2 != 0 || options.textWidth <= 0 ||
-      options.inlineLimit == 0 || options.generationId.empty() ||
-      options.generationId.size() > 96 || options.generationId.find('\0') != std::string::npos ||
+      options.inlineLimit == 0 ||
       positive.ids.size() != negative.ids.size() ||
-      !options.childRequest.placement || options.childRequest.stream ||
+      options.childRequest.stream ||
       options.childRequest.generation || options.childRequest.outputMode != "FULL" ||
       !std::isfinite(options.guidance) || !sink)
     throw std::invalid_argument("invalid Wan generation geometry, identity or request policy");
@@ -293,7 +288,6 @@ runWanGenerationImpl(const User& user, const PreparedModel& textEncoder,
     request.applicationRequestId = identity;
     const auto modelIntent = model.modelIntentDigest();
     auto handle = user.request(model, Input::inlineBytes(std::move(payload)), request);
-    setActiveChild(handle);
     try {
       const auto id = handle.id();
       std::uint64_t completed = 0;
@@ -340,7 +334,6 @@ runWanGenerationImpl(const User& user, const PreparedModel& textEncoder,
             throw DiError("WAN_CHILD_RESULT_BINDING", "local", "wan-result",
                           "child result does not match its request and model");
           result.children.push_back({label, child.requestId, child.planDigest, inputDigest});
-          setActiveChild({});
           return child;
         }
         catch (const DiError& error) {
@@ -350,8 +343,7 @@ runWanGenerationImpl(const User& user, const PreparedModel& textEncoder,
       }
     }
     catch (...) {
-      if (handle.status() == RequestStatus::Pending) handle.cancel();
-      setActiveChild({});
+      cleanupChild(handle);
       throw;
     }
   };
@@ -450,174 +442,120 @@ runWanGenerationImpl(const User& user, const PreparedModel& textEncoder,
   return result;
 }
 
-WanGenerationResult
-runWanGeneration(const User& user, const PreparedModel& textEncoder,
-                 const PreparedModel& denoiser, const PreparedModel& decoder,
-                 const WanPromptTokens& positive, const WanPromptTokens& negative,
-                 const WanGenerationOptions& options, const WanRgb24Sink& sink,
-                 const std::function<void()>& requireActive, const WanTensorObserver& observe)
+Result
+executeVideo(const User& user, const VideoRequest& request,
+             const std::function<void()>& current,
+             const std::function<void(RequestPhase, std::uint64_t)>& report,
+             const std::function<void(const RequestHandle&)>& cleanupChild,
+             const std::function<void(const std::function<void()>&)>& commit)
 {
-  return runWanGenerationImpl(user, textEncoder, denoiser, decoder, positive, negative, options,
-                             sink, requireActive, observe, [] (RequestPhase, std::uint64_t) {},
-                             [] (RequestHandle) {});
-}
-
-struct WanGenerationHandle::Operation
-{
-  ~Operation()
-  {
-    {
-      std::lock_guard lock(mutex);
-      cancelRequested = true;
+  current();
+  const auto& destination = request.outputDirectory;
+  const auto traceMaxBytes = request.captureFixtureTrace ? request.options.traceMaxBytes : 0;
+  if (std::filesystem::exists(destination) || destination.filename().empty())
+    throw std::invalid_argument("Wan output directory requires a fresh destination");
+  const auto sibling = destination.parent_path() / (destination.filename().string() + "-XXXXXX");
+  auto pattern = sibling.string();
+  const auto* temporaryPath = ::mkdtemp(pattern.data());
+  if (!temporaryPath)
+    throw std::runtime_error("Wan output staging directory could not be created");
+  const std::filesystem::path temporary(temporaryPath);
+  bool committed = false;
+  BOOST_SCOPE_EXIT_ALL(&) {
+    if (!committed) {
+      std::error_code cleanup;
+      std::filesystem::remove_all(temporary, cleanup);
     }
-    if (worker.joinable())
-      worker.join();
+  };
+  std::ofstream frames(temporary / "frames.rgb24", std::ios::binary);
+  if (!frames) throw std::runtime_error("Wan RGB24 staging file could not be opened");
+  ndn::util::Sha256 frameDigest;
+  std::uint64_t written = 0;
+  auto trace = NativeJson::array();
+  std::uint64_t traceBytes = 0;
+  wan::WanTensorObserver observe;
+  if (traceMaxBytes != 0) {
+    observe = [&](const std::string& phase, const NamedTensorView& tensor,
+                  const wan::WanChildReceipt* child,
+                  const std::optional<wan::WanSamplingReceipt>& sample) {
+      const auto wire = encodeTensorBundleViews({tensor});
+      if (wire.size() > traceMaxBytes - traceBytes)
+        throw std::runtime_error("Wan fixture trace exceeded its byte budget");
+      const auto file = "trace-" + std::to_string(trace.size()) + ".bundle";
+      std::ofstream output(temporary / file, std::ios::binary);
+      output.write(reinterpret_cast<const char*>(wire.data()), wire.size());
+      output.close();
+      if (!output)
+        throw std::runtime_error("Wan fixture trace could not be written");
+      traceBytes += wire.size();
+      NativeJson entry{{"phase", phase}, {"file", file},
+                       {"digest", nativePlanningDigest(wire.data(), wire.size())}};
+      if (child) {
+        entry["request_id"] = child->requestId;
+        entry["plan_digest"] = child->planDigest;
+      }
+      if (sample) {
+        entry["timestep"] = sample->timestep;
+        entry["predictor_order"] = sample->predictorOrder;
+        entry["corrector_order"] = sample->correctorOrder;
+      }
+      trace.push_back(std::move(entry));
+    };
   }
-
-  const std::string id;
-  std::mutex mutex;
-  std::condition_variable terminal;
-  RequestProgress progress;
-  bool cancelRequested = false;
-  RequestHandle activeChild;
-  std::optional<WanGenerationResult> result;
-  std::exception_ptr failure;
-  std::thread worker;
-
-  explicit Operation(std::string requestId)
-    : id(std::move(requestId))
+  const auto result = runWanGenerationImpl(user, request.textEncoder, request.denoiser,
+    request.decoder, request.positive, request.negative, request.options, [&](ndn::span<const std::uint8_t> chunk) {
+    frames.write(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+    if (!frames) throw std::runtime_error("Wan RGB24 output could not be written");
+    frameDigest.update(chunk);
+    written += chunk.size();
+  }, current, observe, report, cleanupChild);
+  frames.close();
+  if (!frames || written != result.rgb24Bytes)
+    throw std::runtime_error("Wan RGB24 staging file is incomplete");
+  auto children = NativeJson::array();
+  for (const auto& child : result.children) {
+    children.push_back({{"phase", child.label}, {"request_id", child.requestId},
+                        {"plan_digest", child.planDigest}, {"input_digest", child.inputDigest}});
+  }
+  auto childPlans = NativeJson::array();
+  for (const auto& child : result.children)
+    childPlans.push_back({child.label, child.planDigest});
+  const auto models = nativeCanonicalJson(NativeJson::array({request.textEncoder.modelIntentDigest(),
+    request.denoiser.modelIntentDigest(), request.decoder.modelIntentDigest()}));
+  const auto plans = nativeCanonicalJson(childPlans);
+  Result response;
+  response.requestId = result.requestId;
+  response.modelDigest = nativePlanningDigest(models);
+  response.planDigest = nativePlanningDigest(plans);
   {
+    std::ofstream manifest(temporary / "manifest.json");
+    NativeJson clip{
+      {"schema", "ndnsf-di-wan-rgb24-v1"}, {"format", "rgb24"}, {"file", "frames.rgb24"},
+      {"frames", result.framesHeightWidth[0]}, {"height", result.framesHeightWidth[1]},
+      {"width", result.framesHeightWidth[2]}, {"bytes", written},
+      {"first_pts", 0}, {"time_base", {1, request.framesPerSecond}}, {"ticks_per_frame", 1},
+      {"digest", "sha256:" + ndn::toHex(*frameDigest.computeDigest(), false)},
+      {"request_id", result.requestId},
+      {"initial_latent_digest", result.initialLatentDigest}, {"children", std::move(children)}};
+    if (traceMaxBytes != 0) {
+      clip["fixture_trace"] = std::move(trace);
+      clip["fixture_trace_bytes"] = traceBytes;
+      clip["fixture_trace_max_bytes"] = traceMaxBytes;
+    }
+    const auto encoded = nativeCanonicalJson(clip);
+    response.payload.assign(encoded.begin(), encoded.end());
+    manifest << encoded;
+    manifest.close();
+    if (!manifest) throw std::runtime_error("Wan clip manifest could not be written");
   }
-
-  static DiError cancelled()
-  {
-    return DiError("WAN_GENERATION_CANCELLED", "local", "wan-generation",
-                   "generation cancelled");
-  }
-};
-
-WanGenerationHandle::WanGenerationHandle(User user, PreparedModel textEncoder,
-                                         PreparedModel denoiser, PreparedModel decoder,
-                                         WanPromptTokens positive, WanPromptTokens negative,
-                                         WanGenerationOptions options, WanRgb24Sink sink,
-                                         WanTensorObserver observe)
-  : m_operation(std::make_unique<Operation>(options.generationId))
-{
-  auto* operation = m_operation.get();
-  operation->worker = std::thread(
-    [operation, user = std::move(user), textEncoder = std::move(textEncoder),
-     denoiser = std::move(denoiser), decoder = std::move(decoder),
-     positive = std::move(positive), negative = std::move(negative),
-     options = std::move(options), sink = std::move(sink), observe = std::move(observe)] {
-      const auto current = [operation] {
-        std::lock_guard lock(operation->mutex);
-        if (operation->cancelRequested)
-          throw Operation::cancelled();
-      };
-      const auto report = [operation, total = options.steps] (RequestPhase phase,
-                                                              std::uint64_t completed) {
-        std::lock_guard lock(operation->mutex);
-        operation->progress = {phase, completed, total, {}, {}};
-      };
-      const auto setActiveChild = [operation] (RequestHandle child) {
-        std::lock_guard lock(operation->mutex);
-        operation->activeChild = std::move(child);
-      };
-      std::optional<WanGenerationResult> result;
-      std::exception_ptr failure;
-      RequestProgress reason;
-      try {
-        result.emplace(runWanGenerationImpl(user, textEncoder, denoiser, decoder, positive,
-          negative, options, sink, current, observe, report, setActiveChild));
-      }
-      catch (const DiError& error) {
-        failure = std::current_exception();
-        reason.failureCode = error.code();
-        reason.failureBoundary = error.boundary();
-      }
-      catch (...) {
-        failure = std::current_exception();
-        reason.failureCode = "WAN_GENERATION_FAILED";
-        reason.failureBoundary = "wan-generation";
-      }
-      {
-        std::lock_guard lock(operation->mutex);
-        if (operation->cancelRequested) {
-          const auto error = Operation::cancelled();
-          operation->failure = std::make_exception_ptr(error);
-          operation->progress.phase = RequestPhase::CANCELLED;
-          operation->progress.failureCode = error.code();
-          operation->progress.failureBoundary = error.boundary();
-        }
-        else if (failure) {
-          operation->failure = failure;
-          operation->progress.phase = RequestPhase::FAILED;
-          operation->progress.failureCode = std::move(reason.failureCode);
-          operation->progress.failureBoundary = std::move(reason.failureBoundary);
-        }
-        else {
-          operation->result = std::move(result);
-          operation->progress.phase = RequestPhase::SUCCEEDED;
-        }
-      }
-      operation->terminal.notify_all();
-    });
-}
-
-WanGenerationHandle::WanGenerationHandle(WanGenerationHandle&&) noexcept = default;
-WanGenerationHandle& WanGenerationHandle::operator=(WanGenerationHandle&&) noexcept = default;
-WanGenerationHandle::~WanGenerationHandle() = default;
-
-WanGenerationHandle::Operation&
-WanGenerationHandle::operation() const
-{
-  if (!m_operation)
-    throw DiError("INVALID_HANDLE", "local", "wan-generation", "video handle is empty");
-  return *m_operation;
-}
-
-std::string
-WanGenerationHandle::id() const
-{
-  return operation().id;
-}
-
-RequestProgress
-WanGenerationHandle::progress() const
-{
-  auto& state = operation();
-  std::lock_guard lock(state.mutex);
-  return state.progress;
-}
-
-WanGenerationResult
-WanGenerationHandle::result(std::chrono::milliseconds timeout) const
-{
-  auto& state = operation();
-  std::unique_lock lock(state.mutex);
-  if (!state.terminal.wait_for(lock, timeout, [&] {
-        return state.result.has_value() || state.failure != nullptr;
-      }))
-    throw DiError("LOCAL_WAIT_TIMEOUT", "local", "wan-generation", "video is not ready");
-  if (state.failure)
-    std::rethrow_exception(state.failure);
-  return *state.result;
-}
-
-void
-WanGenerationHandle::cancel() const
-{
-  if (!m_operation)
-    return;
-  RequestHandle activeChild;
-  {
-    std::lock_guard lock(m_operation->mutex);
-    if (m_operation->result || m_operation->failure || m_operation->cancelRequested)
-      return;
-    m_operation->cancelRequested = true;
-    activeChild = m_operation->activeChild;
-  }
-  activeChild.cancel();
+  commit([&] {
+    if (::renameat2(AT_FDCWD, temporary.c_str(), AT_FDCWD, destination.c_str(),
+                    RENAME_NOREPLACE) != 0)
+      throw DiError("WAN_CLIP_DELIVERY_FAILED", "local", "wan-clip",
+                    "Wan clip output directory could not be committed");
+    committed = true;
+  });
+  return response;
 }
 
 } // namespace ndnsf::di::wan

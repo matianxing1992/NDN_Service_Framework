@@ -619,7 +619,7 @@ class ResultRendezvousRecord:
 
 
 @dataclass(frozen=True)
-class InferenceRequestHandle:
+class RequestRef:
     request_id: str
     deployment_id: str
     revision: str
@@ -660,13 +660,8 @@ class InferenceRequestHandle:
         return cls(**value)
 
     @classmethod
-    def from_json(cls, value: str) -> "InferenceRequestHandle":
+    def from_json(cls, value: str) -> "RequestRef":
         return cls.from_record(json.loads(value))
-
-
-# Bounded source-compatible spelling; the canonical public contract is the
-# explicit durable identity above.
-RequestHandle = InferenceRequestHandle
 
 
 @dataclass(frozen=True)
@@ -955,7 +950,6 @@ def encode_runtime_catalog_snapshot(
     ).encode("utf-8")
 
 
-RequestRef = InferenceRequestHandle
 RequestableDeployment = Union[
     DeploymentDefinition, DeploymentDefinitionRef, "DeploymentHandle",
     DeploymentRef,
@@ -978,9 +972,9 @@ __all__ = [
     "DeploymentHandleRef", "DeploymentOperation", "DeploymentOperationHandle",
     "DeploymentProgress", "DeploymentProgressPhase", "DeploymentRef",
     "DeploymentPlan", "DeploymentStatus", "DeploymentSummary",
-    "InferenceOptions", "InferenceRequestHandle", "InfrastructureAllocationHandle", "ModelIntent",
+    "InferenceOptions", "InfrastructureAllocationHandle", "ModelIntent",
     "OptimizationObjective", "ProviderDeploymentOffer", "ProviderDeploymentOffers",
-    "RequestContract", "RequestEnvelopeReference", "RequestHandle", "RequestRef",
+    "RequestContract", "RequestEnvelopeReference", "RequestRef",
     "RequestTiming", "RequestableDeployment", "ResultRendezvousRecord",
     "RuntimeAllocationHandoff", "PreSplitArtifactInput",
     "PreSplitCatalogSnapshot",

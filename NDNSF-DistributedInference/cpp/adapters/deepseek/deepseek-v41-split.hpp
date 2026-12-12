@@ -66,8 +66,7 @@ deepSeekV41SplitterIdentity(const DeepSeekV41Facts& facts);
 void
 nativeValidateDeepSeekCut(const DeepSeekV41Facts& facts, std::uint64_t cut);
 
-class DeepSeekV41SplitStrategy final : public NativeModelSplitStrategy,
-                                       public CooperativeModelSplitStrategy
+class DeepSeekV41SplitStrategy final : public CooperativeModelSplitStrategy
 {
 public:
   /** Contract C2 signature: the sealed candidate and its model/graph identity.
@@ -99,7 +98,7 @@ public:
 
   std::vector<NativeSplitCandidate>
   enumerate(const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
-            const NativeCandidateBudget& budget) const override;
+            const NativeCandidateBudget& budget) const;
 
   std::vector<NativeSplitCandidate>
   enumerate(const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,

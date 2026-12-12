@@ -1313,9 +1313,9 @@ BOOST_AUTO_TEST_CASE(ReopensTheSameLayoutFromAFreshDiskRepository)
   const auto coldSource = fixture.cold.preparation->sourceRefFor(
     fixture.cold.model.descriptor);
   BOOST_REQUIRE(coldSource && coldSource->materialManifest);
-  BOOST_CHECK_EQUAL(reopened.publication.materialManifest->manifestDigest,
+  BOOST_CHECK_EQUAL(reopened.publication.value().materialManifest->manifestDigest,
                     coldSource->materialManifest->manifestDigest);
-  BOOST_CHECK_EQUAL(reopened.publication.preparedMetadataDigest,
+  BOOST_CHECK_EQUAL(reopened.publication.value().preparedMetadataDigest,
                     nativePlanningDigest(coldSource->preparedMetadataJson));
 
   // The sealed source-free configuration keeps the versioned DeepSeek facts,
@@ -1340,7 +1340,7 @@ BOOST_AUTO_TEST_CASE(ReopensTheSameLayoutFromAFreshDiskRepository)
   // The production Provider object-key index is built from the reopened
   // publication, not from source-process state.
   const auto index = nativeBuildStoredModelObjectKeyIndex(
-    reopened.objects.publication(), reopened.objects, reopened.publication);
+    reopened.objects.publication(), reopened.objects, reopened.publication.value());
   BOOST_REQUIRE(index);
   BOOST_CHECK(!index->providerAssemblyMetadataNames.empty());
   BOOST_CHECK(!index->nonProviderObjectNames.empty());

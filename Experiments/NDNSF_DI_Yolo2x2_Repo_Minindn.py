@@ -1,340 +1,226 @@
 #!/usr/bin/env python3
-"""MiniNDN smoke test for a real YOLO 2x2 DistributedRepo deployment."""
+"""Publish and read back a file across three independently launched MiniNDN Repos."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
+import json
 import os
-import re
-import subprocess
-import time
-import sys
 from pathlib import Path
-from types import SimpleNamespace
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
 
 REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO / "Experiments"))
-
-import NDNSF_NewAPI_Minindn_Perf as perf  # noqa: E402
-from mininet.log import info, setLogLevel  # noqa: E402
-from minindn.apps.app_manager import AppManager  # noqa: E402
-from minindn.apps.nfd import Nfd  # noqa: E402
-from minindn.apps.nlsr import Nlsr  # noqa: E402
-from minindn.helpers.ndn_routing_helper import NdnRoutingHelper  # noqa: E402
-from minindn.helpers.nfdc import Nfdc  # noqa: E402
-from minindn.minindn import Minindn  # noqa: E402
-from minindn.util import getPopen  # noqa: E402
-
 TOPO = REPO / "Experiments/Topology/AI_Lab.conf"
-OUT = REPO / "results/yolo_2x2_distributed_repo_minindn"
-PY_DIR = REPO / "examples/python/NDNSF-DistributedInference/yolo_2x2"
-MININDN_ROOT = Path("/tmp/minindn")
-
-
-class Args(SimpleNamespace):
-    pass
-
-
-def log(message: str) -> None:
-    info(message + "\n")
-
-
-class CleanNlsr(Nlsr):
-    def createConfigFile(self):
-        super().createConfigFile()
-        conf = Path(self.confFile)
-        text = conf.read_text(encoding="utf-8")
-        clean_block = (
-            "advertising\n"
-            "{\n"
-            f"    /ndn/{self.node.name}-site/{self.node.name} 0\n"
-            "}\n"
-        )
-        text = re.sub(
-            r"advertising\s*\{.*?\}\n",
-            clean_block,
-            text,
-            count=1,
-            flags=re.S,
-        )
-        conf.write_text(text, encoding="utf-8")
-
-
-def normalize_nlsr_link_costs(ndn) -> None:
-    for host in ndn.net.hosts:
-        for intf in host.intfList():
-            delay = intf.params.get("delay")
-            if not delay or not str(delay).endswith("ms"):
-                continue
-            value = str(delay)[:-2]
-            try:
-                intf.params["delay"] = f"{max(1, int(round(float(value))))}ms"
-            except ValueError:
-                pass
-
-
-def topology_nodes(path: Path) -> set[str]:
-    nodes = set()
-    in_nodes = False
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if line == "[nodes]":
-            in_nodes = True
-            continue
-        if line.startswith("[") and line != "[nodes]":
-            in_nodes = False
-        if in_nodes and line and not line.startswith("#"):
-            nodes.add(line.rstrip(":"))
-    return nodes
+EXAMPLE = REPO / "examples/python/NDNSF-DistributedInference/yolo_2x2"
+ROOT_NAME = "/example/hello"
+IDENTITIES = {
+    "neu": ROOT_NAME + "/controller",
+    "memphis": ROOT_NAME + "/user",
+    "ucla": ROOT_NAME + "/repoa",
+    "wustl": ROOT_NAME + "/repob",
+    "arizona": ROOT_NAME + "/repoc",
+}
+REPO_HOSTS = ("ucla", "wustl", "arizona")
+REPO_SERVICE = "/NDNSF/DistributedRepo/Object/v1"
+REPO_OPERATIONS = ("CAPABILITY", "STORE", "STORE_RANGE", "COMMIT_RANGES", "ABORT_RANGES",
+                   "INSERT", "STORE_MANIFEST", "FETCH", "FETCH_RANGE", "MANIFEST",
+                   "DATA_RECEIPT", "DATA_LOCATION", "STATUS")
 
 
 def quick_smoke() -> int:
-    required_files = [
-        TOPO,
-        PY_DIR / "controller.py",
-        PY_DIR / "repo_node.py",
-        PY_DIR / "repo_client.py",
-    ]
-    missing = [str(path) for path in required_files if not path.exists()]
-    nodes = topology_nodes(TOPO) if TOPO.exists() else set()
-    required_nodes = {"memphis", "ucla", "arizona", "wustl", "neu"}
-    missing_nodes = sorted(required_nodes - nodes)
-    if missing or missing_nodes:
-        raise RuntimeError(
-            "YOLO 2x2 repo quick smoke failed "
-            f"missingFiles={missing} missingNodes={missing_nodes}")
-    print(
-        "YOLO_2X2_DISTRIBUTED_REPO_MININDN_QUICK_SMOKE_OK "
-        f"topology={TOPO} controller=neu user=memphis repos=ucla,wustl,arizona")
+    topology = TOPO.read_text().split("[links]", 1)[0]
+    hosts = {line[:-1] for line in topology.splitlines() if line.endswith(":")}
+    if set(IDENTITIES) != hosts:
+        raise RuntimeError("YOLO Repo topology does not match the configured actors")
+    for name in ("repo_node.py", "repo_client.py"):
+        if not (EXAMPLE / name).is_file():
+            raise FileNotFoundError(EXAMPLE / name)
+    print("YOLO_2X2_DISTRIBUTED_REPO_MININDN_QUICK_SMOKE_OK")
     return 0
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--quick-smoke", action="store_true")
-    args_cli = parser.parse_args()
-    if args_cli.quick_smoke:
-        return quick_smoke()
+def process_fixture():
+    directory = REPO / "tests/standalone"
+    sys.path.insert(0, str(directory))
+    spec = importlib.util.spec_from_file_location(
+        "repo_process_fixture", directory / "run-spec182-native-grant-process.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-    setLogLevel("info")
-    OUT.mkdir(parents=True, exist_ok=True)
-    subprocess.run([
-        "pkill", "-f",
-        "examples/python/NDNSF-DistributedInference/yolo_2x2/(repo_client|repo_node|controller)\\.py",
-    ], check=False)
-    Minindn.cleanUp()
-    Minindn.verifyDependencies()
-    ndn = Minindn(topoFile=str(TOPO))
+
+def provision(root, base, fixture):
+    bootstrap = root / "bootstrap"
+    (bootstrap / "home").mkdir(parents=True)
+    fixture.provision_actor_identities(root, fixture.actor_environment(base, bootstrap),
+                                       IDENTITIES.values())
+    stores = {}
+    for host, identity in IDENTITIES.items():
+        store = root / host
+        shutil.copytree(bootstrap, store)
+        with sqlite3.connect(store / "pib/pib.db") as database:
+            database.execute("UPDATE tpmInfo SET tpm_locator=?", (f"tpm-file:{store}/tpm",))
+        subprocess.run(["ndnsec", "set-default", identity], check=True, timeout=10,
+                       env=fixture.actor_environment(base, store), stdout=subprocess.DEVNULL)
+        fixture.remove_private_keys_except(store, [identity])
+        stores[host] = store
+    return stores
+
+
+def run(args, root):
+    from ndnsf_distributed_inference.ops.cluster import _nfd_config
+    from ndnsf_distributed_inference.ops.minindn import MiniNdnFacility
+
+    controller = IDENTITIES["neu"]
+    user = IDENTITIES["memphis"]
+    group = ROOT_NAME + "/group"
+    repo_providers = [{"identity": IDENTITIES[host], "roles": []} for host in REPO_HOSTS]
+    policy = dict(application="yolo-repo-smoke", controller=controller, group=group,
+                  runtime=dict(user_identity=user, provider_prefix=ROOT_NAME),
+                  trust=dict(app_roots=[ROOT_NAME], anchor_file=str(root / "shared/root.cert")),
+                  services=[
+                      dict(name=REPO_SERVICE + "/" + operation,
+                           model=REPO_SERVICE + "/" + operation, roles=[], dependencies=[],
+                           users=list(IDENTITIES.values()), providers=repo_providers)
+                      for operation in REPO_OPERATIONS])
+    policy_file = root / "policy.json"
+    policy_file.write_text(json.dumps(policy))
+    config = dict(
+        platform=dict(topology=str(TOPO),
+                      topology_sha256="sha256:" + hashlib.sha256(TOPO.read_bytes()).hexdigest()),
+        nodes=[dict(id=host, host=host, nfd=dict(socket=str(root / (host + ".sock")), port=6363))
+               for host in IDENTITIES],
+        actors=[dict(node=host, identity=identity, external=False)
+                for host, identity in IDENTITIES.items()],
+        network=dict(group=group, routes=[dict(to=host, prefix=REPO_SERVICE)
+                                          for host in REPO_HOSTS]))
+    state = dict(boot_id=uuid.uuid4().hex,
+                 configuration_sha256=hashlib.sha256(
+                     json.dumps(config, sort_keys=True).encode()).hexdigest())
+    deadline = time.monotonic() + 120
+    facility = MiniNdnFacility(config, root, state, deadline)
+    fixture = process_fixture()
+    base = dict(os.environ, NDNSF_CONTROLLER_GENERATION_STATE=str(root / "generation.state"))
+    stores = provision(root, base, fixture)
+    controller_config = root / "controller-config"
+    with (root / "policy-generation.log").open("xb") as log:
+        subprocess.run([args.application_python, "-m", "ndnsf_distributed_inference.policy",
+                        "--config", str(policy_file), "--out-dir", str(controller_config)],
+                       check=True, timeout=15, stdout=log, stderr=subprocess.STDOUT)
+    children = {}
+
+    def env_for(host):
+        return fixture.actor_environment(
+            dict(base, NDN_CLIENT_TRANSPORT=f"unix://{root / (host + '.sock')}"), stores[host])
+
+    def launch(host, label, command, env):
+        log = root / (label + ".log")
+        with log.open("xb") as stream:
+            child = facility.launcher(host)(
+                [str(arg) for arg in command], env=env, stdin=subprocess.DEVNULL,
+                stdout=stream, stderr=subprocess.STDOUT)
+        children[label] = child
+        return child, log
+
+    def guard():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("YOLO Repo experiment deadline expired")
+        for label, child in children.items():
+            if label != "client" and child.poll() is not None:
+                raise RuntimeError(f"{label} exited with {child.returncode}")
+
     try:
-        ndn.start()
-        normalize_nlsr_link_costs(ndn)
-        AppManager(ndn, ndn.net.hosts, Nfd, logLevel="INFO")
-        AppManager(ndn, ndn.net.hosts, CleanNlsr, sync="psync", security=False,
-                   faceType="udp", nFaces=3, routingType="link-state",
-                   logLevel="INFO")
-        perf.wait_for_nfd_sockets(ndn, OUT)
+        facility.start(guard)
+        for node in config["nodes"]:
+            host, socket = node["id"], node["nfd"]["socket"]
+            nfd_conf = root / f"nfd-{host}.conf"
+            nfd_conf.write_text(_nfd_config(socket, node["nfd"]["port"]))
+            launch(host, "nfd-" + host, ["nfd", "--config", nfd_conf], env_for(host))
+        while not all(Path(node["nfd"]["socket"]).exists() for node in config["nodes"]):
+            guard()
+            time.sleep(.05)
+        for host in IDENTITIES:
+            for prefix in (group, REPO_SERVICE):
+                child = facility.launcher(host)(
+                    ["nfdc", "strategy", "set", prefix, "/localhost/nfd/strategy/multicast"],
+                    env=env_for(host), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                try:
+                    _, error = child.communicate(timeout=5)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait()
+                if child.returncode:
+                    raise RuntimeError(f"nfdc strategy failed on {host}: {error.decode()}")
+        facility.routes(root, guard)
+        child, log = launch("neu", "controller", [
+            args.controller_binary, "--controller-prefix", controller, "--policy-file",
+            controller_config / "controller.policies", "--trust-schema",
+            controller_config / "trust-schema.conf",
+            "--ensure-identities", ",".join(identity for identity in IDENTITIES.values()
+                                            if identity != controller),
+            "--no-serve-certificates"],
+            fixture.controller_environment(env_for("neu"), stores["neu"]))
+        fixture.wait_marker(child, log, "NDNSF_CONTROLLER_READY", 25)
+        for host in REPO_HOSTS:
+            identity = IDENTITIES[host]
+            child, log = launch(host, host, [
+                args.application_python, EXAMPLE / "repo_node.py", "--config", policy_file,
+                "--generated-policy-dir", root / (host + "-config"), "--provider-id",
+                identity.rsplit("/", 1)[1], "--repo-node", identity,
+                "--storage-dir", root / (host + "-repo"), "--failure-domain", host,
+                "--server-binary", args.server_binary], env_for(host))
+            fixture.wait_marker(child, log, "Persistent Repo serving", 25)
 
-        rh = NdnRoutingHelper(ndn.net, "udp", "link-state")
-        rh.addOrigin([ndn.net["neu"]], ["/NDNSF-DistributeInference/example/controller"])
-        rh.addOrigin([ndn.net["memphis"]], ["/NDNSF-DistributeInference/example/user"])
-        rh.addOrigin([ndn.net["ucla"]], ["/NDNSF-DistributeInference/example/provider/repoA"])
-        rh.addOrigin([ndn.net["wustl"]], ["/NDNSF-DistributeInference/example/provider/repoB"])
-        rh.addOrigin([ndn.net["arizona"]], ["/NDNSF-DistributeInference/example/provider/repoC"])
-        rh.addOrigin(
-            [ndn.net["ucla"], ndn.net["wustl"], ndn.net["arizona"]],
-            ["/NDNSF/DistributedRepo/Object"],
-        )
-        rh.addOrigin(ndn.net.hosts, ["/NDNSF-DistributeInference/example/group"])
-        rh.calculateRoutes()
-        log("Waiting 15s for NLSR base convergence")
-        time.sleep(15.0)
-        for node in ndn.net.hosts:
-            Nfdc.setStrategy(node, "/NDNSF-DistributeInference/example", Nfdc.STRATEGY_MULTICAST)
-            Nfdc.setStrategy(node, "/NDNSF-DistributeInference/example/group", Nfdc.STRATEGY_MULTICAST)
-            Nfdc.setStrategy(node, "/NDNSF/DistributedRepo/Object", Nfdc.STRATEGY_MULTICAST)
-
-        identities = {
-            "neu": "/NDNSF-DistributeInference/example/controller",
-            "memphis": "/NDNSF-DistributeInference/example/user",
-            "ucla": "/NDNSF-DistributeInference/example/provider/repoA",
-            "wustl": "/NDNSF-DistributeInference/example/provider/repoB",
-            "arizona": "/NDNSF-DistributeInference/example/provider/repoC",
-        }
-        homes = {}
-        for host_name, identity in identities.items():
-            home = MININDN_ROOT / host_name
-            ndn_dir = home / ".ndn"
-            subprocess.run(["rm", "-rf", str(ndn_dir)], check=False)
-            ndn_dir.mkdir(parents=True, exist_ok=True)
-            (ndn_dir / "client.conf").write_text(
-                f"transport=unix:///run/nfd/{host_name}.sock\n",
-                encoding="utf-8",
-            )
-            homes[host_name] = home
-
-        key_source = OUT / "identity-source"
-        subprocess.run(["rm", "-rf", str(key_source)], check=False)
-        key_source.mkdir(parents=True, exist_ok=True)
-        (key_source / ".ndn").mkdir(parents=True, exist_ok=True)
-        (key_source / ".ndn/client.conf").write_text("transport=unix:///run/nfd/neu.sock\n",
-                                                     encoding="utf-8")
-        root_identity = "/NDNSF-DistributeInference/example"
-        root_cert = OUT / "root.cert"
-        subprocess.run(
-            "HOME={} NDN_CLIENT_CONF={} ndnsec key-gen -t r {} > {}; "
-            "HOME={} NDN_CLIENT_CONF={} ndnsec cert-install -f {} >/dev/null 2>&1 || true".format(
-                perf.shell_quote(key_source),
-                perf.shell_quote(key_source / ".ndn/client.conf"),
-                perf.shell_quote(root_identity),
-                perf.shell_quote(root_cert),
-                perf.shell_quote(key_source),
-                perf.shell_quote(key_source / ".ndn/client.conf"),
-                perf.shell_quote(root_cert),
-            ),
-            shell=True,
-            check=True,
-        )
-        certs = {}
-        for host_name, identity in identities.items():
-            req = OUT / f"{host_name}.req"
-            cert = OUT / f"{host_name}.cert"
-            perf.node_cmd(
-                ndn.net[host_name],
-                "HOME={} NDN_CLIENT_CONF={} ndnsec key-gen -n -t r {} > {}".format(
-                    perf.shell_quote(homes[host_name]),
-                    perf.shell_quote(homes[host_name] / ".ndn/client.conf"),
-                    perf.shell_quote(identity),
-                    perf.shell_quote(req)))
-            subprocess.run(
-                "HOME={} NDN_CLIENT_CONF={} ndnsec cert-gen -s {} -i ROOT {} > {}".format(
-                    perf.shell_quote(key_source),
-                    perf.shell_quote(key_source / ".ndn/client.conf"),
-                    perf.shell_quote(root_identity),
-                    perf.shell_quote(req),
-                    perf.shell_quote(cert)),
-                shell=True,
-                check=True,
-            )
-            certs[host_name] = cert
-
-        # Install the trust anchor and all public identity certificates
-        # everywhere. Private keys stay in the keychain of the node that
-        # generated each certificate request.
-        for target_host in identities:
-            perf.node_cmd(
-                ndn.net[target_host],
-                "HOME={} NDN_CLIENT_CONF={} ndnsec cert-install -f {} >/dev/null 2>&1 || true".format(
-                    perf.shell_quote(homes[target_host]),
-                    perf.shell_quote(homes[target_host] / ".ndn/client.conf"),
-                    perf.shell_quote(root_cert)))
-            for cert in certs.values():
-                perf.node_cmd(
-                    ndn.net[target_host],
-                    "HOME={} NDN_CLIENT_CONF={} ndnsec cert-install -f {} >/dev/null 2>&1 || true".format(
-                        perf.shell_quote(homes[target_host]),
-                        perf.shell_quote(homes[target_host] / ".ndn/client.conf"),
-                        perf.shell_quote(cert)))
-
-        env = {
-            **os.environ,
-            "PYTHONPATH": ":".join([
-                str(REPO / "NDNSF-DistributedInference"),
-                str(REPO / "pythonWrapper"),
-                os.environ.get("PYTHONPATH", ""),
-            ]),
-        }
-        env.pop("NDN_CLIENT_TRANSPORT", None)
-        processes = []
-
-        def node_env(host_name: str):
-            env_with_home = dict(env)
-            # MiniNDN's Nfd app rewrites the Unix socket as /run/nfd/<node>.sock.
-            # Some shells inherit a host-level NDN_CLIENT_TRANSPORT pointing at
-            # /run/nfd/nfd.sock, so set the per-node value explicitly.
-            env_with_home["NDN_CLIENT_TRANSPORT"] = f"unix:///run/nfd/{host_name}.sock"
-            return {
-                **env_with_home,
-                "HOME": str(homes[host_name]),
-                "NDN_CLIENT_CONF": str(homes[host_name] / ".ndn/client.conf"),
-            }
-
-        def start(host_name: str, label: str, cmd: str):
-            log_path = OUT / f"{label}.log"
-            log(f"start {label} on {host_name}: {cmd}")
-            out = log_path.open("wb")
-            proc = getPopen(ndn.net[host_name], cmd, envDict=node_env(host_name), shell=True,
-                            stdout=out, stderr=subprocess.STDOUT)
-            processes.append((proc, out, log_path))
-            return proc, log_path
-
-        base = f"cd {perf.shell_quote(REPO)} && exec python3 "
-        controller, _ = start(
-            "neu",
-            "controller",
-            base + perf.shell_quote(PY_DIR / "controller.py"),
-        )
-        time.sleep(5.0)
-        start(
-            "ucla",
-            "repoA",
-            base + perf.shell_quote(PY_DIR / "repo_node.py") +
-            " --provider-id repoA --repo-node /NDNSF-DistributeInference/example/provider/repoA "
-            "--failure-domain rack-a "
-            f"--storage-dir {MININDN_ROOT}/ucla/repo-store "
-            "--advertise-stored-prefixes",
-        )
-        start(
-            "wustl",
-            "repoB",
-            base + perf.shell_quote(PY_DIR / "repo_node.py") +
-            " --provider-id repoB --repo-node /NDNSF-DistributeInference/example/provider/repoB "
-            "--failure-domain rack-b "
-            f"--storage-dir {MININDN_ROOT}/wustl/repo-store "
-            "--advertise-stored-prefixes",
-        )
-        start(
-            "arizona",
-            "repoC",
-            base + perf.shell_quote(PY_DIR / "repo_node.py") +
-            " --provider-id repoC --repo-node /NDNSF-DistributeInference/example/provider/repoC "
-            "--failure-domain rack-c "
-            f"--storage-dir {MININDN_ROOT}/arizona/repo-store "
-            "--advertise-stored-prefixes",
-        )
-        time.sleep(15.0)
-        client_cmd = (
-            base + perf.shell_quote(PY_DIR / "repo_client.py") +
-            " --model yolo26n.pt --replication-factor 2 "
-            "--ack-timeout-ms 5000 --timeout-ms 60000"
-        )
-        client_log = OUT / "repo-client.log"
-        out = client_log.open("wb")
-        client = getPopen(ndn.net["memphis"], client_cmd, envDict=node_env("memphis"),
-                          shell=True, stdout=out, stderr=subprocess.STDOUT)
-        processes.append((client, out, client_log))
-        client.wait(timeout=900)
-        text = client_log.read_text(errors="replace")
-        print(text)
-        if client.returncode != 0 or "YOLO_2X2_REAL_REPO_OK" not in text:
-            raise RuntimeError(
-                f"YOLO 2x2 real DistributedRepo failed rc={client.returncode}; "
-                f"log={client_log}")
-        print(f"YOLO_2X2_DISTRIBUTED_REPO_MININDN_OK log={client_log}")
-        for proc, out, _ in processes:
-            proc.terminate()
-            out.close()
+        child, log = launch("memphis", "client", [
+            args.application_python, EXAMPLE / "repo_client.py", "--config", policy_file,
+            "--generated-policy-dir", root / "client-config", "--model", args.model,
+            "--replication-factor", "2", "--ack-timeout-ms", "2000", "--timeout-ms", "30000"],
+            env_for("memphis"))
+        child.wait(timeout=max(.01, deadline - time.monotonic()))
+        if child.returncode != 0 or "YOLO_2X2_NATIVE_REPO_OK" not in log.read_text():
+            raise RuntimeError(f"native Repo publication or fetch failed; see {log}")
     finally:
-        for proc, out, _ in locals().get("processes", []):
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            try:
-                out.close()
-            except Exception:
-                pass
-        ndn.stop()
-        Minindn.cleanUp()
+        cleanup = {label: fixture.stop(child) for label, child in reversed(children.items())}
+        (root / "process-cleanup.json").write_text(json.dumps(cleanup))
+        closed = facility.close()
+
+    if not closed or any(code != 0 for code in cleanup.values()):
+        raise RuntimeError(f"Repo experiment did not close cleanly; see {root}")
+    print(f"YOLO_2X2_DISTRIBUTED_REPO_MININDN_OK evidence={root}", flush=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--quick-smoke", action="store_true")
+    parser.add_argument("--model", type=Path, help="file to replicate and verify")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--application-python", default=sys.executable)
+    parser.add_argument("--controller-binary", default="App_ServiceController")
+    parser.add_argument("--server-binary", default="DistributedRepoServer")
+    args = parser.parse_args()
+    if args.quick_smoke:
+        return quick_smoke()
+    if args.model is None or not args.model.is_file():
+        parser.error("--model requires an existing file")
+    args.model = args.model.resolve()
+    if args.output_dir is None:
+        root = Path(tempfile.mkdtemp(prefix="ndnsf-yolo-repo-"))
+    else:
+        root = args.output_dir.resolve()
+        root.mkdir(mode=0o700)
+    os.umask(0o077)
+    print(f"YOLO Repo evidence directory {root}", flush=True)
+    run(args, root)
+    return 0
 
 
 if __name__ == "__main__":

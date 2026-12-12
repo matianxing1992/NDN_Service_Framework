@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the Spec 261 hybrid split across two real TP Providers.
+"""Run Spec 261 source partitions through the native Requester and Providers.
 
 The driver owns only process lifecycle and private NFD/PIB/TPM setup.  The
 request, grant verification, provider execution, response decoding, and
@@ -9,6 +9,7 @@ numerical oracle remain in the C++ production executables.
 import argparse
 import sys, json
 import hashlib, os, shutil, subprocess, tempfile, time, sqlite3, struct
+import re as regex
 from cryptography.hazmat.primitives.serialization import load_pem_public_key, Encoding, PublicFormat
 from cryptography.hazmat.backends import default_backend
 from pathlib import Path
@@ -37,7 +38,17 @@ parser.add_argument('--whole-model-tp', action='store_true',
                     help='tensor-parallelize the full Conv graph across two Providers')
 parser.add_argument('--int8-weights', action='store_true',
                     help='compare component cuts of the same Conv with INT8 QDQ weights')
+parser.add_argument('--central-permit', action='store_true',
+                    help='reserve the selected Provider group with one native permit')
+parser.add_argument('--hybrid-providers', type=int, choices=[3, 4],
+                    help='place the four hybrid roles on three or four independent Providers')
 args=parser.parse_args()
+if args.central_permit and (not (args.whole_model_tp or args.hybrid_providers) or args.restart_provider2):
+ parser.error('--central-permit requires a fixed-boot TP or hybrid layout')
+if args.hybrid_providers and (args.whole_model_tp or args.restart_provider2 or args.compare_cuts or
+                              args.memory_cut_pair or args.cross_candidate_links or args.int8_weights or
+                              args.revoke):
+ parser.error('--hybrid-providers uses the original Conv hybrid graph without other case modifiers')
 if args.memory_cut_pair and (not args.compare_cuts or args.revoke):
  parser.error('--memory-cut-pair requires --compare-cuts and no revocation')
 if args.cross_candidate_links and (args.memory_cut_pair or args.restart_provider2 or args.revoke):
@@ -51,6 +62,12 @@ if args.cross_candidate_links or args.int8_weights:
  args.compare_cuts = True
 wide_conv = args.memory_cut_pair or args.cross_candidate_links
 uses_repo = args.compare_cuts or args.whole_model_tp
+provider_tags = ['provider', *(f'provider{i}' for i in range(2, (args.hybrid_providers or 2) + 1))]
+provider_ids = {tag: '/example/hello/' + tag for tag in provider_tags}
+hybrid_placement = {}
+if args.hybrid_providers:
+ owners = provider_tags if len(provider_tags) == 4 else provider_tags + [provider_tags[0]]
+ hybrid_placement = dict(zip(('Prefix', 'Rank0', 'Rank1', 'Suffix'), owners))
 BUILD=args.build.resolve()
 CONTROLLER=b.native_program(BUILD, 'App_ServiceController'); AUTHORITY=b.native_program(BUILD, 'DI_NativeArtifactAuthority'); PROVIDER=b.native_program(BUILD, 'di-native-provider'); REQUESTER=b.native_program(BUILD, 'DI_NativeRequester'); WORKER=b.native_program(BUILD, "DI_NativeOnnxAssemblyWorker", source_subdir="", installed_subdir="libexec/ndnsf-di")
 # make descriptor/catalog.  These helpers are deliberately pure Python fixture
@@ -223,13 +240,28 @@ user-policies
   provider_rules = repo_rule('provider',repo_identity,repo_operations)
   user_rules = repo_rule('user','/example/hello/user',repo_operations)
   user_rules += repo_rule('user',repo_identity,repo_operations)
-  for actor in ('/example/hello/provider','/example/hello/provider2'):
+  for actor in provider_ids.values():
    user_rules += repo_rule('user',actor,reads)
   policy = policy.replace('provider-policies\n{\n','provider-policies\n{\n'+provider_rules)
   policy = policy.replace('user-policies\n{\n','user-policies\n{\n'+user_rules)
  if args.cross_candidate_links:
   policy = policy.replace('/Inference/NativeUnary/ROLE/Rank0', '/Inference/NativeUnary/ROLE/Suffix')
   policy = policy.replace('/Inference/NativeUnary/ROLE/Rank1', '/Inference/NativeUnary/ROLE/Prefix')
+ if args.hybrid_providers:
+  layout_policies = ''
+  for tag in provider_tags:
+   roles = ''.join(f'  /Inference/NativeUnary/ROLE/{role}\n'
+                   for role, owner in hybrid_placement.items() if owner == tag)
+   layout_policies += (f' provider-policy\n {{\n  for {provider_ids[tag]}\n'
+                       f'  allow {{ /Inference/NativeUnary\n{roles}  }}\n }}\n')
+  start = policy.index(' provider-policy\n {\n  for /example/hello/provider\n')
+  end = policy.index('}\n\nuser-policies', start)
+  policy = policy[:start] + layout_policies + policy[end:]
+ if args.central_permit:
+  policy = policy.replace('/HELLO }', '/HELLO\n  /Inference/Control/Conflict }')
+ if args.central_permit or args.hybrid_providers:
+  policy = policy.replace('allow { /Inference/NativeUnary\n',
+                          'allow { /Inference/NativeUnary\n  /Inference/Control/Lease\n')
  return policy
 if args.run_root is None:
  run_root=Path(tempfile.mkdtemp(prefix='spec182-r11-b2-probe-',dir='/tmp'))
@@ -237,7 +269,8 @@ else:
  run_root=args.run_root.resolve()
  run_root.mkdir(parents=True, exist_ok=True)
 run_root.chmod(0o700)
-for n in ['shared','bootstrap-store','authority','provider','provider2','requester']:(run_root/n).mkdir(mode=0o700)
+for n in ['shared','bootstrap-store','authority',*provider_tags,'requester']:
+ (run_root/n).mkdir(mode=0o700)
 if wide_conv or args.whole_model_tp or args.int8_weights:
  source_path = run_root/'requester/model.onnx'
  source_path.write_bytes(src)
@@ -256,7 +289,7 @@ if wide_conv or args.whole_model_tp or args.int8_weights:
 nfd_socket=b.bounded_nfd_socket(run_root); nfdconf=run_root/'nfd.conf'; b.nfd_config(nfdconf,nfd_socket); policy=run_root/'hello.policies'; b.write(policy,policy_text(),0o600)
 # bootstrap identities
 bootenv=os.environ.copy(); bootenv.update({'HOME':str(run_root/'bootstrap-store/home'),'NDN_CLIENT_PIB':'pib-sqlite3:'+str(run_root/'bootstrap-store/pib'),'NDN_CLIENT_TPM':'tpm-file:'+str(run_root/'bootstrap-store/tpm'),'PATH':'/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin'})
-actor_identities=['/example/hello/controller','/example/hello/authority','/example/hello/provider','/example/hello/provider2','/example/hello/user']
+actor_identities=['/example/hello/controller','/example/hello/authority',*provider_ids.values(),'/example/hello/user']
 if uses_repo:
  actor_identities.append(repo_identity)
 root_certificate=b.provision_actor_identities(run_root,bootenv,actor_identities)
@@ -270,11 +303,11 @@ if uses_repo:
 else:
  fixture_schema=b.actor_trust_schema(actor_identities)
 b.write(run_root/'shared/trust-schema.conf',fixture_schema,0o644)
-for directory in ['authority','provider','provider2','requester']:
+for directory in ['authority',*provider_tags,'requester']:
  b.write(run_root/directory/'root.cert',root_certificate,0o644)
 stores = dict(zip(
- ('controller-store','authority-store','provider-store','provider2-store','requester-store'),
- actor_identities[:5]))
+ ('controller-store','authority-store',*(tag+'-store' for tag in provider_tags),'requester-store'),
+ actor_identities[:len(provider_tags) + 3]))
 if uses_repo:
  stores['repo-store'] = repo_identity
 for n,identity in stores.items():
@@ -288,35 +321,59 @@ for n,identity in stores.items():
 def edkey(d,prefix):
  prefix.mkdir(parents=True, exist_ok=True)
  priv=prefix/'private.pem'; pub=prefix/'public.pem'; subprocess.run(['/usr/bin/openssl','genpkey','-algorithm','ED25519','-out',str(priv)],check=True,stdout=subprocess.DEVNULL); subprocess.run(['/usr/bin/openssl','pkey','-in',str(priv),'-pubout','-out',str(pub)],check=True,stdout=subprocess.DEVNULL); priv.chmod(0o600); pub.chmod(0o644); return priv,pub
-reqpriv,reqpub=edkey(0,run_root/'requester'); authpriv,authpub=edkey(0,run_root/'authority'); recippriv,recippub=edkey(0,run_root/'provider'); offerpriv,offerpub=edkey(0,run_root/'provider/offer')
-recip2priv,recip2pub=edkey(0,run_root/'provider2'); offer2priv,offer2pub=edkey(0,run_root/'provider2/offer')
-(run_root/'authority/content-key.bin').write_bytes(b'spec182-b2-content-key-000000000'); (run_root/'authority/content-key.bin').chmod(0o600)
-(run_root/'authority/trust-schema.conf').write_text(fixture_schema); (run_root/'provider/trust-schema.conf').write_text(fixture_schema); (run_root/'provider2/trust-schema.conf').write_text(fixture_schema)
-# registry for provider
-registry={"schemaVersion":1,"status":"CONFIGURED","artifactPolicyAuthority":{"publicKeyAlgorithm":"ed25519","signatureAlgorithm":"ed25519","grantSchema":"ndnsf-di-key-grant-v1","authorityId":"/example/hello/authority","keyId":"model-key","publicKeyPath":"provider/authority-public.pem","publicKeySha256":"sha256:"+hashlib.sha256(authpub.read_bytes()).hexdigest(),"acceptedModelFamilies":["ConvSingle"],"protectionEpochs":["epoch-1"]}}
-(run_root/'provider/trust-root-registry-v1.json').write_text(json.dumps(registry));
-registry2=json.loads(json.dumps(registry)); registry2['artifactPolicyAuthority']['publicKeyPath']='provider2/authority-public.pem'
-(run_root/'provider2/trust-root-registry-v1.json').write_text(json.dumps(registry2)); shutil.copy2(authpub,run_root/'provider/authority-public.pem'); shutil.copy2(authpub,run_root/'provider2/authority-public.pem'); (run_root/'provider/recipient-private.pem').write_bytes(recippriv.read_bytes()); (run_root/'provider/recipient-private.pem').chmod(0o600); (run_root/'provider2/recipient-private.pem').write_bytes(recip2priv.read_bytes()); (run_root/'provider2/recipient-private.pem').chmod(0o600); (run_root/'provider/recipient-key-map.json').write_text(json.dumps({'/example/hello/provider':str(run_root/'provider/recipient-private.pem')})); (run_root/'provider2/recipient-key-map.json').write_text(json.dumps({'/example/hello/provider2':str(run_root/'provider2/recipient-private.pem')}))
+reqpriv,reqpub=edkey(0,run_root/'requester')
+authpriv,authpub=edkey(0,run_root/'authority')
+(run_root/'authority/content-key.bin').write_bytes(b'spec182-b2-content-key-000000000')
+(run_root/'authority/content-key.bin').chmod(0o600)
+(run_root/'authority/trust-schema.conf').write_text(fixture_schema)
+offer_keys = {}
+offer_public_files = {}
+offer_entries = []
+recipient_keys = {}
+for tag, identity in provider_ids.items():
+ directory = run_root / tag
+ recipient_private, recipient_public = edkey(0, directory)
+ offer_private, offer_public = edkey(0, directory / 'offer')
+ offer_keys[tag] = offer_private
+ recipient_keys[identity] = f'../{tag}/{recipient_public.name}'
+ (directory/'trust-schema.conf').write_text(fixture_schema)
+ shutil.copy2(authpub, directory/'authority-public.pem')
+ local_key = directory / 'recipient-private.pem'
+ shutil.copy2(recipient_private, local_key)
+ (directory/'recipient-key-map.json').write_text(json.dumps({identity: str(local_key)}))
+ registry = {"schemaVersion":1,"status":"CONFIGURED","artifactPolicyAuthority":{
+  "publicKeyAlgorithm":"ed25519","signatureAlgorithm":"ed25519","grantSchema":"ndnsf-di-key-grant-v1",
+  "authorityId":"/example/hello/authority","keyId":"model-key",
+  "publicKeyPath":f"{tag}/authority-public.pem",
+  "publicKeySha256":"sha256:"+hashlib.sha256(authpub.read_bytes()).hexdigest(),
+  "acceptedModelFamilies":["ConvSingle"],"protectionEpochs":["epoch-1"]}}
+ (directory/'trust-root-registry-v1.json').write_text(json.dumps(registry))
+ public_file = f'{tag}-offer-public.pem'
+ shutil.copy2(offer_public, run_root/'requester'/public_file)
+ public_bytes = load_pem_public_key(offer_public.read_bytes(), backend=default_backend())
+ signer = 'sha256:'+hashlib.sha256(public_bytes.public_bytes(Encoding.Raw, PublicFormat.Raw)).hexdigest()
+ certificate = b.certificate_name(bootenv, identity)
+ offer_entries.append({"provider":identity,"service":"/Inference/NativeUnary",
+                       "keyLocatorPrefix":b.certificate_key_name(certificate),
+                       "signerKeyId":signer,"certificateName":certificate})
+ offer_public_files[signer] = public_file
 # authority config
-ac={"schema":"ndnsf-di-native-authority-v1","run_for_ms":120000,"permission_bootstrap_ms":30000,"max_grant_ttl_ms":60000,"authority":{"identity":"/example/hello/authority","service":"/HELLO","group":"/example/hello/group","controller_identity":"/example/hello/controller","requester_identity":"/example/hello/user","protection_epoch":"epoch-1","content_key_id":"model-key","trust_schema_file":"trust-schema.conf","authority_private_key_file":"private.pem","requester_public_key_file":"../requester/public.pem","content_key_file":"content-key.bin","allowed_model_manifests":[package],"recipient_public_key_files":{"/example/hello/provider":"../provider/public.pem","/example/hello/provider2":"../provider2/public.pem"},"publication_sources":{package:{"model_name":model["model_name"],"model_content_digest":model["content_digest"],"canonical_source_digest":src_digest,"artifact_profile_digest":profile}}}}
+ac={"schema":"ndnsf-di-native-authority-v1","run_for_ms":120000,"permission_bootstrap_ms":30000,"max_grant_ttl_ms":60000,"authority":{"identity":"/example/hello/authority","service":"/HELLO","group":"/example/hello/group","controller_identity":"/example/hello/controller","requester_identity":"/example/hello/user","protection_epoch":"epoch-1","content_key_id":"model-key","trust_schema_file":"trust-schema.conf","authority_private_key_file":"private.pem","requester_public_key_file":"../requester/public.pem","content_key_file":"content-key.bin","allowed_model_manifests":[package],"recipient_public_key_files":recipient_keys,"publication_sources":{package:{"model_name":model["model_name"],"model_content_digest":model["content_digest"],"canonical_source_digest":src_digest,"artifact_profile_digest":profile}}}}
 (run_root/'authority/authority.json').write_text(json.dumps(ac))
 # requester files
-(run_root/'requester/requester-private.pem').write_bytes(reqpriv.read_bytes());(run_root/'requester/requester-private.pem').chmod(0o600); shutil.copy2(authpub,run_root/'requester/authority-public.pem'); shutil.copy2(offerpub,run_root/'requester/offer-public.pem'); shutil.copy2(offer2pub,run_root/'requester/offer2-public.pem'); (run_root/'requester/trust-schema.conf').write_text(fixture_schema); (run_root/'requester/model.onnx').write_bytes(src); (run_root/'requester/catalog.json').write_text(json.dumps(catalog));
-# Cert name query from the provider PIB lets the requester validate the
-# signed offer without sharing the provider's private NDN key.
-cert=b.certificate_name(bootenv,'/example/hello/provider')
-keyprefix=b.certificate_key_name(cert)
-cert2=b.certificate_name(bootenv,'/example/hello/provider2')
-keyprefix2=b.certificate_key_name(cert2)
-
-# offer policy
-sig1="sha256:"+hashlib.sha256(load_pem_public_key(offerpub.read_bytes(), backend=default_backend()).public_bytes(Encoding.Raw,PublicFormat.Raw)).hexdigest()
-sig2="sha256:"+hashlib.sha256(load_pem_public_key(offer2pub.read_bytes(), backend=default_backend()).public_bytes(Encoding.Raw,PublicFormat.Raw)).hexdigest()
-op={"schema":"spec180-provider-offer-trust-v1","candidateId":"b2","candidateDigest":offer_policy,"trustSchema":"/example/hello/trust","entries":[{"provider":"/example/hello/provider","service":"/Inference/NativeUnary","keyLocatorPrefix":keyprefix,"signerKeyId":sig1,"certificateName":cert},{"provider":"/example/hello/provider2","service":"/Inference/NativeUnary","keyLocatorPrefix":keyprefix2,"signerKeyId":sig2,"certificateName":cert2}]}
+shutil.copy2(reqpriv, run_root/'requester/requester-private.pem')
+shutil.copy2(authpub, run_root/'requester/authority-public.pem')
+(run_root/'requester/trust-schema.conf').write_text(fixture_schema)
+(run_root/'requester/model.onnx').write_bytes(src)
+(run_root/'requester/catalog.json').write_text(json.dumps(catalog))
+op={"schema":"spec180-provider-offer-trust-v1","candidateId":"b2","candidateDigest":offer_policy,
+    "trustSchema":"/example/hello/trust","entries":offer_entries}
 # requester config
-rc={"schema":"ndnsf-di-native-requester-v1","catalog":dict(catalog,source=dict(catalog['source'],file='model.onnx')),"core":{"requester_identity":"/example/hello/user","authority_identity":"/example/hello/controller","group":"/example/hello/group","trust_schema_file":"trust-schema.conf"},"grant":{"authority_identity":"/example/hello/authority","authority_service":"/HELLO","authority_public_key_file":"authority-public.pem","requester_private_key_file":"requester-private.pem","protection_epoch":"epoch-1"},"offer_admission":{"policy":op,"public_key_files":{sig1:'offer-public.pem',sig2:'offer2-public.pem'},"candidate_digest":offer_policy},"limits":{"bootstrap_ms":30000,"max_source_bytes":1000000,"max_assembled_bytes":1000000},"request":{"service":"/Inference/NativeUnary","task":"task","adapter_composition_digest":adapter_digest,"task_descriptor_digest":dg('task'),"generation_mode":"TOKEN_DIAGNOSTIC","input_layout_digest":dg('input-layout'),"security_policy_digest":dg('security'),"max_candidates":2,"max_policy_ms":1000,"provider_names":["/example/hello/provider","/example/hello/provider2"],"max_reentries":1,"no_progress_ms":5000,"timeout_ms":30000,"ack_timeout_ms":5000}}
+rc={"schema":"ndnsf-di-native-requester-v1","catalog":dict(catalog,source=dict(catalog['source'],file='model.onnx')),"core":{"requester_identity":"/example/hello/user","authority_identity":"/example/hello/controller","group":"/example/hello/group","trust_schema_file":"trust-schema.conf"},"grant":{"authority_identity":"/example/hello/authority","authority_service":"/HELLO","authority_public_key_file":"authority-public.pem","requester_private_key_file":"requester-private.pem","protection_epoch":"epoch-1"},"offer_admission":{"policy":op,"public_key_files":offer_public_files,"candidate_digest":offer_policy},"limits":{"bootstrap_ms":30000,"max_source_bytes":1000000,"max_assembled_bytes":1000000},"request":{"service":"/Inference/NativeUnary","task":"task","adapter_composition_digest":adapter_digest,"task_descriptor_digest":dg('task'),"generation_mode":"TOKEN_DIAGNOSTIC","input_layout_digest":dg('input-layout'),"security_policy_digest":dg('security'),"max_candidates":2,"max_policy_ms":1000,"provider_names":list(provider_ids.values()),"max_reentries":1,"no_progress_ms":5000,"timeout_ms":30000,"ack_timeout_ms":5000}}
 rc['oracle']={'tensor':'predictions','float32':[4.0,0.0,12.0],'tolerance':1e-5};(run_root/'requester/config.json').write_text(json.dumps(rc))
-(run_root/'provider/plan.json').write_text(json.dumps(plan));(run_root/'provider/manifest.json').write_text(json.dumps(manifest));(run_root/'provider2/plan.json').write_text(json.dumps(plan));(run_root/'provider2/manifest.json').write_text(json.dumps(manifest));
+for tag in provider_tags:
+ (run_root/tag/'plan.json').write_text(json.dumps(plan))
+ (run_root/tag/'manifest.json').write_text(json.dumps(manifest))
 # input bundle: deterministic Conv input and its independent ORT oracle
 oracle=json.loads((ROOT/'tests/fixtures/spec261/conv-single-oracle.json').read_text())
 vals=[((i%13)-6)/8.0 for i in range(1024)]; payload=b''.join(struct.pack('<f',v) for v in vals)
@@ -354,7 +411,24 @@ if uses_repo:
  (run_root/'requester/prepare.json').write_text(json.dumps(prepare_config))
  rc['catalog']['source'].pop('file')
  rc['model_input'] = stored_input
+if hybrid_placement:
+ rc['fixed_placement'] = {'role_providers': {role: provider_ids[tag]
+                                             for role, tag in hybrid_placement.items()}}
 (run_root/'requester/config.json').write_text(json.dumps(rc))
+if args.central_permit:
+ conflict_authority = {'scope': '/conflicts/conv-tp', 'authority_identity': ac['authority']['identity'],
+                       'epoch': 1, 'boot_epoch': 'conv-tp-conflict'}
+ conflict_claims = {}
+ for tag, identity in provider_ids.items():
+  claim = {'resource': identity, 'quantity': 1, 'exclusive': True}
+  conflict_claims[identity] = claim
+  conflict_policy = {'schema': 'ndnsf-di-conflict-lease-policy-v1',
+                     'authority': conflict_authority,
+                     'verification_key_file': str(authpub), 'resource': identity, 'quantity': 1}
+  (run_root / tag / 'conflict-lease-policy.json').write_text(json.dumps(conflict_policy))
+ rc['conflict_admission'] = {'authority': conflict_authority, 'verification_key_file': str(authpub),
+                             'providers': conflict_claims}
+ (run_root/'requester/config.json').write_text(json.dumps(rc))
 # launch env
 base=os.environ.copy(); base.update({'NDN_CLIENT_TRANSPORT':'unix://'+str(nfd_socket),'PATH':'/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin','NDNSF_CONTROLLER_GENERATION_STATE':str(run_root/'shared/controller-generation.state'),'NDNSF_DI_RUNTIME_TIMING':'1'})
 base.setdefault('NDN_LOG', 'ndn_service_framework.*=TRACE:ndnsf.di.NativeRequester=WARN')
@@ -373,6 +447,7 @@ def launch(cmd,env,name,role=''):
  (run_root/(name+'.pid')).write_text(str(p.pid)+'\n')
  return p
 children=[]
+central_verified = False
 def transport_for(role):
  # An external orchestrator (for example MiniNDN) may hand each actor the
  # transport of the forwarder it should use; otherwise one private NFD serves
@@ -406,7 +481,14 @@ try:
  controller_command += ['--run-for-ms','120000']
  controller_started_at=time.monotonic()
  c=launch(controller_command,penv(run_root/'controller-store','controller'),'controller','controller');children.append(c); b.wait_marker(c,run_root/'controller.log','ServiceController started...',30)
- a=launch([str(AUTHORITY),'--config',str(run_root/'authority/authority.json')],penv(run_root/'authority-store','authority'),'authority','authority');children.append(a); b.wait_marker(a,run_root/'authority.log','NATIVE_GRANT_AUTHORITY_READY',30)
+ def start_authority(marker):
+  process = launch([AUTHORITY, '--config', run_root/'authority/authority.json'],
+                   penv(run_root/'authority-store', 'authority'), 'authority', 'authority')
+  children.append(process)
+  b.wait_marker(process, run_root/'authority.log', marker, 30)
+
+ if not args.central_permit:
+  start_authority('NATIVE_GRANT_AUTHORITY_READY')
  re=penv(run_root/'requester-store','requester'); re.update({'NDNSF_DI_WORKER_BINARY':str(WORKER)})
  if uses_repo:
   keyring=run_root/'requester-store/model.keyring'
@@ -442,11 +524,25 @@ try:
   first_roles = second_roles = 'Prefix,Suffix'
  elif args.whole_model_tp:
   first_roles, second_roles = 'Rank0', 'Rank1'
- providers=[('/example/hello/provider',first_roles,'provider',offerpriv),('/example/hello/provider2',second_roles,'provider2',offer2priv)]
+ if hybrid_placement:
+  roles_by_provider = {tag: ','.join(role for role, owner in hybrid_placement.items() if owner == tag)
+                       for tag in provider_tags}
+ else:
+  roles_by_provider = {'provider': first_roles, 'provider2': second_roles}
+ providers = [(identity, roles_by_provider[tag], tag, offer_keys[tag])
+              for tag, identity in provider_ids.items()]
  def start_provider(identity,roles,tag,offerkey,memory_mib=None,log_tag=None):
   pe=penv(run_root/(tag+'-store'),tag)
   shutil.copy2(offerkey,run_root/(tag+'/offer-private.pem'))
   pm=[str(PROVIDER),'--plan',str(run_root/'provider/plan.json'),'--manifest',str(run_root/(tag+'/manifest.json')),'--service','/Inference/NativeUnary','--provider',identity,'--group','/example/hello/group','--controller','/example/hello/controller','--trust-schema',str(run_root/(tag+'/trust-schema.conf')),'--roles',roles,'--workers','4','--handler-threads','4','--serve','--run-for-ms','120000','--artifact-cache-dir',str(run_root/(tag+'/cache')),'--selection-offer-key-file',str(run_root/(tag+'/offer-private.pem')),'--offer-backend','onnxruntime-cpu','--offer-can-provision','--offer-has-model']
+  if args.central_permit or args.hybrid_providers:
+   for flag in ('--plan', '--manifest', '--roles'):
+    index = pm.index(flag)
+    del pm[index:index + 2]
+   pm.remove('--offer-has-model')
+   pm.append('--selection-provisioned')
+   if args.central_permit:
+    pm.extend(['--conflict-lease-policy', run_root / tag / 'conflict-lease-policy.json'])
   pe['SPEC181_GRANT_AUTHORITY_PUBLIC_KEY']=str(run_root/(tag+'/authority-public.pem'));pe['SPEC181_PROVIDER_RECIPIENT_KEY_MAP']=str(run_root/(tag+'/recipient-key-map.json'));pe['NDNSF_DI_WORKER_BINARY']=str(WORKER)
   if uses_repo:
    pm += ['--repo-service',repo_target['service_prefix']]
@@ -461,6 +557,20 @@ try:
   if args.cross_candidate_links:
    cap = 634 if tag == 'provider' else 635
   running[tag]=start_provider(identity,roles,tag,offerkey,memory_mib=cap)
+ if args.central_permit:
+  resources = {}
+  for identity, _, tag, _ in providers:
+   log = (run_root / (tag + '.log')).read_text()
+   boot, = regex.findall(r'NDNSF_DI_PROVIDER_BOOT_READY .*?providerBootId=(\S+)', log)
+   resources[identity] = {'provider': identity, 'provider_boot': boot, 'capacity': 1,
+                          'exclusive': True}
+  marks = run_root / 'authority' / 'boots'
+  marks.mkdir()
+  ac['conflict_admission'] = {'scope': conflict_authority['scope'], 'epoch': conflict_authority['epoch'],
+    'boot_epoch': conflict_authority['boot_epoch'], 'max_permit_ms': 24000,
+    'boot_state_dir': str(marks), 'signing_key_file': str(authpriv), 'resources': resources}
+  (run_root/'authority/authority.json').write_text(json.dumps(ac))
+  start_authority('NATIVE_CONFLICT_AUTHORITY_READY')
  if args.revoke:
   # Establish the independent pre-revocation success first.  The later
   # request is started only after Controller publication; its native error and
@@ -495,12 +605,33 @@ try:
  print('requester rc',rq.returncode)
  if rq.returncode != 0:
   raise SystemExit(rq.returncode)
+ if args.central_permit or hybrid_placement:
+  text = (run_root/'requester.log').read_text()
+  request_id, = regex.findall(r'^NATIVE_REQUEST_SUCCEEDED request=(\S+) ', text, regex.M)
+  if f'NATIVE_NUMERICAL_ORACLE_PASS tensor=predictions values={len(oracle["float32"])}' not in text:
+   raise RuntimeError('the native numerical oracle did not verify the entire output')
+  permit_counts = {}
+  for marker in ('ACQUIRED', 'RELEASED'):
+   count = text.count(f'NDNSF_DI_CONFLICT_PERMIT_{marker} requestId={request_id}\n')
+   if count != int(args.central_permit):
+    raise RuntimeError('the request did not follow the configured central admission mode')
+   permit_counts[marker.lower()] = count
+  completed_roles = {}
+  for identity, owned_roles, tag, _ in providers:
+   text = (run_root / (tag + '.log')).read_text()
+   completed = regex.findall(r'stage=EXECUTION_COMPLETED status=observed '
+                             rf'requestId={regex.escape(request_id)} .*? role=(\S+) ', text)
+   if (sorted(completed) != sorted(owned_roles.split(',')) or
+       text.count(f'NDNSF_DI_NATIVE_PROVIDER_READY provider={identity} activeRoles=0') != 1):
+    raise RuntimeError(f'{tag} did not start independently and complete precisely its selected roles')
+   completed_roles[identity] = completed
+  central_verified = args.central_permit
  if args.restart_provider2 or args.memory_cut_pair:
   if b.stop(running['provider2']) != 0:
    raise RuntimeError('Suffix Provider did not exit cleanly before restart')
   time.sleep(1.0)
   cap = 634 if args.memory_cut_pair else None
-  running['provider2']=start_provider('/example/hello/provider2',second_roles,'provider2',offer2priv,
+  running['provider2']=start_provider('/example/hello/provider2',second_roles,'provider2',offer_keys['provider2'],
                                       memory_mib=cap,log_tag='provider2-restarted')
   rq2=launch([str(REQUESTER),'--config',str(run_root/'requester/config.json'),'--input',str(run_root/'requester/input.bin'),'--output',str(run_root/'requester/output-restarted.bin')],re,'requester-restarted','requester');children.append(rq2)
   try:
@@ -521,7 +652,28 @@ try:
   time.sleep(0.2)
   print('NATIVE_REQUEST_REVOKE_ORCHESTRATION_COMPLETE')
 finally:
+ exit_codes = []
  for process in reversed(children):
   returncode = b.stop(process)
-  if args.cross_candidate_links or args.whole_model_tp or args.int8_weights:
+  exit_codes.append(returncode)
+  if args.cross_candidate_links or args.whole_model_tp or args.int8_weights or args.hybrid_providers:
    print('NDNSF_FIXTURE_PROCESS_EXIT', f'pid={process.pid}', f'returncode={returncode}')
+ if central_verified:
+  if any(code != 0 for code in exit_codes):
+   raise RuntimeError('the central permit fixture did not drain cleanly')
+  if not args.hybrid_providers:
+   print('NDNSF_DI_NATIVE_TWO_PROVIDER_CENTRAL_PERMIT_OK')
+
+if hybrid_placement:
+ if any(code != 0 for code in exit_codes):
+  raise RuntimeError('the hybrid Provider group did not drain cleanly')
+ receipt = {'status': 'PASS', 'mode': 'centralized' if args.central_permit else 'lease-only',
+            'requestId': request_id, 'completedRoles': completed_roles,
+            'permitCounts': permit_counts, 'outputValues': len(oracle['float32']),
+            'sourceDigest': src_digest, 'inputSha256': hashlib.sha256(
+             (run_root/'requester/input.bin').read_bytes()).hexdigest(),
+            'requestConfigurationSha256': hashlib.sha256(
+             (run_root/'requester/config.json').read_bytes()).hexdigest(),
+            'outputSha256': hashlib.sha256((run_root/'requester/output.bin').read_bytes()).hexdigest(),
+            'processExitCodes': exit_codes}
+ (run_root/'hybrid-result.json').write_text(json.dumps(receipt, indent=2) + '\n')

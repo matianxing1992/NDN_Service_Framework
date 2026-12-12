@@ -1590,6 +1590,53 @@ def _stored_deployment(deployment, *, prepare):
     return root, config
 
 
+@pytest.mark.parametrize('adapter, allowed', [
+    ('gguf-llama-chat', True), ('gguf-llama-folder', False),
+])
+def test_gguf_folder_publication_uses_native_stored_prepare(ops, deployment, adapter, allowed):
+    parser, _ = ops
+    root, config = _stored_deployment(deployment, prepare=True)
+    folder = root / 'gguf-publication-source'
+    folder.mkdir()
+    requester = config['requester']
+    requester['catalog'] = {
+        'source': {'gguf_folder': folder.name},
+        'splitter': {'kind': 'GGUF_FOLDER'},
+        'model': {'adapter': {'name': adapter}},
+    }
+    path = write_config(root, config)
+    if not allowed:
+        with pytest.raises(parser.DeploymentConfigError, match='requester.model_input:unknown fields'):
+            parser.load_deployment(path)
+        return
+    frozen = parser.load_deployment(path)
+    assert frozen['requester']['catalog']['source']['gguf_folder'] == str(folder)
+    assert frozen['requester']['model_input']['mode'] == 'publish-stored'
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    output = root / 'rendered'
+    output.mkdir()
+    actor = next(actor for actor in frozen['actors'] if actor['kind'] == 'requester')
+    argv, _ = cluster._native_launch(frozen, actor, output,
+                                     dict(boot_id='a' * 32, configuration_sha256='b' * 64))
+    assert argv[-1] == '--prepare-only'
+
+
+def test_stored_gguf_chat_uses_source_free_catalog(ops, deployment):
+    parser, _ = ops
+    root, config = _stored_deployment(deployment, prepare=False)
+    catalog = config['requester']['catalog']
+    catalog['splitter'] = {'kind': 'GGUF_FOLDER'}
+    catalog['model'] = {'adapter': {'name': 'gguf-llama-chat'}}
+    catalog.pop('publication', None)
+    path = write_config(root, config)
+    frozen = parser.load_deployment(path)
+    assert frozen['requester']['model_input']['mode'] == 'stored'
+    assert 'gguf_folder' not in frozen['requester']['catalog']['source']
+    catalog['source']['gguf_folder'] = 'unadmitted-folder'
+    with pytest.raises(parser.DeploymentConfigError, match='stored mode cannot use a local GGUF'):
+        parser.load_deployment(write_config(root, config))
+
+
 @pytest.mark.parametrize('with_tokenizer', [False, True])
 def test_direct_stored_preparation_needs_no_inference_credentials_or_turns(
         ops, deployment, with_tokenizer):
@@ -3545,6 +3592,42 @@ def test_provider_native_launch_uses_model_files_only_for_fixed_startup(
         assert (option in argv) is not selection_provisioned
 
 
+def test_gguf_chat_uses_role_free_native_launch_and_local_source(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    config['actors'] = [actor for actor in config['actors'] if actor['kind'] != 'repo']
+    config['network'].pop('repo_service')
+    config['requester'].pop('model_input')
+    cache = root / 'gguf-cache'
+    cache.mkdir()
+    config['requester']['catalog'] = {
+        'splitter': {'kind': 'GGUF_FOLDER'}, 'source': {'gguf_folder': cache.name}}
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({'/test/p1': 'key.pem'}))
+    runtime = root / 'chat-runtime.json'
+    runtime.write_text('{}')
+    parameters = config['actors'][-1]['parameters'] = {
+        'selection-provisioned': True, 'selection-offer-key-file': 'key.pem',
+        'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json',
+        'offer-backend': 'llama-server-cpu', 'gguf-chat-runtime-config': runtime.name,
+    }
+    frozen = parser.load_deployment(write_config(root, config))
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    state = {'boot_id': uuid.uuid4().hex, 'configuration_sha256': 'a' * 64}
+    argv, _ = cluster._native_launch(frozen, frozen['actors'][-1], root, state)
+    assert argv[argv.index('--gguf-chat-runtime-config') + 1] == str(runtime)
+    assert {'--plan', '--manifest', '--tokenizer-json'}.isdisjoint(argv)
+    requester = next(actor for actor in frozen['actors'] if actor['kind'] == 'requester')
+    cluster._native_launch(frozen, requester, root, state)
+    native = json.loads((root / 'requester.json').read_text())
+    assert native['catalog']['source']['gguf_folder'] == str(cache)
+    assert {'model_input', 'model_repository'}.isdisjoint(native)
+
+    parameters['offer-backend'] = 'onnxruntime-cpu'
+    with pytest.raises(parser.DeploymentConfigError, match='requires selection-provisioned'):
+        parser.load_deployment(write_config(root, config))
+
+
 @pytest.mark.parametrize('constraint', [None, 'fixed_placement', 'roles'])
 def test_dynamic_placement_config_requires_a_role_free_provider_pool(ops, deployment, constraint):
     parser, _ = ops
@@ -3564,6 +3647,24 @@ def test_dynamic_placement_config_requires_a_role_free_provider_pool(ops, deploy
         with pytest.raises(parser.DeploymentConfigError, match=constraint):
             parser.load_deployment(path)
     assert not (root / 'state_root').exists()
+
+
+def test_requester_provider_preferences_render_only_with_dynamic_placement(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    requester = config['requester']
+    request = requester.setdefault('request', {})
+    request['preferred_providers_by_role'] = {'Whole': '/test/p1'}
+    path = write_config(root, config)
+    loaded = parser.load_deployment(path)
+    assert loaded['requester']['request']['preferred_providers_by_role'] == {'Whole': '/test/p1'}
+    request['preferred_providers_by_role']['Whole'] = '/unknown/provider'
+    with pytest.raises(parser.DeploymentConfigError, match='requires dynamic placement with declared Providers'):
+        parser.load_deployment(write_config(root, config))
+    request['preferred_providers_by_role']['Whole'] = '/test/p1'
+    requester['fixed_placement'] = {'role_providers': {'Whole': '/test/p1'}}
+    with pytest.raises(parser.DeploymentConfigError, match='requires dynamic placement with declared Providers'):
+        parser.load_deployment(write_config(root, config))
 
 
 @pytest.mark.parametrize(('enabled', 'gpu', 'valid'), [
@@ -4938,6 +5039,30 @@ def test_slurm_provider_mounts_model_files_only_for_fixed_startup(node_container
     assert mounts[Path(actor['parameters']['grant-authority-public-key'])] == 'ro'
     assert mounts[Path(container.cluster.provider_cache_path(
         config['storage']['cache_root'], actor['identity']))] == 'rw'
+
+
+def test_slurm_gguf_chat_mounts_only_provider_runtime_and_cache(node_container):
+    config, container, frozen, _, _ = node_container
+    actor = next(a for a in config['actors'] if a['kind'] == 'provider')
+    shared = frozen.parent
+    runtime = shared / 'chat-runtime.json'
+    executable = shared / 'llama-server'
+    executable.write_text('test mount only')
+    cache = shared / 'chat-cache'
+    cache.mkdir()
+    runtime.write_text(json.dumps({
+        'schema': 'ndnsf-di-gguf-chat-runtime-v1',
+        'cache_root': str(cache), 'executable': str(executable),
+    }))
+    actor['parameters'].update({
+        'selection-provisioned': True, 'gguf-chat-runtime-config': str(runtime),
+    })
+    container.cluster.write_json(frozen, config)
+    mounts = container.role_mounts(config, frozen, actor)[3]
+    assert {path: mounts[path] for path in (runtime, executable, cache)} == {
+        runtime: 'ro', executable: 'ro', cache: 'ro',
+    }
+    assert set(map(Path, config['model'].values())).isdisjoint(mounts)
 
 
 @pytest.mark.parametrize('mode', ['source', 'publish-stored', 'stored'])
@@ -8536,6 +8661,53 @@ def test_legacy_conversation_turns_keep_their_meaning(ops, conversation_deployme
     assert 'independent_requests' not in frozen['requester']['request']
     assert 'conversation' in frozen['requester']
     assert len(frozen['requester']['turns']) == 2
+
+
+def test_multiple_turns_require_explicit_request_mode(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    requester = _independent_deployment(root, config)['requester']
+    del requester['request']['independent_requests']
+    path = write_config(root, config)
+    before = sorted(root.rglob('*'))
+    with pytest.raises(parser.DeploymentConfigError, match='multiple turns require conversation'):
+        parser.load_deployment(path)
+    assert sorted(root.rglob('*')) == before
+
+
+def test_workload_is_forwarded_with_independent_full_result_inputs(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    requester = _independent_deployment(root, config)['requester']
+    workload = {'mode': 'open-loop', 'concurrency': 2, 'interval_ms': 25}
+    requester['request'] = {'workload': workload}
+    frozen = parser.load_deployment(write_config(root, config))
+    assert frozen['requester']['request']['workload'] == workload
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    actor = next(actor for actor in frozen['actors'] if actor['kind'] == 'requester')
+    output = root / 'rendered'
+    output.mkdir()
+    cluster._native_launch(frozen, actor, output,
+        dict(boot_id='a' * 32, configuration_sha256='b' * 64))
+    native = json.loads((output / 'requester.json').read_text())
+    assert native['request']['workload'] == workload
+    assert len(native['turns']) == 2
+
+
+@pytest.mark.parametrize(('workload', 'extra', 'message'), [
+    ({'mode': 'open-loop', 'concurrency': 1}, {}, 'invalid concurrency or arrival interval'),
+    ({'mode': 'closed-loop', 'concurrency': 33}, {}, 'invalid concurrency or arrival interval'),
+    ({'mode': 'closed-loop', 'concurrency': 2}, {'output_mode': 'TOKEN_STREAMING'},
+     'requires independent inline full-result turns'),
+    ({'mode': 'closed-loop', 'concurrency': 2}, {'independent_requests': True},
+     'requires independent inline full-result turns'),
+])
+def test_workload_rejects_incompatible_bounds_before_launch(ops, deployment, workload, extra, message):
+    parser, _ = ops
+    root, config = deployment
+    config['requester']['request'] = dict(extra, workload=workload)
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(write_config(root, config))
 
 
 def test_same_node_providers_require_distinct_gpu_devices(ops, deployment):

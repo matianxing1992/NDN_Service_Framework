@@ -441,30 +441,7 @@ struct NativePlacementProposal
                 const NativeSplitCandidate& candidate) const;
 };
 
-class NativeModelSplitStrategy
-{
-public:
-  virtual ~NativeModelSplitStrategy() = default;
-  virtual NativeStrategyIdentity identity() const = 0;
-  virtual std::vector<NativeSplitCandidate> enumerate(
-    const NativeModelDescriptor& model,
-    const NativeGraphSnapshot& graph,
-    const NativeCandidateBudget& budget) const = 0;
-};
-
-class NativePlacementStrategy
-{
-public:
-  virtual ~NativePlacementStrategy() = default;
-  virtual NativeStrategyIdentity identity() const = 0;
-  virtual NativeRolePlacementProposalV3 proposeRoles(
-    const NativeOfferBindingContext& context, const std::string& ackClosedDigest,
-    const std::vector<NativeSelectionRoleV3>& roles,
-    const std::vector<NativeAdmittedOfferV3>& offers, std::uint64_t nowMs) const = 0;
-};
-
-/** Extension vtable that may be used by the ordinary Runtime.  The legacy
- * strategy vtables remain unchanged for ABI-compatible advanced callers. */
+/** Bounded split strategy used by the native Runtime. */
 class CooperativeModelSplitStrategy
 {
 public:
@@ -504,8 +481,7 @@ private:
   bool m_frozen = false;
 };
 
-class NativePreSplitFirstPlacement final : public NativePlacementStrategy,
-                                            public CooperativePlacementStrategy
+class NativePreSplitFirstPlacement final : public CooperativePlacementStrategy
 {
 public:
   explicit NativePreSplitFirstPlacement(NativeStrategyIdentity identity = {
@@ -520,7 +496,7 @@ public:
   NativeRolePlacementProposalV3 proposeRoles(
     const NativeOfferBindingContext& context, const std::string& ackClosedDigest,
     const std::vector<NativeSelectionRoleV3>& roles,
-    const std::vector<NativeAdmittedOfferV3>& offers, std::uint64_t nowMs) const override;
+    const std::vector<NativeAdmittedOfferV3>& offers, std::uint64_t nowMs) const;
 
   NativeRolePlacementProposalV3 proposeRoles(
     const NativeOfferBindingContext& context, const std::string& ackClosedDigest,

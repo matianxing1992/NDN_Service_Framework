@@ -242,10 +242,12 @@ class NativePreparationBoundaryTest(unittest.TestCase):
                                           recipe['canonicalGraph'], recipe['canonicalWeights'],
                                           options)
 
-    def fixture_prefix(self, root):
+    def fixture_prefix(self, root, *, prepare_source_cache=False):
         prefix = root / 'prefix'
         ledger = dict(schema=1, files={})
         names = ['bin/' + name for name in prepare.NATIVE_PROGRAMS]
+        if prepare_source_cache:
+            names.append('bin/di-prepare-model-cache')
         names += ['libexec/ndnsf-di/DI_NativeOnnxAssemblyWorker',
                   'lib/libndn-service-framework.so', 'lib/libndnsf-distributed-inference.so']
         names += ['share/ndnsf/Experiments/' + name for name in prepare.PREPARATION_RESOURCES]
@@ -267,6 +269,14 @@ class NativePreparationBoundaryTest(unittest.TestCase):
             (prefix / 'bin/ndnsf-di-tokenize-input').write_bytes(b'changed executable')
             with self.assertRaisesRegex(ValueError, 'INSTALLED_FILE_MISMATCH'):
                 prepare.installed_inputs(prefix)
+
+    def test_source_cache_preparer_requires_matching_installed_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix, receipt, _ = self.fixture_prefix(Path(tmp), prepare_source_cache=True)
+            self.assertEqual(prepare.installed_inputs(prefix, prepare_source_cache=True), receipt)
+            (prefix / 'bin/di-prepare-model-cache').write_bytes(b'changed executable')
+            with self.assertRaisesRegex(ValueError, 'INSTALLED_FILE_MISMATCH.*di-prepare-model-cache'):
+                prepare.installed_inputs(prefix, prepare_source_cache=True)
 
     def test_external_symlink_cannot_borrow_another_installation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -653,7 +663,7 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
             self.assertGreater(len(projection["provider_nodes"]), len(roles))
             self.assertEqual(projection["stage_providers"], [])
             prefix, _, _ = NativePreparationBoundaryTest.fixture_prefix(
-                NativePreparationBoundaryTest(), root / "delivery")
+                NativePreparationBoundaryTest(), root / "delivery", prepare_source_cache=True)
             work = root / "work"
             cache = root / "model-cache"
             cache.mkdir()
@@ -883,6 +893,35 @@ class SingleNodeSlurmProjectionTest(LocalProfilePlanEntryTest):
         target, _ = self.build(root)
         *_, projection = prepare.load_local_profile(target)
         return projection
+
+    def test_mps_projects_dynamic_providers_to_one_allocated_gpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            rows = [dict(id=f"provider-{i}", gpu_devices=["allocated:0"],
+                         active_threads_percent=50, device_memory_mib=6144) for i in range(2)]
+            path, placement = self.placement(
+                root, slurm={"gpu": {"type": "rtx_5000", "count": 1}},
+                nodes=[dict(id="tiger", host="itiger08", cpus=8,
+                            gpu_devices=["allocated:0"])], providers=rows, extra={"mps": True})
+            admitted = prepare.load_slurm_placement(path)
+            projection = self.projection(root)
+            projection["placement_mode"] = "dynamic"
+            projected = prepare.apply_slurm_single_node_projection(projection, admitted)
+            self.assertTrue(projected["allow_sharing"])
+            self.assertEqual(projected["provider_devices"],
+                             {row["id"]: ["allocated:0"] for row in rows})
+            config = dict(nodes=[dict(node) for node in placement["nodes"]],
+                          network={}, actors=[dict(id=row["id"], kind="provider",
+                                                   resources={}, parameters={}) for row in rows])
+            prepare.apply_slurm_single_node_placement(config, admitted)
+            for actor in config["actors"]:
+                self.assertEqual(actor["resources"]["mps_active_thread_percentage"], 50)
+                self.assertEqual(actor["parameters"]["limit-device-memory-mib"], 6144)
+                self.assertTrue(actor["resources"]["allow_sharing"])
+            placement["providers"][0]["active_threads_percent"] = 51
+            path.write_text(json.dumps(placement))
+            with self.assertRaisesRegex(ValueError, "MPS_DEVICE_BUDGET"):
+                prepare.load_slurm_placement(path)
 
     def test_single_node_plan_binds_two_providers_to_distinct_allocation_gpus(self):
         with tempfile.TemporaryDirectory() as tmp:

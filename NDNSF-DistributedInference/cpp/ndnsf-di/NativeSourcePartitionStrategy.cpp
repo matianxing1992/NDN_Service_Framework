@@ -22,6 +22,29 @@ contains(const std::vector<std::string>& values, const std::string& value)
 
 } // namespace
 
+std::map<std::string, std::size_t>
+mapNativeSourceRegions(const std::vector<std::string>& topologicalOrder,
+                       const std::vector<std::string>& boundaries,
+                       const std::function<void()>& checkActive)
+{
+  std::map<std::string, std::size_t> regions;
+  auto boundary = boundaries.begin();
+  std::size_t region = 0;
+  for (const auto& node : topologicalOrder) {
+    checkActive();
+    if (boundary != boundaries.end() && node == *boundary) {
+      if (regions.empty())
+        throw std::invalid_argument("source partition boundary leaves an empty first region");
+      ++boundary;
+      ++region;
+    }
+    regions.emplace(node, region);
+  }
+  if (boundary != boundaries.end())
+    throw std::invalid_argument("source partition boundaries must be distinct and in graph order");
+  return regions;
+}
+
 NativeSourcePartitionStrategy::NativeSourcePartitionStrategy(
   NativeSourcePartitionProfile profile)
   : m_profile(std::move(profile))
@@ -36,7 +59,15 @@ NativeSourcePartitionStrategy::NativeSourcePartitionStrategy(
     throw std::invalid_argument("source partition ingress or egress is undeclared");
   if (m_profile.mode == NativeSourcePartitionMode::FULL && m_profile.roles.size() != 1)
     throw std::invalid_argument("full source partition requires one role");
-  if (m_profile.mode == NativeSourcePartitionMode::COMPONENT &&
+  if (!m_profile.pipelineBoundaries.empty()) {
+    if (m_profile.mode != NativeSourcePartitionMode::COMPONENT ||
+        m_profile.pipelineBoundaries.size() + 1 != roles.size() ||
+        !m_profile.boundaryNode.empty() || !m_profile.additionalComponentCuts.empty() ||
+        m_profile.inputIngressRole != m_profile.roles.front() ||
+        m_profile.resultEgressRole != m_profile.roles.back())
+      throw std::invalid_argument("source pipeline requires ordered roles and one cut per handoff");
+  }
+  else if (m_profile.mode == NativeSourcePartitionMode::COMPONENT &&
       (m_profile.roles.size() != 2 || m_profile.boundaryNode.empty()))
     throw std::invalid_argument("component source partition requires two roles and a boundary");
   if (!m_profile.additionalComponentCuts.empty()) {
@@ -432,19 +463,14 @@ NativeSourcePartitionStrategy::enumerateCandidate(
     }
   }
   else {
-    const auto boundary = std::find(graph.topologicalOrder.begin(),
-                                    graph.topologicalOrder.end(),
-                                    boundaryNode);
-    if (boundary == graph.topologicalOrder.end())
-      throw std::invalid_argument("source partition boundary is not in the graph");
-    const auto boundaryIndex = static_cast<std::size_t>(
-      std::distance(graph.topologicalOrder.begin(), boundary));
-    if (boundaryIndex == 0 || boundaryIndex >= graph.topologicalOrder.size())
-      throw std::invalid_argument("source partition boundary leaves an empty region");
-    for (std::size_t i = 0; i < graph.topologicalOrder.size(); ++i) {
+    const auto boundaries = m_profile.pipelineBoundaries.empty()
+      ? std::vector<std::string>{boundaryNode} : m_profile.pipelineBoundaries;
+    const auto regions = mapNativeSourceRegions(graph.topologicalOrder, boundaries, [&] {
       if (control) control->requireActive();
-      ownerByNode.emplace(graph.topologicalOrder[i],
-                          i < boundaryIndex ? m_profile.roles[0] : m_profile.roles[1]);
+    });
+    for (const auto& [node, region] : regions) {
+      if (control) control->requireActive();
+      ownerByNode.emplace(node, m_profile.roles.at(region));
     }
   }
   if (ownerByNode.size() != graph.nodes.size())
@@ -803,72 +829,64 @@ NativeSourcePartitionStrategy::enumerateCandidate(
          nativePlanningDigest("source-full|" + graph.graphDigest), {m_profile.roles.front()}});
     }
     else {
-      // Every tensor crossing the component cut becomes an explicit V2 port and
-      // dependency, not just the first one: a region that keeps a residual path
-      // otherwise loses that edge and the entry binder rejects the boundary.
-      std::vector<const NativeGraphEdge*> cut;
-      std::set<std::string> selectedCuts;
-      for (const auto& edge : graph.edges) {
-        const auto producer = ownerByNode.find(edge.producer);
-        if (producer == ownerByNode.end() || producer->second != m_profile.roles[0]) continue;
-        const bool crossesToSuffix = std::any_of(edge.consumers.begin(), edge.consumers.end(),
-          [&] (const auto& consumerNode) {
-            const auto consumer = ownerByNode.find(consumerNode);
-            return consumer != ownerByNode.end() && consumer->second == m_profile.roles[1];
-          });
-        if (crossesToSuffix && selectedCuts.insert(edge.id).second) cut.push_back(&edge);
+      auto& plan = candidate.executionPlan;
+      std::map<std::string, std::size_t> stepByRole;
+      for (const auto& role : m_profile.roles) {
+        stepByRole.emplace(role, plan.steps.size());
+        NativeExecutionStepSpec step;
+        step.stepId = role + "/RUN";
+        step.unitId = role;
+        step.operation = "CALL_SUBGRAPH";
+        step.artifactEntry = role + "/artifact";
+        plan.steps.push_back(std::move(step));
+        std::string stageIdentity = "source-stage|" + role + "|";
+        if (role == m_profile.roles.front()) stageIdentity = "source-prefix|";
+        else if (role == m_profile.roles.back()) stageIdentity = "source-suffix|";
+        plan.stageLayout.push_back({role + "/stage",
+          nativePlanningDigest(stageIdentity + graph.graphDigest), {role}});
       }
-      if (cut.empty())
-        throw std::invalid_argument("component cut has no crossing tensor");
-      const std::string prefixStep = m_profile.roles[0] + "/RUN";
-      const std::string suffixStep = m_profile.roles[1] + "/RUN";
-      NativeExecutionStepSpec prefix;
-      prefix.stepId = prefixStep;
-      prefix.unitId = m_profile.roles[0];
-      prefix.operation = "CALL_SUBGRAPH";
-      prefix.artifactEntry = m_profile.roles[0] + "/artifact";
-      prefix.inputSlots.push_back(graph.modelInputs.empty()
+      plan.steps.front().inputSlots.push_back(graph.modelInputs.empty()
         ? contractSlot(sourceInput, {"", m_profile.activationDtype, {}, {}}, "EPOCH_INPUT", "", "")
         : contractSlot(sourceInput, graph.modelInputs.front(), "EPOCH_INPUT", "", ""));
-      NativeExecutionStepSpec suffix;
-      suffix.stepId = suffixStep;
-      suffix.unitId = m_profile.roles[1];
-      suffix.operation = "CALL_SUBGRAPH";
-      suffix.artifactEntry = m_profile.roles[1] + "/artifact";
-      for (const auto* edge : cut) {
-        prefix.outputSlots.push_back(contractSlot(edge->id, edge->tensor,
-                                                  "LOCAL_STEP", "", ""));
-        suffix.inputSlots.push_back(contractSlot(edge->id, edge->tensor,
-                                                 "REMOTE_STEP", prefixStep, edge->id));
+      for (const auto& edge : graph.edges) {
+        if (control) control->requireActive();
+        const auto& producerRole = ownerByNode.at(edge.producer);
+        std::set<std::string> consumers;
+        for (const auto& node : edge.consumers) {
+          const auto& consumerRole = ownerByNode.at(node);
+          if (consumerRole != producerRole) consumers.insert(consumerRole);
+        }
+        if (consumers.empty()) continue;
+        auto& producer = plan.steps.at(stepByRole.at(producerRole));
+        producer.outputSlots.push_back(contractSlot(edge.id, edge.tensor, "LOCAL_STEP", "", ""));
+        std::size_t fanoutIndex = 0;
+        for (const auto& role : consumers) {
+          auto& consumer = plan.steps.at(stepByRole.at(role));
+          consumer.inputSlots.push_back(contractSlot(edge.id, edge.tensor,
+                                                    "REMOTE_STEP", producer.stepId, edge.id));
+          NativeDependencySpec dependency;
+          dependency.dependencyId = consumers.size() == 1 ? "component-" + edge.id
+            : "fanout-component-" + edge.id + "-" + std::to_string(fanoutIndex++);
+          dependency.producers = {producerRole};
+          dependency.consumers = {role};
+          dependency.keyScope = "native-source-activation";
+          dependency.topicPrefix = "/NDNSF/DI/ONNX_SOURCE";
+          dependency.objectNameTemplate =
+            "{producerProvider}/NDNSF/DI/ONNX_SOURCE/{sessionId}/{producerRole}/{consumerRole}/{sequence}";
+          dependency.tensors = {edge.id};
+          dependency.operationKind = "ACTIVATION";
+          dependency.producerStepId = producer.stepId;
+          dependency.producerSlotId = edge.id;
+          dependency.consumerStepId = consumer.stepId;
+          dependency.consumerSlotId = edge.id;
+          plan.dependencies.push_back(std::move(dependency));
+        }
       }
-      suffix.outputSlots.push_back(graph.modelOutputs.empty()
+      if (plan.dependencies.empty())
+        throw std::invalid_argument("component cut has no crossing tensor");
+      plan.steps.back().outputSlots.push_back(graph.modelOutputs.empty()
         ? contractSlot(sourceOutput, {"", m_profile.activationDtype, {}, {}}, "LOCAL_STEP", "", "")
         : contractSlot(sourceOutput, graph.modelOutputs.front(), "LOCAL_STEP", "", ""));
-      candidate.executionPlan.steps.push_back(std::move(prefix));
-      candidate.executionPlan.steps.push_back(std::move(suffix));
-      candidate.executionPlan.stageLayout = {
-        {m_profile.roles[0] + "/stage",
-         nativePlanningDigest("source-prefix|" + graph.graphDigest), {m_profile.roles[0]}},
-        {m_profile.roles[1] + "/stage",
-         nativePlanningDigest("source-suffix|" + graph.graphDigest), {m_profile.roles[1]}},
-      };
-      for (const auto* edge : cut) {
-        NativeDependencySpec dependency;
-        dependency.dependencyId = "component-" + edge->id;
-        dependency.producers = {m_profile.roles[0]};
-        dependency.consumers = {m_profile.roles[1]};
-        dependency.keyScope = "native-source-activation";
-        dependency.topicPrefix = "/NDNSF/DI/ONNX_SOURCE";
-        dependency.objectNameTemplate =
-          "{producerProvider}/NDNSF/DI/ONNX_SOURCE/{sessionId}/{producerRole}/{consumerRole}/{sequence}";
-        dependency.tensors = {edge->id};
-        dependency.operationKind = "ACTIVATION";
-        dependency.producerStepId = prefixStep;
-        dependency.producerSlotId = edge->id;
-        dependency.consumerStepId = suffixStep;
-        dependency.consumerSlotId = edge->id;
-        candidate.executionPlan.dependencies.push_back(std::move(dependency));
-      }
     }
   }
 

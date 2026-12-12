@@ -89,8 +89,7 @@ NativeChirpBandwidthEstimateV4 estimateNativeChirpBandwidthV4(
  * network-only excludes preparation and queue wait from the numeric objective,
  * while retaining their observations. Neither mode estimates inference time.
  */
-class NativeObservationAwarePlacementV4 final : public NativePlacementStrategy,
-                                                 public CooperativePlacementStrategy
+class NativeObservationAwarePlacementV4 final : public CooperativePlacementStrategy
 {
 public:
   explicit NativeObservationAwarePlacementV4(
@@ -101,7 +100,7 @@ public:
   NativeRolePlacementProposalV3 proposeRoles(
     const NativeOfferBindingContext&, const std::string&,
     const std::vector<NativeSelectionRoleV3>&,
-    const std::vector<NativeAdmittedOfferV3>&, std::uint64_t) const override;
+    const std::vector<NativeAdmittedOfferV3>&, std::uint64_t) const;
   NativeRolePlacementProposalV3 proposeRoles(
     const NativeOfferBindingContext&, const std::string&,
     const std::vector<NativeSelectionRoleV3>&,

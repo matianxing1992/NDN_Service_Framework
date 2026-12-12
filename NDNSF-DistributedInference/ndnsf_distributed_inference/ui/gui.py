@@ -31,7 +31,6 @@ try:
 except ImportError as exc:  # pragma: no cover - depends on system Tk package
     raise RuntimeError("NDNSF-DI GUI requires Python tkinter") from exc
 
-from ..adapters.onnx.graph import analyze_onnx_graph, estimate_split_candidates
 from ..policy import explain_policy, load_config, load_or_generate_deployment
 
 
@@ -165,7 +164,6 @@ class ProviderTabConfig:
     fragment_inventory_json: str = "{}"
     artifact_cache_dir: str = "/tmp/ndnsf-di-artifacts"
     memory_compute_profile_json: str = "{}"
-    deployment_id: str = ""
     provider_probing: bool = False
     provider_probe_interval_s: int = 10
 
@@ -192,12 +190,13 @@ class UserRequestConfig:
     artifact_data_names_json: str = "{}"
     scope_key_data_names_json: str = "{}"
     role_scopes_json: str = "{}"
-    deployment_id: str = ""
 
     @classmethod
     def from_mapping(cls, data: dict[str, Any] | None) -> "UserRequestConfig":
         if not isinstance(data, dict):
             return cls()
+        if data.get("deployment_id"):
+            raise ValueError("Use a native deployment configuration for a placed inference request")
         allowed = set(cls.__dataclass_fields__)
         return cls(**{key: value for key, value in data.items() if key in allowed})
 
@@ -1404,6 +1403,8 @@ class ModelSplitTab(ttk.Frame):
             messagebox.showwarning("Missing model", "Select an ONNX model first.")
             return
         try:
+            from ..adapters.onnx.graph import analyze_onnx_graph, estimate_split_candidates
+
             summary = analyze_onnx_graph(path)
             candidates = estimate_split_candidates(summary, max_candidates=10)
         except Exception as exc:
@@ -1529,9 +1530,10 @@ class CertificateTab(ttk.Frame):
 class RegressionRunnerTab(ttk.Frame):
     REGRESSION_CASES = {
         "yolo-2x2": ("YOLO_2X2_NATIVE_REQUESTER_MININDN_OK", "evidence="),
+        "qwen06b-native": ("SPEC220_CPP_MODEL_REFERENCE_PASS", ""),
         "yolo-layout-local": ("YOLO_LAYOUT_SMOKE_OK", ""),
         "onnx-executor": ("ONNX_EXECUTOR_FANIN_FANOUT_OK", ""),
-        "app-api": ("APP_API_SERVICE_PLAN_OK", ""),
+        "app-api": ("APP_API_NATIVE_TOY_OK", ""),
         "all": ("NDNSF_DI_REGRESSION_SUITE_OK", ""),
     }
 
@@ -1539,7 +1541,7 @@ class RegressionRunnerTab(ttk.Frame):
         super().__init__(parent)
         self.app = app
         self.regression_case_var = tk.StringVar(value="yolo-2x2")
-        self.yolo_args_var = tk.StringVar()
+        self.regression_args_var = tk.StringVar()
         self.processes: dict[str, subprocess.Popen[str]] = {}
         self.process_states: dict[str, RoleProcessState] = {}
         self.status_callbacks: dict[str, Callable[[str], None]] = {}
@@ -1556,9 +1558,9 @@ class RegressionRunnerTab(ttk.Frame):
             values=list(self.REGRESSION_CASES.keys()),
             state="readonly",
         ).grid(row=0, column=1, sticky="ew", padx=6, pady=4)
-        ttk.Label(self, text="YOLO candidate arguments").grid(
+        ttk.Label(self, text="Deployment or YOLO candidate arguments").grid(
             row=1, column=0, sticky="w", padx=6, pady=4)
-        ttk.Entry(self, textvariable=self.yolo_args_var).grid(
+        ttk.Entry(self, textvariable=self.regression_args_var).grid(
             row=1, column=1, sticky="ew", padx=6, pady=4)
         buttons = ttk.Frame(self)
         buttons.grid(row=2, column=0, columnspan=3, sticky="ew", padx=6, pady=4)
@@ -1577,6 +1579,21 @@ class RegressionRunnerTab(ttk.Frame):
         if case == "yolo-2x2":
             self.run_yolo_2x2_smoke()
             return
+        if case in {"qwen06b-native", "onnx-executor", "all"}:
+            try:
+                arguments = split_extra_args(self.regression_args_var.get())
+            except ValueError as error:
+                self._append(f"Invalid deployment arguments ({error}).\n")
+                return
+            if not arguments:
+                self._append("Enter the required arguments for the selected native regression.\n")
+                return
+            self._start(
+                [sys.executable, "Experiments/NDNSF_DI_Run_Minindn_Regressions.py",
+                 "--case", case, *arguments],
+                f"regression-{case}", success_markers=self.REGRESSION_CASES[case],
+            )
+            return
         self._append(
             f"Running DI regression case '{case}'. The selected case starts "
             "MiniNDN, runs distributed inference, and checks its success marker.\n"
@@ -1590,7 +1607,7 @@ class RegressionRunnerTab(ttk.Frame):
 
     def run_yolo_2x2_smoke(self) -> None:
         try:
-            candidate_args = split_extra_args(self.yolo_args_var.get())
+            candidate_args = split_extra_args(self.regression_args_var.get())
         except ValueError as error:
             self._append(f"Invalid YOLO candidate arguments ({error}).\n")
             return
@@ -2244,7 +2261,6 @@ class ProviderDirectTab(DirectRoleTab):
         self._field(advanced, 1, "Service manifest", "service_manifest", "", browse="open")
         self._field(advanced, 2, "Native plan", "native_plan", "", browse="open")
         self._field(advanced, 3, "Artifact cache dir", "artifact_cache_dir", "/tmp/ndnsf-di-artifacts")
-        self._field(advanced, 4, "Deployment ID", "deployment_id", "")
         self._field(advanced, 5, "NDNSD lifetime seconds", "ndnsd_lifetime_seconds", "30")
         self._check(advanced, 6, "Provider probing", "provider_probing", False)
         self._field(advanced, 7, "Probe interval seconds", "provider_probe_interval_s", "10")
@@ -2285,7 +2301,6 @@ class ProviderDirectTab(DirectRoleTab):
             fragment_inventory_json=self.advanced_json["fragment_inventory_json"].get(),
             artifact_cache_dir=self.value("artifact_cache_dir"),
             memory_compute_profile_json=self.advanced_json["memory_compute_profile_json"].get(),
-            deployment_id=self.value("deployment_id"),
             provider_probing=self.bool_value("provider_probing"),
             provider_probe_interval_s=self.int_value("provider_probe_interval_s", minimum=1),
         )
@@ -2367,7 +2382,6 @@ class UserDirectTab(DirectRoleTab):
             ("Total timeout ms", "request_timeout_ms", "10000"),
             ("Payload encoding", "payload_encoding", "text"),
             ("Request mode", "request_mode", "normal"),
-            ("Deployment ID", "deployment_id", ""),
         ]
         for row, (label, key, value) in enumerate(request_rows):
             self._field(request, row, label, key, value)
@@ -2418,7 +2432,6 @@ class UserDirectTab(DirectRoleTab):
             artifact_data_names_json=self.advanced_json["artifact_data_names_json"].get(),
             scope_key_data_names_json=self.advanced_json["scope_key_data_names_json"].get(),
             role_scopes_json=self.advanced_json["role_scopes_json"].get(),
-            deployment_id=self.value("deployment_id"),
         )
 
     def config(self) -> UserTabConfig:
@@ -2535,15 +2548,12 @@ class UserDirectTab(DirectRoleTab):
                             "Collaboration request failed: user runtime is not running or lacks request_collaboration.\n"))
             return
         try:
-            from .deployment import request_collaboration_with_deployment
-            response = request_collaboration_with_deployment(
-                runtime,
+            response = runtime.request_collaboration(
                 req.service_name,
                 payload_from_request(req),
                 **collaboration_args,
                 ack_timeout_ms=req.ack_timeout_ms,
                 timeout_ms=req.timeout_ms,
-                deployment_id=req.deployment_id,
             )
             elapsed_ms = (time.time() - started) * 1000.0
             payload = getattr(response, "payload", b"")

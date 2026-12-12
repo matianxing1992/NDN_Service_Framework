@@ -9,8 +9,8 @@ from pathlib import Path
 import tempfile
 
 from ndnsf import ServiceUser
-from ndnsf_distributed_inference.app_sdk import APPDeployment
 from ndnsf_distributed_inference.naming import canonical_name_uri, make_producer_data_prefix
+from ndnsf_distributed_inference.policy import load_or_generate_deployment
 from py_repoclient import (
     ArtifactCapabilityRequirements,
     ArtifactReference,
@@ -44,10 +44,7 @@ def main() -> int:
     source = args.model.resolve(strict=True)
     if not source.is_file():
         raise ValueError(f"model must be a regular file: {source}")
-    deployment = APPDeployment.from_config(
-        args.config,
-        generated_policy_dir=args.generated_policy_dir,
-    ).deployment
+    deployment = load_or_generate_deployment(args.config, args.generated_policy_dir)
     user = ServiceUser(
         group=deployment.group,
         controller=deployment.controller,
@@ -56,6 +53,15 @@ def main() -> int:
         permission_wait_ms=6000,
         adaptive_admission=False,
     )
+    user.start()
+    try:
+        publish_and_verify(user, deployment.user, source, args)
+    finally:
+        user.stop()
+    return 0
+
+
+def publish_and_verify(user, identity, source, args):
     repo = RepoClient(
         user=user,
         repo_service_name=REPO_SERVICE,
@@ -66,7 +72,7 @@ def main() -> int:
     if args.max_bytes > 0:
         payload = payload[:args.max_bytes]
     digest = hashlib.sha256(payload).hexdigest()
-    prefix = canonical_name_uri(make_producer_data_prefix(deployment.user, "MODEL"))
+    prefix = canonical_name_uri(make_producer_data_prefix(identity, "MODEL"))
     logical_name = f"{prefix}/YOLO/2x2/{digest}"
     reference = ArtifactReference(
         logical_name=logical_name,
@@ -74,7 +80,7 @@ def main() -> int:
         size_bytes=len(payload),
         root_manifest_name="",
         format_version="raw-file-v1",
-        publisher_identity=deployment.user,
+        publisher_identity=identity,
         policy_epoch="repo-policy-v1",
     )
     requirements = ArtifactCapabilityRequirements()
@@ -105,7 +111,14 @@ def main() -> int:
         result = repo.publish_file(
             source_path, reference, selected, timeout_ms=args.timeout_ms)
         if result.handle is None or result.achieved_replicas != args.replication_factor:
-            raise RuntimeError("native Repo publication failed")
+            replicas = ", ".join(
+                f"{replica.repo_node} {replica.state} {replica.error_code}"
+                for replica in result.replicas
+            )
+            raise RuntimeError(
+                f"native Repo publication committed {result.achieved_replicas}/"
+                f"{args.replication_factor} replicas ({replicas})"
+            )
         destination = Path(temp) / "fetched.bin"
         repo.fetch_file(result.handle, destination, timeout_ms=args.timeout_ms)
         if destination.read_bytes() != payload:
@@ -116,7 +129,6 @@ def main() -> int:
     print("digest:", "sha256:" + digest)
     print("size_bytes:", len(payload))
     print("replicas:", len(selected.targets))
-    return 0
 
 
 if __name__ == "__main__":

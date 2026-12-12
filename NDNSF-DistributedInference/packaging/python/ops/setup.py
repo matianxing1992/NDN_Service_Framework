@@ -43,6 +43,5 @@ setup(
     py_modules=["ndnsf_di_launcher"],
     cmdclass={"build_py": build_py},
     install_requires=["python-ndn>=0.3"],
-    extras_require={"app": ["ndnsf-di-app==0.111.0"]},
     entry_points={"console_scripts": ["ndnsf-di=ndnsf_di_launcher:main"]},
 )

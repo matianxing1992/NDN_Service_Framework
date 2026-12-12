@@ -3,26 +3,31 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/llama/llama-server-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/cuda-device-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/wan/wan-loop-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
-#include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
-#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
-#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProtectedArtifactStore.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-whole-region-entry.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
 #include <set>
-#include "NDNSF-DistributedInference/cpp/adapters/wan/wan-loop-runner.hpp"
-
-#include <stdexcept>
 #include <sstream>
+#include <stdexcept>
 #include <unistd.h>
 
 namespace ndnsf::di {
@@ -39,6 +44,8 @@ registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& facto
       return wan::decorateWanDenoiseLoop(spec, std::move(runner), loop);
     });
   factory.registerBackend("native-yolo-postprocess", makeNativeYoloMergeRunner);
+  factory.registerBackend("llama-server", makeLlamaServerRunner);
+  factory.registerBackend(GGUF_CHAT_CPU_BACKEND, makeLlamaServerRunner);
   qwen::registerQwenTensorBackend(factory);
   deepseek::registerGgufProcessBackend(factory);
   deepseek::registerGgufServeBackend(factory);
@@ -130,13 +137,226 @@ nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>
   return deployments;
 }
 
+NativeGgufChatDeployment
+loadNativeGgufChatDeployment(const std::filesystem::path& path)
+{
+  constexpr auto MAX_CONFIG_BYTES = 4096;
+  if (!std::filesystem::is_regular_file(path) || std::filesystem::file_size(path) > MAX_CONFIG_BYTES)
+    throw std::invalid_argument("DI_GGUF_CHAT_RUNTIME_CONFIG_INVALID");
+  std::ifstream input(path);
+  const std::string bytes((std::istreambuf_iterator<char>(input)), {});
+  if (bytes.size() > MAX_CONFIG_BYTES)
+    throw std::invalid_argument("DI_GGUF_CHAT_RUNTIME_CONFIG_INVALID");
+  const auto config = nativeParseJson(bytes, 8);
+  if (!config.is_object() || config.size() != (config.contains("semantic_cache") ? 6 : 5) ||
+      config.at("schema") != "ndnsf-di-gguf-chat-runtime-v1" ||
+      !config.at("context_tokens").is_number_unsigned())
+    throw std::invalid_argument("DI_GGUF_CHAT_RUNTIME_CONFIG_INVALID");
+  const auto context = config.at("context_tokens").get<std::uint64_t>();
+  NativeGgufChatDeployment deployment{config.at("cache_root").get<std::string>(),
+    config.at("executable").get<std::string>(), config.at("executable_digest").get<std::string>(),
+    static_cast<std::uint32_t>(context), {}};
+  if (!deployment.cacheRoot.is_absolute() || !deployment.executable.is_absolute() ||
+      deployment.executableDigest.size() != 71 ||
+      deployment.executableDigest.compare(0, 7, "sha256:") != 0 ||
+      !std::all_of(deployment.executableDigest.begin() + 7, deployment.executableDigest.end(),
+        [] (char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); }) ||
+      context == 0 || context > std::numeric_limits<std::int32_t>::max())
+    throw std::invalid_argument("DI_GGUF_CHAT_RUNTIME_CONFIG_INVALID");
+  if (config.contains("semantic_cache")) {
+    const auto& cache = config.at("semantic_cache");
+    if (!cache.is_object() || cache.size() != 2 || !cache.at("capacity_bytes").is_number_unsigned())
+      throw std::invalid_argument("DI_GGUF_CHAT_CACHE_CONFIG_INVALID");
+    const auto capacity = cache.at("capacity_bytes").get<std::uint64_t>();
+    if (capacity > std::numeric_limits<std::size_t>::max())
+      throw std::invalid_argument("DI_GGUF_CHAT_CACHE_CONFIG_INVALID");
+    deployment.responseCache = makeLlamaChatResponseCache(static_cast<std::size_t>(capacity),
+      cache.at("equivalent_prompts").get<std::vector<std::vector<std::string>>>());
+  }
+  return deployment;
+}
+
+namespace {
+
+struct StoredGgufWorkspace
+{
+  std::filesystem::path directory;
+
+  ~StoredGgufWorkspace()
+  {
+    if (!directory.empty())
+      eraseNativePlaintextDirectory(directory);
+  }
+};
+
+std::shared_ptr<StoredGgufWorkspace>
+materializeStoredGgufChat(const NativeSelectionProjectionV3& projection,
+                          const std::filesystem::path& cacheRoot,
+                          const NativeStoredObjectReader& read,
+                          const std::function<void()>& requireActive)
+{
+  namespace fs = std::filesystem;
+  const auto& role = projection.assemblyContract();
+  const auto& lease = *projection.storedModelObjectKeyLease;
+  const ndn::Name indexName(projection.canonicalArtifactName);
+  if (!read || !requireActive || !projection.hasGrantBinding || !lease.contains(indexName) ||
+      lease.object(indexName).plaintextBytes > MAX_STORED_GGUF_INDEX_BYTES)
+    throw std::invalid_argument("DI_GGUF_STORED_INDEX_NOT_ADMITTED");
+  requireActive();
+  const auto index = read(indexName);
+  requireActive();
+  const auto& indexObject = lease.object(indexName);
+  if (!index || index->size() != indexObject.plaintextBytes ||
+      nativePlanningDigest(index->data(), index->size()) != indexObject.plaintextDigest)
+    throw std::runtime_error("DI_GGUF_STORED_INDEX_UNAVAILABLE");
+  const auto description = parseNativeStoredGgufIndex(
+    std::string(index->begin(), index->end()), indexName,
+    [&] (const ndn::Name& name) -> std::optional<std::uint64_t> {
+      if (!lease.contains(name))
+        return std::nullopt;
+      return lease.object(name).plaintextBytes;
+    }, {role.ggufMaterialIndexDigest, role.maxSourceBytes, requireActive});
+
+  requireActive();
+  const auto base = cacheRoot.lexically_normal();
+  fs::create_directories(base);
+  if (fs::canonical(base) != base)
+    throw std::invalid_argument("DI_GGUF_FOLDER_DIRECTORY");
+  auto owner = std::make_shared<StoredGgufWorkspace>();
+  auto pattern = (base / ".request-gguf-XXXXXX").string();
+  if (::mkdtemp(pattern.data()) == nullptr)
+    throw std::runtime_error("DI_GGUF_STORED_WORKSPACE");
+  owner->directory = pattern;
+  const auto incoming = owner->directory / "incoming";
+  fs::create_directory(incoming);
+  (void)stageNativeGgufFolder(description.manifest, owner->directory,
+    [&] (const std::string&, const fs::path& destination, const std::string&, std::uint64_t) {
+      const auto file = incoming / destination.filename();
+      std::ofstream output(file, std::ios::binary);
+      if (!output)
+        throw std::runtime_error("DI_GGUF_STORED_SHARD_WRITE");
+      for (const auto& name : description.chunksByFile.at(destination.filename().string())) {
+        requireActive();
+        auto plaintext = read(name);
+        if (!plaintext)
+          throw std::runtime_error("DI_GGUF_STORED_CHUNK_UNAVAILABLE");
+        NativePlaintextBufferGuard guard{*plaintext};
+        requireActive();
+        const auto& object = lease.object(name);
+        if (plaintext->size() != object.plaintextBytes ||
+            nativePlanningDigest(plaintext->data(), plaintext->size()) != object.plaintextDigest)
+          throw std::runtime_error("DI_GGUF_STORED_CHUNK_INTEGRITY");
+        if (!output.write(reinterpret_cast<const char*>(plaintext->data()), plaintext->size()))
+          throw std::runtime_error("DI_GGUF_STORED_SHARD_WRITE");
+      }
+      output.close();
+      if (!output)
+        throw std::runtime_error("DI_GGUF_STORED_SHARD_WRITE");
+      // Preserve the workspace's link until validation, including on a staged rollback.
+      fs::create_hard_link(file, destination);
+    }, {role.ggufMaterialIndexDigest, role.maxSourceBytes, requireActive});
+  fs::remove_all(incoming);
+  return owner;
+}
+
+NativeModelRunnerSpec
+prepareGgufChat(const NativeSelectionProjectionV3& projection,
+                const NativeGgufChatDeployment& deployment,
+                const std::string& verifiedModelName,
+                const std::string& verifiedRequester,
+                const std::function<void()>& requireActive,
+                const NativeStoredObjectReader& readStoredObject)
+{
+  const auto& role = projection.assemblyContract();
+  validateNativeAssembly(role);
+  validateNativeOnnxEntrySelection(projection.plan, role);
+  if (projection.canonicalArtifactName.empty() || projection.generationContract.enabled ||
+      projection.conversationTurnBinding || verifiedModelName.empty() ||
+      !projection.plan.steps.empty() || role.modelManifestDigest != role.ggufMaterialIndexDigest)
+    throw std::invalid_argument("DI_GGUF_CHAT_SELECTION_MISMATCH");
+
+  std::vector<deepseek::GgufFileIdentity> shardIdentities;
+  const auto entry = role.ggufMaterialIndexDigest.substr(7);
+  auto directory = deployment.cacheRoot / entry;
+  std::shared_ptr<StoredGgufWorkspace> workspace;
+  if (!std::filesystem::exists(std::filesystem::symlink_status(directory)) &&
+      projection.storedModelObjectKeyLease) {
+    workspace = materializeStoredGgufChat(projection, deployment.cacheRoot,
+                                          readStoredObject, requireActive);
+    directory = workspace->directory / entry;
+  }
+  auto folder = openNativeGgufFolder(directory, role.ggufMaterialIndexDigest, role.maxSourceBytes,
+                                     true, requireActive, &shardIdentities);
+  if (role.layerEnd != folder.layerCount || role.maxSourceBytes != folder.sourceBytes ||
+      role.artifactDigest != nativeGgufFolderRangeDigest(folder, 0, folder.layerCount) ||
+      deployment.contextTokens == 0 || deployment.contextTokens > folder.contextTokens)
+    throw std::invalid_argument("DI_GGUF_CHAT_MODEL_BINDING_MISMATCH");
+  std::string cacheScope;
+  NativeJson hintScope;
+  if (deployment.responseCache) {
+    if (!projection.hasGrantBinding || verifiedRequester.empty() ||
+        projection.plan.serviceName.empty() || projection.securityPolicySnapshotDigest.empty())
+      throw std::invalid_argument("DI_GGUF_CHAT_CACHE_SCOPE_MISSING");
+    cacheScope = nativePlanningDigest(nativeCanonicalJson(NativeJson::array({
+      verifiedRequester, projection.plan.serviceName, projection.securityPolicySnapshotDigest,
+      role.protectionEpoch, role.ggufMaterialIndexDigest, folder.tokenizerDigest,
+      role.artifactProfileDigest, deployment.executableDigest, deployment.contextTokens})));
+    hintScope = llamaChatHintScope(verifiedRequester, projection.plan.serviceName,
+      projection.securityPolicySnapshotDigest, role.protectionEpoch,
+      role.ggufMaterialIndexDigest, role.artifactProfileDigest);
+  }
+
+  const auto executableIdentity = deepseek::nativeGgufFileIdentity(deployment.executable);
+  if (deepseek::nativeGgufShardSha256(deployment.executable, executableIdentity.size,
+                                    requireActive) != deployment.executableDigest ||
+      executableIdentity != deepseek::nativeGgufFileIdentity(deployment.executable))
+    throw std::invalid_argument("DI_GGUF_CHAT_EXECUTABLE_MISMATCH");
+
+  NativeModelRunnerSpec spec;
+  spec.role = role.selectedRole;
+  spec.kind = "llama-server";
+  spec.backend = GGUF_CHAT_CPU_BACKEND;
+  spec.path = folder.shards.front().path;
+  spec.lifetime = std::move(workspace);
+  spec.metadata = {{"chatExecutable", deployment.executable.string()},
+                   {"chatModel", verifiedModelName},
+                   {"chatContextTokens", std::to_string(deployment.contextTokens)}};
+  deepseek::GgufPipelineMaterials materials;
+  materials.contract = std::make_shared<const NativeSelectionRoleV3>(role);
+  materials.shards = std::move(folder.shards);
+  materials.shardIdentities = std::move(shardIdentities);
+  spec.ggufPipelineMaterials = std::make_shared<const deepseek::GgufPipelineMaterials>(
+    std::move(materials));
+  prepareLlamaServerSidecar(spec, requireActive, deployment.responseCache,
+                           std::move(cacheScope), std::move(hintScope));
+  if (executableIdentity != deepseek::nativeGgufFileIdentity(deployment.executable) ||
+      !std::all_of(spec.ggufPipelineMaterials->shardIdentities.begin(),
+                   spec.ggufPipelineMaterials->shardIdentities.end(), [] (const auto& identity) {
+        return deepseek::nativeGgufFileIdentity(identity.path) == identity;
+      }))
+    throw std::invalid_argument("DI_GGUF_CHAT_MATERIAL_CHANGED_DURING_LOAD");
+  return spec;
+}
+
+} // namespace
+
 NativeModelRunnerSpec
 prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
   const std::function<NativeModelRunnerSpec()>& prepareOnnxRole,
   const std::map<std::string, NativeGgufPipelineDeployment>& ggufDeployments,
-  const std::function<void()>& requireActive)
+  const std::function<void()>& requireActive,
+  const std::optional<NativeGgufChatDeployment>& ggufChat,
+  const std::string& verifiedModelName,
+  const std::string& verifiedRequester,
+  const NativeStoredObjectReader& readStoredObject)
 {
   const auto& role = projection.assemblyContract();
+  if (role.backend == GGUF_CHAT_CPU_BACKEND) {
+    if (!ggufChat)
+      throw std::runtime_error("DI_GGUF_CHAT_RUNTIME_NOT_CONFIGURED");
+    return prepareGgufChat(projection, *ggufChat, verifiedModelName, verifiedRequester,
+                           requireActive, readStoredObject);
+  }
   if (role.mergeKind == "NATIVE_POSTPROCESS")
     return nativeYoloMergeRunnerSpecFromProjection(projection);
   if (role.ggufMaterialIndexDigest.empty())

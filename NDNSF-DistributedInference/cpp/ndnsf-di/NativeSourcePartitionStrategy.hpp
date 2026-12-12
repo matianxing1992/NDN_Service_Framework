@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -45,6 +46,12 @@ struct NativeSourceComponentCut
   std::map<std::string, std::uint64_t> denseWeightBytesByRole;
 };
 
+/** Map source nodes to the contiguous regions started by ordered cut nodes. */
+std::map<std::string, std::size_t>
+mapNativeSourceRegions(const std::vector<std::string>& topologicalOrder,
+                       const std::vector<std::string>& boundaries,
+                       const std::function<void()>& checkActive);
+
 /** Declarative mode and source boundary for a generic ONNX source plan. */
 struct NativeSourcePartitionProfile
 {
@@ -78,6 +85,7 @@ struct NativeSourcePartitionProfile
   std::vector<NativeSourceBlockEntry> outerEntries;
   std::shared_ptr<const NativeOnnxTensorStepPlan> tensorPlan;
   std::vector<NativeSourceComponentCut> additionalComponentCuts;
+  std::vector<std::string> pipelineBoundaries;
 };
 
 /**
@@ -86,8 +94,7 @@ struct NativeSourcePartitionProfile
  * Full and component use ordinary source regions. Hybrid lowers a selected
  * degree-two Conv or paired projection region between single-role stages.
  */
-class NativeSourcePartitionStrategy final : public NativeModelSplitStrategy,
-                                             public CooperativeModelSplitStrategy
+class NativeSourcePartitionStrategy final : public CooperativeModelSplitStrategy
 {
 public:
   explicit NativeSourcePartitionStrategy(NativeSourcePartitionProfile profile);
@@ -97,7 +104,7 @@ public:
   std::vector<NativeSplitCandidate> enumerate(
     const NativeModelDescriptor& model,
     const NativeGraphSnapshot& graph,
-    const NativeCandidateBudget& budget) const override;
+    const NativeCandidateBudget& budget) const;
 
   std::vector<NativeSplitCandidate> enumerate(
     const NativeModelDescriptor& model,

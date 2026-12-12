@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
 #include <atomic>
 #include <limits>
@@ -486,7 +487,9 @@ NativeCanonicalPreparationCatalog::makePreparation(
   auto publishers = std::make_shared<std::map<std::string, NativeCanonicalArtifactPublisher>>();
   for (const auto& item : state->records) {
     if (item.second.localPipeline) {
-      if (preparedPublication || modelObjectKeyIndex)
+      if (preparedPublication || (modelObjectKeyIndex &&
+          (modelObjectKeyIndex->ggufFolderIndexName.empty() ||
+           item.second.model->descriptor.adapterId != GGUF_CHAT_ADAPTER)))
         throw std::invalid_argument("DI_GGUF_PIPELINE_MODEL_PUBLICATION");
       continue;
     }
@@ -502,7 +505,8 @@ NativeCanonicalPreparationCatalog::makePreparation(
   }
   if (preparedPublication)
     preparedPublication->validate();
-  if (modelObjectKeyIndex && !preparedPublication)
+  if (modelObjectKeyIndex && !preparedPublication &&
+      modelObjectKeyIndex->ggufFolderIndexName.empty())
     throw std::invalid_argument("stored object key index requires a prepared publication");
   return std::shared_ptr<NativeRequestPreparation>(new NativeRequestPreparation(state->adapters,
     NativeRequestPreparation::OwnedInspection{
@@ -528,9 +532,12 @@ NativeCanonicalPreparationCatalog::makePreparation(
         binding.manifestDigest = record.model->modelManifestDigest;
         binding.recipeDigest = record.localPipeline->recipeDigest;
         binding.artifactPrefetchRequired = false;
+        binding.modelObjectKeyIndex = modelObjectKeyIndex;
+        const auto& source = modelObjectKeyIndex ? modelObjectKeyIndex->ggufFolderIndexName :
+                                                   record.model->canonicalSourceName;
         for (const auto& role : roles) {
-          binding.sourceByRole.emplace(role.selectedRole, record.model->canonicalSourceName);
-          binding.artifactNameByRole.emplace(role.selectedRole, record.model->canonicalSourceName);
+          binding.sourceByRole.emplace(role.selectedRole, source);
+          binding.artifactNameByRole.emplace(role.selectedRole, source);
           binding.artifactDigestByRole.emplace(role.selectedRole, role.artifactDigest);
         }
         return binding;

@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -108,6 +109,8 @@ struct FolderManifest
 FolderManifest
 parseManifest(const std::string& text, std::uint64_t maxSourceBytes)
 {
+  if (text.empty() || text.size() > MAX_MANIFEST_BYTES)
+    throw std::invalid_argument("DI_GGUF_FOLDER_MANIFEST_SIZE");
   const auto json = nativeParseJson(text, 4);
   if (!json.is_object() || json.size() != 4 || json.at("schema") != GGUF_FOLDER_SCHEMA)
     throw std::invalid_argument("DI_GGUF_FOLDER_MANIFEST_SCHEMA");
@@ -159,6 +162,58 @@ requireFolder(const fs::path& directory)
 }
 
 } // namespace
+
+NativeStoredGgufIndex
+parseNativeStoredGgufIndex(const std::string& text, const ndn::Name& indexName,
+  const std::function<std::optional<std::uint64_t>(const ndn::Name&)>& admittedBytes,
+  const NativeGgufFolderAdmission& admission)
+{
+  if (admission.requireActive)
+    admission.requireActive();
+  if (text.empty() || text.size() > MAX_STORED_GGUF_INDEX_BYTES)
+    throw std::invalid_argument("DI_GGUF_STORED_INDEX_SIZE");
+  const auto index = nativeParseJson(text, 8);
+  if (!index.is_object() || index.size() != 3 || index.at("schema") != STORED_GGUF_INDEX_SCHEMA)
+    throw std::invalid_argument("DI_GGUF_STORED_INDEX_SCHEMA");
+  auto manifest = parseManifest(nativeCanonicalJson(index.at("manifest")), admission.maxSourceBytes);
+  if (nativePlanningDigest(manifest.canonical) != admission.expectedDigest)
+    throw std::invalid_argument("DI_GGUF_FOLDER_MANIFEST_DIGEST");
+  const auto& files = index.at("files");
+  if (!files.is_object() || files.size() != manifest.shards.size())
+    throw std::invalid_argument("DI_GGUF_STORED_FILE_TABLE");
+
+  NativeStoredGgufIndex result{std::move(manifest.canonical),
+                               std::move(manifest.tokenizerDigest), manifest.sourceBytes, {}};
+  std::set<ndn::Name> assigned{indexName};
+  for (const auto& shard : manifest.shards) {
+    if (admission.requireActive)
+      admission.requireActive();
+    const auto names = files.find(shard.file);
+    if (names == files.end() || !names->is_array() || names->empty() ||
+        names->size() > STORED_MODEL_PART_OBJECT_LIMIT)
+      throw std::invalid_argument("DI_GGUF_STORED_FILE_TABLE");
+    auto& chunks = result.chunksByFile[shard.file];
+    chunks.reserve(names->size());
+    auto remaining = shard.bytes;
+    for (const auto& value : *names) {
+      if (admission.requireActive)
+        admission.requireActive();
+      const auto& uri = value.get_ref<const std::string&>();
+      const ndn::Name name(uri);
+      const auto size = admittedBytes(name);
+      if (!size || !assigned.insert(name).second ||
+          uri != name.toUri(ndn::name::UriFormat::CANONICAL))
+        throw std::invalid_argument("DI_GGUF_STORED_CHUNK_NOT_ADMITTED");
+      if (*size == 0 || *size > STORED_MODEL_PART_BUNDLE_LIMIT || *size > remaining)
+        throw std::invalid_argument("DI_GGUF_STORED_CHUNK_SIZE");
+      remaining -= *size;
+      chunks.push_back(name);
+    }
+    if (remaining != 0)
+      throw std::invalid_argument("DI_GGUF_STORED_CHUNK_SIZE");
+  }
+  return result;
+}
 
 NativeGgufStrataProfile
 openNativeGgufStrataProfile(const fs::path& manifest,
@@ -379,16 +434,35 @@ nativeGgufStrataBoundaryWidth(const std::vector<NativeAssemblyTensorContractV3>&
   return static_cast<std::uint64_t>(*width);
 }
 
-NativeJson
-prepareNativeGgufFolder(const fs::path& sourceManifest, const fs::path& sourceDirectory,
-                       const fs::path& cacheRoot)
+void
+visitNativeGgufFolderShards(const fs::path& sourceManifest, const fs::path& directory,
+                           const NativeGgufShardTransfer& transfer)
 {
-  const auto source = fs::absolute(sourceDirectory).lexically_normal();
-  const auto root = fs::absolute(cacheRoot).lexically_normal();
+  const auto source = fs::absolute(directory).lexically_normal();
   requireFolder(source);
   const auto manifest =
     parseManifest(readManifest(sourceManifest), std::numeric_limits<std::uint64_t>::max());
   const auto digest = nativePlanningDigest(manifest.canonical);
+  for (const auto& shard : manifest.shards)
+    transfer(digest, source / shard.file, shard.digest, shard.bytes);
+}
+
+NativeJson
+stageNativeGgufFolder(const std::string& manifestBytes, const fs::path& cacheRoot,
+                     const NativeGgufShardTransfer& materialize,
+                     const NativeGgufFolderAdmission& admission)
+{
+  const auto requireActive = [&admission] {
+    if (admission.requireActive)
+      admission.requireActive();
+  };
+  requireActive();
+  const auto root = fs::absolute(cacheRoot).lexically_normal();
+  const auto manifest = parseManifest(manifestBytes, admission.maxSourceBytes);
+  const auto digest = nativePlanningDigest(manifest.canonical);
+  if (!admission.expectedDigest.empty() && digest != admission.expectedDigest)
+    throw std::invalid_argument("DI_GGUF_FOLDER_MANIFEST_DIGEST");
+  requireActive();
   fs::create_directories(root);
   requireFolder(root);
   const auto entry = root / digest.substr(7);
@@ -399,28 +473,24 @@ prepareNativeGgufFolder(const fs::path& sourceManifest, const fs::path& sourceDi
     const fs::path staging(pattern);
     try {
       for (const auto& shard : manifest.shards) {
-        const auto file = source / shard.file;
-        if (!fs::is_regular_file(fs::symlink_status(file)) || fs::file_size(file) != shard.bytes)
-          throw std::invalid_argument("DI_GGUF_FOLDER_SHARD_FILE");
-        std::error_code error;
-        fs::create_hard_link(file, staging / shard.file, error);
-        if (error == std::errc::cross_device_link)
-          fs::copy_file(file, staging / shard.file);
-        else if (error)
-          throw fs::filesystem_error("DI_GGUF_FOLDER_STAGE_SHARD", file, error);
+        requireActive();
+        materialize(digest, staging / shard.file, shard.digest, shard.bytes);
       }
+      requireActive();
       std::ofstream marker(staging / FOLDER_MANIFEST, std::ios::binary);
       marker << manifest.canonical;
       marker.close();
       if (!marker)
         throw std::runtime_error("DI_GGUF_FOLDER_STAGE_MANIFEST");
-      (void)openNativeGgufFolder(staging, digest, manifest.sourceBytes, true);
+      (void)openNativeGgufFolder(staging, digest, manifest.sourceBytes, true, requireActive);
+      requireActive();
       std::error_code error;
       fs::rename(staging, entry, error);
       if (error) {
         if (!fs::exists(fs::symlink_status(entry)))
           throw fs::filesystem_error("DI_GGUF_FOLDER_PUBLISH", entry, error);
-        (void)openNativeGgufFolder(entry, digest, manifest.sourceBytes, true);
+        (void)openNativeGgufFolder(entry, digest, manifest.sourceBytes, true, requireActive);
+        requireActive();
         fs::remove_all(staging);
       }
     }
@@ -431,11 +501,33 @@ prepareNativeGgufFolder(const fs::path& sourceManifest, const fs::path& sourceDi
     }
   }
   else {
-    (void)openNativeGgufFolder(entry, digest, manifest.sourceBytes, true);
+    (void)openNativeGgufFolder(entry, digest, manifest.sourceBytes, true, requireActive);
+    requireActive();
   }
   return NativeJson{{"schema", "ndnsf-di-model-source-cache-handle-v1"},
                     {"cacheRoot", root.string()}, {"entryId", digest},
                     {"directory", entry.string()}, {"sourceDigest", digest}};
+}
+
+NativeJson
+prepareNativeGgufFolder(const fs::path& sourceManifest, const fs::path& sourceDirectory,
+                       const fs::path& cacheRoot)
+{
+  const auto source = fs::absolute(sourceDirectory).lexically_normal();
+  requireFolder(source);
+  return stageNativeGgufFolder(readManifest(sourceManifest), cacheRoot,
+    [&source] (const std::string&, const fs::path& destination, const std::string&,
+               std::uint64_t bytes) {
+      const auto file = source / destination.filename();
+      if (!fs::is_regular_file(fs::symlink_status(file)) || fs::file_size(file) != bytes)
+        throw std::invalid_argument("DI_GGUF_FOLDER_SHARD_FILE");
+      std::error_code error;
+      fs::create_hard_link(file, destination, error);
+      if (error == std::errc::cross_device_link)
+        fs::copy_file(file, destination);
+      else if (error)
+        throw fs::filesystem_error("DI_GGUF_FOLDER_STAGE_SHARD", file, error);
+    });
 }
 
 } // namespace ndnsf::di

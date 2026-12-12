@@ -102,14 +102,7 @@ python3 examples/python/ai_distributed_collaboration.py --run --start-local-nfd
 python3 examples/python/payment_collaboration.py --run --start-local-nfd
 ```
 
-For high-level distributed inference:
-
-```bash
-python3 examples/python/NDNSF-DistributedInference/yolo_split/controller.py
-python3 examples/python/NDNSF-DistributedInference/yolo_split/provider.py
-python3 examples/python/NDNSF-DistributedInference/yolo_split/provider.py --provider-id A
-python3 examples/python/NDNSF-DistributedInference/yolo_split/user.py
-```
+For inference, see the [native MiniNDN examples](python/NDNSF-DistributedInference/README.md#running-the-minindn-examples).
 
 Use `--dry-run` on any Python example to print the underlying commands/actions.
 For multi-node deployments, use role-specific scripts such as

@@ -529,7 +529,7 @@ void recordProjectionOracle(const std::map<std::string, NativeRoleProjectionInpu
 
 // A native policy implements only the authenticated V3 contract. It does not
 // need a legacy planning view or a Python trampoline to be injected.
-class PreferProvider final : public NativePlacementStrategy
+class PreferProvider final : public CooperativePlacementStrategy
 {
 public:
   explicit PreferProvider(std::string provider) : m_provider(std::move(provider)) {}
@@ -538,14 +538,15 @@ public:
   NativeRolePlacementProposalV3 proposeRoles(
     const NativeOfferBindingContext& context, const std::string& ackClosedDigest,
     const std::vector<NativeSelectionRoleV3>& roles,
-    const std::vector<NativeAdmittedOfferV3>& offers, std::uint64_t nowMs) const override
+    const std::vector<NativeAdmittedOfferV3>& offers, std::uint64_t nowMs,
+    const ExtensionControl& control) const override
   {
     auto preferred = offers;
     preferred.erase(std::remove_if(preferred.begin(), preferred.end(), [&](const auto& offer) {
       return offer.observation().provider != m_provider;
     }), preferred.end());
     return NativePreSplitFirstPlacement(identity()).proposeRoles(
-      context, ackClosedDigest, roles, preferred, nowMs);
+      context, ackClosedDigest, roles, preferred, nowMs, control);
   }
 private:
   const std::string m_provider;
@@ -3042,9 +3043,11 @@ BOOST_AUTO_TEST_CASE(InjectedV3PolicyUsesAdmittedOffersAndIndependentValidation)
 {
   const auto f = oracle();
   Input input(f, f.at("seal_cases")[0]);
-  const std::shared_ptr<const NativePlacementStrategy> strategy =
+  const ExtensionControl control{std::chrono::steady_clock::time_point::max(), {}};
+  const std::shared_ptr<const CooperativePlacementStrategy> strategy =
     std::make_shared<PreferProvider>("/provider/b");
-  const auto proposal = strategy->proposeRoles(input.context, input.ackDigest, input.roles, input.offers, 200);
+  const auto proposal = strategy->proposeRoles(
+    input.context, input.ackDigest, input.roles, input.offers, 200, control);
   BOOST_REQUIRE_EQUAL(proposal.providerByRole.size(), 1);
   BOOST_CHECK_EQUAL(proposal.providerByRole.begin()->second, "/provider/b");
   BOOST_CHECK_EQUAL(proposal.strategy.name, strategy->identity().name);
@@ -3054,7 +3057,7 @@ BOOST_AUTO_TEST_CASE(InjectedV3PolicyUsesAdmittedOffersAndIndependentValidation)
   changed.offerDigestByProvider.begin()->second = nativePlanningDigest("foreign");
   BOOST_CHECK_THROW(validateNativeRolePlacement(changed, input.roles, input.offers, 200), std::invalid_argument);
   BOOST_CHECK_THROW(strategy->proposeRoles(input.context, input.ackDigest, input.roles, input.offers,
-    input.context.deadlineMs), std::invalid_argument);
+    input.context.deadlineMs, control), std::invalid_argument);
 }
 BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments)
 {
@@ -3066,12 +3069,13 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
   ndn::security::KeyChain recipientKeyChain(
     "pib-memory:spec222-stored-key-table", "tpm-memory:spec222-stored-key-table");
   (void)groupCertificates(input, recipientKeyChain);
-  class Splitter final : public NativeModelSplitStrategy {
+  class Splitter final : public CooperativeModelSplitStrategy {
   public:
     explicit Splitter(NativeSplitCandidate candidate) : value(std::move(candidate)) {}
     NativeStrategyIdentity identity() const override { return value.splitter; }
     std::vector<NativeSplitCandidate> enumerate(const NativeModelDescriptor&, const NativeGraphSnapshot&,
-        const NativeCandidateBudget&) const override {
+        const NativeCandidateBudget&, const ExtensionControl& control) const override {
+      control.requireActive();
       return alternative ? std::vector<NativeSplitCandidate>{value, *alternative}
                          : std::vector<NativeSplitCandidate>{value};
     }
@@ -3137,7 +3141,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
   auto cancelled = std::make_shared<std::atomic<bool>>(false);
   NativeRequestControl control{input.context.requestId, 1, std::chrono::steady_clock::now() + std::chrono::seconds(30),
     [cancelled] { return cancelled->load(); }};
-  const auto planned = planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  const auto planned = planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     NativePreSplitFirstPlacement(), preparation, admission, closure, control, input.context.deadlineMs, cancelled);
   BOOST_CHECK_EQUAL(publications, 1U);
   BOOST_CHECK_EQUAL(grantPublications, 1U);
@@ -3158,16 +3162,17 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
   // Both candidates hold the same source graph. A malformed later proposal
   // must leave the already validated assignment available for sealing.
   {
-    class RejectSecondPlacement final : public NativePlacementStrategy {
+    class RejectSecondPlacement final : public CooperativePlacementStrategy {
     public:
       NativeStrategyIdentity identity() const override { return m_baseline.identity(); }
 
       NativeRolePlacementProposalV3
       proposeRoles(const NativeOfferBindingContext& context, const std::string& ackClosedDigest,
                    const std::vector<NativeSelectionRoleV3>& roles,
-                   const std::vector<NativeAdmittedOfferV3>& offers, std::uint64_t nowMs) const override
+                   const std::vector<NativeAdmittedOfferV3>& offers, std::uint64_t nowMs,
+                   const ExtensionControl& control) const override
       {
-        auto proposal = m_baseline.proposeRoles(context, ackClosedDigest, roles, offers, nowMs);
+        auto proposal = m_baseline.proposeRoles(context, ackClosedDigest, roles, offers, nowMs, control);
         if (++calls == 2) {
           proposal.providerByRole.begin()->second = "/unadmitted-provider";
           proposal.placementDecisionV4 = NativeJson{
@@ -3193,7 +3198,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
     preparedCandidates.clear();
     const auto before = publications;
     const auto beforeGrants = grantPublications;
-    const auto compared = planNativeRequest(compareRuntime, {}, input.inspected, encoded, splitter,
+    const auto compared = planNativeRequestCooperative(compareRuntime, {}, input.inspected, encoded, splitter,
       placement, preparation, admission, closure, control, input.context.deadlineMs, cancelled);
     BOOST_CHECK_EQUAL(placement.calls, 2U);
     BOOST_CHECK(preparedCandidates == (std::vector<std::string>{
@@ -3206,7 +3211,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
     BOOST_REQUIRE_EQUAL(participants.size(), 1U);
     BOOST_CHECK_EQUAL(participants.front().provider.toUri(), selected.front().provider.toUri());
 
-    class ProbeBothCandidatesPlacement final : public NativePlacementStrategy
+    class ProbeBothCandidatesPlacement final : public CooperativePlacementStrategy
     {
     public:
       explicit ProbeBothCandidatesPlacement(std::string first) : m_first(std::move(first)) {}
@@ -3219,8 +3224,10 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
       NativeRolePlacementProposalV3
       proposeRoles(const NativeOfferBindingContext& context, const std::string& ackClosedDigest,
                    const std::vector<NativeSelectionRoleV3>&,
-                   const std::vector<NativeAdmittedOfferV3>&, std::uint64_t) const override
+                   const std::vector<NativeAdmittedOfferV3>&, std::uint64_t,
+                   const ExtensionControl& control) const override
       {
+        control.requireActive();
         const auto& a = context.candidateProviders.at(0);
         const auto& b = context.candidateProviders.at(1);
         NativePlacementProbeIntentV1 intent;
@@ -3247,7 +3254,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
     probeEncoded.allowedRttPairs = {probeEdge(b, a)};
     probeEncoded.allowedGoodputEdges = {probeEdge(a, b), probeEdge(b, a)};
     preparedCandidates.clear();
-    const auto deferred = planNativeRequest(compareRuntime, {}, input.inspected, probeEncoded,
+    const auto deferred = planNativeRequestCooperative(compareRuntime, {}, input.inspected, probeEncoded,
       splitter, probeBoth, preparation, admission, closure, control, input.context.deadlineMs,
       cancelled);
     BOOST_REQUIRE(deferred.placementProbeIntent);
@@ -3294,7 +3301,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
       ++fixedSourcePublications;
       throw std::runtime_error("fixed-role source was published before table preflight");
     };
-    BOOST_CHECK_THROW(planNativeRequest(boundedRuntime, {}, input.inspected, encoded,
+    BOOST_CHECK_THROW(planNativeRequestCooperative(boundedRuntime, {}, input.inspected, encoded,
       splitter, NativePreSplitFirstPlacement(), preparation, admission, closure,
       control, input.context.deadlineMs, cancelled), std::runtime_error);
     BOOST_CHECK_EQUAL(keyTablePreflights, 1U);
@@ -3322,12 +3329,12 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
     };
     auto observedControl = control;
     observedControl.workStatistics = std::make_shared<NativeWorkStatistics>();
-    const auto first = planNativeRequest(observedRuntime, {}, input.inspected, encoded, splitter,
+    const auto first = planNativeRequestCooperative(observedRuntime, {}, input.inspected, encoded, splitter,
       NativePreSplitFirstPlacement(), preparation, admission, closure, observedControl,
       input.context.deadlineMs, cancelled);
     const auto firstStatistics = observedControl.workStatistics->snapshot();
     observedControl.workStatistics = std::make_shared<NativeWorkStatistics>();
-    const auto second = planNativeRequest(observedRuntime, {}, input.inspected, encoded, splitter,
+    const auto second = planNativeRequestCooperative(observedRuntime, {}, input.inspected, encoded, splitter,
       NativePreSplitFirstPlacement(), preparation, admission, closure, observedControl,
       input.context.deadlineMs, cancelled);
     const auto secondStatistics = observedControl.workStatistics->snapshot();
@@ -3355,7 +3362,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
   leaseTurn.requestId = input.context.requestId;
   leaseTurn.executionRequestId = input.context.requestId;
   leaseTurn.attempt = 1;
-  const auto leaseFirst = planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  const auto leaseFirst = planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     NativePreSplitFirstPlacement(), preparation, admission, closure, control,
     input.context.deadlineMs, cancelled, &leaseTurn);
   BOOST_REQUIRE(leaseFirst.grantLease.has_value());
@@ -3363,7 +3370,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
   BOOST_REQUIRE(leaseFirst.grantLease->projectionLayout);
   auto grantPublicationsAfterFirstLease = grantPublications;
   leaseTurn.grantLease = leaseFirst.grantLease;
-  const auto leaseSecond = planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  const auto leaseSecond = planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     NativePreSplitFirstPlacement(), preparation, admission, closure, control,
     input.context.deadlineMs, cancelled, &leaseTurn);
   BOOST_REQUIRE(leaseSecond.grantLease.has_value());
@@ -3385,7 +3392,8 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
     BOOST_CHECK(!runtime.fixedRoleAssignments->placementCore(
       runtime.requesterIdentity, runtime.contract.serviceName));
   };
-  const auto cacheClearedDuringPublication = planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  const auto cacheClearedDuringPublication = planNativeRequestCooperative(
+    runtime, {}, input.inspected, encoded, splitter,
     NativePreSplitFirstPlacement(), preparation, admission, closure, control,
     input.context.deadlineMs, cancelled, &leaseTurn);
   publicationHook = {};
@@ -3397,7 +3405,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
 
   auto missingScopeOwner = leaseTurn;
   missingScopeOwner.grantLease->fixedContext.reset();
-  const auto upgradedLease = planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  const auto upgradedLease = planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     NativePreSplitFirstPlacement(), preparation, admission, closure, control,
     input.context.deadlineMs, cancelled, &missingScopeOwner);
   BOOST_REQUIRE(upgradedLease.grantLease);
@@ -3408,7 +3416,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
 
   auto changedPublicScope = leaseTurn;
   changedPublicScope.grantLease->scope.scopeDigest = "sha256:" + std::string(64, 'e');
-  const auto repairedLease = planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  const auto repairedLease = planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     NativePreSplitFirstPlacement(), preparation, admission, closure, control,
     input.context.deadlineMs, cancelled, &changedPublicScope);
   BOOST_REQUIRE(repairedLease.grantLease);
@@ -3419,7 +3427,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
 
   auto changedConversation = leaseTurn;
   changedConversation.parent.conversationId = "conversation-grant-lease-new-scope";
-  const auto independentLease = planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  const auto independentLease = planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     NativePreSplitFirstPlacement(), preparation, admission, closure, control,
     input.context.deadlineMs, cancelled, &changedConversation);
   BOOST_REQUIRE(independentLease.grantLease);
@@ -3431,7 +3439,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
   // Exercise real planner forwarding before publication. The probe deliberately
   // stops at the strategy boundary; it is not a successful inference fixture.
   struct PreferenceObserved {};
-  class PreferenceProbe final : public NativePlacementStrategy {
+  class PreferenceProbe final : public CooperativePlacementStrategy {
   public:
     std::map<std::string, std::string> expected;
     std::vector<std::string> expectedCapabilities;
@@ -3440,7 +3448,8 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
     NativeStrategyIdentity identity() const override { return NativePreSplitFirstPlacement().identity(); }
     NativeRolePlacementProposalV3 proposeRoles(const NativeOfferBindingContext& context,
       const std::string& ackDigest, const std::vector<NativeSelectionRoleV3>& roles,
-      const std::vector<NativeAdmittedOfferV3>& offers, std::uint64_t nowMs) const override
+      const std::vector<NativeAdmittedOfferV3>& offers, std::uint64_t nowMs,
+      const ExtensionControl& control) const override
     {
       ++calls;
       BOOST_CHECK(context.preferredProvidersByRole == expected);
@@ -3448,7 +3457,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
       if (clearRequirements) {
         auto modified = context;
         modified.requiredExecutionCapabilities.clear();
-        return NativePreSplitFirstPlacement().proposeRoles(modified, ackDigest, roles, offers, nowMs);
+        return NativePreSplitFirstPlacement().proposeRoles(modified, ackDigest, roles, offers, nowMs, control);
       }
       throw PreferenceObserved{};
     }
@@ -3486,7 +3495,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
   runtime.fixedRoleAssignments->clear();
   BOOST_REQUIRE(!runtime.fixedRoleAssignments->placementCore(
     runtime.requesterIdentity, runtime.contract.serviceName));
-  const auto reused = planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  const auto reused = planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     probe, preparation, admission, closure, control, input.context.deadlineMs, cancelled, &pinned);
   BOOST_CHECK(reused.sealed.core.assignment.providerByRole == pinned.providersByRole);
   BOOST_CHECK_EQUAL(reused.sealed.core.fixedCoreOwner.get(), leaseFirst.sealed.core.fixedCoreOwner.get());
@@ -3499,36 +3508,36 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
   const auto successfulGrantPublications = grantPublications;
   const auto leaseExpiry = pinned.grantLease->scope.expiresAtMs;
   pinned.grantLease->scope.expiresAtMs = input.context.deadlineMs;
-  BOOST_CHECK_THROW(planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  BOOST_CHECK_THROW(planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     probe, preparation, admission, closure, control, input.context.deadlineMs, cancelled,
     &pinned), PreferenceObserved);
   pinned.grantLease->scope.expiresAtMs = leaseExpiry;
   const auto roleMapDigest = pinned.parent.planRoleMapDigest;
   pinned.parent.planRoleMapDigest = input.inspected.modelManifestDigest;
-  BOOST_CHECK_THROW(planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  BOOST_CHECK_THROW(planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     probe, preparation, admission, closure, control, input.context.deadlineMs, cancelled,
     &pinned), PreferenceObserved);
   pinned.parent.planRoleMapDigest = roleMapDigest;
   pinned.attempt = 2;
   probe.expected.clear();
-  BOOST_CHECK_THROW(planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  BOOST_CHECK_THROW(planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     probe, preparation, admission, closure, control, input.context.deadlineMs, cancelled,
     &pinned), PreferenceObserved);
   NativeConversationTurn continuation;
   continuation.parent.parentContextEpoch = 1;
   continuation.providersByRole = {{input.roles.front().role, "/provider/b"}};
   probe.expected = continuation.providersByRole;
-  BOOST_CHECK_THROW(planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  BOOST_CHECK_THROW(planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     probe, preparation, admission, closure, control, input.context.deadlineMs, cancelled,
     &continuation), PreferenceObserved);
   continuation.attempt = 2;
   probe.expected.clear();
-  BOOST_CHECK_THROW(planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  BOOST_CHECK_THROW(planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     probe, preparation, admission, closure, control, input.context.deadlineMs, cancelled,
     &continuation), PreferenceObserved);
   continuation.attempt = 1;
   continuation.parent.parentContextEpoch = 0;
-  BOOST_CHECK_THROW(planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  BOOST_CHECK_THROW(planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     probe, preparation, admission, closure, control, input.context.deadlineMs, cancelled,
     &continuation), PreferenceObserved);
   {
@@ -3540,11 +3549,11 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
     stepRuntime.fixedRoleAssignments = std::make_shared<NativeFixedRoleAssignmentCache>();
     PreferenceProbe capabilityProbe;
     capabilityProbe.expectedCapabilities = {NATIVE_STEP_PLAN_CAPABILITY_V2, NATIVE_SUM_CAPABILITY_V1};
-    BOOST_CHECK_THROW(planNativeRequest(stepRuntime, {}, stepInput.inspected, encoded,
+    BOOST_CHECK_THROW(planNativeRequestCooperative(stepRuntime, {}, stepInput.inspected, encoded,
       stepSplitter, capabilityProbe, preparation, admission, closure, control,
       input.context.deadlineMs, cancelled), PreferenceObserved);
     capabilityProbe.clearRequirements = true;
-    BOOST_CHECK_EXCEPTION(planNativeRequest(stepRuntime, {}, stepInput.inspected, encoded,
+    BOOST_CHECK_EXCEPTION(planNativeRequestCooperative(stepRuntime, {}, stepInput.inspected, encoded,
       stepSplitter, capabilityProbe, preparation, admission, closure, control,
       input.context.deadlineMs, cancelled), std::invalid_argument,
       [] (const std::invalid_argument& error) {
@@ -3555,7 +3564,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
     BOOST_CHECK_EQUAL(grantPublications, successfulGrantPublications);
   }
   cancelled->store(true);
-  BOOST_CHECK_THROW(planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+  BOOST_CHECK_THROW(planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
     NativePreSplitFirstPlacement(), preparation, admission, closure, control, input.context.deadlineMs, cancelled), std::runtime_error);
   BOOST_CHECK_EQUAL(publications, successfulPublications);
   BOOST_CHECK_EQUAL(grantPublications, successfulGrantPublications);
@@ -3564,7 +3573,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
   auto multipartRuntime = runtime;
   multipartRuntime.requiresStoredModelParts = true;
   multipartRuntime.fixedRoleAssignments = std::make_shared<NativeFixedRoleAssignmentCache>();
-  BOOST_CHECK_EXCEPTION(planNativeRequest(multipartRuntime, {}, input.inspected, encoded,
+  BOOST_CHECK_EXCEPTION(planNativeRequestCooperative(multipartRuntime, {}, input.inspected, encoded,
     splitter, NativePreSplitFirstPlacement(), preparation, admission, closure, control,
     input.context.deadlineMs, cancelled), std::runtime_error, [](const auto& error) {
       return std::string(error.what()) == "DI_STORED_MODEL_PROVIDER_CAPABILITY_MISSING";
@@ -3583,7 +3592,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
   const auto wire = resignOfferAcceptingRole(nativeCanonicalJson(offer), input.roles.front().role);
   ndn::Buffer signedPayload(wire.begin(), wire.end());
   next->ack.setPayload(signedPayload, signedPayload.size());
-  const auto multipart = planNativeRequest(multipartRuntime, {}, input.inspected, encoded,
+  const auto multipart = planNativeRequestCooperative(multipartRuntime, {}, input.inspected, encoded,
     splitter, NativePreSplitFirstPlacement(), preparation, admission, qualified, control,
     input.context.deadlineMs, cancelled);
   BOOST_CHECK_EQUAL(multipart.terminalProvider, next->providerName.toUri());
@@ -3657,14 +3666,18 @@ BOOST_AUTO_TEST_CASE(SharedTpPlanningUsesSignedAckAndReopensFixedSelections)
   input.split = qwen::buildQwenTpCandidate(input.inspected.graph, shape, units, "entry",
     rankRoles.front(), input.inspected.descriptor, artifacts.artifactDigestByRole, requirements);
 
-  class Splitter final : public NativeModelSplitStrategy
+  class Splitter final : public CooperativeModelSplitStrategy
   {
   public:
     explicit Splitter(const NativeSplitCandidate& value) : m_value(value) {}
     NativeStrategyIdentity identity() const override { return m_value.splitter; }
     std::vector<NativeSplitCandidate>
     enumerate(const NativeModelDescriptor&, const NativeGraphSnapshot&,
-              const NativeCandidateBudget&) const override { return {m_value}; }
+              const NativeCandidateBudget&, const ExtensionControl& control) const override
+    {
+      control.requireActive();
+      return {m_value};
+    }
   private:
     const NativeSplitCandidate& m_value;
   } splitter(input.split);
@@ -3768,7 +3781,7 @@ BOOST_AUTO_TEST_CASE(SharedTpPlanningUsesSignedAckAndReopensFixedSelections)
     std::chrono::steady_clock::now() + std::chrono::seconds(30), {}};
   const auto cancelled = std::make_shared<std::atomic<bool>>(false);
   const auto plan = [&] {
-    return planNativeRequest(runtime, requestOptions, input.inspected, encoded, splitter,
+    return planNativeRequestCooperative(runtime, requestOptions, input.inspected, encoded, splitter,
       NativePreSplitFirstPlacement(), preparation, admission, closure, control,
       input.context.deadlineMs, cancelled);
   };
@@ -4163,7 +4176,7 @@ BOOST_AUTO_TEST_CASE(SharedTpPlanningUsesSignedAckAndReopensFixedSelections)
                                            NATIVE_GENERATION_SEGMENT_MANIFEST_CAPABILITY);
     ack.ack.setProviderCapabilityOffer(fields);
   }
-  const auto manifestPlan = planNativeRequest(runtime, requestOptions, input.inspected, withTokens,
+  const auto manifestPlan = planNativeRequestCooperative(runtime, requestOptions, input.inspected, withTokens,
     splitter, NativePreSplitFirstPlacement(), preparation, admission, closure, control,
     input.context.deadlineMs, cancelled);
   const auto manifestSelection = manifestPlan.corePlan.participantSelector->select(
@@ -4220,12 +4233,16 @@ BOOST_AUTO_TEST_CASE(RequestPlannerAcquiresIndependentRoleGrantsConcurrently)
   for (auto& role : preparedRoles)
     role.selectedRole = role.role + "#" + std::to_string(role.rank);
 
-  class Splitter final : public NativeModelSplitStrategy {
+  class Splitter final : public CooperativeModelSplitStrategy {
   public:
     explicit Splitter(NativeSplitCandidate candidate) : value(std::move(candidate)) {}
     NativeStrategyIdentity identity() const override { return value.splitter; }
     std::vector<NativeSplitCandidate> enumerate(const NativeModelDescriptor&, const NativeGraphSnapshot&,
-        const NativeCandidateBudget&) const override { return {value}; }
+        const NativeCandidateBudget&, const ExtensionControl& control) const override
+    {
+      control.requireActive();
+      return {value};
+    }
     NativeSplitCandidate value;
   } splitter(input.split);
 
@@ -4335,7 +4352,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerAcquiresIndependentRoleGrantsConcurrently)
 
   std::string rejection;
   try {
-    (void)planNativeRequest(runtime, {}, input.inspected, encoded, splitter,
+    (void)planNativeRequestCooperative(runtime, {}, input.inspected, encoded, splitter,
       NativePreSplitFirstPlacement(), preparation, admission, closure, control,
       input.context.deadlineMs, cancelled);
   }
@@ -4501,15 +4518,19 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
   if (scenario == 16)
     makeInterRoleProbeInput(*ownedInput);
   const auto& input = *ownedInput;
-  class Splitter final : public NativeModelSplitStrategy {
+  class Splitter final : public CooperativeModelSplitStrategy {
   public:
     explicit Splitter(NativeSplitCandidate candidate) : value(std::move(candidate)) {}
     NativeStrategyIdentity identity() const override { return value.splitter; }
     std::vector<NativeSplitCandidate> enumerate(const NativeModelDescriptor&, const NativeGraphSnapshot&,
-      const NativeCandidateBudget&) const override { return {value}; }
+      const NativeCandidateBudget&, const ExtensionControl& control) const override
+    {
+      control.requireActive();
+      return {value};
+    }
     NativeSplitCandidate value;
   };
-  class ProbeOncePlacement final : public NativePlacementStrategy {
+  class ProbeOncePlacement final : public CooperativePlacementStrategy {
   public:
     explicit ProbeOncePlacement(bool invalidIntent, bool useAllowedRttPair = false,
                                 bool useObservationAwareStrategy = false)
@@ -4524,12 +4545,12 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
       const NativeOfferBindingContext& context, const std::string& ackClosedDigest,
       const std::vector<NativeSelectionRoleV3>& roles,
       const std::vector<NativeAdmittedOfferV3>& offers,
-      std::uint64_t nowMs) const override
+      std::uint64_t nowMs, const ExtensionControl& control) const override
     {
       ++calls;
       auto result = useObservationAwareStrategy ?
-        observationAware.proposeRoles(context, ackClosedDigest, roles, offers, nowMs) :
-        baseline.proposeRoles(context, ackClosedDigest, roles, offers, nowMs);
+        observationAware.proposeRoles(context, ackClosedDigest, roles, offers, nowMs, control) :
+        baseline.proposeRoles(context, ackClosedDigest, roles, offers, nowMs, control);
       if (!context.placementProbeRoundCompleted) {
         firstSnapshotDigest = context.placementObservationSnapshotDigest;
         if (result.placementProbeIntent &&
@@ -4800,7 +4821,7 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
     NativeInferenceClient client(user, registry, runtime, conversations, preparation, admission);
     NativeRequestOptions requestOptions;
     std::shared_ptr<ProbeOncePlacement> probePlacement;
-    std::shared_ptr<const NativePlacementStrategy> placement;
+    std::shared_ptr<const CooperativePlacementStrategy> placement;
     if (scenario == 14 || scenario == 15 || scenario == 16) {
       probePlacement = std::make_shared<ProbeOncePlacement>(
         scenario == 14, scenario == 16, scenario == 16);
@@ -4841,7 +4862,7 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
         if (scenario == 7) throw std::runtime_error("application callback fixture failure");
       };
     }
-    auto handle = client.request(model, application, splitter, placement, requestOptions);
+    auto handle = client.requestCooperative(model, application, splitter, placement, requestOptions);
     std::shared_ptr<std::vector<NativeInferenceEvent>> observedEvents;
     std::shared_ptr<std::promise<void>> observedTerminal;
     std::future<void> observedDone;
@@ -6157,7 +6178,7 @@ BOOST_AUTO_TEST_CASE(RealSdkPlacementAndExactReuseBoundaries)
     BOOST_TEST_CONTEXT(sample.at("name").get<std::string>()) {
       Input input(f, sample);
       const NativePreSplitFirstPlacement implementation;
-      const NativePlacementStrategy& strategy = implementation;
+      const auto& strategy = implementation;
       if (sample.at("expected").is_null()) {
         BOOST_CHECK_THROW(strategy.proposeRoles(input.context, input.ackDigest, input.roles, input.offers, 200),
                           std::runtime_error);

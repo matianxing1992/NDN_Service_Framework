@@ -1,6 +1,7 @@
 """Check Wan preparation at its local and Slurm entry points."""
 
 import importlib.util
+import inspect
 from pathlib import Path
 
 import pytest
@@ -16,31 +17,60 @@ def load_module():
     return module
 
 
-def test_prepare_call_binding_matches_main():
+def test_prepare_call_binding_matches_main(tmp_path, monkeypatch):
     module = load_module()
-    positional = [
-        Path("/tmp/ndnsf-di-unit-output/root"),
-        Path("/tmp/ndnsf-di-unit-output/prefix"),
-        None,
-        "pp",
-        "/spec271/wan22",
-        4096,
-        0,
-        False,
-        False,
-        None,
-        False,
-        Path("/tmp/ndnsf-di-unit-output/workload.json"),
-        True,
-        None,
-        None,
-        False,
-        False,
-    ]
-    try:
-        module.prepare(*positional, child_timeout_ms=3600000, generation_timeout_ms=86400000)
-    except (OSError, ValueError, KeyError, RuntimeError):
-        pass
+    output = tmp_path / 'output'
+    prefix = tmp_path / 'prefix'
+    workload = tmp_path / 'workload.json'
+    signature = inspect.signature(module.prepare)
+    calls = []
+
+    def prepare(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        calls.append(bound.arguments)
+        return output / 'deployment.json'
+
+    monkeypatch.setattr(module, 'prepare', prepare)
+    monkeypatch.setattr(module.sys, 'argv', [
+        str(MODULE), '--output', str(output), '--prefix', str(prefix),
+        '--checkpoint-workload', str(workload), '--local-model-cache',
+        '--mode', 'pp', '--child-timeout-ms', '3600000',
+        '--generation-timeout-ms', '86400000',
+    ])
+    module.main()
+    assert len(calls) == 1
+    assert calls[0]['root'] == output
+    assert calls[0]['prefix'] == prefix
+    assert calls[0]['checkpoint_workload'] == workload
+    assert calls[0]['local_model_cache'] is True
+    assert calls[0]['slurm_placement'] is None
+    assert calls[0]['child_timeout_ms'] == 3600000
+    assert calls[0]['generation_timeout_ms'] == 86400000
+
+
+def test_wan_ledger_requires_device_probe_only_for_local_gpu(tmp_path):
+    module = load_module()
+    for relative in (
+        'bin/App_ServiceController', 'bin/DI_NativeArtifactAuthority', 'bin/DI_NativeRequester',
+        'bin/di-native-provider', 'bin/ndnsf-identity-check',
+        'libexec/ndnsf-di/DI_NativeOnnxAssemblyWorker',
+        'lib/libndn-service-framework.so', 'lib/libndnsf-distributed-inference.so',
+    ):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('installed fixture')
+
+    def digest(path):
+        return path.name
+
+    device_query = tmp_path / 'libexec/ndnsf-di/ndnsf-di-device-query'
+    cpu_ledger = module.installed_ledger(tmp_path, digest, False, True)
+    assert str(device_query) not in cpu_ledger['files']
+    with pytest.raises(FileNotFoundError, match='ndnsf-di-device-query'):
+        module.installed_ledger(tmp_path, digest, False, True, require_device_query=True)
+    device_query.touch()
+    gpu_ledger = module.installed_ledger(tmp_path, digest, False, True, require_device_query=True)
+    assert gpu_ledger['files'][str(device_query)]['installed']['sha256'] == device_query.name
 
 
 @pytest.mark.parametrize('separate_image_tmp', [False, True])

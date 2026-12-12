@@ -26,9 +26,12 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-preparation.hpp"
 
 #include <sstream>
 #include <thread>
@@ -178,6 +181,47 @@ BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPaylo
   BOOST_CHECK_EQUAL(opened.vocabSize, 4);
   BOOST_CHECK_EQUAL(opened.shards.front().path, (entry / first).string());
   BOOST_CHECK(std::filesystem::equivalent(entry / second, source / second));
+  {
+    const auto wire = nativeCanonicalJson(manifest);
+    const auto rejected = temp.path("rejected-material");
+    std::size_t transfers = 0;
+    bool withdrawn = false;
+    const auto transfer = [&] (const std::string& digest, const std::filesystem::path& destination,
+                               const std::string&, std::uint64_t) {
+      BOOST_CHECK_EQUAL(digest, pin);
+      ++transfers;
+      std::filesystem::copy_file(source / destination.filename(), destination);
+      withdrawn = true;
+    };
+    BOOST_CHECK_EXCEPTION(stageNativeGgufFolder(wire, rejected, transfer,
+      {nativePlanningDigest("wrong-source"), opened.sourceBytes, {}}), std::invalid_argument,
+      [] (const auto& error) { return std::string_view(error.what()) ==
+                                    "DI_GGUF_FOLDER_MANIFEST_DIGEST"; });
+    BOOST_CHECK_EXCEPTION(stageNativeGgufFolder(wire, rejected, transfer,
+      {pin, opened.sourceBytes - 1, {}}), std::invalid_argument,
+      [] (const auto& error) { return std::string_view(error.what()) ==
+                                    "DI_GGUF_FOLDER_SHARD_IDENTITY"; });
+    BOOST_CHECK_EQUAL(transfers, 0);
+    BOOST_CHECK(!std::filesystem::exists(rejected));
+
+    const auto requireActive = [&] {
+      if (withdrawn)
+        throw std::runtime_error("fixture work revoked");
+    };
+    BOOST_CHECK_EXCEPTION(stageNativeGgufFolder(wire, rejected, transfer,
+      {pin, opened.sourceBytes, requireActive}), std::runtime_error,
+      [] (const auto& error) { return std::string_view(error.what()) == "fixture work revoked"; });
+    BOOST_CHECK_EQUAL(transfers, 1);
+    BOOST_CHECK(std::filesystem::is_empty(rejected));
+
+    const auto retry = stageNativeGgufFolder(wire, rejected, transfer,
+                                             {pin, opened.sourceBytes, {}});
+    BOOST_CHECK_EQUAL(retry.at("sourceDigest").get<std::string>(), pin);
+    BOOST_CHECK_EQUAL(transfers, 3);
+    BOOST_CHECK(stageNativeGgufFolder(wire, rejected, transfer,
+                                     {pin, opened.sourceBytes, {}}) == retry);
+    BOOST_CHECK_EQUAL(transfers, 3);
+  }
   auto pleLayout = opened;
   BOOST_CHECK_EQUAL(nativeGgufFolderPlePath(pleLayout), (entry / first).string());
   std::reverse(pleLayout.shards.begin(), pleLayout.shards.end());
@@ -213,6 +257,274 @@ BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPaylo
   const auto prepared = NativeRequestCatalog::load(nativeCanonicalJson(catalog), {}, control);
   const auto& candidate = prepared.planningCache->candidates.at(0);
   BOOST_CHECK(candidate.candidate.executionPlan.dependencies.empty());
+  auto chatCatalog = catalog;
+  auto chatModel = model;
+  chatModel.adapterId = GGUF_CHAT_ADAPTER;
+  chatModel = fixture::completeModel(std::move(chatModel));
+  chatModel.adapter.backends = {GGUF_CHAT_CPU_BACKEND};
+  chatCatalog["model"] = nativeParseJson(chatModel.canonicalJson());
+  chatCatalog["recipe"]["backend_abi"] = GGUF_CHAT_ABI;
+  chatCatalog["splitter"]["resources_by_role"]["Whole"]["backends"] = {GGUF_CHAT_CPU_BACKEND};
+  const auto chat = NativeRequestCatalog::load(nativeCanonicalJson(chatCatalog), {}, control);
+  const auto& chatCandidate = chat.planningCache->candidates.at(0);
+  BOOST_REQUIRE_EQUAL(chatCandidate.roles.size(), 1);
+  BOOST_CHECK(chatCandidate.candidate.executionPlan.dependencies.empty());
+  BOOST_CHECK(chatCandidate.candidate.roleStateInputsByRole.empty());
+  BOOST_CHECK(chatCandidate.candidate.roleStateOutputsByRole.empty());
+  const auto& chatRole = chatCandidate.roles.front();
+  BOOST_CHECK_EQUAL(chatRole.ggufMaterialIndexDigest, pin);
+  BOOST_CHECK_EQUAL(chatRole.artifactDigest, candidate.roles.front().artifactDigest);
+  BOOST_CHECK_EQUAL(chatRole.layerBegin, 0);
+  BOOST_CHECK_EQUAL(chatRole.layerEnd, opened.layerCount);
+  BOOST_CHECK_EQUAL(chatRole.backend, GGUF_CHAT_CPU_BACKEND);
+  BOOST_REQUIRE_EQUAL(chatRole.expectedInputs.size(), 1);
+  BOOST_REQUIRE_EQUAL(chatRole.expectedOutputs.size(), 1);
+  BOOST_CHECK_EQUAL(chatRole.expectedInputs.front().name, "chat_request");
+  BOOST_CHECK_EQUAL(chatRole.expectedOutputs.front().name, "chat_response");
+  const auto chatTemplate = chat.planningCache->validatedTemplate(
+    *chat.preparation->modelRefFor(chat.model.descriptor), chat.cooperativeSplitter.get());
+  BOOST_REQUIRE(chatTemplate);
+  BOOST_CHECK(!chatTemplate->ggufGeneration());
+  {
+    const ndn::Name producer("/requester");
+    const auto& sourceFree = nativeStoredModelConfigurationIdentity(nativeCanonicalJson(chatCatalog));
+    BOOST_CHECK(!nativeParseJson(sourceFree).at("source").contains("gguf_folder"));
+    std::map<ndn::Name, std::vector<std::uint8_t>> packets;
+    NativeStoredModelPacketIo io;
+    io.requireCurrent = [] {};
+    io.commit = [&] (NativeStoredModelPacketIo::PacketWires wires, const std::string&) {
+      for (auto& wire : wires) {
+        const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(wire))};
+        BOOST_CHECK(producer.isPrefixOf(packet.getName()));
+        BOOST_CHECK(packets.emplace(packet.getName(), std::move(wire)).second);
+      }
+    };
+    io.fetch = [&] (const std::vector<ndn::Name>& names) {
+      NativeStoredModelPacketIo::PacketWires wires;
+      for (const auto& name : names)
+        wires.push_back(packets.at(name));
+      return wires;
+    };
+    ndn::KeyChain keyChain("pib-memory:", "tpm-memory:");
+    const auto published = nativePublishStoredPreparedModel(
+      keyChain, producer, ndn::Name("/repo"), ndn::Name("/requester/model/gguf"), chat,
+      nativeCanonicalJson(chatCatalog), io);
+    const auto index = nativeLoadStoredModelCatalog(published.handle, io);
+    BOOST_CHECK_EQUAL(index.objects().size(), 5);
+    const auto decode = [&] (const std::string& id) {
+      const auto raw = nativeReadStoredModelObject(published.handle, index, id, io);
+      return nativeParseJson(std::string(raw.begin(), raw.end()));
+    };
+    BOOST_CHECK(nativeCanonicalJson(decode(index.catalogId())) == sourceFree);
+    const auto business = decode(index.manifestId());
+    BOOST_CHECK(business.at("schema") == STORED_GGUF_INDEX_SCHEMA);
+    BOOST_CHECK(business.at("manifest") == manifest);
+    const auto facts = decode("prepared-metadata");
+    BOOST_CHECK(facts.at("sourceBytes") == opened.sourceBytes);
+    BOOST_CHECK(facts.at("layerCount") == opened.layerCount);
+    for (std::size_t number = 0; number != 2; ++number) {
+      const auto id = "material-bundle-" + std::to_string(number);
+      const auto& name = index.objects().at(id).object.name;
+      const auto& file = number == 0 ? first : second;
+      BOOST_CHECK(business.at("files").at(file) ==
+                  NativeJson::array({name.toUri(ndn::name::UriFormat::CANONICAL)}));
+      const auto bytes = nativeReadStoredModelObject(published.handle, index, id, io);
+      BOOST_CHECK(bytes == makeSplit(number == 0));
+    }
+    auto metadataOnlyIo = io;
+    metadataOnlyIo.commit = {};
+    metadataOnlyIo.fetch = [&] (const std::vector<ndn::Name>& names) {
+      for (const auto& name : names) {
+        for (const auto& [id, object] : index.objects()) {
+          if (id.compare(0, 16, "material-bundle-") == 0)
+            BOOST_REQUIRE(!object.object.name.isPrefixOf(name));
+        }
+      }
+      return io.fetch(names);
+    };
+    auto missingSource = chatCatalog;
+    missingSource["source"]["gguf_folder"] = temp.path("absent-source").string();
+    const auto restored = nativeOpenStoredPreparedModel(published.handle, metadataOnlyIo, control,
+      NATIVE_REQUEST_CATALOG_MAX_BYTES, nativeCanonicalJson(missingSource));
+    BOOST_CHECK(!restored.publication);
+    BOOST_CHECK_EQUAL(restored.configurationJson, sourceFree);
+    BOOST_CHECK_EQUAL(restored.catalog.model.canonicalSourceBytes, opened.sourceBytes);
+    const auto& recovered = restored.catalog.planningCache->candidates.at(0);
+    BOOST_CHECK_EQUAL(recovered.candidate.candidateDigest, chatCandidate.candidate.candidateDigest);
+    BOOST_CHECK_EQUAL(recovered.roles.front().artifactDigest, chatRole.artifactDigest);
+    const auto keyIndex = nativeBuildStoredGgufObjectKeyIndex(restored.objects);
+    const auto nameOf = [&] (const std::string& id) {
+      return restored.objects.objects().at(id).object.name.toUri(ndn::name::UriFormat::CANONICAL);
+    };
+    const std::set<std::string> expectedNames{
+      nameOf("business-root"), nameOf("material-bundle-0"), nameOf("material-bundle-1")};
+    BOOST_CHECK_EQUAL(keyIndex->ggufFolderIndexName, nameOf("business-root"));
+    BOOST_CHECK(nativeSelectModelObjectKeyDataNames(*keyIndex, recovered.roles.front().nodeIndices)
+                == expectedNames);
+    BOOST_CHECK_THROW(nativeSelectModelObjectKeyDataNames(*keyIndex, {0}), std::invalid_argument);
+    missingSource["recipe"]["context_tokens"] = std::uint64_t{8};
+    BOOST_CHECK_EXCEPTION(nativeOpenStoredPreparedModel(published.handle, metadataOnlyIo, control,
+        NATIVE_REQUEST_CATALOG_MAX_BYTES, nativeCanonicalJson(missingSource)), std::runtime_error,
+      [] (const std::runtime_error& error) {
+        return std::string_view(error.what()) == "DI_STORED_MODEL_LOCAL_POLICY_MISMATCH";
+      });
+  }
+  auto invalidChatRole = chatRole;
+  invalidChatRole.expectedOutputs.front().name = "logits";
+  BOOST_CHECK_THROW(validateNativeAssembly(invalidChatRole), std::invalid_argument);
+  const auto chatExecutable = temp.path("chat-sidecar");
+  std::filesystem::copy_file(ndnsf::test::testFixturePath("llama-server/managed-chat.py"),
+                             chatExecutable);
+  std::filesystem::permissions(chatExecutable, std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+  NativeSelectionProjectionV3 chatProjection;
+  chatProjection.assembly = chatRole;
+  chatProjection.plan = chatCandidate.candidate.executionPlan;
+  chatProjection.planDigest = nativePlanningDigest("chat-plan");
+  chatProjection.canonicalArtifactName = "/requester/model/folder/v=1";
+  const auto noOnnx = [] () -> NativeModelRunnerSpec { throw std::logic_error("unexpected ONNX"); };
+  const auto chatRuntimeFile = temp.path("chat-runtime.json");
+  std::ofstream(chatRuntimeFile) << NativeJson{
+    {"schema", "ndnsf-di-gguf-chat-runtime-v1"}, {"cache_root", temp.path("cache").string()},
+    {"executable", chatExecutable.string()}, {"executable_digest", nativeGgufShardSha256(chatExecutable)},
+    {"context_tokens", std::uint32_t{16}}};
+  const auto chatDeployment = loadNativeGgufChatDeployment(chatRuntimeFile);
+  auto wrongRuntime = chatDeployment;
+  wrongRuntime.executableDigest = nativePlanningDigest("other binary");
+  const auto chatPidFile = entry / "model-00001-of-00002.pid";
+  const std::string verifiedModelName = "authority-verified-chat-model";
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(chatProjection, noOnnx, {}, {}, chatDeployment),
+    std::invalid_argument, [] (const auto& error) {
+      return std::string(error.what()) == "DI_GGUF_CHAT_SELECTION_MISMATCH";
+    });
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(
+    chatProjection, noOnnx, {}, {}, wrongRuntime, verifiedModelName),
+    std::invalid_argument, [] (const auto& error) {
+      return std::string(error.what()) == "DI_GGUF_CHAT_EXECUTABLE_MISMATCH";
+    });
+  BOOST_CHECK(!std::filesystem::exists(chatPidFile));
+  const auto checkChatResult = [&] (NativeModelRunner& runner) {
+    const auto prompt = nativeCanonicalJson(NativeJson{{"model", verifiedModelName},
+      {"messages", NativeJson::array({{{"role", "user"}, {"content", "toy"}}})}});
+    RoleExecutionContext ctx;
+    ctx.inputsByScope.emplace("input", makeEncodedTensorBundle("input", {
+      {"chat_request", TensorElementType::UInt8, {static_cast<std::int64_t>(prompt.size())},
+       {prompt.begin(), prompt.end()}}}));
+    const auto outputs = runner.run(ctx);
+    const auto response = decodeTensorBundle(outputs.at("final-response").payload);
+    BOOST_REQUIRE_EQUAL(response.size(), 1);
+    const auto reply = nativeParseJson(std::string(response[0].payload.begin(),
+                                                  response[0].payload.end()));
+    BOOST_CHECK(reply.at("choices").at(0).at("message").at("content") == verifiedModelName);
+  };
+  {
+    auto spec = prepareMaintainedNativeRole(
+      chatProjection, noOnnx, {}, {}, chatDeployment, verifiedModelName);
+    BOOST_CHECK(!validateNativePreparedRunnerSpec(chatProjection, spec));
+    bindNativeRunnerPreparationContext(spec, chatProjection, {"/provider/test", "boot", 1, {}});
+    RegistryNativeModelRunnerFactory factory;
+    registerMaintainedNativeProviderBackends(factory, nullptr);
+    factory.freeze();
+    const auto runner = factory.create(spec);
+    const auto evidence = runner->executionEvidenceSnapshot();
+    BOOST_REQUIRE(evidence);
+    BOOST_CHECK(!validateNativeProviderRuntimeReadiness(
+      *evidence, chatRole.role, GGUF_CHAT_CPU_BACKEND, "cpu:0", chatRole.artifactDigest));
+    BOOST_CHECK(validateNativeProviderRuntimeReadiness(
+      *evidence, chatRole.role, GGUF_CHAT_CPU_BACKEND, "cpu:1", chatRole.artifactDigest));
+    BOOST_CHECK(validateNativeProviderRuntimeReadiness(
+      *evidence, chatRole.role, GGUF_CHAT_CPU_BACKEND, "cuda:0", chatRole.artifactDigest));
+    checkChatResult(*runner);
+  }
+  int chatPid = 0;
+  BOOST_REQUIRE(static_cast<bool>(std::ifstream(chatPidFile) >> chatPid));
+  BOOST_CHECK(!std::filesystem::exists(std::filesystem::path("/proc") / std::to_string(chatPid)));
+  {
+    const ndn::Name producer("/requester");
+    const ndn::Name publicationPrefix("/requester/model/toy");
+    const NativeStoredModelReference publication{producer, ndn::Name("/repo"),
+      ndn::Name(publicationPrefix).append("root"), nativePlanningDigest("toy-root")};
+    const auto indexName = nativeStoredModelObjectName(publicationPrefix, "gguf-index");
+    const auto firstChunk = nativeStoredModelObjectName(publicationPrefix, "gguf-first-0");
+    const auto secondChunk = nativeStoredModelObjectName(publicationPrefix, "gguf-first-1");
+    const auto lastChunk = nativeStoredModelObjectName(publicationPrefix, "gguf-second-0");
+    const auto archiveIndex = nativeCanonicalJson(NativeJson{
+      {"schema", STORED_GGUF_INDEX_SCHEMA}, {"manifest", manifest},
+      {"files", {{first, {firstChunk.toUri(ndn::name::UriFormat::CANONICAL),
+                          secondChunk.toUri(ndn::name::UriFormat::CANONICAL)}},
+                 {second, {lastChunk.toUri(ndn::name::UriFormat::CANONICAL)}}}}});
+    const std::vector<std::uint8_t> key(32, 19);
+    auto selected = std::make_shared<NativeStoredModelObjectKeyLease>(
+      publication, ndn::Name("/repo/retained"));
+    auto incomplete = std::make_shared<NativeStoredModelObjectKeyLease>(
+      publication, ndn::Name("/repo/retained"));
+    std::map<ndn::Name, std::vector<std::uint8_t>> ciphertext;
+    const auto seal = [&] (const ndn::Name& name, std::vector<std::uint8_t> data) {
+      NativeStoredModelObject object;
+      ciphertext.emplace(name, nativeSealStoredModelObject(key, producer, name, data, object));
+      selected->add({object, 128}, nativeStoredModelObjectKey(key, producer, name));
+      if (name != lastChunk)
+        incomplete->add({object, 128}, nativeStoredModelObjectKey(key, producer, name));
+    };
+    seal(indexName, {archiveIndex.begin(), archiveIndex.end()});
+    const auto firstFile = makeSplit(true);
+    const auto splitAt = firstFile.begin() + 64;
+    seal(firstChunk, {firstFile.begin(), splitAt});
+    seal(secondChunk, {splitAt, firstFile.end()});
+    seal(lastChunk, makeSplit(false));
+    selected->finalize();
+    incomplete->finalize();
+    auto cold = chatDeployment;
+    cold.cacheRoot = temp.path("cold-gguf");
+    auto selectedChat = chatProjection;
+    selectedChat.canonicalArtifactName = indexName.toUri();
+    selectedChat.hasGrantBinding = true;
+    selectedChat.storedModelObjectKeyLease = incomplete;
+    std::vector<ndn::Name> reads;
+    const NativeStoredObjectReader read = [&] (const ndn::Name& name) -> std::optional<ndn::Buffer> {
+      reads.push_back(name);
+      const auto bytes = selectedChat.storedModelObjectKeyLease->open(name, ciphertext.at(name));
+      return ndn::Buffer(bytes.begin(), bytes.end());
+    };
+    BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(selectedChat, noOnnx, {}, [] {}, cold,
+      verifiedModelName, "/requester", read), std::invalid_argument, [] (const auto& error) {
+        return std::string_view(error.what()) == "DI_GGUF_STORED_CHUNK_NOT_ADMITTED";
+      });
+    BOOST_CHECK(reads == std::vector<ndn::Name>{indexName});
+    BOOST_CHECK(!std::filesystem::exists(cold.cacheRoot));
+
+    selectedChat.storedModelObjectKeyLease = selected;
+    reads.clear();
+    const auto revoke = [&] {
+      if (reads.size() >= 2)
+        throw std::runtime_error("fixture revoked stored GGUF");
+    };
+    BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(selectedChat, noOnnx, {}, revoke, cold,
+      verifiedModelName, "/requester", read), std::runtime_error, [] (const auto& error) {
+        return std::string_view(error.what()) == "fixture revoked stored GGUF";
+      });
+    BOOST_CHECK_EQUAL(reads.size(), 2);
+    BOOST_CHECK(std::filesystem::is_empty(cold.cacheRoot));
+
+    reads.clear();
+    auto spec = prepareMaintainedNativeRole(selectedChat, noOnnx, {}, [] {}, cold,
+                                            verifiedModelName, "/requester", read);
+    const std::vector<ndn::Name> expectedReads{indexName, firstChunk, secondChunk, lastChunk};
+    BOOST_CHECK(reads == expectedReads);
+    BOOST_CHECK_EQUAL(nativeGgufShardSha256(spec.path),
+                      manifest["shards"][0]["digest"].get<std::string>());
+    bindNativeRunnerPreparationContext(spec, selectedChat, {"/provider/test", "boot", 1, {}});
+    RegistryNativeModelRunnerFactory factory;
+    registerMaintainedNativeProviderBackends(factory, nullptr);
+    factory.freeze();
+    auto runner = factory.create(spec);
+    const std::filesystem::path staged(spec.path);
+    spec = {};
+    BOOST_CHECK(std::filesystem::is_regular_file(staged));
+    checkChatResult(*runner);
+    runner.reset();
+    BOOST_CHECK(std::filesystem::is_empty(cold.cacheRoot));
+  }
   NativeSelectionProjectionV3 projection;
   projection.assembly = candidate.roles.at(0);
   projection.canonicalArtifactName = "/requester/model/folder/v=1";
@@ -1159,8 +1471,8 @@ BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShar
     NativeRequestOptions options;
     options.stream.emplace();
     options.generation = contract;
-    BOOST_CHECK_EXCEPTION(planNativeRequest(runtime, options, *ownedModel, encoded,
-      *catalog.splitter, placement, *preparation, admission, closure, request, WIRE_DEADLINE_MS,
+    BOOST_CHECK_EXCEPTION(planNativeRequestCooperative(runtime, options, *ownedModel, encoded,
+      *catalog.cooperativeSplitter, placement, *preparation, admission, closure, request, WIRE_DEADLINE_MS,
       nullptr, nullptr, nullptr), std::invalid_argument,
       [&](const auto& error) { return std::string_view(error.what()).find(expected) !=
                                     std::string_view::npos; });

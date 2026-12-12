@@ -22,6 +22,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProtectedProvider.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModelPackage.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Conversation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/wan-video-request.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/RuntimeTestAccess.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-whole-region-entry.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
@@ -1964,6 +1965,7 @@ BOOST_AUTO_TEST_CASE(PreparedRequestsSharePackageButAllocateIndependentIds)
   binding = bindInProcessRuntime(fixture, runtime);
   auto user = runtime->user();
   auto prepared = prepareWithInProcessPump(runtime, *binding.environment);
+  BOOST_CHECK_EQUAL(prepared.serviceName(), "/Inference");
   // This request goes through Runtime::prepare's production client factory;
   // the immediate cancellation keeps this identity probe independent of a
   // Provider response while still using the fixture-owned real Face.
@@ -2008,6 +2010,39 @@ BOOST_AUTO_TEST_CASE(PreparedRequestsSharePackageButAllocateIndependentIds)
               first.status() == RequestStatus::Failed);
   BOOST_CHECK(second.status() == RequestStatus::Cancelled ||
               second.status() == RequestStatus::Failed);
+  runtime->close();
+  BOOST_CHECK(drainWithInProcessPump(binding, runtime, testDrainTimeout()));
+}
+
+BOOST_AUTO_TEST_CASE(VideoUsesTheRuntimeBoundRequestHandle)
+{
+  RuntimeFixture fixture;
+  auto runtime = Runtime::open(runtimeConfig(fixture));
+  auto binding = bindInProcessRuntime(fixture, runtime);
+  const auto model = prepareWithInProcessPump(runtime, *binding.environment);
+  using namespace std::chrono_literals;
+  wan::WanGenerationOptions options;
+  options.generationId = "invalid-toy-video";
+  options.deadline = std::chrono::steady_clock::now() + 3s;
+  const auto destination = fixture.root / "invalid-toy-clip";
+  const wan::VideoRequest request{model, model, model, {}, {}, options, destination};
+  auto foreign = Runtime::open(runtimeConfig(fixture));
+  BOOST_CHECK_EXCEPTION(foreign->user().request(request), DiError, [] (const DiError& error) {
+    return error.code() == "MODEL_RUNTIME_MISMATCH";
+  });
+  foreign->close();
+  BOOST_REQUIRE(foreign->drain(2s));
+
+  const auto handle = runtime->user().request(request);
+  BOOST_CHECK_EQUAL(handle.id(), options.generationId);
+  BOOST_CHECK_EXCEPTION(handle.result(2s), DiError, [] (const DiError& error) {
+    return error.code() == "WAN_GENERATION_FAILED" && error.boundary() == "wan-generation";
+  });
+  BOOST_CHECK(handle.status() == RequestStatus::Failed);
+  BOOST_CHECK(handle.progress().phase == RequestPhase::FAILED);
+  BOOST_CHECK(!std::filesystem::exists(destination));
+  handle.cancel();
+  BOOST_CHECK(handle.status() == RequestStatus::Failed);
   runtime->close();
   BOOST_CHECK(drainWithInProcessPump(binding, runtime, testDrainTimeout()));
 }
@@ -2122,9 +2157,10 @@ BOOST_AUTO_TEST_CASE(OnnxSourceHybridPreparesThroughRuntime)
   auto prepared = prepareWithInProcessPump(runtime, *binding.environment);
   const auto package = ndnsf::di::DiPreparedModelTestAccess::package(prepared);
   BOOST_REQUIRE(package);
-  BOOST_REQUIRE(package->catalog.splitter);
-  const auto candidates = package->catalog.splitter->enumerate(
-    package->catalog.model.descriptor, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1});
+  BOOST_REQUIRE(package->catalog.cooperativeSplitter);
+  const auto candidates = package->catalog.cooperativeSplitter->enumerate(
+    package->catalog.model.descriptor, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   BOOST_CHECK_EQUAL(candidates.front().executionPlan.roles.size(), 4U);
   BOOST_CHECK_EQUAL(candidates.front().sourceTransformByRole.size(), 3U);
@@ -2204,8 +2240,9 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughCoreCollaborationFixture)
   const auto package = ndnsf::di::DiPreparedModelTestAccess::package(prepared);
 
   const auto model = package->catalog.model.descriptor;
-  const auto candidates = package->catalog.splitter->enumerate(
-    model, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1});
+  const auto candidates = package->catalog.cooperativeSplitter->enumerate(
+    model, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   const auto roles = candidates.front().executionPlan.roles;
   BOOST_REQUIRE(!roles.empty());
@@ -2831,8 +2868,9 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
 #endif
   const auto package = ndnsf::di::DiPreparedModelTestAccess::package(prepared);
   const auto model = package->catalog.model.descriptor;
-  const auto candidates = package->catalog.splitter->enumerate(
-    model, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1});
+  const auto candidates = package->catalog.cooperativeSplitter->enumerate(
+    model, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   const auto roles = candidates.front().executionPlan.roles;
   BOOST_REQUIRE(!roles.empty());
@@ -3454,8 +3492,9 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
   auto prepared = prepareWithInProcessPump(runtime, environment);
   const auto package = ndnsf::di::DiPreparedModelTestAccess::package(prepared);
   const auto model = package->catalog.model.descriptor;
-  const auto candidates = package->catalog.splitter->enumerate(
-    model, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1});
+  const auto candidates = package->catalog.cooperativeSplitter->enumerate(
+    model, package->catalog.model.graph, NativeCandidateBudget{1, 1000, 1},
+    ExtensionControl{std::chrono::steady_clock::time_point::max(), {}});
   BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
   const auto roles = candidates.front().executionPlan.roles;
   BOOST_REQUIRE(!roles.empty());

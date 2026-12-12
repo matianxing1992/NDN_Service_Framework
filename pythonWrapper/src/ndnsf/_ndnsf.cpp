@@ -5377,11 +5377,30 @@ public:
     {
       std::mutex mutex;
       std::condition_variable cv;
-      PyServiceResponse output;
+      std::optional<nsf::ResponseMessage> response;
+      std::string error;
       std::atomic_bool terminalClaimed{false};
       bool done = false;
     };
     auto state = std::make_shared<TargetedSyncState>();
+    // Core callbacks may release the last state reference on the Face thread.
+    // Only the Python caller converts the native response to Python objects.
+    const auto makeOutput = [&state] {
+      PyServiceResponse output;
+      if (const auto& response = state->response) {
+        output.status = response->getStatus();
+        output.payload = toPyBytes(response->getPayload());
+        output.error = response->getErrorInfo();
+        output.dataName = response->getDataName();
+        output.signerCertificate = response->getSignerCertificate();
+        output.providerIdentity = response->getProviderIdentity();
+        output.wireDigest = response->getWireDigest();
+      }
+      else {
+        output.error = state->error;
+      }
+      return output;
+    };
 
     auto payload = toBuffer(requestPayload);
     auto submit = [this, providerName, serviceName, payload, timeoutMs, state]() mutable {
@@ -5397,8 +5416,7 @@ public:
             return;
           }
           std::lock_guard<std::mutex> lock(state->mutex);
-          state->output.status = false;
-          state->output.error = "timeout: " + requestId.toUri();
+          state->error = "timeout: " + requestId.toUri();
           state->done = true;
           state->cv.notify_one();
         },
@@ -5406,15 +5424,8 @@ public:
           if (state->terminalClaimed.exchange(true)) {
             return;
           }
-          py::gil_scoped_acquire gil;
           std::lock_guard<std::mutex> lock(state->mutex);
-          state->output.status = response.getStatus();
-          state->output.payload = toPyBytes(response.getPayload());
-          state->output.error = response.getErrorInfo();
-          state->output.dataName = response.getDataName();
-          state->output.signerCertificate = response.getSignerCertificate();
-          state->output.providerIdentity = response.getProviderIdentity();
-          state->output.wireDigest = response.getWireDigest();
+          state->response = response;
           state->done = true;
           state->cv.notify_one();
         });
@@ -5424,13 +5435,18 @@ public:
       boost::asio::post(m_face.getIoContext(), submit);
       const auto deadline = std::chrono::steady_clock::now() +
                             std::chrono::milliseconds(std::max(timeoutMs, 0) + 500);
-      py::gil_scoped_release release;
-      std::unique_lock<std::mutex> lock(state->mutex);
-      if (waitForRuntimeResult(state->cv, lock, deadline,
-                               [state] { return state->done; })) {
-        return state->output;
+      bool ready = false;
+      {
+        py::gil_scoped_release release;
+        std::unique_lock<std::mutex> lock(state->mutex);
+        ready = waitForRuntimeResult(state->cv, lock, deadline,
+                                     [state] { return state->done; });
+        if (!ready)
+          state->terminalClaimed.store(true);
       }
-      state->terminalClaimed.store(true);
+      if (ready) {
+        return makeOutput();
+      }
       PyServiceResponse output;
       output.status = false;
       output.error = m_running.load() ? "local deadline" : "runtime stopped";
@@ -5445,7 +5461,7 @@ public:
       {
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->done) {
-          return state->output;
+          return makeOutput();
         }
       }
       py::gil_scoped_release release;

@@ -116,6 +116,15 @@ class InferenceCoordinator:
         self.client = client
         self.coordinator_service = coordinator_service
 
+    @classmethod
+    def from_prepared(cls, coordinator_service: str, *, journal, deployments, user, model):
+        """Bind signed deployment records to an existing native User and PreparedModel."""
+        from .client import _SignedRequests
+
+        return cls(_SignedRequests(
+            journal, deployments=deployments, user=user, prepared_model=model),
+            coordinator_service)
+
     def handle(self, payload: bytes) -> bytes:
         definition, input_payload, deadline, options, _ = (
             decode_coordinator_request(payload))

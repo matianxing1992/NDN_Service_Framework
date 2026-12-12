@@ -41,6 +41,8 @@ SOURCE_REQUIRED = (
     "NDNSF-DistributedRepo/src/RepoProtocol.cpp",
     "NDNSF-DistributedRepo/pythonWrapper/setup.py", "pythonWrapper/setup.py",
     "Experiments/NDNSF_NewAPI_Minindn_Perf.py",
+    "examples/App_ServiceController.cpp",
+    "examples/python/NDNSF-DistributedRepo/generic_object_store/controller.py",
     "tests/standalone/repo-client.cpp",
     "tests/standalone/object-repo-server.cpp",
     "tests/standalone/openabe-policy-lifecycle.cpp",
@@ -70,13 +72,14 @@ BUILD_TARGETS = (
     "object-repo-server", "repo-conformance",
     "repo-inapp-api", "repo-persistent-service",
     "repo-persistent-api", "repo-legacy-import-unit",
-    "repo-legacy-import-integration", "original-data-receipt",
+    "repo-legacy-import-integration", "original-data-receipt", "App_ServiceController",
 )
 BUILD_OUTPUTS = (
     "libndn-service-framework.so", "libndnsf-distributed-inference.so",
     "NDNSF-DistributedRepo/libndnsf-distributed-repo.a",
     "NDNSF-DistributedRepo/DistributedRepoServer",
-    "NDNSF-DistributedRepo/ndnsf-repo-import", *BUILD_TARGETS[4:],
+    "NDNSF-DistributedRepo/ndnsf-repo-import", *BUILD_TARGETS[4:-1],
+    "examples/App_ServiceController",
 )
 INSTALLED_BUILD_OUTPUTS = {
     "libndn-service-framework.so": "libndn-service-framework.so",

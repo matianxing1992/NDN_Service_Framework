@@ -25,6 +25,7 @@ struct NativeRequestControl;
 struct NativeSubgraphEntryContract;
 struct NativeSelectionProjectionV3;
 class AutomaticOnnxRequestBinding;
+class ManagedLlamaSidecar;
 namespace deepseek { struct GgufPipelineMaterials; }
 
 struct NativeModelRunnerSpec
@@ -64,6 +65,8 @@ struct NativeModelRunnerSpec
   /** Custom op type names the sealed kernel ABI binds; recorded for admission. */
   std::vector<std::string> requiredCustomOpTypes;
   std::shared_ptr<const deepseek::GgufPipelineMaterials> ggufPipelineMaterials;
+  /** Live sidecar started for this authorized whole-model role. */
+  std::shared_ptr<ManagedLlamaSidecar> preparedLlamaSidecar;
   // Ordered SUM sites of a Provider-compiled ONNX interval. Set by the native assembler.
   std::vector<std::string> onnxExchangeSteps{};
   // Provider-owned terminal sampling output. Only the last sequence row is consumed.

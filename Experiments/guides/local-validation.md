@@ -19,17 +19,109 @@ nodes覆盖全部拓扑主机。每个managed NFD使用独立socket，各actor�
 记录拓扑摘要、链路延迟与带宽，匹配比较使用同一拓扑。历史兼容入口和显式网络扰动
 沿用各自的拓扑参数。
 
-维护的 Qwen 实验入口是 Experiments/NDNSF_DI_Qwen06B_Native_Minindn.py；
-run --deployment deployment.json --verify 委托上述owner和C++ oracle。
+维护的 Qwen 实验入口是 `Experiments/NDNSF_DI_Qwen06B_Native_Minindn.py`。
+`run --deployment deployment.json --verify` 使用安装态部署入口开启计时并运行独立的未切分 C++
+模型参考。部署配置未包含本地参考源路径时，用 `--model-reference-source` 传入冻结的参考描述符。
 先读当前 --help/schema，再使用明确支持的参数。
 历史 --profile/stage/native-tracer 入口属于兼容实验，不证明统一部署路径。
+
+LlamaServer 本地 GGUF 聊天使用 `Experiments/NDNSF_DI_LlamaServer_Minindn.py`。
+`check --deployment deployment.json` 审核冻结配置，`run --deployment deployment.json`
+通过已安装的原生 Requester 和 Provider 执行。配置使用 `GGUF_FOLDER` 和
+`gguf-llama-chat`。同一准备模型上的多条独立聊天请求可用
+`request.workload: {"mode": "closed-loop", "concurrency": 1}` 和各自的 `turns`。
+运行只需配置中已经封存的本地模型材料。使用 `native-toy --help` 查看本机 toy 入口。
+单独验收语义缓存网络路径时，以 MiniNDN 所需的权限运行
+`examples/python/NDNSF-DistributedInference/llama_server/run_semantic_cache_network_smoke.py`
+并指定 `--prefix` 和 `--output-dir`。默认四次请求复用同一个原生 Provider，结果来自
+`cache-network/result.json`，其中包含逐请求缓存状态、真实 HTTP 调用数和进程退出回执。
+`run_semantic_cache_provider_smoke.py` 复用这一运行路径，默认提交八次请求，可加
+`--metrics-csv` 和 `--summary-json`。汇总延迟取 Requester 墙钟时间，token 节省比为估算。
+用 `native-toy --cache-isolation --prefix ... --output-dir ...` 单独复验两个已授权
+Requester 在同一个 Provider 上的响应缓存隔离。组合 smoke 也包含该用例。
+交互式示例 `examples/python/NDNSF-DistributedInference/llama_server/user.py` 由已安装的
+Python 原生绑定消费运行中部署的 Requester JSON。用 `--config` 指定该文件，`--prompt`
+指定聊天内容。`--requests` 或 `--duration-s` 在同一个已准备模型上提交独立完整请求。
+`--dry-run` 输出发送前的聊天 JSON，可单独运行。
+单独启动示例 Controller 或 Provider 时，`controller.py` 和 `provider.py` 接收安装前缀
+`--prefix`，并把 `--` 后的参数交给 `App_ServiceController` 或 `di-native-provider`。
+Provider 可传 `-- --config /path/to/provider.json`，文件使用原生本机 Provider schema，
+GGUF 聊天运行参数通过 `--gguf-chat-runtime-config` 引用。
+向运行中的 DistributedRepo 发布模型时，使用
+`examples/python/NDNSF-DistributedInference/llama_server/deploy_artifacts.py --prefix ... --config requester.json`。
+Requester JSON 填入 `model_input.mode=publish-stored`、目标 Repo、准备状态和私有句柄路径。
+发布物是 GGUF 模型包。llama-server 可执行文件由 Provider 本机运行配置固定。
+通过 `NDNSF_DI_Run_Minindn_Regressions.py --case llama-server-local`
+或 `NDNSF_Run_Minindn_Quick_Checks.py --case di-llama-server` 跑完整的安装态 toy smoke。
+两条入口都接收 `--native-install-prefix` 与 `--results-dir`，并验收模型切换、材料拒绝、
+语义缓存、预热放置和持久 Repo 缓存重开。Quick Checks 的 `all` 在提供这两个参数时
+包含该用例。
+
+本地持久 Repo 中的 GGUF 分片由同一安装前缀的 `di-prepare-model-cache` 取回。
+发布和取回都使用同一份封存 manifest 与真实发布者的完整 NDN 前缀。
+
+~~~bash
+di-prepare-model-cache --gguf-manifest cache-identity.json --gguf-repo-dir /path/to/repo \
+  --producer /example/model-publisher --gguf-source-dir /path/to/shards
+di-prepare-model-cache --gguf-manifest cache-identity.json --gguf-repo-dir /path/to/repo \
+  --producer /example/model-publisher --cache-root /path/to/gguf-cache \
+  --source-digest "$admitted_digest" --max-source-bytes "$admitted_bytes"
+~~~
+
+第二条命令先核对声明的 manifest 摘要和源文件总预算，再读回并验证分片，最后提交按摘要索引的
+GGUF 文件夹。Requester 与 Provider 可恢复到各自的缓存根。可用 `llama-server-repo-cache-toy`
+本机回归核对重开 Repo、按名读回和完整推理。缓存命中且通过校验时直接复用已有内容。
+
+向本机分布式 Repo 发布 GGUF 聊天包时，部署配置使用 `operation=prepare` 与
+`requester.model_input.mode=publish-stored`，并声明 `catalog.source.gguf_folder`、
+Repo 目标、私有句柄和 preparation journal。通过 `ndnsf-di cluster check/up --config`
+执行。收到 `PUBLISHED` 后保留私有句柄和 journal，重启 Repo 后用相同 journal 重跑可核对
+原发布的签名证明。
+
+本机 GGUF 聊天冷启动验收使用同一 Repo 存储及私有句柄。把部署的
+`requester.model_input.mode` 改成 `stored`，移除 `preparation_state_file` 和
+`catalog.source.gguf_folder`，保留模型和配方摘要。给 Provider 配置一个空 GGUF 缓存根，
+再通过 `NDNSF_DI_LlamaServer_Minindn.py run --deployment` 提交完整请求。用同一 prompt
+的本机输出核对完整结果，并检查任务结束后 Provider 的临时明文目录已经回收。
+需要同模型本机对照时，运行 `NDNSF_DI_Run_Minindn_Regressions.py --case llama-server-real-minindn`，
+传入 `--deployment` 和新的 `--results-dir`。使用 `stored` 时加 `--baseline-folder` 指向
+独立的同摘要目录。脚本校验全部分片与可执行文件，逐轮重放同一请求并比较完整应答。
+
+NativeTracer 全网 campaign 通过安装态控制环境运行
+`python run_llm_full_network_campaign.py --case-manifest cases.json --out-root new-results`。
+清单是 JSON 数组，每项包含 `mode`、`workload`、`deployment` 和
+`expected_outputs`。后者按部署的 `requester.turns` 顺序列出独立参考文件。
+两个文件路径字段可以相对于清单。每项使用独立的部署 ID 与输出路径，调度模式、间隔和并发
+由 `requester.request.workload` 决定。只有声明 `allow_drops: true` 的场景允许本地背压
+丢弃。速率 sweep 使用相同清单，传给 `run_rate_sweep_campaign.py --minindn-case-manifest`，
+并在需要时用 `--minindn-rps-list` 核对实际配置的开环到达速率。
+布局和自动放置分别由 `run_layout_campaign.py` 和 `run_auto_assignment_campaign.py` 启动，
+使用同一 `--case-manifest` 参数。每项额外声明 `expected_providers_by_role`，例如
+`{"Whole": "/example/provider"}`。核对以原生 Provider 的完成回执为准。
+Provider 准入使用 `run_provider_admission_campaign.py`。预期拒绝的轮次在
+`expected_outputs` 对应位置填写 `null`，并在 `expected_rejections` 按 1 起始的轮次
+填写 `code`、`boundary` 和 `message_contains`。该轮需有匹配的原生拒绝回执且无输出。
+若场景在请求中主动停止 Provider，给同一轮声明
+`provider_stop: {"actor": "provider-1", "request_index": 1}`。运行器等原生
+`RUNNER_READY` 后执行本机 Ops 的定向停止，并保存该部署 boot 的停机回执。
+文本流的同请求替换使用 C++ `DiProcess/NativeStreamReplacement*`，分别在首 token
+前后暂停主 Provider。
+给 `di-prepared-process` 提供 `NDNSF_TEST_RUNTIME_PREFIX` 和对应 `LD_LIBRARY_PATH`；
+前缀需要安装 ONNX assembly worker 和 native-source-inspect。选择器用私有 NFD
+运行单次替换及无备用 Provider 的终止用例，并核对完整原生结果、请求身份及清理。
+首 token 后的用例还核对备用 Provider 的前缀重算、后续发布计数和独立 token 序列。
+
+宿主应用 API 的 toy smoke 由 `Experiments/NDNSF_DI_AppApi_Smoke.py` 调用现有 C++
+进程验证器。Waf 构建 `di-prepared-process`，候选安装包含 `--install-experiment-fixtures`。
+用与安装绑定匹配的 Python 执行，并以 `--build`、`--runtime-prefix`、`--python-site` 指向
+验证器、安装前缀和 Python site-packages。成功时输出 `APP_API_NATIVE_TOY_OK`。
 
 Provider 可用 `parameters.tensor-segment-bytes` 配置 DI 张量分段的载荷上限，默认 7,000 B。
 做大对象验收时将其与 `exact-packet-disk-mib`、实际 Producer 名、签名方案和拓扑一起记录。
 安装版在已认证 ACK 中声明分段上限，并对每个实际签名包及整批保留执行现有 wire 检查。
 
-Qwen CPU TP 三轮验收还要运行同一安装前缀中的独立未切分模型对照。使用本次部署
-的状态文件，其路径为 deployment.json 中的 `storage.state_root` 加
+Qwen CPU TP 三轮验收可直接对已有部署收据重放独立参考。使用同一安装前缀和本次部署
+的状态文件，其路径为 `deployment.json` 中的 `storage.state_root` 加
 `deployment_id/state.json`。Requester 正常退出后，确认所有角色和 MiniNDN
 网络均已关闭，再用同一部署用户运行以下命令。
 

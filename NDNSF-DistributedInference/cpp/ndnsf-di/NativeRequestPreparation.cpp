@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -99,7 +100,7 @@ bool sameModel(const NativeModelDescriptor& a, const NativeModelDescriptor& b)
 bool isGgufPipelineModel(const NativeModelDescriptor& model)
 {
   return model.modelFormat == "gguf" &&
-         (model.adapterId == "deepseek-v41" || model.adapterId == GGUF_FOLDER_ADAPTER);
+         (model.adapterId == "deepseek-v41" || isGgufFolderAdapter(model.adapterId));
 }
 
 NativeJson publicationRoot(const NativeArtifactBinding& artifacts)
@@ -160,9 +161,16 @@ void validatePublishedRoleBinding(
   if (isGgufPipelineModel(model.descriptor)) {
     // A pre-authorized, independently pinned manifest is the authority for
     // local shards. The named metadata identity still belongs in Selection.
+    const auto& keyIndex = artifacts.modelObjectKeyIndex;
+    const auto& expectedSource = keyIndex ? keyIndex->ggufFolderIndexName :
+                                            model.canonicalSourceName;
     if (validatedRoot || artifacts.artifactPrefetchRequired ||
         artifacts.manifestDigest != model.modelManifestDigest ||
-        artifacts.modelObjectKeyIndex || artifacts.ownerRecoverableObjects ||
+        artifacts.ownerRecoverableObjects ||
+        (keyIndex && (model.descriptor.adapterId != GGUF_CHAT_ADAPTER ||
+          roles.size() != 1 || !keyIndex->storedPublication || expectedSource.empty() ||
+          roles.front().layerBegin != 0 || roles.front().layerEnd != model.graph.nodes.size() ||
+          !roles.front().nodeIndices.empty())) ||
         artifacts.sourceByRole.size() != roles.size() ||
         artifacts.artifactNameByRole.size() != roles.size()) {
       throw std::runtime_error("DI_GGUF_PIPELINE_ARTIFACT_BINDING_MISMATCH");
@@ -171,7 +179,7 @@ void validatePublishedRoleBinding(
       const auto source = artifacts.sourceByRole.find(role.selectedRole);
       const auto artifact = artifacts.artifactDigestByRole.find(role.selectedRole);
       const auto stable = artifacts.artifactNameByRole.find(role.selectedRole);
-      if (source == artifacts.sourceByRole.end() || source->second != model.canonicalSourceName ||
+      if (source == artifacts.sourceByRole.end() || source->second != expectedSource ||
           stable == artifacts.artifactNameByRole.end() || stable->second != source->second ||
           artifact == artifacts.artifactDigestByRole.end() || artifact->second != role.artifactDigest)
         throw std::runtime_error("DI_GGUF_PIPELINE_ARTIFACT_BINDING_MISMATCH");

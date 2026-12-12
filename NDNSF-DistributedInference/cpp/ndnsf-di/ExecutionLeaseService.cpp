@@ -1,6 +1,8 @@
 #include "ExecutionLeaseService.hpp"
 #include "NativeExecutionPlanJson.hpp"
 #include "NativePlanning.hpp"
+#include "detail/conflict-admission-order.hpp"
+#include "detail/conflict-permit.hpp"
 #include "detail/placement-host-memory.hpp"
 
 #include <ndn-cxx/name.hpp>
@@ -9,12 +11,71 @@
 #include <boost/property_tree/ptree.hpp>
 #include <openssl/evp.h>
 
+#include <algorithm>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
 
 namespace ndnsf::di {
+
+std::vector<std::size_t>
+detail::selectConflictAdmissions(const std::vector<ConflictAdmissionRequest>& queued,
+                         const std::vector<ConflictAdmissionRequest>& granted,
+                         const ConflictAdmissionLimits& limits)
+{
+  const auto isValid = [&limits] (const ConflictAdmissionRequest& claims) {
+    std::set<std::string> seen;
+    if (claims.empty())
+      return false;
+    for (const auto& [resource, quantity, exclusive] : claims) {
+      const auto limit = limits.find(resource);
+      if (resource.empty() || !seen.insert(resource).second || limit == limits.end() ||
+          quantity == 0 || quantity > limit->second.first ||
+          (limit->second.second && !exclusive))
+        return false;
+    }
+    return true;
+  };
+  std::map<std::string, std::vector<std::pair<std::uint64_t, bool>>> active;
+  const auto admit = [&active] (const ConflictAdmissionRequest& claims) {
+    for (const auto& [resource, quantity, exclusive] : claims)
+      active[resource].emplace_back(quantity, exclusive);
+  };
+  for (const auto& claims : granted) {
+    if (!isValid(claims))
+      throw std::invalid_argument("invalid granted conflict admission claim");
+    admit(claims);
+  }
+
+  std::vector<std::size_t> selected;
+  for (std::size_t index = 0; index < queued.size(); ++index) {
+    const auto& claims = queued[index];
+    if (!isValid(claims))
+      continue;
+    const bool blocked = std::any_of(claims.begin(), claims.end(), [&] (const auto& claim) {
+      const auto& [resource, quantity, exclusive] = claim;
+      const auto owners = active.find(resource);
+      if (owners == active.end())
+        return false;
+      const auto& [capacity, exclusiveResource] = limits.at(resource);
+      auto remaining = capacity;
+      for (const auto& [units, ownerExclusive] : owners->second) {
+        if (exclusiveResource || exclusive || ownerExclusive || units > remaining)
+          return true;
+        remaining -= units;
+      }
+      return quantity > remaining;
+    });
+    if (!blocked) {
+      selected.push_back(index);
+      admit(claims);
+    }
+  }
+  return selected;
+}
+
 
 NativeLeaseResourceCharge
 nativeLeaseResourceCharge(const NativeSelectionRoleV3& role)
@@ -152,6 +213,7 @@ operationName(LeaseOperation operation)
     case LeaseOperation::Abort: return "ABORT";
     case LeaseOperation::Renew: return "RENEW";
     case LeaseOperation::Release: return "RELEASE";
+    case LeaseOperation::Inspect: return "INSPECT";
   }
   throw std::invalid_argument("unknown lease operation");
 }
@@ -164,6 +226,7 @@ parseOperation(const std::string& value)
   if (value == "ABORT") return LeaseOperation::Abort;
   if (value == "RENEW") return LeaseOperation::Renew;
   if (value == "RELEASE") return LeaseOperation::Release;
+  if (value == "INSPECT") return LeaseOperation::Inspect;
   throw std::invalid_argument("invalid lease operation");
 }
 
@@ -287,6 +350,12 @@ encodeLeaseOperationRequest(const LeaseOperationRequest& request)
     output << quote(key) << ':' << value;
     hasField = true;
   };
+  if (request.attempt != 0) {
+    append("attempt", std::to_string(request.attempt));
+  }
+  if (!request.conflictPermit.empty()) {
+    append("conflictPermit", quote(request.conflictPermit));
+  }
   if (request.expiresAtMs != 0) {
     append("expiresAtMs", std::to_string(request.expiresAtMs));
   }
@@ -333,6 +402,8 @@ decodeLeaseOperationRequest(const std::string& wire)
     root.get<std::string>("resourceBindingProof", ""));
   request.roles = readStringArray(root, "roles");
   request.expiresAtMs = root.get<uint64_t>("expiresAtMs", 0);
+  request.attempt = root.get<uint64_t>("attempt", 0);
+  request.conflictPermit = root.get<std::string>("conflictPermit", "");
   if (request.requestId.empty() || request.planDigest.empty() ||
       request.idempotencyKey.empty() || request.targetServiceName.empty()) {
     throw std::invalid_argument("lease request is missing required binding fields");
@@ -396,14 +467,30 @@ ExecutionLeaseService::ExecutionLeaseService(
   std::string providerName, std::string targetServiceName,
   ConflictKeyResolver conflictKeyResolver,
   std::shared_ptr<SharedExecutionLeaseState> sharedState)
+  : ExecutionLeaseService(std::move(providerName), std::move(targetServiceName),
+                          std::move(conflictKeyResolver), std::move(sharedState), nullptr)
+{
+}
+
+ExecutionLeaseService::ExecutionLeaseService(
+  std::string providerName, std::string targetServiceName,
+  ConflictKeyResolver conflictKeyResolver,
+  std::shared_ptr<SharedExecutionLeaseState> sharedState,
+  std::shared_ptr<const detail::ConflictLeasePolicy> conflictPolicy)
   : m_providerName(std::move(providerName))
   , m_targetServiceName(std::move(targetServiceName))
   , m_conflictKeyResolver(std::move(conflictKeyResolver))
   , m_sharedState(std::move(sharedState))
+  , m_conflictPolicy(std::move(conflictPolicy))
 {
   if (m_providerName.empty() || m_targetServiceName.empty() || !m_conflictKeyResolver ||
       !m_sharedState) {
     throw std::invalid_argument("execution lease service requires provider and resolver");
+  }
+  if (m_conflictPolicy && (!m_conflictPolicy->publicKey ||
+      !m_conflictPolicy->authority.is_object() || m_conflictPolicy->resource.empty() ||
+      m_conflictPolicy->quantity == 0)) {
+    throw std::invalid_argument("invalid Provider conflict permit policy");
   }
 }
 
@@ -435,6 +522,26 @@ ExecutionLeaseService::handle(const ExecutionLeaseRequestContext& context,
     return encodeLeaseOperationResponse(response);
   }
 
+  if (request.operation == LeaseOperation::Inspect) {
+    LeaseOperationResponse response;
+    response.operation = request.operation;
+    const auto existing = m_sharedState->table.find(request.leaseId);
+    if (!existing || existing->providerEpoch != request.providerEpoch ||
+        existing->requesterName != context.requesterIdentity ||
+        existing->requestId != request.requestId || existing->planDigest != request.planDigest ||
+        existing->serviceName != m_targetServiceName) {
+      response.reasonCode = "LEASE_BINDING_MISMATCH";
+    }
+    else {
+      response.status = true;
+      response.reasonCode = "OK";
+      response.leaseId = existing->leaseId;
+      response.providerEpoch = existing->providerEpoch;
+      response.state = ndn_service_framework::toString(existing->state);
+    }
+    return encodeLeaseOperationResponse(response);
+  }
+
   if (request.operation != LeaseOperation::Prepare) {
     // Shared table: the non-Prepare wire ops carry only leaseId/epoch/
     // requester/idempotency, so an existing row must first be pinned to this
@@ -460,9 +567,6 @@ ExecutionLeaseService::handle(const ExecutionLeaseRequestContext& context,
       response.reasonCode = ndn_service_framework::execution_lease_reason::STALE_EPOCH;
       return encodeLeaseOperationResponse(response);
     }
-    // All targets of the host serialize resolver+prepare on the shared mutex,
-    // so slot selection cannot race across services of the same host.
-    std::lock_guard<std::mutex> lock(m_sharedState->prepareMutex);
     ndn_service_framework::GenericExecutionLease lease;
     lease.providerName = m_providerName;
     lease.requesterName = context.requesterIdentity;
@@ -473,6 +577,32 @@ ExecutionLeaseService::handle(const ExecutionLeaseRequestContext& context,
     lease.resourceBindingProof = request.resourceBindingProof;
     lease.expiresAtMs = request.expiresAtMs;
     lease.idempotencyKey = request.idempotencyKey;
+    if (m_conflictPolicy || !request.conflictPermit.empty()) {
+      try {
+        if (!m_conflictPolicy || request.attempt == 0 || request.conflictPermit.size() > (64U << 10))
+          throw std::invalid_argument("missing conflict permit context");
+        const auto& policy = *m_conflictPolicy;
+        const detail::ConflictPermitBinding binding{
+          policy.authority, context.requesterIdentity, request.requestId, request.attempt,
+          policy.resource, m_providerName, m_sharedState->table.providerEpoch()};
+        const auto permit = detail::verifyNativeConflictPermit(
+          nativeParseJson(request.conflictPermit, 8), *policy.publicKey, binding,
+          request.planDigest, nowMs);
+        if (permit.quantity != policy.quantity)
+          throw std::invalid_argument("incorrect conflict permit quantity");
+        lease.authorizationDeadlineMs = permit.expiresAt;
+        lease.expiresAtMs = std::min(lease.expiresAtMs, permit.expiresAt);
+        lease.idempotencyKey = "conflict-permit:" + permit.permitId;
+      }
+      catch (const std::exception&) {
+        LeaseOperationResponse response;
+        response.operation = request.operation;
+        response.reasonCode = "DI_CONFLICT_PERMIT_REJECTED";
+        return encodeLeaseOperationResponse(response);
+      }
+    }
+    // Shared state serializes slot selection across services after admission.
+    std::lock_guard<std::mutex> lock(m_sharedState->prepareMutex);
     result = m_sharedState->table.prepareWithLocalConflictKeys(
       std::move(lease), nowMs, request.roles, [&] {
         return m_conflictKeyResolver(request, context);

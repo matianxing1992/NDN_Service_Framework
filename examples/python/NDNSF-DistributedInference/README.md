@@ -1,24 +1,10 @@
 # NDNSF-DistributedInference Examples
 
-This directory contains runnable examples for the high-level
-`ndnsf_distributed_inference` APP API. If you are new to this API, start here
-instead of calling the lower-level `ndnsf` Python wrapper directly.
-
-The examples demonstrate the same workflow:
-
-```text
-1. Generate or review a policy YAML.
-2. Start an APPController from that policy.
-3. Start providers from that policy.
-4. Start a user/client from that policy.
-5. The user calls distributed_inference(service, input_object).
-6. Providers exchange activation objects according to the dependency graph.
-7. The user receives final predictions.
-```
-
-The important point is that the user does not manually choose NDN names,
-Interest/Data packets, segment names, NAC-ABE attributes, or provider-specific
-dependency topics. The service policy and APP API hide that machinery.
+Use the installed `ndnsf_distributed_inference.api` binding for inference.
+Start the Controller and independent Providers with their own configuration.
+The Requester prepares a model and calls `User.request` once per complete task.
+The native runtime handles authorization, placement, dependency exchange and
+result delivery.
 
 ## Install
 
@@ -54,22 +40,19 @@ yolo_2x2/
   assigned role artifact.
 
 pytorch_eager_2x2/
-  Four-role fully connected ONNX inference generated from a PyTorch-defined
-  model. The splitter exports a full ONNX reference graph, analyzes candidate
-  cut points, and writes four ONNX shards: two hidden-layer shards and two
-  output-layer shards. The distributed output is checked against the local
-  full-model reference.
+  A PyTorch-defined FC toy exported as one ONNX graph. Native deployment
+  cuts the graph into four sequential roles and compares the output with
+  an independent NumPy reference.
 ```
 
 For a deployment-oriented ONNX path, use `yolo_split/` or `yolo_2x2/`.
 Use `yolo_2x2/split_model.py --layout 3x2` when the experiment needs a custom
 YOLO sequential chunk layout.
-For a compact model-specific splitter that demonstrates horizontal splitting
-inside fully connected layers, use `pytorch_eager_2x2/`.
+For a compact example of native sequential partitioning, use `pytorch_eager_2x2/`.
 
 ## Policy Files
 
-Each example has a `*_policy.yaml`. This file is the deployment contract:
+The older Python deployment examples use a `*_policy.yaml`:
 
 ```text
 runtime.user_identity       identity used by the client/user process
@@ -113,28 +96,28 @@ coverage, and artifact-security status. `--explain` is an alias for
 
 ## Optional GUI
 
-If you want to generate or inspect a policy without editing YAML by hand, start
-the lightweight DI GUI from the repository root:
+Start the GUI from the repository root using the Python environment containing
+the installed application and Ops packages.
 
 ```bash
-PYTHONPATH="NDNSF-DistributedInference:$PYTHONPATH" \
-python3 Experiments/NDNSF_DI_GUI.py
+"$ops_python" Experiments/NDNSF_DI_GUI.py
 ```
 
 For a one-command GUI preflight and optional MiniNDN smoke:
 
 ```bash
-python3 Experiments/NDNSF_DI_GUI_Minindn.py
-python3 Experiments/NDNSF_DI_GUI_Minindn.py --run-minindn --case app-api --no-gui
-python3 Experiments/NDNSF_DI_GUI_Minindn.py --run-minindn --case yolo-2x2 --no-gui
+"$ops_python" Experiments/NDNSF_DI_GUI_Minindn.py
+"$ops_python" Experiments/NDNSF_DI_GUI_Minindn.py --run-minindn --case qwen06b-native --no-gui \
+  --regression-arg=--deployment --regression-arg="$deployment"
 ```
 
 The GUI has tabs for creating a service project, editing and validating a
 policy, inspecting ONNX graph split candidates, selecting local `ndnsec`
 identities, and launching example controller/provider/user processes. Its
-Deployment Runner defaults to the YOLO 2x2 MiniNDN smoke path, which starts
-MiniNDN, executes distributed inference, and reports
-`YOLO_2X2_NATIVE_REQUESTER_MININDN_OK`. The `Controller`, `User`, and `Provider` tabs
+Regression Runner can launch the installed native Qwen or YOLO regression.
+Enter the frozen deployment or YOLO candidate arguments in the runner.
+The direct `Controller`, `User`, and `Provider` tabs exercise Core requests
+and collaboration independently of the model runtime. They
 are separate because a real node may run one or more roles at the same time. It
 uses the same policy format and validation logic as the command-line tools.
 The role tabs also include the normal NDN certificate workflow: users and
@@ -142,88 +125,47 @@ providers generate their own key requests, the controller/root node signs those
 requests, and the signed certificates are copied back and installed on the
 requesting nodes.
 
-## User-Side API
+## Submit a request
 
-Application users should normally write only this:
+Run the [text example](spec116_user_api.py) with an installed host binding
+and a native Requester configuration that declares the model key.
 
-```python
-from ndnsf_distributed_inference.app_sdk.client import APPClient
-
-client = APPClient.from_config("yolo_policy.yaml")
-service = "/AI/YOLO/SplitInference"
-
-print(client.describe_input(service))
-print(client.describe_output(service))
-
-result = client.distributed_inference(service, image_tensor)
+```bash
+python3 examples/python/NDNSF-DistributedInference/spec116_user_api.py \
+  --config /path/to/requester.json --model-key default
 ```
 
-For concurrent requests:
+The example opens a `Runtime`, prepares the model with `user.prepare` and
+submits a single `user.request(model, value, options=options)`. Use the returned
+handle to read the result or cancel. Keep the runtime open until work drains.
+For image inputs, see the [YOLO requester](yolo_2x2/user.py).
 
-```python
-future = client.async_distributed_inference(service, image_tensor)
-result = future.result(timeout=30)
-```
-
-If the policy declares `codec: npz`, common numpy tensor inputs are encoded
-automatically. Use a custom input encoder only for model-specific preprocessing
-that a generic tensor encoder cannot know.
-
-## Provider-Side API
-
-Providers register the service and advertise roles:
-
-```python
-from ndnsf_distributed_inference.app_sdk.provider import APPProvider
-
-provider = APPProvider.from_config("yolo_policy.yaml", provider_id="A")
-provider.serve_service(
-    service="/AI/YOLO/SplitInference",
-    roles="all",
-    handler=handle_assigned_role,
-    backends=["onnxruntime"],
-    temp_dir="/tmp/ndnsf-di-provider-A",
-    has_model=False,
-    can_provision=True,
-)
-provider.run()
-```
-
-In the homogeneous-worker case, all providers can advertise `roles="all"`.
-The assignment tells each selected provider which role to run. If dynamic
-provisioning is enabled, the provider fetches the model/runtime artifact for
-that assigned role.
-
-## Controller API
-
-The controller starts from the same policy:
-
-```python
-from ndnsf_distributed_inference.app_sdk.controller import APPController
-
-controller = APPController.from_config("yolo_policy.yaml")
-controller.run()
-```
-
-The controller distributes NDNSF permissions and trust material generated from
-the policy. In real deployments, run it on the node that owns the controller
-identity and trust root.
+The installed `App_ServiceController` manages permissions. Each
+`di-native-provider` advertises local capabilities and validates its assignment
+before resolving model material from cache or Repo. See the native deployment
+commands below for process ownership and cleanup.
 
 ## Running the MiniNDN Examples
 
 Run these commands from the repository root.
 
-Historical two-stage YOLO ONNX split:
+For two-stage YOLO, use a frozen native MiniNDN deployment with two managed
+Providers on distinct nodes. Supply the source graph from the fixture to an
+`ONNX_SOURCE` component catalog and set `boundary_node` or `boundary_nodes`
+to the chosen cut or the alternatives. Bind the exported input, options and
+independent oracle to the Requester.
 
 ```bash
-sudo -E python3 Experiments/NDNSF_DI_YoloSplit_Minindn.py
+python3 examples/python/NDNSF-DistributedInference/yolo_split/split_model.py \
+  --model "$weights" --input-size 32 --native-fixture --out-dir "$fixture"
+sudo -E "$ops_python" Experiments/NDNSF_DI_YoloSplit_Minindn.py \
+  --deployment "$deployment" --fixture "$fixture"
 ```
 
-Expected markers:
+The success marker includes the application request ID and deployment receipt.
 
 ```text
-YOLO_SPLIT_RESULT ... ok=true
-YOLO_SPLIT_MININDN_OK ...
+YOLO_SPLIT_MININDN_OK request=... state=...
 ```
 
 Four-role YOLO 2x2 with the installed requester and providers. Set `candidate`, `candidate_sha256`, and `model` to the frozen Spec 201 inputs.
@@ -238,17 +180,25 @@ sudo -E python3 Experiments/NDNSF_DI_Run_Minindn_Regressions.py \
 YOLO_2X2_NATIVE_REQUESTER_MININDN_OK ...
 ```
 
-Four-role PyTorch-defined fully connected ONNX split:
+The PyTorch-defined FC toy uses one portable ONNX graph. Export the frozen
+input and the independent NumPy reference with the graph.
 
 ```bash
-sudo -E python3 Experiments/NDNSF_DI_PyTorch2x2_Minindn.py
+python3 examples/python/NDNSF-DistributedInference/pytorch_eager_2x2/split_model.py \
+  --out-dir "$fixture"
+sudo -E "$ops_python" Experiments/NDNSF_DI_PyTorch2x2_Minindn.py \
+  --deployment "$deployment" --fixture "$fixture"
 ```
 
-Expected markers:
+Use a frozen native MiniNDN deployment with four managed Providers on distinct
+nodes. The Requester catalog declares one component candidate with three
+ordered `pipeline_boundaries`. Bind one turn to the exported `input.bin` and
+`options.json`, and put the contents of `oracle.json` in `requester.oracle`.
+The requester compares the complete output tensor. The experiment checks the
+four role completions, the three dependencies and process cleanup.
 
 ```text
-PYTORCH_2X2_RESULT ... ok=true
-PYTORCH_2X2_MININDN_OK ...
+PYTORCH_2X2_MININDN_OK request=... state=...
 ```
 
 The unified runner retains the native `yolo-2x2` candidate workflow and
@@ -315,36 +265,9 @@ python3 examples/python/NDNSF-DistributedInference/yolo_2x2/split_model.py \
   --out-dir /tmp/ndnsf-yolo-detect-auto-2x2
 ```
 
-## Manual Multi-Process Run
+## Native Deployment
 
-MiniNDN is the easiest way to run a full topology, but you can also run the
-same APP roles manually in separate shells if local routing and certificates
-are already prepared.
-
-For `yolo_split/`:
-
-```bash
-python3 examples/python/NDNSF-DistributedInference/yolo_split/split_model.py
-
-python3 examples/python/NDNSF-DistributedInference/yolo_split/controller.py \
-  --config examples/python/NDNSF-DistributedInference/yolo_split/yolo_policy.yaml
-
-python3 examples/python/NDNSF-DistributedInference/yolo_split/provider.py \
-  --config examples/python/NDNSF-DistributedInference/yolo_split/yolo_policy.yaml \
-  --provider-id A \
-  --temp-dir /tmp/ndnsf-yolo-stage0
-
-python3 examples/python/NDNSF-DistributedInference/yolo_split/provider.py \
-  --config examples/python/NDNSF-DistributedInference/yolo_split/yolo_policy.yaml \
-  --provider-id B \
-  --temp-dir /tmp/ndnsf-yolo-stage1
-
-python3 examples/python/NDNSF-DistributedInference/yolo_split/user.py \
-  --config examples/python/NDNSF-DistributedInference/yolo_split/yolo_policy.yaml
-```
-
-Manual runs are useful for debugging APIs, but MiniNDN is preferred for
-network-level regression because it starts per-node NFDs and routes.
+The MiniNDN launchers use the installed Ops entry point to manage process ownership, routing and cleanup. Use the same deployment configuration to inspect the run with `ndnsf-di cluster status`.
 
 ## Dynamic Provisioning and Repo-Backed Artifacts
 
@@ -373,7 +296,7 @@ provider identity is not listed in service providers
 service role has no authorized provider
 artifact path points to a missing file
 Repo artifact binding is invalid or unauthorized for this requester
-input tensor shape/dtype does not match client.describe_input(service)
+input shape or dtype disagrees with the prepared model schema
 provider has can_provision=False but does not have local model shards
 production trust.anchor_file is missing
 ```

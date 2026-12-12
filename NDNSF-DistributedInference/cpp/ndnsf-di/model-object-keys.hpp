@@ -38,6 +38,7 @@ struct NativeModelObjectKeyIndexV1
   std::map<std::string, std::set<std::string>> payloadIdsByDataName;
   bool deferredStoredBundles = false;
   std::string tokenizerName;
+  std::string ggufFolderIndexName;
 };
 
 /** Request-scoped Provider keys for one admitted stored-model assignment.
@@ -188,6 +189,10 @@ nativeBuildStoredModelObjectKeyIndex(const NativeStoredModelReference& publicati
   const NativeStoredModelCatalog& objects,
   const NativePreparedCanonicalPublication& preparedPublication,
   bool deferredStoredBundles = false);
+
+/** Project a previously opened whole-model GGUF package into the object-key path. */
+std::shared_ptr<const NativeModelObjectKeyIndexV1>
+nativeBuildStoredGgufObjectKeyIndex(const NativeStoredModelCatalog& objects);
 
 /** Request-owned port to read authenticated indexes for selected weight bundles. */
 struct NativeStoredModelPartAccess

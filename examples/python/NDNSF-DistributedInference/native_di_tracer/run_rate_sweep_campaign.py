@@ -6,12 +6,14 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
+import os
 from pathlib import Path
 import subprocess
 import sys
 from typing import Any
 
-from run_layout_campaign import run_one
+from run_llm_full_network_campaign import native_cases, run_campaign
 
 
 ROOT = Path(__file__).resolve().parent
@@ -150,65 +152,6 @@ def run_planner(out_root: Path,
     }
 
 
-def run_minindn_auto(out_root: Path,
-                     target_rps: float,
-                     provider_check_timeout: int,
-                     activation_pad_bytes: int,
-                     role_execution_delay_ms: float,
-                     requests: int,
-                     concurrency: int) -> dict[str, Any]:
-    row = run_one(
-        "auto",
-        1,
-        out_root / "minindn" / rps_dir_name(target_rps),
-        provider_check_timeout,
-        [],
-        activation_pad_bytes,
-        role_execution_delay_ms,
-        requests,
-        concurrency,
-        target_rps,
-    )
-    return {
-        "targetRps": target_rps,
-        "assignmentResolved": row["assignmentResolved"],
-        "selectedCandidate": row["selectedCandidate"],
-        "successCount": row["successCount"],
-        "failureCount": row["failureCount"],
-        "workloadMeanMs": round(float(row["meanMs"]), 3),
-        "workloadP95Ms": round(float(row["p95Ms"]), 3),
-        "throughputRps": round(float(row["throughputRps"]), 3),
-        "providerQueueWaitMeanMs": round(float(row["providerQueueWaitMeanMs"]), 3),
-        "providerQueueWaitMaxMs": round(float(row["providerQueueWaitMaxMs"]), 3),
-        "providerCapacityRows": int(row["providerCapacityRows"]),
-        "providerCapacityPendingMean": round(
-            float(row["providerCapacityPendingMean"]), 3),
-        "providerCapacityPendingMax": round(
-            float(row["providerCapacityPendingMax"]), 3),
-        "providerCapacityReadyQueueMean": round(
-            float(row["providerCapacityReadyQueueMean"]), 3),
-        "providerCapacityReadyQueueMax": round(
-            float(row["providerCapacityReadyQueueMax"]), 3),
-        "providerCapacityWaitingInputsMean": round(
-            float(row["providerCapacityWaitingInputsMean"]), 3),
-        "providerCapacityWaitingInputsMax": round(
-            float(row["providerCapacityWaitingInputsMax"]), 3),
-        "providerCapacityActiveWorkersMean": round(
-            float(row["providerCapacityActiveWorkersMean"]), 3),
-        "providerCapacityActiveWorkersMax": round(
-            float(row["providerCapacityActiveWorkersMax"]), 3),
-        "selectedProviderMaxUtilization": round(
-            float(row["selectedProviderMaxUtilization"]), 6),
-        "selectedProviderCapacityQueuePressureMs": round(
-            float(row["selectedProviderCapacityQueuePressureMs"]), 3),
-        "selectedDependencyByteRateMbps": round(
-            float(row["selectedDependencyByteRateMbps"]), 6),
-        "selectedDependencyRatePressureMs": round(
-            float(row["selectedDependencyRatePressureMs"]), 3),
-        "resultDir": row["resultDir"],
-    }
-
-
 def main(argv: list[str] | None = None) -> int:
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--runtime-profile", default="")
@@ -221,9 +164,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-rps-list",
                         default=default_value(profile_defaults, "target_rps_list", "0,1,2,4,8"))
     parser.add_argument("--minindn-rps-list", default="",
-                        help="Optional subset of RPS values to run through MiniNDN auto")
-    parser.add_argument("--provider-check-timeout", type=int,
-                        default=default_value(profile_defaults, "provider_check_timeout", 60))
+                        help="Expected arrival rates in the native case manifest (0 for closed-loop)")
+    parser.add_argument("--minindn-case-manifest", type=Path,
+                        help="Run installed native MiniNDN deployments with output references")
+    parser.add_argument("--minindn-timeout", type=float, default=1800)
     parser.add_argument("--activation-pad-bytes", type=int,
                         default=default_value(profile_defaults, "activation_pad_bytes", 0))
     parser.add_argument("--role-execution-delay-ms", type=float,
@@ -250,6 +194,21 @@ def main(argv: list[str] | None = None) -> int:
     planner_rps = parse_float_list(args.target_rps_list)
     minindn_rps = parse_float_list(args.minindn_rps_list)
 
+    trials = []
+    if minindn_rps and not args.minindn_case_manifest:
+        parser.error("--minindn-rps-list requires --minindn-case-manifest")
+    if args.minindn_case_manifest:
+        if os.geteuid() != 0 or not 0 < args.minindn_timeout < float("inf"):
+            parser.error("native MiniNDN requires its uid and a positive finite timeout")
+        trials = list(native_cases(args.minindn_case_manifest.resolve(strict=True)))
+        configured_rates = [1000 / trial[2]["interval_ms"] if trial[2]["mode"] == "open-loop"
+                            else 0 for trial in trials]
+        if minindn_rps and (len(minindn_rps) != len(configured_rates) or any(
+                not math.isclose(requested, actual, abs_tol=0.001)
+                for requested, actual in zip(minindn_rps, configured_rates))):
+            parser.error("--minindn-rps-list differs from the native arrival rates")
+        minindn_rps = configured_rates
+
     planner_rows = [
         run_planner(
             out_root,
@@ -260,18 +219,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         for target_rps in planner_rps
     ]
-    minindn_rows = [
-        run_minindn_auto(
-            out_root,
-            target_rps,
-            args.provider_check_timeout,
-            args.activation_pad_bytes,
-            args.role_execution_delay_ms,
-            args.requests,
-            args.concurrency,
-        )
-        for target_rps in minindn_rps
-    ]
+    minindn_rows = run_campaign(trials, out_root / "minindn", args.minindn_timeout) if trials else []
 
     planner_csv = out_root / "rate-planner-sweep.csv"
     minindn_csv = out_root / "rate-minindn-sweep.csv"
@@ -296,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
     (out_root / "rate-sweep-summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n",
         encoding="utf-8")
+    if any(row["status"] != "SUCCESS" for row in minindn_rows):
+        return 1
     print("NDNSF_DI_NATIVE_TRACER_RATE_SWEEP_OK")
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0

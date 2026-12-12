@@ -42,7 +42,8 @@ def requester_task(catalog):
     return tasks[0]
 
 
-def installed_ledger(prefix, file_digest, capture_fixture_trace, local_model_cache):
+def installed_ledger(prefix, file_digest, capture_fixture_trace, local_model_cache,
+                     *, require_device_query=False):
     files = {}
     paths = [prefix / 'bin' / program for program in (
         'App_ServiceController', 'DI_NativeArtifactAuthority', 'DI_NativeRequester',
@@ -51,8 +52,9 @@ def installed_ledger(prefix, file_digest, capture_fixture_trace, local_model_cac
         paths.append(prefix / 'bin/DistributedRepoServer')
     if capture_fixture_trace:
         paths.append(prefix / 'bin/di-wan-video-oracle')
-    paths += [prefix / 'libexec/ndnsf-di/DI_NativeOnnxAssemblyWorker',
-              prefix / 'libexec/ndnsf-di/ndnsf-di-device-query']
+    paths.append(prefix / 'libexec/ndnsf-di/DI_NativeOnnxAssemblyWorker')
+    if require_device_query:
+        paths.append(prefix / 'libexec/ndnsf-di/ndnsf-di-device-query')
     paths += [prefix / 'lib' / name for name in (
         'libndn-service-framework.so', 'libndnsf-distributed-inference.so')]
     for path in paths:
@@ -92,7 +94,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
                                                      env=os.environ)
 
     ledger = (installed_ledger(prefix, deployment['file_digest'], capture_fixture_trace,
-                               local_model_cache) if image_command is None else None)
+                               local_model_cache, require_device_query=local_gpu_device is not None)
+              if image_command is None else None)
     root.mkdir(mode=0o700)
     network = dict(group=namespace + '/group', service=namespace + '/infer',
                    artifact_service=namespace + '/grants', repo_service=namespace + '/repo-objects')
@@ -128,7 +131,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
                 subprocess.run(image_command(stage, build_command), check=True, timeout=120)
                 shutil.copytree(generated, workload)
         else:
-            subprocess.run(build_command, check=True, timeout=120)
+            subprocess.run(build_command, check=True, timeout=120,
+                           env=dict(os.environ, LD_LIBRARY_PATH=str(prefix / 'lib')))
         fixture = json.loads((workload / 'fixture.json').read_bytes())
     else:
         if tile_dit:
@@ -744,18 +748,20 @@ def main():
                 (placement is None and not (args.builder or args.checkpoint_workload))):
             parser.error('cold preparation requires prefix/output/mode and one builder or workload')
         prefix = args.prefix.resolve() if args.prefix else Path(placement['release']['prefix'])
-        print(prepare(args.output.resolve(), prefix,
-                      args.builder.resolve() if args.builder else None,
-                      args.mode, args.namespace, args.inline_limit_bytes,
-                      args.exact_packet_disk_mib, args.capture_fixture_trace, args.tile_dit,
-                      args.tensor_segment_bytes,
-                      args.wire_320p,
-                      args.checkpoint_workload.resolve() if args.checkpoint_workload else None,
-                      args.local_model_cache, args.vae_no_progress_ms, args.local_gpu_device,
-                      placement,
-                      args.proportional_layout, args.chunked_vae,
-                      args.child_timeout_ms, args.generation_timeout_ms,
-                      args.mixed_backend, args.single_gpu_layout, args.denoise_loop))
+        print(prepare(
+            root=args.output.resolve(), prefix=prefix,
+            builder=args.builder.resolve() if args.builder else None,
+            mode=args.mode, namespace=args.namespace, inline_limit=args.inline_limit_bytes,
+            exact_packet_disk_mib=args.exact_packet_disk_mib,
+            capture_fixture_trace=args.capture_fixture_trace, tile_dit=args.tile_dit,
+            tensor_segment_bytes=args.tensor_segment_bytes, wire_320p=args.wire_320p,
+            checkpoint_workload=args.checkpoint_workload.resolve() if args.checkpoint_workload else None,
+            local_model_cache=args.local_model_cache, vae_no_progress_ms=args.vae_no_progress_ms,
+            local_gpu_device=args.local_gpu_device, slurm_placement=placement,
+            proportional_layout=args.proportional_layout, chunked_vae=args.chunked_vae,
+            child_timeout_ms=args.child_timeout_ms, generation_timeout_ms=args.generation_timeout_ms,
+            mixed_backend=args.mixed_backend, single_gpu_layout=args.single_gpu_layout,
+            denoise_loop=args.denoise_loop))
 
 
 if __name__ == '__main__':

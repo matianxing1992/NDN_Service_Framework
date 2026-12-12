@@ -77,6 +77,12 @@ def uses_local_gguf(requester):
     return isinstance(splitter, dict) and splitter.get('kind') == 'DEEPSEEK_V41_GGUF'
 
 
+def uses_gguf_folder(requester):
+    catalog = requester.get('catalog')
+    splitter = catalog.get('splitter') if isinstance(catalog, dict) else None
+    return isinstance(splitter, dict) and splitter.get('kind') == 'GGUF_FOLDER'
+
+
 # A controller accepts a run-scoped revocation, which is how a qualification run turns a rollover
 # from a unit-test scenario into something a deployment actually performs.
 ROLLOVER_PARAMETERS = ('revoke-trigger-file', 'revoke-kind', 'revoke-identity',
@@ -243,6 +249,7 @@ def preparation_deployment(config):
         _object(slurm.get('gpu'), 'platform.slurm.gpu')['count'] = 0
     request = _object(requester.setdefault('request', {}), 'requester.request')
     request.pop('provider_names', None)
+    request.pop('preferred_providers_by_role', None)
     requester.pop('fixed_placement', None)
     if publish_only:
         result['model'] = {}
@@ -251,7 +258,7 @@ def preparation_deployment(config):
                     'test_stream_barrier', 'test_handoff_barrier'):
             requester.pop(key, None)
         for key in ('options_file', 'placement_strategy', 'placement_score_mode',
-                    'independent_requests'):
+                    'independent_requests', 'workload'):
             request.pop(key, None)
     return result
 
@@ -641,7 +648,7 @@ def load_deployment(path, *, prepare_only=False):
                 _fail("actor.credential_home", "owned actors require separate disjoint credential homes")
             homes.add(home)
             resources = _object(actor["resources"], "actor.resources", {
-                "cpus", "gpu_devices", "allow_sharing"}, {"cpus"})
+                "cpus", "gpu_devices", "allow_sharing", "mps_active_thread_percentage"}, {"cpus"})
             _integer(resources["cpus"], "actor.resources.cpus")
             _boolean(resources.setdefault("allow_sharing", False), "actor.resources.allow_sharing")
             devices = _array(resources.setdefault("gpu_devices", []), "actor.resources.gpu_devices")
@@ -649,6 +656,13 @@ def load_deployment(path, *, prepare_only=False):
                 _string(device, "actor.resources.gpu_devices")
             if len(set(devices)) != len(devices) or not set(devices) <= set(nodes[actor["node"]]["gpu_devices"]):
                 _fail("actor.resources.gpu_devices", "duplicate or unavailable node device")
+            if "mps_active_thread_percentage" in resources:
+                field = "actor.resources.mps_active_thread_percentage"
+                percentage = _integer(resources["mps_active_thread_percentage"], field)
+                if (local or actor["kind"] != "provider" or len(devices) != 1 or
+                        not resources["allow_sharing"] or platform["slurm"]["gpu"]["count"] != 1 or
+                        percentage > 100):
+                    _fail(field, "requires a shared, one-GPU Slurm Provider with 1–100 percent")
             reservations[actor["node"]].append(resources)
             _object(actor.setdefault("parameters", {}), "actor.parameters")
         actors[actor_id] = actor
@@ -919,6 +933,13 @@ def _translate_native(config, by_kind, resolve):
                           _array(request["provider_names"], "requester.request.provider_names")]
             if len(set(references)) != len(references) or not set(references) <= known_providers:
                 _fail("requester.request.provider_names", "duplicate or undeclared Provider reference")
+        if "preferred_providers_by_role" in request:
+            field = "requester.request.preferred_providers_by_role"
+            preferences = _object(request["preferred_providers_by_role"], field)
+            if ("fixed_placement" in requester or len(preferences) > 128 or
+                    any(not role or len(role) > 256 or _name(value, field) not in known_providers
+                        for role, value in preferences.items())):
+                _fail(field, "requires dynamic placement with declared Providers")
         if "fixed_placement" in requester:
             placement = _object(requester["fixed_placement"], "requester.fixed_placement")
             references = _object(placement.get("role_providers"), "requester.fixed_placement.role_providers")
@@ -955,10 +976,11 @@ def _translate_native(config, by_kind, resolve):
                 "tensor-segment-bytes",
                 "statistics-file",
                 "cache-compatibility-source-dir",
+                "gguf-chat-runtime-config",
                 "allow-selection-generation-options", "sample-kv-state-values",
                 "capture-ort-profiles",
                 "declared-cpu-ops", "cuda-arena-strategy", "cuda-gpu-mem-limit-mb",
-                "limit-cpu-millicores", "limit-memory-mib", "limit-disk-mib",
+                "limit-cpu-millicores", "limit-memory-mib", "limit-device-memory-mib", "limit-disk-mib",
                 "limit-nic-mbps", "nic-interface", "disk-media",
                 "cuda-compact-cublas-workspace",
                 "compile-tp-onnx",
@@ -1050,6 +1072,16 @@ def _translate_native(config, by_kind, resolve):
                          "provider.parameters.cuda-gpu-mem-limit-mb", minimum=1)
                 if parameters["cuda-gpu-mem-limit-mb"] > 65536:
                     _fail("provider.parameters.cuda-gpu-mem-limit-mb", "exceeds 65536 MiB")
+            if "limit-device-memory-mib" in parameters:
+                field = "provider.parameters.limit-device-memory-mib"
+                if _integer(parameters["limit-device-memory-mib"], field) > 2_147_483_647:
+                    _fail(field, "exceeds the native integer range")
+            if "mps_active_thread_percentage" in actor["resources"]:
+                cap = parameters.get("limit-device-memory-mib")
+                if cap is None or parameters.get("offer-backend") != "onnxruntime-cuda":
+                    _fail("provider.parameters", "MPS requires native CUDA and a device memory cap")
+                if parameters.get("cuda-gpu-mem-limit-mb", cap) > cap:
+                    _fail("provider.parameters.cuda-gpu-mem-limit-mb", "exceeds the MPS client cap")
             field = "provider.parameters.cuda-compact-cublas-workspace"
             if (_boolean(parameters.get("cuda-compact-cublas-workspace", False), field) and
                     not actor["resources"]["gpu_devices"]):
@@ -1137,6 +1169,12 @@ def _translate_native(config, by_kind, resolve):
             if parameters.get("execution-policy") == "LEGACY_READY_SET_V1" and not parameters.get("require-execution-lease"):
                 _fail("provider.parameters.execution-policy", "legacy policy requires execution lease")
             paths(parameters, ("selection-offer-key-file", "kv-handoff-config"), "provider.parameters")
+            paths(parameters, ('gguf-chat-runtime-config',), 'provider.parameters')
+            chat_runtime = 'gguf-chat-runtime-config' in parameters
+            if (parameters.get('offer-backend') == 'llama-server-cpu') != chat_runtime or (
+                    chat_runtime and parameters.get('selection-provisioned') is not True):
+                _fail('provider.parameters.gguf-chat-runtime-config',
+                      'requires selection-provisioned llama-server-cpu offers')
             paths(parameters, ("artifact-cache-dir",), "provider.parameters", exists=False, directory=True)
             paths(parameters, ('cache-compatibility-source-dir',), 'provider.parameters',
                   optional=True, directory=True)
@@ -1279,7 +1317,13 @@ def _translate_requester(requester, network, security, controller, requester_ide
                          allow_test_barriers=False, allow_wan_trace=False):
     model_input = _object(requester.get('model_input', {'mode': 'source'}), 'requester.model_input')
     mode = model_input.get('mode')
-    local_gguf = uses_local_gguf(requester)
+    local_gguf_folder = uses_gguf_folder(requester)
+    local_gguf = local_gguf_folder or uses_local_gguf(requester)
+    gguf_repository = False
+    if local_gguf_folder and mode in ('publish-stored', 'stored'):
+        model = _object(requester['catalog'].get('model'), 'requester.catalog.model')
+        adapter = _object(model.get('adapter'), 'requester.catalog.model.adapter')
+        gguf_repository = adapter.get('name') == 'gguf-llama-chat'
     if mode not in ('source', 'publish-stored', 'stored', 'source-cache'):
         _fail('requester.model_input.mode', 'expected source, publish-stored, stored or source-cache')
     limits = _object(requester.get('limits', {}), 'requester.limits')
@@ -1337,7 +1381,7 @@ def _translate_requester(requester, network, security, controller, requester_ide
             barrier_paths.add(path)
     _bind(requester, "schema", "ndnsf-di-native-requester-v1", "requester.schema")
     fields = {'mode', 'repo_target', 'private_handle_file'}
-    if local_gguf:
+    if local_gguf and not gguf_repository:
         location = 'requester.model_input'
         _object(model_input, location, {'mode'}, {'mode'})
         if mode != 'source' or requester.keys() & {
@@ -1351,12 +1395,16 @@ def _translate_requester(requester, network, security, controller, requester_ide
         if 'publication' in catalog:
             _fail('requester.catalog.publication', 'local GGUF uses pinned staged material')
         location = 'requester.catalog.source'
-        source = _object(catalog.get('source'), location,
-                         required={*GGUF_REQUESTER_INDEX_PATHS, GGUF_REQUESTER_METADATA_DIRECTORY})
+        required = ({'gguf_folder'} if local_gguf_folder else
+                    {*GGUF_REQUESTER_INDEX_PATHS, GGUF_REQUESTER_METADATA_DIRECTORY})
+        source = _object(catalog.get('source'), location, required=required)
         if source.keys() & {'file', 'initializer_file'}:
             _fail(location, 'local GGUF uses a material index and metadata shard')
-        paths(source, GGUF_REQUESTER_INDEX_PATHS, location)
-        paths(source, (GGUF_REQUESTER_METADATA_DIRECTORY,), location, directory=True)
+        if local_gguf_folder:
+            paths(source, ('gguf_folder',), location, directory=True)
+        else:
+            paths(source, GGUF_REQUESTER_INDEX_PATHS, location)
+            paths(source, (GGUF_REQUESTER_METADATA_DIRECTORY,), location, directory=True)
     elif mode == 'source-cache':
         fields = {'mode', 'source_directory', 'source_namespace'}
         if operation != 'run':
@@ -1386,7 +1434,7 @@ def _translate_requester(requester, network, security, controller, requester_ide
             _fail('requester.model_input.mode', 'publish-stored requires prepare operation')
     if mode == 'stored' and operation == 'prepare':
         _fail('requester.model_input.mode', 'stored mode cannot prepare or republish')
-    if not local_gguf:
+    if not local_gguf or gguf_repository:
         _object(model_input, 'requester.model_input', fields, fields)
     if mode == 'source-cache':
         paths(model_input, ('source_directory',), 'requester.model_input', directory=True)
@@ -1400,7 +1448,7 @@ def _translate_requester(requester, network, security, controller, requester_ide
         if 'stored_part_material_bytes' in publication:
             _fail('requester.catalog.publication.stored_part_material_bytes',
                   'multipart publication requires publish-stored mode')
-    if not local_gguf and mode in ('source', 'publish-stored', 'stored'):
+    if (not local_gguf or gguf_repository) and mode in ('source', 'publish-stored', 'stored'):
         forbidden_modes = {'model_repository', 'encrypted_repository'}
         if not cache_prepare:
             forbidden_modes.add('cache_compatibility')
@@ -1425,6 +1473,14 @@ def _translate_requester(requester, network, security, controller, requester_ide
             if mode == 'publish-stored' and 'publication_ms' not in limits:
                 _fail('requester.limits.publication_ms', 'required for multipart publication')
         source = _object(catalog.get('source'), 'requester.catalog.source')
+        if gguf_repository:
+            if publication or source.keys() & {'file', 'initializer_file'} or wan is not None:
+                _fail('requester.catalog', 'GGUF chat requires the folder catalog')
+            if mode == 'publish-stored':
+                _object(source, 'requester.catalog.source', required={'gguf_folder'})
+                paths(source, ('gguf_folder',), 'requester.catalog.source', directory=True)
+            elif 'gguf_folder' in source:
+                _fail('requester.catalog.source', 'stored mode cannot use a local GGUF folder')
         if mode in ('source', 'publish-stored'):
             paths(model_input, ('preparation_state_file',), 'requester.model_input', exists=False)
             if model_input['private_handle_file'] == model_input['preparation_state_file']:
@@ -1517,12 +1573,31 @@ def _translate_requester(requester, network, security, controller, requester_ide
     # native requester owns sequencing, cancellation and request identity.
     independent = _boolean(request.get("independent_requests", False),
                            "requester.request.independent_requests")
-    if independent:
+    workload = request.get("workload")
+    if "workload" in request:
+        field = "requester.request.workload"
+        workload = _object(workload, field, {"mode", "concurrency", "interval_ms"},
+                           {"mode", "concurrency"})
+        if workload["mode"] not in ("open-loop", "closed-loop"):
+            _fail(field + ".mode", "expected open-loop or closed-loop")
+        concurrency = _integer(workload["concurrency"], field + ".concurrency", minimum=1)
+        interval = _integer(workload.get("interval_ms", 0), field + ".interval_ms", minimum=0)
+        if concurrency > 32 or interval > 60000 or (workload["mode"] == "open-loop" and not interval):
+            _fail(field, "invalid concurrency or arrival interval")
+        if (independent or wan is not None or requester.keys() & {"conversation", "kv_handoff",
+                "stream_oracle"} or request.get("input_transport", "INLINE") != "INLINE" or
+                request.get("output_mode", "FULL") != "FULL" or
+                request.get("generation_mode") == "TOKEN_STREAMING" or
+                request.get("application_request_id")):
+            _fail(field, "requires independent inline full-result turns")
+        if not 1 <= len(requester["turns"]) <= 1024:
+            _fail(field, "requires 1–1024 turns")
+    if independent or workload:
         if requester.keys() & {"conversation", "kv_handoff"}:
             _fail("requester.request.independent_requests",
                   "cannot be combined with conversation or kv_handoff")
         turns = requester.get("turns", [])
-        if len(turns) != 2:
+        if independent and len(turns) != 2:
             _fail("requester.request.independent_requests", "requires exactly two turns")
         for turn in turns:
             if turn.keys() & {"conversation_id", "checkpoint_output_file"}:
@@ -1533,6 +1608,9 @@ def _translate_requester(requester, network, security, controller, requester_ide
             outputs.insert(0, requester["statistics_file"])
         if len(set(outputs)) != len(outputs):
             _fail("requester.turns", "independent request outputs must be unique")
+    elif (operation == 'run' and len(requester.get("turns", [])) > 1
+          and "conversation" not in requester):
+        _fail("requester.turns", "multiple turns require conversation or an independent request mode")
     if "conversation" in requester:
         conversation = _object(requester["conversation"], "requester.conversation",
                                required={"journal", "owner"})

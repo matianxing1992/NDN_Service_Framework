@@ -57,7 +57,7 @@ main()
 {
   static_assert(ndnsf::di::kPreparedModelRuntimeApiVersion == 2);
   static_assert(ndnsf::di::kPreparedModelRuntimeProviderApiVersion == 1);
-  static_assert(ndnsf::di::kPreparedModelRuntimeExtensionsApiVersion == 1);
+  static_assert(ndnsf::di::kPreparedModelRuntimeExtensionsApiVersion == 2);
   static_assert(std::is_destructible_v<ndnsf::di::OnnxRuntimeModelRunner>);
 
 #ifndef NDNSF_DI_ENABLE_ONNXRUNTIME_CPP

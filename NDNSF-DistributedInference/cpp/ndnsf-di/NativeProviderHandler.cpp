@@ -1133,8 +1133,8 @@ public:
           executionLeaseTable->cleanupExpired(now);
           {
             std::lock_guard<std::mutex> completedLock(executionLeaseMutex);
-            for (auto it = completedRolesByLease.begin(); it != completedRolesByLease.end();) {
-              if (it->second.deadline <= now) it = completedRolesByLease.erase(it);
+            for (auto it = leaseProgress.begin(); it != leaseProgress.end();) {
+              if (it->second.deadline <= now) it = leaseProgress.erase(it);
               else ++it;
             }
           }
@@ -1186,6 +1186,27 @@ public:
     return attempt;
   }
 
+  ndn_service_framework::ExecutionLeaseResult
+  activateSharedExecutionLease(
+    const std::string& leaseId, const std::string& providerEpoch,
+    const ndn_service_framework::ExecutionLeaseBinding& binding,
+    const std::string& activationKey, std::uint64_t now, std::uint64_t proposedDeadline)
+  {
+    std::lock_guard<std::mutex> lock(executionLeaseMutex);
+    const auto existing = leaseProgress.find(leaseId);
+    // All selected local roles activate the same authenticated reservation. The
+    // first successful activation fixes the proposal used by Core's replay check.
+    const auto activationDeadline = existing == leaseProgress.end() ?
+      proposedDeadline : existing->second.activationDeadline;
+    auto result = executionLeaseTable->validateAndActivate(
+      leaseId, providerEpoch, binding, activationKey, now, activationDeadline);
+    if (result.status && existing == leaseProgress.end()) {
+      leaseProgress.emplace(leaseId, LeaseProgress{
+        {}, result.lease.executionDeadlineMs, activationDeadline});
+    }
+    return result;
+  }
+
   void
   completeExecutionLease(
     ndn_service_framework::ProviderExecutionLeaseTable* table,
@@ -1203,13 +1224,13 @@ public:
     bool shouldRelease = false;
     {
       std::lock_guard<std::mutex> lock(executionLeaseMutex);
-      auto& completed = completedRolesByLease[leaseId];
+      auto& completed = leaseProgress[leaseId];
       completed.deadline = deadline;
       completed.roles.insert(role);
       shouldRelease = completedLocalPlan ||
         completed.roles.size() >= std::max<std::size_t>(1, expectedRoles);
       if (shouldRelease) {
-        completedRolesByLease.erase(leaseId);
+        leaseProgress.erase(leaseId);
       }
     }
     if (shouldRelease) {
@@ -1251,13 +1272,14 @@ public:
   bool executionLeaseCleanupStop = false;
   std::thread executionLeaseCleanupThread;
   std::vector<ExecutionEvidence> executionEvidence;
-  struct LeaseCompletion
+  struct LeaseProgress
   {
     std::set<std::string> roles;
     std::uint64_t deadline = 0;
+    std::uint64_t activationDeadline = 0;
   };
   std::mutex executionLeaseMutex;
-  std::map<std::string, LeaseCompletion> completedRolesByLease;
+  std::map<std::string, LeaseProgress> leaseProgress;
   ExecutionAttemptAuthority attemptAuthority;
   std::mutex localDependencyMutex;
   std::map<std::weak_ptr<const std::vector<std::string>>, std::shared_ptr<LocalDependencyAttempt>,
@@ -2066,6 +2088,7 @@ validateNativeProviderRuntimeReadiness(
   const bool backendRequestsGgufCpu = expectedBackend == "deepseek-v41-gguf-cpu";
   const bool backendRequestsGgufCuda = expectedBackend == "deepseek-v41-gguf-cuda";
   const bool folderCpu = expectedBackend == GGUF_FOLDER_CPU_BACKEND;
+  const bool chatCpu = expectedBackend == GGUF_CHAT_CPU_BACKEND;
   const bool folderCuda = expectedBackend == GGUF_FOLDER_CUDA_BACKEND;
   const bool strataCuda = expectedBackend == GGUF_STRATA_CUDA_BACKEND;
   if (evidence.runnerKind == RunnerKind::NativeYoloPostprocess) {
@@ -2081,7 +2104,7 @@ validateNativeProviderRuntimeReadiness(
        std::all_of(expectedDevice.begin() + 4, expectedDevice.end(),
                    [] (unsigned char ch) { return std::isdigit(ch) != 0; }));
     if (!nativeMergeRequestsCpu || !nativeMergeUsesCpuDevice ||
-        backendRequestsGgufCpu || folderCpu) {
+        backendRequestsGgufCpu || folderCpu || chatCpu) {
       logRuntimeWarn(
         "NDNSF_DI_NATIVE_MERGE_ASSIGNMENT_DIAG expected_backend=" +
         expectedBackend + " expected_device=" + expectedDevice);
@@ -2115,7 +2138,7 @@ validateNativeProviderRuntimeReadiness(
                                   expectedBackend == "onnxruntime-cpu";
   const bool backendIsGenericOnnx = expectedBackend == "onnxruntime";
   if (!backendRequestsCuda && !backendRequestsCpu && !backendRequestsGgufCpu &&
-      !backendRequestsGgufCuda && !folderCpu && !folderCuda && !strataCuda &&
+      !backendRequestsGgufCuda && !folderCpu && !folderCuda && !strataCuda && !chatCpu &&
       !backendIsGenericOnnx) {
     return "DI_RUNTIME_BACKEND_MISMATCH";
   }
@@ -2141,7 +2164,8 @@ validateNativeProviderRuntimeReadiness(
     if (evidence.cpuFallbackUsed) {
       return "DI_RUNTIME_CPU_FALLBACK_USED";
     }
-    const auto cpuRunner = folderCpu ? RunnerKind::GgufFolderCpu :
+    const auto cpuRunner = chatCpu ? RunnerKind::LlamaServer :
+      folderCpu ? RunnerKind::GgufFolderCpu :
       (backendRequestsGgufCpu ? RunnerKind::NativeGgufCpu : RunnerKind::OnnxRuntimeCpu);
     if (!evidence.realCompute ||
         evidence.runnerKind != cpuRunner ||
@@ -2266,11 +2290,15 @@ validateNativePreparedRunnerSpec(
     return "DI_PROVIDER_ASSEMBLY_ROOT_MISSING";
   }
   if (!assembly.ggufMaterialIndexDigest.empty()) {
-    if (spec.role != assembly.selectedRole || spec.kind != "gguf" ||
-        spec.backend != assembly.backend || !spec.path.empty() || spec.entryContract ||
+    const bool chat = assembly.backend == GGUF_CHAT_CPU_BACKEND;
+    if (spec.role != assembly.selectedRole || spec.kind != (chat ? "llama-server" : "gguf") ||
+        spec.backend != assembly.backend || spec.entryContract ||
         !spec.ggufPipelineMaterials || spec.ggufPipelineMaterials->shards.empty() ||
         !spec.ggufPipelineMaterials->contract || !nativeSelectionRoleContractsEqualV3(
-          *spec.ggufPipelineMaterials->contract, assembly)) {
+          *spec.ggufPipelineMaterials->contract, assembly) ||
+        (chat ? (!spec.preparedLlamaSidecar ||
+                 spec.path != spec.ggufPipelineMaterials->shards.front().path) :
+                (!spec.path.empty() || spec.preparedLlamaSidecar))) {
       return "DI_GGUF_PIPELINE_RUNNER_MISMATCH";
     }
     return std::nullopt;
@@ -4517,13 +4545,14 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         logProviderBoundaryStdout("LEASE_ACTIVATION_BEGIN", stageRequestId,
                                   ctx.localProvider().toUri(), role);
         const auto proposedDeadline = now + std::max<uint64_t>(1, config.executionLeaseHardDeadlineMs);
-        const auto activated = config.executionLeaseTable->validateAndActivate(
-          leaseId,
-          providerEpoch,
-          binding,
-          "activate:" + transactionId,
-          now,
-          localAttempt ? localAttempt->leaseDeadline(proposedDeadline) : proposedDeadline);
+        const auto activationKey = "activate:" + transactionId;
+        const auto deadlineProposal =
+          localAttempt ? localAttempt->leaseDeadline(proposedDeadline) : proposedDeadline;
+        const auto activated = config.selectionProvisionedRoles && expectedProviderRoles > 1 ?
+          state->activateSharedExecutionLease(
+            leaseId, providerEpoch, binding, activationKey, now, deadlineProposal) :
+          config.executionLeaseTable->validateAndActivate(
+            leaseId, providerEpoch, binding, activationKey, now, deadlineProposal);
         if (!activated.status || activated.lease.executionDeadlineMs <= now) {
           failInvocation(activated.status ? "LEASE_EXPIRED" : activated.reasonCode);
           return;

@@ -50,7 +50,8 @@ prepareFingerprint(const GenericExecutionLease& lease)
          << lease.requestId << '\n' << lease.serviceName << '\n'
          << lease.planDigest << '\n' << lease.resourceBindingSchema << '\n'
          << bufferFingerprint(lease.resourceBindingProof) << '\n'
-         << join(lease.conflictKeys) << '\n' << lease.expiresAtMs;
+         << join(lease.conflictKeys) << '\n' << lease.expiresAtMs << '\n'
+         << lease.authorizationDeadlineMs;
   return output.str();
 }
 
@@ -280,6 +281,9 @@ ProviderExecutionLeaseTable::prepareImpl(
       lease.resourceBindingProof.empty() || lease.expiresAtMs <= nowMs) {
     return reject("PREPARE", "LEASE_UNAVAILABLE");
   }
+  if (lease.authorizationDeadlineMs != 0 && lease.expiresAtMs > lease.authorizationDeadlineMs) {
+    return reject("PREPARE", "LEASE_EXPIRED");
+  }
   if (resolveKeys) {
     // A scheduler may read this table while choosing a slot.
     lock.unlock();
@@ -452,6 +456,9 @@ ProviderExecutionLeaseTable::validateAndActivate(
   if (!bindingMatches(lease, binding, reason)) {
     return reject("VALIDATE_AND_ACTIVATE", reason, &lease);
   }
+  if (lease.authorizationDeadlineMs != 0) {
+    executionDeadlineMs = std::min(executionDeadlineMs, lease.authorizationDeadlineMs);
+  }
   if (executionDeadlineMs <= nowMs) {
     return reject("VALIDATE_AND_ACTIVATE", "LEASE_EXPIRED", &lease);
   }
@@ -563,6 +570,7 @@ ProviderExecutionLeaseTable::renew(const std::string& leaseId,
                   &lease);
   }
   if (expiresAtMs <= nowMs ||
+      (lease.authorizationDeadlineMs != 0 && expiresAtMs > lease.authorizationDeadlineMs) ||
       (lease.state == ExecutionLeaseState::Executing &&
        lease.executionDeadlineMs != 0 && expiresAtMs > lease.executionDeadlineMs)) {
     return reject("RENEW", "LEASE_EXPIRED", &lease);

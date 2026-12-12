@@ -19,8 +19,7 @@ namespace ndnsf::di {
  * sides each retain a complete source-proven state pair; otherwise no candidate
  * is returned instead of inventing a stateless generation role.
  */
-class AutomaticOnnxSplitStrategy final : public NativeModelSplitStrategy,
-                                         public CooperativeModelSplitStrategy
+class AutomaticOnnxSplitStrategy final : public CooperativeModelSplitStrategy
 {
 public:
   explicit AutomaticOnnxSplitStrategy(std::shared_ptr<const AutomaticOnnxModel> model);
@@ -34,7 +33,7 @@ public:
 
   std::vector<NativeSplitCandidate> enumerate(
     const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
-    const NativeCandidateBudget& budget) const override;
+    const NativeCandidateBudget& budget) const;
 
   std::vector<NativeSplitCandidate> enumerate(
     const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,

@@ -49,9 +49,14 @@ class PublicApiContractTest(unittest.TestCase):
         self.assertIs(provider_api.ProviderConfig, api.ProviderConfig)
         self.assertFalse(hasattr(api, "NativeProviderConfig"))
         self.assertFalse(hasattr(provider_api, "NativeProviderConfig"))
-        self.assertFalse(hasattr(app_sdk.APPProvider, "serve"))
+        for name in ("APPProvider", "APPDeployment", "APPDeploymentLifecycleStore",
+                     "DistributedInferenceEngine", "ProviderRuntimeContext", "RuntimeJournal"):
+            self.assertFalse(hasattr(app_sdk, name), name)
         self.assertFalse({"Enum", "dataclass", "hashlib"} & set(app_sdk.__all__))
         self.assertNotIn("__getattr__", api.__dict__)
+        for name in ("InferenceApplication", "InferenceClient", "InferenceRequestHandle",
+                     "InferenceProvider", "DeploymentHandle"):
+            self.assertFalse(hasattr(api, name), name)
 
 
 
@@ -74,7 +79,7 @@ class PublicApiContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch(
                 "ndnsf_distributed_inference.policy.load_config",
                 return_value=runtime), patch(
-                "ndnsf_distributed_inference.app_sdk.client.InferenceClient.from_application_config",
+                "ndnsf_distributed_inference.app_sdk.client._SignedRequests.from_application_config",
                 return_value=client) as factory:
             InferenceApplication.from_config(
                 "app.yaml", state_root=root, optimization=suite)

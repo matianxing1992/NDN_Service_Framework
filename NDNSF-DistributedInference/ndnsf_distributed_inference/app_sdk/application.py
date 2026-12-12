@@ -18,8 +18,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 
 from .contracts import (
     ApplicationRuntimeConfig, ArtifactReference, DeploymentConstraints,
-    DeploymentDefinition, InferenceOptions, ModelIntent,
-    OptimizationObjective, RequestContract, RequestableDeployment,
+    DeploymentDefinition, ModelIntent,
+    OptimizationObjective, RequestContract,
 )
 
 
@@ -144,11 +144,11 @@ class InferenceApplication:
         deployment_manager=None,
         **network_options,
     ):
-        from .client import InferenceClient
+        from .client import _SignedRequests
         from ..policy import load_config
         root = Path(state_root)
         runtime = ApplicationRuntimeConfig.from_mapping(load_config(config))
-        client = InferenceClient.from_application_config(
+        client = _SignedRequests.from_application_config(
             runtime, state_root=root,
             envelope_key_file=envelope_key_file,
             envelope_key_provider=envelope_key_provider,
@@ -174,14 +174,6 @@ class InferenceApplication:
     def deploy(self, definition: DeploymentDefinition):
         self._signer.verify(definition)
         return self._client.deploy(definition)
-
-    def request_preplanned(
-        self, deployment: RequestableDeployment, *, input,
-        timeout=None, deadline=None, options: InferenceOptions | None = None,
-    ):
-        return self._client.request_preplanned(
-            deployment, input=input, timeout=timeout, deadline=deadline,
-            options=options)
 
     @property
     def deployments(self):
