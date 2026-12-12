@@ -117,6 +117,28 @@ def _identifier(value, field):
     return value
 
 
+def _validate_egress(rows, topology, requester):
+    field = "platform.egress"
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 12:
+        _fail(field, "expected one to twelve directed links")
+    links = {frozenset(key.split(':')) for key in topology.options('links')}
+    seen = set()
+    for row in rows:
+        required = {"from", "to", "mbps", "delay_us", "queue_packets"}
+        _object(row, field, required | {"next_mbps"}, required)
+        pair = tuple(_identifier(row[k], field) for k in ("from", "to"))
+        if pair[0] == pair[1] or pair in seen or frozenset(pair) not in links:
+            _fail(field, "expected a unique direct link in this topology")
+        seen.add(pair)
+        for key, maximum in (("mbps", 1000), ("delay_us", 100000),
+                             ("queue_packets", 4096), ("next_mbps", 1000)):
+            if key in row and _integer(row[key], field + "." + key) > maximum:
+                _fail(field, "link parameter exceeds bound")
+        if "next_mbps" in row and _object(requester.get("request", {}), "request").get(
+                "independent_requests") is not True:
+            _fail(field, "switching links requires two independent requests")
+
+
 def _integer(value, field, minimum=1):
     if type(value) is not int or value < minimum:
         _fail(field, f"expected integer >= {minimum}")
@@ -257,7 +279,7 @@ def preparation_deployment(config):
         result['model'] = {}
         result['artifact_authority'] = {}
         for key in ('turns', 'grant', 'offer_admission', 'conversation', 'kv_handoff',
-                    'test_stream_barrier', 'test_handoff_barrier'):
+                    'test_stream_barrier', 'test_handoff_barrier', 'test_network_barrier'):
             requester.pop(key, None)
         for key in ('options_file', 'placement_strategy', 'placement_score_mode',
                     'independent_requests', 'workload'):
@@ -325,7 +347,7 @@ def load_deployment(path, *, prepare_only=False):
     publish_only = config.get('operation') == 'prepare' and model_input.get('mode') == 'publish-stored'
     platform = _object(config["platform"], "platform", {
         "kind", "sif", "sif_sha256", "sif_source", "build_record", "apptainer", "slurm",
-        "topology", "topology_sha256", "source_cache_payloads", "source_cache_objects",
+        "topology", "topology_sha256", "egress", "source_cache_payloads", "source_cache_objects",
         "gguf_shard_source"}, {"kind"})
     if not isinstance(platform["kind"], str) or platform["kind"] not in (
             "host", "minindn", "slurm-apptainer"):
@@ -343,9 +365,9 @@ def load_deployment(path, *, prepare_only=False):
                   'requires shake256-v1 and a Slurm allocation-local source under /tmp')
     if platform["kind"] == "host" and platform.keys() != {"kind"}:
         _fail("platform", "host cannot declare container/scheduler inputs")
-    if namespaced and platform.keys() != {"kind", "topology", "topology_sha256"}:
-        _fail("platform", "minindn requires only kind, topology and topology_sha256")
-    if not local and platform.keys() & {"topology", "topology_sha256"}:
+    if namespaced and platform.keys() - {"egress"} != {"kind", "topology", "topology_sha256"}:
+        _fail("platform", "minindn requires kind, topology and topology_sha256")
+    if not local and platform.keys() & {"topology", "topology_sha256", "egress"}:
         _fail("platform", "Slurm cannot declare MiniNDN inputs")
     read_paths = {source}
 
@@ -392,6 +414,11 @@ def load_deployment(path, *, prepare_only=False):
                 if host in topology_hosts:
                     _fail('platform.topology', 'duplicate host')
                 topology_hosts.add(host)
+            if "egress" in platform:
+                _validate_egress(platform["egress"], topology, requester_input)
+            if (any("next_mbps" in row for row in platform.get("egress", [])) !=
+                    ("test_network_barrier" in requester_input)):
+                _fail("platform.egress", "switch and network barrier must be configured together")
         except (configparser.Error, UnicodeError) as error:
             _fail('platform.topology', str(error))
 
@@ -1255,10 +1282,10 @@ def _translate_native(config, by_kind, resolve):
         elif actor['kind'] == 'controller':
             paths(parameters, ('signer-handoff-file',), "controller.parameters")
     barrier_outputs = {requester[key][field]
-                       for key in ('test_stream_barrier', 'test_handoff_barrier') if key in requester
+                       for key in ('test_stream_barrier', 'test_handoff_barrier', 'test_network_barrier') if key in requester
                        for field in ('ready_file', 'release_file')}
     barrier_locations = {'requester.' + key + '.' + field
-                         for key in ('test_stream_barrier', 'test_handoff_barrier')
+                         for key in ('test_stream_barrier', 'test_handoff_barrier', 'test_network_barrier')
                          for field in ('ready_file', 'release_file')}
     for path, _, location in writes:
         if path in barrier_outputs and location not in barrier_locations:
@@ -1392,7 +1419,7 @@ def _translate_requester(requester, network, security, controller, requester_ide
         if _integer(requester['test_wan_fixture_trace_max_bytes'], field) > 2 << 30:
             _fail(field, 'exceeds native trace byte limit')
     barrier_paths = set()
-    for key in ('test_stream_barrier', 'test_handoff_barrier'):
+    for key in ('test_stream_barrier', 'test_handoff_barrier', 'test_network_barrier'):
         if key not in requester:
             continue
         location = 'requester.' + key

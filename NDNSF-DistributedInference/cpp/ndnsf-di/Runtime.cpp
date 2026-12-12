@@ -25,6 +25,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-owner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/RuntimeTestAccess.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/private-buffer-wiper.hpp"
+#include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/wan-video-request.hpp"
 #include "ndn-service-framework/OperationRuntime.hpp"
@@ -818,6 +819,7 @@ struct CoreRuntimeOwner
   std::unique_ptr<ndn::KeyChain> keyChain;
   ndn::security::Certificate requesterEncryptionCertificate;
   ndn::security::Certificate requesterSigningCertificate;
+  std::unique_ptr<ndn_service_framework::CertificatePublisher> certificatePublisher;
   ndn::security::Certificate authorityCertificate;
   // The ServiceUser is the sole Core transport owner for Runtime-bound
   // requests. It is declared after Face so destruction releases callbacks
@@ -902,6 +904,12 @@ struct CoreRuntimeOwner
 
   void startIo(const std::shared_ptr<CoreRuntimeOwner>& self)
   {
+    // Peers validate the first SVS publication before admitting an offer. The
+    // signing certificate can differ from the NAC encryption certificate.
+    if (!certificatePublisher) {
+      certificatePublisher = std::make_unique<ndn_service_framework::CertificatePublisher>(
+        *face, *keyChain, requesterSigningCertificate.getName());
+    }
     ioWork = std::make_unique<boost::asio::io_context::work>(io);
     const std::weak_ptr<CoreRuntimeOwner> weakSelf = self;
     ioThread = std::thread([weakSelf] {
@@ -1056,6 +1064,7 @@ struct CoreRuntimeOwner
     // Release callbacks before Face and its IO context, then release the
     // signing keys that back the ServiceUser certificates.
     serviceUser.reset();
+    certificatePublisher.reset();
     face.reset();
     keyChain.reset();
     authorityPublicKey.reset();

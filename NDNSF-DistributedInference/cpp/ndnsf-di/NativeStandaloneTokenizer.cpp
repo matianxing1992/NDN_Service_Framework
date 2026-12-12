@@ -2,6 +2,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 
+#include "native-material-fragment-cache.hpp"
+
 #include <memory>
 #include <stdexcept>
 
@@ -42,6 +44,16 @@ makeNativeStandaloneTokenizerDecoders(
   }
   return makeDecoders(std::make_shared<qwen::NativeTokenizer>(
     options.tokenizerPath, expectedDigest));
+}
+
+NativeGenerationTextDecoders
+makeNativeCachedTokenizerDecoders(const std::string& directory, const std::string& expected)
+{
+  NativeMaterialFragmentCache objects(std::filesystem::path(directory) / "objects");
+  const auto payload = objects.readAny(expected, NATIVE_TOKENIZER_MAX_BYTES);
+  if (!payload)
+    throw std::invalid_argument("DI_FILESYSTEM_TOKENIZER_UNAVAILABLE");
+  return makeDecoders(std::make_shared<qwen::NativeTokenizer>(*payload, expected));
 }
 
 NativeGenerationTextDecoders

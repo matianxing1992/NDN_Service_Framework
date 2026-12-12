@@ -39,6 +39,10 @@ makeNativeStandaloneTokenizerDecoders(
   NativeStandaloneTokenizerOptions options,
   std::string expectedDigest);
 
+/** Read a digest-bound tokenizer from an admitted local source cache. */
+NativeGenerationTextDecoders
+makeNativeCachedTokenizerDecoders(const std::string& directory, const std::string& expected);
+
 /** Decode a tokenizer admitted by the current stored model assignment. */
 NativeGenerationTextDecoders
 makeNativeStoredTokenizerDecoders(

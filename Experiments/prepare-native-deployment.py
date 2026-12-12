@@ -27,7 +27,8 @@ import tempfile
 
 from model_assets import (contained_file, file_digest, prepare_source_cache, read_json,
                           validate_manifest, verify_file)
-from qwen_catalog_layout import LayoutError, derive_catalog, validate_catalog_layout
+from qwen_catalog_layout import (LayoutError, declared_qwen_layout_roles, derive_catalog,
+                                 validate_catalog_layout)
 from native_probe_validation_links import render_anchored_probe_validation_schema
 from TigerCluster.runtime.processes import run_finite_application
 
@@ -55,6 +56,7 @@ WIRED_VARIANTS = (WIRED_TP, "qwen06b-wired-star-pp-cpu", WIRED_SINGLE)
 WIRED_FULL_CATALOG = "fixtures/native-deployment/qwen06b-full-catalog.json"
 PREPARATION_RESOURCES = (
     "prepare-native-deployment.py", "model_assets.py", "native_probe_validation_links.py",
+    "native_qwen_transfer_profile.py",
     "TigerCluster/runtime/processes.py", "profiles/qwen06b-tp-cpu.json",
     PIPELINE_PROFILE_FILE,
     "recipes/qwen3-0.6b-int4.json", "recipes/qwen3-4b-q4f16.json",
@@ -460,30 +462,6 @@ def _local_object(value, field, required=(), optional=()):
     return value
 
 
-def declared_qwen_layout_roles(split, *, single=False):
-    """Return role names for deployment grants; C++ admits and prepares layouts."""
-    layouts = [split] if single else split.get("layouts")
-    if (split.get("kind") != "QWEN" or not isinstance(layouts, list) or
-            not (1 if single else 2) <= len(layouts) <= 1024):
-        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layouts")
-    names = []
-    for layout in layouts:
-        roles = layout.get("roles") if isinstance(layout, dict) else None
-        degrees = layout.get("tensor_degrees") if isinstance(layout, dict) else None
-        if (not isinstance(roles, list) or not roles or
-                any(not isinstance(role, str) or not role for role in roles) or
-                len(roles) != len(set(roles)) or not isinstance(degrees, list) or
-                len(degrees) != len(roles) or
-                any(type(degree) is not int or not 1 <= degree <= 1024 for degree in degrees)):
-            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layout roles")
-        if any(degree > 1 for degree in degrees):
-            names.extend(f"{role}/Tensor/Rank/{rank}"
-                         for role, degree in zip(roles, degrees) for rank in range(degree))
-        else:
-            names.extend(roles)
-    return list(dict.fromkeys(names))
-
-
 def qwen_transfer_profiles(catalog, source, input_payload, token_count):
     """Project source tensor facts for the exact layouts supplied by the adapter."""
     from native_qwen_transfer_profile import initial_transfer_profile
@@ -565,10 +543,12 @@ def load_local_profile(path):
     if isinstance(platform, str):
         platform = {"kind": platform}
     platform = _local_object(platform, "platform", ("kind",),
-                             ("topology", "default_node", "actor_nodes"))
+                             ("topology", "default_node", "actor_nodes", "egress"))
     kind = platform["kind"]
     if kind not in LOCAL_PLATFORMS:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID")
+    if "egress" in platform and kind != "minindn":
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: egress requires minindn")
     topology_source = None
     topology_hosts = None
     if kind == "minindn":
@@ -841,6 +821,7 @@ def load_local_profile(path):
             provider_capture[provider_id] = values
     projection = dict(
         platform=kind, topology_source=topology_source, placement_mode=placement_mode,
+        egress=platform.get("egress"),
         placement_options=placement_options,
         providerCapture=provider_capture,
         node_order=list(node_rows),
@@ -1729,7 +1710,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     devices_by_provider = {"provider-" + str(index): provider_devices[index]
                            for index in range(len(provider_nodes))}
     names = ["controller", "authority", "requester", *provider_roles]
-    uses_repo_source = placement is None or placement["model_input"]["mode"] == "source"
+    uses_repo_source = model_cache is None and (
+        placement is None or placement["model_input"]["mode"] == "source")
     if uses_repo_source:
         names.insert(3, "repo")
     identities = {name: namespace + "/" + name for name in names}
@@ -1907,6 +1889,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             shutil.copyfile(local_projection["topology_source"], topology)
             platform = dict(kind="minindn", topology=str(topology),
                             topology_sha256="sha256:" + file_digest(topology))
+            if local_projection.get("egress") is not None:
+                platform["egress"] = local_projection["egress"]
         else:
             platform = dict(kind="host")
     else:
@@ -2092,9 +2076,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         certificateName=offer_signers[actor]["certificateName"])
         for actor in provider_roles]
     if not uses_repo_source:
-        model_input = placement["model_input"]
-    elif model_cache is not None:
-        model_input = dict(model_cache)
+        model_input = dict(model_cache) if model_cache is not None else placement["model_input"]
     else:
         model_input = dict(
             mode="source", repo_target=dict(repo_node=identities["repo"],
@@ -2114,6 +2096,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         offer_admission=dict(candidate_digest=candidate_digest, public_key_files={key[2]: str(key[1]) for key in offers.values()},
             policy=dict(schema="spec180-provider-offer-trust-v1", candidateId=candidate_digest[7:],
                 candidateDigest=candidate_digest, trustSchema=namespace + "/trust", entries=admission_entries)))
+    if any("next_mbps" in row for row in platform.get("egress", [])):
+        requester.update(test_only=True, test_network_barrier=dict(
+            ready_file=str(output_root / "network-ready"),
+            release_file=str(output_root / "network-continue"), timeout_ms=30000))
     if use_conversation:
         requester["conversation"] = dict(schema="ndnsf-di-native-conversation-v1",
             owner=dict(requester_identity=identities["requester"], service_name=network["service"], security_domain_digest=security_digest),

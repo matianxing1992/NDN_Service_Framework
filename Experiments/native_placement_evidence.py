@@ -6,6 +6,7 @@ import json
 import hashlib
 import math
 import re
+from pathlib import Path
 from typing import Any
 
 
@@ -571,3 +572,155 @@ def _collect_native_placement_evidence(
     report["status"] = ("PASS" if all(row["status"] == "PASS"
                                     for row in report["boundaries"].values()) else "FAIL")
     return report
+
+
+def _elapsed_ms(log, marker, request, field, start, finish):
+    """A single ordered interval on one actor's monotonic clock."""
+    stamps = {}
+    for event in log.rows(marker, request):
+        key = event.get(field)
+        if key in (start, finish):
+            if key in stamps:
+                raise ValueError('ambiguous timing boundary: ' + key)
+            stamps[key] = int(event['steady_us'])
+    if stamps[finish] < stamps[start]:
+        raise ValueError('inverted timing boundary')
+    return (stamps[finish] - stamps[start]) / 1000
+
+
+def _backend_ms(epoch):
+    # Pipeline stages have one runner. A tensor rank has one entry per
+    # subgraph. The last execution is also present in the latter list.
+    entries = epoch.get('stepBackendExecutions') or [epoch['lastBackendExecution']]
+    total = 0
+    for entry in entries:
+        elapsed = entry['finishedSteadyNs'] - entry['startedSteadyNs']
+        if not entry['completed'] or elapsed <= 0:
+            raise ValueError('incomplete backend timing')
+        total += elapsed
+    return total / 1e6
+
+
+def cpu_calibration(pairs, cpu, input_limit, context_limit):
+    """Aggregate already qualified fixed cold/warm pairs, never live offers."""
+    from statistics import median
+
+    identity = None
+    boots = set()
+    timings = {}
+    results = []
+    for directory, transcript in pairs:
+        prefix = 'SPEC220_CPP_MODEL_REFERENCE_PASS '
+        receipt, = [json.loads(line[len(prefix):]) for line in transcript.read_text().splitlines()
+                    if line.startswith(prefix)]
+        state, = (directory / 'state').glob('*/state.json')
+        state = json.loads(state.read_text())
+        evidence = (directory / 'evidence' / state['deployment_id'] / state['boot_id'])
+        if (state['boot_id'] != receipt['bootId'] or receipt['bootId'] in boots or
+                state['configuration_sha256'] != receipt['configurationSha256'] or
+                receipt['cleanup'] != 'ZERO_NONFORCED' or
+                receipt['modelReference']['executionProvider'] != 'CPUExecutionProvider' or
+                evidence.resolve() != Path(state['evidence_root']).resolve()):
+            raise ValueError('unmatched calibration receipt')
+        boots.add(receipt['bootId'])
+        config = json.loads((evidence / 'configuration.json').read_text())
+        frozen = json.dumps(config, sort_keys=True, separators=(',', ':')).encode()
+        if hashlib.sha256(frozen).hexdigest() != receipt['configurationSha256']:
+            raise ValueError('calibration configuration mismatch')
+        requester = config['requester']
+        if (config['platform']['kind'] != 'minindn' or
+                'placement_strategy' in requester['request'] or
+                not requester['request']['independent_requests']):
+            raise ValueError('calibration requires independent fixed MiniNDN requests')
+        catalog = requester['catalog']
+        model = catalog['model']
+        # Planning graph digests vary with the cut. Compare the source itself.
+        source = (model['content_digest'], model['precision'], model['quantization_subtype'],
+                  catalog['source']['canonical_graph_digest'], catalog['source']['initializer_digest'],
+                  requester['request']['tokenizer_digest'])
+        cold, warm = receipt['modelReference']['rounds']
+        if (cold['inputTokens'] != warm['inputTokens'] or cold['tokenIds'] != warm['tokenIds'] or
+                cold['requestId'] == warm['requestId'] or len(cold['tokenIds']) < 2 or
+                cold['inputTokens'] > input_limit or
+                cold['inputTokens'] + len(cold['tokenIds']) > context_limit):
+            raise ValueError('calibration pair has incompatible token workloads')
+        client = _EvidenceSnapshot((evidence / 'requester.log').read_text())
+        for turn in (cold, warm):
+            results.append(_elapsed_ms(client, 'NDNSF_PHASE_TIMING ', turn['requestId'], 'phase',
+                                       'finalResponseProcessingBegin', 'finalResponseProcessingEnd'))
+        remaining = set(cold['selectedRoles'])
+        if not remaining or remaining != set(warm['selectedRoles']):
+            raise ValueError('calibration role set changed')
+        for actor in config['actors']:
+            if actor['kind'] != 'provider':
+                continue
+            name = actor['id']
+            affinity, = [row['cpu_affinity'] for row in state['launches'] if row['id'] == name]
+            if len(affinity) != 1:
+                raise ValueError('calibration requires one pinned CPU per Provider')
+            records = (evidence / (name + '-statistics.jsonl')).read_text().splitlines()
+            rows = [r for r in map(json.loads, records) if r['type'] == 'request']
+            if not rows:
+                continue
+            if len(rows) != 2:
+                raise ValueError('calibration needs one role per Provider and request')
+            if rows[0]['role'] != rows[1]['role'] or rows[0]['role'] not in remaining:
+                raise ValueError('calibration role assignment changed')
+            remaining.remove(rows[0]['role'])
+            log = _EvidenceSnapshot((evidence / (name + '.log')).read_text())
+            for row, turn, phase in zip(rows, (cold, warm), ('cold_ms', 'warm_ms')):
+                execution = row['finalExecutionEvidence']
+                current = (*source, execution['runtimeVersion'])
+                if identity is None:
+                    identity = current
+                role = row['role']
+                selected = turn['selectedRoles'][role]
+                if (identity != current or execution['runnerKind'] != 'onnxruntime-cpu' or
+                        row['requestId'] != turn['requestId'] or
+                        row['planDigest'] != turn['planDigest'] or
+                        row['providerBootId'] != selected['boot'] or
+                        row['provider'] != selected['provider'] or
+                        row['admittedArtifactDigest'] != selected['artifact'] or
+                        cold['selectedRoles'][role] != warm['selectedRoles'][role]):
+                    raise ValueError('calibration execution binding mismatch')
+                request = row['requestId']
+                reuse = [item for item in log.rows('NDNSF_DI_PROVIDER_PREPARATION ', request)
+                         if item['phase'] == 'RUNNER_REUSE_HIT']
+                if len(reuse) != int(turn is warm):
+                    raise ValueError('calibration pair does not have cold then warm sessions')
+                elapsed = _elapsed_ms(log, 'NDNSF_DI_PROVIDER_STAGE ', request, 'stage',
+                                      'ASSEMBLY_STARTED', 'RUNNER_READY')
+                layers = selected['end'] - selected['begin']
+                degree = selected['tensorDegree'] or 1
+                series = timings.setdefault(degree, dict(cold_ms=[], warm_ms=[],
+                                           prefill_ms_per_layer=[], decode_ms_per_layer=[]))
+                epochs = row['runtimeMetrics']
+                if layers <= 0 or len(epochs) != len(turn['tokenIds']):
+                    raise ValueError('incomplete calibration execution')
+                series[phase].append(elapsed)
+                series['prefill_ms_per_layer'].append(_backend_ms(epochs[0]) / layers)
+                series['decode_ms_per_layer'].extend(_backend_ms(e) / layers for e in epochs[1:])
+        if remaining:
+            raise ValueError('missing calibration role')
+    if not timings or not cpu or not 0 < input_limit < context_limit:
+        raise ValueError('empty or invalid calibration domain')
+    return dict(schema='ndnsf-di-cpu-calibration-v1', unit='ms', threads=1,
+                source_digest=identity[0], precision=identity[1], quantization=identity[2],
+                backend='onnxruntime-cpu', cpu=cpu, max_input_tokens=input_limit,
+                max_context_tokens=context_limit, result_ms=median(results),
+                rows=[dict(degree=degree, samples=len(series['prefill_ms_per_layer']),
+                           **{key: median(data) for key, data in series.items()})
+                      for degree, series in sorted(timings.items())])
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description='Summarize verified CPU calibration pairs')
+    parser.add_argument('--pair', nargs=2, type=Path, action='append', required=True,
+                        metavar=('DEPLOYMENT_ROOT', 'VERIFICATION_LOG'))
+    parser.add_argument('--cpu', required=True)
+    parser.add_argument('--max-input', type=int, required=True)
+    parser.add_argument('--max-context', type=int, required=True)
+    args = parser.parse_args()
+    print(json.dumps(cpu_calibration(args.pair, args.cpu, args.max_input, args.max_context),
+                     allow_nan=False, sort_keys=True, separators=(',', ':')))

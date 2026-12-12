@@ -1432,6 +1432,8 @@ def build(bld):
             'Experiments/TigerCluster/adapters/slurm-apptainer/scripts/stage-qwen-model.py',
             'tools/ndnsf-di/normalize_onnx_constants.py',
             'tools/ndnsf-di/merge-onnx-external-data.py',
+            'Experiments/native_qwen_transfer_profile.py',
+            'Experiments/prepare-qwen-placement-profile.py',
         ]
         for relative in asset_tools:
             bld.install_as('${PREFIX}/share/ndnsf/' + relative,

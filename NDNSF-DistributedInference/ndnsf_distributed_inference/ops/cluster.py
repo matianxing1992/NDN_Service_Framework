@@ -1398,6 +1398,8 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                                      deadline, guard, spawn, disable_cs=True)
             if facility is not None:
                 facility.routes(directory, guard)
+                if config['platform'].get('egress'):
+                    facility.shape(directory, guard, 'initial')
             # Controller.start() proves its own PUBPARAMS path; NAC clients depend on it.
             for controller_phase in (True, False):
                 pending = []
@@ -1440,6 +1442,10 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                 if warmup_first_turn:
                     request_receipt['started_steady_ns'] = time.monotonic_ns()
                 state['warmup' if warming else 'requester'] = request_receipt
+                barrier = config['requester'].get('test_network_barrier')
+                if barrier and any(os.path.lexists(barrier[key])
+                                   for key in ('ready_file', 'release_file')):
+                    raise ClusterError('MININDN_STALE_NETWORK_BARRIER')
                 child, row = spawn(actor['id'], actor['kind'], argv, env, actor['node'])
                 if performance_only:
                     request_receipt['started_steady_ns'] = row['started_steady_ns']
@@ -1451,12 +1457,18 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                 while child.poll() is None:
                     guard()
                     _check_running(children)
+                    if barrier:
+                        facility.switch_if_ready(directory, guard, barrier)
                     if repo_benchmark is not None and time.monotonic() - last_sample >= 1:
                         _sample_repo_benchmark(directory, children, 'running')
                         last_sample = time.monotonic()
                     if time.monotonic() >= deadline:
                         raise ClusterError('REQUESTER_TIMEOUT')
                     time.sleep(0.1)
+                if facility is not None and config['platform'].get('egress'):
+                    facility.shape(directory, guard, 'final')
+                    if not child.returncode and barrier and not facility.switched:
+                        raise ClusterError('MININDN_NETWORK_SWITCH_MISSING')
                 if repo_benchmark is not None:
                     _sample_repo_benchmark(directory, children, 'after-requester')
                 elapsed = ((time.monotonic_ns() - row['started_steady_ns']) / 1e9

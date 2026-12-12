@@ -89,9 +89,10 @@ def test_verify_uses_independent_model_replay_and_preserves_exit_status(
     monkeypatch.setattr(module.subprocess, 'run', replay)
 
     status = module.run_deployment(['run', '--deployment', deployment, '--verify',
+                                    '--cpu-placement', 'mapping.json',
                                     '--model-reference-source', str(reference)])
     assert calls[0] == ['cluster', 'up', '--config', deployment, '--timeout', '1800',
-                        '--timing']
+                        '--timing', '--cpu-placement', 'mapping.json']
     if deployment_status:
         assert len(calls) == 1 and status == deployment_status
     else:

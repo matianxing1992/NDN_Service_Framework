@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-backend-variant.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
@@ -1331,10 +1332,15 @@ stepBundleBytes(const NativeStepSlotSpec& slot, std::uint64_t sequence)
       }
       else {
         const auto& variable = std::get<std::string>(dim);
-        if (variable == "batch") shape.push_back(1);
-        else if (variable == "sequence" && sequence <= INT64_MAX)
+        // Hybrid source ports keep ONNX dimension names. Only the current
+        // input length is known here, never the total or past KV length.
+        if (variable == "batch" || variable == "batch_size")
+          shape.push_back(1);
+        else if ((variable == "sequence" || variable == "sequence_length") &&
+                 sequence > 0 && sequence <= INT64_MAX)
           shape.push_back(static_cast<std::int64_t>(sequence));
-        else return std::nullopt;
+        else
+          return std::nullopt;
       }
     }
     const auto bytes = tensorStorageByteSize(tensorElementTypeFromName(slot.dtype), shape);
@@ -2386,6 +2392,8 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
   std::optional<V4AssignmentEvaluation> bestEvaluation;
   using DirectedEdge = std::pair<std::string, std::string>;
   std::map<DirectedEdge, double> optimisticScoreByMissingEdge;
+  using Bundle = detail::PlacementProbeBundle;
+  std::vector<std::pair<double, Bundle>> bundles;
   std::set<DirectedEdge> missingRates;
   std::set<DirectedEdge> missingRtts;
   const bool mayProbe = !context.placementProbeRoundCompleted &&
@@ -2401,7 +2409,15 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
       control->costInput->visit(assignment, current.scoreable ?
         std::optional<double>(current.scoreMs) : std::nullopt);
     }
-    if (mayProbe) {
+    if (mayProbe && requestCost) {
+      const auto count = current.missingGoodputEdges.size() + current.missingRttEdges.size();
+      if (count > 0 && count <= Bundle::LIMIT) {
+        bundles.emplace_back(current.scoreMs, Bundle{
+          {current.missingGoodputEdges.begin(), current.missingGoodputEdges.end()},
+          {current.missingRttEdges.begin(), current.missingRttEdges.end()}});
+      }
+    }
+    else if (mayProbe) {
       const auto collect = [&](const auto& edges, auto& missing) {
         for (const auto& edge : edges) {
           missing.insert(edge);
@@ -2432,7 +2448,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
   // Measure competitive feasible assignments in one bounded round. An
   // optimistic score treats missing transfer time as zero. Probing only the
   // first such assignment would leave its alternatives unscorable.
-  if (!optimisticScoreByMissingEdge.empty()) {
+  if (!bundles.empty() || !optimisticScoreByMissingEdge.empty()) {
     std::set<DirectedEdge> allowedGoodputEdges;
     std::set<DirectedEdge> allowedRttPairs;
     for (const auto& edge : context.allowedGoodputEdges) {
@@ -2458,36 +2474,39 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     }
     std::sort(orderedEdges.begin(), orderedEdges.end());
 
-    std::map<std::string, NativePlacementProbeObserverV1> observers;
-    std::size_t totalEdges = 0;
-    // Preserve the existing single round and edge budget. A cached rate
-    // cannot substitute for a fresh ping, or vice versa.
+    Bundle selected;
+    // A partial bundle cannot price an assignment. Never spend the entire
+    // budget on rates and leave all competitive paths without RTT.
+    std::stable_sort(bundles.begin(), bundles.end(), [](const auto& a, const auto& b) {
+      return a.first < b.first;
+    });
+    for (const auto& [score, bundle] : bundles) {
+      requireV4SearchActive(control);
+      if (bestEvaluation && bestEvaluation->scoreable && score > bestEvaluation->scoreMs)
+        break;
+      const auto allowed = [&](const auto& edge) {
+        return allowedRttPairs.count({edge.second, edge.first});
+      };
+      if (std::includes(allowedGoodputEdges.begin(), allowedGoodputEdges.end(),
+                        bundle.rates.begin(), bundle.rates.end()) &&
+          std::all_of(bundle.rtts.begin(), bundle.rtts.end(), allowed))
+        selected.include(bundle);
+    }
+    // The legacy policy can price individual links with rate alone.
     for (const bool rtt : {false, true}) {
-      for (const auto& [score, edge] : orderedEdges) {
-        if (totalEdges >= 16) break;
+      for (const auto& item : orderedEdges) {
+        if (selected.rates.size() + selected.rtts.size() >= Bundle::LIMIT)
+          break;
         requireV4SearchActive(control);
+        const auto& edge = item.second;
         const auto pair = rtt ? DirectedEdge{edge.second, edge.first} : edge;
-        if (!(rtt ? missingRtts : missingRates).count(edge) ||
-            !(rtt ? allowedRttPairs : allowedGoodputEdges).count(pair))
-          continue;
-        auto& request = observers[edge.second];
-        request.observerProvider = edge.second;
-        auto& requests = rtt ? request.rttPairs : request.goodputEdges;
-        requests.push_back({pair.first, pair.second});
-        ++totalEdges;
+        if ((rtt ? missingRtts : missingRates).count(edge) &&
+            (rtt ? allowedRttPairs : allowedGoodputEdges).count(pair))
+          (rtt ? selected.rtts : selected.rates).insert(edge);
       }
     }
-    if (!observers.empty()) {
-      NativePlacementProbeIntentV1 intent;
-      const auto byDirection = [] (const auto& left, const auto& right) {
-        return std::tie(left.sourceProvider, left.destinationProvider) <
-               std::tie(right.sourceProvider, right.destinationProvider);
-      };
-      for (auto& [_, observer] : observers) {
-        std::sort(observer.goodputEdges.begin(), observer.goodputEdges.end(), byDirection);
-        std::sort(observer.rttPairs.begin(), observer.rttPairs.end(), byDirection);
-        intent.observers.push_back(std::move(observer));
-      }
+    if (!selected.rates.empty() || !selected.rtts.empty()) {
+      auto intent = selected.intent();
       NativeRolePlacementProposalV3 deferred{
         context, ackClosedDigest, policy, {}, {}, {}, std::nullopt, std::nullopt};
       deferred.placementProbeIntent = std::move(intent);

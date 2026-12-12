@@ -22421,9 +22421,6 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             m_face.put(*cachedProfile->packet);
             return;
         }
-        if (handlePeerNetworkProbeInterest(interest)) {
-            return;
-        }
         if (filter.getPrefix() == identity &&
             interest.getName().size() > identity.size()) {
             const auto& firstChild = interest.getName()[identity.size()].toUri();
@@ -22432,6 +22429,9 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                 // The more specific framework filters serve these namespaces.
                 return;
             }
+        }
+        if (handlePeerNetworkProbeInterest(interest)) {
+            return;
         }
         const auto streamEvent = parseOwnedStreamEventName(interest.getName());
         if (streamEvent && std::getenv("SPEC175_TRACE") != nullptr) {

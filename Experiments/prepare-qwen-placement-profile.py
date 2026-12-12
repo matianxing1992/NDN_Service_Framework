@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Freeze a CPU MiniNDN profile using the installed Qwen adapter and tokenizer."""
+
+import argparse
+import hashlib
+from itertools import combinations
+import json
+from pathlib import Path
+import subprocess
+
+from model_assets import read_json, validate_manifest
+from qwen_catalog_layout import declared_qwen_layout_roles
+
+LAYOUTS = {
+    'pp12': ([12, 16], [1, 1]),
+    'pp14': ([14, 14], [1, 1]),
+    'pp16': ([16, 12], [1, 1]),
+    'tp': ([28], [2]),
+    'pp3': ([12, 8, 8], [1, 1, 1]),
+    'hybrid3': ([14, 14], [2, 1]),
+    'hybrid4': ([12, 8, 8], [2, 1, 1]),
+    'pp4': ([7, 7, 7, 7], [1, 1, 1, 1]),
+    'tp2x2': ([14, 14], [2, 2]),
+}
+
+
+def freeze(args):
+    resources = args.prefix / 'share/ndnsf/Experiments'
+    base = read_json(resources / 'profiles/qwen06b-tp-cpu.json')
+    fixtures = resources / 'fixtures/native-deployment'
+    recipe = resources / 'recipes/qwen3-0.6b-int4.json'
+    assets = validate_manifest(args.asset_manifest, read_json(recipe))
+    root = args.output
+    root.mkdir(mode=0o700)
+
+    def artifact(name, data):
+        (root / name).write_bytes(data)
+        return dict(path=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+    def invoke(binary, *argv):
+        return subprocess.check_output([args.prefix / 'bin' / binary, *argv],
+                                       stdin=subprocess.DEVNULL, timeout=60, cwd=root)
+
+    specs = [dict(layer_counts=LAYOUTS[name][0], tensor_degrees=LAYOUTS[name][1])
+             for name in args.layout]
+    request = dict(catalog=read_json(fixtures / 'qwen06b-full-catalog.json'),
+                   layouts=specs, max_candidates=len(specs))
+    (root / 'domain.json').write_text(json.dumps(request))
+    derived = json.loads(invoke('DI_NativeRequester', '--derive-qwen-layouts', root / 'domain.json'))
+    # Charge all shared weights to each stage, even an intermediate one.
+    # This frozen CPU source contains 918,786,048 B of canonical weights.
+    # Source-bound tensor lowering also retains unsliced material alongside
+    # the derived entry set. Budget both before admitting any rank.
+    # Allow 14 MiB per
+    # layer for <10 MiB of initializers plus graph/packing overhead. A TP
+    # rank retains the whole stage allowance, including replicated tensors.
+    mib = 1 << 20
+    tensor = any(max(layout['tensor_degrees']) > 1 for layout in specs)
+    derived['recipe']['max_assembled_bytes'] = (
+        2 * derived['recipe']['max_source_bytes'] if tensor else 1088 * mib)
+    split = derived['splitter']
+    for layout in split.get('layouts', [split]):
+        for role, (begin, end) in zip(layout['roles'], layout['layer_ranges']):
+            weights = min(1024, 640 + (end - begin) * 14) * mib
+            layout['weight_bytes_by_role'][role] = weights
+            layout['resources_by_role'][role].update(
+                weight_bytes=weights, workspace_bytes=384 * mib,
+                activation_bytes=256 * mib, transient_bytes=256 * mib)
+    catalog = json.dumps(derived, separators=(',', ':')).encode()
+    rendering = base['rendering']
+    question = base['turns'][0]
+    context = ' Sunlight travels through the atmosphere and scatters.'
+    prompts = {16: 'Explain daylight.', 24: question, 64: question + context * 4,
+               256: question + context * 23 + ' Explain.'}
+    text = rendering['userPrefix'] + prompts[args.input_tokens] + rendering['assistantSuffix']
+    (root / 'prompt.txt').write_text(text)
+    tokens = json.loads(invoke(
+        'ndnsf-di-tokenize-input', '--tokenizer', assets['tokenizer'],
+        '--tokenizer-digest', 'sha256:' + read_json(recipe)['files']['tokenizer']['sha256'],
+        '--text-file', root / 'prompt.txt', '--no-special-tokens'))
+    if tokens['decodedText'] != text or tokens['addSpecialTokens'] or len(tokens['tokenIds']) != args.input_tokens:
+        raise ValueError('Unexpected Qwen prompt encoding')
+    turn = dict(input_tokens=tokens['tokenIds'], generation=dict(maxNewTokens=args.output_tokens))
+    names = ['control', 'worker', 'worker2', 'worker3'][:args.providers]
+    links = [f'{a}:{b} delay=0.5ms bw=1000' for a, b in combinations(names, 2)]
+    topology = '[nodes]\n' + ''.join(f'{n}: _\n' for n in names) + '\n[links]\n' + '\n'.join(links) + '\n'
+    profile = {key: base[key] for key in
+               ('model', 'canonicalGraphIdentity', 'requestIdentities', 'budgets')}
+    profile['budgets']['maxPreparedBytes'] = 6417469728
+    profile['budgets']['storageBytes'] = read_json(
+        resources / 'profiles/qwen06b-pp-cpu.json')['storageBytes']
+    profile.update(schema='ndnsf-experiment-local-profile-v1', id='qwen-placement-cpu',
+                   placementMode='dynamic', requireResourceEvidence=True,
+                   probeRefresh=args.refresh, placementScoreMode=args.score,
+                   plannerKind='onnx-dag', fixture=dict(turns=[turn, turn]),
+                   assetRecipe=artifact('recipe.json', recipe.read_bytes()),
+                   catalog=artifact('catalog.json', catalog),
+                   generationOptions=artifact('generation.json',
+                                              (resources / base['generationOptions']).read_bytes()),
+                   platform=dict(kind='minindn', topology=artifact('topology.conf', topology.encode())),
+                   providers=[dict(node=name, gpu_devices=[], resources={
+                       'cpus': 1, 'limit-memory-mib': args.memory_mib,
+                       'limit-disk-mib': 4096,
+                       'limit-nic-mbps': 1000, 'disk-media': 'ssd', 'nic-interface': name + '-eth0',
+                   }) for name in names])
+    if args.first_memory_mib is not None:
+        profile['providers'][0]['resources']['limit-memory-mib'] = args.first_memory_mib
+    if args.fixed is not None:
+        roles = declared_qwen_layout_roles(split, single=True)
+        if (len(specs) != 1 or len(args.fixed) != len(roles) or
+                len(set(args.fixed)) != len(roles) or
+                any(i < 0 or i >= args.providers for i in args.fixed) or args.calibration):
+            raise ValueError('Fixed control needs one layout and one distinct Provider per role')
+        profile['placementMode'] = 'fixed'
+        del profile['placementScoreMode']
+        for provider in profile['providers']:
+            provider['roles'] = []
+        for index, role in zip(args.fixed, roles):
+            profile['providers'][index]['roles'].append(role)
+    if args.rates:
+        if args.providers != 3:
+            raise ValueError('Directional comparison requires three nodes')
+        rows = []
+        for i, peer in enumerate(names[1:]):
+            forward = {'from': names[0], 'to': peer, 'mbps': args.rates[i]}
+            if args.swap:
+                forward['next_mbps'] = args.rates[1 - i]
+            rows.extend((forward, {'from': peer, 'to': names[0], 'mbps': 50}))
+        profile['platform']['egress'] = [dict(row, queue_packets=100, delay_us=500)
+                                         for row in rows]
+    elif args.swap:
+        raise ValueError('Swap requires directional rates')
+    if args.calibration:
+        profile['placementCalibration'] = artifact('calibration.json', args.calibration.read_bytes())
+    (root / 'profile.json').write_text(json.dumps(profile, indent=2) + '\n')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--asset-manifest', type=Path, required=True)
+    parser.add_argument('--prefix', type=Path, default=Path('/usr/local'))
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--providers', type=int, choices=[2, 3, 4], required=True)
+    parser.add_argument('--memory-mib', type=int, required=True)
+    parser.add_argument('--first-memory-mib', type=int)
+    parser.add_argument('--input-tokens', type=int, choices=[16, 24, 64, 256], default=24)
+    parser.add_argument('--output-tokens', type=int, choices=[2, 8, 32], default=2)
+    parser.add_argument('--layout', nargs='+', choices=LAYOUTS, required=True)
+    parser.add_argument('--fixed', type=int, nargs='+', help='Provider indices in role order')
+    parser.add_argument('--rates', type=int, nargs=2, metavar=('AB', 'AC'))
+    parser.add_argument('--swap', action='store_true')
+    parser.add_argument('--refresh', choices=['off', 'short-period', 'periodic'], default='off')
+    parser.add_argument('--score', choices=['network-only', 'preparation-and-network', 'request-cost'],
+                        default='preparation-and-network')
+    parser.add_argument('--calibration', type=Path)
+    options = parser.parse_args()
+    options.output = options.output.absolute()
+    freeze(options)

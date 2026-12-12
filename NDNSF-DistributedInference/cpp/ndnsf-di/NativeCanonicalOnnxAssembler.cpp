@@ -3137,6 +3137,11 @@ prepareNativeCanonicalOnnxRole(
       rootPayload.reset();
     }
     validateCanonicalRootHeader(root, projection, cacheCompatibilityMode && !filesystemMaterials);
+    if (filesystemMaterials && projection.generationContract.enabled &&
+        root.get<std::string>("metadata.tokenizerDigest", "") !=
+          projection.generationContract.tokenizerDigest) {
+      throw std::runtime_error("DI_FILESYSTEM_TOKENIZER_MISMATCH");
+    }
     const auto rootProfile = root.get<std::string>("artifactProfileDigest", "");
     const auto metadata = root.get_child_optional("metadata");
     const auto sourceName = metadata

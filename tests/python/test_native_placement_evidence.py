@@ -22,6 +22,36 @@ def load_module():
     return module
 
 
+class CalibrationTimingTest(unittest.TestCase):
+    def test_assembly_stops_before_waiting_for_dependencies(self):
+        module = load_module()
+        marker = 'NDNSF_DI_PROVIDER_STAGE '
+        text = '\n'.join(f'{marker}requestId=/r stage={name} steady_us={time}'
+                         for name, time in [('ASSEMBLY_STARTED', 2000), ('RUNNER_READY', 3500),
+                                            ('DEPENDENCY_FETCH', 505000)])
+
+        def elapsed(log):
+            return module._elapsed_ms(module._EvidenceSnapshot(log), marker, '/r', 'stage',
+                                      'ASSEMBLY_STARTED', 'RUNNER_READY')
+
+        self.assertEqual(elapsed(text), 1.5)
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            elapsed(text + '\n' + text)
+        with self.assertRaisesRegex(ValueError, 'inverted'):
+            elapsed(text.replace('3500', '1500'))
+
+    def test_tensor_steps_are_counted_once(self):
+        module = load_module()
+        first = dict(startedSteadyNs=0, finishedSteadyNs=3000000, completed=True)
+        last = dict(startedSteadyNs=9000000, finishedSteadyNs=10000000, completed=True)
+        self.assertEqual(module._backend_ms(dict(lastBackendExecution=last)), 1)
+        epoch = dict(stepBackendExecutions=[first, last], lastBackendExecution=last)
+        self.assertEqual(module._backend_ms(epoch), 4)
+        first['completed'] = False
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            module._backend_ms(epoch)
+
+
 class EvidenceFieldParsingTest(unittest.TestCase):
     def test_peer_rtt_has_a_direction_and_a_sample_identity(self):
         module = load_module()

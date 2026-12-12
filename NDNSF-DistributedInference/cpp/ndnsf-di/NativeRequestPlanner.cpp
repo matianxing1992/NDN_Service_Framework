@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
@@ -501,7 +502,7 @@ NativeJson placementProbePairsJson(
   return result;
 }
 
-constexpr std::size_t MAX_PLACEMENT_PROBE_EDGES = 16;
+constexpr std::size_t MAX_PLACEMENT_PROBE_EDGES = detail::PlacementProbeBundle::LIMIT;
 
 void validatePlacementProbeIntent(const NativePlacementProbeIntentV1& intent,
                                   const NativeOfferBindingContext& context)
@@ -573,10 +574,26 @@ void validatePlacementProbeIntent(const NativePlacementProbeIntentV1& intent,
 }
 
 NativePlacementProbeIntentV1
-combinePlacementProbeIntents(std::vector<NativePlacementProbeIntentV1> intents)
+combinePlacementProbeIntents(std::vector<NativePlacementProbeIntentV1> intents,
+                             bool requireCompleteCost)
 {
   if (intents.size() == 1)
     return std::move(intents.front());
+
+  if (requireCompleteCost) {
+    detail::PlacementProbeBundle selected;
+    for (const auto& intent : intents) {
+      detail::PlacementProbeBundle candidate;
+      for (const auto& observer : intent.observers) {
+        for (const auto& edge : observer.goodputEdges)
+          candidate.rates.emplace(edge.sourceProvider, edge.destinationProvider);
+        for (const auto& edge : observer.rttPairs)
+          candidate.rtts.emplace(edge.destinationProvider, edge.sourceProvider);
+      }
+      selected.include(candidate);
+    }
+    return selected.intent();
+  }
 
   using Edges = std::vector<NativePlacementProbeEdgeV1>;
   std::map<std::string, NativePlacementProbeObserverV1> observers;
@@ -2352,7 +2369,8 @@ NativePlannedRequest planNativeRequestImpl(
     NativePlannedRequest deferred;
     if (runtime.placementCalibration)
       deferred.placementDeadline = strategyDeadline;
-    deferred.placementProbeIntent = combinePlacementProbeIntents(std::move(probeIntents));
+    deferred.placementProbeIntent = combinePlacementProbeIntents(
+      std::move(probeIntents), bool(runtime.placementCalibration));
     if (!context.placementObservationSnapshotDigest.empty())
       deferred.placementProbeCacheContext =
         std::make_shared<const NativeOfferBindingContext>(std::move(context));

@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.hpp"
@@ -7180,6 +7181,34 @@ BOOST_AUTO_TEST_CASE(RefreshBudgetSerializesAndBoundsWarmedTrains)
   BOOST_CHECK(budget.admit(true, start + 2min, start + 121s));
 }
 
+BOOST_AUTO_TEST_CASE(RequestCostReservesCompleteProbeBundles)
+{
+  using Bundle = ndnsf::di::detail::PlacementProbeBundle;
+  Bundle selected;
+  Bundle ring;
+  ring.rates = ring.rtts = {{"a", "b"}, {"b", "c"}, {"c", "d"}, {"d", "a"}};
+  BOOST_REQUIRE(selected.include(ring));
+  BOOST_REQUIRE(selected.include(ring));
+  Bundle reverse;
+  for (const auto& [from, to] : ring.rates)
+    reverse.rates.emplace(to, from);
+  reverse.rtts = reverse.rates;
+  BOOST_REQUIRE(selected.include(reverse));
+  BOOST_CHECK(!selected.include(Bundle{{{"a", "c"}}, {{"a", "c"}}}));
+  const auto intent = selected.intent();
+  BOOST_REQUIRE_EQUAL(intent.observers.size(), 4U);
+  for (const auto& observer : intent.observers) {
+    BOOST_REQUIRE_EQUAL(observer.goodputEdges.size(), 2U);
+    BOOST_REQUIRE_EQUAL(observer.rttPairs.size(), 2U);
+    for (size_t i = 0; i < 2; ++i) {
+      BOOST_CHECK_EQUAL(observer.goodputEdges[i].destinationProvider, observer.observerProvider);
+      BOOST_CHECK_EQUAL(observer.rttPairs[i].sourceProvider, observer.observerProvider);
+      BOOST_CHECK_EQUAL(observer.rttPairs[i].destinationProvider,
+                        observer.goodputEdges[i].sourceProvider);
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(RequestCostEnumeratesTheSixLayerDomainAndPricesFeedback)
 {
   auto f = oracle();
@@ -7377,6 +7406,12 @@ BOOST_AUTO_TEST_CASE(RequestCostEnumeratesTheSixLayerDomainAndPricesFeedback)
   };
   BOOST_CHECK_CLOSE(joined(1).placementDecisionV4->at("score_ms").get<double>(), 21.5, 0.0001);
   BOOST_CHECK_CLOSE(joined(3).placementDecisionV4->at("score_ms").get<double>(), 38.5, 0.0001);
+  auto& shape = input.split.executionPlan.steps.back().inputSlots.front().shape;
+  shape[0] = std::string("batch_size");
+  shape[1] = std::string("sequence_length");
+  BOOST_CHECK_CLOSE(joined(3).placementDecisionV4->at("score_ms").get<double>(), 38.5, 0.0001);
+  shape[1] = std::string("total_sequence_length");
+  BOOST_CHECK(joined(3).placementDecisionV4->at("score_ms").is_null());
   input.split.executionPlan.steps.clear();
   cost.inputTokens = 12;
   const auto unknown = select(domain(3, 1024));

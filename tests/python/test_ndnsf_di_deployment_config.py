@@ -2772,6 +2772,31 @@ def test_minindn_configuration_is_local_and_topology_bound(ops, minindn_deployme
             parser.load_deployment(source)
 
 
+@pytest.mark.parametrize('change', [
+    {'to': 'eth0'}, {'to': 'a'}, {'from': 'not-a-node'}, {'mbps': 0}, {'mbps': True},
+    {'delay_us': 100001}, {'queue_packets': 4097}, {'device': 'lo'}, {'next_mbps': 50},
+])
+def test_minindn_rejects_unsafe_link_before_launch(ops, minindn_deployment, change):
+    parser, _ = ops
+    base, config = minindn_deployment
+    link = {'from': 'a', 'to': 'b', 'mbps': 20, 'delay_us': 500, 'queue_packets': 100}
+    config['platform']['egress'] = [dict(link, **change)]
+    with pytest.raises(parser.DeploymentConfigError, match='platform.egress'):
+        parser.load_deployment(write_config(base, config))
+
+
+def test_minindn_binds_each_link_direction_once(ops, minindn_deployment):
+    parser, _ = ops
+    base, config = minindn_deployment
+    link = {'from': 'a', 'to': 'b', 'mbps': 20, 'delay_us': 500, 'queue_packets': 100}
+    reverse = dict(link, **{'from': 'b', 'to': 'a', 'mbps': 50})
+    config['platform']['egress'] = [link, reverse]
+    assert parser.load_deployment(write_config(base, config))['platform']['egress'] == [link, reverse]
+    config['platform']['egress'].append(link)
+    with pytest.raises(parser.DeploymentConfigError, match='unique direct link'):
+        parser.load_deployment(write_config(base, config))
+
+
 def test_minindn_uses_shared_native_translation(ops, minindn_deployment):
     parser, _ = ops
     base, config = minindn_deployment
@@ -2964,7 +2989,8 @@ def test_minindn_multihop_routes_use_first_hop_port_and_reuse_faces(ops, tmp_pat
     module = importlib.import_module('_spec217_ops.minindn')
     nodes = [dict(id=name, host=name, nfd=dict(socket='/unused-' + name, port=port))
              for name, port in [('a', 6363), ('b', 6364), ('c', 6365)]]
-    config = dict(nodes=nodes, actors=[dict(node='c', identity='/provider/c', external=False)],
+    config = dict(nodes=nodes, platform=dict(kind='minindn'),
+                  actors=[dict(node='c', identity='/provider/c', external=False)],
                   network=dict(group='/group', routes=[]))
     root = tmp_path / 'routes'
     module.cluster._private_directory(root)

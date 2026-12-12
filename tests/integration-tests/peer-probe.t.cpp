@@ -171,6 +171,8 @@ BOOST_AUTO_TEST_CASE(SignedReadinessUsesSemanticNamesAndExactProducerReply)
   env.bootstrap();
   BOOST_REQUIRE_MESSAGE(env.status() == EnvironmentStatus::Ready, env.failureReason());
   env.pumpUntilReady();
+  env.enableProviderProductionIngressForTest();
+  env.pumpUntilReady();
   auto& target = env.provider(0);
   auto& observer = env.provider(1);
   const std::string scope = "sha256:" + std::string(64, 'c');
@@ -204,7 +206,10 @@ BOOST_AUTO_TEST_CASE(SignedReadinessUsesSemanticNamesAndExactProducerReply)
     interest.setMustBeFresh(true);
     interest.setInterestLifetime(ndn::time::milliseconds(250));
     interest.setApplicationParameters(parameters.WireEncode());
-    ServiceProviderTestAccess::receiveSignedProbe(target, observer, interest);
+    ServiceProviderTestAccess::signProbe(observer, interest);
+    // Both the application prefix and its NDNSF child match. Only the child
+    // may validate the probe and publish a readiness response.
+    env.providerFace(0).receive(interest);
     env.pumpUntilReady();
     BOOST_CHECK(interest.isParametersDigestValid());
     BOOST_REQUIRE_EQUAL(replies.size(), 1U);

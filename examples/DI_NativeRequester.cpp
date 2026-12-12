@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
@@ -1760,9 +1761,18 @@ run(int argc, char** argv, bool& drainFailed)
           runtimeConfig.repositorySourceProvider =
             std::make_shared<NativeFilesystemSourceProvider>(sourceDirectory);
         }
+        const auto digest = config.get<std::string>("catalog.publication.tokenizer_digest", {});
+        std::vector<std::uint8_t> tokenizer;
+        if (!digest.empty()) {
+          if (digest != request.get<std::string>("tokenizer_digest"))
+            throw std::invalid_argument("DI_FILESYSTEM_TOKENIZER_MISMATCH");
+          tokenizer = readBytes(relativeTo(base, request.get<std::string>("tokenizer_file")),
+                                NATIVE_TOKENIZER_MAX_BYTES);
+        }
         runtimeConfig.repositoryArtifactPublisher =
           std::make_shared<NativeFilesystemArtifactPublisher>(sourceDirectory,
-            ndn::Name(config.get<std::string>("core.requester_identity")), sourceNamespace);
+            ndn::Name(config.get<std::string>("core.requester_identity")), sourceNamespace,
+            digest, tokenizer);
       }
       else {
         runtimeConfig.repositoryArtifactPublisher =
@@ -2110,6 +2120,8 @@ run(int argc, char** argv, bool& drainFailed)
   };
   for (std::size_t turnIndex = 0; turnIndex < turns.size(); ++turnIndex) {
     finishProviderSwitch();
+    if (independentRequests && turnIndex == 1)
+      waitForTestStreamBarrier(config, base, 0, 1, "test_network_barrier");
     if (kvHandoff && turnIndex == kvHandoff->afterTurn + 1) {
       const auto deadline = std::chrono::steady_clock::now() + kvHandoff->timeout;
       if (kvHandoff->waitForDeparture) {

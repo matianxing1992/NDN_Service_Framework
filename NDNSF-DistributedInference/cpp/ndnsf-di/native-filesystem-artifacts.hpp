@@ -6,6 +6,7 @@
 #include <ndn-cxx/encoding/buffer.hpp>
 
 #include <filesystem>
+#include <vector>
 
 namespace ndnsf::di {
 
@@ -31,7 +32,9 @@ class NativeFilesystemArtifactPublisher final : public RepositoryArtifactPublish
 {
 public:
   NativeFilesystemArtifactPublisher(std::filesystem::path root,
-                                    ndn::Name producer, std::string sourceNamespace);
+                                    ndn::Name producer, std::string sourceNamespace,
+                                    std::string tokenizerDigest = {},
+                                    const std::vector<std::uint8_t>& tokenizer = {});
 
   NativePreparedCanonicalPublication
   publish(const std::string& modelKey, const std::string& serviceName,
@@ -44,6 +47,8 @@ public:
 private:
   std::filesystem::path m_root;
   ndn::Name m_prefix;
+  std::string m_tokenizerDigest;
+  std::size_t m_tokenizerBytes = 0;
 };
 
 /** Read one digest-checked local object/range under the selected namespace.

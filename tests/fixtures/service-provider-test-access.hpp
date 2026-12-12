@@ -240,11 +240,9 @@ struct ServiceProviderTestAccess
       observer.getName().toUri(ndn::name::UriFormat::CANONICAL) +
       " relation equal } } }\n" + fixedProbeAnchor(observer), "spec201-probe-request-oracle");
   }
-  static void receiveSignedProbe(ServiceProvider& target, ServiceProvider& observer,
-                                 ndn::Interest& interest)
+  static void signProbe(ServiceProvider& observer, ndn::Interest& interest)
   {
     observer.signPeerProbeInterest(interest);
-    BOOST_REQUIRE(target.handlePeerNetworkProbeInterest(interest));
   }
   static std::optional<ControllerVersion> controllerVersion(
       const ServiceProvider& provider, const ndn::Name& service)

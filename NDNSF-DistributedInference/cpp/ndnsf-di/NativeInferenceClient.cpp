@@ -495,23 +495,23 @@ public:
   submitted() noexcept
   {
     m_submitted = true;
-    if (!m_conflictAdmission)
-      m_requests.clear();
+    for (auto& [provider, lease] : m_requests) {
+      lease.resourceBindingProof.clear();
+      lease.roles.clear();
+    }
   }
 
   void
-  releaseCompletedPermit(const NativeRequestControl& control) noexcept
+  confirmDrainAndReleasePermit(const NativeRequestControl& control) noexcept
   {
-    if (m_permitId.empty())
-      return;
+    // A terminal token can precede the last upstream worker's drain. Strict
+    // placement must not immediately consume an offer charged to its prior turn.
     try {
       const auto deadline = std::min(control.deadline,
         std::chrono::steady_clock::now() + std::chrono::seconds(2));
       for (const auto& [provider, lease] : m_requests) {
         auto query = lease;
         query.operation = LeaseOperation::Inspect;
-        query.resourceBindingProof.clear();
-        query.roles.clear();
         for (;;) {
           control.requireActive();
           const auto pending = dispatchHandoffWire(m_user, ndn::Name(provider),
@@ -530,6 +530,11 @@ public:
           std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
       }
+      if (m_permitId.empty()) {
+        logRuntimeEvidence("NDNSF_DI_EXECUTION_LEASE_DRAINED requestId=" + control.requestId +
+                           " providers=" + std::to_string(m_requests.size()));
+        return;
+      }
       const auto result = authorityCall({{"operation", "RELEASE"}, {"permitId", m_permitId}},
                                         deadline, control);
       if (!result.at("released").get<bool>())
@@ -539,7 +544,9 @@ public:
     catch (...) {
       // If any Provider's drain is unconfirmed, the Authority keeps its original deadline.
       try {
-        logRuntimeEvidence("NDNSF_DI_CONFLICT_PERMIT_EXPIRY_FALLBACK requestId=" + control.requestId);
+        logRuntimeEvidence(std::string(m_permitId.empty()
+          ? "NDNSF_DI_EXECUTION_LEASE_DRAIN_UNCONFIRMED requestId="
+          : "NDNSF_DI_CONFLICT_PERMIT_EXPIRY_FALLBACK requestId=") + control.requestId);
       }
       catch (...) {
       }
@@ -880,7 +887,7 @@ struct NativeInferenceHandle::Operation
   ndn_service_framework::OperationSubscription deadlineSubscription;
   std::vector<ndn_service_framework::OperationSubscription> observerSubscriptions;
   std::shared_ptr<const NativeRequestRuntime> runtime;
-  std::shared_ptr<NativeExecutionLeaseTransaction> conflictLeaseTransaction;
+  std::shared_ptr<NativeExecutionLeaseTransaction> completionLeaseTransaction;
   std::shared_ptr<const NativeOfferAdmission> admission;
   std::shared_ptr<const NativeAdapterRegistry> adapters;
   std::weak_ptr<NativeOperationRegistry> registry;
@@ -1513,7 +1520,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
 }
 
 void
-releaseCompletedConflictLease(
+settleExecutionLeases(
   const std::shared_ptr<NativeInferenceHandle::Operation>& operation, std::uint64_t attempt)
 {
   std::shared_ptr<NativeExecutionLeaseTransaction> transaction;
@@ -1522,12 +1529,12 @@ releaseCompletedConflictLease(
     std::lock_guard lock(operation->mutex);
     if (operation->cancelled->load() || operation->attempt != attempt)
       return;
-    transaction = std::move(operation->conflictLeaseTransaction);
+    transaction = std::move(operation->completionLeaseTransaction);
     control = {operation->coreRequestId, attempt, operation->deadline,
                [flag = operation->cancelled] { return flag->load(); }, {}, operation->publicRequestId};
   }
   if (transaction)
-    transaction->releaseCompletedPermit(control);
+    transaction->confirmDrainAndReleasePermit(control);
 }
 
 // Bounded observer delivery (M09/CD-007): appends one non-secret event to the
@@ -3442,6 +3449,24 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           const auto sealedPlanDigest = planned.sealed.planDigest;
           const auto manifestDigest = planned.sealed.core.artifacts.manifestDigest;
           const auto manifestJson = planned.sealed.core.artifacts.canonicalManifestJson;
+          // Only a committed plan can attest which roles should have executed.
+          // Capture the immutable contracts before moving the plan to the operation.
+          std::string selectedRoles;
+          if (operation->options.workStatistics && isRuntimeEvidenceEnabled()) {
+            const auto& core = planned.sealed.core;
+            auto rows = NativeJson::array();
+            for (const auto& [key, role] : core.roleContracts()) {
+              const auto& provider = core.assignment.providerByRole.at(key);
+              const auto boot = planned.executionLeaseBootByProvider.find(provider);
+              rows.push_back({{"role", key}, {"rank", role.rank}, {"provider", provider},
+                {"tensorRank", role.tensorParallelRank}, {"tensorDegree", role.tensorParallelDegree},
+                {"boot", boot != planned.executionLeaseBootByProvider.end() ? boot->second : ""},
+                {"begin", role.layerBegin}, {"end", role.layerEnd},
+                {"artifact", role.artifactDigest}, {"manifest", role.modelManifestDigest},
+                {"graph", role.graphDigest}});
+            }
+            selectedRoles = nativeCanonicalJson(rows);
+          }
           bool published = false;
           {
             std::lock_guard<std::mutex> lock(operation->mutex);
@@ -3475,7 +3500,9 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           operation->user->postToIo([operation, sourceAttempt, coreRequestId,
                                     digest = closure.digest, plan = corePlan,
                                     sealedPlanDigest, manifestDigest, manifestJson,
-                                    usesConflictAdmission = bool(runtime->conflictAdmission),
+                                    selectedRoles = std::move(selectedRoles),
+                                    confirmDrain = runtime->requireResourceEvidence ||
+                                                   bool(runtime->conflictAdmission),
                                     executionLeases = std::move(executionLeases)] {
             try {
               {
@@ -3496,6 +3523,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                        << " epochMs=" << std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::system_clock::now().time_since_epoch()).count()
                        << " planDigest=" << sealedPlanDigest;
+                if (!selectedRoles.empty())
+                  record << " selectedRolesJson=" << selectedRoles;
                 if (!manifestJson.empty())
                   record << " manifestDigest=" << manifestDigest
                          << " manifestJson=" << manifestJson;
@@ -3507,8 +3536,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                 std::lock_guard<std::mutex> lock(operation->mutex);
                 if (!operation->cancelled->load() && operation->attempt == sourceAttempt) {
                   operation->phase = DiRequestPhase::Committed;
-                  if (usesConflictAdmission)
-                    operation->conflictLeaseTransaction = executionLeases;
+                  if (confirmDrain)
+                    operation->completionLeaseTransaction = executionLeases;
                   recover = operation->recoveryPending;
                   if (std::any_of(plan.keyScopes.begin(), plan.keyScopes.end(), [](const auto& key) {
                         return key.name == detail::NATIVE_EXACT_RETENTION_SCOPE;
@@ -3601,7 +3630,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           result.payload = adapter->decodeResult(message.getPayload());
           result.modelDigest = std::move(modelDigest);
           result.planDigest = std::move(planDigest);
-          releaseCompletedConflictLease(operation, sourceAttempt);
+          settleExecutionLeases(operation, sourceAttempt);
           markTerminal(operation, NativeRequestStatus::Succeeded, nullptr, &result, sourceAttempt);
         }, "response", sourceAttempt);
       };
@@ -3750,7 +3779,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           if (needsConversationCommit) {
             commitConversationTurn(operation);
           }
-          releaseCompletedConflictLease(operation, sourceAttempt);
+          settleExecutionLeases(operation, sourceAttempt);
           markTerminal(operation, NativeRequestStatus::Succeeded, nullptr, &result);
         }, "stream-final");
       };

@@ -2806,18 +2806,19 @@ main(int argc, char** argv)
             // Model adapters supply a spec; observations are bound once below.
             config.allowPreassembledV3Compatibility = false;
             config.requireGenerationTextOutput = true;
-            if (!options.tokenizerJson.empty()) {
+            if (!options.tokenizerJson.empty() || !options.cacheCompatibilitySourceDir.empty()) {
               const auto tokenizerPath = options.tokenizerJson;
-              const auto tokenizerCache =
-                std::make_shared<NativeGenerationDecoderCache>();
-              const auto localTokenizerDigest = sha256File(tokenizerPath);
-              NativeStandaloneTokenizerOptions tokenizerOptions;
-              tokenizerOptions.tokenizerPath = tokenizerPath;
-              tokenizerCache->digest = localTokenizerDigest;
-              tokenizerCache->decoders = makeNativeStandaloneTokenizerDecoders(
-                std::move(tokenizerOptions), localTokenizerDigest);
+              const auto tokenizerCache = std::make_shared<NativeGenerationDecoderCache>();
+              if (!tokenizerPath.empty()) {
+                tokenizerCache->digest = sha256File(tokenizerPath);
+                NativeStandaloneTokenizerOptions tokenizerOptions;
+                tokenizerOptions.tokenizerPath = tokenizerPath;
+                tokenizerCache->decoders = makeNativeStandaloneTokenizerDecoders(
+                  std::move(tokenizerOptions), tokenizerCache->digest);
+              }
               config.generationDecodersFactory =
-                [tokenizerPath, tokenizerCache](const std::string& tokenizerDigest) {
+                [tokenizerPath, tokenizerCache, directory = options.cacheCompatibilitySourceDir]
+                (const std::string& tokenizerDigest) {
                   std::lock_guard<std::mutex> lock(tokenizerCache->mutex);
                   if (tokenizerCache->decoders &&
                       tokenizerCache->digest == tokenizerDigest) {
@@ -2825,8 +2826,10 @@ main(int argc, char** argv)
                   }
                   NativeStandaloneTokenizerOptions tokenizerOptions;
                   tokenizerOptions.tokenizerPath = tokenizerPath;
-                  auto decoders = makeNativeStandaloneTokenizerDecoders(
-                    std::move(tokenizerOptions), tokenizerDigest);
+                  auto decoders = tokenizerPath.empty()
+                    ? makeNativeCachedTokenizerDecoders(directory, tokenizerDigest)
+                    : makeNativeStandaloneTokenizerDecoders(std::move(tokenizerOptions),
+                                                            tokenizerDigest);
                   tokenizerCache->digest = tokenizerDigest;
                   tokenizerCache->decoders = std::move(decoders);
                   return *tokenizerCache->decoders;
