@@ -18563,41 +18563,48 @@ void ServiceUser::finishRequestAckOnEventLoop(
         }
     }
 
-    std::optional<RequestNameV2>
-    ServiceUser::resolvePendingPublicationContext(const ndn::Name& messageName) const
+    std::optional<ServiceUser::PendingPublicationContext>
+    ServiceUser::resolvePendingPublication(const ndn::Name& messageName) const
     {
       const auto type = hybridMessageTypeForName(messageName, identity);
       if (type != "REQUEST" && type != "SELECTION") {
         return std::nullopt;
       }
 
-      std::optional<RequestNameV2> result;
+      std::optional<PendingPublicationContext> result;
       const auto checkCandidate = [&](const ndn::Name& requestId) {
         const auto pending = m_pendingCalls.find(requestId);
-        if (pending == m_pendingCalls.end() || (result && result->requestId == requestId)) {
+        if (pending == m_pendingCalls.end() || (result && result->request.requestId == requestId)) {
           return;
         }
         const auto& service = pending->second.serviceName;
-        bool matches = false;
+        ndn::Name provider;
+        bool hasAttempt = false;
         if (type == "REQUEST") {
           const auto parsed = parseRequestNameV2(messageName, identity, service);
-          matches = parsed && parsed->requestId == requestId;
-        }
-        else {
-          const auto selection = parseServiceSelectionNameV2(messageName, identity, service);
-          matches = selection && selection->requestId == requestId;
-          if (!matches) {
-            const auto decision = parseServiceSelectionDecisionNameV2(messageName, identity, service);
-            matches = decision && decision->requestId == requestId;
+          if (!parsed || parsed->requestId != requestId) {
+            return;
           }
         }
-        if (!matches) {
-          return;
+        else {
+          auto selection = parseServiceSelectionNameV2(messageName, identity, service);
+          if (selection && selection->requestId == requestId) {
+            provider = std::move(selection->providerName);
+          }
+          else {
+            auto decision = parseServiceSelectionDecisionNameV2(messageName, identity, service);
+            if (!decision || decision->requestId != requestId) {
+              return;
+            }
+            provider = std::move(decision->providerName);
+            hasAttempt = true;
+          }
         }
         if (result) {
           throw std::runtime_error("ambiguous hybrid publication context");
         }
-        result = RequestNameV2{identity, service, requestId};
+        result = PendingPublicationContext{{identity, service, requestId},
+                                           std::move(provider), hasAttempt};
       };
 
       // Every valid context has a nonempty service and request ID. Consider
@@ -18631,25 +18638,18 @@ void ServiceUser::finishRequestAckOnEventLoop(
         std::string expectedSelectionContext;
         std::optional<ControllerVersion> expectedControllerVersion;
         if (hybridMessageTypeForName(messageName, identity) == "SELECTION") {
-            const auto context = resolvePendingPublicationContext(messageName);
+            const auto context = resolvePendingPublication(messageName);
             if (!context) {
                 if (onPublished) onPublished(false, "Selection lacks pending preparation context");
                 return;
             }
-            const auto& pending = m_pendingCalls.at(context->requestId);
-            const auto selection = parseServiceSelectionNameV2(messageName, identity, context->serviceName);
-            const bool isSelection = selection && selection->requestId == context->requestId;
-            const auto decision = isSelection ? std::nullopt :
-                parseServiceSelectionDecisionNameV2(messageName, identity, context->serviceName);
-            if (!isSelection && (!decision || decision->requestId != context->requestId)) {
-                if (onPublished) onPublished(false, "Selection lacks pending preparation context");
-                return;
-            }
-            const auto provider = isSelection ? selection->providerName : decision->providerName;
+            const auto& pending = m_pendingCalls.at(context->request.requestId);
+            const auto& provider = context->provider;
             const auto prepared = pending.selectionPreparationContextsByProvider.find(provider.toUri());
-            expectedSelectionContext = isSelection && prepared != pending.selectionPreparationContextsByProvider.end()
-                ? prepared->second : selectionRetryContext(context->requestId, provider);
-            expectedControllerVersion = getControllerVersion(context->serviceName);
+            expectedSelectionContext = !context->hasAttempt &&
+                prepared != pending.selectionPreparationContextsByProvider.end()
+                ? prepared->second : selectionRetryContext(context->request.requestId, provider);
+            expectedControllerVersion = getControllerVersion(context->request.serviceName);
         }
         boost::asio::post(m_face.getIoContext(),
             [this, messageName, plaintext = std::move(plaintext), onPublished,
@@ -18667,28 +18667,18 @@ void ServiceUser::finishRequestAckOnEventLoop(
                                                   std::optional<ControllerVersion> expectedControllerVersion)
     {
         ndn::Name senderPrefix = identity;
-        const auto context = resolvePendingPublicationContext(messageName);
+        const auto context = resolvePendingPublication(messageName);
         if (!context) {
             NDN_LOG_ERROR("Hybrid publish lacks pending invocation context: " << messageName);
             if (onPublished) onPublished(false, "missing pending invocation context");
             return;
         }
-        const auto& serviceName = context->serviceName;
-        const auto& requestId = context->requestId;
+        const auto& serviceName = context->request.serviceName;
+        const auto& requestId = context->request.requestId;
 
         const auto messageType = hybridMessageTypeForName(messageName, identity);
         const auto accessAttribute = hybridAccessAttributeForName(messageName, serviceName, identity);
-        ndn::Name selectionProvider;
-        if (messageType == "SELECTION") {
-            if (const auto parsed = parseServiceSelectionNameV2(messageName, identity, serviceName))
-                selectionProvider = parsed->providerName;
-            else if (const auto parsed = parseServiceSelectionDecisionNameV2(messageName, identity, serviceName))
-                selectionProvider = parsed->providerName;
-            else {
-                if (onPublished) onPublished(false, "Selection lacks exact Provider context");
-                return;
-            }
-        }
+        const auto& selectionProvider = context->provider;
         if (!authorizeControllerTransition(serviceName, ProtectedTransition::DISCOVERY, true)) {
             if (onPublished) onPublished(false, "NAC_PRODUCER_AUTHORITY_NOT_READY");
             return;
@@ -18876,7 +18866,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
                 const bool asyncSelection = m_svsps && messageType == "SELECTION" &&
                     isTruthyEnv("NDNSF_SVS_ASYNC_SELECTION") &&
                     selectionOwner != m_pendingCalls.end() &&
-                    parseServiceSelectionNameV2(messageName, identity, serviceName) &&
+                    !selectionProvider.empty() &&
                     !selectionOwner->second.isCollaboration &&
                     !selectionOwner->second.collaborationDeferred &&
                     !selectionOwner->second.streamOptions &&
@@ -19033,19 +19023,20 @@ void ServiceUser::finishRequestAckOnEventLoop(
                     return;
                 }
 #endif
-                const auto finish = [this, messageName, requestId, serviceName, messageType,
+                const auto finish = [this, messageName, requestId, selectionProvider, messageType,
                                      onPublished, logCommitted](ndn::svs::SeqNo publishedSeqNo) {
                     std::vector<ndn::Data> originals;
                     if (messageType == "SELECTION") {
                         const auto pending = m_pendingCalls.find(requestId);
-                        const auto selected = parseServiceSelectionNameV2(messageName, identity, serviceName);
-                        if (pending != m_pendingCalls.end() && selected) {
+                        if (pending != m_pendingCalls.end()) {
+                            const auto providerUri = selectionProvider.toUri();
                             auto& sync = m_svsps->getSVSync();
                             const auto outerName = sync.getDataName(sync.getCore().getNodeId(), publishedSeqNo);
-                            pending->second.selectionOuterNamesByProvider[selected->providerName.toUri()] = outerName;
+                            pending->second.selectionOuterNamesByProvider[providerUri] = outerName;
                             try {
                                 originals = copyOriginalSvsPublication(*m_svsps, outerName, messageName);
-                                pending->second.selectionOriginalPacketsByProvider[selected->providerName.toUri()] = originals;
+                                pending->second.selectionOriginalPacketsByProvider[providerUri] =
+                                    originals;
                             }
                             catch (const std::exception& error) {
                                 NDN_LOG_WARN("Selection accepted; original cache recovery pending name=" << messageName

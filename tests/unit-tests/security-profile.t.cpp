@@ -68,10 +68,10 @@ struct InvocationNamesOracle
     pending.serviceName = service;
     user.m_pendingCalls.emplace(id, std::move(pending));
   }
-  static std::optional<RequestNameV2>
+  static auto
   publicationContext(const ServiceUser& user, const ndn::Name& name)
   {
-    return user.resolvePendingPublicationContext(name);
+    return user.resolvePendingPublication(name);
   }
   static std::optional<ResponseNameV2>
   replyContext(const ServiceUser& user, const ndn::Name& name, const std::string& category,
@@ -703,16 +703,20 @@ BOOST_FIXTURE_TEST_CASE(PublicationContextResolvesRequestSelectionAndDecision, P
   }
   for (const ndn::Name id : {ndn::Name("/17"), ndn::Name("/arbitrary/NDNSF/REQUEST/tail")}) {
     InvocationNamesOracle::seedPublication(user, id, service);
-    for (const auto& name : {
-           makeRequestNameV2(producer, service, id),
-           makeServiceSelectionNameV2(producer, provider, service, id),
-           makeServiceSelectionDecisionNameV2(producer, provider, service, id, 1)}) {
+    const auto expectContext = [&](const ndn::Name& name, const ndn::Name& expectedProvider,
+                                   bool expectedAttempt) {
       const auto context = InvocationNamesOracle::publicationContext(user, name);
       BOOST_REQUIRE(context.has_value());
-      BOOST_CHECK_EQUAL(context->requesterName, producer);
-      BOOST_CHECK_EQUAL(context->serviceName, service);
-      BOOST_CHECK_EQUAL(context->requestId, id);
-    }
+      BOOST_CHECK_EQUAL(context->request.requesterName, producer);
+      BOOST_CHECK_EQUAL(context->request.serviceName, service);
+      BOOST_CHECK_EQUAL(context->request.requestId, id);
+      BOOST_CHECK_EQUAL(context->provider, expectedProvider);
+      BOOST_CHECK_EQUAL(context->hasAttempt, expectedAttempt);
+    };
+    expectContext(makeRequestNameV2(producer, service, id), ndn::Name(), false);
+    expectContext(makeServiceSelectionNameV2(producer, provider, service, id), provider, false);
+    expectContext(makeServiceSelectionDecisionNameV2(producer, provider, service, id, 1),
+                  provider, true);
   }
   const auto request = makeRequestNameV2(producer, service, ndn::Name("/17"));
   BOOST_CHECK(!InvocationNamesOracle::publicationContext(user,
@@ -756,7 +760,7 @@ BOOST_FIXTURE_TEST_CASE(PublicationContextRejectsAmbiguousServiceAndDecisionBoun
   const auto decision = makeServiceSelectionDecisionNameV2(producer, provider, service, decisionId, 1);
   const auto context = InvocationNamesOracle::publicationContext(user, decision);
   BOOST_REQUIRE(context.has_value());
-  BOOST_CHECK_EQUAL(context->requestId, decisionId);
+  BOOST_CHECK_EQUAL(context->request.requestId, decisionId);
   InvocationNamesOracle::seedPublication(user, ndn::Name(decisionId).append("1"), service);
   BOOST_CHECK_EXCEPTION(InvocationNamesOracle::publicationContext(user, decision), std::runtime_error,
     [](const std::runtime_error& error) {

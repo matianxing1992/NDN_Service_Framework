@@ -1729,8 +1729,15 @@ namespace ndn_service_framework{
                 const ndn::Name& responseName, const ndn::Name& serviceName,
                 const ndn::Name& requestId, const ndn::Name& providerName);
 
-            std::optional<RequestNameV2>
-            resolvePendingPublicationContext(const ndn::Name& messageName) const;
+            struct PendingPublicationContext
+            {
+              RequestNameV2 request;
+              ndn::Name provider; // Empty for Request.
+              bool hasAttempt = false;
+            };
+
+            std::optional<PendingPublicationContext>
+            resolvePendingPublication(const ndn::Name& messageName) const;
 
             std::optional<ResponseNameV2>
             resolvePendingReplyContext(const ndn::Name& name, const std::string& category,
