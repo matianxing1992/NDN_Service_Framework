@@ -197,8 +197,14 @@ Place the Repo on `provider1` so that its traffic to and from the Requester cros
 The Requester fixture provisions an EC signing key and an RSA encryption key.
 The default selects an available ECDSA signing certificate for the Producer's
 manifest root, then RSA if no local EC signer is available. When choosing an explicit Producer
-certificate, use the same
-`--signing-certificate` in both phases. Put the reference in the private work root.
+certificate, use the same `--signing-certificate` in both phases. Put the reference in
+the private work root.
+
+This file benchmark always requires a signed segment manifest. A failed signature or
+authorization check ends the operation. For existing signed packet sets whose recovery
+index requires the first original packet name, the Repo API retains per-packet verification.
+DI stored-model handles use their own signed Producer proof and digest chain. Neither
+compatibility path counts as a segment-manifest benchmark.
 
 ```sh
 /usr/bin/python3 -I - "$work_root/deployment.json" <<'PY'

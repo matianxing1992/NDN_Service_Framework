@@ -17,7 +17,6 @@
 #include <algorithm>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -84,28 +83,28 @@ packetDigest(const NativeStoredModelPacketIo::PacketWires& wires)
 }
 
 void
+checkOriginalModelTransport()
+{
+  // Both recovery formats bind objectName to the first original packet and
+  // commit the original wire digest. A preserved manifest prepends a new root.
+  const auto decision = nativeResolveModelPublicationTransport(
+    NativeManifestTransportReadiness::RequiresStoredModelNameMigration);
+  if (decision.fallback) {
+    std::clog << "ndnsf-di: model publication transport requested="
+              << toString(decision.requested) << " effective="
+              << toString(decision.effective) << " readiness="
+              << toString(decision.readiness) << '\n';
+  }
+}
+
+void
 commitPacketGroup(ndn_service_framework::ServiceUser& writer,
   const repo::RepoArtifactTarget& target, PacketGroup& group,
   const std::function<bool(const ndn::Data&)>& verifyPacket,
   const std::function<int()>& budget, const std::function<void()>& current,
-  std::uint32_t schemaVersion, const std::string& digest,
+  const std::string& digest,
   const std::shared_ptr<repo::RepoClient>& facade)
 {
-  // Segment manifest is the default transport.  The writer has no public
-  // manifest-preparation entry point yet, so the legacy packet path is the
-  // explicit fallback until that Core API and the stored-model naming scheme are
-  // available; the reason is logged once instead of hidden per group.
-  const auto transport = nativeResolveModelPublicationTransport(
-    NativeManifestTransportReadiness::RequiresWriterManifestPreparation);
-  static std::once_flag transportNotice;
-  std::call_once(transportNotice, [&transport] {
-    if (transport.requested == NativeModelPublicationTransport::SegmentManifest) {
-      std::clog << "ndnsf-di: model publication transport requested="
-                << toString(transport.requested) << " effective="
-                << toString(transport.effective) << " readiness="
-                << toString(transport.readiness) << std::endl;
-    }
-  });
   auto& reference = group.reference;
   reference.expectedSha256 = reference.packetSetMetadata->sha256 = digest;
   reference.packetSetMetadata->size = reference.expectedSize;
@@ -238,6 +237,7 @@ nativeStoredModelRepositoryIo(std::shared_ptr<ndn_service_framework::ServiceUser
   io.publicationGroupWireBytes = ioLimits.maxChunkBytes;
   io.requireCurrent = current;
   if (allowPublication) {
+    checkOriginalModelTransport();
     io.requireCurrent = [user, current] {
       current();
       // Reject the owner before it can wait for asynchronous commits that need
@@ -400,7 +400,7 @@ nativeStoredModelRepositoryIo(std::shared_ptr<ndn_service_framework::ServiceUser
         }
         return verifyProof(packet, producer);
       };
-      commitPacketGroup(*user, target, group, verifyOriginal, callBudget, callCurrent, 2,
+      commitPacketGroup(*user, target, group, verifyOriginal, callBudget, callCurrent,
                         expectedDigest.substr(7), commitFacade);
       callCurrent();
     };
@@ -427,6 +427,7 @@ nativeStorePreparedModelPublication(ndn_service_framework::ServiceUser& writer,
   };
   current();
   publication.validate();
+  checkOriginalModelTransport();
   const auto producer = writer.getName();
   nativeValidateModelRepositoryTarget(repository, producer);
   const repo::RepoArtifactTarget target{
@@ -514,7 +515,7 @@ nativeStorePreparedModelPublication(ndn_service_framework::ServiceUser& writer,
           return writer.validateProducerPacketWireUntil(
             {wire.begin(), wire.end()}, producer,
             std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(5)));
-        }, budget, callCurrent, 1, packetDigest(pending->wires), publicationClient);
+        }, budget, callCurrent, packetDigest(pending->wires), publicationClient);
       }, [&receipt, bytes] {
         receipt.wireBytes += bytes;
         ++receipt.packetGroups;

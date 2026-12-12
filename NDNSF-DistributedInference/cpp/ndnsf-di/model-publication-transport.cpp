@@ -44,12 +44,10 @@ toString(NativeManifestTransportReadiness readiness) noexcept
   switch (readiness) {
   case NativeManifestTransportReadiness::Ready:
     return "ready";
-  case NativeManifestTransportReadiness::RequiresWriterManifestPreparation:
-    return "requires-writer-manifest-preparation";
   case NativeManifestTransportReadiness::RequiresStoredModelNameMigration:
     return "requires-stored-model-name-migration";
   }
-  return "requires-writer-manifest-preparation";
+  return "unknown";
 }
 
 NativeModelPublicationTransportDecision

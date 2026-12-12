@@ -51,17 +51,6 @@ BOOST_AUTO_TEST_CASE(ManifestIsTheDefaultRequestedTransport)
   EnvGuard guard;
   BOOST_CHECK(nativeRequestedModelPublicationTransport() ==
               NativeModelPublicationTransport::SegmentManifest);
-  const auto decision = nativeResolveModelPublicationTransport(
-    NativeManifestTransportReadiness::RequiresWriterManifestPreparation);
-  BOOST_CHECK(decision.requested == NativeModelPublicationTransport::SegmentManifest);
-  // The writer cannot prepare a manifest yet: legacy is the fallback, with the
-  // reason preserved.
-  BOOST_CHECK(decision.effective == NativeModelPublicationTransport::Legacy);
-  BOOST_CHECK(decision.fallback);
-  BOOST_CHECK(decision.readiness ==
-              NativeManifestTransportReadiness::RequiresWriterManifestPreparation);
-  BOOST_CHECK_EQUAL(std::string(toString(decision.readiness)),
-                    "requires-writer-manifest-preparation");
 }
 
 BOOST_AUTO_TEST_CASE(ReadyWriterUsesTheManifestPath)
@@ -89,10 +78,15 @@ BOOST_AUTO_TEST_CASE(LegacyRequestIsExplicitAndNotAFallback)
 BOOST_AUTO_TEST_CASE(NamingMigrationIsReportedAsTheFallbackReason)
 {
   EnvGuard guard;
+  BOOST_CHECK_EQUAL(static_cast<int>(
+    NativeManifestTransportReadiness::RequiresStoredModelNameMigration), 2);
   ::setenv(ENV_NAME, "segment-manifest", 1);
   const auto decision = nativeResolveModelPublicationTransport(
     NativeManifestTransportReadiness::RequiresStoredModelNameMigration);
   BOOST_CHECK(decision.effective == NativeModelPublicationTransport::Legacy);
+  BOOST_CHECK(decision.requested == NativeModelPublicationTransport::SegmentManifest);
+  BOOST_CHECK(decision.readiness ==
+              NativeManifestTransportReadiness::RequiresStoredModelNameMigration);
   BOOST_CHECK(decision.fallback);
   BOOST_CHECK_EQUAL(std::string(toString(decision.readiness)),
                     "requires-stored-model-name-migration");

@@ -50,9 +50,11 @@
 #include "ndn-service-framework/ServiceProvider.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
 #include "ndnsf-distributed-repo/RepoTypes.hpp"
+#include "ndn-service-framework/common.hpp"
 #include "ndn-service-framework/controller-certificate.hpp"
 
 #include <ndn-cxx/face.hpp>
+#include <ndn-cxx/security/certificate.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/key-params.hpp>
 #include <ndn-cxx/security/validator-null.hpp>
@@ -2210,11 +2212,15 @@ main(int argc, char** argv)
             throw std::invalid_argument("KV Owner certificate does not match its unique identity and issuer trust pin");
           ownerIdentities.push_back(certificate->getIdentity());
         }
+        const auto signer = provider->getSigningCertificateName();
+        const auto signingCert = keyChain.getPib().getIdentity(providerIdentity)
+          .getKey(ndn::security::extractKeyNameFromCertName(signer)).getCertificate(signer);
         handoffWriter = std::make_shared<ndn_service_framework::ServiceUser>(face,
-          ndn::Name(options.groupName), providerCert, providerCert, controllerCert,
-          options.trustSchema, keyChain);
+          ndn::Name(options.groupName),
+          ndn_service_framework::getRsaEncryptionCertificateOrThrow(keyChain, providerCert),
+          signingCert, controllerCert, options.trustSchema, keyChain);
         contextTemplate.publication.storageWriter = handoffWriter;
-        contextTemplate.publication.signingCertificate = providerCert;
+        contextTemplate.publication.signingCertificate = signingCert;
         contextTemplate.publication.workspace = policy.scratchRoot;
         contextTemplate.publication.repoNode = target.repoNode;
         contextTemplate.publication.repoProvider = target.providerIdentity;
