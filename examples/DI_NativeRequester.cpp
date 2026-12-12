@@ -2183,12 +2183,15 @@ run(int argc, char** argv, bool& drainFailed)
           const auto finishedCpu = ndnsf::di::detail::nativeProcessCpuTimeNs();
           const auto clockDomain = nativeWorkClockDomain();
           NativeJson interTokenMedian = nullptr;
+          NativeJson interTokenP95 = nullptr;
           if (!tokenEmissionIntervals.empty()) {
             std::sort(tokenEmissionIntervals.begin(), tokenEmissionIntervals.end());
             const auto middle = tokenEmissionIntervals.size() / 2;
             const auto high = tokenEmissionIntervals[middle];
             const auto low = tokenEmissionIntervals[(tokenEmissionIntervals.size() - 1) / 2];
             interTokenMedian = low + (high - low) / 2;
+            const auto count = tokenEmissionIntervals.size();
+            interTokenP95 = tokenEmissionIntervals[count - 1 - count / 20];
           }
           statisticsOutput->write(NativeJson{
             {"schema", "ndnsf-di-native-requester-statistics-v1"}, {"type", "request"},
@@ -2208,6 +2211,7 @@ run(int argc, char** argv, bool& drainFailed)
             {"lastTokenEmittedSteadyNs", lastTokenEmittedSteadyNs == 0
               ? NativeJson(nullptr) : NativeJson(lastTokenEmittedSteadyNs)},
             {"interTokenEmissionP50Ns", interTokenMedian},
+            {"interTokenEmissionP95Ns", interTokenP95},
             {"startedBoundary", "before-input-and-options-read"},
             {"submittedBoundary", "before-native-request-call"},
             {"clockDomain", clockDomain ? NativeJson(*clockDomain) : NativeJson(nullptr)},

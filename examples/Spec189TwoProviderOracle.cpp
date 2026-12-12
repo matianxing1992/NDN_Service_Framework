@@ -876,6 +876,29 @@ validateProviderStatistics(const StatisticsRows& source, const NativeJson& row,
   }
 }
 
+std::uint64_t
+canonicalDeviceOrdinal(const std::string& device, const std::string& reason)
+{
+  if (device.empty() || device.size() > 2 ||
+      (device.size() > 1 && device.front() == '0') ||
+      device.find_first_not_of("0123456789") != std::string::npos)
+    chainFailure(reason);
+  return std::stoul(device);
+}
+
+bool
+matchesAdmittedMaterial(const NativeJson& row, const std::string& role,
+                        const ndnsf::di::ExecutionEvidence& evidence)
+{
+  const auto admittedModel = row.at("admittedModelDigest").get<std::string>();
+  const auto admittedArtifact = row.at("admittedArtifactDigest").get<std::string>();
+  const auto artifact = evidence.artifactDigests.find(role);
+  return !admittedModel.empty() && !admittedArtifact.empty() &&
+         evidence.modelDigest == admittedModel &&
+         artifact != evidence.artifactDigests.end() &&
+         artifact->second == admittedArtifact;
+}
+
 void
 validateGpuExecution(const NativeJson& row, const StatisticsRows& source, unsigned round,
                      const NativeJson& receipt, const std::vector<std::string>& admitted)
@@ -883,21 +906,13 @@ validateGpuExecution(const NativeJson& row, const StatisticsRows& source, unsign
   if (!row.contains("finalExecutionEvidence") || row.at("finalExecutionEvidence").is_null())
     chainFailure("deployment-gpu-execution-missing");
   const auto evidence = ndnsf::di::executionEvidenceFromJson(row.at("finalExecutionEvidence").dump());
-  const auto device = evidence.deviceId;
-  if (device.empty() || device.size() > 2 || (device.size() > 1 && device.front() == '0') ||
-      device.find_first_not_of("0123456789") != std::string::npos)
-    chainFailure("deployment-gpu-logical-device");
-  const auto ordinal = std::stoul(device);
+  const auto ordinal = canonicalDeviceOrdinal(evidence.deviceId, "deployment-gpu-logical-device");
   const auto role = row.at("role").get<std::string>();
-  const auto admittedModel = row.at("admittedModelDigest").get<std::string>();
-  const auto admittedArtifact = row.at("admittedArtifactDigest").get<std::string>();
-  const auto artifact = evidence.artifactDigests.find(role);
+  if (!matchesAdmittedMaterial(row, role, evidence))
+    chainFailure("deployment-gpu-model-binding");
   const auto expectedEntries = row.value("sealedComputeEntries", std::vector<std::string>{});
   const bool warmupAccepted = evidence.warmupCompleted ||
     (evidence.warmupDeferredDependencyInput && !expectedEntries.empty());
-  if (admittedModel.empty() || admittedArtifact.empty() || evidence.modelDigest != admittedModel ||
-      artifact == evidence.artifactDigests.end() || artifact->second != admittedArtifact)
-    chainFailure("deployment-gpu-model-binding");
   const auto native = std::find_if(receipt.at("launches").begin(), receipt.at("launches").end(),
     [&] (const auto& item) { return item.at("id") == source.actor; });
   if (native == receipt.at("launches").end() || ordinal >= admitted.size() ||
@@ -2689,6 +2704,21 @@ buildDeepSeekIntegerHostReceipt(
 }
 
 NativeJson
+projectedRequester(const NativeJson& config)
+{
+  auto expectedRequester = config.at("requester");
+  if (expectedRequester.contains("model_input") &&
+      expectedRequester.at("model_input").value("mode", "") == "source-cache") {
+    const auto& input = expectedRequester.at("model_input");
+    expectedRequester["cache_compatibility"] = NativeJson{
+      {"enabled", true}, {"source_directory", input.at("source_directory")},
+      {"source_namespace", input.at("source_namespace")}};
+    expectedRequester.erase("model_input");
+  }
+  return expectedRequester;
+}
+
+NativeJson
 validateIndependentDeepSeekDeployment(
   const std::filesystem::path& root, const NativeJson& config, const NativeJson& state,
   const std::string& boot, const std::string& digest, const std::string& requesterId,
@@ -2801,15 +2831,7 @@ validateIndependentDeepSeekDeployment(
   // The requester configuration written to evidence must be the frozen
   // deployment configuration with only its derived runtime paths removed.
   auto boundRequester = requesterConfig;
-  auto expectedRequester = config.at("requester");
-  if (expectedRequester.contains("model_input") &&
-      expectedRequester.at("model_input").value("mode", "") == "source-cache") {
-    const auto& input = expectedRequester.at("model_input");
-    expectedRequester["cache_compatibility"] = NativeJson{
-      {"enabled", true}, {"source_directory", input.at("source_directory")},
-      {"source_namespace", input.at("source_namespace")}};
-    expectedRequester.erase("model_input");
-  }
+  auto expectedRequester = projectedRequester(config);
   const auto requesterStatisticsPath =
     requesterConfig.at("statistics_file").get<std::string>();
   if (!config.at("requester").contains("statistics_file")) {
@@ -3981,7 +4003,7 @@ validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& re
                                   const std::string& requesterId,
                                   const std::string& boot, const std::string& digest,
                                   const std::filesystem::path& referenceSource,
-                                  bool requireMultiToken)
+                                  bool requireMultiToken, std::optional<int> cudaDevice)
 {
   if (requester.at("request").value("generation_mode", "") != "TOKEN_STREAMING" ||
       requester.at("request").value("task", "") != "text-generation" ||
@@ -3993,7 +4015,7 @@ validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& re
     chainFailure("independent-onnx-turn-count");
   const auto rounds = static_cast<unsigned>(turns.size());
   const auto statsPath = requester.at("statistics_file").get<std::string>();
-  auto expected = config.at("requester");
+  auto expected = projectedRequester(config);
   if (!expected.contains("statistics_file")) {
     const auto defaultPath = root / (requesterId + "-statistics.jsonl");
     if (std::filesystem::path(statsPath) != defaultPath)
@@ -4018,16 +4040,26 @@ validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& re
       chainFailure("independent-onnx-terminal-or-output");
   }
 
+  const auto fixed = requester.contains("fixed_placement")
+    ? requester.at("fixed_placement").at("role_providers") : NativeJson::object();
   std::vector<std::set<std::string>> executedRoles(rounds);
   std::set<std::string> runtimeVersions;
+  std::vector<StatisticsRows> providers;
+  std::vector<spec220::oracle::CompleteKvCapture> captures;
+  // The capture records borrow the corresponding Provider statistics.
+  providers.reserve(config.at("actors").size());
   for (const auto& actor : config.at("actors")) {
     if (actor.at("kind") != "provider") continue;
     const auto id = actor.at("id").get<std::string>();
     const auto defaultPath = (root / (id + "-statistics.jsonl")).string();
     const auto path = actor.value("parameters", NativeJson::object())
       .value("statistics-file", defaultPath);
-    const auto rows = readStatistics(path, "ndnsf-di-native-request-statistics-v1",
-                                     rounds, true, true);
+    const auto parameters = actor.value("parameters", NativeJson::object());
+    if (parameters.contains("capture-logits-output"))
+      chainFailure("independent-onnx-capture-logits");
+    const bool capture = parameters.value("capture-complete-kv-state", false);
+    auto rows = readStatistics(path, "ndnsf-di-native-request-statistics-v1",
+                               rounds, true, true);
     if (rows.provider != actor.at("identity"))
       chainFailure("independent-onnx-provider-identity");
     for (const auto& row : rows.requests) {
@@ -4043,19 +4075,72 @@ validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& re
           row.at("planDigest") != requesterRows.requests.at(turn).at("planDigest") ||
           evidence.at("requestId") != request->first || evidence.at("planDigest") != row.at("planDigest") ||
           evidence.at("executionCompleted") != "true" || evidence.at("realCompute") != "true" ||
-          evidence.at("device").at("kind") != "cpu")
+          evidence.at("device").at("kind") != (cudaDevice ? "cuda" : "cpu") ||
+          (!fixed.empty() && (!fixed.contains(role) || fixed.at(role) != rows.provider)))
         chainFailure("independent-onnx-provider-execution");
+      if (cudaDevice) {
+        // Parsing already rejects a forward-cache hit for a completed execution.
+        const auto native = ndnsf::di::executionEvidenceFromJson(evidence.dump());
+        const auto devices = actor.at("resources").at("gpu_devices").get<std::vector<std::string>>();
+        std::string visibility;
+        for (const auto& device : devices) {
+          if (!visibility.empty()) visibility += ",";
+          visibility += device;
+        }
+        const auto ordinal = canonicalDeviceOrdinal(native.deviceId,
+                                                     "independent-onnx-cuda-binding");
+        if (native.runnerKind != ndnsf::di::RunnerKind::OnnxRuntimeCuda ||
+            native.cpuFallbackUsed || !native.loadCompleted || native.gpuUuid.empty() ||
+            native.gpuIdentitySource != "cuda-runtime-pci+driver-uuid" ||
+            native.gpuUuids != std::vector<std::string>{native.gpuUuid} ||
+            native.deviceIds != std::vector<std::string>{native.deviceId} ||
+            native.cudaVisibleDevices != visibility || native.providerName != rows.provider ||
+            native.providerBootId != rows.boot || native.roles != std::vector<std::string>{role} ||
+            native.attemptEpoch != nonnegativeInteger(row.at("attemptEpoch")) ||
+            ordinal >= devices.size() ||
+            (devices[ordinal].compare(0, 4, "GPU-") == 0 && devices[ordinal] != native.gpuUuid) ||
+            !matchesAdmittedMaterial(row, role, native))
+          chainFailure("independent-onnx-cuda-binding");
+      }
       runtimeVersions.insert(evidence.at("runtimeVersion").get<std::string>());
+    }
+    if (capture) {
+      auto& provider = providers.emplace_back(std::move(rows));
+      if (provider.requests.size() != rounds)
+        chainFailure("independent-onnx-capture-request-count");
+      std::sort(provider.requests.begin(), provider.requests.end(),
+        [&] (const auto& left, const auto& right) {
+          return requestTurns.at(left.at("requestId").template get<std::string>()) <
+                 requestTurns.at(right.at("requestId").template get<std::string>());
+        });
+      for (unsigned turn = 0; turn < rounds; ++turn) {
+        if (provider.requests.at(turn).at("requestId") !=
+            requesterRows.requests.at(turn).at("requestId"))
+          chainFailure("independent-onnx-capture-request-order");
+      }
+      captures.push_back({path + ".kv-complete", provider.provider, provider.boot,
+                          provider.requests, false, nullptr});
     }
   }
   if (runtimeVersions.size() != 1 ||
       std::any_of(executedRoles.begin(), executedRoles.end(),
-                  [] (const auto& roles) { return roles.empty(); }))
+                  [&] (const auto& roles) {
+                    return roles.empty() || (!fixed.empty() && roles.size() != fixed.size());
+                  }))
     chainFailure("independent-onnx-provider-runtime");
+  if (!captures.empty() && std::any_of(executedRoles.begin(), executedRoles.end(),
+      [&] (const auto& roles) { return roles.size() != captures.size(); }))
+    chainFailure("independent-onnx-capture-coverage");
   NativeJson receipt = {{"scope", "deployment-unsplit-independent-output"},
     {"bootId", boot}, {"configurationSha256", digest}, {"cleanup", "ZERO_NONFORCED"}};
   const auto referenceRequester = bindReferenceSource(requester, referenceSource, receipt);
-  auto reference = spec220::oracle::validateOnnxReference(referenceRequester, *runtimeVersions.begin());
+  if (cudaDevice) receipt["referenceCudaDevice"] = *cudaDevice;
+  auto reference = spec220::oracle::validateOnnxReference(
+    referenceRequester, *runtimeVersions.begin(), captures, cudaDevice);
+  if (!captures.empty() &&
+      (reference.at("providerStateValuesCompared") != true ||
+       nonnegativeInteger(reference.at("providerLogitsValueCount")) != 0))
+    chainFailure("independent-onnx-capture-comparison");
   for (unsigned i = 0; i < rounds; ++i) {
     const auto& row = requesterRows.requests.at(i);
     auto& round = reference.at("rounds").at(i);
@@ -4137,7 +4222,7 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
         requesterConfig.contains("statistics_file") || requesterConfig.contains("oracle") ||
         requesterConfig.at("conversation").contains("checkpoint_output_file"))
       chainFailure("deployment-performance-only-configuration");
-    auto expected = config.at("requester");
+    auto expected = projectedRequester(config);
     if (!expected.contains("schema")) expected["schema"] = "ndnsf-di-native-requester-v1";
     expected.erase("statistics_file");
     expected.erase("oracle");
@@ -4183,11 +4268,11 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
   }
   if (request.value("independent_requests", false)) {
     if (modelReference) {
-      if (slurm || requireDistributedGpu || cudaReferenceDevice || exact || fixed ||
+      if (slurm || requireDistributedGpu || exact || fixed ||
           !deepseekReferenceIndex.empty())
         chainFailure("independent-onnx-reference-options");
       return validateIndependentOnnxDeployment(config, requesterConfig, requesterRoot,
-        requesterId, boot, digest, referenceSourcePath, requireMultiToken);
+        requesterId, boot, digest, referenceSourcePath, requireMultiToken, cudaReferenceDevice);
     }
     return validateIndependentDeepSeekDeployment(root, config, state, boot, digest,
       requesterId, requesterRoot, requesterConfig, roleReceipts,
@@ -4215,15 +4300,7 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
       nonnegativeInteger(requesterConfig.at("kv_handoff").at("after_turn")) >= turns.size() - 1))
     chainFailure("deployment-handoff-configuration");
   auto boundRequester = requesterConfig;
-  auto expectedRequester = config.at("requester");
-  if (expectedRequester.contains("model_input") &&
-      expectedRequester.at("model_input").value("mode", "") == "source-cache") {
-    const auto& input = expectedRequester.at("model_input");
-    expectedRequester["cache_compatibility"] = NativeJson{
-      {"enabled", true}, {"source_directory", input.at("source_directory")},
-      {"source_namespace", input.at("source_namespace")}};
-    expectedRequester.erase("model_input");
-  }
+  auto expectedRequester = projectedRequester(config);
   const auto requesterStatisticsPath = requesterConfig.at("statistics_file").get<std::string>();
   if (!config.at("requester").contains("statistics_file")) {
     if (std::filesystem::path(requesterStatisticsPath) !=

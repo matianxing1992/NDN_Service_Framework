@@ -463,15 +463,41 @@ prepareQwenTensorInterval(const NativeModelRunnerSpec& spec,
     throw std::invalid_argument("Qwen rank interval source verification failed: " + problem);
 
   auto allContracts = runtimeEntries(sources);
-  auto initContract = std::move(*std::find_if(allContracts.begin(), allContracts.end(),
-    [&] (const auto& entry) { return entry.entryId == init->entryId; }));
   std::map<std::string, NativeSubgraphEntryContract> entries;
   for (auto& entry : allContracts) {
     if (!entry.entryId.empty())
       entries.emplace(entry.entryId, std::move(entry));
   }
 
-  const std::vector<NativeExecutionStepSpec> suffix(steps.begin() + 1, steps.end());
+  // Only the first CALL in an interval admits remote inputs. Keep all earlier
+  // CALLs and SUMs on the ordinary path, including separate admissions of the
+  // same embedding when multiple consumers have different dependency scopes.
+  auto first = steps.begin() + 1;
+  for (auto step = first; step != steps.end(); ++step) {
+    if (step->operation == "CALL_SUBGRAPH" &&
+        std::any_of(step->inputSlots.begin(), step->inputSlots.end(),
+                    [] (const auto& slot) { return slot.source == "REMOTE_STEP"; }))
+      first = step;
+  }
+  if (std::none_of(first, steps.end(), [] (const auto& step) { return step.operation == "SUM"; }))
+    throw std::invalid_argument("Qwen rank interval has no SUM suffix");
+
+  std::vector<NativeSubgraphEntryContract> executables;
+  std::map<std::string, NativeModelRunnerSpec> executableSpecs;
+  for (auto step = steps.begin(); step != first; ++step) {
+    if (step->operation != "CALL_SUBGRAPH") continue;
+    const auto source = std::find_if(sources.begin(), sources.end(),
+      [&] (const auto& entry) { return entry.entryId == step->artifactEntry; });
+    if (source == sources.end())
+      throw std::logic_error("Qwen runtime entry has no source contract");
+    auto child = childSpec(spec, *source);
+    child.lifetime = spec.lifetime;
+    executableSpecs.emplace(source->entryId, std::move(child));
+    executables.push_back(std::move(entries.at(source->entryId)));
+    entries.erase(source->entryId);
+  }
+
+  const std::vector<NativeExecutionStepSpec> suffix(first, steps.end());
   NativeStepInterval interval;
   interval.firstStep = suffix.front().stepId;
   std::set<std::string> suffixSteps;
@@ -490,7 +516,9 @@ prepareQwenTensorInterval(const NativeModelRunnerSpec& spec,
       if (slot->producerStepId.empty() ||
           (slot->source != "LOCAL_STEP" &&
            (slot->source != "REMOTE_STEP" || step.stepId != interval.firstStep)))
-        throw std::invalid_argument("Qwen rank interval has an unsupported external input");
+        throw std::invalid_argument("Qwen rank interval has an unsupported external input " +
+          step.stepId + "/" + slotId + " from " + slot->source + " " + slot->producerStepId +
+          "/" + slot->producerSlotId + " starting at " + interval.firstStep);
       const auto key = OnnxRankSlot{slot->producerStepId, slot->producerSlotId};
       const auto port = portByProducer.emplace(key, graphPort).first;
       interval.inputs.emplace(OnnxRankSlot{step.stepId, slotId}, port->second);
@@ -537,9 +565,7 @@ prepareQwenTensorInterval(const NativeModelRunnerSpec& spec,
     merged.outputNames.push_back(output.name());
   merged.stateSuccessorByInputGraphName = std::move(region.stateSuccessors);
 
-  auto initSpec = childSpec(spec, *init);
-  initSpec.lifetime = spec.lifetime;
-  auto mergedSpec = initSpec;
+  auto mergedSpec = executableSpecs.at(init->entryId);
   mergedSpec.role = merged.entryId;
   mergedSpec.path = file->path;
   mergedSpec.lifetime = file;
@@ -575,8 +601,6 @@ prepareQwenTensorInterval(const NativeModelRunnerSpec& spec,
   mergedSpec.metadata["stateSuccessorMap"] = joinPorts(stateBindings);
 
   const auto id = merged.entryId;
-  std::vector<NativeSubgraphEntryContract> executables;
-  executables.push_back(std::move(initContract));
   executables.push_back(std::move(merged));
   return std::make_shared<NativeQwenTensorRunner>(
     std::move(sources), std::move(executables),
@@ -585,7 +609,7 @@ prepareQwenTensorInterval(const NativeModelRunnerSpec& spec,
       return factory.create(child);
     },
     [&](const NativeSubgraphEntryContract& entry) {
-      return entry.entryId == id ? mergedSpec : initSpec;
+      return entry.entryId == id ? mergedSpec : executableSpecs.at(entry.entryId);
     }, id, std::move(interval));
 }
 

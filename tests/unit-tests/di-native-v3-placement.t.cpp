@@ -2767,6 +2767,96 @@ BOOST_AUTO_TEST_CASE(ProjectionBuilderDerivesApplicationInputAndDependencyReadin
             }
             BOOST_CHECK_THROW(validateNativeSelectionProjectionSetV3(unequal), std::invalid_argument);
           }
+          {
+            // A compact group may carry more logical operations than the
+            // noncompact 8192-slot expansion estimate. With ten operations
+            // over 1026 epochs the signed run set holds 10260 operations, which
+            // the capability codec accepts; the legacy expanded plan must
+            // still be rejected before it materializes those endpoints.
+            constexpr std::uint64_t wideBudget = 1025;
+            constexpr std::uint64_t wideStride = 64;
+            constexpr std::size_t wideTensorCount = 9;
+            auto wideSealing = hintedGenerationSealing;
+            auto wideProposal = hintedGenerationProposal;
+            auto widePlan = generationPlan;
+            wideSealing.generationContract.maxGeneratedTokens = wideBudget;
+            wideSealing.generationContract.streamingOperationStride = wideStride;
+            widePlan.streamingOperationStride = wideStride;
+            std::vector<std::string> wideTensors;
+            auto& wideSource = preparedRole(wideSealing, execution.roles.front());
+            auto& wideTarget = preparedRole(wideSealing, execution.roles.back());
+            wideSource.expectedOutputs.clear();
+            wideTarget.expectedInputs.clear();
+            for (std::size_t index = 0; index < wideTensorCount; ++index) {
+              const auto name = "wide-" + std::to_string(index);
+              wideTensors.push_back(name);
+              wideSource.expectedOutputs.push_back({name, "float32", {1, 8}});
+              wideTarget.expectedInputs.push_back({name, "float32", {1, 8}});
+            }
+            for (auto& role : wideProposal.roles) {
+              const auto& metadata = preparedRole(wideSealing, role.selectedRole);
+              role.expectedInputs = metadata.expectedInputs;
+              role.expectedOutputs = metadata.expectedOutputs;
+            }
+            widePlan.dependencies.front().tensors = wideTensors;
+            const auto wideSealed = projectionPlan(NativePlanSealer::sealCore(
+              input.inspected, input.split, wideProposal, widePlan, input.offers,
+              input.ackDigest, wideSealing));
+            auto wideExpandedContext = hintedGenerationContext;
+            BOOST_CHECK_EXCEPTION(NativeGroupProjectionBuilder::build(
+              wideSealed, input.split, keys, wideExpandedContext, 2U << 20),
+              std::invalid_argument, [](const std::invalid_argument& error) {
+                return std::string(error.what()) ==
+                  "group operation expansion exceeds wire bounds";
+              });
+            auto wideCompactContext = hintedGenerationContext;
+            wideCompactContext.compactGenerationEndpoints = true;
+            const auto wideCompactGroups = NativeGroupProjectionBuilder::build(
+              wideSealed, input.split, keys, wideCompactContext, 2U << 20);
+            const auto wideOwned = NativePlanSealer::finalizeSecurityOwned(
+              wideSealed.core, wideSealed.grants, wideSealed.security);
+            for (const auto& role : execution.roles) {
+              const auto& flow = wideCompactGroups.at(role).dataflow;
+              const auto invocation = NativePlanSealer::projectInvocation(
+                wideOwned, proposal.providerByRole.at(role), wideCompactGroups.at(role));
+              const auto fixed = nativeFixedRoleAssignmentV1FromProjection(invocation);
+              const auto encoded = nativeSelectionInvocationV3ToJson(invocation, *fixed);
+              auto header = nativeParseJson(encoded);
+              BOOST_REQUIRE_EQUAL(header.at("schema").get<std::string>(),
+                                  "ndnsf-di-selection-invocation-v5");
+              std::istringstream inputWire(encoded);
+              const auto decoded = nativeSelectionInvocationV1FromJson(inputWire, role, *fixed);
+              BOOST_REQUIRE(decoded.dataflow.endpointRange);
+              BOOST_CHECK_EQUAL(decoded.dataflow.dataflowDigest, flow.dataflowDigest);
+              auto legacy = header;
+              legacy["schema"] = "ndnsf-di-selection-invocation-v3";
+              legacy["schema_version"] = 3;
+              BOOST_CHECK_THROW(validateNativeSelectionInvocationBindingShapeV1(legacy),
+                                std::invalid_argument);
+              auto forged = header;
+              forged.erase("group_capability_v1");
+              BOOST_CHECK_THROW(validateNativeSelectionInvocationBindingShapeV1(forged),
+                                std::invalid_argument);
+              header["schema_version"] = 3;
+              BOOST_CHECK_THROW(validateNativeSelectionInvocationBindingShapeV1(header),
+                                std::invalid_argument);
+              BOOST_REQUIRE(flow.endpointRange);
+              BOOST_CHECK_EQUAL(flow.endpointRange->epochCount, wideBudget + 1);
+              BOOST_CHECK_EQUAL(flow.endpointRange->operationStride, wideStride);
+              BOOST_CHECK_EQUAL(flow.mayPublish.size() + flow.mustFetch.size(),
+                                wideTensorCount + 1);
+              const auto wire = ndn_service_framework::selectionGatedUnhex(
+                wideCompactGroups.at(role).groupCapabilityV1);
+              const auto capability = ProviderGroupCoordinator::decodeCapability(
+                {wire.begin(), wire.end()});
+              BOOST_CHECK_GT(capability.operationCount(), std::size_t{8192});
+              BOOST_REQUIRE_EQUAL(capability.operationRuns.size(), wideTensorCount + 1);
+              for (const auto& run : capability.operationRuns) {
+                BOOST_CHECK_EQUAL(run.count, wideBudget + 1);
+                BOOST_CHECK_EQUAL(run.stride, wideStride);
+              }
+            }
+          }
           std::vector<NativeSelectionProjectionV3> parsed;
           for (const auto& role : execution.roles) {
             const auto projection = NativePlanSealer::project(generationSealed,

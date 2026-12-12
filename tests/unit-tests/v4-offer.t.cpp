@@ -1831,6 +1831,14 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
     {
       return {};
     }
+
+    const NativeStepInterval*
+    stepInterval() const noexcept override
+    {
+      return &m_interval;
+    }
+
+    NativeStepInterval m_interval{"prefill-0", {}, {}};
   };
 
   const auto sealEndpoint = [] (NativeTensorEndpointV3& endpoint) {
@@ -1905,7 +1913,12 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
   // the authenticated output mapping embedded in its spec is identical.
   const auto sameOutput = makeProjection(
     "/NDNSF/DI/REQUEST/runner-cache-2", "sha256:" + std::string(64, '2'), "group-a");
-  BOOST_CHECK(cache.lookup(sameOutput, "/provider/a", "boot-a", {}) != nullptr);
+  {
+    const auto leased = cache.lookup(sameOutput, "/provider/a", "boot-a", {});
+    BOOST_REQUIRE(leased != nullptr);
+    BOOST_REQUIRE(leased->stepInterval() == runner->stepInterval());
+    BOOST_CHECK_EQUAL(leased->stepInterval()->firstStep, "prefill-0");
+  }
 
   const auto changedOutput = makeProjection(
     "/NDNSF/DI/REQUEST/runner-cache-3", "sha256:" + std::string(64, '3'), "group-b");

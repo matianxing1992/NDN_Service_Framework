@@ -152,6 +152,10 @@ struct QwenTpRankRange
   std::uint64_t ffnEnd = 0;
 };
 
+/** Check the sealed shard axes against the same shape for budgeting and assembly. */
+QwenTpRankRange
+parseQwenTpRankRange(const std::string& wire, const QwenTpShape& shape);
+
 std::vector<QwenTpRankRange>
 resolveQwenTpRankRanges(const QwenTpShape& shape, const std::vector<std::uint64_t>& weights);
 

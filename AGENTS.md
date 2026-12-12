@@ -707,8 +707,13 @@ approval again or hide an exception in a special-case branch.
   match the external NFD socket to the live local process, and bind the private
   TCP face and route readback to the current job, boot, configuration and release.
   Start requests only after services are ready and leave time for normal drain.
+- Prefer PrepareCache for inference experiments unless the experiment explicitly
+  selects Repo. Prepare the sealed model once in a reusable directory accessible
+  to the selected Providers. Check that source-cache deployments omit Repo actors,
+  routes and grants. Keep cross-Provider execution and tensor transfer over NDN.
+  Use explicit Repo mode for publication, storage and retrieval experiments.
 - Current Qwen3-0.6B MiniNDN execution uses the same installed native Controller,
-  ArtifactAuthority, Repo, Provider and Requester applications and deployment
+  ArtifactAuthority, Provider and Requester applications and deployment
   configuration schema as host/Tiger execution. Use `ndnsf-di cluster up --config
   deployment.json`; MiniNDN requires root and `platform.kind=minindn`, an absolute
   topology path and its `sha256:` digest. Declare every topology host in `nodes`,

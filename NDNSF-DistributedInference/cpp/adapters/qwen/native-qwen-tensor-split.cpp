@@ -493,6 +493,21 @@ planQwenTensorSlices(const QwenTpShape& shape, std::uint64_t degree,
      rank * ffnPerRank, (rank + 1) * ffnPerRank}, layerBegin, layerEnd);
 }
 
+QwenTpRankRange
+parseQwenTpRankRange(const std::string& wire, const QwenTpShape& shape)
+{
+  const auto shard = parseNativeTensorShardV1(wire);
+  const auto& axes = shard.at("axes");
+  if (axes.size() != 2 || axes[0].at("axis") != "ffn-channel" ||
+      axes[1].at("axis") != "kv-group" || axes[0].at("extent") != shape.ffn ||
+      axes[1].at("extent") != shape.kvHeads)
+    throw std::invalid_argument("tensor shard axes disagree with the assembled Qwen region");
+  return {axes[1].at("begin").get<std::uint64_t>(),
+          axes[1].at("end").get<std::uint64_t>(),
+          axes[0].at("begin").get<std::uint64_t>(),
+          axes[0].at("end").get<std::uint64_t>()};
+}
+
 std::vector<QwenTpRankRange>
 resolveQwenTpRankRanges(const QwenTpShape& shape, const std::vector<std::uint64_t>& weights)
 {
@@ -4750,15 +4765,7 @@ configureQwenTpRankSpec(NativeModelRunnerSpec& spec, std::uint64_t layers,
     shards.geometry.blockSize = shape.blockSize;
     shards.geometry.blockSizeByWeightInitializer = shape.blockSizeByWeightInitializer;
     if (!tensorShardV1.empty()) {
-      const auto shard = parseNativeTensorShardV1(tensorShardV1);
-      const auto& axes = shard.at("axes");
-      if (axes.size() != 2 || axes[0].at("axis") != "ffn-channel" ||
-          axes[0].at("extent") != shape.ffn || axes[1].at("axis") != "kv-group" ||
-          axes[1].at("extent") != shape.kvHeads)
-        throw std::invalid_argument("tensor shard axes disagree with the assembled Qwen region");
-      shards.geometry.range = QwenTpRankRange{
-        axes[1].at("begin").get<std::uint64_t>(), axes[1].at("end").get<std::uint64_t>(),
-        axes[0].at("begin").get<std::uint64_t>(), axes[0].at("end").get<std::uint64_t>()};
+      shards.geometry.range = parseQwenTpRankRange(tensorShardV1, shape);
       shards.geometry.validate();
       shards.slicesByLayer = planQwenTensorSlices(shape, *shards.geometry.range, layerBegin, layers);
       if (fullK) {
