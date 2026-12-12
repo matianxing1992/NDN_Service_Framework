@@ -614,6 +614,7 @@ run(int argc, char** argv)
         written.update(Json{{"phase", "complete"}, {"pass", true}, {"fileBytes", fileBytes},
           {"sha256", expected}, {"wireBytes", wireBytes}, {"groups", groups.size()},
           {"contentSegmentBytes", contentBytes}, {"stagedPhase", "write"},
+          {"authentication", authentication},
           {"publicationMode", "bounded-pipeline"},
           {"publicationMaxActiveCommits", writeCapacity}});
         record(written);
@@ -717,12 +718,14 @@ run(int argc, char** argv)
             restored.update(ndn::span<const uint8_t>(content.value(), content.value_size()));
             restoredBytes += content.value_size();
           }
-          require(digest(wireHash) == group.wireDigest, "benchmark original wire changed");
+          const auto receivedDigest = digest(wireHash);
+          require(receivedDigest == group.wireDigest, "benchmark original wire changed");
           require(restoredBytes - groupStart == group.payloadBytes,
                   "benchmark group payload size mismatch");
           auto row = groupTime.result();
           row.update(Json{{"phase", phase}, {"group", groupIndex},
             {"payloadBytes", group.payloadBytes}, {"wireBytes", group.wireBytes},
+            {"originalWireSha256", receivedDigest},
             {"authentication", authentication}, {"manifestControlPackets", firstSource},
             {"status", "VERIFIED"}});
           record(std::move(row));

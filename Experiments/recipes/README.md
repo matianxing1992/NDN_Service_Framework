@@ -258,6 +258,13 @@ check uses the fixture digest above, automatic signer selection and default mani
 The two speed checks account for every group and require at least 400 Mbps each. Older
 reports without the signer selection and INSERT mode cannot establish the default profile.
 
+To apply the same thresholds across a Repo restart, set `NDNSF_REPO_BENCHMARK_EVIDENCE`
+to the staged write directory and `NDNSF_REPO_BENCHMARK_READ_EVIDENCE` to the staged read
+directory. Keep both `repo-file-process-statistics.jsonl` files. Use one MiniNDN host
+and the same frozen deployment except for the deployment ID. The test checks that the
+Repo PID changed and that both sequences of original packet digests match the writer's
+reference record. A process restart can still benefit from the OS page cache.
+
 For the local 20 GB test, set `repo_file_bytes=20000000000` before generating the input.
 Reserve space for the dense input and its original-wire Repo store. Set
 `storage.repo_root` in both configs to a new private directory for this trial.
