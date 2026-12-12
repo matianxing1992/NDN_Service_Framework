@@ -51,7 +51,7 @@ assembledArtifactCoordinate(const NativeSplitCandidate& candidate,
                             const NativeSelectionRoleV3& role,
                             const std::vector<std::uint64_t>& planningIndices,
                             const std::set<std::uint64_t>& layers, bool wholeGraph,
-                            const std::optional<qwen::QwenTpRankRange>& uniformSlice)
+                            const std::optional<qwen::QwenTpRankRange>& slice)
 {
   const auto& plan = candidate.executionPlan;
   const auto stage = std::find_if(plan.stageLayout.begin(), plan.stageLayout.end(),
@@ -127,16 +127,8 @@ assembledArtifactCoordinate(const NativeSplitCandidate& candidate,
     return coordinate.toUri(ndn::name::UriFormat::ALTERNATE);
   }
 
-  auto slice = uniformSlice;
-  if (!role.tensorShardV1.empty()) {
-    const auto shard = parseNativeTensorShardV1(role.tensorShardV1);
-    const auto& axes = shard.at("axes");
-    if (axes.size() != 2 || axes[0].at("axis") != "ffn-channel" || axes[1].at("axis") != "kv-group")
-      throw std::invalid_argument("Qwen artifact has invalid shard coordinates");
-    slice = qwen::QwenTpRankRange{
-      axes[1].at("begin").get<std::uint64_t>(), axes[1].at("end").get<std::uint64_t>(),
-      axes[0].at("begin").get<std::uint64_t>(), axes[0].at("end").get<std::uint64_t>()};
-  }
+  if (!role.tensorShardV1.empty() && !slice)
+    throw std::invalid_argument("Qwen artifact has no validated shard coordinates");
   auto profile = slice ? "kv-" + decimal(slice->kvBegin) + "-" + decimal(slice->kvEnd) +
     "-ffn-" + decimal(slice->ffnBegin) + "-" + decimal(slice->ffnEnd) :
     role.tensorParallelDegree > 1 ? "uniform" : "whole";
@@ -150,21 +142,6 @@ assembledArtifactCoordinate(const NativeSplitCandidate& candidate,
   }
   coordinate.append("entry").append("region").append("profile").append(profile);
   return coordinate.toUri(ndn::name::UriFormat::ALTERNATE);
-}
-
-qwen::QwenTpRankRange
-qwenRankRangeFromShard(const std::string& wire, const qwen::QwenTpShape& shape)
-{
-  const auto shard = parseNativeTensorShardV1(wire);
-  const auto& axes = shard.at("axes");
-  if (axes.size() != 2 || axes[0].at("axis") != "ffn-channel" ||
-      axes[1].at("axis") != "kv-group" || axes[0].at("extent") != shape.ffn ||
-      axes[1].at("extent") != shape.kvHeads)
-    throw std::invalid_argument("Qwen tensor shard axes differ from its graph");
-  return {axes[1].at("begin").get<std::uint64_t>(),
-          axes[1].at("end").get<std::uint64_t>(),
-          axes[0].at("begin").get<std::uint64_t>(),
-          axes[0].at("end").get<std::uint64_t>()};
 }
 
 std::string roleKind(std::string name)
@@ -634,6 +611,7 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         indexedLayers.second = std::max(indexedLayers.second, step.sourceLayers.second);
       }
     }
+    std::optional<qwen::QwenTpRankRange> expandedSlice;
     const auto& requirement = candidate.requirementsByRole.at(name);
     // This is a source-derived lower bound, not backend peak memory. Rank
     // sharding and native postprocessing do not load this full ONNX weight set.
@@ -809,10 +787,10 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         // Assembly still narrows every packed projection to the sealed shard, so
         // charging the full model weight would reject an otherwise feasible rank.
         const auto& shape = qwenTpShape();
-        const auto range = tensorIdentity->second.tensorShardV1.empty()
+        expandedSlice = tensorIdentity->second.tensorShardV1.empty()
           ? qwen::resolveQwenTpRankRanges(shape,
               std::vector<std::uint64_t>(shardDegree, 1)).at(shardRank)
-          : qwenRankRangeFromShard(tensorIdentity->second.tensorShardV1, shape);
+          : qwen::parseQwenTpRankRange(tensorIdentity->second.tensorShardV1, shape);
         if (!indexedLayers.second && layers.empty())
           throw std::invalid_argument("Qwen tensor rank has no sealed layer interval");
         const auto layerBegin = indexedLayers.second ? indexedLayers.first : *layers.begin();
@@ -820,6 +798,7 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         const auto fullK = qwen::usesQwenFullKProjection(candidate.executionPlan.steps, name);
         const auto localOutput = fullK &&
           qwen::usesQwenLocalProjectionOutput(candidate.executionPlan.steps, name);
+        const auto& range = *expandedSlice;
         const auto kvWidth = range.kvEnd - range.kvBegin;
         const auto ffnWidth = range.ffnEnd - range.ffnBegin;
         for (const auto& layer : qwen::planQwenTensorSlices(shape, range, layerBegin, layerEnd)) {
@@ -949,14 +928,15 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
           role.tensorParallelDegree = degree;
           role.tensorParallelRank = rank;
         }
-        std::optional<qwen::QwenTpRankRange> uniformSlice;
-        if (role.adapterId == "qwen" && role.tensorParallelDegree > 1 && role.tensorShardV1.empty()) {
+        auto rankSlice = expandedSlice;
+        if (!rankSlice && role.adapterId == "qwen" && role.tensorParallelDegree > 1 &&
+            role.tensorShardV1.empty()) {
           const auto ranges = qwen::resolveQwenTpRankRanges(qwenTpShape(),
             std::vector<std::uint64_t>(role.tensorParallelDegree, 1));
-          uniformSlice = ranges.at(role.tensorParallelRank);
+          rankSlice = ranges.at(role.tensorParallelRank);
         }
         role.artifactCoordinate = assembledArtifactCoordinate(candidate, role, planningIndices,
-          layers, owned.size() == m_sourceGraph.nodeNames.size(), uniformSlice);
+          layers, owned.size() == m_sourceGraph.nodeNames.size(), rankSlice);
         role.recipeDigest = nativePlanningDigest(canonicalNativeOnnxRecipeJson(role));
       }
       result.push_back(std::move(role));

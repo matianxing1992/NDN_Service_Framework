@@ -169,6 +169,10 @@ public:
         stages.size() != degrees.size() || !stateInputs.is_object() ||
         stateInputs.size() != stages.size())
       reject("complete-kv-layout");
+    // A tensor layout expands every stage, including singleton stages in a
+    // hybrid pipeline. Pure pipelines keep their declared stage names.
+    const bool ranked = std::any_of(degrees.begin(), degrees.end(),
+      [] (const auto& degree) { return degree > 1; });
     std::set<std::string> allRoles;
     for (std::size_t stage = 0; stage < stages.size(); ++stage) {
       const auto stageName = stages.at(stage).get<std::string>();
@@ -182,23 +186,14 @@ public:
           reject("complete-kv-rank-weights");
         for (std::size_t i = 0; i < degree; ++i) {
           if (!weights[i].is_number_integer() || weights[i] <= 0 ||
-              weights[i] > std::numeric_limits<std::uint32_t>::max())
+              weights[i] > std::numeric_limits<std::int32_t>::max())
             reject("complete-kv-rank-weights");
           stageWeights[i] = weights[i].get<std::uint64_t>();
         }
       }
       std::vector<std::string> roles;
       for (std::size_t rank = 0; rank < degree; ++rank) {
-        // The rank component is what marks a role as a sharded unit; a name without it is read
-        // as a component set and gets no layer range (NativeRequestCatalog.cpp:1257). Both
-        // producers therefore always emit it, so the suffix is dropped only for the layout that
-        // has a single source-defined stage, which is the case this special form was written for.
-        // The bare stage name is only correct for a layout with one source-defined stage and one rank:
-        // that is the single unit the comment above describes. Every other case is a sharded unit and
-        // must carry the rank component, or a two-rank stage would produce two identical role names.
-        const bool bareSingleUnit = stages.size() == 1 && degree == 1;
-        roles.push_back(bareSingleUnit ? stageName : stageName + "/Tensor/Rank/" +
-                       std::to_string(rank));
+        roles.push_back(ranked ? stageName + "/Tensor/Rank/" + std::to_string(rank) : stageName);
         if (!allRoles.insert(roles.back()).second)
           reject("complete-kv-duplicate-role");
       }
@@ -903,7 +898,8 @@ validateOnnxReference(const NativeJson& requester,
                  ":step=" + std::to_string(step) + ":reference=" + std::to_string(best) +
                  ":observed=" + std::to_string(expected[step]) +
                  ":bestLogit=" + std::to_string(score(best)) +
-                 ":observedLogit=" + (expected[step] < vocab
+                 ":observedLogit=" + (expected[step] >= 0 &&
+                   static_cast<std::size_t>(expected[step]) < vocab
                    ? std::to_string(score(expected[step])) : "out-of-range"));
         }
         generated.push_back(best);

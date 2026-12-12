@@ -876,6 +876,29 @@ validateProviderStatistics(const StatisticsRows& source, const NativeJson& row,
   }
 }
 
+std::uint64_t
+canonicalDeviceOrdinal(const std::string& device, const std::string& reason)
+{
+  if (device.empty() || device.size() > 2 ||
+      (device.size() > 1 && device.front() == '0') ||
+      device.find_first_not_of("0123456789") != std::string::npos)
+    chainFailure(reason);
+  return std::stoul(device);
+}
+
+bool
+matchesAdmittedMaterial(const NativeJson& row, const std::string& role,
+                        const ndnsf::di::ExecutionEvidence& evidence)
+{
+  const auto admittedModel = row.at("admittedModelDigest").get<std::string>();
+  const auto admittedArtifact = row.at("admittedArtifactDigest").get<std::string>();
+  const auto artifact = evidence.artifactDigests.find(role);
+  return !admittedModel.empty() && !admittedArtifact.empty() &&
+         evidence.modelDigest == admittedModel &&
+         artifact != evidence.artifactDigests.end() &&
+         artifact->second == admittedArtifact;
+}
+
 void
 validateGpuExecution(const NativeJson& row, const StatisticsRows& source, unsigned round,
                      const NativeJson& receipt, const std::vector<std::string>& admitted)
@@ -883,21 +906,13 @@ validateGpuExecution(const NativeJson& row, const StatisticsRows& source, unsign
   if (!row.contains("finalExecutionEvidence") || row.at("finalExecutionEvidence").is_null())
     chainFailure("deployment-gpu-execution-missing");
   const auto evidence = ndnsf::di::executionEvidenceFromJson(row.at("finalExecutionEvidence").dump());
-  const auto device = evidence.deviceId;
-  if (device.empty() || device.size() > 2 || (device.size() > 1 && device.front() == '0') ||
-      device.find_first_not_of("0123456789") != std::string::npos)
-    chainFailure("deployment-gpu-logical-device");
-  const auto ordinal = std::stoul(device);
+  const auto ordinal = canonicalDeviceOrdinal(evidence.deviceId, "deployment-gpu-logical-device");
   const auto role = row.at("role").get<std::string>();
-  const auto admittedModel = row.at("admittedModelDigest").get<std::string>();
-  const auto admittedArtifact = row.at("admittedArtifactDigest").get<std::string>();
-  const auto artifact = evidence.artifactDigests.find(role);
+  if (!matchesAdmittedMaterial(row, role, evidence))
+    chainFailure("deployment-gpu-model-binding");
   const auto expectedEntries = row.value("sealedComputeEntries", std::vector<std::string>{});
   const bool warmupAccepted = evidence.warmupCompleted ||
     (evidence.warmupDeferredDependencyInput && !expectedEntries.empty());
-  if (admittedModel.empty() || admittedArtifact.empty() || evidence.modelDigest != admittedModel ||
-      artifact == evidence.artifactDigests.end() || artifact->second != admittedArtifact)
-    chainFailure("deployment-gpu-model-binding");
   const auto native = std::find_if(receipt.at("launches").begin(), receipt.at("launches").end(),
     [&] (const auto& item) { return item.at("id") == source.actor; });
   if (native == receipt.at("launches").end() || ordinal >= admitted.size() ||
@@ -4064,6 +4079,7 @@ validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& re
           (!fixed.empty() && (!fixed.contains(role) || fixed.at(role) != rows.provider)))
         chainFailure("independent-onnx-provider-execution");
       if (cudaDevice) {
+        // Parsing already rejects a forward-cache hit for a completed execution.
         const auto native = ndnsf::di::executionEvidenceFromJson(evidence.dump());
         const auto devices = actor.at("resources").at("gpu_devices").get<std::vector<std::string>>();
         std::string visibility;
@@ -4071,14 +4087,19 @@ validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& re
           if (!visibility.empty()) visibility += ",";
           visibility += device;
         }
+        const auto ordinal = canonicalDeviceOrdinal(native.deviceId,
+                                                     "independent-onnx-cuda-binding");
         if (native.runnerKind != ndnsf::di::RunnerKind::OnnxRuntimeCuda ||
             native.cpuFallbackUsed || !native.loadCompleted || native.gpuUuid.empty() ||
+            native.gpuIdentitySource != "cuda-runtime-pci+driver-uuid" ||
+            native.gpuUuids != std::vector<std::string>{native.gpuUuid} ||
+            native.deviceIds != std::vector<std::string>{native.deviceId} ||
             native.cudaVisibleDevices != visibility || native.providerName != rows.provider ||
             native.providerBootId != rows.boot || native.roles != std::vector<std::string>{role} ||
             native.attemptEpoch != nonnegativeInteger(row.at("attemptEpoch")) ||
-            native.deviceId.empty() || native.deviceId.size() > 2 ||
-            native.deviceId.find_first_not_of("0123456789") != std::string::npos ||
-            std::stoul(native.deviceId) >= devices.size())
+            ordinal >= devices.size() ||
+            (devices[ordinal].compare(0, 4, "GPU-") == 0 && devices[ordinal] != native.gpuUuid) ||
+            !matchesAdmittedMaterial(row, role, native))
           chainFailure("independent-onnx-cuda-binding");
       }
       runtimeVersions.insert(evidence.at("runtimeVersion").get<std::string>());

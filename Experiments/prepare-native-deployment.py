@@ -2235,7 +2235,7 @@ def main(argv=None):
     try:
         placement = load_slurm_placement(args.slurm_placement) if args.slurm_placement else None
         single_node = placement is not None and single_node_slurm_placement(placement)
-        if placement is not None and args.use_repo:
+        if placement is not None and (args.use_repo or args.model_cache_dir is not None):
             raise ValueError("DEPLOYMENT_SLURM_MODEL_INPUT_FROM_PLACEMENT")
         cache_root = args.model_cache_dir
         if placement is None and not args.use_repo and cache_root is None:
@@ -2247,7 +2247,7 @@ def main(argv=None):
         if args.profile_file is not None and single_node:
             raise ValueError("DEPLOYMENT_PROFILE_FILE_REQUIRES_TWO_NODE_SLURM_PLACEMENT")
         if placement is not None and placement["model_input"]["mode"] == "source":
-            if args.local_profile_file is None or args.model_cache_dir is not None:
+            if args.local_profile_file is None:
                 raise ValueError("DEPLOYMENT_SLURM_REPO_SOURCE_REQUIRES_EXPLICIT_PROFILE")
         if single_node and args.local_profile_file is None:
             raise ValueError("DEPLOYMENT_SINGLE_NODE_SLURM_PLACEMENT_REQUIRES_LOCAL_PROFILE")

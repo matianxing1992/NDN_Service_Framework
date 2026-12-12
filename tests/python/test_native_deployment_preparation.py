@@ -1245,6 +1245,30 @@ class SingleNodeSlurmProjectionTest(LocalProfilePlanEntryTest):
             self.assertEqual(json.loads(output.getvalue())["profile"], "deepseek-toy-plan")
             self.assertFalse(work.exists())
 
+    def test_slurm_placement_rejects_local_model_material_before_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            profile, manifest = self.build(root)
+            placement_path, _ = self.placement(root)
+            work = root / "work"
+            cache = root / "cache"
+            cache.mkdir()
+            arguments = [
+                "--local-profile-file", str(profile), "--slurm-placement", str(placement_path),
+                "--prefix", str(root), "--asset-manifest", str(manifest),
+                "--work-root", str(work), "--namespace", "/portable/single-node-toy"]
+            for flags in (["--use-repo"], ["--model-cache-dir", str(cache)]):
+                for mode in ([], ["--plan"]):
+                    with self.subTest(flags=flags, mode=mode):
+                        errors = io.StringIO()
+                        with contextlib.redirect_stderr(errors):
+                            result = prepare.main(arguments + flags + mode)
+                        self.assertEqual(result, 2)
+                        self.assertIn("DEPLOYMENT_SLURM_MODEL_INPUT_FROM_PLACEMENT",
+                                      errors.getvalue())
+                        self.assertFalse(work.exists())
+                        self.assertEqual(list(cache.iterdir()), [])
+
     def test_single_node_config_apply_keeps_devices_disjoint_and_exclusive(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

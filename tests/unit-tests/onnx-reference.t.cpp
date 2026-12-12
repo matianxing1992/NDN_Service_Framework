@@ -402,6 +402,77 @@ BOOST_AUTO_TEST_CASE(CompleteProviderKvIsReassembledByRankAndCheckedAtEveryEpoch
   });
 }
 
+BOOST_AUTO_TEST_CASE(IndependentPipelineKvUsesDeclaredStageNames)
+{
+  ReferenceFixture fixture;
+  auto* graph = fixture.model.mutable_graph();
+  *graph->add_input() = graph->input(3);
+  graph->mutable_input(4)->set_name("past2");
+  *graph->add_output() = graph->output(0);
+  graph->mutable_output(2)->set_name("present2");
+  auto* append = graph->add_node();
+  *append = graph->node(0);
+  append->set_name("append-state2");
+  append->set_input(0, "past2");
+  append->set_output(0, "present2");
+  fixture.saveModel();
+  auto& request = fixture.requester;
+  request.erase("conversation");
+  request["request"]["independent_requests"] = true;
+  request["turns"].erase(1);
+  auto& turn = request["turns"][0];
+  turn.erase("checkpoint_output_file");
+  turn["output_file"] = fixture.write("generated.json",
+    {{"tokenIds", {1, 1}}, {"finishReason", "max_tokens"}});
+  NativeJson options;
+  std::ifstream(turn.at("options_file").get<std::string>()) >> options;
+  options["stateSuccessorMap"] = "past=present,past2=present2";
+  turn["options_file"] = fixture.write("pipeline.json", options);
+  auto& catalog = request["catalog"];
+  catalog["splitter"]["kind"] = "QWEN";
+  catalog["splitter"]["roles"] = {"first", "last"};
+  catalog["splitter"]["tensor_degrees"] = {1, 1};
+  catalog["recipe"]["layout"] = "native";
+  std::array<std::vector<NativeJson>, 2> rows;
+  std::vector<spec220::oracle::CompleteKvCapture> captures;
+  for (unsigned i = 0; i < 2; ++i) {
+    const std::string role = i == 0 ? "first" : "last";
+    const std::string input = i == 0 ? "past" : "past2";
+    catalog["state_inputs"][role]["state"] = {input};
+    const auto path = fixture.directory / role;
+    std::filesystem::create_directory(path);
+    std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+    captures.push_back({path, "/" + role, "boot-" + role, rows[i], false});
+    NativeJson row{{"requestId", "r"}, {"role", role}, {"planDigest", "plan"},
+                   {"attemptEpoch", 1}, {"epochsExecuted", 2}};
+    for (unsigned epoch = 0; epoch < 2; ++epoch) {
+      row["runtimeMetrics"].push_back({{"lastBackendExecution", {{"sessionId", "s"}}}});
+      row["cacheObservations"].push_back({{"representedPrefixTokenCount", 2 + epoch}});
+      NativeJson values = {0, 2};
+      if (epoch) values.push_back(1);
+      const NativeJson tensor{{"inputName", input}, {"elementType", "int64"},
+                              {"shape", {1, 2 + epoch}}, {"values", values}};
+      const NativeJson record{{"requestId", "r"}, {"sessionId", "s"}, {"role", role},
+        {"providerBootId", captures.back().boot}, {"planDigest", "plan"}, {"attemptEpoch", 1},
+        {"inferenceEpoch", epoch}, {"logicalPrefixTokenCount", 2 + epoch},
+        {"transitionKind", epoch == 0 ? "PREFILL" : "DECODE"}, {"tensors", {tensor}}};
+      nativeExportPrivateCheckpoint(path / (std::to_string(epoch) + ".json"),
+        {{"schema", "ndnsf-di-kv-complete-v1"}, {"provider", "/" + role}, {"record", record}});
+    }
+    rows[i].push_back(std::move(row));
+  }
+  const auto replay = [&] {
+    return spec220::oracle::validateOnnxReference(request, Ort::GetVersionString(), captures);
+  };
+  BOOST_CHECK_EQUAL(replay().at("providerStateValueCount"), 10);
+  catalog["splitter"]["roles"][1] = "last/Tensor/Rank/0";
+  catalog["state_inputs"].erase("last");
+  catalog["state_inputs"]["last/Tensor/Rank/0"]["state"] = {"past2"};
+  BOOST_CHECK_EXCEPTION(replay(), std::runtime_error, [](const auto& error) {
+    return reason(error, "complete-kv-unexpected-role:last:tensor=past2");
+  });
+}
+
 BOOST_AUTO_TEST_CASE(IndependentConversationReplayStartsWithEmptyState)
 {
   ReferenceFixture fixture;
