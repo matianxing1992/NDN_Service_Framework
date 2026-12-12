@@ -694,7 +694,6 @@ def run_role(args):
                                      sha256=config['repo_benchmark']['sha256'],
                                      file_bytes=config['repo_benchmark']['bytes'],
                                      phase=os.environ.get('NDNSF_BENCHMARK_PHASE', 'write-read'),
-                                     under_gdb=os.environ.get('NDNSF_BENCHMARK_UNDER_GDB') == '1',
                                      reference=os.environ.get('NDNSF_BENCHMARK_REFERENCE'),
                                      target=dict(
                                          repo_node=repo_actor['parameters'].get(

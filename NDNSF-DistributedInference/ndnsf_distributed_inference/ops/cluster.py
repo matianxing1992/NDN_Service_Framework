@@ -218,10 +218,6 @@ def _environment(home, socket, actor_id, state):
         env['NDNSF_DEPLOYMENT_RELEASE_SHA256'] = state['release_sha256']
     if state.get('performance_only'):
         env['NDNSF_DI_PERFORMANCE_ONLY'] = '1'
-    elif os.environ.get('NDNSF_BENCHMARK_UNDER_GDB') == '1':
-        # Diagnostic-only: the benchmark request wrapper runs the native
-        # binary under gdb so a crash yields a printable backtrace.
-        env['NDNSF_BENCHMARK_UNDER_GDB'] = '1'
     if state.get('runtime_timing'):
         env.update(NDNSF_DI_RUNTIME_TIMING='1', NDNSF_PHASE_TIMING='1', NDNSF_CONTROL_TIMING='1',
                    NDNSF_HYBRID_CRYPTO_TIMING='1', NDNSF_TIMELINE_TRACE_SAMPLE_RATE='1')
@@ -476,10 +472,6 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
             if option in repo_benchmark and (phase_limit in (None, binary_phase) or
                                              binary_phase == 'write-read'):
                 argv += ['--' + option, repo_benchmark[option]]
-        if repo_benchmark.get('under_gdb'):
-            argv = ['/usr/bin/gdb', '-batch', '-ex', 'set pagination off',
-                    '-ex', 'run', '-ex', 'thread apply all bt full',
-                    '--args'] + argv
     return argv, env
 
 

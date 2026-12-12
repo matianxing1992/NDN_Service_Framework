@@ -7842,6 +7842,77 @@ def test_tiger_submit_check_does_not_read_remote_credentials(ops, deployment):
         parser.load_deployment(write_config(root, config))
 
 
+_BENCHMARK_ERRORS = {
+    'bench-no-restart': 'SLURM_RESULT_BENCHMARK_RESTART',
+    'bench-forced': 'SLURM_RESULT_PROCESS_CLEANUP',
+    'bench-reused': 'SLURM_RESULT_BENCHMARK_STEP_REUSED',
+    'bench-no-original': 'SLURM_RESULT_BENCHMARK_PHASE_NOT_CLOSED',
+    'bench-exit': 'SLURM_RESULT_BENCHMARK_PHASE_NOT_CLOSED',
+    'bench-path': 'SLURM_RESULT_BENCHMARK_RECEIPT',
+    'bench-reference': 'SLURM_RESULT_BENCHMARK_COMMAND',
+    'bench-mismatch': 'SLURM_RESULT_BENCHMARK_RECEIPT',
+    'bench-job': 'ALLOCATION_ROLE_RECEIPT_MISMATCH',
+    'bench-incarnation': 'SLURM_RESULT_BENCHMARK_PHASES',
+    'bench-owner': 'SLURM_RESULT_BENCHMARK_OWNER',
+}
+
+
+def _write_benchmark_steps(change, owner, write, args, config, allocation, role, receipt):
+    plan = owner.benchmark_phases(config)
+    latest = allocation.setdefault('benchmark_role_phases', {})
+    rows = allocation.setdefault('benchmark_phases', [])
+    if role['kind'] == 'repo':
+        for index in range(1, 4):
+            phase = 'incarnation-{}'.format(index)
+            original = owner._receipt_path(args, role, phase_id=phase)
+            current = dict(receipt, step_id=str(20 + index))
+            if change == 'bench-reused' and index == 2:
+                current['step_id'] = '21'
+            if change != 'bench-no-original' or index != 1:
+                write(original, current)
+            latest[role['id']] = phase
+        if change == 'bench-owner':
+            latest[role['id']] = 'incarnation-1'
+        receipt.update(current)
+    if role['kind'] == 'requester':
+        for index, item in enumerate(plan):
+            phase = owner.benchmark_phase_id(item)
+            path = Path(allocation['evidence_root']) / 'benchmark-phases' / (phase + '.json')
+            row = dict(item, id=phase, receipt=str(path))
+            if item['phase'] == 'write':
+                row['repoRestarted'] = True
+            current = copy.deepcopy(receipt)
+            current['step_id'] = str(10 + index)
+            reference = args.deployment.parent / 'actors' / role['id'] / 'benchmark-references'
+            current['launches'][0]['argv'] = [
+                str(Path(config['release']['prefix']) / 'bin/ndnsf-repo-file-benchmark'),
+                '--phase', 'write' if item['phase'] == 'write' else 'read',
+                '--reference', str(reference / 'round-{}.reference.json'.format(item['round']))]
+            if index == 3:
+                if change == 'bench-reference':
+                    current['launches'][0]['argv'][-1] = 'wrong.reference.json'
+                if change == 'bench-no-restart':
+                    del row['repoRestarted']
+                if change == 'bench-forced':
+                    current['cleanup'][0]['forced'] = True
+                if change == 'bench-exit':
+                    current['exit_code'] = 7
+                if change == 'bench-path':
+                    row['receipt'] = str(path.with_name('redirect.json'))
+                    write(Path(row['receipt']), dict(current, benchmark=item))
+                if change == 'bench-job':
+                    current['job_id'] = '456'
+                if change == 'bench-incarnation':
+                    row['repo_incarnation'] = 0
+            write(owner._receipt_path(args, role, phase_id=phase), current)
+            if change == 'bench-mismatch' and index == 3:
+                current['step_id'] = '999'
+            write(path, dict(current, benchmark=item))
+            rows.append(row)
+            latest[role['id']] = phase
+        receipt.update(current)
+
+
 @pytest.mark.parametrize('change', ['complete', 'missing-audit', 'foreign-audit', 'wrong-job',
                                   'forced', 'missing-role', 'failed-role', 'wrong-proof',
                                   'survivor', 'external', 'failed-request', 'partial-start',
@@ -7856,7 +7927,8 @@ def test_tiger_submit_check_does_not_read_remote_credentials(ops, deployment):
                                   'early-none-exit', 'early-foreign-owner', 'early-open-role',
                                   'early-complete', 'early-forced', 'early-survivor',
                                   'early-missing-final', 'repo-startup-failure', 'repo-complete-missing',
-                                  'service-window', 'service-window-foreign'])
+                                  'service-window', 'service-window-foreign',
+                                  'bench-ok', 'bench-scheduler', *_BENCHMARK_ERRORS])
 def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_container, monkeypatch, change):
     """Receipt admission only: no assertion about synthetic native inference results."""
     config, container, frozen, _, run = node_container
@@ -7867,7 +7939,10 @@ def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_cont
         next(actor for actor in config['actors'] if actor['kind'] == 'requester')['external'] = True
         config['service_window_seconds'] = 10
         container.cluster.write_json(frozen, config)
-    if change.startswith('repo-'):
+    if change.startswith('bench-'):
+        next(a for a in config['actors'] if a['kind'] == 'repo').update(id='storage')
+        next(a for a in config['actors'] if a['kind'] == 'requester').update(id='bench-user')
+    if change.startswith(('repo-', 'bench-')):
         config['operation'] = 'repo-benchmark'
         config['repo_benchmark'] = {'repetitions': 3}
         container.cluster.write_json(frozen, config)
@@ -7883,6 +7958,8 @@ def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_cont
                  job_reference=reference, failure=None, needs_closeout=True, launches=[])
     scheduler = dict(reference=reference, terminal=True, status='TERMINAL',
                      state='COMPLETED', exit_code='0:0')
+    if change == 'bench-scheduler':
+        scheduler.update(state='FAILED', exit_code='1:0')
     class Adapter:
         def deployment_status(self, ref, **kwargs):
             assert ref == reference
@@ -7960,8 +8037,11 @@ def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_cont
         if not ((change == 'missing-role' and role['id'] == 'p0') or
                 (change in ('not-spawned', 'pre-entry-fail') and role['kind'] == 'controller')):
             container.cluster.write_json(owner._receipt_path(args, role), receipt)
+        if change.startswith('bench-'):
+            _write_benchmark_steps(change, owner, container.cluster.write_json, args, config,
+                                   allocation, role, receipt)
         proof = dict(receipt['launches'][0]['proof'], nspid=[321],
-                     pid_namespace=receipt['pid_namespace'], cgroup='0::/slurm/job_12345/step_3')
+                     pid_namespace=receipt['pid_namespace'], cgroup='0::/slurm/job_12345/step_' + receipt['step_id'])
         observed = dict(binding, schema='ndnsf-di-host-node-audit-v1', node_id=role['node'],
                         role_id=role['id'], status='OBSERVED', native_process=proof)
         if role['kind'] == 'requester' and change.startswith('early-'):
@@ -8014,7 +8094,11 @@ def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_cont
     Path(config['release']['manifest']).unlink()
     result = backend.snapshot(state, timeout=2)
     assert result['oracle'] == 'NOT_RUN'
-    if change == 'service-window':
+    if change in ('bench-ok', 'bench-scheduler'):
+        assert result['status'] == ('COMPLETE' if change == 'bench-ok' else 'FAILED'), result
+        assert (result['execution'] == 'REPO_BENCHMARK_COMPLETE') == (change == 'bench-ok')
+        assert result['actor_cleanup'] == 'ZERO'
+    elif change == 'service-window':
         assert result['status'] == 'EXTERNAL_UNVERIFIED' and result['actor_cleanup'] == 'ZERO'
         assert result['requester'] == dict(completion='EXTERNAL_UNVERIFIED', exit_code=None)
     elif change in ('complete', 'external', 'failed-request', 'early-native-exit') or partial:
@@ -8029,6 +8113,9 @@ def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_cont
     else:
         assert result['status'] == 'UNKNOWN' and result['actor_cleanup'] == 'UNVERIFIED'
         assert result.get('allocation_error')
+        if change in _BENCHMARK_ERRORS:
+            assert result['allocation_error'].startswith(_BENCHMARK_ERRORS[change]), result
+            assert result['execution'] != 'REPO_BENCHMARK_COMPLETE'
     operation = root / 'operation' / config['deployment_id']
     container.cluster._private_directory(operation)
     container.cluster.write_json(operation / 'state.json', state)
