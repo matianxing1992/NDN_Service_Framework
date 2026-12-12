@@ -893,8 +893,8 @@ namespace ndn_service_framework{
             // keeps one signer identity.
             const auto owner = weak_from_this().lock();
             // Every escaping callback below retains the shared owner.
-            const auto admittedSuccess = std::move(successCb);
-            successCb = [owner, this, admittedSuccess, failureCb](const ndn::Data& validated) {
+            successCb = [owner, this, admittedSuccess = std::move(successCb),
+                         failureCb](const ndn::Data& validated) {
                 if (!acceptValidatedInvocationSegmentSigner(validated)) {
                     ++m_failureCount;
                     dispatchValidationCallback("segment signer rejection", failureCb,
@@ -931,11 +931,9 @@ namespace ndn_service_framework{
                     "network Data validation requires a shared MessageValidator owner"));
                 return;
             }
-            auto ownedSuccessCb = successCb;
-            auto ownedFailureCb = failureCb;
             m_validator.validate(
                 data,
-                [owner, success = std::move(ownedSuccessCb)]
+                [owner, success = std::move(successCb)]
                 (const ndn::Data& validatedData)
                 {
                     NDN_LOG_DEBUG(
@@ -944,7 +942,7 @@ namespace ndn_service_framework{
                     owner->dispatchValidationCallback(
                         "validated Data", success, validatedData);
                 },
-                [owner, failure = std::move(ownedFailureCb)](
+                [owner, failure = std::move(failureCb)](
                     const ndn::Data& failedData,
                     const ndn::security::ValidationError& error)
                 {
