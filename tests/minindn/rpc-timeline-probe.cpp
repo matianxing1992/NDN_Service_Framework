@@ -1,5 +1,7 @@
 // Optional forwarding probe for the local ndn-cxx 0.9 / SVS worker candidate ABI.
 // Names and clocks only: it never records content, keys or signature bytes.
+#include "../../ndn-service-framework/detail/TargetedRequestRouting.hpp"
+
 #include <ndn-cxx/face.hpp>
 #include <ndn-cxx/security/validator.hpp>
 
@@ -176,6 +178,11 @@ hasSampledRequest(const ndn::Block& packet, const char* event)
   const std::string_view wire(reinterpret_cast<const char*>(packet.data()), packet.size());
   if (std::string_view(event) == "face_interest" &&
       (wire.find("MAPPING") != wire.npos || wire.find("input") != wire.npos)) return true;
+  // Targeted IDs pack the provider URI and nonce into one component, so their
+  // timestamp is not at a generic component boundary. Let record() hash the
+  // full escaped URI instead of dropping a selected targeted packet here.
+  if (wire.find(ndn_service_framework::detail::TARGETED_REQUEST_ID_PREFIX) != wire.npos)
+    return true;
   size_t pos = 0;
   while ((pos = wire.find('T', pos)) != wire.npos) {
     const auto marker = pos++;
@@ -372,7 +379,22 @@ main()
   check("20261211T170909.769206-3dfa7859b1f2b690", false, false);
   // to_iso_string omits an exactly-zero fractional second.
   check("20261211T170903-46", true, false);
-  std::fprintf(stderr, "5 sampler cases, %u failures\n", failures);
+  // The complete escaped IDs hash to 0 and 105 modulo 256, respectively.
+  const auto checkTargeted = [&] (const char* freshId, bool selected) {
+    ndn::Name name("/example/hello/user/NDNSF/REQUEST/HELLO");
+    name.append(ndn_service_framework::detail::makeTargetedRequestId(
+      ndn::Name("/example/hello/provider/A"), ndn::Name(freshId)));
+    ndn::Interest interest(name);
+    interest.setCanBePrefix(false);
+    if ((selected && !hasSampledRequest(interest.wireEncode(), "face_receive")) ||
+        sampleAllows(requestId(name)) != selected) {
+      ++failures;
+      std::fprintf(stderr, "targeted sampler mismatch: %s\n", freshId);
+    }
+  };
+  checkTargeted("/20261212T115921.202887-eafbfc534e2f76e4", true);
+  checkTargeted("/20261212T115921.202887-eafbfc534e2f750c", false);
+  std::fprintf(stderr, "5 sampler cases, 2 targeted cases, %u failures\n", failures);
   return failures == 0 ? 0 : 1;
 }
 #endif
