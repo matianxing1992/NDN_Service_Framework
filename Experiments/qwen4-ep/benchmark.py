@@ -1,0 +1,120 @@
+"""Run and verify a frozen Strata inference workload. The runner owns sampling."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import time
+
+parser = argparse.ArgumentParser()
+parser.add_argument("config", type=Path)
+parser.add_argument("output", type=Path)
+parser.add_argument("--rounds", type=int, default=2)
+parser.add_argument("--relay-fds", type=int, nargs=2)
+parser.add_argument("--layer", type=int, default=18)
+parser.add_argument("--remote-slots", type=int, default=64)
+args = parser.parse_args()
+configuration = json.loads(args.config.read_text())
+reference_path = Path(configuration["reference"])
+reference = json.loads(reference_path.read_bytes())
+prompt, tokens = reference["promptTokenIds"], reference["tokenIds"]
+assert len(prompt) == 4096 and len(tokens) == reference["maxNewTokens"] == 512
+argv = list(configuration["arguments"])
+env = dict(configuration["environment"])
+fd = tuple(args.relay_fds or [])
+if fd:
+    env["STRATA_NDNSF_EP_MAIN_FD"], env["STRATA_NDNSF_EP_REMOTE_FD"] = map(str, fd)
+    env["STRATA_NDNSF_EP_LAYER"] = str(args.layer)
+    argv += ["--expert-cache-device1", str(args.remote_slots)]
+args.output.mkdir()
+(args.output / "config.json").write_text(json.dumps(dict(
+    arguments=argv, environment=env, reference=str(reference_path),
+    referenceSha256=hashlib.sha256(reference_path.read_bytes()).hexdigest()), indent=2) + "\n")
+def interrupted(signum, frame):
+    raise InterruptedError(f"benchmark interrupted by signal {signum}")
+
+signal.signal(signal.SIGTERM, interrupted)
+deadline = time.monotonic() + 720
+rows = []
+with (args.output / "stderr.log").open("w") as errors, (args.output / "stdout.log").open("w") as raw:
+    process = subprocess.Popen(argv, env=env, pass_fds=fd, stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=errors, start_new_session=True)
+    for descriptor in fd:
+        os.close(descriptor)
+    try:
+        ready = False
+        pending = bytearray()
+        issued = 0
+        emitted = []
+        received = []
+        mismatch = []
+        sentence = ("GEN 512 " + ",".join(map(str, prompt)) + "\n").encode()
+
+        def launch():
+            start = time.monotonic()
+            process.stdin.write(sentence)
+            process.stdin.flush()
+            return start
+
+        while len(rows) < args.rounds:
+            interval = deadline - time.monotonic()
+            if interval <= 0 or not select.select([process.stdout], [], [], interval)[0]:
+                raise RuntimeError("timeout waiting for Strata request progress")
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
+                raise RuntimeError(f"Strata closed stdout early, code {process.poll()}")
+            pending.extend(chunk)
+            while b"\n" in pending:
+                newline = pending.index(10)
+                line = bytes(pending[:newline]).decode()
+                del pending[:newline+1]
+                raw.write(line + "\n")
+                raw.flush()
+                if line.startswith("READY "):
+                    if ready or line.split()[1] != "8192": raise RuntimeError(line)
+                    ready = True
+                    started = launch()
+                    issued += 1
+                elif line.startswith("ERR "):
+                    raise RuntimeError(line)
+                elif line.startswith("T "):
+                    if not ready or len(received) >= len(tokens): raise RuntimeError(line)
+                    token = int(line.split()[1])
+                    if tokens[len(received)] != token:
+                        mismatch.append(dict(position=len(received), expected=tokens[len(received)], actual=token))
+                    received.append(token)
+                    emitted.append(time.monotonic())
+                elif line.startswith("DONE "):
+                    end = time.monotonic()
+                    fields = line.split()
+                    if fields[1:3] != ["512", "4096"] or len(received) != 512:
+                        raise RuntimeError(line)
+                    row = dict(round=issued, ttft_s=emitted[0]-started,
+                               decode_tok_s=511 / (emitted[-1] - emitted[0]), total_s=end-started,
+                               token_match=not mismatch, first_mismatch=mismatch[:1],
+                               mismatches=len(mismatch), status_line=line,
+                               tokens_sha256=hashlib.sha256(json.dumps(received).encode()).hexdigest())
+                    rows.append(row)
+                    with (args.output / "summary.jsonl").open("a") as output:
+                        print(json.dumps(row), file=output)
+                    if len(rows) == args.rounds:
+                        break
+                    received, emitted, mismatch = [], [], []
+                    started = launch()
+                    issued += 1
+        process.stdin.close()
+        if process.wait(timeout=15) != 0:
+            raise RuntimeError("Strata failed cleanup")
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+if any(not row["token_match"] for row in rows):
+    raise SystemExit("independent Strata token reference mismatch")
