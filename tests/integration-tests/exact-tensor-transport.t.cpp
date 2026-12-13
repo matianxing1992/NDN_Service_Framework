@@ -5234,110 +5234,118 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         return admittedFrame;
       };
 
-    if (selfBlockRows == 0)
+    // Block handlers: one block frame becomes one multi-row NDN exchange. The wire
+    // bundles keep the sealed row-major layout, so the block's [expert][row]
+    // contributions are transposed for the wire and back.
+    const auto dispatchRelayBlock =
+      [&](std::size_t roundIndex, const Relay::BatchRequest& request) {
+        const auto& direction = roundDirections[roundIndex].dispatch;
+        std::vector<std::int64_t> ids;
+        ids.reserve(request.rowCount * request.expertIds.size());
+        for (std::size_t row = 0; row < request.rowCount; ++row)
+          ids.insert(ids.end(), request.expertIds.begin(), request.expertIds.end());
+        TensorBundle dispatchBundle = makeEncodedTensorBundle(
+          direction.endpoint.tensorId,
+          {NamedTensor{"selected_expert_ids", TensorElementType::Int64,
+                       idShape, encodeInt64Values(ids)},
+           NamedTensor{"shared_activation", TensorElementType::Float32,
+                       activationShape,
+                       copyFloat32Bytes(request.activations.data(),
+                                        request.activations.size())}});
+        BOOST_REQUIRE_EQUAL(
+          static_cast<std::uint64_t>(dispatchBundle.payload.size()),
+          dispatchRawBytes);
+        mainIo.publishOutput(sessionId, direction.edge, dispatchBundle);
+        auto fetch = remoteIo.prefetchInput(sessionId, direction.edge);
+        const auto admitted = awaitFetch(fetch, "relay expert dispatch block");
+        const auto tensors = decodeTensorBundle(admitted.payload);
+        BOOST_REQUIRE_EQUAL(tensors.size(), 2U);
+        const auto& admittedIdsTensor = findTensor(tensors, "selected_expert_ids");
+        const auto& admittedActivationTensor =
+          findTensor(tensors, "shared_activation");
+        BOOST_REQUIRE(admittedIdsTensor.shape == idShape);
+        BOOST_REQUIRE(admittedActivationTensor.shape == activationShape);
+        BOOST_REQUIRE(decodeInt64Tensor(admittedIdsTensor) == ids);
+        BOOST_REQUIRE_EQUAL(admittedActivationTensor.payload.size(),
+                            request.activations.size() * sizeof(float));
+        BOOST_REQUIRE(std::memcmp(admittedActivationTensor.payload.data(),
+                                  request.activations.data(),
+                                  admittedActivationTensor.payload.size()) == 0);
+        Relay::BatchRequest admittedRequest;
+        admittedRequest.rowCount = request.rowCount;
+        admittedRequest.expertIds = request.expertIds;
+        admittedRequest.activations.resize(request.activations.size());
+        std::memcpy(admittedRequest.activations.data(),
+                    admittedActivationTensor.payload.data(),
+                    admittedActivationTensor.payload.size());
+        return admittedRequest;
+      };
+
+    const auto returnRelayBlock =
+      [&](std::size_t roundIndex, const Relay::BatchResult& result,
+          const Relay::BatchRequest& request) {
+        const auto& direction = roundDirections[roundIndex].returned;
+        const std::size_t experts = result.expertIds.size();
+        const std::size_t rows = request.rowCount;
+        std::vector<std::int64_t> ids;
+        ids.reserve(rows * experts);
+        for (std::size_t row = 0; row < rows; ++row)
+          ids.insert(ids.end(), result.expertIds.begin(), result.expertIds.end());
+        std::vector<float> wire(experts * rows * static_cast<std::size_t>(width));
+        for (std::size_t expert = 0; expert < experts; ++expert)
+          for (std::size_t row = 0; row < rows; ++row)
+            std::memcpy(&wire[(row * experts + expert) * width],
+                        &result.contributions[(expert * rows + row) * width],
+                        static_cast<std::size_t>(width) * sizeof(float));
+        TensorBundle returnBundle = makeEncodedTensorBundle(
+          direction.endpoint.tensorId,
+          {NamedTensor{"expert_output_ids", TensorElementType::Int64,
+                       idShape, encodeInt64Values(ids)},
+           NamedTensor{"expert_output_rows", TensorElementType::Float32,
+                       outputRowShape, copyFloat32Bytes(wire.data(), wire.size())}});
+        BOOST_REQUIRE_EQUAL(
+          static_cast<std::uint64_t>(returnBundle.payload.size()), returnRawBytes);
+        remoteIo.publishOutput(sessionId, direction.edge, returnBundle);
+        auto fetch = mainIo.prefetchInput(sessionId, direction.edge);
+        const auto admitted = awaitFetch(fetch, "relay expert return block");
+        const auto tensors = decodeTensorBundle(admitted.payload);
+        BOOST_REQUIRE_EQUAL(tensors.size(), 2U);
+        const auto& admittedIdsTensor = findTensor(tensors, "expert_output_ids");
+        const auto& admittedRowsTensor = findTensor(tensors, "expert_output_rows");
+        BOOST_REQUIRE(admittedIdsTensor.shape == idShape);
+        BOOST_REQUIRE(admittedRowsTensor.shape == outputRowShape);
+        BOOST_REQUIRE(decodeInt64Tensor(admittedIdsTensor) == ids);
+        BOOST_REQUIRE_EQUAL(admittedRowsTensor.payload.size(),
+                            wire.size() * sizeof(float));
+        BOOST_REQUIRE(std::memcmp(admittedRowsTensor.payload.data(), wire.data(),
+                                  admittedRowsTensor.payload.size()) == 0);
+        Relay::BatchResult admittedResult;
+        admittedResult.rowCount = rows;
+        admittedResult.expertIds = result.expertIds;
+        admittedResult.contributions.resize(experts * rows * static_cast<std::size_t>(width));
+        const auto* admittedWire =
+          reinterpret_cast<const float*>(admittedRowsTensor.payload.data());
+        for (std::size_t expert = 0; expert < experts; ++expert)
+          for (std::size_t row = 0; row < rows; ++row)
+            std::memcpy(&admittedResult.contributions[(expert * rows + row) * width],
+                        &admittedWire[(row * experts + expert) * width],
+                        static_cast<std::size_t>(width) * sizeof(float));
+        return admittedResult;
+      };
+
+    const bool blockProtocol = std::getenv("NDNSF_MOE_PROBE_EP_BLOCK") != nullptr;
+    if (blockProtocol) {
+      relayCompleted = relay.runBatched(dispatchRelayBlock, returnRelayBlock);
+    }
+    else if (selfBlockRows == 0) {
       relayCompleted = relay.run(dispatchRelayFrame, returnRelayFrame);
+    }
 
     // Self-driven block exchange: one block frame becomes one multi-row NDN
     // exchange. The wire bundles keep the sealed row-major layout, so the block
     // frame's [expert][row] contributions are transposed for the wire and back.
     std::size_t blockCompleted = 0;
     if (selfBlockRows > 0) {
-      const auto dispatchRelayBlock =
-        [&](std::size_t roundIndex, const Relay::BatchRequest& request) {
-          const auto& direction = roundDirections[roundIndex].dispatch;
-          std::vector<std::int64_t> ids;
-          ids.reserve(request.rowCount * request.expertIds.size());
-          for (std::size_t row = 0; row < request.rowCount; ++row)
-            ids.insert(ids.end(), request.expertIds.begin(), request.expertIds.end());
-          TensorBundle dispatchBundle = makeEncodedTensorBundle(
-            direction.endpoint.tensorId,
-            {NamedTensor{"selected_expert_ids", TensorElementType::Int64,
-                         idShape, encodeInt64Values(ids)},
-             NamedTensor{"shared_activation", TensorElementType::Float32,
-                         activationShape,
-                         copyFloat32Bytes(request.activations.data(),
-                                          request.activations.size())}});
-          BOOST_REQUIRE_EQUAL(
-            static_cast<std::uint64_t>(dispatchBundle.payload.size()),
-            dispatchRawBytes);
-          mainIo.publishOutput(sessionId, direction.edge, dispatchBundle);
-          auto fetch = remoteIo.prefetchInput(sessionId, direction.edge);
-          const auto admitted = awaitFetch(fetch, "relay expert dispatch block");
-          const auto tensors = decodeTensorBundle(admitted.payload);
-          BOOST_REQUIRE_EQUAL(tensors.size(), 2U);
-          const auto& admittedIdsTensor = findTensor(tensors, "selected_expert_ids");
-          const auto& admittedActivationTensor =
-            findTensor(tensors, "shared_activation");
-          BOOST_REQUIRE(admittedIdsTensor.shape == idShape);
-          BOOST_REQUIRE(admittedActivationTensor.shape == activationShape);
-          BOOST_REQUIRE(decodeInt64Tensor(admittedIdsTensor) == ids);
-          BOOST_REQUIRE_EQUAL(admittedActivationTensor.payload.size(),
-                              request.activations.size() * sizeof(float));
-          BOOST_REQUIRE(std::memcmp(admittedActivationTensor.payload.data(),
-                                    request.activations.data(),
-                                    admittedActivationTensor.payload.size()) == 0);
-          Relay::BatchRequest admittedRequest;
-          admittedRequest.rowCount = request.rowCount;
-          admittedRequest.expertIds = request.expertIds;
-          admittedRequest.activations.resize(request.activations.size());
-          std::memcpy(admittedRequest.activations.data(),
-                      admittedActivationTensor.payload.data(),
-                      admittedActivationTensor.payload.size());
-          return admittedRequest;
-        };
-
-      const auto returnRelayBlock =
-        [&](std::size_t roundIndex, const Relay::BatchResult& result,
-            const Relay::BatchRequest& request) {
-          const auto& direction = roundDirections[roundIndex].returned;
-          const std::size_t experts = result.expertIds.size();
-          const std::size_t rows = request.rowCount;
-          std::vector<std::int64_t> ids;
-          ids.reserve(rows * experts);
-          for (std::size_t row = 0; row < rows; ++row)
-            ids.insert(ids.end(), result.expertIds.begin(), result.expertIds.end());
-          std::vector<float> wire(experts * rows * static_cast<std::size_t>(width));
-          for (std::size_t expert = 0; expert < experts; ++expert)
-            for (std::size_t row = 0; row < rows; ++row)
-              std::memcpy(&wire[(row * experts + expert) * width],
-                          &result.contributions[(expert * rows + row) * width],
-                          static_cast<std::size_t>(width) * sizeof(float));
-          TensorBundle returnBundle = makeEncodedTensorBundle(
-            direction.endpoint.tensorId,
-            {NamedTensor{"expert_output_ids", TensorElementType::Int64,
-                         idShape, encodeInt64Values(ids)},
-             NamedTensor{"expert_output_rows", TensorElementType::Float32,
-                         outputRowShape, copyFloat32Bytes(wire.data(), wire.size())}});
-          BOOST_REQUIRE_EQUAL(
-            static_cast<std::uint64_t>(returnBundle.payload.size()), returnRawBytes);
-          remoteIo.publishOutput(sessionId, direction.edge, returnBundle);
-          auto fetch = mainIo.prefetchInput(sessionId, direction.edge);
-          const auto admitted = awaitFetch(fetch, "relay expert return block");
-          const auto tensors = decodeTensorBundle(admitted.payload);
-          BOOST_REQUIRE_EQUAL(tensors.size(), 2U);
-          const auto& admittedIdsTensor = findTensor(tensors, "expert_output_ids");
-          const auto& admittedRowsTensor = findTensor(tensors, "expert_output_rows");
-          BOOST_REQUIRE(admittedIdsTensor.shape == idShape);
-          BOOST_REQUIRE(admittedRowsTensor.shape == outputRowShape);
-          BOOST_REQUIRE(decodeInt64Tensor(admittedIdsTensor) == ids);
-          BOOST_REQUIRE_EQUAL(admittedRowsTensor.payload.size(),
-                              wire.size() * sizeof(float));
-          BOOST_REQUIRE(std::memcmp(admittedRowsTensor.payload.data(), wire.data(),
-                                    admittedRowsTensor.payload.size()) == 0);
-          Relay::BatchResult admittedResult;
-          admittedResult.rowCount = rows;
-          admittedResult.expertIds = result.expertIds;
-          admittedResult.contributions.resize(experts * rows * static_cast<std::size_t>(width));
-          const auto* admittedWire =
-            reinterpret_cast<const float*>(admittedRowsTensor.payload.data());
-          for (std::size_t expert = 0; expert < experts; ++expert)
-            for (std::size_t row = 0; row < rows; ++row)
-              std::memcpy(&admittedResult.contributions[(expert * rows + row) * width],
-                          &admittedWire[(row * experts + expert) * width],
-                          static_cast<std::size_t>(width) * sizeof(float));
-          return admittedResult;
-        };
-
       int blockMainPair[2] = {-1, -1};
       int blockRemotePair[2] = {-1, -1};
       BOOST_REQUIRE_EQUAL(::socketpair(AF_UNIX, SOCK_STREAM, 0, blockMainPair), 0);
