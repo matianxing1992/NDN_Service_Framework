@@ -1572,25 +1572,33 @@ class LoadObservingRunnerFactory final : public NativeModelRunnerFactory
 {
 public:
   LoadObservingRunnerFactory(std::shared_ptr<NativeModelRunnerFactory> inner,
-                             std::shared_ptr<ProviderArtifactCache> artifactCache)
+                             std::shared_ptr<ProviderArtifactCache> artifactCache,
+                             std::shared_ptr<OnnxRuntimeSessionCache> sessionCache)
     : m_inner(std::move(inner))
     , m_artifactCache(std::move(artifactCache))
+    , m_sessionCache(std::move(sessionCache))
   {
   }
 
   std::shared_ptr<NativeModelRunner>
   create(const NativeModelRunnerSpec& spec) const override
   {
+    const auto loadsBefore = m_sessionCache ? m_sessionCache->counters().loads : 0;
     const auto started = std::chrono::steady_clock::now();
     auto runner = m_inner->create(spec);
     const auto elapsedMs = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - started).count();
-    if (spec.residencyIdentity && spec.residencyIdentity->isValid()) {
+    // Only a creation that actually loaded a session may price the next load:
+    // a resident hit is not a load, and repricing from it would understate the
+    // preparation an assembled artifact still owes.
+    const bool coldLoad = !m_sessionCache ||
+      m_sessionCache->counters().loads > loadsBefore;
+    if (coldLoad && spec.residencyIdentity && spec.residencyIdentity->isValid()) {
       const auto observedAtMs = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::system_clock::now().time_since_epoch()).count());
       m_artifactCache->recordLoadObservation(*spec.residencyIdentity, elapsedMs,
-                                             observedAtMs);
+                                             observedAtMs, true);
     }
     return runner;
   }
@@ -1598,6 +1606,7 @@ public:
 private:
   std::shared_ptr<NativeModelRunnerFactory> m_inner;
   std::shared_ptr<ProviderArtifactCache> m_artifactCache;
+  std::shared_ptr<OnnxRuntimeSessionCache> m_sessionCache;
 };
 
 } // namespace
@@ -2714,6 +2723,7 @@ main(int argc, char** argv)
          factory,
          stateProbe,
          artifactCache,
+         sessionCache,
          protectedPlaintextCache,
          persistentRecipeResidencyIndex,
          runnerReuseCache,
@@ -2795,7 +2805,7 @@ main(int argc, char** argv)
             // Preparation cost for an assembled artifact is only knowable from a
             // measured load; this wrapper records it without changing any decision.
             config.runnerFactory = std::make_shared<LoadObservingRunnerFactory>(
-              factory, artifactCache);
+              factory, artifactCache, sessionCache);
             config.localProviderName = options.providerName;
             config.providerBootId = providerBootId;
             config.protectedResidentAuthority = protectedResidentAuthority;

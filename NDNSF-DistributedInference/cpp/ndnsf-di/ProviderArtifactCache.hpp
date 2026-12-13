@@ -192,9 +192,14 @@ public:
    * placement keeps its documented fallback. The observation travels with the
    * entry, so evicting the artifact also drops the estimate, and an observation
    * older than the cache's load-observation window is treated as unknown.
+   *
+   * Only a preparation that actually loaded a session may reprice the next
+   * load: a cache-hit creation is not a load, so it leaves an existing
+   * observation untouched instead of pricing a future load from a hit.
    */
   void recordLoadObservation(const NativeProviderResidencyIdentityV4& identity,
-                             double loadMs, std::uint64_t observedAtMs);
+                             double loadMs, std::uint64_t observedAtMs,
+                             bool coldLoad);
 
   /** Query this cache's bounded in-memory index without acquiring a lease,
    * reading artifact files, touching LRU state, or changing counters.

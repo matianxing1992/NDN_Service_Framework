@@ -798,7 +798,8 @@ ProviderArtifactLease ProviderArtifactCache::acquireWithRunner(
 void
 ProviderArtifactCache::recordLoadObservation(const NativeProviderResidencyIdentityV4& identity,
                                              double loadMs,
-                                             std::uint64_t observedAtMs)
+                                             std::uint64_t observedAtMs,
+                                             bool coldLoad)
 {
   if (!std::isfinite(loadMs) || loadMs < 0.0 || observedAtMs == 0)
     throw std::invalid_argument("provider artifact load observation is invalid");
@@ -814,6 +815,9 @@ ProviderArtifactCache::recordLoadObservation(const NativeProviderResidencyIdenti
     if (!entry.hasPlacementIdentity || entry.invalidated)
       continue;
     if (entry.placementIdentity != candidate || entry.placementDeviceSet != identity.deviceSet)
+      continue;
+    // A creation that loaded nothing must not reprice a future load.
+    if (!coldLoad)
       continue;
     entry.observedLoadMs = loadMs;
     entry.observedLoadAtMs = observedAtMs;

@@ -2376,26 +2376,33 @@ BOOST_AUTO_TEST_CASE(ProviderArtifactCachePublishesMeasuredLoadForAssembledArtif
   BOOST_CHECK_EQUAL(observed.rows.front().at("state").get<std::string>(), "ASSEMBLED");
   BOOST_CHECK(observed.rows.front().at("estimated_load_ms").is_null());
 
-  cache.recordLoadObservation(identity, 12.5, capturedAtMs - 100'000);
+  cache.recordLoadObservation(identity, 12.5, capturedAtMs - 100'000, true);
+  observed = cache.queryPlacementResidencyV4({candidate}, "boot-a",
+                                             capturedAtMs, expiresAtMs);
+  BOOST_REQUIRE_EQUAL(observed.rows.size(), 1U);
+  BOOST_CHECK_CLOSE(observed.rows.front().at("estimated_load_ms").get<double>(), 12.5, 1e-9);
+
+  // A creation that loaded nothing must not reprice the next load.
+  cache.recordLoadObservation(identity, 0.4, capturedAtMs - 1'000, false);
   observed = cache.queryPlacementResidencyV4({candidate}, "boot-a",
                                              capturedAtMs, expiresAtMs);
   BOOST_REQUIRE_EQUAL(observed.rows.size(), 1U);
   BOOST_CHECK_CLOSE(observed.rows.front().at("estimated_load_ms").get<double>(), 12.5, 1e-9);
 
   // An observation older than the load-observation window is unknown again.
-  cache.recordLoadObservation(identity, 7.0, capturedAtMs - 1'000'000);
+  cache.recordLoadObservation(identity, 7.0, capturedAtMs - 1'000'000, true);
   observed = cache.queryPlacementResidencyV4({candidate}, "boot-a",
                                              capturedAtMs, expiresAtMs);
   BOOST_REQUIRE_EQUAL(observed.rows.size(), 1U);
   BOOST_CHECK(observed.rows.front().at("estimated_load_ms").is_null());
 
-  BOOST_CHECK_THROW(cache.recordLoadObservation(identity, -1.0, capturedAtMs),
+  BOOST_CHECK_THROW(cache.recordLoadObservation(identity, -1.0, capturedAtMs, true),
                     std::invalid_argument);
-  BOOST_CHECK_THROW(cache.recordLoadObservation(identity, 1.0, 0),
+  BOOST_CHECK_THROW(cache.recordLoadObservation(identity, 1.0, 0, true),
                     std::invalid_argument);
   NativeProviderResidencyIdentityV4 invalidIdentity = identity;
   invalidIdentity.artifactDigest = "not-a-digest";
-  BOOST_CHECK_THROW(cache.recordLoadObservation(invalidIdentity, 1.0, capturedAtMs),
+  BOOST_CHECK_THROW(cache.recordLoadObservation(invalidIdentity, 1.0, capturedAtMs, true),
                     std::invalid_argument);
   lease = ProviderArtifactLease{};
 }
