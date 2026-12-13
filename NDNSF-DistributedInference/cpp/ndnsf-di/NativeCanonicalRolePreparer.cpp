@@ -789,7 +789,8 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         const auto& shape = qwenTpShape();
         expandedSlice = tensorIdentity->second.tensorShardV1.empty()
           ? qwen::resolveQwenTpRankRanges(shape,
-              std::vector<std::uint64_t>(shardDegree, 1)).at(shardRank)
+              std::vector<std::uint64_t>(shardDegree, 1),
+              candidate.tensorEqualAlignment).at(shardRank)
           : qwen::parseQwenTpRankRange(tensorIdentity->second.tensorShardV1, shape);
         if (!indexedLayers.second && layers.empty())
           throw std::invalid_argument("Qwen tensor rank has no sealed layer interval");
@@ -932,7 +933,8 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         if (!rankSlice && role.adapterId == "qwen" && role.tensorParallelDegree > 1 &&
             role.tensorShardV1.empty()) {
           const auto ranges = qwen::resolveQwenTpRankRanges(qwenTpShape(),
-            std::vector<std::uint64_t>(role.tensorParallelDegree, 1));
+            std::vector<std::uint64_t>(role.tensorParallelDegree, 1),
+            candidate.tensorEqualAlignment);
           rankSlice = ranges.at(role.tensorParallelRank);
         }
         role.artifactCoordinate = assembledArtifactCoordinate(candidate, role, planningIndices,

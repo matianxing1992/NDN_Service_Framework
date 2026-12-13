@@ -58,6 +58,9 @@ qwen::NativeQwenLayerSplit
 transformerLayerSplit(const NativeJson& layout, const std::string& family)
 {
   using RankArtifacts = std::map<std::string, std::vector<std::string>>;
+  if (layout.contains("tensor_equal_alignment") &&
+      !layout.at("tensor_equal_alignment").is_boolean())
+    throw std::invalid_argument("tensor_equal_alignment must be a boolean");
   return qwen::NativeQwenLayerSplit(
     layout.at("layer_ranges").get<std::vector<qwen::NativeQwenLayerSplit::LayerRange>>(),
     layout.at("artifact_digests_by_role").get<std::map<std::string, std::string>>(),
@@ -66,7 +69,8 @@ transformerLayerSplit(const NativeJson& layout, const std::string& family)
     layout.at("tensor_degrees").get<std::vector<std::uint64_t>>(),
     layout.value("input_ingress_role", std::string{}),
     layout.value("result_egress_role", std::string{}), family,
-    layout.value("rank_artifact_digests_by_role", RankArtifacts{}));
+    layout.value("rank_artifact_digests_by_role", RankArtifacts{}),
+    layout.value("tensor_equal_alignment", false));
 }
 
 bool

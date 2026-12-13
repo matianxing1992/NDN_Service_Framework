@@ -1390,6 +1390,7 @@ def build(bld):
             'Experiments/prepare-model-assets.py',
             'Experiments/prepare-deepseek-gguf-material.py',
             'Experiments/prepare-native-deployment.py',
+            'Experiments/run-spec283-qwen-4b-partitions.py',
             'Experiments/qwen_catalog_layout.py',
             'Experiments/NDNSF_DI_Qwen06B_2080Ti_Preflight.py',
             'Experiments/NDNSF_DI_2080Ti_LayoutReport.py',

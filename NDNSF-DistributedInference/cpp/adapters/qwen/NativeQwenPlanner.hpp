@@ -59,7 +59,8 @@ public:
      * stage hold different shards, so reusing one digest would give both ranks
      * the same artifact identity. Empty keeps the legacy single-artifact path.
      */
-    std::map<std::string, std::vector<std::string>> rankArtifactDigestsByRole = {});
+    std::map<std::string, std::vector<std::string>> rankArtifactDigestsByRole = {},
+    bool tensorEqualAlignment = false);
 
   /** Compare alternative layouts that cover the same decoder graph. */
   explicit NativeQwenLayerSplit(std::vector<NativeQwenLayerSplit> layouts);
@@ -118,6 +119,7 @@ private:
   std::string m_inputIngressRole;
   std::string m_resultEgressRole;
   std::string m_modelFamily;
+  bool m_tensorEqualAlignment = false;
   std::optional<std::uint64_t> m_sourceHidden;
   std::vector<NativeQwenLayerSplit> m_layouts;
 };
