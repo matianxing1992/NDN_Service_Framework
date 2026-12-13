@@ -2489,17 +2489,31 @@ main(int argc, char** argv)
               std::uint64_t nowMs, std::uint64_t offerExpiresAtMs) {
             std::vector<NativeJson> rows;
             const auto owner = weakProvider.lock();
-            if (!owner || !telemetry.resources.isMeasured() ||
-                telemetry.resources.topologyDigest.empty() ||
-                !envelope.contains("candidate_providers") ||
+            // Observation only: name which guard keeps cached directed samples
+            // out of the offer, so a run can tell "no cached sample" from
+            // "sample rejected". No row, offer or decision changes.
+            const auto reject = [&] (const char* reason) {
+              logRuntimeEvidence("NDNSF_DI_CACHED_LINK_REJECT provider=" + localProvider +
+                " reason=" + reason);
+              return rows;
+            };
+            if (!owner) return reject("no-owner");
+            if (!telemetry.resources.isMeasured()) return reject("resources-unmeasured");
+            if (telemetry.resources.topologyDigest.empty()) return reject("no-topology-digest");
+            if (!envelope.contains("candidate_providers") ||
                 !envelope.at("candidate_providers").is_array() ||
-                envelope.at("candidate_providers").size() > 16) return rows;
+                envelope.at("candidate_providers").size() > 16)
+              return reject("candidate-providers-invalid");
             std::vector<ndn::Name> peers;
             for (const auto& candidate : envelope.at("candidate_providers")) {
-              if (!candidate.is_string()) return rows;
+              if (!candidate.is_string()) return reject("candidate-not-string");
               peers.emplace_back(candidate.get<std::string>());
             }
+            std::size_t cachedSamples = 0;
+            std::size_t notAllowed = 0;
+            std::size_t convertedRows = 0;
             for (const auto& item : owner->getCachedPeerProbeSamples(peers)) {
+              ++cachedSamples;
               const auto& sample = item.first;
               const auto src = sample.kind == ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt
                 ? sample.providerName.toUri() : sample.peerName.toUri();
@@ -2512,12 +2526,18 @@ main(int argc, char** argv)
                 for (const auto& pair : envelope.at(field))
                   if (pair.is_object() && pair.value("src_provider", std::string{}) == src &&
                       pair.value("dst_provider", std::string{}) == dst) allowed = true;
-              if (!allowed) continue;
+              if (!allowed) { ++notAllowed; continue; }
               auto converted = makeNativeProviderLinkObservationsV4(
                 {sample}, localProvider, providerBootId, telemetry.resources.topologyDigest,
                 nowMs, std::min(offerExpiresAtMs, item.second));
+              convertedRows += converted.size();
               for (auto& row : converted) rows.push_back(std::move(row));
             }
+            logRuntimeEvidence("NDNSF_DI_CACHED_LINK_SUMMARY provider=" + localProvider +
+              " cached_samples=" + std::to_string(cachedSamples) +
+              " not_allowed=" + std::to_string(notAllowed) +
+              " converted_rows=" + std::to_string(convertedRows) +
+              " rows=" + std::to_string(rows.size()));
             return rows;
           }, tensorSegmentBytes);
       }
