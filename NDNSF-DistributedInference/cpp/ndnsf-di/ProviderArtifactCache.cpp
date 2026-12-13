@@ -918,7 +918,10 @@ ProviderArtifactCache::queryPlacementResidencyV4(
   for (const auto& candidate : candidateArtifacts) {
     if (matchedCandidates.count(nativeCanonicalJson(candidate)) != 0) continue;
     if (!candidate.contains("verified_bytes")) continue;
-    const auto bytes = candidate.at("verified_bytes").get<std::uint64_t>();
+    const auto& bytesValue = candidate.at("verified_bytes");
+    const auto bytes = bytesValue.is_number_unsigned() ?
+      bytesValue.get<std::uint64_t>() :
+      static_cast<std::uint64_t>(bytesValue.get<std::int64_t>());
     NativeJson row = candidate;
     row.erase("verified_bytes");
     row["device_set"] = NativeJson::array();
