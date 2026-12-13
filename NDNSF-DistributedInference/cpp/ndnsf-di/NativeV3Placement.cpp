@@ -1107,13 +1107,26 @@ std::optional<V4MeasuredRate> findV4MeasuredRate(
       if (!entry.is_object() || !entry.contains("row") || !entry.at("row").is_object())
         continue;
       const auto& row = entry.at("row");
-      if (row.value("kind", std::string{}) != wantedKind ||
-          row.value("src_peer", std::string{}) != src ||
-          row.value("dst_peer", std::string{}) != dst ||
-          !row.contains("captured_at_ms") || !row.contains("expires_at_ms") ||
+      // Observation only: name why a row for this exact edge is unusable, so a
+      // run can tell an absent observation from a rejected one. Bounded, and no
+      // rate, decision or criterion changes.
+      const bool edgeMatches = row.value("kind", std::string{}) == wantedKind &&
+        row.value("src_peer", std::string{}) == src &&
+        row.value("dst_peer", std::string{}) == dst;
+      const auto note = [&] (const char* reason) {
+        static std::size_t logged = 0;
+        if (!edgeMatches || logged >= 8) return;
+        ++logged;
+        logRuntimeEvidence("NDNSF_DI_V4_RATE_ROW_REJECTED src=" + src + " dst=" + dst +
+          " reason=" + reason);
+      };
+      if (!edgeMatches) continue;
+      if (!row.contains("captured_at_ms") || !row.contains("expires_at_ms") ||
           !row.contains("probe_train_goodput_mbps") || !row.contains("payload_bytes") ||
-          !row.contains("elapsed_ms"))
+          !row.contains("elapsed_ms")) {
+        note("missing-required-field");
         continue;
+      }
       const auto captured = jsonUnsigned(row.at("captured_at_ms"));
       const auto expires = jsonUnsigned(row.at("expires_at_ms"));
       const auto bytes = jsonUnsigned(row.at("payload_bytes"));
@@ -1121,8 +1134,10 @@ std::optional<V4MeasuredRate> findV4MeasuredRate(
       const auto rate = jsonPositiveNumber(row.at("probe_train_goodput_mbps"));
       if (!captured || !expires || *captured == 0 || *captured > nowMs ||
           *expires <= nowMs || *captured >= *expires || !bytes || *bytes == 0 ||
-          !elapsed || !rate)
+          !elapsed || !rate) {
+        note("stale-or-nonpositive-measurement");
         continue;
+      }
       if (wantedKind == std::string("ACTIVE_PROBE_GOODPUT")) {
         if (!row.contains("probe_complete") || !row.at("probe_complete").is_boolean() ||
             !row.at("probe_complete").get<bool>() ||
@@ -1133,13 +1148,17 @@ std::optional<V4MeasuredRate> findV4MeasuredRate(
             row.at("probe_profile_digest") != ndn_service_framework::NETWORK_PROBE_TRAIN_PROFILE_DIGEST ||
             row.value("probe_signature_valid", NativeJson(false)) != true ||
             row.value("probe_source_timing_validated", NativeJson(false)) != true ||
-            row.value("probe_rate_status", NativeJson(nullptr)) != "MEASURED_GOODPUT")
+            row.value("probe_rate_status", NativeJson(nullptr)) != "MEASURED_GOODPUT") {
+          note("probe-validity-or-rate-status");
           continue;
+        }
         const auto arrivals = row.value("probe_data_arrival_gaps_ms", NativeJson(nullptr));
         const auto source = row.value("probe_source_send_gaps_ms", NativeJson(nullptr));
         if (!arrivals.is_array() || arrivals.size() != ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS - 1 ||
-            !source.is_array() || source.size() != ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS - 2)
+            !source.is_array() || source.size() != ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS - 2) {
+          note("probe-gap-array-shape");
           continue;
+        }
         ndn_service_framework::NetworkProbeArrivalGaps arrivalValues{};
         ndn_service_framework::NetworkProbeSourceGaps sourceValues{};
         bool valid = true;
@@ -1153,8 +1172,10 @@ std::optional<V4MeasuredRate> findV4MeasuredRate(
           if (!value) { valid = false; break; }
           sourceValues[i] = *value;
         }
-        if (!valid)
+        if (!valid) {
+          note("probe-gap-values");
           continue;
+        }
         const auto estimate = ndn_service_framework::estimateWarmedNetworkProbeTrainRate(
           arrivalValues, sourceValues, ndn_service_framework::NETWORK_PROBE_WARMED_PAYLOAD_BYTES, true);
         if (estimate.status != ndn_service_framework::NetworkProbeRateStatus::MeasuredGoodput ||
