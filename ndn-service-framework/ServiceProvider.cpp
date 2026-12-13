@@ -514,7 +514,10 @@ namespace ndn_service_framework
             }
             const auto now = std::chrono::steady_clock::now().time_since_epoch();
             const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
-            NDN_LOG_INFO("NDNSF_SESSION_TIMING stage=" << stage
+            // WARN level, like the other NDNSF_ diagnostics: the Provider's default level
+            // is WARN, so an INFO line would never reach provider-A.log and the record
+            // would silently be empty.
+            NDN_LOG_WARN("NDNSF_SESSION_TIMING stage=" << stage
                         << " steady_us=" << us
                         << " requestId=" << requestId.toUri());
         }
