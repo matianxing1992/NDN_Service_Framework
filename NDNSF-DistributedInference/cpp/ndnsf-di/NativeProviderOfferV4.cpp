@@ -443,7 +443,8 @@ validateResidencyObservation(const NativeJson& row,
   requireKeys(row, {"artifact_digest", "model_manifest_digest", "graph_digest",
     "role", "rank", "backend", "device_set", "protection_epoch", "state",
     "process_epoch", "captured_at_ms", "expires_at_ms", "missing_verified_bytes",
-    "estimated_assembly_ms", "estimated_load_ms", "runtime_generation", "verified_bytes"});
+    "estimated_assembly_ms", "estimated_load_ms", "estimated_load_source",
+    "runtime_generation", "verified_bytes", "acquirable"});
   const auto identity = residencyCandidateIdentity(row);
   if (!residencyMatchesCandidate(identity, candidates))
     throw std::invalid_argument("V4 residency row is outside the request candidate set");
