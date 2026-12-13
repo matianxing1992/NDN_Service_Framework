@@ -233,6 +233,9 @@ struct Options
   // requests; a longer session raises this explicitly.
   int artifactCacheEntries = 8;
   int runnerCacheEntries = 8;
+  /** Explicit, opt-in load-time estimate in milliseconds per MiB of
+   * ciphertext. Zero keeps the residency load cost unknown. */
+  int loadEstimateMsPerMiB = 0;
   std::string cacheCompatibilitySourceDir;
   std::string ggufChatRuntimeConfig;
   // Sealed WAN denoise loop for the DiT role. It is part of the deployment
@@ -882,6 +885,10 @@ parseArgs(int argc, char** argv)
     else if (arg == "--runner-cache-entries") {
       const auto value = readValue();
       options.runnerCacheEntries = value == "0" ? 0 : parsePositiveInt(value, arg);
+    }
+    else if (arg == "--load-estimate-ms-per-mib") {
+      const auto value = readValue();
+      options.loadEstimateMsPerMiB = value == "0" ? 0 : parsePositiveInt(value, arg);
     }
     else if (arg == "--artifact-cache-max-mib") {
       const auto value = readValue();
@@ -1843,6 +1850,9 @@ main(int argc, char** argv)
       static_cast<std::size_t>(options.artifactCacheEntries);
     artifactCacheConfig.assemblyJobTimeout =
       std::chrono::milliseconds(options.assemblyTimeoutMs);
+    if (options.loadEstimateMsPerMiB > 0)
+      artifactCacheConfig.loadEstimateMsPerCiphertextByte =
+        static_cast<double>(options.loadEstimateMsPerMiB) / (1024.0 * 1024.0);
     auto artifactCache = std::make_shared<ProviderArtifactCache>(artifactCacheConfig);
     std::shared_ptr<OnnxKvStateProbe> stateProbe;
     if (options.sampleKvStateValues && options.captureCompleteKvState)
