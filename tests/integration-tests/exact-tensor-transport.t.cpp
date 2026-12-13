@@ -7916,20 +7916,18 @@ BOOST_AUTO_TEST_CASE(SelectedProvidersRouteOptionalExpertBoundedManifestGeometry
                         OptionalExpertMode::BOUNDED_MANIFEST);
 }
 
-// Batched relay framing: one 8-byte row count followed by that many fixed
-// frames, so a prefill block can travel as one exchange. The backend side is
-// driven here with raw bytes, which also pins the wire layout independently of
-// the relay's own encoder.
+// Block relay framing: one 16-byte header (expert count, row count) followed by
+// the expert ids and the de-duplicated activation rows; the return repeats the
+// header and carries one contribution row per expert and dispatched row. The
+// backend side is driven here with raw bytes, which also pins the wire layout
+// independently of the relay's own encoder.
 BOOST_AUTO_TEST_SUITE(SparseExpertRelayBatching)
 
 namespace {
 
 using Relay = ndn_service_framework::test::SparseExpertRelay;
 constexpr std::size_t kWidth = Relay::WIDTH;
-constexpr std::size_t kExperts = Relay::EXPERT_COUNT;
-constexpr std::size_t kHeaderBytes = 8;
-constexpr std::size_t kInputBytes = kExperts * 8 + kWidth * 4;
-constexpr std::size_t kOutputBytes = kExperts * 8 + kExperts * kWidth * 4;
+constexpr std::size_t kHeaderBytes = 16;
 
 bool
 writeAllBytes(int fd, const std::vector<std::uint8_t>& bytes)
@@ -7956,85 +7954,80 @@ readAllBytes(int fd, std::vector<std::uint8_t>& bytes)
 }
 
 std::vector<std::uint8_t>
-headerBytes(std::size_t rows)
+blockHeader(std::size_t experts, std::size_t rows)
 {
   std::vector<std::uint8_t> bytes(kHeaderBytes, 0);
-  const auto value = static_cast<std::uint64_t>(rows);
-  for (std::size_t index = 0; index < kHeaderBytes; ++index)
-    bytes[index] = static_cast<std::uint8_t>(value >> (8 * index));
+  const std::uint64_t values[2] = {static_cast<std::uint64_t>(experts),
+                                   static_cast<std::uint64_t>(rows)};
+  for (std::size_t field = 0; field < 2; ++field)
+    for (std::size_t index = 0; index < 8; ++index)
+      bytes[field * 8 + index] = static_cast<std::uint8_t>(values[field] >> (8 * index));
   return bytes;
 }
 
 std::vector<std::uint8_t>
-inputBytes(std::int64_t first, std::int64_t second, float seed)
+blockPayload(const std::vector<std::int64_t>& ids, const std::vector<float>& values)
 {
-  std::vector<std::uint8_t> bytes(kInputBytes, 0);
-  const std::int64_t ids[2] = {first, second};
-  std::memcpy(bytes.data(), ids, sizeof(ids));
-  std::vector<float> values(kWidth);
-  for (std::size_t index = 0; index < kWidth; ++index)
-    values[index] = seed + static_cast<float>(index) * 0.5F;
-  std::memcpy(bytes.data() + sizeof(ids), values.data(), values.size() * sizeof(float));
+  std::vector<std::uint8_t> bytes(ids.size() * 8 + values.size() * 4);
+  std::size_t offset = 0;
+  for (const auto id : ids) {
+    const auto value = static_cast<std::uint64_t>(id);
+    for (std::size_t index = 0; index < 8; ++index)
+      bytes[offset + index] = static_cast<std::uint8_t>(value >> (8 * index));
+    offset += 8;
+  }
+  for (const auto number : values) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &number, sizeof(bits));
+    for (std::size_t index = 0; index < 4; ++index)
+      bytes[offset + index] = static_cast<std::uint8_t>(bits >> (8 * index));
+    offset += 4;
+  }
   return bytes;
 }
 
-std::vector<std::uint8_t>
-outputBytes(std::int64_t first, std::int64_t second, float seed)
+std::vector<float>
+rowValues(std::size_t rows, float seed)
 {
-  std::vector<std::uint8_t> bytes(kOutputBytes, 0);
-  const std::int64_t ids[2] = {first, second};
-  std::memcpy(bytes.data(), ids, sizeof(ids));
-  std::vector<float> values(kExperts * kWidth);
+  std::vector<float> values(rows * kWidth);
   for (std::size_t index = 0; index < values.size(); ++index)
-    values[index] = seed + static_cast<float>(index) * 0.25F;
-  std::memcpy(bytes.data() + sizeof(ids), values.data(), values.size() * sizeof(float));
-  return bytes;
+    values[index] = seed + static_cast<float>(index) * 0.5F;
+  return values;
 }
 
 } // namespace
 
-BOOST_AUTO_TEST_CASE(BatchedRelayExchangesEveryRowAndEndsOnCleanEof)
+BOOST_AUTO_TEST_CASE(BlockRelayExchangesEveryRowAndEndsOnCleanEof)
 {
   int mainPair[2] = {-1, -1};
   int remotePair[2] = {-1, -1};
   BOOST_REQUIRE_EQUAL(::socketpair(AF_UNIX, SOCK_STREAM, 0, mainPair), 0);
   BOOST_REQUIRE_EQUAL(::socketpair(AF_UNIX, SOCK_STREAM, 0, remotePair), 0);
 
-  std::vector<std::vector<std::uint8_t>> sentInputs;
-  std::vector<std::vector<std::uint8_t>> sentOutputs;
-  for (std::size_t row = 0; row < 3; ++row) {
-    sentInputs.push_back(inputBytes(static_cast<std::int64_t>(row),
-                                    static_cast<std::int64_t>(row) + 10,
-                                    static_cast<float>(row)));
-    sentOutputs.push_back(outputBytes(static_cast<std::int64_t>(row),
-                                      static_cast<std::int64_t>(row) + 10,
-                                      static_cast<float>(row) + 1.0F));
-  }
+  const std::vector<std::int64_t> ids{7, 9};
+  const std::vector<float> activations = rowValues(3, 0.0F);
+  const std::vector<float> contributions(2 * 3 * kWidth, 0.0F);
+  const auto requestBytes = blockPayload(ids, activations);
+  const auto resultBytes = blockPayload(ids, contributions);
 
   std::string backendError;
   std::thread backend([&] {
     try {
-      BOOST_REQUIRE(writeAllBytes(mainPair[0], headerBytes(3)));
-      for (const auto& frame : sentInputs)
-        BOOST_REQUIRE(writeAllBytes(mainPair[0], frame));
+      BOOST_REQUIRE(writeAllBytes(mainPair[0], blockHeader(2, 3)));
+      BOOST_REQUIRE(writeAllBytes(mainPair[0], requestBytes));
       std::vector<std::uint8_t> admittedHeader(kHeaderBytes);
       BOOST_REQUIRE(readAllBytes(remotePair[0], admittedHeader));
-      BOOST_REQUIRE(admittedHeader == headerBytes(3));
-      for (const auto& frame : sentInputs) {
-        std::vector<std::uint8_t> admitted(kInputBytes);
-        BOOST_REQUIRE(readAllBytes(remotePair[0], admitted));
-        BOOST_REQUIRE(admitted == frame);
-      }
-      BOOST_REQUIRE(writeAllBytes(remotePair[0], headerBytes(3)));
-      for (const auto& frame : sentOutputs)
-        BOOST_REQUIRE(writeAllBytes(remotePair[0], frame));
+      BOOST_REQUIRE(admittedHeader == blockHeader(2, 3));
+      std::vector<std::uint8_t> admitted(requestBytes.size());
+      BOOST_REQUIRE(readAllBytes(remotePair[0], admitted));
+      BOOST_REQUIRE(admitted == requestBytes);
+      BOOST_REQUIRE(writeAllBytes(remotePair[0], blockHeader(2, 3)));
+      BOOST_REQUIRE(writeAllBytes(remotePair[0], resultBytes));
       BOOST_REQUIRE(readAllBytes(mainPair[0], admittedHeader));
-      BOOST_REQUIRE(admittedHeader == headerBytes(3));
-      for (const auto& frame : sentOutputs) {
-        std::vector<std::uint8_t> admitted(kOutputBytes);
-        BOOST_REQUIRE(readAllBytes(mainPair[0], admitted));
-        BOOST_REQUIRE(admitted == frame);
-      }
+      BOOST_REQUIRE(admittedHeader == blockHeader(2, 3));
+      std::vector<std::uint8_t> admittedResult(resultBytes.size());
+      BOOST_REQUIRE(readAllBytes(mainPair[0], admittedResult));
+      BOOST_REQUIRE(admittedResult == resultBytes);
       ::close(mainPair[0]);
       ::close(remotePair[0]);
     }
@@ -8045,28 +8038,62 @@ BOOST_AUTO_TEST_CASE(BatchedRelayExchangesEveryRowAndEndsOnCleanEof)
 
   Relay relay(mainPair[1], remotePair[1], std::chrono::seconds(5));
   std::size_t dispatchedRows = 0;
-  std::size_t returnedRows = 0;
+  std::size_t returnedContributions = 0;
   const auto completed = relay.runBatched(
-    [&](std::size_t, const std::vector<Relay::Input>& requests) {
-      dispatchedRows += requests.size();
-      return requests;
+    [&](std::size_t, const Relay::BatchRequest& request) {
+      dispatchedRows += request.rowCount;
+      return request;
     },
-    [&](std::size_t, const std::vector<Relay::Output>& results,
-        const std::vector<Relay::Input>&) {
-      returnedRows += results.size();
-      return results;
+    [&](std::size_t, const Relay::BatchResult& result, const Relay::BatchRequest&) {
+      returnedContributions += result.contributions.size() / kWidth;
+      return result;
     });
   backend.join();
 
   BOOST_CHECK_EQUAL(completed, 1U);
   BOOST_CHECK_EQUAL(dispatchedRows, 3U);
-  BOOST_CHECK_EQUAL(returnedRows, 3U);
+  BOOST_CHECK_EQUAL(returnedContributions, 6U);
   BOOST_CHECK(backendError.empty());
   ::close(mainPair[1]);
   ::close(remotePair[1]);
 }
 
-BOOST_AUTO_TEST_CASE(BatchedRelayRejectsARowCountMismatch)
+BOOST_AUTO_TEST_CASE(BlockRelayRejectsAGeometryMismatch)
+{
+  int mainPair[2] = {-1, -1};
+  int remotePair[2] = {-1, -1};
+  BOOST_REQUIRE_EQUAL(::socketpair(AF_UNIX, SOCK_STREAM, 0, mainPair), 0);
+  BOOST_REQUIRE_EQUAL(::socketpair(AF_UNIX, SOCK_STREAM, 0, remotePair), 0);
+
+  const std::vector<std::int64_t> ids{7, 9};
+  const auto requestBytes = blockPayload(ids, rowValues(2, 0.0F));
+
+  std::thread backend([&] {
+    writeAllBytes(mainPair[0], blockHeader(2, 2));
+    writeAllBytes(mainPair[0], requestBytes);
+    std::vector<std::uint8_t> admittedHeader(kHeaderBytes);
+    readAllBytes(remotePair[0], admittedHeader);
+    std::vector<std::uint8_t> admitted(requestBytes.size());
+    readAllBytes(remotePair[0], admitted);
+    // The backend claims three rows for a two-row request.
+    writeAllBytes(remotePair[0], blockHeader(2, 3));
+    ::close(mainPair[0]);
+    ::close(remotePair[0]);
+  });
+
+  Relay relay(mainPair[1], remotePair[1], std::chrono::seconds(5));
+  BOOST_CHECK_THROW(relay.runBatched(
+    [](std::size_t, const Relay::BatchRequest& request) { return request; },
+    [](std::size_t, const Relay::BatchResult& result, const Relay::BatchRequest&) {
+      return result;
+    }),
+    std::runtime_error);
+  backend.join();
+  ::close(mainPair[1]);
+  ::close(remotePair[1]);
+}
+
+BOOST_AUTO_TEST_CASE(BlockRelayRejectsDuplicateExpertIds)
 {
   int mainPair[2] = {-1, -1};
   int remotePair[2] = {-1, -1};
@@ -8074,25 +8101,18 @@ BOOST_AUTO_TEST_CASE(BatchedRelayRejectsARowCountMismatch)
   BOOST_REQUIRE_EQUAL(::socketpair(AF_UNIX, SOCK_STREAM, 0, remotePair), 0);
 
   std::thread backend([&] {
-    writeAllBytes(mainPair[0], headerBytes(2));
-    writeAllBytes(mainPair[0], inputBytes(1, 2, 0.0F));
-    writeAllBytes(mainPair[0], inputBytes(3, 4, 1.0F));
-    std::vector<std::uint8_t> admittedHeader(kHeaderBytes);
-    readAllBytes(remotePair[0], admittedHeader);
-    std::vector<std::uint8_t> admitted(kInputBytes);
-    readAllBytes(remotePair[0], admitted);
-    readAllBytes(remotePair[0], admitted);
-    // The backend claims three rows for a two-row request.
-    writeAllBytes(remotePair[0], headerBytes(3));
+    writeAllBytes(mainPair[0], blockHeader(2, 1));
+    writeAllBytes(mainPair[0], blockPayload({5, 5}, rowValues(1, 0.0F)));
     ::close(mainPair[0]);
     ::close(remotePair[0]);
   });
 
   Relay relay(mainPair[1], remotePair[1], std::chrono::seconds(5));
   BOOST_CHECK_THROW(relay.runBatched(
-    [](std::size_t, const std::vector<Relay::Input>& requests) { return requests; },
-    [](std::size_t, const std::vector<Relay::Output>& results,
-       const std::vector<Relay::Input>&) { return results; }),
+    [](std::size_t, const Relay::BatchRequest& request) { return request; },
+    [](std::size_t, const Relay::BatchResult& result, const Relay::BatchRequest&) {
+      return result;
+    }),
     std::runtime_error);
   backend.join();
   ::close(mainPair[1]);
