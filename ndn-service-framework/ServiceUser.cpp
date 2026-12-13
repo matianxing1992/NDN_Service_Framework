@@ -519,6 +519,26 @@ namespace ndn_service_framework
                      text == "no" || text == "off");
         }
 
+        /**
+         * FR-014 sub-stage diagnostic for the User side of the request-scoped input
+         * chain. Off by default; when the switch is unset this returns immediately and
+         * emits nothing, so ordering and behavior are unchanged. Emitted at WARN, the
+         * level every other NDNSF_ diagnostic uses, because the default level is WARN.
+         */
+        inline void
+        emitRequestSessionStage(const char* stage, const ndn::Name& requestId)
+        {
+            static const bool enabled = isTruthyEnv("NDNSF_SESSION_TIMING");
+            if (!enabled) {
+                return;
+            }
+            const auto now = std::chrono::steady_clock::now().time_since_epoch();
+            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+            NDN_LOG_WARN("NDNSF_SESSION_TIMING stage=" << stage
+                        << " steady_us=" << us
+                        << " requestId=" << requestId.toUri());
+        }
+
         bool
         useFileBackedLargeData()
         {
@@ -10904,6 +10924,7 @@ namespace ndn_service_framework
         PendingCall& pendingCall,
         const SelectionInputKeyOffer& offer)
     {
+        emitRequestSessionStage("acquire_begin", requestId);
         if (!offer.hasField("recipient") ||
             offer.getField("recipient") != providerName.toUri() ||
             !offer.hasField("recipientCertName") ||
@@ -11135,6 +11156,7 @@ namespace ndn_service_framework
             if (compactEnvelope) wrapped.useCompactBinding();
             selectionMessage.setSelectionKeyEnvelope(wrapped.wireEncode());
         }
+        emitRequestSessionStage("ready", requestId);
         if (inlineSelection) {
             std::shared_ptr<const ndn::Data> input;
             {
