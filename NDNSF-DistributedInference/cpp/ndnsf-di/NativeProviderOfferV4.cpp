@@ -1321,6 +1321,20 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
     if (isAuthorized)
       rows.push_back(row);
   }
+  // Observation only: name the directed pairs this offer carries, so a run can
+  // tell which provider published an observation with itself as the source.
+  {
+    std::string pairs;
+    for (const auto& row : rows) {
+      if (!pairs.empty()) pairs += ",";
+      pairs += row.at("src_peer").get<std::string>() + ">" +
+        row.at("dst_peer").get<std::string>() + "/" + row.at("kind").get<std::string>();
+      if (pairs.size() > 400) break;
+    }
+    logRuntimeEvidence("NDNSF_DI_OFFER_LINK_ROWS provider=" + config.provider +
+      " requestId=" + requestId + " rows=" + std::to_string(rows.size()) +
+      " pairs=" + pairs);
+  }
   std::set<std::tuple<std::string, std::string, std::string>> edgeKinds;
   for (const auto& row : rows) {
     validateLinkObservation(row, config.provider, config.bootEpoch, roster, nowMs,
