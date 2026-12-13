@@ -1148,7 +1148,8 @@ std::optional<V4MeasuredRate> findV4MeasuredRate(
             row.at("probe_profile_digest") != ndn_service_framework::NETWORK_PROBE_TRAIN_PROFILE_DIGEST ||
             row.value("probe_signature_valid", NativeJson(false)) != true ||
             row.value("probe_source_timing_validated", NativeJson(false)) != true ||
-            row.value("probe_rate_status", NativeJson(nullptr)) != "MEASURED_GOODPUT") {
+            (row.value("probe_rate_status", NativeJson(nullptr)) != "MEASURED_GOODPUT" &&
+             row.value("probe_rate_status", NativeJson(nullptr)) != "CONSERVATIVE_BOUND")) {
           note("probe-validity-or-rate-status");
           continue;
         }

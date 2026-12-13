@@ -905,10 +905,34 @@ void mergeTargetedPlacementProbeRound(
               timing.probeDataArrivalGapsMs[i] =
                 observation.at("probe_data_arrival_gaps_ms")[i].get<double>();
             const auto metadata = nativeProbeTrainRateMetadataV4(timing);
+            const bool rebuiltBound =
+              metadata.value("probe_rate_status", std::string{}) == "CONSERVATIVE_BOUND";
+            const auto rowStatus = observation.value("probe_rate_status", std::string{});
             for (auto field = metadata.begin(); field != metadata.end(); ++field) {
-              if (!observation.contains(field.key()) || observation.at(field.key()) != field.value())
+              const auto key = field.key();
+              // A producer may keep the legacy UNKNOWN declaration for a train
+              // the profile rejects as a measurement; either declaration adopts
+              // the rebuilt bound, which still never claims a measurement.
+              if (rebuiltBound && key == "probe_rate_status") {
+                if (rowStatus != "UNKNOWN" && rowStatus != "CONSERVATIVE_BOUND")
+                  throw std::invalid_argument("targeted_goodput_train_metadata_inconsistent");
+                row[key] = field.value();
+                continue;
+              }
+              if (rebuiltBound && key == "probe_train_goodput_mbps") {
+                const bool present = observation.contains(key);
+                if (rowStatus == "UNKNOWN") {
+                  if (present && !observation.at(key).is_null())
+                    throw std::invalid_argument("targeted_goodput_train_metadata_inconsistent");
+                }
+                else if (!present || observation.at(key) != field.value())
+                  throw std::invalid_argument("targeted_goodput_train_metadata_inconsistent");
+                row[key] = field.value();
+                continue;
+              }
+              if (!observation.contains(key) || observation.at(key) != field.value())
                 throw std::invalid_argument("targeted_goodput_train_metadata_inconsistent");
-              row[field.key()] = field.value();
+              row[key] = field.value();
             }
           }
           row["source_digest"] = nativePlanningDigest(nativeCanonicalJson(observation));
@@ -3503,8 +3527,9 @@ NativePlacementProbeIntentV1 selectNativePlacementProbeRemeasurementV1(
         ++rows;
         const auto& row = item.at("row");
         const auto reason = row.value("probe_rate_reason", std::string{});
+        const auto rateStatus = row.value("probe_rate_status", std::string{});
         unstable = unstable || (row.at("kind") == "ACTIVE_PROBE_GOODPUT" &&
-          row.value("probe_rate_status", std::string{}) == "UNKNOWN" &&
+          (rateStatus == "UNKNOWN" || rateStatus == "CONSERVATIVE_BOUND") &&
           (reason == "ARRIVAL_DISPERSION_UNSTABLE" || reason == "ARRIVAL_GAP_DOMINATED" ||
            reason == "CLOCK_RESOLUTION"));
       }

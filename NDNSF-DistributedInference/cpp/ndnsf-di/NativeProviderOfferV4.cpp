@@ -720,14 +720,22 @@ NativeJson nativeProbeTrainRateMetadataV4(
   const auto estimate = estimateWarmedNetworkProbeTrainRate(sample.probeDataArrivalGapsMs,
     sample.probeSourceSendGapsMs, NETWORK_PROBE_WARMED_PAYLOAD_BYTES, trusted);
   const bool measured = estimate.status == NetworkProbeRateStatus::MeasuredGoodput;
+  const bool boundable = active && trusted && !measured &&
+    (estimate.reason == "CLOCK_RESOLUTION" || estimate.reason == "ARRIVAL_GAP_DOMINATED");
+  const auto bound = boundable ? conservativeWarmedNetworkProbeTrainRateBound(
+      sample.probeDataArrivalGapsMs, sample.probeSourceSendGapsMs,
+      NETWORK_PROBE_WARMED_PAYLOAD_BYTES, trusted) : 0.0;
+  const bool bounded = boundable && bound > 0.0;
   return NativeJson{
     {"probe_source_send_gaps_ms", active ?
       NativeJson(sample.probeSourceSendGapsMs) :
       NativeJson(nullptr)},
     {"probe_source_timing_validated", active ?
       NativeJson(sample.probeSourceTimingValidated) : NativeJson(nullptr)},
-    {"probe_train_goodput_mbps", measured ? NativeJson(estimate.goodputMbps) : NativeJson(nullptr)},
-    {"probe_rate_status", active ? NativeJson(measured ? "MEASURED_GOODPUT" : "UNKNOWN") : NativeJson(nullptr)},
+    {"probe_train_goodput_mbps", measured ? NativeJson(estimate.goodputMbps) :
+      bounded ? NativeJson(bound) : NativeJson(nullptr)},
+    {"probe_rate_status", active ? NativeJson(measured ? "MEASURED_GOODPUT" :
+      bounded ? "CONSERVATIVE_BOUND" : "UNKNOWN") : NativeJson(nullptr)},
     {"probe_rate_reason", active ? NativeJson(estimate.reason) : NativeJson(nullptr)}};
 }
 
