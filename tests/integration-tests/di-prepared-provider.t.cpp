@@ -2303,6 +2303,110 @@ BOOST_AUTO_TEST_CASE(EntryReadinessRequiresEveryChildOnTheSameBackendAndDevice)
   BOOST_CHECK(!runner.executionEvidenceSnapshot());
 }
 
+BOOST_AUTO_TEST_CASE(ProviderArtifactCachePublishesMeasuredLoadForAssembledArtifacts)
+{
+  ProviderArtifactCache cache(ProviderArtifactCacheConfig{128 * 1024, 1,
+                                                           std::chrono::milliseconds(2000)});
+  const auto digest = [] (char fill) { return "sha256:" + std::string(64, fill); };
+  NativeSelectionProjectionV3 projection;
+  projection.provider = "/spec185/provider/load-observation";
+  projection.requestId = "/spec185/provider/load-observation-request";
+  projection.assembly.selectedRole = "/Backbone";
+  projection.assembly.artifactDigest = digest('a');
+  projection.assembly.modelManifestDigest = digest('b');
+  projection.assembly.graphDigest = digest('c');
+  projection.assembly.backend = "onnxruntime-cpu";
+  projection.assembly.protectionEpoch = "epoch-1";
+  projection.assembly.recipeDigest = digest('3');
+  projection.assembly.backendAbi = "onnxruntime-cpu-v1";
+  projection.assembly.precision = "float32";
+  projection.assembly.quantization = "none";
+  projection.assembly.maxSourceBytes = 8;
+  projection.assembly.maxAssembledBytes = 8;
+  NativeRequestControl control;
+  control.requestId = projection.requestId;
+  control.attempt = 1;
+  control.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  const auto makeArtifact = [] (const NativeRequestControl&) {
+    auto artifact = std::make_shared<PreparedProviderArtifact>();
+    artifact->encryptedObjectName = "ciphertext/object";
+    artifact->ciphertextDigest = "sha256:" + std::string(64, 'd');
+    // The residency query only answers for the production artifact format.
+    artifact->formatVersion = "ndnsf-di-native-assembled-artifact-v1";
+    artifact->canonicalMetadataJson = "{\"schema\":\"test\"}";
+    artifact->ciphertextBytes = 8;
+    auto runner = std::make_shared<NativeModelRunnerSpec>();
+    runner->role = "/Backbone";
+    runner->kind = "immutable-template";
+    return ProviderArtifactCache::BuildResult{std::move(artifact), std::move(runner)};
+  };
+  ProviderArtifactKey key;
+  key.sourceDigest = digest('1');
+  key.canonicalRootName = projection.canonicalArtifactName;
+  key.canonicalRootDigest = projection.assembly.modelManifestDigest;
+  key.canonicalGraphDigest = digest('2');
+  key.role = "/Backbone";
+  key.recipeDigest = projection.assembly.recipeDigest;
+  key.backendAbi = "onnxruntime-cpu-v1";
+  key.device = "cpu";
+  key.precision = "float32";
+  key.quantization = "none";
+  key.layoutDigest = digest('4');
+  key.artifactProfile = digest('5');
+  key.securityDomain = projection.securityPolicySnapshotDigest;
+  key.protectionEpoch = "epoch-1";
+  key.protectionIdentity = projection.provider;
+  auto lease = cache.acquireWithRunner(key, projection, control, makeArtifact);
+  BOOST_REQUIRE(lease);
+
+  NativeProviderResidencyIdentityV4 identity{
+    projection.assembly.artifactDigest, projection.assembly.modelManifestDigest,
+    projection.assembly.graphDigest, "/Backbone", 0, "onnxruntime-cpu", "epoch-1", {}};
+  BOOST_REQUIRE(identity.isValid());
+  const auto candidate = identity.candidateArtifact();
+  const std::uint64_t capturedAtMs = 2'000'000;
+  const std::uint64_t expiresAtMs = 2'100'000;
+
+  // Without a measurement the row must stay unknown, so placement keeps its
+  // documented fallback instead of pricing an unmeasured load.
+  auto observed = cache.queryPlacementResidencyV4({candidate}, "boot-a",
+                                                  capturedAtMs, expiresAtMs);
+  BOOST_REQUIRE(observed.complete);
+  BOOST_REQUIRE_EQUAL(observed.rows.size(), 1U);
+  BOOST_CHECK_EQUAL(observed.rows.front().at("state").get<std::string>(), "ASSEMBLED");
+  BOOST_CHECK(observed.rows.front().at("estimated_load_ms").is_null());
+
+  cache.recordLoadObservation(identity, 12.5, capturedAtMs - 100'000, true);
+  observed = cache.queryPlacementResidencyV4({candidate}, "boot-a",
+                                             capturedAtMs, expiresAtMs);
+  BOOST_REQUIRE_EQUAL(observed.rows.size(), 1U);
+  BOOST_CHECK_CLOSE(observed.rows.front().at("estimated_load_ms").get<double>(), 12.5, 1e-9);
+
+  // A creation that loaded nothing must not reprice the next load.
+  cache.recordLoadObservation(identity, 0.4, capturedAtMs - 1'000, false);
+  observed = cache.queryPlacementResidencyV4({candidate}, "boot-a",
+                                             capturedAtMs, expiresAtMs);
+  BOOST_REQUIRE_EQUAL(observed.rows.size(), 1U);
+  BOOST_CHECK_CLOSE(observed.rows.front().at("estimated_load_ms").get<double>(), 12.5, 1e-9);
+
+  // An observation older than the load-observation window is unknown again.
+  cache.recordLoadObservation(identity, 7.0, capturedAtMs - 1'000'000, true);
+  observed = cache.queryPlacementResidencyV4({candidate}, "boot-a",
+                                             capturedAtMs, expiresAtMs);
+  BOOST_REQUIRE_EQUAL(observed.rows.size(), 1U);
+  BOOST_CHECK(observed.rows.front().at("estimated_load_ms").is_null());
+
+  BOOST_CHECK_THROW(cache.recordLoadObservation(identity, -1.0, capturedAtMs, true),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(cache.recordLoadObservation(identity, 1.0, 0, true),
+                    std::invalid_argument);
+  NativeProviderResidencyIdentityV4 invalidIdentity = identity;
+  invalidIdentity.artifactDigest = "not-a-digest";
+  BOOST_CHECK_THROW(cache.recordLoadObservation(invalidIdentity, 1.0, capturedAtMs, true),
+                    std::invalid_argument);
+  lease = ProviderArtifactLease{};
+}
+
 BOOST_AUTO_TEST_CASE(ProviderArtifactCachePinsEvictsAndSeparatesIdentity)
 {
   ProviderArtifactCache cache(ProviderArtifactCacheConfig{128 * 1024, 1,
@@ -4425,6 +4529,24 @@ BOOST_AUTO_TEST_CASE(ProviderArtifactCacheStopCancelsInFlightBuild)
 
   ProviderArtifactCache cache(ProviderArtifactCacheConfig{
     4 * 1024 * 1024, 2, std::chrono::milliseconds(5000)});
+  // Revoking the only waiter must retire its flight without stopping the
+  // cache. The next same-key acquire below must still become a creator.
+  bool revoked = false;
+  auto withdrawn = control;
+  withdrawn.cancelled = [&] { return revoked; };
+  BOOST_CHECK_EXCEPTION(
+    cache.acquireWithRunner(key, projection, withdrawn,
+      [&] (const NativeRequestControl& job) -> ProviderArtifactCache::BuildResult {
+        BOOST_REQUIRE(!job.cancelled());
+        revoked = true;
+        BOOST_REQUIRE(job.cancelled());
+        throw std::runtime_error("withdrawn during assembly");
+      }),
+    std::runtime_error, [] (const auto& error) {
+      return std::string(error.what()).find("withdrawn during assembly") != std::string::npos;
+    });
+  BOOST_CHECK(revoked);
+  BOOST_CHECK_EQUAL(cache.counters().activeLeases, 0U);
   std::mutex gateMutex;
   std::condition_variable gateCondition;
   bool builderStarted = false;

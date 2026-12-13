@@ -1,6 +1,8 @@
 #include "ExecutionLeaseService.hpp"
 #include "NativeExecutionPlanJson.hpp"
+#include "NativeObservedOfferV3.hpp"
 #include "NativePlanning.hpp"
+#include "ProviderResourceProbe.hpp"
 #include "detail/conflict-admission-order.hpp"
 #include "detail/conflict-permit.hpp"
 #include "detail/placement-host-memory.hpp"
@@ -76,6 +78,43 @@ detail::selectConflictAdmissions(const std::vector<ConflictAdmissionRequest>& qu
   return selected;
 }
 
+
+void
+NativeLeaseResourceCharge::deductFrom(ProviderResourceSnapshot& available) const
+{
+  // A lease does not report how much is already visible in the OS counters.
+  // Use the same conservative headroom as the host PREPARE resolver.
+  const auto remaining = [](std::uint64_t capacity, std::uint64_t used) {
+    return capacity > used ? capacity - used : 0;
+  };
+  available.hostAvailableMemoryBytes = remaining(available.effectiveAvailableMemoryBytes(),
+                                                  hostBytes);
+  auto& limits = available.limits;
+  if (available.stagingAvailableBytes || limits.diskBytes != 0) {
+    auto free = available.stagingAvailableBytes.value_or(limits.diskBytes);
+    if (limits.diskBytes != 0)
+      free = std::min(free, limits.diskBytes);
+    available.stagingAvailableBytes = remaining(free, stagingBytes);
+  }
+  limits.cpuMillicores = remaining(limits.cpuMillicores, cpuMillicores);
+  if (nicBytesPerSecond != 0) {
+    if (available.networkInterface && available.networkInterface->linkBytesPerSecond) {
+      limits.nicBytesPerSecond = std::min(limits.nicBytesPerSecond,
+                                          *available.networkInterface->linkBytesPerSecond);
+    }
+    limits.nicBytesPerSecond = remaining(limits.nicBytesPerSecond, nicBytesPerSecond);
+    if (limits.nicBytesPerSecond == 0)
+      available.networkInterface.reset();
+  }
+}
+
+void
+NativeLeaseResourceCharge::deductFrom(NativeDeviceResourceObservationV3& device) const
+{
+  const auto it = deviceMemoryMiB.find(device.device);
+  if (it != deviceMemoryMiB.end())
+    device.freeMemoryMb -= std::min(device.freeMemoryMb, it->second);
+}
 
 NativeLeaseResourceCharge
 nativeLeaseResourceCharge(const NativeSelectionRoleV3& role)

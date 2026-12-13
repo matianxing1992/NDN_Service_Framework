@@ -907,7 +907,9 @@ logProviderStageMarker(const char* stage,
          << " provider=" << provider
          << " role=" << role
          << " planDigest=" << planDigest
-         << " attemptEpoch=" << attemptEpoch;
+         << " attemptEpoch=" << attemptEpoch
+         << " steady_us=" << std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
   if (!reason.empty()) {
     record << " reason=" << reason;
   }
@@ -4224,6 +4226,10 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
                      std::chrono::system_clock::now().time_since_epoch()).count()
                << " provider=" << ctx.localProvider().toUri()
                << " role=" << role
+               << " rank=" << selectionProjection->selectedRoleContract().rank
+               << " tensorRank=" << selectionProjection->selectedRoleContract().tensorParallelRank
+               << " tensorDegree=" << selectionProjection->selectedRoleContract().tensorParallelDegree
+               << " providerBootId=" << config.providerBootId
                << " planDigest=" << selectionProjection->planDigest
                << " manifestDigest="
                << selectionProjection->selectedRoleContract().modelManifestDigest

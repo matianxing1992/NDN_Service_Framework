@@ -58,6 +58,10 @@ struct NativeOfferBindingContext {
   std::vector<std::pair<std::string, std::string>> distinctProviderPairs;
   // Local candidate identity within the shared authenticated V4 snapshot.
   std::string placementCandidateDigest;
+  /** Local admission policy. No strategy, offer or fallback may relax this requirement. */
+  bool requireResourceEvidence = false;
+  /** Trusted publication receipt for residency only. Prepared roles retain package identity. */
+  std::string residencyManifestDigest;
 };
 /** Only the admission owner constructs verified observations; no lease authority. */
 class NativeAdmittedOfferV3 {

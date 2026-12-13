@@ -38,6 +38,12 @@ struct NativeRequestRuntime
   std::string inputLayoutDigest;
   NativeSecurityPolicySnapshot security;
   NativeCandidateBudget budget;
+  bool requireResourceEvidence = false;
+  std::shared_ptr<const NativePlacementCalibration> placementCalibration;
+  NativePlacementAdvisorMode advisor = NativePlacementAdvisorMode::Off;
+  std::shared_ptr<NativePlacementAdviceState> advice;
+  enum class ProbeRefresh { Off, Periodic, ShortPeriod };
+  ProbeRefresh probeRefresh = ProbeRefresh::Off;
   std::shared_ptr<const NativeAuthenticatedGrantClient> grants;
   std::shared_ptr<const detail::ConflictAdmissionConfig> conflictAdmission;
   std::shared_ptr<const LlamaChatCacheKey> chatCacheHints;
@@ -69,6 +75,8 @@ struct NativeRequestRuntime
     const NativePreparedInput&,
     const std::optional<NativeGenerationExecutionContractV1>&,
     const NativeRequestControl&)> automaticShapeSeedFactory;
+  /** Trusted publication receipt for residency only. Prepared roles retain package identity. */
+  std::string residencyManifestDigest;
 };
 
 std::shared_ptr<const ndn_service_framework::ParticipantSelectionPolicy>
@@ -100,6 +108,7 @@ struct NativePlannedRequest
   std::optional<NativePlacementProbeIntentV1> placementProbeIntent;
   /** Owned admission result for a cache read; never supplied by the strategy. */
   std::shared_ptr<const NativeOfferBindingContext> placementProbeCacheContext;
+  std::chrono::steady_clock::time_point placementDeadline{};
   // Keep source serving pins alive through this operation and replacements.
   std::vector<std::shared_ptr<const NativeFixedRoleSourceV1>> fixedRoleSources;
   // A committed request keeps its assignment for every token, even if a later
@@ -117,6 +126,7 @@ struct NativePlacementProbeRoundV1
   NativePlacementProbeIntentV1 intent;
   std::map<std::string, std::string> intentNonceByObserver;
   std::map<std::string, NativeJson> responseByObserver;
+  std::chrono::steady_clock::time_point placementDeadline{};
 };
 
 /** Select only fully admitted observers with estimator-confirmed unstable trains.

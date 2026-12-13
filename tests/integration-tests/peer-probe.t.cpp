@@ -60,13 +60,14 @@ makePlacementProbeCall(const ndn::Name& requester,
                         std::vector<ndn::Name> roster,
                         bool reverseRttEdge = false,
                         const std::string& probeSequence = "one",
-                        uint64_t scopeBudgetMs = 2000)
+                        uint64_t scopeBudgetMs = 2000,
+                        const std::string& noncePrefix = {})
 {
   std::sort(roster.begin(), roster.end());
   std::vector<std::string> rosterUris;
   for (const auto& provider : roster) rosterUris.push_back(provider.toUri());
   const std::string requestId = "/spec196/placement/request/" + probeSequence;
-  const std::string intentNonce =
+  const std::string intentNonce = noncePrefix +
     ndnsf::di::nativePlanningDigest(probeSequence).substr(7, 32);
   const auto deadlineMs = static_cast<std::uint64_t>(
     std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -170,6 +171,8 @@ BOOST_AUTO_TEST_CASE(SignedReadinessUsesSemanticNamesAndExactProducerReply)
   env.bootstrap();
   BOOST_REQUIRE_MESSAGE(env.status() == EnvironmentStatus::Ready, env.failureReason());
   env.pumpUntilReady();
+  env.enableProviderProductionIngressForTest();
+  env.pumpUntilReady();
   auto& target = env.provider(0);
   auto& observer = env.provider(1);
   const std::string scope = "sha256:" + std::string(64, 'c');
@@ -203,7 +206,10 @@ BOOST_AUTO_TEST_CASE(SignedReadinessUsesSemanticNamesAndExactProducerReply)
     interest.setMustBeFresh(true);
     interest.setInterestLifetime(ndn::time::milliseconds(250));
     interest.setApplicationParameters(parameters.WireEncode());
-    ServiceProviderTestAccess::receiveSignedProbe(target, observer, interest);
+    ServiceProviderTestAccess::signProbe(observer, interest);
+    // Both the application prefix and its NDNSF child match. Only the child
+    // may validate the probe and publish a readiness response.
+    env.providerFace(0).receive(interest);
     env.pumpUntilReady();
     BOOST_CHECK(interest.isParametersDigestValid());
     BOOST_REQUIRE_EQUAL(replies.size(), 1U);
@@ -763,8 +769,12 @@ BOOST_AUTO_TEST_CASE(TargetedPlacementMeasurementUsesOnlyRequestedProviderEdge)
   // The bootstrap response installs a reusable ProviderToken pair. A second
   // placement probe must use the TargetedRequest fast path and reach the same
   // measurement handler without being decoded as a collaboration assignment.
+  // Maintenance narrows the roster to the selected pair and fences both boots.
+  const auto refreshPrefix = "refresh1." +
+    ndnsf::di::nativePlanningDigest(observerProvider.getProviderBootEpoch()).substr(7, 24) +
+    ndnsf::di::nativePlanningDigest(targetProvider.getProviderBootEpoch()).substr(7, 24);
   auto cachedTokenCall = makePlacementProbeCall(
-    requester, observer, target, service, roster, false, "two");
+    requester, observer, target, service, {observer, target}, false, "two", 1500, refreshPrefix);
   std::optional<ResponseMessage> cachedAuthorizationResponse;
   bool cachedAuthorizationTimedOut = false;
   const auto cachedAuthorizationRequestId = env.user().RequestServiceTargeted(
@@ -1077,6 +1087,16 @@ BOOST_AUTO_TEST_CASE(CachedGoodputReadRetainsQualityAndReportsBudgetMiss)
     row["expires_at_ms"] = nowMs + 2000;
   }
   BOOST_CHECK(accepted(threeSecondsOld));
+  auto atBoundary = complete;
+  for (auto& row : atBoundary["observations"]) {
+    row["observed_at_ms"] = nowMs - 3999;
+    row["expires_at_ms"] = nowMs + 1001;
+  }
+  BOOST_REQUIRE(accepted(atBoundary));
+  BOOST_CHECK(!isCompleteNativePlacementProbeCacheResponseV1(
+    binding, requested, nonce, atBoundary, nowMs + 1));
+  atBoundary["observations"][0]["expires_at_ms"] = nowMs;
+  BOOST_CHECK(!accepted(atBoundary));
   const auto rejectMutation = [&](std::function<void(NativeJson&)> mutate) {
     auto changed = complete;
     mutate(changed);

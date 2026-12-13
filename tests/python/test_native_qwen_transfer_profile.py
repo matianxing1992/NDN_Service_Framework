@@ -42,4 +42,10 @@ def test_shared_scalar_input_keeps_declared_dtype(tmp_path, length_type):
     assert tensors['hidden']['shape'] == [1, 3]
     template = {row['name']: row for row in profile['shape_template']['dependencies'][0]['tensors']}
     assert template['length'] == tensors['length']
+    assert 'decode_tensors' not in profile['dependencies'][0]
+    priced = profiles.initial_transfer_profile(*args, include_decode=True)
+    for view in (priced, priced['shape_template']):
+        decoded = {row['name']: row for row in view['dependencies'][0]['decode_tensors']}
+        assert decoded['length'] == tensors['length']
+        assert decoded['hidden']['shape'] == [1, 1]
     assert source.read_bytes() == model.SerializeToString()

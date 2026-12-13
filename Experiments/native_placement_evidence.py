@@ -6,6 +6,7 @@ import json
 import hashlib
 import math
 import re
+from pathlib import Path
 from typing import Any
 
 
@@ -475,7 +476,14 @@ def native_candidate_comparison_rows(user_text: str) -> list[dict[str, Any]]:
     candidates, which may be empty if every candidate had an incomplete score.
     """
     rows: list[dict[str, Any]] = []
+    pending = {}
     for line in user_text.splitlines():
+        if "NDNSF_DI_ADVICE " in line:
+            fields = _evidence_fields(line[line.index("NDNSF_DI_ADVICE "):])
+            request = fields["requestId"]
+            if request in pending:
+                raise ValueError("duplicate placement advice")
+            pending[request] = fields
         if _CANDIDATE_COMPARISON_MARKER not in line:
             continue
         fields = _evidence_fields(line[line.index(_CANDIDATE_COMPARISON_MARKER):])
@@ -494,6 +502,15 @@ def native_candidate_comparison_rows(user_text: str) -> list[dict[str, Any]]:
         }
         if "scoredCandidatesJson" in fields:
             row["scoredCandidates"] = json.loads(fields["scoredCandidatesJson"])
+        advice = pending.pop(request, None)
+        if advice:
+            if advice["selected"] != row["comparedWinner"]:
+                raise ValueError("advice does not match final winner")
+            row["localWinner"] = advice["localWinner"]
+            row["advice"] = {key: advice[key] for key in
+                             ("version", "choice", "http", "status", "elapsedUs", "digest")}
+            row["advice"]["usage"] = json.loads(advice["usage"])
+            row["advice"]["permutation"] = json.loads(advice["permutation"])
         rows.append(row)
     return rows
 
@@ -571,3 +588,397 @@ def _collect_native_placement_evidence(
     report["status"] = ("PASS" if all(row["status"] == "PASS"
                                     for row in report["boundaries"].values()) else "FAIL")
     return report
+
+
+def _elapsed_ms(log, marker, request, field, start, finish):
+    """A single ordered interval on one actor's monotonic clock."""
+    stamps = {}
+    for event in log.rows(marker, request):
+        key = event.get(field)
+        if key in (start, finish):
+            if key in stamps:
+                raise ValueError('ambiguous timing boundary: ' + key)
+            stamps[key] = int(event['steady_us'])
+    if stamps[finish] < stamps[start]:
+        raise ValueError('inverted timing boundary')
+    return (stamps[finish] - stamps[start]) / 1000
+
+
+def _backend_ms(epoch):
+    # Pipeline stages have one runner. A tensor rank has one entry per
+    # subgraph. The last execution is also present in the latter list.
+    entries = epoch.get('stepBackendExecutions') or [epoch['lastBackendExecution']]
+    total = 0
+    for entry in entries:
+        elapsed = entry['finishedSteadyNs'] - entry['startedSteadyNs']
+        if not entry['completed'] or elapsed <= 0:
+            raise ValueError('incomplete backend timing')
+        total += elapsed
+    return total / 1e6
+
+
+def _verified_cpu_pair(directory, transcript, boots):
+    """Bind an offline reference receipt to a unique, frozen deployment."""
+    prefix = 'SPEC220_CPP_MODEL_REFERENCE_PASS '
+    receipt, = [json.loads(line[len(prefix):]) for line in transcript.read_text().splitlines()
+                if line.startswith(prefix)]
+    state, = (directory / 'state').glob('*/state.json')
+    state = json.loads(state.read_text())
+    evidence = (directory / 'evidence' / state['deployment_id'] / state['boot_id'])
+    if (state['boot_id'] != receipt['bootId'] or receipt['bootId'] in boots or
+            state['configuration_sha256'] != receipt['configurationSha256'] or
+            receipt['cleanup'] != 'ZERO_NONFORCED' or
+            receipt['modelReference']['executionProvider'] != 'CPUExecutionProvider' or
+            evidence.resolve() != Path(state['evidence_root']).resolve()):
+        raise ValueError('unmatched calibration receipt')
+    boots.add(receipt['bootId'])
+    config = json.loads((evidence / 'configuration.json').read_text())
+    frozen = json.dumps(config, sort_keys=True, separators=(',', ':')).encode()
+    if hashlib.sha256(frozen).hexdigest() != receipt['configurationSha256']:
+        raise ValueError('calibration configuration mismatch')
+    return receipt, evidence, config
+
+
+def cpu_calibration(pairs, cpu, input_limit, context_limit):
+    """Aggregate already qualified fixed cold/warm pairs, never live offers."""
+    from statistics import median
+
+    identity = None
+    boots = set()
+    timings = {}
+    results = []
+    for directory, transcript in pairs:
+        receipt, evidence, config = _verified_cpu_pair(directory, transcript, boots)
+        requester = config['requester']
+        if (config['platform']['kind'] != 'minindn' or
+                'placement_strategy' in requester['request'] or
+                not requester['request']['independent_requests']):
+            raise ValueError('calibration requires independent fixed MiniNDN requests')
+        catalog = requester['catalog']
+        model = catalog['model']
+        # Planning graph digests vary with the cut. Compare the source itself.
+        source = (model['content_digest'], model['precision'], model['quantization_subtype'],
+                  catalog['source']['canonical_graph_digest'], catalog['source']['initializer_digest'],
+                  requester['request']['tokenizer_digest'])
+        cold, warm = receipt['modelReference']['rounds']
+        if (cold['inputTokens'] != warm['inputTokens'] or cold['tokenIds'] != warm['tokenIds'] or
+                cold['requestId'] == warm['requestId'] or len(cold['tokenIds']) < 2 or
+                cold['inputTokens'] > input_limit or
+                cold['inputTokens'] + len(cold['tokenIds']) > context_limit):
+            raise ValueError('calibration pair has incompatible token workloads')
+        client = _EvidenceSnapshot((evidence / 'requester.log').read_text())
+        for turn in (cold, warm):
+            results.append(_elapsed_ms(client, 'NDNSF_PHASE_TIMING ', turn['requestId'], 'phase',
+                                       'finalResponseProcessingBegin', 'finalResponseProcessingEnd'))
+        remaining = set(cold['selectedRoles'])
+        if not remaining or remaining != set(warm['selectedRoles']):
+            raise ValueError('calibration role set changed')
+        for actor in config['actors']:
+            if actor['kind'] != 'provider':
+                continue
+            name = actor['id']
+            affinity, = [row['cpu_affinity'] for row in state['launches'] if row['id'] == name]
+            if len(affinity) != 1:
+                raise ValueError('calibration requires one pinned CPU per Provider')
+            records = (evidence / (name + '-statistics.jsonl')).read_text().splitlines()
+            rows = [r for r in map(json.loads, records) if r['type'] == 'request']
+            if not rows:
+                continue
+            if len(rows) != 2:
+                raise ValueError('calibration needs one role per Provider and request')
+            if rows[0]['role'] != rows[1]['role'] or rows[0]['role'] not in remaining:
+                raise ValueError('calibration role assignment changed')
+            remaining.remove(rows[0]['role'])
+            log = _EvidenceSnapshot((evidence / (name + '.log')).read_text())
+            for row, turn, phase in zip(rows, (cold, warm), ('cold_ms', 'warm_ms')):
+                execution = row['finalExecutionEvidence']
+                current = (*source, execution['runtimeVersion'])
+                if identity is None:
+                    identity = current
+                role = row['role']
+                selected = turn['selectedRoles'][role]
+                if (identity != current or execution['runnerKind'] != 'onnxruntime-cpu' or
+                        row['requestId'] != turn['requestId'] or
+                        row['planDigest'] != turn['planDigest'] or
+                        row['providerBootId'] != selected['boot'] or
+                        row['provider'] != selected['provider'] or
+                        row['admittedArtifactDigest'] != selected['artifact'] or
+                        cold['selectedRoles'][role] != warm['selectedRoles'][role]):
+                    raise ValueError('calibration execution binding mismatch')
+                request = row['requestId']
+                reuse = [item for item in log.rows('NDNSF_DI_PROVIDER_PREPARATION ', request)
+                         if item['phase'] == 'RUNNER_REUSE_HIT']
+                if len(reuse) != int(turn is warm):
+                    raise ValueError('calibration pair does not have cold then warm sessions')
+                elapsed = _elapsed_ms(log, 'NDNSF_DI_PROVIDER_STAGE ', request, 'stage',
+                                      'ASSEMBLY_STARTED', 'RUNNER_READY')
+                layers = selected['end'] - selected['begin']
+                degree = selected['tensorDegree'] or 1
+                series = timings.setdefault(degree, dict(cold_ms=[], warm_ms=[],
+                                           prefill_ms_per_layer=[], decode_ms_per_layer=[]))
+                epochs = row['runtimeMetrics']
+                if layers <= 0 or len(epochs) != len(turn['tokenIds']):
+                    raise ValueError('incomplete calibration execution')
+                series[phase].append(elapsed)
+                series['prefill_ms_per_layer'].append(_backend_ms(epochs[0]) / layers)
+                series['decode_ms_per_layer'].extend(_backend_ms(e) / layers for e in epochs[1:])
+        if remaining:
+            raise ValueError('missing calibration role')
+    if not timings or not cpu or not 0 < input_limit < context_limit:
+        raise ValueError('empty or invalid calibration domain')
+    return dict(schema='ndnsf-di-cpu-calibration-v1', unit='ms', threads=1,
+                source_digest=identity[0], precision=identity[1], quantization=identity[2],
+                backend='onnxruntime-cpu', cpu=cpu, max_input_tokens=input_limit,
+                max_context_tokens=context_limit, result_ms=median(results),
+                rows=[dict(degree=degree, samples=len(series['prefill_ms_per_layer']),
+                           **{key: median(data) for key, data in series.items()})
+                      for degree, series in sorted(timings.items())])
+
+
+PLACEMENT_FEATURES = ('input_tokens', 'generated_tokens', 'roles', 'control_ms', 'prepare_ms',
+                      'prefill_ms', 'decode_ms', 'peer_rtt_ms', 'missing_link')
+
+
+def _cost_sample(log, turn, calibration_digest):
+    """Read the selected candidate only. Never assign its label to other mappings."""
+    request = turn['requestId']
+    event, = log.rows('NDNSF_DI_NATIVE_PLACEMENT_DECISION ', request)
+    decision = json.loads(event['decisionJson'])
+    snapshot, = log.rows('NDNSF_DI_NATIVE_PLACEMENT_OBSERVATION_SNAPSHOT ', request)
+    if (snapshot['status'] != 'accepted' or snapshot['snapshotDigest'] != decision['snapshot_digest']
+            or decision['score_mode'] != 'request-cost' or decision['status'] != 'SCORED'
+            or decision['truncated']):
+        raise ValueError('incomplete analytical placement')
+    prices = [row for row in log.rows('NDNSF_DI_REQUEST_COST ', request)
+              if row['candidate'] == decision['candidate_digest'] and row['status'] == 'SCORED']
+    tokens = len(turn['tokenIds'])
+    if not prices or not tokens or any(int(row['tokens']) != tokens for row in prices):
+        raise ValueError('generation length differs from the analytical prediction')
+    mapping = {role: item['provider'] for role, item in turn['selectedRoles'].items()}
+    assignments = decision['selected_assignments']
+    if (not mapping or len(assignments) != len(mapping) or
+            {a['role_key']: a['provider'] for a in assignments} != mapping or
+            any(a['backend'] != 'onnxruntime-cpu' for a in assignments)):
+        raise ValueError('selected roles differ from reference')
+    measured = _elapsed_ms(log, 'NDNSF_PHASE_TIMING ', request, 'phase',
+                           'selectionCommitted', 'finalResponseProcessingEnd')
+    features = dict(input_tokens=turn['inputTokens'], generated_tokens=tokens, roles=len(mapping),
+                    control_ms=decision['control_path_ms'], prepare_ms=decision['prepare_ms'],
+                    prefill_ms=decision['prefill_ms'], decode_ms=decision['decode_ms'],
+                    peer_rtt_ms=decision['peer_rtt_max_ms'], missing_link=0)
+    return dict(fold='train', status='verified', calibration_digest=calibration_digest,
+                group=[decision['snapshot_digest'], decision['candidate_digest']],
+                mapping=mapping, request_id=request, plan_digest=turn['planDigest'],
+                measured_ms=measured, predicted_ms=decision['score_ms'], features=features)
+
+
+def _training_reference(receipt, config, evidence, digest, source):
+    requester = config['requester']
+    settings = requester['request']
+    if (config['platform']['kind'] != 'minindn' or not settings['independent_requests'] or
+            settings.get('placement_advisor') != 'shadow' or
+            settings.get('placement_score_mode') != 'request-cost' or
+            settings['placement_calibration']['sha256'] != digest or
+            requester['catalog']['model']['content_digest'] != source):
+        raise ValueError('training profile mismatch')
+    first, second = receipt['modelReference']['rounds']
+    if (first['requestId'] == second['requestId'] or first['tokenIds'] != second['tokenIds']
+            or first['inputTokens'] != second['inputTokens']):
+        raise ValueError('incompatible training pair')
+    log = _EvidenceSnapshot((evidence / 'requester.log').read_text())
+    return log, first, second
+
+
+def cost_training_rows(pairs, calibration):
+    """Extract new training deployments with exact native prices, before fitting."""
+    digest = 'sha256:' + hashlib.sha256(calibration).hexdigest()
+    source = json.loads(calibration)['source_digest']
+    boots, rows = set(), []
+    for directory, transcript in pairs:
+        receipt, evidence, config = _verified_cpu_pair(directory, transcript, boots)
+        log, first, second = _training_reference(receipt, config, evidence, digest, source)
+        for turn in (first, second):
+            row = _cost_sample(log, turn, digest)
+            rows.append(dict(row, boot=receipt['bootId'], config=receipt['configurationSha256']))
+    return rows
+
+
+def _fixed_cold_condition(directory, config):
+    """Compare the actual inputs and resource contracts, excluding ephemeral identities."""
+    requester = config['requester']
+    turn = requester['turns'][0]
+    root = (directory / 'inputs').resolve()
+    paths = [Path(turn[name]).resolve() for name in ('input_file', 'options_file')]
+    if any(path.parent != root or not 0 < path.stat().st_size <= 4194304 for path in paths):
+        raise ValueError('invalid training inputs')
+    options = json.loads(paths[1].read_bytes())
+    options.pop('generationId', None)
+    providers = {}
+    for actor in config['actors']:
+        if actor['kind'] == 'provider':
+            params = actor['parameters']
+            if params['offer-backend'] != 'onnxruntime-cpu':
+                raise ValueError('rank training requires CPU providers')
+            limits = {k: v for k, v in params.items() if k.startswith('limit-') or k in (
+                'disk-media', 'nic-interface', 'offer-can-provision', 'admission-lease-ttl-ms')}
+            providers[actor['identity']] = (actor['node'], actor['resources'], limits)
+    return (config['platform']['kind'], config['platform']['topology_sha256'],
+            config['platform']['egress'], config['cpu_placement'], providers,
+            requester['request']['tokenizer_digest'], requester['catalog']['model']['content_digest'],
+            hashlib.sha256(paths[0].read_bytes()).hexdigest(), options)
+
+
+def _rank_sample(rows, turn, snapshot, measured, digest, fixed):
+    """Label only the exact cold placement repriced in a single shadow snapshot."""
+    mapping = turn['selectedRoles']
+    if not mapping or {key: item['provider'] for key, item in mapping.items()} != fixed:
+        raise ValueError('executed rank mapping differs from fixed deployment')
+    expected = {role: dict(backend='onnxruntime-cpu', provider=item['provider'],
+                           artifact=item['artifact'], begin=item['begin'], end=item['end'])
+                for role, item in mapping.items()}
+    matches = [row for row in rows if row['snapshot'] == snapshot and row['mapping'] == expected]
+    if not matches:
+        return None
+    match, = matches
+    features = match['features']
+    if (not match['candidate'] or len(features) != len(PLACEMENT_FEATURES) or features[-1] != 0 or
+            features[:3] != [turn['inputTokens'], len(turn['tokenIds']), len(expected)]):
+        raise ValueError('unmatched rank placement features')
+    return dict(fold='train', status='verified', calibration_digest=digest,
+                group=[snapshot, match['candidate'], len(expected)],
+                mapping={key: v['provider'] for key, v in expected.items()},
+                features=dict(zip(PLACEMENT_FEATURES, features)), predicted_ms=match['predicted_ms'],
+                measured_ms=measured, request_id=turn['requestId'], plan_digest=turn['planDigest'])
+
+
+def rank_training_rows(pairs, calibration):
+    """Pair cold controlled executions with decisions from the same reference ACK set."""
+    digest = 'sha256:' + hashlib.sha256(calibration).hexdigest()
+    source = json.loads(calibration)['source_digest']
+    boots, anchors, results = set(), {}, []
+    for anchor, reference, directory, transcript in pairs:
+        if (anchor, reference) not in anchors:
+            receipt, evidence, config = _verified_cpu_pair(anchor, reference, boots)
+            log, first, _ = _training_reference(receipt, config, evidence, digest, source)
+            snapshot = _cost_sample(log, first, digest)['group'][0]
+            alternatives = [json.loads(item['row']) for item in log.rows(
+                'NDNSF_DI_PLACEMENT_ALTERNATIVE ', first['requestId'])]
+            anchors[anchor, reference] = (_fixed_cold_condition(anchor, config), first, snapshot,
+                                          alternatives, receipt['bootId'])
+        condition, first, snapshot, alternatives, boot = anchors[anchor, reference]
+        receipt, evidence, config = _verified_cpu_pair(directory, transcript, boots)
+        turn, _ = receipt['modelReference']['rounds']
+        if (not config['requester']['request']['independent_requests'] or
+                _fixed_cold_condition(directory, config) != condition or
+                turn['tokenIds'] != first['tokenIds'] or not turn['tokenIds']):
+            raise ValueError('unmatched rank execution')
+        log = _EvidenceSnapshot((evidence / 'requester.log').read_text())
+        measured = _elapsed_ms(log, 'NDNSF_PHASE_TIMING ', turn['requestId'], 'phase',
+                               'selectionCommitted', 'finalResponseProcessingEnd')
+        fixed = config['requester'].get('fixed_placement', {}).get('role_providers')
+        row = _rank_sample(alternatives, turn, snapshot, measured, digest, fixed)
+        if row is not None:
+            results.append(dict(row, boot=receipt['bootId'], reference_boot=boot,
+                                config=receipt['configurationSha256']))
+    if not results:
+        raise ValueError('no matched rank executions')
+    return results
+
+
+def fit_placement_weights(data: bytes, mode: str, calibration: bytes) -> dict:
+    """Fit ridge residuals or pairwise ranking on aligned training measurements only."""
+    import itertools
+    import statistics
+
+    rows = json.loads(data)
+    if mode not in ('learned-cost', 'linear-rank') or not isinstance(rows, list) or len(rows) < 2:
+        raise ValueError('insufficient placement training data')
+    cal = 'sha256:' + hashlib.sha256(calibration).hexdigest()
+    rank = mode == 'linear-rank'
+    samples = []
+    for row in rows:
+        if (row['fold'] != 'train' or row['status'] != 'verified' or
+                row['calibration_digest'] != cal or not row['group'] or not row['mapping']):
+            raise ValueError('unverified or mismatched placement training data')
+        features = [row['features'][key] for key in PLACEMENT_FEATURES]
+        times = [row['measured_ms'], row['predicted_ms']]
+        if (any(type(x) not in (int, float) or not math.isfinite(x) or x < 0
+                for x in features + times) or not min(times)):
+            raise ValueError('invalid training sample')
+        samples.append(features)
+
+    columns = list(zip(*samples))
+    mean = list(map(statistics.mean, columns))
+    scale = [statistics.pstdev(col) or 1.0 for col in columns]
+    normalized = [[(x - m) / s for x, m, s in zip(row, mean, scale)] for row in samples]
+    if rank:
+        # A group binds the same snapshot, layout, workload and prefix depth.
+        design, labels = [], []
+        for i, j in itertools.combinations(range(len(rows)), 2):
+            a, b = rows[i], rows[j]
+            if (a['group'] != b['group'] or a['mapping'] == b['mapping'] or
+                    a['measured_ms'] == b['measured_ms']):
+                continue
+            design.append([x - y for x, y in zip(normalized[i], normalized[j])])
+            labels.append(1.0 if a['measured_ms'] > b['measured_ms'] else -1.0)
+        if not design:
+            raise ValueError('no aligned placement ranking pairs')
+        intercept = low = high = 0.0
+    else:
+        design = normalized
+        residuals = [math.log(row['measured_ms'] / row['predicted_ms']) for row in rows]
+        intercept = statistics.mean(residuals)
+        low, high = min(residuals), max(residuals)
+        labels = [value - intercept for value in residuals]
+
+    # Full-batch deterministic ridge regression with lambda=1.
+    import numpy as np
+    matrix = np.asarray(design, dtype=float)
+    weights = np.linalg.solve(matrix.T @ matrix + np.eye(len(columns)), matrix.T @ labels)
+    if not np.isfinite(weights).all():
+        raise ValueError('non-finite placement weights')
+    return dict(schema='ndnsf-di-placement-linear-v1', mode=mode, calibration_digest=cal,
+                training_digest='sha256:' + hashlib.sha256(data).hexdigest(),
+                features=[dict(name=name, mean=m, scale=s, min=min(col), max=max(col),
+                               weight=float(weight))
+                          for name, m, s, col, weight in
+                          zip(PLACEMENT_FEATURES, mean, scale, columns, weights)],
+                intercept=intercept, minimum_log_ratio=low, maximum_log_ratio=high)
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description='Summarize verified CPU calibration pairs')
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--fit', choices=['linear-rank', 'learned-cost'])
+    parser.add_argument('--training', type=Path)
+    parser.add_argument('--calibration', type=Path)
+    source.add_argument('--rank-pair', nargs=4, type=Path, action='append',
+                        metavar=('SHADOW_ROOT', 'SHADOW_LOG', 'FIXED_ROOT', 'FIXED_LOG'))
+    source.add_argument('--training-pair', nargs=2, type=Path, action='append',
+                        metavar=('DEPLOYMENT_ROOT', 'VERIFICATION_LOG'))
+    source.add_argument('--pair', nargs=2, type=Path, action='append',
+                        metavar=('DEPLOYMENT_ROOT', 'VERIFICATION_LOG'))
+    parser.add_argument('--cpu')
+    parser.add_argument('--max-input', type=int)
+    parser.add_argument('--max-context', type=int)
+    args = parser.parse_args()
+    if args.rank_pair:
+        if not args.calibration:
+            parser.error('--rank-pair requires --calibration')
+        result = rank_training_rows(args.rank_pair, args.calibration.read_bytes())
+    elif args.training_pair:
+        if not args.calibration:
+            parser.error('--training-pair requires --calibration')
+        result = cost_training_rows(args.training_pair, args.calibration.read_bytes())
+    elif args.fit:
+        if not args.training or not args.calibration:
+            parser.error('--fit requires --training and --calibration')
+        result = fit_placement_weights(args.training.read_bytes(), args.fit,
+                                       args.calibration.read_bytes())
+    else:
+        if not args.cpu or not args.max_input or not args.max_context:
+            parser.error('--pair requires --cpu, --max-input and --max-context')
+        result = cpu_calibration(args.pair, args.cpu, args.max_input, args.max_context)
+    print(json.dumps(result,
+                     allow_nan=False, sort_keys=True, separators=(',', ':')))

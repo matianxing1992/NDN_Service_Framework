@@ -365,6 +365,7 @@ private:
   std::shared_ptr<const NativeRequestContract> m_requestContract;
   std::shared_ptr<const NativeRequestRuntime> m_runtime;
   std::shared_ptr<ndn_service_framework::OperationRuntime> m_operationRuntime;
+  std::shared_ptr<ndn_service_framework::OperationRuntime> m_adviceWorker;
   struct HandoffWorkerClientGate
   {
     std::mutex mutex;

@@ -1804,6 +1804,7 @@ ProviderRegistration Provider::serve(const ServiceDefinition& service)
         options.assemblyTimeoutMs = static_cast<std::uint64_t>(
           std::max<std::int64_t>(1, assemblyTimeout.count()));
         options.workerLocation = workerLocation;
+        const auto control = makeNativeAssemblyControl(ctx, projection);
         options.protectedRuntime = protectedRuntime;
         options.protectedPlaintextCache = protectedPlaintextCache;
         options.reportProgress = makeNativeAssemblyProgressReporter(
@@ -1824,6 +1825,7 @@ ProviderRegistration Provider::serve(const ServiceDefinition& service)
         if (!artifactCache) {
           logProviderPreparationProgress(projection, "ASSEMBLY_CALL_BEGIN",
                                          "canonical-onnx-no-cache");
+          options.shouldCancel = control.cancelled;
           spec = prepareNativeCanonicalOnnxRole(ctx, projection, options);
           logProviderPreparationProgress(projection, "ASSEMBLY_CALL_DONE",
                                          "canonical-onnx-no-cache");
@@ -1832,20 +1834,6 @@ ProviderRegistration Provider::serve(const ServiceDefinition& service)
         else {
           logProviderPreparationProgress(projection, "CACHE_ACQUIRE_BEGIN",
                                          "provider-artifact-cache");
-          NativeRequestControl control;
-          control.requestId = projection.requestId;
-          control.attempt = projection.attempt;
-          const auto nowWall = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-          const auto remaining = projection.deadlineMs > static_cast<std::uint64_t>(
-              std::max<std::int64_t>(0, nowWall))
-            ? projection.deadlineMs - static_cast<std::uint64_t>(std::max<std::int64_t>(0, nowWall))
-            : 0;
-          control.deadline = std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(remaining);
-          control.cancelled = [&ctx] {
-            return ctx.isStreamed() && ctx.streamCancelled();
-          };
           const auto sourceIdentity = providerCanonicalSourceIdentity(ctx, projection);
           const auto key = nativeProviderArtifactKey(
             projection, providerIdentity, sourceIdentity.first, sourceIdentity.second);

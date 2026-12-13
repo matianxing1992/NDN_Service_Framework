@@ -2772,6 +2772,99 @@ def test_minindn_configuration_is_local_and_topology_bound(ops, minindn_deployme
             parser.load_deployment(source)
 
 
+@pytest.mark.parametrize('change', [
+    {'to': 'eth0'}, {'to': 'a'}, {'from': 'not-a-node'}, {'mbps': 0}, {'mbps': True},
+    {'delay_us': 100001}, {'queue_packets': 4097}, {'device': 'lo'}, {'next_mbps': 50},
+])
+def test_minindn_rejects_unsafe_link_before_launch(ops, minindn_deployment, change):
+    parser, _ = ops
+    base, config = minindn_deployment
+    link = {'from': 'a', 'to': 'b', 'mbps': 20, 'delay_us': 500, 'queue_packets': 100}
+    config['platform']['egress'] = [dict(link, **change)]
+    with pytest.raises(parser.DeploymentConfigError, match='platform.egress'):
+        parser.load_deployment(write_config(base, config))
+
+
+@pytest.mark.parametrize("mode", ["learned-cost", "linear-rank"])
+def test_linear_placement_weights_are_local_bounded_and_pinned(ops, minindn_deployment, mode):
+    parser, _ = ops
+    root, config = minindn_deployment
+    request = config["requester"].setdefault("request", {})
+    request.update(placement_strategy="native-observation-aware-v4", placement_score_mode=mode,
+                   require_resource_evidence=True)
+    for field in ("placement_calibration", "placement_weights"):
+        path = root / (field + ".json")
+        path.write_bytes(b"{}")
+        request[field] = dict(path=path.name, sha256="sha256:" + hashlib.sha256(b"{}").hexdigest())
+    weights = request["placement_weights"]
+    weights["shadow"] = True
+    loaded = parser.load_deployment(write_config(root, config))
+    assert loaded["requester"]["request"]["placement_weights"]["path"] == str(path)
+    for replacement in ({"shadow": 1}, {"sha256": "sha256:" + "0"*64}, {"extra": False}):
+        request["placement_weights"] = dict(weights, **replacement)
+        with pytest.raises(parser.DeploymentConfigError, match="placement_weights"):
+            parser.load_deployment(write_config(root, config))
+    request["placement_weights"] = weights
+    path.write_bytes(b"x"*65537)
+    weights["sha256"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(parser.DeploymentConfigError, match="placement_weights"):
+        parser.load_deployment(write_config(root, config))
+    request["placement_score_mode"] = "request-cost"
+    with pytest.raises(parser.DeploymentConfigError, match="unused weights"):
+        parser.load_deployment(write_config(root, config))
+
+
+def test_advice_key_stays_out_of_deployment(ops, monkeypatch, tmp_path):
+    cluster = importlib.import_module("_spec217_ops.cluster")
+    sentinel = uuid.uuid4().hex
+    monkeypatch.setenv("OPEN_DESIGN_API_KEY", sentinel)
+    state = dict(boot_id=uuid.uuid4().hex, configuration_sha256="a" * 64)
+    for actor in ("requester", "provider", "nfd", "repo"):
+        env = cluster._environment(tmp_path, tmp_path / "nfd.sock", actor, state)
+        assert "OPEN_DESIGN_API_KEY" not in env
+        assert sentinel not in json.dumps([env, state])
+
+
+@pytest.mark.parametrize("advisor", ["online", "shadow"])
+def test_advice_requires_independent_cpu_placement(ops, minindn_deployment, advisor):
+    parser, _ = ops
+    base, config = minindn_deployment
+    _independent_deployment(base, config)
+    request = config["requester"]["request"]
+    path = base / "cal.json"
+    path.write_bytes(b"{}")
+    request.update(placement_strategy="native-observation-aware-v4", max_candidates=2,
+                   independent_requests=True, placement_score_mode="request-cost",
+                   require_resource_evidence=True, placement_advisor=advisor,
+                   placement_calibration=dict(path=path.name,
+                       sha256="sha256:" + hashlib.sha256(b"{}").hexdigest()))
+    for row in config["actors"]:
+        if row["kind"] == "provider":
+            row["resources"]["gpu_devices"] = []
+    assert parser.load_deployment(write_config(base, config))["requester"]["request"]["placement_advisor"] == advisor
+    for field, value in [("max_candidates", 1), ("independent_requests", False),
+                         ("placement_advisor", {"endpoint": "bad"}),
+                         ("placement_score_mode", "network-only")]:
+        changed = copy.deepcopy(config)
+        changed["requester"]["request"][field] = value
+        if field == "independent_requests":
+            changed["requester"]["turns"] = changed["requester"]["turns"][:1]
+        with pytest.raises(parser.DeploymentConfigError, match="placement_advisor"):
+            parser.load_deployment(write_config(base, changed))
+
+
+def test_minindn_binds_each_link_direction_once(ops, minindn_deployment):
+    parser, _ = ops
+    base, config = minindn_deployment
+    link = {'from': 'a', 'to': 'b', 'mbps': 20, 'delay_us': 500, 'queue_packets': 100}
+    reverse = dict(link, **{'from': 'b', 'to': 'a', 'mbps': 50})
+    config['platform']['egress'] = [link, reverse]
+    assert parser.load_deployment(write_config(base, config))['platform']['egress'] == [link, reverse]
+    config['platform']['egress'].append(link)
+    with pytest.raises(parser.DeploymentConfigError, match='unique direct link'):
+        parser.load_deployment(write_config(base, config))
+
+
 def test_minindn_uses_shared_native_translation(ops, minindn_deployment):
     parser, _ = ops
     base, config = minindn_deployment
@@ -2964,7 +3057,8 @@ def test_minindn_multihop_routes_use_first_hop_port_and_reuse_faces(ops, tmp_pat
     module = importlib.import_module('_spec217_ops.minindn')
     nodes = [dict(id=name, host=name, nfd=dict(socket='/unused-' + name, port=port))
              for name, port in [('a', 6363), ('b', 6364), ('c', 6365)]]
-    config = dict(nodes=nodes, actors=[dict(node='c', identity='/provider/c', external=False)],
+    config = dict(nodes=nodes, platform=dict(kind='minindn'),
+                  actors=[dict(node='c', identity='/provider/c', external=False)],
                   network=dict(group='/group', routes=[]))
     root = tmp_path / 'routes'
     module.cluster._private_directory(root)
@@ -3763,6 +3857,22 @@ def test_gguf_chat_uses_role_free_native_launch_and_local_source(ops, deployment
 
     parameters['offer-backend'] = 'onnxruntime-cpu'
     with pytest.raises(parser.DeploymentConfigError, match='requires selection-provisioned'):
+        parser.load_deployment(write_config(root, config))
+
+
+@pytest.mark.parametrize('field, value', [
+    ('placement_score_mode', 'untrusted'),
+    ('placement_score_mode', 'request-cost'),
+    ('placement_calibration', {}),
+    ('require_resource_evidence', 'false'),
+    ('probe_refresh', 'always'),
+    ('probe_refresh', 'short-period'),  # The default fixture is a host deployment.
+])
+def test_reject_invalid_resource_or_refresh_policy(ops, deployment, field, value):
+    parser, _ = ops
+    root, config = deployment
+    config['requester'].setdefault('request', {})[field] = value
+    with pytest.raises(parser.DeploymentConfigError, match=field):
         parser.load_deployment(write_config(root, config))
 
 

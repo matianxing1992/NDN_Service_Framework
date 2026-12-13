@@ -162,3 +162,27 @@ def validate_catalog_layout(catalog):
             if role not in bindings:
                 raise LayoutError(field + " has no binding for role " + role)
     return True
+
+
+def declared_qwen_layout_roles(split, *, single=False):
+    """Return role names for deployment grants; C++ admits and prepares layouts."""
+    layouts = [split] if single else split.get("layouts")
+    if (split.get("kind") != "QWEN" or not isinstance(layouts, list) or
+            not (1 if single else 2) <= len(layouts) <= 1024):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layouts")
+    names = []
+    for layout in layouts:
+        roles = layout.get("roles") if isinstance(layout, dict) else None
+        degrees = layout.get("tensor_degrees") if isinstance(layout, dict) else None
+        if (not isinstance(roles, list) or not roles or
+                any(not isinstance(role, str) or not role for role in roles) or
+                len(roles) != len(set(roles)) or not isinstance(degrees, list) or
+                len(degrees) != len(roles) or
+                any(type(degree) is not int or not 1 <= degree <= 1024 for degree in degrees)):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layout roles")
+        if any(degree > 1 for degree in degrees):
+            names.extend(f"{role}/Tensor/Rank/{rank}"
+                         for role, degree in zip(roles, degrees) for rank in range(degree))
+        else:
+            names.extend(roles)
+    return list(dict.fromkeys(names))

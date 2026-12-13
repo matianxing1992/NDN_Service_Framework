@@ -426,6 +426,13 @@ def build(bld):
                     install_path='${LIBEXECDIR}/ndnsf-di')
 
         # Installed DI roles are production programs, independent of example builds.
+        bld.program(name='di-placement-advice-client',
+                    target='di-placement-advice-client',
+                    source=['placement-advice-client.cpp'],
+                    rpath=[runtime_libdir], includes=['..'],
+                    use='ndnsf-distributed-inference ndn-service-framework NDN_CXX BOOST OPENSSL',
+                    linkflags=nativeActorLinkflags, install_path='${BINDIR}')
+
         bld.program(name='DI_NativeRequester',
                     target='DI_NativeRequester',
                     source=['DI_NativeRequester.cpp'],

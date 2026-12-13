@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/portable-kv-checkpoint.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-publication.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-save.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-refresh.hpp"
 #include "ndn-service-framework/NetworkProbeCachePolicy.hpp"
 #include "ndn-service-framework/OperationRuntime.hpp"
 
@@ -2359,6 +2360,11 @@ makeHostSlotResolver(const std::shared_ptr<HostState>& host, bool selectionProvi
         }
       }
       const auto requested = proof.total();
+      if (host->executionResourceProbe &&
+          ((!memoryHeadroom && requested.hostBytes != 0) ||
+           (!stagingHeadroom && requested.stagingBytes != 0) ||
+           (!cpuHeadroom && requested.cpuMillicores != 0)))
+        return std::vector<std::string>{};
       if (requested.nicBytesPerSecond != 0 && !nicHeadroom)
         return std::vector<std::string>{};
       if (requested.nicBytesPerSecond == 0)
@@ -2631,7 +2637,9 @@ makeLeaseRouter(const std::shared_ptr<HostState>& host)
 ServiceProvider::AsyncTargetedRequestHandler
 makeNativePlacementMeasurementTargetedHandler(ServiceProvider& provider)
 {
-  return [&provider](const ndn::Name& requesterIdentity,
+  // Shared across all requesters of this registration, never across Provider boots.
+  auto budget = std::make_shared<detail::PlacementRefreshBudget>();
+  return [&provider, budget](const ndn::Name& requesterIdentity,
                      const ndn::Name& providerName,
                      const ndn::Name& serviceName,
                      const ndn::Name&,
@@ -2813,6 +2821,19 @@ makeNativePlacementMeasurementTargetedHandler(ServiceProvider& provider)
       }
       const auto collectionStart = std::chrono::steady_clock::now();
       const auto probeDeadline = collectionStart + remaining;
+      if (intentNonce.rfind(detail::PlacementRefreshScope::TAG, 0) == 0) {
+        // The nonce in the authenticated scope commits to both selected boots.
+        // A restarted endpoint must not refresh a prior operation's edge.
+        if (action == "cache" || roster.size() != 2 ||
+            rttPairs.size() + goodputEdges.size() != 1 ||
+            !detail::PlacementRefreshScope::matches(intentNonce, provider.getProviderBootEpoch(),
+                                                    action == "authorize") ||
+            remaining > std::chrono::milliseconds(2000) ||
+            !budget->admit(!goodputEdges.empty(), collectionStart, probeDeadline)) {
+          fail("placement refresh unavailable");
+          return;
+        }
+      }
       if (action == "cache") {
         // This authenticated service read cannot authorize a peer, create a
         // collection scope or send probe Interests. Retain original validity.
@@ -4488,6 +4509,26 @@ NativeInferenceProvider::withdraw(const NativeWithdrawalOptionsV1& options)
     throw;
   }
   return NativeWithdrawalHandle(std::move(operation));
+}
+
+std::vector<NativeLeaseResourceCharge>
+NativeInferenceProvider::activeLeaseCharges()
+{
+  std::shared_ptr<HostState> host;
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_stopped)
+      host = m_host;
+  }
+  if (!host)
+    throw std::runtime_error("execution lease owner is closed");
+  std::vector<NativeLeaseResourceCharge> charges;
+  for (const auto& reserved : host->sharedLease->table.activeResourceBindings(
+         NATIVE_EXECUTION_RESOURCE_SCHEMA, hostEpochMs())) {
+    charges.push_back(NativeLeaseResourceProof::decode(
+      std::string(reserved.proof.begin(), reserved.proof.end())).total());
+  }
+  return charges;
 }
 
 void

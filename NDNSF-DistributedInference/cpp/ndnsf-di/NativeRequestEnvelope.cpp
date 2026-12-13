@@ -13,6 +13,7 @@
 #include <limits>
 #include <set>
 #include <sstream>
+#include <string_view>
 
 namespace ndnsf::di {
 namespace {
@@ -22,6 +23,9 @@ constexpr std::size_t MAX_WIRE = 16 * 1024 * 1024;
 constexpr std::size_t MAX_DISCOVERY_ROSTER = 16;
 constexpr std::size_t MAX_DISCOVERY_PAIRS = 16;
 constexpr auto COMPACT_DISCOVERY_SCHEMA = "ndnsf-di-request-discovery-v2";
+constexpr auto PACKED_DISCOVERY_SCHEMA = "ndnsf-di-request-discovery-v3";
+constexpr auto ARTIFACT_COLUMNS = {"artifact_digest", "model_manifest_digest", "graph_digest",
+                                   "role", "rank", "backend", "protection_epoch"};
 constexpr auto DISCOVERY_KEYS = {
   "request_id", "attempt", "service", "model_identity_hash", "plan_deadline_ms"};
 constexpr auto PLACEMENT_DISCOVERY_KEYS = {
@@ -90,6 +94,53 @@ compactPlacementDiscovery(const NativeJson& envelope, const std::string& request
     summary[key] = std::move(indices);
   }
   return summary;
+}
+
+// V3 removes repeated keys only. It does not assume common graph, manifest,
+// protection or backend identities across different ranks and partitions.
+void
+packDiscoveryArtifacts(NativeJson& value)
+{
+  value["schema"] = PACKED_DISCOVERY_SCHEMA;
+  value["schema_version"] = 3;
+  for (auto& identity : value.at("candidate_artifacts")) {
+    auto row = NativeJson::array();
+    for (const auto* column : ARTIFACT_COLUMNS)
+      row.push_back(std::move(identity.at(column)));
+    identity = std::move(row);
+  }
+}
+
+void
+expandDiscoveryArtifacts(NativeJson& value)
+{
+  auto& inventory = value.at("candidate_artifacts");
+  if (!inventory.is_array() || inventory.empty() ||
+      inventory.size() > MAX_NATIVE_PLACEMENT_CANDIDATE_ARTIFACTS)
+    throw std::invalid_argument("invalid packed discovery inventory");
+  std::string previous;
+  for (auto& row : inventory) {
+    if (!row.is_array() || row.size() != ARTIFACT_COLUMNS.size())
+      throw std::invalid_argument("invalid packed discovery column count");
+    auto identity = NativeJson::object();
+    std::size_t i = 0;
+    for (const auto* column : ARTIFACT_COLUMNS) {
+      auto& field = row.at(i++);
+      if (std::string_view(column) == "rank" ? !field.is_number_unsigned() :
+          (!field.is_string() || field.get_ref<const std::string&>().empty() ||
+           (i <= 3 && !digest(field.get_ref<const std::string&>()))))
+        throw std::invalid_argument("invalid packed discovery identity");
+      identity[column] = std::move(field);
+    }
+    const auto wire = nativeCanonicalJson(identity);
+    if (wire <= previous)
+      throw std::invalid_argument("packed discovery identities out of order");
+    previous = wire;
+    row = std::move(identity);
+  }
+  if (nativePlanningDigest(nativeCanonicalJson(inventory)) !=
+      value.at("candidate_artifact_set_digest"))
+    throw std::invalid_argument("packed discovery inventory digest mismatch");
 }
 
 void
@@ -215,11 +266,12 @@ parseNativeRequestOffer(const std::string& wire)
       value.at("schema").get_ref<const std::string&>().rfind("ndnsf-di-request-discovery-", 0) != 0)
     return std::nullopt;
   using ndn_service_framework::RequestMessage;
-  const bool compact = value.at("schema") == COMPACT_DISCOVERY_SCHEMA;
+  const bool packed = value.at("schema") == PACKED_DISCOVERY_SCHEMA;
+  const bool compact = packed || value.at("schema") == COMPACT_DISCOVERY_SCHEMA;
   if (wire.size() > RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE ||
       (!compact && value.at("schema") != "ndnsf-di-request-discovery-v1") ||
       !value.contains("schema_version") || !value.at("schema_version").is_number_integer() ||
-      value.at("schema_version") != (compact ? 2 : 1) || !value.contains("task") ||
+      value.at("schema_version") != (packed ? 3 : compact ? 2 : 1) || !value.contains("task") ||
       !value.at("task").is_object() || value.at("task").size() != 2 ||
       !value.at("task").contains("adapter") || !value.at("task").at("adapter").is_string() ||
       value.at("task").at("adapter").get_ref<const std::string&>().empty() ||
@@ -264,6 +316,8 @@ parseNativeRequestOffer(const std::string& wire)
     throw std::invalid_argument("native discovery graph identities disagree");
   if (compact)
     expandPlacementDiscoveryPairs(value);
+  if (packed)
+    expandDiscoveryArtifacts(value);
   return value;
 }
 
@@ -454,9 +508,11 @@ NativeGenerationExecutionContractV1 nativeGenerationFromOptions(
 
 std::optional<NativeCandidateArtifactInventoryV4>
 buildNativeCandidateArtifactInventoryV4(
-  const NativePreparedPlanningCache& planningCache, std::size_t maxCandidates)
+  const NativePreparedPlanningCache& planningCache, std::size_t maxCandidates,
+  const std::string& residencyManifestDigest)
 {
-  if (maxCandidates == 0 || planningCache.candidates.empty())
+  if (maxCandidates == 0 || planningCache.candidates.empty() ||
+      (!residencyManifestDigest.empty() && !digest(residencyManifestDigest)))
     return std::nullopt;
   const auto count = std::min(planningCache.candidates.size(), maxCandidates);
   std::vector<NativeJson> identities;
@@ -467,7 +523,8 @@ buildNativeCandidateArtifactInventoryV4(
           !digest(role.graphDigest))
         return std::nullopt;
       identities.push_back(NativeJson{{"artifact_digest", role.artifactDigest},
-        {"model_manifest_digest", role.modelManifestDigest},
+        {"model_manifest_digest", residencyManifestDigest.empty() ?
+          role.modelManifestDigest : residencyManifestDigest},
         {"graph_digest", role.graphDigest}, {"role", role.role},
         {"rank", role.rank}, {"backend", role.backend},
         {"protection_epoch", role.protectionEpoch}});
@@ -827,7 +884,12 @@ NativeEncodedRequest encodeNativeRequestEnvelopeImpl(
     auto discovery = encodeDiscovery(wire);
     if (!automaticShapeSeed && discovery.size() > RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE &&
         envelope.at("task").at("placement_profile") == "DI_PLACEMENT_V4") {
-      discovery = nativeCanonicalJson(compactPlacementDiscovery(envelope, nativePlanningDigest(wire)));
+      auto compact = compactPlacementDiscovery(envelope, nativePlanningDigest(wire));
+      discovery = nativeCanonicalJson(compact);
+      if (discovery.size() > RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE) {
+        packDiscoveryArtifacts(compact);
+        discovery = nativeCanonicalJson(compact);
+      }
     }
     if (discovery.size() > RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE &&
         envelope.at("task").at("placement_profile") == "DI_PLACEMENT_V4") {

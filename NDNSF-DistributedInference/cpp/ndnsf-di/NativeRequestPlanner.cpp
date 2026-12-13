@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
@@ -440,7 +441,7 @@ std::optional<std::uint64_t>
 estimateRequestTransferBytes(const NativeJson& profile, const std::string& sourceDigest,
   const std::string& inputDigest, const NativeDependencySpec& dependency,
   const std::vector<NativeSelectionRoleV3>& roles, bool includeFraming,
-  const std::string& candidateDigest = {});
+  const std::string& candidateDigest = {}, bool decode = false);
 
 std::string placementProbeScopeDigest(const NativeOfferBindingContext& context)
 {
@@ -476,6 +477,7 @@ bool sameOfferBindingContext(const NativeOfferBindingContext& left,
     left.candidateSetDigest == right.candidateSetDigest &&
     left.candidateArtifactSetDigest == right.candidateArtifactSetDigest &&
     left.requesterIdentity == right.requesterIdentity &&
+    left.residencyManifestDigest == right.residencyManifestDigest &&
     left.candidateArtifacts == right.candidateArtifacts &&
     left.candidateProviders == right.candidateProviders &&
     left.probeScopeDigest == right.probeScopeDigest &&
@@ -487,6 +489,7 @@ bool sameOfferBindingContext(const NativeOfferBindingContext& left,
     left.placementProbeRoundCompleted == right.placementProbeRoundCompleted &&
     left.requiredExecutionCapabilities == right.requiredExecutionCapabilities &&
     left.distinctProviderPairs == right.distinctProviderPairs &&
+    left.requireResourceEvidence == right.requireResourceEvidence &&
     left.placementCandidateDigest == right.placementCandidateDigest;
 }
 
@@ -500,7 +503,7 @@ NativeJson placementProbePairsJson(
   return result;
 }
 
-constexpr std::size_t MAX_PLACEMENT_PROBE_EDGES = 16;
+constexpr std::size_t MAX_PLACEMENT_PROBE_EDGES = detail::PlacementProbeBundle::LIMIT;
 
 void validatePlacementProbeIntent(const NativePlacementProbeIntentV1& intent,
                                   const NativeOfferBindingContext& context)
@@ -572,10 +575,26 @@ void validatePlacementProbeIntent(const NativePlacementProbeIntentV1& intent,
 }
 
 NativePlacementProbeIntentV1
-combinePlacementProbeIntents(std::vector<NativePlacementProbeIntentV1> intents)
+combinePlacementProbeIntents(std::vector<NativePlacementProbeIntentV1> intents,
+                             bool requireCompleteCost)
 {
   if (intents.size() == 1)
     return std::move(intents.front());
+
+  if (requireCompleteCost) {
+    detail::PlacementProbeBundle selected;
+    for (const auto& intent : intents) {
+      detail::PlacementProbeBundle candidate;
+      for (const auto& observer : intent.observers) {
+        for (const auto& edge : observer.goodputEdges)
+          candidate.rates.emplace(edge.sourceProvider, edge.destinationProvider);
+        for (const auto& edge : observer.rttPairs)
+          candidate.rtts.emplace(edge.destinationProvider, edge.sourceProvider);
+      }
+      selected.include(candidate);
+    }
+    return selected.intent();
+  }
 
   using Edges = std::vector<NativePlacementProbeEdgeV1>;
   std::map<std::string, NativePlacementProbeObserverV1> observers;
@@ -1535,7 +1554,8 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
   requireExactKeys(root,
     {"schema", "contract", "requester_identity", "protection_epoch", "input_layout_digest",
      "security", "budget", "state_mapping", "no_progress_ms", "max_segments"}, "runtime",
-    {"options_transport", "segment_manifest_dependency_id"});
+    {"options_transport", "segment_manifest_dependency_id", "require_resource_evidence",
+     "probe_refresh", "placement_calibration", "placement_advisor"});
   if (!root.at("schema").is_string() ||
       root.at("schema").get<std::string>() != "ndnsf-di-native-request-runtime-v1")
     throw std::invalid_argument("unsupported native request runtime schema");
@@ -1546,6 +1566,18 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
      "adapter_composition_digest", "task_descriptor_digest", "generation_mode",
      "tokenizer_digest"}, "runtime.contract");
   NativeRequestRuntime runtime;
+  runtime.requireResourceEvidence = root.value("require_resource_evidence", false);
+  runtime.advisor = parsePlacementAdvisor(root.value("placement_advisor", "off"));
+  if (root.contains("placement_calibration"))
+    runtime.placementCalibration = std::make_shared<const NativePlacementCalibration>(
+      NativePlacementCalibration::parse(root.at("placement_calibration")));
+  const auto refresh = root.value("probe_refresh", std::string("off"));
+  if (refresh == "periodic")
+    runtime.probeRefresh = NativeRequestRuntime::ProbeRefresh::Periodic;
+  else if (refresh == "short-period")
+    runtime.probeRefresh = NativeRequestRuntime::ProbeRefresh::ShortPeriod;
+  else if (refresh != "off")
+    throw std::invalid_argument("unsupported placement probe refresh policy");
   runtime.contract.serviceName = readString(contract.at("service_name"), "runtime.contract.service_name");
   runtime.contract.taskName = readString(contract.at("task_name"), "runtime.contract.task_name");
   runtime.contract.adapterName = readString(contract.at("adapter_name"), "runtime.contract.adapter_name");
@@ -1684,6 +1716,39 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
 
 namespace {
 
+// Placement and generation must agree on which projected units receive
+// tokens. Tensor plans have no unique graph sink, so use the actual head.
+NativeGenerationFeedbackTopology
+projectedGenerationFeedback(const NativeExecutionPlan& plan, std::string owner,
+                            const std::vector<NativeSelectionRoleV3>& roles,
+                            const std::string& token)
+{
+  if (plan.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2) {
+    if (std::find(plan.roles.begin(), plan.roles.end(), owner) == plan.roles.end()) {
+      std::set<std::string> selected;
+      for (const auto& role : roles) {
+        if (role.role == owner) selected.insert(role.selectedRole);
+      }
+      if (selected.size() != 1)
+        throw std::invalid_argument("generation v2 result owner is missing or ambiguous");
+      owner = *selected.begin();
+    }
+    return nativeGenerationFeedbackTopology(plan, owner, token);
+  }
+  std::set<std::string> units, heads;
+  for (const auto& step : plan.steps) {
+    if (step.unitId.empty()) continue;
+    units.insert(step.unitId);
+    if (step.operation == "CALL_SUBGRAPH" && step.artifactEntry.find("/HEAD/") != std::string::npos)
+      heads.insert(step.unitId);
+  }
+  if (units != std::set<std::string>(plan.roles.begin(), plan.roles.end()))
+    throw std::invalid_argument("generation tensor-parallel plan has steps for only some units");
+  if (heads.size() != 1)
+    throw std::invalid_argument("generation tensor-parallel plan must have exactly one head-owning unit");
+  return {*heads.begin(), std::vector<std::string>(units.begin(), units.end())};
+}
+
 bool
 preferCandidateCost(const NativeCandidateCostObservation& candidate,
                     const NativeCandidateCostObservation& incumbent)
@@ -1790,12 +1855,14 @@ NativePlannedRequest planNativeRequestImpl(
   context.modelDigest = encoded.modelIntentDigest;
   context.graphDigest = model.graph.graphDigest;
   context.deadlineMs = wireDeadlineMs;
+  context.residencyManifestDigest = runtime.residencyManifestDigest;
   context.candidateArtifacts = encoded.candidateArtifacts;
   context.candidateArtifactSetDigest = encoded.candidateArtifactSetDigest;
   context.candidateProviders = encoded.candidateProviders;
   context.candidateSetDigest = encoded.candidateSetDigest;
   context.probeScopeDigest = encoded.probeScopeDigest;
   context.requesterIdentity = encoded.requesterIdentity;
+  context.requireResourceEvidence = runtime.requireResourceEvidence;
   context.allowedRttPairs = encoded.allowedRttPairs;
   context.allowedGoodputEdges = encoded.allowedGoodputEdges;
   context.placementProbeRoundCompleted = placementProbeRound != nullptr || observationFallback;
@@ -1848,6 +1915,10 @@ NativePlannedRequest planNativeRequestImpl(
     else if (conflictPermitRequired) {
       continue;
     }
+    if (runtime.requireResourceEvidence &&
+        std::find(capabilities.begin(), capabilities.end(),
+                  NATIVE_EXECUTION_LEASE_CAPABILITY) == capabilities.end())
+      continue;
     if (runtime.requiresStoredModelParts &&
         std::find(capabilities.begin(), capabilities.end(),
                   NATIVE_STORED_MODEL_PARTS_CAPABILITY) == capabilities.end())
@@ -1948,6 +2019,15 @@ NativePlannedRequest planNativeRequestImpl(
     std::chrono::milliseconds(runtime.budget.maxPolicyMs);
   auto strategyDeadline = control.deadline == std::chrono::steady_clock::time_point{} ?
     budgetDeadline : std::min(control.deadline, budgetDeadline);
+  if (placementProbeRound && placementProbeRound->placementDeadline !=
+      std::chrono::steady_clock::time_point{})
+    strategyDeadline = std::min(strategyDeadline, placementProbeRound->placementDeadline);
+  if (runtime.advice) {
+    auto& first = runtime.advice->deadline;
+    if (first == std::chrono::steady_clock::time_point{} || strategyDeadline < first)
+      first = strategyDeadline;
+    strategyDeadline = first;
+  }
   const auto snapshotCheckedAtMs = epochMs();
   if (!context.placementObservationSnapshotDigest.empty()) {
     const auto nowMs = snapshotCheckedAtMs;
@@ -2027,6 +2107,18 @@ NativePlannedRequest planNativeRequestImpl(
   const bool compareCandidates = runtime.budget.maxCandidates > 1 && !reusePinnedConversationPlacement &&
     ports.placementIdentity.name != "native-fixed-provider-map";
   auto placementControl = extensionControl;
+  NativePlacementCostInput costInput;
+  if (runtime.placementCalibration && options.generation && options.generation->enabled &&
+      !reusePinnedConversationPlacement && !encoded.recovery) {
+    costInput.calibration = runtime.placementCalibration.get();
+    costInput.sourceDigest = model.descriptor.contentDigest;
+    costInput.precision = model.descriptor.precision;
+    costInput.quantization = model.descriptor.quantizationSubtype;
+    costInput.generatedTokens = options.generation->maxGeneratedTokens;
+    costInput.tokenName = options.generation->tokenInputName;
+    costInput.inputTokens = prefillTokenCount(encoded, costInput.tokenName);
+    placementControl.costInput = &costInput;
+  }
   placementControl.allowPlacementBudgetFallback = !compareCandidates;
   struct ValidatedPlacement
   {
@@ -2041,6 +2133,14 @@ NativePlannedRequest planNativeRequestImpl(
     bool policyBudgetFallback;
   };
   std::optional<ValidatedPlacement> best;
+  bool collectAdvice = runtime.advisor != NativePlacementAdvisorMode::Off &&
+    runtime.advice && placementControl.costInput && !conversationTurn && compareCandidates &&
+    !observationFallback && candidateCount >= 2 && candidateCount <= 8;
+  std::vector<ValidatedPlacement> alternatives;
+  std::optional<ValidatedPlacement> modelBest;
+  bool incompleteModel = false;
+  bool shadowModel = true;
+  NativeJson modelScores = NativeJson::array();
   std::optional<std::size_t> firstFeasible;
   std::size_t evaluatedCandidates = 0;
   NativeJson scoredCandidates = NativeJson::array();
@@ -2148,6 +2248,8 @@ NativePlannedRequest planNativeRequestImpl(
       }
     }
     NativeRolePlacementProposalV3 proposal;
+    NativePlacementPrediction prediction;
+    costInput.prediction = &prediction;
     auto expectedPlacementIdentity = ports.placementIdentity;
     const auto placementStart = std::chrono::steady_clock::now();
     const PlanPhaseTiming placementTiming{placementStart, threadCpuTimeNs()};
@@ -2164,6 +2266,31 @@ NativePlannedRequest planNativeRequestImpl(
           " status=REUSED_PINNED_CONVERSATION_PLACEMENT");
       }
       else {
+        if (placementControl.costInput) {
+          const auto& plan = candidate.executionPlan;
+          costInput.plan = &plan;
+          costInput.elementsPerToken.clear();
+          for (const auto& edge : plan.dependencies) {
+            const auto fact = candidate.estimatedCosts.find("elements_per_token/" +
+                                                           edge.dependencyId);
+            if (fact == candidate.estimatedCosts.end() || edge.producerSlotId.empty())
+              continue;
+            const auto elements = std::get_if<std::uint64_t>(&fact->second);
+            if (elements && *elements > 0)
+              costInput.elementsPerToken[{edge.producerStepId, edge.producerSlotId}] = *elements;
+          }
+          costInput.outputRole = candidate.resultEgressRole;
+          costInput.tokenConsumers.clear();
+          if (plan.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 || plan.tensorDegree > 1) {
+            const auto feedback = projectedGenerationFeedback(plan, candidate.resultEgressRole,
+                                                               roles, costInput.tokenName);
+            costInput.outputRole = feedback.producerRole;
+            costInput.tokenConsumers = feedback.consumerRoles;
+          }
+          else {
+            costInput.tokenConsumers = {candidate.inputIngressRole};
+          }
+        }
         proposal = ports.placement.proposeRoles(context, closure.digest, roles, offers, epochMs(),
                                                 placementControl);
       }
@@ -2189,20 +2316,30 @@ NativePlannedRequest planNativeRequestImpl(
     // interpreting that proposal as a request-snapshot violation.
     if (policyBudgetFallback) control.requireActive();
     else extensionControl.requireActive();
-    if (!sameStrategyIdentity(proposal.strategy, expectedPlacementIdentity))
-      throw std::invalid_argument("native placement returned a foreign strategy identity");
-    if (!sameOfferBindingContext(proposal.context, context))
-      throw std::invalid_argument("native placement modified the admitted request snapshot");
-    // A legacy strategy need not carry the optional encoding hint. Reattach
-    // our pin only after its actual current context has passed equality.
-    proposal.context.preparedPlanningTemplate = context.preparedPlanningTemplate;
-    try {
-      if (proposal.ackClosedDigest != closure.digest)
+    const auto checkIdentity = [&](NativeRolePlacementProposalV3& choice) {
+      if (!sameStrategyIdentity(choice.strategy, expectedPlacementIdentity))
+        throw std::invalid_argument("native placement returned a foreign strategy identity");
+      if (!sameOfferBindingContext(choice.context, context))
+        throw std::invalid_argument("native placement modified the admitted request snapshot");
+      // A legacy strategy need not carry the optional encoding hint. Reattach
+      // our pin only after its actual current context has passed equality.
+      choice.context.preparedPlanningTemplate = context.preparedPlanningTemplate;
+    };
+    checkIdentity(proposal);
+    if (prediction.proposal)
+      checkIdentity(*prediction.proposal);
+    const auto validateChoice = [&](const NativeRolePlacementProposalV3& choice) {
+      if (choice.ackClosedDigest != closure.digest)
         throw std::invalid_argument("native placement returned a different ACK closure");
       if (previousFixedCore)
-        validateNativeRolePlacementWithFixedCore(proposal, roles, *previousFixedCore, offers, epochMs());
+        validateNativeRolePlacementWithFixedCore(choice, roles, *previousFixedCore, offers, epochMs());
       else
-        validateNativeRolePlacement(proposal, roles, offers, epochMs());
+        validateNativeRolePlacement(choice, roles, offers, epochMs());
+    };
+    try {
+      validateChoice(proposal);
+      if (prediction.proposal)
+        validateChoice(*prediction.proposal);
     }
     catch (const std::invalid_argument& error) {
       if (!compareCandidates) throw;
@@ -2236,12 +2373,32 @@ NativePlannedRequest planNativeRequestImpl(
       if (mode != proposal.placementDecisionV4->end() && mode->is_string())
         scoreMode = mode->get<std::string>();
     }
-    if (scoreMode != "network-only" && scoreMode != "preparation-and-network")
+    if (scoreMode != "network-only" && scoreMode != "preparation-and-network" &&
+        scoreMode != "request-cost")
       cost = {};
     if (compareCandidates && cost.complete) {
       scoredCandidates.push_back(NativeJson{{"index", candidateIndex},
         {"candidate_digest", candidate.candidateDigest}, {"score_mode", scoreMode},
         {"score_ms", *cost.scoreMs}});
+    }
+    if (prediction.proposal) {
+      auto& model = *prediction.proposal;
+      const auto& decision = model.placementDecisionV4.value();
+      const auto modelCost = nativeCandidateCostFromDecision(decision);
+      const auto mode = decision.at("score_mode").get<std::string>();
+      if (!cost.complete || !modelCost.complete || (mode != "learned-cost" &&
+          mode != "linear-rank") || (modelBest && modelBest->scoreMode != mode))
+        throw std::invalid_argument("invalid placement model comparison");
+      shadowModel = prediction.shadow;
+      modelScores.push_back(NativeJson{{"index", candidateIndex},
+        {"candidate_digest", candidate.candidateDigest}, {"score_mode", mode},
+        {"score_ms", *modelCost.scoreMs}});
+      if (!modelBest || preferCandidateCost(modelCost, modelBest->cost))
+        modelBest = ValidatedPlacement{candidateIndex, candidate, roles, std::move(model),
+          previousFixedCore, modelCost, mode, std::nullopt, policyBudgetFallback};
+    }
+    else if (cost.complete) {
+      incompleteModel = true;
     }
     std::optional<double> peerRtt;
     if (proposal.placementDecisionV4) {
@@ -2252,13 +2409,23 @@ NativePlannedRequest planNativeRequestImpl(
         if (std::isfinite(ms) && ms > 0) peerRtt = ms;
       }
     }
+    if (collectAdvice && cost.complete &&
+        (scoreMode != "request-cost" || proposal.placementDecisionV4->value("truncated", true)))
+      collectAdvice = false;
     const bool lowerPeerRtt = best && cost.scoreMs == best->cost.scoreMs &&
       scoreMode == best->scoreMode && peerRtt && best->peerRtt && *peerRtt < *best->peerRtt;
     if (!best || lowerPeerRtt || ((!best->cost.complete || scoreMode == best->scoreMode) &&
                                  preferCandidateCost(cost, best->cost))) {
+      if (collectAdvice && best && best->cost.complete)
+        alternatives.push_back(std::move(*best));
       best = ValidatedPlacement{candidateIndex, std::move(candidate), std::move(roles),
         std::move(proposal), std::move(previousFixedCore), cost, scoreMode, peerRtt,
         policyBudgetFallback};
+    }
+    else if (collectAdvice && cost.complete) {
+      alternatives.push_back({candidateIndex, std::move(candidate), std::move(roles),
+        std::move(proposal), std::move(previousFixedCore), cost, scoreMode, peerRtt,
+        policyBudgetFallback});
     }
     if (!compareCandidates)
       break;
@@ -2268,12 +2435,103 @@ NativePlannedRequest planNativeRequestImpl(
     control.requireActive();
     requireFreshObservation();
     NativePlannedRequest deferred;
-    deferred.placementProbeIntent = combinePlacementProbeIntents(std::move(probeIntents));
+    if (runtime.placementCalibration)
+      deferred.placementDeadline = strategyDeadline;
+    deferred.placementProbeIntent = combinePlacementProbeIntents(
+      std::move(probeIntents), bool(runtime.placementCalibration));
     if (!context.placementObservationSnapshotDigest.empty())
       deferred.placementProbeCacheContext =
         std::make_shared<const NativeOfferBindingContext>(std::move(context));
     logPlanPhase(control.requestId, "execution_prepare", executionPrepareTiming);
     return deferred;
+  }
+  if (collectAdvice && best && best->cost.complete && !alternatives.empty() &&
+      evaluatedCandidates == candidateCount && !runtime.advice->attempted &&
+      !context.placementObservationSnapshotDigest.empty() && placementSnapshot &&
+      std::chrono::steady_clock::now() < strategyDeadline) {
+    const auto localWinner = best->index;
+    std::vector<const NativeRolePlacementProposalV3*> choices{&best->proposal};
+    for (const auto& alternative : alternatives)
+      choices.push_back(&alternative.proposal);
+    std::optional<NativeAdviceTable> table;
+    try {
+      table = makeAdviceTable(choices, costInput.inputTokens, costInput.generatedTokens);
+    }
+    catch (const std::exception&) {
+      logRuntimeEvidence("NDNSF_DI_ADVICE_REJECTED requestId=" + control.requestId +
+                         " reason=UNSUPPORTED_TABLE");
+    }
+    if (table) {
+      using namespace std::chrono;
+      auto& state = *runtime.advice;
+      const auto start = steady_clock::now();
+      const auto now = epochMs();
+      auto expiry = std::min(placementSnapshot->expiresAtMs, context.deadlineMs);
+      for (const auto& offer : offers)
+        expiry = std::min(expiry, offer.observation().expiresAtMs);
+      const auto remaining = std::min(runtime.noProgressMs, expiry > now ? expiry - now : 0);
+      const auto until = std::min(start + milliseconds(1500),
+        std::min(strategyDeadline, start + milliseconds(remaining)) - milliseconds(500));
+      NativePlacementAdviceResult advice;
+      if (runtime.advisor == NativePlacementAdvisorMode::Shadow) {
+        state.attempted = true;
+        advice.status = "SHADOW";
+      }
+      else if (until > steady_clock::now()) {
+        const ExtensionControl budget{until, control.cancelled};
+        advice = requestPlacementAdvice(table->values, state, budget);
+      }
+      else {
+        state.attempted = true;
+        advice.status = "SKIPPED";
+      }
+      control.requireActive();
+      requireFreshObservation();
+      auto permutation = NativeJson::array();
+      for (const auto i : table->indices)
+        permutation.push_back(i == 0 ? localWinner : alternatives.at(i - 1).index);
+      if (advice.choice) {
+        const auto& rows = table->values.at("choices");
+        const auto row = std::find_if(rows.begin(), rows.end(), [&](const auto& item) {
+          return item.at("id") == *advice.choice;
+        });
+        const auto index = table->indices.at(row - rows.begin());
+        if (index != 0) best = std::move(alternatives.at(index - 1));
+        const auto& chosen = best->proposal;
+        if (epochMs() >= expiry || chosen.ackClosedDigest != closure.digest ||
+            chosen.context.placementCandidateDigest != best->candidate.candidateDigest ||
+            chosen.context.placementObservationSnapshotDigest !=
+              context.placementObservationSnapshotDigest ||
+            !sameStrategyIdentity(chosen.strategy, ports.placementIdentity))
+          throw std::runtime_error("DI_NATIVE_ADVICE_BINDING_EXPIRED");
+        if (best->previousFixedCore)
+          validateNativeRolePlacementWithFixedCore(chosen, best->roles, *best->previousFixedCore,
+                                                   offers, epochMs());
+        else
+          validateNativeRolePlacement(chosen, best->roles, offers, epochMs());
+      }
+      const auto wire = nativeCanonicalJson(table->values);
+      logRuntimeEvidence("NDNSF_DI_ADVICE requestId=" + control.requestId +
+        " localWinner=" + std::to_string(localWinner) + " selected=" + std::to_string(best->index) +
+        " status=" + advice.status + " http=" + std::to_string(advice.http) +
+        " elapsedUs=" + std::to_string(duration_cast<microseconds>(steady_clock::now()-start).count()) +
+        " choice=" + advice.choice.value_or("none") + " usage=" + nativeCanonicalJson(advice.usage) +
+        " version=v1 permutation=" + nativeCanonicalJson(permutation) +
+        " digest=" + nativePlanningDigest(wire) + " table=" + wire);
+    }
+  }
+  if (modelBest && best) {
+    const bool adopt = !shadowModel && !incompleteModel &&
+                       std::chrono::steady_clock::now() < strategyDeadline;
+    logRuntimeEvidence("NDNSF_DI_PLACEMENT_MODEL requestId=" + control.requestId +
+      " analytical=" + std::to_string(best->index) +
+      " predicted=" + std::to_string(modelBest->index) +
+      " status=" + (adopt ? "APPLIED" : incompleteModel ? "INCOMPLETE" :
+                    shadowModel ? "SHADOW" : "DEADLINE"));
+    if (adopt) {
+      best = std::move(modelBest);
+      scoredCandidates = std::move(modelScores);
+    }
   }
   if (compareCandidates) {
     logRuntimeEvidence("NDNSF_DI_PLAN_CANDIDATE_COMPARISON requestId=" +
@@ -2373,44 +2631,11 @@ NativePlannedRequest planNativeRequestImpl(
       const bool stepPlanV2 = execution.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2;
       const bool tensorParallel = !stepPlanV2 && execution.tensorDegree > 1;
       NativeGenerationFeedbackTopology stepFeedback;
-      if (stepPlanV2) {
-        auto owner = candidate.resultEgressRole;
-        if (std::find(execution.roles.begin(), execution.roles.end(), owner) ==
-            execution.roles.end()) {
-          std::set<std::string> selected;
-          for (const auto& role : proposal.roles)
-            if (role.role == owner) selected.insert(role.selectedRole);
-          if (selected.size() != 1)
-            throw std::invalid_argument("generation v2 result owner is missing or ambiguous");
-          owner = *selected.begin();
-        }
-        stepFeedback = nativeGenerationFeedbackTopology(execution, owner,
-                                                         generation.tokenInputName);
+      if (stepPlanV2 || tensorParallel) {
+        stepFeedback = projectedGenerationFeedback(execution, candidate.resultEgressRole,
+                                                   proposal.roles, generation.tokenInputName);
       }
-      // For a sharded plan the egress unit is the one that owns the head step, not
-      // a graph sink: every rank produces partials, so both sets are empty and no
-      // amount of edge arithmetic yields the owner. C6 requires exactly this --
-      // take the owner from the sealed projection rather than infer it.
-      std::set<std::string> tpEgressUnits;
-      std::set<std::string> tpUnits;
-      if (tensorParallel) {
-        for (const auto& step : execution.steps) {
-          if (step.unitId.empty()) continue;
-          tpUnits.insert(step.unitId);
-          if (step.operation != "CALL_SUBGRAPH") continue;
-          if (step.artifactEntry.find("/HEAD/") == std::string::npos) continue;
-          tpEgressUnits.insert(step.unitId);
-        }
-        if (tpUnits.size() != execution.roles.size()) {
-          throw std::invalid_argument(
-            "generation tensor-parallel plan has steps for only some units");
-        }
-        if (tpEgressUnits.size() != 1) {
-          throw std::invalid_argument(
-            "generation tensor-parallel plan must have exactly one head-owning unit");
-        }
-      }
-      else if (!stepPlanV2 && (sources.size() != 1 || terminals.size() != 1)) {
+      else if (sources.size() != 1 || terminals.size() != 1) {
         throw std::invalid_argument("generation requires one pipeline source and terminal");
       }
       if (generation.tokenInputName.empty() || generation.stateInputNames.empty() ||
@@ -2470,19 +2695,9 @@ NativePlannedRequest planNativeRequestImpl(
       // and its own operation index. Reusing the owner's bundle for the peer would
       // hand it a name and lineage that belong to another rank, so each edge is
       // built separately even though the token value is the same.
-      const std::string feedbackOwner = stepPlanV2 ? stepFeedback.producerRole
-        : tensorParallel ? *tpEgressUnits.begin() : *terminals.begin();
-      std::vector<std::string> feedbackConsumers;
-      if (stepPlanV2) {
-        feedbackConsumers = stepFeedback.consumerRoles;
-      }
-      else if (tensorParallel) {
-        for (const auto& unit : tpUnits) feedbackConsumers.push_back(unit);
-      }
-      else {
-        feedbackConsumers.push_back(*sources.begin());
-      }
-      bindNativeGenerationFeedback(execution, {feedbackOwner, feedbackConsumers},
+      if (!stepPlanV2 && !tensorParallel)
+        stepFeedback = {*terminals.begin(), {*sources.begin()}};
+      bindNativeGenerationFeedback(execution, stepFeedback,
         generation.tokenInputName, control.requestId, control.attempt, proposal.providerByRole);
     }
     if (sealWithinRequestBudget) control.requireActive();
@@ -2493,6 +2708,9 @@ NativePlannedRequest planNativeRequestImpl(
     phaseStarted = planPhaseStarted();
     publicationStarted = true;
     sealing.artifacts = preparation.ensureArtifacts(model, candidate, proposal, control);
+    if (!runtime.residencyManifestDigest.empty() &&
+        sealing.artifacts.manifestDigest != runtime.residencyManifestDigest)
+      throw std::runtime_error("DI_NATIVE_RESIDENCY_PUBLICATION_MISMATCH");
     logPlanPhase(control.requestId, "artifact_binding", phaseStarted);
     const auto sealingInputTiming = planPhaseStarted();
     sealing.requesterIdentity = runtime.requesterIdentity;
@@ -3145,7 +3363,7 @@ std::optional<std::uint64_t> estimateRequestTransferBytes(
   const NativeJson& profile, const std::string& sourceDigest,
   const std::string& inputDigest, const NativeDependencySpec& dependency,
   const std::vector<NativeSelectionRoleV3>& roles, bool includeFraming,
-  const std::string& candidateDigest)
+  const std::string& candidateDigest, bool decode)
 {
   try {
     const auto schema = profile.value("schema", std::string{});
@@ -3193,13 +3411,14 @@ std::optional<std::uint64_t> estimateRequestTransferBytes(
     for (const auto& tensor : producer->expectedInputs) append(tensor);
     if (shared.empty() || shared.size() > 128) return std::nullopt;
     const auto* selected = requestTransferRow(profile, dependency, candidateDigest);
-    if (!selected || !selected->at("tensors").is_array() ||
-        selected->at("tensors").size() != shared.size()) return std::nullopt;
+    if (!selected) return std::nullopt;
+    const auto& tensors = selected->at(decode ? "decode_tensors" : "tensors");
+    if (!tensors.is_array() || tensors.size() != shared.size()) return std::nullopt;
     std::set<std::string> seen;
     std::uint64_t total = 0;
     std::vector<TensorBundleEncodingMember> members;
     if (includeFraming) members.reserve(shared.size());
-    for (const auto& tensor : selected->at("tensors")) {
+    for (const auto& tensor : tensors) {
       const auto name = tensor.at("name").get<std::string>();
       const auto found = shared.find(name);
       const auto dtype = tensor.at("dtype").get<std::string>();
@@ -3396,7 +3615,7 @@ buildNativePlacementObservationSnapshotV4(
     throw std::invalid_argument("V4 tensor byte source has a foreign graph digest");
 
   const auto preparedInventory = buildNativeCandidateArtifactInventoryV4(
-    planningCache, maxCandidates);
+    planningCache, maxCandidates, context.residencyManifestDigest);
   if (!preparedInventory || preparedInventory->digest != context.candidateArtifactSetDigest)
     throw std::invalid_argument("V4 prepared graph differs from the advertised inventory");
 
@@ -3574,19 +3793,83 @@ buildNativePlacementObservationSnapshotV4(
     NativeJson dependencyEdges = NativeJson::array();
     for (const auto& dependency : candidate.executionPlan.dependencies) {
       auto byteEstimate = dependencyByteEstimate(dependency, modelGraph);
+      NativeJson decodeBytes = byteEstimate.first;
       if (byteEstimate.first.is_null() && requestTransferProfile) {
         const auto bytes = estimateRequestTransferBytes(
           *requestTransferProfile,
           requestTransferProfile->value("source_digest", std::string{}),
           requestTransferProfile->value("input_digest", std::string{}),
           dependency, prepared.roles, true, candidate.candidateDigest);
-        if (bytes)
+        if (bytes) {
           byteEstimate = {NativeJson(*bytes), "request-bound-encoded-tensor-bundle"};
+          if (auto next = estimateRequestTransferBytes(
+                *requestTransferProfile, requestTransferProfile->at("source_digest"),
+                requestTransferProfile->at("input_digest"), dependency, prepared.roles,
+                true, candidate.candidateDigest, true))
+            decodeBytes = *next;
+        }
       }
       if (byteEstimate.first.is_null() && modelGraph && initialRequest) {
         if (!inputDimensions)
           inputDimensions = bindGraphInputDimensions(*modelGraph, *initialRequest);
         byteEstimate = dependencyByteEstimate(dependency, modelGraph, &*inputDimensions);
+      }
+      if (byteEstimate.first.is_null()) {
+        // Every derivation path failed, so the edge cannot be priced and the
+        // placement will fall back. Name the dependency on the evidence channel
+        // a qualification run already keeps, so the next run can tell which
+        // dependency lacked a verified byte estimate instead of reading an empty
+        // edge list. This observes only; it changes no decision.
+        std::string producers;
+        for (const auto& role : dependency.producers) {
+          if (!producers.empty()) producers += ",";
+          producers += role;
+        }
+        std::string consumers;
+        for (const auto& role : dependency.consumers) {
+          if (!consumers.empty()) consumers += ",";
+          consumers += role;
+        }
+        // Name each tensor and what the source graph knows about it, so the
+        // next run shows which derivation step fails instead of only that all
+        // of them did. Bounded: two tensors, truncated names and shapes.
+        std::string tensorDetail;
+        for (std::size_t index = 0; index < dependency.tensors.size() && index < 2; ++index) {
+          const auto& name = dependency.tensors[index];
+          std::size_t matches = 0;
+          std::string dtype = "?";
+          std::string shape;
+          bool hasBytes = false;
+          if (modelGraph) {
+            for (const auto& edge : modelGraph->edges) {
+              if (edge.tensor.name != name) continue;
+              ++matches;
+              dtype = edge.tensor.dtype;
+              hasBytes = edge.tensor.estimatedBytes.has_value();
+              for (std::size_t dim = 0; dim < edge.tensor.shape.size() && dim < 4; ++dim) {
+                if (!shape.empty()) shape += "x";
+                if (const auto* constant = std::get_if<std::int64_t>(&edge.tensor.shape[dim]))
+                  shape += std::to_string(*constant);
+                else
+                  shape += std::get<std::string>(edge.tensor.shape[dim]);
+              }
+            }
+          }
+          tensorDetail += " [tensor=" + name.substr(0, 40) +
+            " graph_edges=" + std::to_string(matches) +
+            " dtype=" + dtype + " shape=" + shape +
+            " estimated_bytes=" + (hasBytes ? "yes" : "no") + "]";
+        }
+        logRuntimeEvidence(
+          "NDNSF_DI_PLAN_DEPENDENCY_BYTES_UNKNOWN requestId=" + context.requestId +
+          " candidate=" + candidate.candidateDigest +
+          " producers=" + producers + " consumers=" + consumers +
+          " tensors=" + std::to_string(dependency.tensors.size()) +
+          " operation=" + dependency.operationKind +
+          " graph=" + (modelGraph ? "yes" : "no") +
+          " expected_bytes=" + std::to_string(dependency.expectedBytes) +
+          " redistributions=" + std::to_string(dependency.redistributions.size()) +
+          tensorDetail);
       }
       for (const auto& producer : dependency.producers) {
         for (const auto& consumer : dependency.consumers) {
@@ -3594,6 +3877,7 @@ buildNativePlacementObservationSnapshotV4(
             {"producer_role", producer}, {"consumer_role", consumer},
             {"tensors", dependency.tensors},
             {"estimated_bytes", byteEstimate.first},
+            {"decode_estimated_bytes", decodeBytes},
             {"estimated_bytes_source", byteEstimate.second.empty()
               ? NativeJson(nullptr) : NativeJson(byteEstimate.second)},
             {"expected_segments", dependency.expectedSegments},

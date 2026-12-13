@@ -355,6 +355,80 @@ BOOST_AUTO_TEST_CASE(RequestEnvelopeMatchesSdkIdentityAndNativeProviderInput)
   BOOST_CHECK_THROW(parseNativeRequestOffer(std::string(4097, ' ') + compactWire),
     std::invalid_argument);
 
+  // Four actors, two four-role layouts, both directions on every link.
+  auto ranked = inventory;
+  ranked.identities.clear();
+  std::vector<std::string> providers;
+  for (unsigned index = 0; index < 4; ++index)
+    providers.push_back(ndn::Name("/ndnsf/site/provider/" + std::to_string(index)).toUri());
+  NativePlacementProbeAllowlistV4 mesh;
+  for (const auto& a : providers) {
+    for (const auto& b : providers) {
+      if (a == b) continue;
+      mesh.rttPairs.push_back({a, b});
+      mesh.goodputEdges.push_back({a, b});
+    }
+  }
+  for (unsigned i = 0; i < 8; ++i) {
+    auto artifact = inventory.identities.front();
+    artifact["artifact_digest"] = nativePlanningDigest("artifact-" + std::to_string(i));
+    artifact["role"] = "/LLM/Pipeline/Stage/" + std::to_string(i < 4 ? i : i < 6 ? 0 : i - 5);
+    if (i >= 4) {
+      const auto stage = i < 6 ? 0U : i - 5;
+      artifact["role"] = "/LLM/Pipeline/Stage/" + std::to_string(stage) +
+                         "/Tensor/Rank/" + std::to_string(i == 5 ? 1 : 0);
+    }
+    artifact["rank"] = i == 5 ? 1U : 0U;
+    artifact["backend"] = "onnxruntime-cpu";
+    ranked.identities.push_back(std::move(artifact));
+  }
+  std::sort(ranked.identities.begin(), ranked.identities.end(),
+    [](const auto& a, const auto& b) { return nativeCanonicalJson(a) < nativeCanonicalJson(b); });
+  ranked.digest = nativePlanningDigest(nativeCanonicalJson(NativeJson(ranked.identities)));
+  const auto eight = detail::encodeNativeRequestEnvelopeForRuntime(model, input, contract,
+    "/request/ranked", 1, 10000, std::nullopt, providers, ranked, mesh,
+    requesterName, "INLINE", {});
+  BOOST_REQUIRE(eight.discoveryPayload);
+  const std::string packed(eight.discoveryPayload->begin(), eight.discoveryPayload->end());
+  BOOST_REQUIRE_LE(packed.size(), ndn_service_framework::RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE);
+  const auto expanded = parseNativeRequestOffer(packed);
+  BOOST_REQUIRE(expanded);
+  const auto original = NativeJson::parse(eight.wire);
+  BOOST_REQUIRE_EQUAL(expanded->at("schema_version"), 3U);
+  BOOST_CHECK(!expanded->contains("input_payload_b64"));
+  BOOST_CHECK(expanded->at("candidate_artifacts") == NativeJson(ranked.identities));
+  BOOST_CHECK_EQUAL(expanded->at("goodput_edges").size(), 12U);
+  for (const auto* key : {"candidate_artifact_set_digest", "candidate_providers", "rtt_pairs",
+                          "goodput_edges", "probe_scope_digest"})
+    BOOST_CHECK(expanded->at(key) == original.at(key));
+  BOOST_CHECK(expanded->at("request_contract_digest") ==
+              nativePlanningDigest(eight.wire.data(), eight.wire.size()));
+  const auto padding = ndn_service_framework::RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE -
+                       packed.size();
+  const auto boundary = [&](std::size_t extra) {
+    return detail::encodeNativeRequestEnvelopeForRuntime(model, input, contract,
+      "/request/ranked" + std::string(padding + extra, 'x'), 1, 10000, std::nullopt,
+      providers, ranked, mesh, requesterName, "INLINE", {});
+  };
+  const auto exact = boundary(0);
+  BOOST_REQUIRE(exact.discoveryPayload);
+  BOOST_CHECK_EQUAL(exact.discoveryPayload->size(), 4096U);
+  BOOST_CHECK_EQUAL(exact.candidateArtifacts.size(), 8U);
+  const auto over = boundary(1);
+  BOOST_CHECK(over.candidateArtifacts.empty());
+  BOOST_CHECK(over.allowedGoodputEdges.empty());
+  BOOST_CHECK(over.allowedRttPairs.empty());
+  BOOST_CHECK_EQUAL(NativeJson::parse(over.wire).at("task").at("placement_profile"),
+                    "DI_PLACEMENT_V3");
+  auto forged = NativeJson::parse(packed);
+  std::swap(forged["candidate_artifacts"][0], forged["candidate_artifacts"][1]);
+  BOOST_CHECK_THROW(parseNativeRequestOffer(nativeCanonicalJson(forged)), std::invalid_argument);
+  forged = NativeJson::parse(packed);
+  forged["candidate_artifacts"][0][4] = 9U;
+  BOOST_CHECK_THROW(parseNativeRequestOffer(nativeCanonicalJson(forged)), std::invalid_argument);
+  forged["candidate_artifacts"][0].erase(0);
+  BOOST_CHECK_THROW(parseNativeRequestOffer(nativeCanonicalJson(forged)), std::invalid_argument);
+
   auto largeInventory = inventory;
   for (unsigned rank = 1; rank <= 12; ++rank) {
     auto identity = inventory.identities.front();

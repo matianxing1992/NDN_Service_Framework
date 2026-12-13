@@ -1981,6 +1981,30 @@ canonicalOnnxFetchersFor(ndn_service_framework::ServiceProvider::CollaborationCo
 
 } // namespace
 
+NativeRequestControl
+makeNativeAssemblyControl(ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
+                          const NativeSelectionProjectionV3& projection)
+{
+  using namespace std::chrono;
+  NativeRequestControl control;
+  control.requestId = projection.requestId;
+  control.attempt = projection.attempt;
+  const auto now = steady_clock::now();
+  const auto wall = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+  const auto start = static_cast<std::uint64_t>(std::max<std::int64_t>(0, wall));
+  const auto remaining = projection.deadlineMs > start ? projection.deadlineMs - start : 0;
+  control.deadline = ctx.assignment().workDeadline;
+  if (now < control.deadline &&
+      remaining <= static_cast<std::uint64_t>(duration_cast<milliseconds>(
+        control.deadline - now).count()))
+    control.deadline = now + milliseconds(remaining);
+  // Non-publishing stages also lose work authority on authenticated cancellation.
+  control.cancelled = [&ctx] {
+    return !ctx.hasCurrentWorkAuthority() || (ctx.isStreamed() && ctx.streamCancelled());
+  };
+  return control;
+}
+
 std::optional<NativeModelRunnerSpec>
 tryLoadNativeCanonicalOnnxRoleFromCache(
   ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
@@ -3137,6 +3161,11 @@ prepareNativeCanonicalOnnxRole(
       rootPayload.reset();
     }
     validateCanonicalRootHeader(root, projection, cacheCompatibilityMode && !filesystemMaterials);
+    if (filesystemMaterials && projection.generationContract.enabled &&
+        root.get<std::string>("metadata.tokenizerDigest", "") !=
+          projection.generationContract.tokenizerDigest) {
+      throw std::runtime_error("DI_FILESYSTEM_TOKENIZER_MISMATCH");
+    }
     const auto rootProfile = root.get<std::string>("artifactProfileDigest", "");
     const auto metadata = root.get_child_optional("metadata");
     const auto sourceName = metadata

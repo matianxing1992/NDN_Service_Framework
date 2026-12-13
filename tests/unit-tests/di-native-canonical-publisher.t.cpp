@@ -1568,8 +1568,13 @@ BOOST_AUTO_TEST_CASE(FilesystemMaterialCacheUsesCheckedExternalRanges)
   input.model.canonicalGraphDigest = identity.graphDigest;
   input.model.canonicalInitializerDigest = identity.initializerDigest;
   input.source->materialManifest = deriveNativeCanonicalMaterialManifest(*input.source, assemblyControl);
-  NativeFilesystemArtifactPublisher publisher(root, ndn::Name("/fixture/user"),
-                                               nativePlanningDigest("filesystem-namespace"));
+  const std::vector<std::uint8_t> tokenizer{1, 9, 8};
+  const auto tokenizerDigest = nativePlanningDigest(tokenizer.data(), tokenizer.size());
+  const auto ns = nativePlanningDigest("filesystem-namespace");
+  BOOST_CHECK_THROW(NativeFilesystemArtifactPublisher(root, ndn::Name("/fixture/user"), ns,
+                    nativePlanningDigest("wrong"), tokenizer), std::invalid_argument);
+  NativeFilesystemArtifactPublisher publisher(root, ndn::Name("/fixture/user"), ns,
+                                               tokenizerDigest, tokenizer);
   const auto publication = publisher.publish("default", "/fixture/service", input.model,
     *input.source, input.options, input.control);
   BOOST_CHECK(!publication.artifactPrefetchRequired);
@@ -1577,6 +1582,13 @@ BOOST_AUTO_TEST_CASE(FilesystemMaterialCacheUsesCheckedExternalRanges)
   BOOST_TEST_MESSAGE("Filesystem cache Name text: " + rootName.toUri());
   BOOST_CHECK(ndn::Name("/fixture/user").isPrefixOf(rootName));
   const auto prefix = rootName.getPrefix(-2);
+  const auto metadata = nativeParseJson(publication.canonicalManifestJson).at("metadata");
+  BOOST_CHECK_EQUAL(metadata.at("tokenizerDigest").get<std::string>(), tokenizerDigest);
+  const ndn::Name tokenizerName(metadata.at("tokenizerDataName").get<std::string>());
+  const auto cached = readNativeFilesystemArtifact(root, prefix, tokenizerName, tokenizer.size());
+  BOOST_REQUIRE(cached);
+  BOOST_CHECK_EQUAL_COLLECTIONS(cached->begin(), cached->end(), tokenizer.begin(), tokenizer.end());
+  BOOST_CHECK(!readNativeFilesystemArtifact(root, prefix, tokenizerName, tokenizer.size() - 1));
   const auto rootBytes = readNativeFilesystemArtifact(root, prefix, rootName, 4096);
   BOOST_REQUIRE(rootBytes);
   BOOST_CHECK_EQUAL(std::string(rootBytes->begin(), rootBytes->end()), publication.canonicalManifestJson);

@@ -25,6 +25,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-owner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/RuntimeTestAccess.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/private-buffer-wiper.hpp"
+#include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/wan-video-request.hpp"
 #include "ndn-service-framework/OperationRuntime.hpp"
@@ -818,6 +819,7 @@ struct CoreRuntimeOwner
   std::unique_ptr<ndn::KeyChain> keyChain;
   ndn::security::Certificate requesterEncryptionCertificate;
   ndn::security::Certificate requesterSigningCertificate;
+  std::unique_ptr<ndn_service_framework::CertificatePublisher> certificatePublisher;
   ndn::security::Certificate authorityCertificate;
   // The ServiceUser is the sole Core transport owner for Runtime-bound
   // requests. It is declared after Face so destruction releases callbacks
@@ -902,6 +904,12 @@ struct CoreRuntimeOwner
 
   void startIo(const std::shared_ptr<CoreRuntimeOwner>& self)
   {
+    // Peers validate the first SVS publication before admitting an offer. The
+    // signing certificate can differ from the NAC encryption certificate.
+    if (!certificatePublisher) {
+      certificatePublisher = std::make_unique<ndn_service_framework::CertificatePublisher>(
+        *face, *keyChain, requesterSigningCertificate.getName());
+    }
     ioWork = std::make_unique<boost::asio::io_context::work>(io);
     const std::weak_ptr<CoreRuntimeOwner> weakSelf = self;
     ioThread = std::thread([weakSelf] {
@@ -1056,6 +1064,7 @@ struct CoreRuntimeOwner
     // Release callbacks before Face and its IO context, then release the
     // signing keys that back the ServiceUser certificates.
     serviceUser.reset();
+    certificatePublisher.reset();
     face.reset();
     keyChain.reset();
     authorityPublicKey.reset();
@@ -1214,6 +1223,21 @@ NativeJson requestRuntimeConfiguration(const FrozenConfig& frozen,
     {"no_progress_ms", request.value("no_progress_ms", 5000)},
     {"max_segments", request.value("max_segments", 4096)},
   };
+  const auto mode = request.value("placement_score_mode", std::string{});
+  if (mode == "request-cost" || mode == "learned-cost" || mode == "linear-rank") {
+    const auto& file = request.at("placement_calibration");
+    const auto wire = readOperatorFile(file.at("path").get<std::string>(), 1024 * 1024);
+    if (file.size() != 2 || nativePlanningDigest(wire) != file.at("sha256") ||
+        !request.value("require_resource_evidence", false))
+      throw std::invalid_argument("placement calibration identity or admission policy invalid");
+    result["placement_calibration"] = nativeParseJson(wire);
+  }
+  if (request.contains("placement_advisor"))
+    result["placement_advisor"] = request.at("placement_advisor");
+  if (request.contains("probe_refresh"))
+    result["probe_refresh"] = request.at("probe_refresh");
+  if (request.contains("require_resource_evidence"))
+    result["require_resource_evidence"] = request.at("require_resource_evidence");
   if (request.value("options_transport", std::string("INLINE")) != "INLINE")
     result["options_transport"] = request.at("options_transport");
   if (request.contains("segment_manifest_dependency_id"))
@@ -1545,6 +1569,8 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
   const auto runtimeJson = requestRuntimeConfiguration(registration->second, *package);
   auto runtime = nativeRequestRuntimeFromJson(
     nativeCanonicalJson(runtimeJson), package->catalog, state->grants);
+  if (package->preparedPublication)
+    runtime.residencyManifestDigest = package->preparedPublication->manifestDigest;
   runtime.conflictAdmission = registration->second.conflictAdmission;
   runtime.chatCacheHints = registration->second.chatCacheHints;
   runtime.conversationOwner = state->conversations;
@@ -3340,10 +3366,35 @@ std::shared_ptr<Runtime> Runtime::open(RuntimeConfig config)
   state->placementRegistry = std::make_shared<NativePlacementStrategyRegistry>();
   state->placementRegistry->registerStrategy(
     "native-pre-split-first", std::make_shared<NativePreSplitFirstPlacement>());
+  const auto request = nativeParseJson(primary.canonicalJson).at("request");
+  const auto mode = request.value("placement_score_mode", std::string("preparation-and-network"));
+  const auto advisor = parsePlacementAdvisor(request.value("placement_advisor", "off"));
+  if (advisor != NativePlacementAdvisorMode::Off &&
+      (mode != "request-cost" || request.value("max_candidates", 0) < 2 ||
+       !request.value("independent_requests", false) ||
+       request.value("placement_strategy", "") != "native-observation-aware-v4"))
+    throw std::invalid_argument("incompatible placement advice request");
+  std::shared_ptr<const NativePlacementWeights> weights;
+  if (mode == "learned-cost" || mode == "linear-rank") {
+    const auto start = std::chrono::steady_clock::now();
+    const auto& file = request.at("placement_weights");
+    if (file.size() != 3 || !file.at("shadow").is_boolean() ||
+        !request.value("require_resource_evidence", false) ||
+        request.value("placement_strategy", "") != "native-observation-aware-v4")
+      throw std::invalid_argument("invalid placement model configuration");
+    weights = std::make_shared<const NativePlacementWeights>(NativePlacementWeights::parse(
+      readOperatorFile(file.at("path").get<std::string>(), 65536), file.at("sha256"), mode,
+      request.at("placement_calibration").at("sha256"), file.at("shadow").get<bool>()));
+    logRuntimeEvidence("NDNSF_DI_PLACEMENT_WEIGHTS mode=" + mode + " digest=" + weights->digest +
+      " loadUs=" + std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count()));
+  }
+  else if (request.contains("placement_weights")) {
+    throw std::invalid_argument("unused placement weights");
+  }
   state->placementRegistry->registerStrategy(
     "native-observation-aware-v4", std::make_shared<NativeObservationAwarePlacementV4>(
-      32, 4096, nativeParseJson(primary.canonicalJson).at("request").value(
-        "placement_score_mode", std::string("preparation-and-network"))));
+      32, 4096, mode, std::move(weights), advisor));
   if (config.fixedPlacementStrategy) {
     const auto strategyIdentity = config.fixedPlacementStrategy->identity();
     strategyIdentity.validate();

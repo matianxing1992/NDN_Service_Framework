@@ -1,6 +1,7 @@
 #include "native-filesystem-artifacts.hpp"
 
 #include "native-material-fragment-cache.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-owned-initializer-file.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
 
@@ -93,8 +94,11 @@ NativeFilesystemSourceProvider::load(const RepositorySourceRequest& request, con
 }
 
 NativeFilesystemArtifactPublisher::NativeFilesystemArtifactPublisher(
-  std::filesystem::path root, ndn::Name producer, std::string sourceNamespace)
+  std::filesystem::path root, ndn::Name producer, std::string sourceNamespace,
+  std::string tokenizerDigest, const std::vector<std::uint8_t>& tokenizer)
   : m_root(std::move(root))
+  , m_tokenizerDigest(std::move(tokenizerDigest))
+  , m_tokenizerBytes(tokenizer.size())
 {
   if (!m_root.is_absolute() || std::filesystem::canonical(m_root) != m_root ||
       producer.empty() || sourceNamespace.size() != 71 ||
@@ -102,6 +106,12 @@ NativeFilesystemArtifactPublisher::NativeFilesystemArtifactPublisher(
     throw std::invalid_argument("DI_FILESYSTEM_CACHE_CONFIGURATION_INVALID");
   m_prefix = ndn_service_framework::makeProducerDataPrefix(producer, "MODEL-CACHE")
     .append(sourceNamespace.substr(7));
+  if (m_tokenizerDigest.empty() != tokenizer.empty() ||
+      m_tokenizerBytes > NATIVE_TOKENIZER_MAX_BYTES ||
+      (!tokenizer.empty() && !NativeMaterialFragmentCache(m_root / "objects")
+                                .write(m_tokenizerDigest, tokenizer))) {
+    throw std::invalid_argument("DI_FILESYSTEM_TOKENIZER_MISMATCH");
+  }
 }
 
 NativePreparedCanonicalPublication
@@ -243,6 +253,12 @@ NativeFilesystemArtifactPublisher::publish(
   if (model.canonicalInitializerBytes != 0) {
     metadata["canonicalInitializerBytes"] = model.canonicalInitializerBytes;
     metadata["canonicalInitializerObjectDigest"] = model.canonicalInitializerObjectDigest;
+  }
+  if (!m_tokenizerDigest.empty()) {
+    metadata["tokenizerDigest"] = m_tokenizerDigest;
+    metadata["tokenizerBytes"] = m_tokenizerBytes;
+    metadata["tokenizerDataName"] = ndn::Name(m_prefix).append("OBJECT")
+      .append(m_tokenizerDigest.substr(7)).toUri(ndn::name::UriFormat::CANONICAL);
   }
   if (!options.packageManifestDigest.empty())
     metadata["packageManifestDigest"] = options.packageManifestDigest;

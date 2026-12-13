@@ -561,6 +561,68 @@ BOOST_AUTO_TEST_CASE(QwenLayerSplitProducesCanonicalRankOneCandidate)
                     splitter.enumerate(modelDescriptor, graphSnapshot, {}).front().candidateDigest);
 }
 
+BOOST_AUTO_TEST_CASE(QwenLayoutGenerationUsesSourceCoverAndPreservesState)
+{
+  for (unsigned layers : {6U, 9U}) {
+    const std::string role = "/stage/0";
+    NativeJson nodes = {"embedding"};
+    NativeJson edges = {"hidden-embedding-to-layer-00"};
+    auto descriptor = model("qwen", "QwenVariableDepth", digest("pending"));
+    descriptor.sourceRevision = "fixture";
+    NativeJson source;
+    for (unsigned i = 0; i < layers; ++i) {
+      nodes.push_back("layer-0" + std::to_string(i));
+      if (i > 0)
+        edges.push_back("hidden-layer-" + std::to_string(i - 1) + "-to-" + std::to_string(i));
+      for (const auto* type : {"key.", "value."}) {
+        const auto key = type + std::to_string(i);
+        source["state_inputs"][role]["past_" + key] = {"in-" + key};
+        source["state_outputs"][role]["present_" + key] = {"out-" + key};
+      }
+    }
+    nodes.push_back("final-norm-head");
+    edges.push_back("hidden-layer-" + std::to_string(layers - 1) + "-to-final");
+    const NativeJson ranges = {{0U, layers}};
+    descriptor.graphDigest = digest(nativeCanonicalJson(NativeJson{
+      {"model", descriptor.modelName}, {"revision", "fixture"}, {"precision", descriptor.precision},
+      {"decode_mode", "single-token-autoregressive"}, {"modality", "text-only"},
+      {"mtp_enabled", false}, {"thinking_mode", "disabled"}, {"nodes", nodes}, {"edges", edges},
+      {"legal_cuts", edges}, {"layer_ranges", ranges}}));
+    source["model"] = nativeParseJson(descriptor.canonicalJson());
+    source["recipe"] = {{"max_nodes", 100U}, {"artifact_profile_digest", digest("profile")}};
+    source["splitter"] = {{"kind", "QWEN"}, {"layer_ranges", ranges},
+      {"roles", {role}}, {"tensor_degrees", {1U}},
+      {"artifact_digests_by_role", {{role, digest("whole")}}},
+      {"weight_bytes_by_role", {{role, 4096U}}}, {"resources_by_role", {{role, "fixture"}}}};
+    auto request = NativeJson::array({NativeJson{{"tensor_degrees", {1U, 1U}}}});
+    const auto generated = qwen::deriveQwenLayoutCatalog(source, request, 16);
+    const auto& layouts = generated.at("splitter").at("layouts");
+    BOOST_REQUIRE_EQUAL(layouts.size(), layers - 1);
+    std::set<unsigned> cuts;
+    for (const auto& layout : layouts) {
+      const auto cut = layout.at("layer_ranges")[0][1].get<unsigned>();
+      BOOST_CHECK(cuts.insert(cut).second);
+      BOOST_CHECK_EQUAL(layout.at("layer_ranges")[1][0], cut);
+      BOOST_CHECK_EQUAL(layout.at("layer_ranges")[1][1], layers);
+      BOOST_CHECK_EQUAL(layout.at("state_inputs").at(role).size(), 2U * cut);
+      BOOST_CHECK_EQUAL(layout.at("state_outputs").at("/stage/1").size(), 2U * (layers - cut));
+    }
+    const auto single = qwen::deriveQwenLayoutCatalog(source, request, 1);
+    BOOST_CHECK(!single.at("splitter").contains("layouts"));
+    BOOST_CHECK_EQUAL(single.at("splitter").at("layer_ranges")[0][1], layers / 2);
+    request[0]["tensor_degrees"] = {2U, 1U};
+    const auto ranked = qwen::deriveQwenLayoutCatalog(source, request, 2);
+    BOOST_CHECK_EQUAL(ranked.at("model").at("graph_digest"), generated.at("model").at("graph_digest"));
+    const auto& ranks = ranked.at("splitter").at("layouts")[0].at("rank_artifact_digests_by_role");
+    BOOST_CHECK_NE(ranks.at(role)[0], ranks.at(role)[1]);
+    request[0]["layer_counts"] = {1U, layers};
+    BOOST_CHECK_THROW(qwen::deriveQwenLayoutCatalog(source, request, 2), std::invalid_argument);
+    request[0].erase("layer_counts");
+    source["model"]["graph_digest"] = digest("wrong");
+    BOOST_CHECK_THROW(qwen::deriveQwenLayoutCatalog(source, request, 2), std::invalid_argument);
+  }
+}
+
 BOOST_AUTO_TEST_CASE(QwenLayoutsShareTheSourceGraphAndKeepTheirOwnDecoderState)
 {
   const std::vector<std::string> nodes{"embedding", "layer-00", "layer-01", "layer-02",

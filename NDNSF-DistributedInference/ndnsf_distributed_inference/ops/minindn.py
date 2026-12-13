@@ -52,6 +52,8 @@ class MiniNdnFacility:
         self.config, self.root, self.state, self.deadline = config, root, state, deadline
         self.network = None
         self.hosts = {}
+        self.egress = []
+        self.switched = False
         self.children = []
         self.record = {'schema': 'ndnsf-di-minindn-facility-v1', 'status': 'STARTING',
                        'nodes': {}, 'launches': [], 'cleanup': [],
@@ -225,6 +227,15 @@ class MiniNdnFacility:
                 # link-state helper. All commands use the destination's link IP.
                 delay = float(str(interface.params.get('delay', '1ms')).replace('ms', ''))
                 graph[node_id][ids[other.node.name]] = (delay, other.IP())
+        for row in self.config['platform'].get('egress', []):
+            host = self.hosts[row['from']]
+            connections = host.connectionsTo(self.hosts[row['to']])
+            if len(connections) != 1:
+                raise cluster.ClusterError('MININDN_LINK_NOT_DIRECT')
+            interface, peer = connections[0]
+            if not peer.IP() or interface.node is not host:
+                raise cluster.ClusterError('MININDN_LINK_INTERFACE_MISSING')
+            self.egress.append((ids[host.name], interface.name, peer.IP(), row))
         origins = []
         for actor in self.config['actors']:
             if not actor['external']:
@@ -275,6 +286,9 @@ class MiniNdnFacility:
                     cost, address = distances[destination]
                     hop_node = next(neighbor for neighbor, (_, ip) in graph[source].items()
                                     if ip == address)
+                    if any(source == owner and destination == ids[row['to']] and
+                           hop_node != destination for owner, _, _, row in self.egress):
+                        raise cluster.ClusterError('MININDN_SHAPED_ROUTE_NOT_DIRECT')
                     if hop_node not in faces:
                         uri = 'udp://' + address + ':' + str(nodes[hop_node]['nfd']['port'])
                         text = apply(source, ['nfdc', 'face', 'create', uri, 'persistency', 'permanent'])
@@ -285,6 +299,54 @@ class MiniNdnFacility:
                     apply(source, ['nfdc', 'route', 'add', prefix, faces[hop_node],
                                    'cost', str(max(1, int(cost)))])
         guard()
+
+    def shape(self, directory, guard, phase):
+        """Only touch interfaces of this deployment's verified network namespaces."""
+        records = []
+        for source, dev, remote, row in self.egress:
+            def run(*argv):
+                guard()
+                child = self.launcher(source)(
+                    list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
+                                                 'LC_ALL': 'C'})
+                try:
+                    out, err = child.communicate(timeout=min(
+                        3, max(0.01, self.deadline - time.monotonic())))
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait()
+                if child.returncode:
+                    raise cluster.ClusterError('MININDN_SHAPING_FAILED:' + source + ':' +
+                                               err.decode(errors='replace')[:200])
+                return out
+
+            route, = json.loads(run('ip', '-j', 'route', 'get', remote))
+            if route['dev'] != dev:
+                raise cluster.ClusterError('MININDN_EGRESS_ROUTE_MISMATCH:' + source)
+            rate = row['next_mbps'] if phase == 'switch' and 'next_mbps' in row else row['mbps']
+            if phase == 'initial' or (phase == 'switch' and 'next_mbps' in row):
+                run('tc', 'qdisc', 'replace', 'dev', dev, 'root', 'handle', '7:', 'netem',
+                    'limit', str(row['queue_packets']), 'delay', str(row['delay_us']) + 'us',
+                    'rate', str(rate) + 'mbit')
+            qdiscs = json.loads(run('tc', '-j', '-s', 'qdisc', 'show', 'dev', dev))
+            if not any(q.get('kind') == 'netem' and q.get('handle') == '7:' and
+                       q.get('root') is True for q in qdiscs):
+                raise cluster.ClusterError('MININDN_EGRESS_QDISC_MISMATCH:' + source)
+            records.append(dict(source=source, dev=dev, peer=remote, route=route,
+                                target=row, qdiscs=qdiscs, observed_ns=time.monotonic_ns()))
+        if records:
+            write_json(directory / ('egress-' + phase + '.json'), {'interfaces': records})
+
+    def switch_if_ready(self, directory, guard, barrier):
+        if self.switched or not Path(barrier['ready_file']).is_file():
+            return
+        self.shape(directory, guard, 'before-switch')
+        self.shape(directory, guard, 'switch')
+        with Path(barrier['release_file']).open('x') as output:
+            output.write('continue\n')
+        self.switched = True
 
     def close(self):
         return close_facility(self.state, self.root, self.network, self.children)

@@ -2689,6 +2689,21 @@ buildDeepSeekIntegerHostReceipt(
 }
 
 NativeJson
+projectedRequester(const NativeJson& config)
+{
+  auto expectedRequester = config.at("requester");
+  if (expectedRequester.contains("model_input") &&
+      expectedRequester.at("model_input").value("mode", "") == "source-cache") {
+    const auto& input = expectedRequester.at("model_input");
+    expectedRequester["cache_compatibility"] = NativeJson{
+      {"enabled", true}, {"source_directory", input.at("source_directory")},
+      {"source_namespace", input.at("source_namespace")}};
+    expectedRequester.erase("model_input");
+  }
+  return expectedRequester;
+}
+
+NativeJson
 validateIndependentDeepSeekDeployment(
   const std::filesystem::path& root, const NativeJson& config, const NativeJson& state,
   const std::string& boot, const std::string& digest, const std::string& requesterId,
@@ -2801,15 +2816,7 @@ validateIndependentDeepSeekDeployment(
   // The requester configuration written to evidence must be the frozen
   // deployment configuration with only its derived runtime paths removed.
   auto boundRequester = requesterConfig;
-  auto expectedRequester = config.at("requester");
-  if (expectedRequester.contains("model_input") &&
-      expectedRequester.at("model_input").value("mode", "") == "source-cache") {
-    const auto& input = expectedRequester.at("model_input");
-    expectedRequester["cache_compatibility"] = NativeJson{
-      {"enabled", true}, {"source_directory", input.at("source_directory")},
-      {"source_namespace", input.at("source_namespace")}};
-    expectedRequester.erase("model_input");
-  }
+  auto expectedRequester = projectedRequester(config);
   const auto requesterStatisticsPath =
     requesterConfig.at("statistics_file").get<std::string>();
   if (!config.at("requester").contains("statistics_file")) {
@@ -3975,6 +3982,40 @@ bindReferenceSource(const NativeJson& requesterConfig,
   return referenceRequester;
 }
 
+// Match a single declared layout. Projected rank roles are separate units,
+// so the physical rank is encoded in the role name even for a one-rank stage.
+bool
+matchesQwenLayout(const NativeJson& layout, const NativeJson& selection)
+{
+  const auto& degrees = layout.at("tensor_degrees");
+  const auto& roles = layout.at("roles");
+  const auto& ranges = layout.at("layer_ranges");
+  const bool ranked = std::any_of(degrees.begin(), degrees.end(),
+    [](const auto& value) { return nonnegativeInteger(value) > 1; });
+  if (degrees.size() != roles.size() || ranges.size() != roles.size()) return false;
+  std::size_t count = 0;
+  for (std::size_t i = 0; i < roles.size(); ++i) {
+    const auto stage = roles.at(i).get<std::string>();
+    const auto degree = nonnegativeInteger(degrees.at(i));
+    if (!degree || degree > selection.size()) return false;
+    for (std::size_t rank = 0; rank < degree; ++rank) {
+      const auto name = ranked ? stage + "/Tensor/Rank/" + std::to_string(rank) : stage;
+      if (!selection.contains(name)) return false;
+      const auto& role = selection.at(name);
+      const auto& artifact = degree == 1 ? layout.at("artifact_digests_by_role").at(stage)
+        : layout.at("rank_artifact_digests_by_role").at(stage).at(rank);
+      // Expanded units have local rank zero. The shard identity is separate.
+      if (role.at("rank") != 0 || role.at("tensorRank") != rank ||
+          role.at("tensorDegree") != (degree > 1 ? degree : 0) ||
+          role.at("artifact") != artifact || role.at("begin") != ranges.at(i).at(0) ||
+          role.at("end") != ranges.at(i).at(1) || role.at("begin") >= role.at("end"))
+        return false;
+      ++count;
+    }
+  }
+  return count == selection.size();
+}
+
 NativeJson
 validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& requester,
                                   const std::filesystem::path& root,
@@ -3993,7 +4034,7 @@ validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& re
     chainFailure("independent-onnx-turn-count");
   const auto rounds = static_cast<unsigned>(turns.size());
   const auto statsPath = requester.at("statistics_file").get<std::string>();
-  auto expected = config.at("requester");
+  auto expected = projectedRequester(config);
   if (!expected.contains("statistics_file")) {
     const auto defaultPath = root / (requesterId + "-statistics.jsonl");
     if (std::filesystem::path(statsPath) != defaultPath)
@@ -4018,6 +4059,39 @@ validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& re
       chainFailure("independent-onnx-terminal-or-output");
   }
 
+  const auto& split = requester.at("catalog").at("splitter");
+  const bool qwen = split.at("kind") == "QWEN";
+  std::vector<NativeJson> selected(rounds, NativeJson::object());
+  std::vector<std::string> attempts(rounds);
+  if (qwen) {
+    const auto log = readFile(root / (requesterId + ".log"));
+    for (const auto& line : recordsContaining(log, "NDNSF_DI_NATIVE_SELECTION_COMMITTED ")) {
+      const auto fields = markerFields(line.substr(0, line.find(" manifestJson=")),
+                                       "NDNSF_DI_NATIVE_SELECTION_COMMITTED");
+      const auto request = requestTurns.find(fields.at("requestId"));
+      if (request == requestTurns.end()) chainFailure("independent-onnx-foreign-commit");
+      const auto turn = request->second;
+      if (requesterRows.requests.at(turn).at("planDigest") != fields.at("planDigest"))
+        continue; // An earlier cancelled attempt cannot qualify a terminal request.
+      if (!attempts[turn].empty()) chainFailure("independent-onnx-duplicate-commit");
+      attempts[turn] = fields.at("attemptEpoch");
+      const auto rows = ndnsf::di::nativeParseJson(fields.at("selectedRolesJson"));
+      if (!rows.is_array() || rows.empty()) chainFailure("independent-onnx-empty-selection");
+      for (const auto& item : rows) {
+        const auto key = item.at("role").get<std::string>();
+        if (key.empty() || selected[turn].contains(key))
+          chainFailure("independent-onnx-duplicate-role");
+        selected[turn][key] = item;
+      }
+      const auto matches = [&](const auto& layout) {
+        return matchesQwenLayout(layout, selected[turn]);
+      };
+      if (split.contains("layouts") ?
+          std::none_of(split.at("layouts").begin(), split.at("layouts").end(), matches) :
+          !matches(split))
+        chainFailure("independent-onnx-layout-mismatch");
+    }
+  }
   std::vector<std::set<std::string>> executedRoles(rounds);
   std::set<std::string> runtimeVersions;
   for (const auto& actor : config.at("actors")) {
@@ -4030,6 +4104,20 @@ validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& re
                                      rounds, true, true);
     if (rows.provider != actor.at("identity"))
       chainFailure("independent-onnx-provider-identity");
+    std::map<std::pair<std::string, std::string>, std::map<std::string, std::string>> accepted;
+    if (qwen) {
+      const auto log = readFile(root / (id + ".log"));
+      for (const auto& line : recordsContaining(log, "NDNSF_DI_NATIVE_SELECTION_ACCEPTED ")) {
+        const auto fields = markerFields(line, "NDNSF_DI_NATIVE_SELECTION_ACCEPTED");
+        const auto request = requestTurns.find(fields.at("requestId"));
+        if (request == requestTurns.end()) chainFailure("independent-onnx-foreign-selection");
+        const auto turn = request->second;
+        if (fields.at("attemptEpoch") != attempts[turn]) continue;
+        const auto key = std::make_pair(request->first, fields.at("role"));
+        if (!accepted.emplace(key, fields).second)
+          chainFailure("independent-onnx-duplicate-selection");
+      }
+    }
     for (const auto& row : rows.requests) {
       const auto request = requestTurns.find(row.at("requestId").get<std::string>());
       if (request == requestTurns.end())
@@ -4045,8 +4133,37 @@ validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& re
           evidence.at("executionCompleted") != "true" || evidence.at("realCompute") != "true" ||
           evidence.at("device").at("kind") != "cpu")
         chainFailure("independent-onnx-provider-execution");
+      if (qwen) {
+        const auto acceptedRole = accepted.find({request->first, role});
+        if (acceptedRole == accepted.end() || !selected[turn].contains(role))
+          chainFailure("independent-onnx-unselected-role");
+        const auto& binding = acceptedRole->second;
+        const auto& choice = selected[turn].at(role);
+        if (choice.at("provider") != rows.provider || binding.at("provider") != rows.provider ||
+            choice.at("boot") != rows.boot || binding.at("providerBootId") != rows.boot ||
+            binding.at("planDigest") != row.at("planDigest") ||
+            std::to_string(nonnegativeInteger(row.at("attemptEpoch"))) != attempts[turn] ||
+            binding.at("rank") != std::to_string(nonnegativeInteger(choice.at("rank"))) ||
+            binding.at("tensorRank") != std::to_string(nonnegativeInteger(choice.at("tensorRank"))) ||
+            binding.at("tensorDegree") !=
+              std::to_string(nonnegativeInteger(choice.at("tensorDegree"))) ||
+            binding.at("layerBegin") != std::to_string(nonnegativeInteger(choice.at("begin"))) ||
+            binding.at("layerEnd") != std::to_string(nonnegativeInteger(choice.at("end"))) ||
+            binding.at("artifactDigest") != choice.at("artifact") ||
+            binding.at("manifestDigest") != choice.at("manifest") ||
+            binding.at("graphDigest") != choice.at("graph") ||
+            row.at("admittedModelDigest") != choice.at("manifest") ||
+            row.at("admittedArtifactDigest") != choice.at("artifact"))
+          chainFailure("independent-onnx-role-binding");
+        accepted.erase(acceptedRole);
+      }
       runtimeVersions.insert(evidence.at("runtimeVersion").get<std::string>());
     }
+    if (!accepted.empty()) chainFailure("independent-onnx-missing-execution");
+  }
+  for (unsigned i = 0; qwen && i < rounds; ++i) {
+    if (attempts[i].empty() || selected[i].size() != executedRoles[i].size())
+      chainFailure("independent-onnx-incomplete-selection");
   }
   if (runtimeVersions.size() != 1 ||
       std::any_of(executedRoles.begin(), executedRoles.end(),
@@ -4064,6 +4181,11 @@ validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& re
       chainFailure("independent-onnx-stream-count");
     round["requestId"] = row.at("requestId");
     round["executedRoles"] = executedRoles.at(i);
+    if (qwen) {
+      round["selectedRoles"] = selected.at(i);
+      round["attemptEpoch"] = attempts.at(i);
+      round["planDigest"] = row.at("planDigest");
+    }
   }
   receipt["modelReference"] = std::move(reference);
   return receipt;
@@ -4215,15 +4337,7 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
       nonnegativeInteger(requesterConfig.at("kv_handoff").at("after_turn")) >= turns.size() - 1))
     chainFailure("deployment-handoff-configuration");
   auto boundRequester = requesterConfig;
-  auto expectedRequester = config.at("requester");
-  if (expectedRequester.contains("model_input") &&
-      expectedRequester.at("model_input").value("mode", "") == "source-cache") {
-    const auto& input = expectedRequester.at("model_input");
-    expectedRequester["cache_compatibility"] = NativeJson{
-      {"enabled", true}, {"source_directory", input.at("source_directory")},
-      {"source_namespace", input.at("source_namespace")}};
-    expectedRequester.erase("model_input");
-  }
+  auto expectedRequester = projectedRequester(config);
   const auto requesterStatisticsPath = requesterConfig.at("statistics_file").get<std::string>();
   if (!config.at("requester").contains("statistics_file")) {
     if (std::filesystem::path(requesterStatisticsPath) !=

@@ -1559,6 +1559,56 @@ parseProviderDiskMedia(const std::string& value)
     "--disk-media must be ssd, nvme, hdd, network or memory");
 }
 
+/**
+ * Times each role's runner creation and records it against the artifact's
+ * placement identity.
+ *
+ * An assembled artifact's residency row can only price its next load from a
+ * real measurement; without one V4 keeps its documented fallback. This wrapper
+ * adds no decision: it observes the preparation that already happens and hands
+ * the duration to the artifact cache.
+ */
+class LoadObservingRunnerFactory final : public NativeModelRunnerFactory
+{
+public:
+  LoadObservingRunnerFactory(std::shared_ptr<NativeModelRunnerFactory> inner,
+                             std::shared_ptr<ProviderArtifactCache> artifactCache,
+                             std::shared_ptr<OnnxRuntimeSessionCache> sessionCache)
+    : m_inner(std::move(inner))
+    , m_artifactCache(std::move(artifactCache))
+    , m_sessionCache(std::move(sessionCache))
+  {
+  }
+
+  std::shared_ptr<NativeModelRunner>
+  create(const NativeModelRunnerSpec& spec) const override
+  {
+    const auto loadsBefore = m_sessionCache ? m_sessionCache->counters().loads : 0;
+    const auto started = std::chrono::steady_clock::now();
+    auto runner = m_inner->create(spec);
+    const auto elapsedMs = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - started).count();
+    // Only a creation that actually loaded a session may price the next load:
+    // a resident hit is not a load, and repricing from it would understate the
+    // preparation an assembled artifact still owes.
+    const bool coldLoad = !m_sessionCache ||
+      m_sessionCache->counters().loads > loadsBefore;
+    if (coldLoad && spec.residencyIdentity && spec.residencyIdentity->isValid()) {
+      const auto observedAtMs = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count());
+      m_artifactCache->recordLoadObservation(*spec.residencyIdentity, elapsedMs,
+                                             observedAtMs, true);
+    }
+    return runner;
+  }
+
+private:
+  std::shared_ptr<NativeModelRunnerFactory> m_inner;
+  std::shared_ptr<ProviderArtifactCache> m_artifactCache;
+  std::shared_ptr<OnnxRuntimeSessionCache> m_sessionCache;
+};
+
 } // namespace
 
 int
@@ -2014,6 +2064,22 @@ main(int argc, char** argv)
         std::function<void(std::chrono::milliseconds)>>();
       auto executionEvidenceObserver = std::make_shared<
         std::function<void(const ExecutionEvidence&)>>();
+      // spec182 CD-014: the shared NativeInferenceProvider host owns the
+      // single fixed execution-lease entry, the host-wide shared lease
+      // table, and one routed ExecutionLeaseService per served target.  The
+      // collaboration registration below is installed by host->serve inside
+      // the installTask; the main thread waits for that registration before
+      // starting the event loop, so serve always lands on the Face event
+      // thread or before the event loop starts (the Core scoped-registration
+      // constraint), and the executable keeps exactly one registration path.
+      auto providerHost = std::make_shared<ndnsf::di::NativeInferenceProvider>(
+        provider, std::make_shared<ndnsf::di::NativeAdapterRegistry>());
+      const auto leaseCharges = [weakHost = std::weak_ptr<NativeInferenceProvider>(providerHost)] {
+        const auto host = weakHost.lock();
+        if (!host)
+          throw std::runtime_error("execution lease owner is closed");
+        return host->activeLeaseCharges();
+      };
       std::shared_ptr<const NativeLeaseDeviceSampler> executionDeviceSampler;
       if (nativeOfferConfig) {
         if (ackStatisticsOutput) {
@@ -2070,9 +2136,15 @@ main(int argc, char** argv)
             }
             return resources;
           };
-        nativeOfferConfig->observeResources = [observeDevices] (
+        nativeOfferConfig->observeResources = [observeDevices, leaseCharges] (
             std::uint64_t now, const std::shared_ptr<NativeWorkStatistics>& work) {
-          return observeDevices(now, work, true);
+          auto devices = observeDevices(now, work, true);
+          if (!devices.empty()) {
+            for (const auto& charge : leaseCharges())
+              for (auto& device : devices)
+                charge.deductFrom(device);
+          }
+          return devices;
         };
         if (needsGpuResources) {
           executionDeviceSampler = std::make_shared<const NativeLeaseDeviceSampler>(
@@ -2082,16 +2154,6 @@ main(int argc, char** argv)
       provisioningState->setTelemetrySnapshotProvider(
         [telemetryCollector] { return telemetryCollector->snapshot(); });
 
-      // spec182 CD-014: the shared NativeInferenceProvider host owns the
-      // single fixed execution-lease entry, the host-wide shared lease
-      // table, and one routed ExecutionLeaseService per served target.  The
-      // collaboration registration below is installed by host->serve inside
-      // the installTask; the main thread waits for that registration before
-      // starting the event loop, so serve always lands on the Face event
-      // thread or before the event loop starts (the Core scoped-registration
-      // constraint), and the executable keeps exactly one registration path.
-      auto providerHost = std::make_shared<ndnsf::di::NativeInferenceProvider>(
-        provider, std::make_shared<ndnsf::di::NativeAdapterRegistry>());
       ndnsf::di::NativeServiceRegistration nativeRegistration;
       ndnsf::di::NativeServiceDefinition nativeService;
       nativeService.serviceName = options.serviceName;
@@ -2393,7 +2455,12 @@ main(int argc, char** argv)
         v4Config.signDigest = nativeOfferConfig->signDigest;
         nativeService.asyncAckHandler = makeNativeProviderObservationAckHandlerV4(
           makeBaseAckDecision, std::move(v4Config),
-          [telemetryCollector] { return telemetryCollector->snapshot(); },
+          [telemetryCollector, leaseCharges] {
+            auto sample = telemetryCollector->snapshot();
+            for (const auto& charge : leaseCharges())
+              charge.deductFrom(sample.resources);
+            return sample;
+          },
           [weakArtifactCache = std::weak_ptr<ProviderArtifactCache>(artifactCache),
            weakRunnerCache = std::weak_ptr<NativeProviderRunnerReuseCache>(runnerReuseCache),
            weakSessionCache = std::weak_ptr<OnnxRuntimeSessionCache>(sessionCache),
@@ -2656,6 +2723,7 @@ main(int argc, char** argv)
          factory,
          stateProbe,
          artifactCache,
+         sessionCache,
          protectedPlaintextCache,
          persistentRecipeResidencyIndex,
          runnerReuseCache,
@@ -2734,7 +2802,10 @@ main(int argc, char** argv)
             config.plan = plan;
             config.selectionProvisionedRoles = options.selectionProvisioned;
             config.assignment = defaultAssignment(plan, options.providerName, allowedRoles);
-            config.runnerFactory = factory;
+            // Preparation cost for an assembled artifact is only knowable from a
+            // measured load; this wrapper records it without changing any decision.
+            config.runnerFactory = std::make_shared<LoadObservingRunnerFactory>(
+              factory, artifactCache, sessionCache);
             config.localProviderName = options.providerName;
             config.providerBootId = providerBootId;
             config.protectedResidentAuthority = protectedResidentAuthority;
@@ -2789,18 +2860,19 @@ main(int argc, char** argv)
             // Model adapters supply a spec; observations are bound once below.
             config.allowPreassembledV3Compatibility = false;
             config.requireGenerationTextOutput = true;
-            if (!options.tokenizerJson.empty()) {
+            if (!options.tokenizerJson.empty() || !options.cacheCompatibilitySourceDir.empty()) {
               const auto tokenizerPath = options.tokenizerJson;
-              const auto tokenizerCache =
-                std::make_shared<NativeGenerationDecoderCache>();
-              const auto localTokenizerDigest = sha256File(tokenizerPath);
-              NativeStandaloneTokenizerOptions tokenizerOptions;
-              tokenizerOptions.tokenizerPath = tokenizerPath;
-              tokenizerCache->digest = localTokenizerDigest;
-              tokenizerCache->decoders = makeNativeStandaloneTokenizerDecoders(
-                std::move(tokenizerOptions), localTokenizerDigest);
+              const auto tokenizerCache = std::make_shared<NativeGenerationDecoderCache>();
+              if (!tokenizerPath.empty()) {
+                tokenizerCache->digest = sha256File(tokenizerPath);
+                NativeStandaloneTokenizerOptions tokenizerOptions;
+                tokenizerOptions.tokenizerPath = tokenizerPath;
+                tokenizerCache->decoders = makeNativeStandaloneTokenizerDecoders(
+                  std::move(tokenizerOptions), tokenizerCache->digest);
+              }
               config.generationDecodersFactory =
-                [tokenizerPath, tokenizerCache](const std::string& tokenizerDigest) {
+                [tokenizerPath, tokenizerCache, directory = options.cacheCompatibilitySourceDir]
+                (const std::string& tokenizerDigest) {
                   std::lock_guard<std::mutex> lock(tokenizerCache->mutex);
                   if (tokenizerCache->decoders &&
                       tokenizerCache->digest == tokenizerDigest) {
@@ -2808,8 +2880,10 @@ main(int argc, char** argv)
                   }
                   NativeStandaloneTokenizerOptions tokenizerOptions;
                   tokenizerOptions.tokenizerPath = tokenizerPath;
-                  auto decoders = makeNativeStandaloneTokenizerDecoders(
-                    std::move(tokenizerOptions), tokenizerDigest);
+                  auto decoders = tokenizerPath.empty()
+                    ? makeNativeCachedTokenizerDecoders(directory, tokenizerDigest)
+                    : makeNativeStandaloneTokenizerDecoders(std::move(tokenizerOptions),
+                                                            tokenizerDigest);
                   tokenizerCache->digest = tokenizerDigest;
                   tokenizerCache->decoders = std::move(decoders);
                   return *tokenizerCache->decoders;
@@ -2871,21 +2945,7 @@ main(int argc, char** argv)
                                                                 keyChain, providerCert);
                   logProviderPreparationProgress(projection, "CACHE_ACQUIRE_BEGIN",
                                                  "provider-artifact-cache");
-                  NativeRequestControl control;
-                  control.requestId = projection.requestId;
-                  control.attempt = projection.attempt;
-                  const auto nowWall = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count();
-                  const auto remaining = projection.deadlineMs > static_cast<std::uint64_t>(
-                      std::max<long long>(0, nowWall))
-                    ? projection.deadlineMs - static_cast<std::uint64_t>(
-                        std::max<long long>(0, nowWall))
-                    : 0;
-                  control.deadline = std::chrono::steady_clock::now() +
-                    std::chrono::milliseconds(remaining);
-                  control.cancelled = [&ctx] {
-                    return ctx.isStreamed() && ctx.streamCancelled();
-                  };
+                  const auto control = makeNativeAssemblyControl(ctx, projection);
                   const auto& role = projection.assemblyContract();
                   const auto key = nativeProviderArtifactKey(projection,
                     assemblyProviderIdentity, projection.canonicalArtifactName,

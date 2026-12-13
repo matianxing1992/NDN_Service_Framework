@@ -3,6 +3,8 @@
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-generation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
@@ -84,6 +86,7 @@ constexpr std::uint64_t MAX_NATIVE_INPUT_BYTES = 16 * 1024 * 1024;
 
 static_assert(std::atomic<std::sig_atomic_t>::is_always_lock_free);
 std::atomic<std::sig_atomic_t> interrupted{0};
+std::atomic<std::sig_atomic_t> cancelCurrent{0};
 
 std::string_view
 requestPhaseName(RequestPhase phase)
@@ -1428,6 +1431,16 @@ private:
 int
 run(int argc, char** argv, bool& drainFailed)
 {
+  if (argc == 3 && std::string_view(argv[1]) == "--derive-qwen-layouts") {
+    const auto bytes = readBytes(argv[2], 4 * 1024 * 1024);
+    auto input = nativeParseJson(std::string(bytes.begin(), bytes.end()));
+    if (input.size() != 3 || !input.at("max_candidates").is_number_unsigned())
+      throw std::invalid_argument("invalid Qwen layout request");
+    const auto catalog = qwen::deriveQwenLayoutCatalog(std::move(input.at("catalog")),
+      input.at("layouts"), input.at("max_candidates").get<std::size_t>());
+    std::cout << nativeCanonicalJson(catalog) << '\n';
+    return 0;
+  }
   if (argc == 6 && std::string_view(argv[1]) == "--import-legacy-handle") {
     const auto protection = nativeFileProtectionKeyFromEnvironment();
     if (!protection)
@@ -1438,6 +1451,7 @@ run(int argc, char** argv, bool& drainFailed)
   if (argc == 2 && std::string(argv[1]) == "--help") {
     std::cout << "Usage: DI_NativeRequester --config FILE "
                  "[--prepare-only | --input FILE --output FILE]\n"
+                 "       DI_NativeRequester --derive-qwen-layouts FILE\n"
                  "       DI_NativeRequester --import-legacy-handle SOURCE DEST ROOT WIRE_DIGEST\n"
                  "       DI_NativeRequester --config FILE --import-legacy-journal PREFIX\n"
                  "Config schema: ndnsf-di-native-requester-v1\n"
@@ -1683,8 +1697,14 @@ run(int argc, char** argv, bool& drainFailed)
         "request.placement_strategy cannot be combined with fixed_placement");
     requestPlacementStrategyId = *placement;
   }
+  const auto advisor = request.get<std::string>("placement_advisor", "off");
+  if (advisor != "off" && ((advisor != "online" && advisor != "shadow") ||
+      placementScoreMode != "request-cost" || request.get<unsigned>("max_candidates", 1) < 2 ||
+      !request.get<bool>("independent_requests", false)))
+    throw std::invalid_argument("incompatible request.placement_advisor");
   if (placementScoreMode != "preparation-and-network" &&
-      placementScoreMode != "network-only")
+      placementScoreMode != "network-only" && placementScoreMode != "request-cost" &&
+      placementScoreMode != "learned-cost" && placementScoreMode != "linear-rank")
     throw std::invalid_argument("request.placement_score_mode is unsupported");
   if (placementScoreMode != "preparation-and-network" &&
       requestPlacementStrategyId != "native-observation-aware-v4")
@@ -1748,9 +1768,18 @@ run(int argc, char** argv, bool& drainFailed)
           runtimeConfig.repositorySourceProvider =
             std::make_shared<NativeFilesystemSourceProvider>(sourceDirectory);
         }
+        const auto digest = config.get<std::string>("catalog.publication.tokenizer_digest", {});
+        std::vector<std::uint8_t> tokenizer;
+        if (!digest.empty()) {
+          if (digest != request.get<std::string>("tokenizer_digest"))
+            throw std::invalid_argument("DI_FILESYSTEM_TOKENIZER_MISMATCH");
+          tokenizer = readBytes(relativeTo(base, request.get<std::string>("tokenizer_file")),
+                                NATIVE_TOKENIZER_MAX_BYTES);
+        }
         runtimeConfig.repositoryArtifactPublisher =
           std::make_shared<NativeFilesystemArtifactPublisher>(sourceDirectory,
-            ndn::Name(config.get<std::string>("core.requester_identity")), sourceNamespace);
+            ndn::Name(config.get<std::string>("core.requester_identity")), sourceNamespace,
+            digest, tokenizer);
       }
       else {
         runtimeConfig.repositoryArtifactPublisher =
@@ -2096,8 +2125,20 @@ run(int argc, char** argv, bool& drainFailed)
       providerSwitch.reset();
     }
   };
+  // A diagnostic client can cancel one independent stream without closing
+  // the Runtime. SIGINT and SIGTERM retain their whole-process semantics.
+  const bool canCancelCurrent = independentRequests && streaming && isRuntimeEvidenceEnabled();
+  if (canCancelCurrent) {
+    auto handler = [](int) { cancelCurrent.store(1, std::memory_order_relaxed); };
+    if (std::signal(SIGUSR1, handler) == SIG_ERR)
+      throw std::runtime_error("cannot register independent request cancellation");
+    std::cout << "NATIVE_INDEPENDENT_CANCEL_READY" << std::endl;
+  }
+  bool anyCancelled = false;
   for (std::size_t turnIndex = 0; turnIndex < turns.size(); ++turnIndex) {
     finishProviderSwitch();
+    if (independentRequests && turnIndex == 1)
+      waitForTestStreamBarrier(config, base, 0, 1, "test_network_barrier");
     if (kvHandoff && turnIndex == kvHandoff->afterTurn + 1) {
       const auto deadline = std::chrono::steady_clock::now() + kvHandoff->timeout;
       if (kvHandoff->waitForDeparture) {
@@ -2243,6 +2284,8 @@ run(int argc, char** argv, bool& drainFailed)
       throw std::invalid_argument("conversation input requires INLINE token ownership");
     if (independentRequests && diagnosticOutputEnabled())
       std::cout << "NATIVE_INDEPENDENT_REQUEST_BEGIN index=" << turnIndex << std::endl;
+    if (canCancelCurrent)
+      cancelCurrent.store(0, std::memory_order_relaxed);
     RequestHandle handle = [&] {
       if (transport == "REPO_REF") {
         const auto reference = user.publishInput(prepared, payload, options.timeout);
@@ -2276,6 +2319,7 @@ run(int argc, char** argv, bool& drainFailed)
 
     if (streaming) {
       auto reader = handle.events();
+      bool cancelled = false;
       bool livePendingReported = false;
       if (diagnosticOutputEnabled())
         std::cout << "NATIVE_STREAM_READER_OPENED index=" << turnIndex
@@ -2284,6 +2328,17 @@ run(int argc, char** argv, bool& drainFailed)
         if (interrupted) {
           reader.close();
           cancelAndDrain();
+        }
+        if (canCancelCurrent && cancelCurrent.exchange(0, std::memory_order_relaxed)) {
+          handle.cancel();
+          reader.close();
+          if (!handle.waitForCleanup(std::chrono::seconds(6)) ||
+              handle.status() != RequestStatus::Cancelled)
+            throw std::runtime_error("NATIVE_REQUEST_CANCEL_UNCONFIRMED");
+          std::cout << "NATIVE_INDEPENDENT_REQUEST_CANCELLED index=" << turnIndex
+                    << " request=" << handle.id() << std::endl;
+          anyCancelled = cancelled = true;
+          break;
         }
         const auto remaining = reader.remainingTimeout();
         if (remaining.count() <= 0) {
@@ -2381,6 +2436,8 @@ run(int argc, char** argv, bool& drainFailed)
         }
         waitForTestStreamBarrier(config, base, turnIndex, observedEvents);
       }
+      if (cancelled)
+        continue;
       auto completionWait = reader.remainingTimeout();
       if (completionWait.count() <= 0)
         completionWait = std::chrono::milliseconds(100);
@@ -2430,7 +2487,7 @@ run(int argc, char** argv, bool& drainFailed)
       }
     }
     writeResult(result, turn.output);
-    if (diagnosticOutputEnabled()) {
+    if (diagnosticOutputEnabled() || anyCancelled) {
       std::cout << "NATIVE_CONVERSATION_TURN_COMPLETE index=" << turnIndex
                 << " request=" << handle.id() << " plan=" << result.planDigest << '\n';
       std::cout << "NATIVE_REQUEST_SUCCEEDED request=" << handle.id()
@@ -2444,7 +2501,7 @@ run(int argc, char** argv, bool& drainFailed)
   finishProviderSwitch();
   if (turns.size() > 1 && !independentRequests && diagnosticOutputEnabled())
     std::cout << "NATIVE_CONVERSATION_TURNS_SUCCEEDED count=" << turns.size() << '\n';
-  if (independentRequests && diagnosticOutputEnabled())
+  if (independentRequests && !anyCancelled && diagnosticOutputEnabled())
     std::cout << "NATIVE_INDEPENDENT_REQUESTS_SUCCEEDED count=" << turns.size() << '\n';
   if (conversation) {
     conversation->close();
@@ -2455,7 +2512,7 @@ run(int argc, char** argv, bool& drainFailed)
     throw std::runtime_error("NATIVE_STATISTICS_WRITE_FAILED");
   if (!drained)
     throw std::runtime_error("NATIVE_RUNTIME_DRAIN_INCOMPLETE");
-  return 0;
+  return anyCancelled ? 130 : 0;
 }
 
 } // namespace

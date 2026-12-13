@@ -217,7 +217,8 @@ logOnnxSessionLoad(const NativeModelRunnerSpec& spec,
                    bool cacheHit,
                    std::uint64_t loads,
                    std::uint64_t hits,
-                   std::uint64_t residentEntries)
+                   std::uint64_t residentEntries,
+                   double loadMs)
 {
   std::ostringstream record;
   record << "NDNSF_DI_ONNX_SESSION_LOAD"
@@ -227,7 +228,9 @@ logOnnxSessionLoad(const NativeModelRunnerSpec& spec,
          << " cacheHit=" << (cacheHit ? "true" : "false")
          << " loads=" << loads
          << " hits=" << hits
-         << " residentEntries=" << residentEntries;
+         << " residentEntries=" << residentEntries
+         // Measured wall time of this load; a resident hit reports zero.
+         << " loadMs=" << std::fixed << std::setprecision(3) << loadMs;
   logRuntimeEvidence(record.str());
 }
 
@@ -2585,6 +2588,14 @@ OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
   (void)readAutomaticOnnxRunnerIo(m_spec);
   validateAutomaticOutputAliases(m_spec);
   const auto selection = resolveRuntimeProviderSelection(m_spec);
+  // Preparation cost is only observable while it happens: a later request that
+  // finds the artifact assembled but no resident session has no estimate unless
+  // this load was measured.
+  const auto loadStarted = std::chrono::steady_clock::now();
+  const auto loadElapsedMs = [&loadStarted] {
+    return std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - loadStarted).count();
+  };
   const bool protectedBacking =
     m_spec.metadata.count("encryptedArtifactPath") != 0 ||
     runnerMetadataBool(m_spec, {"protectedRuntime", "protected_runtime"});
@@ -2610,7 +2621,7 @@ OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
     m_impl->stateObserver = std::move(stateObserver);
     initializeEvidence();
     warmup();
-    logOnnxSessionLoad(m_spec, selection, false, false, 1, 0, 0);
+    logOnnxSessionLoad(m_spec, selection, false, false, 1, 0, 0, loadElapsedMs());
     return;
   }
   std::vector<NativeProviderResidencyIdentityV4> residencyIdentities;
@@ -2620,6 +2631,8 @@ OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
     return loadSharedSession(spec);
   }, std::chrono::steady_clock::time_point::max(), {},
      std::move(residencyIdentities));
+  // Only the creating call loaded a session; a waiter or a hit loaded nothing.
+  const double loadMs = lease.cacheHit() ? 0.0 : loadElapsedMs();
   const auto sharedValue = lease.value();
   auto sharedSession = std::static_pointer_cast<SharedSession>(sharedValue);
   if (!sharedSession) {
@@ -2647,7 +2660,7 @@ OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
   }
   const auto counters = sessionCache->counters();
   logOnnxSessionLoad(m_spec, selection, true, cacheHit,
-                     counters.loads, counters.hits, counters.residentEntries);
+                     counters.loads, counters.hits, counters.residentEntries, loadMs);
 }
 
 void

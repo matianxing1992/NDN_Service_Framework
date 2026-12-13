@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <limits>
 #include <mutex>
+#include <cmath>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -64,6 +65,11 @@ void requireControlActive(const NativeRequestControl& control)
   if (control.cancelled && control.cancelled())
     throw cacheError("DI_PROVIDER_ARTIFACT_CANCELLED", "request was cancelled");
 }
+
+// A measured load prices an assembled artifact only while it is recent: an
+// older observation no longer describes this host's memory pressure, so the
+// row reports it as unknown instead of pricing a request from stale evidence.
+constexpr std::uint64_t kLoadObservationMaxAgeMs = 900000;
 
 std::optional<NativeJson>
 placementIdentity(const NativeSelectionProjectionV3& projection)
@@ -218,6 +224,9 @@ struct ProviderArtifactCache::Shared
     std::uint64_t activeLeases = 0;
     std::uint64_t generation = 0;
     std::uint64_t lastUse = 0;
+    // Measured load of this artifact's session, kept with its observation time.
+    std::optional<double> observedLoadMs;
+    std::uint64_t observedLoadAtMs = 0;
   };
 
   struct Job
@@ -786,6 +795,35 @@ ProviderArtifactLease ProviderArtifactCache::acquireWithRunner(
   }
 }
 
+void
+ProviderArtifactCache::recordLoadObservation(const NativeProviderResidencyIdentityV4& identity,
+                                             double loadMs,
+                                             std::uint64_t observedAtMs,
+                                             bool coldLoad)
+{
+  if (!std::isfinite(loadMs) || loadMs < 0.0 || observedAtMs == 0)
+    throw std::invalid_argument("provider artifact load observation is invalid");
+  if (!identity.isValid())
+    throw std::invalid_argument("provider artifact load observation identity is invalid");
+  const auto shared = m_shared;
+  if (!shared)
+    return;
+  const auto candidate = identity.candidateArtifact();
+  std::lock_guard<std::mutex> lock(shared->mutex);
+  for (auto& item : shared->entries) {
+    auto& entry = item.second;
+    if (!entry.hasPlacementIdentity || entry.invalidated)
+      continue;
+    if (entry.placementIdentity != candidate || entry.placementDeviceSet != identity.deviceSet)
+      continue;
+    // A creation that loaded nothing must not reprice a future load.
+    if (!coldLoad)
+      continue;
+    entry.observedLoadMs = loadMs;
+    entry.observedLoadAtMs = observedAtMs;
+  }
+}
+
 ProviderArtifactResidencyQueryV4
 ProviderArtifactCache::queryPlacementResidencyV4(
   const std::vector<NativeJson>& candidateArtifacts,
@@ -848,7 +886,11 @@ ProviderArtifactCache::queryPlacementResidencyV4(
     row["expires_at_ms"] = expiresAtMs;
     row["missing_verified_bytes"] = std::uint64_t{0};
     row["estimated_assembly_ms"] = 0.0;
-    row["estimated_load_ms"] = nullptr;
+    const bool freshLoad = entry.observedLoadMs.has_value() &&
+      capturedAtMs >= entry.observedLoadAtMs &&
+      capturedAtMs - entry.observedLoadAtMs <= kLoadObservationMaxAgeMs;
+    row["estimated_load_ms"] = freshLoad ? NativeJson(*entry.observedLoadMs)
+                                         : NativeJson(nullptr);
     row["runtime_generation"] = nullptr;
     result.rows.push_back(std::move(row));
   }

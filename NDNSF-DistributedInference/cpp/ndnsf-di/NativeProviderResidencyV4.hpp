@@ -59,7 +59,12 @@ struct NativeProviderResidencyIdentityV4
     };
     if (!validDigest(artifactDigest) || !validDigest(modelManifestDigest) ||
         !validDigest(graphDigest) || role.empty() || backend.empty() ||
-        protectionEpoch.empty() || deviceSet.empty())
+        protectionEpoch.empty())
+      return false;
+    // A CPU Selection has no accelerator IDs. A generic backend cannot
+    // establish CPU residency until it has been bound to a concrete variant.
+    if (deviceSet.empty() && backend != "cpu" &&
+        (backend.size() < 4 || backend.compare(backend.size() - 4, 4, "-cpu") != 0))
       return false;
     std::string previous;
     for (const auto& device : deviceSet) {

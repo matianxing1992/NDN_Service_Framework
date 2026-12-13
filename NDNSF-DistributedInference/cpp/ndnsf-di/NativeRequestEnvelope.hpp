@@ -19,7 +19,8 @@ struct NativeCandidateArtifactInventoryV4
  * the V3 profile. */
 std::optional<NativeCandidateArtifactInventoryV4>
 buildNativeCandidateArtifactInventoryV4(
-  const NativePreparedPlanningCache& planningCache, std::size_t maxCandidates);
+  const NativePreparedPlanningCache& planningCache, std::size_t maxCandidates,
+  const std::string& residencyManifestDigest = {});
 
 struct NativePlacementProbePairV4
 {

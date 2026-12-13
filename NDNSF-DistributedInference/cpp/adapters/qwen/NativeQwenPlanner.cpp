@@ -4,9 +4,11 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-state-role-mapping.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <sstream>
+#include <variant>
 
 namespace ndnsf::di::qwen {
 namespace {
@@ -251,12 +253,13 @@ NativeStrategyIdentity NativeQwenLayerSplit::identity() const
   return {"native-" + m_modelFamily + "-layer-split", "1", nativePlanningDigest(canonical.str())};
 }
 
-NativeGraphSnapshot NativeQwenLayerSplit::inspectGraph(const NativeModelDescriptor& model,
-  const std::string& revision, std::uint64_t maxNodes) const
+static NativeGraphSnapshot
+makePlanningGraph(const NativeModelDescriptor& model, const std::string& revision,
+                  std::uint64_t maxNodes, std::uint64_t layers,
+                  const std::vector<NativeQwenLayerSplit::LayerRange>* partition,
+                  const std::optional<std::uint64_t>& sourceHidden = std::nullopt)
 {
   model.validate();
-  const auto& graphLayout = m_layouts.empty() ? *this : m_layouts.front();
-  const auto layers = graphLayout.m_layerRanges.back().second;
   if (revision.empty() || maxNodes < 2 || layers > maxNodes - 2)
     throw std::invalid_argument("native transformer metadata revision or graph size is invalid");
   NativeGraphSnapshot result;
@@ -271,8 +274,14 @@ NativeGraphSnapshot NativeQwenLayerSplit::inspectGraph(const NativeModelDescript
     const auto edge = i == 1 ? "hidden-embedding-to-layer-00" :
       i == result.topologicalOrder.size() - 1 ? "hidden-layer-" + std::to_string(layers - 1) + "-to-final" :
       "hidden-layer-" + std::to_string(i - 2) + "-to-" + std::to_string(i - 1);
+    // A source-bound hidden width keeps batch and sequence request-bound while
+    // making the cut tensor priceable. Without it the width stays symbolic and
+    // the dependency stays unknown, which is the maintained behaviour.
+    const auto hiddenDimension = sourceHidden
+      ? std::variant<std::int64_t, std::string>(static_cast<std::int64_t>(*sourceHidden))
+      : std::variant<std::int64_t, std::string>(std::string("hidden"));
     result.edges.push_back({edge, result.topologicalOrder[i - 1], {id},
-      {edge, model.precision, {std::string("batch"), std::string("sequence"), std::string("hidden")}, std::nullopt}});
+      {edge, model.precision, {std::string("batch"), std::string("sequence"), hiddenDimension}, std::nullopt}});
     result.legalCutEdges.push_back(edge);
   }
   result.modelInputs = {{"input_ids", "int64", {std::string("batch"), std::string("sequence")}, std::nullopt}};
@@ -283,9 +292,9 @@ NativeGraphSnapshot NativeQwenLayerSplit::inspectGraph(const NativeModelDescript
     {"decode_mode", "single-token-autoregressive"}, {"modality", "text-only"},
     {"mtp_enabled", false}, {"thinking_mode", "disabled"}, {"nodes", result.topologicalOrder},
     {"edges", result.legalCutEdges}, {"legal_cuts", result.legalCutEdges}};
-  if (m_layouts.empty()) {
+  if (partition) {
     auto ranges = NativeJson::array();
-    for (const auto& range : m_layerRanges)
+    for (const auto& range : *partition)
       ranges.push_back(NativeJson::array({range.first, range.second}));
     identity["layer_ranges"] = std::move(ranges);
   }
@@ -294,8 +303,165 @@ NativeGraphSnapshot NativeQwenLayerSplit::inspectGraph(const NativeModelDescript
     identity["content_digest"] = model.contentDigest;
   }
   result.graphDigest = nativePlanningDigest(nativeCanonicalJson(identity));
+  return result;
+}
+
+void
+NativeQwenLayerSplit::bindSourceHidden(std::optional<std::uint64_t> hidden)
+{
+  m_sourceHidden = hidden;
+  // Grouped layouts keep their own copies, so bind every one of them.
+  for (auto& layout : m_layouts)
+    layout.m_sourceHidden = hidden;
+}
+
+NativeGraphSnapshot
+NativeQwenLayerSplit::inspectGraph(const NativeModelDescriptor& model,
+                                   const std::string& revision, std::uint64_t maxNodes) const
+{
+  const auto& layout = m_layouts.empty() ? *this : m_layouts.front();
+  auto result = makePlanningGraph(model, revision, maxNodes, layout.m_layerRanges.back().second,
+                                  m_layouts.empty() ? &m_layerRanges : nullptr,
+                                  layout.m_sourceHidden);
   result.validate(model);
   return result;
+}
+
+NativeJson
+deriveQwenLayoutCatalog(NativeJson catalog, const NativeJson& requests, std::size_t limit)
+{
+  using Ranges = std::vector<NativeQwenLayerSplit::LayerRange>;
+  NativeCandidateBudget{limit}.validate();
+  const auto& base = catalog.at("splitter");
+  const auto model = NativeModelDescriptor::fromCanonicalJson(nativeCanonicalJson(catalog.at("model")));
+  const auto maxNodes = catalog.at("recipe").at("max_nodes").get<std::uint64_t>();
+  const auto whole = base.at("layer_ranges").get<Ranges>();
+  if (base.at("kind") != "QWEN" || model.adapterId != "qwen" || base.at("roles").size() != 1 ||
+      base.at("tensor_degrees") != NativeJson::array({1}) || whole.size() != 1 ||
+      whole.front().first != 0 || !requests.is_array() || requests.empty() ||
+      requests.size() > 1024)
+    throw std::invalid_argument("layout generation requires a whole Qwen source catalog");
+  const auto layers = whole.front().second;
+  const auto& inputs = catalog.at("state_inputs");
+  const auto& outputs = catalog.at("state_outputs");
+  const auto name = base.at("roles").at(0).get<std::string>();
+  if (layers == 0 || layers > 4096 || inputs.size() != 1 || outputs.size() != 1 ||
+      inputs.at(name).size() != 2 * layers || outputs.at(name).size() != 2 * layers)
+    throw std::invalid_argument("layout generation requires complete decoder state");
+  makePlanningGraph(model, model.sourceRevision, maxNodes, layers, &whole).validate(model);
+  const auto prefix = name.substr(0, name.rfind('/') + 1);
+  auto layouts = NativeJson::array();
+  std::set<std::string> seen;
+  Ranges ranges;
+  std::size_t catalogBytes = 0;
+  for (const auto& request : requests) {
+    const auto& degrees = request.at("tensor_degrees");
+    const auto stages = degrees.size();
+    const bool fixed = request.contains("layer_counts");
+    if (request.size() != (fixed ? 2U : 1U) || !degrees.is_array() || !stages ||
+        stages > layers || (fixed && (!request.at("layer_counts").is_array() ||
+                                     request.at("layer_counts").size() != stages)))
+      throw std::invalid_argument("invalid transformer stage specification");
+    std::vector<std::uint64_t> counts;
+    std::uint64_t end = 0;
+    std::size_t ranks = 0;
+    for (std::size_t i = 0; i < stages; ++i) {
+      if (!degrees[i].is_number_unsigned() || degrees[i] == 0 || degrees[i] > 1024 ||
+          (fixed && !request.at("layer_counts")[i].is_number_unsigned()))
+        throw std::invalid_argument("invalid transformer rank or layer count");
+      ranks += degrees[i].get<std::size_t>();
+      const auto count = fixed ? request.at("layer_counts")[i].get<std::uint64_t>() :
+        (i + 1) * layers / stages - end;
+      if (ranks > 1024 || !count || count > layers - end)
+        throw std::invalid_argument("transformer partition exceeds source or rank budget");
+      counts.push_back(count);
+      end += count;
+    }
+    if (end != layers)
+      throw std::invalid_argument("transformer partition leaves a gap");
+    const auto append = [&] {
+      if (layouts.size() >= limit || !seen.insert(nativeCanonicalJson(
+            NativeJson::array({counts, degrees}))).second)
+        return;
+      ranges.clear();
+      auto roles = NativeJson::array();
+      NativeJson layout{{"tensor_degrees", degrees}};
+      std::uint64_t begin = 0;
+      for (std::size_t i = 0; i < stages; ++i) {
+        const auto role = prefix + std::to_string(i);
+        roles.push_back(role);
+        const auto finish = begin + counts[i];
+        ranges.emplace_back(begin, finish);
+        const auto degree = degrees[i].get<std::uint64_t>();
+        const auto binding = nativeCanonicalJson(NativeJson::array({
+          model.contentDigest, base.at("artifact_digests_by_role").at(name),
+          catalog.at("recipe").at("artifact_profile_digest"), begin, finish, degree}));
+        layout["artifact_digests_by_role"][role] = nativePlanningDigest(binding);
+        if (degree > 1) {
+          auto digests = NativeJson::array();
+          for (std::uint64_t rank = 0; rank < degree; ++rank)
+            digests.push_back(nativePlanningDigest(binding + "#" + std::to_string(rank)));
+          layout["rank_artifact_digests_by_role"][role] = std::move(digests);
+        }
+        for (const auto* field : {"resources_by_role", "weight_bytes_by_role"})
+          layout[field][role] = base.at(field).at(name);
+        for (auto layer = begin; layer < finish; ++layer) {
+          for (const auto* type : {"key.", "value."}) {
+            const auto suffix = type + std::to_string(layer);
+            const auto in = "past_" + suffix;
+            const auto out = "present_" + suffix;
+            layout["state_inputs"][role][in] = inputs.at(name).at(in);
+            layout["state_outputs"][role][out] = outputs.at(name).at(out);
+          }
+        }
+        begin = finish;
+      }
+      layout["input_ingress_role"] = roles.front();
+      layout["result_egress_role"] = roles.back();
+      layout["roles"] = std::move(roles);
+      layout["layer_ranges"] = ranges;
+      catalogBytes += nativeCanonicalJson(layout).size();
+      if (catalogBytes > 4U * 1024 * 1024)
+        throw std::invalid_argument("generated Qwen layouts exceed catalog budget");
+      layouts.push_back(std::move(layout));
+    };
+    append();
+    // Visit each cut in both directions around equal partitioning. Each move
+    // preserves contiguous, nonempty stages. The budget applies to unique layouts.
+    for (std::uint64_t delta = 1; !fixed && stages > 1 && layouts.size() < limit &&
+         delta < *std::max_element(counts.begin(), counts.end()); ++delta) {
+      for (std::size_t i = 1; i < stages && layouts.size() < limit; ++i) {
+        for (const auto donor : {i - 1, i}) {
+          if (counts[donor] <= delta) continue;
+          const auto other = donor == i ? i - 1 : i;
+          counts[donor] -= delta;
+          counts[other] += delta;
+          append();
+          counts[donor] += delta;
+          counts[other] -= delta;
+        }
+      }
+    }
+  }
+  const bool grouped = layouts.size() > 1;
+  catalog["model"]["graph_digest"] = makePlanningGraph(model, model.sourceRevision,
+    maxNodes, layers, grouped ? nullptr : &ranges).graphDigest;
+  if (grouped) {
+    catalog.erase("state_inputs");
+    catalog.erase("state_outputs");
+    catalog["splitter"] = {{"kind", "QWEN"}, {"layouts", std::move(layouts)}};
+  }
+  else {
+    auto& single = layouts.front();
+    for (const auto* field : {"state_inputs", "state_outputs"}) {
+      catalog[field] = std::move(single.at(field));
+      single.erase(field);
+    }
+    single["kind"] = "QWEN";
+    single["model_family"] = "qwen";
+    catalog["splitter"] = std::move(single);
+  }
+  return catalog;
 }
 
 std::vector<NativeSplitCandidate> NativeQwenLayerSplit::enumerateFromMetadata(

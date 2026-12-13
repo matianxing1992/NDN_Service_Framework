@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,6 +20,11 @@ struct NativeStateTensorMapping;
 namespace ndnsf::di::qwen {
 
 struct QwenTpShape;
+
+/** Expand bounded stage/rank specifications from a full, single-stage catalog.
+ * NativeRequestCatalog still admits every proposed layout against the actual source. */
+NativeJson
+deriveQwenLayoutCatalog(NativeJson catalog, const NativeJson& requests, std::size_t limit);
 
 enum class QwenTpProjection
 {
@@ -71,6 +77,14 @@ public:
     const NativeStateTensorMapping& stateMapping, const ExtensionControl& control,
     const std::map<std::string, std::vector<std::uint64_t>>& rankWeights = {},
     QwenTpProjection projection = QwenTpProjection::PARTIAL_SUM) const;
+  /** Bind the source-derived hidden width used for every cut tensor.
+   *
+   * The planning graph keeps batch and sequence symbolic, so a cut tensor is
+   * only priceable once its hidden width is known from the source graph. The
+   * width is read from the admitted source facts; it is never guessed. Calling
+   * this again replaces the width, and a nullopt keeps the symbolic width. */
+  void bindSourceHidden(std::optional<std::uint64_t> hidden);
+
   /** Build the maintained semantic graph from pinned model metadata. This is
    * not a mapping from decoder layers to canonical ONNX node indices. */
   NativeGraphSnapshot inspectGraph(const NativeModelDescriptor& model,
@@ -104,6 +118,7 @@ private:
   std::string m_inputIngressRole;
   std::string m_resultEgressRole;
   std::string m_modelFamily;
+  std::optional<std::uint64_t> m_sourceHidden;
   std::vector<NativeQwenLayerSplit> m_layouts;
 };
 

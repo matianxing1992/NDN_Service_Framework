@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceClient.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-refresh.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Conversation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
@@ -494,23 +495,23 @@ public:
   submitted() noexcept
   {
     m_submitted = true;
-    if (!m_conflictAdmission)
-      m_requests.clear();
+    for (auto& [provider, lease] : m_requests) {
+      lease.resourceBindingProof.clear();
+      lease.roles.clear();
+    }
   }
 
   void
-  releaseCompletedPermit(const NativeRequestControl& control) noexcept
+  confirmDrainAndReleasePermit(const NativeRequestControl& control) noexcept
   {
-    if (m_permitId.empty())
-      return;
+    // A terminal token can precede the last upstream worker's drain. Strict
+    // placement must not immediately consume an offer charged to its prior turn.
     try {
       const auto deadline = std::min(control.deadline,
         std::chrono::steady_clock::now() + std::chrono::seconds(2));
       for (const auto& [provider, lease] : m_requests) {
         auto query = lease;
         query.operation = LeaseOperation::Inspect;
-        query.resourceBindingProof.clear();
-        query.roles.clear();
         for (;;) {
           control.requireActive();
           const auto pending = dispatchHandoffWire(m_user, ndn::Name(provider),
@@ -529,6 +530,11 @@ public:
           std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
       }
+      if (m_permitId.empty()) {
+        logRuntimeEvidence("NDNSF_DI_EXECUTION_LEASE_DRAINED requestId=" + control.requestId +
+                           " providers=" + std::to_string(m_requests.size()));
+        return;
+      }
       const auto result = authorityCall({{"operation", "RELEASE"}, {"permitId", m_permitId}},
                                         deadline, control);
       if (!result.at("released").get<bool>())
@@ -538,7 +544,9 @@ public:
     catch (...) {
       // If any Provider's drain is unconfirmed, the Authority keeps its original deadline.
       try {
-        logRuntimeEvidence("NDNSF_DI_CONFLICT_PERMIT_EXPIRY_FALLBACK requestId=" + control.requestId);
+        logRuntimeEvidence(std::string(m_permitId.empty()
+          ? "NDNSF_DI_EXECUTION_LEASE_DRAIN_UNCONFIRMED requestId="
+          : "NDNSF_DI_CONFLICT_PERMIT_EXPIRY_FALLBACK requestId=") + control.requestId);
       }
       catch (...) {
       }
@@ -726,7 +734,7 @@ candidateArtifactInventoryFor(const NativeRequestRuntime* runtime,
       prepared.deterministic != splitter.deterministic)
     return std::nullopt;
   return buildNativeCandidateArtifactInventoryV4(
-    *runtime->planningCache, runtime->budget.maxCandidates);
+    *runtime->planningCache, runtime->budget.maxCandidates, runtime->residencyManifestDigest);
 }
 
 std::optional<NativePlacementProbeAllowlistV4>
@@ -874,12 +882,14 @@ struct NativeInferenceHandle::Operation
   std::uint64_t wireDeadlineMs = 0;
   std::optional<NativeEncodedRequest> encodedRequest;
   std::shared_ptr<ndn_service_framework::OperationRuntime> operationRuntime;
+  std::shared_ptr<ndn_service_framework::OperationRuntime> adviceWorker;
+  std::shared_ptr<NativePlacementAdviceState> advice;
   std::shared_ptr<ndn_service_framework::OperationState<NativeInferenceResult,
                                                         NativeInferenceEvent>> coreState;
   ndn_service_framework::OperationSubscription deadlineSubscription;
   std::vector<ndn_service_framework::OperationSubscription> observerSubscriptions;
   std::shared_ptr<const NativeRequestRuntime> runtime;
-  std::shared_ptr<NativeExecutionLeaseTransaction> conflictLeaseTransaction;
+  std::shared_ptr<NativeExecutionLeaseTransaction> completionLeaseTransaction;
   std::shared_ptr<const NativeOfferAdmission> admission;
   std::shared_ptr<const NativeAdapterRegistry> adapters;
   std::weak_ptr<NativeOperationRegistry> registry;
@@ -916,6 +926,7 @@ struct NativeInferenceHandle::Operation
   std::function<void()> cancelDeadline;
   std::function<void()> cancelBootstrapRetry;
   std::function<void()> cancelRecoveryRetry;
+  std::function<void()> cancelProbeRefresh;
   std::shared_ptr<const std::map<std::string, NativeConversationRecoveryExpectationV1>> recoveryExpectations;
   std::map<std::string, NativeConversationStateReadyV2> recoveryReadyByRole;
   bool recoveryPending = false;
@@ -1235,6 +1246,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
   std::function<void()> cancelBootstrapRetry;
   bool cancelCore = false;
   std::function<void()> cancelRecoveryRetry;
+  std::function<void()> cancelProbeRefresh;
   RecoveryExpectations cancelledRecovery;
   NativeCancellationTargets cancellationTargets;
   bool fenceBeforeRemote = false;
@@ -1336,6 +1348,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
     cancelDeadline = std::move(operation->cancelDeadline);
     cancelBootstrapRetry = std::move(operation->cancelBootstrapRetry);
     cancelRecoveryRetry = std::move(operation->cancelRecoveryRetry);
+    cancelProbeRefresh = std::move(operation->cancelProbeRefresh);
   }
   // Conversation rollback is part of the internal terminal transition. It
   // must finish before either the event reader or result waiter can observe a
@@ -1434,6 +1447,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
   if (cancelDeadline) cancelDeadline();
   if (cancelBootstrapRetry) cancelBootstrapRetry();
   if (cancelRecoveryRetry) cancelRecoveryRetry();
+  if (cancelProbeRefresh) cancelProbeRefresh();
   if (cancelCore && !deferConversationCleanup) {
     const auto user = operation->user;
     const auto id = ndn::Name(operation->coreRequestId);
@@ -1508,7 +1522,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
 }
 
 void
-releaseCompletedConflictLease(
+settleExecutionLeases(
   const std::shared_ptr<NativeInferenceHandle::Operation>& operation, std::uint64_t attempt)
 {
   std::shared_ptr<NativeExecutionLeaseTransaction> transaction;
@@ -1517,12 +1531,12 @@ releaseCompletedConflictLease(
     std::lock_guard lock(operation->mutex);
     if (operation->cancelled->load() || operation->attempt != attempt)
       return;
-    transaction = std::move(operation->conflictLeaseTransaction);
+    transaction = std::move(operation->completionLeaseTransaction);
     control = {operation->coreRequestId, attempt, operation->deadline,
                [flag = operation->cancelled] { return flag->load(); }, {}, operation->publicRequestId};
   }
   if (transaction)
-    transaction->releaseCompletedPermit(control);
+    transaction->confirmDrainAndReleasePermit(control);
 }
 
 // Bounded observer delivery (M09/CD-007): appends one non-secret event to the
@@ -1584,12 +1598,19 @@ cancelOperation(const std::shared_ptr<NativeInferenceHandle::Operation>& operati
 
 void enqueueOperation(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
                       std::function<void()> work, const std::string& boundary,
-                      std::uint64_t expectedAttempt = 0)
+                      std::uint64_t expectedAttempt = 0,
+                      std::shared_ptr<ndn_service_framework::OperationRuntime> worker = nullptr)
 {
   try {
-    auto ticket = operation->operationRuntime->acquire();
-    operation->operationRuntime->post(ticket, [operation, work = std::move(work), boundary,
-                                                expectedAttempt] {
+    // The main client must not drain while an isolated planning task is active.
+    using Ticket = ndn_service_framework::OperationRuntime::WorkTicket;
+    std::shared_ptr<Ticket> hold;
+    if (worker)
+      hold = std::make_shared<Ticket>(operation->operationRuntime->acquire());
+    else
+      worker = operation->operationRuntime;
+    auto ticket = worker->acquire();
+    worker->post(ticket, [operation, work = std::move(work), boundary, hold, expectedAttempt] {
       if (operation->cancelled->load()) return;
       try { work(); }
       catch (const NativeDiError& error) { failOperation(operation, error, expectedAttempt); }
@@ -1854,7 +1875,8 @@ void dispatchPlacementProbeIntentOnce(
   const std::chrono::steady_clock::time_point probeDeadline,
   const std::uint64_t sourceAttempt,
   const bool remeasurement,
-  std::function<void(NativePlacementProbeRoundV1)> onComplete)
+  std::function<void(NativePlacementProbeRoundV1)> onComplete,
+  const detail::PlacementRefreshScope& refresh = {})
 {
   struct FanIn
   {
@@ -1875,17 +1897,34 @@ void dispatchPlacementProbeIntentOnce(
 
   const auto user = operation->user;
   const auto runtime = operation->runtime;
-  const auto encoded = operation->encodedRequest;
-  if (!runtime || !encoded) {
+  std::string requestId;
+  std::uint64_t deadlineMs = 0;
+  std::vector<std::string> roster;
+  {
+    std::lock_guard<std::mutex> lock(operation->mutex);
+    if (operation->attempt == sourceAttempt && !operation->cancelled->load() &&
+        operation->phase != DiRequestPhase::Terminal && operation->encodedRequest) {
+      requestId = operation->coreRequestId;
+      deadlineMs = operation->wireDeadlineMs;
+      roster = operation->encodedRequest->candidateProviders;
+    }
+  }
+  if (!runtime || roster.empty()) {
     auto complete = std::move(fanIn->complete);
     if (complete) complete(std::move(fanIn->round));
     return;
   }
+  if (!refresh.boots.empty()) {
+    roster.clear();
+    for (const auto& entry : refresh.boots)
+      roster.push_back(entry.first);
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+    deadlineMs = std::min<std::uint64_t>(deadlineMs,
+      nowMs + detail::PlacementRefreshScope::WINDOW.count());
+  }
   const auto service = runtime->contract.serviceName;
   const auto requester = runtime->requesterIdentity;
-  const auto requestId = operation->coreRequestId;
-  const auto deadlineMs = operation->wireDeadlineMs;
-  const auto roster = encoded->candidateProviders;
   const auto rosterDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson(roster)));
 
   // Core owns the Interest request ID and generates one fresh targeted Interest
@@ -1893,15 +1932,15 @@ void dispatchPlacementProbeIntentOnce(
   // the exact attempt-scoped measurement request.
   for (const auto& requested : intent.observers) {
     const auto observer = requested.observerProvider;
-    const auto nonce = processRequestOwnerScope();
+    const auto nonce = refresh.prefix + processRequestOwnerScope();
     fanIn->round.intentNonceByObserver.emplace(observer, nonce);
   }
 
   try {
-    user->postToIo([operation, user, runtime, encoded, intent, fanIn, cacheContext,
+    user->postToIo([operation, user, intent, fanIn, cacheContext,
                     sourceAttempt, service, requester, requestId, deadlineMs,
-                    roster, rosterDigest, probeDeadline, remeasurement] {
-      NativeJson currentBoots = NativeJson::object();
+                    roster, rosterDigest, probeDeadline, remeasurement, boots = refresh.boots] {
+      NativeJson currentBoots = boots;
       try {
         const auto now = static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1957,13 +1996,15 @@ void dispatchPlacementProbeIntentOnce(
         };
 
         try {
+          bool staleAttempt;
           {
             std::lock_guard<std::mutex> lock(operation->mutex);
-            if (operation->cancelled->load() || operation->phase == DiRequestPhase::Terminal ||
-                operation->attempt != sourceAttempt) {
-              completeOne(std::nullopt);
-              continue;
-            }
+            staleAttempt = operation->cancelled->load() ||
+              operation->phase == DiRequestPhase::Terminal || operation->attempt != sourceAttempt;
+          }
+          if (staleAttempt) {
+            completeOne(std::nullopt);
+            continue;
           }
           const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::min(operation->deadline, probeDeadline) - std::chrono::steady_clock::now()).count();
@@ -2044,7 +2085,8 @@ void dispatchPlacementProbeIntentOnce(
                 (std::optional<NativeJson> response) mutable {
                   if (!once->exchange(true)) completion(std::move(response));
                 };
-              const std::string recordPrefix = cacheOnly
+              const std::string recordPrefix = nonce.rfind(detail::PlacementRefreshScope::TAG, 0) == 0
+                ? "NDNSF_DI_NATIVE_PLACEMENT_REFRESH" : cacheOnly
                 ? "NDNSF_DI_NATIVE_PLACEMENT_CACHE" : (remeasurement
                     ? "NDNSF_DI_NATIVE_PLACEMENT_PROBE_REMEASURE"
                     : "NDNSF_DI_NATIVE_PLACEMENT_PROBE");
@@ -2433,6 +2475,82 @@ void dispatchPlacementProbeIntentOnce(
       }
       if (complete && round) complete(std::move(*round));
     }
+  }
+}
+
+// Maintenance never resumes the planner. Each tick has its own nonce, signed
+// authorization and deadline, and only updates the Provider's dedicated cache.
+void
+scheduleProbeRefresh(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
+                     std::uint64_t attempt,
+                     std::shared_ptr<detail::PlacementProbeRefresh> queue = {}) noexcept
+{
+  using Clock = std::chrono::steady_clock;
+  using Mode = NativeRequestRuntime::ProbeRefresh;
+  try {
+    std::lock_guard<std::mutex> lock(operation->mutex);
+    if (!operation->runtime || operation->runtime->probeRefresh == Mode::Off ||
+        operation->cancelled->load() || operation->attempt != attempt ||
+        operation->phase != DiRequestPhase::Committed || !operation->planned ||
+        !operation->encodedRequest)
+      return;
+    const auto& boots = operation->planned->executionLeaseBootByProvider;
+    if (boots.size() < 2)
+      return;
+    if (!queue) {
+      const auto& input = *operation->encodedRequest;
+      queue = std::make_shared<detail::PlacementProbeRefresh>(
+        boots, input.allowedRttPairs, input.allowedGoodputEdges,
+        operation->runtime->probeRefresh == Mode::ShortPeriod,
+        Clock::now(), std::random_device{}());
+    }
+    auto* item = queue->next();
+    if (!item || item->due >= operation->deadline)
+      return;
+    const auto& observer = item->observer;
+    const auto& peer = observer.rttPairs.empty() ? observer.goodputEdges.front().sourceProvider
+                                                : observer.rttPairs.front().destinationProvider;
+    using Scope = detail::PlacementRefreshScope;
+    const auto& localBoot = boots.at(observer.observerProvider);
+    const auto& peerBoot = boots.at(peer);
+    const Scope scope{{{observer.observerProvider, localBoot}, {peer, peerBoot}},
+                      Scope::TAG + Scope::bootTag(localBoot) + Scope::bootTag(peerBoot)};
+    auto ticket = operation->operationRuntime->acquire();
+    const auto weak = std::weak_ptr<NativeInferenceHandle::Operation>(operation);
+    operation->cancelProbeRefresh = operation->operationRuntime->scheduleAt(
+      ticket, item->due, [weak, attempt, queue, item, scope] {
+        auto current = weak.lock();
+        if (!current)
+          return;
+        {
+          std::lock_guard<std::mutex> guard(current->mutex);
+          if (current->attempt != attempt || current->cancelled->load() ||
+              current->phase != DiRequestPhase::Committed)
+            return;
+          current->cancelProbeRefresh = {};
+        }
+        const auto until = std::min(current->deadline,
+                                    Clock::now() + Scope::WINDOW);
+        dispatchPlacementProbeIntentOnce(current, {{item->observer}}, nullptr, until,
+          attempt, false, [weak, attempt, queue, item](NativePlacementProbeRoundV1 result) {
+            const auto active = weak.lock();
+            if (!active)
+              return;
+            const auto row = result.responseByObserver.find(item->observer.observerProvider);
+            const bool ok = row != result.responseByObserver.end() &&
+              row->second.contains("observations") && row->second.at("observations").is_array() &&
+              row->second.at("observations").size() == 1;
+            queue->finish(*item, Clock::now(), ok);
+            logRuntimeEvidence("NDNSF_DI_PROBE_REFRESH observer=" + item->observer.observerProvider +
+              " kind=" + (item->observer.rttPairs.empty() ? "goodput" : "rtt") +
+              " status=" + (ok ? "observed" : "unavailable"));
+            scheduleProbeRefresh(active, attempt, queue);
+          }, scope);
+      });
+  }
+  catch (const std::exception&) {
+    // A stopping scheduler cannot invalidate an already committed request.
+    logRuntimeEvidence("NDNSF_DI_PROBE_REFRESH status=stopped");
   }
 }
 
@@ -2966,6 +3084,7 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
   std::string oldRequest;
   RecoveryExpectations oldRecovery;
   std::function<void()> cancelOldRecovery;
+  std::function<void()> cancelOldRefresh;
   std::optional<NativeConversationTurn> oldConversationTurn;
   std::optional<NativeConversationTurn> replacementConversationTurn;
   std::shared_ptr<NativeConversationCoordinator> conversations;
@@ -3035,6 +3154,7 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
       operation->phase = DiRequestPhase::New;
       oldRecovery = operation->recoveryExpectations;
       cancelOldRecovery = std::move(operation->cancelRecoveryRetry);
+      cancelOldRefresh = std::move(operation->cancelProbeRefresh);
       operation->recoveryExpectations.reset();
       operation->recoveryReadyByRole.clear();
       operation->recoveryPending = false;
@@ -3063,6 +3183,7 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
     " acceptedPrefixTokens=" + std::to_string(acceptedPrefixSize));
   const auto user = operation->user;
   if (cancelOldRecovery) cancelOldRecovery();
+  if (cancelOldRefresh) cancelOldRefresh();
   user->postToIo([user, owner = operation->ownerLease, oldRequest, oldRecovery,
                   oldScopes = std::move(oldScopes)] {
     const ndn::Name id(oldRequest);
@@ -3282,6 +3403,10 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
               return queryLlamaChatCacheHint(user, *runtime, token, offers, role, requestControl);
             };
           }
+          if (operation->advice) {
+            if (!planningRuntime) planningRuntime.emplace(*runtime);
+            planningRuntime->advice = operation->advice;
+          }
           auto planned = planNativeRequestCooperative(planningRuntime ? *planningRuntime : *runtime,
             coreOptions, *inspected, encoded,
             *cooperativeSplitter, *cooperativePlacement, *preparation, *admission,
@@ -3296,7 +3421,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                 operation->requestId, sourceAttempt);
             dispatchPlacementProbeIntent(operation, *planned.placementProbeIntent,
               std::move(planned.placementProbeCacheContext),
-              [continuation](NativePlacementProbeRoundV1 round) {
+              [continuation, deadline = planned.placementDeadline](NativePlacementProbeRoundV1 round) {
+                round.placementDeadline = deadline;
                 (*continuation)(std::make_shared<NativePlacementProbeRoundV1>(
                   std::move(round)));
               });
@@ -3337,6 +3463,24 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           const auto sealedPlanDigest = planned.sealed.planDigest;
           const auto manifestDigest = planned.sealed.core.artifacts.manifestDigest;
           const auto manifestJson = planned.sealed.core.artifacts.canonicalManifestJson;
+          // Only a committed plan can attest which roles should have executed.
+          // Capture the immutable contracts before moving the plan to the operation.
+          std::string selectedRoles;
+          if (operation->options.workStatistics && isRuntimeEvidenceEnabled()) {
+            const auto& core = planned.sealed.core;
+            auto rows = NativeJson::array();
+            for (const auto& [key, role] : core.roleContracts()) {
+              const auto& provider = core.assignment.providerByRole.at(key);
+              const auto boot = planned.executionLeaseBootByProvider.find(provider);
+              rows.push_back({{"role", key}, {"rank", role.rank}, {"provider", provider},
+                {"tensorRank", role.tensorParallelRank}, {"tensorDegree", role.tensorParallelDegree},
+                {"boot", boot != planned.executionLeaseBootByProvider.end() ? boot->second : ""},
+                {"begin", role.layerBegin}, {"end", role.layerEnd},
+                {"artifact", role.artifactDigest}, {"manifest", role.modelManifestDigest},
+                {"graph", role.graphDigest}});
+            }
+            selectedRoles = nativeCanonicalJson(rows);
+          }
           bool published = false;
           {
             std::lock_guard<std::mutex> lock(operation->mutex);
@@ -3370,7 +3514,9 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           operation->user->postToIo([operation, sourceAttempt, coreRequestId,
                                     digest = closure.digest, plan = corePlan,
                                     sealedPlanDigest, manifestDigest, manifestJson,
-                                    usesConflictAdmission = bool(runtime->conflictAdmission),
+                                    selectedRoles = std::move(selectedRoles),
+                                    confirmDrain = runtime->requireResourceEvidence ||
+                                                   bool(runtime->conflictAdmission),
                                     executionLeases = std::move(executionLeases)] {
             try {
               {
@@ -3391,6 +3537,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                        << " epochMs=" << std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::system_clock::now().time_since_epoch()).count()
                        << " planDigest=" << sealedPlanDigest;
+                if (!selectedRoles.empty())
+                  record << " selectedRolesJson=" << selectedRoles;
                 if (!manifestJson.empty())
                   record << " manifestDigest=" << manifestDigest
                          << " manifestJson=" << manifestJson;
@@ -3402,8 +3550,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                 std::lock_guard<std::mutex> lock(operation->mutex);
                 if (!operation->cancelled->load() && operation->attempt == sourceAttempt) {
                   operation->phase = DiRequestPhase::Committed;
-                  if (usesConflictAdmission)
-                    operation->conflictLeaseTransaction = executionLeases;
+                  if (confirmDrain)
+                    operation->completionLeaseTransaction = executionLeases;
                   recover = operation->recoveryPending;
                   if (std::any_of(plan.keyScopes.begin(), plan.keyScopes.end(), [](const auto& key) {
                         return key.name == detail::NATIVE_EXACT_RETENTION_SCOPE;
@@ -3422,6 +3570,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                   }
                 }
               }
+              scheduleProbeRefresh(operation, sourceAttempt);
               if (recover) enqueueOperation(operation, [operation, sourceAttempt] {
                 pollConversationRecovery(operation, sourceAttempt);
               }, "recovery-ready");
@@ -3446,7 +3595,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
               "NATIVE_REQUEST_COMMIT_FAILED", "runtime", "commit", "Core plan commit failed",
               operation->requestId, sourceAttempt), sourceAttempt); }
           });
-          }, "ACK_CLOSED");
+          }, "ACK_CLOSED", sourceAttempt, operation->adviceWorker);
         };
         (*resume)(nullptr);
       };
@@ -3495,7 +3644,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           result.payload = adapter->decodeResult(message.getPayload());
           result.modelDigest = std::move(modelDigest);
           result.planDigest = std::move(planDigest);
-          releaseCompletedConflictLease(operation, sourceAttempt);
+          settleExecutionLeases(operation, sourceAttempt);
           markTerminal(operation, NativeRequestStatus::Succeeded, nullptr, &result, sourceAttempt);
         }, "response", sourceAttempt);
       };
@@ -3644,7 +3793,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           if (needsConversationCommit) {
             commitConversationTurn(operation);
           }
-          releaseCompletedConflictLease(operation, sourceAttempt);
+          settleExecutionLeases(operation, sourceAttempt);
           markTerminal(operation, NativeRequestStatus::Succeeded, nullptr, &result);
         }, "stream-final");
       };
@@ -4456,6 +4605,10 @@ NativeInferenceClient::NativeInferenceClient(
                                           recipient, boot, expires, control);
     };
   }
+  if (configured.advisor == NativePlacementAdvisorMode::Online) {
+    m_adviceWorker = ndn_service_framework::OperationRuntime::create();
+    m_adviceWorker->deferJoinOnDestroy();
+  }
   m_runtime = std::make_shared<const NativeRequestRuntime>(std::move(configured));
   m_conversations = std::move(conversations);
 }
@@ -4591,6 +4744,10 @@ NativeInferenceClient::requestCooperative(
     operation->ioCleanupState = m_ioCleanupState;
     operation->conversations = m_conversations;
     operation->operationRuntime = m_operationRuntime;
+    if (m_runtime && m_runtime->advisor != NativePlacementAdvisorMode::Off) {
+      operation->adviceWorker = m_adviceWorker;
+      operation->advice = std::make_shared<NativePlacementAdviceState>();
+    }
     operation->coreState = std::make_shared<ndn_service_framework::OperationState<
       NativeInferenceResult, NativeInferenceEvent>>(
         m_operationRuntime, ndn_service_framework::OperationState<
@@ -5550,6 +5707,8 @@ void NativeInferenceClient::close() noexcept
   // The Core runtime owns the request worker, timers, and notification
   // deliveries.  Closing it rejects new work and lets existing callbacks
   // converge through its join/drain barrier.
+  if (m_adviceWorker)
+    m_adviceWorker->close();
   m_operationRuntime->close();
 }
 
@@ -5605,6 +5764,8 @@ void NativeInferenceClient::failIo(const std::string& reason) noexcept
       // delivery or synchronous cleanup is itself unavailable.
     }
   }
+  if (m_adviceWorker)
+    m_adviceWorker->close();
   m_operationRuntime->close();
 }
 
@@ -5620,6 +5781,15 @@ bool NativeInferenceClient::drain(std::chrono::milliseconds timeout)
       std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
     if (!m_operationRuntime || !m_operationRuntime->drain(remaining))
       return false;
+    if (m_adviceWorker) {
+      const auto left = [&] {
+        return std::max(std::chrono::milliseconds(0),
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()));
+      };
+      if (!m_adviceWorker->drain(left()) || !m_adviceWorker->joinAfterDrain(left()))
+        return false;
+    }
     std::vector<DepartureWatchLifecycle> watches;
     {
       std::lock_guard<std::mutex> lock(m_mutex);
@@ -5686,12 +5856,15 @@ void NativeInferenceClient::setDrainNotifier(std::function<void()> notifier)
     std::lock_guard<std::mutex> lock(m_ioCleanupState->mutex);
     m_ioCleanupState->notifyOwner = notifier;
   }
+  if (m_adviceWorker)
+    m_adviceWorker->setNotifyCallback(notifier);
   m_operationRuntime->setNotifyCallback(std::move(notifier));
 }
 
 bool NativeInferenceClient::isQuiescent() const noexcept
 {
   if ((m_operationRuntime && !m_operationRuntime->isQuiescent()) ||
+      (m_adviceWorker && !m_adviceWorker->isQuiescent()) ||
       (m_ioCleanupState &&
        m_ioCleanupState->pending.load(std::memory_order_acquire) != 0))
     return false;
@@ -5706,7 +5879,8 @@ bool NativeInferenceClient::isQuiescent() const noexcept
 
 bool NativeInferenceClient::isWorkerThread() const noexcept
 {
-  return m_operationRuntime && m_operationRuntime->isWorkerThread();
+  return (m_operationRuntime && m_operationRuntime->isWorkerThread()) ||
+         (m_adviceWorker && m_adviceWorker->isWorkerThread());
 }
 
 std::shared_ptr<NativeConversationCoordinator>

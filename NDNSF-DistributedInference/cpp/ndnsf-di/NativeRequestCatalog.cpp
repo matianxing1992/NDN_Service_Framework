@@ -989,6 +989,32 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       transformerStrategy = std::make_shared<qwen::NativeQwenLayerSplit>(
         transformerLayerSplit(split, modelFamily));
     }
+    // A pipeline cut tensor is priceable only when the source graph supplies its
+    // hidden width. Derive that width from the admitted source facts; when no
+    // facts are available the width stays symbolic and the dependency stays
+    // unknown, which is the maintained behaviour rather than a guess.
+    std::optional<std::uint64_t> sourceHidden;
+    try {
+      const auto& layoutForLayers = groupedTransformer ? alternativeLayouts->front() : split;
+      const auto layers = layoutForLayers.at("layer_ranges").back().at(1).get<std::uint64_t>();
+      if (!source.modelBytes.empty()) {
+        const auto shape = qwen::deriveQwenTpShape(source.modelBytes, layers);
+        if (shape.hidden > 0)
+          sourceHidden = shape.hidden;
+      }
+      else if (entry.sourceGraphInspection) {
+        const auto shape = qwen::deriveQwenTpShapeFromGraphMetadata(
+          entry.sourceGraphInspection->graphMetadataJson, layers,
+          entry.sourceGraphInspection->initializerConsumers);
+        if (shape.hidden > 0)
+          sourceHidden = shape.hidden;
+      }
+    }
+    catch (const std::exception&) {
+      // No admitted source fact can price this cut tensor; keep it unknown.
+      sourceHidden.reset();
+    }
+    transformerStrategy->bindSourceHidden(sourceHidden);
     model.graph = transformerStrategy->inspectGraph(
       model.descriptor, model.descriptor.sourceRevision, entry.recipe.maxNodes);
     result.cooperativeSplitter = transformerStrategy;
@@ -1912,7 +1938,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   auto transferProfiles = root.value("request_transfer_profiles", NativeJson::array());
   if (!transferProfiles.is_array() || transferProfiles.size() > 8)
     throw std::invalid_argument("invalid request transfer profile collection");
-  for (const auto& profile : transferProfiles) {
+  for (auto& profile : transferProfiles) {
     if (!profile.is_object() ||
         profile.value("schema", std::string{}) != "ndnsf-di-request-transfer-profile-v1" ||
         profile.value("source_digest", std::string{}) != result.model.canonicalSourceDigest ||
@@ -1920,6 +1946,26 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
         !profile.contains("dependencies") || !profile.at("dependencies").is_array() ||
         profile.at("dependencies").size() > 64)
       throw std::invalid_argument("request transfer profile differs from pinned source");
+    // Layouts use the same stage names. Resolve the catalog index only after
+    // binding the native state contracts that contribute to candidate identity.
+    const auto scopeRows = [&](NativeJson& rows) {
+      if (!rows.is_array() || rows.size() > 64)
+        throw std::invalid_argument("invalid transfer profile dimensions");
+      for (auto& row : rows) {
+        if (!row.contains("layout_index")) continue;
+        const auto& index = row.at("layout_index");
+        if ((!groupedTransformer && preparedCandidates.size() != 1) ||
+            !index.is_number_unsigned() || index.get<std::uint64_t>() >= preparedCandidates.size() ||
+            row.contains("candidate_digest"))
+          throw std::invalid_argument("invalid transfer profile layout index");
+        row["candidate_digest"] =
+          preparedCandidates.at(index.get<std::size_t>()).candidate.candidateDigest;
+        row.erase("layout_index");
+      }
+    };
+    scopeRows(profile.at("dependencies"));
+    if (profile.contains("shape_template"))
+      scopeRows(profile.at("shape_template").at("dependencies"));
   }
   auto ownedTemplate = std::shared_ptr<const NativePreparedPlanningTemplate>(
     new const NativePreparedPlanningTemplate(

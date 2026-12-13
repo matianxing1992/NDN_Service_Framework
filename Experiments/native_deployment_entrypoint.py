@@ -20,6 +20,7 @@ def run_deployment(argv, *, require_workload=False, required_adapter=None):
     parser.add_argument('--deployment', required=True)
     parser.add_argument('--timeout', type=float, default=1800)
     parser.add_argument('--debug', action='store_true')
+    parser.add_argument('--cpu-placement', type=Path, help='MiniNDN actor CPU map for cluster up')
     parser.add_argument('--timing', action='store_true',
                         help='record native phase and Provider readiness events')
     parser.add_argument('--verify', action='store_true',
@@ -30,6 +31,8 @@ def run_deployment(argv, *, require_workload=False, required_adapter=None):
     args = parser.parse_args(argv)
     if (args.debug or args.timing) and args.action != 'run':
         parser.error('--debug and --timing only apply to run')
+    if args.cpu_placement is not None and args.action != 'run':
+        parser.error('--cpu-placement applies to run')
     if args.verify and args.action != 'run':
         parser.error('--verify applies to run')
     if (args.oracle or args.model_reference_source) and not args.verify:
@@ -77,6 +80,8 @@ def run_deployment(argv, *, require_workload=False, required_adapter=None):
         command.append('--debug')
     if args.verify or args.timing:
         command.append('--timing')
+    if args.cpu_placement is not None:
+        command.extend(['--cpu-placement', str(args.cpu_placement)])
     result = main(command)
     if result or not args.verify:
         return result

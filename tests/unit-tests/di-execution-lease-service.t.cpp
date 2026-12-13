@@ -2,14 +2,53 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeArtifactPolicyAuthority.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeObservedOfferV3.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderResourceProbe.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit-authority.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
 
 #include <array>
+#include <future>
 
 namespace ndnsf::di::test {
 
 BOOST_AUTO_TEST_SUITE(DiExecutionLeaseService)
+
+BOOST_AUTO_TEST_CASE(OfferAccountsForSharedLeaseCommitmentsWithoutWrapping)
+{
+  ProviderResourceSnapshot measured;
+  measured.hostAvailableMemoryBytes = 800;
+  measured.stagingAvailableBytes = 300;
+  measured.limits = {2000, 600, 400, 500, ProviderDiskMedia::Ssd};
+  measured.networkInterface.emplace();
+  measured.networkInterface->linkBytesPerSecond = 350;
+  auto available = measured;
+  const NativeLeaseResourceCharge first{400, 200, {{"cuda:0", 250}}, 1000, 300};
+  NativeDeviceResourceObservationV3 device;
+  device.device = "cuda:1";
+  device.freeMemoryMb = 251;
+  first.deductFrom(device);
+  BOOST_CHECK_EQUAL(device.freeMemoryMb, 251);
+  device.device = "cuda:0";
+  first.deductFrom(device);
+  BOOST_CHECK_EQUAL(device.freeMemoryMb, 1);
+  first.deductFrom(device);
+  BOOST_CHECK_EQUAL(device.freeMemoryMb, 0);
+  first.deductFrom(available);
+  BOOST_CHECK_EQUAL(available.hostAvailableMemoryBytes, 200);
+  BOOST_CHECK_EQUAL(available.stagingAvailableBytes.value(), 100);
+  BOOST_CHECK_EQUAL(available.limits.cpuMillicores, 1000);
+  BOOST_CHECK_EQUAL(available.limits.nicBytesPerSecond, 50);
+  first.deductFrom(available);
+  BOOST_CHECK_EQUAL(available.hostAvailableMemoryBytes, 0);
+  BOOST_CHECK_EQUAL(available.stagingAvailableBytes.value(), 0);
+  BOOST_CHECK_EQUAL(available.limits.cpuMillicores, 0);
+  BOOST_CHECK_EQUAL(available.limits.nicBytesPerSecond, 0);
+  BOOST_CHECK(!available.networkInterface);
+  BOOST_CHECK_EQUAL(measured.hostAvailableMemoryBytes, 800);
+  BOOST_CHECK_EQUAL(measured.stagingAvailableBytes.value(), 300);
+  BOOST_CHECK_EQUAL(measured.limits.cpuMillicores, 2000);
+}
 
 BOOST_AUTO_TEST_CASE(PythonFixtureRoundTripsByteForByte)
 {
@@ -74,6 +113,48 @@ BOOST_AUTO_TEST_CASE(AuthenticatedContextAndTrustedConflictKeysDriveCoreTable)
     service.handle(forgedContext, encodeLeaseOperationRequest(prepare), 1100));
   BOOST_CHECK(!forged.status);
   BOOST_CHECK_EQUAL(forged.reasonCode, "LEASE_BINDING_MISMATCH");
+}
+
+BOOST_AUTO_TEST_CASE(SharedProviderSerializesCompetingServicesAndReclaimsExpiredCapacity)
+{
+  const auto shared = std::make_shared<SharedExecutionLeaseState>("epoch-A");
+  const auto reserve = [&](unsigned index, std::uint64_t now, const std::string& attempt) {
+    const auto name = "/model/" + std::to_string(index);
+    ExecutionLeaseService service("/provider", name, [](const auto&, const auto&) {
+      return std::vector<std::string>{"shared-host:0"};
+    }, shared);
+    LeaseOperationRequest prepare;
+    prepare.requestId = "request-" + std::to_string(index);
+    prepare.planDigest = "plan-" + std::to_string(index);
+    prepare.idempotencyKey = attempt + std::to_string(index);
+    prepare.targetServiceName = name;
+    prepare.resourceBindingProof = ndn::Buffer{1, 2, 3};
+    prepare.roles = {"/stage"};
+    prepare.providerEpoch = "epoch-A";
+    prepare.expiresAtMs = now + 500;
+    const ExecutionLeaseRequestContext context{
+      "/user", "/provider", EXECUTION_LEASE_SERVICE_NAME, prepare.requestId};
+    return decodeLeaseOperationResponse(service.handle(context,
+      encodeLeaseOperationRequest(prepare), now));
+  };
+  std::promise<void> release;
+  const auto start = release.get_future().share();
+  auto first = std::async(std::launch::async, [&] {
+    start.wait();
+    return reserve(0, 1000, "prepare");
+  });
+  release.set_value();
+  const auto b = reserve(1, 1000, "prepare");
+  const auto a = first.get();
+  BOOST_REQUIRE_NE(a.status, b.status);
+  BOOST_CHECK_EQUAL((a.status ? b : a).reasonCode, "LEASE_CAPACITY_REJECTED");
+  const auto replay = reserve(a.status ? 0 : 1, 1000, "prepare");
+  BOOST_REQUIRE(replay.status);
+  BOOST_CHECK_EQUAL(replay.leaseId, (a.status ? a : b).leaseId);
+  BOOST_CHECK_EQUAL(shared->table.counters(1000).activePrepared, 1U);
+  BOOST_CHECK_EQUAL(shared->table.counters(1501).activePrepared, 0U);
+  BOOST_REQUIRE(reserve(a.status ? 1 : 0, 1501, "retry").status);
+  BOOST_CHECK_EQUAL(shared->table.counters(2002).activePrepared, 0U);
 }
 
 BOOST_AUTO_TEST_CASE(MalformedAndUnknownVersionFailClosed)

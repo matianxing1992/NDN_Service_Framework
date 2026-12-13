@@ -1,4 +1,5 @@
 #pragma once
+#include "placement-advice.hpp"
 #include <stdexcept>
 #include <array>
 #include <cstdint>
@@ -13,6 +14,82 @@
 
 namespace ndnsf::di {
 struct NativeRolePlacementProposalV3;
+
+/** One source, CPU profile and input/context bucket, indexed by stage degree. */
+struct NativePlacementCalibration
+{
+  struct Timing
+  {
+    double coldMs;
+    double warmMs;
+    double prefillMsPerLayer;
+    double decodeMsPerLayer;
+  };
+
+  std::string sourceDigest;
+  std::string precision;
+  std::string quantization;
+  std::string backend;
+  std::string cpu;
+  std::uint64_t maxInputTokens = 0;
+  std::uint64_t maxContextTokens = 0;
+  double resultMs = 0;
+  std::map<std::uint64_t, Timing> byDegree;
+
+  static NativePlacementCalibration parse(const NativeJson& value);
+};
+
+/** Immutable, local linear predictor. The feature order is part of the schema. */
+struct NativePlacementWeights
+{
+  struct Feature
+  {
+    double mean;
+    double scale;
+    double minimum;
+    double maximum;
+    double coefficient;
+  };
+
+  std::string mode;
+  std::string digest;
+  std::string calibrationDigest;
+  std::vector<Feature> features;
+  double intercept = 0;
+  double minimumLogRatio = 0;
+  double maximumLogRatio = 0;
+  bool shadow = true;
+
+  static NativePlacementWeights
+  parse(const std::string& wire, const std::string& expectedDigest, const std::string& mode,
+        const std::string& calibrationDigest, bool shadow);
+};
+
+std::optional<double>
+predictPlacementValue(const NativePlacementWeights& weights, const std::vector<double>& input);
+
+struct NativePlacementPrediction;
+
+struct NativePlacementCostInput
+{
+  NativePlacementPrediction* prediction = nullptr;
+  const NativePlacementCalibration* calibration = nullptr;
+  const NativeExecutionPlan* plan = nullptr;
+  std::string sourceDigest;
+  std::string precision;
+  std::string quantization;
+  std::uint64_t inputTokens = 0;
+  std::uint64_t generatedTokens = 0;
+  std::string tokenName;
+  std::string outputRole;
+  std::vector<std::string> tokenConsumers;
+  // Cardinality from the candidate, keyed by the exact producing port.
+  std::map<std::pair<std::string, std::string>, std::uint64_t> elementsPerToken;
+  // The bounded exact oracle observes complete assignments, without replacing
+  // the strategy or authorizing an assignment.
+  std::function<void(const std::map<std::string, std::string>&,
+                     std::optional<double>)> visit;
+};
 /** Expected feasibility outcome, distinct from malformed or unauthenticated input. */
 class NativeNoFeasiblePlacement : public std::runtime_error
 {
@@ -70,6 +147,13 @@ struct NativeRolePlacementProposalV3
   std::optional<NativePlacementProbeIntentV1> placementProbeIntent;
 };
 
+/** Optional model choice. The analytical proposal remains independently available. */
+struct NativePlacementPrediction
+{
+  std::optional<NativeRolePlacementProposalV3> proposal;
+  bool shadow = true;
+};
+
 struct NativeChirpBandwidthEstimateV4
 {
   std::string status = "UNKNOWN";
@@ -95,6 +179,9 @@ public:
   explicit NativeObservationAwarePlacementV4(
     std::size_t beamWidth = 32, std::size_t maxAssignmentStates = 4096,
     std::string scoreMode = "preparation-and-network");
+  NativeObservationAwarePlacementV4(std::size_t beamWidth, std::size_t maxAssignmentStates,
+    std::string scoreMode, std::shared_ptr<const NativePlacementWeights> weights,
+    NativePlacementAdvisorMode advisor = NativePlacementAdvisorMode::Off);
 
   NativeStrategyIdentity identity() const override;
   NativeRolePlacementProposalV3 proposeRoles(
@@ -117,6 +204,8 @@ private:
   std::size_t m_beamWidth;
   std::size_t m_maxAssignmentStates;
   std::string m_scoreMode;
+  std::shared_ptr<const NativePlacementWeights> m_weights;
+  NativePlacementAdvisorMode m_advisor;
 };
 
 /** Policy-neutral validation: feasible custom assignments need not equal the default ranking. */

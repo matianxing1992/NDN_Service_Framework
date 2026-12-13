@@ -844,6 +844,16 @@ queryNativeProviderResidencyOwnersV4(
         candidateArtifacts, processEpoch, capturedAtMs, expiresAtMs)
     : NativeProviderResidencyOwnerResultV4{
         NativeProviderResidencyOwnerV4::PersistentRecipeCache, false, {}});
+  if (isRuntimeEvidenceEnabled()) {
+    // Report counts only. Cache keys and unselected material stay local.
+    const auto summary = [](const auto& owner) {
+      return owner.complete ? std::to_string(owner.rows.size()) : std::string("unknown");
+    };
+    logRuntimeEvidence("NDNSF_DI_RESIDENCY_QUERY candidates=" +
+      std::to_string(candidateArtifacts.size()) + " artifact=" + summary(owners[0]) +
+      " runner=" + summary(owners[1]) + " session=" + summary(owners[2]) +
+      " plaintext=" + summary(owners[3]) + " recipe=" + summary(owners[4]));
+  }
   return combineNativeProviderResidencyOwnersV4(owners);
 }
 
@@ -1311,6 +1321,20 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
     if (isAuthorized)
       rows.push_back(row);
   }
+  // Observation only: name the directed pairs this offer carries, so a run can
+  // tell which provider published an observation with itself as the source.
+  {
+    std::string pairs;
+    for (const auto& row : rows) {
+      if (!pairs.empty()) pairs += ",";
+      pairs += row.at("src_peer").get<std::string>() + ">" +
+        row.at("dst_peer").get<std::string>() + "/" + row.at("kind").get<std::string>();
+      if (pairs.size() > 400) break;
+    }
+    logRuntimeEvidence("NDNSF_DI_OFFER_LINK_ROWS provider=" + config.provider +
+      " requestId=" + requestId + " rows=" + std::to_string(rows.size()) +
+      " pairs=" + pairs);
+  }
   std::set<std::tuple<std::string, std::string, std::string>> edgeKinds;
   for (const auto& row : rows) {
     validateLinkObservation(row, config.provider, config.bootEpoch, roster, nowMs,
@@ -1424,7 +1448,41 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
     candidate["signature"] = signature;
     const auto wire = nativeCanonicalJson(candidate);
     if (wire.size() <= MAX_V4_OFFER_BYTES) {
-      if (wires.empty()) primaryLinkRowCount = rows.size();
+      if (wires.empty()) {
+        primaryLinkRowCount = rows.size();
+        if (isRuntimeEvidenceEnabled()) {
+          // Name the rows that reach the offer: a count alone cannot show
+          // whether a row matches the role the requester will price, and the
+          // placement keeps its documented fallback for any role it cannot
+          // price. This observes only; it changes no row and no decision.
+          std::string rowSummary;
+          for (std::size_t index = 0; index < residencyRows.size() && index < 4; ++index) {
+            const auto& row = residencyRows[index];
+            std::string devices;
+            if (row.contains("device_set") && row.at("device_set").is_array()) {
+              for (const auto& device : row.at("device_set")) {
+                if (!device.is_string()) continue;
+                if (!devices.empty()) devices += ",";
+                devices += device.get<std::string>();
+              }
+            }
+            const auto manifest = row.value("model_manifest_digest", std::string{});
+            rowSummary += " [role=" + row.value("role", std::string{}) +
+              " rank=" + std::to_string(row.value("rank", std::uint64_t{0})) +
+              " state=" + row.value("state", std::string{}) +
+              " backend=" + row.value("backend", std::string{}) +
+              " devices=" + devices +
+              " manifest=" + manifest.substr(0, 19) +
+              " load_ms=" + (row.contains("estimated_load_ms") && row.at("estimated_load_ms").is_number()
+                ? std::to_string(row.at("estimated_load_ms").get<double>()) : std::string("null")) + "]";
+          }
+          logRuntimeEvidence("NDNSF_DI_RESIDENCY_OFFER requestId=" + requestId +
+            " state=" + activeResidencyState + " requested=" +
+            std::to_string(residency.rows.size()) + " included=" +
+            std::to_string(residencyRows.size()) + " bytes=" + std::to_string(wire.size()) +
+            rowSummary);
+        }
+      }
       wires.push_back(wire);
     }
     if (!rows.empty()) {

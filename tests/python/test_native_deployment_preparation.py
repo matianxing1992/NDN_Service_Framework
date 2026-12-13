@@ -353,6 +353,29 @@ def _decode_bundle(payload):
 
 
 class LocalProfileProjectionTest(unittest.TestCase):
+    def test_transfer_profile_preserves_catalog_index_across_ranked_layout(self):
+        stages = ["/stage/0", "/stage/1"]
+        layouts = [dict(roles=stages, layer_ranges=[[0, cut], [cut, 6]],
+                        tensor_degrees=[2 if cut == 3 else 1, 1]) for cut in (2, 3, 4)]
+        catalog = dict(splitter=dict(kind="QWEN", layouts=layouts),
+                       source={"digest": "fixture"}, node_mapping={})
+
+        def shapes(source, digest, mapping, roles, ranges, payload, count, *, include_decode):
+            self.assertTrue(include_decode)
+            row = {"producer_role": roles[0]["role"], "consumer_role": roles[1]["role"],
+                   "cut": ranges[0][1]}
+            return dict(dependencies=[row], shape_template=dict(dependencies=[dict(row)]))
+
+        with patch("native_qwen_transfer_profile.initial_transfer_profile", shapes):
+            profile, = prepare.qwen_transfer_profiles(catalog, "fixture", b"prompt", 4)
+        for view in (profile, profile["shape_template"]):
+            self.assertEqual([(row["layout_index"], row["cut"]) for row in view["dependencies"]],
+                             [(0, 2), (2, 4)])
+        self.assertEqual(prepare.declared_qwen_layout_roles(catalog["splitter"]),
+                         stages + ["/stage/0/Tensor/Rank/0", "/stage/0/Tensor/Rank/1",
+                                   "/stage/1/Tensor/Rank/0"])
+
+
     def fixture(self, root, *, platform=None, providers=None, turns=None,
                 nodes=None, budgets=None, generation=None):
         def commit(name, value):
@@ -686,6 +709,12 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
             self.assertEqual(list(cache.iterdir()), [])
 
             provider = profile["providers"][0]
+            for lease in (True, 999, "120000", profile["budgets"]["requestTimeoutMs"] + 1):
+                provider["resources"]["admission-lease-ttl-ms"] = lease
+                target.write_text(json.dumps(profile))
+                with self.assertRaisesRegex(ValueError, "PROVIDER_LEASE_INVALID: provider-0"):
+                    prepare.load_local_profile(target)
+            del provider["resources"]["admission-lease-ttl-ms"]
             provider["roles"] = [roles[0]]
             target.write_text(json.dumps(profile))
             with self.assertRaisesRegex(ValueError, "FIELDS_INVALID: providers"):
@@ -745,6 +774,7 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
                 catalog["recipe"] = dict(max_source_bytes=1024, max_assembled_bytes=2048,
                                          artifact_profile_digest="sha256:" + "d" * 64)
                 if mode == "dynamic-qwen":
+                    profile["providers"][0]["resources"]["admission-lease-ttl-ms"] = 120000
                     profile["model"]["family"] = "qwen"
                     catalog["splitter"] = {"kind": "QWEN", "layouts": [
                         {"roles": ["/PP/0", "/PP/1"], "tensor_degrees": [1, 1]},
@@ -837,7 +867,9 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
 
                     self.assertEqual([actor["resources"]["cpus"] for actor in providers],
                                      list(range(1, len(providers) + 1)))
-                    for actor in providers:
+                    for i, actor in enumerate(providers):
+                        expected = 120000 if mode == "dynamic-qwen" and i == 0 else None
+                        self.assertEqual(actor["parameters"].get("admission-lease-ttl-ms"), expected)
                         self.assertNotIn("roles", actor["parameters"])
                         self.assertTrue(actor["parameters"]["selection-provisioned"])
                         self.assertEqual(actor["parameters"]["limit-nic-mbps"], 250)

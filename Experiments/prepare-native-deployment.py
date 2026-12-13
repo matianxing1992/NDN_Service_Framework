@@ -27,7 +27,8 @@ import tempfile
 
 from model_assets import (contained_file, file_digest, prepare_source_cache, read_json,
                           validate_manifest, verify_file)
-from qwen_catalog_layout import LayoutError, derive_catalog, validate_catalog_layout
+from qwen_catalog_layout import (LayoutError, declared_qwen_layout_roles, derive_catalog,
+                                 validate_catalog_layout)
 from native_probe_validation_links import render_anchored_probe_validation_schema
 from TigerCluster.runtime.processes import run_finite_application
 
@@ -55,6 +56,7 @@ WIRED_VARIANTS = (WIRED_TP, "qwen06b-wired-star-pp-cpu", WIRED_SINGLE)
 WIRED_FULL_CATALOG = "fixtures/native-deployment/qwen06b-full-catalog.json"
 PREPARATION_RESOURCES = (
     "prepare-native-deployment.py", "model_assets.py", "native_probe_validation_links.py",
+    "native_qwen_transfer_profile.py",
     "TigerCluster/runtime/processes.py", "profiles/qwen06b-tp-cpu.json",
     PIPELINE_PROFILE_FILE,
     "recipes/qwen3-0.6b-int4.json", "recipes/qwen3-4b-q4f16.json",
@@ -460,27 +462,31 @@ def _local_object(value, field, required=(), optional=()):
     return value
 
 
-def declared_qwen_layout_roles(split):
-    """Return role names for deployment grants; C++ admits and prepares layouts."""
-    layouts = split.get("layouts")
-    if split.get("kind") != "QWEN" or not isinstance(layouts, list) or not 2 <= len(layouts) <= 1024:
-        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layouts")
-    names = []
-    for layout in layouts:
-        roles = layout.get("roles") if isinstance(layout, dict) else None
-        degrees = layout.get("tensor_degrees") if isinstance(layout, dict) else None
-        if (not isinstance(roles, list) or not roles or
-                any(not isinstance(role, str) or not role for role in roles) or
-                len(roles) != len(set(roles)) or not isinstance(degrees, list) or
-                len(degrees) != len(roles) or
-                any(type(degree) is not int or not 1 <= degree <= 1024 for degree in degrees)):
-            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layout roles")
-        if any(degree > 1 for degree in degrees):
-            names.extend(f"{role}/Tensor/Rank/{rank}"
-                         for role, degree in zip(roles, degrees) for rank in range(degree))
+def qwen_transfer_profiles(catalog, source, input_payload, token_count):
+    """Project source tensor facts for the exact layouts supplied by the adapter."""
+    from native_qwen_transfer_profile import initial_transfer_profile
+
+    split = catalog["splitter"]
+    combined = None
+    for index, layout in enumerate(split.get("layouts", [split])):
+        if len(layout["roles"]) < 2 or any(d > 1 for d in layout["tensor_degrees"]):
+            continue  # Tensor-parallel steps carry their own slot contracts.
+        profile = initial_transfer_profile(
+            source, catalog["source"]["digest"], catalog["node_mapping"],
+            [{"role": role} for role in layout["roles"]], layout["layer_ranges"],
+            input_payload, token_count, include_decode=True)
+        for collection in (profile, profile["shape_template"]):
+            for row in collection["dependencies"]:
+                row["layout_index"] = index
+        if combined is None:
+            combined = profile
         else:
-            names.extend(roles)
-    return list(dict.fromkeys(names))
+            for target, rows in ((combined, profile),
+                                 (combined["shape_template"], profile["shape_template"])):
+                target["dependencies"].extend(rows["dependencies"])
+                if len(target["dependencies"]) > 64:
+                    raise ValueError("DEPLOYMENT_REQUEST_TRANSFER_PROFILE_LIMIT")
+    return [combined] if combined is not None else []
 
 
 def load_local_profile(path):
@@ -499,8 +505,8 @@ def load_local_profile(path):
     if not isinstance(split, dict):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
     grouped_layouts = "layouts" in split
-    if grouped_layouts:
-        roles = declared_qwen_layout_roles(split)
+    if grouped_layouts or split.get("kind") == "QWEN" and "tensor_degrees" in split:
+        roles = declared_qwen_layout_roles(split, single=not grouped_layouts)
     else:
         roles = split.get("roles")
         if (not isinstance(roles, list) or not 1 <= len(roles) <= 2 or
@@ -537,10 +543,12 @@ def load_local_profile(path):
     if isinstance(platform, str):
         platform = {"kind": platform}
     platform = _local_object(platform, "platform", ("kind",),
-                             ("topology", "default_node", "actor_nodes"))
+                             ("topology", "default_node", "actor_nodes", "egress"))
     kind = platform["kind"]
     if kind not in LOCAL_PLATFORMS:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID")
+    if "egress" in platform and kind != "minindn":
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: egress requires minindn")
     topology_source = None
     topology_hosts = None
     if kind == "minindn":
@@ -569,11 +577,49 @@ def load_local_profile(path):
     if dynamic:
         placement_options.update(placement_strategy="native-observation-aware-v4",
                                  max_candidates=len(split["layouts"]) if grouped_layouts else 2)
+    if "requireResourceEvidence" in profile:
+        if type(profile["requireResourceEvidence"]) is not bool:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_RESOURCE_EVIDENCE_INVALID")
+        placement_options["require_resource_evidence"] = profile["requireResourceEvidence"]
+    if "probeRefresh" in profile:
+        refresh = profile["probeRefresh"]
+        if kind != "minindn" or refresh not in ("off", "periodic", "short-period"):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROBE_REFRESH_INVALID")
+        placement_options["probe_refresh"] = refresh
     if "placementScoreMode" in profile:
         score_mode = profile["placementScoreMode"]
-        if not dynamic or score_mode not in ("preparation-and-network", "network-only"):
+        if not dynamic or score_mode not in ("preparation-and-network", "network-only",
+                                              "request-cost", "learned-cost", "linear-rank"):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLACEMENT_SCORE_MODE_INVALID")
         placement_options["placement_score_mode"] = score_mode
+        if score_mode in ("request-cost", "learned-cost", "linear-rank"):
+            row = profile.get("placementCalibration")
+            if (not isinstance(row, dict) or kind != "minindn" or
+                    profile.get("requireResourceEvidence") is not True):
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_CALIBRATION_REQUIRED")
+            source = verify_file(path.parent, row)
+            if not 0 < row["bytes"] <= 1024 * 1024:
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_CALIBRATION_SIZE")
+            placement_options["placement_calibration"] = {
+                "path": str(source), "sha256": "sha256:" + row["sha256"]}
+    advisor = profile.get("placementAdvisor", "off")
+    if advisor != "off":
+        if (advisor not in ("shadow", "online") or not dynamic or kind != "minindn" or
+                profile.get("placementScoreMode") != "request-cost" or not grouped_layouts or
+                len(split["layouts"]) < 2 or any(p.get("gpu_devices") for p in profile["providers"])):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ADVISOR_INVALID")
+        placement_options["placement_advisor"] = advisor
+    if profile.get("placementScoreMode") in ("learned-cost", "linear-rank"):
+        row = profile.get("placementWeights")
+        shadow = profile.get("placementShadow", True)
+        if (not isinstance(row, dict) or type(shadow) is not bool or
+                type(row.get("bytes")) is not int or not 0 < row["bytes"] <= 65536):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_WEIGHTS_INVALID")
+        source = verify_file(path.parent, row)
+        placement_options["placement_weights"] = {
+            "path": str(source), "sha256": "sha256:" + row["sha256"], "shadow": shadow}
+    elif "placementWeights" in profile or "placementShadow" in profile:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_WEIGHTS_UNUSED")
     provider_rows = profile.get("providers")
     if not isinstance(provider_rows, list) or not provider_rows:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID")
@@ -589,7 +635,14 @@ def load_local_profile(path):
             resource_limits = _local_object(
                 row["resources"], "providers.resources",
                 ("cpus", "limit-memory-mib", "limit-disk-mib", "limit-nic-mbps", "disk-media"),
-                ("limit-cpu-millicores", "nic-interface"))
+                ("limit-cpu-millicores", "nic-interface", "admission-lease-ttl-ms"))
+            # The native Provider clamps execution leases to at least one second.
+            # A requester timeout must never silently extend Provider authority.
+            if "admission-lease-ttl-ms" in resource_limits:
+                lease = resource_limits["admission-lease-ttl-ms"]
+                if type(lease) is not int or not 1000 <= lease <= min(
+                        budgets["requestTimeoutMs"], 3600000):
+                    raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_LEASE_INVALID: " + actor)
             cpus = resource_limits["cpus"]
             if (any(type(value) is not int or value <= 0
                     for field, value in resource_limits.items()
@@ -793,6 +846,7 @@ def load_local_profile(path):
             provider_capture[provider_id] = values
     projection = dict(
         platform=kind, topology_source=topology_source, placement_mode=placement_mode,
+        egress=platform.get("egress"),
         placement_options=placement_options,
         providerCapture=provider_capture,
         node_order=list(node_rows),
@@ -1681,7 +1735,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     devices_by_provider = {"provider-" + str(index): provider_devices[index]
                            for index in range(len(provider_nodes))}
     names = ["controller", "authority", "requester", *provider_roles]
-    uses_repo_source = placement is None or placement["model_input"]["mode"] == "source"
+    uses_repo_source = model_cache is None and (
+        placement is None or placement["model_input"]["mode"] == "source")
     if uses_repo_source:
         names.insert(3, "repo")
     identities = {name: namespace + "/" + name for name in names}
@@ -1859,6 +1914,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             shutil.copyfile(local_projection["topology_source"], topology)
             platform = dict(kind="minindn", topology=str(topology),
                             topology_sha256="sha256:" + file_digest(topology))
+            if local_projection.get("egress") is not None:
+                platform["egress"] = local_projection["egress"]
         else:
             platform = dict(kind="host")
     else:
@@ -1997,6 +2054,11 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         if not use_conversation:
             request["independent_requests"] = True
         request.update(local_projection["placement_options"])
+        if (request.get("placement_score_mode") in ("request-cost", "learned-cost", "linear-rank") and
+                catalog["splitter"]["kind"] == "QWEN"):
+            catalog["request_transfer_profiles"] = qwen_transfer_profiles(
+                catalog, assets["canonicalGraph"], Path(turns[0]["input_file"]).read_bytes(),
+                len(frozen[0]["token_ids"]))
     actors = []
     for actor, identity in identities.items():
         kind = "provider" if actor in provider_roles else "artifact-authority" if actor == "authority" else actor
@@ -2039,9 +2101,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         certificateName=offer_signers[actor]["certificateName"])
         for actor in provider_roles]
     if not uses_repo_source:
-        model_input = placement["model_input"]
-    elif model_cache is not None:
-        model_input = dict(model_cache)
+        model_input = dict(model_cache) if model_cache is not None else placement["model_input"]
     else:
         model_input = dict(
             mode="source", repo_target=dict(repo_node=identities["repo"],
@@ -2061,6 +2121,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         offer_admission=dict(candidate_digest=candidate_digest, public_key_files={key[2]: str(key[1]) for key in offers.values()},
             policy=dict(schema="spec180-provider-offer-trust-v1", candidateId=candidate_digest[7:],
                 candidateDigest=candidate_digest, trustSchema=namespace + "/trust", entries=admission_entries)))
+    if any("next_mbps" in row for row in platform.get("egress", [])):
+        requester.update(test_only=True, test_network_barrier=dict(
+            ready_file=str(output_root / "network-ready"),
+            release_file=str(output_root / "network-continue"), timeout_ms=30000))
     if use_conversation:
         requester["conversation"] = dict(schema="ndnsf-di-native-conversation-v1",
             owner=dict(requester_identity=identities["requester"], service_name=network["service"], security_domain_digest=security_digest),
