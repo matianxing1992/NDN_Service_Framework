@@ -1402,6 +1402,7 @@ def build(bld):
             'Experiments/qwen4-ep/make-ep-config.py',
             'Experiments/qwen4-ep/reference-4096-512.json',
             'Experiments/qwen4-ep/run-paired-boots.sh',
+            'Experiments/qwen4-ep/prepare-strata-source.sh',
             'Experiments/qwen_catalog_layout.py',
             'Experiments/NDNSF_DI_Qwen06B_2080Ti_Preflight.py',
             'Experiments/NDNSF_DI_2080Ti_LayoutReport.py',
