@@ -173,15 +173,39 @@ runnerReuseKey(const NativeSelectionProjectionV3& projection,
     ++loggedKeys;
     const auto stepDigest = projection.plan.steps.empty() ? std::string{}
       : detail::nativeRoleStepContractDigest(projection.plan, role.selectedRole);
-    logRuntimeEvidence("NDNSF_DI_RUNNER_REUSE_KEY role=" + role.role +
-      " selectedRole=" + role.selectedRole + " rank=" + std::to_string(role.rank) +
-      " layers=" + std::to_string(role.layerBegin) + "-" + std::to_string(role.layerEnd) +
-      " backend=" + role.backend + " artifact=" + role.artifactDigest +
-      " recipe=" + role.recipeDigest +
-      " steps=" + std::to_string(projection.plan.steps.size()) +
-      " stepDigest=" + stepDigest +
-      " generation=" + (projection.generationContract.enabled ? "1" : "0") +
-      " protected=" + (protectedRuntime ? "1" : "0"));
+    const auto& generation = projection.generationContract;
+    std::ostringstream line;
+    line << "NDNSF_DI_RUNNER_REUSE_KEY role=" << role.role
+         << " selectedRole=" << role.selectedRole
+         << " rank=" << role.rank
+         << " layers=" << role.layerBegin << "-" << role.layerEnd
+         << " backend=" << role.backend
+         << " artifact=" << role.artifactDigest
+         << " recipe=" << role.recipeDigest
+         << " steps=" << projection.plan.steps.size()
+         << " stepDigest=" << stepDigest
+         << " generation=" << (generation.enabled ? 1 : 0)
+         << " protected=" << (protectedRuntime ? 1 : 0)
+         << " provider=" << (projection.provider.empty() ? providerIdentity : projection.provider)
+         << " bootId=" << providerBootId
+         << " artifactName=" << projection.canonicalArtifactName
+         << " deviceSet=" << role.deviceSet.size()
+         << " postIdentity=" << role.postprocessIdentity
+         << " postOutput=" << role.postprocessOutputName
+         << " postThreshold=" << role.postprocessConfidenceThreshold
+         << " postSort=" << role.postprocessSort
+         << " maxSource=" << role.maxSourceBytes
+         << " maxAssembled=" << role.maxAssembledBytes
+         << " maxNodes=" << role.maxNodes
+         << " genTokenInput=" << generation.tokenInputName
+         << " genStateIn=" << generation.stateInputNames.size()
+         << " genStateOut=" << generation.stateOutputNames.size()
+         << " genSuccessor=" << generation.stateSuccessorMap
+         << " genPositionPolicy=" << generation.positionInputPolicy
+         << " genMask=" << generation.attentionMaskInputName
+         << " genPositionIds=" << generation.positionIdsInputName
+         << " genCachePos=" << generation.cachePositionInputName;
+    logRuntimeEvidence(line.str());
   }
   return canonical.str();
 }
