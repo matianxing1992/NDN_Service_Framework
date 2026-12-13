@@ -1900,6 +1900,12 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             "roles": ",".join(actor_roles)}
         if "artifactCacheMaxMiB" in profile["budgets"]:
             parameters[actor]["artifact-cache-max-mib"] = profile["budgets"]["artifactCacheMaxMiB"]
+        # Explicit opt-in load estimate for roles that are assembled but not
+        # loaded. Absent from the budgets, the Provider keeps the load cost
+        # unknown and the requester keeps falling back.
+        if "loadEstimateMsPerMiB" in profile["budgets"]:
+            parameters[actor]["load-estimate-ms-per-mib"] = \
+              profile["budgets"]["loadEstimateMsPerMiB"]
         if model_cache is not None:
             parameters[actor]["cache-compatibility-source-dir"] = model_cache["source_directory"]
         if tensor_parallel or profile.get("tensorProjection"):
