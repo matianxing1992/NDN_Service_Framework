@@ -31,7 +31,7 @@ providerRunnerReuseNowMs()
 bool
 isCandidateArtifactIdentity(const NativeJson& value)
 {
-  if (!value.is_object() || value.size() != 7)
+  if (!value.is_object() || (value.size() != 7 && value.size() != 8))
     return false;
   for (const auto* field : {"artifact_digest", "model_manifest_digest", "graph_digest",
                             "role", "backend", "protection_epoch"}) {
@@ -40,8 +40,18 @@ isCandidateArtifactIdentity(const NativeJson& value)
       return false;
   }
   const auto& rank = value.at("rank");
-  return rank.is_number_unsigned() ||
-    (rank.is_number_integer() && rank.get<std::int64_t>() >= 0);
+  if (!(rank.is_number_unsigned() ||
+        (rank.is_number_integer() && rank.get<std::int64_t>() >= 0)))
+    return false;
+  if (value.size() == 8) {
+    if (!value.contains("verified_bytes"))
+      return false;
+    const auto& bytes = value.at("verified_bytes");
+    if (!(bytes.is_number_unsigned() ||
+          (bytes.is_number_integer() && bytes.get<std::int64_t>() >= 0)))
+      return false;
+  }
+  return true;
 }
 
 std::string
