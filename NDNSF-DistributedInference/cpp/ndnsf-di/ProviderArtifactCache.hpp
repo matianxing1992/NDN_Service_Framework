@@ -81,6 +81,10 @@ struct ProviderArtifactCacheConfig
   std::uint64_t maxArtifactBytes = 1ULL << 30;
   std::size_t maxArtifactEntries = 8;
   std::chrono::milliseconds assemblyJobTimeout{300000};
+  /** Explicit, opt-in load-time estimate model: milliseconds of session load
+   * per ciphertext byte. Unset keeps the residency row's load cost unknown, so
+   * the default behavior never turns a missing measurement into a number. */
+  std::optional<double> loadEstimateMsPerCiphertextByte;
 };
 
 struct ProviderArtifactCacheCounters

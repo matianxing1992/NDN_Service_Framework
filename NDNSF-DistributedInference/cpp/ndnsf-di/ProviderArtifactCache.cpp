@@ -889,8 +889,14 @@ ProviderArtifactCache::queryPlacementResidencyV4(
     const bool freshLoad = entry.observedLoadMs.has_value() &&
       capturedAtMs >= entry.observedLoadAtMs &&
       capturedAtMs - entry.observedLoadAtMs <= kLoadObservationMaxAgeMs;
-    row["estimated_load_ms"] = freshLoad ? NativeJson(*entry.observedLoadMs)
-                                         : NativeJson(nullptr);
+    const auto& model = shared->config.loadEstimateMsPerCiphertextByte;
+    const bool modelled = !freshLoad && model.has_value() && model.value() > 0.0 &&
+      entry.artifact->ciphertextBytes > 0;
+    row["estimated_load_ms"] = freshLoad ? NativeJson(*entry.observedLoadMs) :
+      modelled ? NativeJson(static_cast<double>(entry.artifact->ciphertextBytes) *
+                            model.value()) : NativeJson(nullptr);
+    row["estimated_load_source"] = freshLoad ? NativeJson("MEASURED") :
+      modelled ? NativeJson("MODEL") : NativeJson(nullptr);
     row["runtime_generation"] = nullptr;
     result.rows.push_back(std::move(row));
   }
