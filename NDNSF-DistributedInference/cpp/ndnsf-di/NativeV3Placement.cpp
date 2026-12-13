@@ -2565,6 +2565,12 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
   const bool mayProbe = !context.placementProbeRoundCompleted &&
     (!context.allowedGoodputEdges.empty() || !context.allowedRttPairs.empty());
   std::string firstUnscoreableReason;
+  // Observation only: the decision reports the first unscoreable reason, which
+  // need not be the reason a fully covered assignment failed. Record the first
+  // few unscoreable states with their assignment so a run can tell which
+  // condition blocked them. Nothing here changes a decision or a criterion.
+  std::map<std::string, std::size_t> unscoreableReasonCounts;
+  std::size_t unscoreableLogged = 0;
   for (const auto& state : beam) {
     requireV4SearchActive(control);
     const auto current = evaluate(state, true);
@@ -2632,6 +2638,19 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     }
     if (!current.scoreable) {
       if (firstUnscoreableReason.empty()) firstUnscoreableReason = current.reason;
+      ++unscoreableReasonCounts[current.reason];
+      if (unscoreableLogged < 8) {
+        ++unscoreableLogged;
+        std::string mapping;
+        for (const auto& item : state.assignments) {
+          if (!mapping.empty()) mapping += ",";
+          mapping += item.first + "=" + item.second.provider;
+        }
+        logRuntimeEvidence("NDNSF_DI_V4_UNSCOREABLE_STATE requestId=" + context.requestId +
+          " reason=" + current.reason + " mapping=" + mapping +
+          " missing_goodput=" + std::to_string(current.missingGoodputEdges.size()) +
+          " missing_rtt=" + std::to_string(current.missingRttEdges.size()));
+      }
       if (!current.peerRttMaxMs) continue;
     }
     // A complete cost wins. For ties and unpriced layouts compare the slowest
@@ -2719,6 +2738,13 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
   if (!bestState || !bestEvaluation) {
     const auto reason = firstUnscoreableReason.empty() ?
       "NO_COMPLETE_SCORED_ASSIGNMENT" : firstUnscoreableReason;
+    std::string counts;
+    for (const auto& item : unscoreableReasonCounts) {
+      if (!counts.empty()) counts += ",";
+      counts += item.first + "=" + std::to_string(item.second);
+    }
+    logRuntimeEvidence("NDNSF_DI_V4_UNSCOREABLE_SUMMARY requestId=" + context.requestId +
+      " states=" + std::to_string(statesExamined) + " reasons=" + counts);
     return baseline(reason, statesExamined, chirps);
   }
 
