@@ -719,6 +719,10 @@ namespace ndn_service_framework{
             void finished();
 
             std::string name;
+            // A wire digest, because an outer Data and its inner encapsulated Data can
+            // share one name. Without it the two are indistinguishable in the record and
+            // their validation order cannot be read.
+            std::string digest;
             uint64_t id = 0;
             uint64_t queuedNs = 0;
             uint64_t enteredNs = 0;

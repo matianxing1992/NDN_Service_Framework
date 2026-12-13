@@ -1,3 +1,4 @@
+#include <openssl/sha.h>
 #include "common.hpp"
 
 #include <ndn-cxx/security/transform/public-key.hpp>
@@ -144,6 +145,20 @@ MessageValidator::ValidationTiming::make(const ndn::Data& data)
   auto timing = std::make_shared<ValidationTiming>();
   timing->id = id;
   timing->name = data.getName().toUri();
+  {
+    // An outer Data and its inner encapsulated Data can share one name, so the record
+    // needs something that differs between them. Hash the wire encoding and print it
+    // as hex; ndn-cxx offers no hex helper on this path.
+    const auto wire = data.wireEncode();
+    uint8_t hash[SHA256_DIGEST_LENGTH];
+    SHA256(wire.data(), wire.size(), hash);
+    static const char* digits = "0123456789abcdef";
+    timing->digest.reserve(sizeof(hash) * 2);
+    for (const auto byte : hash) {
+      timing->digest.push_back(digits[byte >> 4]);
+      timing->digest.push_back(digits[byte & 0x0f]);
+    }
+  }
   timing->queuedNs = validationClock(CLOCK_MONOTONIC);
   return timing;
 }
@@ -154,9 +169,10 @@ MessageValidator::ValidationTiming::entered()
   enteredNs = validationClock(CLOCK_MONOTONIC);
   enteredCpuNs = validationClock(CLOCK_THREAD_CPUTIME_ID);
   std::fprintf(stderr, "NDNSF_VALIDATION_STAGE event=entered id=%llu tid=%ld mono_ns=%llu "
-               "queue_ns=%llu name=%s\n", static_cast<unsigned long long>(id),
+               "queue_ns=%llu name=%s digest=%s\n", static_cast<unsigned long long>(id),
                syscall(SYS_gettid), static_cast<unsigned long long>(enteredNs),
-               static_cast<unsigned long long>(enteredNs - queuedNs), name.c_str());
+               static_cast<unsigned long long>(enteredNs - queuedNs), name.c_str(),
+               digest.c_str());
 }
 
 void
