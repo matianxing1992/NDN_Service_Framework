@@ -391,14 +391,28 @@ NativeProviderRunnerReuseCache::lookup(
     return {};
   const auto key = runnerReuseKey(projection, providerIdentity, providerBootId, runtime,
                                  m_state->outputBinding);
+  const auto lookupDigest = sha256TensorBytes(
+    std::vector<std::uint8_t>(key.begin(), key.end()));
+  // Observation only: bounded volume, reuse behavior unchanged.
+  static std::size_t loggedLookups = 0;
+  const auto logLookup = [&] (bool found, std::size_t entries) {
+    if (loggedLookups >= 16)
+      return;
+    ++loggedLookups;
+    logRuntimeEvidence("NDNSF_DI_RUNNER_REUSE action=lookup key=" + lookupDigest +
+      " found=" + (found ? "1" : "0") + " entries=" + std::to_string(entries));
+  };
   std::shared_ptr<NativeModelRunner> runner;
   {
     std::lock_guard<std::mutex> lock(m_state->mutex);
     const auto found = m_state->entries.find(key);
-    if (found == m_state->entries.end())
+    if (found == m_state->entries.end()) {
+      logLookup(false, m_state->entries.size());
       return {};
+    }
     found->second.lastUse = ++m_state->sequence;
     runner = found->second.runner;
+    logLookup(true, m_state->entries.size());
   }
   if (const auto identity = protectedResidentIdentity(
         projection, providerIdentity, providerBootId, runtime)) {
@@ -449,6 +463,12 @@ NativeProviderRunnerReuseCache::bindPublisher(
                                  m_state->outputBinding);
   const auto keyDigest = sha256TensorBytes(
     std::vector<std::uint8_t>(key.begin(), key.end()));
+  // Observation only: bounded volume, publication behavior unchanged.
+  static std::size_t loggedPublishers = 0;
+  if (loggedPublishers < 16) {
+    ++loggedPublishers;
+    logRuntimeEvidence("NDNSF_DI_RUNNER_REUSE action=bind-publisher key=" + keyDigest);
+  }
   const auto identity = protectedResidentIdentity(
     projection, providerIdentity, providerBootId, runtime);
   auto deviceSet = projection.assemblyContract().deviceSet;
