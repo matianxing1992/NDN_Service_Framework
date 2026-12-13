@@ -879,7 +879,26 @@ namespace ndn_service_framework{
                     return;
                 }
             }
-            validateDataOnFace(data, successCb, failureCb);
+            // Fallback when there is no callback executor or no shared owner: this
+            // path also bypasses the traced post above, so record it here or the
+            // validation count would miss it.
+            auto timing = ValidationTiming::make(data);
+            ndn::security::DataValidationSuccessCallback tracedSuccess = successCb;
+            ndn::security::DataValidationFailureCallback tracedFailure = failureCb;
+            if (timing) {
+                timing->entered();
+                tracedSuccess = [timing, original = successCb](const ndn::Data& validated) {
+                    timing->finished();
+                    if (original) original(validated);
+                };
+                tracedFailure = [timing, original = failureCb](const ndn::Data& rejected,
+                    const ndn::security::ValidationError& error) {
+                    timing->finished();
+                    if (original) original(rejected, error);
+                };
+            }
+            validateDataOnFace(data, std::move(tracedSuccess), std::move(tracedFailure));
+            if (timing) timing->returned();
         }
 
         void
@@ -1006,7 +1025,27 @@ namespace ndn_service_framework{
             // ordering or running validation concurrently from workers.
             if (m_callbackIo && m_callbackIo->get_executor().running_in_this_thread() &&
                 data.wireEncode().size() <= 4096) {
-                validateDataOnFace(data, success, failure);
+                // This fast path bypasses validateData, which is where the validation
+                // count diagnostic records. Without a record here an encapsulated
+                // object validated on the Face would not appear in the count at all,
+                // so a repeated validation could not be seen.
+                auto timing = ValidationTiming::make(data);
+                ndn::security::DataValidationSuccessCallback tracedSuccess = success;
+                ndn::security::DataValidationFailureCallback tracedFailure = failure;
+                if (timing) {
+                    timing->entered();
+                    tracedSuccess = [timing, original = success](const ndn::Data& validated) {
+                        timing->finished();
+                        if (original) original(validated);
+                    };
+                    tracedFailure = [timing, originalFailure = failure](const ndn::Data& rejected,
+                        const ndn::security::ValidationError& error) {
+                        timing->finished();
+                        if (originalFailure) originalFailure(rejected, error);
+                    };
+                }
+                validateDataOnFace(data, std::move(tracedSuccess), std::move(tracedFailure));
+                if (timing) timing->returned();
                 return;
             }
             validateData(data, success, failure);
