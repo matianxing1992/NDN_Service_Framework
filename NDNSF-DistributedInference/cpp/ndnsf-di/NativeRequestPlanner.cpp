@@ -3814,6 +3814,29 @@ buildNativePlacementObservationSnapshotV4(
           inputDimensions = bindGraphInputDimensions(*modelGraph, *initialRequest);
         byteEstimate = dependencyByteEstimate(dependency, modelGraph, &*inputDimensions);
       }
+      if (byteEstimate.first.is_null()) {
+        // Every derivation path failed, so the edge cannot be priced and the
+        // placement will fall back. Name the dependency on the evidence channel
+        // a qualification run already keeps, so the next run can tell which
+        // dependency lacked a verified byte estimate instead of reading an empty
+        // edge list. This observes only; it changes no decision.
+        std::string producers;
+        for (const auto& role : dependency.producers) {
+          if (!producers.empty()) producers += ",";
+          producers += role;
+        }
+        std::string consumers;
+        for (const auto& role : dependency.consumers) {
+          if (!consumers.empty()) consumers += ",";
+          consumers += role;
+        }
+        logRuntimeEvidence(
+          "NDNSF_DI_PLAN_DEPENDENCY_BYTES_UNKNOWN requestId=" + context.requestId +
+          " candidate=" + candidate.candidateDigest +
+          " producers=" + producers + " consumers=" + consumers +
+          " tensors=" + std::to_string(dependency.tensors.size()) +
+          " operation=" + dependency.operationKind);
+      }
       for (const auto& producer : dependency.producers) {
         for (const auto& consumer : dependency.consumers) {
           dependencyEdges.push_back(NativeJson{
