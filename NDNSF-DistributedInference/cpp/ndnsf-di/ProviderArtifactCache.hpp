@@ -184,6 +184,18 @@ public:
     const NativeRequestControl& control,
     BuildWithRunner build);
 
+  /** Record a measured session-load duration for one published artifact.
+   *
+   * V4's preparation-and-network scoring prices an assembled artifact's load.
+   * The residency row publishes that estimate only from a real measurement
+   * recorded here; without one it keeps `estimated_load_ms = null` and the
+   * placement keeps its documented fallback. The observation travels with the
+   * entry, so evicting the artifact also drops the estimate, and an observation
+   * older than the cache's load-observation window is treated as unknown.
+   */
+  void recordLoadObservation(const NativeProviderResidencyIdentityV4& identity,
+                             double loadMs, std::uint64_t observedAtMs);
+
   /** Query this cache's bounded in-memory index without acquiring a lease,
    * reading artifact files, touching LRU state, or changing counters.
    */
