@@ -3830,12 +3830,46 @@ buildNativePlacementObservationSnapshotV4(
           if (!consumers.empty()) consumers += ",";
           consumers += role;
         }
+        // Name each tensor and what the source graph knows about it, so the
+        // next run shows which derivation step fails instead of only that all
+        // of them did. Bounded: two tensors, truncated names and shapes.
+        std::string tensorDetail;
+        for (std::size_t index = 0; index < dependency.tensors.size() && index < 2; ++index) {
+          const auto& name = dependency.tensors[index];
+          std::size_t matches = 0;
+          std::string dtype = "?";
+          std::string shape;
+          bool hasBytes = false;
+          if (modelGraph) {
+            for (const auto& edge : modelGraph->edges) {
+              if (edge.tensor.name != name) continue;
+              ++matches;
+              dtype = edge.tensor.dtype;
+              hasBytes = edge.tensor.estimatedBytes.has_value();
+              for (std::size_t dim = 0; dim < edge.tensor.shape.size() && dim < 4; ++dim) {
+                if (!shape.empty()) shape += "x";
+                if (const auto* constant = std::get_if<std::int64_t>(&edge.tensor.shape[dim]))
+                  shape += std::to_string(*constant);
+                else
+                  shape += std::get<std::string>(edge.tensor.shape[dim]);
+              }
+            }
+          }
+          tensorDetail += " [tensor=" + name.substr(0, 40) +
+            " graph_edges=" + std::to_string(matches) +
+            " dtype=" + dtype + " shape=" + shape +
+            " estimated_bytes=" + (hasBytes ? "yes" : "no") + "]";
+        }
         logRuntimeEvidence(
           "NDNSF_DI_PLAN_DEPENDENCY_BYTES_UNKNOWN requestId=" + context.requestId +
           " candidate=" + candidate.candidateDigest +
           " producers=" + producers + " consumers=" + consumers +
           " tensors=" + std::to_string(dependency.tensors.size()) +
-          " operation=" + dependency.operationKind);
+          " operation=" + dependency.operationKind +
+          " graph=" + (modelGraph ? "yes" : "no") +
+          " expected_bytes=" + std::to_string(dependency.expectedBytes) +
+          " redistributions=" + std::to_string(dependency.redistributions.size()) +
+          tensorDetail);
       }
       for (const auto& producer : dependency.producers) {
         for (const auto& consumer : dependency.consumers) {
