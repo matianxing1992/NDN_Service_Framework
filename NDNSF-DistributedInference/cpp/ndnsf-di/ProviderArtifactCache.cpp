@@ -927,7 +927,11 @@ ProviderArtifactCache::queryPlacementResidencyV4(
     row["captured_at_ms"] = capturedAtMs;
     row["expires_at_ms"] = expiresAtMs;
     row["missing_verified_bytes"] = bytes;
-    row["estimated_assembly_ms"] = nullptr;
+    const auto& assemblyModel = shared->config.assemblyEstimateMsPerCiphertextByte;
+    const bool assemblyModelled = assemblyModel.has_value() && assemblyModel.value() > 0.0 &&
+      bytes > 0;
+    row["estimated_assembly_ms"] = assemblyModelled ?
+      NativeJson(static_cast<double>(bytes) * assemblyModel.value()) : NativeJson(nullptr);
     const auto& model = shared->config.loadEstimateMsPerCiphertextByte;
     const bool modelled = model.has_value() && model.value() > 0.0 && bytes > 0;
     row["estimated_load_ms"] = modelled ?

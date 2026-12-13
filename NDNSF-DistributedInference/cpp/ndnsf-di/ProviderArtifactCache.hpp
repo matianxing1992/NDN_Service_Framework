@@ -85,6 +85,8 @@ struct ProviderArtifactCacheConfig
    * per ciphertext byte. Unset keeps the residency row's load cost unknown, so
    * the default behavior never turns a missing measurement into a number. */
   std::optional<double> loadEstimateMsPerCiphertextByte;
+  /** Same explicit, opt-in model for the assembly step of an acquisition. */
+  std::optional<double> assemblyEstimateMsPerCiphertextByte;
 };
 
 struct ProviderArtifactCacheCounters

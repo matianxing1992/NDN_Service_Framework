@@ -418,6 +418,12 @@ Reuse v4FallbackReuseCost(const NativeSelectionRoleV3& role,
     else if (state == "CANONICAL_ONLY" || state == "KNOWN_MISS") {
       best = std::min(best, Reuse{2, missingValue, assemblyValue, loadValue});
     }
+    else if (state == "ABSENT_ACQUIRABLE") {
+      // An artifact this Provider does not hold is priceable only when the
+      // Provider states that acquisition still fits its budget.
+      if (!row.value("acquirable", false)) continue;
+      best = std::min(best, Reuse{3, missingValue, assemblyValue, loadValue});
+    }
   }
   return best;
 }
