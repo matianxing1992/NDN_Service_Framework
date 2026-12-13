@@ -1,4 +1,15 @@
-"""Drive the native sparse EP transport probe through two owned UDP-linked NFDs."""
+"""Drive the native sparse EP transport probe through two owned UDP-linked NFDs.
+
+Prerequisites this script does NOT provide:
+
+  * root privileges (it creates network namespaces and veth pairs);
+  * the built probe (./waf build --targets=exact-tensor-transport) and every
+    runtime library it links, passed with --library-dir (the probe needs
+    libggml.so.1 from the installed llama SDK);
+  * a candidate configuration from Experiments/qwen4-ep/make-ep-config.py;
+  * a benchmark driver that speaks the Strata serve protocol
+    (Experiments/qwen4-ep/benchmark.py).
+"""
 import argparse
 import json
 import os

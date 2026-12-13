@@ -1,4 +1,15 @@
 #!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+# Prerequisites this script does NOT provide. Provision them before running it.
+#
+#   * Network access to the upstream host named below (or a pre-populated
+#     offline copy in the directory this script documents).
+#   * Disk space for everything it writes (see the sizes in the docstring).
+#   * The host toolchain listed in Experiments/qwen4-ep/build-strata-ep.sh
+#     (g++-12, CMake >= 3.24, CUDA 12.8 with a `lib64` entry).
+#   * Root privileges for the EP runs (netns + two NFDs); see
+#     Experiments/qwen4-ep/run-real-ep.py.
+# ---------------------------------------------------------------------------
 # Fetch the Strata source for the Spec 285 expert-parallel candidate.
 #
 # The candidate is an external dependency, so its exact bytes must come from a pinned

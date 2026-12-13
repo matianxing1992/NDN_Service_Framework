@@ -11,6 +11,18 @@ Usage:
       --destination /home/ndn/models/qwen4-35b-a3b/UD-IQ4_XS
 """
 
+# ---------------------------------------------------------------------------
+# Prerequisites this script does NOT provide. Provision them before running it.
+#
+#   * Network access to the upstream host named below (or a pre-populated
+#     offline copy in the directory this script documents).
+#   * Disk space for everything it writes (see the sizes in the docstring).
+#   * The host toolchain listed in Experiments/qwen4-ep/build-strata-ep.sh
+#     (g++-12, CMake >= 3.24, CUDA 12.8 with a `lib64` entry).
+#   * Root privileges for the EP runs (netns + two NFDs); see
+#     Experiments/qwen4-ep/run-real-ep.py.
+# ---------------------------------------------------------------------------
+
 import argparse
 import json
 import os
@@ -93,6 +105,18 @@ def main():
     parser.add_argument("--recipe", required=True, type=Path)
     parser.add_argument("--destination", required=True, type=Path)
     arguments = parser.parse_args()
+    # The two shards are 20.5 GB + 11.5 GB; refuse early when the destination
+    # filesystem cannot hold them plus the derived profile.
+    try:
+        free = os.statvfs(arguments.destination if arguments.destination.exists()
+                          else arguments.destination.parent).f_bavail * os.statvfs(
+                              arguments.destination if arguments.destination.exists()
+                              else arguments.destination.parent).f_frsize
+    except OSError:
+        free = 0
+    if free and free < 40 * 1024 ** 3:
+        raise SystemExit(f"destination has {free / 1024 ** 3:.1f} GiB free; "
+                         "the shards need about 32 GiB plus the derived profile")
 
     recipe = json.loads(arguments.recipe.read_text())
     if recipe.get("schema") != "ndnsf-di-gguf-folder-v1":

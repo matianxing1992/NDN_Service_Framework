@@ -1,4 +1,16 @@
 #!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+# Prerequisites this script does NOT provide. Provision them before running it.
+#
+#   * CUDA 12.8 toolkit with a `lib64` entry (Experiments/prepare-cuda-toolkit.py
+#     assembles one; nvcc 12.8 with g++-10 silently ignores -std=c++20).
+#   * Host compiler g++-12 (or newer); the script refuses older ones below.
+#   * CMake >= 3.24 (the system 3.16 cannot configure Strata).
+#   * The Strata source already carrying the relay header; use
+#     Experiments/qwen4-ep/prepare-strata-source.sh to fetch it from the fork.
+#   * Python >= 3.10 and the `regex` module for the profile tools
+#     (terminal/tools/iq_pack.py and strata_tokenizer.py).
+# ---------------------------------------------------------------------------
 # Build the isolated Strata expert-parallel candidate from a pinned checkout.
 #
 # The source tree must be Strata at 3f72fa282604d2405e00a73c928c5076bc0c0df0 with
@@ -35,6 +47,27 @@ fi
 test -f "$source_dir/engine/CMakeLists.txt"
 test -f "$source_dir/engine/include/strata/core/ndnsf-ep-relay.hpp"
 test -x "$cuda_prefix/bin/nvcc"
+
+nvcc_version=$("$cuda_prefix/bin/nvcc" --version | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\).*/\1.\2/p' | head -1)
+case "$nvcc_version" in
+  12.*) ;;
+  *) echo "build-strata-ep.sh: nvcc $nvcc_version is not CUDA 12.x ($cuda_prefix)" >&2; exit 2 ;;
+esac
+test -e "$cuda_prefix/lib64" || {
+  echo "build-strata-ep.sh: $cuda_prefix/lib64 is missing; nvcc links against lib64" >&2; exit 2; }
+
+compiler_major=$("$cxx_compiler" -dumpversion | cut -d. -f1)
+if [ "$compiler_major" -lt 11 ]; then
+  echo "build-strata-ep.sh: $cxx_compiler is GCC $compiler_major; nvcc 12.8 needs GCC 11 or newer for -std=c++20" >&2
+  exit 2
+fi
+
+cmake_version=$("$cmake_bin" --version | head -1 | sed 's/.*version \([0-9]*\)\.\([0-9]*\).*/\1 \2/')
+cmake_major=${cmake_version% *}; cmake_minor=${cmake_version#* }
+if [ "$cmake_major" -lt 3 ] || { [ "$cmake_major" -eq 3 ] && [ "$cmake_minor" -lt 24 ]; }; then
+  echo "build-strata-ep.sh: $cmake_bin is $cmake_major.$cmake_minor; Strata needs CMake 3.24 or newer" >&2
+  exit 2
+fi
 
 "$cmake_bin" -G Ninja -S "$source_dir/engine" -B "$build_dir" \
   -DCMAKE_BUILD_TYPE=Release \

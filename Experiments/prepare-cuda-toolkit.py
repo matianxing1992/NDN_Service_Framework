@@ -11,6 +11,18 @@ Usage:
   prepare-cuda-toolkit.py --prefix /home/ndn/cuda-12.8
 """
 
+# ---------------------------------------------------------------------------
+# Prerequisites this script does NOT provide. Provision them before running it.
+#
+#   * Network access to the upstream host named below (or a pre-populated
+#     offline copy in the directory this script documents).
+#   * Disk space for everything it writes (see the sizes in the docstring).
+#   * The host toolchain listed in Experiments/qwen4-ep/build-strata-ep.sh
+#     (g++-12, CMake >= 3.24, CUDA 12.8 with a `lib64` entry).
+#   * Root privileges for the EP runs (netns + two NFDs); see
+#     Experiments/qwen4-ep/run-real-ep.py.
+# ---------------------------------------------------------------------------
+
 import argparse
 import json
 import shutil
@@ -84,6 +96,8 @@ def main():
     manifest = json.loads(urllib.request.urlopen(REDIST, timeout=60).read())
     prefix = arguments.prefix
     prefix.mkdir(parents=True, exist_ok=True)
+    # Offline use: pre-place the component archives here and the script will
+    # verify their digests and skip the download.
     workdir = prefix.parent / (prefix.name + "-archives")
     workdir.mkdir(parents=True, exist_ok=True)
 
