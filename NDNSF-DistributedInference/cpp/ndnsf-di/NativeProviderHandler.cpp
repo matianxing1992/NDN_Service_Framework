@@ -274,7 +274,8 @@ decodeNativeProviderAssignment(const ndn::Buffer& payload,
     const bool referenced = (schema == "ndnsf-di-selection-invocation-v1" && schemaVersion == 1) ||
       (schema == "ndnsf-di-selection-invocation-v2" && schemaVersion == 2) ||
       (schema == "ndnsf-di-selection-invocation-v3" && schemaVersion == 3) ||
-      (schema == "ndnsf-di-selection-invocation-v4" && schemaVersion == 4);
+      (schema == "ndnsf-di-selection-invocation-v4" && schemaVersion == 4) ||
+      (schema == "ndnsf-di-selection-invocation-v5" && schemaVersion == 5);
     if (!referenced && !((schema == "ndnsf-di-selection-v3" && schemaVersion == 3) ||
                          (schema == "ndnsf-di-selection-v4" && schemaVersion == 4) ||
                          (schema == NATIVE_TENSOR_SHARD_SELECTION_SCHEMA &&
@@ -3992,9 +3993,11 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       if (jsonAssignment) {
         const auto invocationSchema = header.value("schema", std::string{});
         const bool automaticInvocation = invocationSchema == "ndnsf-di-selection-invocation-v4";
+        const bool lazyRangeInvocation = invocationSchema == "ndnsf-di-selection-invocation-v5";
         const bool compactInvocation = invocationSchema == "ndnsf-di-selection-invocation-v2" ||
           (automaticInvocation && header.value("binding_encoding", NativeJson{}) == "compact");
         const bool rangeInvocation = invocationSchema == "ndnsf-di-selection-invocation-v3" ||
+          lazyRangeInvocation ||
           (automaticInvocation && header.value("binding_encoding", NativeJson{}) == "range");
         if (invocationSchema == "ndnsf-di-selection-invocation-v1" || compactInvocation ||
             rangeInvocation || automaticInvocation) {
@@ -4002,7 +4005,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           const auto ref = header.at("fixed_role_ref").get<std::string>();
           if (!header.at("schema_version").is_number_integer() ||
               header.at("schema_version") != NativeJson(automaticInvocation ? 4 :
-                rangeInvocation ? 3 : compactInvocation ? 2 : 1) ||
+                lazyRangeInvocation ? 5 : rangeInvocation ? 3 : compactInvocation ? 2 : 1) ||
               header.at("provider").get<std::string>() != ctx.localProvider().toUri() ||
               header.at("request_id").get<std::string>() != ctx.sessionId() ||
               !header.at("execution_role").is_object() || header.at("execution_role").size() != 1 ||
@@ -4257,6 +4260,19 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       stageAttemptEpoch = selectionProjection
         ? std::to_string(selectionProjection->attempt) : "";
       auto groupCoordinator = config.groupCoordinator;
+      const auto independentRanks = [&] {
+        const auto degree = executionPlan.degreeForRole(role);
+        if (degree < 2 || assignment.providerByRole.size() != degree ||
+            executionPlan.stageLayout.size() > 1)
+          return false;
+        std::set<std::string> providers;
+        for (const auto& [unit, provider] : assignment.providerByRole) {
+          if (provider.empty() || !providers.insert(provider).second ||
+              qwen::usesQwenFullKProjection(executionPlan.steps, unit))
+            return false;
+        }
+        return true;
+      };
       const bool compileTpOnnx = config.compileTpOnnx && selectionProjection &&
         authenticatedGeneration.enabled && !selectionProjection->automaticShapeSeed &&
         !selectionProjection->protectedKvRestore && !localPipelineDispatch &&
@@ -4264,10 +4280,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         selectionProjection->assemblyContract().adapterId == "qwen" &&
         (selectionProjection->assemblyContract().backend == "onnxruntime-cpu" ||
          selectionProjection->assemblyContract().backend == "onnxruntime-cuda") &&
-        selectionProjection->plan.degreeForRole(role) > 1 &&
-        assignment.providerByRole.size() == 2 &&
-        std::count_if(assignment.providerByRole.begin(), assignment.providerByRole.end(),
-          [&] (const auto& assigned) { return assigned.second == ctx.localProvider().toUri(); }) == 1;
+        independentRanks();
       const bool needsDedicatedRole = !authenticatedGeneration.enabled ||
         (selectionProjection && selectionProjection->protectedKvRestore) || compileTpOnnx;
       const bool shareReadyCompletions = !needsDedicatedRole &&
@@ -4949,7 +4962,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             };
             if (runnerReuseLookup) {
               auto runner = runnerReuseLookup(projection, protectedRuntime);
-              if (runner) {
+              if (runner && (runner->stepInterval() != nullptr) == compileTpOnnx) {
                 logRuntimeEvidence(
                   std::string("NDNSF_DI_PROVIDER_PREPARATION phase=RUNNER_REUSE_HIT") +
                   " requestId=" + projection.requestId +

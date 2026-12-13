@@ -75,10 +75,16 @@ constexpr std::size_t GENERATION_PREFETCH_STEP_LIMIT = 8;
 constexpr std::size_t GENERATION_PREFETCH_PER_PRODUCER = 2;
 
 bool
+isExactPartial(const DependencyEdge& edge)
+{
+  return edge.operationKind == "TENSOR_PARTIAL" && edge.useNdnsfDataV1 &&
+         edge.declaredByV3 && !edge.manifestDataName.empty();
+}
+
+bool
 isWindowedPartial(const DependencyEdge& edge)
 {
-  return !edge.consumerStepId.empty() && edge.operationKind == "TENSOR_PARTIAL" &&
-         edge.useNdnsfDataV1 && edge.declaredByV3 && !edge.manifestDataName.empty();
+  return !edge.consumerStepId.empty() && isExactPartial(edge);
 }
 
 std::string_view
@@ -2160,7 +2166,12 @@ ProviderRoleWorker::runSealedInterval(WorkItem& item, const NativeStepInterval& 
     for (const auto i : sends->second) {
       const auto& edge = item.role.outputs[i];
       if (edge.producerSlotId != local->producerSlotId) continue;
-      if (publication != nullptr || !isWindowedPartial(edge) || edge.tensors.size() != 1)
+      // A sealed one-to-many publication binds the consumer set. Only each
+      // reader's projection names its own SUM step and slot.
+      const bool shared = edge.consumerRoles.size() > 1 && edge.consumerStepId.empty() &&
+                          edge.consumerSlotId.empty();
+      if (publication != nullptr || !isExactPartial(edge) || edge.tensors.size() != 1 ||
+          (!shared && edge.consumerStepId.empty()))
         throw std::invalid_argument("sealed interval partial has an unsupported publication");
       publication = &edge;
     }

@@ -819,12 +819,14 @@ struct CoreRuntimeOwner
   std::unique_ptr<ndn::KeyChain> keyChain;
   ndn::security::Certificate requesterEncryptionCertificate;
   ndn::security::Certificate requesterSigningCertificate;
-  std::unique_ptr<ndn_service_framework::CertificatePublisher> certificatePublisher;
   ndn::security::Certificate authorityCertificate;
   // The ServiceUser is the sole Core transport owner for Runtime-bound
   // requests. It is declared after Face so destruction releases callbacks
   // before the Face and its IO context disappear.
   std::shared_ptr<ndn_service_framework::ServiceUser> serviceUser;
+  // Split credentials sign with a certificate that the ServiceUser identity
+  // prefix does not serve. One owner publication covers all identity certs.
+  std::unique_ptr<ndn_service_framework::CertificatePublisher> certificatePublisher;
   std::shared_ptr<EVP_PKEY> requesterPrivateKey;
   std::shared_ptr<EVP_PKEY> authorityPublicKey;
   std::shared_ptr<ndn_service_framework::OperationRuntime> operationRuntime;
@@ -904,9 +906,11 @@ struct CoreRuntimeOwner
 
   void startIo(const std::shared_ptr<CoreRuntimeOwner>& self)
   {
-    // Peers validate the first SVS publication before admitting an offer. The
-    // signing certificate can differ from the NAC encryption certificate.
-    if (!certificatePublisher) {
+    // Both lazy transport paths need to answer certificate Interests before
+    // peers can validate the first signed SVS update. Retain registrations
+    // across a failed thread start.
+    if (!certificatePublisher &&
+        requesterSigningCertificate.getName() != requesterEncryptionCertificate.getName()) {
       certificatePublisher = std::make_unique<ndn_service_framework::CertificatePublisher>(
         *face, *keyChain, requesterSigningCertificate.getName());
     }

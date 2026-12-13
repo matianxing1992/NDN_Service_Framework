@@ -98,7 +98,8 @@ def installed_inputs(prefix, profile_resources=(), *, prepare_source_cache=False
     ledger = read_json(receipt, max_bytes=64 * 1024 * 1024)
     if ledger.get("schema") != 1 or not isinstance(ledger.get("files"), dict):
         raise ValueError("DEPLOYMENT_INSTALL_RECEIPT_INVALID")
-    paths = [prefix / "bin" / name for name in NATIVE_PROGRAMS]
+    paths = [prefix / "bin" / name for name in NATIVE_PROGRAMS
+             if not prepare_source_cache or name != "DistributedRepoServer"]
     if prepare_source_cache:
         paths.append(prefix / "bin/di-prepare-model-cache")
     paths += [prefix / "libexec/ndnsf-di/DI_NativeOnnxAssemblyWorker"]
@@ -487,6 +488,32 @@ def qwen_transfer_profiles(catalog, source, input_payload, token_count):
                 if len(target["dependencies"]) > 64:
                     raise ValueError("DEPLOYMENT_REQUEST_TRANSFER_PROFILE_LIMIT")
     return [combined] if combined is not None else []
+def expanded_layout_roles(roles, degrees, message):
+    """Expand one declared layout into its deployment role names."""
+    if (not isinstance(roles, list) or not roles or
+            any(not isinstance(role, str) or not role for role in roles) or
+            len(roles) != len(set(roles)) or not isinstance(degrees, list) or
+            len(degrees) != len(roles) or
+            any(type(degree) is not int or not 1 <= degree <= 1024 for degree in degrees)):
+        raise ValueError(message)
+    if any(degree > 1 for degree in degrees):
+        return [f"{role}/Tensor/Rank/{rank}"
+                for role, degree in zip(roles, degrees) for rank in range(degree)]
+    return list(roles)
+
+
+def declared_qwen_layout_roles(split):
+    """Return role names for deployment grants; C++ admits and prepares layouts."""
+    layouts = split.get("layouts")
+    if split.get("kind") != "QWEN" or not isinstance(layouts, list) or not 2 <= len(layouts) <= 1024:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layouts")
+    names = []
+    for layout in layouts:
+        roles = layout.get("roles") if isinstance(layout, dict) else None
+        degrees = layout.get("tensor_degrees") if isinstance(layout, dict) else None
+        names.extend(expanded_layout_roles(
+            roles, degrees, "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layout roles"))
+    return list(dict.fromkeys(names))
 
 
 def load_local_profile(path):
@@ -513,6 +540,10 @@ def load_local_profile(path):
                 any(not isinstance(role, str) or not role for role in roles) or
                 len(set(roles)) != len(roles)):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
+        if split.get("kind") == "QWEN" and "tensor_degrees" in split:
+            roles = expanded_layout_roles(
+                roles, split["tensor_degrees"],
+                "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: tensor degrees")
     ranked = "rank_source" in catalog
     if ranked:
         rank_source = catalog["rank_source"]
@@ -1675,7 +1706,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             provider_nodes = ["control", "worker"]
             stage_providers = [profile["providerRoles"].index(role) for role in roles]
     elif wired:
-        actor_nodes = profile["actorNodes"]
+        actor_nodes = dict(profile["actorNodes"])
         node_names = profile["nodes"]
         provider_count = profile["providers"]
         if tensor_parallel and provider_count == 2 and splitter["tensor_degrees"] == [2] \
@@ -1735,6 +1766,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     devices_by_provider = {"provider-" + str(index): provider_devices[index]
                            for index in range(len(provider_nodes))}
     names = ["controller", "authority", "requester", *provider_roles]
+    # A prepared source cache is local input, not a Repo publication: no Repo
+    # actor, grant or route may be generated for that mode.  A Repo source in a
+    # placement still keeps the Repo actor and its service prefix.
     uses_repo_source = model_cache is None and (
         placement is None or placement["model_input"]["mode"] == "source")
     if uses_repo_source:
@@ -1750,6 +1784,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         actor_nodes = dict.fromkeys(identities, "control")
         actor_nodes.update(zip(provider_roles, provider_nodes))
         node_names = dict.fromkeys(["control", *provider_nodes])
+    if not uses_repo_source:
+        # Built-in wired profiles still name the Repo node; that actor is not
+        # part of a source-cache deployment.
+        actor_nodes.pop("repo", None)
     if set(actor_nodes) != set(identities) or not set(actor_nodes.values()) <= set(node_names):
         raise ValueError("DEPLOYMENT_PROFILE_ACTOR_NODES_INVALID")
     network = dict(group=namespace + "/group", service=namespace + "/inference",
@@ -2102,6 +2140,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         for actor in provider_roles]
     if not uses_repo_source:
         model_input = dict(model_cache) if model_cache is not None else placement["model_input"]
+    if model_cache is not None:
+        model_input = dict(model_cache)
+    elif not uses_repo_source:
+        model_input = placement["model_input"]
     else:
         model_input = dict(
             mode="source", repo_target=dict(repo_node=identities["repo"],
@@ -2256,8 +2298,11 @@ def main(argv=None):
                                    action="store_const", const="full-k-local-output",
                                    help="gather projected inputs and compute the full O/down output per rank")
     parser.add_argument("--prefix", required=True, type=Path)
-    parser.add_argument("--model-cache-dir", type=Path,
-                      help="prepare a reusable model source cache here and read it in the deployment")
+    material = parser.add_mutually_exclusive_group()
+    material.add_argument("--model-cache-dir", type=Path,
+                          help="existing cache directory (local default: ~/.cache/ndnsf-di/models)")
+    material.add_argument("--use-repo", action="store_true",
+                          help="publish the local experiment model through Repo")
     parser.add_argument("--asset-manifest", required=True, type=Path)
     parser.add_argument("--work-root", required=True, type=Path)
     parser.add_argument("--namespace", required=True)
@@ -2278,6 +2323,11 @@ def main(argv=None):
     try:
         placement = load_slurm_placement(args.slurm_placement) if args.slurm_placement else None
         single_node = placement is not None and single_node_slurm_placement(placement)
+        if placement is not None and (args.use_repo or args.model_cache_dir is not None):
+            raise ValueError("DEPLOYMENT_SLURM_MODEL_INPUT_FROM_PLACEMENT")
+        cache_root = args.model_cache_dir
+        if placement is None and not args.use_repo and cache_root is None:
+            cache_root = Path.home() / ".cache" / "ndnsf-di" / "models"
         if args.slurm_image_tools and placement is None:
             raise ValueError("DEPLOYMENT_IMAGE_TOOLS_REQUIRE_SLURM_PLACEMENT")
         if args.profile_file is not None and placement is None:
@@ -2285,7 +2335,7 @@ def main(argv=None):
         if args.profile_file is not None and single_node:
             raise ValueError("DEPLOYMENT_PROFILE_FILE_REQUIRES_TWO_NODE_SLURM_PLACEMENT")
         if placement is not None and placement["model_input"]["mode"] == "source":
-            if args.local_profile_file is None or args.model_cache_dir is not None:
+            if args.local_profile_file is None:
                 raise ValueError("DEPLOYMENT_SLURM_REPO_SOURCE_REQUIRES_EXPLICIT_PROFILE")
         if single_node and args.local_profile_file is None:
             raise ValueError("DEPLOYMENT_SINGLE_NODE_SLURM_PLACEMENT_REQUIRES_LOCAL_PROFILE")
@@ -2341,7 +2391,7 @@ def main(argv=None):
             receipt = check_slurm_image_inputs(placement, resources, env)
         else:
             receipt = installed_inputs(prefix, extra,
-                                       prepare_source_cache=args.model_cache_dir is not None)
+                                       prepare_source_cache=cache_root is not None)
         explicit_inputs = None
         local_projection = None
         if args.profile_file is not None:
@@ -2377,10 +2427,14 @@ def main(argv=None):
             raise ValueError("DEPLOYMENT_MULTIPART_REQUIRES_PUBLISH_STORED_PREPARATION")
         assets = validate_manifest(args.asset_manifest, recipe)
         model_cache = None
-        cache_root = args.model_cache_dir
-        if cache_root is not None and (not cache_root.is_absolute() or not cache_root.is_dir()):
-            raise ValueError("DEPLOYMENT_MODEL_CACHE_DIR_INVALID")
+        if cache_root is not None:
+            if (not cache_root.is_absolute() or cache_root.is_symlink() or
+                    ((args.model_cache_dir is not None or cache_root.exists()) and
+                     not cache_root.is_dir())):
+                raise ValueError("DEPLOYMENT_MODEL_CACHE_DIR_INVALID")
         if cache_root is not None and not args.plan:
+            if args.model_cache_dir is None:
+                cache_root.mkdir(mode=0o700, parents=True, exist_ok=True)
             # The native preparer owns the cache layout: one sealed package in,
             # one reusable source-cache entry out. It validates the recipe
             # identity and every object digest before an atomic publish.
