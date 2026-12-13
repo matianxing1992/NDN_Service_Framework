@@ -183,6 +183,44 @@ BOOST_AUTO_TEST_CASE(WarmedMalformedInputsAreUnknownInEveryPosition)
                     "INVALID_ARRIVAL_GAP");
 }
 
+BOOST_AUTO_TEST_CASE(ConservativeBoundNeverExceedsTheRejectedTrainsRate)
+{
+  std::array<double, 15> arrival;
+  std::array<double, 14> source{};
+  arrival.fill(0.1);
+  // A span below the resolution floor is rejected as a measurement.
+  arrival[2] = 0.099;
+  const auto unresolved = estimateWarmedNetworkProbeTrainRate(arrival, source,
+    NETWORK_PROBE_WARMED_PAYLOAD_BYTES, true);
+  BOOST_CHECK_EQUAL(unresolved.reason, "CLOCK_RESOLUTION");
+  BOOST_CHECK(unresolved.status == NetworkProbeRateStatus::Unknown);
+  const auto unresolvedBound = conservativeWarmedNetworkProbeTrainRateBound(
+    arrival, source, NETWORK_PROBE_WARMED_PAYLOAD_BYTES, true);
+  BOOST_CHECK(unresolvedBound > 0.0);
+
+  // One dominating pause is rejected as a measurement.
+  arrival.fill(1.0);
+  arrival[7] = 23.95;
+  const auto dominated = estimateWarmedNetworkProbeTrainRate(arrival, source,
+    NETWORK_PROBE_WARMED_PAYLOAD_BYTES, true);
+  BOOST_CHECK_EQUAL(dominated.reason, "ARRIVAL_GAP_DOMINATED");
+  BOOST_CHECK(dominated.status == NetworkProbeRateStatus::Unknown);
+  const auto dominatedBound = conservativeWarmedNetworkProbeTrainRateBound(
+    arrival, source, NETWORK_PROBE_WARMED_PAYLOAD_BYTES, true);
+  BOOST_CHECK(dominatedBound > 0.0);
+
+  // An unverifiable source or a wrong payload size cannot support a bound.
+  BOOST_CHECK_EQUAL(conservativeWarmedNetworkProbeTrainRateBound(arrival, source,
+    NETWORK_PROBE_WARMED_PAYLOAD_BYTES, false), 0.0);
+  BOOST_CHECK_EQUAL(conservativeWarmedNetworkProbeTrainRateBound(arrival, source,
+    NETWORK_PROBE_WARMED_PAYLOAD_BYTES - 1, true), 0.0);
+  // A non-positive arrival gap cannot support a bound either.
+  auto broken = arrival;
+  broken[4] = 0.0;
+  BOOST_CHECK_EQUAL(conservativeWarmedNetworkProbeTrainRateBound(broken, source,
+    NETWORK_PROBE_WARMED_PAYLOAD_BYTES, true), 0.0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 } // namespace ndn_service_framework::test

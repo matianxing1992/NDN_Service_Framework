@@ -46,6 +46,40 @@ estimateNetworkProbeTrainRate(const std::array<double, 3>& arrivalGapsMs,
   return {NetworkProbeRateStatus::MeasuredGoodput, rate, "MEASURED_PACKET_TRAIN"};
 }
 
+double
+conservativeWarmedNetworkProbeTrainRateBound(
+  const std::array<double, NETWORK_PROBE_WARMED_SEGMENTS - 1>& arrivalGapsMs,
+  const std::array<double, NETWORK_PROBE_WARMED_SEGMENTS - 2>& sourceSendGapsMs,
+  std::size_t payloadBytesPerSegment,
+  bool sourceTimingValidated)
+{
+  if (!sourceTimingValidated || payloadBytesPerSegment != NETWORK_PROBE_WARMED_PAYLOAD_BYTES)
+    return 0.0;
+  double totalSpan = 0.0;
+  constexpr auto halfSegments = NETWORK_PROBE_WARMED_MEASURED_SEGMENTS / 2;
+  for (std::size_t half = 0; half < 2; ++half) {
+    for (std::size_t offset = 0; offset < halfSegments; ++offset) {
+      const auto index = NETWORK_PROBE_WARMED_START + half * halfSegments + offset;
+      const auto gap = arrivalGapsMs[index];
+      if (!std::isfinite(gap) || gap <= 0.0)
+        return 0.0;
+      totalSpan += gap;
+    }
+  }
+  for (const auto gap : sourceSendGapsMs) {
+    if (!std::isfinite(gap) || gap < 0.0 || gap > 500.0)
+      return 0.0;
+  }
+  if (!std::isfinite(totalSpan) || totalSpan <= 0.0)
+    return 0.0;
+  const auto rate = (static_cast<double>(NETWORK_PROBE_WARMED_MEASURED_SEGMENTS) *
+                     static_cast<double>(payloadBytesPerSegment) * 8.0) /
+                    (totalSpan * 1000.0);
+  if (!std::isfinite(rate) || rate <= 0.0)
+    return 0.0;
+  return rate;
+}
+
 NetworkProbeRateEstimate
 estimateWarmedNetworkProbeTrainRate(
   const std::array<double, NETWORK_PROBE_WARMED_SEGMENTS - 1>& arrivalGapsMs,

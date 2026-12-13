@@ -75,6 +75,19 @@ using NetworkProbeWireSizes = std::array<std::size_t, NETWORK_PROBE_WARMED_SEGME
  * The caller validates the warmed profile, identities and completeness.
  * Enqueue timings cannot prove NIC pacing or exclude receiver bottlenecks.
  */
+/** A pessimistic goodput bound for a warmed train that the profile rejects as a
+ * representative measurement. Clock quantization and a dominating arrival gap
+ * both inflate the observed span, so the rate derived from that span never
+ * overstates the transfer rate and therefore never understates transfer time.
+ * The caller must still validate the profile, identities and completeness, and
+ * must never report this bound as a measurement. Returns 0.0 when the gaps
+ * cannot support a bound. */
+double conservativeWarmedNetworkProbeTrainRateBound(
+  const std::array<double, NETWORK_PROBE_WARMED_SEGMENTS - 1>& arrivalGapsMs,
+  const std::array<double, NETWORK_PROBE_WARMED_SEGMENTS - 2>& sourceSendGapsMs,
+  std::size_t payloadBytesPerSegment,
+  bool sourceTimingValidated);
+
 NetworkProbeRateEstimate estimateWarmedNetworkProbeTrainRate(
   const std::array<double, NETWORK_PROBE_WARMED_SEGMENTS - 1>& arrivalGapsMs,
   const std::array<double, NETWORK_PROBE_WARMED_SEGMENTS - 2>& sourceSendGapsMs,
