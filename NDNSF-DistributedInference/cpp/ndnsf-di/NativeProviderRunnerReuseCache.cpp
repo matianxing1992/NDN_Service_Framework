@@ -469,14 +469,16 @@ NativeProviderRunnerReuseCache::lookup(
     return {};
   const auto key = runnerReuseKey(projection, providerIdentity, providerBootId, runtime,
                                  m_state->outputBinding);
-  const auto lookupDigest = sha256TensorBytes(
-    std::vector<std::uint8_t>(key.begin(), key.end()));
-  // Observation only: bounded volume, reuse behavior unchanged.
+  // Observation only: bounded volume, reuse behavior unchanged. The digest is
+  // computed only while the record is still open, so a saturated record adds
+  // no cost to the lookup path.
   static std::size_t loggedLookups = 0;
   const auto logLookup = [&] (bool found, std::size_t entries) {
     if (loggedLookups >= 16)
       return;
     ++loggedLookups;
+    const auto lookupDigest = sha256TensorBytes(
+      std::vector<std::uint8_t>(key.begin(), key.end()));
     logRuntimeEvidence("NDNSF_DI_RUNNER_REUSE action=lookup key=" + lookupDigest +
       " found=" + (found ? "1" : "0") + " entries=" + std::to_string(entries));
   };
