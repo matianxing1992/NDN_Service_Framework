@@ -502,20 +502,6 @@ def expanded_layout_roles(roles, degrees, message):
     return list(roles)
 
 
-def declared_qwen_layout_roles(split):
-    """Return role names for deployment grants; C++ admits and prepares layouts."""
-    layouts = split.get("layouts")
-    if split.get("kind") != "QWEN" or not isinstance(layouts, list) or not 2 <= len(layouts) <= 1024:
-        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layouts")
-    names = []
-    for layout in layouts:
-        roles = layout.get("roles") if isinstance(layout, dict) else None
-        degrees = layout.get("tensor_degrees") if isinstance(layout, dict) else None
-        names.extend(expanded_layout_roles(
-            roles, degrees, "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layout roles"))
-    return list(dict.fromkeys(names))
-
-
 def load_local_profile(path):
     """Load explicit model inputs, independently of the allocation.
 
