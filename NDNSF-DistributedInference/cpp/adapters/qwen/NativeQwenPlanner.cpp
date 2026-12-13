@@ -4,9 +4,11 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-state-role-mapping.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <sstream>
+#include <variant>
 
 namespace ndnsf::di::qwen {
 namespace {
@@ -254,7 +256,8 @@ NativeStrategyIdentity NativeQwenLayerSplit::identity() const
 static NativeGraphSnapshot
 makePlanningGraph(const NativeModelDescriptor& model, const std::string& revision,
                   std::uint64_t maxNodes, std::uint64_t layers,
-                  const std::vector<NativeQwenLayerSplit::LayerRange>* partition)
+                  const std::vector<NativeQwenLayerSplit::LayerRange>* partition,
+                  const std::optional<std::uint64_t>& sourceHidden = std::nullopt)
 {
   model.validate();
   if (revision.empty() || maxNodes < 2 || layers > maxNodes - 2)
@@ -271,8 +274,14 @@ makePlanningGraph(const NativeModelDescriptor& model, const std::string& revisio
     const auto edge = i == 1 ? "hidden-embedding-to-layer-00" :
       i == result.topologicalOrder.size() - 1 ? "hidden-layer-" + std::to_string(layers - 1) + "-to-final" :
       "hidden-layer-" + std::to_string(i - 2) + "-to-" + std::to_string(i - 1);
+    // A source-bound hidden width keeps batch and sequence request-bound while
+    // making the cut tensor priceable. Without it the width stays symbolic and
+    // the dependency stays unknown, which is the maintained behaviour.
+    const auto hiddenDimension = sourceHidden
+      ? std::variant<std::int64_t, std::string>(static_cast<std::int64_t>(*sourceHidden))
+      : std::variant<std::int64_t, std::string>(std::string("hidden"));
     result.edges.push_back({edge, result.topologicalOrder[i - 1], {id},
-      {edge, model.precision, {std::string("batch"), std::string("sequence"), std::string("hidden")}, std::nullopt}});
+      {edge, model.precision, {std::string("batch"), std::string("sequence"), hiddenDimension}, std::nullopt}});
     result.legalCutEdges.push_back(edge);
   }
   result.modelInputs = {{"input_ids", "int64", {std::string("batch"), std::string("sequence")}, std::nullopt}};
@@ -297,13 +306,23 @@ makePlanningGraph(const NativeModelDescriptor& model, const std::string& revisio
   return result;
 }
 
+void
+NativeQwenLayerSplit::bindSourceHidden(std::optional<std::uint64_t> hidden)
+{
+  m_sourceHidden = hidden;
+  // Grouped layouts keep their own copies, so bind every one of them.
+  for (auto& layout : m_layouts)
+    layout.m_sourceHidden = hidden;
+}
+
 NativeGraphSnapshot
 NativeQwenLayerSplit::inspectGraph(const NativeModelDescriptor& model,
                                    const std::string& revision, std::uint64_t maxNodes) const
 {
   const auto& layout = m_layouts.empty() ? *this : m_layouts.front();
   auto result = makePlanningGraph(model, revision, maxNodes, layout.m_layerRanges.back().second,
-                                  m_layouts.empty() ? &m_layerRanges : nullptr);
+                                  m_layouts.empty() ? &m_layerRanges : nullptr,
+                                  layout.m_sourceHidden);
   result.validate(model);
   return result;
 }

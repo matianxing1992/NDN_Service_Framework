@@ -989,6 +989,32 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       transformerStrategy = std::make_shared<qwen::NativeQwenLayerSplit>(
         transformerLayerSplit(split, modelFamily));
     }
+    // A pipeline cut tensor is priceable only when the source graph supplies its
+    // hidden width. Derive that width from the admitted source facts; when no
+    // facts are available the width stays symbolic and the dependency stays
+    // unknown, which is the maintained behaviour rather than a guess.
+    std::optional<std::uint64_t> sourceHidden;
+    try {
+      const auto& layoutForLayers = groupedTransformer ? alternativeLayouts->front() : split;
+      const auto layers = layoutForLayers.at("layer_ranges").back().at(1).get<std::uint64_t>();
+      if (!source.modelBytes.empty()) {
+        const auto shape = qwen::deriveQwenTpShape(source.modelBytes, layers);
+        if (shape.hidden > 0)
+          sourceHidden = shape.hidden;
+      }
+      else if (entry.sourceGraphInspection) {
+        const auto shape = qwen::deriveQwenTpShapeFromGraphMetadata(
+          entry.sourceGraphInspection->graphMetadataJson, layers,
+          entry.sourceGraphInspection->initializerConsumers);
+        if (shape.hidden > 0)
+          sourceHidden = shape.hidden;
+      }
+    }
+    catch (const std::exception&) {
+      // No admitted source fact can price this cut tensor; keep it unknown.
+      sourceHidden.reset();
+    }
+    transformerStrategy->bindSourceHidden(sourceHidden);
     model.graph = transformerStrategy->inspectGraph(
       model.descriptor, model.descriptor.sourceRevision, entry.recipe.maxNodes);
     result.cooperativeSplitter = transformerStrategy;
