@@ -11301,7 +11301,7 @@ namespace ndn_service_framework
         // ControllerRole with an empty role list neither check runs, because the
         // historical branch only ever consulted the synthetic role permission and
         // skips it when the list is empty. That combination is an unusual
-        // registration - the DI path always names its roles - so this change keeps
+        // registration — the DI path always names its roles — so this change keeps
         // the behaviour rather than altering a contract other collaborations rely
         // on. It is recorded here so the asymmetry with BaseService is not mistaken
         // for a deliberate grant.
