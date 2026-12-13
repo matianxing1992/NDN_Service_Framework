@@ -1906,6 +1906,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         if "loadEstimateMsPerMiB" in profile["budgets"]:
             parameters[actor]["load-estimate-ms-per-mib"] = \
               profile["budgets"]["loadEstimateMsPerMiB"]
+        if "assemblyEstimateMsPerMiB" in profile["budgets"]:
+            parameters[actor]["assembly-estimate-ms-per-mib"] = \
+              profile["budgets"]["assemblyEstimateMsPerMiB"]
         if model_cache is not None:
             parameters[actor]["cache-compatibility-source-dir"] = model_cache["source_directory"]
         if tensor_parallel or profile.get("tensorProjection"):
