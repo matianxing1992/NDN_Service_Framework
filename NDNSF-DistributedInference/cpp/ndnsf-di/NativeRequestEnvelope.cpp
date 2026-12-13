@@ -107,6 +107,9 @@ packDiscoveryArtifacts(NativeJson& value)
     auto row = NativeJson::array();
     for (const auto* column : ARTIFACT_COLUMNS)
       row.push_back(std::move(identity.at(column)));
+    // Optional eighth column: the artifact's verified size.
+    if (identity.contains("verified_bytes"))
+      row.push_back(std::move(identity.at("verified_bytes")));
     identity = std::move(row);
   }
 }
@@ -120,7 +123,8 @@ expandDiscoveryArtifacts(NativeJson& value)
     throw std::invalid_argument("invalid packed discovery inventory");
   std::string previous;
   for (auto& row : inventory) {
-    if (!row.is_array() || row.size() != ARTIFACT_COLUMNS.size())
+    if (!row.is_array() ||
+        (row.size() != ARTIFACT_COLUMNS.size() && row.size() != ARTIFACT_COLUMNS.size() + 1))
       throw std::invalid_argument("invalid packed discovery column count");
     auto identity = NativeJson::object();
     std::size_t i = 0;
@@ -131,6 +135,13 @@ expandDiscoveryArtifacts(NativeJson& value)
            (i <= 3 && !digest(field.get_ref<const std::string&>()))))
         throw std::invalid_argument("invalid packed discovery identity");
       identity[column] = std::move(field);
+    }
+    if (row.size() == ARTIFACT_COLUMNS.size() + 1) {
+      auto& bytes = row.at(ARTIFACT_COLUMNS.size());
+      if (!(bytes.is_number_unsigned() ||
+            (bytes.is_number_integer() && bytes.get<std::int64_t>() >= 0)))
+        throw std::invalid_argument("invalid packed discovery verified bytes");
+      identity["verified_bytes"] = std::move(bytes);
     }
     const auto wire = nativeCanonicalJson(identity);
     if (wire <= previous)
