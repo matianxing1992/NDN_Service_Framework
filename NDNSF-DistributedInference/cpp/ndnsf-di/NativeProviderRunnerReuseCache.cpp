@@ -168,6 +168,21 @@ runnerReuseKey(const NativeSelectionProjectionV3& projection,
   // they do not alter construction of the ONNX runner/session.
   frame(protectedRuntime ? "protected" : "plaintext");
   // Observation only: bound the volume and never change the key itself.
+  const auto describeTensors =
+    [] (const std::vector<NativeAssemblyTensorContractV3>& tensors) {
+      std::ostringstream out;
+      for (const auto& tensor : tensors) {
+        out << tensor.name << ':' << tensor.dtype << ':' << tensor.shape.size();
+        for (const auto& dimension : tensor.shape) {
+          if (std::holds_alternative<std::int64_t>(dimension))
+            out << "/i" << std::get<std::int64_t>(dimension);
+          else
+            out << "/s" << std::get<std::string>(dimension);
+        }
+        out << ';';
+      }
+      return out.str();
+    };
   static std::size_t loggedKeys = 0;
   if (loggedKeys < 16) {
     ++loggedKeys;
@@ -204,7 +219,9 @@ runnerReuseKey(const NativeSelectionProjectionV3& projection,
          << " genPositionPolicy=" << generation.positionInputPolicy
          << " genMask=" << generation.attentionMaskInputName
          << " genPositionIds=" << generation.positionIdsInputName
-         << " genCachePos=" << generation.cachePositionInputName;
+         << " genCachePos=" << generation.cachePositionInputName
+         << " inTensors=" << describeTensors(role.expectedInputs)
+         << " outTensors=" << describeTensors(role.expectedOutputs);
     logRuntimeEvidence(line.str());
   }
   return canonical.str();
