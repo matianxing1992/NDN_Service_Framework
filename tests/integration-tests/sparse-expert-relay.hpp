@@ -80,6 +80,25 @@ public:
   std::size_t
   run(const DispatchHandler& dispatch, const ReturnHandler& returned);
 
+  static constexpr std::size_t MAX_BATCH_ROWS = 32;
+
+  using BatchDispatchHandler =
+    std::function<std::vector<Input>(std::size_t index, const std::vector<Input>& requests)>;
+  using BatchReturnHandler =
+    std::function<std::vector<Output>(std::size_t index, const std::vector<Output>& results,
+                                      const std::vector<Input>& requests)>;
+
+  /**
+   * Run the bounded request loop with batched frames. Every request starts with
+   * a fixed 8-byte little-endian row count followed by that many input frames,
+   * so one batch maps to one multi-row exchange on the caller's side. The same
+   * admission rules as run() apply per row: the admitted dispatch and return
+   * batches must repeat the backend frames exactly, and a row-count mismatch,
+   * truncation, invalid ID or non-finite value throws.
+   */
+  std::size_t
+  runBatched(const BatchDispatchHandler& dispatch, const BatchReturnHandler& returned);
+
 private:
   static constexpr std::size_t ID_BYTES = 8;
   static constexpr std::size_t FLOAT_BYTES = 4;
@@ -119,6 +138,14 @@ private:
 
   static bool
   sameOutput(const Output& left, const Output& right);
+
+  static constexpr std::size_t HEADER_BYTES = 8;
+
+  static std::array<std::uint8_t, HEADER_BYTES>
+  encodeBatchHeader(std::size_t rows);
+
+  static std::size_t
+  decodeBatchHeader(const std::array<std::uint8_t, HEADER_BYTES>& bytes);
 
   static bool
   readFrame(int fd, std::uint8_t* bytes, std::size_t size,
@@ -425,6 +452,111 @@ SparseExpertRelay::run(const DispatchHandler& dispatch,
                                                  admittedResult.expertRows);
     writeFrame(m_mainFd, admittedResultBytes.data(), admittedResultBytes.size(),
                Clock::now() + m_frameTimeout, "main");
+    ++completed;
+  }
+  return completed;
+}
+
+inline std::array<std::uint8_t, SparseExpertRelay::HEADER_BYTES>
+SparseExpertRelay::encodeBatchHeader(std::size_t rows)
+{
+  std::array<std::uint8_t, HEADER_BYTES> bytes{};
+  const auto value = static_cast<std::uint64_t>(rows);
+  for (std::size_t index = 0; index < HEADER_BYTES; ++index)
+    bytes[index] = static_cast<std::uint8_t>(value >> (8 * index));
+  return bytes;
+}
+
+inline std::size_t
+SparseExpertRelay::decodeBatchHeader(const std::array<std::uint8_t, HEADER_BYTES>& bytes)
+{
+  std::uint64_t value = 0;
+  for (std::size_t index = 0; index < HEADER_BYTES; ++index)
+    value |= static_cast<std::uint64_t>(bytes[index]) << (8 * index);
+  return static_cast<std::size_t>(value);
+}
+
+inline std::size_t
+SparseExpertRelay::runBatched(const BatchDispatchHandler& dispatch,
+                              const BatchReturnHandler& returned)
+{
+  if (!dispatch || !returned)
+    throw std::invalid_argument("relay handlers must be set");
+  std::size_t completed = 0;
+  std::array<std::uint8_t, HEADER_BYTES> headerBytes{};
+  std::array<std::uint8_t, INPUT_BYTES> inputBytes{};
+  std::array<std::uint8_t, OUTPUT_BYTES> outputBytes{};
+  while (true) {
+    if (!readFrame(m_mainFd, headerBytes.data(), headerBytes.size(),
+                   Clock::now() + m_frameTimeout, "main")) {
+      if (completed == 0)
+        throw std::runtime_error(
+          "main relay stream ended before a completed dispatch");
+      break;
+    }
+    if (completed == MAX_DISPATCHES)
+      throw std::runtime_error(
+        "relay accepts at most " + std::to_string(MAX_DISPATCHES) +
+        " dispatches");
+    const std::size_t rows = decodeBatchHeader(headerBytes);
+    if (rows == 0 || rows > MAX_BATCH_ROWS)
+      throw std::runtime_error("batched relay frame declares an unsupported row count");
+    std::vector<Input> requests;
+    requests.reserve(rows);
+    for (std::size_t row = 0; row < rows; ++row) {
+      if (!readFrame(m_mainFd, inputBytes.data(), inputBytes.size(),
+                     Clock::now() + m_frameTimeout, "main"))
+        throw std::runtime_error("main relay stream ended inside a batch");
+      const Input request = decodeInput(inputBytes);
+      validateInput(request);
+      requests.push_back(request);
+    }
+    const std::vector<Input> admitted = dispatch(completed, requests);
+    if (admitted.size() != requests.size())
+      throw std::runtime_error(
+        "admitted dispatch batch size differs from the main backend frame");
+    for (std::size_t row = 0; row < rows; ++row)
+      if (!sameInput(admitted[row], requests[row]))
+        throw std::runtime_error(
+          "admitted dispatch differs from the main backend frame");
+    const auto admittedHeader = encodeBatchHeader(rows);
+    writeFrame(m_remoteFd, admittedHeader.data(), admittedHeader.size(),
+               Clock::now() + m_frameTimeout, "remote");
+    for (const auto& frame : admitted) {
+      const auto bytes = encodeFrame(frame.expertIds, frame.activation);
+      writeFrame(m_remoteFd, bytes.data(), bytes.size(),
+                 Clock::now() + m_frameTimeout, "remote");
+    }
+    if (!readFrame(m_remoteFd, headerBytes.data(), headerBytes.size(),
+                   Clock::now() + m_frameTimeout, "remote"))
+      throw std::runtime_error("remote relay stream ended before a result");
+    if (decodeBatchHeader(headerBytes) != rows)
+      throw std::runtime_error("remote backend returned a different row count");
+    std::vector<Output> results;
+    results.reserve(rows);
+    for (std::size_t row = 0; row < rows; ++row) {
+      if (!readFrame(m_remoteFd, outputBytes.data(), outputBytes.size(),
+                     Clock::now() + m_frameTimeout, "remote"))
+        throw std::runtime_error("remote relay stream ended inside a batch");
+      const Output result = decodeOutput(outputBytes);
+      validateOutput(result, requests[row]);
+      results.push_back(result);
+    }
+    const std::vector<Output> admittedResults = returned(completed, results, requests);
+    if (admittedResults.size() != results.size())
+      throw std::runtime_error(
+        "admitted return batch size differs from the remote backend frame");
+    for (std::size_t row = 0; row < rows; ++row)
+      if (!sameOutput(admittedResults[row], results[row]))
+        throw std::runtime_error(
+          "admitted return differs from the remote backend frame");
+    writeFrame(m_mainFd, admittedHeader.data(), admittedHeader.size(),
+               Clock::now() + m_frameTimeout, "main");
+    for (const auto& frame : admittedResults) {
+      const auto bytes = encodeFrame(frame.expertIds, frame.expertRows);
+      writeFrame(m_mainFd, bytes.data(), bytes.size(),
+                 Clock::now() + m_frameTimeout, "main");
+    }
     ++completed;
   }
   return completed;
