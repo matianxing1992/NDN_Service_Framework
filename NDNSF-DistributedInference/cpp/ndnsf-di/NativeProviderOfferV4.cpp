@@ -1437,10 +1437,36 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
       if (wires.empty()) {
         primaryLinkRowCount = rows.size();
         if (isRuntimeEvidenceEnabled()) {
+          // Name the rows that reach the offer: a count alone cannot show
+          // whether a row matches the role the requester will price, and the
+          // placement keeps its documented fallback for any role it cannot
+          // price. This observes only; it changes no row and no decision.
+          std::string rowSummary;
+          for (std::size_t index = 0; index < residencyRows.size() && index < 4; ++index) {
+            const auto& row = residencyRows[index];
+            std::string devices;
+            if (row.contains("device_set") && row.at("device_set").is_array()) {
+              for (const auto& device : row.at("device_set")) {
+                if (!device.is_string()) continue;
+                if (!devices.empty()) devices += ",";
+                devices += device.get<std::string>();
+              }
+            }
+            const auto manifest = row.value("model_manifest_digest", std::string{});
+            rowSummary += " [role=" + row.value("role", std::string{}) +
+              " rank=" + std::to_string(row.value("rank", std::uint64_t{0})) +
+              " state=" + row.value("state", std::string{}) +
+              " backend=" + row.value("backend", std::string{}) +
+              " devices=" + devices +
+              " manifest=" + manifest.substr(0, 19) +
+              " load_ms=" + (row.contains("estimated_load_ms") && row.at("estimated_load_ms").is_number()
+                ? std::to_string(row.at("estimated_load_ms").get<double>()) : std::string("null")) + "]";
+          }
           logRuntimeEvidence("NDNSF_DI_RESIDENCY_OFFER requestId=" + requestId +
             " state=" + activeResidencyState + " requested=" +
             std::to_string(residency.rows.size()) + " included=" +
-            std::to_string(residencyRows.size()) + " bytes=" + std::to_string(wire.size()));
+            std::to_string(residencyRows.size()) + " bytes=" + std::to_string(wire.size()) +
+            rowSummary);
         }
       }
       wires.push_back(wire);
