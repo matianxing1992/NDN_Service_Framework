@@ -864,6 +864,7 @@ ProviderArtifactCache::queryPlacementResidencyV4(
   // Every entry must carry the placement identity captured when it was
   // published. A missing identity makes a negative answer incomplete.
   result.complete = true;
+  std::set<std::string> matchedCandidates;
   for (const auto& item : shared->entries) {
     const auto& entry = item.second;
     if (entry.invalidated)
@@ -877,6 +878,7 @@ ProviderArtifactCache::queryPlacementResidencyV4(
     for (const auto& candidate : candidateArtifacts) {
       if (candidateMatchesResidency(candidate, entry.placementIdentity)) {
         matches = true;
+        matchedCandidates.insert(nativeCanonicalJson(candidate));
         break;
       }
     }
@@ -908,6 +910,31 @@ ProviderArtifactCache::queryPlacementResidencyV4(
     row["estimated_load_source"] = freshLoad ? NativeJson("MEASURED") :
       modelled ? NativeJson("MODEL") : NativeJson(nullptr);
     row["runtime_generation"] = nullptr;
+    result.rows.push_back(std::move(row));
+  }
+
+  // Candidates this Provider does not hold get an explicit absent row so the
+  // requester can price acquisition instead of treating the role as unknown.
+  for (const auto& candidate : candidateArtifacts) {
+    if (matchedCandidates.count(nativeCanonicalJson(candidate)) != 0) continue;
+    if (!candidate.contains("verified_bytes")) continue;
+    const auto bytes = candidate.at("verified_bytes").get<std::uint64_t>();
+    NativeJson row = candidate;
+    row.erase("verified_bytes");
+    row["device_set"] = NativeJson::array();
+    row["state"] = "ABSENT_ACQUIRABLE";
+    row["process_epoch"] = processEpoch;
+    row["captured_at_ms"] = capturedAtMs;
+    row["expires_at_ms"] = expiresAtMs;
+    row["missing_verified_bytes"] = bytes;
+    row["estimated_assembly_ms"] = nullptr;
+    const auto& model = shared->config.loadEstimateMsPerCiphertextByte;
+    const bool modelled = model.has_value() && model.value() > 0.0 && bytes > 0;
+    row["estimated_load_ms"] = modelled ?
+      NativeJson(static_cast<double>(bytes) * model.value()) : NativeJson(nullptr);
+    row["estimated_load_source"] = modelled ? NativeJson("MODEL") : NativeJson(nullptr);
+    row["runtime_generation"] = nullptr;
+    row["acquirable"] = bytes <= shared->config.maxArtifactBytes;
     result.rows.push_back(std::move(row));
   }
 
