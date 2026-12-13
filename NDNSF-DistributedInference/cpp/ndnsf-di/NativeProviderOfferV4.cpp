@@ -788,7 +788,7 @@ combineNativeProviderResidencyOwnersV4(
       const int priority = state == "EXACT_LOADED" ? 4 :
         state == "ASSEMBLED" ? 3 :
         state == "CANONICAL_ONLY" ? 2 :
-        state == "KNOWN_MISS" ? 1 : 0;
+        state == "KNOWN_MISS" || state == "ABSENT_ACQUIRABLE" ? 1 : 0;
       if (priority == 0)
         return {};
       const auto key = residencyIdentityKey(row);
