@@ -167,6 +167,22 @@ runnerReuseKey(const NativeSelectionProjectionV3& projection,
   // EOS/tokenizer/sampling and prefix controls belong to request execution;
   // they do not alter construction of the ONNX runner/session.
   frame(protectedRuntime ? "protected" : "plaintext");
+  // Observation only: bound the volume and never change the key itself.
+  static std::size_t loggedKeys = 0;
+  if (loggedKeys < 16) {
+    ++loggedKeys;
+    const auto stepDigest = projection.plan.steps.empty() ? std::string{}
+      : detail::nativeRoleStepContractDigest(projection.plan, role.selectedRole);
+    logRuntimeEvidence("NDNSF_DI_RUNNER_REUSE_KEY role=" + role.role +
+      " selectedRole=" + role.selectedRole + " rank=" + std::to_string(role.rank) +
+      " layers=" + std::to_string(role.layerBegin) + "-" + std::to_string(role.layerEnd) +
+      " backend=" + role.backend + " artifact=" + role.artifactDigest +
+      " recipe=" + role.recipeDigest +
+      " steps=" + std::to_string(projection.plan.steps.size()) +
+      " stepDigest=" + stepDigest +
+      " generation=" + (projection.generationContract.enabled ? "1" : "0") +
+      " protected=" + (protectedRuntime ? "1" : "0"));
+  }
   return canonical.str();
 }
 
