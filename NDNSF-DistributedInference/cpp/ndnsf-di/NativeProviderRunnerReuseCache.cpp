@@ -168,6 +168,14 @@ runnerReuseKey(const NativeSelectionProjectionV3& projection,
   // they do not alter construction of the ONNX runner/session.
   frame(protectedRuntime ? "protected" : "plaintext");
   // Observation only: bound the volume and never change the key itself.
+  const auto joinStrings = [] (const std::vector<std::string>& values) {
+    std::string out;
+    for (const auto& value : values) {
+      out += value;
+      out += '|';
+    }
+    return out;
+  };
   const auto describeTensors =
     [] (const std::vector<NativeAssemblyTensorContractV3>& tensors) {
       std::ostringstream out;
@@ -221,7 +229,20 @@ runnerReuseKey(const NativeSelectionProjectionV3& projection,
          << " genPositionIds=" << generation.positionIdsInputName
          << " genCachePos=" << generation.cachePositionInputName
          << " inTensors=" << describeTensors(role.expectedInputs)
-         << " outTensors=" << describeTensors(role.expectedOutputs);
+         << " outTensors=" << describeTensors(role.expectedOutputs)
+         << " deviceSetNames=" << joinStrings(role.deviceSet)
+         << " stateInNames=" << joinStrings(generation.stateInputNames)
+         << " stateOutNames=" << joinStrings(generation.stateOutputNames)
+         << " terminalOwner=" << (projection.dataflow.terminalResponseOwner ? 1 : 0)
+         << " materializedRole=" << (role.materializedRole ? 1 : 0)
+         << " precision=" << role.precision
+         << " quantization=" << role.quantization
+         << " roleContract=" << (roleContract ? 1 : 0)
+         << " roleSpecOutputs=" << roleSpec.outputs.size();
+    for (const auto& output : roleSpec.outputs) {
+      line << " out{scope=" << output.scope
+           << " bundle=" << joinStrings(output.bundleTensorNames) << "}";
+    }
     logRuntimeEvidence(line.str());
   }
   return canonical.str();
