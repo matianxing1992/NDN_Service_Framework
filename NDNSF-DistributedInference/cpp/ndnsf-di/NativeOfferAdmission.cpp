@@ -125,13 +125,24 @@ NativeJson candidateArtifactIdentityV4(const NativeJson& value)
 {
   const std::set<std::string> fields{"artifact_digest", "model_manifest_digest",
     "graph_digest", "role", "rank", "backend", "protection_epoch"};
-  keys(value, fields);
-  require(value.size() == fields.size());
-  NativeJson identity = NativeJson::object();
-  for (const auto& field : fields) {
+  require(value.is_object());
+  for (const auto& field : fields)
     require(value.contains(field));
-    identity[field] = value.at(field);
+  // An optional eighth field carries the artifact's verified size so a Provider
+  // that does not hold it can still publish an acquirable residency row. The
+  // field never participates in residency matching.
+  const bool hasBytes = value.contains("verified_bytes");
+  require(value.size() == fields.size() + (hasBytes ? 1u : 0u));
+  if (hasBytes) {
+    const auto& bytes = value.at("verified_bytes");
+    require(bytes.is_number_unsigned() ||
+            (bytes.is_number_integer() && bytes.get<std::int64_t>() >= 0));
   }
+  NativeJson identity = NativeJson::object();
+  for (const auto& field : fields)
+    identity[field] = value.at(field);
+  if (hasBytes)
+    identity["verified_bytes"] = value.at("verified_bytes");
   return identity;
 }
 NativeJson residencyCandidateIdentityV4(const NativeJson& row)
