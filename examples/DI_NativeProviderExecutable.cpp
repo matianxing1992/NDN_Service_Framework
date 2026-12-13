@@ -1559,6 +1559,47 @@ parseProviderDiskMedia(const std::string& value)
     "--disk-media must be ssd, nvme, hdd, network or memory");
 }
 
+/**
+ * Times each role's runner creation and records it against the artifact's
+ * placement identity.
+ *
+ * An assembled artifact's residency row can only price its next load from a
+ * real measurement; without one V4 keeps its documented fallback. This wrapper
+ * adds no decision: it observes the preparation that already happens and hands
+ * the duration to the artifact cache.
+ */
+class LoadObservingRunnerFactory final : public NativeModelRunnerFactory
+{
+public:
+  LoadObservingRunnerFactory(std::shared_ptr<NativeModelRunnerFactory> inner,
+                             std::shared_ptr<ProviderArtifactCache> artifactCache)
+    : m_inner(std::move(inner))
+    , m_artifactCache(std::move(artifactCache))
+  {
+  }
+
+  std::shared_ptr<NativeModelRunner>
+  create(const NativeModelRunnerSpec& spec) const override
+  {
+    const auto started = std::chrono::steady_clock::now();
+    auto runner = m_inner->create(spec);
+    const auto elapsedMs = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - started).count();
+    if (spec.residencyIdentity && spec.residencyIdentity->isValid()) {
+      const auto observedAtMs = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count());
+      m_artifactCache->recordLoadObservation(*spec.residencyIdentity, elapsedMs,
+                                             observedAtMs);
+    }
+    return runner;
+  }
+
+private:
+  std::shared_ptr<NativeModelRunnerFactory> m_inner;
+  std::shared_ptr<ProviderArtifactCache> m_artifactCache;
+};
+
 } // namespace
 
 int
@@ -2751,7 +2792,10 @@ main(int argc, char** argv)
             config.plan = plan;
             config.selectionProvisionedRoles = options.selectionProvisioned;
             config.assignment = defaultAssignment(plan, options.providerName, allowedRoles);
-            config.runnerFactory = factory;
+            // Preparation cost for an assembled artifact is only knowable from a
+            // measured load; this wrapper records it without changing any decision.
+            config.runnerFactory = std::make_shared<LoadObservingRunnerFactory>(
+              factory, artifactCache);
             config.localProviderName = options.providerName;
             config.providerBootId = providerBootId;
             config.protectedResidentAuthority = protectedResidentAuthority;
