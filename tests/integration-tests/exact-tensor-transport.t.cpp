@@ -4101,9 +4101,35 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   BOOST_REQUIRE_MESSAGE(
     !relayMode || !kernelRequested,
     "backend relay is exclusive with NDNSF_MOE_PROBE_KERNEL");
+  // Optional self-driven block exchange: the case plays the backend itself, so
+  // one block frame and its single multi-row NDN exchange can be verified
+  // without the engine. The block must use the sealed row count.
+  std::size_t selfBlockRows = 0;
+  if (const char* const blockValue = std::getenv("NDNSF_MOE_PROBE_EP_SELF_BLOCK");
+      blockValue != nullptr && *blockValue != '\0') {
+    const std::string text(blockValue);
+    std::size_t parsed = 0;
+    bool valid = text.size() <= 2;
+    for (const char digit : text) {
+      if (!valid || digit < '0' || digit > '9') {
+        valid = false;
+        break;
+      }
+      parsed = parsed * 10 + static_cast<std::size_t>(digit - '0');
+    }
+    valid = valid && parsed >= 1 && parsed <= MAX_MOE_PROBE_ROWS;
+    BOOST_REQUIRE_MESSAGE(valid,
+                          "NDNSF_MOE_PROBE_EP_SELF_BLOCK must be an integer in 1.."
+                            << MAX_MOE_PROBE_ROWS);
+    BOOST_REQUIRE_MESSAGE(relayMode,
+                          "NDNSF_MOE_PROBE_EP_SELF_BLOCK requires the backend relay mode");
+    BOOST_REQUIRE_MESSAGE(parsed == rowCount,
+                          "NDNSF_MOE_PROBE_EP_SELF_BLOCK must equal NDNSF_MOE_PROBE_ROWS");
+    selfBlockRows = parsed;
+  }
   BOOST_REQUIRE_MESSAGE(
-    !relayMode || (rowCount == 1 && width == 2048),
-    "backend relay requires the fixed one-row width-2048 geometry");
+    !relayMode || (width == 2048 && (rowCount == 1 || selfBlockRows == rowCount)),
+    "backend relay requires the fixed width-2048 geometry");
   BOOST_REQUIRE_MESSAGE(
     !relayMode || roundCount == 1,
     "backend relay does not accept NDNSF_MOE_PROBE_ROUNDS above 1");
@@ -5208,7 +5234,197 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         return admittedFrame;
       };
 
-    relayCompleted = relay.run(dispatchRelayFrame, returnRelayFrame);
+    if (selfBlockRows == 0)
+      relayCompleted = relay.run(dispatchRelayFrame, returnRelayFrame);
+
+    // Self-driven block exchange: one block frame becomes one multi-row NDN
+    // exchange. The wire bundles keep the sealed row-major layout, so the block
+    // frame's [expert][row] contributions are transposed for the wire and back.
+    std::size_t blockCompleted = 0;
+    if (selfBlockRows > 0) {
+      const auto dispatchRelayBlock =
+        [&](std::size_t roundIndex, const Relay::BatchRequest& request) {
+          const auto& direction = roundDirections[roundIndex].dispatch;
+          std::vector<std::int64_t> ids;
+          ids.reserve(request.rowCount * request.expertIds.size());
+          for (std::size_t row = 0; row < request.rowCount; ++row)
+            ids.insert(ids.end(), request.expertIds.begin(), request.expertIds.end());
+          TensorBundle dispatchBundle = makeEncodedTensorBundle(
+            direction.endpoint.tensorId,
+            {NamedTensor{"selected_expert_ids", TensorElementType::Int64,
+                         idShape, encodeInt64Values(ids)},
+             NamedTensor{"shared_activation", TensorElementType::Float32,
+                         activationShape,
+                         copyFloat32Bytes(request.activations.data(),
+                                          request.activations.size())}});
+          BOOST_REQUIRE_EQUAL(
+            static_cast<std::uint64_t>(dispatchBundle.payload.size()),
+            dispatchRawBytes);
+          mainIo.publishOutput(sessionId, direction.edge, dispatchBundle);
+          auto fetch = remoteIo.prefetchInput(sessionId, direction.edge);
+          const auto admitted = awaitFetch(fetch, "relay expert dispatch block");
+          const auto tensors = decodeTensorBundle(admitted.payload);
+          BOOST_REQUIRE_EQUAL(tensors.size(), 2U);
+          const auto& admittedIdsTensor = findTensor(tensors, "selected_expert_ids");
+          const auto& admittedActivationTensor =
+            findTensor(tensors, "shared_activation");
+          BOOST_REQUIRE(admittedIdsTensor.shape == idShape);
+          BOOST_REQUIRE(admittedActivationTensor.shape == activationShape);
+          BOOST_REQUIRE(decodeInt64Tensor(admittedIdsTensor) == ids);
+          BOOST_REQUIRE_EQUAL(admittedActivationTensor.payload.size(),
+                              request.activations.size() * sizeof(float));
+          BOOST_REQUIRE(std::memcmp(admittedActivationTensor.payload.data(),
+                                    request.activations.data(),
+                                    admittedActivationTensor.payload.size()) == 0);
+          Relay::BatchRequest admittedRequest;
+          admittedRequest.rowCount = request.rowCount;
+          admittedRequest.expertIds = request.expertIds;
+          admittedRequest.activations.resize(request.activations.size());
+          std::memcpy(admittedRequest.activations.data(),
+                      admittedActivationTensor.payload.data(),
+                      admittedActivationTensor.payload.size());
+          return admittedRequest;
+        };
+
+      const auto returnRelayBlock =
+        [&](std::size_t roundIndex, const Relay::BatchResult& result,
+            const Relay::BatchRequest& request) {
+          const auto& direction = roundDirections[roundIndex].returned;
+          const std::size_t experts = result.expertIds.size();
+          const std::size_t rows = request.rowCount;
+          std::vector<std::int64_t> ids;
+          ids.reserve(rows * experts);
+          for (std::size_t row = 0; row < rows; ++row)
+            ids.insert(ids.end(), result.expertIds.begin(), result.expertIds.end());
+          std::vector<float> wire(experts * rows * static_cast<std::size_t>(width));
+          for (std::size_t expert = 0; expert < experts; ++expert)
+            for (std::size_t row = 0; row < rows; ++row)
+              std::memcpy(&wire[(row * experts + expert) * width],
+                          &result.contributions[(expert * rows + row) * width],
+                          static_cast<std::size_t>(width) * sizeof(float));
+          TensorBundle returnBundle = makeEncodedTensorBundle(
+            direction.endpoint.tensorId,
+            {NamedTensor{"expert_output_ids", TensorElementType::Int64,
+                         idShape, encodeInt64Values(ids)},
+             NamedTensor{"expert_output_rows", TensorElementType::Float32,
+                         outputRowShape, copyFloat32Bytes(wire.data(), wire.size())}});
+          BOOST_REQUIRE_EQUAL(
+            static_cast<std::uint64_t>(returnBundle.payload.size()), returnRawBytes);
+          remoteIo.publishOutput(sessionId, direction.edge, returnBundle);
+          auto fetch = mainIo.prefetchInput(sessionId, direction.edge);
+          const auto admitted = awaitFetch(fetch, "relay expert return block");
+          const auto tensors = decodeTensorBundle(admitted.payload);
+          BOOST_REQUIRE_EQUAL(tensors.size(), 2U);
+          const auto& admittedIdsTensor = findTensor(tensors, "expert_output_ids");
+          const auto& admittedRowsTensor = findTensor(tensors, "expert_output_rows");
+          BOOST_REQUIRE(admittedIdsTensor.shape == idShape);
+          BOOST_REQUIRE(admittedRowsTensor.shape == outputRowShape);
+          BOOST_REQUIRE(decodeInt64Tensor(admittedIdsTensor) == ids);
+          BOOST_REQUIRE_EQUAL(admittedRowsTensor.payload.size(),
+                              wire.size() * sizeof(float));
+          BOOST_REQUIRE(std::memcmp(admittedRowsTensor.payload.data(), wire.data(),
+                                    admittedRowsTensor.payload.size()) == 0);
+          Relay::BatchResult admittedResult;
+          admittedResult.rowCount = rows;
+          admittedResult.expertIds = result.expertIds;
+          admittedResult.contributions.resize(experts * rows * static_cast<std::size_t>(width));
+          const auto* admittedWire =
+            reinterpret_cast<const float*>(admittedRowsTensor.payload.data());
+          for (std::size_t expert = 0; expert < experts; ++expert)
+            for (std::size_t row = 0; row < rows; ++row)
+              std::memcpy(&admittedResult.contributions[(expert * rows + row) * width],
+                          &admittedWire[(row * experts + expert) * width],
+                          static_cast<std::size_t>(width) * sizeof(float));
+          return admittedResult;
+        };
+
+      int blockMainPair[2] = {-1, -1};
+      int blockRemotePair[2] = {-1, -1};
+      BOOST_REQUIRE_EQUAL(::socketpair(AF_UNIX, SOCK_STREAM, 0, blockMainPair), 0);
+      BOOST_REQUIRE_EQUAL(::socketpair(AF_UNIX, SOCK_STREAM, 0, blockRemotePair), 0);
+
+      const std::vector<std::int64_t> blockIds{5, 9};
+      std::vector<float> blockActivations(selfBlockRows * static_cast<std::size_t>(width));
+      for (std::size_t index = 0; index < blockActivations.size(); ++index)
+        blockActivations[index] = 1.0F + static_cast<float>(index % 17) * 0.25F;
+      std::vector<float> blockContributions(
+        blockIds.size() * selfBlockRows * static_cast<std::size_t>(width));
+      for (std::size_t index = 0; index < blockContributions.size(); ++index)
+        blockContributions[index] = -0.5F + static_cast<float>(index % 13) * 0.125F;
+
+      std::string blockBackendError;
+      std::thread blockBackend([&] {
+        try {
+          const auto writeAll = [](int fd, const void* data, std::size_t size) {
+            std::size_t offset = 0;
+            while (offset < size) {
+              const auto written = ::write(fd, static_cast<const char*>(data) + offset,
+                                           size - offset);
+              if (written <= 0) return false;
+              offset += static_cast<std::size_t>(written);
+            }
+            return true;
+          };
+          const auto readAll = [](int fd, void* data, std::size_t size) {
+            std::size_t offset = 0;
+            while (offset < size) {
+              const auto got = ::read(fd, static_cast<char*>(data) + offset, size - offset);
+              if (got <= 0) return false;
+              offset += static_cast<std::size_t>(got);
+            }
+            return true;
+          };
+          const std::uint64_t header[2] = {static_cast<std::uint64_t>(blockIds.size()),
+                                           static_cast<std::uint64_t>(selfBlockRows)};
+          BOOST_REQUIRE(writeAll(blockMainPair[0], header, sizeof(header)));
+          BOOST_REQUIRE(writeAll(blockMainPair[0], blockIds.data(),
+                                 blockIds.size() * sizeof(std::int64_t)));
+          BOOST_REQUIRE(writeAll(blockMainPair[0], blockActivations.data(),
+                                 blockActivations.size() * sizeof(float)));
+          std::uint64_t admittedHeader[2] = {0, 0};
+          BOOST_REQUIRE(readAll(blockRemotePair[0], admittedHeader, sizeof(admittedHeader)));
+          BOOST_REQUIRE(admittedHeader[0] == header[0] && admittedHeader[1] == header[1]);
+          std::vector<std::int64_t> admittedIds(blockIds.size());
+          BOOST_REQUIRE(readAll(blockRemotePair[0], admittedIds.data(),
+                                admittedIds.size() * sizeof(std::int64_t)));
+          BOOST_REQUIRE(admittedIds == blockIds);
+          std::vector<float> admittedActivations(blockActivations.size());
+          BOOST_REQUIRE(readAll(blockRemotePair[0], admittedActivations.data(),
+                                admittedActivations.size() * sizeof(float)));
+          BOOST_REQUIRE(std::memcmp(admittedActivations.data(), blockActivations.data(),
+                                    blockActivations.size() * sizeof(float)) == 0);
+          BOOST_REQUIRE(writeAll(blockRemotePair[0], header, sizeof(header)));
+          BOOST_REQUIRE(writeAll(blockRemotePair[0], blockIds.data(),
+                                 blockIds.size() * sizeof(std::int64_t)));
+          BOOST_REQUIRE(writeAll(blockRemotePair[0], blockContributions.data(),
+                                 blockContributions.size() * sizeof(float)));
+          BOOST_REQUIRE(readAll(blockMainPair[0], admittedHeader, sizeof(admittedHeader)));
+          BOOST_REQUIRE(admittedHeader[0] == header[0] && admittedHeader[1] == header[1]);
+          BOOST_REQUIRE(readAll(blockMainPair[0], admittedIds.data(),
+                                admittedIds.size() * sizeof(std::int64_t)));
+          std::vector<float> admittedContributions(blockContributions.size());
+          BOOST_REQUIRE(readAll(blockMainPair[0], admittedContributions.data(),
+                                admittedContributions.size() * sizeof(float)));
+          BOOST_REQUIRE(std::memcmp(admittedContributions.data(), blockContributions.data(),
+                                    blockContributions.size() * sizeof(float)) == 0);
+          ::close(blockMainPair[0]);
+          ::close(blockRemotePair[0]);
+        }
+        catch (const std::exception& error) {
+          blockBackendError = error.what();
+        }
+      });
+
+      Relay blockRelay(blockMainPair[1], blockRemotePair[1], std::chrono::seconds(60));
+      blockCompleted = blockRelay.runBatched(dispatchRelayBlock, returnRelayBlock);
+      blockBackend.join();
+      BOOST_CHECK_EQUAL(blockCompleted, 1U);
+      BOOST_CHECK(blockBackendError.empty());
+      ::close(blockMainPair[1]);
+      ::close(blockRemotePair[1]);
+      relayCompleted = blockCompleted;
+      BOOST_TEST_MESSAGE("T012 self-driven block exchange rows=" << selfBlockRows);
+    }
     for (const auto& record : relayWireRecords) {
       const auto expectedSegments =
         expectedSegmentCountForPayload(record.bundlePayload);
