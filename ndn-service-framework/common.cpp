@@ -125,7 +125,7 @@ validationClock(clockid_t clock)
 } // namespace
 
 std::shared_ptr<MessageValidator::ValidationTiming>
-MessageValidator::ValidationTiming::make(const ndn::Data& data)
+MessageValidator::ValidationTiming::make(const ndn::Data& data, const char* role)
 {
   static const unsigned interval = [] {
     const char* value = std::getenv("NDNSF_SVS_VALIDATION_TRACE");
@@ -153,7 +153,8 @@ MessageValidator::ValidationTiming::make(const ndn::Data& data)
     uint8_t hash[SHA256_DIGEST_LENGTH];
     SHA256(wire.data(), wire.size(), hash);
     static const char* digits = "0123456789abcdef";
-    timing->digest.reserve(sizeof(hash) * 2);
+    timing->role = role;
+  timing->digest.reserve(sizeof(hash) * 2);
     for (const auto byte : hash) {
       timing->digest.push_back(digits[byte >> 4]);
       timing->digest.push_back(digits[byte & 0x0f]);
@@ -169,10 +170,10 @@ MessageValidator::ValidationTiming::entered()
   enteredNs = validationClock(CLOCK_MONOTONIC);
   enteredCpuNs = validationClock(CLOCK_THREAD_CPUTIME_ID);
   std::fprintf(stderr, "NDNSF_VALIDATION_STAGE event=entered id=%llu tid=%ld mono_ns=%llu "
-               "queue_ns=%llu name=%s digest=%s\n", static_cast<unsigned long long>(id),
+               "queue_ns=%llu name=%s digest=%s role=%s\n", static_cast<unsigned long long>(id),
                syscall(SYS_gettid), static_cast<unsigned long long>(enteredNs),
                static_cast<unsigned long long>(enteredNs - queuedNs), name.c_str(),
-               digest.c_str());
+               digest.c_str(), role);
 }
 
 void

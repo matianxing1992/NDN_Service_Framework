@@ -713,7 +713,8 @@ namespace ndn_service_framework{
         friend struct test::ProducerPacketValidationOracle;
         struct ValidationTiming
         {
-            static std::shared_ptr<ValidationTiming> make(const ndn::Data& data);
+            static std::shared_ptr<ValidationTiming> make(const ndn::Data& data,
+                                                    const char* role = "outer");
             void entered();
             void returned();
             void finished();
@@ -723,6 +724,10 @@ namespace ndn_service_framework{
             // share one name. Without it the two are indistinguishable in the record and
             // their validation order cannot be read.
             std::string digest;
+            // Which validator ran: "outer" for the publication validator, "inner" for the
+            // encapsulated one. The entry point determines it, so the record can separate
+            // the two approvals of one delivery decision.
+            const char* role = "outer";
             uint64_t id = 0;
             uint64_t queuedNs = 0;
             uint64_t enteredNs = 0;
@@ -1033,7 +1038,7 @@ namespace ndn_service_framework{
                 // count diagnostic records. Without a record here an encapsulated
                 // object validated on the Face would not appear in the count at all,
                 // so a repeated validation could not be seen.
-                auto timing = ValidationTiming::make(data);
+                auto timing = ValidationTiming::make(data, "inner");
                 ndn::security::DataValidationSuccessCallback tracedSuccess = success;
                 ndn::security::DataValidationFailureCallback tracedFailure = failure;
                 if (timing) {
