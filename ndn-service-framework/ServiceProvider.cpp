@@ -11278,7 +11278,7 @@ namespace ndn_service_framework
         // ControllerRole with an empty role list neither check runs, because the
         // historical branch only ever consulted the synthetic role permission and
         // skips it when the list is empty. That combination is an unusual
-        // registration — the DI path always names its roles — so this change keeps
+        // registration - the DI path always names its roles - so this change keeps
         // the behaviour rather than altering a contract other collaborations rely
         // on. It is recorded here so the asymmetry with BaseService is not mistaken
         // for a deliberate grant.
@@ -12394,6 +12394,16 @@ namespace ndn_service_framework
             !selectionMessage.hasControllerVersion() ||
             !requestMessage.hasUserEncryptionCertificate()) {
             finishFailure("missing request-scoped capability, certificate, version, or envelope");
+            return;
+        }
+
+        // FR-008: a User that requires the session key envelope form must not be
+        // silently downgraded to the legacy per-request form. The field is
+        // additive - a User that does not send it is processed exactly as today.
+        if (requestMessage.getRequestCapabilities().hasField("NDNSF_SessionKeyV1") &&
+            requestMessage.getRequestCapabilities().getField("NDNSF_SessionKeyV1") == "required" &&
+            !requestSessionKeysEnabled()) {
+            finishFailure("session key envelope form is not supported by this Provider");
             return;
         }
 

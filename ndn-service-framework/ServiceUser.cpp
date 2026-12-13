@@ -10001,6 +10001,18 @@ namespace ndn_service_framework
                          << " serviceName=" << serviceName.toUri());
         }
 
+        // FR-008 support signal: declare that this User understands the session key
+        // envelope form. The field is additive - a Provider that does not read it
+        // processes the Request exactly as it does today - and no Provider-side
+        // field is added.
+        if (requestSessionKeysEnabled()) {
+            RequestCapabilities capabilities = requestMessage.hasRequestCapabilities()
+                                                 ? requestMessage.getRequestCapabilities()
+                                                 : RequestCapabilities{};
+            capabilities.setField("NDNSF_SessionKeyV1", "required");
+            requestMessage.setRequestCapabilities(capabilities);
+        }
+
         if (!requestScoped) {
             if (requestMessage.hasDiscoveryPayload()) {
                 throw std::invalid_argument(

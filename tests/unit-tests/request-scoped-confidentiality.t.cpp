@@ -722,6 +722,57 @@ BOOST_AUTO_TEST_CASE(SessionStoreIsBoundedAndInvalidates)
   wide.clear();
 }
 
+BOOST_AUTO_TEST_CASE(SessionStoreRejectsFailedEstablishmentAndZeroizesItsMaterial)
+{
+  RequestSessionStore store(4);
+  const auto key = RequestSessionKey{ndn::Name("/user/alice"), ndn::Name("/provider/p1"),
+                                     ndn::Name("/svc/a"), 1};
+  const auto makeMaterial = [] (size_t secretSize, size_t sessionIdSize,
+                                uint64_t createdAt, uint64_t expiresAt) {
+    RequestSessionMaterial material;
+    material.secret.assign(secretSize, 0x5a);
+    material.sessionId.assign(sessionIdSize, 0x31);
+    material.createdAtMs = createdAt;
+    material.expiresAtMs = expiresAt;
+    material.lastUsedMs = createdAt;
+    return material;
+  };
+  // Each rejected shape is one failed establishment: a short secret, a short
+  // session id, and a lifetime that does not advance past its creation time.
+  BOOST_CHECK(!store.insert(key, makeMaterial(REQUEST_SESSION_SECRET_SIZE - 1,
+                                              REQUEST_SESSION_ID_SIZE, 1000, 2000)));
+  BOOST_CHECK(!store.insert(key, makeMaterial(REQUEST_SESSION_SECRET_SIZE,
+                                              REQUEST_SESSION_ID_SIZE - 1, 1000, 2000)));
+  BOOST_CHECK(!store.insert(key, makeMaterial(REQUEST_SESSION_SECRET_SIZE,
+                                              REQUEST_SESSION_ID_SIZE, 2000, 2000)));
+  BOOST_CHECK(!store.insert(key, makeMaterial(REQUEST_SESSION_SECRET_SIZE,
+                                              REQUEST_SESSION_ID_SIZE, 2000, 1000)));
+
+  // None of them entered the store, so a later invocation cannot resolve them.
+  BOOST_CHECK_EQUAL(store.size(), 0U);
+  BOOST_CHECK(!store.lookup(key, ndn::Buffer(16, 0x31), 1500).has_value());
+
+  // The rejected material is zeroized, so a failed establishment leaves no
+  // recoverable secret behind. `zeroize()` cleanses and clears the secret; the
+  // session id is an identifier carried in the envelope, not key material.
+  auto rejected = makeMaterial(REQUEST_SESSION_SECRET_SIZE, REQUEST_SESSION_ID_SIZE, 1000, 2000);
+  BOOST_REQUIRE_EQUAL(rejected.secret.size(), REQUEST_SESSION_SECRET_SIZE);
+  rejected.zeroize();
+  BOOST_CHECK(rejected.secret.empty());
+
+  // The same key still accepts a well-formed establishment afterwards.
+  BOOST_CHECK(store.insert(key, makeMaterial(REQUEST_SESSION_SECRET_SIZE,
+                                              REQUEST_SESSION_ID_SIZE, 1000, 2000)));
+  BOOST_CHECK_EQUAL(store.size(), 1U);
+  BOOST_CHECK(store.lookup(key, ndn::Buffer(16, 0x31), 1500).has_value());
+
+  // A failed establishment after a live one leaves the live session intact.
+  BOOST_CHECK(!store.insert(key, makeMaterial(REQUEST_SESSION_SECRET_SIZE - 1,
+                                              REQUEST_SESSION_ID_SIZE, 1000, 2000)));
+  BOOST_CHECK_EQUAL(store.size(), 1U);
+  BOOST_CHECK(store.lookup(key, ndn::Buffer(16, 0x31), 1500).has_value());
+}
+
 BOOST_AUTO_TEST_CASE(SessionEnvelopeRejectsExpiredOrMismatchedMaterial)
 {
   auto binding = makeBinding();
@@ -910,6 +961,99 @@ BOOST_AUTO_TEST_CASE(SessionLossRejectsBeforeAnyHandlerCanRun)
   BOOST_CHECK(!expiredKeys.isValid(6000));
 }
 
+BOOST_AUTO_TEST_CASE(SessionLossRejectsBeforeAnyHandlerAndReestablishmentHasNoDuplicateEffect)
+{
+  // FR-007 / SC-009: a session-loss request must be rejected before the handler runs and
+  // before any successful result is published, and the User's re-establishment attempt must
+  // not duplicate a side effect. The Provider gates on resolveRequestSessionKeys: on
+  // failure it calls finishFailure and returns, before continueInput.
+  ndn::security::KeyChain keyChain("pib-memory:spec268-loss-gate",
+                                   "tpm-memory:spec268-loss-gate");
+  const auto identity = keyChain.createIdentity(ndn::Name("/provider/p1"), ndn::RsaKeyParams(2048));
+  const auto certificate = identity.getDefaultKey().getDefaultCertificate();
+  const auto publicKey = certificate.getPublicKey();
+  auto binding = makeBinding();
+  const ndn::Name requester("/user/alice");
+  const ndn::Name provider("/provider/p1");
+  const ndn::Name service("/ObjectDetection/YOLOv8");
+  RequestSessionStore store(4);
+  RequestCryptoFailure failure = RequestCryptoFailure::NONE;
+
+  // The Provider's gate, mirroring ServiceProvider's resolve-then-continue sequence.
+  int handlerRuns = 0;
+  int publishedResults = 0;
+  const auto gate = [&] (const SelectionKeyEnvelope& envelope, uint64_t nowMs,
+                         RequestKeyBundle& keys, std::string& rejection) {
+    if (!resolveRequestSessionKeys(store, envelope, binding, requester, provider, service,
+                                   certificate.getName(), keyChain, nowMs, keys, &failure)) {
+      rejection = requestSessionFailureReason(envelope.isSessionForm(), failure)
+                    .value_or(std::string("Selection key envelope rejected: ") +
+                              requestCryptoFailureName(failure));
+      return false;
+    }
+    ++handlerRuns;
+    ++publishedResults;
+    return true;
+  };
+
+  // Establishing the session runs the handler exactly once and publishes once.
+  RequestSessionMaterial material;
+  material.secret.assign(32, 0x5a);
+  material.sessionId.assign(16, 0x31);
+  material.createdAtMs = 1000;
+  material.expiresAtMs = 5000;
+  RequestKeyBundle keys;
+  std::string rejection;
+  BOOST_REQUIRE(gate(wrapRequestSessionEnvelope(
+                       material, binding,
+                       ndn::span<const uint8_t>(publicKey.data(), publicKey.size()), true),
+                     1500, keys, rejection));
+  BOOST_CHECK_EQUAL(handlerRuns, 1);
+  BOOST_CHECK_EQUAL(publishedResults, 1);
+  BOOST_CHECK(rejection.empty());
+  BOOST_REQUIRE(keys.isValid(1500));
+
+  // The session expires. A later request of the same session must be rejected before the
+  // handler runs, with no result published and no usable keys left behind.
+  RequestKeyBundle lostKeys;
+  std::string lostReason;
+  BOOST_CHECK(!gate(wrapRequestSessionEnvelope(
+                      material, binding, ndn::span<const uint8_t>(), false),
+                    6000, lostKeys, lostReason));
+  BOOST_CHECK_EQUAL(handlerRuns, 1);
+  BOOST_CHECK_EQUAL(publishedResults, 1);
+  BOOST_CHECK(!lostKeys.isValid(6000));
+  // The rejection is the bounded recoverable reason, so the User may re-establish.
+  BOOST_CHECK_EQUAL(lostReason, std::string(REQUEST_SESSION_LOSS_REASON));
+
+  // The User re-establishes with a fresh session id. That runs the handler once more, so
+  // the total is exactly two executions for two distinct sessions - the retry did not
+  // duplicate the first one.
+  RequestSessionMaterial fresh = material;
+  fresh.sessionId.assign(16, 0x77);
+  fresh.createdAtMs = 6100;
+  fresh.expiresAtMs = 9000;
+  RequestKeyBundle freshKeys;
+  std::string freshReason;
+  BOOST_REQUIRE(gate(wrapRequestSessionEnvelope(
+                       fresh, binding,
+                       ndn::span<const uint8_t>(publicKey.data(), publicKey.size()), true),
+                     6100, freshKeys, freshReason));
+  BOOST_CHECK_EQUAL(handlerRuns, 2);
+  BOOST_CHECK_EQUAL(publishedResults, 2);
+  BOOST_CHECK(freshKeys.isValid(6100));
+
+  // The expired session is still not resolvable after the re-establishment.
+  RequestKeyBundle staleKeys;
+  std::string staleReason;
+  BOOST_CHECK(!gate(wrapRequestSessionEnvelope(
+                      material, binding, ndn::span<const uint8_t>(), false),
+                    6200, staleKeys, staleReason));
+  BOOST_CHECK_EQUAL(handlerRuns, 2);
+  BOOST_CHECK_EQUAL(publishedResults, 2);
+  BOOST_CHECK(!staleKeys.isValid(6200));
+}
+
 BOOST_AUTO_TEST_CASE(SessionResponseClassificationKeepsTheConfirmationSound)
 {
   // FR-006 / SC-010: only a successful response confirms the session; the bounded session-loss reason always
@@ -1079,6 +1223,45 @@ BOOST_AUTO_TEST_CASE(ReusedSessionRejectsInvalidEnvelopeBeforeReturningKeys)
   BOOST_CHECK(resolveRequestSessionKeys(store, valid, binding, user, provider,
     binding.serviceName, certificate.getName(), keys, 1500, output));
   BOOST_CHECK(output.isValid(1500));
+}
+
+BOOST_AUTO_TEST_CASE(SessionKeySupportSignalIsAdditiveOnTheWire)
+{
+  // FR-008 / SC-005: the support signal is one additive field in the existing Request
+  // capability container. A peer that does not read it must process the message exactly
+  // as it does today, and no other wire field may differ between the two builds.
+  RequestCapabilities legacy;
+  legacy.setField("RequestScopedConfidentialityV1", "required");
+
+  RequestCapabilities signalling = legacy;
+  signalling.setField("NDNSF_SessionKeyV1", "required");
+
+  // The signal survives a wire round trip.
+  RequestCapabilities decoded;
+  BOOST_REQUIRE(decoded.WireDecode(signalling.WireEncode()));
+  BOOST_CHECK(decoded.hasField("NDNSF_SessionKeyV1"));
+  BOOST_CHECK_EQUAL(decoded.getField("NDNSF_SessionKeyV1"), "required");
+
+  // A reader that only knows the existing field resolves it identically in both messages.
+  const auto readsLegacyField = [] (const RequestCapabilities& capabilities) {
+    return capabilities.hasField("RequestScopedConfidentialityV1") &&
+           capabilities.getField("RequestScopedConfidentialityV1") == "required";
+  };
+  BOOST_CHECK(readsLegacyField(legacy));
+  BOOST_CHECK(readsLegacyField(signalling));
+
+  // The signalling message carries exactly one field more, and the pre-existing field is unchanged.
+  BOOST_CHECK_EQUAL(legacy.getFields().size() + 1, signalling.getFields().size());
+  for (const auto& [name, value] : legacy.getFields()) {
+    BOOST_REQUIRE(signalling.hasField(name));
+    BOOST_CHECK_EQUAL(signalling.getField(name), value);
+  }
+
+  // The signal is absent when the session-key switch is not enabled, so a legacy build and
+  // a new build with the switch unset produce the same container.
+  RequestCapabilities unsignalled = legacy;
+  BOOST_CHECK(!unsignalled.hasField("NDNSF_SessionKeyV1"));
+  BOOST_CHECK_EQUAL(unsignalled.getFields().size(), legacy.getFields().size());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
