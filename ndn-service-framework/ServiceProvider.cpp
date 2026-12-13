@@ -499,6 +499,26 @@ namespace ndn_service_framework
                      text == "no" || text == "off");
         }
 
+        /**
+         * FR-014 sub-stage diagnostic for the request-scoped input chain. Off by default; when
+         * the switch is unset this returns immediately and emits nothing, so ordering and
+         * behavior are unchanged. The line format is the one
+         * `evidence/analyze-session-stages.py` parses.
+         */
+        inline void
+        emitRequestSessionStage(const char* stage, const ndn::Name& requestId)
+        {
+            static const bool enabled = isTruthyEnv("NDNSF_SESSION_TIMING");
+            if (!enabled) {
+                return;
+            }
+            const auto now = std::chrono::steady_clock::now().time_since_epoch();
+            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+            NDN_LOG_INFO("NDNSF_SESSION_TIMING stage=" << stage
+                        << " steady_us=" << us
+                        << " requestId=" << requestId.toUri());
+        }
+
         bool
         boolEnvOrDefault(const char* name, bool fallback)
         {
@@ -12396,6 +12416,7 @@ namespace ndn_service_framework
             finishFailure("missing request-scoped capability, certificate, version, or envelope");
             return;
         }
+        emitRequestSessionStage("acquire_begin", requestId);
 
         // FR-008: a User that requires the session key envelope form must not be
         // silently downgraded to the legacy per-request form. The field is
@@ -12445,12 +12466,14 @@ namespace ndn_service_framework
             finishFailure("key envelope encoding mode mismatch");
             return;
         }
+        emitRequestSessionStage("decode", requestId);
         const auto continueInput =
             [this, pendingKey, requesterName, providerName, serviceName, requestId,
              requestMessage, selectionMessage, assignmentPayloadCopy, selectionDigest,
              targetedTokenConsumed, acceptedRegistration, acquireOwner, completed,
              finishFailure, expected, requireInputManifest, shareCallback]
             (RequestKeyBundle keys, bool offloaded) {
+            emitRequestSessionStage("ready", requestId);
             auto ownerLease = acquireOwner();
             if (!ownerLease) {
                 keys.zeroize();
@@ -13102,7 +13125,7 @@ namespace ndn_service_framework
             if (!m_fetchPool.post(
                 [this, control, acquireOwner, envelope = std::move(envelope), expected,
                  providerCertName, tpmLocator, continueInput, finishFailure,
-                 requesterName, providerName, serviceName]() {
+                 requesterName, providerName, serviceName, requestId]() {
                     auto ownerLease = acquireOwner();
                     if (!ownerLease) return;
                     auto* owner = this;
@@ -13120,6 +13143,12 @@ namespace ndn_service_framework
                                 control->scopedInputUnwrapKeyChain =
                                     std::make_unique<ndn::KeyChain>("pib-memory:", tpmLocator);
                                 NDN_LOG_INFO("Request-scoped key unwrap uses an independent file TPM");
+                            }
+                            // Same marker as the synchronous path: the offloaded unwrap
+                            // pays the private-key cost too, so leaving it unmarked would
+                            // understate the record.
+                            if (!envelope.isSessionForm()) {
+                                emitRequestSessionStage("unwrap", requestId);
                             }
                             if (!owner->resolveRequestKeys(
                                     envelope, expected, requesterName, providerName, serviceName,
@@ -13148,6 +13177,12 @@ namespace ndn_service_framework
         RequestCryptoFailure failure = RequestCryptoFailure::NONE;
         auto& activeKeyChain = m_testSigningKeyChain ?
             *m_testSigningKeyChain : m_keyChain;
+        // The legacy per-request form pays a private-key unwrap; the session form does
+        // not. Marking only the legacy path lets the sub-stage record show which requests
+        // paid that cost, so its absence on the steady state is evidence rather than a gap.
+        if (!envelope.isSessionForm()) {
+            emitRequestSessionStage("unwrap", requestId);
+        }
         if (!resolveRequestKeys(envelope, expected, requesterName, providerName, serviceName,
                                 identityCert.getName(), activeKeyChain, nowMs, keys, &failure)) {
             finishFailure(requestSessionFailureReason(envelope.isSessionForm(), failure)
@@ -13179,8 +13214,11 @@ namespace ndn_service_framework
                                         RequestCryptoFailure* failure)
     {
         if (!envelope.isSessionForm()) {
-            return unwrapSelectionKeyEnvelope(envelope, expected, recipientCertName, keyChain,
-                                              nowMs, keys, failure);
+            // The legacy per-request form unwraps the private key here. Marking this stage
+            // lets the sub-stage record show whether a steady-state request paid that cost.
+            const bool unwrapped = unwrapSelectionKeyEnvelope(envelope, expected, recipientCertName,
+                                                              keyChain, nowMs, keys, failure);
+            return unwrapped;
         }
         if (!requestSessionKeysEnabled()) {
             // The switch is off: a session envelope is not accepted on any path.
