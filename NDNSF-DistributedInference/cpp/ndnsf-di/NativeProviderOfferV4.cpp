@@ -350,9 +350,12 @@ NativeJson
 candidateArtifactIdentity(const NativeJson& value)
 {
   requireKeys(value, {"artifact_digest", "model_manifest_digest", "graph_digest",
-    "role", "rank", "backend", "protection_epoch"});
-  if (value.size() != 7)
+    "role", "rank", "backend", "protection_epoch", "verified_bytes"});
+  if (value.size() != 7 && value.size() != 8)
     throw std::invalid_argument("V4 request candidate artifact identity has extra fields");
+  if (value.size() == 8 &&
+      (!value.contains("verified_bytes") || !isUnsignedInteger(value.at("verified_bytes"))))
+    throw std::invalid_argument("V4 candidate artifact verified bytes is invalid");
   for (const auto* field : {"artifact_digest", "model_manifest_digest", "graph_digest",
                             "role", "backend", "protection_epoch"}) {
     if (!value.contains(field) || !value.at(field).is_string() ||
@@ -440,7 +443,7 @@ validateResidencyObservation(const NativeJson& row,
   requireKeys(row, {"artifact_digest", "model_manifest_digest", "graph_digest",
     "role", "rank", "backend", "device_set", "protection_epoch", "state",
     "process_epoch", "captured_at_ms", "expires_at_ms", "missing_verified_bytes",
-    "estimated_assembly_ms", "estimated_load_ms", "runtime_generation"});
+    "estimated_assembly_ms", "estimated_load_ms", "runtime_generation", "verified_bytes"});
   const auto identity = residencyCandidateIdentity(row);
   if (!residencyMatchesCandidate(identity, candidates))
     throw std::invalid_argument("V4 residency row is outside the request candidate set");

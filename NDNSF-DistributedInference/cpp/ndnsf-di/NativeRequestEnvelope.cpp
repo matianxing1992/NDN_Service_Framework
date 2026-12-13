@@ -533,12 +533,15 @@ buildNativeCandidateArtifactInventoryV4(
           !digest(role.artifactDigest) || !digest(role.modelManifestDigest) ||
           !digest(role.graphDigest))
         return std::nullopt;
-      identities.push_back(NativeJson{{"artifact_digest", role.artifactDigest},
+      auto identity = NativeJson{{"artifact_digest", role.artifactDigest},
         {"model_manifest_digest", residencyManifestDigest.empty() ?
           role.modelManifestDigest : residencyManifestDigest},
         {"graph_digest", role.graphDigest}, {"role", role.role},
         {"rank", role.rank}, {"backend", role.backend},
-        {"protection_epoch", role.protectionEpoch}});
+        {"protection_epoch", role.protectionEpoch}};
+      if (role.maxAssembledBytes > 0)
+        identity["verified_bytes"] = role.maxAssembledBytes;
+      identities.push_back(std::move(identity));
     }
   }
   if (identities.empty())
@@ -768,7 +771,7 @@ NativeEncodedRequest encodeNativeRequestEnvelopeImpl(
         (identity.at("rank").is_number_unsigned() ||
          (identity.at("rank").is_number_integer() &&
           identity.at("rank").get<std::int64_t>() >= 0));
-      if (!identity.is_object() || identity.size() != 7 ||
+      if (!identity.is_object() || (identity.size() != 7 && identity.size() != 8) ||
           !identity.contains("artifact_digest") ||
           !identity.contains("model_manifest_digest") ||
           !identity.contains("graph_digest") || !identity.contains("role") ||
@@ -786,6 +789,10 @@ NativeEncodedRequest encodeNativeRequestEnvelopeImpl(
           identity.at("role").get<std::string>().empty() ||
           identity.at("backend").get<std::string>().empty() ||
           identity.at("protection_epoch").get<std::string>().empty() ||
+          (identity.size() == 8 && (!identity.contains("verified_bytes") ||
+            !(identity.at("verified_bytes").is_number_unsigned() ||
+              (identity.at("verified_bytes").is_number_integer() &&
+               identity.at("verified_bytes").get<std::int64_t>() >= 0)))) ||
           (i != 0 && nativeCanonicalJson(identities[i - 1]) >=
                      nativeCanonicalJson(identity)))
         throw std::invalid_argument("DI V4 candidate artifact inventory is not canonical");
