@@ -15179,7 +15179,9 @@ namespace ndn_service_framework
             std::move(shouldCancel), std::move(onFirstReadStarted), phase,
             std::move(onValidatedData),
             metrics == nullptr ? CollaborationLocalWorkObserver{} :
-              metrics->localWorkObserver);
+              metrics->localWorkObserver,
+            0, false, 0, {}, {}, {}, {}, false, {}, {}, std::nullopt,
+            metrics);
         auto result = operation.get();
         if (!result) {
             if (metrics != nullptr) {
@@ -16332,9 +16334,10 @@ namespace ndn_service_framework
                         std::string error;
                         auto admit = [&] {
                             if (state->completed.load() || slot->completed.load()) return;
-                            if (validated.getName() != dataName ||
-                                (slot->memberMacKey == nullptr &&
-                                 !isSignedByIdentity(validated, expectedProducer))) {
+                            const bool producerMatches = slot->memberMacKey != nullptr
+                              ? expectedProducer.isPrefixOf(validated.getName())
+                              : isSignedByIdentity(validated, expectedProducer);
+                            if (validated.getName() != dataName || !producerMatches) {
                                 if (signatureRejected) signatureRejected->store(true);
                                 error = "recovered exact Data signer mismatch for " +
                                     dataName.toUri();
@@ -17053,9 +17056,12 @@ namespace ndn_service_framework
                                     // carries its authority in the plan-issued
                                     // edge salt (approved Spec 285 exception), so
                                     // it is not checked against the Producer key.
-                                    const bool signerMatches =
-                                        slot->memberMacKey != nullptr ||
-                                        isSignedByIdentity(validated, expectedProducer);
+                                    // The name still carries the Producer: an
+                                    // object under another Producer's prefix is
+                                    // rejected even when its MAC verifies.
+                                    const bool signerMatches = slot->memberMacKey != nullptr
+                                      ? expectedProducer.isPrefixOf(validated.getName())
+                                      : isSignedByIdentity(validated, expectedProducer);
                                     if (!matchesReadName(dataName, validated, hybridKeyBootstrap) ||
                                         !signerMatches) {
                                         if (signatureRejected && !slot->optional)
