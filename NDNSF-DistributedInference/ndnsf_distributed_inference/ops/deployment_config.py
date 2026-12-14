@@ -976,7 +976,8 @@ def _translate_native(config, by_kind, resolve):
                 (mode != "preparation-and-network" and
                  request.get("placement_strategy") != "native-observation-aware-v4")):
             _fail("requester.request.placement_score_mode", "invalid V4 placement objective")
-        if mode == "request-cost" or learned:
+        if mode == "request-cost" or learned or (
+                mode == "preparation-and-network" and advisor != "off"):
             field = "requester.request.placement_calibration"
             if (config["platform"]["kind"] != "minindn" or
                     request.get("require_resource_evidence") is not True):

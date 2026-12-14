@@ -1909,7 +1909,8 @@ NativeObservationAwarePlacementV4::NativeObservationAwarePlacementV4(
   , m_weights(std::move(weights))
   , m_advisor(advisor)
 {
-  if (advisor != NativePlacementAdvisorMode::Off && m_scoreMode != "request-cost")
+  if (advisor != NativePlacementAdvisorMode::Off &&
+      m_scoreMode != "request-cost" && m_scoreMode != "preparation-and-network")
     throw std::invalid_argument("placement advice requires analytical scoring");
   if (m_weights) {
     if ((m_scoreMode != "linear-rank" && m_scoreMode != "learned-cost") ||

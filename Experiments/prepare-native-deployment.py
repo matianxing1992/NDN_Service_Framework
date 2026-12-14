@@ -609,7 +609,9 @@ def load_local_profile(path):
                                               "request-cost", "learned-cost", "linear-rank"):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLACEMENT_SCORE_MODE_INVALID")
         placement_options["placement_score_mode"] = score_mode
-        if score_mode in ("request-cost", "learned-cost", "linear-rank"):
+        if score_mode in ("request-cost", "learned-cost", "linear-rank") or (
+                score_mode == "preparation-and-network" and
+                profile.get("placementAdvisor", "off") != "off"):
             row = profile.get("placementCalibration")
             if (not isinstance(row, dict) or kind != "minindn" or
                     profile.get("requireResourceEvidence") is not True):

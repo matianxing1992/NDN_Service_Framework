@@ -1228,7 +1228,9 @@ NativeJson requestRuntimeConfiguration(const FrozenConfig& frozen,
     {"max_segments", request.value("max_segments", 4096)},
   };
   const auto mode = request.value("placement_score_mode", std::string{});
-  if (mode == "request-cost" || mode == "learned-cost" || mode == "linear-rank") {
+  if (mode == "request-cost" || mode == "learned-cost" || mode == "linear-rank" ||
+      (mode == "preparation-and-network" &&
+       request.value("placement_advisor", std::string("off")) != "off")) {
     const auto& file = request.at("placement_calibration");
     const auto wire = readOperatorFile(file.at("path").get<std::string>(), 1024 * 1024);
     if (file.size() != 2 || nativePlanningDigest(wire) != file.at("sha256") ||
