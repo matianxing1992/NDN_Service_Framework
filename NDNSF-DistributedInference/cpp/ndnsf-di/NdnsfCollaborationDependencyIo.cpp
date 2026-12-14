@@ -1115,11 +1115,21 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           ? std::optional<std::uint32_t>{}
           : std::optional<std::uint32_t>(geometry.sourceSegments);
       CollaborationTransferMetrics memberAuthMetrics;
-      if (m_sessionMacKey) {
-        memberAuthMetrics.memberAuthMode =
-          CollaborationTransferMetrics::MemberAuthMode::SessionMac;
-        memberAuthMetrics.sessionMacKey = m_sessionMacKey;
-        memberAuthMetrics.rootUsesMemberMac = !m_signaturePathOnly;
+      if (!m_signaturePathOnly) {
+        std::shared_ptr<const std::vector<std::uint8_t>> manifestKey = m_sessionMacKey;
+        if (!manifestKey) {
+          const auto salt = m_groupCoordinator->unwrapEdgeSalt(edge.collectiveOperationIndex);
+          if (salt && !salt->empty()) {
+            manifestKey = std::make_shared<const std::vector<std::uint8_t>>(
+              salt->begin(), salt->end());
+          }
+        }
+        if (manifestKey) {
+          memberAuthMetrics.memberAuthMode =
+            CollaborationTransferMetrics::MemberAuthMode::SessionMac;
+          memberAuthMetrics.sessionMacKey = manifestKey;
+          memberAuthMetrics.rootUsesMemberMac = true;
+        }
       }
       return m_ctx.startVerifiedManifestAuthenticatedExactData(
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
