@@ -31,7 +31,7 @@ NDN_LOG_INIT(ndnsf.di.NativeProviderOfferV4);
 
 namespace {
 
-constexpr std::size_t MAX_V4_OFFER_BYTES = 4096;
+constexpr std::size_t MAX_V4_OFFER_BYTES = 8192;
 constexpr std::size_t MAX_V4_LINK_ROWS = 16;
 
 // Called only after exact canonical equality and the V4 root contract have
