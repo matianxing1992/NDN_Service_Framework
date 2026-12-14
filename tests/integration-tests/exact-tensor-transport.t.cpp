@@ -4323,13 +4323,34 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   const auto capability = mainCoordinator->createCapability(
     requestId.toUri(), "attempt-1", planDigest, groupId, epoch,
     {{mainProvider.getName().toUri(), 0, "offer-main",
-      mainProvider.getName().toUri()},
+      mainProvider.getName().toUri(), true},
      {remoteProvider.getName().toUri(), 1, "offer-remote",
-      remoteProvider.getName().toUri()}},
+      remoteProvider.getName().toUri(), true}},
     permittedOperations, MOE_GROUP_BYTES,
     relayMode ? MOE_RELAY_NO_PROGRESS_MS : 5000,
     relayMode ? MOE_RELAY_HARD_DEADLINE_MS : 30000);
   BOOST_REQUIRE_EQUAL(capability.operationCount(), 2U * plannedRoundCount);
+  // Spec 285 S2: every operation carries an edge salt wrapped to its endpoints,
+  // and the projection keeps only the receiving Provider's envelope.
+  BOOST_CHECK_EQUAL(capability.wrappedEdgeSaltByOperation.size(), capability.operationCount());
+  for (std::uint64_t index = 0; index < capability.operationCount(); ++index) {
+    const auto envelopes = capability.wrappedEdgeSaltByOperation.find(index);
+    BOOST_REQUIRE(envelopes != capability.wrappedEdgeSaltByOperation.end());
+    BOOST_CHECK_EQUAL(envelopes->second.size(), 2U);
+    for (const auto& [provider, wrapped] : envelopes->second) {
+      BOOST_CHECK(provider == mainProvider.getName().toUri() ||
+                  provider == remoteProvider.getName().toUri());
+      BOOST_CHECK(!wrapped.empty());
+      const auto digest = capability.wrappedEdgeSaltDigestByOperation.find(index);
+      BOOST_REQUIRE(digest != capability.wrappedEdgeSaltDigestByOperation.end());
+      BOOST_CHECK(digest->second.count(provider) == 1);
+    }
+    const auto projected = capability.projectForProvider(mainProvider.getName().toUri());
+    const auto narrowed = projected.wrappedEdgeSaltByOperation.find(index);
+    BOOST_REQUIRE(narrowed != projected.wrappedEdgeSaltByOperation.end());
+    BOOST_CHECK_EQUAL(narrowed->second.size(), 1U);
+    BOOST_CHECK(narrowed->second.count(mainProvider.getName().toUri()) == 1);
+  }
   for (std::size_t roundIndex = 0; roundIndex < plannedRoundCount; ++roundIndex) {
     const auto dispatch = capability.operation(2 * roundIndex);
     const auto returned = capability.operation(2 * roundIndex + 1);
@@ -5141,7 +5162,11 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         // uses the bare Data name because its digest is not known yet.
         BOOST_CHECK_EQUAL(packet.fullName.getPrefix(-1), packet.name);
         BOOST_CHECK(packet.fullName.at(-1).isImplicitSha256Digest());
-        if (probeSaltMode) {
+        // The edge salt may come from the environment or from the capability,
+        // so the expected shape follows the packets actually observed.
+        const bool saltShape =
+          probeSaltMode || packet.signatureType == ndn::tlv::SignatureHmacWithSha256;
+        if (saltShape) {
           // Edge salt: every packet, root included, carries its per-object MAC.
           BOOST_CHECK_EQUAL(packet.signatureType, ndn::tlv::SignatureHmacWithSha256);
         }

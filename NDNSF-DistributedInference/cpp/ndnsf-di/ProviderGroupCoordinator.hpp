@@ -33,6 +33,10 @@ struct GroupMemberV1
   std::uint64_t rank = 0;
   std::string offerDigest;
   std::string endpointPrefix;
+  /** The Provider advertised that it can unwrap a per-operation edge salt
+   *  (approved Spec 285 edge-salt exception). The sealer issues a salt only for
+   *  operations whose participants all support it. */
+  bool supportsEdgeSalt = false;
 };
 
 struct GroupOperationV1
@@ -74,6 +78,10 @@ struct GroupCapabilityV1
   std::map<std::string, std::string> wrappedEpochKeyDigestByProvider;
   /** Delivery projection: all envelopes at the sealer, one at a Provider. */
   std::map<std::string, ProviderGroupBytes> wrappedEpochKeyByProvider;
+  /** Per-operation edge salt (approved Spec 285 edge-salt exception): one
+   *  random salt per operation, wrapped to that operation's endpoints. */
+  std::map<std::uint64_t, std::map<std::string, ProviderGroupBytes>> wrappedEdgeSaltByOperation;
+  std::map<std::uint64_t, std::map<std::string, std::string>> wrappedEdgeSaltDigestByOperation;
   std::string capabilityDigest;
   ProviderGroupBytes sealerSignature;
 
@@ -239,6 +247,11 @@ public:
    */
   std::optional<MemberBinding>
   findMemberBinding(std::string_view rank) const;
+
+  /** Unwrap this Provider's copy of an operation's edge salt, if the capability
+   *  carries one (approved Spec 285 edge-salt exception). */
+  std::optional<ProviderGroupBytes>
+  unwrapEdgeSalt(std::uint64_t operationIndex) const;
 
   /**
    * Bounded lookup in the installed authenticated capability.  The index is
