@@ -964,7 +964,8 @@ def _translate_native(config, by_kind, resolve):
         advisor = request.get("placement_advisor", "off")
         if advisor not in ("off", "shadow", "online") or (
                 advisor != "off" and (
-                    config["platform"]["kind"] != "minindn" or mode != "request-cost" or
+                    config["platform"]["kind"] != "minindn" or
+                    mode not in ("request-cost", "preparation-and-network") or
                     request.get("placement_strategy") != "native-observation-aware-v4" or
                     request.get("independent_requests") is not True or
                     type(request.get("max_candidates")) is not int or request["max_candidates"] < 2 or

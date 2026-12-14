@@ -3374,7 +3374,8 @@ std::shared_ptr<Runtime> Runtime::open(RuntimeConfig config)
   const auto mode = request.value("placement_score_mode", std::string("preparation-and-network"));
   const auto advisor = parsePlacementAdvisor(request.value("placement_advisor", "off"));
   if (advisor != NativePlacementAdvisorMode::Off &&
-      (mode != "request-cost" || request.value("max_candidates", 0) < 2 ||
+      ((mode != "request-cost" && mode != "preparation-and-network") ||
+       request.value("max_candidates", 0) < 2 ||
        !request.value("independent_requests", false) ||
        request.value("placement_strategy", "") != "native-observation-aware-v4"))
     throw std::invalid_argument("incompatible placement advice request");

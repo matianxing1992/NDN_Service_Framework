@@ -111,7 +111,10 @@ makeAdviceTable(const std::vector<const NativeRolePlacementProposalV3*>& choices
   for (const auto index : result.indices) {
     const auto& proposal = *choices.at(index);
     const auto& decision = proposal.placementDecisionV4.value();
-    require(decision.at("status") == "SCORED" && decision.at("score_mode") == "request-cost");
+    const auto adviceScoreMode = decision.at("score_mode").get<std::string>();
+    require(decision.at("status") == "SCORED" &&
+            (adviceScoreMode == "request-cost" ||
+             adviceScoreMode == "preparation-and-network"));
     const auto& assignments = decision.at("selected_assignments");
     require(assignments.size() == proposal.roles.size());
     auto roles = NativeJson::array();
