@@ -1,5 +1,9 @@
 #include "segment-manifest.hpp"
 
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 
@@ -314,6 +318,13 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
   checkScope(scope);
   checkCount(sources.size(), limits);
   require(applicationManifest.size() <= ndn::MAX_NDN_PACKET_SIZE, "segment-manifest-app-size");
+  // Diagnostic only (NDNSF_MANIFEST_PREPARE_TIMING): split prepare into
+  // sources / pages / root so one run shows where publication time goes.
+  const bool timePrepare = std::getenv("NDNSF_MANIFEST_PREPARE_TIMING") != nullptr;
+  const auto prepareStarted = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::duration sourcesTime{};
+  std::chrono::steady_clock::duration pagesTime{};
+  std::chrono::steady_clock::duration rootTime{};
   const auto count = static_cast<uint32_t>(sources.size());
   const uint32_t pageCount = SegmentManifestVerifier::pageCountFor(count);
   ManifestPublication result(scope);
@@ -331,6 +342,7 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
   };
 
   uint64_t sourceWireBytes = 0;
+  const auto sourcesStarted = std::chrono::steady_clock::now();
   for (uint32_t i = 0; i < count; ++i) {
     const auto& payload = sources[i];
     require(payload && payload->size() <= ndn::MAX_NDN_PACKET_SIZE,
@@ -342,6 +354,8 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
     addBytes(sourceWireBytes, compactSignedWire(data), limits.maxWireBytes);
   }
 
+  sourcesTime = std::chrono::steady_clock::now() - sourcesStarted;
+  const auto pagesStarted = std::chrono::steady_clock::now();
   auto totalWireBytes = sourceWireBytes;
   for (uint32_t page = 0; page < pageCount; ++page) {
     const auto start = page * PAGE_SIZE;
@@ -374,9 +388,22 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
     appendRecord(content, i, result.m_packets[i + 1]);
   }
 
+  pagesTime = std::chrono::steady_clock::now() - pagesStarted;
+  const auto rootStarted = std::chrono::steady_clock::now();
   auto& root = result.m_packets.front();
   root.setFreshnessPeriod(freshness).setContent(content);
   keyChain.sign(root, signer);
+  rootTime = std::chrono::steady_clock::now() - rootStarted;
+  if (timePrepare) {
+    const auto ms = [] (auto d) {
+      return std::chrono::duration<double, std::milli>(d).count();
+    };
+    std::cout << "NDNSF_MANIFEST_PREPARE_MS sources=" << ms(sourcesTime)
+              << " pages=" << ms(pagesTime) << " root=" << ms(rootTime)
+              << " total=" << ms(std::chrono::steady_clock::now() - prepareStarted)
+              << " sources_count=" << count << " pages_count=" << pageCount
+              << std::endl;
+  }
   require(hasCertificateSignature(root), "segment-manifest-root-signature");
   addBytes(totalWireBytes, compactSignedWire(root), limits.maxWireBytes);
   return result;
