@@ -454,7 +454,7 @@ validateResidencyObservation(const NativeJson& row,
   const auto capturedAtMs = required<std::uint64_t>(row, "captured_at_ms");
   const auto expiresAtMs = required<std::uint64_t>(row, "expires_at_ms");
   if (std::set<std::string>{"EXACT_LOADED", "ASSEMBLED", "CANONICAL_ONLY",
-                            "KNOWN_MISS"}.count(state) == 0 ||
+                            "KNOWN_MISS", "ABSENT_ACQUIRABLE"}.count(state) == 0 ||
       processEpoch != providerBootEpoch || capturedAtMs == 0 || capturedAtMs > nowMs ||
       expiresAtMs <= nowMs || expiresAtMs <= capturedAtMs ||
       expiresAtMs > offerExpiresAtMs || nowMs - capturedAtMs > maxAgeMs)
