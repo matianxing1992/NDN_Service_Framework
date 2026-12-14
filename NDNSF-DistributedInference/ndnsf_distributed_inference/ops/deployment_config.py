@@ -1055,7 +1055,7 @@ def _translate_native(config, by_kind, resolve):
                 "artifact-cache-dir", "artifact-cache-entries", "artifact-cache-max-mib",
                 "runner-cache-entries",
                 "load-estimate-ms-per-mib", "assembly-estimate-ms-per-mib",
-                "acquisition-session-establish-ms",
+                "acquisition-session-establish-ms", "queue-wait-bound-ms-per-item",
                 "exact-packet-disk-mib",
                 "tensor-segment-bytes",
                 "statistics-file",
@@ -1238,6 +1238,9 @@ def _translate_native(config, by_kind, resolve):
             if "acquisition-session-establish-ms" in parameters:
                 _integer(parameters["acquisition-session-establish-ms"],
                          "provider.parameters.acquisition-session-establish-ms", minimum=0)
+            if "queue-wait-bound-ms-per-item" in parameters:
+                _integer(parameters["queue-wait-bound-ms-per-item"],
+                         "provider.parameters.queue-wait-bound-ms-per-item", minimum=0)
             if parameters.get("repo-fetch-timeout-ms", 1) > 2147483647:
                 _fail("provider.parameters.repo-fetch-timeout-ms", "exceeds native signed int timeout")
             if parameters.get("artifact-cache-max-mib", 1) > 2147483647:

@@ -240,6 +240,8 @@ struct Options
   int assemblyEstimateMsPerMiB = 0;
   /** Fixed session-establishment cost for an acquisition, in milliseconds. */
   int acquisitionSessionEstablishMs = 0;
+  /** Conservative wait bound per queued item, in milliseconds. */
+  int queueWaitBoundMsPerItem = 0;
   std::string cacheCompatibilitySourceDir;
   std::string ggufChatRuntimeConfig;
   // Sealed WAN denoise loop for the DiT role. It is part of the deployment
@@ -893,6 +895,10 @@ parseArgs(int argc, char** argv)
     else if (arg == "--load-estimate-ms-per-mib") {
       const auto value = readValue();
       options.loadEstimateMsPerMiB = value == "0" ? 0 : parsePositiveInt(value, arg);
+    }
+    else if (arg == "--queue-wait-bound-ms-per-item") {
+      const auto value = readValue();
+      options.queueWaitBoundMsPerItem = value == "0" ? 0 : parsePositiveInt(value, arg);
     }
     else if (arg == "--acquisition-session-establish-ms") {
       const auto value = readValue();
@@ -2479,6 +2485,9 @@ main(int argc, char** argv)
         v4Config.service = nativeOfferConfig->service;
         v4Config.bootEpoch = nativeOfferConfig->bootEpoch;
         v4Config.segmentManifestEnabled = options.segmentManifestEnabled;
+        if (options.queueWaitBoundMsPerItem > 0)
+          v4Config.queueWaitBoundMsPerItem =
+            static_cast<double>(options.queueWaitBoundMsPerItem);
         v4Config.signerKeyId = nativeOfferConfig->signerKeyId;
         v4Config.signDigest = nativeOfferConfig->signDigest;
         nativeService.asyncAckHandler = makeNativeProviderObservationAckHandlerV4(
