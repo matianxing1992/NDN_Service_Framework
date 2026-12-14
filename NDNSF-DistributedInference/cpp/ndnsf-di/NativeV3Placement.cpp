@@ -1589,7 +1589,8 @@ residencyPreparationMs(const NativeJson& providerOffer, const NativeSelectionRol
       jsonNonnegativeNumber(row.at("estimated_load_ms")) : std::nullopt;
     if (state == "ASSEMBLED")
       return load;
-    if (state == "CANONICAL_ONLY" || state == "KNOWN_MISS") {
+    if (state == "CANONICAL_ONLY" || state == "KNOWN_MISS" ||
+        (state == "ABSENT_ACQUIRABLE" && row.value("acquirable", false))) {
       if (!assembly || !load)
         return std::nullopt;
       const auto sum = *assembly + *load;
