@@ -1762,8 +1762,16 @@ NativeProtectedPlaintextCache::queryPlacementResidencyV4(
       processEpoch.empty() || expiresAtMs <= capturedAtMs)
     return result;
   for (const auto& candidate : candidateArtifacts) {
-    if (!candidate.is_object() || candidate.size() != 7)
+    if (!candidate.is_object() || (candidate.size() != 7 && candidate.size() != 8))
       return result;
+    if (candidate.size() == 8) {
+      if (!candidate.contains("verified_bytes"))
+        return result;
+      const auto& bytes = candidate.at("verified_bytes");
+      if (!(bytes.is_number_unsigned() ||
+            (bytes.is_number_integer() && bytes.get<std::int64_t>() >= 0)))
+        return result;
+    }
   }
 
   const auto shared = m_shared;
