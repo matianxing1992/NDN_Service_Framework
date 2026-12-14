@@ -78,10 +78,11 @@ struct GroupCapabilityV1
   std::map<std::string, std::string> wrappedEpochKeyDigestByProvider;
   /** Delivery projection: all envelopes at the sealer, one at a Provider. */
   std::map<std::string, ProviderGroupBytes> wrappedEpochKeyByProvider;
-  /** Per-operation edge salt (approved Spec 285 edge-salt exception): one
-   *  random salt per operation, wrapped to that operation's endpoints. */
-  std::map<std::uint64_t, std::map<std::string, ProviderGroupBytes>> wrappedEdgeSaltByOperation;
-  std::map<std::uint64_t, std::map<std::string, std::string>> wrappedEdgeSaltDigestByOperation;
+  /** Edge salt (approved Spec 285 edge-salt exception): one random salt per
+   *  capability edge, wrapped to that edge's endpoints and kept once per
+   *  Provider (an object key is derived from it and the object name). */
+  std::map<std::string, ProviderGroupBytes> wrappedEdgeSaltByProvider;
+  std::map<std::string, std::string> wrappedEdgeSaltDigestByProvider;
   std::string capabilityDigest;
   ProviderGroupBytes sealerSignature;
 
@@ -584,7 +585,7 @@ private:
   ProviderGroupBytes m_epochKey;
   bool m_hasCapability = false;
   mutable std::mutex m_edgeSaltCacheMutex;
-  mutable std::map<std::uint64_t, ProviderGroupBytes> m_edgeSaltCache;
+  mutable std::optional<ProviderGroupBytes> m_edgeSaltCache;
   std::atomic<bool> m_cancelled{false};
   std::atomic<bool> m_failed{false};
   std::string m_terminalReason;

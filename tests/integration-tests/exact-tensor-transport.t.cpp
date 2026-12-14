@@ -4539,34 +4539,27 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     relayMode ? MOE_RELAY_NO_PROGRESS_MS : 5000,
     relayMode ? MOE_RELAY_HARD_DEADLINE_MS : 30000);
   BOOST_REQUIRE_EQUAL(capability.operationCount(), 2U * plannedRoundCount);
-  // Spec 285 S2: every operation carries an edge salt wrapped to its endpoints,
-  // and the projection keeps only the receiving Provider's envelope.
-  if (capability.wrappedEdgeSaltByOperation.empty()) {
+  // Spec 285 S2: the capability carries one edge salt wrapped to its two
+  // endpoints, and the projection keeps only the receiving Provider's envelope.
+  if (capability.wrappedEdgeSaltByProvider.empty()) {
     // Only the explicit control run opts out of the capability edge salt.
     BOOST_CHECK(std::getenv("NDNSF_MOE_PROBE_NO_EDGE_SALT") != nullptr);
   }
   else {
-    BOOST_CHECK_EQUAL(capability.wrappedEdgeSaltByOperation.size(), capability.operationCount());
-  }
-  for (std::uint64_t index = 0;
-       index < capability.operationCount() && !capability.wrappedEdgeSaltByOperation.empty();
-       ++index) {
-    const auto envelopes = capability.wrappedEdgeSaltByOperation.find(index);
-    BOOST_REQUIRE(envelopes != capability.wrappedEdgeSaltByOperation.end());
-    BOOST_CHECK_EQUAL(envelopes->second.size(), 2U);
-    for (const auto& [provider, wrapped] : envelopes->second) {
+    BOOST_CHECK_EQUAL(capability.wrappedEdgeSaltByProvider.size(), 2U);
+    BOOST_CHECK_EQUAL(capability.wrappedEdgeSaltDigestByProvider.size(), 2U);
+    for (const auto& [provider, wrapped] : capability.wrappedEdgeSaltByProvider) {
       BOOST_CHECK(provider == mainProvider.getName().toUri() ||
                   provider == remoteProvider.getName().toUri());
       BOOST_CHECK(!wrapped.empty());
-      const auto digest = capability.wrappedEdgeSaltDigestByOperation.find(index);
-      BOOST_REQUIRE(digest != capability.wrappedEdgeSaltDigestByOperation.end());
-      BOOST_CHECK(digest->second.count(provider) == 1);
+      const auto digest = capability.wrappedEdgeSaltDigestByProvider.find(provider);
+      BOOST_REQUIRE(digest != capability.wrappedEdgeSaltDigestByProvider.end());
+      BOOST_CHECK(!digest->second.empty());
     }
     const auto projected = capability.projectForProvider(mainProvider.getName().toUri());
-    const auto narrowed = projected.wrappedEdgeSaltByOperation.find(index);
-    BOOST_REQUIRE(narrowed != projected.wrappedEdgeSaltByOperation.end());
-    BOOST_CHECK_EQUAL(narrowed->second.size(), 1U);
-    BOOST_CHECK(narrowed->second.count(mainProvider.getName().toUri()) == 1);
+    BOOST_CHECK_EQUAL(projected.wrappedEdgeSaltByProvider.size(), 1U);
+    BOOST_CHECK(projected.wrappedEdgeSaltByProvider.count(mainProvider.getName().toUri()) == 1);
+    BOOST_CHECK_EQUAL(projected.wrappedEdgeSaltDigestByProvider.size(), 2U);
   }
   for (std::size_t roundIndex = 0; roundIndex < plannedRoundCount; ++roundIndex) {
     const auto dispatch = capability.operation(2 * roundIndex);

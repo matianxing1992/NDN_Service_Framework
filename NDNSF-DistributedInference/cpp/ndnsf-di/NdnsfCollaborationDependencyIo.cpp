@@ -3019,6 +3019,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         exactSegmentNames,
         m_workStatistics);
 
+      const auto manifestStarted = std::chrono::steady_clock::now();
       NativeWorkScope manifestWork(m_workStatistics, "tensor-object-manifest-build",
                                    NativeWorkKind::LOCAL);
       TensorObjectManifestV1 manifest;
@@ -3060,12 +3061,16 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       manifest.hardDeadlineMs = edge.hardDeadlineMs;
       manifest.endpointDigest = edge.endpointDigest;
       manifest.manifestContractDigest = edge.manifestContractDigest;
+      const auto manifestBuilt = std::chrono::steady_clock::now();
       const auto signingBytes = manifest.signingBytes();
       manifest.producerSignature =
         m_groupCoordinator->signTensorObjectManifest(signingBytes);
+      const auto manifestSigned = std::chrono::steady_clock::now();
       manifest.objectManifestDigest = sha256TensorBytes(signingBytes);
       const auto manifestWire = encodeTensorObjectManifestContextCompact(manifest);
+      const auto manifestEncoded = std::chrono::steady_clock::now();
       manifestWork.finish();
+      const auto manifestWorkFinished = std::chrono::steady_clock::now();
       if (m_workStatistics) {
         m_workStatistics->addCount("tensor.objectManifestBytes", manifestWire.size());
         m_workStatistics->addCount("tensor.objectManifestCalls", 1);
@@ -3076,6 +3081,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       if (!m_groupCoordinator->recordProgress(nowEpochMs())) {
         throw std::runtime_error("NDNSF_DATA_V1 group deadline or cancellation before publication");
       }
+      const auto progressDone = std::chrono::steady_clock::now();
       CollaborationTransferMetrics transportMetrics;
       transportMetrics.localWorkObserver = detail::makeCollaborationWorkObserver(
         m_workStatistics, publicationInferenceEpochForEdge(edge));
@@ -3095,6 +3101,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
           transportMetrics.rootUsesMemberMac = true;
         }
       }
+      const auto saltDone = std::chrono::steady_clock::now();
       bool published = false;
       // Phase 2: the plan carries the geometry, so no root/manifest object is
       // published. The fetch side must be switched to the member-only read.
@@ -3126,6 +3133,14 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
           std::cout << "NDNSF_DI_PUBLISH_SPLIT_MS materialize="
                     << ms(publishStarted, materializeDone)
                     << " seal_encode=" << ms(sealStarted, corePublishStarted)
+                    << " seal_call=" << ms(sealStarted, manifestStarted)
+                    << " manifest_build=" << ms(manifestStarted, manifestBuilt)
+                    << " manifest_sign=" << ms(manifestBuilt, manifestSigned)
+                    << " manifest_encode=" << ms(manifestSigned, manifestEncoded)
+                    << " manifest_work=" << ms(manifestEncoded, manifestWorkFinished)
+                    << " progress=" << ms(manifestWorkFinished, progressDone)
+                    << " salt=" << ms(progressDone, saltDone)
+                    << " contents=" << ms(saltDone, corePublishStarted)
                     << " core_publish="
                     << ms(corePublishStarted, std::chrono::steady_clock::now())
                     << std::endl;

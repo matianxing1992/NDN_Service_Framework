@@ -386,12 +386,9 @@ canonicalCapabilitySize(const GroupCapabilityV1& capability, bool includeDigest)
     string(commitment.second);
   }
   add(sizeof(std::uint64_t));
-  for (const auto& perOperation : capability.wrappedEdgeSaltDigestByOperation) {
-    add(2 * sizeof(std::uint64_t));
-    for (const auto& commitment : perOperation.second) {
-      string(commitment.first);
-      string(commitment.second);
-    }
+  for (const auto& commitment : capability.wrappedEdgeSaltDigestByProvider) {
+    string(commitment.first);
+    string(commitment.second);
   }
   if (includeDigest) string(capability.capabilityDigest);
   return size;
@@ -802,23 +799,23 @@ GroupCapabilityV1::validate() const
       throw std::invalid_argument("GroupCapabilityV1 key commitment mismatch");
     }
   }
-  for (const auto& [operationIndex, digests] : wrappedEdgeSaltDigestByOperation) {
-    for (const auto& [provider, digest] : digests) {
+  if (!wrappedEdgeSaltDigestByProvider.empty()) {
+    for (const auto& [provider, digest] : wrappedEdgeSaltDigestByProvider) {
       if (providers.count(provider) == 0 || digest.empty()) {
         throw std::invalid_argument("invalid GroupCapabilityV1 edge salt commitment");
       }
     }
-  }
-  for (const auto& [operationIndex, blobs] : wrappedEdgeSaltByOperation) {
-    const auto digests = wrappedEdgeSaltDigestByOperation.find(operationIndex);
-    for (const auto& [provider, wrapped] : blobs) {
+    for (const auto& [provider, wrapped] : wrappedEdgeSaltByProvider) {
+      const auto digest = wrappedEdgeSaltDigestByProvider.find(provider);
       if (providers.count(provider) == 0 || wrapped.empty() ||
-          digests == wrappedEdgeSaltDigestByOperation.end() ||
-          digests->second.find(provider) == digests->second.end() ||
-          digests->second.at(provider) != hex(wrapped)) {
+          digest == wrappedEdgeSaltDigestByProvider.end() ||
+          digest->second != hex(wrapped)) {
         throw std::invalid_argument("GroupCapabilityV1 edge salt commitment mismatch");
       }
     }
+  }
+  else if (!wrappedEdgeSaltByProvider.empty()) {
+    throw std::invalid_argument("GroupCapabilityV1 edge salt projection without commitment");
   }
 }
 
@@ -877,14 +874,10 @@ GroupCapabilityV1::encodeFields(bool includeDigest, bool compactOperations) cons
     appendString(output, entry.first);
     appendString(output, entry.second);
   }
-  appendU64(output, wrappedEdgeSaltDigestByOperation.size());
-  for (const auto& perOperation : wrappedEdgeSaltDigestByOperation) {
-    appendU64(output, perOperation.first);
-    appendU64(output, perOperation.second.size());
-    for (const auto& entry : perOperation.second) {
-      appendString(output, entry.first);
-      appendString(output, entry.second);
-    }
+  appendU64(output, wrappedEdgeSaltDigestByProvider.size());
+  for (const auto& entry : wrappedEdgeSaltDigestByProvider) {
+    appendString(output, entry.first);
+    appendString(output, entry.second);
   }
   // The sealer signs these bytes; the signature itself is intentionally never
   // included in the signed representation.
@@ -907,13 +900,10 @@ GroupCapabilityV1::projectForProvider(const std::string& provider) const
   }
   auto projected = *this;
   projected.wrappedEpochKeyByProvider = {{provider, wrapped->second}};
-  for (auto& perOperation : projected.wrappedEdgeSaltByOperation) {
-    std::map<std::string, ProviderGroupBytes> narrowed;
-    const auto entry = perOperation.second.find(provider);
-    if (entry != perOperation.second.end()) {
-      narrowed.emplace(provider, entry->second);
-    }
-    perOperation.second = std::move(narrowed);
+  const auto edgeSalt = wrappedEdgeSaltByProvider.find(provider);
+  projected.wrappedEdgeSaltByProvider.clear();
+  if (edgeSalt != wrappedEdgeSaltByProvider.end()) {
+    projected.wrappedEdgeSaltByProvider.emplace(provider, edgeSalt->second);
   }
   projected.validate();
   return projected;
@@ -1115,9 +1105,52 @@ ProviderGroupCoordinator::createCapabilityImpl(
       member.provider, hex(wrapped));
     m_capability.wrappedEpochKeyByProvider.emplace(member.provider, std::move(wrapped));
   }
-  // Per-operation edge salt: one random salt per operation, wrapped to that
-  // operation's Producer and consumer identities (approved Spec 285 exception).
+  // Edge salt: one random salt for the capability's edge. It is issued only
+  // when every operation is a two-party edge between the same two Providers
+  // and both advertised support, so the endpoints can never disagree about
+  // the authentication. An object key is derived from the salt and the exact
+  // object name, so one salt serves every operation of that edge.
+  std::set<std::pair<std::string, std::string>> edgePairs;
+  bool edgeSupported = true;
+  const auto memberFor = [&](const std::string& rank) -> const GroupMemberV1* {
+    const auto member = std::find_if(
+      m_capability.orderedMembers.begin(), m_capability.orderedMembers.end(),
+      [&rank](const GroupMemberV1& candidate) {
+        return std::to_string(candidate.rank) == rank;
+      });
+    return member == m_capability.orderedMembers.end() ? nullptr : &*member;
+  };
   visitCapabilityOperations(m_capability, [&](const auto& operation) {
+    if (operation.producerRanks.size() + operation.consumerRanks.size() != 2) {
+      edgeSupported = false;
+      return;
+    }
+    std::set<std::string> providers;
+    for (const auto& rank : operation.producerRanks) {
+      const auto* member = memberFor(rank);
+      if (member == nullptr || !member->supportsEdgeSalt) {
+        edgeSupported = false;
+        return;
+      }
+      providers.insert(member->provider);
+    }
+    for (const auto& rank : operation.consumerRanks) {
+      const auto* member = memberFor(rank);
+      if (member == nullptr || !member->supportsEdgeSalt) {
+        edgeSupported = false;
+        return;
+      }
+      providers.insert(member->provider);
+    }
+    if (providers.size() != 2) {
+      edgeSupported = false;
+      return;
+    }
+    auto it = providers.begin();
+    const std::string first = *it++;
+    edgePairs.emplace(first, *it);
+  });
+  if (edgeSupported && edgePairs.size() == 1) {
     const auto salt = [&] {
       NativeWorkScope callback(statistics, "edge-salt-random", NativeWorkKind::UNCLASSIFIED);
       return m_options.randomBytes(KEY_BYTES);
@@ -1125,37 +1158,8 @@ ProviderGroupCoordinator::createCapabilityImpl(
     if (salt.size() != KEY_BYTES) {
       throw std::runtime_error("edge salt generator returned the wrong size");
     }
-    // Only issue when every participant advertised edge-salt support, so the
-    // Producer and the consumers can never disagree about the authentication.
-    const auto supports = [&](const std::string& rank) {
-      return std::any_of(m_capability.orderedMembers.begin(),
-                         m_capability.orderedMembers.end(),
-                         [&rank](const GroupMemberV1& candidate) {
-                           return std::to_string(candidate.rank) == rank &&
-                                  candidate.supportsEdgeSalt;
-                         });
-    };
-    bool allSupported = true;
-    for (const auto& rank : operation.producerRanks) allSupported = allSupported && supports(rank);
-    for (const auto& rank : operation.consumerRanks) allSupported = allSupported && supports(rank);
-    // An edge salt is only for a two-party edge: with more participants the
-    // salt would be shared beyond the Producer and its consumer, so those
-    // operations stay on the Producer signature path.
-    const auto participantCount = operation.producerRanks.size() + operation.consumerRanks.size();
-    if (!allSupported || participantCount != 2) return;
-    std::map<std::string, ProviderGroupBytes> wrappedByProvider;
-    std::map<std::string, std::string> digestByProvider;
-    const auto wrapFor = [&](const std::string& rank) {
-      // The operation index is not built yet at creation time, so resolve the
-      // rank against the capability's own ordered members.
-      const auto member = std::find_if(
-        m_capability.orderedMembers.begin(), m_capability.orderedMembers.end(),
-        [&rank](const GroupMemberV1& candidate) {
-          return std::to_string(candidate.rank) == rank;
-        });
-      if (member == m_capability.orderedMembers.end()) return;
-      const std::string& provider = member->provider;
-      if (wrappedByProvider.count(provider) != 0) return;
+    const auto& pair = *edgePairs.begin();
+    for (const auto& provider : {pair.first, pair.second}) {
       auto wrapped = [&] {
         NativeWorkScope callback(statistics, "edge-salt-wrap", NativeWorkKind::UNCLASSIFIED);
         return m_options.wrapEpochKey(provider, salt);
@@ -1163,18 +1167,10 @@ ProviderGroupCoordinator::createCapabilityImpl(
       if (wrapped.empty()) {
         throw std::runtime_error("edge salt wrapping returned an empty envelope");
       }
-      digestByProvider.emplace(provider, hex(wrapped));
-      wrappedByProvider.emplace(provider, std::move(wrapped));
-    };
-    for (const auto& rank : operation.producerRanks) wrapFor(rank);
-    for (const auto& rank : operation.consumerRanks) wrapFor(rank);
-    if (!wrappedByProvider.empty()) {
-      m_capability.wrappedEdgeSaltDigestByOperation.emplace(
-        operation.operationIndex, std::move(digestByProvider));
-      m_capability.wrappedEdgeSaltByOperation.emplace(
-        operation.operationIndex, std::move(wrappedByProvider));
+      m_capability.wrappedEdgeSaltDigestByProvider.emplace(provider, hex(wrapped));
+      m_capability.wrappedEdgeSaltByProvider.emplace(provider, std::move(wrapped));
     }
-  });
+  }
   m_capability.capabilityDigest = hex(m_capability.canonicalBytes(false));
   const auto capabilityBytes = m_capability.canonicalBytes(true);
   m_capability.sealerSignature = m_options.signCapability
@@ -1355,14 +1351,10 @@ ProviderGroupCoordinator::encodeCapability(const GroupCapabilityV1& capability)
     appendString(wire, entry.first);
     appendBytes(wire, entry.second);
   }
-  appendU64(wire, capability.wrappedEdgeSaltByOperation.size());
-  for (const auto& perOperation : capability.wrappedEdgeSaltByOperation) {
-    appendU64(wire, perOperation.first);
-    appendU64(wire, perOperation.second.size());
-    for (const auto& entry : perOperation.second) {
-      appendString(wire, entry.first);
-      appendBytes(wire, entry.second);
-    }
+  appendU64(wire, capability.wrappedEdgeSaltByProvider.size());
+  for (const auto& entry : capability.wrappedEdgeSaltByProvider) {
+    appendString(wire, entry.first);
+    appendBytes(wire, entry.second);
   }
   appendBytes(wire, capability.sealerSignature);
   if (wire.size() > (16U << 20) || expandedFieldsSize + wire.size() - fieldsSize > (16U << 20)) {
@@ -1476,29 +1468,17 @@ ProviderGroupCoordinator::decodeCapability(const ProviderGroupBytes& wire)
       throw std::invalid_argument("duplicate GroupCapabilityV1 key commitment");
     }
   }
-  const auto saltDigestOperations = cursor.readU64();
-  if (saltDigestOperations > (1U << 20)) {
+  const auto saltDigestCount = cursor.readU64();
+  if (saltDigestCount > (1U << 20)) {
     throw std::invalid_argument(
-      "GroupCapabilityV1 edge salt operation count exceeds bound");
+      "GroupCapabilityV1 edge salt commitment count exceeds bound");
   }
-  for (std::uint64_t index = 0; index < saltDigestOperations; ++index) {
-    const auto operationIndex = cursor.readU64();
-    const auto providerCount = cursor.readU64();
-    if (providerCount > (1U << 20)) {
-      throw std::invalid_argument(
-        "GroupCapabilityV1 edge salt provider count exceeds bound");
-    }
-    std::map<std::string, std::string> digests;
-    for (std::uint64_t providerIndex = 0; providerIndex < providerCount; ++providerIndex) {
-      auto provider = cursor.readString();
-      auto digest = cursor.readString();
-      if (!digests.emplace(std::move(provider), std::move(digest)).second) {
-        throw std::invalid_argument("duplicate GroupCapabilityV1 edge salt commitment");
-      }
-    }
-    if (!capability.wrappedEdgeSaltDigestByOperation.emplace(
-          operationIndex, std::move(digests)).second) {
-      throw std::invalid_argument("duplicate GroupCapabilityV1 edge salt operation");
+  for (std::uint64_t index = 0; index < saltDigestCount; ++index) {
+    auto provider = cursor.readString();
+    auto digest = cursor.readString();
+    if (!capability.wrappedEdgeSaltDigestByProvider.emplace(
+          std::move(provider), std::move(digest)).second) {
+      throw std::invalid_argument("duplicate GroupCapabilityV1 edge salt commitment");
     }
   }
   capability.capabilityDigest = cursor.readString();
@@ -1515,29 +1495,17 @@ ProviderGroupCoordinator::decodeCapability(const ProviderGroupBytes& wire)
       throw std::invalid_argument("duplicate GroupCapabilityV1 wrapped key");
     }
   }
-  const auto saltOperations = cursor.readU64();
-  if (saltOperations > (1U << 20)) {
+  const auto saltProjectionCount = cursor.readU64();
+  if (saltProjectionCount > (1U << 20)) {
     throw std::invalid_argument(
       "GroupCapabilityV1 edge salt projection count exceeds bound");
   }
-  for (std::uint64_t index = 0; index < saltOperations; ++index) {
-    const auto operationIndex = cursor.readU64();
-    const auto providerCount = cursor.readU64();
-    if (providerCount > (1U << 20)) {
-      throw std::invalid_argument(
-        "GroupCapabilityV1 edge salt projection provider count exceeds bound");
-    }
-    std::map<std::string, ProviderGroupBytes> blobs;
-    for (std::uint64_t providerIndex = 0; providerIndex < providerCount; ++providerIndex) {
-      auto provider = cursor.readString();
-      auto wrapped = cursor.readBytes(1U << 20);
-      if (!blobs.emplace(std::move(provider), std::move(wrapped)).second) {
-        throw std::invalid_argument("duplicate GroupCapabilityV1 edge salt envelope");
-      }
-    }
-    if (!capability.wrappedEdgeSaltByOperation.emplace(
-          operationIndex, std::move(blobs)).second) {
-      throw std::invalid_argument("duplicate GroupCapabilityV1 edge salt projection");
+  for (std::uint64_t index = 0; index < saltProjectionCount; ++index) {
+    auto provider = cursor.readString();
+    auto wrapped = cursor.readBytes(1U << 20);
+    if (!capability.wrappedEdgeSaltByProvider.emplace(
+          std::move(provider), std::move(wrapped)).second) {
+      throw std::invalid_argument("duplicate GroupCapabilityV1 edge salt envelope");
     }
   }
   capability.sealerSignature = cursor.readBytes(1U << 20);
@@ -1601,28 +1569,35 @@ ProviderGroupCoordinator::unwrapEdgeSalt(std::uint64_t operationIndex) const
   if (!m_hasCapability || m_options.localProvider.empty() || !m_options.unwrapEpochKey) {
     return std::nullopt;
   }
-  const auto perOperation = m_capability.wrappedEdgeSaltByOperation.find(operationIndex);
-  if (perOperation == m_capability.wrappedEdgeSaltByOperation.end()) {
+  (void)operationIndex;
+  const auto envelope = m_capability.wrappedEdgeSaltByProvider.find(m_options.localProvider);
+  if (envelope == m_capability.wrappedEdgeSaltByProvider.end() || envelope->second.empty()) {
     return std::nullopt;
   }
-  const auto envelope = perOperation->second.find(m_options.localProvider);
-  if (envelope == perOperation->second.end() || envelope->second.empty()) {
-    return std::nullopt;
-  }
+  const bool saltDiag = std::getenv("NDNSF_DI_EDGE_SALT_TIMING") != nullptr;
   {
     std::lock_guard<std::mutex> lock(m_edgeSaltCacheMutex);
-    const auto cached = m_edgeSaltCache.find(operationIndex);
-    if (cached != m_edgeSaltCache.end()) {
-      return cached->second;
+    if (m_edgeSaltCache && !m_edgeSaltCache->empty()) {
+      if (saltDiag) {
+        std::cout << "NDNSF_DI_EDGE_SALT_MS hit=1" << std::endl;
+      }
+      return *m_edgeSaltCache;
     }
   }
+  const auto unwrapStarted = std::chrono::steady_clock::now();
   auto salt = m_options.unwrapEpochKey(m_options.localProvider, envelope->second);
+  if (saltDiag) {
+    std::cout << "NDNSF_DI_EDGE_SALT_MS hit=0"
+              << " ms=" << std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - unwrapStarted).count()
+              << std::endl;
+  }
   if (salt.empty()) {
     throw std::runtime_error("edge salt unwrapping returned an empty envelope");
   }
   {
     std::lock_guard<std::mutex> lock(m_edgeSaltCacheMutex);
-    m_edgeSaltCache.insert_or_assign(operationIndex, salt);
+    m_edgeSaltCache = salt;
   }
   return salt;
 }
