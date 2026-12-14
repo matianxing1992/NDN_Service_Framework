@@ -724,12 +724,8 @@ NativeJson nativeProbeTrainRateMetadataV4(
   const auto estimate = estimateWarmedNetworkProbeTrainRate(sample.probeDataArrivalGapsMs,
     sample.probeSourceSendGapsMs, NETWORK_PROBE_WARMED_PAYLOAD_BYTES, trusted);
   const bool measured = estimate.status == NetworkProbeRateStatus::MeasuredGoodput;
-  const bool boundable = active && trusted && !measured &&
-    (estimate.reason == "CLOCK_RESOLUTION" || estimate.reason == "ARRIVAL_GAP_DOMINATED");
-  const auto bound = boundable ? conservativeWarmedNetworkProbeTrainRateBound(
-      sample.probeDataArrivalGapsMs, sample.probeSourceSendGapsMs,
-      NETWORK_PROBE_WARMED_PAYLOAD_BYTES, trusted) : 0.0;
-  const bool bounded = boundable && bound > 0.0;
+  // The provider metadata contract (Spec 197) keeps a rejected train UNKNOWN;
+  // the requester's own merge rebuilds the conservative bound for pricing.
   return NativeJson{
     {"probe_source_send_gaps_ms", active ?
       NativeJson(sample.probeSourceSendGapsMs) :
@@ -737,9 +733,9 @@ NativeJson nativeProbeTrainRateMetadataV4(
     {"probe_source_timing_validated", active ?
       NativeJson(sample.probeSourceTimingValidated) : NativeJson(nullptr)},
     {"probe_train_goodput_mbps", measured ? NativeJson(estimate.goodputMbps) :
-      bounded ? NativeJson(bound) : NativeJson(nullptr)},
+      NativeJson(nullptr)},
     {"probe_rate_status", active ? NativeJson(measured ? "MEASURED_GOODPUT" :
-      bounded ? "CONSERVATIVE_BOUND" : "UNKNOWN") : NativeJson(nullptr)},
+      "UNKNOWN") : NativeJson(nullptr)},
     {"probe_rate_reason", active ? NativeJson(estimate.reason) : NativeJson(nullptr)}};
 }
 

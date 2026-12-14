@@ -180,7 +180,7 @@ public:
     static constexpr uint64_t VERSION = 1;
     static constexpr size_t MAX_FIELDS = 64;
     static constexpr size_t MAX_FIELD_NAME = 64;
-    static constexpr size_t MAX_FIELD_VALUE = 4096;
+    static constexpr size_t MAX_FIELD_VALUE = 8192;
     static constexpr size_t MAX_WIRE_SIZE = 65536;
 
     explicit DeploymentControlMessage(uint32_t messageType = tlv::DeploymentIntentType);
