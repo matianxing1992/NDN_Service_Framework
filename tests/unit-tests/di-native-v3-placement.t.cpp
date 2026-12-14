@@ -7067,6 +7067,50 @@ BOOST_AUTO_TEST_CASE(Spec196NetworkOnlyScoresColdCacheWithoutInventingPreparatio
   BOOST_CHECK_EQUAL(knownNetwork.placementDecisionV4->at("score_ms").get<double>(), 1010.0);
   BOOST_CHECK_EQUAL(knownCombined.placementDecisionV4->at("score_ms").get<double>(), 3070.0);
 
+  // An absent row the Provider cannot acquire must stay unpriced.
+  auto notAcquirable = known;
+  for (auto& offer : notAcquirable["provider_offers"]) {
+    for (auto& row : offer["values"]["residency"]) {
+      row["state"] = "ABSENT_ACQUIRABLE";
+      row["acquirable"] = false;
+      row["estimated_assembly_ms"] = 10.0;
+      row["estimated_load_ms"] = 20.0;
+    }
+  }
+  const auto notAcquirableDecision = decide(combined, notAcquirable);
+  BOOST_REQUIRE(notAcquirableDecision.placementDecisionV4);
+  BOOST_CHECK_EQUAL(notAcquirableDecision.placementDecisionV4->at("fallback_reason")
+                    .get<std::string>(), "PREPARATION_COST_UNKNOWN");
+
+  // An acquirable absent row missing an estimate must stay unpriced too.
+  auto missingEstimate = known;
+  for (auto& offer : missingEstimate["provider_offers"]) {
+    for (auto& row : offer["values"]["residency"]) {
+      row["state"] = "ABSENT_ACQUIRABLE";
+      row["acquirable"] = true;
+      row["estimated_assembly_ms"] = nullptr;
+      row["estimated_load_ms"] = 20.0;
+    }
+  }
+  const auto missingEstimateDecision = decide(combined, missingEstimate);
+  BOOST_REQUIRE(missingEstimateDecision.placementDecisionV4);
+  BOOST_CHECK_EQUAL(missingEstimateDecision.placementDecisionV4->at("fallback_reason")
+                    .get<std::string>(), "PREPARATION_COST_UNKNOWN");
+
+  // An acquirable absent row with both estimates prices like a known miss.
+  auto acquirable = known;
+  for (auto& offer : acquirable["provider_offers"]) {
+    for (auto& row : offer["values"]["residency"]) {
+      row["state"] = "ABSENT_ACQUIRABLE";
+      row["acquirable"] = true;
+      row["estimated_assembly_ms"] = 10.0;
+      row["estimated_load_ms"] = 20.0;
+    }
+  }
+  const auto acquirableDecision = decide(combined, acquirable);
+  BOOST_REQUIRE(acquirableDecision.placementDecisionV4);
+  BOOST_CHECK_EQUAL(acquirableDecision.placementDecisionV4->at("score_ms").get<double>(), 3070.0);
+
   input.context.placementProbeRoundCompleted = true;
   auto unavailable = capped;
   unavailable["eligible_link_observations"] = NativeJson::array();
