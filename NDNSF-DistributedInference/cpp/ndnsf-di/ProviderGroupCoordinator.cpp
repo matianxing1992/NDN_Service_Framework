@@ -1677,8 +1677,13 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
   const auto operationKey = deriveOperationKeyWithDigest(
     snapshot.key, m_capability, manifest, manifestDigest);
   keyWork.finish();
+  const bool sealDiag = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
+  std::chrono::steady_clock::duration descriptorTime{};
+  std::chrono::steady_clock::duration nonceTime{};
+  std::chrono::steady_clock::duration aeadTime{};
   result.segments.reserve(plaintextSegments.size());
   for (std::size_t index = 0; index < plaintextSegments.size(); ++index) {
+    const auto segmentStarted = std::chrono::steady_clock::now();
     NativeWorkScope descriptorWork(statistics, "tensor-segment-descriptor", NativeWorkKind::LOCAL);
     CollectiveSegmentDescriptor descriptor;
     descriptor.requestId = manifest.requestId;
@@ -1698,14 +1703,29 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
     descriptor.noProgressMs = manifest.noProgressMs;
     descriptor.hardDeadlineMs = manifest.hardDeadlineMs;
     descriptorWork.finish();
+    const auto descriptorDone = std::chrono::steady_clock::now();
     const auto& name = names[index];
     NativeWorkScope nonceWork(statistics, "tensor-nonce-derive", NativeWorkKind::LOCAL);
     const auto nonce = deriveNonceWithDigest(
       m_capability, manifest, manifestDigest, name, index);
     nonceWork.finish();
+    const auto nonceDone = std::chrono::steady_clock::now();
     NativeWorkScope sealWork(statistics, "tensor-segment-aead-seal", NativeWorkKind::LOCAL);
     result.segments.push_back(NdnsfCollectiveControl::sealWithNonceView(
       descriptor, name, operationKey, nonce, plaintextSegments[index]));
+    const auto aeadDone = std::chrono::steady_clock::now();
+    descriptorTime += descriptorDone - segmentStarted;
+    nonceTime += nonceDone - descriptorDone;
+    aeadTime += aeadDone - nonceDone;
+  }
+  if (sealDiag) {
+    const auto ms = [] (auto d) {
+      return std::chrono::duration<double, std::milli>(d).count();
+    };
+    std::cout << "NDNSF_DI_SEAL_LOOP_MS segments=" << plaintextSegments.size()
+              << " descriptor=" << ms(descriptorTime)
+              << " nonce=" << ms(nonceTime)
+              << " aead=" << ms(aeadTime) << std::endl;
   }
   if (!runtimeKeyActive(snapshot))
     throw std::runtime_error("NDNSF_DATA_V1 group key changed during sealing");
@@ -1724,12 +1744,25 @@ ProviderGroupCoordinator::sealAndEncodeSegmentsCompact(
   const std::vector<ndn::Name>& exactDataNames,
   const std::shared_ptr<NativeWorkStatistics>& encodeStatistics)
 {
+  const bool sealTiming = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
+  const auto sealStarted = std::chrono::steady_clock::now();
   auto sealed = sealOperationWithNamesImpl(
     operation, producerRank, sourceLayoutDigest, targetLayoutDigest,
     tensorDigest, plaintextSegments, createdAtMs, exactDataNames);
+  const auto sealDone = std::chrono::steady_clock::now();
   NativeWorkScope encodeWork(encodeStatistics, "tensor-segment-encode",
                              NativeWorkKind::LOCAL);
-  return encodeSegmentsCompactImpl(sealed.first, &sealed.second);
+  auto encoded = encodeSegmentsCompactImpl(sealed.first, &sealed.second);
+  if (sealTiming) {
+    const auto encodeDone = std::chrono::steady_clock::now();
+    const auto ms = [] (auto from, auto to) {
+      return std::chrono::duration<double, std::milli>(to - from).count();
+    };
+    std::cout << "NDNSF_DI_SEAL_SPLIT_MS segments=" << plaintextSegments.size()
+              << " seal=" << ms(sealStarted, sealDone)
+              << " encode=" << ms(sealDone, encodeDone) << std::endl;
+  }
+  return encoded;
 }
 
 ProviderGroupBytes

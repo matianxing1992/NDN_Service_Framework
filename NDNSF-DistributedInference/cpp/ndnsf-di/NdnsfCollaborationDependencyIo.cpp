@@ -2696,9 +2696,19 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
   // own immutable buffer -- and the local owner stays alive for any other reader that still
   // holds it. Publishing happens before packing so the immutability rule holds: what is quoted
   // and signed below never aliases memory another step may still be writing.
+  const bool publishTiming = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
+  const auto publishStarted = std::chrono::steady_clock::now();
   std::optional<TensorBundle> materialized;
   if (bundle.localTensors)
     materialized.emplace(materializeTensorBundleWire(bundle, m_workStatistics));
+  const auto materializeDone = std::chrono::steady_clock::now();
+  if (publishTiming) {
+    std::cout << "NDNSF_DI_PUBLISH_ENTER role=" << edge.producerRole
+              << " segment_manifest=" << (edge.segmentManifest ? 1 : 0)
+              << " materialize_ms="
+              << std::chrono::duration<double, std::milli>(materializeDone - publishStarted).count()
+              << std::endl;
+  }
   const TensorBundle& bundleForWire = materialized ? *materialized : bundle;
   if (bundleForWire.localTensors) {
     throw std::logic_error("tensor publication still carries a local value");
@@ -2955,6 +2965,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
           exactTensorSegmentName(edge, index, validatedNames.plannedName));
       }
       const auto createdAtMs = nowEpochMs();
+      const auto sealStarted = std::chrono::steady_clock::now();
       auto encodedSegments = m_groupCoordinator->sealAndEncodeSegmentsCompact(
         operation,
         producerRank,
@@ -3051,6 +3062,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
           contents.push_back(std::move(content));
         }
         const auto limit = std::min<std::uint64_t>(capability.maxInflightBytes, batchWireBudget);
+        const auto corePublishStarted = std::chrono::steady_clock::now();
         cachedPublication.manifest = m_ctx.publishManifestAuthenticatedExactData(
           edge.transportScope.empty() ? edge.scope : edge.transportScope,
           tensorManifestScope(edge, m_ctx.localProvider(), validatedNames.plannedName),
@@ -3058,6 +3070,17 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
           manifestWire, m_freshnessMs, &transportMetrics, m_exactPacketDiskBudget);
         if (!cachedPublication.manifest) {
           throw std::runtime_error("failed to publish manifest-authenticated tensor object");
+        }
+        if (publishTiming) {
+          const auto ms = [] (auto from, auto to) {
+            return std::chrono::duration<double, std::milli>(to - from).count();
+          };
+          std::cout << "NDNSF_DI_PUBLISH_SPLIT_MS materialize="
+                    << ms(publishStarted, materializeDone)
+                    << " seal_encode=" << ms(sealStarted, corePublishStarted)
+                    << " core_publish="
+                    << ms(corePublishStarted, std::chrono::steady_clock::now())
+                    << std::endl;
         }
         if (m_exactPacketDiskBudget == 0) {
           cachedPublication.wireBytes = transportMetrics.wireBytes.value();

@@ -7744,6 +7744,8 @@ namespace ndn_service_framework
                 signCollaborationDataWithSessionMac(data, *key);
             };
         }
+        const bool publishTiming = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
+        const auto prepareStarted = std::chrono::steady_clock::now();
         auto original = [&] {
             std::lock_guard<std::mutex> lock(m_provider._cache_mutex);
             return ManifestPublication::prepare(keyChain, m_provider.m_signingInfo, scope,
@@ -7751,6 +7753,7 @@ namespace ndn_service_framework
                 ndn::time::milliseconds(freshnessMs <= 0 ? 60000 : freshnessMs),
                 packetAuthenticator);
         }();
+        const auto prepareDone = std::chrono::steady_clock::now();
         std::vector<std::shared_ptr<const ndn::Data>> packets;
         packets.reserve(original.packets().size());
         for (const auto& packet : original.packets()) {
@@ -7761,8 +7764,19 @@ namespace ndn_service_framework
         if (maxRetainedDiskBytes) {
             publication->m_retainedRoot = scope.rootName();
         }
-        if (!commitManifestAuthenticatedExactData(keyScope, *publication, metrics,
-                                                  maxRetainedDiskBytes)) {
+        const auto commitStarted = std::chrono::steady_clock::now();
+        const auto committed = commitManifestAuthenticatedExactData(keyScope, *publication,
+                                                                    metrics, maxRetainedDiskBytes);
+        if (publishTiming) {
+            const auto commitDone = std::chrono::steady_clock::now();
+            const auto ms = [] (auto from, auto to) {
+                return std::chrono::duration<double, std::milli>(to - from).count();
+            };
+            std::cout << "NDNSF_CORE_PUBLISH_SPLIT_MS prepare=" << ms(prepareStarted, prepareDone)
+                      << " packet_copy=" << ms(prepareDone, commitStarted)
+                      << " commit=" << ms(commitStarted, commitDone) << std::endl;
+        }
+        if (!committed) {
             return {};
         }
         if (maxRetainedDiskBytes) {
