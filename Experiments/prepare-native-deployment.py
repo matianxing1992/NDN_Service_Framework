@@ -622,8 +622,9 @@ def load_local_profile(path):
     advisor = profile.get("placementAdvisor", "off")
     if advisor != "off":
         if (advisor not in ("shadow", "online") or not dynamic or kind != "minindn" or
-                profile.get("placementScoreMode") != "request-cost" or not grouped_layouts or
-                len(split["layouts"]) < 2 or any(p.get("gpu_devices") for p in profile["providers"])):
+                profile.get("placementScoreMode") not in ("request-cost", "preparation-and-network") or
+                not grouped_layouts or len(split["layouts"]) < 2 or
+                any(p.get("gpu_devices") for p in profile["providers"])):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ADVISOR_INVALID")
         placement_options["placement_advisor"] = advisor
     if profile.get("placementScoreMode") in ("learned-cost", "linear-rank"):

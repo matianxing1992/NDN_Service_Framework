@@ -134,8 +134,9 @@ def freeze(args):
     elif args.swap:
         raise ValueError('Swap requires directional rates')
     if args.advisor != 'off':
-        if args.fixed or args.score != 'request-cost' or len(specs) < 2 or not args.calibration:
-            raise ValueError('Advice requires calibrated independent dynamic requests')
+        if (args.fixed or args.score not in ('request-cost', 'preparation-and-network') or
+                len(specs) < 2 or (args.score == 'request-cost' and not args.calibration)):
+            raise ValueError('Advice requires independent dynamic requests')
         profile['placementAdvisor'] = args.advisor
     learned = args.score in ('learned-cost', 'linear-rank')
     if (learned != bool(args.weights) or (learned and (args.fixed or not args.calibration))
