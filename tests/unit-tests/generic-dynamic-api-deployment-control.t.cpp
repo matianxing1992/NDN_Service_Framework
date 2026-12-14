@@ -47,7 +47,8 @@ BOOST_AUTO_TEST_CASE(UnknownVersionAndBoundsFailClosed)
   DeploymentIntent bounded;
   BOOST_CHECK_THROW(bounded.setField("", "value"), std::invalid_argument);
   BOOST_CHECK_THROW(bounded.setField(std::string(65, 'k'), "value"), std::invalid_argument);
-  BOOST_CHECK_THROW(bounded.setField("value", std::string(4097, 'x')),
+  BOOST_CHECK_THROW(bounded.setField("value",
+      std::string(DeploymentControlMessage::MAX_FIELD_VALUE + 1, 'x')),
                     std::invalid_argument);
   for (size_t i = 0; i < DeploymentControlMessage::MAX_FIELDS; ++i) {
     bounded.setField("field" + std::to_string(i), "x");

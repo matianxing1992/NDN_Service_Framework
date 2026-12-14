@@ -2150,7 +2150,8 @@ BOOST_AUTO_TEST_CASE(CurrentRecipientConsumerUsesOwnerThreadAndExactCryptoBindin
   BOOST_CHECK(!run(fixture.capsule, fixture.recipient.getName(), fixture.publicDigest,
     ndn::Buffer(65537, 0)));
   auto oversized = fixture.capsule;
-  BOOST_CHECK_THROW(oversized.setField("ciphertext", std::string(4097, 'a')),
+  BOOST_CHECK_THROW(oversized.setField("ciphertext",
+      std::string(ndn_service_framework::DeploymentControlMessage::MAX_FIELD_VALUE + 1, 'a')),
     std::invalid_argument);
   BOOST_CHECK(!fixture.pump([&] {
     return fixture.context->consumeRecipientAssignmentCurrent(fixture.capsule,
