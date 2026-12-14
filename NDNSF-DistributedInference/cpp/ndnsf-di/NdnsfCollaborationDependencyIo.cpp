@@ -1119,7 +1119,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         memberAuthMetrics.memberAuthMode =
           CollaborationTransferMetrics::MemberAuthMode::SessionMac;
         memberAuthMetrics.sessionMacKey = m_sessionMacKey;
-        memberAuthMetrics.rootUsesMemberMac = m_planAuthenticated;
+        memberAuthMetrics.rootUsesMemberMac = !m_signaturePathOnly;
       }
       return m_ctx.startVerifiedManifestAuthenticatedExactData(
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
@@ -3026,9 +3026,11 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       CollaborationTransferMetrics transportMetrics;
       transportMetrics.localWorkObserver = detail::makeCollaborationWorkObserver(
         m_workStatistics, publicationInferenceEpochForEdge(edge));
-      if (m_sessionMacKey && m_planAuthenticated) {
-        // Approved Spec 285 edge-salt exception: every packet of this object,
-        // root included, is authenticated with its per-object MAC.
+      if (m_sessionMacKey && !m_signaturePathOnly) {
+        // Default collaboration data transfer: with a provisioned edge salt,
+        // every packet of this object -- root included -- is authenticated by
+        // its per-object MAC. Without a key, or with the signature path
+        // selected, the Producer signature path stays in force.
         transportMetrics.memberAuthMode =
           CollaborationTransferMetrics::MemberAuthMode::SessionMac;
         transportMetrics.sessionMacKey = m_sessionMacKey;

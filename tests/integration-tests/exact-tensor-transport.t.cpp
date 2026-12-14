@@ -4952,8 +4952,8 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     if (edgeSalt || memberOnly) {
       // Approved Spec 285 edge-salt exception: the manifest root is
       // authenticated with the per-object MAC too.
-      mainIo.setPlanAuthenticatedDataPlane(true);
-      remoteIo.setPlanAuthenticatedDataPlane(true);
+      mainIo.setSignaturePathOnly(false);
+      remoteIo.setSignaturePathOnly(false);
       if (memberOnly) {
         mainIo.setMemberOnlyDataPlane(true);
         remoteIo.setMemberOnlyDataPlane(true);

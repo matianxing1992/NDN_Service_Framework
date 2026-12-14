@@ -73,12 +73,17 @@ public:
     m_sessionMacKey = std::move(key);
   }
 
-  /** Authenticate the manifest root with the edge MAC as well (the approved
-   *  Spec 285 edge-salt exception). Off keeps the root's Producer signature. */
+  /** Keep the Producer-signature path for this IO's data transfer.
+   *
+   *  The shared edge salt is the default for collaboration data transfer: when
+   *  a key is provisioned, members and the manifest root are authenticated by
+   *  their per-object MAC. Setting this to true restores the Producer
+   *  signature path (the mechanism that remains available for edges that need
+   *  third-party verifiability, non-repudiation or several participants). */
   void
-  setPlanAuthenticatedDataPlane(bool enabled)
+  setSignaturePathOnly(bool enabled)
   {
-    m_planAuthenticated = enabled;
+    m_signaturePathOnly = enabled;
   }
 
   /** Phase 2 of the edge-salt exception: publish only the member objects and
@@ -142,7 +147,7 @@ private:
   // Opted-in member authentication for the model data plane (Spec 285
   // exception). Empty keeps the Producer-signature path for every object.
   std::shared_ptr<const std::vector<std::uint8_t>> m_sessionMacKey;
-  bool m_planAuthenticated = false;
+  bool m_signaturePathOnly = false;
   bool m_memberOnly = false;
   const bool m_collectTransferObservations;
   // Narrow construction mode for compiled interval TENSOR_PARTIAL reads. The
