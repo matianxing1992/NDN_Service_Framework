@@ -2456,6 +2456,45 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     }
     if (!result.missingRttEdges.empty())
       result.peerRttMaxMs.reset();
+    if (m_advisor != NativePlacementAdvisorMode::Off && control &&
+        control->costInput && control->costInput->calibration &&
+        control->costInput->plan && result.scoreable) {
+      // The network-aware objective does not rank by calibrated compute time,
+      // but the advisor still needs the analytical timing as its input.
+      const auto& profile = *control->costInput->calibration;
+      const auto& costPlan = *control->costInput->plan;
+      std::map<std::string, std::size_t> operations;
+      for (const auto& step : costPlan.steps)
+        if (step.iterations == 1) ++operations[step.unitId];
+      double prefill = 0.0;
+      double decode = 0.0;
+      bool completeTiming = true;
+      for (const auto& key : orderedRoleKeys) {
+        if (!assigned(key)) continue;
+        const auto& role = *roleByKey.at(key);
+        const auto timing = profile.byDegree.find(costPlan.degreeForRole(key));
+        if (timing == profile.byDegree.end() ||
+            state.assignments.at(key).backend != profile.backend ||
+            role.layerEnd <= role.layerBegin) {
+          completeTiming = false;
+          break;
+        }
+        const auto layers = static_cast<double>(role.layerEnd - role.layerBegin);
+        const auto perStep = layers / std::max<std::size_t>(1, operations[key]);
+        prefill += timing->second.prefillMsPerLayer * perStep;
+        decode += timing->second.decodeMsPerLayer * perStep;
+      }
+      if (completeTiming && std::isfinite(prefill) && std::isfinite(decode)) {
+        result.prefillMs = prefill;
+        result.decodeMs = decode;
+        double prepare = 0.0;
+        for (const auto& row : result.roleCosts) {
+          if (row.contains("preparation_ms") && row.at("preparation_ms").is_number())
+            prepare = std::max(prepare, row.at("preparation_ms").get<double>());
+        }
+        result.prepareMs = prepare;
+      }
+    }
     result.scoreMs = result.controlPathMs + result.dataFlowCriticalPathMs;
     if (!std::isfinite(result.scoreMs))
       makeUnscoreable(result, "PLACEMENT_SCORE_OVERFLOW");
