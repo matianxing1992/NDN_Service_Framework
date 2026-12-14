@@ -85,8 +85,17 @@ struct NativeProviderResidencyIdentityV4
 
   bool matchesCandidateArtifact(const NativeJson& candidate) const
   {
-    if (!isValid() || !candidate.is_object() || candidate.size() != 7)
+    if (!isValid() || !candidate.is_object() ||
+        (candidate.size() != 7 && candidate.size() != 8))
       return false;
+    if (candidate.size() == 8) {
+      if (!candidate.contains("verified_bytes"))
+        return false;
+      const auto& bytes = candidate.at("verified_bytes");
+      if (!(bytes.is_number_unsigned() ||
+            (bytes.is_number_integer() && bytes.get<std::int64_t>() >= 0)))
+        return false;
+    }
     for (const auto* field : {"artifact_digest", "model_manifest_digest", "graph_digest",
                               "role", "rank", "protection_epoch"}) {
       if (!candidate.contains(field) || candidate.at(field) != candidateArtifact().at(field))
