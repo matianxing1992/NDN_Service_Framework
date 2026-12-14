@@ -2084,9 +2084,13 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         adapter_composition_digest=profile["requestIdentities"]["adapterComposition"],
         input_layout_digest=profile["requestIdentities"]["inputLayout"], security_policy_digest=security_digest,
         tokenizer_digest="sha256:" + recipe["files"]["tokenizer"]["sha256"])
-    if selection_providers:
-        publication["tokenizer_digest"] = request["tokenizer_digest"]
-        request["tokenizer_file"] = str(assets["tokenizer"])
+    # The generation contract carries the tokenizer digest, so the canonical
+    # model publication must bind the same tokenizer for every profile, not
+    # only the selection-projected ones: otherwise the published manifest has
+    # no metadata.tokenizerDigest and the Provider rejects it with
+    # DI_FILESYSTEM_TOKENIZER_MISMATCH.
+    publication["tokenizer_digest"] = request["tokenizer_digest"]
+    request["tokenizer_file"] = str(assets["tokenizer"])
     if local_projection is not None:
         # One Runtime/PreparedModel, two sequential independent requests.
         if not use_conversation:
@@ -2125,8 +2129,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         model_content_digest=catalog["model"]["content_digest"],
         canonical_source_digest="sha256:" + graph_row["sha256"],
         artifact_profile_digest=catalog["recipe"]["artifact_profile_digest"])
-    if selection_providers:
-        publication_source["tokenizer_digest"] = request["tokenizer_digest"]
+    publication_source["tokenizer_digest"] = request["tokenizer_digest"]
     if pins_initializer:
         publication_source["initializer_object_digest"] = "sha256:" + weight_row["sha256"]
     authority = dict(authority_private_key_file=str(authority_key[0]),
