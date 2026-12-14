@@ -1,3 +1,4 @@
+#include <iostream>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
@@ -2434,7 +2435,8 @@ NativePlannedRequest planNativeRequestImpl(
       }
     }
     if (collectAdvice && cost.complete &&
-        (scoreMode != "request-cost" || proposal.placementDecisionV4->value("truncated", true)))
+        ((scoreMode != "request-cost" && scoreMode != "preparation-and-network") ||
+         proposal.placementDecisionV4->value("truncated", true)))
       collectAdvice = false;
     const bool lowerPeerRtt = best && cost.scoreMs == best->cost.scoreMs &&
       scoreMode == best->scoreMode && peerRtt && best->peerRtt && *peerRtt < *best->peerRtt;
