@@ -48,6 +48,8 @@ struct NativeProviderOfferV4Config
   // Observation freshness only; does not limit the base ACK execution lifetime.
   std::uint64_t offerTtlMs = 5000;
   bool segmentManifestEnabled = true;
+  /** Optional conservative wait bound per queued item, in milliseconds. */
+  double queueWaitBoundMsPerItem = 0.0;
 };
 
 struct NativeProviderOfferV4Decision

@@ -2234,7 +2234,10 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         }
       }
       else {
-        ++result.unknownWaitCount;
+        const auto bound = values.contains("estimated_wait_bound_ms") ?
+          jsonNonnegativeNumber(values.at("estimated_wait_bound_ms")) : std::nullopt;
+        if (bound) { waitMs = *bound; waitValue = *bound; }
+        else { ++result.unknownWaitCount; }
       }
       // Network-only compares one consistent objective across all candidates.
       // Report preparation/wait observations, but exclude them from the score;

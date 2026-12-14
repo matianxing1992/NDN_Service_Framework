@@ -1430,6 +1430,9 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
     {"capacity", haveCapacity ? capacityValue(telemetry.capacity) : NativeJson(nullptr)},
     {"queue_depth", haveCapacity ? NativeJson(queueDepth) : NativeJson(nullptr)},
     {"estimated_wait_ms", nullptr},
+    {"estimated_wait_bound_ms", config.queueWaitBoundMsPerItem > 0.0 && haveCapacity ?
+      NativeJson(static_cast<double>(queueDepth) * config.queueWaitBoundMsPerItem) :
+      NativeJson(nullptr)},
     {"residency_state", residencyState},
     {"residency", residencyState == std::string("UNKNOWN") ?
       NativeJson(nullptr) : NativeJson(residencyRows)},
@@ -1539,7 +1542,8 @@ decodeNativeProviderOfferV4(const std::string& wire)
     "provider", "model_digest", "graph_digest", "candidate_set_digest",
     "candidate_artifact_set_digest", "probe_scope_digest", "status",
     "boot_epoch", "captured_at_ms", "expires_at_ms", "resources_state", "resources",
-    "capacity_state", "capacity", "queue_depth", "estimated_wait_ms", "residency_state",
+    "capacity_state", "capacity", "queue_depth", "estimated_wait_ms",
+    "estimated_wait_bound_ms", "residency_state",
     "residency", "observations_truncated", "link_observations", "signer_key_id", "signature"});
   if (required<std::string>(value, "schema") != "DI_PLACEMENT_V4" ||
       required<std::uint64_t>(value, "schema_version") != 4 ||
