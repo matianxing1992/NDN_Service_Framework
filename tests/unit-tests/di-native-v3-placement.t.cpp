@@ -7777,6 +7777,27 @@ BOOST_AUTO_TEST_CASE(RequestCostEnumeratesTheSixLayerDomainAndPricesFeedback)
   BOOST_CHECK(encoded.find("sha256:") == std::string::npos);
   BOOST_CHECK(encoded.find("score") == std::string::npos);
   BOOST_CHECK(encoded.find("input_ids") == std::string::npos);
+  // The network-aware objective accepts an advisor too, and its decisions must
+  // yield the same anonymous advice table contract.
+  const NativeObservationAwarePlacementV4 networkAdvisor(32, 64, "preparation-and-network",
+                                                        nullptr,
+                                                        NativePlacementAdvisorMode::Online);
+  BOOST_CHECK(!networkAdvisor.identity().deterministic);
+  select(domain(3, 1000000));
+  const auto networkCandidate = networkAdvisor.proposeRoles(
+    input.context, input.ackDigest, input.roles, input.offers, 200, control);
+  select(domain(4, 1000000));
+  const auto networkOther = networkAdvisor.proposeRoles(
+    input.context, input.ackDigest, input.roles, input.offers, 200, control);
+  BOOST_CHECK_EQUAL(networkCandidate.placementDecisionV4->at("status").get<std::string>(),
+                    "SCORED");
+  BOOST_CHECK_EQUAL(networkCandidate.placementDecisionV4->at("score_mode").get<std::string>(),
+                    "preparation-and-network");
+  const auto networkTable = makeAdviceTable({&networkCandidate, &networkOther}, 24, 2);
+  const auto networkEncoded = nativeCanonicalJson(networkTable.values);
+  BOOST_CHECK_EQUAL(networkTable.indices.size(), 2U);
+  BOOST_CHECK(networkEncoded.find("/provider/") == std::string::npos);
+  BOOST_CHECK(networkEncoded.find("sha256:") == std::string::npos);
   select(domain(3, 1000000));
   for (const std::string mode : {"learned-cost", "linear-rank"}) {
     const auto wire = nativeCanonicalJson(placementWeightsFixture(mode));
