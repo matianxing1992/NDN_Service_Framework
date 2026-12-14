@@ -1605,9 +1605,20 @@ ProviderGroupCoordinator::unwrapEdgeSalt(std::uint64_t operationIndex) const
   if (envelope == perOperation->second.end() || envelope->second.empty()) {
     return std::nullopt;
   }
+  {
+    std::lock_guard<std::mutex> lock(m_edgeSaltCacheMutex);
+    const auto cached = m_edgeSaltCache.find(operationIndex);
+    if (cached != m_edgeSaltCache.end()) {
+      return cached->second;
+    }
+  }
   auto salt = m_options.unwrapEpochKey(m_options.localProvider, envelope->second);
   if (salt.empty()) {
     throw std::runtime_error("edge salt unwrapping returned an empty envelope");
+  }
+  {
+    std::lock_guard<std::mutex> lock(m_edgeSaltCacheMutex);
+    m_edgeSaltCache.insert_or_assign(operationIndex, salt);
   }
   return salt;
 }
