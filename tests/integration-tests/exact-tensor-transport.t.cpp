@@ -4941,6 +4941,8 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   // Spec 285 exception, end to end: NDNSF_MOE_PROBE_MEMBER_MAC=1 gives both
   // roles the same session key (members travel with a per-object MAC);
   // =mismatch gives the consumer a different key, which must be rejected.
+  const bool probeSaltMode = std::getenv("NDNSF_MOE_PROBE_MEMBER_MAC") != nullptr &&
+    std::string(std::getenv("NDNSF_MOE_PROBE_MEMBER_MAC")) != "mismatch";
   if (const char* const macMode = std::getenv("NDNSF_MOE_PROBE_MEMBER_MAC")) {
     const auto key = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5A);
     const auto other = std::make_shared<const std::vector<std::uint8_t>>(32, 0x3C);
@@ -5139,7 +5141,11 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         // uses the bare Data name because its digest is not known yet.
         BOOST_CHECK_EQUAL(packet.fullName.getPrefix(-1), packet.name);
         BOOST_CHECK(packet.fullName.at(-1).isImplicitSha256Digest());
-        if (packet.name == manifestScope.rootName()) {
+        if (probeSaltMode) {
+          // Edge salt: every packet, root included, carries its per-object MAC.
+          BOOST_CHECK_EQUAL(packet.signatureType, ndn::tlv::SignatureHmacWithSha256);
+        }
+        else if (packet.name == manifestScope.rootName()) {
           BOOST_CHECK_NE(packet.signatureType, ndn::tlv::DigestSha256);
           BOOST_CHECK(packet.hasKeyLocator);
           BOOST_CHECK_EQUAL(packet.keyLocatorType, ndn::tlv::Name);
@@ -5148,6 +5154,8 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         else {
           BOOST_CHECK_EQUAL(packet.signatureType, ndn::tlv::DigestSha256);
           BOOST_CHECK(!packet.hasKeyLocator);
+        }
+        if (packet.name != manifestScope.rootName()) {
           expectedInterests.emplace(packet.fullName);
         }
       }
