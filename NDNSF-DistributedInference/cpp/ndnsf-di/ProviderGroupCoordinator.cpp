@@ -1138,7 +1138,11 @@ ProviderGroupCoordinator::createCapabilityImpl(
     bool allSupported = true;
     for (const auto& rank : operation.producerRanks) allSupported = allSupported && supports(rank);
     for (const auto& rank : operation.consumerRanks) allSupported = allSupported && supports(rank);
-    if (!allSupported) return;
+    // An edge salt is only for a two-party edge: with more participants the
+    // salt would be shared beyond the Producer and its consumer, so those
+    // operations stay on the Producer signature path.
+    const auto participantCount = operation.producerRanks.size() + operation.consumerRanks.size();
+    if (!allSupported || participantCount != 2) return;
     std::map<std::string, ProviderGroupBytes> wrappedByProvider;
     std::map<std::string, std::string> digestByProvider;
     const auto wrapFor = [&](const std::string& rank) {
