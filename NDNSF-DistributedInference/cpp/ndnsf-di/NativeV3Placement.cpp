@@ -1567,7 +1567,9 @@ residencyPreparationMs(const NativeJson& providerOffer, const NativeSelectionRol
         row.value("rank", std::uint64_t{std::numeric_limits<std::uint64_t>::max()}) != role.rank ||
         row.value("model_manifest_digest", std::string{}) != manifest ||
         row.value("graph_digest", std::string{}) != role.graphDigest ||
-        row.value("backend", std::string{}) != choice.backend ||
+        !(row.value("backend", std::string{}) == choice.backend ||
+          row.value("backend", std::string{}) + "-cpu" == choice.backend ||
+          row.value("backend", std::string{}) + "-cuda" == choice.backend) ||
         row.value("protection_epoch", std::string{}) != role.protectionEpoch ||
         !row.contains("device_set") || !row.at("device_set").is_array())
       continue;
