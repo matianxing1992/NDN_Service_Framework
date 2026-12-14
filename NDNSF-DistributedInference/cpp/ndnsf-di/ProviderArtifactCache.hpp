@@ -87,6 +87,9 @@ struct ProviderArtifactCacheConfig
   std::optional<double> loadEstimateMsPerCiphertextByte;
   /** Same explicit, opt-in model for the assembly step of an acquisition. */
   std::optional<double> assemblyEstimateMsPerCiphertextByte;
+  /** Fixed cost of establishing a session for an artifact this Provider does not
+   *  hold; the per-byte models alone understate it. Explicit and opt-in. */
+  std::optional<double> acquisitionSessionEstablishMs;
 };
 
 struct ProviderArtifactCacheCounters

@@ -937,8 +937,11 @@ ProviderArtifactCache::queryPlacementResidencyV4(
       NativeJson(static_cast<double>(bytes) * assemblyModel.value()) : NativeJson(nullptr);
     const auto& model = shared->config.loadEstimateMsPerCiphertextByte;
     const bool modelled = model.has_value() && model.value() > 0.0 && bytes > 0;
-    row["estimated_load_ms"] = modelled ?
-      NativeJson(static_cast<double>(bytes) * model.value()) : NativeJson(nullptr);
+    const auto& session = shared->config.acquisitionSessionEstablishMs;
+    const bool sessionModelled = modelled && session.has_value() && session.value() > 0.0;
+    row["estimated_load_ms"] = sessionModelled ?
+      NativeJson(static_cast<double>(bytes) * model.value() + session.value()) :
+      modelled ? NativeJson(static_cast<double>(bytes) * model.value()) : NativeJson(nullptr);
     row["estimated_load_source"] = modelled ? NativeJson("MODEL") : NativeJson(nullptr);
     row["runtime_generation"] = nullptr;
     row["acquirable"] = bytes <= shared->config.maxArtifactBytes;
