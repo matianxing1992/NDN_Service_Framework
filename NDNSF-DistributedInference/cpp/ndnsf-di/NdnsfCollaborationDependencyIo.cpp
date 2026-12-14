@@ -2009,8 +2009,15 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         NativeWorkScope decodeSegmentsWork(m_workStatistics, "tensor-segments-decode-open",
                                            NativeWorkKind::LOCAL);
         std::map<std::uint64_t, std::vector<std::uint8_t>> plaintextBySegment;
+        // Diagnostic only (NDNSF_DI_DECODE_TIMING): split the per-segment cost
+        // into inner-manifest decode and everything else in the loop.
+        const bool timeDecode = std::getenv("NDNSF_DI_DECODE_TIMING") != nullptr;
+        std::chrono::steady_clock::duration decodeImplTime{};
+        std::chrono::steady_clock::duration decodeRestTime{};
+        const auto decodeLoopStarted = std::chrono::steady_clock::now();
         for (std::size_t segmentIndex = 0;
              segmentIndex < collected.segments.size(); ++segmentIndex) {
+          const auto segmentStarted = std::chrono::steady_clock::now();
           auto& fetched = collected.segments[segmentIndex];
           // The bounded view is rebuilt from the stored owner and offset, so
           // it stays valid after this request has been parked and resumed.
@@ -2030,6 +2037,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           ndn::span<const std::uint8_t> borrowedCiphertext;
           auto decoded = ProviderGroupCoordinator::decodeSegmentImpl(
             wire, exactName.uri(), &borrowedCiphertext);
+          if (timeDecode) {
+            decodeImplTime += std::chrono::steady_clock::now() - segmentStarted;
+          }
           if (decoded.segments.size() != 1) {
             throw std::runtime_error(
               "NDNSF_DATA_V1 segment inner manifest mismatch");
@@ -2116,6 +2126,16 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           plaintextBySegment.emplace(
             segment.descriptor.segmentNo,
             std::move(accepted.second));
+        }
+        if (timeDecode) {
+          const auto loopTotal = std::chrono::steady_clock::now() - decodeLoopStarted;
+          const auto ms = [] (auto d) {
+            return std::chrono::duration<double, std::milli>(d).count();
+          };
+          std::cout << "NDNSF_DI_DECODE_SPLIT_MS decode_impl=" << ms(decodeImplTime)
+                    << " loop_total=" << ms(loopTotal)
+                    << " rest=" << ms(loopTotal - decodeImplTime)
+                    << " segments=" << collected.segments.size() << std::endl;
         }
         if (plaintextBySegment.size() != manifest.segmentCount) {
           throw std::runtime_error(
