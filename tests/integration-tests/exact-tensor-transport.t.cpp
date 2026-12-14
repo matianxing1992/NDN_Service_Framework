@@ -18,14 +18,19 @@
 #include <ndn-cxx/lp/fields.hpp>
 #include <ndn-cxx/lp/packet.hpp>
 #include <ndn-cxx/lp/tags.hpp>
+#include <ndn-cxx/mgmt/nfd/control-parameters.hpp>
+#include <ndn-cxx/mgmt/nfd/control-response.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/key-params.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/transport/unix-transport.hpp>
 #include <ndn-cxx/util/scheduler.hpp>
+#include <boost/asio/local/stream_protocol.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/write.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -33,6 +38,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
+#include <deque>
 #include <dlfcn.h>
 #include <filesystem>
 #include <functional>
@@ -47,7 +53,9 @@
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 #include <zlib.h>
 
 namespace ndnsf::di {
@@ -3401,6 +3409,198 @@ private:
   ReceiveCallback m_localReceiveCb;
 };
 
+// A direct peer transport for the two collaboration roles: the two ends of an
+// AF_UNIX socketpair carry the same NDN wire packets that would otherwise go
+// through NFD.  Messages are length-prefixed on the stream.
+class DirectUnixTransport final : public ndn::Transport
+{
+public:
+  using WireHook = std::function<void(const ndn::Block&)>;
+  using LocalResponder = std::function<std::optional<ndn::Block>(const ndn::Block&)>;
+
+  DirectUnixTransport(int fd, WireHook onSend, WireHook onReceive)
+    : m_fd(fd)
+    , m_onSend(std::move(onSend))
+    , m_onReceive(std::move(onReceive))
+  {
+  }
+
+  ~DirectUnixTransport() override
+  {
+    close();
+  }
+
+  void
+  setLocalResponder(LocalResponder responder)
+  {
+    m_localResponder = std::move(responder);
+  }
+
+  void
+  connect(boost::asio::io_context& ioCtx, ReceiveCallback receiveCallback) override
+  {
+    m_ioCtx = &ioCtx;
+    m_receiveCallback = std::move(receiveCallback);
+    m_socket = std::make_unique<boost::asio::local::stream_protocol::socket>(ioCtx);
+    m_socket->assign(boost::asio::local::stream_protocol(), m_fd);
+    m_fd = -1;
+    setState(State::RUNNING);
+    startRead();
+  }
+
+  void
+  close() override
+  {
+    if (m_socket) {
+      boost::system::error_code ignored;
+      m_socket->close(ignored);
+    }
+    setState(State::CLOSED);
+  }
+
+  void
+  pause() override
+  {
+    if (getState() != State::RUNNING) {
+      return;
+    }
+    setState(State::PAUSED);
+    if (m_socket) {
+      boost::system::error_code ignored;
+      m_socket->cancel(ignored);
+    }
+  }
+
+  void
+  resume() override
+  {
+    if (getState() != State::PAUSED || !m_socket) {
+      return;
+    }
+    setState(State::RUNNING);
+    startRead();
+  }
+
+  void
+  send(const ndn::Block& wire) override
+  {
+    if (m_localResponder) {
+      if (auto reply = m_localResponder(wire)) {
+        if (m_ioCtx != nullptr && m_receiveCallback) {
+          boost::asio::post(*m_ioCtx,
+                            [callback = m_receiveCallback,
+                             block = std::move(*reply)]() mutable {
+                              callback(block);
+                            });
+        }
+        return;
+      }
+    }
+    if (m_onSend) {
+      m_onSend(wire);
+    }
+    if (!m_socket || getState() != State::RUNNING) {
+      return;
+    }
+    std::vector<std::uint8_t> frame(4 + wire.size());
+    const auto length = static_cast<std::uint32_t>(wire.size());
+    frame[0] = static_cast<std::uint8_t>(length >> 24);
+    frame[1] = static_cast<std::uint8_t>(length >> 16);
+    frame[2] = static_cast<std::uint8_t>(length >> 8);
+    frame[3] = static_cast<std::uint8_t>(length);
+    std::copy(wire.begin(), wire.end(), frame.begin() + 4);
+    m_writeQueue.push_back(std::move(frame));
+    startWrite();
+  }
+
+private:
+  void
+  startRead()
+  {
+    if (!m_socket || getState() != State::RUNNING) {
+      return;
+    }
+    m_socket->async_read_some(
+      boost::asio::buffer(m_readChunk),
+      [this](const boost::system::error_code& error, std::size_t count) {
+        handleRead(error, count);
+      });
+  }
+
+  void
+  handleRead(const boost::system::error_code& error, std::size_t count)
+  {
+    if (error) {
+      if (error != boost::asio::error::operation_aborted) {
+        setState(State::CLOSED);
+      }
+      return;
+    }
+    m_pendingRead.insert(m_pendingRead.end(), m_readChunk.begin(),
+                         m_readChunk.begin() + static_cast<std::ptrdiff_t>(count));
+    while (m_pendingRead.size() >= 4) {
+      const auto length = (static_cast<std::uint32_t>(m_pendingRead[0]) << 24) |
+                          (static_cast<std::uint32_t>(m_pendingRead[1]) << 16) |
+                          (static_cast<std::uint32_t>(m_pendingRead[2]) << 8) |
+                          static_cast<std::uint32_t>(m_pendingRead[3]);
+      if (m_pendingRead.size() < 4 + length) {
+        break;
+      }
+      auto parsed = ndn::Block::fromBuffer(
+        ndn::span<const std::uint8_t>(m_pendingRead.data() + 4, length));
+      m_pendingRead.erase(
+        m_pendingRead.begin(),
+        m_pendingRead.begin() + 4 + static_cast<std::ptrdiff_t>(length));
+      if (!std::get<0>(parsed)) {
+        continue;
+      }
+      if (m_onReceive) {
+        m_onReceive(std::get<1>(parsed));
+      }
+      if (m_receiveCallback) {
+        m_receiveCallback(std::get<1>(parsed));
+      }
+    }
+    startRead();
+  }
+
+  void
+  startWrite()
+  {
+    if (m_writing || m_writeQueue.empty() || !m_socket ||
+        getState() != State::RUNNING) {
+      return;
+    }
+    m_currentWrite.swap(m_writeQueue.front());
+    m_writeQueue.pop_front();
+    m_writing = true;
+    boost::asio::async_write(
+      *m_socket, boost::asio::buffer(m_currentWrite),
+      [this](const boost::system::error_code& error, std::size_t) {
+        m_writing = false;
+        m_currentWrite.clear();
+        if (error) {
+          if (error != boost::asio::error::operation_aborted) {
+            setState(State::CLOSED);
+          }
+          return;
+        }
+        startWrite();
+      });
+  }
+
+  int m_fd = -1;
+  std::unique_ptr<boost::asio::local::stream_protocol::socket> m_socket;
+  std::array<std::uint8_t, 65536> m_readChunk{};
+  std::vector<std::uint8_t> m_pendingRead;
+  std::deque<std::vector<std::uint8_t>> m_writeQueue;
+  std::vector<std::uint8_t> m_currentWrite;
+  bool m_writing = false;
+  WireHook m_onSend;
+  WireHook m_onReceive;
+  LocalResponder m_localResponder;
+};
+
 struct RelayWireObserver
 {
   bool isReturn = false;
@@ -3954,9 +4154,12 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     mainSocketConfigured == remoteSocketConfigured,
     "NDNSF_MOE_PROBE_MAIN_SOCKET and NDNSF_MOE_PROBE_REMOTE_SOCKET must be "
     "supplied together");
-  const bool realTransport = mainSocketConfigured;
+  const bool directUnixConfigured =
+    std::getenv("NDNSF_MOE_PROBE_DIRECT_UNIX") != nullptr;
+  const bool realTransport = mainSocketConfigured || directUnixConfigured;
   BOOST_TEST_MESSAGE("T012 sparse-expert transport mode="
-                     << (realTransport ? "real-nfd" : "synthetic"));
+                     << (directUnixConfigured ? "direct-unix" :
+                         realTransport ? "real-nfd" : "synthetic"));
 
   const char* const epMainFdValue =
     std::getenv("NDNSF_MOE_PROBE_EP_MAIN_FD");
@@ -4105,6 +4308,12 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   BOOST_REQUIRE_MESSAGE(
     !relayMode || realTransport,
     "NDNSF_MOE_PROBE_EP_MAIN_FD/REMOTE_FD require the real-NFD Unix Face mode");
+  BOOST_REQUIRE_MESSAGE(
+    !directUnixConfigured || relayMode,
+    "NDNSF_MOE_PROBE_DIRECT_UNIX requires NDNSF_MOE_PROBE_EP_MAIN_FD/REMOTE_FD");
+  BOOST_REQUIRE_MESSAGE(
+    !directUnixConfigured || !mainSocketConfigured,
+    "NDNSF_MOE_PROBE_DIRECT_UNIX and NDNSF_MOE_PROBE_MAIN_SOCKET are exclusive");
   // The relay's decode geometry is fixed (one row, two experts), so the
   // authenticated fixed-count manifest is also admissible. Spec 285 measures
   // both geometries; the bounded discovery round trip is not required by the
@@ -4655,16 +4864,92 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
       return std::nullopt;
     };
 
-    auto mainTransport = std::make_shared<ObservingUnixTransport>(
-      socketPath(mainSocketValue),
-      [&](const ndn::Block& wire) { relayWireObserver.recordMainSend(wire); },
-      [&](const ndn::Block& wire) { relayWireObserver.recordMainReceive(wire); });
-    mainTransport->setLocalResponder(aaResponder);
-    auto remoteTransport = std::make_shared<ObservingUnixTransport>(
-      socketPath(remoteSocketValue),
-      [&](const ndn::Block& wire) { relayWireObserver.recordRemoteSend(wire); },
-      [&](const ndn::Block& wire) { relayWireObserver.recordRemoteReceive(wire); });
-    remoteTransport->setLocalResponder(aaResponder);
+    // Without NFD, nobody answers the Prefix registration commands the two
+    // faces send.  Answer them locally with an OK ControlResponse, in the same
+    // shape the unit fixtures use for a fake RIB.
+    const auto managementResponder = [&](const ndn::Block& wire) -> std::optional<ndn::Block> {
+      if (auto reply = aaResponder(wire)) {
+        return reply;
+      }
+      const auto netBlock = unwrapNetworkBlock(wire);
+      if (!netBlock || netBlock->type() != ndn::tlv::Interest) {
+        return std::nullopt;
+      }
+      ndn::Interest interest(*netBlock);
+      if (!ndn::Name("/localhost/nfd").isPrefixOf(interest.getName())) {
+        return std::nullopt;
+      }
+      ndn::nfd::ControlParameters parameters;
+      if (interest.getName().size() > 4) {
+        try {
+          parameters = ndn::nfd::ControlParameters(interest.getName()[4].blockFromValue());
+        }
+        catch (const std::exception&) {
+          parameters = ndn::nfd::ControlParameters();
+        }
+      }
+      parameters.setFaceId(100).setOrigin(ndn::nfd::ROUTE_ORIGIN_APP);
+      if (interest.getName().size() > 3 &&
+          interest.getName()[3] == ndn::name::Component("register")) {
+        parameters.setCost(0);
+      }
+      ndn::nfd::ControlResponse response(200, "OK");
+      response.setBody(parameters.wireEncode());
+      auto data = std::make_shared<ndn::Data>(interest.getName());
+      data->setContent(response.wireEncode());
+      keyChain.sign(*data, ndn::security::signingWithSha256());
+      return data->wireEncode();
+    };
+
+    using LocalBlockResponder =
+      std::function<std::optional<ndn::Block>(const ndn::Block&)>;
+    std::shared_ptr<ndn::Transport> mainTransport;
+    std::shared_ptr<ndn::Transport> remoteTransport;
+    std::function<void(LocalBlockResponder)> setMainResponder;
+    std::function<void(LocalBlockResponder)> setRemoteResponder;
+    if (directUnixConfigured) {
+      int roleSockets[2] = {-1, -1};
+      BOOST_REQUIRE_EQUAL(::socketpair(AF_UNIX, SOCK_STREAM, 0, roleSockets), 0);
+      auto mainDirect = std::make_shared<DirectUnixTransport>(
+        roleSockets[0],
+        [&](const ndn::Block& wire) { relayWireObserver.recordMainSend(wire); },
+        [&](const ndn::Block& wire) { relayWireObserver.recordMainReceive(wire); });
+      auto remoteDirect = std::make_shared<DirectUnixTransport>(
+        roleSockets[1],
+        [&](const ndn::Block& wire) { relayWireObserver.recordRemoteSend(wire); },
+        [&](const ndn::Block& wire) { relayWireObserver.recordRemoteReceive(wire); });
+      setMainResponder = [mainDirect](LocalBlockResponder responder) {
+        mainDirect->setLocalResponder(std::move(responder));
+      };
+      setRemoteResponder = [remoteDirect](LocalBlockResponder responder) {
+        remoteDirect->setLocalResponder(std::move(responder));
+      };
+      mainTransport = mainDirect;
+      remoteTransport = remoteDirect;
+    }
+    else {
+      auto mainUnix = std::make_shared<ObservingUnixTransport>(
+        socketPath(mainSocketValue),
+        [&](const ndn::Block& wire) { relayWireObserver.recordMainSend(wire); },
+        [&](const ndn::Block& wire) { relayWireObserver.recordMainReceive(wire); });
+      auto remoteUnix = std::make_shared<ObservingUnixTransport>(
+        socketPath(remoteSocketValue),
+        [&](const ndn::Block& wire) { relayWireObserver.recordRemoteSend(wire); },
+        [&](const ndn::Block& wire) { relayWireObserver.recordRemoteReceive(wire); });
+      setMainResponder = [mainUnix](LocalBlockResponder responder) {
+        mainUnix->setLocalResponder(std::move(responder));
+      };
+      setRemoteResponder = [remoteUnix](LocalBlockResponder responder) {
+        remoteUnix->setLocalResponder(std::move(responder));
+      };
+      mainTransport = mainUnix;
+      remoteTransport = remoteUnix;
+    }
+    const LocalBlockResponder baseResponder =
+      directUnixConfigured ? LocalBlockResponder(managementResponder)
+                           : LocalBlockResponder(aaResponder);
+    setMainResponder(baseResponder);
+    setRemoteResponder(baseResponder);
 
     mainRealFace = std::make_unique<ndn::Face>(mainTransport, *probeIo, keyChain);
     remoteRealFace = std::make_unique<ndn::Face>(remoteTransport, *probeIo, keyChain);
@@ -4713,8 +4998,8 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
            std::chrono::steady_clock::now() < registrationDeadline) {
       pumpProbeOnce();
     }
-    mainTransport->setLocalResponder({});
-    remoteTransport->setLocalResponder({});
+    setMainResponder({});
+    setRemoteResponder({});
     BOOST_REQUIRE_MESSAGE(
       mainRegistered,
       "main NFD endpoint registration did not succeed within 10s: "
