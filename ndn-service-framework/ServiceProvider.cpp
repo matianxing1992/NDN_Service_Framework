@@ -15338,6 +15338,14 @@ namespace ndn_service_framework
             // (Spec 285 exception); the root and every default read keep the
             // Producer-signature validator path.
             std::shared_ptr<const std::vector<std::uint8_t>> memberMacKey;
+            /** Re-invocable arrival handler for this slot. Members that arrive
+             *  before the manifest root is verified are parked and replayed
+             *  through it (Spec 285 E1). */
+            std::shared_ptr<std::function<void(const ndn::Interest&, const ndn::Data&)>>
+                dataHandler;
+            bool parked = false;
+            std::optional<ndn::Interest> parkedInterest;
+            std::optional<ndn::Data> parkedData;
             std::atomic<bool> completed{false};
             std::atomic<std::size_t> attempts{0};
             std::atomic<bool> networkCompleted{false};
@@ -15502,6 +15510,14 @@ namespace ndn_service_framework
                 return state->error.empty() && state->manifest->verifier &&
                        state->manifest->verifier->isCurrent();
             };
+        }
+        if (state->manifest && state->manifest->read.parallelMembers &&
+            state->manifest->read.limits.expectedSourceSegments) {
+            // Fixed geometry: every member may be issued with the root.
+            const auto members = state->manifest->reservedSources();
+            for (std::size_t i = 0; i < members; ++i) {
+                state->manifest->ready.push_back(state->manifest->firstSource() + i);
+            }
         }
         state->initialWindowSize = state->manifest ? 1 : state->congestion.size();
         state->activeSlots = state->initialWindowSize;
@@ -16688,9 +16704,9 @@ namespace ndn_service_framework
                     state->congestion.noteSent(index);
                 }
                 ndn::ScopedPendingInterestHandle pending;
-                try {
-                    pending = m_face.expressInterest(
-                    interest,
+                auto dataHandler = std::make_shared<
+                    std::function<void(const ndn::Interest&, const ndn::Data&)>>();
+                *dataHandler =
                     [this, state, slot, finish, ownedRequest, index,
                      onValidatedData, localWorkObserver, retainOriginalWire, signatureRejected,
                      hybridKeyBootstrap, inBandRecovery, shouldCancel]
@@ -17148,6 +17164,17 @@ namespace ndn_service_framework
                                     std::move(onRejectedExactData));
                             }
                         };
+                        // Spec 285 E1: a member that arrives before the verified
+                        // root is parked; the completion path replays it once the
+                        // root is settled. Nothing is completed or counted here.
+                        if (auto* manifest = state->manifest.get();
+                            manifest && manifest->read.parallelMembers &&
+                            index >= manifest->firstSource() && !manifest->verifier) {
+                            slot->parked = true;
+                            slot->parkedInterest = interest;
+                            slot->parkedData = data;
+                            return;
+                        }
                         try {
                             runWithLocalWorkObserver(validationCallObserver,
                                 "core-exact-data-validator-call", validate);
@@ -17157,6 +17184,13 @@ namespace ndn_service_framework
                             throw;
                         }
                         completeInlineValidation();
+                    };
+                slot->dataHandler = dataHandler;
+                try {
+                    pending = m_face.expressInterest(
+                    interest,
+                    [dataHandler](const ndn::Interest& arrivedInterest, const ndn::Data& arrived) {
+                        (*dataHandler)(arrivedInterest, arrived);
                     },
                     [retry, attempt](const ndn::Interest&, const ndn::lp::Nack& nack) {
                         (*retry)(nack.getReason() == ndn::lp::NackReason::CONGESTION

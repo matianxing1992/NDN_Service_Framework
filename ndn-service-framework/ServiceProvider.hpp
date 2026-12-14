@@ -260,6 +260,10 @@ namespace ndn_service_framework{
                 std::chrono::steady_clock::time_point deadline;
                 std::size_t pageCount;
                 bool deferSourceAdmission = true;
+                /** Issue the members together with the root (fixed geometry
+                 *  only). Members that arrive before the verified root are
+                 *  parked and replayed once it is. Spec 285 E1. */
+                bool parallelMembers = false;
             };
         public:
             enum class ExactDataFetchPhase { Published, AwaitPublication };
