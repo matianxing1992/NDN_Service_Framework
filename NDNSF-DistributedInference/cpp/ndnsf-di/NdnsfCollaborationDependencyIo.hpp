@@ -73,6 +73,23 @@ public:
     m_sessionMacKey = std::move(key);
   }
 
+  /** Authenticate the manifest root with the edge MAC as well (the approved
+   *  Spec 285 edge-salt exception). Off keeps the root's Producer signature. */
+  void
+  setPlanAuthenticatedDataPlane(bool enabled)
+  {
+    m_planAuthenticated = enabled;
+  }
+
+  /** Phase 2 of the edge-salt exception: publish only the member objects and
+   *  leave the geometry to the plan. Requires the fetch side to read members
+   *  without a root; both sides must be switched together. */
+  void
+  setMemberOnlyDataPlane(bool enabled)
+  {
+    m_memberOnly = enabled;
+  }
+
   ~NdnsfCollaborationDependencyIo() override;
 
   std::future<TensorBundle>
@@ -125,6 +142,8 @@ private:
   // Opted-in member authentication for the model data plane (Spec 285
   // exception). Empty keeps the Producer-signature path for every object.
   std::shared_ptr<const std::vector<std::uint8_t>> m_sessionMacKey;
+  bool m_planAuthenticated = false;
+  bool m_memberOnly = false;
   const bool m_collectTransferObservations;
   // Narrow construction mode for compiled interval TENSOR_PARTIAL reads. The
   // inline signed root may be armed on the independent ready executor instead

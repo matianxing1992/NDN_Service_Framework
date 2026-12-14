@@ -313,8 +313,18 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
                              const SegmentManifestScope& scope, const SegmentManifestLimits& limits,
                              ndn::span<const ndn::ConstBufferPtr> sources,
                              ndn::span<const uint8_t> applicationManifest,
-                             ndn::time::milliseconds freshness)
+                             ndn::time::milliseconds freshness,
+                             const std::function<void(ndn::Data&)>& packetAuthenticator)
 {
+  // When a packet authenticator is supplied every packet -- root, pages and
+  // sources -- is authenticated by it instead of the Producer key chain.
+  const auto authenticate = [&] (ndn::Data& data, bool isRoot) {
+    if (packetAuthenticator) {
+      packetAuthenticator(data);
+      return;
+    }
+    keyChain.sign(data, isRoot ? signer : ndn::security::signingWithSha256());
+  };
   checkScope(scope);
   checkCount(sources.size(), limits);
   require(applicationManifest.size() <= ndn::MAX_NDN_PACKET_SIZE, "segment-manifest-app-size");
@@ -350,7 +360,7 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
     auto& data = result.m_packets.emplace_back(scope.sourceName(i));
     data.setFinalBlock(ndn::name::Component::fromSegment(count - 1));
     data.setFreshnessPeriod(freshness).setContent(payload);
-    keyChain.sign(data, ndn::security::signingWithSha256());
+    authenticate(data, false);
     addBytes(sourceWireBytes, compactSignedWire(data), limits.maxWireBytes);
   }
 
@@ -369,7 +379,7 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
     }
     auto& data = result.m_packets[1 + page];
     data.setFreshnessPeriod(freshness).setContent(content);
-    keyChain.sign(data, ndn::security::signingWithSha256());
+    authenticate(data, false);
     addBytes(totalWireBytes, compactSignedWire(data), limits.maxWireBytes);
   }
 
@@ -392,7 +402,7 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
   const auto rootStarted = std::chrono::steady_clock::now();
   auto& root = result.m_packets.front();
   root.setFreshnessPeriod(freshness).setContent(content);
-  keyChain.sign(root, signer);
+  authenticate(root, true);
   rootTime = std::chrono::steady_clock::now() - rootStarted;
   if (timePrepare) {
     const auto ms = [] (auto d) {
@@ -404,7 +414,8 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
               << " sources_count=" << count << " pages_count=" << pageCount
               << std::endl;
   }
-  require(hasCertificateSignature(root), "segment-manifest-root-signature");
+  require(packetAuthenticator || hasCertificateSignature(root),
+          "segment-manifest-root-signature");
   addBytes(totalWireBytes, compactSignedWire(root), limits.maxWireBytes);
   return result;
 }
@@ -428,7 +439,9 @@ SegmentManifestVerifier::SegmentManifestVerifier(ValidatedManifestRoot root,
   requireCurrent();
   const auto& data = m_root.data();
   require(m_root.producer() == scope.producer && data.getName() == scope.rootName() &&
-          !data.getFinalBlock() && hasCertificateSignature(data), "segment-manifest-root");
+          !data.getFinalBlock() &&
+          (m_root.isMacAuthenticated() || hasCertificateSignature(data)),
+          "segment-manifest-root");
   const auto rootSize = data.wireEncode().size();
   checkWireSize(static_cast<uint32_t>(rootSize));
   Reader reader(data.getContent());
@@ -610,13 +623,18 @@ SegmentManifestVerifier::matchesSource(uint32_t segment, const ndn::Data& data) 
   }
   static const ndn::name::Component sourceComponent("DATA");
   const auto& name = data.getName();
+  // A MAC-authenticated root (approved Spec 285 edge-salt exception) carries
+  // members authenticated by their per-object MAC instead of a digest
+  // signature; the member MAC is verified before this geometry/digest check.
+  const auto expectedType = m_root.isMacAuthenticated()
+    ? ndn::tlv::SignatureHmacWithSha256 : ndn::tlv::DigestSha256;
   // Match the exact typed name and then compare the same full-wire digest.
   // The already-encoded Data caches its implicit digest after Interest matching.
   if (name.size() != m_scope.objectPrefix.size() + 2 ||
       !m_scope.objectPrefix.isPrefixOf(name) || name[-2] != sourceComponent ||
       name[-1] != ndn::name::Component::fromSegment(segment) ||
       data.getFinalBlock() != ndn::name::Component::fromSegment(sourceCount() - 1) ||
-      data.getSignatureType() != ndn::tlv::DigestSha256 ||
+      data.getSignatureType() != expectedType ||
       data.wireEncode().size() != entry.wireSize) {
     return false;
   }

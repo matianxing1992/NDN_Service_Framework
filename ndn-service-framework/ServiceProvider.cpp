@@ -7734,11 +7734,22 @@ namespace ndn_service_framework
         }
         auto& keyChain = m_provider.m_testSigningKeyChain
             ? *m_provider.m_testSigningKeyChain : m_provider.m_keyChain;
+        std::function<void(ndn::Data&)> packetAuthenticator;
+        if (metrics != nullptr && metrics->rootUsesMemberMac &&
+            metrics->memberAuthMode ==
+                CollaborationTransferMetrics::MemberAuthMode::SessionMac &&
+            metrics->sessionMacKey != nullptr) {
+            const auto key = metrics->sessionMacKey;
+            packetAuthenticator = [key] (ndn::Data& data) {
+                signCollaborationDataWithSessionMac(data, *key);
+            };
+        }
         auto original = [&] {
             std::lock_guard<std::mutex> lock(m_provider._cache_mutex);
             return ManifestPublication::prepare(keyChain, m_provider.m_signingInfo, scope,
                 limits, contents, applicationManifest,
-                ndn::time::milliseconds(freshnessMs <= 0 ? 60000 : freshnessMs));
+                ndn::time::milliseconds(freshnessMs <= 0 ? 60000 : freshnessMs),
+                packetAuthenticator);
         }();
         std::vector<std::shared_ptr<const ndn::Data>> packets;
         packets.reserve(original.packets().size());
@@ -7808,6 +7819,34 @@ namespace ndn_service_framework
             ExactManifestRead{scope, limits, deadline, pages}, memberAuth);
     }
 
+    ServiceProvider::ExactDataFetchOperation
+    ServiceProvider::CollaborationContext::startMemberAuthenticatedExactData(
+        const KeyScope& keyScope, const std::vector<ndn::Name>& memberNames,
+        const ndn::Name& expectedProducer, std::chrono::steady_clock::time_point deadline,
+        std::function<bool()> shouldCancel,
+        std::function<void(std::exception_ptr)> onFirstReadStarted,
+        std::function<bool()> onValidatedData, std::size_t maxOutstanding,
+        CollaborationLocalWorkObserver observer, std::function<void()> onComplete,
+        const CollaborationTransferMetrics* memberAuth,
+        bool retainOriginalWire, std::size_t maxRetainedWireBytes)
+    {
+        if (memberNames.empty() || expectedProducer.empty()) {
+            throw std::invalid_argument("invalid member-only exact read scope");
+        }
+        deadline = std::min(deadline, m_assignment.workDeadline);
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        const auto timeout = static_cast<int>(std::clamp<int64_t>(
+            remaining, 0, std::numeric_limits<int>::max()));
+        return m_provider.startCollaborationSignedExactDataBatch(m_requestId, keyScope, memberNames,
+            expectedProducer, timeout, cancelWhenWorkNotCurrent(std::move(shouldCancel)),
+            std::move(onFirstReadStarted), ExactDataFetchPhase::AwaitPublication,
+            std::move(onValidatedData), std::move(observer), maxOutstanding,
+            retainOriginalWire, maxRetainedWireBytes,
+            std::move(onComplete), {}, {}, {}, false, {}, {},
+            std::nullopt, memberAuth);
+    }
+
     bool
     ServiceProvider::CollaborationContext::replayManifestAuthenticatedExactData(
         const KeyScope& keyScope, const ExactManifestPublication& publication,
@@ -7837,8 +7876,14 @@ namespace ndn_service_framework
                    hasRetainedExactData(publication.m_retainedRoot);
         }
         const auto& root = *publication.m_packets.front();
-        if (!m_provider.validator ||
-            !m_provider.validator->isProducerSignerAuthorized(root, m_provider.identity)) {
+        // A MAC-authenticated root carries its authority in the plan-issued
+        // edge salt (approved Spec 285 exception); only a Producer-signed root
+        // goes through the signer authorization check.
+        const bool macRoot = metrics != nullptr && metrics->rootUsesMemberMac &&
+            metrics->memberAuthMode ==
+                CollaborationTransferMetrics::MemberAuthMode::SessionMac;
+        if (!macRoot && (!m_provider.validator ||
+            !m_provider.validator->isProducerSignerAuthorized(root, m_provider.identity))) {
             return false;
         }
 
@@ -15428,12 +15473,17 @@ namespace ndn_service_framework
         auto state = std::make_shared<ExactFetchState>(dataNames.size(), capacity,
             ndn::time::milliseconds(initialRtoMs), ndn::time::milliseconds(maximumRtoMs));
         for (const auto index : optionalSlots) state->slots[index].optional = true;
-        if (manifestRead && memberAuth != nullptr &&
+        if (memberAuth != nullptr &&
             memberAuth->memberAuthMode ==
                 CollaborationTransferMetrics::MemberAuthMode::SessionMac &&
             memberAuth->sessionMacKey != nullptr) {
-            // Slot 0 is the manifest root; pages and sources are its members.
-            for (std::size_t member = 1; member < state->slots.size(); ++member) {
+            // A manifest read keeps its root on the Producer signature path:
+            // slot 0 is the root, pages and sources are its members. A batch
+            // without a root (the plan-geometry path) authenticates every slot
+            // with its own per-object MAC.
+            const bool rootOnMac = memberAuth->rootUsesMemberMac;
+            const std::size_t firstMember = (manifestRead && !rootOnMac) ? 1 : 0;
+            for (std::size_t member = firstMember; member < state->slots.size(); ++member) {
                 state->slots[member].memberMacKey = memberAuth->sessionMacKey;
             }
         }
@@ -15980,6 +16030,12 @@ namespace ndn_service_framework
                 }
             }
             if (completed) {
+                if (std::getenv("NDNSF_MANIFEST_ROOT_MAC_DIAG") != nullptr) {
+                    std::cout << "NDNSF_BATCH_COMPLETE has_result=" << (result ? 1 : 0)
+                              << " remaining=" << state->remaining
+                              << " error_len=" << state->error.size()
+                              << " error_text=[" << state->error << "]" << std::endl;
+                }
                 state->result.set_value(std::move(result));
                 if (onReady) {
                     try { onReady(); }
@@ -16247,7 +16303,8 @@ namespace ndn_service_framework
                         auto admit = [&] {
                             if (state->completed.load() || slot->completed.load()) return;
                             if (validated.getName() != dataName ||
-                                !isSignedByIdentity(validated, expectedProducer)) {
+                                (slot->memberMacKey == nullptr &&
+                                 !isSignedByIdentity(validated, expectedProducer))) {
                                 if (signatureRejected) signatureRejected->store(true);
                                 error = "recovered exact Data signer mismatch for " +
                                     dataName.toUri();
@@ -16699,7 +16756,7 @@ namespace ndn_service_framework
                                     const bool timeRoot =
                                         std::getenv("NDNSF_EXACT_DATA_VALIDATOR_TIMING") != nullptr;
                                     const auto rootStarted = std::chrono::steady_clock::now();
-                                    validator->validateManifestRoot(data, state->manifest->read.scope,
+                                    auto completeRoot =
                                         [state, finish, wireSize, timeRoot, rootStarted]
                                         (std::optional<ValidatedManifestRoot> root) {
                                             if (timeRoot) {
@@ -16749,11 +16806,24 @@ namespace ndn_service_framework
                                                 state->metrics.validatedOriginalWireBytes += wireSize;
                                             }
                                             catch (const std::exception& error) {
+                                                if (std::getenv("NDNSF_MANIFEST_ROOT_MAC_DIAG") != nullptr) {
+                                                    std::cout << "NDNSF_MANIFEST_ROOT_MAC_DIAG verifier_error="
+                                                              << error.what() << std::endl;
+                                                }
                                                 finish({}, error.what());
                                                 return;
                                             }
                                             finish(std::move(app), {});
-                                        });
+                                        };
+                                    if (slot->memberMacKey != nullptr) {
+                                        validator->validateManifestRootWithSessionMac(
+                                            data, state->manifest->read.scope, *slot->memberMacKey,
+                                            completeRoot);
+                                    }
+                                    else {
+                                        validator->validateManifestRoot(
+                                            data, state->manifest->read.scope, completeRoot);
+                                    }
                                 }
                                 catch (const std::exception& error) {
                                     finish({}, error.what());
@@ -16949,7 +17019,12 @@ namespace ndn_service_framework
                                         error = "strict exact Data validation exceeded deadline";
                                         return;
                                     }
+                                    // A slot authenticated by its per-object MAC
+                                    // carries its authority in the plan-issued
+                                    // edge salt (approved Spec 285 exception), so
+                                    // it is not checked against the Producer key.
                                     const bool signerMatches =
+                                        slot->memberMacKey != nullptr ||
                                         isSignedByIdentity(validated, expectedProducer);
                                     if (!matchesReadName(dataName, validated, hybridKeyBootstrap) ||
                                         !signerMatches) {
@@ -17049,6 +17124,12 @@ namespace ndn_service_framework
                                     onValidatedExactData(data);
                                 }
                                 else {
+                                    if (std::getenv("NDNSF_MANIFEST_ROOT_MAC_DIAG") != nullptr) {
+                                        std::cout << "NDNSF_MEMBER_MAC_REJECT name="
+                                                  << data.getName().toUri()
+                                                  << " type=" << data.getSignatureType()
+                                                  << std::endl;
+                                    }
                                     onRejectedExactData(data, ndn::security::ValidationError(
                                         ndn::security::ValidationError::INVALID_SIGNATURE,
                                         "exact Data member MAC verification failed for " +

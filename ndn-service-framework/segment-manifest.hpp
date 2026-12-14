@@ -49,7 +49,8 @@ public:
   prepare(ndn::security::KeyChain& keyChain, const ndn::security::SigningInfo& signer,
           const SegmentManifestScope& scope, const SegmentManifestLimits& limits,
           ndn::span<const ndn::ConstBufferPtr> sources, ndn::span<const uint8_t> applicationManifest,
-          ndn::time::milliseconds freshness);
+          ndn::time::milliseconds freshness,
+          const std::function<void(ndn::Data&)>& packetAuthenticator = {});
 
   /** Prepare a manifest that keeps the Producer's own packets.
    *
@@ -84,20 +85,26 @@ public:
   const ndn::Data& data() const { return m_data; }
   const ndn::Name& producer() const { return m_producer; }
   bool isCurrent() const { return m_isCurrent(); }
+  /** True when the root was authenticated by its per-object MAC instead of a
+   *  Producer signature (approved Spec 285 edge-salt exception). */
+  bool isMacAuthenticated() const { return m_macAuthenticated; }
 
 private:
   friend class MessageValidator;
 
-  ValidatedManifestRoot(ndn::Data data, ndn::Name producer, std::function<bool()> isCurrent)
+  ValidatedManifestRoot(ndn::Data data, ndn::Name producer, std::function<bool()> isCurrent,
+                       bool macAuthenticated = false)
     : m_data(std::move(data))
     , m_producer(std::move(producer))
     , m_isCurrent(std::move(isCurrent))
+    , m_macAuthenticated(macAuthenticated)
   {
   }
 
   ndn::Data m_data;
   ndn::Name m_producer;
   std::function<bool()> m_isCurrent;
+  bool m_macAuthenticated = false;
 };
 
 /** Per-operation index. All members must be checked before the caller completes the object. */

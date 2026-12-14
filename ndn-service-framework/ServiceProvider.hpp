@@ -177,6 +177,10 @@ namespace ndn_service_framework{
         enum class MemberAuthMode { AsymmetricSignature, SessionMac };
         MemberAuthMode memberAuthMode = MemberAuthMode::AsymmetricSignature;
         std::shared_ptr<const std::vector<std::uint8_t>> sessionMacKey;
+        /** Authenticate the manifest root with the per-object MAC too. The
+         *  approved Spec 285 edge-salt exception uses this; the default keeps
+         *  the root on its Producer signature. */
+        bool rootUsesMemberMac = false;
 
         std::string actualDataName;
         std::optional<std::size_t> transportPayloadBytes;
@@ -1326,6 +1330,24 @@ namespace ndn_service_framework{
                     ndn::span<const ndn::ConstBufferPtr> contents,
                     ndn::span<const uint8_t> applicationManifest, int freshnessMs,
                     CollaborationTransferMetrics* metrics, std::uint64_t maxRetainedDiskBytes = 0);
+
+                /** Read a planned member set without a manifest root.
+                 *
+                 *  The approved Spec 285 edge-salt exception lets the plan carry
+                 *  the geometry, so the object is fetched as its members only.
+                 *  Every slot is authenticated by its per-object MAC when
+                 *  @p memberAuth selects SessionMac. */
+                ExactDataFetchOperation
+                startMemberAuthenticatedExactData(
+                    const KeyScope& keyScope, const std::vector<ndn::Name>& memberNames,
+                    const ndn::Name& expectedProducer,
+                    std::chrono::steady_clock::time_point deadline,
+                    std::function<bool()> shouldCancel,
+                    std::function<void(std::exception_ptr)> onFirstReadStarted,
+                    std::function<bool()> onValidatedData, std::size_t maxOutstanding,
+                    CollaborationLocalWorkObserver observer, std::function<void()> onComplete,
+                    const CollaborationTransferMetrics* memberAuth = nullptr,
+                    bool retainOriginalWire = false, std::size_t maxRetainedWireBytes = 0);
 
                 ExactDataFetchOperation
                 startVerifiedManifestAuthenticatedExactData(

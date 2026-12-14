@@ -4945,8 +4945,20 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     const auto key = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5A);
     const auto other = std::make_shared<const std::vector<std::uint8_t>>(32, 0x3C);
     const bool mismatch = std::string(macMode) == "mismatch";
+    const bool edgeSalt = std::string(macMode) == "edge";
     mainIo.setMemberSessionMacKey(key);
     remoteIo.setMemberSessionMacKey(mismatch ? other : key);
+    const bool memberOnly = std::string(macMode) == "memberonly";
+    if (edgeSalt || memberOnly) {
+      // Approved Spec 285 edge-salt exception: the manifest root is
+      // authenticated with the per-object MAC too.
+      mainIo.setPlanAuthenticatedDataPlane(true);
+      remoteIo.setPlanAuthenticatedDataPlane(true);
+      if (memberOnly) {
+        mainIo.setMemberOnlyDataPlane(true);
+        remoteIo.setMemberOnlyDataPlane(true);
+      }
+    }
   }
 
   const auto awaitFetch = [&](std::future<TensorBundle>& fetch,

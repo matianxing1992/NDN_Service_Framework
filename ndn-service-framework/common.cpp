@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "ServiceProvider.hpp"
 
 #include <mutex>
 #include <ndn-cxx/util/logger.hpp>
@@ -149,6 +150,31 @@ MessageValidator::validateProducerPacketWireUntil(
           complete(false);
         });
     });
+}
+
+void
+MessageValidator::validateManifestRootWithSessionMac(
+  const ndn::Data& data, const SegmentManifestScope& scope,
+  const std::vector<std::uint8_t>& sessionKey,
+  std::function<void(std::optional<ValidatedManifestRoot>)> completed)
+{
+  const auto owner = weak_from_this().lock();
+  const bool scopeOk = owner && !scope.producer.empty() &&
+    scope.producer.isPrefixOf(scope.objectPrefix) && scope.producer != scope.objectPrefix &&
+    data.getName() == scope.rootName() && !data.getFinalBlock() &&
+    data.wireEncode().size() <= ndn::MAX_NDN_PACKET_SIZE;
+  const bool macOk =
+    ndn_service_framework::ServiceProvider::verifyCollaborationDataSessionMac(data, sessionKey);
+  if (std::getenv("NDNSF_MANIFEST_ROOT_MAC_DIAG") != nullptr) {
+    std::cout << "NDNSF_MANIFEST_ROOT_MAC_DIAG scope_ok=" << scopeOk
+              << " mac_ok=" << macOk << " type=" << data.getSignatureType()
+              << " name=" << data.getName().toUri() << std::endl;
+  }
+  if (!scopeOk || !macOk) {
+    dispatchValidationCallback("invalid manifest root", completed, std::nullopt);
+    return;
+  }
+  completed(ValidatedManifestRoot(data, scope.producer, [] { return true; }, true));
 }
 
 std::optional<ValidatedManifestRoot>
