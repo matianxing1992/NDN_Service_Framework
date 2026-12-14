@@ -1430,7 +1430,8 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
     {"capacity", haveCapacity ? capacityValue(telemetry.capacity) : NativeJson(nullptr)},
     {"queue_depth", haveCapacity ? NativeJson(queueDepth) : NativeJson(nullptr)},
     {"estimated_wait_ms", nullptr},
-    {"estimated_wait_bound_ms", config.queueWaitBoundMsPerItem > 0.0 && haveCapacity ?
+    {"estimated_wait_bound_ms", config.queueWaitBoundMsPerItem > 0.0 && haveCapacity &&
+      queueDepth > 0 ?
       NativeJson(static_cast<double>(queueDepth) * config.queueWaitBoundMsPerItem) :
       NativeJson(nullptr)},
     {"residency_state", residencyState},
