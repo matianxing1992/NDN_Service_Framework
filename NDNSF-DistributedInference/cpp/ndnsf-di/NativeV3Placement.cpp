@@ -2407,8 +2407,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
               transferMs = std::max(transferMs, measuredRtt->milliseconds);
             edgeCost["rate_method"] = measuredRate->method;
             edgeCost["goodput_mbps"] = measuredRate->mbps;
-            if (rateMbps < measuredRate->mbps)
-              edgeCost["estimated_transfer_rate_mbps"] = rateMbps;
+            edgeCost["estimated_transfer_rate_mbps"] = rateMbps;
             edgeCost["sample_digest"] = measuredRate->sampleDigest;
             edgeCost["round_trip_ms"] = measuredRtt
               ? NativeJson(measuredRtt->milliseconds) : NativeJson(nullptr);
