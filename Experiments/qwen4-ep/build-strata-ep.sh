@@ -13,16 +13,19 @@
 # ---------------------------------------------------------------------------
 # Build the isolated Strata expert-parallel candidate from a pinned checkout.
 #
-# The source tree must be Strata at 3f72fa282604d2405e00a73c928c5076bc0c0df0 with
-# Experiments/qwen4-ep/strata-ep-fast-overlap.patch applied and
-# Experiments/qwen4-ep/ndnsf-ep-relay.hpp copied to
-# engine/include/strata/core/ndnsf-ep-relay.hpp.  The CUDA prefix must provide
-# nvcc 12.8 with a `lib64` entry, and CMake must be 3.24 or newer.
+# The source tree must be the fork's main commit that already carries the relay
+# work (engine/include/strata/core/ndnsf-ep-relay.hpp, the block framing and the
+# block job); Experiments/qwen4-ep/strata-ep-fast-overlap.patch is the historical
+# patch for that work and must NOT be applied again on top of main.  The CUDA
+# prefix must provide nvcc 12.8 with a `lib64` entry, and CMake must be 3.24 or
+# newer.  --arch selects the CUDA architecture (default 75-real; an RTX 3060 host
+# needs 86-real).
 set -euo pipefail
 
 source_dir=""
 build_dir=""
 cuda_prefix=""
+cuda_arch="75-real"
 cmake_bin="${CMAKE:-cmake}"
 cxx_compiler="${CXX_COMPILER:-/usr/bin/g++-12}"
 c_compiler="${C_COMPILER:-/usr/bin/gcc-12}"
@@ -35,12 +38,13 @@ while [[ $# -gt 0 ]]; do
     --cmake) cmake_bin="$2"; shift 2 ;;
     --cxx) cxx_compiler="$2"; shift 2 ;;
     --cc) c_compiler="$2"; shift 2 ;;
+    --arch) cuda_arch="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 if [[ -z "$source_dir" || -z "$build_dir" || -z "$cuda_prefix" ]]; then
-  echo "usage: build-strata-ep.sh --source DIR --build DIR --cuda PREFIX [--cmake BIN] [--cxx BIN] [--cc BIN]" >&2
+  echo "usage: build-strata-ep.sh --source DIR --build DIR --cuda PREFIX [--cmake BIN] [--cxx BIN] [--cc BIN] [--arch ARCH]" >&2
   exit 2
 fi
 
@@ -75,7 +79,7 @@ fi
   -DCMAKE_CXX_COMPILER="$cxx_compiler" \
   -DCMAKE_CUDA_COMPILER="$cuda_prefix/bin/nvcc" \
   -DCMAKE_CUDA_HOST_COMPILER="$cxx_compiler" \
-  -DCMAKE_CUDA_ARCHITECTURES=75-real \
+  -DCMAKE_CUDA_ARCHITECTURES="$cuda_arch" \
   -DSTRATA_ENABLE_CUDA=ON \
   -DSTRATA_BUILD_TESTS=OFF \
   -DSTRATA_NATIVE_EXPERTS=ON \

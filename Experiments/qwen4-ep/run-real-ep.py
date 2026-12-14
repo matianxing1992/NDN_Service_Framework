@@ -22,6 +22,9 @@ import tempfile
 import time
 import uuid
 
+import shutil
+TCPDUMP = shutil.which('tcpdump') or '/usr/sbin/tcpdump'
+
 parser = argparse.ArgumentParser()
 parser.add_argument('output', type=Path)
 parser.add_argument('--probe', type=Path)
@@ -172,7 +175,7 @@ with tempfile.TemporaryDirectory(dir='/tmp', prefix='ep-nfd-') as scratch:
             capture = output/'peer-udp.pcap'
             with (output/'tcpdump.log').open('w') as log:
                 observer = subprocess.Popen(
-                    ['ip', 'netns', 'exec', names[0], '/usr/sbin/tcpdump', '-i', interfaces[0],
+                    ['ip', 'netns', 'exec', names[0], TCPDUMP, '-i', interfaces[0],
                      '-n', '-s', '0', '--immediate-mode', '-U', '-w', str(capture), 'udp port 6363'],
                     stdout=log, stderr=log)
             processes.append(observer)
@@ -248,7 +251,7 @@ with tempfile.TemporaryDirectory(dir='/tmp', prefix='ep-nfd-') as scratch:
             observer.terminate()
             if observer.wait(timeout=5):
                 raise RuntimeError('private UDP observer did not exit normally')
-            packets = run(['/usr/sbin/tcpdump', '-nn', '-r', str(capture)],
+            packets = run([TCPDUMP, '-nn', '-r', str(capture)],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
             (output/'peer-udp.txt').write_text(packets)
             receipt['capturedUdpPacketsByDirection'] = [

@@ -65,6 +65,21 @@
   block unrelated work; report missing inputs needed for the actual task.
   Never invent requirements, private baselines, experiment evidence or completion.
 
+## External Strata backend (matianxing1992/Strata)
+
+- The Strata backend this project depends on is the fork
+  `matianxing1992/Strata`, and that fork maintains **`main` only**. Every change
+  lands on `main`; there is no second long-lived branch.
+- A working branch in that fork is temporary: merge it into `main` once its
+  change is verified, then delete it. The Spec 285 relay branch `spec285-ep` was
+  merged into `main` for this reason.
+- Recipes, scripts and Specs pin a **`main` commit**, never a branch name. A
+  branch name in `Experiments/qwen4-ep/prepare-strata-source.sh`, a recipe or a
+  Spec is a defect to fix, not a pin to keep.
+- Do not merge into that fork's `main` without a build on the backend the change
+  touches and the fork's own check (`python tools/check`); a merge that cannot be
+  built is not merged, and a push to that `main` needs an explicit instruction.
+
 ## Project architecture and code entry points
 
 NDNSF is a C++ service framework over Named Data Networking (NDN). A `ServiceUser`

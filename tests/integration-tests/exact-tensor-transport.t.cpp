@@ -4086,7 +4086,17 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   if (batchRows)
     BOOST_TEST_MESSAGE("T012 sparse-expert batch rows=" << rowCount);
 
-  constexpr std::size_t MOE_SEGMENT_BYTES = 7000;
+  // Diagnostic knob: NDNSF_MOE_PROBE_SEGMENT_BYTES overrides the 7000-byte
+  // segment geometry so one run can measure how the object count per exchange
+  // (signatures plus validations) moves the cost. Unset keeps 7000.
+  std::size_t MOE_SEGMENT_BYTES = 7000;
+  const bool segmentOverride = std::getenv("NDNSF_MOE_PROBE_SEGMENT_BYTES") != nullptr;
+  if (const char* const segmentValue = std::getenv("NDNSF_MOE_PROBE_SEGMENT_BYTES")) {
+    const unsigned long parsed = std::strtoul(segmentValue, nullptr, 10);
+    if (parsed >= 1000 && parsed <= 65536) {
+      MOE_SEGMENT_BYTES = static_cast<std::size_t>(parsed);
+    }
+  }
   constexpr std::uint64_t MOE_GROUP_BYTES = 1U << 20;
   const std::int64_t width = realTransport ? 2048 : 4;
   BOOST_REQUIRE_MESSAGE(
@@ -4095,9 +4105,13 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   BOOST_REQUIRE_MESSAGE(
     !relayMode || realTransport,
     "NDNSF_MOE_PROBE_EP_MAIN_FD/REMOTE_FD require the real-NFD Unix Face mode");
+  // The relay's decode geometry is fixed (one row, two experts), so the
+  // authenticated fixed-count manifest is also admissible. Spec 285 measures
+  // both geometries; the bounded discovery round trip is not required by the
+  // transport itself.
   BOOST_REQUIRE_MESSAGE(
-    !relayMode || boundedManifest,
-    "backend relay requires NDNSF_MOE_PROBE_MANIFEST=bounded");
+    !relayMode || boundedManifest || probeManifest,
+    "backend relay requires NDNSF_MOE_PROBE_MANIFEST=1 or bounded");
   BOOST_REQUIRE_MESSAGE(
     !relayMode || !kernelRequested,
     "backend relay is exclusive with NDNSF_MOE_PROBE_KERNEL");
@@ -4217,8 +4231,14 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   std::optional<TensorSegmentManifestGeometry> dispatchManifestGeometry;
   std::optional<TensorSegmentManifestGeometry> returnManifestGeometry;
   if (probeManifest) {
-    BOOST_REQUIRE_GE(dispatchSourceCount, 2U);
-    BOOST_REQUIRE_GE(returnSourceCount, 2U);
+    // The default 7000-byte geometry keeps two or more sources per direction.
+    // An explicit segment override may legitimately produce one source.
+    if (!segmentOverride) {
+      BOOST_REQUIRE_GE(dispatchSourceCount, 2U);
+      BOOST_REQUIRE_GE(returnSourceCount, 2U);
+    }
+    BOOST_REQUIRE_GE(dispatchSourceCount, 1U);
+    BOOST_REQUIRE_GE(returnSourceCount, 1U);
     BOOST_REQUIRE_LE(dispatchSourceCount, dispatchMaxSegments);
     BOOST_REQUIRE_LE(returnSourceCount, returnMaxSegments);
     BOOST_REQUIRE_LE(dispatchSourceCount,
@@ -4835,12 +4855,99 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
       return true;
     };
   }
+  // Diagnostic only: NDNSF_MOE_PROBE_STATISTICS_DUMP attaches request-work
+  // statistics (and transfer observations) to both roles so one run can
+  // decompose an exchange into framework phases. Unset keeps the probe's
+  // default behaviour byte for byte.
+  const bool dumpWork = std::getenv("NDNSF_MOE_PROBE_STATISTICS_DUMP") != nullptr;
+  std::shared_ptr<NativeWorkStatistics> mainWork;
+  std::shared_ptr<NativeWorkStatistics> remoteWork;
+  if (dumpWork) {
+    mainWork = std::make_shared<NativeWorkStatistics>();
+    remoteWork = std::make_shared<NativeWorkStatistics>();
+  }
   NdnsfCollaborationDependencyIo mainIo(
     mainContext, 5000, MOE_SEGMENT_BYTES, 60000, mainCoordinator, nullptr,
-    1, {}, 0, nullptr, relayReadySubmitter, !(realTransport && relayMode));
+    1, mainWork, 0, nullptr, relayReadySubmitter,
+    dumpWork || !(realTransport && relayMode));
   NdnsfCollaborationDependencyIo remoteIo(
     remoteContext, 5000, MOE_SEGMENT_BYTES, 60000, remoteCoordinator, nullptr,
-    1, {}, 0, nullptr, relayReadySubmitter, !(realTransport && relayMode));
+    1, remoteWork, 0, nullptr, relayReadySubmitter,
+    dumpWork || !(realTransport && relayMode));
+
+  const auto dumpWorkStatistics = [&] {
+    if (!dumpWork) {
+      return;
+    }
+    for (const auto& entry : {std::pair<const char*,
+                                        std::shared_ptr<NativeWorkStatistics>>{
+                                "main", mainWork},
+                              std::pair<const char*,
+                                        std::shared_ptr<NativeWorkStatistics>>{
+                                "remote", remoteWork}}) {
+      if (!entry.second) {
+        continue;
+      }
+      const auto snapshot = entry.second->snapshot();
+      for (const auto& [name, phase] : snapshot.phases) {
+        std::cout << "NDNSF_MOE_PROBE_WORK_PHASE role=" << entry.first
+                  << " name=" << name
+                  << " kind=" << static_cast<int>(phase.kind)
+                  << " calls=" << phase.calls
+                  << " exclusiveWallMs=" << phase.exclusiveWallNs / 1e6
+                  << " exclusiveThreadCpuMs="
+                  << (phase.exclusiveThreadCpuNs
+                          ? static_cast<double>(*phase.exclusiveThreadCpuNs) / 1e6
+                          : -1.0)
+                  << std::endl;
+      }
+      for (const auto& [epoch, phases] : snapshot.epochPhases) {
+        for (const auto& [name, phase] : phases) {
+          std::cout << "NDNSF_MOE_PROBE_WORK_EPOCH_PHASE role=" << entry.first
+                    << " epoch=" << epoch << " name=" << name
+                    << " calls=" << phase.calls
+                    << " exclusiveWallMs=" << phase.exclusiveWallNs / 1e6
+                    << std::endl;
+        }
+      }
+      for (const auto& [name, count] : snapshot.counts) {
+        std::cout << "NDNSF_MOE_PROBE_WORK_COUNT role=" << entry.first
+                  << " name=" << name << " value=" << count << std::endl;
+      }
+      for (const auto& transfer : snapshot.transfers) {
+        std::cout << "NDNSF_MOE_PROBE_WORK_TRANSFER role=" << entry.first
+                  << " direction=" << transfer.direction
+                  << " phase=" << transfer.phase
+                  << " tensorBytes=" << transfer.tensorBytes
+                  << " encodedBytes=" << transfer.encodedPayloadBytes
+                  << " wireBytes=" << (transfer.wireBytes ? *transfer.wireBytes : 0)
+                  << " interests="
+                  << (transfer.interestCount ? *transfer.interestCount : 0)
+                  << " retries=" << (transfer.retryCount ? *transfer.retryCount : 0)
+                  << " startToAdmitMs="
+                  << (transfer.admittedSteadyNs - transfer.startedSteadyNs) / 1e6
+                  << " admitToReadyMs="
+                  << (transfer.readySteadyNs
+                          ? (*transfer.readySteadyNs - transfer.admittedSteadyNs) / 1e6
+                          : -1.0)
+                  << " startToFinishMs="
+                  << (transfer.finishedSteadyNs - transfer.startedSteadyNs) / 1e6
+                  << std::endl;
+      }
+    }
+    std::cout << std::flush;
+  };
+
+  // Spec 285 exception, end to end: NDNSF_MOE_PROBE_MEMBER_MAC=1 gives both
+  // roles the same session key (members travel with a per-object MAC);
+  // =mismatch gives the consumer a different key, which must be rejected.
+  if (const char* const macMode = std::getenv("NDNSF_MOE_PROBE_MEMBER_MAC")) {
+    const auto key = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5A);
+    const auto other = std::make_shared<const std::vector<std::uint8_t>>(32, 0x3C);
+    const bool mismatch = std::string(macMode) == "mismatch";
+    mainIo.setMemberSessionMacKey(key);
+    remoteIo.setMemberSessionMacKey(mismatch ? other : key);
+  }
 
   const auto awaitFetch = [&](std::future<TensorBundle>& fetch,
                               const std::string& phase) {
@@ -5860,6 +5967,7 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
                      << (batchRows
                            ? std::string(" rows=") + std::to_string(rowCount)
                            : std::string()));
+  dumpWorkStatistics();
 }
 
 // The selection policy receives all authenticated ACK candidates and emits
@@ -6014,6 +6122,56 @@ struct SparseExpertDispatchState
 // opaque assignment carries only that Provider's capability projection. The
 // selected handlers then publish/prefetch the toy expert dispatch/return over
 // the default DummyFaces link, and the requester receives the merged payload.
+// Spec 285 exception: the opted-in member MAC. These cases pin the primitive
+// itself (per-object key derivation, tamper, wrong key, renamed replay) so a
+// later transport change cannot silently weaken it.
+BOOST_AUTO_TEST_CASE(SessionMacMemberAuthenticationPrimitive)
+{
+  const std::vector<std::uint8_t> sessionKey(32, 0x5A);
+  const std::vector<std::uint8_t> otherKey(32, 0x3C);
+  const ndn::Name memberName("/ndnsf/spec285/member/req-1/attempt-1/round-7/segment-0");
+
+  ndn::Data data(memberName);
+  data.setContentType(ndn::tlv::ContentType_Blob);
+  data.setFreshnessPeriod(ndn::time::milliseconds(1000));
+  data.setContent(ndn::encoding::makeBinaryBlock(ndn::tlv::Content,
+      std::vector<std::uint8_t>(64, 0x11)));
+  ServiceProvider::signCollaborationDataWithSessionMac(data, sessionKey);
+  BOOST_CHECK_EQUAL(data.getSignatureType(), ndn::tlv::SignatureHmacWithSha256);
+  BOOST_CHECK(ServiceProvider::verifyCollaborationDataSessionMac(data, sessionKey));
+
+  // A different session key must not verify.
+  BOOST_CHECK(!ServiceProvider::verifyCollaborationDataSessionMac(data, otherKey));
+
+  // Tampered content must not verify.
+  {
+    ndn::Data tampered = data;
+    tampered.setContent(ndn::encoding::makeBinaryBlock(ndn::tlv::Content,
+        std::vector<std::uint8_t>(64, 0x22)));
+    BOOST_CHECK(!ServiceProvider::verifyCollaborationDataSessionMac(tampered, sessionKey));
+  }
+
+  // The key is per object: the same tag under another name must not verify.
+  {
+    ndn::Data renamed = data;
+    renamed.setName(ndn::Name("/ndnsf/spec285/member/req-1/attempt-1/round-8/segment-0"));
+    BOOST_CHECK(!ServiceProvider::verifyCollaborationDataSessionMac(renamed, sessionKey));
+  }
+
+  // A Producer-signed object must not pass the MAC check.
+  {
+    ndn::Data plain(memberName);
+    plain.setContent(ndn::encoding::makeBinaryBlock(ndn::tlv::Content,
+        std::vector<std::uint8_t>(8, 0x01)));
+    ndn::SignatureInfo plainInfo;
+    plainInfo.setSignatureType(ndn::tlv::SignatureSha256WithEcdsa);
+    plain.setSignatureInfo(plainInfo);
+    plain.setSignatureValue(ndn::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>("x"), 1));
+    BOOST_CHECK(!ServiceProvider::verifyCollaborationDataSessionMac(plain, sessionKey));
+  }
+}
+
 BOOST_AUTO_TEST_CASE(SelectedProvidersExecuteSparseExpertDispatch)
 {
   auto state = std::make_shared<SparseExpertDispatchState>();

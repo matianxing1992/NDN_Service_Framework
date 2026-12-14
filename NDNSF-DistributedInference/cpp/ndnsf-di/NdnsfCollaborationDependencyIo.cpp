@@ -1108,6 +1108,12 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         geometry.discoverSourceSegments
           ? std::optional<std::uint32_t>{}
           : std::optional<std::uint32_t>(geometry.sourceSegments);
+      CollaborationTransferMetrics memberAuthMetrics;
+      if (m_sessionMacKey) {
+        memberAuthMetrics.memberAuthMode =
+          CollaborationTransferMetrics::MemberAuthMode::SessionMac;
+        memberAuthMetrics.sessionMacKey = m_sessionMacKey;
+      }
       return m_ctx.startVerifiedManifestAuthenticatedExactData(
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
         tensorManifestScope(edge, authority.producerName, authority.plannedName),
@@ -1127,7 +1133,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           return true;
         }, static_cast<std::size_t>(window),
         detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge)),
-        std::move(onComplete));
+        std::move(onComplete), &memberAuthMetrics);
     };
   // The arm and fetch phases run after this call returns, so they share one
   // immutable request snapshot instead of borrowing the caller's lvalues or
@@ -2773,6 +2779,10 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       CollaborationTransferMetrics transportMetrics;
       transportMetrics.localWorkObserver = detail::makeCollaborationWorkObserver(
         m_workStatistics, publicationInferenceEpochForEdge(edge));
+      // Member MAC is NOT enabled here yet: this metrics object is shared by
+      // the manifest root and its members, so enabling it would also MAC the
+      // root and break "the root keeps its Producer signature". The publish
+      // side needs a root/member split before it can opt in.
       bool published = false;
       if (edge.segmentManifest) {
         const auto& geometry = *edge.segmentManifest;

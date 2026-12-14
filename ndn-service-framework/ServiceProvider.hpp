@@ -166,6 +166,18 @@ namespace ndn_service_framework{
 
     struct CollaborationTransferMetrics
     {
+        /** Member authentication for exact collaboration Data.
+         *
+         * AsymmetricSignature (the default) validates every object's Producer
+         * signature and its trust-schema admission. SessionMac authenticates
+         * member objects with an HMAC-SHA256 tag keyed by
+         * HKDF(sessionMacKey, objectName); the manifest root keeps its
+         * Producer signature and admission. SessionMac is an explicitly opted
+         * -into reduction of protection, recorded in the Spec 285 exception. */
+        enum class MemberAuthMode { AsymmetricSignature, SessionMac };
+        MemberAuthMode memberAuthMode = MemberAuthMode::AsymmetricSignature;
+        std::shared_ptr<const std::vector<std::uint8_t>> sessionMacKey;
+
         std::string actualDataName;
         std::optional<std::size_t> transportPayloadBytes;
         std::optional<std::size_t> metadataBytes;
@@ -442,6 +454,21 @@ namespace ndn_service_framework{
                 mutable std::mutex m_mutex;
                 std::map<std::string, GenericAdmissionLease> m_leases;
             };
+
+            /** Per-object MAC key: HKDF-SHA256(sessionKey, objectName). */
+            static std::vector<std::uint8_t>
+            deriveCollaborationMacKey(const std::vector<std::uint8_t>& sessionKey,
+                                      const ndn::Name& objectName);
+
+            /** Sign one exact Data with its per-object HMAC-SHA256 tag. */
+            static void
+            signCollaborationDataWithSessionMac(ndn::Data& data,
+                                                const std::vector<std::uint8_t>& sessionKey);
+
+            /** Verify one exact Data's per-object HMAC-SHA256 tag. */
+            static bool
+            verifyCollaborationDataSessionMac(const ndn::Data& data,
+                                              const std::vector<std::uint8_t>& sessionKey);
 
             static ndn::Buffer makeGenericAdmissionLeaseAckPayload(
                 const GenericAdmissionLease& lease,
@@ -1309,7 +1336,8 @@ namespace ndn_service_framework{
                     std::function<void(std::exception_ptr)> onFirstReadStarted,
                     std::function<bool()> onValidatedData, std::size_t maxOutstanding,
                     CollaborationLocalWorkObserver observer = {},
-                    std::function<void()> onComplete = {});
+                    std::function<void()> onComplete = {},
+                    const CollaborationTransferMetrics* memberAuth = nullptr);
 
                 bool
                 replayManifestAuthenticatedExactData(
@@ -3212,7 +3240,8 @@ namespace ndn_service_framework{
                 bool hybridKeyBootstrap = false,
                 std::vector<std::size_t> optionalSlots = {},
                 ExactDataRecoveryReady recoveryReady = {},
-                std::optional<ExactManifestRead> manifestRead = std::nullopt);
+                std::optional<ExactManifestRead> manifestRead = std::nullopt,
+                const CollaborationTransferMetrics* memberAuth = nullptr);
             void publishCollaborationFinalResponse(
                 const ndn::Name& requesterName,
                 const ndn::Name& serviceName,

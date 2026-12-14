@@ -13,14 +13,15 @@
 # Fetch the Strata source for the Spec 285 expert-parallel candidate.
 #
 # The candidate is an external dependency, so its exact bytes must come from a pinned
-# remote commit rather than from a developer directory. The default remote is the fork
+# remote commit rather than from a developer directory. The fork maintains main only, so
+# the pin is a main commit; never a branch name. The default remote is the fork
 # that carries the NDNSF relay hook and the prefill batching change; pass --url to use a
 # different remote (for example the upstream repository) and --commit to pin another
 # revision.
 set -euo pipefail
 
 url="https://github.com/matianxing1992/Strata.git"
-commit="spec285-ep"
+commit="e21146d3431e86411c2f1c4d2bd25eeb1c4a32d3"  # fork main: spec285-ep merged, branch deleted
 destination=""
 
 while [[ $# -gt 0 ]]; do

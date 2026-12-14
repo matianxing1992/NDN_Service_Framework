@@ -26,6 +26,9 @@ def main():
     parser.add_argument("--expert-cache", type=int, default=3200)
     parser.add_argument("--max-context", type=int, default=8192)
     parser.add_argument("--vram-reserve-mib", type=int, default=1024)
+    parser.add_argument("--cuda-lib-dir", action="append", dest="cuda_lib_dirs",
+                        help="runtime library directory for the candidate (repeatable); "
+                        "defaults to the historical host directories")
     arguments = parser.parse_args()
 
     reference = arguments.reference.resolve(strict=True)
@@ -57,7 +60,7 @@ def main():
             "STRATA_PREFILL_CPU_SHARE": "0",
             "STRATA_NO_ARENA_THP": "1",
             "STRATA_ARENA_PIN_GIB": "0",
-            "LD_LIBRARY_PATH": ":".join(CUDA_LIBRARY_DIRS),
+            "LD_LIBRARY_PATH": ":".join(arguments.cuda_lib_dirs or CUDA_LIBRARY_DIRS),
         },
         "reference": str(reference),
         "referenceSha256": hashlib.sha256(reference.read_bytes()).hexdigest(),

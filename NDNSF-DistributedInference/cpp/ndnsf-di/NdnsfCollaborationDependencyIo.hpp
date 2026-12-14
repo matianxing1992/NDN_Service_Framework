@@ -63,6 +63,16 @@ public:
     bool collectTransferObservations = true,
     bool deferInlineRootSetup = false);
 
+  /** Enable the per-object member MAC for this IO's exact Data members.
+   *
+   * An empty key restores the default Producer-signature path. The manifest
+   * root always keeps its Producer signature and trust-schema admission. */
+  void
+  setMemberSessionMacKey(std::shared_ptr<const std::vector<std::uint8_t>> key)
+  {
+    m_sessionMacKey = std::move(key);
+  }
+
   ~NdnsfCollaborationDependencyIo() override;
 
   std::future<TensorBundle>
@@ -112,6 +122,9 @@ private:
   std::shared_ptr<ProviderGroupCoordinator> m_groupCoordinator;
   std::shared_ptr<ProtectedRuntime> m_protectedRuntime;
   std::shared_ptr<NativeWorkStatistics> m_workStatistics;
+  // Opted-in member authentication for the model data plane (Spec 285
+  // exception). Empty keeps the Producer-signature path for every object.
+  std::shared_ptr<const std::vector<std::uint8_t>> m_sessionMacKey;
   const bool m_collectTransferObservations;
   // Narrow construction mode for compiled interval TENSOR_PARTIAL reads. The
   // inline signed root may be armed on the independent ready executor instead
