@@ -1146,7 +1146,7 @@ persistentResidencyIndexPath(const std::filesystem::path& indexRoot,
 bool
 validResidencyCandidate(const NativeJson& candidate)
 {
-  if (!candidate.is_object() || candidate.size() != 7)
+  if (!candidate.is_object() || (candidate.size() != 7 && candidate.size() != 8))
     return false;
   for (const auto* field : {"artifact_digest", "model_manifest_digest", "graph_digest",
                             "role", "backend", "protection_epoch"}) {
@@ -1156,6 +1156,14 @@ validResidencyCandidate(const NativeJson& candidate)
   }
   if (!candidate.contains("rank") || !candidate.at("rank").is_number_unsigned())
     return false;
+  if (candidate.size() == 8) {
+    if (!candidate.contains("verified_bytes"))
+      return false;
+    const auto& bytes = candidate.at("verified_bytes");
+    if (!(bytes.is_number_unsigned() ||
+          (bytes.is_number_integer() && bytes.get<std::int64_t>() >= 0)))
+      return false;
+  }
   return true;
 }
 
