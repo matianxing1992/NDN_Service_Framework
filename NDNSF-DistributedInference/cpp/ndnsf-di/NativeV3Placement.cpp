@@ -2230,7 +2230,10 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
           waitValue = *observedWait;
         }
         else {
-          ++result.unknownWaitCount;
+          const auto bound = values.contains("estimated_wait_bound_ms") ?
+            jsonNonnegativeNumber(values.at("estimated_wait_bound_ms")) : std::nullopt;
+          if (bound) { waitMs = *bound; waitValue = *bound; }
+          else { ++result.unknownWaitCount; }
         }
       }
       else {
