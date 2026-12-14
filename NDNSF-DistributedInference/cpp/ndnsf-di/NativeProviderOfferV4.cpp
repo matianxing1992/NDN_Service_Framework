@@ -725,8 +725,7 @@ NativeJson nativeProbeTrainRateMetadataV4(
     sample.probeSourceSendGapsMs, NETWORK_PROBE_WARMED_PAYLOAD_BYTES, trusted);
   const bool measured = estimate.status == NetworkProbeRateStatus::MeasuredGoodput;
   const bool boundable = active && trusted && !measured &&
-    (estimate.reason == "CLOCK_RESOLUTION" || estimate.reason == "ARRIVAL_GAP_DOMINATED" ||
-     estimate.reason == "ARRIVAL_DISPERSION_UNSTABLE");
+    (estimate.reason == "CLOCK_RESOLUTION" || estimate.reason == "ARRIVAL_GAP_DOMINATED");
   const auto bound = boundable ? conservativeWarmedNetworkProbeTrainRateBound(
       sample.probeDataArrivalGapsMs, sample.probeSourceSendGapsMs,
       NETWORK_PROBE_WARMED_PAYLOAD_BYTES, trusted) : 0.0;

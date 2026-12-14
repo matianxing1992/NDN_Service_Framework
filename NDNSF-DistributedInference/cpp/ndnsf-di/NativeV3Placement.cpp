@@ -1183,11 +1183,26 @@ std::optional<V4MeasuredRate> findV4MeasuredRate(
           note("probe-gap-values");
           continue;
         }
-        const auto estimate = ndn_service_framework::estimateWarmedNetworkProbeTrainRate(
-          arrivalValues, sourceValues, ndn_service_framework::NETWORK_PROBE_WARMED_PAYLOAD_BYTES, true);
-        if (estimate.status != ndn_service_framework::NetworkProbeRateStatus::MeasuredGoodput ||
-            std::abs(*rate - estimate.goodputMbps) > std::max(1e-9, estimate.goodputMbps * 1e-6))
-          continue;
+        const auto rateStatus = row.value("probe_rate_status", std::string{});
+        if (rateStatus == "CONSERVATIVE_BOUND") {
+          // A rejected train's published rate is the conservative bound derived
+          // from its span; it is never a measured goodput, and the estimator
+          // rightly reports it as unknown. Verify it equals the bound.
+          const auto bound = ndn_service_framework::conservativeWarmedNetworkProbeTrainRateBound(
+            arrivalValues, sourceValues,
+            ndn_service_framework::NETWORK_PROBE_WARMED_PAYLOAD_BYTES, true);
+          if (bound <= 0.0 ||
+              std::abs(*rate - bound) > std::max(1e-9, bound * 1e-6))
+            continue;
+        }
+        else {
+          const auto estimate = ndn_service_framework::estimateWarmedNetworkProbeTrainRate(
+            arrivalValues, sourceValues,
+            ndn_service_framework::NETWORK_PROBE_WARMED_PAYLOAD_BYTES, true);
+          if (estimate.status != ndn_service_framework::NetworkProbeRateStatus::MeasuredGoodput ||
+              std::abs(*rate - estimate.goodputMbps) > std::max(1e-9, estimate.goodputMbps * 1e-6))
+            continue;
+        }
       }
       const auto digestValue = row.value("source_digest", std::string{});
       if (!digest(digestValue))
