@@ -1417,6 +1417,22 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           CollaborationTransferMetrics segmentMetrics;
           segmentMetrics.localWorkObserver =
             detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge));
+          if (!m_signaturePathOnly) {
+            std::shared_ptr<const std::vector<std::uint8_t>> fetchKey = m_sessionMacKey;
+            if (!fetchKey) {
+              const auto salt = m_groupCoordinator->unwrapEdgeSalt(edge.collectiveOperationIndex);
+              if (salt && !salt->empty()) {
+                fetchKey = std::make_shared<const std::vector<std::uint8_t>>(salt->begin(), salt->end());
+              }
+            }
+            if (fetchKey) {
+              segmentMetrics.memberAuthMode =
+                CollaborationTransferMetrics::MemberAuthMode::SessionMac;
+              segmentMetrics.sessionMacKey = fetchKey;
+              segmentMetrics.rootUsesMemberMac = true;
+            }
+          }
+
           NativeWorkScope fetchWait(m_workStatistics,
                                     initialProducerReadiness ? "tensor-manifest-readiness-wait" :
                                       "dependency-exact-data-fetch-wait",
@@ -1524,6 +1540,22 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               const auto fetchTiming = detail::nativePhaseStarted();
               result.metrics.localWorkObserver =
                 detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge));
+              if (!m_signaturePathOnly) {
+                std::shared_ptr<const std::vector<std::uint8_t>> fetchKey = m_sessionMacKey;
+                if (!fetchKey) {
+                  const auto salt = m_groupCoordinator->unwrapEdgeSalt(edge.collectiveOperationIndex);
+                  if (salt && !salt->empty()) {
+                    fetchKey = std::make_shared<const std::vector<std::uint8_t>>(salt->begin(), salt->end());
+                  }
+                }
+                if (fetchKey) {
+                  result.metrics.memberAuthMode =
+                    CollaborationTransferMetrics::MemberAuthMode::SessionMac;
+                  result.metrics.sessionMacKey = fetchKey;
+                  result.metrics.rootUsesMemberMac = true;
+                }
+              }
+
               NativeWorkScope fetchWait(m_workStatistics,
                                         "dependency-segment-fetch-wait",
                                         NativeWorkKind::WAIT);
@@ -3037,15 +3069,21 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       CollaborationTransferMetrics transportMetrics;
       transportMetrics.localWorkObserver = detail::makeCollaborationWorkObserver(
         m_workStatistics, publicationInferenceEpochForEdge(edge));
-      if (m_sessionMacKey && !m_signaturePathOnly) {
-        // Default collaboration data transfer: with a provisioned edge salt,
-        // every packet of this object -- root included -- is authenticated by
-        // its per-object MAC. Without a key, or with the signature path
-        // selected, the Producer signature path stays in force.
-        transportMetrics.memberAuthMode =
-          CollaborationTransferMetrics::MemberAuthMode::SessionMac;
-        transportMetrics.sessionMacKey = m_sessionMacKey;
-        transportMetrics.rootUsesMemberMac = true;
+      if (!m_signaturePathOnly) {
+        std::shared_ptr<const std::vector<std::uint8_t>> publishKey = m_sessionMacKey;
+        if (!publishKey) {
+          const auto salt = m_groupCoordinator->unwrapEdgeSalt(edge.collectiveOperationIndex);
+          if (salt && !salt->empty()) {
+            publishKey = std::make_shared<const std::vector<std::uint8_t>>(
+              salt->begin(), salt->end());
+          }
+        }
+        if (publishKey) {
+          transportMetrics.memberAuthMode =
+            CollaborationTransferMetrics::MemberAuthMode::SessionMac;
+          transportMetrics.sessionMacKey = publishKey;
+          transportMetrics.rootUsesMemberMac = true;
+        }
       }
       bool published = false;
       // Phase 2: the plan carries the geometry, so no root/manifest object is
