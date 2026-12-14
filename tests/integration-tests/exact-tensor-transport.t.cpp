@@ -4323,17 +4323,25 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   const auto capability = mainCoordinator->createCapability(
     requestId.toUri(), "attempt-1", planDigest, groupId, epoch,
     {{mainProvider.getName().toUri(), 0, "offer-main",
-      mainProvider.getName().toUri(), true},
+      mainProvider.getName().toUri(), std::getenv("NDNSF_MOE_PROBE_NO_EDGE_SALT") == nullptr},
      {remoteProvider.getName().toUri(), 1, "offer-remote",
-      remoteProvider.getName().toUri(), true}},
+      remoteProvider.getName().toUri(), std::getenv("NDNSF_MOE_PROBE_NO_EDGE_SALT") == nullptr}},
     permittedOperations, MOE_GROUP_BYTES,
     relayMode ? MOE_RELAY_NO_PROGRESS_MS : 5000,
     relayMode ? MOE_RELAY_HARD_DEADLINE_MS : 30000);
   BOOST_REQUIRE_EQUAL(capability.operationCount(), 2U * plannedRoundCount);
   // Spec 285 S2: every operation carries an edge salt wrapped to its endpoints,
   // and the projection keeps only the receiving Provider's envelope.
-  BOOST_CHECK_EQUAL(capability.wrappedEdgeSaltByOperation.size(), capability.operationCount());
-  for (std::uint64_t index = 0; index < capability.operationCount(); ++index) {
+  if (capability.wrappedEdgeSaltByOperation.empty()) {
+    // Only the explicit control run opts out of the capability edge salt.
+    BOOST_CHECK(std::getenv("NDNSF_MOE_PROBE_NO_EDGE_SALT") != nullptr);
+  }
+  else {
+    BOOST_CHECK_EQUAL(capability.wrappedEdgeSaltByOperation.size(), capability.operationCount());
+  }
+  for (std::uint64_t index = 0;
+       index < capability.operationCount() && !capability.wrappedEdgeSaltByOperation.empty();
+       ++index) {
     const auto envelopes = capability.wrappedEdgeSaltByOperation.find(index);
     BOOST_REQUIRE(envelopes != capability.wrappedEdgeSaltByOperation.end());
     BOOST_CHECK_EQUAL(envelopes->second.size(), 2U);
