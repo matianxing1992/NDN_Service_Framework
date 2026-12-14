@@ -97,14 +97,12 @@ collaborationMacKey(const std::vector<std::uint8_t>& sessionKey,
 std::vector<std::uint8_t>
 collaborationMacTag(const ndn::Data& data, const std::vector<std::uint8_t>& key)
 {
-  // Encode a copy without the signature value so signing and verification
-  // always cover the same bytes, whatever wire encoding the Data carries.
-  ndn::Data bare(data.getName());
-  bare.setMetaInfo(data.getMetaInfo());
-  bare.setContent(data.getContent());
-  bare.setSignatureInfo(data.getSignatureInfo());
+  // The unsigned wire portion is the Name, MetaInfo, Content and SignatureInfo
+  // without the SignatureValue.  Encode that portion directly from the Data;
+  // copying the packet and its content into a temporary only to omit the
+  // signature doubled the encode and content copy on every MAC-protected Data.
   ndn::EncodingBuffer buffer;
-  bare.wireEncode(buffer, true);
+  data.wireEncode(buffer, true);
   std::vector<std::uint8_t> tag(EVP_MAX_MD_SIZE);
   unsigned int tagLength = 0;
   HMAC(EVP_sha256(), key.data(), key.size(), buffer.data(), buffer.size(),
