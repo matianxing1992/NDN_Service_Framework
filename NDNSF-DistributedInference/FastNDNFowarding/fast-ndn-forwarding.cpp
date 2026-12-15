@@ -7,24 +7,25 @@
 // connected face. It never decodes, re-encodes, signs or inspects NDN names.
 //
 // Performance choices:
-// - one epoll/poll loop avoids thread switches and inter-thread queues;
+// - a fixed worker pool (default 2) owns connection input buffers and does
+//   frame parsing/forwarding without per-packet threads or queues;
 // - received bytes are read directly into the connection buffer;
 // - the same buffer is handed to send() for every destination (one kernel
 //   copy per destination, no intermediate application copy);
-// - blocking local Unix sends are used to keep the path allocation-free and
-//   simple; two-provider EP-2 sockets normally drain immediately;
 // - normal operation emits no log. One timing summary is printed only when
 //   --timing is explicitly requested.
 
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -33,7 +34,9 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -41,13 +44,15 @@ namespace {
 constexpr std::size_t READ_CHUNK = 64U * 1024U;
 constexpr std::size_t MAX_FRAME = 64U * 1024U * 1024U;
 constexpr std::size_t MAX_CLIENTS = 64;
+constexpr unsigned DEFAULT_WORKERS = 2;
 
-volatile sig_atomic_t gStop = 0;
+volatile sig_atomic_t gSignalStop = 0;
+std::atomic<bool> gStop{false};
 
 void
 onSignal(int)
 {
-  gStop = 1;
+  gSignalStop = 1;
 }
 
 std::uint64_t
@@ -61,7 +66,6 @@ nowNs()
 
 enum class ParseResult { Complete, NeedMore, Invalid };
 
-// Read an NDN-TLV variable-length integer (1, 3, 5, or 9 bytes).
 bool
 readVar(const std::uint8_t* data, std::size_t size, std::size_t& pos,
         std::uint64_t& value)
@@ -114,22 +118,12 @@ sendAll(int fd, const std::uint8_t* data, std::size_t size)
     }
     if (n < 0 && errno == EINTR)
       continue;
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      // Local Unix sockets normally accept the whole small NDN frame. Keep
-      // the blocking contract; only a transient interruption loops.
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
       continue;
-    }
     return false;
   }
   return true;
 }
-
-struct Client
-{
-  int fd = -1;
-  std::vector<std::uint8_t> rx;
-  bool dead = false;
-};
 
 struct Timing
 {
@@ -148,17 +142,183 @@ struct Timing
   }
 };
 
-void
-printTiming(const char* label, const Timing& t)
+struct Client
 {
-  if (t.count == 0)
+  int fd = -1;
+  std::vector<std::uint8_t> rx;
+  std::atomic<bool> dead{false};
+};
+
+std::mutex gClientsMutex;
+std::vector<std::shared_ptr<Client>> gClients;
+std::mutex gTimingMutex;
+Timing gDataTiming;
+Timing gInterestTiming;
+Timing gOtherTiming;
+bool gTiming = false;
+
+void
+recordTiming(std::uint64_t type, std::uint64_t elapsed)
+{
+  std::lock_guard<std::mutex> lock(gTimingMutex);
+  if (type == 6)
+    gDataTiming.add(elapsed);
+  else if (type == 5)
+    gInterestTiming.add(elapsed);
+  else
+    gOtherTiming.add(elapsed);
+}
+
+struct Worker
+{
+  int wakeFd = -1;
+  std::mutex pendingMutex;
+  std::vector<std::shared_ptr<Client>> pending;
+  std::vector<std::shared_ptr<Client>> owned;
+  std::thread thread;
+};
+
+void
+wakeWorker(Worker& worker)
+{
+  const std::uint64_t one = 1;
+  const ssize_t ignored = write(worker.wakeFd, &one, sizeof(one));
+  (void) ignored;
+}
+
+void
+drainWake(int fd)
+{
+  std::uint64_t value = 0;
+  while (read(fd, &value, sizeof(value)) == static_cast<ssize_t>(sizeof(value))) {}
+}
+
+void
+processClient(Client& source)
+{
+  std::size_t offset = 0;
+  while (offset < source.rx.size()) {
+    std::size_t total = 0;
+    std::uint64_t type = 0;
+    const ParseResult parsed = parseTlv(source.rx.data() + offset,
+                                        source.rx.size() - offset,
+                                        total, type);
+    if (parsed == ParseResult::NeedMore)
+      break;
+    if (parsed == ParseResult::Invalid) {
+      source.dead.store(true);
+      break;
+    }
+
+    const std::uint64_t beginNs = gTiming ? nowNs() : 0;
+    bool forwarded = false;
+    {
+      std::lock_guard<std::mutex> lock(gClientsMutex);
+      for (const auto& destination : gClients) {
+        if (destination.get() == &source || destination->dead.load())
+          continue;
+        if (sendAll(destination->fd, source.rx.data() + offset, total))
+          forwarded = true;
+        else
+          destination->dead.store(true);
+      }
+    }
+    if (gTiming && forwarded)
+      recordTiming(type, nowNs() - beginNs);
+    offset += total;
+  }
+  if (offset != 0)
+    source.rx.erase(source.rx.begin(), source.rx.begin() + offset);
+}
+
+void
+workerLoop(Worker& worker)
+{
+  std::vector<pollfd> fds;
+  while (!gStop.load()) {
+    {
+      std::lock_guard<std::mutex> lock(worker.pendingMutex);
+      for (auto& client : worker.pending)
+        worker.owned.push_back(std::move(client));
+      worker.pending.clear();
+    }
+    drainWake(worker.wakeFd);
+
+    fds.clear();
+    fds.reserve(1 + worker.owned.size());
+    fds.push_back({worker.wakeFd, POLLIN, 0});
+    for (const auto& client : worker.owned)
+      fds.push_back({client->fd, POLLIN, 0});
+
+    const int ready = poll(fds.data(), fds.size(), 50);
+    if (ready < 0 && errno != EINTR) {
+      gStop.store(true);
+      break;
+    }
+    if (ready > 0 && (fds[0].revents & POLLIN))
+      drainWake(worker.wakeFd);
+
+    for (std::size_t index = 0; index < worker.owned.size(); ++index) {
+      Client& client = *worker.owned[index];
+      if (client.dead.load())
+        continue;
+      const short revents = index + 1 < fds.size() ? fds[index + 1].revents : 0;
+      if (revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        client.dead.store(true);
+        continue;
+      }
+      if (!(revents & POLLIN))
+        continue;
+
+      const std::size_t oldSize = client.rx.size();
+      client.rx.resize(oldSize + READ_CHUNK);
+      const ssize_t received = recv(client.fd, client.rx.data() + oldSize,
+                                    READ_CHUNK, 0);
+      if (received <= 0) {
+        client.rx.resize(oldSize);
+        if (received < 0 && errno == EINTR)
+          continue;
+        client.dead.store(true);
+        continue;
+      }
+      client.rx.resize(oldSize + static_cast<std::size_t>(received));
+      processClient(client);
+    }
+
+    for (auto it = worker.owned.begin(); it != worker.owned.end();) {
+      if (!(*it)->dead.load()) {
+        ++it;
+        continue;
+      }
+      {
+        std::lock_guard<std::mutex> lock(gClientsMutex);
+        gClients.erase(std::remove(gClients.begin(), gClients.end(), *it),
+                       gClients.end());
+        close((*it)->fd);
+      }
+      it = worker.owned.erase(it);
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(gClientsMutex);
+  for (const auto& client : worker.owned) {
+    gClients.erase(std::remove(gClients.begin(), gClients.end(), client),
+                   gClients.end());
+    close(client->fd);
+  }
+}
+
+void
+printTiming(const char* label, const Timing& timing)
+{
+  if (timing.count == 0)
     return;
   std::fprintf(stderr,
                "FASTNDNFORWARDING_TIMING %s count=%llu min_us=%.3f mean_us=%.3f max_us=%.3f\n",
-               label, static_cast<unsigned long long>(t.count),
-               static_cast<double>(t.minNs) / 1000.0,
-               static_cast<double>(t.sumNs / t.count) / 1000.0,
-               static_cast<double>(t.maxNs) / 1000.0);
+               label, static_cast<unsigned long long>(timing.count),
+               static_cast<double>(timing.minNs) / 1000.0,
+               static_cast<double>(timing.sumNs / timing.count) / 1000.0,
+               static_cast<double>(timing.maxNs) / 1000.0);
 }
 
 std::string
@@ -176,8 +336,10 @@ int
 main(int argc, char** argv)
 {
   std::string socketPath = "/tmp/fast-ndn-forwarding.sock";
+  unsigned workersCount = DEFAULT_WORKERS;
   bool timing = false;
   std::uint64_t durationMs = 0;
+
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--socket" || arg == "-s") {
@@ -186,6 +348,19 @@ main(int argc, char** argv)
         return 2;
       }
       socketPath = argv[i];
+    }
+    else if (arg == "--workers" || arg == "-w") {
+      if (++i >= argc) {
+        std::fprintf(stderr, "missing worker count\n");
+        return 2;
+      }
+      char* end = nullptr;
+      const unsigned long parsed = std::strtoul(argv[i], &end, 10);
+      if (end == argv[i] || *end != '\0' || parsed == 0 || parsed > 32) {
+        std::fprintf(stderr, "invalid worker count\n");
+        return 2;
+      }
+      workersCount = static_cast<unsigned>(parsed);
     }
     else if (arg == "--timing") {
       timing = true;
@@ -205,7 +380,7 @@ main(int argc, char** argv)
     }
     else if (arg == "--help" || arg == "-h") {
       std::fprintf(stderr,
-                   "usage: fast-ndn-forwarding [--socket PATH] [--timing] [--duration SECONDS]\n");
+                   "usage: fast-ndn-forwarding [--socket PATH] [--workers N] [--timing] [--duration SECONDS]\n");
       return 0;
     }
     else if (arg.size() > 0 && arg[0] != '-') {
@@ -250,143 +425,113 @@ main(int argc, char** argv)
     return 1;
   }
 
-  std::vector<std::unique_ptr<Client>> clients;
-  Timing dataTiming;
-  Timing interestTiming;
-  Timing otherTiming;
-  const auto started = std::chrono::steady_clock::now();
+  gTiming = timing;
+  std::vector<std::unique_ptr<Worker>> workers;
+  workers.reserve(workersCount);
+  for (unsigned index = 0; index < workersCount; ++index) {
+    auto worker = std::make_unique<Worker>();
+    worker->wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (worker->wakeFd < 0) {
+      std::fprintf(stderr, "eventfd: %s\n", std::strerror(errno));
+      for (auto& created : workers) {
+        gStop.store(true);
+        wakeWorker(*created);
+        if (created->thread.joinable())
+          created->thread.join();
+        if (created->wakeFd >= 0)
+          close(created->wakeFd);
+      }
+      close(listenFd);
+      unlink(socketPath.c_str());
+      return 1;
+    }
+    Worker* const raw = worker.get();
+    workers.push_back(std::move(worker));
+    raw->thread = std::thread([raw] { workerLoop(*raw); });
+  }
 
-  while (!gStop) {
+  const auto started = std::chrono::steady_clock::now();
+  unsigned nextWorker = 0;
+  while (!gStop.load()) {
+    if (gSignalStop != 0) {
+      gStop.store(true);
+      break;
+    }
     if (durationMs != 0 &&
         std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - started).count() >=
           static_cast<long long>(durationMs)) {
+      gStop.store(true);
       break;
     }
 
-    std::vector<pollfd> fds;
-    fds.reserve(1 + clients.size());
-    fds.push_back({listenFd, POLLIN, 0});
-    for (const auto& client : clients)
-      fds.push_back({client->fd, static_cast<short>(client->dead ? 0 : POLLIN), 0});
-
-    const int ready = poll(fds.data(), fds.size(), 100);
-    if (ready < 0) {
-      if (errno == EINTR)
-        continue;
-      std::fprintf(stderr, "poll: %s\n", std::strerror(errno));
+    pollfd listener{listenFd, POLLIN, 0};
+    const int ready = poll(&listener, 1, 100);
+    if (ready < 0 && errno != EINTR)
       break;
-    }
+    if (ready <= 0 || !(listener.revents & POLLIN))
+      continue;
 
-    if (fds[0].revents & POLLIN) {
-      while (true) {
-        const int fd = accept(listenFd, nullptr, nullptr);
-        if (fd < 0) {
-          if (errno == EINTR)
-            continue;
-          break;
-        }
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
-        if (clients.size() >= MAX_CLIENTS) {
+    while (!gStop.load()) {
+      const int fd = accept(listenFd, nullptr, nullptr);
+      if (fd < 0) {
+        if (errno == EINTR)
+          continue;
+        break;
+      }
+      fcntl(fd, F_SETFD, FD_CLOEXEC);
+      {
+        std::lock_guard<std::mutex> lock(gClientsMutex);
+        if (gClients.size() >= MAX_CLIENTS) {
           close(fd);
           continue;
         }
-        int buffer = 1 << 20;
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
-        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
-        auto client = std::make_unique<Client>();
-        client->fd = fd;
-        clients.push_back(std::move(client));
       }
+      int buffer = 1 << 20;
+      setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
+      setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
+      auto client = std::make_shared<Client>();
+      client->fd = fd;
+      {
+        std::lock_guard<std::mutex> lock(gClientsMutex);
+        gClients.push_back(client);
+      }
+      Worker& target = *workers[nextWorker];
+      nextWorker = (nextWorker + 1) % workersCount;
+      {
+        std::lock_guard<std::mutex> lock(target.pendingMutex);
+        target.pending.push_back(std::move(client));
+      }
+      wakeWorker(target);
     }
-
-    for (std::size_t index = 0; index < clients.size(); ++index) {
-      Client& source = *clients[index];
-      if (source.dead)
-        continue;
-      if ((index + 1 < fds.size()) && (fds[index + 1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
-        source.dead = true;
-        continue;
-      }
-      if ((index + 1 >= fds.size()) || !(fds[index + 1].revents & POLLIN))
-        continue;
-
-      const std::size_t oldSize = source.rx.size();
-      source.rx.resize(oldSize + READ_CHUNK);
-      const ssize_t received = recv(source.fd, source.rx.data() + oldSize, READ_CHUNK, 0);
-      if (received <= 0) {
-        source.rx.resize(oldSize);
-        if (received < 0 && errno == EINTR)
-          continue;
-        source.dead = true;
-        continue;
-      }
-      source.rx.resize(oldSize + static_cast<std::size_t>(received));
-
-      std::size_t offset = 0;
-      while (offset < source.rx.size()) {
-        std::size_t total = 0;
-        std::uint64_t type = 0;
-        const ParseResult parsed = parseTlv(source.rx.data() + offset,
-                                            source.rx.size() - offset,
-                                            total, type);
-        if (parsed == ParseResult::NeedMore)
-          break;
-        if (parsed == ParseResult::Invalid) {
-          source.dead = true;
-          break;
-        }
-
-        const std::uint64_t beginNs = timing ? nowNs() : 0;
-        bool forwarded = false;
-        for (std::size_t destination = 0; destination < clients.size(); ++destination) {
-          if (destination == index || clients[destination]->dead)
-            continue;
-          if (sendAll(clients[destination]->fd, source.rx.data() + offset, total))
-            forwarded = true;
-          else
-            clients[destination]->dead = true;
-        }
-        if (timing && forwarded) {
-          const std::uint64_t elapsed = nowNs() - beginNs;
-          if (type == 6)
-            dataTiming.add(elapsed);
-          else if (type == 5)
-            interestTiming.add(elapsed);
-          else
-            otherTiming.add(elapsed);
-        }
-        offset += total;
-      }
-      if (offset != 0)
-        source.rx.erase(source.rx.begin(), source.rx.begin() + offset);
-    }
-
-    clients.erase(std::remove_if(clients.begin(), clients.end(),
-                                 [](const std::unique_ptr<Client>& client) {
-                                   if (!client->dead)
-                                     return false;
-                                   close(client->fd);
-                                   return true;
-                                 }),
-                  clients.end());
   }
 
-  for (const auto& client : clients)
-    close(client->fd);
+  gStop.store(true);
   close(listenFd);
+  for (auto& worker : workers)
+    wakeWorker(*worker);
+  for (auto& worker : workers) {
+    if (worker->thread.joinable())
+      worker->thread.join();
+  }
+  {
+    std::lock_guard<std::mutex> lock(gClientsMutex);
+    for (const auto& client : gClients)
+      close(client->fd);
+    gClients.clear();
+  }
+  for (auto& worker : workers) {
+    if (worker->wakeFd >= 0)
+      close(worker->wakeFd);
+  }
   unlink(socketPath.c_str());
 
   if (timing) {
-    // One bounded summary only when explicitly enabled; no per-packet log.
-    std::fprintf(stderr,
-                 "FASTNDNFORWARDING_TIMING_BEGIN\n");
-    printTiming("DATA", dataTiming);
-    printTiming("INTEREST", interestTiming);
-    if (otherTiming.count != 0)
-      printTiming("OTHER", otherTiming);
-    std::fprintf(stderr,
-                 "FASTNDNFORWARDING_TIMING_END\n");
+    std::lock_guard<std::mutex> lock(gTimingMutex);
+    printTiming("DATA", gDataTiming);
+    printTiming("INTEREST", gInterestTiming);
+    if (gOtherTiming.count != 0)
+      printTiming("OTHER", gOtherTiming);
   }
   return 0;
 }

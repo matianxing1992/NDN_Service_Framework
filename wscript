@@ -1507,9 +1507,9 @@ def build(bld):
 
         bld.program(name='fast-ndn-forwarding', target='fast-ndn-forwarding',
                     source=['NDNSF-DistributedInference/FastNDNFowarding/fast-ndn-forwarding.cpp'],
-                    includes=['.'], cxxflags=['-std=c++17'],
+                    includes=['.'], cxxflags=['-std=c++17', '-pthread'],
                     rpath=[bld.env.LIBDIR],
-                    linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
+                    linkflags=['-pthread', '-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
 
     if bld._ndnsf_default_scope:
         # Select installable products and metadata, retaining every test target

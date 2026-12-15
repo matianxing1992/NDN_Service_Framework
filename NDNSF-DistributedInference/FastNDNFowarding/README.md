@@ -8,11 +8,16 @@ normal `ndn::Face` with:
 unix:///path/to/faces.sock
 ```
 
-Run:
+Run (default 2 forwarding workers):
 
 ```text
 fast-ndn-forwarding --socket /path/to/faces.sock
 ```
+
+Use `--workers N` to select a different fixed worker count. Each worker owns its
+connections' receive buffers and parses complete frames; the frame is sent
+unchanged to all other faces. No worker is created per packet and there is no
+packet queue between workers.
 
 The process binds one `AF_UNIX` stream socket. Every complete NDN-TLV block
 received from a connected face is forwarded unchanged to every other connected
