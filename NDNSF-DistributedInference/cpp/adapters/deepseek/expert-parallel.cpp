@@ -39,6 +39,14 @@ ExpertParallelPlan::ExpertParallelPlan(std::size_t layers, std::size_t experts,
   }
 }
 
+bool
+ExpertParallelPlan::operator==(const ExpertParallelPlan& other) const
+{
+  return m_layers == other.m_layers && m_experts == other.m_experts &&
+         m_topK == other.m_topK && m_width == other.m_width &&
+         m_providers == other.m_providers;
+}
+
 std::size_t
 ExpertParallelPlan::owner(std::size_t expert) const
 {

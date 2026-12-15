@@ -11,6 +11,7 @@
 #include <iostream>
 
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -261,6 +262,85 @@ BOOST_AUTO_TEST_CASE(OwnedBackendChannelsAndOriginalSlots)
   BOOST_CHECK_EQUAL(main.next().value(), 7);
   BOOST_CHECK(!main.next());
   BOOST_CHECK_EQUAL(calls, 1U);
+  peer.releaseExpertExecution();
+  ExpertBatch remote{{5}, std::vector<float>(2048), 1};
+  BOOST_CHECK_THROW(peer.computeExperts(remote, [] {}), std::logic_error);
+  BOOST_CHECK(peer.isAlive());
+}
+
+BOOST_AUTO_TEST_CASE(ExpertBackendReuseDropsCompletedRequestCallbacks)
+{
+  ExpertParallelPlan plan(2, 10, 4, 2048, {"/a", "/b"});
+  ExpertParallelPlan differentGroup(2, 10, 4, 2048, {"/a", "/c"});
+  const auto timeout = std::chrono::seconds(5);
+  auto current = std::make_shared<int>(0);
+  const std::weak_ptr<int> firstRequest = current;
+  const auto exchange = [](std::size_t, const ExpertBatch&) -> ExpertContributions {
+    throw std::logic_error("unexpected relay");
+  };
+  GgufStrataSession session({"/bin/sh", "-c", R"SH(
+printf 'READY 16 stop\n'
+while IFS= read -r command; do
+  case "$command" in
+    'GEN 1 1,2,3') printf 'T 7\nDONE 1 3 1 1 length 0 0 0\n' ;;
+    'GEN 1 2,3,4') printf 'T 6\nDONE 1 3 1 1 length 0 0 0\n' ;;
+    *) exit 1 ;;
+  esac
+done
+)SH", "--expert-cache", "4"}, 16, 8, timeout, {},
+    {plan, 0, 4, exchange, [current] { ++*current; }});
+
+  const auto instance = session.instanceIdentity();
+  current.reset();
+  session.start({1, 2, 3}, 1);
+  BOOST_CHECK_THROW(session.releaseExpertExecution(), std::logic_error);
+  BOOST_CHECK_THROW(session.bindExpertExecution({plan, 0, 4, exchange, [] {}}, timeout),
+                    std::invalid_argument);
+  BOOST_CHECK_EQUAL(session.next().value(), 7);
+  BOOST_CHECK(!session.next());
+  BOOST_CHECK(!firstRequest.expired());
+
+  session.releaseExpertExecution();
+  BOOST_CHECK(firstRequest.expired());
+  BOOST_CHECK_THROW(session.start({2, 3, 4}, 1), std::logic_error);
+  BOOST_CHECK_THROW(session.bindExpertExecution({differentGroup, 0, 4, exchange, [] {}}, timeout),
+                    std::invalid_argument);
+
+  BOOST_CHECK_THROW(session.bindExpertExecution({plan, 0, 4, exchange, [] {}},
+                                                std::chrono::hours(25)),
+                    std::invalid_argument);
+  const auto revoked = [] { throw std::runtime_error("authority revoked"); };
+  BOOST_CHECK_THROW(session.bindExpertExecution({plan, 0, 4, exchange, revoked}, timeout),
+                    std::runtime_error);
+  session.bindExpertExecution({plan, 0, 4, exchange, [] {}}, timeout);
+  session.start({2, 3, 4}, 1);
+  BOOST_CHECK_EQUAL(session.next().value(), 6);
+  BOOST_CHECK(!session.next());
+  session.releaseExpertExecution();
+  BOOST_CHECK(session.isAlive());
+  BOOST_CHECK_EQUAL(session.instanceIdentity(), instance);
+}
+
+BOOST_AUTO_TEST_CASE(ExpertBackendReuseRejectsUnsolicitedOutput)
+{
+  ExpertParallelPlan plan(2, 10, 4, 2048, {"/a", "/b"});
+  const auto timeout = std::chrono::seconds(5);
+  const auto exchange = [](std::size_t, const ExpertBatch&) -> ExpertContributions {
+    throw std::logic_error("unexpected relay");
+  };
+  const GgufStrataExpertRole role{plan, 0, 4, exchange, [] {}};
+  GgufStrataSession session({"/bin/sh", "-c", R"SH(
+printf 'READY 16 stop\n'
+IFS= read -r command
+printf 'T 7\nDONE 1 3 1 1 length 0 0 0\nT 6\nDONE 1 3 1 1 length 0 0 0\n'
+IFS= read -r command
+)SH", "--expert-cache", "4"}, 16, 8, timeout, {}, role);
+  session.start({1, 2, 3}, 1);
+  BOOST_CHECK_EQUAL(session.next().value(), 7);
+  BOOST_CHECK(!session.next());
+  session.releaseExpertExecution();
+  BOOST_CHECK_THROW(session.bindExpertExecution(role, timeout), std::runtime_error);
+  BOOST_CHECK(!session.isUsable());
 }
 
 BOOST_AUTO_TEST_CASE(AuthorityLostDuringReadyStopsChild)

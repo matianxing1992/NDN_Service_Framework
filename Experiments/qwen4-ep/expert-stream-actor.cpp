@@ -38,11 +38,12 @@ class TensorTransport final : public ndn::UnixTransport
 {
 public:
   TensorTransport(const std::string& socket, const ndn::Name& producer, const ndn::Name& peer,
-                  bool edgeMac)
+                  bool edgeMac, std::size_t rounds)
     : ndn::UnixTransport(socket)
     , m_local(makeProducerDataPrefix(producer, "NDNSF-DI", "tensor"))
     , m_peer(makeProducerDataPrefix(peer, "NDNSF-DI", "tensor"))
     , m_edgeMac(edgeMac)
+    , m_rootLimit(25601 * rounds)
     , m_timing(std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr)
   {
   }
@@ -76,7 +77,7 @@ public:
     std::cout << "EP_TRAFFIC roots=" << m_roots.size() << " data=" << m_packets
               << " dataBytes=" << m_dataBytes << " interests=" << m_interests
               << " interestBytes=" << m_interestBytes << std::endl;
-    if (m_roots.size() <= 1 || m_roots.size() > 25601 || m_interests == 0 ||
+    if (m_roots.size() <= 1 || m_roots.size() > m_rootLimit || m_interests == 0 ||
         m_wrongRootSignature)
       throw std::runtime_error("EP unexpected traffic or manifest protection");
   }
@@ -107,7 +108,7 @@ private:
       if (outgoing) {
         ++m_packets;
         m_dataBytes += wire.size();
-        if (name.get(-1) == ndn::name::Component("MANIFEST") && m_roots.size() <= 25601) {
+        if (name.get(-1) == ndn::name::Component("MANIFEST") && m_roots.size() <= m_rootLimit) {
           m_roots.insert(name);
           const auto signature = data.getSignatureType();
           const bool expected = m_edgeMac ? signature == ndn::tlv::SignatureHmacWithSha256
@@ -136,7 +137,7 @@ private:
   {
     if (name.get(-1) != ndn::name::Component("MANIFEST"))
       return;
-    constexpr std::size_t limit = 4 * 25601;
+    const auto limit = 4 * m_rootLimit;
     if (m_rootTraceCount >= limit) {
       if (m_rootTraceCount++ == limit)
         std::clog << "EP_ROOT_WIRE_LIMIT reached\n";
@@ -151,6 +152,7 @@ private:
   ndn::Name m_local;
   ndn::Name m_peer;
   const bool m_edgeMac;
+  const std::size_t m_rootLimit;
   const bool m_timing;
   bool m_wrongRootSignature = false;
   std::set<ndn::Name> m_roots;
@@ -175,6 +177,7 @@ struct Workload
   std::size_t inputs;
   std::size_t outputs;
   std::size_t blocks;
+  std::size_t rounds;
   std::string profile;
   bool edgeMac;
   bool exactDecodeReturns;
@@ -183,11 +186,13 @@ struct Workload
     : inputs(config.at("inputs").get<std::size_t>())
     , outputs(config.at("outputs").get<std::size_t>())
     , blocks(40 * ((inputs + 30) / 32 + outputs))
+    , rounds(config.value("rounds", std::size_t{1}))
     , profile(config.at("profile").get<std::string>())
     , edgeMac(config.value("edgeMac", false))
     , exactDecodeReturns(config.value("exactDecodeReturns", false))
   {
-    if (!inputs || inputs > 4096 || !outputs || outputs > 512 || profile.size() != 71)
+    if (!inputs || inputs > 4096 || !outputs || outputs > 512 || profile.size() != 71 ||
+        !rounds || rounds > 2)
       throw std::invalid_argument("EP workload geometry");
     if (exactDecodeReturns && !edgeMac)
       throw std::invalid_argument("EP exact decode returns require an admitted edge MAC");
@@ -219,6 +224,12 @@ pump(ndn::Face& face, std::chrono::milliseconds timeout, const Predicate& ready)
       throw std::runtime_error("EP actor deadline");
     face.processEvents(ndn::time::milliseconds(20));
   }
+}
+
+std::int64_t
+steadyMicros(std::chrono::steady_clock::time_point time = std::chrono::steady_clock::now())
+{
+  return std::chrono::duration_cast<std::chrono::microseconds>(time.time_since_epoch()).count();
 }
 
 ndn::Buffer
@@ -315,7 +326,8 @@ request(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema,
     throw std::runtime_error("EP request failed at stage " + std::to_string(result.load()));
   const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start);
   std::cout << "EP_MATCH inputs=" << prompt.size() << " outputs=" << expected.size()
-            << " request_s=" << elapsed.count() << std::endl;
+            << " request_s=" << elapsed.count() << " start_us=" << steadyMicros(start)
+            << " request=" << id.toUri() << std::endl;
 }
 
 void
@@ -328,25 +340,34 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
   const auto& settings = config.at("backend");
   if (nativePlanningDigest(nativeCanonicalJson(settings)) != job.profile)
     throw std::invalid_argument("EP local backend profile mismatch");
-  const auto backend = gpuExpertBackend(settings, job.inputs, job.outputs);
+  auto backend = prepareSelectedExpertBackend(
+    gpuExpertBackend(settings, job.inputs, job.outputs), router);
   CertificatePublisher publisher(face, keys, cert.getName());
-  std::atomic<bool> started{false}, finished{false}, failed{false};
+  std::atomic<bool> active{false}, failed{false};
+  std::atomic<std::size_t> completed{0};
   ServiceProvider provider(face, GROUP, cert, certificate(keys, CONTROLLER), schema);
   auto registration = provider.addScopedCollaborationHandler(
     SERVICE, {role},
     [&](const RequestMessage& request) {
       ServiceProvider::AckDecision ack;
-      ack.status = !started.load() && requiresConfidentiality(request);
+      ack.status = !active.load() && !failed.load() && completed.load() < job.rounds &&
+                   requiresConfidentiality(request);
       ack.pendingStateTtlMs = TIMEOUT_MS;
       ack.message = job.profile;
       return ack;
     },
     [&](ServiceProvider::CollaborationContext& ctx, const RequestMessage& request) {
+      if (!requiresConfidentiality(request) || ctx.requesterName() != USER ||
+          ctx.localProvider() != local || ctx.role() != role || !ctx.hasCurrentWorkAuthority() ||
+          active.exchange(true)) {
+        if (router && ctx.hasCurrentWorkAuthority())
+          ctx.publishFinalFailureResponse({}, "unexpected EP assignment");
+        return;
+      }
+      auto release = ndn::make_scope_exit([&] { active = false; });
       try {
-        if (!requiresConfidentiality(request) || ctx.requesterName() != USER ||
-            ctx.localProvider() != local || ctx.role() != role ||
-            !ctx.hasCurrentWorkAuthority() || started.exchange(true))
-          throw std::invalid_argument("unexpected EP assignment");
+        if (failed.load() || completed.load() >= job.rounds)
+          throw std::invalid_argument("EP actor request limit");
         auto caps = NativeExpertStream::decodeSelection(ctx.assignment().assignmentPayload, 1);
         auto& cap = caps.at(0);
         const auto digest = job.digest(ctx.sessionId());
@@ -386,15 +407,29 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
             throw std::invalid_argument("EP input geometry");
         }
         std::cout << "EP_ROLE_START role=" << role << std::endl;
-        const auto tokens = runSelectedExpertBackend(stream, backend, prompt);
+        std::vector<std::int64_t> times;
+        if (router)
+          times.reserve(job.outputs);
+        const auto tokens = stream.runStrata(backend, prompt, [&] {
+          times.push_back(steadyMicros());
+        });
         if (!ctx.hasCurrentWorkAuthority() || tokens.size() != (router ? job.outputs : 0))
           throw std::runtime_error("EP result geometry or authority");
         if (router)
           ctx.publishFinalResponse(answer(tokens));
         else if (!ctx.completeRole())
           throw std::runtime_error("EP terminal rejected");
-        std::cout << "EP_ROLE_DONE role=" << role << std::endl;
-        finished = true;
+        const auto round = ++completed;
+        if (router)
+          std::cout << "EP_TOKEN_TIMES round=" << round << " times_us="
+                    << nativeCanonicalJson(NativeJson(times)) << std::endl;
+        const auto instance = backend.instanceIdentity();
+        const auto counts = stream.exchangeCounts();
+        release.release();
+        active = false;
+        std::cout << "EP_ROLE_DONE role=" << role << " round=" << round
+                  << " backend=" << instance << " request=" << ctx.sessionId()
+                  << " prompt=" << counts.prompt << " decode=" << counts.decode << std::endl;
       }
       catch (const std::exception& error) {
         std::cerr << "EP_ROLE_ERROR " << error.what() << std::endl;
@@ -409,10 +444,10 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
     return provider.hasProviderPermissionForService(SERVICE) && provider.isRequestDecryptionReady();
   });
   std::cout << "EP_PROVIDER_READY role=" << role << std::endl;
-  pump(face, std::chrono::milliseconds(TIMEOUT_MS) + 120s, [&] {
+  pump(face, std::chrono::milliseconds(TIMEOUT_MS * job.rounds) + 120s, [&] {
     return std::filesystem::exists(shutdown);
   });
-  if (!finished.load() || failed.load())
+  if (completed.load() != job.rounds || failed.load())
     throw std::runtime_error("EP role incomplete");
 }
 
@@ -441,7 +476,7 @@ main(int argc, char** argv)
       boost::asio::io_context io;
       auto transport = std::make_shared<TensorTransport>(
         std::string(uri + 7), role == "main" ? MAIN : REMOTE, role == "main" ? REMOTE : MAIN,
-        job.edgeMac);
+        job.edgeMac, job.rounds);
       ndn::Face face(transport, io, keys);
       provide(face, keys, argv[2], job, config, role, argv[4]);
       transport->report();

@@ -147,15 +147,22 @@ gpuExpertBackend(const NativeJson& settings, std::size_t promptSize, std::size_t
   return backend;
 }
 
-inline std::vector<std::int64_t>
-runSelectedExpertBackend(NativeExpertStream& stream, SelectedExpertBackend local,
-                         const std::vector<std::int64_t>& prompt)
+inline NativeExpertStream::StrataBackend
+prepareSelectedExpertBackend(SelectedExpertBackend local, bool router)
 {
   auto& args = local.launch.arguments;
   const auto gpu = std::find(args.begin(), args.end(), "--gpu");
   if (gpu != args.end() && std::next(gpu) != args.end())
-    *std::next(gpu) = prompt.empty() ? "1" : "0";
-  return stream.runStrata(local.launch, local.hotSlots, std::move(local.environment), prompt);
+    *std::next(gpu) = router ? "0" : "1";
+  return {std::move(local.launch), local.hotSlots, std::move(local.environment)};
+}
+
+inline std::vector<std::int64_t>
+runSelectedExpertBackend(NativeExpertStream& stream, SelectedExpertBackend local,
+                         const std::vector<std::int64_t>& prompt)
+{
+  auto backend = prepareSelectedExpertBackend(std::move(local), !prompt.empty());
+  return stream.runStrata(backend, prompt);
 }
 
 // A 4096-token prompt exceeds the inline assignment limit. The ordinary

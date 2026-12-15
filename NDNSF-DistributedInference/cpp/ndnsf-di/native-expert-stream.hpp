@@ -48,6 +48,35 @@ public:
   NativeExpertStream(Context& context, std::shared_ptr<ProviderGroupCoordinator> coordinator,
                      Plan plan, std::size_t maxBlocks);
 
+  /** One Provider-owned backend with immutable launch material. Calls are
+   * serialized by the owner and a failed request releases the child.
+   */
+  class StrataBackend
+  {
+  public:
+    StrataBackend(deepseek::GgufPipelineMaterials::StrataExecution local,
+                  std::size_t hotSlots, std::vector<std::string> environment);
+
+    std::uint64_t
+    instanceIdentity() const noexcept;
+
+  private:
+    friend class NativeExpertStream;
+    const deepseek::GgufPipelineMaterials::StrataExecution m_local;
+    const std::size_t m_hotSlots;
+    const std::vector<std::string> m_environment;
+    std::unique_ptr<deepseek::GgufStrataSession> m_session;
+  };
+
+  struct ExchangeCounts
+  {
+    std::size_t prompt = 0;
+    std::size_t decode = 0;
+  };
+
+  ExchangeCounts
+  exchangeCounts() const noexcept { return m_counts; }
+
   /** Run an admitted Provider-local launch, never argv from the request.
    * The router consumes the prompt and returns the complete answer. A peer
    * sees only its admitted activation rows and returns no text.
@@ -57,8 +86,15 @@ public:
             std::size_t hotSlots, std::vector<std::string> environment,
             const std::vector<std::int64_t>& prompt);
 
+  /** Execute one freshly admitted request using a Provider-owned backend.
+   * Retain an idle process only after the protected terminal exchange.
+   */
+  std::vector<std::int64_t>
+  runStrata(StrataBackend& backend, const std::vector<std::int64_t>& prompt,
+            const std::function<void()>& onToken = {});
+
 private:
-  /** The session must be destroyed before its owning stream. */
+  /** Callbacks are valid only for the current invocation. */
   deepseek::GgufStrataExpertRole
   role(std::size_t hotSlots);
 
@@ -111,6 +147,7 @@ private:
   std::vector<std::string> m_roles;
   std::vector<Peer> m_peers;
   std::size_t m_rank = 0;
+  ExchangeCounts m_counts;
   bool m_done = false;
 };
 

@@ -156,6 +156,7 @@ struct GgufStrataSession::Process
   std::uint64_t m_generated = 0;
   std::chrono::milliseconds m_timeout{0};
   bool m_poisoned = false;
+  bool m_expertExecutionReleased = false;
   bool m_active = false;
   bool m_stopSent = false;
   std::string m_pending;
@@ -386,7 +387,7 @@ ExpertContributions
 GgufStrataSession::Process::compute(const ExpertBatch& batch,
                                     const std::function<void()>& requireActive)
 {
-  if (m_poisoned || !m_role || !m_role->rank || !requireActive)
+  if (m_poisoned || !m_role || !m_role->rank || m_expertExecutionReleased || !requireActive)
     throw std::logic_error("GGUF_STRATA_EP_ROLE");
   m_role->plan.validateAssignment(m_role->rank, batch);
   if (!batch.isPrompt() && batch.rowCount != 1)
@@ -630,7 +631,7 @@ GgufStrataSession::Process::start(
 {
   if (m_poisoned)
     throw std::runtime_error("GGUF_STRATA_POISONED");
-  if (m_role && m_role->rank)
+  if (m_role && (m_role->rank || !m_role->exchange))
     throw std::logic_error("GGUF_STRATA_EP_ROLE");
   if (m_active)
     throw std::logic_error("GGUF_STRATA_BUSY");
@@ -918,6 +919,34 @@ GgufStrataSession::GgufStrataSession(std::vector<std::string> argv, std::uint32_
     "STRATA_NDNSF_EP_REMOTE_FD=" + std::to_string(m_process->m_relayChild[1])});
   m_process->m_role.emplace(std::move(role));
   launch(std::move(argv), contextTokens, vocabularySize, timeout, environment);
+}
+
+void
+GgufStrataSession::bindExpertExecution(GgufStrataExpertRole role, std::chrono::milliseconds timeout)
+{
+  auto& bound = m_process->m_role;
+  if (!isAlive() || !m_process->m_expertExecutionReleased || !bound ||
+      role.rank != bound->rank || role.hotSlots != bound->hotSlots || !(role.plan == bound->plan) ||
+      (role.rank == 0) != static_cast<bool>(role.exchange) || !role.requireActive ||
+      timeout <= std::chrono::milliseconds::zero() || timeout > kMaxTimeout)
+    throw std::invalid_argument("GGUF_STRATA_EP_REBIND");
+  role.requireActive();
+  pollfd pending[] = {{m_process->m_output, POLLIN, 0}, {m_process->m_relay, POLLIN, 0}};
+  if (!m_process->m_pending.empty() || ::poll(pending, 2, 0) != 0)
+    m_process->fail("GGUF_STRATA_EP_TRAILING_OUTPUT");
+  m_process->m_timeout = timeout;
+  bound->exchange = std::move(role.exchange);
+  m_process->m_expertExecutionReleased = false;
+}
+
+void
+GgufStrataSession::releaseExpertExecution()
+{
+  if (!m_process->m_role || m_process->m_active || m_process->m_expertExecutionReleased)
+    throw std::logic_error("GGUF_STRATA_EP_ACTIVE");
+  m_process->m_role->exchange = {};
+  m_process->m_role->requireActive = {};
+  m_process->m_expertExecutionReleased = true;
 }
 
 ExpertContributions

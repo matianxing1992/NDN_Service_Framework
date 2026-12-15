@@ -58,6 +58,9 @@ public:
   std::size_t topK() const noexcept { return m_topK; }
   std::size_t layers() const noexcept { return m_layers; }
 
+  bool
+  operator==(const ExpertParallelPlan& other) const;
+
   std::size_t
   owner(std::size_t expert) const;
 

@@ -1,7 +1,8 @@
-"""Run one pinned EP request through the installed C++ actors and a private local NFD."""
+"""Run cold and optional warm pinned EP requests through installed C++ actors."""
 
 import argparse
 import hashlib
+from itertools import takewhile
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import subprocess
 import tempfile
 import time
 
-from expert_coverage import coverage_receipt, transfer_timing_receipt
+from expert_coverage import coverage_receipt, timing_summary, transfer_timing_receipt
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE.parents[1] / 'tests/minindn'
@@ -72,10 +73,24 @@ def reap(name, child, receipt):
 def check_roles(output, receipt):
     logs = {}
     traffic = {}
+    instances = {}
+    requests = {}
     for role in ('main', 'remote'):
         with (output / (role + '.log')).open(errors='replace') as log:
-            logs[role] = ''.join(line for line in log
-                                 if line.startswith(('NDNSF_EP_', 'EP_TRAFFIC ')))
+            logs[role] = ''.join(line for line in log if line.startswith(
+                ('NDNSF_EP_', 'EP_TRAFFIC ', 'EP_ROLE_DONE ', 'EP_TOKEN_TIMES ')))
+        records = re.findall(
+            rf'^EP_ROLE_DONE role={role} round=(\d+) backend=(\d+) '
+            r'request=(\S+) prompt=(\d+) decode=(\d+)$', logs[role], re.M)
+        if [int(record[0]) for record in records] != list(range(1, receipt['rounds'] + 1)):
+            return False
+        ids = {int(record[1]) for record in records}
+        if len(ids) != 1 or 0 in ids:
+            return False
+        instances[role] = ids.pop()
+        requests[role] = [dict(requestId=request_id, promptBlocks=int(prompt),
+                               decodeBlocks=int(decode))
+                          for _, _, request_id, prompt, decode in records]
         records = re.findall(r'EP_TRAFFIC roots=(\d+) data=(\d+) dataBytes=(\d+) '
                              r'interests=(\d+) interestBytes=(\d+)', logs[role])
         if len(records) != 1:
@@ -83,14 +98,65 @@ def check_roles(output, receipt):
         traffic[role] = dict(zip(('roots', 'data', 'dataBytes', 'interests', 'interestBytes'),
                                  map(int, records[0])))
     receipt['traffic'] = traffic
-    completed = traffic['main']['roots'] - 1  # The final pair drains the stream.
+    rounds = receipt['rounds']
+    completed = traffic['main']['roots'] - rounds
     receipt.update(coverage_receipt(logs['main'], logs['remote'], completed,
-                                    inputs=receipt['inputs'], outputs=receipt['outputs']))
+                                    inputs=receipt['inputs'], outputs=receipt['outputs'],
+                                    rounds=rounds))
     expected_return_roots = (receipt['promptBlocks'] if receipt.get('exactDecodeReturns')
-                             else completed) + 1
+                             else completed) + rounds
+    receipt['backendInstances'] = instances
+    if (requests['main'] != requests['remote'] or
+            len({item['requestId'] for item in requests['main']}) != rounds or
+            any(item['promptBlocks'] == 0 or item['decodeBlocks'] == 0
+                for item in requests['main']) or
+            any(sum(item[key] for item in requests['main']) != receipt[key]
+                for key in ('promptBlocks', 'decodeBlocks')) or
+            not record_tokens(output, receipt, logs['main'], requests['main'])):
+        return False
     return (receipt['coverageMatch'] and receipt['promptBlocks'] > 0 and
             receipt['decodeBlocks'] > 0 and traffic['remote']['roots'] == expected_return_roots and
             receipt.get('splitGpu', False) and len(receipt.get('gpuProcesses', {})) == 2)
+
+
+def record_tokens(output, receipt, log, requests):
+    records = re.findall(r'^EP_TOKEN_TIMES round=(\d+) times_us=(\[.*\])$', log, re.M)
+    if [int(round_id) for round_id, _ in records] != list(range(1, receipt['rounds'] + 1)):
+        return False
+    samples = []
+    for index, (_, encoded) in enumerate(records):
+        name = 'user' if index == 0 else 'user-warm'
+        user_log = (output / (name + '.log')).read_text(errors='replace')
+        match = re.search(r'^EP_MATCH .*?request_s=([\d.]+) start_us=(\d+) request=(\S+)$',
+                          user_log, re.M)
+        if not match or match[3] != requests[index]['requestId']:
+            return False
+        times = json.loads(encoded)
+        intervals = [(b - a) / 1000 for a, b in zip(times, times[1:])]
+        if (len(times) != receipt['outputs'] or min(intervals, default=1) <= 0 or
+                times[0] <= int(match[2])):
+            return False
+        samples.append(dict(phase='cold' if index == 0 else 'warm',
+                            requestSeconds=float(match[1]),
+                            ttftToProviderMs=(times[0] - int(match[2])) / 1000,
+                            decodeTokensPerSecond=(1000 * len(intervals) / sum(intervals)
+                                                   if intervals else None),
+                            decodeIntervals=timing_summary(intervals), timesUs=times,
+                            **requests[index]))
+    receipt['requests'] = samples
+    return True
+
+
+def paired_transfer_timing(output, receipt):
+    with ((output / 'main.log').open(errors='replace') as main,
+          (output / 'remote.log').open(errors='replace') as remote):
+        results = []
+        for request in receipt['requests']:
+            logs = (takewhile(lambda line: not line.startswith('EP_ROLE_DONE '), log)
+                    for log in (main, remote))
+            results.append(transfer_timing_receipt(
+                *logs, request['promptBlocks'], request['decodeBlocks']))
+    return results[0] if receipt['rounds'] == 1 else results
 
 
 def failed_role(path):
@@ -143,7 +209,7 @@ def sha256(path):
     return checksum.hexdigest()
 
 
-def prepare(config, work, edge_mac, exact_decode_returns):
+def prepare(config, work, edge_mac, exact_decode_returns, rounds):
     settings = json.loads(config.read_text())
     backend = {key: settings[key] for key in ('arguments', 'environment')}
     profile = json.dumps(backend, sort_keys=True, separators=(',', ':')).encode()
@@ -151,7 +217,7 @@ def prepare(config, work, edge_mac, exact_decode_returns):
     oracle = json.loads(ref.read_text())
     common = dict(inputs=len(oracle['promptTokenIds']), outputs=oracle['maxNewTokens'],
                   profile='sha256:' + hashlib.sha256(profile).hexdigest(), edgeMac=edge_mac,
-                  exactDecodeReturns=exact_decode_returns)
+                  exactDecodeReturns=exact_decode_returns, rounds=rounds)
     (work / 'providers.json').write_text(json.dumps(dict(common, backend=backend)))
     (work / 'user.json').write_text(json.dumps(dict(
         common, reference=str(ref), referenceSha256=settings['referenceSha256'])))
@@ -164,8 +230,9 @@ def prepare(config, work, edge_mac, exact_decode_returns):
                 Path(backend['arguments'][0]))}}
 
 
-def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False):
-    receipt = prepare(config, work, edge_mac, exact_decode_returns)
+def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False,
+        rounds=1):
+    receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds)
     processes = {}
     stop = work / 'stop'
     private = work / 'private'
@@ -219,7 +286,7 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
         while time.monotonic() < deadline:
             check_interrupted()
             for label, proc in processes.items():
-                if proc.poll() is not None and label != 'user':
+                if proc.poll() is not None and label not in ('user', 'user-warm'):
                     raise RuntimeError(f'{label} exited {proc.returncode}, see {label}.log')
             if name == 'nfd':
                 if socket.is_socket():
@@ -236,7 +303,7 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
         wait_for('nfd', 'socket', 10)
         launch('controller', 'controller', CONTROLLER, '--controller-prefix',
                '/example/uav/controller', '--policy-file', POLICY, '--trust-schema', schema,
-               '--run-for-ms', '3900000')
+               '--run-for-ms', str(3900000 * rounds))
         wait_for('controller', 'NDNSF_CONTROLLER_READY')
         for role, slug in [('main', 'compute'), ('remote', 'source-adapter-UAV1')]:
             launch(role, slug, ACTOR, role, schema, work / 'providers.json', stop)
@@ -245,23 +312,25 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
         sample_gpus(receipt)
         if any(item['peakMiB'] > 256 for item in receipt['gpu'].values()):
             raise RuntimeError('expected idle qualification GPUs')
-        user = launch('user', 'gs', ACTOR, 'user', schema, work / 'user.json', stop)
-        deadline = time.monotonic() + 3670
-        while user.poll() is None:
-            check_interrupted()
-            if time.monotonic() >= deadline:
-                raise TimeoutError('requester did not finish')
-            for name in ('controller', 'main', 'remote', 'nfd'):
-                if processes[name].poll() is not None:
-                    raise RuntimeError(f'{name} stopped during request')
-            if any(failed_role(output / (role + '.log')) for role in ('main', 'remote')):
-                raise RuntimeError('provider failed, see role logs')
-            sample_gpus(receipt)
-            time.sleep(1)
-        if user.returncode != 0 or 'EP_MATCH ' not in (output / 'user.log').read_text():
-            raise RuntimeError(f'requester exited {user.returncode}, see user.log')
-        for role in ('main', 'remote'):
-            wait_for(role, 'EP_ROLE_DONE', 15)
+        for round_id in range(1, rounds + 1):
+            requester = 'user' if round_id == 1 else 'user-warm'
+            user = launch(requester, 'gs', ACTOR, 'user', schema, work / 'user.json', stop)
+            deadline = time.monotonic() + 3670
+            while user.poll() is None:
+                check_interrupted()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'{requester} did not finish')
+                for name in ('controller', 'main', 'remote', 'nfd'):
+                    if processes[name].poll() is not None:
+                        raise RuntimeError(f'{name} stopped during {requester}')
+                if any(failed_role(output / (role + '.log')) for role in ('main', 'remote')):
+                    raise RuntimeError('provider failed, see role logs')
+                sample_gpus(receipt)
+                time.sleep(1)
+            if user.returncode != 0 or 'EP_MATCH ' not in (output / (requester + '.log')).read_text():
+                raise RuntimeError(f'{requester} exited {user.returncode}, see its log')
+            for role in ('main', 'remote'):
+                wait_for(role, f'EP_ROLE_DONE role={role} round={round_id} ', 15)
         receipt['success'] = True
     finally:
         stop.touch()
@@ -272,9 +341,7 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
         if receipt['success']:
             receipt['success'] = check_roles(output, receipt)
         if receipt['success'] and timing:
-            receipt['transferTiming'] = transfer_timing_receipt(
-                output / 'main.log', output / 'remote.log',
-                receipt['promptBlocks'], receipt['decodeBlocks'])
+            receipt['transferTiming'] = paired_transfer_timing(output, receipt)
         receipt['wall'] = time.time() - receipt['start']
         (output / 'result.json').write_text(json.dumps(receipt, indent=2) + '\n')
     if not receipt['success']:
@@ -291,6 +358,8 @@ if __name__ == '__main__':
                         help='use plan-issued edge MACs for the private EP tensor stream')
     parser.add_argument('--exact-decode-returns', action='store_true',
                         help='fetch authenticated decode return segments with plan-derived sizes')
+    parser.add_argument('--rounds', type=int, choices=(1, 2), default=1,
+                        help='run a cold request, optionally followed by a retained-backend warm request')
     args = parser.parse_args()
     if args.exact_decode_returns and not args.edge_mac:
         parser.error('--exact-decode-returns needs --edge-mac')
@@ -300,4 +369,4 @@ if __name__ == '__main__':
     args.output.mkdir()
     with tempfile.TemporaryDirectory(prefix='ep-actors-', dir='/tmp') as temp:
         run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
-            args.timing, args.edge_mac, args.exact_decode_returns)
+            args.timing, args.edge_mac, args.exact_decode_returns, args.rounds)

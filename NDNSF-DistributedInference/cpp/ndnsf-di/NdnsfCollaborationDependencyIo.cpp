@@ -1493,7 +1493,18 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       if (!isEncodedTensorBundle(memberBundle.payload)) {
         throw std::invalid_argument("member-only payload is not an encoded tensor bundle");
       }
-      mergeTransferMetrics(transportMetrics, memberBatch->metrics);
+      memberBundle.expectedSegments = count;
+      memberBundle.expectedBytes = memberBundle.payload.size();
+      attachTransferObservation(edge, memberBundle, "receive", memberBatch->metrics,
+                                m_collectTransferObservations);
+      logDependencyStageMarker("complete", sessionId, edge, m_ctx.localProvider());
+      if (memberBundle.transferObservation) {
+        memberBundle.transferObservation->readySteadyNs = std::chrono::duration_cast<
+          std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      }
+      observeNetworkTransfer(m_workStatistics, inferenceEpochForEdge(edge),
+        NativeNetworkTransferKind::RECEIVE, memberBatch->metrics,
+        memberBundle.transferObservation.get());
       return memberBundle;
     }
     if (edge.useNdnsfDataV1) {

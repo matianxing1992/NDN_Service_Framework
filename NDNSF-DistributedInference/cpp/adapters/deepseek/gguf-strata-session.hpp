@@ -81,6 +81,14 @@ public:
                     std::vector<std::string> environment, GgufStrataExpertRole role);
   ~GgufStrataSession();
 
+  /** Bind a new admitted request to the same idle expert shard. */
+  void
+  bindExpertExecution(GgufStrataExpertRole role, std::chrono::milliseconds timeout);
+
+  /** Release request callbacks once generation and relay work have drained. */
+  void
+  releaseExpertExecution();
+
   /** Run only this expert role's admitted assignments on its own backend. */
   ExpertContributions
   computeExperts(const ExpertBatch& batch, const std::function<void()>& requireActive);

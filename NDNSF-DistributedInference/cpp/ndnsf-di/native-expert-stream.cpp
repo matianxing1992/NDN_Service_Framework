@@ -328,33 +328,71 @@ NativeExpertStream::receive(Peer& channel, const DependencyEdge& input, bool ret
   return batch;
 }
 
+NativeExpertStream::StrataBackend::StrataBackend(
+  deepseek::GgufPipelineMaterials::StrataExecution local, std::size_t hotSlots,
+  std::vector<std::string> environment)
+  : m_local(std::move(local))
+  , m_hotSlots(hotSlots)
+  , m_environment(std::move(environment))
+{
+}
+
+std::uint64_t
+NativeExpertStream::StrataBackend::instanceIdentity() const noexcept
+{
+  return m_session ? m_session->instanceIdentity() : 0;
+}
+
 std::vector<std::int64_t>
 NativeExpertStream::runStrata(const deepseek::GgufPipelineMaterials::StrataExecution& local,
                               std::size_t hotSlots, std::vector<std::string> environment,
                               const std::vector<std::int64_t>& prompt)
 {
-  requireActive();
+  StrataBackend backend(local, hotSlots, std::move(environment));
+  return runStrata(backend, prompt);
+}
+
+std::vector<std::int64_t>
+NativeExpertStream::runStrata(StrataBackend& backend, const std::vector<std::int64_t>& prompt,
+                              const std::function<void()>& onToken)
+{
+  auto& session = backend.m_session;
   try {
+    requireActive();
+    const auto& local = backend.m_local;
     if (local.totalLayers != m_plan.layers() || !local.maxNewTokens ||
         local.maxNewTokens >= local.contextTokens || prompt.empty() != (m_rank != 0) ||
         prompt.size() > local.contextTokens - local.maxNewTokens)
       throw std::invalid_argument("DI_EP_LOCAL_GEOMETRY");
-    deepseek::GgufStrataSession session(local.arguments, local.contextTokens,
-      local.vocabularySize, m_timeout, std::move(environment), role(hotSlots));
-    requireActive();
-    if (m_rank) {
-      serve(session);
-      m_peers[m_rank].io->closeSerialMemberStream(true);
-      return {};
+    if (session) {
+      session->bindExpertExecution(role(backend.m_hotSlots), m_timeout);
     }
+    else {
+      session = std::make_unique<deepseek::GgufStrataSession>(
+        local.arguments, local.contextTokens, local.vocabularySize, m_timeout,
+        backend.m_environment, role(backend.m_hotSlots));
+    }
+    requireActive();
     std::vector<std::int64_t> tokens;
-    session.start(prompt, local.maxNewTokens);
-    while (auto token = session.next([this] { requireActive(); }))
-      tokens.push_back(*token);
-    finish();
+    if (m_rank) {
+      serve(*session);
+      m_peers[m_rank].io->closeSerialMemberStream(true);
+    }
+    else {
+      session->start(prompt, local.maxNewTokens);
+      tokens.reserve(local.maxNewTokens);
+      while (auto token = session->next([this] { requireActive(); })) {
+        tokens.push_back(*token);
+        if (onToken)
+          onToken();
+      }
+      finish();
+    }
+    session->releaseExpertExecution();
     return tokens;
   }
   catch (...) {
+    session.reset();
     m_done = true;
     for (auto& channel : m_peers) {
       if (channel.io)
@@ -401,6 +439,8 @@ NativeExpertStream::send(std::size_t rank, const Batch& batch, bool terminal)
   m_plan.validateReturn(batch, result);
   channel.io->retireSerialMemberOutput(output);
   ++channel.sequence;
+  if (!terminal)
+    ++(batch.isPrompt() ? m_counts.prompt : m_counts.decode);
   return result;
 }
 
@@ -472,6 +512,7 @@ NativeExpertStream::serve(const Compute& compute)
         break;
       channel.pending = std::move(output);
       ++channel.sequence;
+      ++(batch.isPrompt() ? m_counts.prompt : m_counts.decode);
     }
   }
   catch (...) {
