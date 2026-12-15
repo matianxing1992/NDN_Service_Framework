@@ -159,10 +159,76 @@ def paired_transfer_timing(output, receipt):
     return results[0] if receipt['rounds'] == 1 else results
 
 
+def exchange_wire_receipt(output, receipt):
+    fields = ('interests', 'interestBytes', 'data', 'dataBytes')
+    wire = {}
+    for role in ('main', 'remote'):
+        totals = dict.fromkeys(fields, 0)
+        names = set()
+        face_windows_ms = []
+        truncated = False
+        with (output / (role + '.log')).open(errors='replace') as log:
+            for line in log:
+                if line.startswith('EP_EXCHANGE_WIRE_LIMIT '):
+                    truncated = True
+                if not line.startswith('EP_EXCHANGE_WIRE name='):
+                    continue
+                record = dict(item.split('=', 1) for item in line.split()[1:])
+                names.add(record['name'])
+                for field in fields:
+                    totals[field] += int(record[field])
+                first = int(record['firstInterestUs'])
+                last = int(record['lastDataUs'])
+                if first and last >= first:
+                    face_windows_ms.append((last - first) / 1000)
+        wire[role] = {
+            'exchangeRecords': len(names),
+            'outgoingTotals': totals,
+            'coverageMatchesFaceTotals': not truncated and all(
+                totals[field] == receipt['traffic'][role][field] for field in fields),
+            'interestToLastDataFaceWindowMs': timing_summary(face_windows_ms),
+            'traceLimitReached': truncated,
+        }
+    return wire
+
+
 def failed_role(path):
     with path.open('rb') as stream:
         stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4096))
         return b'EP_ROLE_ERROR' in stream.read()
+
+
+def sample_memory(receipt, processes):
+    memory = receipt.setdefault('memory', {'system': {}, 'processes': {}})
+    system = memory['system']
+    meminfo = Path('/proc/meminfo').read_text()
+    total = re.search(r'^MemTotal:\s+(\d+) kB$', meminfo, re.M)
+    available = re.search(r'^MemAvailable:\s+(\d+) kB$', meminfo, re.M)
+    if total and available:
+        amount = int(available[1])
+        system.setdefault('totalKiB', int(total[1]))
+        system.setdefault('firstAvailableKiB', amount)
+        system['minimumAvailableKiB'] = min(system.get('minimumAvailableKiB', amount), amount)
+        system['samples'] = system.get('samples', 0) + 1
+
+    pids = {name: proc.pid for name, proc in processes.items() if proc.poll() is None}
+    for role, backend in receipt.get('gpuProcesses', {}).items():
+        if role not in pids:
+            continue
+        try:
+            if os.getpgid(backend['pid']) == pids[role]:
+                pids[role + '-backend'] = backend['pid']
+        except ProcessLookupError:
+            pass
+    for role, pid in pids.items():
+        try:
+            status = Path(f'/proc/{pid}/status').read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        high = re.search(r'^VmHWM:\s+(\d+) kB$', status, re.M)
+        if high:
+            record = memory['processes'].setdefault(role, {'pid': pid, 'peakRssKiB': 0})
+            record['peakRssKiB'] = max(record['peakRssKiB'], int(high[1]))
 
 
 def sample_gpus(receipt):
@@ -310,6 +376,7 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
         for role in ('main', 'remote'):
             wait_for(role, 'EP_PROVIDER_READY')
         sample_gpus(receipt)
+        sample_memory(receipt, processes)
         if any(item['peakMiB'] > 256 for item in receipt['gpu'].values()):
             raise RuntimeError('expected idle qualification GPUs')
         for round_id in range(1, rounds + 1):
@@ -326,6 +393,7 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                 if any(failed_role(output / (role + '.log')) for role in ('main', 'remote')):
                     raise RuntimeError('provider failed, see role logs')
                 sample_gpus(receipt)
+                sample_memory(receipt, processes)
                 time.sleep(1)
             if user.returncode != 0 or 'EP_MATCH ' not in (output / (requester + '.log')).read_text():
                 raise RuntimeError(f'{requester} exited {user.returncode}, see its log')
@@ -342,6 +410,7 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
             receipt['success'] = check_roles(output, receipt)
         if receipt['success'] and timing:
             receipt['transferTiming'] = paired_transfer_timing(output, receipt)
+            receipt['exchangeWire'] = exchange_wire_receipt(output, receipt)
         receipt['wall'] = time.time() - receipt['start']
         (output / 'result.json').write_text(json.dumps(receipt, indent=2) + '\n')
     if not receipt['success']:

@@ -12,6 +12,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <map>
 
 namespace {
 
@@ -74,6 +75,21 @@ public:
   void
   report() const
   {
+    for (const auto& [name, exchange] : m_exchangeWire) {
+      std::cout << "EP_EXCHANGE_WIRE name=" << name.toUri(ndn::name::UriFormat::CANONICAL)
+                << " interests=" << exchange.sentInterests.count
+                << " interestBytes=" << exchange.sentInterests.bytes
+                << " data=" << exchange.sentData.count
+                << " dataBytes=" << exchange.sentData.bytes
+                << " receivedInterests=" << exchange.receivedInterests.count
+                << " receivedInterestBytes=" << exchange.receivedInterests.bytes
+                << " receivedData=" << exchange.receivedData.count
+                << " receivedDataBytes=" << exchange.receivedData.bytes
+                << " firstInterestUs=" << exchange.firstInterestUs
+                << " lastDataUs=" << exchange.lastDataUs << '\n';
+    }
+    if (m_exchangeWireTruncated)
+      std::cout << "EP_EXCHANGE_WIRE_LIMIT reached\n";
     std::cout << "EP_TRAFFIC roots=" << m_roots.size() << " data=" << m_packets
               << " dataBytes=" << m_dataBytes << " interests=" << m_interests
               << " interestBytes=" << m_interestBytes << std::endl;
@@ -83,6 +99,54 @@ public:
   }
 
 private:
+  struct PacketTotals
+  {
+    std::uint64_t count = 0;
+    std::uint64_t bytes = 0;
+  };
+
+  struct ExchangeWire
+  {
+    PacketTotals sentInterests;
+    PacketTotals receivedInterests;
+    PacketTotals sentData;
+    PacketTotals receivedData;
+    std::int64_t firstInterestUs = 0;
+    std::int64_t lastDataUs = 0;
+  };
+
+  void
+  recordExchange(const ndn::Name& name, std::size_t prefixSize, std::size_t wireBytes,
+                 bool data, bool outgoing, std::chrono::steady_clock::time_point at)
+  {
+    static const ndn::name::Component operation("OP");
+    static const ndn::name::Component index("INDEX");
+    for (std::size_t i = prefixSize; i + 3 < name.size(); ++i) {
+      if (name.get(i) != operation || name.get(i + 2) != index)
+        continue;
+      auto key = name.getPrefix(i + 4);
+      auto pos = m_exchangeWire.lower_bound(key);
+      if (pos == m_exchangeWire.end() || pos->first != key) {
+        if (m_exchangeWire.size() >= 2 * m_rootLimit) {
+          m_exchangeWireTruncated = true;
+          return;
+        }
+        pos = m_exchangeWire.emplace_hint(pos, std::move(key), ExchangeWire{});
+      }
+      auto& exchange = pos->second;
+      auto& totals = data ? (outgoing ? exchange.sentData : exchange.receivedData)
+                          : (outgoing ? exchange.sentInterests : exchange.receivedInterests);
+      ++totals.count;
+      totals.bytes += wireBytes;
+      const auto us = std::chrono::duration_cast<std::chrono::microseconds>(at.time_since_epoch());
+      if (!data && outgoing && !exchange.firstInterestUs)
+        exchange.firstInterestUs = us.count();
+      if (data && !outgoing)
+        exchange.lastDataUs = us.count();
+      return;
+    }
+  }
+
   void
   observe(const ndn::Block& wire, bool outgoing)
   {
@@ -103,8 +167,11 @@ private:
       const auto& name = data.getName();
       if (!(outgoing ? m_local : m_peer).isPrefixOf(name))
         return;
-      if (m_timing)
+      if (m_timing) {
         reportRoot(at, name, outgoing ? "dataSent" : "dataReceived");
+        recordExchange(name, (outgoing ? m_local : m_peer).size(), wire.size(),
+                       true, outgoing, at);
+      }
       if (outgoing) {
         ++m_packets;
         m_dataBytes += wire.size();
@@ -123,8 +190,11 @@ private:
       const auto& name = interest.getName();
       if (!(outgoing ? m_peer : m_local).isPrefixOf(name))
         return;
-      if (m_timing)
+      if (m_timing) {
         reportRoot(at, name, outgoing ? "interestSent" : "interestReceived");
+        recordExchange(name, (outgoing ? m_peer : m_local).size(), wire.size(),
+                       false, outgoing, at);
+      }
       if (outgoing) {
         ++m_interests;
         m_interestBytes += wire.size();
@@ -155,7 +225,9 @@ private:
   const std::size_t m_rootLimit;
   const bool m_timing;
   bool m_wrongRootSignature = false;
+  bool m_exchangeWireTruncated = false;
   std::set<ndn::Name> m_roots;
+  std::map<ndn::Name, ExchangeWire> m_exchangeWire;
   std::size_t m_packets = 0;
   std::size_t m_dataBytes = 0;
   std::size_t m_interests = 0;
