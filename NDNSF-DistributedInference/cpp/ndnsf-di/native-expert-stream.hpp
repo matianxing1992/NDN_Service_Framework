@@ -60,6 +60,10 @@ public:
     std::uint64_t
     instanceIdentity() const noexcept;
 
+    /** Close the idle backend and confirm a normal exit. */
+    bool
+    close() noexcept;
+
   private:
     friend class NativeExpertStream;
     const deepseek::GgufPipelineMaterials::StrataExecution m_local;

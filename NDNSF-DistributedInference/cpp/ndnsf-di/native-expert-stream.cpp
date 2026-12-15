@@ -343,6 +343,13 @@ NativeExpertStream::StrataBackend::instanceIdentity() const noexcept
   return m_session ? m_session->instanceIdentity() : 0;
 }
 
+bool
+NativeExpertStream::StrataBackend::close() noexcept
+{
+  auto session = std::move(m_session);
+  return session && session->close();
+}
+
 std::vector<std::int64_t>
 NativeExpertStream::runStrata(const deepseek::GgufPipelineMaterials::StrataExecution& local,
                               std::size_t hotSlots, std::vector<std::string> environment,

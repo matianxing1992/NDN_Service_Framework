@@ -422,6 +422,17 @@ BOOST_AUTO_TEST_CASE(AuthorityLostDuringReadyStopsChild)
   BOOST_CHECK_EQUAL(checks, 2U);
 }
 
+BOOST_AUTO_TEST_CASE(BackendCloseChecksObservedExitStatus)
+{
+  for (const int code : {0, 3}) {
+    const auto script = std::string("printf 'READY 16 stop\\n'\nIFS= read -r line\nexit ") +
+                        std::to_string(code);
+    GgufStrataSession session({"/bin/sh", "-c", script}, 16, 8, std::chrono::seconds(5));
+    BOOST_CHECK_EQUAL(session.close(), code == 0);
+    BOOST_CHECK(!session.isUsable());
+  }
+}
+
 BOOST_AUTO_TEST_CASE(InterruptedBackendCannotReusePartialAssignment)
 {
   ExpertParallelPlan plan(2, 10, 4, 2048, {"/a", "/b"});

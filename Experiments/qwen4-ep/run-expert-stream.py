@@ -70,18 +70,40 @@ def reap(name, child, receipt):
         receipt['remainingGroups'].append(child.pid)
 
 
+ROLE_DONE = re.compile(
+    r'^EP_ROLE_DONE role=(\w+) round=(\d+) backend=(\d+) '
+    r'request=(\S+) prompt=(\d+) decode=(\d+)$')
+
+
+def role_log(log):
+    for line in log:
+        # The diagnostic logger and the actor may share one output descriptor.
+        marker = line.find('EP_ROLE_DONE ')
+        if marker > 0:
+            yield line[:marker] + '\n'
+            yield line[marker:]
+        else:
+            yield line
+
+
 def check_roles(output, receipt):
     logs = {}
     traffic = {}
     instances = {}
     requests = {}
     for role in ('main', 'remote'):
+        lines = []
+        records = []
         with (output / (role + '.log')).open(errors='replace') as log:
-            logs[role] = ''.join(line for line in log if line.startswith(
-                ('NDNSF_EP_', 'EP_TRAFFIC ', 'EP_ROLE_DONE ', 'EP_TOKEN_TIMES ')))
-        records = re.findall(
-            rf'^EP_ROLE_DONE role={role} round=(\d+) backend=(\d+) '
-            r'request=(\S+) prompt=(\d+) decode=(\d+)$', logs[role], re.M)
+            for line in role_log(log):
+                if line.startswith(('NDNSF_EP_', 'EP_TRAFFIC ', 'EP_TOKEN_TIMES ')):
+                    lines.append(line)
+                if line.startswith('EP_ROLE_DONE '):
+                    match = ROLE_DONE.match(line)
+                    if not match or match[1] != role:
+                        return False
+                    records.append(match.groups()[1:])
+        logs[role] = ''.join(lines)
         if [int(record[0]) for record in records] != list(range(1, receipt['rounds'] + 1)):
             return False
         ids = {int(record[1]) for record in records}
@@ -150,10 +172,11 @@ def record_tokens(output, receipt, log, requests):
 def paired_transfer_timing(output, receipt):
     with ((output / 'main.log').open(errors='replace') as main,
           (output / 'remote.log').open(errors='replace') as remote):
+        normalized = tuple(role_log(log) for log in (main, remote))
         results = []
         for request in receipt['requests']:
             logs = (takewhile(lambda line: not line.startswith('EP_ROLE_DONE '), log)
-                    for log in (main, remote))
+                    for log in normalized)
             results.append(transfer_timing_receipt(
                 *logs, request['promptBlocks'], request['decodeBlocks']))
     return results[0] if receipt['rounds'] == 1 else results

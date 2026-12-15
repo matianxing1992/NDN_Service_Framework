@@ -519,8 +519,10 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
   pump(face, std::chrono::milliseconds(TIMEOUT_MS * job.rounds) + 120s, [&] {
     return std::filesystem::exists(shutdown);
   });
-  if (completed.load() != job.rounds || failed.load())
+  if (active.load() || completed.load() != job.rounds || failed.load())
     throw std::runtime_error("EP role incomplete");
+  if (!backend.close())
+    throw std::runtime_error("EP backend did not exit normally");
 }
 
 } // namespace

@@ -131,6 +131,10 @@ public:
    */
   void stopAndDrain();
 
+  /** Reap the backend and report whether it exited zero without escalation. */
+  bool
+  close() noexcept;
+
   /** True while the owned child has not been reaped and no poison is recorded.
    *
    * This probe performs no I/O. An unexpected child exit is observed by the

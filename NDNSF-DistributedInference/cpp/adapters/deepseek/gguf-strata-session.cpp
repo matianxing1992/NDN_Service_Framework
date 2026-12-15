@@ -38,6 +38,7 @@ constexpr std::size_t kMaxLineBytes = 64 * 1024;
 constexpr std::size_t kMaxTokensPerLine = 256;
 constexpr std::chrono::milliseconds kMaxTimeout{24 * 60 * 60 * 1000};
 constexpr std::chrono::milliseconds kCleanupGrace{2000};
+constexpr std::chrono::milliseconds kExpertCleanupGrace{10000};
 constexpr std::chrono::milliseconds kTermGrace{500};
 constexpr std::chrono::milliseconds kKillGrace{2000};
 constexpr int kExecutionGuardPollMs = 10;
@@ -159,6 +160,8 @@ struct GgufStrataSession::Process
   bool m_expertExecutionReleased = false;
   bool m_active = false;
   bool m_stopSent = false;
+  bool m_exitedCleanly = false;
+  bool m_forcedExit = false;
   std::string m_pending;
 };
 
@@ -216,7 +219,8 @@ GgufStrataSession::Process::waitForExit(
   while (true) {
     int status = 0;
     const auto result = ::waitpid(m_child, &status, WNOHANG);
-    if (result == m_child || (result < 0 && errno == ECHILD)) {
+    if (result == m_child) {
+      m_exitedCleanly = WIFEXITED(status) && WEXITSTATUS(status) == 0;
       m_child = -1;
       return true;
     }
@@ -240,9 +244,14 @@ GgufStrataSession::Process::cleanup(bool graceful) noexcept
   closeInput();
   if (m_child > 0) {
     bool reaped = false;
-    if (graceful)
-      reaped = waitForExit(std::min(m_timeout, kCleanupGrace));
+    if (graceful) {
+      // Released EP children must unregister their host expert arenas and free device memory.
+      const auto limit = m_expertExecutionReleased && !m_poisoned ? kExpertCleanupGrace
+                                                               : kCleanupGrace;
+      reaped = waitForExit(std::min(m_timeout, limit));
+    }
     if (!reaped) {
+      m_forcedExit = true;
       ::kill(m_child, SIGTERM);
       reaped = waitForExit(std::min(m_timeout, kTermGrace));
     }
@@ -1013,6 +1022,13 @@ GgufStrataSession::stopAndDrain()
   if (!isUsable())
     throw std::runtime_error("GGUF_STRATA_POISONED");
   m_process->stopAndDrain();
+}
+
+bool
+GgufStrataSession::close() noexcept
+{
+  m_process->cleanup(true);
+  return m_process->m_exitedCleanly && !m_process->m_forcedExit;
 }
 
 bool
