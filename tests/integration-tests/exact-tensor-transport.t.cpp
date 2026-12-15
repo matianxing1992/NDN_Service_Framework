@@ -4346,9 +4346,8 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   // authenticated fixed-count manifest is also admissible. Spec 285 measures
   // both geometries; the bounded discovery round trip is not required by the
   // transport itself.
-  BOOST_REQUIRE_MESSAGE(
-    !relayMode || boundedManifest || probeManifest,
-    "backend relay requires NDNSF_MOE_PROBE_MANIFEST=1 or bounded");
+  // Member-only data plane authenticates every segment with the session
+  // salt+MAC; the relay does not require a signed segment manifest.
   BOOST_REQUIRE_MESSAGE(
     !relayMode || !kernelRequested,
     "backend relay is exclusive with NDNSF_MOE_PROBE_KERNEL");
@@ -4451,15 +4450,20 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   }
 
   if (boundedManifest) {
-    constexpr std::size_t maxRows = MAX_MOE_PROBE_ROWS;
+    const std::size_t maxRows =
+      relayMode ? static_cast<std::size_t>(rowCount) : MAX_MOE_PROBE_ROWS;
+    constexpr std::uint64_t maxRelayExperts = 4;
     const auto rowBytes = static_cast<std::uint64_t>(width) * sizeof(float);
-    const auto idsBytes = std::uint64_t{maxRows} * 2U * sizeof(std::int64_t);
+    const auto idsBytes =
+      std::uint64_t{maxRows} * maxRelayExperts * sizeof(std::int64_t);
     dispatchMaxBytes = tensorBundleEncodedSize({
-      {std::string("selected_expert_ids").size(), 2, idsBytes},
-      {std::string("shared_activation").size(), 2, maxRows * rowBytes}});
+      {std::string("selected_expert_ids").size(), idShape.size(), idsBytes},
+      {std::string("shared_activation").size(), activationShape.size(),
+       maxRows * rowBytes}});
     returnMaxBytes = tensorBundleEncodedSize({
-      {std::string("expert_output_ids").size(), 2, idsBytes},
-      {std::string("expert_output_rows").size(), 3, maxRows * 2U * rowBytes}});
+      {std::string("expert_output_ids").size(), idShape.size(), idsBytes},
+      {std::string("expert_output_rows").size(), outputRowShape.size(),
+       maxRows * maxRelayExperts * rowBytes}});
     dispatchMaxSegments = segmentCountForBytes(dispatchMaxBytes);
     returnMaxSegments = segmentCountForBytes(returnMaxBytes);
     BOOST_REQUIRE_LE(dispatchMaxBytes + returnMaxBytes, MOE_GROUP_BYTES);
@@ -5730,7 +5734,7 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     // contributions are transposed for the wire and back.
     const auto dispatchRelayBlock =
       [&](std::size_t roundIndex, const Relay::BatchRequest& request) {
-        const auto& direction = roundDirections[roundIndex].dispatch;
+        auto& direction = roundDirections[roundIndex].dispatch;
         const std::size_t relayCount = request.expertIds.size();
         const std::size_t relayRows = request.rowCount;
         const std::vector<std::int64_t> relayIdShape =
@@ -5752,6 +5756,11 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
                        relayActivationShape,
                        copyFloat32Bytes(request.activations.data(),
                                         request.activations.size())}});
+        if (direction.edge.segmentManifest) {
+          direction.edge.segmentManifest->sourceSegments =
+            static_cast<std::uint32_t>(segmentCountForBytes(dispatchBundle.payload.size()));
+          direction.endpoint.segmentManifest = direction.edge.segmentManifest;
+        }
         mainIo.publishOutput(sessionId, direction.edge, dispatchBundle);
         auto fetch = remoteIo.prefetchInput(sessionId, direction.edge);
         const auto admitted = awaitFetch(fetch, "relay expert dispatch block");
@@ -5781,7 +5790,7 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     const auto returnRelayBlock =
       [&](std::size_t roundIndex, const Relay::BatchResult& result,
           const Relay::BatchRequest& request) {
-        const auto& direction = roundDirections[roundIndex].returned;
+        auto& direction = roundDirections[roundIndex].returned;
         const std::size_t experts = result.expertIds.size();
         const std::size_t rows = request.rowCount;
         const std::vector<std::int64_t> relayIdShape =
@@ -5808,6 +5817,11 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
                        relayIdShape, encodeInt64Values(ids)},
            NamedTensor{"expert_output_rows", TensorElementType::Float32,
                        relayOutputShape, copyFloat32Bytes(wire.data(), wire.size())}});
+        if (direction.edge.segmentManifest) {
+          direction.edge.segmentManifest->sourceSegments =
+            static_cast<std::uint32_t>(segmentCountForBytes(returnBundle.payload.size()));
+          direction.endpoint.segmentManifest = direction.edge.segmentManifest;
+        }
         remoteIo.publishOutput(sessionId, direction.edge, returnBundle);
         auto fetch = mainIo.prefetchInput(sessionId, direction.edge);
         const auto admitted = awaitFetch(fetch, "relay expert return block");
@@ -5816,7 +5830,7 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         const auto& admittedIdsTensor = findTensor(tensors, "expert_output_ids");
         const auto& admittedRowsTensor = findTensor(tensors, "expert_output_rows");
         BOOST_REQUIRE(admittedIdsTensor.shape == relayIdShape);
-        BOOST_REQUIRE(admittedRowsTensor.shape == outputRowShape);
+        BOOST_REQUIRE(admittedRowsTensor.shape == relayOutputShape);
         BOOST_REQUIRE(decodeInt64Tensor(admittedIdsTensor) == ids);
         BOOST_REQUIRE_EQUAL(admittedRowsTensor.payload.size(),
                             wire.size() * sizeof(float));
