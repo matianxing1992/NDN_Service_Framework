@@ -711,7 +711,9 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     mode == "inline-deferred-cancel";
   const bool deferredBarrier = mode == "inline-deferred-barrier";
   const bool cancelManifestMembers = mode == "manifest-authenticated-cancel";
-  const bool manifestAuthenticated = mode == "manifest-authenticated" || cancelManifestMembers;
+  const bool manifestMac = mode == "manifest-authenticated-mac";
+  const bool manifestAuthenticated =
+    mode == "manifest-authenticated" || cancelManifestMembers || manifestMac;
   const bool cancelInlineOverflow = mode == "inline-oversize-cancel";
   const bool inlineOversize = mode == "inline-oversize" || cancelInlineOverflow;
   const bool cancelRollingMembers = mode == "inline-multi-window-cancel";
@@ -1255,6 +1257,9 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       producerContext, 5000, chunkSize, 60000, producerCoordinator, nullptr, 0, producerWork,
       largeDiskPublication ? 64U << 20 : mode == "disk" ? 1U << 20 : 0U,
       nullptr, {}, collectTransferObservations);
+  const auto manifestKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5a);
+  if (manifestMac)
+    producerIo.setMemberSessionMacKey(manifestKey);
   std::shared_ptr<BoundedWorkerPool> sharedReadyWorkers;
   if (mode == "inline-pool-multi") {
     sharedReadyWorkers = std::make_shared<BoundedWorkerPool>("fixture shared DI readiness", 2);
@@ -1331,6 +1336,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       nullptr, prefetchWorkerCount, consumerWork, 0, sharedReadyWorkers,
       std::move(submitReady), collectTransferObservations,
       deferredInlineRoot || deferredBarrier);
+  if (manifestMac)
+    consumerIo.setMemberSessionMacKey(manifestKey);
   cancelWindowFetch = [&consumerIo] { consumerIo.cancelPendingPrefetches(); };
   if (mode == "inline-packed-publish-bounds" || mode == "inline-packed-publish-inflight") {
     const auto rawBudget = mode == "inline-packed-publish-bounds" ?
@@ -2726,7 +2733,10 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     BOOST_CHECK_EQUAL(requestedSegments.size(), manifestSourceSegments);
     for (const auto& [name, wire] : uniquePackets) {
       const ndn::Data packet(ndn::Block(std::make_shared<const ndn::Buffer>(wire)));
-      if (name == ndn::Name(edge.manifestDataName)) {
+      if (manifestMac) {
+        BOOST_CHECK_EQUAL(packet.getSignatureType(), ndn::tlv::SignatureHmacWithSha256);
+      }
+      else if (name == ndn::Name(edge.manifestDataName)) {
         BOOST_CHECK(packet.getSignatureInfo().hasKeyLocator());
       }
       else {
@@ -2736,6 +2746,10 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     }
     const auto originals = uniquePackets;
     const auto before = packets;
+    producerIo.setMemberSessionMacKey(manifestMac
+      ? std::make_shared<const std::vector<std::uint8_t>>(32, 0xa5) : manifestKey);
+    BOOST_CHECK_THROW(producerIo.publishOutput("session-v3", edge, original), std::invalid_argument);
+    producerIo.setMemberSessionMacKey(manifestMac ? manifestKey : nullptr);
     BOOST_REQUIRE_NO_THROW(producerIo.publishOutput("session-v3", edge, original));
     auto reread = consumerIo.prefetchInput("session-v3", edge);
     environment.pumpUntil([&] { return reread.wait_for(0ms) == std::future_status::ready; });
@@ -2829,6 +2843,11 @@ BOOST_AUTO_TEST_CASE(TransfersVerifiedTensorWithoutDiagnosticReceipts)
 BOOST_AUTO_TEST_CASE(ManifestTensorUsesProvenDigestNamesAndReplaysOriginals)
 {
   runTransfer("manifest-authenticated", true, 0, 1);
+}
+
+BOOST_AUTO_TEST_CASE(MacManifestTensorRejectsKeyChangeAndReplaysOriginals)
+{
+  runTransfer("manifest-authenticated-mac", true, 0, 1);
 }
 
 BOOST_AUTO_TEST_CASE(CancellingParkedManifestMembersCompletesOnce)

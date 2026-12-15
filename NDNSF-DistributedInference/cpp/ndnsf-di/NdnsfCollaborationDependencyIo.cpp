@@ -2923,6 +2923,9 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
                                       NativeWorkKind::LOCAL);
       const std::string& requesterCanonical = m_requesterCanonicalUri;
       const auto payloadDigest = sha256TensorBytes(bundleForWire.payload);
+      const auto publishKey = memberKey(edge);
+      if (m_memberOnly && !publishKey)
+        throw std::invalid_argument("member-only publication requires an admitted edge key");
       std::string fingerprint;
       fingerprint.reserve(1024);
       const auto appendField = [&fingerprint](std::string_view value) {
@@ -2953,6 +2956,8 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       appendUint(chunkSize);
       appendUint(static_cast<std::uint64_t>(m_freshnessMs));
       appendUint(edge.inlineFirstSegment ? 1U : 0U);
+      appendUint(m_memberOnly ? 1U : 0U);
+      appendField(publishKey ? sha256TensorBytes(*publishKey) : std::string{});
       appendUint(edge.collectiveOperationIndex);
       appendField(edge.collectiveSourceLayoutDigest);
       appendField(edge.collectiveTargetLayoutDigest);
@@ -3013,6 +3018,11 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         }
         if (cached->second.manifest || !cached->second.originals.empty()) {
           CollaborationTransferMetrics retryMetrics;
+          if (publishKey) {
+            retryMetrics.memberAuthMode = CollaborationTransferMetrics::MemberAuthMode::SessionMac;
+            retryMetrics.sessionMacKey = publishKey;
+            retryMetrics.rootUsesMemberMac = true;
+          }
           const auto& keyScope = edge.transportScope.empty() ? edge.scope : edge.transportScope;
           const auto replayed = cached->second.manifest
             ? m_ctx.replayManifestAuthenticatedExactData(
@@ -3150,16 +3160,11 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       CollaborationTransferMetrics transportMetrics;
       transportMetrics.localWorkObserver = detail::makeCollaborationWorkObserver(
         m_workStatistics, publicationInferenceEpochForEdge(edge));
-      if (!m_signaturePathOnly) {
-        if (const auto publishKey = memberKey(edge)) {
-          transportMetrics.memberAuthMode =
-            CollaborationTransferMetrics::MemberAuthMode::SessionMac;
-          transportMetrics.sessionMacKey = publishKey;
-          transportMetrics.rootUsesMemberMac = true;
-        }
+      if (publishKey) {
+        transportMetrics.memberAuthMode = CollaborationTransferMetrics::MemberAuthMode::SessionMac;
+        transportMetrics.sessionMacKey = publishKey;
+        transportMetrics.rootUsesMemberMac = true;
       }
-      if (m_memberOnly && !transportMetrics.sessionMacKey)
-        throw std::invalid_argument("member-only publication requires an admitted edge key");
       const auto saltDone = std::chrono::steady_clock::now();
       bool published = false;
       // Phase 2: the plan carries the geometry, so no root/manifest object is

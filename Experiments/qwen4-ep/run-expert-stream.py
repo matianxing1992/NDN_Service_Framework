@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from expert_coverage import coverage_receipt
+from expert_coverage import coverage_receipt, transfer_timing_receipt
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE.parents[1] / 'tests/minindn'
@@ -73,7 +73,9 @@ def check_roles(output, receipt):
     logs = {}
     traffic = {}
     for role in ('main', 'remote'):
-        logs[role] = (output / (role + '.log')).read_text(errors='replace')
+        with (output / (role + '.log')).open(errors='replace') as log:
+            logs[role] = ''.join(line for line in log
+                                 if line.startswith(('NDNSF_EP_', 'EP_TRAFFIC ')))
         records = re.findall(r'EP_TRAFFIC roots=(\d+) data=(\d+) dataBytes=(\d+) '
                              r'interests=(\d+) interestBytes=(\d+)', logs[role])
         if len(records) != 1:
@@ -139,27 +141,28 @@ def sha256(path):
     return checksum.hexdigest()
 
 
-def prepare(config, work):
+def prepare(config, work, edge_mac):
     settings = json.loads(config.read_text())
     backend = {key: settings[key] for key in ('arguments', 'environment')}
     profile = json.dumps(backend, sort_keys=True, separators=(',', ':')).encode()
     ref = Path(settings['reference']).resolve(strict=True)
     oracle = json.loads(ref.read_text())
     common = dict(inputs=len(oracle['promptTokenIds']), outputs=oracle['maxNewTokens'],
-                  profile='sha256:' + hashlib.sha256(profile).hexdigest())
+                  profile='sha256:' + hashlib.sha256(profile).hexdigest(), edgeMac=edge_mac)
     (work / 'providers.json').write_text(json.dumps(dict(common, backend=backend)))
     (work / 'user.json').write_text(json.dumps(dict(
         common, reference=str(ref), referenceSha256=settings['referenceSha256'])))
     return {**common, 'referenceSha256': settings['referenceSha256'],
             'sha256': {str(path): sha256(path) for path in (
-                config, POLICY, ACTOR, CONTROLLER, BINDIR / 'nfd',
+                config, Path(__file__).resolve(), HERE / 'expert_coverage.py',
+                POLICY, ACTOR, CONTROLLER, BINDIR / 'nfd',
                 Path('/usr/local/lib/libndnsf-distributed-inference.so'),
                 Path('/usr/local/lib/libndn-service-framework.so'),
                 Path(backend['arguments'][0]))}}
 
 
-def run(config, output, work):
-    receipt = prepare(config, work)
+def run(config, output, work, timing=False, edge_mac=False):
+    receipt = prepare(config, work, edge_mac)
     processes = {}
     stop = work / 'stop'
     private = work / 'private'
@@ -182,7 +185,8 @@ def run(config, output, work):
         'udp { listen no mcast no } }\n'
         'authorizations { authorize {\ncertfile any\nprivileges {\nfaces\nfib\n'
         'strategy-choice\ncs\n}\n} }\nrib { localhost_security { trust-anchor { type any } } }\n')
-    receipt.update(start=time.time(), pids={}, exits={}, forced=[], remainingGroups=[], success=False)
+    receipt.update(start=time.time(), pids={}, exits={}, forced=[], remainingGroups=[], success=False,
+                   timing=timing)
 
     def launch(name, slug, *args):
         check_interrupted()
@@ -197,6 +201,9 @@ def run(config, output, work):
         if name == 'controller':
             local.update(NDNSF_FILE_KEYRING=str(ring),
                          NDNSF_CONTROLLER_GENERATION_STATE=str(ring.with_name('generation.state')))
+        if timing and name in ('main', 'remote'):
+            local.update(NDNSF_DI_RUNTIME_TIMING='1', NDNSF_DI_PUBLISH_TIMING='1',
+                         NDNSF_DI_DECODE_TIMING='1', NDNSF_EXACT_DATA_VALIDATOR_TIMING='1')
         with (output / (name + '.log')).open('w') as log:
             child = subprocess.Popen(args, cwd=home, env=local, stdout=log,
                                      stderr=subprocess.STDOUT, start_new_session=True)
@@ -214,8 +221,10 @@ def run(config, output, work):
             if name == 'nfd':
                 if socket.is_socket():
                     return
-            elif message in (output / (name + '.log')).read_text(errors='replace'):
-                return
+            else:
+                with (output / (name + '.log')).open(errors='replace') as log:
+                    if any(message in line for line in log):
+                        return
             time.sleep(0.1)
         raise TimeoutError(name + ' ' + message)
 
@@ -259,6 +268,10 @@ def run(config, output, work):
                                    any(receipt['exits'].values()))
         if receipt['success']:
             receipt['success'] = check_roles(output, receipt)
+        if receipt['success'] and timing:
+            receipt['transferTiming'] = transfer_timing_receipt(
+                output / 'main.log', output / 'remote.log',
+                receipt['promptBlocks'], receipt['decodeBlocks'])
         receipt['wall'] = time.time() - receipt['start']
         (output / 'result.json').write_text(json.dumps(receipt, indent=2) + '\n')
     if not receipt['success']:
@@ -269,10 +282,15 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('config', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--timing', action='store_true',
+                        help='collect detailed C++ transfer timings for diagnosis')
+    parser.add_argument('--edge-mac', action='store_true',
+                        help='use plan-issued edge MACs for the private EP tensor stream')
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     os.umask(0o077)
     args.output.mkdir()
     with tempfile.TemporaryDirectory(prefix='ep-actors-', dir='/tmp') as temp:
-        run(args.config.resolve(strict=True), args.output.resolve(), Path(temp))
+        run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
+            args.timing, args.edge_mac)

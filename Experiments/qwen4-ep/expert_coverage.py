@@ -1,6 +1,70 @@
 """Reconcile Strata routing and execution evidence for one fixed placement."""
 
 import re
+from collections import defaultdict
+from math import ceil
+from statistics import mean
+
+
+def timing_summary(samples):
+    if not samples:
+        return {'count': 0}
+    ordered = sorted(samples)
+    return {'count': len(ordered), 'meanMs': mean(ordered),
+            **{f'p{q}Ms': ordered[ceil(q * len(ordered) / 100) - 1] for q in (50, 95, 99)}}
+
+
+def transfer_timing_receipt(main, remote, prompt_blocks, decode_blocks):
+    """Align both Face clocks on one host and summarize the decode operations."""
+    first, last = 2 * prompt_blocks, 2 * (prompt_blocks + decode_blocks)
+    events = defaultdict(lambda: defaultdict(list))
+    work = {}
+    root = re.compile(
+        r'EP_ROOT_WIRE kind=(\w+) steady_us=(\d+) name=.*?/(?:8=)?OP/'
+        r'(?:8=)?(EXPERT_RETURN|EXPERT_DISPATCH)/(?:8=)?INDEX/(?:8=)?(\d+)/')
+    markers = {
+        'corePrepare': re.compile(r'NDNSF_CORE_PUBLISH_SPLIT_MS prepare=([\d.eE+-]+)'),
+        'diSealEncode': re.compile(r'NDNSF_DI_PUBLISH_SPLIT_MS .*?seal_encode=([\d.eE+-]+)'),
+        'rootValidation': re.compile(r'NDNSF_EXACT_DATA_MANIFEST_ROOT_MS ([\d.eE+-]+) accepted=1'),
+    }
+    limited = False
+    for role, path in [('main', main), ('remote', remote)]:
+        measured = {key: [] for key in markers}
+        with path.open(errors='replace') as log:
+            for line in log:
+                limited |= 'EP_ROOT_WIRE_LIMIT' in line
+                match = root.search(line)
+                if match:
+                    event, stamp, kind, index = match.groups()
+                    number = int(index)
+                    if first <= number < last:
+                        events[(kind, number)][event].append(int(stamp))
+                for key, pattern in markers.items():
+                    match = pattern.search(line)
+                    if match:
+                        measured[key].append(float(match[1]))
+        # An extra record would make the stage boundary ambiguous.
+        work[role] = {key: timing_summary(values[prompt_blocks:-1])
+                      if len(values) == prompt_blocks + decode_blocks + 1
+                      else {'count': 0, 'observedRecords': len(values)}
+                      for key, values in measured.items()}
+
+    kinds = ('interestSent', 'interestReceived', 'dataSent', 'dataReceived')
+    wire = {}
+    for direction in ('EXPERT_DISPATCH', 'EXPERT_RETURN'):
+        legs, hold = [], []
+        for (operation, _), stamps in events.items():
+            if operation != direction or any(len(stamps[kind]) != 1 for kind in kinds):
+                continue
+            requested, arrived, sent, received = (stamps[kind][0] for kind in kinds)
+            if not requested <= arrived <= sent <= received:
+                continue
+            legs.append(((arrived - requested) + (received - sent)) / 1000)
+            hold.append((sent - arrived) / 1000)
+        wire[direction] = {'faceTransit': timing_summary(legs),
+                           'interestHoldAtProducer': timing_summary(hold),
+                           'unpaired': decode_blocks - len(legs)}
+    return {'rootWire': wire, 'decodeStages': work, 'traceLimitReached': limited}
 
 
 def coverage_receipt(main, remote, completed, *, inputs=4096, outputs=512, rounds=1,

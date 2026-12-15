@@ -520,8 +520,7 @@ SegmentManifestVerifier::fullName(ndn::Name name, const Record& entry)
 bool
 SegmentManifestVerifier::matches(const ndn::Data& data, const ndn::Name& name, const Record& entry)
 {
-  return data.getSignatureType() == ndn::tlv::DigestSha256 &&
-         data.wireEncode().size() == entry.wireSize && data.getFullName() == name;
+  return data.wireEncode().size() == entry.wireSize && data.getFullName() == name;
 }
 
 void
@@ -567,7 +566,10 @@ void
 SegmentManifestVerifier::acceptPage(uint32_t page, const ndn::Data& data)
 {
   const auto name = pageFullName(page);
-  require(!data.getFinalBlock() && matches(data, name, m_pages.at(page)),
+  const auto expectedType = m_root.isMacAuthenticated()
+    ? ndn::tlv::SignatureHmacWithSha256 : ndn::tlv::DigestSha256;
+  require(!data.getFinalBlock() && data.getSignatureType() == expectedType &&
+          matches(data, name, m_pages.at(page)),
           "segment-manifest-page-mismatch");
   const auto pageSize = m_preservesSources ? PRESERVED_SOURCE_PACKETS_PER_PAGE : PAGE_SIZE;
   const auto start = page * pageSize;
@@ -623,9 +625,8 @@ SegmentManifestVerifier::matchesSource(uint32_t segment, const ndn::Data& data) 
   }
   static const ndn::name::Component sourceComponent("DATA");
   const auto& name = data.getName();
-  // A MAC-authenticated root (approved Spec 285 edge-salt exception) carries
-  // members authenticated by their per-object MAC instead of a digest
-  // signature; the member MAC is verified before this geometry/digest check.
+  // The admitted root commits the original wire through the authenticated
+  // digest chain, including the source's signature type.
   const auto expectedType = m_root.isMacAuthenticated()
     ? ndn::tlv::SignatureHmacWithSha256 : ndn::tlv::DigestSha256;
   // Match the exact typed name and then compare the same full-wire digest.

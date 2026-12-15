@@ -1,6 +1,7 @@
 #include "tests/boost-test.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
 #include "ndn-service-framework/common.hpp"
+#include "ndn-service-framework/ServiceProvider.hpp"
 
 #include <boost/asio/post.hpp>
 
@@ -397,6 +398,51 @@ BOOST_AUTO_TEST_CASE(ValidChainAndRepeatedDataUseTheConfiguredRoot)
     BOOST_CHECK_EQUAL(result.success, 1U);
     BOOST_CHECK_EQUAL(result.failure, 0U);
   }
+}
+
+BOOST_AUTO_TEST_CASE(MacAuthenticatedManifestAdmitsOnlyCommittedPages)
+{
+  Fixture fixture;
+  const auto now = ndn::time::system_clock::now();
+  const ndn::security::ValidityPeriod caPeriod(now - ndn::time::hours(1),
+                                              now + ndn::time::hours(1));
+  const auto chain = makeChain(fixture.keys, std::nullopt, caPeriod);
+  const auto schema = writeSchema(fixture.isolation, chain.root);
+  auto validator = std::make_shared<MessageValidator>(schema.string(), std::nullopt, &fixture.face);
+  const SegmentManifestScope scope{ndn::Name(ACTOR),
+    ndn::Name(ACTOR).append("NDNSF").append("TP").appendVersion(1)};
+  const auto count = SegmentManifestVerifier::SOURCE_PACKETS_PER_PAGE + 1;
+  const SegmentManifestLimits limits{count, 1024 * 1024, count};
+  const std::vector<ndn::ConstBufferPtr> sources(
+    count, std::make_shared<const ndn::Buffer>(ndn::Buffer{0xa5}));
+  const std::vector<std::uint8_t> key(32, 0x42);
+  const auto authenticate = [&] (ndn::Data& data) {
+    ServiceProvider::signCollaborationDataWithSessionMac(data, key);
+  };
+  const auto publication = ManifestPublication::prepare(
+    fixture.keys, ndn::security::signingByCertificate(chain.actor), scope, limits, sources,
+    ndn::Buffer{9, 8, 7}, ndn::time::milliseconds(4000), authenticate);
+  const auto& packets = publication.packets();
+  const auto validate = [&] (const std::vector<std::uint8_t>& suppliedKey) {
+    std::optional<ValidatedManifestRoot> root;
+    validator->validateManifestRootWithSessionMac(packets.front(), scope, suppliedKey,
+      [&](auto result) { root = std::move(result); });
+    return root;
+  };
+  BOOST_CHECK(!validate(std::vector<std::uint8_t>(32, 0xff)));
+  const auto root = validate(key);
+  BOOST_REQUIRE(root);
+  SegmentManifestVerifier proof(*root, scope, limits);
+  BOOST_REQUIRE_EQUAL(proof.pageCount(), 2U);
+  ndn::Data wrongPage(packets[1]);
+  wrongPage.setContent(ndn::Buffer{0x99});
+  authenticate(wrongPage);
+  BOOST_CHECK_THROW(proof.acceptPage(0, wrongPage), std::invalid_argument);
+  BOOST_CHECK_THROW(proof.acceptPage(0, packets[2]), std::invalid_argument);
+  BOOST_CHECK_NO_THROW(proof.acceptPage(0, packets[1]));
+  BOOST_CHECK_NO_THROW(proof.acceptPage(1, packets[2]));
+  BOOST_CHECK(proof.matchesSource(0, packets[3]));
+  BOOST_CHECK(proof.matchesSource(count - 1, packets.back()));
 }
 
 BOOST_AUTO_TEST_CASE(ManifestProofBindsOriginalPacketsAndCurrentTrust)

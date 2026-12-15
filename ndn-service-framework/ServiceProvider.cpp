@@ -7778,10 +7778,12 @@ namespace ndn_service_framework
             return {};
         }
         if (maxRetainedDiskBytes) {
-            publication->m_packets.clear();
+            // Keep the original root proof so a disk receipt can validate
+            // its protection mode and key before replaying retained members.
+            publication->m_packets.resize(1);
         }
         if (metrics) {
-            metrics->manifestCertificateSignatures = 1;
+            metrics->manifestCertificateSignatures = packetAuthenticator ? 0 : 1;
         }
         return publication;
     }
@@ -7937,19 +7939,26 @@ namespace ndn_service_framework
             return false;
         }
         if (publication.m_packets.empty()) {
-            return !publication.m_retainedRoot.empty() &&
-                   hasRetainedExactData(publication.m_retainedRoot);
+            return false;
         }
         const auto& root = *publication.m_packets.front();
         // A MAC-authenticated root carries its authority in the plan-issued
         // edge salt (approved Spec 285 exception); only a Producer-signed root
         // goes through the signer authorization check.
-        const bool macRoot = metrics != nullptr && metrics->rootUsesMemberMac &&
+        const bool requestedMac = metrics != nullptr && metrics->rootUsesMemberMac &&
             metrics->memberAuthMode ==
                 CollaborationTransferMetrics::MemberAuthMode::SessionMac;
-        if (!macRoot && (!m_provider.validator ||
-            !m_provider.validator->isProducerSignerAuthorized(root, m_provider.identity))) {
+        const bool macRoot = root.getSignatureType() == ndn::tlv::SignatureHmacWithSha256;
+        if (macRoot != requestedMac ||
+            (macRoot && (!metrics->sessionMacKey ||
+                         !verifyCollaborationDataSessionMac(root, *metrics->sessionMacKey))) ||
+            (!macRoot && (!m_provider.validator ||
+                          !m_provider.validator->isProducerSignerAuthorized(
+                              root, m_provider.identity)))) {
             return false;
+        }
+        if (!publication.m_retainedRoot.empty() && maxRetainedDiskBytes == 0) {
+            return hasRetainedExactData(publication.m_retainedRoot);
         }
 
         std::unique_lock<std::mutex> cacheLock(m_provider._cache_mutex);
@@ -16854,6 +16863,7 @@ namespace ndn_service_framework
                                                 return;
                                             }
                                             ndn::Buffer app;
+                                            const bool macAuthenticated = root->isMacAuthenticated();
                                             try {
                                                 std::lock_guard<std::mutex> lock(state->mutex);
                                                 if (state->completed.load()) return;
@@ -16883,7 +16893,8 @@ namespace ndn_service_framework
                                                 }
                                                 const auto content = manifest.verifier->applicationManifest();
                                                 app.assign(content.begin(), content.end());
-                                                ++state->metrics.manifestCertificateValidations;
+                                                if (!macAuthenticated)
+                                                    ++state->metrics.manifestCertificateValidations;
                                                 state->metrics.manifestControlWireBytes += wireSize;
                                                 state->metrics.validatedOriginalWireBytes += wireSize;
                                             }

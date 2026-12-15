@@ -37,38 +37,36 @@ constexpr int ACK_MS = 2000;
 class TensorTransport final : public ndn::UnixTransport
 {
 public:
-  TensorTransport(const std::string& socket, const ndn::Name& producer, const ndn::Name& peer)
+  TensorTransport(const std::string& socket, const ndn::Name& producer, const ndn::Name& peer,
+                  bool edgeMac)
     : ndn::UnixTransport(socket)
     , m_local(makeProducerDataPrefix(producer, "NDNSF-DI", "tensor"))
     , m_peer(makeProducerDataPrefix(peer, "NDNSF-DI", "tensor"))
+    , m_edgeMac(edgeMac)
+    , m_timing(std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr)
   {
+  }
+
+  void
+  connect(boost::asio::io_context& io, ReceiveCallback callback) override
+  {
+    ndn::UnixTransport::connect(io, [this, receive = std::move(callback)](const ndn::Block& wire) {
+      if (m_timing) {
+        try {
+          observe(wire, false);
+        }
+        catch (const ndn::tlv::Error&) {
+          // The Face owns packet admission. The observer only counts complete wire packets.
+        }
+      }
+      receive(wire);
+    });
   }
 
   void
   send(const ndn::Block& wire) override
   {
-    ndn::Block packet = wire;
-    if (wire.type() == ndn::lp::tlv::LpPacket) {
-      const ndn::lp::Packet lp(wire);
-      if (lp.has<ndn::lp::FragmentField>()) {
-        const auto bytes = lp.get<ndn::lp::FragmentField>();
-        packet = ndn::Block(ndn::span<const uint8_t>(bytes.first, bytes.second));
-      }
-    }
-    if (packet.type() == ndn::tlv::Data) {
-      const auto name = ndn::Data(packet).getName();
-      if (m_local.isPrefixOf(name)) {
-        ++m_packets;
-        m_dataBytes += wire.size();
-        if (name.get(-1) == ndn::name::Component("MANIFEST") && m_roots.size() <= 25601)
-          m_roots.insert(name);
-      }
-    }
-    else if (packet.type() == ndn::tlv::Interest &&
-             m_peer.isPrefixOf(ndn::Interest(packet).getName())) {
-      ++m_interests;
-      m_interestBytes += wire.size();
-    }
+    observe(wire, true);
     ndn::UnixTransport::send(wire);
   }
 
@@ -78,18 +76,89 @@ public:
     std::cout << "EP_TRAFFIC roots=" << m_roots.size() << " data=" << m_packets
               << " dataBytes=" << m_dataBytes << " interests=" << m_interests
               << " interestBytes=" << m_interestBytes << std::endl;
-    if (m_roots.size() <= 1 || m_roots.size() > 25601 || m_interests == 0)
-      throw std::runtime_error("EP missing or excess tensor traffic");
+    if (m_roots.size() <= 1 || m_roots.size() > 25601 || m_interests == 0 ||
+        m_wrongRootSignature)
+      throw std::runtime_error("EP unexpected traffic or manifest protection");
   }
 
 private:
+  void
+  observe(const ndn::Block& wire, bool outgoing)
+  {
+    const auto at = m_timing ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
+    ndn::Block packet = wire;
+    if (wire.type() == ndn::lp::tlv::LpPacket) {
+      const ndn::lp::Packet lp(wire);
+      if (lp.has<ndn::lp::FragCountField>() && lp.get<ndn::lp::FragCountField>() > 1)
+        return;
+      if (lp.has<ndn::lp::FragmentField>()) {
+        const auto bytes = lp.get<ndn::lp::FragmentField>();
+        packet = ndn::Block(ndn::span<const uint8_t>(bytes.first, bytes.second));
+      }
+    }
+    if (packet.type() == ndn::tlv::Data) {
+      const ndn::Data data(packet);
+      const auto& name = data.getName();
+      if (!(outgoing ? m_local : m_peer).isPrefixOf(name))
+        return;
+      if (m_timing)
+        reportRoot(at, name, outgoing ? "dataSent" : "dataReceived");
+      if (outgoing) {
+        ++m_packets;
+        m_dataBytes += wire.size();
+        if (name.get(-1) == ndn::name::Component("MANIFEST") && m_roots.size() <= 25601) {
+          m_roots.insert(name);
+          const auto signature = data.getSignatureType();
+          const bool expected = m_edgeMac ? signature == ndn::tlv::SignatureHmacWithSha256
+            : signature == ndn::tlv::SignatureSha256WithRsa ||
+              signature == ndn::tlv::SignatureSha256WithEcdsa;
+          m_wrongRootSignature |= !expected;
+        }
+      }
+    }
+    else if (packet.type() == ndn::tlv::Interest) {
+      const ndn::Interest interest(packet);
+      const auto& name = interest.getName();
+      if (!(outgoing ? m_peer : m_local).isPrefixOf(name))
+        return;
+      if (m_timing)
+        reportRoot(at, name, outgoing ? "interestSent" : "interestReceived");
+      if (outgoing) {
+        ++m_interests;
+        m_interestBytes += wire.size();
+      }
+    }
+  }
+
+  void
+  reportRoot(std::chrono::steady_clock::time_point at, const ndn::Name& name, const char* kind)
+  {
+    if (name.get(-1) != ndn::name::Component("MANIFEST"))
+      return;
+    constexpr std::size_t limit = 4 * 25601;
+    if (m_rootTraceCount >= limit) {
+      if (m_rootTraceCount++ == limit)
+        std::clog << "EP_ROOT_WIRE_LIMIT reached\n";
+      return;
+    }
+    ++m_rootTraceCount;
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(at.time_since_epoch());
+    std::clog << "EP_ROOT_WIRE kind=" << kind << " steady_us=" << us.count()
+              << " name=" << name.toUri() << '\n';
+  }
+
   ndn::Name m_local;
   ndn::Name m_peer;
+  const bool m_edgeMac;
+  const bool m_timing;
+  bool m_wrongRootSignature = false;
   std::set<ndn::Name> m_roots;
   std::size_t m_packets = 0;
   std::size_t m_dataBytes = 0;
   std::size_t m_interests = 0;
   std::size_t m_interestBytes = 0;
+  std::size_t m_rootTraceCount = 0;
 };
 
 bool
@@ -107,12 +176,14 @@ struct Workload
   std::size_t outputs;
   std::size_t blocks;
   std::string profile;
+  bool edgeMac;
 
   explicit Workload(const NativeJson& config)
     : inputs(config.at("inputs").get<std::size_t>())
     , outputs(config.at("outputs").get<std::size_t>())
     , blocks(40 * ((inputs + 30) / 32 + outputs))
     , profile(config.at("profile").get<std::string>())
+    , edgeMac(config.value("edgeMac", false))
   {
     if (!inputs || inputs > 4096 || !outputs || outputs > 512 || profile.size() != 71)
       throw std::invalid_argument("EP workload geometry");
@@ -123,7 +194,8 @@ struct Workload
   {
     return nativePlanningDigest(nativeCanonicalJson(NativeJson{
       {"profile", profile}, {"request", request}, {"promptSize", inputs}, {"maxNew", outputs},
-      {"main", MAIN.toUri()}, {"remote", REMOTE.toUri()}, {"service", SERVICE.toUri()}}));
+      {"main", MAIN.toUri()}, {"remote", REMOTE.toUri()}, {"service", SERVICE.toUri()},
+      {"edgeMac", edgeMac}}));
   }
 };
 
@@ -184,7 +256,8 @@ request(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema,
   std::vector<GroupMemberV1> members;
   for (const auto& provider : providers) {
     const auto uri = provider.toUri();
-    members.push_back({uri, members.size(), nativePlanningDigest(job.profile + uri), uri});
+    members.push_back({uri, members.size(), nativePlanningDigest(job.profile + uri), uri,
+                       job.edgeMac});
   }
   const auto cap = sealer.createCapabilityFromRuns(
     id.toUri(), "1", digest, GROUP_ID, 1, members,
@@ -272,9 +345,17 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
         auto caps = NativeExpertStream::decodeSelection(ctx.assignment().assignmentPayload, 1);
         auto& cap = caps.at(0);
         const auto digest = job.digest(ctx.sessionId());
+        const auto localSalt = cap.wrappedEdgeSaltByProvider.count(local.toUri());
+        const auto& salts = cap.wrappedEdgeSaltDigestByProvider;
+        const bool edgeKeysMatch = job.edgeMac ?
+          localSalt == 1 && cap.wrappedEdgeSaltByProvider.size() == 1 && salts.size() == 2 &&
+            salts.count(MAIN.toUri()) == 1 && salts.count(REMOTE.toUri()) == 1 :
+          cap.wrappedEdgeSaltByProvider.empty() && salts.empty();
         if (cap.requestId != ctx.sessionId() || cap.planDigest != digest ||
             cap.groupId != GROUP_ID || cap.attemptId != "1" || cap.epoch != 1 ||
-            cap.hardDeadlineMs > TIMEOUT_MS || cap.maxInflightBytes > (3U << 20))
+            cap.hardDeadlineMs > TIMEOUT_MS || cap.maxInflightBytes > (3U << 20) ||
+            !edgeKeysMatch || std::any_of(cap.orderedMembers.begin(), cap.orderedMembers.end(),
+              [&](const auto& member) { return member.supportsEdgeSalt != job.edgeMac; }))
           throw std::invalid_argument("EP assignment outside frozen plan");
         ProviderGroupCoordinatorOptions options;
         options.localProvider = local.toUri();
@@ -351,7 +432,8 @@ main(int argc, char** argv)
       // socket and timers inside the lifetime of the external executor.
       boost::asio::io_context io;
       auto transport = std::make_shared<TensorTransport>(
-        std::string(uri + 7), role == "main" ? MAIN : REMOTE, role == "main" ? REMOTE : MAIN);
+        std::string(uri + 7), role == "main" ? MAIN : REMOTE, role == "main" ? REMOTE : MAIN,
+        job.edgeMac);
       ndn::Face face(transport, io, keys);
       provide(face, keys, argv[2], job, config, role, argv[4]);
       transport->report();
