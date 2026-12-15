@@ -1378,12 +1378,13 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       std::uint64_t sealedTotalBytes = 0;
       std::uint64_t sealedSegmentSize = 0;
       for (std::size_t index = 0; index < memberBatch->contents.size(); ++index) {
-        const auto& wire = memberBatch->contents[index];
+        auto& wire = memberBatch->contents[index];
         if (memberDiag) {
           std::cout << "NDNSF_MEMBER_ONLY_WIRE index=" << index
                     << " bytes=" << wire.size() << std::endl;
         }
-        const auto parsed = ndn::Block::fromBuffer({wire.data(), wire.size()});
+        const auto parsed = ndn::Block::fromBuffer(
+          std::make_shared<const ndn::Buffer>(std::move(wire)));
         if (!std::get<0>(parsed)) {
           throw std::runtime_error("member-only Data wire does not parse");
         }
@@ -1409,9 +1410,11 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           (edge.expectedBytes != 0 && edge.expectedBytes != sealedTotalBytes) ||
           (edge.memberOnlyDataPlane && sealedSegmentSize != segmentPayloadBytes))
         throw std::runtime_error("member-only byte count differs from the admitted operation");
-      // Pass 2: restore the plan bindings with the exact sealed geometry and
-      // accept each member.
-      std::map<std::uint64_t, std::vector<std::uint8_t>> plaintextBySegment;
+      // Pass 2: restore the sealed geometry and assemble the authenticated
+      // members in the same exact-name order as the read.
+      TensorBundle memberBundle;
+      memberBundle.name = edge.tensors.size() == 1 ? edge.tensors.front() : edge.plannedDataName;
+      memberBundle.payload.reserve(static_cast<std::size_t>(sealedTotalBytes));
       for (std::size_t index = 0; index < decodedMembers.size(); ++index) {
         auto& member = decodedMembers[index];
         auto& decodedManifest = member.decoded.manifest;
@@ -1474,18 +1477,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         if (memberDiag) {
           std::cout << "NDNSF_MEMBER_ONLY_ACCEPT_OK index=" << index << std::endl;
         }
-        plaintextBySegment.emplace(decodedSegment.descriptor.segmentNo,
-                                   std::move(accepted.second));
-      }
-      if (plaintextBySegment.size() != count) {
-        throw std::runtime_error("NDNSF_DATA_V1 exact tensor object is incomplete");
-      }
-      TensorBundle memberBundle;
-      memberBundle.name = edge.tensors.size() == 1 ? edge.tensors.front() : edge.plannedDataName;
-      memberBundle.payload.reserve(static_cast<std::size_t>(sealedTotalBytes));
-      for (const auto& item : plaintextBySegment) {
         memberBundle.payload.insert(memberBundle.payload.end(),
-                                    item.second.begin(), item.second.end());
+                                    accepted.second.begin(), accepted.second.end());
       }
       if (memberBundle.payload.size() != sealedTotalBytes) {
         throw std::runtime_error("member-only reconstructed content mismatch");
