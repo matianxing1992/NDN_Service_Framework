@@ -1890,6 +1890,14 @@ main(int argc, char** argv)
             }, std::move(evidence));
         });
     }
+    if (options.serve && nativeOfferConfig) {
+      for (const auto& backend : nativeOfferConfig->backends) {
+        if (!factory->hasBackend(backend)) {
+          throw std::invalid_argument(
+            "signed native offer requests unsupported backend: " + backend);
+        }
+      }
+    }
     {
       std::ostringstream record;
       record << "NDNSF_DI_NATIVE_PROVIDER_BACKENDS_READY onnxruntime=1"
