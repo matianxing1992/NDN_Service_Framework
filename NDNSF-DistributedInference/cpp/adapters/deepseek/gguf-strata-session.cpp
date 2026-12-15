@@ -18,6 +18,7 @@
 #include <poll.h>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <string_view>
 #include <system_error>
 #include <sys/socket.h>
@@ -136,8 +137,10 @@ struct GgufStrataSession::Process
   void handleDone(const std::vector<std::string_view>& tokens, bool draining);
   bool handleMetadata(const std::vector<std::string_view>& tokens);
 
-  void transfer(void* buffer, std::size_t size, bool send, TimePoint deadline,
-                const std::function<void()>& requireActive);
+  template<bool Send>
+  void
+  transfer(std::conditional_t<Send, const void*, void*> buffer, std::size_t size,
+           TimePoint deadline, const std::function<void()>& requireActive);
   void exchangeBlock(TimePoint deadline, const std::function<void()>& requireActive);
   ExpertContributions compute(const ExpertBatch& batch, const std::function<void()>& requireActive);
   void closeRelayChildren() noexcept;
@@ -324,23 +327,28 @@ GgufStrataSession::Process::closeRelayChildren() noexcept
   }
 }
 
+template<bool Send>
 void
-GgufStrataSession::Process::transfer(void* buffer, std::size_t size, bool send,
-                                     TimePoint deadline,
+GgufStrataSession::Process::transfer(std::conditional_t<Send, const void*, void*> buffer,
+                                     std::size_t size, TimePoint deadline,
                                      const std::function<void()>& requireActive)
 {
-  auto* bytes = static_cast<std::uint8_t*>(buffer);
+  using Byte = std::conditional_t<Send, const std::uint8_t, std::uint8_t>;
+  auto* bytes = static_cast<Byte*>(buffer);
   while (size) {
     if (requireActive)
       requireActive();
     if (Clock::now() >= deadline)
       fail("GGUF_STRATA_EP_TIMEOUT");
-    const auto n = send ? ::send(m_relay, bytes, size, MSG_DONTWAIT | MSG_NOSIGNAL) :
-                          ::recv(m_relay, bytes, size, MSG_DONTWAIT);
+    ssize_t n;
+    if constexpr (Send)
+      n = ::send(m_relay, bytes, size, MSG_DONTWAIT | MSG_NOSIGNAL);
+    else
+      n = ::recv(m_relay, bytes, size, MSG_DONTWAIT);
     if (n < 0 && errno == EINTR)
       continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      if (!pollUntil(m_relay, send ? POLLOUT : POLLIN, deadline, requireActive))
+      if (!pollUntil(m_relay, Send ? POLLOUT : POLLIN, deadline, requireActive))
         fail("GGUF_STRATA_EP_TIMEOUT");
       continue;
     }
@@ -364,7 +372,7 @@ GgufStrataSession::Process::exchangeBlock(TimePoint deadline,
     fail("GGUF_STRATA_EP_LIMIT");
   --m_remainingBlocks;
   std::array<std::uint64_t, 2> header{};
-  transfer(header.data(), sizeof(header), false, deadline, requireActive);
+  transfer<false>(header.data(), sizeof(header), deadline, requireActive);
   const auto [routes, rows] = header;
   if (!rows || rows > ExpertBatch::MAX_ROWS || !routes || routes > rows * ExpertBatch::MAX_TOP_K)
     fail("GGUF_STRATA_EP_SHAPE");
@@ -372,8 +380,8 @@ GgufStrataSession::Process::exchangeBlock(TimePoint deadline,
   batch.rowCount = rows;
   batch.expertIds.resize(routes);
   batch.activations.resize(rows * m_role->plan.width());
-  transfer(batch.expertIds.data(), routes * sizeof(std::int64_t), false, deadline, requireActive);
-  transfer(batch.activations.data(), batch.activations.size() * sizeof(float), false, deadline,
+  transfer<false>(batch.expertIds.data(), routes * sizeof(std::int64_t), deadline, requireActive);
+  transfer<false>(batch.activations.data(), batch.activations.size() * sizeof(float), deadline,
            requireActive);
   if ((!batch.isPrompt() && rows != 1) ||
       (batch.isPrompt() && (m_generated ||
@@ -386,10 +394,10 @@ GgufStrataSession::Process::exchangeBlock(TimePoint deadline,
       fail("GGUF_STRATA_EP_TIMEOUT");
   };
   auto result = m_role->plan.dispatch(batch, m_role->dispatch, checkDeadline);
-  transfer(header.data(), sizeof(header), true, deadline, requireActive);
-  transfer(result.expertIds.data(), routes * sizeof(std::int64_t), true, deadline, requireActive);
-  transfer(result.contributions.data(), result.contributions.size() * sizeof(float), true,
-           deadline, requireActive);
+  transfer<true>(header.data(), sizeof(header), deadline, requireActive);
+  transfer<true>(result.expertIds.data(), routes * sizeof(std::int64_t), deadline, requireActive);
+  transfer<true>(result.contributions.data(), result.contributions.size() * sizeof(float),
+                 deadline, requireActive);
 }
 
 ExpertContributions
@@ -406,18 +414,18 @@ GgufStrataSession::Process::compute(const ExpertBatch& batch,
   ExpertContributions result{batch.expertIds, {}, batch.rowCount};
   result.contributions.resize(batch.contributionRows() * m_role->plan.width());
   try {
-    transfer(header.data(), sizeof(header), true, deadline, requireActive);
+    transfer<true>(header.data(), sizeof(header), deadline, requireActive);
     const auto idBytes = batch.expertIds.size() * sizeof(std::int64_t);
-    transfer(result.expertIds.data(), idBytes, true, deadline, requireActive);
-    auto activations = batch.activations;
-    transfer(activations.data(), activations.size() * sizeof(float), true, deadline, requireActive);
+    transfer<true>(result.expertIds.data(), idBytes, deadline, requireActive);
+    transfer<true>(batch.activations.data(), batch.activations.size() * sizeof(float),
+                   deadline, requireActive);
     std::array<std::uint64_t, 2> response{};
-    transfer(response.data(), sizeof(response), false, deadline, requireActive);
+    transfer<false>(response.data(), sizeof(response), deadline, requireActive);
     if (response != header)
       fail("GGUF_STRATA_EP_RETURN_SHAPE");
-    transfer(result.expertIds.data(), idBytes, false, deadline, requireActive);
-    transfer(result.contributions.data(), result.contributions.size() * sizeof(float), false,
-             deadline, requireActive);
+    transfer<false>(result.expertIds.data(), idBytes, deadline, requireActive);
+    transfer<false>(result.contributions.data(), result.contributions.size() * sizeof(float),
+                   deadline, requireActive);
     m_role->plan.validateReturn(batch, result);
     requireActive();
     return result;

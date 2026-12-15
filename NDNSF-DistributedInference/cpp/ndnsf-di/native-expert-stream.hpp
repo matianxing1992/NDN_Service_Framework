@@ -7,6 +7,10 @@
 
 namespace ndnsf::di {
 
+namespace detail {
+class TensorEndpointSeries;
+}
+
 /** One selected role, one invocation. A rank has its own serial operation
  * sequence, so an empty partition needs no packet or out-of-band skip.
  * The terminal is a protected dispatch with the reserved ID -1 and a zero
@@ -62,6 +66,8 @@ public:
 
   NativeExpertStream(Context& context, std::shared_ptr<ProviderGroupCoordinator> coordinator,
                      Plan plan, std::size_t maxBlocks);
+
+  ~NativeExpertStream();
 
   /** One Provider-owned backend with immutable launch material. Calls are
    * serialized by the owner and a failed request releases the child.
@@ -120,11 +126,6 @@ private:
   void
   finish();
 
-  using Compute = std::function<Result(const Batch&, const std::function<void()>&)>;
-
-  void
-  serve(const Compute& compute);
-
   void
   serve(deepseek::GgufStrataSession& session);
 
@@ -136,6 +137,7 @@ private:
     std::vector<GroupOperationRunV1> runs;
     std::unique_ptr<NdnsfCollaborationDependencyIo> io;
     std::optional<DependencyEdge> pending;
+    std::unique_ptr<detail::TensorEndpointSeries> endpoints[2];
     std::size_t sequence = 0;
     DecodeTransfer decodeTransfer = DecodeTransfer::MANIFESTS;
     bool hasDecoded = false;
@@ -145,7 +147,7 @@ private:
   requireActive() const;
 
   DependencyEdge
-  edge(std::size_t rank, bool returned) const;
+  edge(std::size_t rank, bool returned);
 
   Peer&
   peer(std::size_t rank);

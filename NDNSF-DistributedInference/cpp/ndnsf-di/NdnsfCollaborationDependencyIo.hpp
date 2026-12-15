@@ -157,8 +157,10 @@ private:
   configureMac(ndn_service_framework::CollaborationTransferMetrics& metrics,
                std::shared_ptr<const std::vector<std::uint8_t>> key) const;
 
+  enum class Notify { NONE, RESULT, FIRST_READ };
+
   PrefetchOperation
-  startPrefetch(const std::string& sessionId, const DependencyEdge& edge, bool observeFirstRead);
+  startPrefetch(const std::string& sessionId, const DependencyEdge& edge, Notify notify);
 
   ndn_service_framework::ServiceProvider::CollaborationContext& m_ctx;
   // CollaborationContext fixes the requester Name at construction. Keep its

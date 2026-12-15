@@ -38,6 +38,29 @@ void validateNativeAutomaticSelectionBinding(const NativeSelectionProjectionV3& 
 namespace detail {
 /** Stable identity of the selected role's sealed entry and step bindings. */
 std::string nativeRoleStepContractDigest(const NativeExecutionPlan& plan, std::string_view role);
+/** One serial role direction. Only the operation index changes.
+ * Each projection returns a fully owned, fresh edge.
+ */
+class TensorEndpointSeries
+{
+public:
+  explicit TensorEndpointSeries(NativeTensorEndpointV3 endpoint);
+
+  DependencyEdge
+  project(std::uint64_t operationIndex);
+
+private:
+  NativeTensorEndpointV3 m_endpoint;
+  NativeJson m_manifest;
+  NativeJson m_identity;
+};
+
+NativeJson
+tensorEndpointIdentity(const NativeTensorEndpointV3& endpoint);
+
+void
+validateTensorNamingFields(const NativeTensorEndpointV3& endpoint);
+
 // Reuse the complete endpoint admission contract at the naming leaf.
 void validateTensorEndpointForNaming(const NativeTensorEndpointV3& endpoint);
 /** Encode a complete step or port ID as a bounded public name component. */

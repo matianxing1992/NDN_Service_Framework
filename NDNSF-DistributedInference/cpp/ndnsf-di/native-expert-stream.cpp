@@ -1,6 +1,5 @@
 #include "native-expert-stream.hpp"
 
-#include "NativePlanProjectionBuilder.hpp"
 #include "TensorBundleCodec.hpp"
 #include "detail/NativePhaseTiming.hpp"
 #include "detail/NativeSelectionJsonValues.hpp"
@@ -257,6 +256,8 @@ NativeExpertStream::NativeExpertStream(Context& context,
     throw std::invalid_argument("DI_EP_SELECTION_CAPABILITY");
 }
 
+NativeExpertStream::~NativeExpertStream() = default;
+
 void
 NativeExpertStream::requireActive() const
 {
@@ -280,9 +281,12 @@ NativeExpertStream::peer(std::size_t rank)
   auto& channel = m_peers.at(rank);
   if (!channel.io) {
     const auto& cap = channel.group->capability();
+    // This stream consumes tensor views directly and returns no stage observations.
+    // Do not decode every bundle again for an unused observation. Keep wire timing.
     auto io = std::make_unique<NdnsfCollaborationDependencyIo>(
       m_context, static_cast<int>(cap.hardDeadlineMs), SEGMENT_BYTES, 60000, channel.group,
-      nullptr, 1);
+      nullptr, 1, nullptr, 0, nullptr, ProviderRoleWorker::DependencyReadySubmitter{},
+      false);
     if (channel.decodeTransfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC)
       io->enableExpertDirectionMac();
     channel.io = std::move(io);
@@ -291,56 +295,58 @@ NativeExpertStream::peer(std::size_t rank)
 }
 
 DependencyEdge
-NativeExpertStream::edge(std::size_t rank, bool returned) const
+NativeExpertStream::edge(std::size_t rank, bool returned)
 {
-  const auto& channel = m_peers.at(rank);
+  auto& channel = m_peers.at(rank);
   const auto& cap = channel.group->capability();
   const std::size_t index = returned;
   const auto& expected = channel.runs.at(index).first;
-  const auto op = cap.operation(index + channel.sequence * 2);
+  const auto op = channel.group->findOperation(index + channel.sequence * 2);
   if (op.kind != expected.kind || op.producerRanks != expected.producerRanks ||
       op.consumerRanks != expected.consumerRanks || op.maxBytes != expected.maxBytes ||
       op.maxSegments != expected.maxSegments || op.tensorLayoutDigest != expected.tensorLayoutDigest)
     throw std::invalid_argument("DI_EP_OPERATION");
-  NativeTensorEndpointV3 ep;
-  ep.producerRank = returned ? rank : 0;
-  ep.producerNamespace = m_plan.provider(ep.producerRank);
-  ep.requester = m_context.requesterName().toUri(ndn::name::UriFormat::CANONICAL);
-  ep.requestId = cap.requestId;
-  const auto& attempt = cap.attemptId;
-  const auto end = attempt.data() + attempt.size();
-  const auto parse = std::from_chars(attempt.data(), end, ep.attempt);
-  if (parse.ec != std::errc{} || parse.ptr != end || !ep.attempt ||
-      std::to_string(ep.attempt) != attempt)
-    throw std::invalid_argument("DI_EP_ATTEMPT");
-  ep.planDigest = cap.planDigest;
-  ep.groupId = cap.groupId;
-  ep.groupEpoch = std::to_string(cap.epoch);
-  ep.operation = op.kind;
-  ep.round = op.operationIndex;
-  ep.sourceKind = "ROLE";
-  ep.producerRole = m_roles[ep.producerRank];
-  ep.consumerRole = m_roles[returned ? 0 : rank];
-  ep.consumerRoles = {ep.consumerRole};
-  ep.tensorId = returned ? "expert_return" : "expert_dispatch";
-  if (returned)
-    ep.bundleTensorNames = {"expert_output_ids", "expert_output_rows"};
-  else
-    ep.bundleTensorNames = {"selected_expert_ids", "shared_activation"};
-  ep.layoutDigest = op.tensorLayoutDigest;
-  ep.targetLayoutDigest = channel.runs[index ^ 1].first.tensorLayoutDigest;
-  ep.tensorDigest = nativePlanningDigest(ep.tensorId + "/" + ep.layoutDigest);
-  ep.segmentCount = op.maxSegments;
-  ep.securityProfile = "NDNSF_DATA_V1";
-  ep.noProgressDeadlineMs = cap.noProgressMs;
-  ep.hardDeadlineMs = cap.hardDeadlineMs;
-  // Even the terminal carries one full row. Only use the dynamic signed root
-  // when every valid payload has at least two source segments.
-  if (m_plan.width() * sizeof(float) >= SEGMENT_BYTES)
-    ep.segmentManifest = TensorSegmentManifestGeometry{
-      static_cast<std::uint32_t>(op.maxSegments), SEGMENT_BYTES, true};
-  NativePlanProjectionBuilder::certifyEndpoint(ep);
-  auto edge = projectTensorEndpoint(ep, cap.groupId, ep.producerNamespace);
+  auto& series = channel.endpoints[index];
+  if (!series) {
+    NativeTensorEndpointV3 ep;
+    ep.producerRank = returned ? rank : 0;
+    ep.producerNamespace = m_plan.provider(ep.producerRank);
+    ep.requester = m_context.requesterName().toUri(ndn::name::UriFormat::CANONICAL);
+    ep.requestId = cap.requestId;
+    const auto& attempt = cap.attemptId;
+    const auto end = attempt.data() + attempt.size();
+    const auto parse = std::from_chars(attempt.data(), end, ep.attempt);
+    if (parse.ec != std::errc{} || parse.ptr != end || !ep.attempt ||
+        std::to_string(ep.attempt) != attempt)
+      throw std::invalid_argument("DI_EP_ATTEMPT");
+    ep.planDigest = cap.planDigest;
+    ep.groupId = cap.groupId;
+    ep.groupEpoch = std::to_string(cap.epoch);
+    ep.operation = op.kind;
+    ep.sourceKind = "ROLE";
+    ep.producerRole = m_roles[ep.producerRank];
+    ep.consumerRole = m_roles[returned ? 0 : rank];
+    ep.consumerRoles = {ep.consumerRole};
+    ep.tensorId = returned ? "expert_return" : "expert_dispatch";
+    if (returned)
+      ep.bundleTensorNames = {"expert_output_ids", "expert_output_rows"};
+    else
+      ep.bundleTensorNames = {"selected_expert_ids", "shared_activation"};
+    ep.layoutDigest = op.tensorLayoutDigest;
+    ep.targetLayoutDigest = channel.runs[index ^ 1].first.tensorLayoutDigest;
+    ep.tensorDigest = nativePlanningDigest(ep.tensorId + "/" + ep.layoutDigest);
+    ep.segmentCount = op.maxSegments;
+    ep.securityProfile = "NDNSF_DATA_V1";
+    ep.noProgressDeadlineMs = cap.noProgressMs;
+    ep.hardDeadlineMs = cap.hardDeadlineMs;
+    // Even the terminal carries one full row. Only use the dynamic signed root
+    // when every valid payload has at least two source segments.
+    if (m_plan.width() * sizeof(float) >= SEGMENT_BYTES)
+      ep.segmentManifest = TensorSegmentManifestGeometry{
+        static_cast<std::uint32_t>(op.maxSegments), SEGMENT_BYTES, true};
+    series = std::make_unique<detail::TensorEndpointSeries>(std::move(ep));
+  }
+  auto edge = series->project(op.operationIndex);
   if (!returned && channel.hasDecoded &&
       (channel.decodeTransfer == DecodeTransfer::EXACT_BOTH ||
        channel.decodeTransfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC))
@@ -493,7 +499,8 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
     throw std::logic_error("DI_EP_NOT_MAIN");
   auto& channel = peer(rank);
   if (!terminal) {
-    m_plan.validateAssignment(rank, batch);
+    // The only nonterminal caller is ExpertParallelPlan::dispatch. It has
+    // validated the batch and partitioned every slot by its owner.
     if (channel.sequence >= m_limit || (!batch.isPrompt() && batch.rowCount != 1))
       throw std::invalid_argument("DI_EP_BOUNDS");
   }
@@ -561,7 +568,7 @@ NativeExpertStream::finish()
 }
 
 void
-NativeExpertStream::serve(const Compute& compute)
+NativeExpertStream::serve(deepseek::GgufStrataSession& session)
 {
   try {
     auto& channel = peer(m_rank);
@@ -593,13 +600,14 @@ NativeExpertStream::serve(const Compute& compute)
         if (end)
           return Result{batch.expertIds, batch.activations, 1};
         const auto started = detail::nativePhaseStarted();
-        auto rows = compute(batch, guard);
+        // computeExperts validates size, ID order and finite values before
+        // returning. The terminal echo was checked by isTerminal above.
+        auto rows = session.computeExperts(batch, guard);
         if (!batch.isPrompt())
           detail::logNativeWorkPhase(m_context.sessionId(), "expert_backend_decode",
                                      started, m_context.role());
         return rows;
       }();
-      m_plan.validateReturn(batch, result);
       requireActive();
       const auto publish = detail::nativePhaseStarted();
       channel.io->publishOutput(m_context.sessionId(), output,
@@ -620,14 +628,6 @@ NativeExpertStream::serve(const Compute& compute)
     throw;
   }
   m_done = true;
-}
-
-void
-NativeExpertStream::serve(deepseek::GgufStrataSession& session)
-{
-  serve([&session] (const Batch& batch, const std::function<void()>& guard) {
-    return session.computeExperts(batch, guard);
-  });
 }
 
 } // namespace ndnsf::di

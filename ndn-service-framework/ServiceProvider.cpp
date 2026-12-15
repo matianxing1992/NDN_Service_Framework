@@ -6818,8 +6818,7 @@ namespace ndn_service_framework
             // The dispatch predicate itself may capture Provider state. Keep
             // its owner alive through evaluation, including late queued CK or
             // transport callbacks after the originating Context has returned.
-            const auto lease = std::shared_ptr<void>(owner,
-                [control](void*) { control->releaseOwner(); });
+            const auto lease = ndn::make_scope_exit([control] { control->releaseOwner(); });
             return workAuthorityRevoked &&
                 !workAuthorityRevoked->load(std::memory_order_acquire) &&
                 workCurrent && workCurrent() &&
@@ -14792,7 +14791,7 @@ namespace ndn_service_framework
         for (const auto& object : objects) {
             if (object.first.empty() || object.second.empty() ||
                 !identity.isPrefixOf(object.first) ||
-                !names.insert(object.first).second) {
+                (objects.size() > 1 && !names.insert(object.first).second)) {
                 NDN_LOG_ERROR("Exact collaboration publication contains an"
                               " empty or duplicated object"
                               << " requestId=" << requestId.toUri()
@@ -15600,8 +15599,13 @@ namespace ndn_service_framework
         const auto capacity = std::min({dataNames.size(), std::size_t{256},
             maxOutstanding == 0 ? std::size_t{128} : maxOutstanding});
         const auto initialRtoMs = std::min(timeoutMs, interestLifetimeMs);
+        // An authenticated member batch may consume only Content. Keep its
+        // deadline, retry policy and full packet byte bound independent of
+        // the representation returned to the caller.
+        const bool strict = retainOriginalWire ||
+            (memberAuth && !manifestRead && maxRetainedWireBytes != 0);
         const bool canConfirmPublication = phase == ExactDataFetchPhase::AwaitPublication &&
-            !retainOriginalWire && !manifestRead;
+            !strict && !manifestRead;
         const bool backsOffReadiness = canConfirmPublication && dataNames.size() > 1;
         // Bound both speculative readiness probes and confirmed transport recovery.
         // The exact operation still owns its original cancellation and deadlines.
@@ -15623,7 +15627,7 @@ namespace ndn_service_framework
         }
         state->remaining -= optionalSlots.size();
         state->maxRetainedWireBytes = maxRetainedWireBytes;
-        state->strict = retainOriginalWire;
+        state->strict = strict;
         state->authorizedLocations = std::move(authorizedLocations);
         if (manifestRead) {
             state->manifest = std::make_unique<ManifestProgress>(std::move(*manifestRead));
@@ -17173,7 +17177,7 @@ namespace ndn_service_framework
                                             return;
                                         }
                                     }
-                                    if (retainOriginalWire &&
+                                    if (state->strict &&
                                         std::chrono::steady_clock::now() >= state->deadline) {
                                         error = "strict exact Data validation exceeded deadline";
                                         return;
@@ -17216,14 +17220,15 @@ namespace ndn_service_framework
                                     }
                                     const auto& value = retainOriginalWire
                                         ? validated.wireEncode() : validated.getContent();
-                                    if (retainOriginalWire) {
-                                        const auto used = state->retainedWireBytes.fetch_add(value.size());
+                                    if (state->strict) {
+                                        const auto bytes = validated.wireEncode().size();
+                                        const auto used = state->retainedWireBytes.fetch_add(bytes);
                                         if (used > state->maxRetainedWireBytes ||
-                                            value.size() > state->maxRetainedWireBytes - used) {
+                                            bytes > state->maxRetainedWireBytes - used) {
                                             error = "strict exact Data retained-byte limit exceeded";
                                             return;
                                         }
-                                        state->recordPeakRetained(used + value.size());
+                                        state->recordPeakRetained(used + bytes);
                                     }
                                     const auto verifiedUs = std::chrono::duration_cast<
                                         std::chrono::microseconds>(

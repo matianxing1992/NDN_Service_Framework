@@ -284,6 +284,16 @@ struct TensorOriginalOracle
       {{name, payload}}, 60000, metrics, &originals, 64U * 1024U * 1024U);
   }
 
+  static auto
+  fetchContent(ServiceProvider& consumer, const ndn::Name& name, const ndn::Name& producer,
+               const CollaborationTransferMetrics& metrics, std::size_t limit)
+  {
+    return consumer.startCollaborationSignedExactDataBatch(
+      ndn::Name("/spec216/publication-probe"), "publication-probe", {name}, producer,
+      2000, {}, {}, ServiceProvider::ExactDataFetchPhase::AwaitPublication, {}, {},
+      1, false, limit, {}, {}, {}, {}, false, {}, {}, std::nullopt, &metrics);
+  }
+
   static bool replay(ServiceProvider& provider,
                      const std::vector<std::shared_ptr<const ndn::Data>>& originals,
                      CollaborationTransferMetrics* metrics)
@@ -2857,6 +2867,51 @@ BOOST_AUTO_TEST_CASE(ManifestTensorUsesProvenDigestNamesAndReplaysOriginals)
 BOOST_AUTO_TEST_CASE(MacManifestTensorRejectsKeyChangeAndReplaysOriginals)
 {
   runTransfer("manifest-authenticated-mac", true, 0, 1);
+}
+
+BOOST_AUTO_TEST_CASE(AuthenticatedMemberContentChargesFullWire)
+{
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 2;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  environment.disconnectProviderPeerTransportForTest();
+  auto& producer = environment.provider(0);
+  auto& consumer = environment.provider(1);
+  auto& face = environment.providerFace(1);
+  const auto name = ndn::Name(producer.getName()).append("member-content");
+  const ndn::Buffer payload{1, 2, 3};
+  CollaborationTransferMetrics metrics;
+  metrics.memberAuthMode = CollaborationTransferMetrics::MemberAuthMode::DirectionMac;
+  metrics.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5a);
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  BOOST_REQUIRE(Oracle::publish(producer, name, payload, originals, &metrics));
+  BOOST_REQUIRE_EQUAL(originals.size(), 1U);
+  const auto& data = *originals.front();
+  const auto bytes = data.wireEncode().size();
+  bool issued = false;
+  ndn::signal::ScopedConnection connection =
+    face.onSendInterest.connect([&] (const ndn::Interest& interest) {
+      if (interest.getName() == name)
+        issued = true;
+    });
+  for (auto limit : {bytes - 1, bytes}) {
+    issued = false;
+    auto fetch = Oracle::fetchContent(consumer, name, producer.getName(), metrics, limit);
+    environment.pumpUntil([&] { return issued; });
+    BOOST_REQUIRE(issued);
+    face.receive(data);
+    environment.pumpUntil([&] { return fetch.wait_for(0ms) == std::future_status::ready; });
+    const auto result = fetch.get();
+    BOOST_REQUIRE_EQUAL(static_cast<bool>(result), limit == bytes);
+    if (result) {
+      BOOST_REQUIRE_EQUAL(result->contents.size(), 1U);
+      const auto& actual = result->contents.front();
+      BOOST_CHECK_EQUAL_COLLECTIONS(actual.begin(), actual.end(), payload.begin(), payload.end());
+    }
+  }
 }
 
 BOOST_AUTO_TEST_CASE(MacMemberReplayRequiresOriginalKey)
@@ -7540,6 +7595,59 @@ BOOST_AUTO_TEST_CASE(SelectedProvidersDeriveExactDecodeReturnGeometry)
 BOOST_AUTO_TEST_CASE(SelectedProvidersEndExactDecodeReadOnMissingProgress)
 {
   runSelectedExpertProviders(true, true, true);
+}
+
+BOOST_AUTO_TEST_CASE(SerialEndpointMatchesCertifiedProjectionAtEveryIndex)
+{
+  NativeTensorEndpointV3 ep;
+  ep.producerNamespace = "/test/compute";
+  ep.requester = "/test/requester";
+  ep.requestId = "/ep/independent";
+  ep.attempt = 2;
+  ep.planDigest = nativePlanningDigest("plan");
+  ep.groupId = "peer-1";
+  ep.groupEpoch = "3";
+  ep.operation = "EXPERT_DISPATCH";
+  ep.sourceKind = "ROLE";
+  ep.producerRole = "main";
+  ep.consumerRole = "expert-one";
+  ep.consumerRoles = {ep.consumerRole};
+  ep.tensorId = "expert_dispatch";
+  ep.bundleTensorNames = {"selected_expert_ids", "shared_activation"};
+  ep.layoutDigest = nativePlanningDigest("input");
+  ep.targetLayoutDigest = nativePlanningDigest("output");
+  ep.tensorDigest = nativePlanningDigest("tensor");
+  ep.segmentCount = 32;
+  ep.segmentManifest = TensorSegmentManifestGeometry{32, 7000, true};
+  ep.securityProfile = "NDNSF_DATA_V1";
+  ep.noProgressDeadlineMs = 500;
+  ep.hardDeadlineMs = 30000;
+
+  ndnsf::di::detail::TensorEndpointSeries series(ep);
+  const auto first = series.project(0);
+  for (const auto index : {0, 2, 100, 10000, 51036, 2}) {
+    auto reference = ep;
+    reference.round = index;
+    NativePlanProjectionBuilder::certifyEndpoint(reference);
+    const auto edge = series.project(index);
+    BOOST_CHECK_EQUAL(edge.endpointDigest, reference.endpointDigest);
+    BOOST_CHECK_EQUAL(edge.manifestContractDigest, reference.manifestDigest);
+    BOOST_CHECK_EQUAL(edge.executionObjectDigest, computeTensorExecutionObjectDigest(reference));
+    BOOST_CHECK_EQUAL(edge.plannedDataName, tensorObjectNamePrefix(reference));
+    BOOST_CHECK_EQUAL(edge.manifestDataName, tensorObjectManifestName(reference));
+    BOOST_CHECK_EQUAL(edge.collectiveOperationIndex, index);
+    BOOST_CHECK_EQUAL(edge.endpointDigest == first.endpointDigest, index == 0);
+    ++reference.round;
+    BOOST_CHECK_THROW(makeTensorObjectName(reference), std::invalid_argument);
+    BOOST_CHECK_THROW(computeTensorExecutionObjectDigest(reference), std::invalid_argument);
+    BOOST_CHECK_THROW(projectTensorEndpoint(reference, ep.groupId, ep.producerNamespace),
+                      std::invalid_argument);
+  }
+  ep.consumerRoles.clear();
+  ndnsf::di::detail::TensorEndpointSeries malformed(ep);
+  BOOST_CHECK_THROW(malformed.project(0), std::invalid_argument);
+  ep.endpointDigest = first.endpointDigest;
+  BOOST_CHECK_THROW(ndnsf::di::detail::TensorEndpointSeries{ep}, std::invalid_argument);
 }
 
 static void

@@ -564,87 +564,6 @@ stringArrayFromJson(const boost::property_tree::ptree& node, const std::string& 
   return values;
 }
 
-DependencyEdge
-projectTensorEndpoint(const NativeTensorEndpointV3& endpoint, std::string scope,
-                      std::string producer)
-{
-  DependencyEdge edge;
-  // Separate local tensor storage scopes without changing the transport
-  // authorization group. tensorId remains the adapter tensor identity.
-  edge.scope = std::move(scope);
-  // Slices after the initial one share the signed dependency but must not
-  // alias its local storage slot. The ordinal is the signed microbatch that
-  // already distinguishes their object names.
-  if (endpoint.prefillTokenCount != 0 && endpoint.microbatch != 0)
-    edge.scope += "/prefill/" + std::to_string(endpoint.microbatch);
-  edge.producerRole = endpoint.producerRole;
-  edge.consumerRole = endpoint.consumerRole;
-  edge.consumerRoles = endpoint.consumerRoles;
-  // Build the typed object name once. The compact sidecar keeps its exact
-  // wire TLV for validation, while the public URI and manifest name are
-  // derived from the same local Name without a round trip through text.
-  auto tensorObjectName = makeTensorObjectName(endpoint);
-  auto projectedTensorName = std::make_shared<const ProjectedTensorName>(tensorObjectName);
-  edge.projectedTensorName = projectedTensorName;
-  edge.plannedDataName = projectedTensorName->uri();
-  edge.expectedSegments = 0;
-  edge.expectedBytes = 0;
-  edge.prefetchBundleBytes = endpoint.prefetchBundleBytes;
-  edge.prefetchSegmentBytes = endpoint.prefetchSegmentBytes;
-  edge.inlineFirstSegment = endpoint.inlineFirstSegment;
-  edge.segmentManifest = endpoint.segmentManifest;
-  edge.tensors = {endpoint.tensorId};
-  edge.bundleTensorNames = endpoint.bundleTensorNames;
-  edge.requestId = endpoint.requestId;
-  edge.attemptEpoch = endpoint.attempt;
-  edge.useNdnsfDataV1 = true;
-  edge.collectiveOperationIndex = endpoint.round;
-  edge.collectiveProducerRank = std::to_string(endpoint.producerRank);
-  edge.collectiveSourceLayoutDigest = endpoint.layoutDigest;
-  edge.collectiveTargetLayoutDigest = endpoint.targetLayoutDigest;
-  edge.collectiveTensorDigest = endpoint.tensorDigest;
-  edge.transportScope = endpoint.groupId;
-  edge.producerProvider = std::move(producer);
-  edge.topicPrefix = "/tensor";
-  edge.declaredByV3 = true;
-  tensorObjectName.append("MANIFEST");
-  ndn_service_framework::checkNamingNameSize(tensorObjectName);
-  edge.manifestDataName = tensorObjectName.toUri(ndn::name::UriFormat::CANONICAL);
-  edge.maxSegments = endpoint.segmentCount;
-  edge.endpointDigest = endpoint.endpointDigest;
-  edge.executionObjectDigest = computeTensorExecutionObjectDigest(endpoint);
-  edge.planDigest = endpoint.planDigest;
-  edge.manifestContractDigest = endpoint.manifestDigest;
-  edge.tensorDigest = endpoint.tensorDigest;
-  edge.layoutDigest = endpoint.layoutDigest;
-  edge.securityProfile = endpoint.securityProfile;
-  edge.operationKind = endpoint.operation;
-  edge.round = endpoint.round;
-  edge.namingOperationStride = endpoint.namingOperationStride;
-  edge.namingStepId = endpoint.namingStepId;
-  edge.namingLayerBegin = endpoint.namingLayerBegin;
-  edge.namingCapabilityDigest = endpoint.namingCapabilityDigest;
-  edge.publicRequestId = endpoint.publicRequestId;
-  edge.namingLayerEnd = endpoint.namingLayerEnd;
-  edge.namingPortId = endpoint.namingPortId;
-  edge.microbatch = endpoint.microbatch;
-  edge.prefillTokenCount = endpoint.prefillTokenCount;
-  if (endpoint.prefillTokenCount != 0) {
-    const auto position = static_cast<std::uint64_t>(endpoint.microbatch) *
-      NATIVE_PREFILL_CHUNK_TOKENS_V1;
-    if (position >= endpoint.prefillTokenCount)
-      throw std::invalid_argument("prefill slice starts outside its admitted prefix");
-    const auto remaining = endpoint.prefillTokenCount - position;
-    edge.prefillChunk = PrefillChunkContext{
-      static_cast<std::uint32_t>(position),
-      static_cast<std::uint32_t>(std::min<std::uint64_t>(
-        remaining, NATIVE_PREFILL_CHUNK_TOKENS_V1))};
-  }
-  edge.noProgressDeadlineMs = endpoint.noProgressDeadlineMs;
-  edge.hardDeadlineMs = endpoint.hardDeadlineMs;
-  return edge;
-}
-
 namespace {
 
 std::vector<std::uint64_t>
@@ -1782,7 +1701,8 @@ detail::decodeStandaloneTensorEndpoint(const std::string& wire)
   return tensorEndpointFromV3Json(root, {}, {});
 }
 
-void detail::validateTensorEndpointForNaming(const NativeTensorEndpointV3& endpoint)
+void
+detail::validateTensorNamingFields(const NativeTensorEndpointV3& endpoint)
 {
   validateNativeTensorEndpointV3(endpoint);
   if (!endpoint.namingStepId.empty()) {
@@ -1795,6 +1715,11 @@ void detail::validateTensorEndpointForNaming(const NativeTensorEndpointV3& endpo
     if (endpoint.namingLayerEnd != 0 && endpoint.namingLayerBegin >= endpoint.namingLayerEnd)
       throw std::invalid_argument("tensor naming layer interval must be non-empty");
   }
+}
+
+NativeJson
+detail::tensorEndpointIdentity(const NativeTensorEndpointV3& endpoint)
+{
   auto identity = jsonValue(endpoint);
   identity.erase("endpoint_digest");
   identity.erase("consumer_role");
@@ -1804,6 +1729,14 @@ void detail::validateTensorEndpointForNaming(const NativeTensorEndpointV3& endpo
   // index is unique within its group. Both this check and the certifier therefore exclude it
   // -- one definition of the digest, used by producer and consumer alike.
   identity.erase("dependency_id");
+  return identity;
+}
+
+void
+detail::validateTensorEndpointForNaming(const NativeTensorEndpointV3& endpoint)
+{
+  validateTensorNamingFields(endpoint);
+  const auto identity = tensorEndpointIdentity(endpoint);
   if (endpoint.endpointDigest != nativePlanningDigest(nativeCanonicalJson(identity)))
     throw std::invalid_argument("tensor endpoint binding digest mismatch");
 }

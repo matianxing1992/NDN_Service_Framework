@@ -117,14 +117,16 @@ ExpertParallelPlan::dispatch(const ExpertBatch& batch, const Dispatch& start,
   validate(batch);
   if (!start)
     throw std::invalid_argument("DI_EP_NO_EXCHANGE");
-  std::vector<std::vector<std::size_t>> indices(m_providers.size());
+  const bool singlePeer = m_providers.size() == 2;
+  std::vector<std::vector<std::size_t>> indices(singlePeer ? 0 : m_providers.size());
   for (std::size_t slot = 0; slot < batch.expertIds.size(); ++slot) {
     const auto rank = owner(batch.expertIds[slot] & 255);
     if (!rank)
       throw std::invalid_argument("DI_EP_LOCAL_SLOT");
-    indices[rank].push_back(slot);
+    if (!singlePeer)
+      indices[rank].push_back(slot);
   }
-  if (indices.size() == 2) {
+  if (singlePeer) {
     if (checkActive)
       checkActive();
     const auto receive = start(1, batch);

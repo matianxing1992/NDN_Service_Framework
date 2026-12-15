@@ -1878,12 +1878,15 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
     snapshot.key, m_capability, manifest, manifestDigest);
   keyWork.finish();
   const bool sealDiag = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
+  const auto stamp = [sealDiag] {
+    return sealDiag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  };
   std::chrono::steady_clock::duration descriptorTime{};
   std::chrono::steady_clock::duration nonceTime{};
   std::chrono::steady_clock::duration aeadTime{};
   result.segments.reserve(plaintextSegments.size());
   for (std::size_t index = 0; index < plaintextSegments.size(); ++index) {
-    const auto segmentStarted = std::chrono::steady_clock::now();
+    const auto segmentStarted = stamp();
     NativeWorkScope descriptorWork(statistics, "tensor-segment-descriptor", NativeWorkKind::LOCAL);
     CollectiveSegmentDescriptor descriptor;
     descriptor.requestId = manifest.requestId;
@@ -1903,17 +1906,17 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
     descriptor.noProgressMs = manifest.noProgressMs;
     descriptor.hardDeadlineMs = manifest.hardDeadlineMs;
     descriptorWork.finish();
-    const auto descriptorDone = std::chrono::steady_clock::now();
+    const auto descriptorDone = stamp();
     const auto& name = names[index];
     NativeWorkScope nonceWork(statistics, "tensor-nonce-derive", NativeWorkKind::LOCAL);
     const auto nonce = deriveNonceWithDigest(
       m_capability, manifest, manifestDigest, name, index);
     nonceWork.finish();
-    const auto nonceDone = std::chrono::steady_clock::now();
+    const auto nonceDone = stamp();
     NativeWorkScope sealWork(statistics, "tensor-segment-aead-seal", NativeWorkKind::LOCAL);
     result.segments.push_back(NdnsfCollectiveControl::sealWithNonceView(
       descriptor, name, operationKey, nonce, plaintextSegments[index], directionMac));
-    const auto aeadDone = std::chrono::steady_clock::now();
+    const auto aeadDone = stamp();
     descriptorTime += descriptorDone - segmentStarted;
     nonceTime += nonceDone - descriptorDone;
     aeadTime += aeadDone - nonceDone;
@@ -1946,11 +1949,14 @@ ProviderGroupCoordinator::sealAndEncodeSegmentsCompact(
   bool memberOnly, bool directionMac)
 {
   const bool sealTiming = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
-  const auto sealStarted = std::chrono::steady_clock::now();
+  const auto stamp = [sealTiming] {
+    return sealTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  };
+  const auto sealStarted = stamp();
   auto sealed = sealOperationWithNamesImpl(
     operation, producerRank, sourceLayoutDigest, targetLayoutDigest,
     tensorDigest, plaintextSegments, createdAtMs, exactDataNames, memberOnly, directionMac);
-  const auto sealDone = std::chrono::steady_clock::now();
+  const auto sealDone = stamp();
   NativeWorkScope encodeWork(encodeStatistics, "tensor-segment-encode",
                              NativeWorkKind::LOCAL);
   auto encoded = encodeSegmentsCompactImpl(sealed.first, &sealed.second, memberOnly, directionMac);

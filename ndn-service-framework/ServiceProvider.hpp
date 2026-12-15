@@ -1362,8 +1362,9 @@ namespace ndn_service_framework{
                  *
                  *  The approved Spec 285 edge-salt exception lets the plan carry
                  *  the geometry, so the object is fetched as its members only.
-                 *  Every slot is authenticated by its per-object MAC when
-                 *  @p memberAuth selects SessionMac. */
+                 *  The selected MAC verifies each slot. With memberAuth and a
+                 *  nonzero maxRetainedWireBytes, strict deadline and wire limits
+                 *  apply even when returning only authenticated Content. */
                 ExactDataFetchOperation
                 startMemberAuthenticatedExactData(
                     const KeyScope& keyScope, const std::vector<ndn::Name>& memberNames,
