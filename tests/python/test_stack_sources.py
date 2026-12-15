@@ -181,6 +181,37 @@ def test_wrong_remote_and_symlink_rejected(repository, tmp_path):
         sources.prepare(source, 'ndn-svs', alias)
 
 
+def test_prepare_requires_locked_commit_in_ref(repository, tmp_path):
+    ref = git(repository, 'symbolic-ref', '--short', 'HEAD')
+    commit = git(repository, 'rev-parse', 'HEAD')
+    # A commit on another branch must not satisfy the locked branch.
+    git(repository, 'checkout', '--orphan', 'other')
+    (repository / 'other.txt').write_text('other\n')
+    git(repository, 'add', 'other.txt')
+    git(repository, 'commit', '-m', 'other-branch')
+    other = git(repository, 'rev-parse', 'HEAD')
+    git(repository, 'checkout', ref)
+
+    good = {'url': str(repository), 'ref': ref, 'commit': commit}
+    checkout = sources.prepare(good, 'ndn-svs', tmp_path / 'deps')
+    assert git(checkout, 'rev-parse', 'HEAD') == commit
+    assert sources.prepare(good, 'ndn-svs', tmp_path / 'deps') == checkout
+
+    # A pinned older commit remains valid while the named branch advances.
+    (repository / 'later.txt').write_text('later\n')
+    git(repository, 'add', 'later.txt')
+    git(repository, 'commit', '-m', 'later')
+    assert sources.prepare(good, 'ndn-svs', tmp_path / 'deps-old') == tmp_path / 'deps-old' / ('ndn-svs-' + commit)
+
+    bad = {'url': str(repository), 'ref': ref, 'commit': other}
+    with pytest.raises(ValueError, match='not contained in locked ref'):
+        sources.prepare(bad, 'ndn-svs', tmp_path / 'deps-bad')
+
+    missing = {'url': str(repository), 'ref': 'does-not-exist', 'commit': commit}
+    with pytest.raises(ValueError, match='was not found'):
+        sources.prepare(missing, 'ndn-svs', tmp_path / 'deps-missing')
+
+
 def test_lock_order_and_invalid_commit(tmp_path):
     data = sources.load_lock(LOCK)
     ordered = sources.order(data)

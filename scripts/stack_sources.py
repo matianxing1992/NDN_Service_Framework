@@ -86,6 +86,51 @@ def git(directory, *args):
                                    env=dict(os.environ, GIT_TERMINAL_PROMPT='0')).strip()
 
 
+def verify_ref(source, name, directory):
+    """Confirm the pinned commit belongs to the lock's descriptive remote ref."""
+    ref = source.get('ref')
+    if not ref:
+        return
+    commit = source['commit']
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+    found = False
+    for kind in ('heads', 'tags'):
+        full_ref = f'refs/{kind}/{ref}'
+        query = subprocess.run(
+            ['git', '-C', str(directory), 'ls-remote', f'--{kind}', 'origin', full_ref],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        if query.returncode != 0:
+            raise ValueError(f'{name}: cannot query locked ref {ref}: {query.stderr.strip()}')
+        lines = [line.split('\t', 1) for line in query.stdout.splitlines() if '\t' in line]
+        if not lines:
+            continue
+        found = True
+        peeled = {full: sha for sha, full in lines if full.endswith('^{}')}
+        for sha, full in lines:
+            if full.endswith('^{}'):
+                continue
+            tip = peeled.get(full + '^{}', sha)
+            if commit == tip:
+                return
+            fetched = subprocess.run(
+                ['git', '-C', str(directory), 'fetch', '--no-tags', 'origin', full],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            if fetched.returncode != 0:
+                raise ValueError(f'{name}: cannot fetch locked ref {ref}: {fetched.stderr.strip()}')
+            ancestor = subprocess.run(
+                ['git', '-C', str(directory), 'merge-base', '--is-ancestor', commit, tip],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            if ancestor.returncode == 0:
+                return
+            if ancestor.returncode != 1:
+                raise ValueError(f'{name}: cannot compare commit {commit} with ref {ref}: '
+                                 f'{ancestor.stderr.strip()}')
+    if not found:
+        raise ValueError(f'{name}: locked ref {ref} was not found at {source["url"]}')
+    raise ValueError(f'{name}: locked commit {commit} is not contained in locked ref {ref} '
+                     f'at {source["url"]}; update the lock or restore the branch')
+
+
 def prepare(source, name, base):
     base = Path(base).absolute()
     directory = base / (name + '-' + source['commit'])
@@ -109,6 +154,7 @@ def prepare(source, name, base):
         git(directory, 'fetch', '--no-tags', 'origin', source['commit'])
         git(directory, 'checkout', '--detach', source['commit'])
     git(directory, 'submodule', 'update', '--init', '--recursive')
+    verify_ref(source, name, directory)
     return directory
 
 
