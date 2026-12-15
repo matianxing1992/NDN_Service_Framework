@@ -13,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 #include <sys/socket.h>
@@ -184,6 +185,66 @@ BOOST_AUTO_TEST_CASE(BackendChild)
   if (std::string(mode) == "closed")
     return;
   if (std::string(mode) == "stall") {
+    std::getline(std::cin, line);
+    return;
+  }
+  if (std::string_view(mode) == "threeProviders") {
+    constexpr std::size_t width = 2048;
+    const auto rank = std::stoi(std::getenv("STRATA_NDNSF_EP_PARTITION"));
+    const auto rows = [](std::initializer_list<std::pair<float, float>> values) {
+      std::vector<float> dense(width * values.size());
+      std::size_t offset = 0;
+      for (const auto& [first, second] : values) {
+        dense[offset] = first;
+        dense[offset + 1] = second;
+        offset += width;
+      }
+      return dense;
+    };
+    const auto exchange = [&](const std::vector<std::int64_t>& header,
+                              const std::vector<float>& input,
+                              const std::vector<float>& expectedRows) {
+      const auto transfer = [](int fd, auto& buffer, bool write) {
+        const auto bytes = buffer.size() * sizeof(buffer.front());
+        const auto n = write ? ::send(fd, buffer.data(), bytes, MSG_NOSIGNAL) :
+                               ::recv(fd, buffer.data(), bytes, MSG_WAITALL);
+        BOOST_REQUIRE_EQUAL(n, static_cast<ssize_t>(bytes));
+      };
+      auto receivedHeader = header;
+      auto receivedInput = input;
+      transfer(mainFd, receivedHeader, !remote);
+      transfer(mainFd, receivedInput, !remote);
+      BOOST_REQUIRE(receivedHeader == header && receivedInput == input);
+      std::vector<float> result(expectedRows.size());
+      if (remote) {
+        for (std::size_t slot = 0; slot < static_cast<std::size_t>(header[0]); ++slot) {
+          const auto id = receivedHeader[slot + 2];
+          const auto row = id & ExpertBatch::PROMPT ? (id >> 8) & 255 : 0;
+          for (std::size_t i = 0; i < width; ++i)
+            result[slot * width + i] = receivedInput[row * width + i] * (id & 255);
+        }
+      }
+      transfer(peerFd, receivedHeader, remote);
+      transfer(peerFd, result, remote);
+      BOOST_REQUIRE(receivedHeader == header && result == expectedRows);
+    };
+    const auto p = ExpertBatch::PROMPT;
+    if (rank == 0) {
+      exchange({3, 2, p + 5, p + 1, p + 257}, rows({{1, 2}, {3, 4}}),
+               rows({{5, 10}, {1, 2}, {3, 4}}));
+      exchange({2, 1, 5, 1}, rows({{4, 7}}), rows({{20, 35}, {4, 7}}));
+      std::cout << "T 7\nDONE 1 3 1 1 length 0 0 0\n" << std::flush;
+    }
+    else if (rank == 1) {
+      exchange({2, 2, p + 1, p + 257}, rows({{1, 2}, {3, 4}}),
+               rows({{1, 2}, {3, 4}}));
+      exchange({1, 1, 1}, rows({{4, 7}}), rows({{4, 7}}));
+    }
+    else {
+      BOOST_REQUIRE_EQUAL(rank, 2);
+      exchange({1, 1, p + 5}, rows({{1, 2}}), rows({{5, 10}}));
+      exchange({1, 1, 5}, rows({{4, 7}}), rows({{20, 35}}));
+    }
     std::getline(std::cin, line);
     return;
   }
@@ -366,13 +427,22 @@ BOOST_AUTO_TEST_CASE(InterruptedBackendCannotReusePartialAssignment)
   batch.activations[2048] = 3;
   batch.activations[2049] = 4;
   for (const std::string mode : {"closed", "corrupt", "stall", "cancel"}) {
-    GgufStrataSession peer(fixtureArguments(), 16, 8, std::chrono::milliseconds(750),
+    GgufStrataSession peer(fixtureArguments(), 16, 8, std::chrono::seconds(5),
                            fixtureEnvironment(mode), {plan, 1, 4, {}});
     const auto guard = [&] {
       if (mode == "cancel")
         throw std::runtime_error("cancelled");
     };
-    BOOST_CHECK_THROW(peer.computeExperts(batch, guard), std::exception);
+    if (mode == "stall") {
+      // Sanitized child startup has a separate budget from the stalled exchange.
+      peer.releaseExpertExecution();
+      peer.bindExpertExecution({plan, 1, 4, {}, [] {}}, std::chrono::milliseconds(750));
+      BOOST_CHECK_EXCEPTION(peer.computeExperts(batch, guard), std::runtime_error,
+        [](const auto& error) { return std::string_view(error.what()) == "GGUF_STRATA_EP_TIMEOUT"; });
+    }
+    else {
+      BOOST_CHECK_THROW(peer.computeExperts(batch, guard), std::exception);
+    }
     BOOST_CHECK(!peer.isUsable());
     BOOST_CHECK_THROW(peer.computeExperts(batch, [] {}), std::logic_error);
   }

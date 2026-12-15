@@ -23,8 +23,16 @@ class SparseExpertProjectionSelection final : public ParticipantSelectionPolicy
 public:
   SparseExpertProjectionSelection(std::map<std::string, ndn::Name> roleProviders,
                                   GroupCapabilityV1 capability, std::size_t ackCount = 3)
+    : SparseExpertProjectionSelection(std::move(roleProviders),
+                                      std::vector{std::move(capability)}, ackCount)
+  {
+  }
+
+  SparseExpertProjectionSelection(std::map<std::string, ndn::Name> roleProviders,
+                                  std::vector<GroupCapabilityV1> capabilities,
+                                  std::size_t ackCount)
     : m_roleProviders(std::move(roleProviders))
-    , m_capability(std::move(capability))
+    , m_capabilities(std::move(capabilities))
     , m_ackCount(ackCount)
   {
   }
@@ -33,7 +41,8 @@ public:
   select(const std::vector<AckCandidate>& candidates,
          const std::vector<CollaborationRoleSpec>& roles) const override
   {
-    if (candidates.size() != m_ackCount || roles.size() != 2)
+    if (candidates.size() != m_ackCount || roles.size() < 2 ||
+        roles.size() != m_roleProviders.size())
       return {};
     std::set<std::string> positiveProviders;
     for (const auto& candidate : candidates) {
@@ -61,12 +70,15 @@ public:
       if (!usedProviders.insert(candidate->providerName.toUri()).second)
         return {};
       try {
-        const auto projection =
-          m_capability.projectForProvider(candidate->providerName.toUri());
-        if (projection.wrappedEpochKeyByProvider.size() != 1)
-          return {};
-        const auto encoded =
-          ProviderGroupCoordinator::encodeCapability(projection);
+        const auto uri = candidate->providerName.toUri();
+        std::vector<GroupCapabilityV1> projections;
+        for (const auto& capability : m_capabilities) {
+          if (std::any_of(capability.orderedMembers.begin(), capability.orderedMembers.end(),
+                          [&uri](const auto& member) { return member.provider == uri; })) {
+            projections.push_back(capability.projectForProvider(uri));
+          }
+        }
+        const auto encoded = NativeExpertStream::encodeSelection(projections);
         selected.push_back(SelectedParticipant{
           role.role, role.service, candidate->providerName,
           role.requiredArtifact, false, 0,
@@ -81,7 +93,7 @@ public:
 
 private:
   std::map<std::string, ndn::Name> m_roleProviders;
-  GroupCapabilityV1 m_capability;
+  std::vector<GroupCapabilityV1> m_capabilities;
   std::size_t m_ackCount;
 };
 

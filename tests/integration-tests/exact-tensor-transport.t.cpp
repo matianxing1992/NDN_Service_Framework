@@ -6642,6 +6642,30 @@ selectedExpertBackend(const char* config, std::vector<std::int64_t>& prompt,
 }
 
 static void
+installSparseExpertPolicy(ndn_service_framework::test::NdnsfIntegrationEnvironment& environment,
+                          const ndn_service_framework::test::BootstrapProfile& profile,
+                          int timeoutMs)
+{
+  // The fixture's trusted controller status binds the service to its NAC
+  // public parameters before the validated production ingress is initialized.
+  PolicyStatusData policy;
+  const auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count());
+  policy.setServiceName(profile.serviceName);
+  policy.setControllerVersion(ControllerVersion{nowMs, 1});
+  policy.setValidity(nowMs - 1000, nowMs + timeoutMs + 120000);
+  policy.setPolicyDigest(sparseExpertDigest('a'));
+  const auto controller = environment.createTestIdentityCertificate(
+    ndn::Name(profile.groupPrefix).append("controller"));
+  policy.setControllerCertificate(controller.getName());
+  policy.setAbePublicParametersName(environment.attributeAuthorityPublicParametersName());
+  policy.setAbePublicParametersDigest(environment.attributeAuthorityPublicParametersDigest());
+  BOOST_REQUIRE(environment.user().installControllerStatus(policy));
+  for (std::size_t index = 0; index < environment.providerCount(); ++index)
+    BOOST_REQUIRE(environment.provider(index).installControllerStatus(policy));
+}
+
+static void
 runSelectedExpertProviders(bool native, bool exactDecodeReturns = false,
                            bool dropDecodeReturn = false)
 {
@@ -6662,25 +6686,9 @@ runSelectedExpertProviders(bool native, bool exactDecodeReturns = false,
   environment.bootstrap();
   BOOST_REQUIRE(environment.status() ==
                 ndn_service_framework::test::EnvironmentStatus::Ready);
+  installSparseExpertPolicy(environment, profile, timeoutMs);
 
   const auto serviceName = profile.serviceName;
-  // The fixture's trusted controller status binds the service to its NAC
-  // public parameters before the validated production ingress is initialized.
-  PolicyStatusData policy;
-  const auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-    std::chrono::system_clock::now().time_since_epoch()).count());
-  policy.setServiceName(serviceName);
-  policy.setControllerVersion(ControllerVersion{nowMs, 1});
-  policy.setValidity(nowMs - 1000, nowMs + timeoutMs + 120000);
-  policy.setPolicyDigest(sparseExpertDigest('a'));
-  const auto controller = environment.createTestIdentityCertificate(
-    ndn::Name(profile.groupPrefix).append("controller"));
-  policy.setControllerCertificate(controller.getName());
-  policy.setAbePublicParametersName(environment.attributeAuthorityPublicParametersName());
-  policy.setAbePublicParametersDigest(environment.attributeAuthorityPublicParametersDigest());
-  BOOST_REQUIRE(environment.user().installControllerStatus(policy));
-  for (std::size_t index = 0; index < environment.providerCount(); ++index)
-    BOOST_REQUIRE(environment.provider(index).installControllerStatus(policy));
   const auto requester = profile.userIdentity;
   const auto mainProviderName = environment.provider(0).getName();
   const auto remoteProviderName = environment.provider(1).getName();
@@ -7479,6 +7487,211 @@ BOOST_AUTO_TEST_CASE(SelectedProvidersDeriveExactDecodeReturnGeometry)
 BOOST_AUTO_TEST_CASE(SelectedProvidersEndExactDecodeReadOnMissingProgress)
 {
   runSelectedExpertProviders(true, true, true);
+}
+
+BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
+{
+  constexpr std::size_t rankCount = 3;
+  constexpr int timeoutMs = 30000;
+  const std::array<std::string, rankCount> roles{"main", "expert-one", "expert-two"};
+  struct State
+  {
+    std::mutex keyChainMutex;
+    std::mutex receiptMutex;
+    std::array<std::set<ndn::Name>, rankCount> roots;
+    std::array<std::atomic_bool, rankCount> completed{};
+    std::atomic_bool failed{false};
+    std::atomic_bool matched{false};
+    std::string error;
+  };
+  auto state = std::make_shared<State>();
+  const auto fail = [state](std::string reason) {
+    std::lock_guard<std::mutex> lock(state->receiptMutex);
+    if (!state->failed.exchange(true))
+      state->error = std::move(reason);
+  };
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = rankCount;
+  profile.serviceName = ndn::Name("/Inference/Spec285ThreeExperts");
+  profile.validateSvsPackets = true;
+  profile.useProductionSvsTransportOptions = true;
+  profile.providerRoles.assign(roles.begin(), roles.end());
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  installSparseExpertPolicy(environment, profile, timeoutMs);
+
+  std::vector<std::string> providers;
+  std::map<std::string, ndn::Name> roleProviders;
+  std::map<std::string, ndn::Name> keyNames;
+  for (std::size_t rank = 0; rank < rankCount; ++rank) {
+    auto& provider = environment.provider(rank);
+    const auto name = provider.getName();
+    providers.push_back(name.toUri());
+    roleProviders.emplace(roles[rank], name);
+    keyNames.emplace(providers.back(), provider.getSigningKeyName());
+  }
+  auto* const keys = &environment.keyChain();
+  const auto publicKeyFor = [keys, &keyNames](const std::string& provider) {
+    const auto& key = keyNames.at(provider);
+    const auto publicKey = keys->getPib().getIdentity(key.getPrefix(-2)).getKey(key).getPublicKey();
+    return ndn::Buffer(publicKey.begin(), publicKey.end());
+  };
+  ProviderGroupCoordinatorOptions sealerOptions;
+  sealerOptions.wrapEpochKey = [&publicKeyFor](const std::string& provider,
+                                              const ProviderGroupBytes& key) {
+    const auto wrapped = wrapSelectionGatedInputKey(
+      ndn::Buffer(key.begin(), key.end()), publicKeyFor(provider));
+    return ProviderGroupBytes(wrapped.begin(), wrapped.end());
+  };
+
+  std::vector<std::int64_t> prompt, expected;
+  auto backend = selectedExpertBackend(nullptr, prompt, expected);
+  backend.environment.front() = "NDNSF_EP_CHILD=threeProviders";
+  const NativeExpertStream::Plan placement(backend.launch.totalLayers, 10, 4, 2048, providers);
+  const ndn::Name requestId("/spec285/three-selected-experts");
+  const std::string groupId = "spec285-three-experts";
+  const auto planDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+    {"requestId", requestId.toUri()}, {"providers", providers}, {"prompt", prompt}}));
+  std::vector<GroupCapabilityV1> capabilities;
+  for (std::size_t rank = 1; rank < rankCount; ++rank) {
+    ProviderGroupCoordinator sealer(sealerOptions);
+    std::vector<GroupMemberV1> members{
+      {providers.front(), 0, nativePlanningDigest(providers.front()), providers.front(), true},
+      {providers[rank], rank, nativePlanningDigest(providers[rank]), providers[rank], true},
+    };
+    capabilities.push_back(sealer.createCapabilityFromRuns(
+      requestId.toUri(), "1", planDigest, groupId + "-" + std::to_string(rank), 1,
+      members, NativeExpertStream::operations(placement, backend.blocks, rank, true),
+      1U << 20, 10000, timeoutMs));
+  }
+  BOOST_REQUIRE_NE(capabilities[0].epochKeyId, capabilities[1].epochKeyId);
+
+  const auto aad = recipientAssignmentAssociatedData(
+    profile.userIdentity, ndn::Name(providers.front()), profile.serviceName,
+    requestId, groupId, planDigest);
+  const auto sealedPrompt = sealExpertPrompt(prompt, publicKeyFor(providers.front()), aad);
+  const auto answer = encodeInt64Values(expected);
+  const ndn::Buffer oracle(answer.begin(), answer.end());
+  CollaborationPlan plan;
+  const int ackMs = 1500;
+  plan.ackCollectionTimeMs = ackMs;
+  plan.timeoutMs = timeoutMs;
+  plan.participantSelector = std::make_shared<SparseExpertProjectionSelection>(
+    std::move(roleProviders), std::move(capabilities), rankCount);
+
+  std::vector<ndn::signal::ScopedConnection> observers;
+  std::vector<ServiceProvider::ServiceRegistration> registrations;
+  for (std::size_t rank = 0; rank < rankCount; ++rank) {
+    auto& provider = environment.provider(rank);
+    provider.setUseTokens(false);
+    const auto producer = provider.getName();
+    const auto certificate = provider.getSigningCertificateName();
+    const auto prefix = makeProducerDataPrefix(producer, "NDNSF-DI", "tensor");
+    observers.emplace_back(environment.providerFace(rank).onSendData.connect(
+      [state, rank, prefix](const ndn::Data& data) {
+        const auto& name = data.getName();
+        if (prefix.isPrefixOf(name) && name.get(-1) == ndn::name::Component("MANIFEST")) {
+          std::lock_guard<std::mutex> lock(state->receiptMutex);
+          state->roots[rank].insert(name);
+        }
+      }));
+    CollaborationRoleSpec role;
+    role.role = roles[rank];
+    role.service = profile.serviceName;
+    role.terminalResponseOwner = rank == 0;
+    plan.roles.push_back(std::move(role));
+    registrations.push_back(provider.addScopedCollaborationHandler(
+      profile.serviceName, {roles[rank]}, [](const RequestMessage&) {
+        ServiceProvider::AckDecision decision;
+        decision.status = true;
+        decision.pendingStateTtlMs = timeoutMs;
+        decision.message = "three-expert-authorized";
+        return decision;
+      },
+      [state, fail, rank, producer, certificate, keys, aad, placement, backend](
+        ServiceProvider::CollaborationContext& context, const RequestMessage& request) {
+        try {
+          const auto local = producer.toUri();
+          auto projections = NativeExpertStream::decodeSelection(
+            context.assignment().assignmentPayload, rank == 0 ? rankCount - 1 : 1);
+          std::vector<std::shared_ptr<ProviderGroupCoordinator>> groups;
+          for (auto& projection : projections) {
+            ProviderGroupCoordinatorOptions options;
+            options.localProvider = local;
+            options.unwrapEpochKey = [state, keys, certificate, local](
+                const std::string& recipient, const ProviderGroupBytes& wrapped) {
+              if (recipient != local)
+                throw std::invalid_argument("epoch-key unwrap targets another Provider");
+              std::lock_guard<std::mutex> lock(state->keyChainMutex);
+              const auto key = unwrapSelectionGatedInputKey(
+                ndn::Buffer(wrapped.begin(), wrapped.end()), certificate, *keys);
+              return ProviderGroupBytes(key.begin(), key.end());
+            };
+            auto group = std::make_shared<ProviderGroupCoordinator>(std::move(options));
+            group->installCapability(std::move(projection), ProviderGroupBytes{}, true);
+            groups.push_back(std::move(group));
+          }
+          NativeExpertStream stream(context, std::move(groups), placement, backend.blocks);
+          std::vector<std::int64_t> input;
+          if (rank == 0) {
+            std::lock_guard<std::mutex> lock(state->keyChainMutex);
+            input = openExpertPrompt(request.getPayload(), certificate, *keys, aad);
+          }
+          const auto tokens = runSelectedExpertBackend(stream, backend, input);
+          if (rank == 0) {
+            const auto payload = encodeInt64Values(tokens);
+            context.publishFinalResponse(ndn::Buffer(payload.begin(), payload.end()));
+          }
+          else if (!tokens.empty() || !context.completeRole()) {
+            throw std::runtime_error("expert peer did not complete");
+          }
+          state->completed[rank].store(true);
+        }
+        catch (const std::exception& error) {
+          fail(producer.toUri() + ": " + error.what());
+        }
+      }));
+  }
+  environment.user().setUseTokens(false);
+  environment.enableProductionIngressForTest();
+  RequestCapabilities requestCapabilities;
+  requestCapabilities.setField("RequestScopedConfidentialityV1", "required");
+  const auto returnedRequest = environment.user().BeginCollaboration(
+    profile.serviceName, sealedPrompt, ackMs, timeoutMs,
+    [&environment, plan, fail](const CollaborationAckClosure& closure) {
+      try {
+        if (!environment.user().CommitCollaborationPlan(closure.requestId, closure.digest, plan))
+          fail("three-Provider Selection declined");
+      }
+      catch (const std::exception& error) {
+        fail(error.what());
+      }
+    },
+    [state, oracle, fail](const ResponseMessage& response) {
+      if (response.getStatus() && response.getPayload() == oracle)
+        state->matched.store(true);
+      else
+        fail("three-Provider oracle mismatch");
+    },
+    [fail](const ndn::Name&) { fail("three-Provider request timed out"); }, requestId,
+    [](const std::vector<AckCandidate>& candidates) { return candidates.size() >= rankCount; },
+    requestCapabilities);
+  BOOST_REQUIRE_EQUAL(returnedRequest, requestId);
+  const auto finished = [state] {
+    return state->failed.load() || (state->matched.load() &&
+      std::all_of(state->completed.begin(), state->completed.end(),
+                  [](const auto& done) { return done.load(); }));
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  while (!finished() && std::chrono::steady_clock::now() < deadline)
+    environment.pumpUntil(finished);
+  std::lock_guard<std::mutex> lock(state->receiptMutex);
+  BOOST_REQUIRE_MESSAGE(!state->failed.load(), state->error);
+  BOOST_REQUIRE(finished());
+  BOOST_CHECK_EQUAL(state->roots[0].size(), 6U);
+  BOOST_CHECK_EQUAL(state->roots[1].size(), 2U);
+  BOOST_CHECK_EQUAL(state->roots[2].size(), 2U);
 }
 
 namespace {
