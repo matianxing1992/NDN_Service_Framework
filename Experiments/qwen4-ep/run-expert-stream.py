@@ -75,6 +75,25 @@ ROLE_DONE = re.compile(
     r'request=(\S+) prompt=(\d+) decode=(\d+)$')
 
 
+def parse_cpu_mask(mask, allowed):
+    selected = set()
+    for entry in mask.split(','):
+        match = re.fullmatch(r'([0-9]+)(?:-([0-9]+))?', entry)
+        if not match:
+            raise ValueError(f'invalid CPU-list entry {entry!r}')
+        start = int(match[1])
+        end = int(match[2]) if match[2] is not None else start
+        if start > end:
+            raise ValueError(f'reversed CPU range {entry!r}')
+        members = {cpu for cpu in allowed if start <= cpu <= end}
+        if len(members) != end - start + 1:
+            raise ValueError(f'CPU range {entry!r} outside allowed CPUs {sorted(allowed)}')
+        if selected & members:
+            raise ValueError(f'overlapping CPU-list entry {entry!r}')
+        selected.update(members)
+    return selected
+
+
 def role_log(log):
     for line in log:
         # The diagnostic logger and the actor may share one output descriptor.
@@ -320,8 +339,14 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds):
 
 
 def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False,
-        rounds=1):
+        rounds=1, provider_cpus=None):
+    provider_cpus = provider_cpus or {}
     receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds)
+    receipt['providerCpus'] = {
+        'hostAllowed': sorted(os.sched_getaffinity(0)),
+        'requested': {role: sorted(cpus) for role, cpus in provider_cpus.items()},
+        'effective': {},
+    }
     processes = {}
     stop = work / 'stop'
     private = work / 'private'
@@ -395,9 +420,15 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                '--run-for-ms', str(3900000 * rounds))
         wait_for('controller', 'NDNSF_CONTROLLER_READY')
         for role, slug in [('main', 'compute'), ('remote', 'source-adapter-UAV1')]:
-            launch(role, slug, ACTOR, role, schema, work / 'providers.json', stop)
+            cpus = provider_cpus.get(role)
+            prefix = ('taskset', '--cpu-list', ','.join(map(str, sorted(cpus)))) if cpus else ()
+            launch(role, slug, *prefix, ACTOR, role, schema, work / 'providers.json', stop)
         for role in ('main', 'remote'):
             wait_for(role, 'EP_PROVIDER_READY')
+            effective = os.sched_getaffinity(processes[role].pid)
+            receipt['providerCpus']['effective'][role] = sorted(effective)
+            if role in provider_cpus and effective != provider_cpus[role]:
+                raise RuntimeError(f'{role} affinity differs from the requested CPU list')
         sample_gpus(receipt)
         sample_memory(receipt, processes)
         if any(item['peakMiB'] > 256 for item in receipt['gpu'].values()):
@@ -452,13 +483,26 @@ if __name__ == '__main__':
                         help='fetch authenticated decode return segments with plan-derived sizes')
     parser.add_argument('--rounds', type=int, choices=(1, 2), default=1,
                         help='run a cold request, optionally followed by a retained-backend warm request')
+    parser.add_argument('--provider-cpus', nargs=2, metavar=('MAIN', 'REMOTE'),
+                        help='pin the C++ main and remote EP providers to nonoverlapping CPU lists')
     args = parser.parse_args()
     if args.exact_decode_returns and not args.edge_mac:
         parser.error('--exact-decode-returns needs --edge-mac')
+    provider_cpus = {}
+    if args.provider_cpus is not None:
+        allowed = os.sched_getaffinity(0)
+        try:
+            main, remote = (parse_cpu_mask(mask, allowed) for mask in args.provider_cpus)
+        except ValueError as error:
+            parser.error(f'--provider-cpus: {error}')
+        if main & remote:
+            parser.error('--provider-cpus main and remote masks must not intersect')
+        provider_cpus = {'main': main, 'remote': remote}
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     os.umask(0o077)
     args.output.mkdir()
     with tempfile.TemporaryDirectory(prefix='ep-actors-', dir='/tmp') as temp:
         run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
-            args.timing, args.edge_mac, args.exact_decode_returns, args.rounds)
+            args.timing, args.edge_mac, args.exact_decode_returns, args.rounds,
+            provider_cpus)
