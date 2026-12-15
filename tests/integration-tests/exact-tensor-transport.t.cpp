@@ -7502,6 +7502,7 @@ BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
     std::array<std::atomic_bool, rankCount> completed{};
     std::atomic_bool failed{false};
     std::atomic_bool matched{false};
+    bool firstPeerReturnReleased = false;
     std::string error;
   };
   auto state = std::make_shared<State>();
@@ -7657,6 +7658,23 @@ BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
   environment.enableProductionIngressForTest();
   RequestCapabilities requestCapabilities;
   requestCapabilities.setField("RequestScopedConfidentialityV1", "required");
+  // The first peer's prefill return can pass only after the second peer
+  // sends its own prefill return. Serial dispatch cannot complete this batch.
+  const auto firstPeer = makeProducerDataPrefix(ndn::Name(providers[1]), "NDNSF-DI", "tensor");
+  ndn_service_framework::test::FaultProfile faults;
+  faults.dropDataPredicate = [state, firstPeer] (const ndn::Data& data) {
+    const auto& name = data.getName();
+    if (!firstPeer.isPrefixOf(name) || name.get(-1) != ndn::name::Component("MANIFEST") ||
+        name.toUri(ndn::name::UriFormat::CANONICAL).find(
+          "/8=OP/8=EXPERT_RETURN/8=INDEX/8=1/") == std::string::npos)
+      return false;
+    std::lock_guard<std::mutex> lock(state->receiptMutex);
+    if (state->roots[2].empty())
+      return true;
+    state->firstPeerReturnReleased = true;
+    return false;
+  };
+  auto orderingScope = environment.beginRequest(requestId.toUri(), std::move(faults));
   const auto returnedRequest = environment.user().BeginCollaboration(
     profile.serviceName, sealedPrompt, ackMs, timeoutMs,
     [&environment, plan, fail](const CollaborationAckClosure& closure) {
@@ -7689,6 +7707,7 @@ BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
   std::lock_guard<std::mutex> lock(state->receiptMutex);
   BOOST_REQUIRE_MESSAGE(!state->failed.load(), state->error);
   BOOST_REQUIRE(finished());
+  BOOST_CHECK(state->firstPeerReturnReleased);
   BOOST_CHECK_EQUAL(state->roots[0].size(), 6U);
   BOOST_CHECK_EQUAL(state->roots[1].size(), 2U);
   BOOST_CHECK_EQUAL(state->roots[2].size(), 2U);

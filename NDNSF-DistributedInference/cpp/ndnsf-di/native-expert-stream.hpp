@@ -98,9 +98,6 @@ private:
   deepseek::GgufStrataExpertRole
   role(std::size_t hotSlots);
 
-  Result
-  exchange(std::size_t rank, const Batch& batch);
-
   void
   finish();
 
@@ -133,11 +130,12 @@ private:
   Peer&
   peer(std::size_t rank);
 
-  Result
-  send(std::size_t rank, const Batch& batch, bool terminal);
+  Plan::Receive
+  dispatch(std::size_t rank, const Batch& batch, bool terminal);
 
   Batch
-  receive(Peer& channel, const DependencyEdge& input, bool returned);
+  receive(const std::shared_future<TensorBundle>& pending, const DependencyEdge& input,
+          bool returned);
 
 private:
   Context& m_context;

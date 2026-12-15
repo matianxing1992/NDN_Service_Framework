@@ -298,12 +298,12 @@ NativeExpertStream::edge(std::size_t rank, bool returned) const
 }
 
 NativeExpertStream::Batch
-NativeExpertStream::receive(Peer& channel, const DependencyEdge& input, bool returned)
+NativeExpertStream::receive(const std::shared_future<TensorBundle>& pending,
+                            const DependencyEdge& input, bool returned)
 {
-  auto pending = channel.io->prefetchInput(m_context.sessionId(), input);
   while (pending.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready)
     requireActive();
-  const auto bundle = pending.get();
+  const auto& bundle = pending.get();
   requireActive();
   const auto views = decodeTensorBundleViews(bundle);
   const auto maxRows = Batch::MAX_ROWS * (returned ? m_plan.topK() : 1);
@@ -406,17 +406,17 @@ deepseek::GgufStrataExpertRole
 NativeExpertStream::role(std::size_t hotSlots)
 {
   requireActive();
-  Plan::Exchange callback;
+  Plan::Dispatch callback;
   if (!m_rank) {
     callback = [this] (std::size_t rank, const Batch& batch) {
-      return exchange(rank, batch);
+      return dispatch(rank, batch, false);
     };
   }
   return {m_plan, m_rank, hotSlots, std::move(callback), [this] { requireActive(); }};
 }
 
-NativeExpertStream::Result
-NativeExpertStream::send(std::size_t rank, const Batch& batch, bool terminal)
+NativeExpertStream::Plan::Receive
+NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal)
 {
   if (m_rank)
     throw std::logic_error("DI_EP_NOT_MAIN");
@@ -426,34 +426,27 @@ NativeExpertStream::send(std::size_t rank, const Batch& batch, bool terminal)
     if (channel.sequence >= m_limit || (!batch.isPrompt() && batch.rowCount != 1))
       throw std::invalid_argument("DI_EP_BOUNDS");
   }
-  const auto output = edge(rank, false);
+  auto output = edge(rank, false);
   auto input = edge(rank, true);
   if (channel.exactDecodeReturns && !terminal && !batch.isPrompt())
     setExactReturnGeometry(input, batch.contributionRows(), m_plan.width());
   channel.io->publishOutput(m_context.sessionId(), output,
                             encode(output, batch.expertIds, batch.activations, m_plan.width()));
-  auto response = receive(channel, input, true);
-  if (response.rowCount != batch.contributionRows() || (terminal && !isTerminal(response)))
-    throw std::runtime_error("DI_EP_RESPONSE");
-  Result result{std::move(response.expertIds), std::move(response.activations), batch.rowCount};
-  m_plan.validateReturn(batch, result);
-  channel.io->retireSerialMemberOutput(output);
-  ++channel.sequence;
-  if (!terminal)
-    ++(batch.isPrompt() ? m_counts.prompt : m_counts.decode);
-  return result;
-}
-
-NativeExpertStream::Result
-NativeExpertStream::exchange(std::size_t rank, const Batch& batch)
-{
-  try {
-    return send(rank, batch, false);
-  }
-  catch (...) {
-    m_done = true;
-    throw;
-  }
+  auto pending = channel.io->prefetchInput(m_context.sessionId(), input).share();
+  return [this, &channel, input = std::move(input), output = std::move(output),
+          pending = std::move(pending), terminal] (const Batch& dispatched) {
+    auto response = receive(pending, input, true);
+    if (response.rowCount != dispatched.contributionRows() || (terminal && !isTerminal(response)))
+      throw std::runtime_error("DI_EP_RESPONSE");
+    Result result{std::move(response.expertIds), std::move(response.activations),
+                  dispatched.rowCount};
+    m_plan.validateReturn(dispatched, result);
+    channel.io->retireSerialMemberOutput(output);
+    ++channel.sequence;
+    if (!terminal)
+      ++(dispatched.isPrompt() ? m_counts.prompt : m_counts.decode);
+    return result;
+  };
 }
 
 void
@@ -463,7 +456,7 @@ NativeExpertStream::finish()
   try {
     const Batch end{{-1}, std::vector<float>(m_plan.width()), 1};
     for (std::size_t rank = 1; rank < m_plan.degree(); ++rank)
-      send(rank, end, true);
+      dispatch(rank, end, true)(end);
   }
   catch (...) {
     m_done = true;
@@ -481,7 +474,8 @@ NativeExpertStream::serve(const Compute& compute)
     for (;;) {
       const auto input = edge(m_rank, false);
       auto output = edge(m_rank, true);
-      auto batch = receive(channel, input, false);
+      auto batch = receive(channel.io->prefetchInput(m_context.sessionId(), input).share(),
+                           input, false);
       const bool end = isTerminal(batch);
       if (!end) {
         m_plan.validateAssignment(m_rank, batch);

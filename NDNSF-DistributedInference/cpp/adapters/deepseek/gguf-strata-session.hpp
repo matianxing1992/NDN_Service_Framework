@@ -21,7 +21,7 @@ struct GgufStrataExpertRole
   ExpertParallelPlan plan;
   std::size_t rank;
   std::size_t hotSlots;
-  ExpertParallelPlan::Exchange exchange;
+  ExpertParallelPlan::Dispatch dispatch;
   std::function<void()> requireActive = {};
 };
 

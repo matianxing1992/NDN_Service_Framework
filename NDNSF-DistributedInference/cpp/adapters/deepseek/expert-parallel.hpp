@@ -76,14 +76,16 @@ public:
   void
   validateReturn(const ExpertBatch& batch, const ExpertContributions& result) const;
 
-  using Exchange = std::function<ExpertContributions(std::size_t, const ExpertBatch&)>;
+  using Receive = std::function<ExpertContributions(const ExpertBatch&)>;
+  using Dispatch = std::function<Receive(std::size_t, const ExpertBatch&)>;
 
-  /** Dispatch only nonlocal slots from the main backend. Each nonempty peer
-   * receives each required activation once. Return individual contributions
-   * in the original sequence, without changing the backend's reduction order.
+  /** Start every nonempty peer's exchange before receiving any contributions.
+   * Each receiver is called once with the batch used to start it. Restore the
+   * original route order without changing the backend's reduction order.
    */
   ExpertContributions
-  dispatch(const ExpertBatch& batch, const Exchange& exchange) const;
+  dispatch(const ExpertBatch& batch, const Dispatch& start,
+           const std::function<void()>& checkActive = {}) const;
 
 private:
   std::size_t m_layers;

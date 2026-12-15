@@ -111,10 +111,11 @@ ExpertParallelPlan::validateReturn(const ExpertBatch& batch,
 }
 
 ExpertContributions
-ExpertParallelPlan::dispatch(const ExpertBatch& batch, const Exchange& exchange) const
+ExpertParallelPlan::dispatch(const ExpertBatch& batch, const Dispatch& start,
+                             const std::function<void()>& checkActive) const
 {
   validate(batch);
-  if (!exchange)
+  if (!start)
     throw std::invalid_argument("DI_EP_NO_EXCHANGE");
   std::vector<std::vector<std::size_t>> indices(m_providers.size());
   for (std::size_t slot = 0; slot < batch.expertIds.size(); ++slot) {
@@ -124,7 +125,12 @@ ExpertParallelPlan::dispatch(const ExpertBatch& batch, const Exchange& exchange)
     indices[rank].push_back(slot);
   }
   if (indices.size() == 2) {
-    auto result = exchange(1, batch);
+    if (checkActive)
+      checkActive();
+    const auto receive = start(1, batch);
+    if (checkActive)
+      checkActive();
+    auto result = receive(batch);
     validateReturn(batch, result);
     return result;
   }
@@ -132,12 +138,17 @@ ExpertParallelPlan::dispatch(const ExpertBatch& batch, const Exchange& exchange)
   combined.rowCount = batch.rowCount;
   combined.expertIds = batch.expertIds;
   combined.contributions.resize(batch.contributionRows() * m_width);
-  const auto stride = batch.isPrompt() ? m_width : batch.rowCount * m_width;
+  struct Pending
+  {
+    ExpertBatch batch;
+    Receive receive;
+  };
+  std::vector<Pending> pending(indices.size());
   for (std::size_t rank = 1; rank < indices.size(); ++rank) {
     const auto& slots = indices[rank];
     if (slots.empty())
       continue;
-    ExpertBatch part;
+    auto& part = pending[rank].batch;
     std::array<std::size_t, ExpertBatch::MAX_ROWS> rowMap{};
     if (!batch.isPrompt()) {
       part.rowCount = batch.rowCount;
@@ -156,7 +167,19 @@ ExpertParallelPlan::dispatch(const ExpertBatch& batch, const Exchange& exchange)
       }
       part.expertIds.push_back(id);
     }
-    const auto result = exchange(rank, part);
+    if (checkActive)
+      checkActive();
+    pending[rank].receive = start(rank, part);
+  }
+  const auto stride = batch.isPrompt() ? m_width : batch.rowCount * m_width;
+  for (std::size_t rank = 1; rank < pending.size(); ++rank) {
+    const auto& slots = indices[rank];
+    if (slots.empty())
+      continue;
+    const auto& [part, receive] = pending[rank];
+    if (checkActive)
+      checkActive();
+    const auto result = receive(part);
     validateReturn(part, result);
     for (std::size_t i = 0; i < slots.size(); ++i) {
       std::copy_n(result.contributions.data() + i * stride, stride,

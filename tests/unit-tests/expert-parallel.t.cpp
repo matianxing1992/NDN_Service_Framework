@@ -54,7 +54,10 @@ BOOST_AUTO_TEST_CASE(ThreeProvidersRestoreInterleavedPromptSlots)
       BOOST_CHECK(part.activations == (std::vector<float>{1, 2, 3, 4, 7, 8}));
     else
       BOOST_CHECK(part.activations == (std::vector<float>{1, 2, 5, 6, 7, 8}));
-    return compute(part);
+    return [&] (const ExpertBatch& submitted) {
+      BOOST_CHECK_EQUAL(calls, 2U);
+      return compute(submitted);
+    };
   });
   BOOST_CHECK_EQUAL(calls, 2U);
   BOOST_CHECK(result.expertIds == batch.expertIds);
@@ -69,7 +72,7 @@ BOOST_AUTO_TEST_CASE(FourProvidersSkipEmptyAndPreserveDenseOrder)
   const auto call = [&] (std::size_t rank, const ExpertBatch& part) {
     ranks.push_back(rank);
     plan.validateAssignment(rank, part);
-    return compute(part);
+    return compute;
   };
   ExpertBatch batch{{11, 1, 3, 9}, {1, 2, 3, 4}, 2};
   auto result = plan.dispatch(batch, call);
@@ -124,9 +127,9 @@ BOOST_AUTO_TEST_CASE(RejectInvalidRoutesBeforeDispatchAndInvalidReturnsBeforeCom
   ExpertBatch batch{{1, 5}, {1, 2}, 1};
   BOOST_CHECK_THROW(plan.validateAssignment(0, batch), std::invalid_argument);
   std::size_t calls = 0;
-  const auto call = [&] (std::size_t, const ExpertBatch& part) {
+  const auto call = [&] (std::size_t, const ExpertBatch&) {
     ++calls;
-    return compute(part);
+    return compute;
   };
   for (auto bad : {1LL, 2LL, 11LL, 257LL, (2LL << 32) + 1}) {
     auto invalid = batch;
@@ -135,13 +138,15 @@ BOOST_AUTO_TEST_CASE(RejectInvalidRoutesBeforeDispatchAndInvalidReturnsBeforeCom
   }
   BOOST_CHECK_EQUAL(calls, 0U);
   for (int fault = 0; fault < 4; ++fault) {
-    const auto broken = [fault] (std::size_t, const ExpertBatch& part) {
-      auto result = compute(part);
-      if (fault == 0) result.contributions.pop_back();
-      if (fault == 1) std::swap(result.expertIds.front(), result.expertIds.back());
-      if (fault == 2) result.contributions.back() = std::numeric_limits<float>::infinity();
-      if (fault == 3) ++result.rowCount;
-      return result;
+    const auto broken = [fault] (std::size_t, const ExpertBatch&) {
+      return [fault] (const ExpertBatch& part) {
+        auto result = compute(part);
+        if (fault == 0) result.contributions.pop_back();
+        if (fault == 1) std::swap(result.expertIds.front(), result.expertIds.back());
+        if (fault == 2) result.contributions.back() = std::numeric_limits<float>::infinity();
+        if (fault == 3) ++result.rowCount;
+        return result;
+      };
     };
     BOOST_CHECK_THROW(plan.dispatch(batch, broken), std::invalid_argument);
   }
@@ -312,10 +317,10 @@ BOOST_AUTO_TEST_CASE(OwnedBackendChannelsAndOriginalSlots)
   ExpertBatch local{{4}, std::vector<float>(2048), 1};
   BOOST_CHECK_THROW(peer.computeExperts(local, [] {}), std::invalid_argument);
   std::size_t calls = 0;
-  const auto exchange = [&] (std::size_t rank, const ExpertBatch& batch) {
+  const auto exchange = [&] (std::size_t rank, const ExpertBatch&) {
     ++calls;
     BOOST_REQUIRE_EQUAL(rank, 1U);
-    return peer.computeExperts(batch, [] {});
+    return [&peer] (const ExpertBatch& batch) { return peer.computeExperts(batch, [] {}); };
   };
   GgufStrataSession main(fixtureArguments(), 16, 8, std::chrono::seconds(5),
                          fixtureEnvironment("ok"), {plan, 0, 4, exchange});
@@ -336,7 +341,7 @@ BOOST_AUTO_TEST_CASE(ExpertBackendReuseDropsCompletedRequestCallbacks)
   const auto timeout = std::chrono::seconds(5);
   auto current = std::make_shared<int>(0);
   const std::weak_ptr<int> firstRequest = current;
-  const auto exchange = [](std::size_t, const ExpertBatch&) -> ExpertContributions {
+  const auto exchange = [](std::size_t, const ExpertBatch&) -> ExpertParallelPlan::Receive {
     throw std::logic_error("unexpected relay");
   };
   GgufStrataSession session({"/bin/sh", "-c", R"SH(
@@ -386,7 +391,7 @@ BOOST_AUTO_TEST_CASE(ExpertBackendReuseRejectsUnsolicitedOutput)
 {
   ExpertParallelPlan plan(2, 10, 4, 2048, {"/a", "/b"});
   const auto timeout = std::chrono::seconds(5);
-  const auto exchange = [](std::size_t, const ExpertBatch&) -> ExpertContributions {
+  const auto exchange = [](std::size_t, const ExpertBatch&) -> ExpertParallelPlan::Receive {
     throw std::logic_error("unexpected relay");
   };
   const GgufStrataExpertRole role{plan, 0, 4, exchange, [] {}};
