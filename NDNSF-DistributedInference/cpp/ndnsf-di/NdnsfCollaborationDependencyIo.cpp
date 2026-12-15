@@ -1207,20 +1207,22 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                 << " v1=" << (edge.useNdnsfDataV1 ? 1 : 0)
                 << " role=" << edge.consumerRole << std::endl;
     }
-    if (m_memberOnly && edge.segmentManifest) {
-      // Phase 2 of the approved edge-salt exception: the plan carries the
-      // geometry, so the object is fetched as its members only. Every member
-      // is authenticated by its per-object MAC; completeness and content are
-      // bound by the plan's tensor digest.
+    if (m_memberOnly && (edge.expectedSegments > 0 || edge.segmentManifest)) {
+      // Member-only salt+MAC data plane: the per-segment MAC authenticates
+      // each member; the explicit expected member count is the transport
+      // geometry. A signed manifest timeline is not required in this path.
       const auto& memberCapability = m_groupCoordinator->capability();
       const auto& memberProducerRank = authority.producerRank;
       const auto& memberPlannedName = authority.plannedName;
       const auto& memberProducerName = authority.producerName;
-      const auto& geometry = *edge.segmentManifest;
-      const auto count = geometry.sourceSegments;
+      const auto count = edge.expectedSegments > 0
+        ? edge.expectedSegments
+        : edge.segmentManifest->sourceSegments;
+      const auto segmentPayloadBytes = edge.segmentManifest
+        ? edge.segmentManifest->segmentPayloadBytes : edge.prefetchSegmentBytes;
       if (count < 2 || count > ndn_service_framework::SegmentManifestVerifier::MAX_SOURCE_PACKETS ||
-          geometry.segmentPayloadBytes == 0 ||
-          geometry.segmentPayloadBytes > ndn::MAX_NDN_PACKET_SIZE || !m_sessionMacKey) {
+          segmentPayloadBytes == 0 ||
+          segmentPayloadBytes > ndn::MAX_NDN_PACKET_SIZE || !m_sessionMacKey) {
         throw std::invalid_argument("member-only tensor exceeds sealed geometry or has no edge salt");
       }
       std::vector<ndn::Name> memberNames;
@@ -2844,7 +2846,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       chunks.emplace_back(packedPayload.data() + offset, count);
     }
     chunksWork.finish();
-    if (edge.segmentManifest) {
+    if (edge.segmentManifest && !(m_memberOnly && edge.expectedSegments > 0)) {
       const auto& geometry = *edge.segmentManifest;
       const bool sourceCountValid = geometry.discoverSourceSegments
         ? chunks.size() >= 2 && chunks.size() <= geometry.sourceSegments

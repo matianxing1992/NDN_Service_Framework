@@ -75,6 +75,11 @@ main_config_path = OUTPUT / 'main-config.json'
 main_config_path.write_text(json.dumps(main_config, indent=1) + '\n')
 
 remote_args = with_spec(base_args)
+_remote_cache = os.environ.get('SPEC285_REMOTE_CACHE')
+if _remote_cache:
+    for _i, _value in enumerate(remote_args):
+        if _value == '--expert-cache' and _i + 1 < len(remote_args):
+            remote_args[_i + 1] = _remote_cache
 for index, value in enumerate(remote_args):
     if value == '--gpu' and index + 1 < len(remote_args):
         remote_args[index + 1] = '1'

@@ -5756,11 +5756,9 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
                        relayActivationShape,
                        copyFloat32Bytes(request.activations.data(),
                                         request.activations.size())}});
-        if (direction.edge.segmentManifest) {
-          direction.edge.segmentManifest->sourceSegments =
-            static_cast<std::uint32_t>(segmentCountForBytes(dispatchBundle.payload.size()));
-          direction.endpoint.segmentManifest = direction.edge.segmentManifest;
-        }
+        direction.edge.expectedSegments =
+          static_cast<std::size_t>(segmentCountForBytes(dispatchBundle.payload.size()));
+        direction.edge.expectedBytes = dispatchBundle.payload.size();
         mainIo.publishOutput(sessionId, direction.edge, dispatchBundle);
         auto fetch = remoteIo.prefetchInput(sessionId, direction.edge);
         const auto admitted = awaitFetch(fetch, "relay expert dispatch block");
@@ -5817,11 +5815,9 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
                        relayIdShape, encodeInt64Values(ids)},
            NamedTensor{"expert_output_rows", TensorElementType::Float32,
                        relayOutputShape, copyFloat32Bytes(wire.data(), wire.size())}});
-        if (direction.edge.segmentManifest) {
-          direction.edge.segmentManifest->sourceSegments =
-            static_cast<std::uint32_t>(segmentCountForBytes(returnBundle.payload.size()));
-          direction.endpoint.segmentManifest = direction.edge.segmentManifest;
-        }
+        direction.edge.expectedSegments =
+          static_cast<std::size_t>(segmentCountForBytes(returnBundle.payload.size()));
+        direction.edge.expectedBytes = returnBundle.payload.size();
         remoteIo.publishOutput(sessionId, direction.edge, returnBundle);
         auto fetch = mainIo.prefetchInput(sessionId, direction.edge);
         const auto admitted = awaitFetch(fetch, "relay expert return block");
