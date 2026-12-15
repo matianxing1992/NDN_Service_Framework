@@ -3027,6 +3027,10 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       NativeWorkScope manifestWork(m_workStatistics, "tensor-object-manifest-build",
                                    NativeWorkKind::LOCAL);
       TensorObjectManifestV1 manifest;
+      std::vector<std::uint8_t> manifestWire;
+      std::uint64_t cryptoSegmentBytes = 0;
+      for (const auto& segment : encodedSegments) cryptoSegmentBytes += segment.size();
+      if (!m_memberOnly) {
       manifest.capabilityDigest = canonicalSha256(capability.capabilityDigest);
       manifest.epochKeyId = capability.epochKeyId;
       manifest.requester = requesterCanonical;
@@ -3052,12 +3056,10 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       manifest.unpackedBytes = unpackedBytes;
       manifest.segmentSize = 0;
       manifest.segmentCount = encodedSegments.size();
-      std::uint64_t cryptoSegmentBytes = 0;
       for (std::size_t index = 0; index < encodedSegments.size(); ++index) {
         manifest.segmentSize = std::max<std::uint64_t>(
           manifest.segmentSize, chunks[index].size());
         const auto& segment = encodedSegments[index];
-        cryptoSegmentBytes += segment.size();
         manifest.orderedSegmentDigests.push_back(sha256TensorBytes(segment));
       }
       manifest.createdAtMs = createdAtMs;
@@ -3065,17 +3067,23 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       manifest.hardDeadlineMs = edge.hardDeadlineMs;
       manifest.endpointDigest = edge.endpointDigest;
       manifest.manifestContractDigest = edge.manifestContractDigest;
+      }
       const auto manifestBuilt = std::chrono::steady_clock::now();
-      const auto signingBytes = manifest.signingBytes();
-      manifest.producerSignature =
-        m_groupCoordinator->signTensorObjectManifest(signingBytes);
+      if (!m_memberOnly) {
+        const auto signingBytes = manifest.signingBytes();
+        manifest.producerSignature =
+          m_groupCoordinator->signTensorObjectManifest(signingBytes);
+      }
       const auto manifestSigned = std::chrono::steady_clock::now();
-      manifest.objectManifestDigest = sha256TensorBytes(signingBytes);
-      const auto manifestWire = encodeTensorObjectManifestContextCompact(manifest);
+      if (!m_memberOnly) {
+        const auto signingBytes = manifest.signingBytes();
+        manifest.objectManifestDigest = sha256TensorBytes(signingBytes);
+        manifestWire = encodeTensorObjectManifestContextCompact(manifest);
+      }
       const auto manifestEncoded = std::chrono::steady_clock::now();
       manifestWork.finish();
       const auto manifestWorkFinished = std::chrono::steady_clock::now();
-      if (m_workStatistics) {
+      if (!m_memberOnly && m_workStatistics) {
         m_workStatistics->addCount("tensor.objectManifestBytes", manifestWire.size());
         m_workStatistics->addCount("tensor.objectManifestCalls", 1);
       }
