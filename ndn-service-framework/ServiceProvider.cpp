@@ -22620,6 +22620,47 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         satisfyPendingImsInterestsLocked(data, ownedStreamEvent);
     }
 
+    bool
+    ServiceProvider::publishProviderExactData(const ndn::Name& exactName,
+                                              const ndn::Buffer& payload,
+                                              int freshnessMs)
+    {
+        const auto namespacePrefix = ndn::Name(identity).append("NDNSF-DI");
+        if (identity.empty() || payload.empty() || freshnessMs <= 0 ||
+            exactName.size() <= namespacePrefix.size() ||
+            !namespacePrefix.isPrefixOf(exactName)) {
+            NDN_LOG_WARN("publishProviderExactData rejected binding name="
+                         << exactName.toUri() << " identity=" << identity.toUri());
+            return false;
+        }
+        try {
+            // The ndn-cxx IMS retains Data through enable_shared_from_this, so
+            // the packet must remain heap-owned while it is inserted.
+            auto packet = std::make_shared<ndn::Data>(exactName);
+            packet->setFreshnessPeriod(ndn::time::milliseconds(freshnessMs));
+            packet->setContent(payload);
+            auto& keyChain = m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain;
+            keyChain.sign(*packet, m_signingInfo);
+            if (!validator->isProducerSignerAuthorized(*packet, identity)) {
+                NDN_LOG_WARN("publishProviderExactData rejected signer name="
+                             << exactName.toUri() << " identity=" << identity.toUri());
+                return false;
+            }
+            if (packet->wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE) {
+                NDN_LOG_WARN("publishProviderExactData rejected wire size="
+                             << packet->wireEncode().size() << " name=" << exactName.toUri());
+                return false;
+            }
+            insertDataIntoIMS(*packet, ndn::time::milliseconds(freshnessMs));
+            return true;
+        }
+        catch (const std::exception& error) {
+            NDN_LOG_WARN("publishProviderExactData failed name=" << exactName.toUri()
+                         << " error=" << error.what());
+            return false;
+        }
+    }
+
     void ServiceProvider::onPrefixRegisterFailure(const ndn::Name &prefix, const std::string &reason)
     {
         // log error

@@ -1175,16 +1175,39 @@ makeNativeProviderObservationAckHandlerV4(
         payload, config, telemetry, nowMs, linkRows, residency);
       detail::logNativeWorkPhase(context.requestId, "ack_offer_issue", phaseStarted);
       if (v4) {
-        decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_FIELD] =
-          v4->capabilityFieldValue;
-        decision.providerCapabilityFields.insert(transportFields.begin(), transportFields.end());
-        for (const auto& fallback : v4->fallbackCapabilityFieldValues) {
-          auto fields = transportFields;
-          fields.emplace(NATIVE_PROVIDER_OFFER_V4_FIELD, fallback);
-          decision.providerCapabilityFieldFallbacks.push_back(std::move(fields));
+        std::optional<std::string> offerRef;
+        if (config.publishOfferObject) {
+          try {
+            const auto objectName = config.publishOfferObject(v4->capabilityFieldValue);
+            if (!objectName.empty())
+              offerRef = makeNativeProviderOfferV4Reference(
+                v4->capabilityFieldValue, objectName, config.bootEpoch, offerExpiry);
+          }
+          catch (const std::exception&) {
+            offerRef.reset();
+          }
         }
-        decision.providerCapabilityFieldFallbacks.push_back(
-          transportRequested ? transportFields : std::map<std::string, std::string>{});
+        if (offerRef) {
+          decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_REF_FIELD] = *offerRef;
+          decision.providerCapabilityFields.insert(transportFields.begin(), transportFields.end());
+          for (const auto& fallback : v4->fallbackCapabilityFieldValues) {
+            (void)fallback;
+          }
+          decision.providerCapabilityFieldFallbacks.push_back(
+            transportRequested ? transportFields : std::map<std::string, std::string>{});
+        }
+        else {
+          decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_FIELD] =
+            v4->capabilityFieldValue;
+          decision.providerCapabilityFields.insert(transportFields.begin(), transportFields.end());
+          for (const auto& fallback : v4->fallbackCapabilityFieldValues) {
+            auto fields = transportFields;
+            fields.emplace(NATIVE_PROVIDER_OFFER_V4_FIELD, fallback);
+            decision.providerCapabilityFieldFallbacks.push_back(std::move(fields));
+          }
+          decision.providerCapabilityFieldFallbacks.push_back(
+            transportRequested ? transportFields : std::map<std::string, std::string>{});
+        }
         // Optional observation freshness must not shorten base admission:
         // the base capability remains executable after the V4 view expires.
       }
@@ -1665,6 +1688,63 @@ decodeNativeProviderOfferV4(const std::string& wire)
   result.offerDigest = nativePlanningDigest(canonicalOfferWithoutSignature(wire, result.signature));
   result.values = std::move(value);
   return result;
+}
+
+std::string
+makeNativeProviderOfferV4Reference(const std::string& offerWire,
+                                   const std::string& name,
+                                   const std::string& bootEpoch,
+                                   std::uint64_t expiresAtMs)
+{
+  if (offerWire.empty() || expiresAtMs == 0 || bootEpoch.empty() ||
+      bootEpoch.size() > 128 || !isCanonicalName(name) || name.size() > 512)
+    throw std::invalid_argument("V4 offer reference is invalid");
+  return nativeCanonicalJson(NativeJson{
+    {"schema", NATIVE_PROVIDER_OFFER_V4_REF_SCHEMA},
+    {"digest", nativePlanningDigest(offerWire)},
+    {"name", name},
+    {"boot_epoch", bootEpoch},
+    {"expires_at_ms", expiresAtMs}});
+}
+
+std::string
+makeNativeProviderOfferV4ObjectName(const std::string& provider,
+                                    const std::string& offerWire)
+{
+  if (!isCanonicalName(provider) || offerWire.empty())
+    throw std::invalid_argument("V4 offer object name is invalid");
+  const auto digest = nativePlanningDigest(offerWire);
+  if (!isDigest(digest))
+    throw std::invalid_argument("V4 offer digest is invalid");
+  return ndn::Name(provider).append("NDNSF-DI").append("PLACEMENT")
+    .append("OFFER").append("V4").append(digest.substr(7)).toUri();
+}
+
+std::optional<NativeProviderOfferV4Reference>
+parseNativeProviderOfferV4Reference(const std::string& value)
+{
+  try {
+    if (value.empty() || value.size() > 2048)
+      return std::nullopt;
+    const auto json = nativeParseJson(value, 4);
+    if (!json.is_object() || json.size() != 5 ||
+        json.value("schema", std::string{}) != NATIVE_PROVIDER_OFFER_V4_REF_SCHEMA)
+      return std::nullopt;
+    const auto digest = json.value("digest", std::string{});
+    const auto name = json.value("name", std::string{});
+    const auto boot = json.value("boot_epoch", std::string{});
+    if (!isDigest(digest) || !isCanonicalName(name) || name.size() > 512 ||
+        boot.empty() || boot.size() > 128 ||
+        !json.contains("expires_at_ms") || !json.at("expires_at_ms").is_number_unsigned())
+      return std::nullopt;
+    const auto expires = json.at("expires_at_ms").get<std::uint64_t>();
+    if (expires == 0)
+      return std::nullopt;
+    return NativeProviderOfferV4Reference{digest, name, boot, expires};
+  }
+  catch (const std::exception&) {
+    return std::nullopt;
+  }
 }
 
 } // namespace ndnsf::di

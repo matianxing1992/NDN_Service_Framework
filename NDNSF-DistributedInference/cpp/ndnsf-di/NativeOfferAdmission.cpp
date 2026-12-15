@@ -351,7 +351,9 @@ std::optional<std::vector<NativeAdmittedOfferV4>> NativeOfferAdmission::tryVerif
     result.reserve(acks.size());
     for (const auto& ack : acks) {
       if (!ack.ack.hasProviderCapabilityOffer() ||
-          !ack.ack.getProviderCapabilityOffer().hasField(NATIVE_PROVIDER_OFFER_V4_FIELD))
+          (!ack.ack.getProviderCapabilityOffer().hasField(NATIVE_PROVIDER_OFFER_V4_FIELD) &&
+           !ack.ack.getProviderCapabilityOffer().hasField(
+             NATIVE_PROVIDER_OFFER_V4_REF_FIELD)))
         return reject("PROVIDER_V4_OFFER_MISSING");
       result.push_back(verifyV4Impl(ack, frozenContext, nowMs, &checks, decodeCache));
     }
@@ -374,13 +376,38 @@ NativeAdmittedOfferV4 NativeOfferAdmission::verifyV4Impl(
     "DI_NATIVE_V4_OFFER_REJECTED_UNAUTHENTICATED");
   require(ack.ack.hasProviderCapabilityOffer());
   const auto& capabilities = ack.ack.getProviderCapabilityOffer();
-  require(capabilities.hasField(NATIVE_PROVIDER_OFFER_V4_FIELD));
-  const auto& wire = capabilities.getField(NATIVE_PROVIDER_OFFER_V4_FIELD);
+  std::string localWire;
+  std::optional<NativeProviderOfferV4Reference> offerReference;
+  if (capabilities.hasField(NATIVE_PROVIDER_OFFER_V4_FIELD)) {
+    localWire = capabilities.getField(NATIVE_PROVIDER_OFFER_V4_FIELD);
+  }
+  else {
+    require(capabilities.hasField(NATIVE_PROVIDER_OFFER_V4_REF_FIELD),
+            "DI_NATIVE_V4_OFFER_MISSING");
+    offerReference = parseNativeProviderOfferV4Reference(
+      capabilities.getField(NATIVE_PROVIDER_OFFER_V4_REF_FIELD));
+    require(offerReference.has_value(), "DI_NATIVE_V4_OFFER_REFERENCE_INVALID");
+    require(nowMs < offerReference->expiresAtMs, "DI_NATIVE_V4_OFFER_REFERENCE_EXPIRED");
+    const auto object = context.placementOfferObjects.find(offerReference->digest);
+    require(object != context.placementOfferObjects.end(),
+            "DI_NATIVE_V4_OFFER_OBJECT_MISSING");
+    localWire = object->second;
+    require(nativePlanningDigest(localWire) == offerReference->digest,
+            "DI_NATIVE_V4_OFFER_OBJECT_DIGEST_MISMATCH");
+  }
+  const auto& wire = localWire;
   std::optional<NativeObservedProviderOfferV4> fresh;
   std::shared_ptr<const NativeObservedProviderOfferV4> decoded;
   if (decodeCache) decoded = decodeCache->decode(wire);
   else fresh = decodeNativeProviderOfferV4(wire);
   const auto& offer = decoded ? *decoded : *fresh;
+  if (offerReference) {
+    require(offer.bootEpoch == offerReference->bootEpoch,
+            "DI_NATIVE_V4_OFFER_REFERENCE_BOOT_MISMATCH");
+    const auto offerPrefix = ndn::Name(offer.provider).append("NDNSF-DI");
+    require(offerPrefix.isPrefixOf(ndn::Name(offerReference->name)),
+            "DI_NATIVE_V4_OFFER_OBJECT_NAME_MISMATCH");
+  }
   const auto entry = m_entries.find({offer.provider, offer.service});
   require(entry != m_entries.end());
   require(auth.signerIdentity == offer.provider &&

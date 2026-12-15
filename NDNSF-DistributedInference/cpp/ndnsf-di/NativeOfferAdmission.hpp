@@ -41,6 +41,8 @@ struct NativeOfferBindingContext {
   // a placement strategy may consume it but cannot replace it.
   NativeJson placementObservationSnapshot;
   std::string placementObservationSnapshotDigest;
+  /** Out-of-line V4 offer object bytes keyed by their ACK reference digest. */
+  std::map<std::string, std::string> placementOfferObjects;
   /** Local planner reason when an otherwise optional V4 snapshot is unavailable. */
   std::string placementObservationFallbackReason;
   /** True after the one allowed targeted placement-probe round for this attempt. */

@@ -3192,4 +3192,163 @@ BOOST_AUTO_TEST_CASE(RejectsDuplicateStaleOrMisboundSamplesAndForgedOffers)
   BOOST_CHECK_THROW(verifier.verifyV4(ack, f.binding(), 1200), std::exception);
 }
 
+BOOST_AUTO_TEST_CASE(OfferReferenceRoundTripAndRejectsForgedFields)
+{
+  const std::string offerWire = "{}";
+  const auto wire = makeNativeProviderOfferV4Reference(
+    offerWire, "/provider/a/NDNSF-DI/PLACEMENT/OFFER/V4/x", "boot-a", 5000);
+  const auto parsed = parseNativeProviderOfferV4Reference(wire);
+  BOOST_REQUIRE(parsed);
+  BOOST_CHECK_EQUAL(parsed->digest, nativePlanningDigest(offerWire));
+  BOOST_CHECK_EQUAL(parsed->name, "/provider/a/NDNSF-DI/PLACEMENT/OFFER/V4/x");
+  BOOST_CHECK_EQUAL(parsed->bootEpoch, "boot-a");
+  BOOST_CHECK_EQUAL(parsed->expiresAtMs, 5000U);
+
+  BOOST_CHECK_THROW(makeNativeProviderOfferV4Reference("", "/provider/a/o", "boot-a", 5000),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(makeNativeProviderOfferV4Reference(offerWire, "relative", "boot-a", 5000),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(makeNativeProviderOfferV4Reference(offerWire, "/provider/a/o", "boot-a", 0),
+                    std::invalid_argument);
+
+  auto bad = nativeParseJson(wire);
+  bad["digest"] = "sha256:" + std::string(64, '0');
+  // A syntactically valid digest parses; content binding is checked against
+  // the fetched offer bytes, not by the reference parser alone.
+  BOOST_CHECK(parseNativeProviderOfferV4Reference(nativeCanonicalJson(bad)));
+  bad["digest"] = "sha256:short";
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(nativeCanonicalJson(bad)));
+  bad = nativeParseJson(wire);
+  bad["schema"] = "other-schema";
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(nativeCanonicalJson(bad)));
+  bad = nativeParseJson(wire);
+  bad["name"] = "relative";
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(nativeCanonicalJson(bad)));
+  bad = nativeParseJson(wire);
+  bad["expires_at_ms"] = 0;
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(nativeCanonicalJson(bad)));
+  bad = nativeParseJson(wire);
+  bad["extra"] = 1;
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(nativeCanonicalJson(bad)));
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(""));
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(std::string(4096, 'x')));
+}
+
+BOOST_AUTO_TEST_CASE(OfferReferenceMovesInlineBytesOutOfAckWhenPublisherSucceeds)
+{
+  using namespace ndn_service_framework;
+  Fixture f;
+  const auto nowMs = static_cast<std::uint64_t>(
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count());
+  const auto bytes = f.requestPayload();
+  auto envelope = nativeParseJson(std::string(bytes.begin(), bytes.end()));
+  envelope["plan_deadline_ms"] = nowMs + 90000;
+  envelope["probe_scope_digest"] = f.probeScopeDigest(
+    envelope.at("candidate_artifact_set_digest").get<std::string>(),
+    nowMs + 90000, f.requesterIdentity);
+  const auto text = nativeCanonicalJson(envelope);
+  RequestMessage request;
+  ndn::Buffer payload(reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
+  request.setPayload(payload, payload.size());
+  RequestCapabilities capabilities;
+  capabilities.setField("DI_PLACEMENT_V4", "optional");
+  request.setRequestCapabilities(capabilities);
+  auto telemetry = f.measuredTelemetry(
+    f.roster[0], "boot-provider-a-1", nativePlanningDigest("ref-test-topology"));
+  telemetry.sampledAtMs = static_cast<std::int64_t>(nowMs);
+  telemetry.resources.measuredAtMs = static_cast<std::int64_t>(nowMs);
+  ServiceProvider::AckRequestContext context;
+  context.requesterIdentity = ndn::Name(f.requesterIdentity);
+  context.serviceName = ndn::Name(f.service);
+  context.requestId = ndn::Name(f.requestId);
+  context.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  context.registrationGeneration = 1;
+  context.cancelled = std::make_shared<std::atomic<bool>>(false);
+
+  auto config = f.offerConfig();
+  const auto provider = config.provider;
+  std::string publishedWire;
+  config.publishOfferObject = [&publishedWire, provider] (const std::string& wire) {
+    publishedWire = wire;
+    return makeNativeProviderOfferV4ObjectName(provider, wire);
+  };
+  const auto handler = makeNativeProviderObservationAckHandlerV4(
+    [] (const RequestMessage&) {
+      ServiceProvider::AckDecision decision;
+      decision.status = true;
+      decision.message = "base admission";
+      return decision;
+    }, std::move(config), [telemetry] { return telemetry; });
+  std::optional<ServiceProvider::AckDecision> result;
+  handler(context, request, [&] (ServiceProvider::AckDecision decision) {
+    result = std::move(decision);
+  });
+  BOOST_REQUIRE(result);
+  BOOST_CHECK(!result->providerCapabilityFields.count(NATIVE_PROVIDER_OFFER_V4_FIELD));
+  BOOST_REQUIRE(result->providerCapabilityFields.count(NATIVE_PROVIDER_OFFER_V4_REF_FIELD));
+  const auto ref = result->providerCapabilityFields.at(NATIVE_PROVIDER_OFFER_V4_REF_FIELD);
+  const auto parsed = parseNativeProviderOfferV4Reference(ref);
+  BOOST_REQUIRE(parsed);
+  BOOST_REQUIRE(!publishedWire.empty());
+  BOOST_CHECK_EQUAL(parsed->digest, nativePlanningDigest(publishedWire));
+  BOOST_CHECK_EQUAL(parsed->name,
+    makeNativeProviderOfferV4ObjectName(f.offerConfig().provider, publishedWire));
+  BOOST_CHECK_EQUAL(parsed->bootEpoch, f.offerConfig().bootEpoch);
+  BOOST_CHECK_GT(parsed->expiresAtMs, nowMs);
+  BOOST_CHECK_LE(ref.size(), 2048U);
+}
+
+BOOST_AUTO_TEST_CASE(OfferReferenceAdmissionUsesFetchedObjectAndRejectsBadBindings)
+{
+  Fixture f;
+  const auto issued = issueNativeProviderOfferV4(
+    f.requestPayload(), f.offerConfig(), f.telemetry(), 1000);
+  BOOST_REQUIRE(issued);
+  const auto wire = issued->capabilityFieldValue;
+  const auto decodedOffer = decodeNativeProviderOfferV4(wire);
+  const auto objectName = makeNativeProviderOfferV4ObjectName(
+    f.offerConfig().provider, wire);
+  const auto ref = makeNativeProviderOfferV4Reference(
+    wire, objectName, decodedOffer.bootEpoch, decodedOffer.expiresAtMs);
+  const auto parsed = parseNativeProviderOfferV4Reference(ref);
+  BOOST_REQUIRE(parsed);
+  auto refAck = f.ackFor(wire);
+  ndn_service_framework::ProviderCapabilityOffer changed;
+  changed.setField(NATIVE_PROVIDER_OFFER_V4_REF_FIELD, ref);
+  refAck.ack.setProviderCapabilityOffer(changed);
+  const auto verifier = f.makeAdmission();
+  auto binding = f.binding();
+  binding.placementOfferObjects[parsed->digest] = wire;
+  BOOST_CHECK_NO_THROW(verifier.verifyV4(refAck, binding, 1200));
+  // The legacy inline field keeps working without any fetched object.
+  BOOST_CHECK_NO_THROW(verifier.verifyV4(f.ackFor(wire), f.binding(), 1200));
+  // Missing fetched bytes.
+  BOOST_CHECK_THROW(verifier.verifyV4(refAck, f.binding(), 1200), std::exception);
+  // Bytes that do not match the reference digest.
+  auto wrongBytes = binding;
+  wrongBytes.placementOfferObjects[parsed->digest] = "{}";
+  BOOST_CHECK_THROW(verifier.verifyV4(refAck, wrongBytes, 1200), std::exception);
+  // Reference boot differs from the signed offer boot.
+  auto badBoot = f.ackFor(wire);
+  ndn_service_framework::ProviderCapabilityOffer badBootOffer;
+  badBootOffer.setField(NATIVE_PROVIDER_OFFER_V4_REF_FIELD,
+    makeNativeProviderOfferV4Reference(wire, objectName, "foreign-boot",
+                                       decodedOffer.expiresAtMs));
+  badBoot.ack.setProviderCapabilityOffer(badBootOffer);
+  BOOST_CHECK_THROW(verifier.verifyV4(badBoot, binding, 1200), std::exception);
+  // Expired reference.
+  BOOST_CHECK_THROW(verifier.verifyV4(refAck, binding, decodedOffer.expiresAtMs),
+                    std::exception);
+  // Object name outside the provider's own namespace.
+  auto foreign = f.ackFor(wire);
+  ndn_service_framework::ProviderCapabilityOffer foreignOffer;
+  foreignOffer.setField(NATIVE_PROVIDER_OFFER_V4_REF_FIELD,
+    makeNativeProviderOfferV4Reference(wire,
+      "/foreign/NDNSF-DI/PLACEMENT/OFFER/V4/x", decodedOffer.bootEpoch,
+      decodedOffer.expiresAtMs));
+  foreign.ack.setProviderCapabilityOffer(foreignOffer);
+  BOOST_CHECK_THROW(verifier.verifyV4(foreign, binding, 1200), std::exception);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
