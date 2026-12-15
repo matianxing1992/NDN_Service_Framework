@@ -7867,6 +7867,59 @@ namespace ndn_service_framework
         return commitManifestAuthenticatedExactData(keyScope, publication, metrics, 0);
     }
 
+    void
+    ServiceProvider::CollaborationContext::retireManifestAuthenticatedExactData(
+        const KeyScope& keyScope, const ExactManifestPublication& publication, bool retainFinalReply)
+    {
+        if (publication.m_owner.lock() != m_provider.m_fetchStopping ||
+            publication.m_requester != m_requesterName || publication.m_request != m_requestId ||
+            publication.m_scope != keyScope || !publication.m_retainedRoot.empty() ||
+            publication.m_packets.empty()) {
+            throw std::invalid_argument("foreign or disk-retained manifest receipt");
+        }
+        std::lock_guard<std::mutex> lock(m_provider._cache_mutex);
+        if (publication.m_retired) {
+            return;
+        }
+        if (!retainFinalReply) {
+            for (const auto& packet : publication.m_packets) {
+                m_provider.m_IMS.erase(packet->getFullName(), false);
+            }
+        }
+        else {
+            std::vector<ndn::Name> names;
+            for (const auto& packet : publication.m_packets) {
+                names.push_back(packet->getFullName());
+            }
+            const auto freshness = publication.m_packets.front()->getFreshnessPeriod();
+            const auto deadline = std::min(m_assignment.workDeadline,
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(freshness.count()));
+            const std::weak_ptr<RegistrationControl> registration = m_provider.m_registrationControl;
+            boost::asio::post(m_provider.m_face.getIoContext(),
+                [registration, deadline, names = std::move(names)] () mutable {
+                    const auto control = registration.lock();
+                    auto* owner = control ? control->acquireOwner() : nullptr;
+                    if (!owner) return;
+                    const auto release = ndn::make_scope_exit([&] { control->releaseOwner(); });
+                    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now());
+                    owner->m_scheduler.schedule(ndn::time::milliseconds(
+                        std::max<int64_t>(0, remaining.count())),
+                        [registration, names = std::move(names)] {
+                            const auto lease = registration.lock();
+                            auto* provider = lease ? lease->acquireOwner() : nullptr;
+                            if (!provider) return;
+                            const auto done = ndn::make_scope_exit([&] { lease->releaseOwner(); });
+                            std::lock_guard<std::mutex> guard(provider->_cache_mutex);
+                            for (const auto& name : names) {
+                                provider->m_IMS.erase(name, false);
+                            }
+                        });
+                });
+        }
+        publication.m_retired = true;
+    }
+
     bool
     ServiceProvider::CollaborationContext::commitManifestAuthenticatedExactData(
         const KeyScope& keyScope, const ExactManifestPublication& publication,
@@ -7900,6 +7953,9 @@ namespace ndn_service_framework
         }
 
         std::unique_lock<std::mutex> cacheLock(m_provider._cache_mutex);
+        if (publication.m_retired) {
+            return false;
+        }
         auto& ims = m_provider.m_IMS;
         std::vector<const ndn::Data*> missing;
         std::map<ndn::Name, const ndn::Data*> present;
@@ -15352,11 +15408,6 @@ namespace ndn_service_framework
             // (Spec 285 exception); the root and every default read keep the
             // Producer-signature validator path.
             std::shared_ptr<const std::vector<std::uint8_t>> memberMacKey;
-            /** Re-invocable arrival handler for this slot. Members that arrive
-             *  before the manifest root is verified are parked and replayed
-             *  through it (Spec 285 E1). */
-            std::shared_ptr<std::function<void(const ndn::Interest&, const ndn::Data&)>>
-                dataHandler;
             bool parked = false;
             std::optional<ndn::Interest> parkedInterest;
             std::optional<ndn::Data> parkedData;
@@ -16719,9 +16770,9 @@ namespace ndn_service_framework
                     state->congestion.noteSent(index);
                 }
                 ndn::ScopedPendingInterestHandle pending;
-                auto dataHandler = std::make_shared<
-                    std::function<void(const ndn::Interest&, const ndn::Data&)>>();
-                *dataHandler =
+                // The Face owns the callback until the Interest settles. The slot
+                // belongs to state and must never retain a callback owning state.
+                auto dataHandler =
                     [this, state, slot, finish, ownedRequest, index,
                      onValidatedData, localWorkObserver, retainOriginalWire, signatureRejected,
                      hybridKeyBootstrap, inBandRecovery, shouldCancel]
@@ -17203,13 +17254,9 @@ namespace ndn_service_framework
                         }
                         completeInlineValidation();
                     };
-                slot->dataHandler = dataHandler;
                 try {
                     pending = m_face.expressInterest(
-                    interest,
-                    [dataHandler](const ndn::Interest& arrivedInterest, const ndn::Data& arrived) {
-                        (*dataHandler)(arrivedInterest, arrived);
-                    },
+                    interest, std::move(dataHandler),
                     [retry, attempt](const ndn::Interest&, const ndn::lp::Nack& nack) {
                         (*retry)(nack.getReason() == ndn::lp::NackReason::CONGESTION
                             ? "congestion" : "Nack", attempt);

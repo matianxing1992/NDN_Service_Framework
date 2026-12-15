@@ -2042,6 +2042,7 @@ def build(bld):
     bld.program(target='../exact-tensor-transport',
                 name='exact-tensor-transport',
                 source=[bld.path.parent.find_node('tests/main.cpp'),
+                        bld.path.find_node('unit-tests/expert-parallel.t.cpp'),
                         bld.path.find_node('integration-tests/exact-tensor-transport.t.cpp'),
                         bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp')],
                 includes=framework_includes,

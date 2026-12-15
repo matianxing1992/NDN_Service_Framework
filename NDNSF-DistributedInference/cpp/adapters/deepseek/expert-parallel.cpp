@@ -1,0 +1,161 @@
+#include "expert-parallel.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bitset>
+#include <cmath>
+#include <set>
+#include <stdexcept>
+#include <utility>
+
+namespace ndnsf::di::deepseek {
+namespace {
+
+bool
+allFinite(const std::vector<float>& values)
+{
+  return std::all_of(values.begin(), values.end(), [] (float x) { return std::isfinite(x); });
+}
+
+} // namespace
+
+ExpertParallelPlan::ExpertParallelPlan(std::size_t layers, std::size_t experts,
+                                       std::size_t topK, std::size_t width,
+                                       std::vector<std::string> providers)
+  : m_layers(layers)
+  , m_experts(experts)
+  , m_topK(topK)
+  , m_width(width)
+  , m_providers(std::move(providers))
+{
+  if (!layers || layers > (1U << 30) || !width || width > 16384 || experts > 256 ||
+      !topK || topK > ExpertBatch::MAX_TOP_K || topK > experts ||
+      m_providers.size() < 2 || m_providers.size() > experts)
+    throw std::invalid_argument("DI_EP_GEOMETRY");
+  std::set<std::string> unique;
+  for (const auto& provider : m_providers) {
+    if (provider.empty() || !unique.insert(provider).second)
+      throw std::invalid_argument("DI_EP_PROVIDER");
+  }
+}
+
+std::size_t
+ExpertParallelPlan::owner(std::size_t expert) const
+{
+  if (expert >= m_experts)
+    throw std::invalid_argument("DI_EP_EXPERT");
+  return expert % m_providers.size();
+}
+
+const std::string&
+ExpertParallelPlan::provider(std::size_t rank) const
+{
+  return m_providers.at(rank);
+}
+
+void
+ExpertParallelPlan::validate(const ExpertBatch& batch) const
+{
+  const bool prompt = batch.isPrompt();
+  const auto rows = prompt ? batch.rowCount : 1;
+  if (!batch.rowCount || batch.rowCount > ExpertBatch::MAX_ROWS ||
+      batch.activations.size() != batch.rowCount * m_width || batch.expertIds.empty() ||
+      batch.expertIds.size() > m_topK * rows || !allFinite(batch.activations))
+    throw std::invalid_argument("DI_EP_ACTIVATION");
+  const auto prefix = batch.expertIds.front() & ~0xffffLL;
+  if (prefix < 0 || static_cast<std::size_t>((prefix & ~ExpertBatch::PROMPT) >> 32) >= m_layers ||
+      (!prompt && (prefix & 0xffff0000LL) != 0) ||
+      (prompt && static_cast<std::size_t>((prefix >> 16) & 65535) + rows > 65536))
+    throw std::invalid_argument("DI_EP_LAYER_OR_POSITION");
+  std::array<std::bitset<256>, ExpertBatch::MAX_ROWS> seen{};
+  for (const auto id : batch.expertIds) {
+    const auto row = static_cast<std::size_t>((id >> 8) & 255);
+    const auto expert = static_cast<std::size_t>(id & 255);
+    if ((id & ~0xffffLL) != prefix || row >= rows || expert >= m_experts ||
+        seen[row].test(expert) || seen[row].count() == m_topK)
+      throw std::invalid_argument("DI_EP_ROUTE");
+    seen[row].set(expert);
+  }
+  for (std::size_t row = 0; row < rows; ++row) {
+    if (seen[row].none())
+      throw std::invalid_argument("DI_EP_UNUSED_ROW");
+  }
+}
+
+void
+ExpertParallelPlan::validateAssignment(std::size_t rank, const ExpertBatch& batch) const
+{
+  validate(batch);
+  for (const auto id : batch.expertIds) {
+    if (owner(id & 255) != rank)
+      throw std::invalid_argument("DI_EP_WRONG_OWNER");
+  }
+}
+
+void
+ExpertParallelPlan::validateReturn(const ExpertBatch& batch,
+                                   const ExpertContributions& result) const
+{
+  if (result.expertIds != batch.expertIds || result.rowCount != batch.rowCount ||
+      result.contributions.size() != batch.contributionRows() * m_width ||
+      !allFinite(result.contributions))
+    throw std::invalid_argument("DI_EP_RETURN");
+}
+
+ExpertContributions
+ExpertParallelPlan::dispatch(const ExpertBatch& batch, const Exchange& exchange) const
+{
+  validate(batch);
+  if (!exchange)
+    throw std::invalid_argument("DI_EP_NO_EXCHANGE");
+  std::vector<std::vector<std::size_t>> indices(m_providers.size());
+  for (std::size_t slot = 0; slot < batch.expertIds.size(); ++slot) {
+    const auto rank = owner(batch.expertIds[slot] & 255);
+    if (!rank)
+      throw std::invalid_argument("DI_EP_LOCAL_SLOT");
+    indices[rank].push_back(slot);
+  }
+  if (indices.size() == 2) {
+    auto result = exchange(1, batch);
+    validateReturn(batch, result);
+    return result;
+  }
+  ExpertContributions combined;
+  combined.rowCount = batch.rowCount;
+  combined.expertIds = batch.expertIds;
+  combined.contributions.resize(batch.contributionRows() * m_width);
+  const auto stride = batch.isPrompt() ? m_width : batch.rowCount * m_width;
+  for (std::size_t rank = 1; rank < indices.size(); ++rank) {
+    const auto& slots = indices[rank];
+    if (slots.empty())
+      continue;
+    ExpertBatch part;
+    std::array<std::size_t, ExpertBatch::MAX_ROWS> rowMap{};
+    if (!batch.isPrompt()) {
+      part.rowCount = batch.rowCount;
+      part.activations = batch.activations;
+    }
+    for (const auto slot : slots) {
+      auto id = batch.expertIds[slot];
+      if (batch.isPrompt()) {
+        const auto row = (id >> 8) & 255;
+        if (!rowMap[row]) {
+          rowMap[row] = ++part.rowCount;
+          const auto first = batch.activations.begin() + row * m_width;
+          part.activations.insert(part.activations.end(), first, first + m_width);
+        }
+        id = (id & ~0xff00LL) | static_cast<std::int64_t>((rowMap[row] - 1) << 8);
+      }
+      part.expertIds.push_back(id);
+    }
+    const auto result = exchange(rank, part);
+    validateReturn(part, result);
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      std::copy_n(result.contributions.data() + i * stride, stride,
+                  combined.contributions.data() + slots[i] * stride);
+    }
+  }
+  return combined;
+}
+
+} // namespace ndnsf::di::deepseek

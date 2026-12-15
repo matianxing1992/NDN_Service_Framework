@@ -1,0 +1,367 @@
+#include "selected-expert.hpp"
+
+#include "ndn-service-framework/CertificatePublisher.hpp"
+#include "ndn-service-framework/ProducerDataNaming.hpp"
+#include "ndn-service-framework/common.hpp"
+
+#include <ndn-cxx/lp/fields.hpp>
+#include <ndn-cxx/lp/packet.hpp>
+#include <ndn-cxx/transport/unix-transport.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <iostream>
+
+namespace {
+
+using namespace ndn_service_framework;
+using namespace ndnsf::di;
+using namespace ndnsf::di::ep;
+using namespace std::chrono_literals;
+
+// Fixed placement for the two-card qualification. Use the existing MiniNDN
+// trust hierarchy with a separate PIB/TPM in every process.
+const ndn::Name GROUP("/example/uav");
+const ndn::Name CONTROLLER("/example/uav/controller");
+const ndn::Name USER("/example/uav/gs");
+const ndn::Name SERVICE("/Inference/ExpertStream");
+const ndn::Name MAIN("/example/uav/compute");
+const ndn::Name REMOTE("/example/uav/source-adapter/UAV1");
+const std::string GROUP_ID = "expert-stream";
+constexpr int TIMEOUT_MS = 3600000;
+constexpr int ACK_MS = 2000;
+
+// Observe the actual outgoing Unix Face. Retries add bytes and packets,
+// never an extra logical exchange. No content is retained.
+class TensorTransport final : public ndn::UnixTransport
+{
+public:
+  TensorTransport(const std::string& socket, const ndn::Name& producer, const ndn::Name& peer)
+    : ndn::UnixTransport(socket)
+    , m_local(makeProducerDataPrefix(producer, "NDNSF-DI", "tensor"))
+    , m_peer(makeProducerDataPrefix(peer, "NDNSF-DI", "tensor"))
+  {
+  }
+
+  void
+  send(const ndn::Block& wire) override
+  {
+    ndn::Block packet = wire;
+    if (wire.type() == ndn::lp::tlv::LpPacket) {
+      const ndn::lp::Packet lp(wire);
+      if (lp.has<ndn::lp::FragmentField>()) {
+        const auto bytes = lp.get<ndn::lp::FragmentField>();
+        packet = ndn::Block(ndn::span<const uint8_t>(bytes.first, bytes.second));
+      }
+    }
+    if (packet.type() == ndn::tlv::Data) {
+      const auto name = ndn::Data(packet).getName();
+      if (m_local.isPrefixOf(name)) {
+        ++m_packets;
+        m_dataBytes += wire.size();
+        if (name.get(-1) == ndn::name::Component("MANIFEST") && m_roots.size() <= 25601)
+          m_roots.insert(name);
+      }
+    }
+    else if (packet.type() == ndn::tlv::Interest &&
+             m_peer.isPrefixOf(ndn::Interest(packet).getName())) {
+      ++m_interests;
+      m_interestBytes += wire.size();
+    }
+    ndn::UnixTransport::send(wire);
+  }
+
+  void
+  report() const
+  {
+    std::cout << "EP_TRAFFIC roots=" << m_roots.size() << " data=" << m_packets
+              << " dataBytes=" << m_dataBytes << " interests=" << m_interests
+              << " interestBytes=" << m_interestBytes << std::endl;
+    if (m_roots.size() <= 1 || m_roots.size() > 25601 || m_interests == 0)
+      throw std::runtime_error("EP missing or excess tensor traffic");
+  }
+
+private:
+  ndn::Name m_local;
+  ndn::Name m_peer;
+  std::set<ndn::Name> m_roots;
+  std::size_t m_packets = 0;
+  std::size_t m_dataBytes = 0;
+  std::size_t m_interests = 0;
+  std::size_t m_interestBytes = 0;
+};
+
+bool
+requiresConfidentiality(const RequestMessage& request)
+{
+  const std::string field = "RequestScopedConfidentialityV1";
+  return request.hasRequestCapabilities() && request.getRequestCapabilities().hasField(field) &&
+         request.getRequestCapabilities().getField(field) == "required";
+}
+
+struct Workload
+{
+  NativeExpertStream::Plan placement{40, 256, 8, 2048, {MAIN.toUri(), REMOTE.toUri()}};
+  std::size_t inputs;
+  std::size_t outputs;
+  std::size_t blocks;
+  std::string profile;
+
+  explicit Workload(const NativeJson& config)
+    : inputs(config.at("inputs").get<std::size_t>())
+    , outputs(config.at("outputs").get<std::size_t>())
+    , blocks(40 * ((inputs + 30) / 32 + outputs))
+    , profile(config.at("profile").get<std::string>())
+  {
+    if (!inputs || inputs > 4096 || !outputs || outputs > 512 || profile.size() != 71)
+      throw std::invalid_argument("EP workload geometry");
+  }
+
+  std::string
+  digest(const std::string& request) const
+  {
+    return nativePlanningDigest(nativeCanonicalJson(NativeJson{
+      {"profile", profile}, {"request", request}, {"promptSize", inputs}, {"maxNew", outputs},
+      {"main", MAIN.toUri()}, {"remote", REMOTE.toUri()}, {"service", SERVICE.toUri()}}));
+  }
+};
+
+ndn::security::Certificate
+certificate(const ndn::KeyChain& keys, const ndn::Name& name)
+{
+  return keys.getPib().getIdentity(name).getDefaultKey().getDefaultCertificate();
+}
+
+template<typename Predicate>
+void
+pump(ndn::Face& face, std::chrono::milliseconds timeout, const Predicate& ready)
+{
+  const auto end = std::chrono::steady_clock::now() + timeout;
+  while (!ready()) {
+    if (std::chrono::steady_clock::now() >= end)
+      throw std::runtime_error("EP actor deadline");
+    face.processEvents(ndn::time::milliseconds(20));
+  }
+}
+
+ndn::Buffer
+answer(const std::vector<std::int64_t>& tokens)
+{
+  const auto wire = nativeCanonicalJson(NativeJson(tokens));
+  return ndn::Buffer(wire.begin(), wire.end());
+}
+
+void
+request(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema,
+        const Workload& job, const NativeJson& config)
+{
+  std::vector<std::int64_t> prompt, expected;
+  readExpertReference(config, prompt, expected);
+  if (prompt.size() != job.inputs || expected.size() != job.outputs)
+    throw std::invalid_argument("EP oracle geometry");
+  const auto userCert = certificate(keys, USER);
+  CertificatePublisher publisher(face, keys, userCert.getName());
+  ServiceUser user(face, GROUP, userCert, userCert, certificate(keys, CONTROLLER), schema, keys);
+  user.init();
+  user.fetchPermissionsFromController(CONTROLLER);
+  const std::vector<ndn::Name> providers{MAIN, REMOTE};
+  pump(face, 45s, [&] { return user.isRequestBootstrapReady(SERVICE, providers); });
+  std::cout << "EP_USER_READY" << std::endl;
+
+  ndn::Buffer nonce(16);
+  ndn::random::generateSecureBytes(nonce);
+  const ndn::Name id("/ep/" + selectionGatedHex(nonce));
+  const auto digest = job.digest(id.toUri());
+  ProviderGroupCoordinatorOptions options;
+  options.wrapEpochKey = [&](const std::string& recipient, const ProviderGroupBytes& key) {
+    const auto cert = certificate(keys, ndn::Name(recipient));
+    const auto wrapped = wrapSelectionGatedInputKey(ndn::Buffer(key.begin(), key.end()),
+                                                    cert.getPublicKey());
+    return ProviderGroupBytes(wrapped.begin(), wrapped.end());
+  };
+  ProviderGroupCoordinator sealer(std::move(options));
+  std::vector<GroupMemberV1> members;
+  for (const auto& provider : providers) {
+    const auto uri = provider.toUri();
+    members.push_back({uri, members.size(), nativePlanningDigest(job.profile + uri), uri});
+  }
+  const auto cap = sealer.createCapabilityFromRuns(
+    id.toUri(), "1", digest, GROUP_ID, 1, members,
+    NativeExpertStream::operations(job.placement, job.blocks), 3U << 20, 10000, TIMEOUT_MS);
+  CollaborationPlan plan;
+  plan.ackCollectionTimeMs = ACK_MS;
+  plan.timeoutMs = TIMEOUT_MS;
+  for (const auto& name : {"main", "remote"}) {
+    CollaborationRoleSpec role;
+    role.role = name;
+    role.service = SERVICE;
+    role.terminalResponseOwner = role.role == "main";
+    plan.roles.push_back(role);
+  }
+  plan.participantSelector = std::make_shared<SparseExpertProjectionSelection>(
+    std::map<std::string, ndn::Name>{{"main", MAIN}, {"remote", REMOTE}}, cap, 2);
+  const auto aad = recipientAssignmentAssociatedData(USER, MAIN, SERVICE, id, GROUP_ID, digest);
+  const auto payload = sealExpertPrompt(prompt, certificate(keys, MAIN).getPublicKey(), aad);
+  std::atomic<int> result{0};
+  RequestCapabilities capabilities;
+  capabilities.setField("RequestScopedConfidentialityV1", "required");
+  const auto start = std::chrono::steady_clock::now();
+  user.BeginCollaboration(SERVICE, payload, ACK_MS, TIMEOUT_MS,
+    [&](const CollaborationAckClosure& closure) {
+      if (closure.requestId != id || closure.digest.empty() ||
+          std::any_of(closure.candidates.begin(), closure.candidates.end(),
+            [&](const auto& ack) { return ack.ack.getMessage() != job.profile; }) ||
+          !user.CommitCollaborationPlan(id, closure.digest, plan)) {
+        result = -1;
+        return;
+      }
+      std::cout << "EP_SELECTED count=" << closure.candidates.size() << std::endl;
+    },
+    [&](const ResponseMessage& response) {
+      if (!response.getStatus())
+        std::cerr << "EP_RESPONSE_ERROR " << response.getErrorInfo() << std::endl;
+      result = response.getStatus() && response.getPayload() == answer(expected) ? 1 : -2;
+    },
+    [&](const ndn::Name&) { result = -3; }, id,
+    [](const std::vector<AckCandidate>& candidates) {
+      std::set<ndn::Name> acks;
+      for (const auto& ack : candidates) {
+        if (ack.ack.getStatus() && ack.serviceName == SERVICE)
+          acks.insert(ack.providerName);
+      }
+      return acks.count(MAIN) && acks.count(REMOTE);
+    }, capabilities);
+  pump(face, std::chrono::milliseconds(TIMEOUT_MS), [&] { return result.load() != 0; });
+  if (result.load() != 1)
+    throw std::runtime_error("EP request failed at stage " + std::to_string(result.load()));
+  const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start);
+  std::cout << "EP_MATCH inputs=" << prompt.size() << " outputs=" << expected.size()
+            << " request_s=" << elapsed.count() << std::endl;
+}
+
+void
+provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const Workload& job,
+        const NativeJson& config, const std::string& role, const std::string& shutdown)
+{
+  const bool router = role == "main";
+  const auto& local = router ? MAIN : REMOTE;
+  const auto cert = certificate(keys, local);
+  const auto& settings = config.at("backend");
+  if (nativePlanningDigest(nativeCanonicalJson(settings)) != job.profile)
+    throw std::invalid_argument("EP local backend profile mismatch");
+  const auto backend = gpuExpertBackend(settings, job.inputs, job.outputs);
+  CertificatePublisher publisher(face, keys, cert.getName());
+  std::atomic<bool> started{false}, finished{false}, failed{false};
+  ServiceProvider provider(face, GROUP, cert, certificate(keys, CONTROLLER), schema);
+  auto registration = provider.addScopedCollaborationHandler(
+    SERVICE, {role},
+    [&](const RequestMessage& request) {
+      ServiceProvider::AckDecision ack;
+      ack.status = !started.load() && requiresConfidentiality(request);
+      ack.pendingStateTtlMs = TIMEOUT_MS;
+      ack.message = job.profile;
+      return ack;
+    },
+    [&](ServiceProvider::CollaborationContext& ctx, const RequestMessage& request) {
+      try {
+        if (!requiresConfidentiality(request) || ctx.requesterName() != USER ||
+            ctx.localProvider() != local || ctx.role() != role ||
+            !ctx.hasCurrentWorkAuthority() || started.exchange(true))
+          throw std::invalid_argument("unexpected EP assignment");
+        auto caps = NativeExpertStream::decodeSelection(ctx.assignment().assignmentPayload, 1);
+        auto& cap = caps.at(0);
+        const auto digest = job.digest(ctx.sessionId());
+        if (cap.requestId != ctx.sessionId() || cap.planDigest != digest ||
+            cap.groupId != GROUP_ID || cap.attemptId != "1" || cap.epoch != 1 ||
+            cap.hardDeadlineMs > TIMEOUT_MS || cap.maxInflightBytes > (3U << 20))
+          throw std::invalid_argument("EP assignment outside frozen plan");
+        ProviderGroupCoordinatorOptions options;
+        options.localProvider = local.toUri();
+        options.unwrapEpochKey = [&](const std::string& recipient, const ProviderGroupBytes& wire) {
+          if (recipient != local.toUri())
+            throw std::invalid_argument("unexpected EP key recipient");
+          const auto key = unwrapSelectionGatedInputKey(ndn::Buffer(wire.begin(), wire.end()),
+                                                         cert.getName(), keys);
+          return ProviderGroupBytes(key.begin(), key.end());
+        };
+        auto group = std::make_shared<ProviderGroupCoordinator>(std::move(options));
+        group->installCapability(std::move(cap), ProviderGroupBytes{}, true);
+        NativeExpertStream stream(ctx, group, job.placement, job.blocks);
+        std::vector<std::int64_t> prompt;
+        if (router) {
+          const auto aad = recipientAssignmentAssociatedData(
+            USER, MAIN, SERVICE, ndn::Name(ctx.sessionId()), GROUP_ID, digest);
+          prompt = openExpertPrompt(request.getPayload(), cert.getName(), keys, aad);
+          if (prompt.size() != job.inputs)
+            throw std::invalid_argument("EP input geometry");
+        }
+        std::cout << "EP_ROLE_START role=" << role << std::endl;
+        const auto tokens = runSelectedExpertBackend(stream, backend, prompt);
+        if (!ctx.hasCurrentWorkAuthority() || tokens.size() != (router ? job.outputs : 0))
+          throw std::runtime_error("EP result geometry or authority");
+        if (router)
+          ctx.publishFinalResponse(answer(tokens));
+        else if (!ctx.completeRole())
+          throw std::runtime_error("EP terminal rejected");
+        std::cout << "EP_ROLE_DONE role=" << role << std::endl;
+        finished = true;
+      }
+      catch (const std::exception& error) {
+        std::cerr << "EP_ROLE_ERROR " << error.what() << std::endl;
+        failed = true;
+        if (router && ctx.hasCurrentWorkAuthority())
+          ctx.publishFinalFailureResponse({}, "EP execution failed");
+      }
+    });
+  provider.init();
+  provider.fetchPermissionsFromController(CONTROLLER);
+  pump(face, 45s, [&] {
+    return provider.hasProviderPermissionForService(SERVICE) && provider.isRequestDecryptionReady();
+  });
+  std::cout << "EP_PROVIDER_READY role=" << role << std::endl;
+  pump(face, std::chrono::milliseconds(TIMEOUT_MS) + 120s, [&] {
+    return std::filesystem::exists(shutdown);
+  });
+  if (!finished.load() || failed.load())
+    throw std::runtime_error("EP role incomplete");
+}
+
+} // namespace
+
+int
+main(int argc, char** argv)
+{
+  try {
+    if (argc != 5)
+      throw std::invalid_argument("usage: di-expert-stream-actor user|main|remote SCHEMA JOB STOP");
+    const std::string role = argv[1];
+    const auto config = nativeParseJson(readExpertFile(argv[3]), 8);
+    const Workload job(config);
+    ndn::KeyChain keys;
+    if (role == "user") {
+      ndn::Face face;
+      request(face, keys, argv[2], job, config);
+    }
+    else if (role == "main" || role == "remote") {
+      const auto* uri = std::getenv("NDN_CLIENT_TRANSPORT");
+      if (!uri || std::string(uri).find("unix:///") != 0)
+        throw std::invalid_argument("EP requires the private NFD socket");
+      // The transport observer shares ownership with Face. Keep its Asio
+      // socket and timers inside the lifetime of the external executor.
+      boost::asio::io_context io;
+      auto transport = std::make_shared<TensorTransport>(
+        std::string(uri + 7), role == "main" ? MAIN : REMOTE, role == "main" ? REMOTE : MAIN);
+      ndn::Face face(transport, io, keys);
+      provide(face, keys, argv[2], job, config, role, argv[4]);
+      transport->report();
+    }
+    else
+      throw std::invalid_argument("unsupported EP role");
+    return 0;
+  }
+  catch (const std::exception& error) {
+    std::cerr << "EP_ACTOR_ERROR " << error.what() << std::endl;
+    return 1;
+  }
+}

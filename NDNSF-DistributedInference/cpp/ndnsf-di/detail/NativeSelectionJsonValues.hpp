@@ -11,6 +11,11 @@ NativeJson nativeAssemblyJson(const NativeSelectionRoleV3& role);
 bool nativeAssemblyJsonMatches(const NativeSelectionRoleV3& role, const NativeJson& value);
 NativeJson nativeDependenciesJson(const std::vector<NativeDependencySpec>& dependencies);
 NativeJson nativeGenerationJson(const NativeGenerationExecutionContractV1& generation);
+/** Materialize an already authorized role endpoint without changing its wire identity. */
+DependencyEdge
+projectTensorEndpoint(const NativeTensorEndpointV3& endpoint, std::string scope,
+                      std::string producer);
+
 NativeJson nativeEndpointJson(const NativeTensorEndpointV3& endpoint);
 NativeJson nativeDataflowJson(const NativeRoleDataflowContractV3& dataflow);
 /** Validate the complete current flow, including its compact recipe commitment. */

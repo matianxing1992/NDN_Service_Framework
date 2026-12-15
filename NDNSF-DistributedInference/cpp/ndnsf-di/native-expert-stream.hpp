@@ -1,0 +1,112 @@
+#ifndef NDNSF_DI_NATIVE_EXPERT_STREAM_HPP
+#define NDNSF_DI_NATIVE_EXPERT_STREAM_HPP
+
+#include "NdnsfCollaborationDependencyIo.hpp"
+#include "../adapters/deepseek/deepseek-v41-gguf.hpp"
+#include "../adapters/deepseek/gguf-strata-session.hpp"
+
+namespace ndnsf::di {
+
+/** One selected role, one invocation. A rank has its own serial operation
+ * sequence, so an empty partition needs no packet or out-of-band skip.
+ * The terminal is a protected dispatch with the reserved ID -1 and a zero
+ * row. Its reflected return confirms that all earlier work was drained.
+ */
+class NativeExpertStream
+{
+public:
+  using Context = ndn_service_framework::ServiceProvider::CollaborationContext;
+  using Plan = deepseek::ExpertParallelPlan;
+  using Batch = deepseek::ExpertBatch;
+  using Result = deepseek::ExpertContributions;
+
+  /** The requester uses these runs to seal the same plan as the Providers.
+   * maxBlocks excludes the terminal operation.
+   */
+  static std::vector<GroupOperationRunV1>
+  operations(const Plan& plan, std::size_t maxBlocks, std::size_t rank = 1);
+
+  /** One independently sealed two-member group per peer. The router gets
+   * its projections in rank order. An expert receives only its own.
+   */
+  static ProviderGroupBytes
+  encodeSelection(const std::vector<GroupCapabilityV1>& projections);
+
+  static std::vector<GroupCapabilityV1>
+  decodeSelection(const ndn::Buffer& payload, std::size_t count);
+
+  NativeExpertStream(Context& context,
+                     std::vector<std::shared_ptr<ProviderGroupCoordinator>> groups,
+                     Plan plan, std::size_t maxBlocks);
+
+  NativeExpertStream(Context& context, std::shared_ptr<ProviderGroupCoordinator> coordinator,
+                     Plan plan, std::size_t maxBlocks);
+
+  /** Run an admitted Provider-local launch, never argv from the request.
+   * The router consumes the prompt and returns the complete answer. A peer
+   * sees only its admitted activation rows and returns no text.
+   */
+  std::vector<std::int64_t>
+  runStrata(const deepseek::GgufPipelineMaterials::StrataExecution& local,
+            std::size_t hotSlots, std::vector<std::string> environment,
+            const std::vector<std::int64_t>& prompt);
+
+private:
+  /** The session must be destroyed before its owning stream. */
+  deepseek::GgufStrataExpertRole
+  role(std::size_t hotSlots);
+
+  Result
+  exchange(std::size_t rank, const Batch& batch);
+
+  void
+  finish();
+
+  using Compute = std::function<Result(const Batch&, const std::function<void()>&)>;
+
+  void
+  serve(const Compute& compute);
+
+  void
+  serve(deepseek::GgufStrataSession& session);
+
+private:
+  struct Peer
+  {
+    std::shared_ptr<ProviderGroupCoordinator> group;
+    std::string digest;
+    std::vector<GroupOperationRunV1> runs;
+    std::unique_ptr<NdnsfCollaborationDependencyIo> io;
+    std::optional<DependencyEdge> pending;
+    std::size_t sequence = 0;
+  };
+
+  void
+  requireActive() const;
+
+  DependencyEdge
+  edge(std::size_t rank, bool returned) const;
+
+  Peer&
+  peer(std::size_t rank);
+
+  Result
+  send(std::size_t rank, const Batch& batch, bool terminal);
+
+  Batch
+  receive(Peer& channel, const DependencyEdge& input, bool returned);
+
+private:
+  Context& m_context;
+  const Plan m_plan;
+  const std::size_t m_limit;
+  std::chrono::milliseconds m_timeout{0};
+  std::vector<std::string> m_roles;
+  std::vector<Peer> m_peers;
+  std::size_t m_rank = 0;
+  bool m_done = false;
+};
+
+} // namespace ndnsf::di
+
+#endif

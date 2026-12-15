@@ -966,7 +966,9 @@ NdnsfCollaborationDependencyIo::memberKey(const DependencyEdge& edge) const
 void
 NdnsfCollaborationDependencyIo::retireSerialMemberOutput(const DependencyEdge& edge)
 {
-  if (!m_memberOnly || !edge.useNdnsfDataV1 || edge.consumerRoles.size() != 1 ||
+  const bool expert = edge.operationKind == "EXPERT_DISPATCH" ||
+                      edge.operationKind == "EXPERT_RETURN";
+  if ((!m_memberOnly && !expert) || !edge.useNdnsfDataV1 || edge.consumerRoles.size() != 1 ||
       !m_groupCoordinator || m_exactPacketDiskBudget != 0)
     throw std::invalid_argument("retirement requires a serial member stream");
   const auto producer = findProducerForEdge(*m_groupCoordinator, edge);
@@ -979,10 +981,32 @@ NdnsfCollaborationDependencyIo::retireSerialMemberOutput(const DependencyEdge& e
   std::lock_guard<std::mutex> lock(m_tensorPublicationMutex);
   const auto entry = m_tensorPublications.find(key);
   if (m_tensorPublications.size() != 1 || entry == m_tensorPublications.end() ||
-      entry->second.originals.empty() || entry->second.wireBytes != m_tensorPublicationBytes)
+      (entry->second.originals.empty() && !entry->second.manifest) ||
+      entry->second.wireBytes != m_tensorPublicationBytes)
     throw std::logic_error("expected one outstanding member publication");
+  if (entry->second.manifest) {
+    m_ctx.retireManifestAuthenticatedExactData(
+      edge.transportScope.empty() ? edge.scope : edge.transportScope, *entry->second.manifest);
+  }
   m_retiredThrough = edge.collectiveOperationIndex;
   m_tensorPublications.erase(entry);
+  m_tensorPublicationBytes = 0;
+}
+
+void
+NdnsfCollaborationDependencyIo::closeSerialMemberStream(bool retainFinalReply)
+{
+  std::lock_guard<std::mutex> lock(m_tensorPublicationMutex);
+  if (!m_groupCoordinator || m_exactPacketDiskBudget || m_tensorPublications.size() > 1)
+    throw std::logic_error("expected a serial in-memory stream");
+  if (m_tensorPublications.empty())
+    return;
+  const auto& entry = m_tensorPublications.begin()->second;
+  if (entry.manifest)
+    m_ctx.retireManifestAuthenticatedExactData(m_groupCoordinator->capability().groupId,
+                                               *entry.manifest, retainFinalReply);
+  m_retiredThrough = std::numeric_limits<std::uint64_t>::max();
+  m_tensorPublications.clear();
   m_tensorPublicationBytes = 0;
 }
 
@@ -1087,7 +1111,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         *m_groupCoordinator, edge.collectiveOperationIndex, m_workStatistics);
       if (operation.kind != edge.operationKind)
         throw std::invalid_argument("tensor operation differs from the signed capability");
-      if (edge.operationKind == "TENSOR_PARTIAL" && edge.consumerRoles.size() > 1) {
+      if ((edge.operationKind == "TENSOR_PARTIAL" && edge.consumerRoles.size() > 1) ||
+          edge.operationKind == "EXPERT_DISPATCH" || edge.operationKind == "EXPERT_RETURN") {
         const auto receiver = std::find_if(capability.orderedMembers.begin(),
           capability.orderedMembers.end(), [&](const auto& member) {
             return member.provider == m_ctx.localProvider().toUri();
@@ -1098,7 +1123,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                       std::to_string(receiver->rank)) == operation.consumerRanks.end() ||
             std::find(edge.consumerRoles.begin(), edge.consumerRoles.end(), edge.consumerRole) ==
               edge.consumerRoles.end()) {
-          throw std::invalid_argument("shared TP partial receiver is not in the signed audience");
+          throw std::invalid_argument(edge.operationKind == "TENSOR_PARTIAL"
+            ? "shared TP partial receiver is not in the signed audience"
+            : "expert tensor receiver is not in the signed audience");
         }
       }
       const auto producer = findProducerForEdge(*m_groupCoordinator, edge);
@@ -1267,8 +1294,11 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       memberAuthMetrics.rootUsesMemberMac = true;
       const auto memberWireLimit =
         std::min<std::uint64_t>(memberCapability.maxInflightBytes, 64U << 20);
+      // A large sparse return can have hundreds of members. Bound the
+      // outstanding reads to the initial exact-fetch window so queued MAC
+      // validation cannot starve the same Face's Interest completions.
       const auto memberWindow =
-        std::max<std::uint64_t>(1, memberWireLimit / ndn::MAX_NDN_PACKET_SIZE);
+        std::clamp<std::uint64_t>(memberWireLimit / ndn::MAX_NDN_PACKET_SIZE, 1, 32);
       auto memberOperation = m_ctx.startMemberAuthenticatedExactData(
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
         memberNames, memberProducerName, authority.deadline,

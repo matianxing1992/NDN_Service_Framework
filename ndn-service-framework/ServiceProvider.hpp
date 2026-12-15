@@ -1325,6 +1325,8 @@ namespace ndn_service_framework{
                     KeyScope m_scope;
                     std::vector<std::shared_ptr<const ndn::Data>> m_packets;
                     ndn::Name m_retainedRoot;
+                    // Serialized with commit and replay under the Provider cache lock.
+                    mutable bool m_retired = false;
                 };
 
                 std::shared_ptr<const ExactManifestPublication>
@@ -1369,6 +1371,15 @@ namespace ndn_service_framework{
                 replayManifestAuthenticatedExactData(
                     const KeyScope& keyScope, const ExactManifestPublication& publication,
                     CollaborationTransferMetrics* metrics);
+
+                /** Release one in-memory publication. The receipt cannot be replayed.
+                 * Keep the final reply available to exact Interests through its
+                 * freshness interval, bounded by the work deadline.
+                 */
+                void
+                retireManifestAuthenticatedExactData(
+                    const KeyScope& keyScope, const ExactManifestPublication& publication,
+                    bool retainFinalReply = false);
 
                 bool commitManifestAuthenticatedExactData(
                     const KeyScope& keyScope, const ExactManifestPublication& publication,

@@ -1,6 +1,8 @@
 #ifndef NDNSF_DI_ADAPTERS_DEEPSEEK_GGUF_STRATA_SESSION_HPP
 #define NDNSF_DI_ADAPTERS_DEEPSEEK_GGUF_STRATA_SESSION_HPP
 
+#include "expert-parallel.hpp"
+
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -11,11 +13,24 @@
 
 namespace ndnsf::di::deepseek {
 
+/** One local role of a selected EP group. The exchange callback must carry
+ * remote requests and results through admitted DI tensor dependencies.
+ */
+struct GgufStrataExpertRole
+{
+  ExpertParallelPlan plan;
+  std::size_t rank;
+  std::size_t hotSlots;
+  ExpertParallelPlan::Exchange exchange;
+  std::function<void()> requireActive = {};
+};
+
 /** One owned local Strata 0.1.77 `--serve` child process.
  *
  * The caller supplies the complete, already-bound argv.  argv[0] must be an
  * absolute executable path; this class never uses a shell, searches PATH, or
- * appends model, device or runtime settings.  stdout carries protocol bytes
+ * appends model or device settings. A selected expert role adds its own
+ * partition and private relay descriptors.  stdout carries protocol bytes
  * only; stderr is inherited/borrowed from the caller and is never merged into
  * the protocol stream.
  *
@@ -61,7 +76,15 @@ public:
                     std::uint32_t vocabularySize,
                     std::chrono::milliseconds timeout,
                     const std::vector<std::string>& environment = {});
+  GgufStrataSession(std::vector<std::string> argv, std::uint32_t contextTokens,
+                    std::uint32_t vocabularySize, std::chrono::milliseconds timeout,
+                    std::vector<std::string> environment, GgufStrataExpertRole role);
   ~GgufStrataSession();
+
+  /** Run only this expert role's admitted assignments on its own backend. */
+  ExpertContributions
+  computeExperts(const ExpertBatch& batch, const std::function<void()>& requireActive);
+
 
   GgufStrataSession(const GgufStrataSession&) = delete;
   GgufStrataSession& operator=(const GgufStrataSession&) = delete;
@@ -114,6 +137,11 @@ public:
   std::uint64_t instanceIdentity() const noexcept;
 
 private:
+  void
+  launch(std::vector<std::string> argv, std::uint32_t contextTokens,
+         std::uint32_t vocabularySize, std::chrono::milliseconds timeout,
+         const std::vector<std::string>& environment);
+
   struct Process;
   std::unique_ptr<Process> m_process;
 };

@@ -82,6 +82,8 @@ struct BootstrapProfile
   // Provider identity so that the target Provider permissions bind to the
   // server that owns recovery, not to the original submitting application.
   bool providerCanActAsUser = false;
+  // Long streams can audit onSendData without retaining every packet.
+  bool enablePacketLogging = true;
 };
 
 enum class SignatureDataFault

@@ -817,6 +817,7 @@
     "tests/unit-tests/deepseek-v41-catalog.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-execution.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-gguf.t.cpp": "di",
+    "tests/unit-tests/expert-parallel.t.cpp": "di",
     "tests/unit-tests/llama-server-runner.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-split.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-stored-model.t.cpp": "di",

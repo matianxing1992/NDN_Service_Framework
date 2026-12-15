@@ -1,0 +1,278 @@
+"""Run one pinned EP request through the installed C++ actors and a private local NFD."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import subprocess
+import tempfile
+import time
+
+from expert_coverage import coverage_receipt
+
+HERE = Path(__file__).resolve().parent
+FIXTURES = HERE.parents[1] / 'tests/minindn'
+POLICY = HERE / 'expert-stream.policies'
+BINDIR = Path('/usr/local/bin')
+ACTOR = BINDIR / 'di-expert-stream-actor'
+CONTROLLER = BINDIR / 'App_ServiceController'
+stop_signal = None
+
+
+def interrupted(signum, frame):
+    # Defer until a just-started process has been registered for cleanup.
+    global stop_signal
+    stop_signal = signum
+
+
+def check_interrupted():
+    if stop_signal is not None:
+        raise InterruptedError(f'EP launcher interrupted by signal {stop_signal}')
+
+
+def group_alive(pid):
+    try:
+        os.killpg(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def reap(name, child, receipt):
+    if name in ('controller', 'nfd') and child.poll() is None:
+        child.terminate()
+    try:
+        child.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        pass
+    if group_alive(child.pid):
+        receipt['forced'].append(name)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(child.pid, sig)
+            except ProcessLookupError:
+                break
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                child.poll()
+                if not group_alive(child.pid):
+                    break
+                time.sleep(0.1)
+            if not group_alive(child.pid):
+                break
+    receipt['exits'][name] = child.poll()
+    if group_alive(child.pid):
+        receipt['remainingGroups'].append(child.pid)
+
+
+def check_roles(output, receipt):
+    logs = {}
+    traffic = {}
+    for role in ('main', 'remote'):
+        logs[role] = (output / (role + '.log')).read_text(errors='replace')
+        records = re.findall(r'EP_TRAFFIC roots=(\d+) data=(\d+) dataBytes=(\d+) '
+                             r'interests=(\d+) interestBytes=(\d+)', logs[role])
+        if len(records) != 1:
+            return False
+        traffic[role] = dict(zip(('roots', 'data', 'dataBytes', 'interests', 'interestBytes'),
+                                 map(int, records[0])))
+    receipt['traffic'] = traffic
+    completed = traffic['main']['roots'] - 1  # The final pair drains the stream.
+    receipt.update(coverage_receipt(logs['main'], logs['remote'], completed,
+                                    inputs=receipt['inputs'], outputs=receipt['outputs']))
+    return (receipt['coverageMatch'] and receipt['promptBlocks'] > 0 and
+            receipt['decodeBlocks'] > 0 and traffic['remote']['roots'] == completed + 1 and
+            receipt.get('splitGpu', False) and len(receipt.get('gpuProcesses', {})) == 2)
+
+
+def failed_role(path):
+    with path.open('rb') as stream:
+        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4096))
+        return b'EP_ROLE_ERROR' in stream.read()
+
+
+def sample_gpus(receipt):
+    samples = subprocess.check_output([
+        'nvidia-smi', '--query-gpu=index,uuid,memory.used', '--format=csv,noheader,nounits'],
+        text=True, timeout=10)
+    active = set()
+    for line in samples.splitlines():
+        index, uuid, used = map(str.strip, line.split(','))
+        gpus = receipt.setdefault('gpu', {})
+        peak = gpus.setdefault(index, dict(uuid=uuid, peakMiB=0))
+        peak['peakMiB'] = max(peak['peakMiB'], int(used))
+        if int(used) > 8000:
+            active.add(index)
+    if active == {'0', '1'}:
+        receipt['splitGpu'] = True
+        if 'gpuProcesses' not in receipt:
+            rows = subprocess.check_output([
+                'nvidia-smi', '--query-compute-apps=pid,gpu_uuid',
+                '--format=csv,noheader,nounits'], text=True, timeout=10)
+            processes = {}
+            for row in rows.splitlines():
+                pid, uuid = map(str.strip, row.split(','))
+                if not pid.isdecimal():
+                    continue
+                try:
+                    group = os.getpgid(int(pid))
+                except ProcessLookupError:
+                    continue
+                for index, role in enumerate(('main', 'remote')):
+                    if group == receipt['pids'][role]:
+                        if uuid != receipt['gpu'][str(index)]['uuid']:
+                            raise RuntimeError('wrong physical GPU for ' + role)
+                        processes[role] = dict(pid=int(pid), uuid=uuid)
+            if len(processes) == 2:
+                receipt['gpuProcesses'] = processes
+
+
+def sha256(path):
+    checksum = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def prepare(config, work):
+    settings = json.loads(config.read_text())
+    backend = {key: settings[key] for key in ('arguments', 'environment')}
+    profile = json.dumps(backend, sort_keys=True, separators=(',', ':')).encode()
+    ref = Path(settings['reference']).resolve(strict=True)
+    oracle = json.loads(ref.read_text())
+    common = dict(inputs=len(oracle['promptTokenIds']), outputs=oracle['maxNewTokens'],
+                  profile='sha256:' + hashlib.sha256(profile).hexdigest())
+    (work / 'providers.json').write_text(json.dumps(dict(common, backend=backend)))
+    (work / 'user.json').write_text(json.dumps(dict(
+        common, reference=str(ref), referenceSha256=settings['referenceSha256'])))
+    return {**common, 'referenceSha256': settings['referenceSha256'],
+            'sha256': {str(path): sha256(path) for path in (
+                config, POLICY, ACTOR, CONTROLLER, BINDIR / 'nfd',
+                Path('/usr/local/lib/libndnsf-distributed-inference.so'),
+                Path('/usr/local/lib/libndn-service-framework.so'),
+                Path(backend['arguments'][0]))}}
+
+
+def run(config, output, work):
+    receipt = prepare(config, work)
+    processes = {}
+    stop = work / 'stop'
+    private = work / 'private'
+    schema = private / 'config/trust-schema.conf'
+    socket = work / 'nfd.sock'
+    env = dict(PATH='/usr/local/bin:/usr/bin:/bin', LD_LIBRARY_PATH='/usr/local/lib',
+               NDN_CLIENT_TRANSPORT='unix://' + str(socket), NDN_LOG='*=WARN')
+    with (output / 'trust.log').open('w') as log:
+        subprocess.run(['bash', FIXTURES / 'prepare_spec226_keychain.sh', work,
+                        FIXTURES / 'trust-schema.conf'], cwd=work, check=True, timeout=120,
+                       stdout=log, stderr=subprocess.STDOUT)
+    (private / 'controller').mkdir()
+    ring = private / 'controller/controller-abe.keyring'
+    with ring.open('x') as keys:
+        keys.write('controller-abe ' + secrets.token_hex(32) + '\n')
+    (work / 'nfd.conf').write_text(
+        'general {}\nlog { default_level WARN }\ntables {\ncs_max_packets 0\n'
+        'strategy_choice {\n/example/uav /localhost/nfd/strategy/multicast\n}\n}\n'
+        f'face_system {{ unix {{ path "{socket}" }} tcp {{ listen no }} '
+        'udp { listen no mcast no } }\n'
+        'authorizations { authorize {\ncertfile any\nprivileges {\nfaces\nfib\n'
+        'strategy-choice\ncs\n}\n} }\nrib { localhost_security { trust-anchor { type any } } }\n')
+    receipt.update(start=time.time(), pids={}, exits={}, forced=[], remainingGroups=[], success=False)
+
+    def launch(name, slug, *args):
+        check_interrupted()
+        home = work / name
+        home.mkdir()
+        store = private / 'identities' / slug / 'keychain' if slug else home
+        local = dict(env, HOME=str(home), XDG_CONFIG_HOME=str(home / 'config'),
+                     XDG_DATA_HOME=str(home / 'data'), XDG_CACHE_HOME=str(home / 'cache'),
+                     NDNSF_CONFIG=str(home / 'ndnsf.conf'),
+                     NDN_CLIENT_PIB='pib-sqlite3:' + str(store / 'pib'),
+                     NDN_CLIENT_TPM='tpm-file:' + str(store / 'tpm'))
+        if name == 'controller':
+            local.update(NDNSF_FILE_KEYRING=str(ring),
+                         NDNSF_CONTROLLER_GENERATION_STATE=str(ring.with_name('generation.state')))
+        with (output / (name + '.log')).open('w') as log:
+            child = subprocess.Popen(args, cwd=home, env=local, stdout=log,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+            processes[name] = child
+            receipt['pids'][name] = child.pid
+        return child
+
+    def wait_for(name, message, timeout=50):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            check_interrupted()
+            for label, proc in processes.items():
+                if proc.poll() is not None and label != 'user':
+                    raise RuntimeError(f'{label} exited {proc.returncode}, see {label}.log')
+            if name == 'nfd':
+                if socket.is_socket():
+                    return
+            elif message in (output / (name + '.log')).read_text(errors='replace'):
+                return
+            time.sleep(0.1)
+        raise TimeoutError(name + ' ' + message)
+
+    try:
+        launch('nfd', None, BINDIR / 'nfd', '--config', work / 'nfd.conf')
+        wait_for('nfd', 'socket', 10)
+        launch('controller', 'controller', CONTROLLER, '--controller-prefix',
+               '/example/uav/controller', '--policy-file', POLICY, '--trust-schema', schema,
+               '--run-for-ms', '3900000')
+        wait_for('controller', 'NDNSF_CONTROLLER_READY')
+        for role, slug in [('main', 'compute'), ('remote', 'source-adapter-UAV1')]:
+            launch(role, slug, ACTOR, role, schema, work / 'providers.json', stop)
+        for role in ('main', 'remote'):
+            wait_for(role, 'EP_PROVIDER_READY')
+        sample_gpus(receipt)
+        if any(item['peakMiB'] > 256 for item in receipt['gpu'].values()):
+            raise RuntimeError('expected idle qualification GPUs')
+        user = launch('user', 'gs', ACTOR, 'user', schema, work / 'user.json', stop)
+        deadline = time.monotonic() + 3670
+        while user.poll() is None:
+            check_interrupted()
+            if time.monotonic() >= deadline:
+                raise TimeoutError('requester did not finish')
+            for name in ('controller', 'main', 'remote', 'nfd'):
+                if processes[name].poll() is not None:
+                    raise RuntimeError(f'{name} stopped during request')
+            if any(failed_role(output / (role + '.log')) for role in ('main', 'remote')):
+                raise RuntimeError('provider failed, see role logs')
+            sample_gpus(receipt)
+            time.sleep(1)
+        if user.returncode != 0 or 'EP_MATCH ' not in (output / 'user.log').read_text():
+            raise RuntimeError(f'requester exited {user.returncode}, see user.log')
+        for role in ('main', 'remote'):
+            wait_for(role, 'EP_ROLE_DONE', 15)
+        receipt['success'] = True
+    finally:
+        stop.touch()
+        for name, child in reversed(processes.items()):
+            reap(name, child, receipt)
+        receipt['success'] &= not (stop_signal or receipt['forced'] or receipt['remainingGroups'] or
+                                   any(receipt['exits'].values()))
+        if receipt['success']:
+            receipt['success'] = check_roles(output, receipt)
+        receipt['wall'] = time.time() - receipt['start']
+        (output / 'result.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    if not receipt['success']:
+        raise RuntimeError('incomplete EP qualification, see result.json')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('config', type=Path)
+    parser.add_argument('output', type=Path)
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    os.umask(0o077)
+    args.output.mkdir()
+    with tempfile.TemporaryDirectory(prefix='ep-actors-', dir='/tmp') as temp:
+        run(args.config.resolve(strict=True), args.output.resolve(), Path(temp))

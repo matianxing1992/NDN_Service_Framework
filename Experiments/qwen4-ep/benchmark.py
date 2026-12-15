@@ -49,7 +49,9 @@ def interrupted(signum, frame):
     raise InterruptedError(f"benchmark interrupted by signal {signum}")
 
 signal.signal(signal.SIGTERM, interrupted)
-deadline = time.monotonic() + 720
+# Full EP moves the sparse prompt in addition to all decode layers.
+full_ep = fd and os.environ.get("SPEC285_TRUE_EP") and os.environ.get("STRATA_NDNSF_EP_ALL_LAYERS")
+deadline = time.monotonic() + (3600 if full_ep else 720)
 rows = []
 with (args.output / "stderr.log").open("w") as errors, (args.output / "stdout.log").open("w") as raw:
     process = subprocess.Popen(argv, env=env, pass_fds=fd, stdin=subprocess.PIPE,

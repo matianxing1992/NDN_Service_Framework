@@ -131,10 +131,17 @@ public:
   /**
    * Retire the sole outstanding publication of a serial single-consumer stream
    * after the consumer admitted it. No operation through this index may be
-   * published again on this IO. The Core FIFO retains its bounded wire copies.
+   * published again on this IO. Release acknowledged manifest packets from
+   * Core's IMS. Unmanifested packets use the bounded FIFO.
    */
   void
   retireSerialMemberOutput(const DependencyEdge& edge);
+
+  /** Withdraw outstanding serial manifest packets on failure. Only the
+   * final acknowledgement is allowed to outlive a completed stream.
+   */
+  void
+  closeSerialMemberStream(bool retainFinalReply);
 
 private:
   friend struct PrefetchWorkerOracle;

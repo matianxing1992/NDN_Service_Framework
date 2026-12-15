@@ -12,9 +12,12 @@ import os
 import pathlib
 import re
 import socket
+
 import subprocess
 import sys
 import time
+
+from expert_coverage import coverage_receipt
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BASE_CONFIG = pathlib.Path(os.environ.get(
@@ -183,7 +186,7 @@ try:
     main_app.close()
     main_out_app.close()
 
-    bench_exit = benchmark_process.wait(timeout=745)
+    bench_exit = benchmark_process.wait(timeout=3625 if STRICT and ALL_LAYERS else 745)
     try:
         probe_exit = probe_process.wait(timeout=30)
     except subprocess.TimeoutExpired:
@@ -237,29 +240,11 @@ counts = re.findall(r'T012 sparse-expert relay dispatched=(\d+)', probe_text)
 # The C++ peer relay increments completed after the admitted return reaches the main role.
 completed = int(counts[0]) if len(counts) == 1 else 0
 summary.update(dispatchCount=completed, returnCount=completed)
-coverage = {}
-for match in re.finditer(r'NDNSF_EP_COVERAGE layer=(\d+) blocks=(\d+) hot=(\d+) cold=(\d+) mixed=(\d+) cpu=(\d+)',
-                         remote_log_path.read_text(errors='replace')):
-    layer, blocks, hot, cold, mixed, cpu = map(int, match.groups())
-    coverage[layer] = dict(blocks=blocks, hot=hot, cold=cold, mixed=mixed, cpu=cpu)
-summary['remoteCoverage'] = coverage
-covered = {layer for layer, item in coverage.items() if item['blocks']}
-expected = set(range(40)) if ALL_LAYERS else {int(LAYER)}
-routing = {}
 main_log = OUTPUT / 'benchmark/stderr.log'
-for match in re.finditer(r'NDNSF_EP_ROUTING layer=(\d+) blocks=(\d+) slots=(\d+) peer=(\d+)',
-                         main_log.read_text(errors='replace') if main_log.exists() else ''):
-    layer, blocks, slots, peer = map(int, match.groups())
-    routing[layer] = dict(blocks=blocks, slots=slots, peer=peer)
-summary['mainRouting'] = routing
-summary['mixedBlocks'] = sum(item['mixed'] for item in coverage.values())
-summary['coverageMatch'] = (
-    (not ALL_LAYERS or summary["mixedBlocks"] > 0) and
-    covered == expected and sum(item['blocks'] for item in coverage.values()) == completed and
-    all(layer in routing and routing[layer]['slots'] == 512 * 8 * int(ROUNDS) and
-        routing[layer]['blocks'] == coverage[layer]['blocks'] and
-        routing[layer]['peer'] == coverage[layer]['hot'] + coverage[layer]['cold']
-        for layer in expected))
+summary.update(coverage_receipt(
+    main_log.read_text(errors='replace') if main_log.exists() else '',
+    remote_log_path.read_text(errors='replace'), completed, rounds=int(ROUNDS),
+    all_layers=ALL_LAYERS, target_layer=int(LAYER), strict=STRICT))
 (OUTPUT / 'two-role-summary.json').write_text(json.dumps(summary, indent=1) + '\n')
 print(json.dumps(summary, indent=1))
 if (bench_exit or probe_exit or remote_exit != 0 or not summary['tokenMatch'] or

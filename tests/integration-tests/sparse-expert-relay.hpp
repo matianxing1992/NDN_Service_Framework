@@ -1,6 +1,8 @@
 #ifndef NDNSF_TESTS_INTEGRATION_SPARSE_EXPERT_RELAY_HPP
 #define NDNSF_TESTS_INTEGRATION_SPARSE_EXPERT_RELAY_HPP
 
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/expert-parallel.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -44,7 +46,7 @@ public:
   static constexpr std::size_t EXPERT_COUNT = 2;
   static constexpr std::size_t MAX_DISPATCHES = 1024;
   // One peer block per participating layer, including warm-up and two generations.
-  static constexpr std::size_t MAX_PEER_DISPATCHES = 49152;
+  static constexpr std::size_t MAX_PEER_DISPATCHES = 2 * 40 * (512 + 4096 / 32);
 
   struct Input
   {
@@ -85,24 +87,11 @@ public:
   std::size_t
   run(const DispatchHandler& dispatch, const ReturnHandler& returned);
 
-  static constexpr std::size_t MAX_BATCH_ROWS = 32;
-  static constexpr std::size_t MAX_BATCH_EXPERTS = 8;
-
-  /** One block of de-duplicated activation rows for a fixed expert set. */
-  struct BatchRequest
-  {
-    std::vector<std::int64_t> expertIds;   // 1..MAX_BATCH_EXPERTS, distinct
-    std::vector<float> activations;        // rowCount * WIDTH, row-major
-    std::size_t rowCount = 0;
-  };
-
-  /** Every selected expert's contribution for every dispatched row. */
-  struct BatchResult
-  {
-    std::vector<std::int64_t> expertIds;
-    std::vector<float> contributions;      // expertCount * rowCount * WIDTH
-    std::size_t rowCount = 0;
-  };
+  using BatchRequest = ndnsf::di::deepseek::ExpertBatch;
+  using BatchResult = ndnsf::di::deepseek::ExpertContributions;
+  static constexpr auto MAX_BATCH_ROWS = BatchRequest::MAX_ROWS;
+  static constexpr auto MAX_BATCH_EXPERTS = BatchRequest::MAX_TOP_K;
+  static constexpr auto PROMPT = BatchRequest::PROMPT;
 
   using BatchDispatchHandler =
     std::function<BatchRequest(std::size_t index, const BatchRequest& request)>;
@@ -197,13 +186,15 @@ private:
   encodeBatchResult(const BatchResult& result);
 
   static BatchResult
-  decodeBatchResult(const std::vector<std::uint8_t>& bytes, std::size_t experts,
-                    std::size_t rows);
+  decodeBatchResult(const std::vector<std::uint8_t>& bytes, const BatchRequest& request);
 
-  static void
+  const ndnsf::di::deepseek::ExpertParallelPlan m_plan{
+    40, 256, MAX_BATCH_EXPERTS, WIDTH, {"/main", "/peer"}};
+
+  void
   validateBatchRequest(const BatchRequest& request);
 
-  static void
+  void
   validateBatchResult(const BatchResult& result, const BatchRequest& request);
 
   static bool
@@ -647,9 +638,11 @@ SparseExpertRelay::encodeBatchResult(const BatchResult& result)
 
 inline SparseExpertRelay::BatchResult
 SparseExpertRelay::decodeBatchResult(const std::vector<std::uint8_t>& bytes,
-                                     std::size_t experts, std::size_t rows)
+                                     const BatchRequest& request)
 {
-  if (bytes.size() != experts * ID_BYTES + experts * rows * WIDTH * FLOAT_BYTES)
+  const auto experts = request.expertIds.size();
+  const auto rows = request.rowCount;
+  if (bytes.size() != experts * ID_BYTES + request.contributionRows() * WIDTH * FLOAT_BYTES)
     throw std::runtime_error("batched relay return payload has the wrong size");
   BatchResult result;
   result.rowCount = rows;
@@ -662,7 +655,7 @@ SparseExpertRelay::decodeBatchResult(const std::vector<std::uint8_t>& bytes,
     offset += ID_BYTES;
     result.expertIds.push_back(static_cast<std::int64_t>(value));
   }
-  result.contributions.resize(experts * rows * WIDTH);
+  result.contributions.resize(request.contributionRows() * WIDTH);
   for (auto& contribution : result.contributions) {
     std::uint32_t bits = 0;
     for (std::size_t index = 0; index < FLOAT_BYTES; ++index)
@@ -676,43 +669,22 @@ SparseExpertRelay::decodeBatchResult(const std::vector<std::uint8_t>& bytes,
 inline void
 SparseExpertRelay::validateBatchRequest(const BatchRequest& request)
 {
-  if (request.expertIds.empty() || request.expertIds.size() > MAX_BATCH_EXPERTS)
-    throw std::runtime_error("batched relay declares an unsupported expert count");
-  if (request.rowCount == 0 || request.rowCount > MAX_BATCH_ROWS)
-    throw std::runtime_error("batched relay declares an unsupported row count");
-  if (request.activations.size() != request.rowCount * WIDTH)
-    throw std::runtime_error("batched relay activation size does not match its row count");
-  for (const auto id : request.expertIds) {
-    const auto expert = static_cast<std::uint64_t>(id) & 0xffffffffULL;
-    const auto layer = static_cast<std::uint64_t>(id) >> 32;
-    if (layer != (static_cast<std::uint64_t>(request.expertIds.front()) >> 32))
-      throw std::runtime_error("relay input spans multiple layers");
-    if (expert > 255)
-      throw std::runtime_error("relay input expert ID is outside 0..255");
+  try {
+    m_plan.validate(request);
   }
-  for (std::size_t first = 0; first < request.expertIds.size(); ++first)
-    for (std::size_t second = first + 1; second < request.expertIds.size(); ++second)
-      if ((static_cast<std::uint64_t>(request.expertIds[first]) & 0xffffffffULL) ==
-          (static_cast<std::uint64_t>(request.expertIds[second]) & 0xffffffffULL))
-        throw std::runtime_error("relay input contains duplicate expert IDs");
-  for (const auto value : request.activations) {
-    if (!std::isfinite(value))
-      throw std::runtime_error("relay input activation is not finite");
+  catch (const std::invalid_argument& e) {
+    throw std::runtime_error(e.what());
   }
 }
 
 inline void
 SparseExpertRelay::validateBatchResult(const BatchResult& result, const BatchRequest& request)
 {
-  if (result.expertIds != request.expertIds)
-    throw std::runtime_error("relay output expert IDs differ from the request");
-  if (result.rowCount != request.rowCount)
-    throw std::runtime_error("relay output row count differs from the request");
-  if (result.contributions.size() != request.expertIds.size() * request.rowCount * WIDTH)
-    throw std::runtime_error("relay output contribution size does not match the request");
-  for (const auto value : result.contributions) {
-    if (!std::isfinite(value))
-      throw std::runtime_error("relay output row is not finite");
+  try {
+    m_plan.validateReturn(request, result);
+  }
+  catch (const std::invalid_argument& e) {
+    throw std::runtime_error(e.what());
   }
 }
 
@@ -757,7 +729,8 @@ SparseExpertRelay::runBatched(const BatchDispatchHandler& dispatch,
     std::size_t experts = 0;
     std::size_t rows = 0;
     decodeBatchHeader(headerBytes, experts, rows);
-    if (experts == 0 || experts > MAX_BATCH_EXPERTS || rows == 0 || rows > MAX_BATCH_ROWS)
+    if (rows == 0 || rows > MAX_BATCH_ROWS || experts == 0 ||
+        experts > rows * MAX_BATCH_EXPERTS)
       throw std::runtime_error("batched relay frame declares an unsupported geometry");
     std::vector<std::uint8_t> requestBytes(experts * ID_BYTES + rows * WIDTH * FLOAT_BYTES);
     if (!readFrame(m_mainFd, requestBytes.data(), requestBytes.size(),
@@ -786,11 +759,11 @@ SparseExpertRelay::runBatched(const BatchDispatchHandler& dispatch,
     if (returnedExperts != experts || returnedRows != rows)
       throw std::runtime_error("remote backend returned a different geometry");
     std::vector<std::uint8_t> resultBytes(experts * ID_BYTES +
-                                          experts * rows * WIDTH * FLOAT_BYTES);
+                                          request.contributionRows() * WIDTH * FLOAT_BYTES);
     if (!readFrame(m_remoteFd, resultBytes.data(), resultBytes.size(),
                    Clock::now() + m_frameTimeout, "remote"))
       throw std::runtime_error("remote relay stream ended inside a batch");
-    const BatchResult result = decodeBatchResult(resultBytes, experts, rows);
+    const BatchResult result = decodeBatchResult(resultBytes, request);
     validateBatchResult(result, request);
 
     const BatchResult admittedResult = returned(completed, result, request);
@@ -833,8 +806,8 @@ SparseExpertRelay::runPeerBatched(const BatchDispatchHandler& dispatch,
     std::size_t experts = 0;
     std::size_t rows = 0;
     decodeBatchHeader(headerBytes, experts, rows);
-    if (experts == 0 || experts > MAX_BATCH_EXPERTS || rows == 0 ||
-        rows > MAX_BATCH_ROWS)
+    if (rows == 0 || rows > MAX_BATCH_ROWS || experts == 0 ||
+        experts > rows * MAX_BATCH_EXPERTS)
       throw std::runtime_error("batched relay frame declares an unsupported geometry");
     std::vector<std::uint8_t> requestBytes(
       experts * ID_BYTES + rows * WIDTH * FLOAT_BYTES);
@@ -891,11 +864,11 @@ SparseExpertRelay::runPeerBatched(const BatchDispatchHandler& dispatch,
     if (returnedExperts != experts || returnedRows != rows)
       throw std::runtime_error("peer contribution declares a different geometry");
     std::vector<std::uint8_t> resultBytes(
-      experts * ID_BYTES + experts * rows * WIDTH * FLOAT_BYTES);
+      experts * ID_BYTES + request.contributionRows() * WIDTH * FLOAT_BYTES);
     if (!readFrame(m_peerRemoteFd, resultBytes.data(), resultBytes.size(),
                    Clock::now() + m_frameTimeout, "peer-remote"))
       throw std::runtime_error("peer relay stream ended inside a contribution");
-    const BatchResult result = decodeBatchResult(resultBytes, experts, rows);
+    const BatchResult result = decodeBatchResult(resultBytes, request);
     validateBatchResult(result, request);
 
     const BatchResult admittedResult = returned(completed, result, request);

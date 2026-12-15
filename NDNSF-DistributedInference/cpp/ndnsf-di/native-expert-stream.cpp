@@ -1,0 +1,445 @@
+#include "native-expert-stream.hpp"
+
+#include "NativePlanProjectionBuilder.hpp"
+#include "TensorBundleCodec.hpp"
+#include "detail/NativeSelectionJsonValues.hpp"
+#include "ndn-service-framework/HybridMessageCrypto.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cstring>
+#include <limits>
+#include <set>
+#include <stdexcept>
+
+namespace ndnsf::di {
+namespace {
+
+constexpr std::uint32_t SEGMENT_BYTES = 7000;
+constexpr std::size_t MAX_OPERATIONS = 1U << 20;
+
+template<typename T>
+ndn::span<const std::uint8_t>
+bytes(const std::vector<T>& values)
+{
+  return {reinterpret_cast<const std::uint8_t*>(values.data()), values.size() * sizeof(T)};
+}
+
+TensorBundle
+encode(const DependencyEdge& edge, const std::vector<std::int64_t>& ids,
+       const std::vector<float>& values, std::size_t width)
+{
+  const auto& names = edge.bundleTensorNames;
+  return makeEncodedTensorBundleViews(edge.tensors.front(), {
+    {names[0], TensorElementType::Int64, {static_cast<std::int64_t>(ids.size())}, bytes(ids)},
+    {names[1], TensorElementType::Float32,
+     {static_cast<std::int64_t>(values.size() / width), static_cast<std::int64_t>(width)},
+     bytes(values)}});
+}
+
+bool
+isTerminal(const NativeExpertStream::Batch& batch)
+{
+  return batch.expertIds.size() == 1 && batch.expertIds.front() == -1 && batch.rowCount == 1 &&
+    std::all_of(batch.activations.begin(), batch.activations.end(), [] (float x) { return x == 0; });
+}
+
+} // namespace
+
+std::vector<GroupOperationRunV1>
+NativeExpertStream::operations(const Plan& plan, std::size_t maxBlocks, std::size_t rank)
+{
+  constexpr std::size_t stride = 2;
+  if (!rank || rank >= plan.degree() || !maxBlocks || maxBlocks >= MAX_OPERATIONS / stride)
+    throw std::invalid_argument("DI_EP_OPERATION_COUNT");
+  std::vector<GroupOperationRunV1> runs;
+  for (const bool returned : {false, true}) {
+    GroupOperationV1 op;
+    op.operationIndex = runs.size();
+    op.kind = returned ? "EXPERT_RETURN" : "EXPERT_DISPATCH";
+    op.producerRanks = {std::to_string(returned ? rank : 0)};
+    op.consumerRanks = {std::to_string(returned ? 0 : rank)};
+    op.tensorLayoutDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+      {"schema", "striped-ep-v1"}, {"kind", op.kind}, {"layers", plan.layers()},
+      {"experts", plan.experts()}, {"top_k", plan.topK()}, {"width", plan.width()},
+      {"degree", plan.degree()}, {"rank", rank}, {"blocks", maxBlocks}}));
+    const auto routes = Batch::MAX_ROWS * plan.topK();
+    const auto rows = returned ? routes : Batch::MAX_ROWS;
+    op.maxBytes = rows * plan.width() * sizeof(float) + routes * sizeof(std::int64_t) + 1024;
+    op.maxSegments = (op.maxBytes + SEGMENT_BYTES - 1) / SEGMENT_BYTES;
+    runs.push_back({std::move(op), maxBlocks + 1, stride});
+  }
+  return runs;
+}
+
+ProviderGroupBytes
+NativeExpertStream::encodeSelection(const std::vector<GroupCapabilityV1>& projections)
+{
+  if (projections.empty() || projections.size() > 255)
+    throw std::invalid_argument("DI_EP_PROJECTION_COUNT");
+  NativeJson entries = NativeJson::array();
+  for (const auto& projection : projections) {
+    if (projection.wrappedEpochKeyByProvider.size() != 1)
+      throw std::invalid_argument("DI_EP_KEY_PROJECTION");
+    const auto bytes = ProviderGroupCoordinator::encodeCapability(projection);
+    if (projections.size() == 1)
+      return bytes;
+    entries.push_back(ndn_service_framework::selectionGatedHex(bytes));
+  }
+  const auto wire = nativeCanonicalJson(entries);
+  return {wire.begin(), wire.end()};
+}
+
+std::vector<GroupCapabilityV1>
+NativeExpertStream::decodeSelection(const ndn::Buffer& payload, std::size_t count)
+{
+  if (count == 1)
+    return {ProviderGroupCoordinator::decodeCapability({payload.begin(), payload.end()})};
+  if (!count || count > 255)
+    throw std::invalid_argument("DI_EP_PROJECTION_COUNT");
+  const auto entries = nativeParseJson(std::string(payload.begin(), payload.end()), 2);
+  if (!entries.is_array() || entries.size() != count)
+    throw std::invalid_argument("DI_EP_PROJECTION_COUNT");
+  std::vector<GroupCapabilityV1> projections;
+  for (const auto& entry : entries) {
+    const auto wire = ndn_service_framework::selectionGatedUnhex(entry.get<std::string>());
+    projections.push_back(ProviderGroupCoordinator::decodeCapability({wire.begin(), wire.end()}));
+  }
+  return projections;
+}
+
+NativeExpertStream::NativeExpertStream(Context& context,
+                                       std::shared_ptr<ProviderGroupCoordinator> coordinator,
+                                       Plan plan, std::size_t maxBlocks)
+  : NativeExpertStream(context, std::vector{std::move(coordinator)}, std::move(plan), maxBlocks)
+{
+}
+
+NativeExpertStream::NativeExpertStream(Context& context,
+                                       std::vector<std::shared_ptr<ProviderGroupCoordinator>> groups,
+                                       Plan plan, std::size_t maxBlocks)
+  : m_context(context)
+  , m_plan(std::move(plan))
+  , m_limit(maxBlocks)
+  , m_roles(m_plan.degree())
+  , m_peers(m_plan.degree())
+{
+  const auto& assignment = m_context.assignment();
+  const auto local = m_context.localProvider().toUri();
+  if (assignment.selectionDigest.empty() || assignment.roleProviders.size() != m_plan.degree())
+    throw std::invalid_argument("DI_EP_SELECTION");
+  for (std::size_t rank = 0; rank < m_plan.degree(); ++rank) {
+    for (const auto& [role, provider] : assignment.roleProviders) {
+      if (provider.toUri() == m_plan.provider(rank))
+        m_roles[rank] = role;
+    }
+    if (m_roles[rank].empty())
+      throw std::invalid_argument("DI_EP_ROLE");
+    if (m_plan.provider(rank) == local)
+      m_rank = rank;
+  }
+  if (m_plan.provider(m_rank) != local || m_roles[m_rank] != context.role() ||
+      groups.size() != (m_rank ? 1 : m_plan.degree() - 1))
+    throw std::invalid_argument("DI_EP_LOCAL_ROLE");
+
+  std::set<std::string> keyIds;
+  std::set<std::string> groupIds;
+  std::vector<GroupCapabilityV1> installed;
+  for (std::size_t i = 0; i < groups.size(); ++i) {
+    const auto rank = m_rank ? m_rank : i + 1;
+    auto& channel = m_peers[rank];
+    channel.runs = operations(m_plan, maxBlocks, rank);
+    channel.group = std::move(groups[i]);
+    if (!channel.group || !channel.group->hasCapability())
+      throw std::invalid_argument("DI_EP_CAPABILITY");
+    const auto& cap = channel.group->capability();
+    const auto& members = cap.orderedMembers;
+    if (cap.requestId != context.sessionId() || members.size() != 2 ||
+        members[0].rank != 0 || members[0].provider != m_plan.provider(0) ||
+        members[1].rank != rank || members[1].provider != m_plan.provider(rank) ||
+        cap.wrappedEpochKeyByProvider.size() != 1 || !cap.wrappedEpochKeyByProvider.count(local) ||
+        cap.operationCount() != 2 * (maxBlocks + 1) ||
+        cap.hardDeadlineMs > std::numeric_limits<int>::max() ||
+        !keyIds.insert(cap.epochKeyId).second || !groupIds.insert(cap.groupId).second)
+      throw std::invalid_argument("DI_EP_PLACEMENT");
+    if (i && (cap.planDigest != installed.front().planDigest ||
+              cap.attemptId != installed.front().attemptId ||
+              cap.epoch != installed.front().epoch ||
+              cap.hardDeadlineMs != installed.front().hardDeadlineMs))
+      throw std::invalid_argument("DI_EP_MIXED_ATTEMPTS");
+    channel.digest = cap.capabilityDigest;
+    m_timeout = std::chrono::milliseconds(cap.hardDeadlineMs);
+    installed.push_back(cap);
+  }
+  requireActive();
+  // Even valid credentials from another attempt cannot replace the signed
+  // projection and local key envelope carried by the current Selection.
+  const auto wire = encodeSelection(installed);
+  const auto& selected = assignment.assignmentPayload;
+  if (!std::equal(wire.begin(), wire.end(), selected.begin(), selected.end()))
+    throw std::invalid_argument("DI_EP_SELECTION_CAPABILITY");
+}
+
+void
+NativeExpertStream::requireActive() const
+{
+  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
+  if (m_done || !m_context.hasCurrentWorkAuthority())
+    throw std::runtime_error("DI_EP_INACTIVE");
+  for (const auto& peer : m_peers) {
+    if (peer.group && (peer.group->terminal() || peer.group->deadlineExpired(now) ||
+                       peer.digest != peer.group->capability().capabilityDigest))
+      throw std::runtime_error("DI_EP_GROUP_INACTIVE");
+  }
+}
+
+NativeExpertStream::Peer&
+NativeExpertStream::peer(std::size_t rank)
+{
+  requireActive();
+  if (!rank || (m_rank && rank != m_rank))
+    throw std::invalid_argument("DI_EP_PEER");
+  auto& channel = m_peers.at(rank);
+  if (!channel.io) {
+    const auto& cap = channel.group->capability();
+    channel.io = std::make_unique<NdnsfCollaborationDependencyIo>(
+      m_context, static_cast<int>(cap.hardDeadlineMs), SEGMENT_BYTES, 60000, channel.group,
+      nullptr, 1);
+  }
+  return channel;
+}
+
+DependencyEdge
+NativeExpertStream::edge(std::size_t rank, bool returned) const
+{
+  const auto& channel = m_peers.at(rank);
+  const auto& cap = channel.group->capability();
+  const std::size_t index = returned;
+  const auto& expected = channel.runs.at(index).first;
+  const auto op = cap.operation(index + channel.sequence * 2);
+  if (op.kind != expected.kind || op.producerRanks != expected.producerRanks ||
+      op.consumerRanks != expected.consumerRanks || op.maxBytes != expected.maxBytes ||
+      op.maxSegments != expected.maxSegments || op.tensorLayoutDigest != expected.tensorLayoutDigest)
+    throw std::invalid_argument("DI_EP_OPERATION");
+  NativeTensorEndpointV3 ep;
+  ep.producerRank = returned ? rank : 0;
+  ep.producerNamespace = m_plan.provider(ep.producerRank);
+  ep.requester = m_context.requesterName().toUri(ndn::name::UriFormat::CANONICAL);
+  ep.requestId = cap.requestId;
+  const auto& attempt = cap.attemptId;
+  const auto end = attempt.data() + attempt.size();
+  const auto parse = std::from_chars(attempt.data(), end, ep.attempt);
+  if (parse.ec != std::errc{} || parse.ptr != end || !ep.attempt ||
+      std::to_string(ep.attempt) != attempt)
+    throw std::invalid_argument("DI_EP_ATTEMPT");
+  ep.planDigest = cap.planDigest;
+  ep.groupId = cap.groupId;
+  ep.groupEpoch = std::to_string(cap.epoch);
+  ep.operation = op.kind;
+  ep.round = op.operationIndex;
+  ep.sourceKind = "ROLE";
+  ep.producerRole = m_roles[ep.producerRank];
+  ep.consumerRole = m_roles[returned ? 0 : rank];
+  ep.consumerRoles = {ep.consumerRole};
+  ep.tensorId = returned ? "expert_return" : "expert_dispatch";
+  if (returned)
+    ep.bundleTensorNames = {"expert_output_ids", "expert_output_rows"};
+  else
+    ep.bundleTensorNames = {"selected_expert_ids", "shared_activation"};
+  ep.layoutDigest = op.tensorLayoutDigest;
+  ep.targetLayoutDigest = channel.runs[index ^ 1].first.tensorLayoutDigest;
+  ep.tensorDigest = nativePlanningDigest(ep.tensorId + "/" + ep.layoutDigest);
+  ep.segmentCount = op.maxSegments;
+  ep.securityProfile = "NDNSF_DATA_V1";
+  ep.noProgressDeadlineMs = cap.noProgressMs;
+  ep.hardDeadlineMs = cap.hardDeadlineMs;
+  // Even the terminal carries one full row. Only use the dynamic signed root
+  // when every valid payload has at least two source segments.
+  if (m_plan.width() * sizeof(float) >= SEGMENT_BYTES)
+    ep.segmentManifest = TensorSegmentManifestGeometry{
+      static_cast<std::uint32_t>(op.maxSegments), SEGMENT_BYTES, true};
+  NativePlanProjectionBuilder::certifyEndpoint(ep);
+  return projectTensorEndpoint(ep, cap.groupId, ep.producerNamespace);
+}
+
+NativeExpertStream::Batch
+NativeExpertStream::receive(Peer& channel, const DependencyEdge& input, bool returned)
+{
+  auto pending = channel.io->prefetchInput(m_context.sessionId(), input);
+  while (pending.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready)
+    requireActive();
+  const auto bundle = pending.get();
+  requireActive();
+  const auto views = decodeTensorBundleViews(bundle);
+  const auto maxRows = Batch::MAX_ROWS * (returned ? m_plan.topK() : 1);
+  if (views.size() != 2 || views[0].name != input.bundleTensorNames[0] ||
+      views[1].name != input.bundleTensorNames[1] ||
+      views[0].elementType != TensorElementType::Int64 || views[0].shape.size() != 1 ||
+      views[0].shape[0] <= 0 ||
+      static_cast<std::size_t>(views[0].shape[0]) > Batch::MAX_ROWS * m_plan.topK() ||
+      views[1].elementType != TensorElementType::Float32 || views[1].shape.size() != 2 ||
+      views[1].shape[0] <= 0 || static_cast<std::size_t>(views[1].shape[0]) > maxRows ||
+      views[1].shape[1] != static_cast<std::int64_t>(m_plan.width()))
+    throw std::runtime_error("DI_EP_TENSOR_CONTRACT");
+  Batch batch;
+  batch.expertIds.resize(views[0].shape[0]);
+  batch.rowCount = views[1].shape[0];
+  batch.activations.resize(batch.rowCount * m_plan.width());
+  if (views[0].payload.size() != bytes(batch.expertIds).size() ||
+      views[1].payload.size() != bytes(batch.activations).size())
+    throw std::runtime_error("DI_EP_TENSOR_SIZE");
+  std::memcpy(batch.expertIds.data(), views[0].payload.data(), views[0].payload.size());
+  std::memcpy(batch.activations.data(), views[1].payload.data(), views[1].payload.size());
+  return batch;
+}
+
+std::vector<std::int64_t>
+NativeExpertStream::runStrata(const deepseek::GgufPipelineMaterials::StrataExecution& local,
+                              std::size_t hotSlots, std::vector<std::string> environment,
+                              const std::vector<std::int64_t>& prompt)
+{
+  requireActive();
+  try {
+    if (local.totalLayers != m_plan.layers() || !local.maxNewTokens ||
+        local.maxNewTokens >= local.contextTokens || prompt.empty() != (m_rank != 0) ||
+        prompt.size() > local.contextTokens - local.maxNewTokens)
+      throw std::invalid_argument("DI_EP_LOCAL_GEOMETRY");
+    deepseek::GgufStrataSession session(local.arguments, local.contextTokens,
+      local.vocabularySize, m_timeout, std::move(environment), role(hotSlots));
+    requireActive();
+    if (m_rank) {
+      serve(session);
+      m_peers[m_rank].io->closeSerialMemberStream(true);
+      return {};
+    }
+    std::vector<std::int64_t> tokens;
+    session.start(prompt, local.maxNewTokens);
+    while (auto token = session.next([this] { requireActive(); }))
+      tokens.push_back(*token);
+    finish();
+    return tokens;
+  }
+  catch (...) {
+    m_done = true;
+    for (auto& channel : m_peers) {
+      if (channel.io)
+        channel.io->closeSerialMemberStream(false);
+    }
+    throw;
+  }
+}
+
+deepseek::GgufStrataExpertRole
+NativeExpertStream::role(std::size_t hotSlots)
+{
+  requireActive();
+  Plan::Exchange callback;
+  if (!m_rank) {
+    callback = [this] (std::size_t rank, const Batch& batch) {
+      return exchange(rank, batch);
+    };
+  }
+  return {m_plan, m_rank, hotSlots, std::move(callback), [this] { requireActive(); }};
+}
+
+NativeExpertStream::Result
+NativeExpertStream::send(std::size_t rank, const Batch& batch, bool terminal)
+{
+  if (m_rank)
+    throw std::logic_error("DI_EP_NOT_MAIN");
+  auto& channel = peer(rank);
+  if (!terminal) {
+    m_plan.validateAssignment(rank, batch);
+    if (channel.sequence >= m_limit || (!batch.isPrompt() && batch.rowCount != 1))
+      throw std::invalid_argument("DI_EP_BOUNDS");
+  }
+  const auto output = edge(rank, false);
+  const auto input = edge(rank, true);
+  channel.io->publishOutput(m_context.sessionId(), output,
+                            encode(output, batch.expertIds, batch.activations, m_plan.width()));
+  auto response = receive(channel, input, true);
+  if (response.rowCount != batch.contributionRows() || (terminal && !isTerminal(response)))
+    throw std::runtime_error("DI_EP_RESPONSE");
+  Result result{std::move(response.expertIds), std::move(response.activations), batch.rowCount};
+  m_plan.validateReturn(batch, result);
+  channel.io->retireSerialMemberOutput(output);
+  ++channel.sequence;
+  return result;
+}
+
+NativeExpertStream::Result
+NativeExpertStream::exchange(std::size_t rank, const Batch& batch)
+{
+  try {
+    return send(rank, batch, false);
+  }
+  catch (...) {
+    m_done = true;
+    throw;
+  }
+}
+
+void
+NativeExpertStream::finish()
+{
+  requireActive();
+  try {
+    const Batch end{{-1}, std::vector<float>(m_plan.width()), 1};
+    for (std::size_t rank = 1; rank < m_plan.degree(); ++rank)
+      send(rank, end, true);
+  }
+  catch (...) {
+    m_done = true;
+    throw;
+  }
+  m_done = true;
+}
+
+void
+NativeExpertStream::serve(const Compute& compute)
+{
+  try {
+    auto& channel = peer(m_rank);
+    const auto guard = [this] { requireActive(); };
+    for (;;) {
+      const auto input = edge(m_rank, false);
+      auto output = edge(m_rank, true);
+      auto batch = receive(channel, input, false);
+      const bool end = isTerminal(batch);
+      if (!end) {
+        m_plan.validateAssignment(m_rank, batch);
+        if (channel.sequence >= m_limit || (!batch.isPrompt() && batch.rowCount != 1))
+          throw std::invalid_argument("DI_EP_BOUNDS");
+      }
+      // The next admitted dispatch acknowledges the previous return.
+      if (channel.pending)
+        channel.io->retireSerialMemberOutput(*channel.pending);
+      requireActive();
+      auto result = end ? Result{batch.expertIds, batch.activations, 1} : compute(batch, guard);
+      m_plan.validateReturn(batch, result);
+      requireActive();
+      channel.io->publishOutput(m_context.sessionId(), output,
+        encode(output, result.expertIds, result.contributions, m_plan.width()));
+      if (end)
+        break;
+      channel.pending = std::move(output);
+      ++channel.sequence;
+    }
+  }
+  catch (...) {
+    m_done = true;
+    throw;
+  }
+  m_done = true;
+}
+
+void
+NativeExpertStream::serve(deepseek::GgufStrataSession& session)
+{
+  serve([&session] (const Batch& batch, const std::function<void()>& guard) {
+    return session.computeExperts(batch, guard);
+  });
+}
+
+} // namespace ndnsf::di

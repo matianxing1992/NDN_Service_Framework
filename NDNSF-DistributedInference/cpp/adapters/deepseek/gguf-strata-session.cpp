@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-strata-session.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -134,6 +135,16 @@ struct GgufStrataSession::Process
   void handleDone(const std::vector<std::string_view>& tokens, bool draining);
   bool handleMetadata(const std::vector<std::string_view>& tokens);
 
+  void transfer(void* buffer, std::size_t size, bool send, TimePoint deadline,
+                const std::function<void()>& requireActive);
+  void exchangeBlock(TimePoint deadline, const std::function<void()>& requireActive);
+  ExpertContributions compute(const ExpertBatch& batch, const std::function<void()>& requireActive);
+  void closeRelayChildren() noexcept;
+
+  std::optional<GgufStrataExpertRole> m_role;
+  int m_relay = -1;
+  int m_relayChild[2] = {-1, -1};
+  std::uint64_t m_remainingBlocks = 0;
   pid_t m_child = -1;
   const std::uint64_t m_instance = g_nextStrataInstance.fetch_add(1, std::memory_order_relaxed);
   int m_input = -1;
@@ -222,6 +233,9 @@ GgufStrataSession::Process::waitForExit(
 void
 GgufStrataSession::Process::cleanup(bool graceful) noexcept
 {
+  closeRelayChildren();
+  if (m_relay >= 0)
+    ::close(std::exchange(m_relay, -1));
   closeInput();
   if (m_child > 0) {
     bool reaped = false;
@@ -261,12 +275,26 @@ GgufStrataSession::Process::pollUntil(int descriptor, short events,
     const auto milliseconds = remainingMilliseconds(deadline);
     if (milliseconds == 0)
       return 0;
-    pollfd entry{descriptor, events, 0};
+    const bool dispatch = descriptor == m_output && m_active && m_role && !m_role->rank;
+    pollfd entries[] = {{descriptor, events, 0}, {m_relay, POLLIN, 0}};
     const auto wait = requireActive ? std::min(milliseconds, kExecutionGuardPollMs) :
                                       milliseconds;
-    const auto result = ::poll(&entry, 1, wait);
-    if (result > 0)
-      return entry.revents;
+    const auto result = ::poll(entries, dispatch ? 2 : 1, wait);
+    if (result > 0) {
+      if (entries[0].revents)
+        return entries[0].revents;
+      if (!(entries[1].revents & POLLIN))
+        fail("GGUF_STRATA_EP_EOF");
+      try {
+        exchangeBlock(deadline, requireActive);
+      }
+      catch (...) {
+        m_poisoned = true;
+        cleanup(false);
+        throw;
+      }
+      continue;
+    }
     if (result == 0) {
       if (wait == milliseconds)
         return 0;
@@ -274,6 +302,120 @@ GgufStrataSession::Process::pollUntil(int descriptor, short events,
     }
     if (errno != EINTR)
       fail("GGUF_STRATA_POLL");
+  }
+}
+
+void
+GgufStrataSession::Process::closeRelayChildren() noexcept
+{
+  for (auto& fd : m_relayChild) {
+    if (fd >= 0)
+      ::close(std::exchange(fd, -1));
+  }
+}
+
+void
+GgufStrataSession::Process::transfer(void* buffer, std::size_t size, bool send,
+                                     TimePoint deadline,
+                                     const std::function<void()>& requireActive)
+{
+  auto* bytes = static_cast<std::uint8_t*>(buffer);
+  while (size) {
+    if (requireActive)
+      requireActive();
+    if (Clock::now() >= deadline)
+      fail("GGUF_STRATA_EP_TIMEOUT");
+    const auto n = send ? ::send(m_relay, bytes, size, MSG_DONTWAIT | MSG_NOSIGNAL) :
+                          ::recv(m_relay, bytes, size, MSG_DONTWAIT);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      if (!pollUntil(m_relay, send ? POLLOUT : POLLIN, deadline, requireActive))
+        fail("GGUF_STRATA_EP_TIMEOUT");
+      continue;
+    }
+    if (n <= 0)
+      fail("GGUF_STRATA_EP_STREAM");
+    bytes += n;
+    size -= static_cast<std::size_t>(n);
+  }
+}
+
+// The private Strata socket ABI is little-endian int64 and IEEE binary32.
+// No private descriptor crosses a Provider boundary.
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && sizeof(float) == 4 &&
+              std::numeric_limits<float>::is_iec559);
+
+void
+GgufStrataSession::Process::exchangeBlock(TimePoint deadline,
+                                         const std::function<void()>& requireActive)
+{
+  if (!m_remainingBlocks)
+    fail("GGUF_STRATA_EP_LIMIT");
+  --m_remainingBlocks;
+  std::array<std::uint64_t, 2> header{};
+  transfer(header.data(), sizeof(header), false, deadline, requireActive);
+  const auto [routes, rows] = header;
+  if (!rows || rows > ExpertBatch::MAX_ROWS || !routes || routes > rows * ExpertBatch::MAX_TOP_K)
+    fail("GGUF_STRATA_EP_SHAPE");
+  ExpertBatch batch;
+  batch.rowCount = rows;
+  batch.expertIds.resize(routes);
+  batch.activations.resize(rows * m_role->plan.width());
+  transfer(batch.expertIds.data(), routes * sizeof(std::int64_t), false, deadline, requireActive);
+  transfer(batch.activations.data(), batch.activations.size() * sizeof(float), false, deadline,
+           requireActive);
+  if ((!batch.isPrompt() && rows != 1) ||
+      (batch.isPrompt() && (m_generated ||
+       ((batch.expertIds[0] >> 16) & 65535) + rows >= m_promptCount)))
+    fail("GGUF_STRATA_EP_POSITION");
+  auto result = m_role->plan.dispatch(batch, [&] (std::size_t rank, const ExpertBatch& part) {
+    if (requireActive)
+      requireActive();
+    if (Clock::now() >= deadline)
+      fail("GGUF_STRATA_EP_TIMEOUT");
+    return m_role->exchange(rank, part);
+  });
+  transfer(header.data(), sizeof(header), true, deadline, requireActive);
+  transfer(result.expertIds.data(), routes * sizeof(std::int64_t), true, deadline, requireActive);
+  transfer(result.contributions.data(), result.contributions.size() * sizeof(float), true,
+           deadline, requireActive);
+}
+
+ExpertContributions
+GgufStrataSession::Process::compute(const ExpertBatch& batch,
+                                    const std::function<void()>& requireActive)
+{
+  if (m_poisoned || !m_role || !m_role->rank || !requireActive)
+    throw std::logic_error("GGUF_STRATA_EP_ROLE");
+  m_role->plan.validateAssignment(m_role->rank, batch);
+  if (!batch.isPrompt() && batch.rowCount != 1)
+    throw std::invalid_argument("GGUF_STRATA_EP_DECODE_ROWS");
+  const auto deadline = Clock::now() + m_timeout;
+  std::array<std::uint64_t, 2> header{batch.expertIds.size(), batch.rowCount};
+  ExpertContributions result{batch.expertIds, {}, batch.rowCount};
+  result.contributions.resize(batch.contributionRows() * m_role->plan.width());
+  try {
+    transfer(header.data(), sizeof(header), true, deadline, requireActive);
+    const auto idBytes = batch.expertIds.size() * sizeof(std::int64_t);
+    transfer(result.expertIds.data(), idBytes, true, deadline, requireActive);
+    auto activations = batch.activations;
+    transfer(activations.data(), activations.size() * sizeof(float), true, deadline, requireActive);
+    std::array<std::uint64_t, 2> response{};
+    transfer(response.data(), sizeof(response), false, deadline, requireActive);
+    if (response != header)
+      fail("GGUF_STRATA_EP_RETURN_SHAPE");
+    transfer(result.expertIds.data(), idBytes, false, deadline, requireActive);
+    transfer(result.contributions.data(), result.contributions.size() * sizeof(float), false,
+             deadline, requireActive);
+    m_role->plan.validateReturn(batch, result);
+    requireActive();
+    return result;
+  }
+  catch (...) {
+    m_poisoned = true;
+    cleanup(false);
+    throw;
   }
 }
 
@@ -415,6 +557,10 @@ GgufStrataSession::Process::launch(const std::vector<std::string>& argv,
       if (flags < 0 || ::fcntl(descriptor, F_SETFD, flags & ~FD_CLOEXEC) < 0)
         ::_exit(127);
     };
+    if (m_role) {
+      clearCloexec(m_relayChild[0]);
+      clearCloexec(m_relayChild[1]);
+    }
     clearCloexec(STDIN_FILENO);
     clearCloexec(STDOUT_FILENO);
     if (inputPair[0] != STDIN_FILENO && inputPair[0] != STDOUT_FILENO)
@@ -434,6 +580,7 @@ GgufStrataSession::Process::launch(const std::vector<std::string>& argv,
 
   ::close(inputPair[0]);
   ::close(outputPair[1]);
+  closeRelayChildren();
   m_child = child;
   m_input = inputPair[1];
   m_output = outputPair[0];
@@ -442,8 +589,9 @@ GgufStrataSession::Process::launch(const std::vector<std::string>& argv,
 void
 GgufStrataSession::Process::readReady(TimePoint deadline)
 {
+  const auto guard = m_role ? m_role->requireActive : std::function<void()>{};
   while (true) {
-    const auto line = readLine(deadline);
+    const auto line = readLine(deadline, guard);
     const auto tokens = splitTokens(line);
     if (tokens.empty())
       fail("GGUF_STRATA_PRELUDE");
@@ -482,6 +630,8 @@ GgufStrataSession::Process::start(
 {
   if (m_poisoned)
     throw std::runtime_error("GGUF_STRATA_POISONED");
+  if (m_role && m_role->rank)
+    throw std::logic_error("GGUF_STRATA_EP_ROLE");
   if (m_active)
     throw std::logic_error("GGUF_STRATA_BUSY");
   if (prompt.empty() || maxNewTokens == 0 || maxNewTokens >= m_contextTokens ||
@@ -505,6 +655,8 @@ GgufStrataSession::Process::start(
   }
   line += '\n';
 
+  if (m_role)
+    m_remainingBlocks = m_role->plan.layers() * (prompt.size() - 1 + maxNewTokens);
   m_active = true;
   m_stopSent = false;
   m_generated = 0;
@@ -639,6 +791,13 @@ GgufStrataSession::Process::stopAndDrain()
     throw std::runtime_error("GGUF_STRATA_POISONED");
   if (!m_active)
     return;
+  if (m_role) {
+    // STOP cannot interrupt an engine waiting for a contribution. Fence the
+    // child instead of issuing another dependency after cancellation.
+    m_poisoned = true;
+    cleanup(false);
+    return;
+  }
 
   const auto deadline = Clock::now() + m_timeout;
   std::string line;
@@ -712,6 +871,67 @@ GgufStrataSession::GgufStrataSession(std::vector<std::string> argv,
                                      std::chrono::milliseconds timeout,
                                      const std::vector<std::string>& environment)
 {
+  m_process = std::make_unique<Process>();
+  launch(std::move(argv), contextTokens, vocabularySize, timeout, environment);
+}
+
+GgufStrataSession::GgufStrataSession(std::vector<std::string> argv, std::uint32_t contextTokens,
+                                     std::uint32_t vocabularySize,
+                                     std::chrono::milliseconds timeout,
+                                     std::vector<std::string> environment,
+                                     GgufStrataExpertRole role)
+  : m_process(std::make_unique<Process>())
+{
+  // NdnsfEpRelay::WIDTH in the Strata socket ABI is fixed, independent
+  // of the generic plan's geometry.
+  if (role.plan.width() != 2048 || role.rank >= role.plan.degree() || !role.hotSlots ||
+      (role.rank == 0) != static_cast<bool>(role.exchange) ||
+      std::find(argv.begin(), argv.end(), "--expert-partition") != argv.end() ||
+      std::find(argv.begin(), argv.end(), "--expert-cache-device1") != argv.end())
+    throw std::invalid_argument("GGUF_STRATA_EP_ROLE");
+  for (const auto& field : environment) {
+    if (field.rfind("STRATA_NDNSF_EP_", 0) == 0 || field.rfind("STRATA_WINDOW_WARM=", 0) == 0 ||
+        field.rfind("STRATA_ROUTE_TAIL_SKIP=", 0) == 0)
+      throw std::invalid_argument("GGUF_STRATA_EP_ENVIRONMENT");
+  }
+  const auto cache = std::find(argv.begin(), argv.end(), "--expert-cache");
+  if (cache == argv.end() || std::next(cache) == argv.end() ||
+      std::count(argv.begin(), argv.end(), "--expert-cache") != 1)
+    throw std::invalid_argument("GGUF_STRATA_EP_CACHE");
+  *std::next(cache) = role.rank ? "1" : std::to_string(role.hotSlots);
+  const auto share = std::to_string(role.rank) + "/" + std::to_string(role.plan.degree());
+  argv.insert(argv.end(), {"--expert-partition", share, "--expert-cache-device1",
+                           role.rank ? std::to_string(role.hotSlots) : "1"});
+  int pair[2];
+  if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
+    throw std::runtime_error("GGUF_STRATA_EP_SOCKET");
+  m_process->m_relay = pair[0];
+  m_process->m_relayChild[0] = pair[1];
+  m_process->m_relayChild[1] = ::fcntl(pair[1], F_DUPFD_CLOEXEC, 3);
+  if (pair[1] < 3 || m_process->m_relayChild[1] < 0)
+    throw std::runtime_error("GGUF_STRATA_EP_DESCRIPTOR");
+  environment.insert(environment.end(), {
+    "STRATA_NDNSF_EP_TRUE_EP=1", "STRATA_NDNSF_EP_BLOCK=1", "STRATA_NDNSF_EP_NO_ADMISSION=1",
+    "STRATA_WINDOW_WARM=0", "STRATA_ROUTE_TAIL_SKIP=0", "STRATA_NDNSF_EP_PARTITION=" + share,
+    role.rank ? "STRATA_NDNSF_EP_ROLE=remote" : "STRATA_NDNSF_EP_PEER_COMPUTES=1",
+    "STRATA_NDNSF_EP_MAIN_FD=" + std::to_string(pair[1]),
+    "STRATA_NDNSF_EP_REMOTE_FD=" + std::to_string(m_process->m_relayChild[1])});
+  m_process->m_role.emplace(std::move(role));
+  launch(std::move(argv), contextTokens, vocabularySize, timeout, environment);
+}
+
+ExpertContributions
+GgufStrataSession::computeExperts(const ExpertBatch& batch,
+                                  const std::function<void()>& requireActive)
+{
+  return m_process->compute(batch, requireActive);
+}
+
+void
+GgufStrataSession::launch(std::vector<std::string> argv, std::uint32_t contextTokens,
+                           std::uint32_t vocabularySize, std::chrono::milliseconds timeout,
+                           const std::vector<std::string>& environment)
+{
   if (argv.empty() || argv[0].empty() || argv[0].front() != '/' ||
       contextTokens == 0 || vocabularySize == 0 ||
       timeout <= std::chrono::milliseconds::zero() || timeout > kMaxTimeout) {
@@ -729,11 +949,12 @@ GgufStrataSession::GgufStrataSession(std::vector<std::string> argv,
   if (::access(argv[0].c_str(), X_OK) != 0)
     throw std::invalid_argument("GGUF_STRATA_EXECUTABLE");
 
-  m_process = std::make_unique<Process>();
   m_process->m_timeout = timeout;
   m_process->m_contextTokens = contextTokens;
   m_process->m_vocabularySize = vocabularySize;
   const auto deadline = Clock::now() + timeout;
+  if (m_process->m_role && m_process->m_role->requireActive)
+    m_process->m_role->requireActive();
   m_process->launch(argv, environment);
   m_process->readReady(deadline);
 }
