@@ -86,8 +86,10 @@ def check_roles(output, receipt):
     completed = traffic['main']['roots'] - 1  # The final pair drains the stream.
     receipt.update(coverage_receipt(logs['main'], logs['remote'], completed,
                                     inputs=receipt['inputs'], outputs=receipt['outputs']))
+    expected_return_roots = (receipt['promptBlocks'] if receipt.get('exactDecodeReturns')
+                             else completed) + 1
     return (receipt['coverageMatch'] and receipt['promptBlocks'] > 0 and
-            receipt['decodeBlocks'] > 0 and traffic['remote']['roots'] == completed + 1 and
+            receipt['decodeBlocks'] > 0 and traffic['remote']['roots'] == expected_return_roots and
             receipt.get('splitGpu', False) and len(receipt.get('gpuProcesses', {})) == 2)
 
 
@@ -141,14 +143,15 @@ def sha256(path):
     return checksum.hexdigest()
 
 
-def prepare(config, work, edge_mac):
+def prepare(config, work, edge_mac, exact_decode_returns):
     settings = json.loads(config.read_text())
     backend = {key: settings[key] for key in ('arguments', 'environment')}
     profile = json.dumps(backend, sort_keys=True, separators=(',', ':')).encode()
     ref = Path(settings['reference']).resolve(strict=True)
     oracle = json.loads(ref.read_text())
     common = dict(inputs=len(oracle['promptTokenIds']), outputs=oracle['maxNewTokens'],
-                  profile='sha256:' + hashlib.sha256(profile).hexdigest(), edgeMac=edge_mac)
+                  profile='sha256:' + hashlib.sha256(profile).hexdigest(), edgeMac=edge_mac,
+                  exactDecodeReturns=exact_decode_returns)
     (work / 'providers.json').write_text(json.dumps(dict(common, backend=backend)))
     (work / 'user.json').write_text(json.dumps(dict(
         common, reference=str(ref), referenceSha256=settings['referenceSha256'])))
@@ -161,8 +164,8 @@ def prepare(config, work, edge_mac):
                 Path(backend['arguments'][0]))}}
 
 
-def run(config, output, work, timing=False, edge_mac=False):
-    receipt = prepare(config, work, edge_mac)
+def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False):
+    receipt = prepare(config, work, edge_mac, exact_decode_returns)
     processes = {}
     stop = work / 'stop'
     private = work / 'private'
@@ -286,11 +289,15 @@ if __name__ == '__main__':
                         help='collect detailed C++ transfer timings for diagnosis')
     parser.add_argument('--edge-mac', action='store_true',
                         help='use plan-issued edge MACs for the private EP tensor stream')
+    parser.add_argument('--exact-decode-returns', action='store_true',
+                        help='fetch authenticated decode return segments with plan-derived sizes')
     args = parser.parse_args()
+    if args.exact_decode_returns and not args.edge_mac:
+        parser.error('--exact-decode-returns needs --edge-mac')
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     os.umask(0o077)
     args.output.mkdir()
     with tempfile.TemporaryDirectory(prefix='ep-actors-', dir='/tmp') as temp:
         run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
-            args.timing, args.edge_mac)
+            args.timing, args.edge_mac, args.exact_decode_returns)

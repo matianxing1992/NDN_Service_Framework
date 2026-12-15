@@ -275,11 +275,19 @@ struct TensorOriginalOracle
 
   static bool publish(ServiceProvider& provider, const ndn::Name& name,
                       const ndn::Buffer& payload,
-                      std::vector<std::shared_ptr<const ndn::Data>>& originals)
+                      std::vector<std::shared_ptr<const ndn::Data>>& originals,
+                      CollaborationTransferMetrics* metrics = nullptr)
   {
     return provider.publishCollaborationOwnedExactData(
       ndn::Name("/spec216/publication-probe"), "publication-probe",
-      {{name, payload}}, 60000, nullptr, &originals, 64U * 1024U * 1024U);
+      {{name, payload}}, 60000, metrics, &originals, 64U * 1024U * 1024U);
+  }
+
+  static bool replay(ServiceProvider& provider,
+                     const std::vector<std::shared_ptr<const ndn::Data>>& originals,
+                     CollaborationTransferMetrics* metrics)
+  {
+    return provider.replayCollaborationOwnedExactData(originals, metrics, {}, {}, {});
   }
 
   static void poison(ServiceProvider& provider, const ndn::Data& packet)
@@ -2848,6 +2856,33 @@ BOOST_AUTO_TEST_CASE(ManifestTensorUsesProvenDigestNamesAndReplaysOriginals)
 BOOST_AUTO_TEST_CASE(MacManifestTensorRejectsKeyChangeAndReplaysOriginals)
 {
   runTransfer("manifest-authenticated-mac", true, 0, 1);
+}
+
+BOOST_AUTO_TEST_CASE(MacMemberReplayRequiresOriginalKey)
+{
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(
+    ndn_service_framework::test::BootstrapProfile{});
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  auto& producer = environment.provider(0);
+  const auto name = ndn::Name(producer.getName()).append("ep-member-replay");
+  const auto key = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5a);
+  CollaborationTransferMetrics metrics;
+  metrics.memberAuthMode = CollaborationTransferMetrics::MemberAuthMode::SessionMac;
+  metrics.sessionMacKey = key;
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  BOOST_REQUIRE(Oracle::publish(producer, name, ndn::Buffer{1, 2, 3}, originals, &metrics));
+  BOOST_REQUIRE_EQUAL(originals.size(), 1U);
+  const auto fullName = originals[0]->getFullName();
+  BOOST_REQUIRE_EQUAL(producer.evictImsPrefixForTest(name), 1U);
+  BOOST_CHECK_THROW(Oracle::replay(producer, originals, nullptr), std::invalid_argument);
+  metrics.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0xa5);
+  BOOST_CHECK_THROW(Oracle::replay(producer, originals, &metrics), std::invalid_argument);
+  BOOST_CHECK(!Oracle::contains(producer, fullName));
+  metrics.sessionMacKey = key;
+  BOOST_CHECK(Oracle::replay(producer, originals, &metrics));
+  BOOST_CHECK(Oracle::contains(producer, fullName));
 }
 
 BOOST_AUTO_TEST_CASE(CancellingParkedManifestMembersCompletesOnce)
@@ -6486,6 +6521,7 @@ makeSparseExpertDirections(const GroupCapabilityV1& capability,
 struct SparseExpertDispatchState
 {
   std::mutex mutex;
+  ServiceProvider::CollaborationContext* activeRemote = nullptr; // guarded by mutex
   std::mutex keyChainMutex;
   std::atomic<size_t> ackCalls[3]{};
   std::atomic<size_t> handlerCalls[3]{};
@@ -6501,6 +6537,7 @@ struct SparseExpertDispatchState
   std::atomic<bool> failed{false};
   std::atomic<bool> mainFinished{false};
   std::atomic<bool> remoteFinished{false};
+  std::atomic<std::int64_t> mainFailureMs{0};
   std::string error;
   std::vector<ndn::Name> ackProviders;
   ndn::Buffer responsePayload;
@@ -6605,9 +6642,11 @@ selectedExpertBackend(const char* config, std::vector<std::int64_t>& prompt,
 }
 
 static void
-runSelectedExpertProviders(bool native)
+runSelectedExpertProviders(bool native, bool exactDecodeReturns = false,
+                           bool dropDecodeReturn = false)
 {
-  const auto* config = native ? std::getenv("NDNSF_EP_STRATA_TEST_CONFIG") : nullptr;
+  const auto* config = native && !exactDecodeReturns ?
+    std::getenv("NDNSF_EP_STRATA_TEST_CONFIG") : nullptr;
   std::vector<std::int64_t> prompt, expected;
   const auto backend = selectedExpertBackend(config, prompt, expected);
   const int timeoutMs = config ? 3600000 : 30000;
@@ -6704,11 +6743,14 @@ runSelectedExpertProviders(bool native)
     config ? 8 : 4, 2048,
     {mainProviderName.toUri(), remoteProviderName.toUri()});
   const std::vector<GroupMemberV1> members{
-    {mainProviderName.toUri(), 0, sparseExpertDigest('8'), mainProviderName.toUri()},
-    {remoteProviderName.toUri(), 1, sparseExpertDigest('9'), remoteProviderName.toUri()}};
+    {mainProviderName.toUri(), 0, sparseExpertDigest('8'), mainProviderName.toUri(),
+     exactDecodeReturns},
+    {remoteProviderName.toUri(), 1, sparseExpertDigest('9'), remoteProviderName.toUri(),
+     exactDecodeReturns}};
   const auto capability = native ? sealer.createCapabilityFromRuns(
     requestIdUri, "1", planDigest, groupId, epoch, members,
-    NativeExpertStream::operations(placement, backend.blocks), 3U << 20, 10000, timeoutMs) :
+    NativeExpertStream::operations(placement, backend.blocks, 1, exactDecodeReturns),
+    3U << 20, dropDecodeReturn ? 1000 : 10000, timeoutMs) :
     sealer.createCapability(requestIdUri, "1", planDigest, groupId, epoch, members,
       {dispatchOperation, returnOperation}, 1U << 20, 10000, 60000);
   BOOST_REQUIRE_EQUAL(capability.operationCount(), native ? 2 * (backend.blocks + 1) : 2U);
@@ -7002,6 +7044,8 @@ runSelectedExpertProviders(bool native)
         ndn::Buffer(mergedPayload.begin(), mergedPayload.end()));
     }
     catch (const std::exception& error) {
+      state->mainFailureMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
       recordError(std::string("main handler failed: ") + error.what());
     }
     catch (...) {
@@ -7020,6 +7064,14 @@ runSelectedExpertProviders(bool native)
       ServiceProvider::CollaborationContext& context,
       const RequestMessage&) {
     state->handlerCalls[1].fetch_add(1);
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->activeRemote = &context;
+    }
+    const auto clearActive = ndn::make_scope_exit([state] {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->activeRemote = nullptr;
+    });
     try {
       auto coordinator =
         installProjection(context, "remote", expectedRemote, 1);
@@ -7179,6 +7231,27 @@ runSelectedExpertProviders(bool native)
   };
   RequestCapabilities requestCapabilities;
   requestCapabilities.setField("RequestScopedConfidentialityV1", "required");
+  using ndn_service_framework::test::FaultProfile;
+  using ndn_service_framework::test::RequestScope;
+  std::optional<RequestScope> lossScope;
+  const auto firstDroppedReturnMs = std::make_shared<std::atomic<std::int64_t>>(0);
+  if (dropDecodeReturn) {
+    FaultProfile faults;
+    faults.dropDataPredicate = [firstDroppedReturnMs, returnPrefix] (const ndn::Data& packet) {
+      const auto& name = packet.getName();
+      const bool drop = returnPrefix.isPrefixOf(name) && name.get(-1).isSegment() &&
+        name.toUri(ndn::name::UriFormat::CANONICAL).find(
+          "/8=OP/8=EXPERT_RETURN/8=INDEX/8=3/") != std::string::npos;
+      if (drop) {
+        auto expected = std::int64_t{0};
+        firstDroppedReturnMs->compare_exchange_strong(expected,
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+      }
+      return drop;
+    };
+    lossScope.emplace(environment.beginRequest(requestIdUri, std::move(faults)));
+  }
   bool staleClosureRejected = false;
   const auto returnedRequestId = environment.user().BeginCollaboration(
     serviceName, requestPayload, ackCollectionMs, timeoutMs,
@@ -7242,6 +7315,7 @@ runSelectedExpertProviders(bool native)
     [state] (const ndn::Name&) { state->timedOut.store(true); },
     requestId, ackCoverage, requestCapabilities);
   BOOST_REQUIRE_EQUAL(returnedRequestId, requestId);
+  if (lossScope) environment.markRequestPublished(*lossScope);
 
   const auto terminal = [state] {
     return state->responseReceived.load() || state->timedOut.load() ||
@@ -7252,6 +7326,31 @@ runSelectedExpertProviders(bool native)
   while (!terminal() && std::chrono::steady_clock::now() < deadline)
     environment.pumpUntil(terminal);
   const bool reachedTerminal = terminal();
+  if (dropDecodeReturn) {
+    BOOST_REQUIRE(reachedTerminal);
+    BOOST_REQUIRE_GT(firstDroppedReturnMs->load(), 0);
+    BOOST_CHECK(!state->timedOut.load());
+    BOOST_CHECK(state->failed.load());
+    BOOST_CHECK(!state->responseStatus.load());
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (state->activeRemote)
+        state->activeRemote->revokeCurrentWorkAuthority();
+      BOOST_CHECK_EQUAL(state->error,
+        "main handler failed: exact expert return exceeded its no-progress deadline");
+    }
+    const auto elapsed = state->mainFailureMs.load() - firstDroppedReturnMs->load();
+    BOOST_CHECK_GE(elapsed, 750);
+    BOOST_CHECK_LT(elapsed, 5000);
+    environment.pumpUntil([state] {
+      return state->mainFinished.load() && state->remoteFinished.load();
+    });
+    BOOST_CHECK(state->mainFinished.load());
+    BOOST_CHECK(state->remoteFinished.load());
+    BOOST_CHECK_EQUAL(environment.provider(0).evictImsPrefixForTest(dispatchPrefix), 0U);
+    BOOST_CHECK_EQUAL(environment.provider(1).evictImsPrefixForTest(returnPrefix), 0U);
+    return;
+  }
   const auto drainDeadline =
     std::chrono::steady_clock::now() + std::chrono::seconds(15);
   while ((!state->mainFinished.load() || !state->remoteFinished.load()) &&
@@ -7307,8 +7406,17 @@ runSelectedExpertProviders(bool native)
     // Every dispatch was acknowledged by a validated return. The last
     // return is still needed for terminal retransmission (root + 2 segments).
     BOOST_CHECK_EQUAL(environment.provider(0).evictImsPrefixForTest(dispatchPrefix), 0U);
-    BOOST_CHECK_EQUAL(environment.provider(1).evictImsPrefixForTest(returnPrefix), 3U);
-    BOOST_CHECK_EQUAL(traffic[0].roots.size(), traffic[1].roots.size());
+    const auto returnPackets = environment.provider(1).evictImsPrefixForTest(returnPrefix);
+    BOOST_CHECK_EQUAL(returnPackets, 3U);
+    if (exactDecodeReturns) {
+      // The acknowledged decode members are gone. Only the prompt
+      // response and the terminal confirmation have roots.
+      BOOST_CHECK_EQUAL(traffic[0].roots.size(), 3U);
+      BOOST_CHECK_EQUAL(traffic[1].roots.size(), 2U);
+    }
+    else {
+      BOOST_CHECK_EQUAL(traffic[0].roots.size(), traffic[1].roots.size());
+    }
     BOOST_CHECK_LE(traffic[0].roots.size(), backend.blocks + 1);
     if (config)
       BOOST_CHECK_GT(traffic[0].roots.size(), backend.launch.totalLayers);
@@ -7361,6 +7469,16 @@ BOOST_AUTO_TEST_CASE(SelectedProvidersExecuteSparseExpertDispatch)
 BOOST_AUTO_TEST_CASE(SelectedProvidersExecuteNativeExpertStream)
 {
   runSelectedExpertProviders(true);
+}
+
+BOOST_AUTO_TEST_CASE(SelectedProvidersDeriveExactDecodeReturnGeometry)
+{
+  runSelectedExpertProviders(true, true);
+}
+
+BOOST_AUTO_TEST_CASE(SelectedProvidersEndExactDecodeReadOnMissingProgress)
+{
+  runSelectedExpertProviders(true, true, true);
 }
 
 namespace {

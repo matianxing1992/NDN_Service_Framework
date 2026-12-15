@@ -26,6 +26,12 @@ public:
   static std::vector<GroupOperationRunV1>
   operations(const Plan& plan, std::size_t maxBlocks, std::size_t rank = 1);
 
+  /** Commit the return geometry rule in the layout digest. The exact mode
+   * uses the authenticated dispatch's route count to size decode returns.
+   */
+  static std::vector<GroupOperationRunV1>
+  operations(const Plan& plan, std::size_t maxBlocks, std::size_t rank, bool exactDecodeReturns);
+
   /** One independently sealed two-member group per peer. The router gets
    * its projections in rank order. An expert receives only its own.
    */
@@ -79,6 +85,7 @@ private:
     std::unique_ptr<NdnsfCollaborationDependencyIo> io;
     std::optional<DependencyEdge> pending;
     std::size_t sequence = 0;
+    bool exactDecodeReturns = false;
   };
 
   void

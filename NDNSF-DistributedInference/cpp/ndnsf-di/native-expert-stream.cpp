@@ -2,6 +2,7 @@
 
 #include "NativePlanProjectionBuilder.hpp"
 #include "TensorBundleCodec.hpp"
+#include "detail/NativePhaseTiming.hpp"
 #include "detail/NativeSelectionJsonValues.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
 
@@ -17,6 +18,20 @@ namespace {
 
 constexpr std::uint32_t SEGMENT_BYTES = 7000;
 constexpr std::size_t MAX_OPERATIONS = 1U << 20;
+
+void
+setExactReturnGeometry(DependencyEdge& edge, std::size_t rows, std::size_t width)
+{
+  const auto encodedBytes = tensorBundleEncodedSize({
+    {edge.bundleTensorNames.at(0).size(), 1, rows * sizeof(std::int64_t)},
+    {edge.bundleTensorNames.at(1).size(), 2, rows * width * sizeof(float)}});
+  edge.expectedBytes = encodedBytes;
+  edge.expectedSegments = 1 + (encodedBytes - 1) / SEGMENT_BYTES;
+  if (edge.expectedSegments < 2 || edge.expectedSegments > edge.maxSegments ||
+      !edge.segmentManifest || !edge.segmentManifest->discoverSourceSegments)
+    throw std::invalid_argument("DI_EP_EXACT_RETURN_GEOMETRY");
+  edge.memberOnlyDataPlane = true;
+}
 
 template<typename T>
 ndn::span<const std::uint8_t>
@@ -49,6 +64,13 @@ isTerminal(const NativeExpertStream::Batch& batch)
 std::vector<GroupOperationRunV1>
 NativeExpertStream::operations(const Plan& plan, std::size_t maxBlocks, std::size_t rank)
 {
+  return operations(plan, maxBlocks, rank, false);
+}
+
+std::vector<GroupOperationRunV1>
+NativeExpertStream::operations(const Plan& plan, std::size_t maxBlocks, std::size_t rank,
+                               bool exactDecodeReturns)
+{
   constexpr std::size_t stride = 2;
   if (!rank || rank >= plan.degree() || !maxBlocks || maxBlocks >= MAX_OPERATIONS / stride)
     throw std::invalid_argument("DI_EP_OPERATION_COUNT");
@@ -59,10 +81,13 @@ NativeExpertStream::operations(const Plan& plan, std::size_t maxBlocks, std::siz
     op.kind = returned ? "EXPERT_RETURN" : "EXPERT_DISPATCH";
     op.producerRanks = {std::to_string(returned ? rank : 0)};
     op.consumerRanks = {std::to_string(returned ? 0 : rank)};
-    op.tensorLayoutDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+    NativeJson layout{
       {"schema", "striped-ep-v1"}, {"kind", op.kind}, {"layers", plan.layers()},
       {"experts", plan.experts()}, {"top_k", plan.topK()}, {"width", plan.width()},
-      {"degree", plan.degree()}, {"rank", rank}, {"blocks", maxBlocks}}));
+      {"degree", plan.degree()}, {"rank", rank}, {"blocks", maxBlocks}};
+    if (returned && exactDecodeReturns)
+      layout["exactDecodeReturnSegments"] = true;
+    op.tensorLayoutDigest = nativePlanningDigest(nativeCanonicalJson(layout));
     const auto routes = Batch::MAX_ROWS * plan.topK();
     const auto rows = returned ? routes : Batch::MAX_ROWS;
     op.maxBytes = rows * plan.width() * sizeof(float) + routes * sizeof(std::int64_t) + 1024;
@@ -167,6 +192,15 @@ NativeExpertStream::NativeExpertStream(Context& context,
               cap.epoch != installed.front().epoch ||
               cap.hardDeadlineMs != installed.front().hardDeadlineMs))
       throw std::invalid_argument("DI_EP_MIXED_ATTEMPTS");
+    if (cap.operation(1).tensorLayoutDigest != channel.runs[1].first.tensorLayoutDigest) {
+      auto exact = operations(m_plan, maxBlocks, rank, true);
+      if (cap.operation(1).tensorLayoutDigest != exact[1].first.tensorLayoutDigest ||
+          !cap.wrappedEdgeSaltByProvider.count(local) ||
+          m_plan.width() * sizeof(float) < SEGMENT_BYTES)
+        throw std::invalid_argument("DI_EP_RETURN_PROTECTION");
+      channel.runs = std::move(exact);
+      channel.exactDecodeReturns = true;
+    }
     channel.digest = cap.capabilityDigest;
     m_timeout = std::chrono::milliseconds(cap.hardDeadlineMs);
     installed.push_back(cap);
@@ -355,7 +389,9 @@ NativeExpertStream::send(std::size_t rank, const Batch& batch, bool terminal)
       throw std::invalid_argument("DI_EP_BOUNDS");
   }
   const auto output = edge(rank, false);
-  const auto input = edge(rank, true);
+  auto input = edge(rank, true);
+  if (channel.exactDecodeReturns && !terminal && !batch.isPrompt())
+    setExactReturnGeometry(input, batch.contributionRows(), m_plan.width());
   channel.io->publishOutput(m_context.sessionId(), output,
                             encode(output, batch.expertIds, batch.activations, m_plan.width()));
   auto response = receive(channel, input, true);
@@ -411,12 +447,23 @@ NativeExpertStream::serve(const Compute& compute)
         m_plan.validateAssignment(m_rank, batch);
         if (channel.sequence >= m_limit || (!batch.isPrompt() && batch.rowCount != 1))
           throw std::invalid_argument("DI_EP_BOUNDS");
+        if (channel.exactDecodeReturns && !batch.isPrompt())
+          setExactReturnGeometry(output, batch.contributionRows(), m_plan.width());
       }
       // The next admitted dispatch acknowledges the previous return.
       if (channel.pending)
         channel.io->retireSerialMemberOutput(*channel.pending);
       requireActive();
-      auto result = end ? Result{batch.expertIds, batch.activations, 1} : compute(batch, guard);
+      auto result = [&] {
+        if (end)
+          return Result{batch.expertIds, batch.activations, 1};
+        const auto started = detail::nativePhaseStarted();
+        auto rows = compute(batch, guard);
+        if (!batch.isPrompt())
+          detail::logNativeWorkPhase(m_context.sessionId(), "expert_backend_decode",
+                                     started, m_context.role());
+        return rows;
+      }();
       m_plan.validateReturn(batch, result);
       requireActive();
       channel.io->publishOutput(m_context.sessionId(), output,

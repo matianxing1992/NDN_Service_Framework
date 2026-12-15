@@ -7922,6 +7922,23 @@ namespace ndn_service_framework
         publication.m_retired = true;
     }
 
+    void
+    ServiceProvider::CollaborationContext::retireMemberAuthenticatedExactData(
+        ndn::span<const std::shared_ptr<const ndn::Data>> originals)
+    {
+        for (const auto& packet : originals) {
+            if (!packet || !m_provider.identity.isPrefixOf(packet->getName()) ||
+                m_provider.identity == packet->getName() ||
+                packet->getSignatureType() != ndn::tlv::SignatureHmacWithSha256) {
+                throw std::invalid_argument("foreign or unsigned serial member original");
+            }
+        }
+        std::lock_guard<std::mutex> lock(m_provider._cache_mutex);
+        for (const auto& packet : originals) {
+            m_provider.m_IMS.erase(packet->getFullName(), false);
+        }
+    }
+
     bool
     ServiceProvider::CollaborationContext::commitManifestAuthenticatedExactData(
         const KeyScope& keyScope, const ExactManifestPublication& publication,
@@ -14936,13 +14953,19 @@ namespace ndn_service_framework
     {
         if (m_fetchStopping->load() || (current && !current())) return false;
         if (originals.empty()) return false;
+        const bool sessionMac = metrics != nullptr &&
+            metrics->memberAuthMode == CollaborationTransferMetrics::MemberAuthMode::SessionMac &&
+            metrics->sessionMacKey != nullptr;
         std::size_t payloadBytes = 0, wireBytes = 0;
         std::unique_lock<std::mutex> immutableLock(_cache_mutex);
         std::map<ndn::Name, const ndn::Data*> expected;
         for (const auto& packet : originals) {
             if (!packet || !identity.isPrefixOf(packet->getName()))
                 throw std::invalid_argument("exact original Producer mismatch");
-            if (!validator->isProducerSignerAuthorized(*packet, identity))
+            const bool mac = packet->getSignatureType() == ndn::tlv::SignatureHmacWithSha256;
+            if (mac != sessionMac || (mac && !verifyCollaborationDataSessionMac(*packet,
+                    *metrics->sessionMacKey)) || (!mac &&
+                    !validator->isProducerSignerAuthorized(*packet, identity)))
                 throw std::invalid_argument("exact original Producer mismatch");
             if (!expected.emplace(packet->getName(), packet.get()).second)
                 throw std::invalid_argument("duplicate exact original replay Name");

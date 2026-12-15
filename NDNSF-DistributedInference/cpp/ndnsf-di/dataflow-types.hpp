@@ -178,6 +178,9 @@ struct DependencyEdge
   std::uint64_t prefetchSegmentBytes = 0;
   bool inlineFirstSegment = false;
   std::optional<TensorSegmentManifestGeometry> segmentManifest;
+  // A validated expert stream can derive exact return geometry from its
+  // admitted dispatch. Other readers still authenticate a manifest first.
+  bool memberOnlyDataPlane = false;
   std::string manifestDataName;
   std::size_t maxSegments = 0;
   std::string endpointDigest;

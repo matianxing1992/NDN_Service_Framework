@@ -367,6 +367,13 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
       edge.namingOperationStride > (1U << 20) ||
       edge.round != edge.collectiveOperationIndex || edge.plannedDataName.empty())
     throw std::invalid_argument("C04 tensor reference is incomplete");
+  if (edge.memberOnlyDataPlane &&
+      (edge.operationKind != "EXPERT_RETURN" || edge.consumerRoles.size() != 1 ||
+       !edge.segmentManifest || !edge.segmentManifest->discoverSourceSegments ||
+       edge.inlineFirstSegment || edge.expectedSegments < 2 || edge.expectedBytes == 0 ||
+       !member.supportsEdgeSalt || capability.orderedMembers.size() != 2 ||
+       capability.wrappedEdgeSaltDigestByProvider.size() != 2))
+    throw std::invalid_argument("exact expert return has no admitted geometry or edge authority");
   // The sealed projection may carry the exact Name TLV it already built. Reuse
   // it only for the same canonical URI; a stale or aliased public name keeps
   // the ordinary URI parse and undergoes the same checks as before.
@@ -988,6 +995,9 @@ NdnsfCollaborationDependencyIo::retireSerialMemberOutput(const DependencyEdge& e
     m_ctx.retireManifestAuthenticatedExactData(
       edge.transportScope.empty() ? edge.scope : edge.transportScope, *entry->second.manifest);
   }
+  else if (edge.memberOnlyDataPlane) {
+    m_ctx.retireMemberAuthenticatedExactData(entry->second.originals);
+  }
   m_retiredThrough = edge.collectiveOperationIndex;
   m_tensorPublications.erase(entry);
   m_tensorPublicationBytes = 0;
@@ -1005,6 +1015,9 @@ NdnsfCollaborationDependencyIo::closeSerialMemberStream(bool retainFinalReply)
   if (entry.manifest)
     m_ctx.retireManifestAuthenticatedExactData(m_groupCoordinator->capability().groupId,
                                                *entry.manifest, retainFinalReply);
+  else if (!retainFinalReply && !entry.originals.empty() &&
+           entry.originals.front()->getSignatureType() == ndn::tlv::SignatureHmacWithSha256)
+    m_ctx.retireMemberAuthenticatedExactData(entry.originals);
   m_retiredThrough = std::numeric_limits<std::uint64_t>::max();
   m_tensorPublications.clear();
   m_tensorPublicationBytes = 0;
@@ -1043,10 +1056,13 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       "NdnsfCollaborationDependencyIo requires plannedDataName for input " +
       edge.scope);
   }
+  // A serial expert return can derive exact member geometry from the
+  // dispatch. Other streams use the mode selected by their owner.
+  const bool memberOnly = m_memberOnly || edge.memberOnlyDataPlane;
   const auto cancelled = m_pendingPrefetchCancelled;
   if (std::getenv("NDNSF_MEMBER_ONLY_DIAG") != nullptr) {
     std::cout << "NDNSF_START_PREFETCH role=" << edge.consumerRole
-              << " member_only=" << (m_memberOnly ? 1 : 0)
+              << " member_only=" << (memberOnly ? 1 : 0)
               << " segment_manifest=" << (edge.segmentManifest ? 1 : 0)
               << " v1=" << (edge.useNdnsfDataV1 ? 1 : 0) << std::endl;
   }
@@ -1223,7 +1239,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
   };
   const auto snapshot = std::make_shared<const ReadSnapshot>(sessionId, edge);
   auto fetch = [this, snapshot, cancelled, reportFirstRead, authorize,
-                startManifestRead](PendingRoot* ready = nullptr) -> std::optional<TensorBundle> {
+                startManifestRead, memberOnly](PendingRoot* ready = nullptr) -> std::optional<TensorBundle> {
    const std::string& sessionId = snapshot->sessionId;
    const DependencyEdge& edge = snapshot->edge;
    NativeWorkScope workerWork(m_workStatistics, "dependency-prefetch-worker",
@@ -1257,12 +1273,12 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       throw std::runtime_error("dependency prefetch was cancelled");
     }
     if (std::getenv("NDNSF_MEMBER_ONLY_DIAG") != nullptr) {
-      std::cout << "NDNSF_MEMBER_ONLY_ENTRY member_only=" << (m_memberOnly ? 1 : 0)
+      std::cout << "NDNSF_MEMBER_ONLY_ENTRY member_only=" << (memberOnly ? 1 : 0)
                 << " segment_manifest=" << (edge.segmentManifest ? 1 : 0)
                 << " v1=" << (edge.useNdnsfDataV1 ? 1 : 0)
                 << " role=" << edge.consumerRole << std::endl;
     }
-    if (m_memberOnly && (edge.expectedSegments > 0 || edge.segmentManifest)) {
+    if (memberOnly && (edge.expectedSegments > 0 || edge.segmentManifest)) {
       // Member-only salt+MAC data plane: the per-segment MAC authenticates
       // each member; the explicit expected member count is the transport
       // geometry. A signed manifest timeline is not required in this path.
@@ -1299,13 +1315,30 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       // validation cannot starve the same Face's Interest completions.
       const auto memberWindow =
         std::clamp<std::uint64_t>(memberWireLimit / ndn::MAX_NDN_PACKET_SIZE, 1, 32);
+      const bool exactReturn = edge.memberOnlyDataPlane;
+      const auto noProgress = std::chrono::milliseconds(edge.noProgressDeadlineMs);
+      const auto progress = exactReturn ? std::make_shared<ProgressDeadline>(
+        std::min(authority.deadline, ReadClock::now() + noProgress).time_since_epoch().count())
+        : nullptr;
       auto memberOperation = m_ctx.startMemberAuthenticatedExactData(
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
         memberNames, memberProducerName, authority.deadline,
-        [cancelled, coordinator = m_groupCoordinator] {
-          return cancelled->load(std::memory_order_acquire) || coordinator->terminal();
+        [cancelled, coordinator = m_groupCoordinator, progress] {
+          return cancelled->load(std::memory_order_acquire) || coordinator->terminal() ||
+            (progress && ReadClock::now().time_since_epoch().count() >=
+              progress->load(std::memory_order_acquire));
         },
-        reportFirstRead, [] { return true; },
+        reportFirstRead, [progress, noProgress, deadline = authority.deadline,
+                          coordinator = m_groupCoordinator] {
+          if (!progress) return true;
+          const auto now = ReadClock::now();
+          if (now.time_since_epoch().count() >= progress->load(std::memory_order_acquire) ||
+              !coordinator->recordProgress(nowEpochMs()))
+            return false;
+          progress->store(std::min(deadline, now + noProgress).time_since_epoch().count(),
+                          std::memory_order_release);
+          return true;
+        },
         static_cast<std::size_t>(memberWindow),
         detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge)),
         {}, &memberAuthMetrics, true, static_cast<std::size_t>(memberWireLimit));
@@ -1322,6 +1355,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                   << std::endl;
       }
       if (!memberBatch || memberBatch->contents.size() != count) {
+        if (progress &&
+            ReadClock::now().time_since_epoch().count() >= progress->load(std::memory_order_acquire))
+          throw std::runtime_error("exact expert return exceeded its no-progress deadline");
         throw std::runtime_error("member-only tensor batch incomplete");
       }
       // Pass 1: decode every member. The sealed AAD binds the plaintext
@@ -1370,7 +1406,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                                   std::move(memberData)});
       }
       if (sealedTotalBytes > authority.operation.maxBytes ||
-          (edge.expectedBytes != 0 && edge.expectedBytes != sealedTotalBytes))
+          (edge.expectedBytes != 0 && edge.expectedBytes != sealedTotalBytes) ||
+          (edge.memberOnlyDataPlane && sealedSegmentSize != segmentPayloadBytes))
         throw std::runtime_error("member-only byte count differs from the admitted operation");
       // Pass 2: restore the plan bindings with the exact sealed geometry and
       // accept each member.
@@ -2627,7 +2664,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
   // Member-only reads have no root object to wait for, so they never enter
   // the ready queue: the task runs the member batch directly.
   const bool useReadyQueue = edge.useNdnsfDataV1 && (edge.segmentManifest || inlineRoot) &&
-    !m_memberOnly;
+    !memberOnly;
   auto neededByStep = useReadyQueue
     ? std::shared_ptr<std::atomic_bool>(readiness, &readiness->neededByStep) : nullptr;
   const auto startInlineRoot =
@@ -2785,6 +2822,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
                                               const DependencyEdge& edge,
                                               const TensorBundle& bundle)
 {
+  const bool memberOnly = m_memberOnly || edge.memberOnlyDataPlane;
   NativeWorkScope publicationWork(m_workStatistics, "tensor-output-publication",
                                  NativeWorkKind::LOCAL, publicationInferenceEpochForEdge(edge));
   // This is a network boundary: whatever the local hops did, the bytes that leave must be the
@@ -2895,7 +2933,11 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       chunks.emplace_back(packedPayload.data() + offset, count);
     }
     chunksWork.finish();
-    if (edge.segmentManifest && !(m_memberOnly && edge.expectedSegments > 0)) {
+    if (memberOnly && ((edge.expectedSegments != 0 && edge.expectedSegments != chunks.size()) ||
+                       (edge.expectedBytes != 0 && edge.expectedBytes != packedPayload.size()))) {
+      throw std::invalid_argument("member-only tensor size differs from the planned geometry");
+    }
+    if (edge.segmentManifest && !(memberOnly && edge.expectedSegments > 0)) {
       const auto& geometry = *edge.segmentManifest;
       const bool sourceCountValid = geometry.discoverSourceSegments
         ? chunks.size() >= 2 && chunks.size() <= geometry.sourceSegments
@@ -2924,7 +2966,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       const std::string& requesterCanonical = m_requesterCanonicalUri;
       const auto payloadDigest = sha256TensorBytes(bundleForWire.payload);
       const auto publishKey = memberKey(edge);
-      if (m_memberOnly && !publishKey)
+      if (memberOnly && !publishKey)
         throw std::invalid_argument("member-only publication requires an admitted edge key");
       std::string fingerprint;
       fingerprint.reserve(1024);
@@ -2956,7 +2998,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       appendUint(chunkSize);
       appendUint(static_cast<std::uint64_t>(m_freshnessMs));
       appendUint(edge.inlineFirstSegment ? 1U : 0U);
-      appendUint(m_memberOnly ? 1U : 0U);
+      appendUint(memberOnly ? 1U : 0U);
       appendField(publishKey ? sha256TensorBytes(*publishKey) : std::string{});
       appendUint(edge.collectiveOperationIndex);
       appendField(edge.collectiveSourceLayoutDigest);
@@ -3084,7 +3126,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         createdAtMs,
         exactSegmentNames,
         m_workStatistics,
-        m_memberOnly);
+        memberOnly);
 
       const auto manifestStarted = std::chrono::steady_clock::now();
       NativeWorkScope manifestWork(m_workStatistics, "tensor-object-manifest-build",
@@ -3093,7 +3135,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       std::vector<std::uint8_t> manifestWire;
       std::uint64_t cryptoSegmentBytes = 0;
       for (const auto& segment : encodedSegments) cryptoSegmentBytes += segment.size();
-      if (!m_memberOnly) {
+      if (!memberOnly) {
       manifest.capabilityDigest = canonicalSha256(capability.capabilityDigest);
       manifest.epochKeyId = capability.epochKeyId;
       manifest.requester = requesterCanonical;
@@ -3132,13 +3174,13 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       manifest.manifestContractDigest = edge.manifestContractDigest;
       }
       const auto manifestBuilt = std::chrono::steady_clock::now();
-      if (!m_memberOnly) {
+      if (!memberOnly) {
         const auto signingBytes = manifest.signingBytes();
         manifest.producerSignature =
           m_groupCoordinator->signTensorObjectManifest(signingBytes);
       }
       const auto manifestSigned = std::chrono::steady_clock::now();
-      if (!m_memberOnly) {
+      if (!memberOnly) {
         const auto signingBytes = manifest.signingBytes();
         manifest.objectManifestDigest = sha256TensorBytes(signingBytes);
         manifestWire = encodeTensorObjectManifestContextCompact(manifest);
@@ -3146,7 +3188,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       const auto manifestEncoded = std::chrono::steady_clock::now();
       manifestWork.finish();
       const auto manifestWorkFinished = std::chrono::steady_clock::now();
-      if (!m_memberOnly && m_workStatistics) {
+      if (!memberOnly && m_workStatistics) {
         m_workStatistics->addCount("tensor.objectManifestBytes", manifestWire.size());
         m_workStatistics->addCount("tensor.objectManifestCalls", 1);
       }
@@ -3169,7 +3211,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       bool published = false;
       // Phase 2: the plan carries the geometry, so no root/manifest object is
       // published. The fetch side must be switched to the member-only read.
-      if (edge.segmentManifest && !m_memberOnly) {
+      if (edge.segmentManifest && !memberOnly) {
         const auto& geometry = *edge.segmentManifest;
         const auto sealedMax = geometry.sourceSegments;
         const auto actualSources = static_cast<std::uint32_t>(encodedSegments.size());
@@ -3246,7 +3288,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         if (!published) {
           std::vector<std::pair<ndn::Name, ndn::Buffer>> publications;
           publications.reserve(encodedSegments.size() + 1);
-          if (!m_memberOnly) {
+          if (!memberOnly) {
             publications.emplace_back(validatedNames.manifestName,
                                       ndn::Buffer(manifestWire.begin(), manifestWire.end()));
           }
@@ -3291,7 +3333,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
             {"operation", edge.operationKind}, {"dataName", edge.plannedDataName},
             {"bundleBytes", bundleForWire.payload.size()}, {"cryptoSegmentBytes", cryptoSegmentBytes},
             {"manifestBytes", manifestWire.size()}, {"segments", encodedSegments.size()},
-            {"publishedDataPackets", edge.segmentManifest ? 1 + encodedSegments.size() +
+            {"publishedDataPackets", edge.segmentManifest && !memberOnly ? 1 + encodedSegments.size() +
               ndn_service_framework::SegmentManifestVerifier::pageCountFor(
                 static_cast<std::uint32_t>(encodedSegments.size())) :
               publishedPacketCount},

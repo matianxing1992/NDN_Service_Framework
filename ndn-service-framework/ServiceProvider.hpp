@@ -1298,6 +1298,11 @@ namespace ndn_service_framework{
                 bool replayOwnedExactData(KeyScope keyScope,
                     const std::vector<std::shared_ptr<const ndn::Data>>& originals,
                     CollaborationTransferMetrics* metrics);
+                /** Release the acknowledged MAC-authenticated originals from
+                 * this invocation's in-memory serial publication.
+                 */
+                void retireMemberAuthenticatedExactData(
+                    ndn::span<const std::shared_ptr<const ndn::Data>> originals);
 
                 class ExactManifestPublication
                 {

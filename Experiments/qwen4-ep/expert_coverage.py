@@ -30,6 +30,7 @@ def transfer_timing_receipt(main, remote, prompt_blocks, decode_blocks):
     limited = False
     for role, path in [('main', main), ('remote', remote)]:
         measured = {key: [] for key in markers}
+        peer_backend = []
         with path.open(errors='replace') as log:
             for line in log:
                 limited |= 'EP_ROOT_WIRE_LIMIT' in line
@@ -43,11 +44,16 @@ def transfer_timing_receipt(main, remote, prompt_blocks, decode_blocks):
                     match = pattern.search(line)
                     if match:
                         measured[key].append(float(match[1]))
+                backend = re.search(r'phase=expert_backend_decode duration_us=(\d+)', line)
+                if backend:
+                    peer_backend.append(int(backend[1]) / 1000)
         # An extra record would make the stage boundary ambiguous.
         work[role] = {key: timing_summary(values[prompt_blocks:-1])
                       if len(values) == prompt_blocks + decode_blocks + 1
                       else {'count': 0, 'observedRecords': len(values)}
                       for key, values in measured.items()}
+        if role == 'remote':
+            work[role]['backendAndLocalIpc'] = timing_summary(peer_backend)
 
     kinds = ('interestSent', 'interestReceived', 'dataSent', 'dataReceived')
     wire = {}
