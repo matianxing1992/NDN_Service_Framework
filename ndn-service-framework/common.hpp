@@ -991,13 +991,35 @@ namespace ndn_service_framework{
         void
         validate(const ndn::Interest &interest,
                  const ndn::security::InterestValidationSuccessCallback &successCb,
-                 const ndn::security::InterestValidationFailureCallback&) override
+                 const ndn::security::InterestValidationFailureCallback &failureCb) override
         {
-            // SVS handles these transport notifications separately from
-            // application admission. Piggybacked publications and retrieved
-            // application Data must both pass the encapsulated Data validator
-            // before delivery; accepting this Interest does not admit them.
-            dispatchValidationCallback("validated Interest", successCb, interest);
+            // SVS V2 carries the state vector in the signed Interest itself, so it
+            // must pass the configured validator before the core merges that state.
+            // V3 validation enters through validateData() instead.
+            auto owner = weak_from_this().lock();
+            if (!owner) {
+                ++m_failureCount;
+                dispatchValidationCallback("missing validator owner", failureCb, interest,
+                    ndn::security::ValidationError(
+                        ndn::security::ValidationError::IMPLEMENTATION_ERROR,
+                        "signed Interest validation requires a shared MessageValidator owner"));
+                return;
+            }
+            m_validator.validate(
+                interest,
+                [owner, success = std::move(successCb)]
+                (const ndn::Interest& validated) {
+                    owner->dispatchValidationCallback("validated Interest", success, validated);
+                },
+                [owner, failure = std::move(failureCb)]
+                (const ndn::Interest& failed,
+                 const ndn::security::ValidationError& error) {
+                    NDN_LOG_ERROR("MessageValidator Interest validation failed name="
+                                  << failed.getName() << " reason=" << error);
+                    ++owner->m_failureCount;
+                    owner->dispatchValidationCallback(
+                        "rejected Interest", failure, failed, error);
+                });
         }
 
     private:

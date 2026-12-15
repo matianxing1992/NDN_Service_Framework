@@ -1,4 +1,3 @@
-#include <openssl/sha.h>
 #include "common.hpp"
 
 #include <ndn-cxx/security/transform/public-key.hpp>
@@ -8,6 +7,7 @@
 
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -154,7 +154,7 @@ MessageValidator::ValidationTiming::make(const ndn::Data& data, const char* role
     SHA256(wire.data(), wire.size(), hash);
     static const char* digits = "0123456789abcdef";
     timing->role = role;
-  timing->digest.reserve(sizeof(hash) * 2);
+    timing->digest.reserve(sizeof(hash) * 2);
     for (const auto byte : hash) {
       timing->digest.push_back(digits[byte >> 4]);
       timing->digest.push_back(digits[byte & 0x0f]);

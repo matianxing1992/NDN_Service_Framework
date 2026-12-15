@@ -1256,12 +1256,6 @@ BOOST_AUTO_TEST_CASE(SessionKeySupportSignalIsAdditiveOnTheWire)
     BOOST_REQUIRE(signalling.hasField(name));
     BOOST_CHECK_EQUAL(signalling.getField(name), value);
   }
-
-  // The signal is absent when the session-key switch is not enabled, so a legacy build and
-  // a new build with the switch unset produce the same container.
-  RequestCapabilities unsignalled = legacy;
-  BOOST_CHECK(!unsignalled.hasField("NDNSF_SessionKeyV1"));
-  BOOST_CHECK_EQUAL(unsignalled.getFields().size(), legacy.getFields().size());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

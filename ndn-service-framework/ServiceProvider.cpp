@@ -13217,11 +13217,8 @@ namespace ndn_service_framework
                                         RequestCryptoFailure* failure)
     {
         if (!envelope.isSessionForm()) {
-            // The legacy per-request form unwraps the private key here. Marking this stage
-            // lets the sub-stage record show whether a steady-state request paid that cost.
-            const bool unwrapped = unwrapSelectionKeyEnvelope(envelope, expected, recipientCertName,
-                                                              keyChain, nowMs, keys, failure);
-            return unwrapped;
+            return unwrapSelectionKeyEnvelope(envelope, expected, recipientCertName, keyChain,
+                                              nowMs, keys, failure);
         }
         if (!requestSessionKeysEnabled()) {
             // The switch is off: a session envelope is not accepted on any path.

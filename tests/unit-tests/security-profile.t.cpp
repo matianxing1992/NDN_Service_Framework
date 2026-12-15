@@ -424,6 +424,21 @@ struct PlaintextAckScope
 
 BOOST_AUTO_TEST_SUITE(Spec205SecurityProfile)
 
+BOOST_FIXTURE_TEST_CASE(MessageValidatorRejectsUnsignedSvsInterest, ProfileFixture)
+{
+  ndn::Interest interest(ndn::Name("/spec205/group/v=2/123"));
+  bool successCalled = false;
+  bool failureCalled = false;
+  validator->validate(
+    interest,
+    [&] (const ndn::Interest&) { successCalled = true; },
+    [&] (const ndn::Interest&, const ndn::security::ValidationError&) { failureCalled = true; });
+  pump();
+  BOOST_CHECK(!successCalled);
+  BOOST_CHECK(failureCalled);
+  BOOST_CHECK_EQUAL(validator->getFailureCountForTesting(), 1U);
+}
+
 BOOST_FIXTURE_TEST_CASE(UserSessionCacheIsBoundedAndInvalidatesAtProductionBoundary, ProfileFixture)
 {
   ServiceUser user(ServiceUser::LocalMockTag{}, face, ndn::Name("/spec205/group"),
