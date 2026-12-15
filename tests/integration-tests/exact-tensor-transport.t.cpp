@@ -1,5 +1,6 @@
 #include "tests/boost-test.hpp"
 #include "tests/fixtures/service-provider-test-access.hpp"
+#include "exact-publication-oracle.hpp"
 #include "isolated-test-trust.hpp"
 #include "ndnsf-integration-fixture.hpp"
 #include "sparse-expert-relay.hpp"
@@ -2912,6 +2913,66 @@ BOOST_AUTO_TEST_CASE(AuthenticatedMemberContentChargesFullWire)
       BOOST_CHECK_EQUAL_COLLECTIONS(actual.begin(), actual.end(), payload.begin(), payload.end());
     }
   }
+}
+
+BOOST_AUTO_TEST_CASE(RetireMemberDropsOnlyAcknowledgedPacketAndExactWaiters)
+{
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  using ContextOracle = ndn_service_framework::test::ExactPublicationOracle;
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 1;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  auto& producer = environment.provider(0);
+  ServiceProvider::CollaborationAssignment assignment;
+  assignment.role = "ep-member";
+  assignment.service = profile.serviceName;
+  assignment.workDeadline = std::chrono::steady_clock::now() + 60s;
+  assignment.workCurrent = [] { return true; };
+  ServiceProvider::CollaborationContext context(
+    producer, profile.userIdentity, ndn::Name("/request/ep-member"), RequestMessage(), assignment);
+  const auto base = ndn::Name(producer.getName()).append("ep-member");
+  const auto previous = ndn::Name(base).append("peer1").appendNumber(1);
+  const auto next = ndn::Name(base).append("peer1").appendNumber(2);
+  const auto other = ndn::Name(base).append("peer2").appendNumber(1);
+  const auto live = ndn::Name(base).append("other-request");
+  CollaborationTransferMetrics metrics;
+  metrics.memberAuthMode = CollaborationTransferMetrics::MemberAuthMode::SessionMac;
+  metrics.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5a);
+  std::vector<std::shared_ptr<const ndn::Data>> originals, unrelated;
+  BOOST_REQUIRE(Oracle::publish(producer, previous, ndn::Buffer{1}, originals, &metrics));
+  BOOST_REQUIRE(Oracle::publish(producer, live, ndn::Buffer{2}, unrelated, &metrics));
+  BOOST_REQUIRE_EQUAL(originals.size(), 1U);
+  const auto fullName = originals.front()->getFullName();
+
+  // An evicted original can have outstanding renewals before its acknowledgement.
+  BOOST_REQUIRE_EQUAL(producer.evictImsPrefixForTest(previous), 1U);
+  Oracle::remember(producer, Oracle::pendingInterest(next));
+  Oracle::remember(producer, Oracle::pendingInterest(previous));
+  Oracle::remember(producer, Oracle::pendingInterest(previous, false, false));
+  Oracle::remember(producer, Oracle::pendingInterest(other));
+  Oracle::remember(producer, Oracle::pendingInterest(fullName));
+  Oracle::remember(producer, Oracle::pendingInterest(base, true));
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(producer), 5U);
+  ContextOracle::retireMembers(context, originals);
+  BOOST_CHECK(!Oracle::pendingExactContains(producer, previous, true));
+  BOOST_CHECK(!Oracle::pendingExactContains(producer, previous, false));
+  BOOST_CHECK(!Oracle::pendingExactContains(producer, fullName, true));
+  BOOST_CHECK(Oracle::pendingExactConsistent(producer));
+  const auto names = Oracle::pendingExactNames(producer);
+  BOOST_REQUIRE_EQUAL(names.size(), 2U);
+  BOOST_CHECK(names.front() == next);
+  BOOST_CHECK(names.back() == other);
+  BOOST_CHECK_EQUAL(Oracle::pendingPrefixSize(producer), 1U);
+  BOOST_CHECK(Oracle::contains(producer, live));
+  ContextOracle::retireMembers(context, unrelated);
+  BOOST_CHECK(!Oracle::contains(producer, live));
+  BOOST_CHECK(Oracle::satisfy(producer, next));
+  BOOST_CHECK_EQUAL(Oracle::pendingPrefixSize(producer), 0U);
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 1U);
+  BOOST_CHECK(Oracle::pendingExactContains(producer, other, true));
+  BOOST_CHECK(Oracle::pendingExactConsistent(producer));
 }
 
 BOOST_AUTO_TEST_CASE(MacMemberReplayRequiresOriginalKey)
@@ -7519,6 +7580,14 @@ runSelectedExpertProviders(bool native, bool exactDecodeReturns = false,
     for (const auto& counts : traffic)
       BOOST_CHECK(!counts.wrongProducer);
     BOOST_CHECK_EQUAL(traffic[2].packets, 0U);
+    using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+    const auto hasPending = [&](std::size_t rank, const ndn::Name& prefix) {
+      const auto names = Oracle::pendingExactNames(environment.provider(rank));
+      return std::any_of(names.begin(), names.end(),
+                         [&](const auto& name) { return prefix.isPrefixOf(name); });
+    };
+    BOOST_CHECK(!hasPending(0, dispatchPrefix));
+    BOOST_CHECK(!hasPending(1, returnPrefix));
     // Every dispatch was acknowledged by a validated return. The last
     // return is still needed for terminal retransmission (root + 2 segments).
     BOOST_CHECK_EQUAL(environment.provider(0).evictImsPrefixForTest(dispatchPrefix), 0U);

@@ -74,6 +74,13 @@ struct ExactPublicationOracle
       "exact-authority", {{name, payload}}, freshnessMs, metrics, originals, 65536, diskLimit);
   }
 
+  static void
+  retireMembers(ServiceProvider::CollaborationContext& context,
+                const std::vector<std::shared_ptr<const ndn::Data>>& originals)
+  {
+    context.retireMemberAuthenticatedExactData(originals);
+  }
+
   static bool
   publishBatch(ServiceProvider::CollaborationContext& context,
                const std::vector<std::pair<ndn::Name, ndn::Buffer>>& objects,

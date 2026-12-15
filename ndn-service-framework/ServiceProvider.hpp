@@ -43,6 +43,7 @@
 #include <deque>
 #include <list>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -3732,10 +3733,15 @@ namespace ndn_service_framework{
             using PendingImsInterestIterator = PendingImsInterestList::iterator;
             PendingImsInterestIterator erasePendingImsExactLocked(
                 PendingImsInterestIterator it);
+            void retireSerialPacketLocked(const ndn::Name& fullName, const ndn::Name& name);
+            // Renewal only extends a deadline. A stale lower bound after removal
+            // may trigger one early scan, but never misses an expired waiter.
+            ndn::time::steady_clock::time_point m_pendingExpiryLowerBound =
+                ndn::time::steady_clock::time_point::max();
             // One owner for live exact waiters in insertion order. Each map
             // bucket holds iterators into this list; removal updates both.
             PendingImsInterestList m_pendingExactImsInterests;
-            std::map<ndn::Name, std::vector<PendingImsInterestIterator>>
+            std::unordered_map<ndn::Name, std::vector<PendingImsInterestIterator>>
                 m_pendingImsInterestsByName;
             std::vector<PendingImsInterest> m_pendingPrefixImsInterests;
 
