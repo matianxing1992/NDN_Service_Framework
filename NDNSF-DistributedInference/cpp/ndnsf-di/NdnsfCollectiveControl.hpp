@@ -100,25 +100,21 @@ private:
                     const std::string& dataName,
                     const std::vector<std::uint8_t>& operationKey,
                     const std::vector<std::uint8_t>& nonce,
-                    ndn::span<const std::uint8_t> plaintext);
-
-  /**
-   * Validate the segment envelope against the effective ciphertext bytes that
-   * will actually be authenticated. The view is borrowed only for this call.
-   */
-  static void
-  validateSegment(const NdnsfDataV1Segment& segment,
-                  ndn::span<const std::uint8_t> ciphertext);
+                    ndn::span<const std::uint8_t> plaintext,
+                    bool directionMac = false);
 
   /**
    * Open a segment whose effective ciphertext may live outside the owning
    * segment object. The span is consumed synchronously and never retained.
+   * Only the coordinator's admitted EP direction format uses the Data MAC
+   * plus GCM. Public callers always require the legacy inner HMAC as well.
    */
   static std::vector<std::uint8_t>
   openWithCiphertext(const NdnsfDataV1Segment& segment,
                      ndn::span<const std::uint8_t> ciphertext,
                      const std::vector<std::uint8_t>& epochKey,
-                     const std::string& expectedDataName);
+                     const std::string& expectedDataName,
+                     bool directionMac = false);
 };
 
 /**

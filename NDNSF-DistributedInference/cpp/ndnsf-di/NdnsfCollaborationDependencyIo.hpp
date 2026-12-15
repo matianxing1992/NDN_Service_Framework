@@ -63,6 +63,10 @@ public:
     bool collectTransferObservations = true,
     bool deferInlineRootSetup = false);
 
+  /** Called once before use by the stream after verifying both signed EP layouts. */
+  void
+  enableExpertDirectionMac();
+
   /** Enable the per-object member MAC for this IO's exact Data members.
    *
    * An empty key restores the default Producer-signature path. The manifest
@@ -149,6 +153,10 @@ private:
   std::shared_ptr<const std::vector<std::uint8_t>>
   memberKey(const DependencyEdge& edge) const;
 
+  void
+  configureMac(ndn_service_framework::CollaborationTransferMetrics& metrics,
+               std::shared_ptr<const std::vector<std::uint8_t>> key) const;
+
   PrefetchOperation
   startPrefetch(const std::string& sessionId, const DependencyEdge& edge, bool observeFirstRead);
 
@@ -165,6 +173,8 @@ private:
   // Opted-in member authentication for the model data plane (Spec 285
   // exception). Empty keeps the Producer-signature path for every object.
   std::shared_ptr<const std::vector<std::uint8_t>> m_sessionMacKey;
+  std::shared_ptr<const std::vector<std::uint8_t>> m_dispatchMacKey;
+  std::shared_ptr<const std::vector<std::uint8_t>> m_returnMacKey;
   bool m_signaturePathOnly = false;
   bool m_memberOnly = false;
   const bool m_collectTransferObservations;

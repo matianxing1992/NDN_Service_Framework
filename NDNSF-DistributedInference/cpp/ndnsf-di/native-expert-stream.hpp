@@ -25,6 +25,7 @@ public:
     MANIFESTS,
     EXACT_RETURNS,
     EXACT_BOTH,
+    EXACT_BOTH_DIRECTION_MAC,
   };
 
   /** The requester uses these runs to seal the same plan as the Providers.
@@ -40,7 +41,8 @@ public:
   operations(const Plan& plan, std::size_t maxBlocks, std::size_t rank, bool exactDecodeReturns);
 
   /** EXACT_BOTH also seals the fixed dispatch layout used after the first
-   * admitted decode batch on each peer's stream.
+   * admitted decode batch on each peer's stream. EXACT_BOTH_DIRECTION_MAC
+   * additionally binds direction keys for the entire stream, including prompt.
    */
   static std::vector<GroupOperationRunV1>
   operations(const Plan& plan, std::size_t maxBlocks, std::size_t rank, DecodeTransfer transfer);

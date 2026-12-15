@@ -69,6 +69,7 @@
 
 
 namespace ndn_service_framework{
+    enum class CollaborationMemberAuthMode { AsymmetricSignature, SessionMac, DirectionMac };
     namespace test {
       struct InvocationNamesOracle;
       struct ProducerPacketValidationOracle;
@@ -724,6 +725,11 @@ namespace ndn_service_framework{
         validateManifestRootWithSessionMac(const ndn::Data& data, const SegmentManifestScope& scope,
                                            const std::vector<std::uint8_t>& sessionKey,
                                            std::function<void(std::optional<ValidatedManifestRoot>)> completed);
+
+        void
+        validateManifestRootWithMac(const ndn::Data& data, const SegmentManifestScope& scope,
+          const std::vector<std::uint8_t>& key, CollaborationMemberAuthMode mode,
+          std::function<void(std::optional<ValidatedManifestRoot>)> completed);
 
         /** Await root validation on a handler worker with the shared Producer admission budget. */
         std::optional<ValidatedManifestRoot>

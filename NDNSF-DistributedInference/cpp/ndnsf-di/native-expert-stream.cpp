@@ -99,7 +99,10 @@ NativeExpertStream::operations(const Plan& plan, std::size_t maxBlocks, std::siz
       {"degree", plan.degree()}, {"rank", rank}, {"blocks", maxBlocks}};
     if (returned && transfer != DecodeTransfer::MANIFESTS)
       layout["exactDecodeReturnSegments"] = true;
-    if (!returned && transfer == DecodeTransfer::EXACT_BOTH)
+    if (transfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC)
+      layout["directionMac"] = true;
+    if (!returned && (transfer == DecodeTransfer::EXACT_BOTH ||
+                      transfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC))
       layout["exactDecodeDispatchAfterFirst"] = true;
     op.tensorLayoutDigest = nativePlanningDigest(nativeCanonicalJson(layout));
     const auto routes = Batch::MAX_ROWS * plan.topK();
@@ -187,7 +190,6 @@ NativeExpertStream::NativeExpertStream(Context& context,
   for (std::size_t i = 0; i < groups.size(); ++i) {
     const auto rank = m_rank ? m_rank : i + 1;
     auto& channel = m_peers[rank];
-    channel.runs = operations(m_plan, maxBlocks, rank);
     channel.group = std::move(groups[i]);
     if (!channel.group || !channel.group->hasCapability())
       throw std::invalid_argument("DI_EP_CAPABILITY");
@@ -206,20 +208,23 @@ NativeExpertStream::NativeExpertStream(Context& context,
               cap.epoch != installed.front().epoch ||
               cap.hardDeadlineMs != installed.front().hardDeadlineMs))
       throw std::invalid_argument("DI_EP_MIXED_ATTEMPTS");
-    if (cap.operation(0).tensorLayoutDigest != channel.runs[0].first.tensorLayoutDigest) {
-      channel.decodeTransfer = DecodeTransfer::EXACT_BOTH;
+    // Both directions must commit to the same mode before any Data is issued.
+    const auto dispatch = cap.operation(0).tensorLayoutDigest;
+    const auto returned = cap.operation(1).tensorLayoutDigest;
+    for (auto mode : {DecodeTransfer::MANIFESTS, DecodeTransfer::EXACT_RETURNS,
+                      DecodeTransfer::EXACT_BOTH, DecodeTransfer::EXACT_BOTH_DIRECTION_MAC}) {
+      auto runs = operations(m_plan, maxBlocks, rank, mode);
+      if (dispatch == runs[0].first.tensorLayoutDigest &&
+          returned == runs[1].first.tensorLayoutDigest) {
+        channel.decodeTransfer = mode;
+        channel.runs = std::move(runs);
+        break;
+      }
     }
-    else if (cap.operation(1).tensorLayoutDigest != channel.runs[1].first.tensorLayoutDigest) {
-      channel.decodeTransfer = DecodeTransfer::EXACT_RETURNS;
-    }
-    if (channel.decodeTransfer != DecodeTransfer::MANIFESTS) {
-      if (!cap.wrappedEdgeSaltByProvider.count(local) ||
-          m_plan.width() * sizeof(float) < SEGMENT_BYTES)
-        throw std::invalid_argument("DI_EP_DECODE_PROTECTION");
-      channel.runs = operations(m_plan, maxBlocks, rank, channel.decodeTransfer);
-    }
-    if (cap.operation(0).tensorLayoutDigest != channel.runs[0].first.tensorLayoutDigest ||
-        cap.operation(1).tensorLayoutDigest != channel.runs[1].first.tensorLayoutDigest)
+    if (channel.runs.empty() ||
+        (channel.decodeTransfer != DecodeTransfer::MANIFESTS &&
+         (!cap.wrappedEdgeSaltByProvider.count(local) ||
+          m_plan.width() * sizeof(float) < SEGMENT_BYTES)))
       throw std::invalid_argument("DI_EP_DECODE_PROTECTION");
     channel.digest = cap.capabilityDigest;
     m_timeout = std::chrono::milliseconds(cap.hardDeadlineMs);
@@ -257,9 +262,12 @@ NativeExpertStream::peer(std::size_t rank)
   auto& channel = m_peers.at(rank);
   if (!channel.io) {
     const auto& cap = channel.group->capability();
-    channel.io = std::make_unique<NdnsfCollaborationDependencyIo>(
+    auto io = std::make_unique<NdnsfCollaborationDependencyIo>(
       m_context, static_cast<int>(cap.hardDeadlineMs), SEGMENT_BYTES, 60000, channel.group,
       nullptr, 1);
+    if (channel.decodeTransfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC)
+      io->enableExpertDirectionMac();
+    channel.io = std::move(io);
   }
   return channel;
 }
@@ -315,7 +323,9 @@ NativeExpertStream::edge(std::size_t rank, bool returned) const
       static_cast<std::uint32_t>(op.maxSegments), SEGMENT_BYTES, true};
   NativePlanProjectionBuilder::certifyEndpoint(ep);
   auto edge = projectTensorEndpoint(ep, cap.groupId, ep.producerNamespace);
-  if (!returned && channel.decodeTransfer == DecodeTransfer::EXACT_BOTH && channel.hasDecoded)
+  if (!returned && channel.hasDecoded &&
+      (channel.decodeTransfer == DecodeTransfer::EXACT_BOTH ||
+       channel.decodeTransfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC))
     setExactGeometry(edge, m_plan.topK(), 1, m_plan.width());
   return edge;
 }
@@ -460,6 +470,7 @@ NativeExpertStream::role(std::size_t hotSlots)
 NativeExpertStream::Plan::Receive
 NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal)
 {
+  const auto prepare = detail::nativePhaseStarted();
   if (m_rank)
     throw std::logic_error("DI_EP_NOT_MAIN");
   auto& channel = peer(rank);
@@ -483,18 +494,29 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
     std::copy(ids.begin(), ids.end(), paddedIds.begin());
     ids = {paddedIds.data(), m_plan.topK()};
   }
+  if (prepare.enabled && !terminal && !batch.isPrompt())
+    detail::logNativeWorkPhase(output.requestId, "expert_dispatch_prepare", prepare,
+                               output.producerRole);
+  const auto publish = detail::nativePhaseStarted();
   channel.io->publishOutput(m_context.sessionId(), output,
                             encode(output, ids, batch.activations, m_plan.width()));
+  if (publish.enabled && !terminal && !batch.isPrompt())
+    detail::logNativeWorkPhase(output.requestId, "expert_dispatch_publish", publish,
+                               output.producerRole);
   auto pending = channel.io->prefetchInput(m_context.sessionId(), input).share();
   return [this, &channel, input = std::move(input), output = std::move(output),
           pending = std::move(pending), terminal] (const Batch& dispatched) {
     auto response = receive(pending, input, true);
+    const auto finish = detail::nativePhaseStarted();
     if (response.rowCount != dispatched.contributionRows() || (terminal && !isTerminal(response)))
       throw std::runtime_error("DI_EP_RESPONSE");
     Result result{std::move(response.expertIds), std::move(response.activations),
                   dispatched.rowCount};
     m_plan.validateReturn(dispatched, result);
     channel.io->retireSerialMemberOutput(output);
+    if (finish.enabled && !terminal && !dispatched.isPrompt())
+      detail::logNativeWorkPhase(output.requestId, "expert_dispatch_retire", finish,
+                                 output.producerRole);
     ++channel.sequence;
     if (!terminal) {
       channel.hasDecoded |= !dispatched.isPrompt();
@@ -542,8 +564,12 @@ NativeExpertStream::serve(const Compute& compute)
         }
       }
       // The next admitted dispatch acknowledges the previous return.
+      const auto retire = detail::nativePhaseStarted();
       if (channel.pending)
         channel.io->retireSerialMemberOutput(*channel.pending);
+      if (retire.enabled && !end && !batch.isPrompt())
+        detail::logNativeWorkPhase(output.requestId, "expert_return_retire", retire,
+                                   output.producerRole);
       requireActive();
       auto result = [&] {
         if (end)
@@ -557,8 +583,12 @@ NativeExpertStream::serve(const Compute& compute)
       }();
       m_plan.validateReturn(batch, result);
       requireActive();
+      const auto publish = detail::nativePhaseStarted();
       channel.io->publishOutput(m_context.sessionId(), output,
         encode(output, result.expertIds, result.contributions, m_plan.width()));
+      if (publish.enabled && !end && !batch.isPrompt())
+        detail::logNativeWorkPhase(output.requestId, "expert_return_publish", publish,
+                                   output.producerRole);
       if (end)
         break;
       channel.pending = std::move(output);

@@ -4,6 +4,7 @@
 #include "common.hpp"
 
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -12,6 +13,9 @@ namespace ndn_service_framework {
 using TimelineFields = std::initializer_list<std::pair<std::string, std::string>>;
 
 uint64_t timelineSteadyMicroseconds();
+
+std::optional<std::uint64_t>
+timelineThreadCpuMicroseconds() noexcept;
 
 bool timelineTraceEnvEnabled();
 

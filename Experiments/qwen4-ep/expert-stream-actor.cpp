@@ -8,6 +8,7 @@
 #include <ndn-cxx/lp/packet.hpp>
 #include <ndn-cxx/transport/unix-transport.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -86,7 +87,14 @@ public:
                 << " receivedData=" << exchange.receivedData.count
                 << " receivedDataBytes=" << exchange.receivedData.bytes
                 << " firstInterestUs=" << exchange.firstInterestUs
-                << " lastDataUs=" << exchange.lastDataUs << '\n';
+                << " lastDataUs=" << exchange.lastDataUs
+                << " segmentInterestUs=";
+      for (std::size_t i = 0; i < exchange.segmentInterestUs.size(); ++i)
+        std::cout << (i ? "," : "") << exchange.segmentInterestUs[i];
+      std::cout << " segmentDataUs=";
+      for (std::size_t i = 0; i < exchange.segmentDataUs.size(); ++i)
+        std::cout << (i ? "," : "") << exchange.segmentDataUs[i];
+      std::cout << '\n';
     }
     if (m_exchangeWireTruncated)
       std::cout << "EP_EXCHANGE_WIRE_LIMIT reached\n";
@@ -107,13 +115,40 @@ private:
 
   struct ExchangeWire
   {
+    // One full top-k decode reply fits in ten segments in this fixture.
+    // Prefill and retries still contribute to the complete totals below.
+    static constexpr std::size_t SAMPLED_SEGMENTS = 10;
+
     PacketTotals sentInterests;
     PacketTotals receivedInterests;
     PacketTotals sentData;
     PacketTotals receivedData;
     std::int64_t firstInterestUs = 0;
     std::int64_t lastDataUs = 0;
+    std::array<std::int64_t, SAMPLED_SEGMENTS> segmentInterestUs{};
+    std::array<std::int64_t, SAMPLED_SEGMENTS> segmentDataUs{};
   };
+
+  static void
+  recordSegment(ExchangeWire& exchange, const ndn::Name& name, bool data, std::int64_t us)
+  {
+    const auto& component = name.get(-1);
+    if (!component.isSegment())
+      return;
+    std::uint64_t segment;
+    try {
+      segment = component.toSegment();
+    }
+    catch (const ndn::tlv::Error&) {
+      return;
+    }
+    if (segment >= exchange.segmentInterestUs.size())
+      return;
+    auto& stamp = data ? exchange.segmentDataUs[segment]
+                       : exchange.segmentInterestUs[segment];
+    if (!stamp)
+      stamp = us;
+  }
 
   void
   recordExchange(const ndn::Name& name, std::size_t prefixSize, std::size_t wireBytes,
@@ -143,6 +178,7 @@ private:
         exchange.firstInterestUs = us.count();
       if (data && !outgoing)
         exchange.lastDataUs = us.count();
+      recordSegment(exchange, name, data, us.count());
       return;
     }
   }
@@ -254,6 +290,7 @@ struct Workload
   bool edgeMac;
   bool exactDecodeReturns;
   bool exactDecodeDispatches;
+  bool directionMac;
 
   explicit Workload(const NativeJson& config)
     : inputs(config.at("inputs").get<std::size_t>())
@@ -264,12 +301,15 @@ struct Workload
     , edgeMac(config.value("edgeMac", false))
     , exactDecodeReturns(config.value("exactDecodeReturns", false))
     , exactDecodeDispatches(config.value("exactDecodeDispatches", false))
+    , directionMac(config.value("directionMac", false))
   {
     if (!inputs || inputs > 4096 || !outputs || outputs > 512 || profile.size() != 71 ||
         !rounds || rounds > 2)
       throw std::invalid_argument("EP workload geometry");
     if (exactDecodeReturns && !edgeMac)
       throw std::invalid_argument("EP exact decode returns require an admitted edge MAC");
+    if (directionMac && !exactDecodeDispatches)
+      throw std::invalid_argument("EP direction MAC requires exact decode dispatches");
     if (exactDecodeDispatches && !exactDecodeReturns)
       throw std::invalid_argument("EP exact decode dispatches require exact decode returns");
   }
@@ -278,6 +318,8 @@ struct Workload
   decodeTransfer() const
   {
     using Transfer = NativeExpertStream::DecodeTransfer;
+    if (directionMac)
+      return Transfer::EXACT_BOTH_DIRECTION_MAC;
     if (exactDecodeDispatches)
       return Transfer::EXACT_BOTH;
     return exactDecodeReturns ? Transfer::EXACT_RETURNS : Transfer::MANIFESTS;
@@ -292,6 +334,8 @@ struct Workload
       {"edgeMac", edgeMac}, {"exactDecodeReturns", exactDecodeReturns}};
     if (exactDecodeDispatches)
       binding["exactDecodeDispatches"] = true;
+    if (directionMac)
+      binding["directionMac"] = true;
     return nativePlanningDigest(nativeCanonicalJson(binding));
   }
 };

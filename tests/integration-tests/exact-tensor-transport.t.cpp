@@ -33,6 +33,7 @@
 #include <boost/asio/write.hpp>
 
 #include <openssl/crypto.h>
+#include <openssl/hmac.h>
 
 #include <algorithm>
 #include <array>
@@ -6614,6 +6615,58 @@ BOOST_AUTO_TEST_CASE(SessionMacMemberAuthenticationPrimitive)
   }
 }
 
+// Independent wire oracle: remove only the final SignatureValue TLV from
+// the Data value and apply the supplied key directly, with no per-name KDF.
+static bool
+matchesDirectionTag(const ndn::Data& data, const std::vector<std::uint8_t>& key)
+{
+  const auto& wire = data.wireEncode();
+  const auto& signature = data.getSignatureValue();
+  std::array<unsigned char, 32> expected;
+  unsigned int size = 0;
+  return data.getSignatureType() == ndn::tlv::SignatureHmacWithSha256 &&
+         signature.value_size() == expected.size() && wire.value_size() > signature.size() &&
+         HMAC(EVP_sha256(), key.data(), key.size(), wire.value(),
+              wire.value_size() - signature.size(), expected.data(), &size) &&
+         size == expected.size() && std::equal(expected.begin(), expected.end(), signature.value());
+}
+
+BOOST_AUTO_TEST_CASE(DirectionMacAuthenticatesOriginalSignedBytes)
+{
+  using Mode = CollaborationMemberAuthMode;
+  const auto mode = Mode::DirectionMac;
+  const std::vector<std::uint8_t> key(32, 0x5a);
+  const std::vector<std::uint8_t> shortKey(31, 0x5a);
+  ndn::Data packet(ndn::Name("/spec285/return").appendSegment(0));
+  packet.setFreshnessPeriod(ndn::time::milliseconds(1000));
+  packet.setContent(ndn::encoding::makeBinaryBlock(ndn::tlv::Content,
+    std::vector<std::uint8_t>(7000, 0x41)));
+  BOOST_CHECK_THROW(ServiceProvider::signCollaborationDataWithMac(packet, shortKey, mode),
+                    std::runtime_error);
+  ServiceProvider::signCollaborationDataWithMac(packet, key, mode);
+  const ndn::Data received(packet.wireEncode());
+  BOOST_CHECK(matchesDirectionTag(received, key));
+  BOOST_CHECK(ServiceProvider::verifyCollaborationDataMac(received, key, mode));
+  BOOST_CHECK(!ServiceProvider::verifyCollaborationDataMac(received, shortKey, mode));
+  BOOST_CHECK(!ServiceProvider::verifyCollaborationDataMac(received, {}, mode));
+  BOOST_CHECK(!ServiceProvider::verifyCollaborationDataSessionMac(received, key));
+  ndn::Data changed(received);
+  changed.setName(ndn::Name("/spec285/return").appendSegment(1));
+  BOOST_CHECK(!ServiceProvider::verifyCollaborationDataMac(changed, key, mode));
+  changed = received;
+  changed.setFreshnessPeriod(ndn::time::milliseconds(10));
+  BOOST_CHECK(!ServiceProvider::verifyCollaborationDataMac(changed, key, mode));
+  changed = received;
+  changed.setContent(ndn::encoding::makeBinaryBlock(ndn::tlv::Content,
+    std::vector<std::uint8_t>(7000, 0x42)));
+  BOOST_CHECK(!ServiceProvider::verifyCollaborationDataMac(changed, key, mode));
+  changed = received;
+  changed.setSignatureValue(shortKey);
+  BOOST_CHECK(!ServiceProvider::verifyCollaborationDataMac(changed, key, mode));
+  ServiceProvider::signCollaborationDataWithSessionMac(changed, key);
+  BOOST_CHECK(!ServiceProvider::verifyCollaborationDataMac(changed, key, mode));
+}
+
 static SelectedExpertBackend
 selectedExpertBackend(const char* config, std::vector<std::int64_t>& prompt,
                       std::vector<std::int64_t>& expected)
@@ -7489,7 +7542,8 @@ BOOST_AUTO_TEST_CASE(SelectedProvidersEndExactDecodeReadOnMissingProgress)
   runSelectedExpertProviders(true, true, true);
 }
 
-BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
+static void
+runThreeSelectedProviders(NativeExpertStream::DecodeTransfer mode)
 {
   constexpr std::size_t rankCount = 3;
   constexpr int timeoutMs = 30000;
@@ -7503,6 +7557,9 @@ BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
     std::atomic_bool failed{false};
     std::atomic_bool matched{false};
     bool firstPeerReturnReleased = false;
+    std::set<std::size_t> observedKeys;
+    bool invalidTag = false;
+    ProviderGroupBytes firstSegment;
     std::string error;
   };
   auto state = std::make_shared<State>();
@@ -7539,11 +7596,14 @@ BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
     return ndn::Buffer(publicKey.begin(), publicKey.end());
   };
   ProviderGroupCoordinatorOptions sealerOptions;
-  sealerOptions.wrapEpochKey = [&publicKeyFor](const std::string& provider,
+  std::map<ProviderGroupBytes, ProviderGroupBytes> fixtureEnvelopes;
+  sealerOptions.wrapEpochKey = [&](const std::string& provider,
                                               const ProviderGroupBytes& key) {
     const auto wrapped = wrapSelectionGatedInputKey(
       ndn::Buffer(key.begin(), key.end()), publicKeyFor(provider));
-    return ProviderGroupBytes(wrapped.begin(), wrapped.end());
+    ProviderGroupBytes envelope(wrapped.begin(), wrapped.end());
+    fixtureEnvelopes.emplace(envelope, key);
+    return envelope;
   };
 
   std::vector<std::int64_t> prompt, expected;
@@ -7556,6 +7616,8 @@ BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
   const auto planDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
     {"requestId", requestId.toUri()}, {"providers", providers}, {"prompt", prompt}}));
   std::vector<GroupCapabilityV1> capabilities;
+  std::array<ProviderGroupBytes, 4> directionKeys;
+  const bool directional = mode == NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC;
   for (std::size_t rank = 1; rank < rankCount; ++rank) {
     ProviderGroupCoordinator sealer(sealerOptions);
     std::vector<GroupMemberV1> members{
@@ -7564,9 +7626,18 @@ BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
     };
     capabilities.push_back(sealer.createCapabilityFromRuns(
       requestId.toUri(), "1", planDigest, groupId + "-" + std::to_string(rank), 1,
-      members, NativeExpertStream::operations(placement, backend.blocks, rank,
-                                              NativeExpertStream::DecodeTransfer::EXACT_BOTH),
+      members, NativeExpertStream::operations(placement, backend.blocks, rank, mode),
       1U << 20, 10000, timeoutMs));
+    if (directional) {
+      const auto& cap = capabilities.back();
+      const auto& salt = fixtureEnvelopes.at(cap.wrappedEdgeSaltByProvider.at(providers[0]));
+      for (std::size_t d = 0; d < 2; ++d) {
+        ndn::Name context("/ndnsf/ep/direction-mac/v2");
+        context.append(cap.capabilityDigest).append(d ? "EXPERT_RETURN" : "EXPERT_DISPATCH");
+        directionKeys[2 * (rank - 1) + d] =
+          ServiceProvider::deriveCollaborationMacKey(salt, context);
+      }
+    }
   }
   BOOST_REQUIRE_NE(capabilities[0].epochKeyId, capabilities[1].epochKeyId);
 
@@ -7592,10 +7663,30 @@ BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
     const auto certificate = provider.getSigningCertificateName();
     const auto prefix = makeProducerDataPrefix(producer, "NDNSF-DI", "tensor");
     observers.emplace_back(environment.providerFace(rank).onSendData.connect(
-      [state, rank, prefix](const ndn::Data& data) {
+      [state, rank, prefix, directional, directionKeys](const ndn::Data& data) {
         const auto& name = data.getName();
-        if (prefix.isPrefixOf(name) && name.get(-1) == ndn::name::Component("MANIFEST")) {
-          std::lock_guard<std::mutex> lock(state->receiptMutex);
+        if (!prefix.isPrefixOf(name))
+          return;
+        std::lock_guard<std::mutex> lock(state->receiptMutex);
+        if (directional) {
+          std::size_t matches = 0;
+          for (std::size_t k = 0; k < directionKeys.size(); ++k) {
+            if (matchesDirectionTag(data, directionKeys[k])) {
+              ++matches;
+              state->observedKeys.insert(k);
+              if (rank != (k % 2 ? k / 2 + 1 : 0))
+                state->invalidTag = true;
+            }
+          }
+          if (matches != 1)
+            state->invalidTag = true;
+          if (state->firstSegment.empty() && name.get(-1).isSegment() &&
+              name.get(-2) == ndn::name::Component("DATA")) {
+            const auto& content = data.getContent();
+            state->firstSegment.assign(content.value_begin(), content.value_end());
+          }
+        }
+        if (name.get(-1) == ndn::name::Component("MANIFEST")) {
           state->roots[rank].insert(name);
         }
       }));
@@ -7710,11 +7801,32 @@ BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
   BOOST_REQUIRE_MESSAGE(!state->failed.load(), state->error);
   BOOST_REQUIRE(finished());
   BOOST_CHECK(state->firstPeerReturnReleased);
+  if (directional) {
+    BOOST_CHECK(!state->invalidTag);
+    BOOST_CHECK_EQUAL(state->observedKeys.size(), directionKeys.size());
+    // A direction envelope must never enter a legacy segment decoder.
+    const auto& wire = state->firstSegment;
+    const std::string marker = "NDNSF_EP_DIRECTION_V2";
+    BOOST_REQUIRE_GT(wire.size(), 8 + marker.size());
+    BOOST_CHECK(std::equal(marker.begin(), marker.end(), wire.begin() + 8));
+    BOOST_CHECK_THROW(ProviderGroupCoordinator::decodeSegment(wire, "/legacy/segment"),
+                      std::invalid_argument);
+  }
   // Both first decode assignments keep their roots. The second decode goes
   // only to rank two, and that dispatch and both terminal dispatches use exact members.
   BOOST_CHECK_EQUAL(state->roots[0].size(), 4U);
   BOOST_CHECK_EQUAL(state->roots[1].size(), 2U);
   BOOST_CHECK_EQUAL(state->roots[2].size(), 2U);
+}
+
+BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
+{
+  runThreeSelectedProviders(NativeExpertStream::DecodeTransfer::EXACT_BOTH);
+}
+
+BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersUseIndependentDirectionKeys)
+{
+  runThreeSelectedProviders(NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC);
 }
 
 namespace {

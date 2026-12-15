@@ -279,12 +279,13 @@ hexDigest(ndn::span<const std::uint8_t> input,
 /** Shared structural validation for owning and borrowed ciphertext views. */
 void
 validateSegmentWithCiphertext(const NdnsfDataV1Segment& segment,
-                              ndn::span<const std::uint8_t> ciphertext)
+                              ndn::span<const std::uint8_t> ciphertext,
+                              bool directionMac = false)
 {
   segment.descriptor.validate();
   if (segment.magic != NDNSF_DATA_V1 || segment.dataName.empty() ||
       segment.nonce.size() != GCM_NONCE_BYTES || segment.authTag.size() != GCM_TAG_BYTES ||
-      segment.hmac.size() != SHA256_BYTES || ciphertext.empty() ||
+      segment.hmac.size() != (directionMac ? 0 : SHA256_BYTES) || ciphertext.empty() ||
       ciphertext.size() > segment.descriptor.segmentSize) {
     throw std::invalid_argument("NDNSF_DATA_V1 segment structure is invalid");
   }
@@ -473,7 +474,8 @@ NdnsfCollectiveControl::sealWithNonceView(
   const std::string& dataName,
   const std::vector<std::uint8_t>& operationKey,
   const std::vector<std::uint8_t>& nonce,
-  ndn::span<const std::uint8_t> plaintext)
+  ndn::span<const std::uint8_t> plaintext,
+  bool directionMac)
 {
   descriptor.validate();
   if (operationKey.size() != ndn_service_framework::HybridMessageCrypto::MESSAGE_KEY_SIZE) {
@@ -497,11 +499,13 @@ NdnsfCollectiveControl::sealWithNonceView(
   segment.nonce = moveNdnBuffer(std::move(encrypted.nonce));
   segment.ciphertext = moveNdnBuffer(std::move(encrypted.ciphertext));
   segment.authTag = moveNdnBuffer(std::move(encrypted.tag));
-  authInput(associatedData, segment,
-            ndn::span<const std::uint8_t>(segment.ciphertext.data(),
-                                         segment.ciphertext.size()));
-  segment.hmac = hmacSha256(deriveHmacKey(operationKey), associatedData);
-  segment.validate();
+  // Only the admitted EP direction format authenticates the entire Data
+  // with the direction key. Both formats bind the descriptor via GCM AAD.
+  if (!directionMac) {
+    authInput(associatedData, segment, segment.ciphertext);
+    segment.hmac = hmacSha256(deriveHmacKey(operationKey), associatedData);
+  }
+  validateSegmentWithCiphertext(segment, segment.ciphertext, directionMac);
   return segment;
 }
 
@@ -517,21 +521,15 @@ NdnsfCollectiveControl::open(const NdnsfDataV1Segment& segment,
     epochKey, expectedDataName);
 }
 
-void
-NdnsfCollectiveControl::validateSegment(const NdnsfDataV1Segment& segment,
-                                        ndn::span<const std::uint8_t> ciphertext)
-{
-  validateSegmentWithCiphertext(segment, ciphertext);
-}
-
 std::vector<std::uint8_t>
 NdnsfCollectiveControl::openWithCiphertext(
   const NdnsfDataV1Segment& segment,
   ndn::span<const std::uint8_t> ciphertext,
   const std::vector<std::uint8_t>& epochKey,
-  const std::string& expectedDataName)
+  const std::string& expectedDataName,
+  bool directionMac)
 {
-  validateSegment(segment, ciphertext);
+  validateSegmentWithCiphertext(segment, ciphertext, directionMac);
   if (epochKey.size() != ndn_service_framework::HybridMessageCrypto::MESSAGE_KEY_SIZE) {
     throw std::invalid_argument("NDNSF_DATA_V1 epoch key must be 256 bits");
   }
@@ -540,13 +538,13 @@ NdnsfCollectiveControl::openWithCiphertext(
   }
   auto associatedData = segment.descriptor.associatedData(segment.dataName);
   const std::size_t aadPrefixBytes = associatedData.size();
-  authInput(associatedData, segment, ciphertext);
-  const auto expectedHmac = hmacSha256(
-    deriveHmacKey(epochKey),
-    associatedData);
-  if (expectedHmac.size() != segment.hmac.size() ||
-      CRYPTO_memcmp(expectedHmac.data(), segment.hmac.data(), expectedHmac.size()) != 0) {
-    throw std::runtime_error("NDNSF_DATA_V1 HMAC verification failed");
+  if (!directionMac) {
+    authInput(associatedData, segment, ciphertext);
+    const auto expectedHmac = hmacSha256(deriveHmacKey(epochKey), associatedData);
+    if (expectedHmac.size() != segment.hmac.size() ||
+        CRYPTO_memcmp(expectedHmac.data(), segment.hmac.data(), expectedHmac.size()) != 0) {
+      throw std::runtime_error("NDNSF_DATA_V1 HMAC verification failed");
+    }
   }
 
   ndn::Buffer plaintext;

@@ -432,6 +432,25 @@ BOOST_AUTO_TEST_CASE(MacAuthenticatedManifestAdmitsOnlyCommittedPages)
   BOOST_CHECK(!validate(std::vector<std::uint8_t>(32, 0xff)));
   const auto root = validate(key);
   BOOST_REQUIRE(root);
+
+  // Root authentication must use the selected mode and exact Producer scope.
+  using Mode = CollaborationMemberAuthMode;
+  auto directionRoot = packets.front();
+  ServiceProvider::signCollaborationDataWithMac(directionRoot, key, Mode::DirectionMac);
+  const auto admits = [&](const ndn::Data& data, const SegmentManifestScope& expected,
+                          Mode mode) {
+    std::optional<bool> admitted;
+    validator->validateManifestRootWithMac(data, expected, key, mode,
+      [&](auto result) { admitted = result.has_value(); });
+    BOOST_REQUIRE(admitted.has_value());
+    return *admitted;
+  };
+  BOOST_CHECK(admits(directionRoot, scope, Mode::DirectionMac));
+  BOOST_CHECK(!admits(directionRoot, scope, Mode::SessionMac));
+  BOOST_CHECK(!admits(packets.front(), scope, Mode::DirectionMac));
+  auto other = scope;
+  other.producer = ndn::Name("/other");
+  BOOST_CHECK(!admits(directionRoot, other, Mode::DirectionMac));
   SegmentManifestVerifier proof(*root, scope, limits);
   BOOST_REQUIRE_EQUAL(proof.pageCount(), 2U);
   ndn::Data wrongPage(packets[1]);

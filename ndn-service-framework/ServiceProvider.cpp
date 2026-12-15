@@ -81,33 +81,31 @@ collaborationMacKey(const std::vector<std::uint8_t>& sessionKey,
   static const char kLabel[] = "ndnsf-collaboration-member-mac-v1";
   unsigned char prk[EVP_MAX_MD_SIZE];
   unsigned int prkLength = 0;
-  HMAC(EVP_sha256(), kLabel, sizeof(kLabel) - 1, sessionKey.data(), sessionKey.size(),
-       prk, &prkLength);
+  if (!HMAC(EVP_sha256(), kLabel, sizeof(kLabel) - 1, sessionKey.data(), sessionKey.size(),
+            prk, &prkLength) || prkLength != 32)
+    throw std::runtime_error("collaboration MAC extraction failed");
   ndn::EncodingBuffer nameEncoder;
   objectName.wireEncode(nameEncoder);
   std::vector<std::uint8_t> info(nameEncoder.begin(), nameEncoder.end());
   info.push_back(0x01);
   std::vector<std::uint8_t> out(EVP_MAX_MD_SIZE);
   unsigned int outLength = 0;
-  HMAC(EVP_sha256(), prk, prkLength, info.data(), info.size(), out.data(), &outLength);
+  if (!HMAC(EVP_sha256(), prk, prkLength, info.data(), info.size(), out.data(), &outLength) ||
+      outLength != 32)
+    throw std::runtime_error("collaboration MAC expansion failed");
   out.resize(outLength);
   return out;
 }
 
-std::vector<std::uint8_t>
-collaborationMacTag(const ndn::Data& data, const std::vector<std::uint8_t>& key)
+std::array<std::uint8_t, 32>
+collaborationMacTag(ndn::span<const std::uint8_t> body, const std::vector<std::uint8_t>& key)
 {
-  // The unsigned wire portion is the Name, MetaInfo, Content and SignatureInfo
-  // without the SignatureValue.  Encode that portion directly from the Data;
-  // copying the packet and its content into a temporary only to omit the
-  // signature doubled the encode and content copy on every MAC-protected Data.
-  ndn::EncodingBuffer buffer;
-  data.wireEncode(buffer, true);
-  std::vector<std::uint8_t> tag(EVP_MAX_MD_SIZE);
+  std::array<std::uint8_t, 32> tag;
   unsigned int tagLength = 0;
-  HMAC(EVP_sha256(), key.data(), key.size(), buffer.data(), buffer.size(),
-       tag.data(), &tagLength);
-  tag.resize(tagLength);
+  if (key.size() != tag.size() ||
+      !HMAC(EVP_sha256(), key.data(), key.size(), body.data(), body.size(),
+            tag.data(), &tagLength) || tagLength != tag.size())
+    throw std::runtime_error("invalid collaboration MAC key or tag");
   return tag;
 }
 
@@ -7733,13 +7731,10 @@ namespace ndn_service_framework
         auto& keyChain = m_provider.m_testSigningKeyChain
             ? *m_provider.m_testSigningKeyChain : m_provider.m_keyChain;
         std::function<void(ndn::Data&)> packetAuthenticator;
-        if (metrics != nullptr && metrics->rootUsesMemberMac &&
-            metrics->memberAuthMode ==
-                CollaborationTransferMetrics::MemberAuthMode::SessionMac &&
-            metrics->sessionMacKey != nullptr) {
-            const auto key = metrics->sessionMacKey;
-            packetAuthenticator = [key] (ndn::Data& data) {
-                signCollaborationDataWithSessionMac(data, *key);
+        if (metrics && metrics->rootUsesMemberMac && metrics->usesMac()) {
+            packetAuthenticator = [key = metrics->sessionMacKey, mode = metrics->memberAuthMode]
+                                  (ndn::Data& data) {
+                signCollaborationDataWithMac(data, *key, mode);
             };
         }
         const bool publishTiming = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
@@ -7962,13 +7957,11 @@ namespace ndn_service_framework
         // A MAC-authenticated root carries its authority in the plan-issued
         // edge salt (approved Spec 285 exception); only a Producer-signed root
         // goes through the signer authorization check.
-        const bool requestedMac = metrics != nullptr && metrics->rootUsesMemberMac &&
-            metrics->memberAuthMode ==
-                CollaborationTransferMetrics::MemberAuthMode::SessionMac;
+        const bool requestedMac = metrics && metrics->rootUsesMemberMac && metrics->usesMac();
         const bool macRoot = root.getSignatureType() == ndn::tlv::SignatureHmacWithSha256;
         if (macRoot != requestedMac ||
-            (macRoot && (!metrics->sessionMacKey ||
-                         !verifyCollaborationDataSessionMac(root, *metrics->sessionMacKey))) ||
+            (macRoot && !verifyCollaborationDataMac(root, *metrics->sessionMacKey,
+                                                    metrics->memberAuthMode)) ||
             (!macRoot && (!m_provider.validator ||
                           !m_provider.validator->isProducerSignerAuthorized(
                               root, m_provider.identity)))) {
@@ -14708,22 +14701,64 @@ namespace ndn_service_framework
     ServiceProvider::signCollaborationDataWithSessionMac(
         ndn::Data& data, const std::vector<std::uint8_t>& sessionKey)
     {
-      const auto key = collaborationMacKey(sessionKey, data.getName());
+      signCollaborationDataWithMac(data, sessionKey, CollaborationMemberAuthMode::SessionMac);
+    }
+
+    void
+    ServiceProvider::signCollaborationDataWithMac(ndn::Data& data,
+        const std::vector<std::uint8_t>& key, CollaborationMemberAuthMode mode)
+    {
+      if (mode != CollaborationMemberAuthMode::SessionMac &&
+          mode != CollaborationMemberAuthMode::DirectionMac)
+        throw std::invalid_argument("invalid collaboration MAC mode");
       ndn::SignatureInfo info;
       info.setSignatureType(ndn::tlv::SignatureHmacWithSha256);
       data.setSignatureInfo(info);
-      data.setSignatureValue(collaborationMacTag(data, key));
+      ndn::EncodingBuffer buffer;
+      data.wireEncode(buffer, true);
+      const ndn::span<const std::uint8_t> body(buffer.data(), buffer.size());
+      if (mode == CollaborationMemberAuthMode::DirectionMac) {
+        const auto tag = collaborationMacTag(body, key);
+        data.wireEncode(buffer, tag);
+      }
+      else {
+        const auto tag = collaborationMacTag(body, collaborationMacKey(key, data.getName()));
+        data.setSignatureValue(tag);
+      }
     }
 
     bool
     ServiceProvider::verifyCollaborationDataSessionMac(
         const ndn::Data& data, const std::vector<std::uint8_t>& sessionKey)
     {
-      if (data.getSignatureType() != ndn::tlv::SignatureHmacWithSha256) {
+      return verifyCollaborationDataMac(data, sessionKey, CollaborationMemberAuthMode::SessionMac);
+    }
+
+    bool
+    ServiceProvider::verifyCollaborationDataMac(const ndn::Data& data,
+        const std::vector<std::uint8_t>& key, CollaborationMemberAuthMode mode)
+    {
+      if (data.getSignatureType() != ndn::tlv::SignatureHmacWithSha256)
+        return false;
+      std::array<std::uint8_t, 32> expected;
+      if (mode == CollaborationMemberAuthMode::DirectionMac) {
+        if (key.size() != expected.size())
+          return false;
+        // Authenticate the original contiguous signed TLVs from this Data.
+        const auto ranges = data.extractSignedRanges();
+        if (ranges.size() != 1 || ranges.front().empty())
+          return false;
+        expected = collaborationMacTag(ranges.front(), key);
+      }
+      else if (mode == CollaborationMemberAuthMode::SessionMac) {
+        ndn::EncodingBuffer body;
+        data.wireEncode(body, true);
+        expected = collaborationMacTag({body.data(), body.size()},
+                                       collaborationMacKey(key, data.getName()));
+      }
+      else {
         return false;
       }
-      const auto key = collaborationMacKey(sessionKey, data.getName());
-      const auto expected = collaborationMacTag(data, key);
       // getSignatureValue() is the SignatureValue element; compare its TLV-VALUE.
       const auto& value = data.getSignatureValue();
       if (value.value_size() != expected.size()) {
@@ -14830,15 +14865,14 @@ namespace ndn_service_framework
                 data->setFreshnessPeriod(freshness);
                 data->setContent(object.second);
             });
-            const bool sessionMac = metrics != nullptr &&
-                metrics->memberAuthMode == CollaborationTransferMetrics::MemberAuthMode::SessionMac &&
-                metrics->sessionMacKey != nullptr;
+            const bool sessionMac = metrics && metrics->usesMac();
             if (sessionMac) {
                 // Opted-in reduction (Spec 285 exception): the member is
-                // authenticated by its per-object MAC instead of the Producer
+                // authenticated by its selected MAC instead of the Producer
                 // signature and its trust-schema admission.
                 runWithLocalWorkObserver(workObserver, "core-tensor-data-sign", [&] {
-                    signCollaborationDataWithSessionMac(*data, *metrics->sessionMacKey);
+                    signCollaborationDataWithMac(*data, *metrics->sessionMacKey,
+                                                 metrics->memberAuthMode);
                 });
             }
             else {
@@ -14953,9 +14987,7 @@ namespace ndn_service_framework
     {
         if (m_fetchStopping->load() || (current && !current())) return false;
         if (originals.empty()) return false;
-        const bool sessionMac = metrics != nullptr &&
-            metrics->memberAuthMode == CollaborationTransferMetrics::MemberAuthMode::SessionMac &&
-            metrics->sessionMacKey != nullptr;
+        const bool sessionMac = metrics && metrics->usesMac();
         std::size_t payloadBytes = 0, wireBytes = 0;
         std::unique_lock<std::mutex> immutableLock(_cache_mutex);
         std::map<ndn::Name, const ndn::Data*> expected;
@@ -14963,8 +14995,8 @@ namespace ndn_service_framework
             if (!packet || !identity.isPrefixOf(packet->getName()))
                 throw std::invalid_argument("exact original Producer mismatch");
             const bool mac = packet->getSignatureType() == ndn::tlv::SignatureHmacWithSha256;
-            if (mac != sessionMac || (mac && !verifyCollaborationDataSessionMac(*packet,
-                    *metrics->sessionMacKey)) || (!mac &&
+            if (mac != sessionMac || (mac && !verifyCollaborationDataMac(*packet,
+                    *metrics->sessionMacKey, metrics->memberAuthMode)) || (!mac &&
                     !validator->isProducerSignerAuthorized(*packet, identity)))
                 throw std::invalid_argument("exact original Producer mismatch");
             if (!expected.emplace(packet->getName(), packet.get()).second)
@@ -15436,9 +15468,9 @@ namespace ndn_service_framework
         using ExactClock = std::chrono::steady_clock;
         struct ExactFetchSlot
         {
-            // Set only for manifest members under the opted-in SessionMac mode
-            // (Spec 285 exception); the root and every default read keep the
-            // Producer-signature validator path.
+            // Capture both the admitted mode and its key for the entire read.
+            CollaborationMemberAuthMode memberMode =
+                CollaborationMemberAuthMode::AsymmetricSignature;
             std::shared_ptr<const std::vector<std::uint8_t>> memberMacKey;
             bool parked = false;
             std::optional<ndn::Interest> parkedInterest;
@@ -15578,17 +15610,14 @@ namespace ndn_service_framework
         auto state = std::make_shared<ExactFetchState>(dataNames.size(), capacity,
             ndn::time::milliseconds(initialRtoMs), ndn::time::milliseconds(maximumRtoMs));
         for (const auto index : optionalSlots) state->slots[index].optional = true;
-        if (memberAuth != nullptr &&
-            memberAuth->memberAuthMode ==
-                CollaborationTransferMetrics::MemberAuthMode::SessionMac &&
-            memberAuth->sessionMacKey != nullptr) {
-            // A manifest read keeps its root on the Producer signature path:
-            // slot 0 is the root, pages and sources are its members. A batch
-            // without a root (the plan-geometry path) authenticates every slot
-            // with its own per-object MAC.
+        if (memberAuth && memberAuth->usesMac()) {
+            // Slot zero in a manifest read uses a Producer signature unless
+            // the plan also selects a MAC for the root. An exact batch uses
+            // the selected MAC for every slot.
             const bool rootOnMac = memberAuth->rootUsesMemberMac;
             const std::size_t firstMember = (manifestRead && !rootOnMac) ? 1 : 0;
             for (std::size_t member = firstMember; member < state->slots.size(); ++member) {
+                state->slots[member].memberMode = memberAuth->memberAuthMode;
                 state->slots[member].memberMacKey = memberAuth->sessionMacKey;
             }
         }
@@ -16932,9 +16961,9 @@ namespace ndn_service_framework
                                             finish(std::move(app), {});
                                         };
                                     if (slot->memberMacKey != nullptr) {
-                                        validator->validateManifestRootWithSessionMac(
+                                        validator->validateManifestRootWithMac(
                                             data, state->manifest->read.scope, *slot->memberMacKey,
-                                            completeRoot);
+                                            slot->memberMode, completeRoot);
                                     }
                                     else {
                                         validator->validateManifestRoot(
@@ -17084,22 +17113,36 @@ namespace ndn_service_framework
                         // each validator call from invocation to its callback.
                         const bool timeValidator =
                             std::getenv("NDNSF_EXACT_DATA_VALIDATOR_TIMING") != nullptr;
-                        auto validatorStarted =
-                            std::make_shared<std::chrono::steady_clock::time_point>();
+                        struct ValidatorTiming
+                        {
+                            std::chrono::steady_clock::time_point wall;
+                            std::optional<std::uint64_t> cpu;
+
+                            void
+                            report(std::size_t index, bool accepted) const
+                            {
+                                const auto elapsed = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - wall).count();
+                                std::int64_t cpuUs = -1;
+                                if (cpu) {
+                                    const auto end = timelineThreadCpuMicroseconds();
+                                    if (end && *end >= *cpu)
+                                        cpuUs = static_cast<std::int64_t>(*end - *cpu);
+                                }
+                                std::cout << "NDNSF_EXACT_DATA_VALIDATOR_MS " << elapsed
+                                          << " index=" << index
+                                          << " accepted=" << (accepted ? 1 : 0)
+                                          << " cpu_us=" << cpuUs << std::endl;
+                            }
+                        };
+                        auto timing = timeValidator ? std::make_shared<ValidatorTiming>() : nullptr;
                         auto onValidatedExactData =
                             [state, slot, ownedRequest, index, onValidatedData,
                              completeValidation, localWorkObserver, retainOriginalWire,
                              signatureRejected, hybridKeyBootstrap, inBandRecovery,
-                             shouldCancel, timeValidator, validatorStarted]
+                             shouldCancel, timing]
                             (const ndn::Data& validated) {
-                                if (timeValidator) {
-                                    const auto elapsed = std::chrono::duration<double,
-                                        std::milli>(std::chrono::steady_clock::now() -
-                                            *validatorStarted).count();
-                                    std::cout << "NDNSF_EXACT_DATA_VALIDATOR_MS " << elapsed
-                                              << " index=" << index << " accepted=1"
-                                              << std::endl;
-                                }
+                                if (timing) timing->report(index, true);
                                 const auto& dataName = ownedRequest->dataNames[index];
                                 const auto& expectedProducer = ownedRequest->expectedProducer;
                                 const auto& requestId = ownedRequest->requestId;
@@ -17135,7 +17178,7 @@ namespace ndn_service_framework
                                         error = "strict exact Data validation exceeded deadline";
                                         return;
                                     }
-                                    // A slot authenticated by its per-object MAC
+                                    // A slot authenticated by its selected MAC
                                     // carries its authority in the plan-issued
                                     // edge salt (approved Spec 285 exception), so
                                     // it is not checked against the Producer key.
@@ -17205,17 +17248,10 @@ namespace ndn_service_framework
                             };
                         auto onRejectedExactData = [state, slot, ownedRequest, index,
                             completeValidation, localWorkObserver, signatureRejected, inBandRecovery,
-                            timeValidator, validatorStarted]
+                            timing]
                             (const ndn::Data&,
                              const ndn::security::ValidationError& error) {
-                                if (timeValidator) {
-                                    const auto elapsed = std::chrono::duration<double,
-                                        std::milli>(std::chrono::steady_clock::now() -
-                                            *validatorStarted).count();
-                                    std::cout << "NDNSF_EXACT_DATA_VALIDATOR_MS " << elapsed
-                                              << " index=" << index << " accepted=0"
-                                              << std::endl;
-                                }
+                                if (timing) timing->report(index, false);
                                 const auto& dataName = ownedRequest->dataNames[index];
                                 if (state->completed.load() || slot->completed.load() ||
                                     (inBandRecovery && slot->recoveryFailurePending.load())) return;
@@ -17233,13 +17269,15 @@ namespace ndn_service_framework
                         // Exact Data already arrives on the Face owner. Keep the
                         // complete validator path without posting it back there.
                         auto validate = [&] {
-                            *validatorStarted = std::chrono::steady_clock::now();
-                            // Opted-in reduction (Spec 285 exception): manifest
-                            // members are authenticated by their per-object MAC
-                            // instead of the Producer signature. The root keeps
-                            // the full validator path.
+                            if (timing) {
+                                // Only MAC verification is synchronous on this thread.
+                                if (slot->memberMacKey)
+                                    timing->cpu = timelineThreadCpuMicroseconds();
+                                timing->wall = std::chrono::steady_clock::now();
+                            }
                             if (slot->memberMacKey) {
-                                if (verifyCollaborationDataSessionMac(data, *slot->memberMacKey)) {
+                                if (verifyCollaborationDataMac(data, *slot->memberMacKey,
+                                                               slot->memberMode)) {
                                     onValidatedExactData(data);
                                 }
                                 else {

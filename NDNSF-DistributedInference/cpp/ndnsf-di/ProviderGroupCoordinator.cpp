@@ -46,8 +46,9 @@ canonicalExactMemberDataName(const ndn::Name& producer, const ndn::Name& name)
   return name.toUri(ndn::name::UriFormat::CANONICAL);
 }
 
-const char* const COMPACT_SEGMENT_BUNDLE_MARKER =
+constexpr std::string_view COMPACT_SEGMENT_BUNDLE_MARKER =
   "NDNSF_DATA_V1_SEGMENT_BUNDLE_COMPACT";
+constexpr std::string_view EP_DIRECTION_MARKER = "NDNSF_EP_DIRECTION_V2";
 
 void
 appendU64(Bytes& out, std::uint64_t value)
@@ -997,6 +998,11 @@ ProviderGroupCoordinator::RuntimeKeySnapshot::RuntimeKeySnapshot(
 {
 }
 
+ProviderGroupCoordinator::DirectionBatch::~DirectionBatch()
+{
+  cleanse(key);
+}
+
 ProviderGroupCoordinator::RuntimeKeySnapshot::~RuntimeKeySnapshot()
 {
   cleanse(key);
@@ -1108,7 +1114,7 @@ ProviderGroupCoordinator::createCapabilityImpl(
   // Edge salt: one random salt for the capability's edge. It is issued only
   // when every operation is a two-party edge between the same two Providers
   // and both advertised support, so the endpoints can never disagree about
-  // the authentication. An object key is derived from the salt and the exact
+  // the authentication. The legacy object key uses the salt and the exact
   // object name, so one salt serves every operation of that edge.
   std::set<std::pair<std::string, std::string>> edgePairs;
   bool edgeSupported = true;
@@ -1716,16 +1722,13 @@ ProviderGroupCoordinator::makeManifestImpl(
 namespace {
 
 ProviderGroupBytes
-deriveOperationKeyWithDigest(
-  const ProviderGroupBytes& epochKey,
+operationKeyInfo(
   const GroupCapabilityV1& capability,
   const CollectiveOperationManifestV1& manifest,
   const std::string& digest)
 {
-  if (epochKey.size() != KEY_BYTES) {
-    throw std::invalid_argument("NDNSF_DATA_V1 epoch key must be 256 bits");
-  }
   Bytes info;
+  info.reserve(512);
   appendString(info, "NDNSF_DATA_V1/OPERATION");
   appendString(info, capability.capabilityDigest);
   appendU64(info, capability.epoch);
@@ -1736,7 +1739,20 @@ deriveOperationKeyWithDigest(
   appendString(info, manifest.targetLayoutDigest);
   appendString(info, manifest.tensorDigest);
   appendString(info, digest);
-  return hkdf32(epochKey, info);
+  return info;
+}
+
+ProviderGroupBytes
+deriveOperationKeyWithDigest(
+  const ProviderGroupBytes& epochKey,
+  const GroupCapabilityV1& capability,
+  const CollectiveOperationManifestV1& manifest,
+  const std::string& digest)
+{
+  if (epochKey.size() != KEY_BYTES) {
+    throw std::invalid_argument("NDNSF_DATA_V1 epoch key must be 256 bits");
+  }
+  return hkdf32(epochKey, operationKeyInfo(capability, manifest, digest));
 }
 
 ProviderGroupBytes
@@ -1818,7 +1834,7 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
   const SegmentContainer& plaintextSegments,
   std::uint64_t createdAtMs,
   const std::vector<ndn::Name>& exactDataNames,
-  bool memberOnly)
+  bool memberOnly, bool directionMac)
 {
   const auto statistics = m_options.workStatistics.lock();
   NativeWorkScope operationWork(statistics, "tensor-operation-seal", NativeWorkKind::LOCAL);
@@ -1893,7 +1909,7 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
     const auto nonceDone = std::chrono::steady_clock::now();
     NativeWorkScope sealWork(statistics, "tensor-segment-aead-seal", NativeWorkKind::LOCAL);
     result.segments.push_back(NdnsfCollectiveControl::sealWithNonceView(
-      descriptor, name, operationKey, nonce, plaintextSegments[index]));
+      descriptor, name, operationKey, nonce, plaintextSegments[index], directionMac));
     const auto aeadDone = std::chrono::steady_clock::now();
     descriptorTime += descriptorDone - segmentStarted;
     nonceTime += nonceDone - descriptorDone;
@@ -1924,17 +1940,17 @@ ProviderGroupCoordinator::sealAndEncodeSegmentsCompact(
   std::uint64_t createdAtMs,
   const std::vector<ndn::Name>& exactDataNames,
   const std::shared_ptr<NativeWorkStatistics>& encodeStatistics,
-  bool memberOnly)
+  bool memberOnly, bool directionMac)
 {
   const bool sealTiming = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
   const auto sealStarted = std::chrono::steady_clock::now();
   auto sealed = sealOperationWithNamesImpl(
     operation, producerRank, sourceLayoutDigest, targetLayoutDigest,
-    tensorDigest, plaintextSegments, createdAtMs, exactDataNames, memberOnly);
+    tensorDigest, plaintextSegments, createdAtMs, exactDataNames, memberOnly, directionMac);
   const auto sealDone = std::chrono::steady_clock::now();
   NativeWorkScope encodeWork(encodeStatistics, "tensor-segment-encode",
                              NativeWorkKind::LOCAL);
-  auto encoded = encodeSegmentsCompactImpl(sealed.first, &sealed.second, memberOnly);
+  auto encoded = encodeSegmentsCompactImpl(sealed.first, &sealed.second, memberOnly, directionMac);
   if (sealTiming) {
     const auto encodeDone = std::chrono::steady_clock::now();
     const auto ms = [] (auto from, auto to) {
@@ -2132,9 +2148,14 @@ namespace {
 ProviderGroupBytes
 encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
                      const NdnsfDataV1Segment& segment, const std::string& digest,
-                     const Bytes& digestBytes)
+                     const Bytes& digestBytes, bool directionMac = false)
 {
-  segment.validate();
+  // The private v2 encoder only receives envelopes validated at sealing.
+  // Public encoders and decoders always require the legacy inner HMAC.
+  if (!directionMac)
+    segment.validate();
+  else if (!segment.hmac.empty())
+    throw std::invalid_argument("unexpected inner MAC on EP direction segment");
   if (segment.descriptor.manifestDigest != digest ||
       segment.descriptor.segmentCount != manifest.segmentCount ||
       segment.descriptor.totalBytes != manifest.totalBytes ||
@@ -2152,11 +2173,11 @@ encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
   if (std::to_string(producerRank) != segment.descriptor.producerRank) {
     throw std::invalid_argument("NDNSF_DATA_V1 compact rank is not canonical");
   }
-  const std::string_view marker = COMPACT_SEGMENT_BUNDLE_MARKER;
-  // Marker length, rank, segment number and four crypto field lengths.
-  constexpr std::size_t FIXED_HEADER_BYTES = 7 * sizeof(std::uint64_t);
+  const auto marker = directionMac ? EP_DIRECTION_MARKER : COMPACT_SEGMENT_BUNDLE_MARKER;
+  // Marker length, rank, segment number and three or four crypto field lengths.
+  const auto fixedHeaderBytes = (directionMac ? 6 : 7) * sizeof(std::uint64_t);
   constexpr std::size_t MAX_WIRE_BYTES = 64U << 20;
-  const auto fixedBytes = FIXED_HEADER_BYTES + marker.size() + digestBytes.size() +
+  const auto fixedBytes = fixedHeaderBytes + marker.size() + digestBytes.size() +
                           segment.nonce.size() + segment.authTag.size() + segment.hmac.size();
   if (segment.ciphertext.size() > MAX_WIRE_BYTES - fixedBytes) {
     throw std::invalid_argument("NDNSF_DATA_V1 compact segment bundle exceeds bound");
@@ -2170,7 +2191,8 @@ encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
   appendBytes(wire, segment.nonce);
   appendBytes(wire, segment.ciphertext);
   appendBytes(wire, segment.authTag);
-  appendBytes(wire, segment.hmac);
+  if (!directionMac)
+    appendBytes(wire, segment.hmac);
   return wire;
 }
 
@@ -2200,7 +2222,7 @@ std::vector<ProviderGroupBytes>
 ProviderGroupCoordinator::encodeSegmentsCompactImpl(
   const SealedCollectiveOperationV1& operation,
   const std::string* knownManifestDigest,
-  bool memberOnly)
+  bool memberOnly, bool directionMac)
 {
   const auto& manifest = operation.manifest;
   manifest.validate();
@@ -2221,7 +2243,7 @@ ProviderGroupCoordinator::encodeSegmentsCompactImpl(
     if (segment.descriptor.segmentNo != index) {
       throw std::invalid_argument("NDNSF_DATA_V1 compact batch has unordered segments");
     }
-    encoded.push_back(encodeCompactSegment(manifest, segment, digest, digestBytes));
+    encoded.push_back(encodeCompactSegment(manifest, segment, digest, digestBytes, directionMac));
   }
   return encoded;
 }
@@ -2237,14 +2259,17 @@ SealedCollectiveOperationV1
 ProviderGroupCoordinator::decodeSegmentImpl(
   ndn::span<const std::uint8_t> wire,
   const std::string& expectedDataName,
-  ndn::span<const std::uint8_t>* borrowedCiphertext)
+  ndn::span<const std::uint8_t>* borrowedCiphertext,
+  bool directionMac)
 {
   if (wire.size() > (64U << 20)) {
     throw std::invalid_argument("NDNSF_DATA_V1 segment bundle exceeds bound");
   }
   WireCursor cursor(wire);
   const auto marker = cursor.readString();
-  const bool compact = marker == COMPACT_SEGMENT_BUNDLE_MARKER;
+  if ((marker == EP_DIRECTION_MARKER) != directionMac)
+    throw std::invalid_argument("EP segment differs from admitted protection mode");
+  const bool compact = directionMac || marker == COMPACT_SEGMENT_BUNDLE_MARKER;
   if (marker != "NDNSF_DATA_V1_SEGMENT_BUNDLE" && !compact) {
     throw std::invalid_argument("invalid NDNSF_DATA_V1 segment bundle marker");
   }
@@ -2269,7 +2294,8 @@ ProviderGroupCoordinator::decodeSegmentImpl(
     segment.nonce = cursor.readBytes(NONCE_BYTES);
     const auto wireCiphertext = cursor.readSpan(16U << 20);
     segment.authTag = cursor.readBytes(16);
-    segment.hmac = cursor.readBytes(DIGEST_BYTES);
+    if (!directionMac)
+      segment.hmac = cursor.readBytes(DIGEST_BYTES);
     if (borrowedCiphertext == nullptr) {
       segment.ciphertext.assign(wireCiphertext.begin(), wireCiphertext.end());
     }
@@ -2389,7 +2415,7 @@ ProviderGroupCoordinator::openBoundSegment(
   const NdnsfDataV1Segment& segment,
   ndn::span<const std::uint8_t> ciphertext,
   const std::string& canonicalName,
-  const RuntimeKeySnapshot& snapshot)
+  const RuntimeKeySnapshot& snapshot, DirectionBatch* batch)
 {
   const auto statistics = m_options.workStatistics.lock();
   NativeWorkScope openWork(statistics, "tensor-segment-open", NativeWorkKind::LOCAL);
@@ -2415,12 +2441,27 @@ ProviderGroupCoordinator::openBoundSegment(
   }
   bindingWork.finish();
   NativeWorkScope keyWork(statistics, "tensor-operation-key-derive", NativeWorkKind::LOCAL);
-  const auto operationKey = deriveOperationKeyWithDigest(snapshot.key, m_capability, manifest,
-                                                         digest);
+  ProviderGroupBytes singleKey;
+  if (!batch) {
+    singleKey = deriveOperationKeyWithDigest(snapshot.key, m_capability, manifest, digest);
+  }
+  else {
+    auto info = operationKeyInfo(m_capability, manifest, digest);
+    if (batch->key.empty()) {
+      if (snapshot.key.size() != KEY_BYTES)
+        throw std::invalid_argument("NDNSF_DATA_V1 epoch key must be 256 bits");
+      batch->generation = snapshot.generation;
+      batch->info = std::move(info);
+      batch->key = hkdf32(snapshot.key, batch->info);
+    }
+    else if (batch->generation != snapshot.generation || batch->info != info) {
+      throw std::runtime_error("EP segment changed operation key context");
+    }
+  }
   keyWork.finish();
   NativeWorkScope decryptWork(statistics, "tensor-segment-aead-open", NativeWorkKind::LOCAL);
   auto plaintext = NdnsfCollectiveControl::openWithCiphertext(
-    segment, ciphertext, operationKey, canonicalName);
+    segment, ciphertext, batch ? batch->key : singleKey, canonicalName, batch != nullptr);
   decryptWork.finish();
   if (!manifest.externalSegmentDigests &&
       hex(plaintext) != manifest.orderedSegmentDigests[segment.descriptor.segmentNo]) {
@@ -2499,7 +2540,7 @@ ProviderGroupCoordinator::acceptAndOpenSegmentWithNameBorrowed(
   const CollectiveOperationManifestV1& manifest,
   const NdnsfDataV1Segment& segment,
   ndn::span<const std::uint8_t> ciphertext,
-  const ExactSegmentName& expectedDataName)
+  const ExactSegmentName& expectedDataName, DirectionBatch* batch)
 {
   // Resolve the signed rank to one complete admitted Producer and validate the
   // owned name before touching runtime key, progress or replay state.
@@ -2510,7 +2551,7 @@ ProviderGroupCoordinator::acceptAndOpenSegmentWithNameBorrowed(
     throw std::invalid_argument("explicit member tensor Data name is required");
   requireExactMemberDataName(member->name, expectedDataName.name());
   return acceptAndOpenBoundSegment(
-    manifest, segment, ciphertext, expectedDataName.uri());
+    manifest, segment, ciphertext, expectedDataName.uri(), batch);
 }
 
 std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
@@ -2518,7 +2559,7 @@ ProviderGroupCoordinator::acceptAndOpenBoundSegment(
   const CollectiveOperationManifestV1& manifest,
   const NdnsfDataV1Segment& segment,
   ndn::span<const std::uint8_t> ciphertext,
-  const std::string& canonicalName)
+  const std::string& canonicalName, DirectionBatch* batch)
 {
   const auto snapshot = captureRuntimeKey();
   {
@@ -2532,7 +2573,7 @@ ProviderGroupCoordinator::acceptAndOpenBoundSegment(
             std::chrono::system_clock::now().time_since_epoch()).count();
     }
   }
-  auto opened = openBoundSegment(manifest, segment, ciphertext, canonicalName, snapshot);
+  auto opened = openBoundSegment(manifest, segment, ciphertext, canonicalName, snapshot, batch);
   std::lock_guard<std::mutex> lock(m_stateMutex);
   if (!runtimeKeyActiveLocked(snapshot)) {
     cleanse(opened.plaintext);

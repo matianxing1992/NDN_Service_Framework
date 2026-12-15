@@ -166,21 +166,29 @@ namespace ndn_service_framework{
 
     struct CollaborationTransferMetrics
     {
-        /** Member authentication for exact collaboration Data.
-         *
-         * AsymmetricSignature (the default) validates every object's Producer
-         * signature and its trust-schema admission. SessionMac authenticates
-         * member objects with an HMAC-SHA256 tag keyed by
-         * HKDF(sessionMacKey, objectName); the manifest root keeps its
-         * Producer signature and admission. SessionMac is an explicitly opted
-         * -into reduction of protection, recorded in the Spec 285 exception. */
-        enum class MemberAuthMode { AsymmetricSignature, SessionMac };
+        /** SessionMac derives a key per name. DirectionMac takes a 32-byte
+         * key already scoped by an admitted two-party plan and direction.
+         * Both authenticate each packet's entire signed portion. */
+        using MemberAuthMode = CollaborationMemberAuthMode;
         MemberAuthMode memberAuthMode = MemberAuthMode::AsymmetricSignature;
         std::shared_ptr<const std::vector<std::uint8_t>> sessionMacKey;
-        /** Authenticate the manifest root with the per-object MAC too. The
+        /** Authenticate the manifest root with the selected MAC too. The
          *  approved Spec 285 edge-salt exception uses this; the default keeps
          *  the root on its Producer signature. */
         bool rootUsesMemberMac = false;
+
+        bool
+        usesMac() const
+        {
+          if (memberAuthMode == MemberAuthMode::AsymmetricSignature)
+            return false;
+          if ((memberAuthMode != MemberAuthMode::SessionMac &&
+               memberAuthMode != MemberAuthMode::DirectionMac) ||
+              !sessionMacKey || sessionMacKey->empty() ||
+              (memberAuthMode == MemberAuthMode::DirectionMac && sessionMacKey->size() != 32))
+            throw std::invalid_argument("missing or invalid collaboration MAC key");
+          return true;
+        }
 
         std::string actualDataName;
         std::optional<std::size_t> transportPayloadBytes;
@@ -477,6 +485,14 @@ namespace ndn_service_framework{
             static bool
             verifyCollaborationDataSessionMac(const ndn::Data& data,
                                               const std::vector<std::uint8_t>& sessionKey);
+
+            static void
+            signCollaborationDataWithMac(ndn::Data& data, const std::vector<std::uint8_t>& key,
+                                         CollaborationMemberAuthMode mode);
+
+            static bool
+            verifyCollaborationDataMac(const ndn::Data& data, const std::vector<std::uint8_t>& key,
+                                       CollaborationMemberAuthMode mode);
 
             static ndn::Buffer makeGenericAdmissionLeaseAckPayload(
                 const GenericAdmissionLease& lease,

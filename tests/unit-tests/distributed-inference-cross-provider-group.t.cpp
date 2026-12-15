@@ -117,6 +117,7 @@ legacyCapabilityBytes(const GroupCapabilityV1& value,
   word(value.epoch); word(value.orderedMembers.size());
   for (const auto& member : value.orderedMembers) {
     text(member.provider); word(member.rank); text(member.offerDigest); text(member.endpointPrefix);
+    word(member.supportsEdgeSalt ? 1 : 0);
   }
   word(operations.size());
   for (const auto& operation : operations) {
@@ -130,6 +131,10 @@ legacyCapabilityBytes(const GroupCapabilityV1& value,
   word(value.maxInflightBytes); word(value.noProgressMs); word(value.hardDeadlineMs);
   text(value.epochKeyId); word(value.wrappedEpochKeyDigestByProvider.size());
   for (const auto& commitment : value.wrappedEpochKeyDigestByProvider) {
+    text(commitment.first); text(commitment.second);
+  }
+  word(value.wrappedEdgeSaltDigestByProvider.size());
+  for (const auto& commitment : value.wrappedEdgeSaltDigestByProvider) {
     text(commitment.first); text(commitment.second);
   }
   text(value.capabilityDigest);
@@ -444,6 +449,7 @@ BOOST_AUTO_TEST_CASE(RepeatedEpochCapabilityRetainsCanonicalAuthorityInCompactWi
       readWord();
       skipString();
       skipString();
+      readWord(); // supportsEdgeSalt
     }
     const auto countOffset = cursor;
     readWord(); // expanded operation count
@@ -676,13 +682,14 @@ BOOST_AUTO_TEST_CASE(CoordinatorSealsAndVerifiesBoundedOperation)
   BOOST_CHECK(!sealed.manifest.producerSignature.empty());
   BOOST_CHECK_EQUAL(sealed.segments[0].nonce.size(), 12);
   BOOST_CHECK(sealed.segments[0].nonce != sealed.segments[1].nonce);
-  // Frozen compact wires from the installed pre-batch implementation.
+  // Frozen legacy compact wires from 00b3ac92. The capability digest also
+  // commits to edge support flags and an empty salt map for this fixture.
   const auto compact = ProviderGroupCoordinator::encodeSegmentsCompact(sealed);
   BOOST_REQUIRE_EQUAL(compact.size(), 2U);
   BOOST_CHECK_EQUAL(sha256TensorBytes(compact[0]),
-    "sha256:3348108b4c621a33c5e54ae446e19672f8ec04ebfcf9796154f429b5d4042677");
+    "sha256:637272f9cce564c91ce49b375b703471583ff153af2542e89b86df5c2dc670eb");
   BOOST_CHECK_EQUAL(sha256TensorBytes(compact[1]),
-    "sha256:c172963ed18975d69f9e3146228b19666d8e7288a6688fc820d402ee93a5530f");
+    "sha256:16448686fc95f889d8084b143320c56797a4e2a03246a2f65f90ac03a7c55b43");
   const auto expectedName = ndn::Name("/provider/P0/NDNSF-DI/crypto-fixture")
     .append(capability.capabilityDigest).append("1000").append("tensor-digest").appendSegment(0);
   BOOST_CHECK(ndn::Name(sealed.segments[0].dataName) == expectedName);

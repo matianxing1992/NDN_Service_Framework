@@ -958,9 +958,56 @@ NdnsfCollaborationDependencyIo::~NdnsfCollaborationDependencyIo()
   }
 }
 
+void
+NdnsfCollaborationDependencyIo::enableExpertDirectionMac()
+{
+  if (m_dispatchMacKey || m_signaturePathOnly || m_sessionMacKey || !m_groupCoordinator ||
+      !m_groupCoordinator->hasCapability())
+    throw std::logic_error("DI_EP_DIRECTION_MAC_STATE");
+  const auto& cap = m_groupCoordinator->capability();
+  if (cap.orderedMembers.size() != 2 || cap.wrappedEdgeSaltDigestByProvider.size() != 2 ||
+      cap.operation(0).kind != "EXPERT_DISPATCH" || cap.operation(1).kind != "EXPERT_RETURN")
+    throw std::invalid_argument("DI_EP_DIRECTION_MAC_SCOPE");
+  const auto salt = m_groupCoordinator->unwrapEdgeSalt(0);
+  if (!salt || salt->size() != 32)
+    throw std::invalid_argument("DI_EP_DIRECTION_MAC_SALT");
+
+  // The signed capability digest covers request, attempt, epoch, plan, ordered
+  // Providers and both layouts. Projection removes only the other key envelopes.
+  const auto derive = [&](const char* direction) {
+    ndn::Name context("/ndnsf/ep/direction-mac/v2");
+    context.append(cap.capabilityDigest).append(direction);
+    return std::make_shared<const std::vector<std::uint8_t>>(
+      ndn_service_framework::ServiceProvider::deriveCollaborationMacKey(*salt, context));
+  };
+  auto dispatch = derive("EXPERT_DISPATCH");
+  m_returnMacKey = derive("EXPERT_RETURN");
+  m_dispatchMacKey = std::move(dispatch);
+}
+
+void
+NdnsfCollaborationDependencyIo::configureMac(
+  CollaborationTransferMetrics& metrics, std::shared_ptr<const std::vector<std::uint8_t>> key) const
+{
+  if (!key)
+    return;
+  using Mode = CollaborationTransferMetrics::MemberAuthMode;
+  metrics.memberAuthMode = m_dispatchMacKey ? Mode::DirectionMac : Mode::SessionMac;
+  metrics.sessionMacKey = std::move(key);
+  metrics.rootUsesMemberMac = true;
+}
+
 std::shared_ptr<const std::vector<std::uint8_t>>
 NdnsfCollaborationDependencyIo::memberKey(const DependencyEdge& edge) const
 {
+  if (m_dispatchMacKey) {
+    // The fetch and publication paths check the signed operation kind before lookup.
+    if (edge.operationKind == "EXPERT_DISPATCH")
+      return m_dispatchMacKey;
+    if (edge.operationKind == "EXPERT_RETURN")
+      return m_returnMacKey;
+    throw std::invalid_argument("DI_EP_DIRECTION_MAC_OPERATION");
+  }
   if (m_signaturePathOnly)
     return {};
   if (m_sessionMacKey)
@@ -1195,14 +1242,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           ? std::optional<std::uint32_t>{}
           : std::optional<std::uint32_t>(geometry.sourceSegments);
       CollaborationTransferMetrics memberAuthMetrics;
-      if (!m_signaturePathOnly) {
-        if (const auto manifestKey = memberKey(edge)) {
-          memberAuthMetrics.memberAuthMode =
-            CollaborationTransferMetrics::MemberAuthMode::SessionMac;
-          memberAuthMetrics.sessionMacKey = manifestKey;
-          memberAuthMetrics.rootUsesMemberMac = true;
-        }
-      }
+      configureMac(memberAuthMetrics, memberKey(edge));
       return m_ctx.startVerifiedManifestAuthenticatedExactData(
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
         tensorManifestScope(edge, authority.producerName, authority.plannedName),
@@ -1305,10 +1345,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         memberNames.push_back(exactTensorSegmentName(edge, index, memberPlannedName));
       }
       CollaborationTransferMetrics memberAuthMetrics;
-      memberAuthMetrics.memberAuthMode =
-        CollaborationTransferMetrics::MemberAuthMode::SessionMac;
-      memberAuthMetrics.sessionMacKey = key;
-      memberAuthMetrics.rootUsesMemberMac = true;
+      configureMac(memberAuthMetrics, key);
       const auto memberWireLimit =
         std::min<std::uint64_t>(memberCapability.maxInflightBytes, 64U << 20);
       // A large sparse return can have hundreds of members. Bound the
@@ -1369,6 +1406,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             "exact expert dispatch exceeded its no-progress deadline");
         throw std::runtime_error("member-only tensor batch incomplete");
       }
+      const auto openStarted = detail::nativePhaseStarted();
       // Pass 1: decode every member. The sealed AAD binds the plaintext
       // totals, so they must be known exactly before any segment is accepted;
       // this AEAD does not expand, so each segment's ciphertext size is its
@@ -1403,7 +1441,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         ndn::span<const std::uint8_t> borrowedCiphertext;
         auto decoded = ProviderGroupCoordinator::decodeSegmentImpl(
           ndn::span<const std::uint8_t>(memberContent.value(), memberContent.value_size()),
-          exactName.uri(), &borrowedCiphertext);
+          exactName.uri(), &borrowedCiphertext, m_dispatchMacKey != nullptr);
         if (decoded.segments.size() != 1) {
           throw std::runtime_error("NDNSF_DATA_V1 segment inner manifest mismatch");
         }
@@ -1424,6 +1462,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       TensorBundle memberBundle;
       memberBundle.name = edge.tensors.size() == 1 ? edge.tensors.front() : edge.plannedDataName;
       memberBundle.payload.reserve(static_cast<std::size_t>(sealedTotalBytes));
+      ProviderGroupCoordinator::DirectionBatch batch;
       for (std::size_t index = 0; index < decodedMembers.size(); ++index) {
         auto& member = decodedMembers[index];
         auto& decodedManifest = member.decoded.manifest;
@@ -1482,7 +1521,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                     << " ciphertext=" << member.ciphertext.size() << std::endl;
         }
         auto accepted = m_groupCoordinator->acceptAndOpenSegmentWithNameBorrowed(
-          decodedManifest, decodedSegment, member.ciphertext, member.exactName);
+          decodedManifest, decodedSegment, member.ciphertext, member.exactName,
+          m_dispatchMacKey ? &batch : nullptr);
         if (memberDiag) {
           std::cout << "NDNSF_MEMBER_ONLY_ACCEPT_OK index=" << index << std::endl;
         }
@@ -1497,6 +1537,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       }
       memberBundle.expectedSegments = count;
       memberBundle.expectedBytes = memberBundle.payload.size();
+      detail::logNativeWorkPhase(edge.requestId, "tensor_members_decode_open", openStarted,
+                                 edge.consumerRole);
       attachTransferObservation(edge, memberBundle, "receive", memberBatch->metrics,
                                 m_collectTransferObservations);
       logDependencyStageMarker("complete", sessionId, edge, m_ctx.localProvider());
@@ -1545,14 +1587,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           CollaborationTransferMetrics segmentMetrics;
           segmentMetrics.localWorkObserver =
             detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge));
-          if (!m_signaturePathOnly) {
-            if (const auto fetchKey = memberKey(edge)) {
-              segmentMetrics.memberAuthMode =
-                CollaborationTransferMetrics::MemberAuthMode::SessionMac;
-              segmentMetrics.sessionMacKey = fetchKey;
-              segmentMetrics.rootUsesMemberMac = true;
-            }
-          }
+          configureMac(segmentMetrics, memberKey(edge));
 
           NativeWorkScope fetchWait(m_workStatistics,
                                     initialProducerReadiness ? "tensor-manifest-readiness-wait" :
@@ -1661,14 +1696,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               const auto fetchTiming = detail::nativePhaseStarted();
               result.metrics.localWorkObserver =
                 detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge));
-              if (!m_signaturePathOnly) {
-                if (const auto fetchKey = memberKey(edge)) {
-                  result.metrics.memberAuthMode =
-                    CollaborationTransferMetrics::MemberAuthMode::SessionMac;
-                  result.metrics.sessionMacKey = fetchKey;
-                  result.metrics.rootUsesMemberMac = true;
-                }
-              }
+              configureMac(result.metrics, memberKey(edge));
 
               NativeWorkScope fetchWait(m_workStatistics,
                                         "dependency-segment-fetch-wait",
@@ -2381,6 +2409,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         const bool timeDecode = std::getenv("NDNSF_DI_DECODE_TIMING") != nullptr;
         std::chrono::steady_clock::duration decodeImplTime{};
         std::chrono::steady_clock::duration decodeRestTime{};
+        ProviderGroupCoordinator::DirectionBatch batch;
         const auto decodeLoopStarted = std::chrono::steady_clock::now();
         for (std::size_t segmentIndex = 0;
              segmentIndex < collected.segments.size(); ++segmentIndex) {
@@ -2403,7 +2432,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           // below; the span is never retained beyond this synchronous loop.
           ndn::span<const std::uint8_t> borrowedCiphertext;
           auto decoded = ProviderGroupCoordinator::decodeSegmentImpl(
-            wire, exactName.uri(), &borrowedCiphertext);
+            wire, exactName.uri(), &borrowedCiphertext, m_dispatchMacKey != nullptr);
           if (timeDecode) {
             decodeImplTime += std::chrono::steady_clock::now() - segmentStarted;
           }
@@ -2488,7 +2517,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           const auto& segment = decodedSegment;
           auto accepted =
             m_groupCoordinator->acceptAndOpenSegmentWithNameBorrowed(
-              decodedManifest, segment, ciphertext, exactName);
+              decodedManifest, segment, ciphertext, exactName, m_dispatchMacKey ? &batch : nullptr);
           // Identical duplicates remain readable/idempotent in the exact path.
           plaintextBySegment.emplace(
             segment.descriptor.segmentNo,
@@ -3012,6 +3041,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       appendUint(static_cast<std::uint64_t>(m_freshnessMs));
       appendUint(edge.inlineFirstSegment ? 1U : 0U);
       appendUint(memberOnly ? 1U : 0U);
+      appendUint(m_dispatchMacKey != nullptr);
       appendField(publishKey ? sha256TensorBytes(*publishKey) : std::string{});
       appendUint(edge.collectiveOperationIndex);
       appendField(edge.collectiveSourceLayoutDigest);
@@ -3073,11 +3103,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         }
         if (cached->second.manifest || !cached->second.originals.empty()) {
           CollaborationTransferMetrics retryMetrics;
-          if (publishKey) {
-            retryMetrics.memberAuthMode = CollaborationTransferMetrics::MemberAuthMode::SessionMac;
-            retryMetrics.sessionMacKey = publishKey;
-            retryMetrics.rootUsesMemberMac = true;
-          }
+          configureMac(retryMetrics, publishKey);
           const auto& keyScope = edge.transportScope.empty() ? edge.scope : edge.transportScope;
           const auto replayed = cached->second.manifest
             ? m_ctx.replayManifestAuthenticatedExactData(
@@ -3139,7 +3165,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         createdAtMs,
         exactSegmentNames,
         m_workStatistics,
-        memberOnly);
+        memberOnly, m_dispatchMacKey != nullptr);
 
       const auto manifestStarted = std::chrono::steady_clock::now();
       NativeWorkScope manifestWork(m_workStatistics, "tensor-object-manifest-build",
@@ -3215,11 +3241,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       CollaborationTransferMetrics transportMetrics;
       transportMetrics.localWorkObserver = detail::makeCollaborationWorkObserver(
         m_workStatistics, publicationInferenceEpochForEdge(edge));
-      if (publishKey) {
-        transportMetrics.memberAuthMode = CollaborationTransferMetrics::MemberAuthMode::SessionMac;
-        transportMetrics.sessionMacKey = publishKey;
-        transportMetrics.rootUsesMemberMac = true;
-      }
+      configureMac(transportMetrics, publishKey);
       const auto saltDone = std::chrono::steady_clock::now();
       bool published = false;
       // Phase 2: the plan carries the geometry, so no root/manifest object is
@@ -3318,12 +3340,16 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
                       << " first=" << publications.front().first.toUri()
                       << std::endl;
           }
+          const auto coreStarted = detail::nativePhaseStarted();
           if (!m_ctx.publishOwnedExactData(
                 edge.transportScope.empty() ? edge.scope : edge.transportScope,
                 publications, m_freshnessMs, &transportMetrics,
                 cachedPublication.originals, batchWireBudget, m_exactPacketDiskBudget)) {
             throw std::runtime_error("failed to publish exact signed NDNSF_DATA_V1 tensor object");
           }
+          if (memberOnly)
+            detail::logNativeWorkPhase(edge.requestId, "tensor_members_core_publish", coreStarted,
+                                       edge.producerRole);
         }
       }
       catch (...) { accountOriginals(); throw; }

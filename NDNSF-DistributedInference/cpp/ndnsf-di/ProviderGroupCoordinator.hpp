@@ -458,6 +458,19 @@ private:
     ProviderGroupBytes key;
     std::uint64_t generation;
   };
+  // One authenticated EP fetch. Reuse only an identical HKDF input while
+  // the runtime generation is unchanged. Never retain the key on the group.
+  struct DirectionBatch
+  {
+    DirectionBatch() = default;
+    ~DirectionBatch();
+    DirectionBatch(const DirectionBatch&) = delete;
+    DirectionBatch& operator=(const DirectionBatch&) = delete;
+
+    ProviderGroupBytes info;
+    ProviderGroupBytes key;
+    std::uint64_t generation = 0;
+  };
   struct OpenedSegment
   {
     ProviderGroupBytes plaintext;
@@ -500,7 +513,7 @@ private:
     const SegmentContainer& plaintextSegments,
     std::uint64_t createdAtMs,
     const std::vector<ndn::Name>& exactDataNames,
-    bool memberOnly = false);
+    bool memberOnly = false, bool directionMac = false);
 
   /**
    * knownManifestDigest must be the digest of the operation's signed canonical
@@ -509,7 +522,7 @@ private:
   static std::vector<ProviderGroupBytes>
   encodeSegmentsCompactImpl(const SealedCollectiveOperationV1& operation,
                             const std::string* knownManifestDigest,
-                            bool memberOnly = false);
+                            bool memberOnly = false, bool directionMac = false);
 
   /**
    * Seal and compact-encode with the digest derived once from the signed bytes.
@@ -528,7 +541,7 @@ private:
     std::uint64_t createdAtMs,
     const std::vector<ndn::Name>& exactDataNames,
     const std::shared_ptr<NativeWorkStatistics>& encodeStatistics,
-    bool memberOnly = false);
+    bool memberOnly = false, bool directionMac = false);
 
   /**
    * With a non-null output, a secure compact segment may borrow its ciphertext
@@ -538,7 +551,8 @@ private:
   static SealedCollectiveOperationV1
   decodeSegmentImpl(ndn::span<const std::uint8_t> wire,
                     const std::string& expectedDataName,
-                    ndn::span<const std::uint8_t>* borrowedCiphertext);
+                    ndn::span<const std::uint8_t>* borrowedCiphertext,
+                    bool directionMac = false);
 
   RuntimeKeySnapshot captureRuntimeKey() const;
   bool runtimeKeyActive(const RuntimeKeySnapshot& snapshot) const;
@@ -567,18 +581,18 @@ private:
                    const NdnsfDataV1Segment& segment,
                    ndn::span<const std::uint8_t> ciphertext,
                    const std::string& canonicalName,
-                   const RuntimeKeySnapshot& snapshot);
+                   const RuntimeKeySnapshot& snapshot, DirectionBatch* batch = nullptr);
   std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
   acceptAndOpenBoundSegment(const CollectiveOperationManifestV1& manifest,
                             const NdnsfDataV1Segment& segment,
                             ndn::span<const std::uint8_t> ciphertext,
-                            const std::string& canonicalName);
+                            const std::string& canonicalName, DirectionBatch* batch = nullptr);
   std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
   acceptAndOpenSegmentWithNameBorrowed(
     const CollectiveOperationManifestV1& manifest,
     const NdnsfDataV1Segment& segment,
     ndn::span<const std::uint8_t> ciphertext,
-    const ExactSegmentName& expectedDataName);
+    const ExactSegmentName& expectedDataName, DirectionBatch* batch = nullptr);
   DataSegmentReplayWindow&
   replayWindow(std::uint64_t operationIndex, const std::string& manifestDigest);
 

@@ -321,7 +321,8 @@ def sha256(path):
     return checksum.hexdigest()
 
 
-def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches=False):
+def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches=False,
+            direction_mac=False):
     settings = json.loads(config.read_text())
     backend = {key: settings[key] for key in ('arguments', 'environment')}
     profile = json.dumps(backend, sort_keys=True, separators=(',', ':')).encode()
@@ -330,7 +331,8 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_d
     common = dict(inputs=len(oracle['promptTokenIds']), outputs=oracle['maxNewTokens'],
                   profile='sha256:' + hashlib.sha256(profile).hexdigest(), edgeMac=edge_mac,
                   exactDecodeReturns=exact_decode_returns,
-                  exactDecodeDispatches=exact_decode_dispatches, rounds=rounds)
+                  exactDecodeDispatches=exact_decode_dispatches, directionMac=direction_mac,
+                  rounds=rounds)
     (work / 'providers.json').write_text(json.dumps(dict(common, backend=backend)))
     (work / 'user.json').write_text(json.dumps(dict(
         common, reference=str(ref), referenceSha256=settings['referenceSha256'])))
@@ -344,9 +346,10 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_d
 
 
 def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False,
-        rounds=1, provider_cpus=None, exact_decode_dispatches=False):
+        rounds=1, provider_cpus=None, exact_decode_dispatches=False, direction_mac=False):
     provider_cpus = provider_cpus or {}
-    receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches)
+    receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches,
+                      direction_mac)
     receipt['providerCpus'] = {
         'hostAllowed': sorted(os.sched_getaffinity(0)),
         'requested': {role: sorted(cpus) for role, cpus in provider_cpus.items()},
@@ -488,6 +491,8 @@ if __name__ == '__main__':
                         help='fetch authenticated decode return segments with plan-derived sizes')
     parser.add_argument('--exact-decode-dispatches', action='store_true',
                         help='fetch fixed-size dispatch segments after the first decode dispatch')
+    parser.add_argument('--direction-mac', action='store_true',
+                        help='enable direction MACs for the native EP transfer')
     parser.add_argument('--rounds', type=int, choices=(1, 2), default=1,
                         help='run a cold request, optionally followed by a retained-backend warm request')
     parser.add_argument('--provider-cpus', nargs=2, metavar=('MAIN', 'REMOTE'),
@@ -497,6 +502,8 @@ if __name__ == '__main__':
         parser.error('--exact-decode-returns needs --edge-mac')
     if args.exact_decode_dispatches and not args.exact_decode_returns:
         parser.error('--exact-decode-dispatches needs --exact-decode-returns')
+    if args.direction_mac and not args.exact_decode_dispatches:
+        parser.error('--direction-mac needs --exact-decode-dispatches')
     provider_cpus = {}
     if args.provider_cpus is not None:
         allowed = os.sched_getaffinity(0)
@@ -514,4 +521,4 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='ep-actors-', dir='/tmp') as temp:
         run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
             args.timing, args.edge_mac, args.exact_decode_returns, args.rounds,
-            provider_cpus, args.exact_decode_dispatches)
+            provider_cpus, args.exact_decode_dispatches, args.direction_mac)

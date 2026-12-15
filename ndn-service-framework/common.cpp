@@ -158,13 +158,22 @@ MessageValidator::validateManifestRootWithSessionMac(
   const std::vector<std::uint8_t>& sessionKey,
   std::function<void(std::optional<ValidatedManifestRoot>)> completed)
 {
+  validateManifestRootWithMac(data, scope, sessionKey, CollaborationMemberAuthMode::SessionMac,
+                              std::move(completed));
+}
+
+void
+MessageValidator::validateManifestRootWithMac(
+  const ndn::Data& data, const SegmentManifestScope& scope,
+  const std::vector<std::uint8_t>& key, CollaborationMemberAuthMode mode,
+  std::function<void(std::optional<ValidatedManifestRoot>)> completed)
+{
   const auto owner = weak_from_this().lock();
   const bool scopeOk = owner && !scope.producer.empty() &&
     scope.producer.isPrefixOf(scope.objectPrefix) && scope.producer != scope.objectPrefix &&
     data.getName() == scope.rootName() && !data.getFinalBlock() &&
     data.wireEncode().size() <= ndn::MAX_NDN_PACKET_SIZE;
-  const bool macOk =
-    ndn_service_framework::ServiceProvider::verifyCollaborationDataSessionMac(data, sessionKey);
+  const bool macOk = scopeOk && ServiceProvider::verifyCollaborationDataMac(data, key, mode);
   if (std::getenv("NDNSF_MANIFEST_ROOT_MAC_DIAG") != nullptr) {
     std::cout << "NDNSF_MANIFEST_ROOT_MAC_DIAG scope_ok=" << scopeOk
               << " mac_ok=" << macOk << " type=" << data.getSignatureType()
