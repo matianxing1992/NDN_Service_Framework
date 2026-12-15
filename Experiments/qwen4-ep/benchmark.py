@@ -31,7 +31,12 @@ if fd:
         env["STRATA_NDNSF_EP_LAYER"] = str(args.layer)
     else:
         env.pop("STRATA_NDNSF_EP_LAYER", None)
-    argv += ["--expert-cache-device1", str(args.remote_slots)]
+    if not os.environ.get("SPEC285_TRUE_EP"):
+        argv += ["--expert-cache-device1", str(args.remote_slots)]
+    else:
+        # Create the remote-expert handle without duplicating the peer
+        # partition cache; the remote provider owns that cache.
+        argv += ["--expert-cache-device1", "1"]
 args.output.mkdir()
 (args.output / "config.json").write_text(json.dumps(dict(
     arguments=argv, environment=env, reference=str(reference_path),

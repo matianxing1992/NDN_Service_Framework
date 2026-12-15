@@ -58,6 +58,7 @@ for oracle_key in ('NDNSF_MOE_ORACLE_DIR', 'NDNSF_MOE_ORACLE_LAYER'):
     if oracle_key in os.environ:
         main_env[oracle_key] = os.environ[oracle_key]
 if 'STRATA_SINGLE_GROUP' in os.environ: main_env['STRATA_SINGLE_GROUP'] = os.environ['STRATA_SINGLE_GROUP']
+if 'STRATA_NDNSF_EP_TRUE_EP' in os.environ: main_env['STRATA_NDNSF_EP_TRUE_EP'] = os.environ['STRATA_NDNSF_EP_TRUE_EP']
 if 'STRATA_NDNSF_EP_NO_ADMISSION' in os.environ: main_env['STRATA_NDNSF_EP_NO_ADMISSION'] = os.environ['STRATA_NDNSF_EP_NO_ADMISSION']
 if 'STRATA_QFUSE' in os.environ: main_env['STRATA_QFUSE'] = os.environ['STRATA_QFUSE']
 if 'NDNSF_MOE_REDO_Q8' in os.environ: main_env['NDNSF_MOE_REDO_Q8'] = os.environ['NDNSF_MOE_REDO_Q8']
@@ -103,6 +104,7 @@ for oracle_key in ('NDNSF_MOE_ORACLE_DIR', 'NDNSF_MOE_ORACLE_LAYER'):
     if oracle_key in os.environ:
         remote_env[oracle_key] = os.environ[oracle_key]
 if 'STRATA_SINGLE_GROUP' in os.environ: remote_env['STRATA_SINGLE_GROUP'] = os.environ['STRATA_SINGLE_GROUP']
+if 'STRATA_NDNSF_EP_TRUE_EP' in os.environ: remote_env['STRATA_NDNSF_EP_TRUE_EP'] = os.environ['STRATA_NDNSF_EP_TRUE_EP']
 if 'STRATA_NDNSF_EP_NO_ADMISSION' in os.environ: remote_env['STRATA_NDNSF_EP_NO_ADMISSION'] = os.environ['STRATA_NDNSF_EP_NO_ADMISSION']
 if 'STRATA_QFUSE' in os.environ: remote_env['STRATA_QFUSE'] = os.environ['STRATA_QFUSE']
 if 'NDNSF_MOE_REDO_Q8' in os.environ: remote_env['NDNSF_MOE_REDO_Q8'] = os.environ['NDNSF_MOE_REDO_Q8']
