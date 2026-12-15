@@ -84,6 +84,16 @@ if _remote_cache:
 for index, value in enumerate(remote_args):
     if value == '--gpu' and index + 1 < len(remote_args):
         remote_args[index + 1] = '1'
+_remote_vram = os.environ.get('SPEC285_REMOTE_VRAM')
+if _remote_vram:
+    for _i, _value in enumerate(remote_args):
+        if _value == '--vram-reserve-mib' and _i + 1 < len(remote_args):
+            remote_args[_i + 1] = _remote_vram
+_remote_ctx = os.environ.get('SPEC285_REMOTE_CTX')
+if _remote_ctx:
+    for _i, _value in enumerate(remote_args):
+        if _value == '--max-context' and _i + 1 < len(remote_args):
+            remote_args[_i + 1] = _remote_ctx
 remote_args += ['--ple-io', 'direct', '--expert-partition', '1/2',
                 '--expert-cache-device1', REMOTE_SLOTS]
 if os.environ.get('SPEC285_NO_TOKEN_GRAPH'):
