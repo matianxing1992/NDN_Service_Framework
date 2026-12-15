@@ -3192,4 +3192,46 @@ BOOST_AUTO_TEST_CASE(RejectsDuplicateStaleOrMisboundSamplesAndForgedOffers)
   BOOST_CHECK_THROW(verifier.verifyV4(ack, f.binding(), 1200), std::exception);
 }
 
+BOOST_AUTO_TEST_CASE(OfferReferenceRoundTripAndRejectsForgedFields)
+{
+  const std::string offerWire = "{}";
+  const auto wire = makeNativeProviderOfferV4Reference(
+    offerWire, "/provider/a/NDNSF-DI/PLACEMENT/OFFER/V4/x", "boot-a", 5000);
+  const auto parsed = parseNativeProviderOfferV4Reference(wire);
+  BOOST_REQUIRE(parsed);
+  BOOST_CHECK_EQUAL(parsed->digest, nativePlanningDigest(offerWire));
+  BOOST_CHECK_EQUAL(parsed->name, "/provider/a/NDNSF-DI/PLACEMENT/OFFER/V4/x");
+  BOOST_CHECK_EQUAL(parsed->bootEpoch, "boot-a");
+  BOOST_CHECK_EQUAL(parsed->expiresAtMs, 5000U);
+
+  BOOST_CHECK_THROW(makeNativeProviderOfferV4Reference("", "/provider/a/o", "boot-a", 5000),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(makeNativeProviderOfferV4Reference(offerWire, "relative", "boot-a", 5000),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(makeNativeProviderOfferV4Reference(offerWire, "/provider/a/o", "boot-a", 0),
+                    std::invalid_argument);
+
+  auto bad = nativeParseJson(wire);
+  bad["digest"] = "sha256:" + std::string(64, '0');
+  // A syntactically valid digest parses; content binding is checked against
+  // the fetched offer bytes, not by the reference parser alone.
+  BOOST_CHECK(parseNativeProviderOfferV4Reference(nativeCanonicalJson(bad)));
+  bad["digest"] = "sha256:short";
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(nativeCanonicalJson(bad)));
+  bad = nativeParseJson(wire);
+  bad["schema"] = "other-schema";
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(nativeCanonicalJson(bad)));
+  bad = nativeParseJson(wire);
+  bad["name"] = "relative";
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(nativeCanonicalJson(bad)));
+  bad = nativeParseJson(wire);
+  bad["expires_at_ms"] = 0;
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(nativeCanonicalJson(bad)));
+  bad = nativeParseJson(wire);
+  bad["extra"] = 1;
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(nativeCanonicalJson(bad)));
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(""));
+  BOOST_CHECK(!parseNativeProviderOfferV4Reference(std::string(4096, 'x')));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

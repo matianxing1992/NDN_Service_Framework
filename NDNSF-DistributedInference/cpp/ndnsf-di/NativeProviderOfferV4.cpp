@@ -1667,6 +1667,50 @@ decodeNativeProviderOfferV4(const std::string& wire)
   return result;
 }
 
+std::string
+makeNativeProviderOfferV4Reference(const std::string& offerWire,
+                                   const std::string& name,
+                                   const std::string& bootEpoch,
+                                   std::uint64_t expiresAtMs)
+{
+  if (offerWire.empty() || expiresAtMs == 0 || bootEpoch.empty() ||
+      bootEpoch.size() > 128 || !isCanonicalName(name) || name.size() > 512)
+    throw std::invalid_argument("V4 offer reference is invalid");
+  return nativeCanonicalJson(NativeJson{
+    {"schema", NATIVE_PROVIDER_OFFER_V4_REF_SCHEMA},
+    {"digest", nativePlanningDigest(offerWire)},
+    {"name", name},
+    {"boot_epoch", bootEpoch},
+    {"expires_at_ms", expiresAtMs}});
+}
+
+std::optional<NativeProviderOfferV4Reference>
+parseNativeProviderOfferV4Reference(const std::string& value)
+{
+  try {
+    if (value.empty() || value.size() > 2048)
+      return std::nullopt;
+    const auto json = nativeParseJson(value, 4);
+    if (!json.is_object() || json.size() != 5 ||
+        json.value("schema", std::string{}) != NATIVE_PROVIDER_OFFER_V4_REF_SCHEMA)
+      return std::nullopt;
+    const auto digest = json.value("digest", std::string{});
+    const auto name = json.value("name", std::string{});
+    const auto boot = json.value("boot_epoch", std::string{});
+    if (!isDigest(digest) || !isCanonicalName(name) || name.size() > 512 ||
+        boot.empty() || boot.size() > 128 ||
+        !json.contains("expires_at_ms") || !json.at("expires_at_ms").is_number_unsigned())
+      return std::nullopt;
+    const auto expires = json.at("expires_at_ms").get<std::uint64_t>();
+    if (expires == 0)
+      return std::nullopt;
+    return NativeProviderOfferV4Reference{digest, name, boot, expires};
+  }
+  catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
 } // namespace ndnsf::di
 
 namespace ndnsf::di::detail {

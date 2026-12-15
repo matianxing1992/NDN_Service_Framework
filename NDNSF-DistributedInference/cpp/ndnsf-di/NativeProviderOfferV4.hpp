@@ -134,6 +134,33 @@ std::vector<NativeJson> makeNativeProviderLinkObservationsV4(
  * Incomplete request binding returns nullopt so the unchanged V3 offer can
  * continue to be used.
  */
+/** Reference to an offer published as a separately signed Data object.
+ * The enclosing ACK carries only this bounded reference; the referenced object
+ * carries the canonical offer JSON bytes (same bytes as the inline field). */
+inline constexpr char NATIVE_PROVIDER_OFFER_V4_REF_FIELD[] =
+  "ndnsf.di.placement.v4-ref";
+inline constexpr char NATIVE_PROVIDER_OFFER_V4_REF_SCHEMA[] =
+  "ndnsf-di-provider-offer-v4-ref-v1";
+
+struct NativeProviderOfferV4Reference
+{
+  std::string digest;
+  std::string name;
+  std::string bootEpoch;
+  std::uint64_t expiresAtMs = 0;
+};
+
+/** Canonical bounded ACK reference for an out-of-line offer object. */
+std::string makeNativeProviderOfferV4Reference(const std::string& offerWire,
+                                               const std::string& name,
+                                               const std::string& bootEpoch,
+                                               std::uint64_t expiresAtMs);
+
+/** Parse and locally validate an ACK offer reference; malformed input is
+ * rejected without exposing partial values. */
+std::optional<NativeProviderOfferV4Reference>
+parseNativeProviderOfferV4Reference(const std::string& value);
+
 std::optional<NativeProviderOfferV4Decision>
 issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
                            const NativeProviderOfferV4Config& config,
