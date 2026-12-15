@@ -681,12 +681,14 @@ SparseExpertRelay::validateBatchRequest(const BatchRequest& request)
   if (request.activations.size() != request.rowCount * WIDTH)
     throw std::runtime_error("batched relay activation size does not match its row count");
   for (const auto id : request.expertIds) {
-    if (id < 0 || id > 255)
+    const auto expert = static_cast<std::uint64_t>(id) & 0xffffffffULL;
+    if (expert > 255)
       throw std::runtime_error("relay input expert ID is outside 0..255");
   }
   for (std::size_t first = 0; first < request.expertIds.size(); ++first)
     for (std::size_t second = first + 1; second < request.expertIds.size(); ++second)
-      if (request.expertIds[first] == request.expertIds[second])
+      if ((static_cast<std::uint64_t>(request.expertIds[first]) & 0xffffffffULL) ==
+          (static_cast<std::uint64_t>(request.expertIds[second]) & 0xffffffffULL))
         throw std::runtime_error("relay input contains duplicate expert IDs");
   for (const auto value : request.activations) {
     if (!std::isfinite(value))

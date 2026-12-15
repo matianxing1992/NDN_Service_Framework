@@ -27,7 +27,10 @@ env = dict(configuration["environment"])
 fd = tuple(args.relay_fds or [])
 if fd:
     env["STRATA_NDNSF_EP_MAIN_FD"], env["STRATA_NDNSF_EP_REMOTE_FD"] = map(str, fd)
-    env["STRATA_NDNSF_EP_LAYER"] = str(args.layer)
+    if not os.environ.get("STRATA_NDNSF_EP_ALL_LAYERS"):
+        env["STRATA_NDNSF_EP_LAYER"] = str(args.layer)
+    else:
+        env.pop("STRATA_NDNSF_EP_LAYER", None)
     argv += ["--expert-cache-device1", str(args.remote_slots)]
 args.output.mkdir()
 (args.output / "config.json").write_text(json.dumps(dict(
