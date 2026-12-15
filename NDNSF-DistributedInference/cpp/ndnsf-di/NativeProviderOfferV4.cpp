@@ -1175,16 +1175,39 @@ makeNativeProviderObservationAckHandlerV4(
         payload, config, telemetry, nowMs, linkRows, residency);
       detail::logNativeWorkPhase(context.requestId, "ack_offer_issue", phaseStarted);
       if (v4) {
-        decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_FIELD] =
-          v4->capabilityFieldValue;
-        decision.providerCapabilityFields.insert(transportFields.begin(), transportFields.end());
-        for (const auto& fallback : v4->fallbackCapabilityFieldValues) {
-          auto fields = transportFields;
-          fields.emplace(NATIVE_PROVIDER_OFFER_V4_FIELD, fallback);
-          decision.providerCapabilityFieldFallbacks.push_back(std::move(fields));
+        std::optional<std::string> offerRef;
+        if (config.publishOfferObject) {
+          try {
+            const auto objectName = config.publishOfferObject(v4->capabilityFieldValue);
+            if (!objectName.empty())
+              offerRef = makeNativeProviderOfferV4Reference(
+                v4->capabilityFieldValue, objectName, config.bootEpoch, offerExpiry);
+          }
+          catch (const std::exception&) {
+            offerRef.reset();
+          }
         }
-        decision.providerCapabilityFieldFallbacks.push_back(
-          transportRequested ? transportFields : std::map<std::string, std::string>{});
+        if (offerRef) {
+          decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_REF_FIELD] = *offerRef;
+          decision.providerCapabilityFields.insert(transportFields.begin(), transportFields.end());
+          for (const auto& fallback : v4->fallbackCapabilityFieldValues) {
+            (void)fallback;
+          }
+          decision.providerCapabilityFieldFallbacks.push_back(
+            transportRequested ? transportFields : std::map<std::string, std::string>{});
+        }
+        else {
+          decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_FIELD] =
+            v4->capabilityFieldValue;
+          decision.providerCapabilityFields.insert(transportFields.begin(), transportFields.end());
+          for (const auto& fallback : v4->fallbackCapabilityFieldValues) {
+            auto fields = transportFields;
+            fields.emplace(NATIVE_PROVIDER_OFFER_V4_FIELD, fallback);
+            decision.providerCapabilityFieldFallbacks.push_back(std::move(fields));
+          }
+          decision.providerCapabilityFieldFallbacks.push_back(
+            transportRequested ? transportFields : std::map<std::string, std::string>{});
+        }
         // Optional observation freshness must not shorten base admission:
         // the base capability remains executable after the V4 view expires.
       }
@@ -1682,6 +1705,19 @@ makeNativeProviderOfferV4Reference(const std::string& offerWire,
     {"name", name},
     {"boot_epoch", bootEpoch},
     {"expires_at_ms", expiresAtMs}});
+}
+
+std::string
+makeNativeProviderOfferV4ObjectName(const std::string& provider,
+                                    const std::string& offerWire)
+{
+  if (!isCanonicalName(provider) || offerWire.empty())
+    throw std::invalid_argument("V4 offer object name is invalid");
+  const auto digest = nativePlanningDigest(offerWire);
+  if (!isDigest(digest))
+    throw std::invalid_argument("V4 offer digest is invalid");
+  return ndn::Name(provider).append("NDNSF-DI").append("PLACEMENT")
+    .append("OFFER").append("V4").append(digest.substr(7)).toUri();
 }
 
 std::optional<NativeProviderOfferV4Reference>

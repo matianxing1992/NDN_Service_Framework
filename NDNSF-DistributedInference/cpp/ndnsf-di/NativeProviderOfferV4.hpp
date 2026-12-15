@@ -44,6 +44,10 @@ struct NativeProviderOfferV4Config
   std::string bootEpoch;
   std::string signerKeyId;
   std::function<std::string(const std::string&)> signDigest;
+  /** Optional sink publishing the canonical offer bytes as a provider-owned
+   * signed Data object. Returns the exact object name on success and an empty
+   * string on failure; when absent the offer stays inline in the ACK. */
+  std::function<std::string(const std::string&)> publishOfferObject;
   std::uint64_t telemetryMaxAgeMs = 5000;
   // Observation freshness only; does not limit the base ACK execution lifetime.
   std::uint64_t offerTtlMs = 5000;
@@ -160,6 +164,10 @@ std::string makeNativeProviderOfferV4Reference(const std::string& offerWire,
  * rejected without exposing partial values. */
 std::optional<NativeProviderOfferV4Reference>
 parseNativeProviderOfferV4Reference(const std::string& value);
+
+/** Exact provider-owned object name for a published canonical offer. */
+std::string makeNativeProviderOfferV4ObjectName(const std::string& provider,
+                                                const std::string& offerWire);
 
 std::optional<NativeProviderOfferV4Decision>
 issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,

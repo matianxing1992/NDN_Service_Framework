@@ -3234,4 +3234,69 @@ BOOST_AUTO_TEST_CASE(OfferReferenceRoundTripAndRejectsForgedFields)
   BOOST_CHECK(!parseNativeProviderOfferV4Reference(std::string(4096, 'x')));
 }
 
+BOOST_AUTO_TEST_CASE(OfferReferenceMovesInlineBytesOutOfAckWhenPublisherSucceeds)
+{
+  using namespace ndn_service_framework;
+  Fixture f;
+  const auto nowMs = static_cast<std::uint64_t>(
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count());
+  const auto bytes = f.requestPayload();
+  auto envelope = nativeParseJson(std::string(bytes.begin(), bytes.end()));
+  envelope["plan_deadline_ms"] = nowMs + 90000;
+  envelope["probe_scope_digest"] = f.probeScopeDigest(
+    envelope.at("candidate_artifact_set_digest").get<std::string>(),
+    nowMs + 90000, f.requesterIdentity);
+  const auto text = nativeCanonicalJson(envelope);
+  RequestMessage request;
+  ndn::Buffer payload(reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
+  request.setPayload(payload, payload.size());
+  RequestCapabilities capabilities;
+  capabilities.setField("DI_PLACEMENT_V4", "optional");
+  request.setRequestCapabilities(capabilities);
+  auto telemetry = f.measuredTelemetry(
+    f.roster[0], "boot-provider-a-1", nativePlanningDigest("ref-test-topology"));
+  telemetry.sampledAtMs = static_cast<std::int64_t>(nowMs);
+  telemetry.resources.measuredAtMs = static_cast<std::int64_t>(nowMs);
+  ServiceProvider::AckRequestContext context;
+  context.requesterIdentity = ndn::Name(f.requesterIdentity);
+  context.serviceName = ndn::Name(f.service);
+  context.requestId = ndn::Name(f.requestId);
+  context.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  context.registrationGeneration = 1;
+  context.cancelled = std::make_shared<std::atomic<bool>>(false);
+
+  auto config = f.offerConfig();
+  const auto provider = config.provider;
+  std::string publishedWire;
+  config.publishOfferObject = [&publishedWire, provider] (const std::string& wire) {
+    publishedWire = wire;
+    return makeNativeProviderOfferV4ObjectName(provider, wire);
+  };
+  const auto handler = makeNativeProviderObservationAckHandlerV4(
+    [] (const RequestMessage&) {
+      ServiceProvider::AckDecision decision;
+      decision.status = true;
+      decision.message = "base admission";
+      return decision;
+    }, std::move(config), [telemetry] { return telemetry; });
+  std::optional<ServiceProvider::AckDecision> result;
+  handler(context, request, [&] (ServiceProvider::AckDecision decision) {
+    result = std::move(decision);
+  });
+  BOOST_REQUIRE(result);
+  BOOST_CHECK(!result->providerCapabilityFields.count(NATIVE_PROVIDER_OFFER_V4_FIELD));
+  BOOST_REQUIRE(result->providerCapabilityFields.count(NATIVE_PROVIDER_OFFER_V4_REF_FIELD));
+  const auto ref = result->providerCapabilityFields.at(NATIVE_PROVIDER_OFFER_V4_REF_FIELD);
+  const auto parsed = parseNativeProviderOfferV4Reference(ref);
+  BOOST_REQUIRE(parsed);
+  BOOST_REQUIRE(!publishedWire.empty());
+  BOOST_CHECK_EQUAL(parsed->digest, nativePlanningDigest(publishedWire));
+  BOOST_CHECK_EQUAL(parsed->name,
+    makeNativeProviderOfferV4ObjectName(f.offerConfig().provider, publishedWire));
+  BOOST_CHECK_EQUAL(parsed->bootEpoch, f.offerConfig().bootEpoch);
+  BOOST_CHECK_GT(parsed->expiresAtMs, nowMs);
+  BOOST_CHECK_LE(ref.size(), 2048U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

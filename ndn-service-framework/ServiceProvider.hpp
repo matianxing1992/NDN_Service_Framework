@@ -1414,6 +1414,14 @@ namespace ndn_service_framework{
 
             void init();
 
+            /** Publish one immutable, provider-signed exact-name Data under the
+             * provider's own NDNSF-DI namespace. Bounded to one NDN packet,
+             * retained in the local IMS and never published to Repo or SVS.
+             * Returns false on namespace, size, signing or wire rejection. */
+            bool publishProviderExactData(const ndn::Name& exactName,
+                                          const ndn::Buffer& payload,
+                                          int freshnessMs = 60000);
+
             /**
              * Install an SVSPubSub instance on a LocalMock provider.
              *

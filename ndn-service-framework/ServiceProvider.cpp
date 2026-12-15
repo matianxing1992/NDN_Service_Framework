@@ -22372,6 +22372,34 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         satisfyPendingImsInterestsLocked(data, ownedStreamEvent);
     }
 
+    bool
+    ServiceProvider::publishProviderExactData(const ndn::Name& exactName,
+                                              const ndn::Buffer& payload,
+                                              int freshnessMs)
+    {
+        const auto namespacePrefix = ndn::Name(identity).append("NDNSF-DI");
+        if (identity.empty() || payload.empty() || freshnessMs <= 0 ||
+            exactName.size() <= namespacePrefix.size() ||
+            !namespacePrefix.isPrefixOf(exactName))
+            return false;
+        try {
+            ndn::Data data(exactName);
+            data.setFreshnessPeriod(ndn::time::milliseconds(freshnessMs));
+            data.setContent(payload);
+            auto& keyChain = m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain;
+            keyChain.sign(data, m_signingInfo);
+            if (!validator->isProducerSignerAuthorized(data, identity))
+                return false;
+            if (data.wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
+                return false;
+            insertDataIntoIMS(data, ndn::time::milliseconds(freshnessMs));
+            return true;
+        }
+        catch (const std::exception&) {
+            return false;
+        }
+    }
+
     void ServiceProvider::onPrefixRegisterFailure(const ndn::Name &prefix, const std::string &reason)
     {
         // log error
