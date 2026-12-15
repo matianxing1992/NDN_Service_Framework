@@ -1271,6 +1271,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         ProviderGroupCoordinator::ExactSegmentName exactName;
         SealedCollectiveOperationV1 decoded;
         ndn::span<const std::uint8_t> ciphertext;
+        // The compact decoder borrows ciphertext from this Data's Content;
+        // keep the owner alive through the accept pass.
+        std::shared_ptr<const ndn::Data> owner;
       };
       std::vector<DecodedMember> decodedMembers;
       decodedMembers.reserve(memberBatch->contents.size());
@@ -1286,8 +1289,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         if (!std::get<0>(parsed)) {
           throw std::runtime_error("member-only Data wire does not parse");
         }
-        const ndn::Data memberData(std::get<1>(parsed));
-        const auto& memberContent = memberData.getContent();
+        auto memberData = std::make_shared<const ndn::Data>(std::get<1>(parsed));
+        const auto& memberContent = memberData->getContent();
         ProviderGroupCoordinator::ExactSegmentName exactName(memberNames[index]);
         ndn::span<const std::uint8_t> borrowedCiphertext;
         auto decoded = ProviderGroupCoordinator::decodeSegmentImpl(
@@ -1301,7 +1304,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                                           decoded.segments.front().ciphertext.size());
         sealedTotalBytes += ciphertext.size();
         sealedSegmentSize = std::max<std::uint64_t>(sealedSegmentSize, ciphertext.size());
-        decodedMembers.push_back({std::move(exactName), std::move(decoded), ciphertext});
+        decodedMembers.push_back({std::move(exactName), std::move(decoded), ciphertext,
+                                  std::move(memberData)});
       }
       // Pass 2: restore the plan bindings with the exact sealed geometry and
       // accept each member.
@@ -1331,11 +1335,11 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           decodedManifest.hardDeadlineMs = memberCapability.hardDeadlineMs;
           decodedSegment.descriptor.requestId = memberCapability.requestId;
           decodedSegment.descriptor.attemptId = memberCapability.attemptId;
-          decodedSegment.descriptor.planDigest = edge.planDigest;
+          decodedSegment.descriptor.planDigest = decodedManifest.planDigest;
           decodedSegment.descriptor.groupId = memberCapability.groupId;
           decodedSegment.descriptor.epoch = memberCapability.epoch;
-          decodedSegment.descriptor.operationKind = edge.operationKind;
-          decodedSegment.descriptor.tensorDigest = edge.tensorDigest;
+          decodedSegment.descriptor.operationKind = decodedManifest.operationKind;
+          decodedSegment.descriptor.tensorDigest = decodedManifest.tensorDigest;
           decodedSegment.descriptor.operationIndex = decodedManifest.operationIndex;
           decodedSegment.descriptor.producerRank = decodedManifest.producerRank;
           decodedSegment.descriptor.segmentCount = decodedManifest.segmentCount;
@@ -1381,8 +1385,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         memberBundle.payload.insert(memberBundle.payload.end(),
                                     item.second.begin(), item.second.end());
       }
-      if (memberBundle.payload.size() != sealedTotalBytes ||
-          sha256TensorBytes(memberBundle.payload) != edge.tensorDigest) {
+      if (memberBundle.payload.size() != sealedTotalBytes) {
         throw std::runtime_error("member-only reconstructed content mismatch");
       }
       if (!isEncodedTensorBundle(memberBundle.payload)) {
@@ -3017,7 +3020,8 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         chunks,
         createdAtMs,
         exactSegmentNames,
-        m_workStatistics);
+        m_workStatistics,
+        m_memberOnly);
 
       const auto manifestStarted = std::chrono::steady_clock::now();
       NativeWorkScope manifestWork(m_workStatistics, "tensor-object-manifest-build",

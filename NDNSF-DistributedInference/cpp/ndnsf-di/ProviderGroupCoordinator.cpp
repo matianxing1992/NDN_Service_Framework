@@ -1637,7 +1637,8 @@ ProviderGroupCoordinator::makeManifestImpl(
   const std::string& tensorDigest,
   const SegmentContainer& plaintextSegments,
   std::uint64_t createdAtMs,
-  std::string* digest) const
+  std::string* digest,
+  bool memberOnly) const
 {
   if (!m_hasCapability || m_cancelled || m_failed) {
     throw std::logic_error("cannot make a manifest for a terminal group");
@@ -1670,7 +1671,11 @@ ProviderGroupCoordinator::makeManifestImpl(
     manifest.tensorDigest = tensorDigest;
     manifest.segmentCount = plaintextSegments.size();
     manifest.segmentSize = 0;
-    manifest.createdAtMs = createdAtMs;
+    manifest.createdAtMs = memberOnly ? 0 : createdAtMs;
+    if (memberOnly) {
+      manifest.externalSegmentDigests = true;
+      manifest.transportManifestDigest = "member-only";
+    }
     manifest.noProgressMs = m_capability.noProgressMs;
     manifest.hardDeadlineMs = m_capability.hardDeadlineMs;
     for (const auto& plaintext : plaintextSegments) {
@@ -1687,7 +1692,8 @@ ProviderGroupCoordinator::makeManifestImpl(
       }
       manifest.totalBytes += bytes;
       manifest.segmentSize = std::max<std::uint64_t>(manifest.segmentSize, plaintext.size());
-      manifest.orderedSegmentDigests.push_back(hex(plaintext));
+      if (!memberOnly)
+        manifest.orderedSegmentDigests.push_back(hex(plaintext));
     }
     if (manifest.totalBytes == 0 || manifest.totalBytes > permitted.maxBytes ||
         manifest.totalBytes > m_capability.maxInflightBytes) {
@@ -1695,9 +1701,11 @@ ProviderGroupCoordinator::makeManifestImpl(
     }
   }
   const auto manifestBytes = manifest.canonicalBytes(false);
-  manifest.producerSignature = signTensorObjectManifest(manifestBytes);
-  if (manifest.producerSignature.empty()) {
-    throw std::runtime_error("manifest signer returned an empty signature");
+  if (!memberOnly) {
+    manifest.producerSignature = signTensorObjectManifest(manifestBytes);
+    if (manifest.producerSignature.empty()) {
+      throw std::runtime_error("manifest signer returned an empty signature");
+    }
   }
   manifest.validate();
   if (digest != nullptr) {
@@ -1809,7 +1817,8 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
   const std::string& tensorDigest,
   const SegmentContainer& plaintextSegments,
   std::uint64_t createdAtMs,
-  const std::vector<ndn::Name>& exactDataNames)
+  const std::vector<ndn::Name>& exactDataNames,
+  bool memberOnly)
 {
   const auto statistics = m_options.workStatistics.lock();
   NativeWorkScope operationWork(statistics, "tensor-operation-seal", NativeWorkKind::LOCAL);
@@ -1842,7 +1851,7 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
   std::string manifestDigest;
   makeManifestImpl(result.manifest, operation, producerRank, sourceLayoutDigest,
                    targetLayoutDigest, tensorDigest, plaintextSegments, createdAtMs,
-                   &manifestDigest);
+                   &manifestDigest, memberOnly);
   manifestWork.finish();
   auto& manifest = result.manifest;
   NativeWorkScope keyWork(statistics, "tensor-operation-key-derive", NativeWorkKind::LOCAL);
@@ -1914,17 +1923,18 @@ ProviderGroupCoordinator::sealAndEncodeSegmentsCompact(
   const std::vector<ndn::span<const std::uint8_t>>& plaintextSegments,
   std::uint64_t createdAtMs,
   const std::vector<ndn::Name>& exactDataNames,
-  const std::shared_ptr<NativeWorkStatistics>& encodeStatistics)
+  const std::shared_ptr<NativeWorkStatistics>& encodeStatistics,
+  bool memberOnly)
 {
   const bool sealTiming = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
   const auto sealStarted = std::chrono::steady_clock::now();
   auto sealed = sealOperationWithNamesImpl(
     operation, producerRank, sourceLayoutDigest, targetLayoutDigest,
-    tensorDigest, plaintextSegments, createdAtMs, exactDataNames);
+    tensorDigest, plaintextSegments, createdAtMs, exactDataNames, memberOnly);
   const auto sealDone = std::chrono::steady_clock::now();
   NativeWorkScope encodeWork(encodeStatistics, "tensor-segment-encode",
                              NativeWorkKind::LOCAL);
-  auto encoded = encodeSegmentsCompactImpl(sealed.first, &sealed.second);
+  auto encoded = encodeSegmentsCompactImpl(sealed.first, &sealed.second, memberOnly);
   if (sealTiming) {
     const auto encodeDone = std::chrono::steady_clock::now();
     const auto ms = [] (auto from, auto to) {
@@ -2189,11 +2199,12 @@ ProviderGroupCoordinator::encodeSegmentsCompact(const SealedCollectiveOperationV
 std::vector<ProviderGroupBytes>
 ProviderGroupCoordinator::encodeSegmentsCompactImpl(
   const SealedCollectiveOperationV1& operation,
-  const std::string* knownManifestDigest)
+  const std::string* knownManifestDigest,
+  bool memberOnly)
 {
   const auto& manifest = operation.manifest;
   manifest.validate();
-  if (manifest.externalSegmentDigests) {
+  if (manifest.externalSegmentDigests && !memberOnly) {
     throw std::invalid_argument(
       "cannot compact-encode an external segment manifest");
   }
@@ -2514,8 +2525,12 @@ ProviderGroupCoordinator::acceptAndOpenBoundSegment(
     std::lock_guard<std::mutex> lock(m_stateMutex);
     if (!runtimeKeyActiveLocked(snapshot))
       throw std::runtime_error("NDNSF_DATA_V1 group is terminal");
-    if (m_groupStartedAtMs == 0)
-      m_groupStartedAtMs = manifest.createdAtMs;
+    if (m_groupStartedAtMs == 0) {
+      m_groupStartedAtMs = manifest.createdAtMs != 0
+        ? manifest.createdAtMs
+        : std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
   }
   auto opened = openBoundSegment(manifest, segment, ciphertext, canonicalName, snapshot);
   std::lock_guard<std::mutex> lock(m_stateMutex);

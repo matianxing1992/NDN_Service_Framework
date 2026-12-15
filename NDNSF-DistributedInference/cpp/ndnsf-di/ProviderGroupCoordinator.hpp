@@ -482,7 +482,8 @@ private:
                    const std::string& tensorDigest,
                    const SegmentContainer& plaintextSegments,
                    std::uint64_t createdAtMs,
-                   std::string* digest) const;
+                   std::string* digest,
+                   bool memberOnly = false) const;
 
   /**
    * Shared typed seal implementation. Returns the sealed operation and the
@@ -498,7 +499,8 @@ private:
     const std::string& tensorDigest,
     const SegmentContainer& plaintextSegments,
     std::uint64_t createdAtMs,
-    const std::vector<ndn::Name>& exactDataNames);
+    const std::vector<ndn::Name>& exactDataNames,
+    bool memberOnly = false);
 
   /**
    * knownManifestDigest must be the digest of the operation's signed canonical
@@ -506,7 +508,8 @@ private:
    */
   static std::vector<ProviderGroupBytes>
   encodeSegmentsCompactImpl(const SealedCollectiveOperationV1& operation,
-                            const std::string* knownManifestDigest);
+                            const std::string* knownManifestDigest,
+                            bool memberOnly = false);
 
   /**
    * Seal and compact-encode with the digest derived once from the signed bytes.
@@ -524,7 +527,8 @@ private:
     const std::vector<ndn::span<const std::uint8_t>>& plaintextSegments,
     std::uint64_t createdAtMs,
     const std::vector<ndn::Name>& exactDataNames,
-    const std::shared_ptr<NativeWorkStatistics>& encodeStatistics);
+    const std::shared_ptr<NativeWorkStatistics>& encodeStatistics,
+    bool memberOnly = false);
 
   /**
    * With a non-null output, a secure compact segment may borrow its ciphertext
