@@ -5315,11 +5315,11 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
       };
       if (relayMode) {
         auto spinUntil =
-          std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+          std::chrono::steady_clock::now() + std::chrono::microseconds(200);
         while (!ready() && std::chrono::steady_clock::now() < deadline) {
           if (poll(*probeIo) != 0) {
             spinUntil =
-              std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+              std::chrono::steady_clock::now() + std::chrono::microseconds(200);
           }
           else if (std::chrono::steady_clock::now() < spinUntil) {
             std::this_thread::yield();
@@ -5331,7 +5331,7 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
       }
       else {
         auto spinUntil =
-          std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+          std::chrono::steady_clock::now() + std::chrono::microseconds(200);
         while (!ready() && std::chrono::steady_clock::now() < deadline) {
           const auto net1 = poll(*probeIo);
           const auto providers =
@@ -5339,7 +5339,7 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
           const auto net2 = providers != 0 ? poll(*probeIo) : 0;
           if (net1 != 0 || providers != 0 || net2 != 0) {
             spinUntil =
-              std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+              std::chrono::steady_clock::now() + std::chrono::microseconds(200);
           }
           else if (std::chrono::steady_clock::now() < spinUntil) {
             std::this_thread::yield();

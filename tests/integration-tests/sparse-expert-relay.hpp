@@ -84,7 +84,7 @@ public:
   run(const DispatchHandler& dispatch, const ReturnHandler& returned);
 
   static constexpr std::size_t MAX_BATCH_ROWS = 32;
-  static constexpr std::size_t MAX_BATCH_EXPERTS = 2;
+  static constexpr std::size_t MAX_BATCH_EXPERTS = 4;
 
   /** One block of de-duplicated activation rows for a fixed expert set. */
   struct BatchRequest
@@ -851,25 +851,29 @@ SparseExpertRelay::runPeerBatched(const BatchDispatchHandler& dispatch,
                Clock::now() + m_frameTimeout, "peer-main");
 
     // Expert role: admission echoes the dispatch; forward it to the main
-    // backend's receive stream first, then its contribution.
-    if (!readFrame(m_peerRemoteFd, headerBytes.data(), HEADER_BYTES,
-                   Clock::now() + m_frameTimeout, "peer-remote"))
-      throw std::runtime_error("peer relay stream ended before admission");
-    std::size_t admittedExperts = 0;
-    std::size_t admittedRows = 0;
-    decodeBatchHeader(headerBytes, admittedExperts, admittedRows);
-    if (admittedExperts != experts || admittedRows != rows)
-      throw std::runtime_error("peer admission declares a different geometry");
-    if (!readFrame(m_peerRemoteFd, requestBytes.data(), requestBytes.size(),
-                   Clock::now() + m_frameTimeout, "peer-remote"))
-      throw std::runtime_error("peer relay stream ended inside admission");
-    const BatchRequest admission = decodeBatchRequest(requestBytes, experts, rows);
-    if (!sameBatchRequest(admission, request))
-      throw std::runtime_error("peer admission differs from the dispatch frame");
-    writeFrame(m_remoteFd, admittedHeader.data(), admittedHeader.size(),
-               Clock::now() + m_frameTimeout, "main-out");
-    writeFrame(m_remoteFd, requestBytes.data(), requestBytes.size(),
-               Clock::now() + m_frameTimeout, "main-out");
+    // backend's receive stream first, then its contribution.  The no-admission
+    // cost-probe protocol removes this separate round trip on both peers.
+    const bool noAdmission = std::getenv("NDNSF_MOE_PROBE_EP_NO_ADMISSION") != nullptr;
+    if (!noAdmission) {
+      if (!readFrame(m_peerRemoteFd, headerBytes.data(), HEADER_BYTES,
+                     Clock::now() + m_frameTimeout, "peer-remote"))
+        throw std::runtime_error("peer relay stream ended before admission");
+      std::size_t admittedExperts = 0;
+      std::size_t admittedRows = 0;
+      decodeBatchHeader(headerBytes, admittedExperts, admittedRows);
+      if (admittedExperts != experts || admittedRows != rows)
+        throw std::runtime_error("peer admission declares a different geometry");
+      if (!readFrame(m_peerRemoteFd, requestBytes.data(), requestBytes.size(),
+                     Clock::now() + m_frameTimeout, "peer-remote"))
+        throw std::runtime_error("peer relay stream ended inside admission");
+      const BatchRequest admission = decodeBatchRequest(requestBytes, experts, rows);
+      if (!sameBatchRequest(admission, request))
+        throw std::runtime_error("peer admission differs from the dispatch frame");
+      writeFrame(m_remoteFd, admittedHeader.data(), admittedHeader.size(),
+                 Clock::now() + m_frameTimeout, "main-out");
+      writeFrame(m_remoteFd, requestBytes.data(), requestBytes.size(),
+                 Clock::now() + m_frameTimeout, "main-out");
+    }
 
     if (!readFrame(m_peerRemoteFd, headerBytes.data(), HEADER_BYTES,
                    Clock::now() + m_frameTimeout, "peer-remote"))
