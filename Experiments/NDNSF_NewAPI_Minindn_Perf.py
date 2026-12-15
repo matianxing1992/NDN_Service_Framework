@@ -24,6 +24,8 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -52,6 +54,7 @@ except ImportError as e:
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SERVICE = "/HELLO"
 CONNECTIVITY_PREFIX = "/connectivity/providerA"
+RTT_INTERVAL_MS = 500
 SVS_GROUP_PREFIX = "/example/hello/group"
 SVS_SYNC_PREFIX = SVS_GROUP_PREFIX
 SVS_LOG_PATTERNS = [
@@ -97,6 +100,10 @@ APP_TARGETS = {
 }
 PROCESS_TERMINATE_TIMEOUT_SECONDS = 5
 PROCESS_KILL_TIMEOUT_SECONDS = 2
+CPU_SAMPLE_INTERVAL_SECONDS = 0.5
+CPU_SAMPLE_ALIGNMENT_NOTE = (
+    "samples come from opportunistic /proc reads in the existing workload polling loop; "
+    "they are not guaranteed to align exactly with request measurement windows")
 
 
 def log(message):
@@ -124,6 +131,9 @@ def build_parser():
                         help="Number of provider nodes")
     parser.add_argument("--output-dir", default="",
                         help="Directory for logs and result files")
+    parser.add_argument("--app-prefix", default="",
+                        help=("Installed NDNSF prefix; use PATH/bin/"
+                              "App_{User,Provider,ServiceController} and PATH/lib"))
     parser.add_argument("--topology", default="",
                         help="Optional MiniNDN topology file with nodes controller, user, provider1..N")
     parser.add_argument("--topology-file", default="",
@@ -245,6 +255,11 @@ def build_parser():
                         help="Enable verbose NDNSF ACK/SVS logging in App_* processes")
     parser.add_argument("--performance-mode", action="store_true",
                         help="Enable App_User reduced per-request benchmark logging")
+    parser.add_argument("--sample-rtt", action="store_true",
+                        help="Measure concurrent ndnping RTT to the first provider in open-loop runs")
+    parser.add_argument("--sample-cpu", action="store_true",
+                        help=("Sample per-actor/per-thread /proc CPU tick counters "
+                              "into cpu-samples.jsonl"))
     parser.add_argument("--disable-tokens", action="store_true",
                         help="Pass --disable-tokens to App_User and App_Provider")
     parser.add_argument("--crypto-diagnostics", action="store_true",
@@ -255,26 +270,8 @@ def build_parser():
                         help="Sample one request out of N for timeline trace and lifecycle CSV output")
     parser.add_argument("--svs-piggyback-trace", action="store_true",
                         help="Enable ndn_svs.SVSPubSub TRACE logs only for app processes")
-    parser.add_argument("--svs-parallel-sync-processing", action="store_true",
-                        help="Enable experimental ndn-svs parallel Sync Interest processing in App_User/App_Provider")
-    parser.add_argument("--svs-parallel-workers", type=int, default=4,
-                        help="Worker count for --svs-parallel-sync-processing")
-    parser.add_argument("--svs-parallel-queue", type=int, default=128,
-                        help="Bounded queue size for --svs-parallel-sync-processing")
     parser.add_argument("--svs-sync-publish", action="store_true",
                         help="Use synchronous SVSPubSub::publish instead of default publishAsync")
-    parser.add_argument("--svs-disable-parallel-production", action="store_true",
-                        help="Disable default ndn-svs parallel Sync Interest production")
-    parser.add_argument("--svs-parallel-production-workers", type=int, default=None,
-                        help="Override NDNSF_SVS_PARALLEL_PRODUCTION worker count")
-    parser.add_argument("--svs-parallel-production-signing", action="store_true",
-                        help="Enable signing parallel Sync production Interests in worker threads")
-    parser.add_argument("--svs-disable-parallel-production-signing", action="store_true",
-                        help="Disable default worker-thread signing for parallel Sync production")
-    parser.add_argument("--svs-parallel-production-extra-block", action="store_true",
-                        help="Build Sync production ApplicationParameters in worker threads")
-    parser.add_argument("--svs-disable-parallel-production-extra-block", action="store_true",
-                        help="Disable default worker-thread ApplicationParameters construction")
     parser.add_argument("--svs-sync-batching", action="store_true",
                         help="Enable experimental ndn-svs local publication-triggered sync batching")
     parser.add_argument("--svs-sync-batch-ms", type=int, default=5,
@@ -310,6 +307,27 @@ def ensure_repo_root():
         raise RuntimeError("Run this experiment from the repository root: {}".format(REPO_ROOT))
 
 
+def configure_app_targets(args):
+    prefix_value = getattr(args, "app_prefix", "")
+    if not prefix_value:
+        return
+    prefix = Path(prefix_value).expanduser().resolve()
+    targets = {
+        "controller": prefix / "bin" / "App_ServiceController",
+        "provider": prefix / "bin" / "App_Provider",
+        "user": prefix / "bin" / "App_User",
+    }
+    missing = [str(path) for path in targets.values() if not os.access(path, os.X_OK)]
+    if missing:
+        raise RuntimeError(
+            "Missing installed app executable(s) under --app-prefix {}: {}".format(
+                prefix, ", ".join(missing)))
+    if not (prefix / "lib" / "libndn-service-framework.so").is_file():
+        raise RuntimeError("Missing installed NDNSF Core library under --app-prefix {}".format(prefix))
+    APP_TARGETS.update(targets)
+    args.app_prefix = str(prefix)
+
+
 def ensure_binaries():
     missing = [str(path) for path in APP_TARGETS.values() if not os.access(path, os.X_OK)]
     if missing:
@@ -318,8 +336,13 @@ def ensure_binaries():
 
 
 def ensure_runtime(args):
+    configure_app_targets(args)
     ensure_repo_root()
     ensure_binaries()
+    if getattr(args, "sample_rtt", False) and (
+            args.workload_mode != "open-loop" or args.connectivity_check or args.svs_only_smoke or
+            args.svs_smoke or args.dk_forwarding_check or args.dk_bootstrap_check):
+        raise RuntimeError("--sample-rtt requires an open-loop RPC workload")
     if args.interval_ms <= 0 or args.duration <= 0:
         raise RuntimeError("--duration and --interval-ms must be positive")
     if args.warmup < 0 or args.max_requests <= 0:
@@ -872,6 +895,11 @@ def parse_face_list(output):
                 "raw": [stripped],
             }
             faces.append(current)
+            compact = re.search(r"\bcounters=\{in=\{(\d+)i\s+(\d+)d[^}]*\}\s+"
+                                r"out=\{(\d+)i\s+(\d+)d[^}]*\}\}", stripped)
+            if compact:
+                names = ("nInInterests", "nInData", "nOutInterests", "nOutData")
+                current["counters"].update(zip(names, map(int, compact.groups())))
             continue
         if current is None:
             continue
@@ -1691,6 +1719,14 @@ def write_provider_cert_runtime_diagnostics(output_dir, args, label):
     return states
 
 
+def app_library_path(args):
+    prefix_value = getattr(args, "app_prefix", "")
+    if not prefix_value:
+        return "/usr/local/lib"
+    prefix_lib = Path(prefix_value).expanduser().resolve() / "lib"
+    return os.pathsep.join([str(prefix_lib), "/usr/local/lib"])
+
+
 def app_env(output_dir, session_base, args):
     default_ndn_log = "ndn_service_framework.*=WARN" if args.performance_mode else "ndn_service_framework.*=INFO"
     ndn_log = os.environ.get("NDN_LOG", default_ndn_log)
@@ -1707,9 +1743,10 @@ def app_env(output_dir, session_base, args):
             "NDN_LOG",
             "ndn_service_framework.*=TRACE:nacabe.*=TRACE:ndn.nacabe.*=TRACE")
     env = {
-        # Native libraries are loaded only from the canonical host install;
-        # a checkout build directory must never shadow that closure.
-        "LD_LIBRARY_PATH": "/usr/local/lib",
+        # Native libraries are loaded only from the selected install prefix
+        # (when given) and the canonical host install; a checkout build
+        # directory must never shadow that closure.
+        "LD_LIBRARY_PATH": app_library_path(args),
         "NDNSF_DISABLE_NDNSD": "1",
         "NDNSF_CONFIG": str(output_dir / "ndnsf.conf"),
         "NDNSF_SESSION_BASE": str(session_base),
@@ -1726,18 +1763,22 @@ def app_env(output_dir, session_base, args):
     if args.performance_mode:
         env["NDNSF_SVS_MAX_APP_PARAMS_BYTES"] = os.environ.get(
             "NDNSF_SVS_MAX_APP_PARAMS_BYTES", "4096")
-        # Keep the SVS piggyback bound as a packet-size safety margin. Message
-        # encoding/signing must fit this bound; increasing it is not a
-        # performance workaround.
-        env["NDNSF_SVS_MAX_PIGGYDATA_BYTES"] = os.environ.get(
-            "NDNSF_SVS_MAX_PIGGYDATA_BYTES", "800")
-        env["NDNSF_SVS_PARALLEL_PRODUCTION"] = os.environ.get(
-            "NDNSF_SVS_PARALLEL_PRODUCTION", "4")
+    # Explicit legacy settings let this harness repeat runs on the old SDK.
+    if "NDNSF_SVS_MAX_PIGGYDATA_BYTES" in os.environ:
+        env["NDNSF_SVS_MAX_PIGGYDATA_BYTES"] = os.environ["NDNSF_SVS_MAX_PIGGYDATA_BYTES"]
     if "NDNSF_SVS_PERIODIC_SYNC_MS" in os.environ:
         env["NDNSF_SVS_PERIODIC_SYNC_MS"] = os.environ["NDNSF_SVS_PERIODIC_SYNC_MS"]
     for name in (
+            "NDNSF_BENCHMARK_LIFECYCLE_SAMPLE_RATE",
             "NDNSF_HANDLER_THREADS",
             "NDNSF_ACK_THREADS",
+            "NDNSF_SVS_ISOLATED_TRANSPORT",
+            "NDNSF_SVS_ISOLATED_VALIDATION",
+            "NDNSF_SVS_VALIDATION_LANES",
+            "NDNSF_SVS_SUPPRESS_UNSOLICITED_DATA",
+            "NDNSF_SVS_VALIDATION_TRACE",
+            "NDNSF_SVS_ASYNC_SELECTION",
+            "NDNSF_PROVIDER_ASYNC_SCOPED_UNWRAP",
             "NDNSF_SVS_PUBLICATION_FETCH_RETRIES",
             "NDNSF_SVS_PUBLICATION_FETCH_INNER_RETRIES",
             "NDNSF_SVS_PUBLICATION_FETCH_LIFETIME_MS",
@@ -1763,25 +1804,8 @@ def app_env(output_dir, session_base, args):
     if getattr(args, "diag_plaintext_response", False):
         env["NDNSF_CRYPTO_DIAG"] = "1"
         env["NDNSF_DIAG_PLAINTEXT_RESPONSE"] = "1"
-    if getattr(args, "svs_parallel_sync_processing", False):
-        env["NDNSF_SVS_PARALLEL_SYNC"] = "1"
-        env["NDNSF_SVS_PARALLEL_WORKERS"] = str(max(1, args.svs_parallel_workers))
-        env["NDNSF_SVS_PARALLEL_QUEUE"] = str(max(1, args.svs_parallel_queue))
     if getattr(args, "svs_sync_publish", False):
         env["NDNSF_SVS_ASYNC_PUBLISH"] = "0"
-    if getattr(args, "svs_disable_parallel_production", False):
-        env["NDNSF_SVS_PARALLEL_PRODUCTION"] = "0"
-    elif getattr(args, "svs_parallel_production_workers", None) is not None:
-        env["NDNSF_SVS_PARALLEL_PRODUCTION"] = str(
-            max(1, args.svs_parallel_production_workers))
-    if getattr(args, "svs_disable_parallel_production_signing", False):
-        env["NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING"] = "0"
-    elif getattr(args, "svs_parallel_production_signing", False):
-        env["NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING"] = "1"
-    if getattr(args, "svs_disable_parallel_production_extra_block", False):
-        env["NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK"] = "0"
-    elif getattr(args, "svs_parallel_production_extra_block", False):
-        env["NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK"] = "1"
     if getattr(args, "svs_sync_batching", False):
         env["NDNSF_SVS_SYNC_BATCHING"] = "1"
         env["NDNSF_SVS_SYNC_BATCH_MS"] = str(max(0, args.svs_sync_batch_ms))
@@ -1805,6 +1829,8 @@ def start_process(node, name, binary, argv, output_dir, session_base, processes,
                        shell=True,
                        stdout=log_file,
                        stderr=subprocess.STDOUT)
+    if getattr(args, "sample_cpu", False):
+        process._ndnsf_starttime = proc_starttime(process.pid)
     processes.append((process, log_file))
     return process, log_path
 
@@ -1869,6 +1895,213 @@ def stop_processes(processes):
         log_file.close()
 
 
+def read_proc_cpu_stat(path):
+    try:
+        text = Path(path).read_text(errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return None, "exited"
+    except OSError as exc:
+        return None, "unavailable: {}".format(exc.__class__.__name__)
+    try:
+        open_paren = text.find("(")
+        close_paren = text.rfind(")")
+        if open_paren < 0 or close_paren <= open_paren:
+            return None, "malformed"
+        fields = text[close_paren + 1:].split()
+        if len(fields) < 20:
+            return None, "malformed"
+        return {
+            "comm": text[open_paren + 1:close_paren],
+            "user_ticks": int(fields[11]),
+            "system_ticks": int(fields[12]),
+            "starttime": int(fields[19]),
+        }, None
+    except (IndexError, ValueError):
+        return None, "malformed"
+
+
+def proc_starttime(pid):
+    stat, _ = read_proc_cpu_stat(Path("/proc") / str(pid) / "stat")
+    return stat["starttime"] if stat else None
+
+
+def cpu_clk_tck():
+    try:
+        return int(os.sysconf("SC_CLK_TCK"))
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def cpu_sample_actor(log_file):
+    logfile = Path(log_file.name)
+    actor = logfile.stem
+    if actor == "user":
+        role = "user"
+    elif actor == "controller":
+        role = "controller"
+    elif actor.startswith("provider-"):
+        role = "provider"
+    else:
+        role = "auxiliary"
+    return actor, role, str(logfile)
+
+
+class CpuSampler:
+    def __init__(self, output_dir, label, processes):
+        self.path = output_dir / "cpu-samples.jsonl"
+        self.stream = self.path.open("w")
+        self.label = label
+        self.started_ns = time.monotonic_ns()
+        self.sample_passes = 0
+        self.unavailable_samples = 0
+        self.sc_clk_tck = cpu_clk_tck()
+        self.identities = {}
+        actors = []
+        for process, log_file in processes:
+            actor, role, logfile = cpu_sample_actor(log_file)
+            self.identities[actor] = getattr(process, "_ndnsf_starttime", None)
+            actors.append({
+                "actor": actor,
+                "role": role,
+                "logfile": logfile,
+                "pid": process.pid,
+                "starttime": self.identities[actor],
+            })
+        self._write({
+            "type": "sampling_boundary",
+            "event": "start",
+            "timestamp_monotonic_ns": self.started_ns,
+            "clock": "CLOCK_MONOTONIC (time.monotonic_ns)",
+            "workload_label": label,
+            "sample_interval_seconds": CPU_SAMPLE_INTERVAL_SECONDS,
+            "sample_frequency_hz": 1.0 / CPU_SAMPLE_INTERVAL_SECONDS,
+            "sampling_cadence": "every iteration of the existing workload polling loop",
+            "alignment_note": CPU_SAMPLE_ALIGNMENT_NOTE,
+            "sc_clk_tck": self.sc_clk_tck,
+            "actors": actors,
+        })
+
+    def _write(self, record):
+        if self.stream is None:
+            return
+        try:
+            self.stream.write(json.dumps(record, sort_keys=True) + "\n")
+            self.stream.flush()
+        except OSError as exc:
+            log("WARNING: CPU sampling write failed: {}".format(exc))
+            try:
+                self.stream.close()
+            except OSError:
+                pass
+            self.stream = None
+
+    def _record(self, base, scope, tid, stat, status, reason=None,
+                expected_starttime=None, exit_status=None):
+        record = dict(base)
+        record.update({
+            "scope": scope,
+            "tid": tid,
+            "status": status,
+            "reason": reason,
+            "process_exit_status": exit_status,
+            "comm": None,
+            "user_ticks": None,
+            "system_ticks": None,
+            "starttime": None,
+        })
+        if stat is not None:
+            record.update(stat)
+        if expected_starttime is not None:
+            record["expected_starttime"] = expected_starttime
+        if status != "ok":
+            self.unavailable_samples += 1
+        self._write(record)
+
+    def sample(self, processes):
+        if self.stream is None:
+            return
+        self.sample_passes += 1
+        for process, log_file in processes:
+            actor, role, logfile = cpu_sample_actor(log_file)
+            base = {
+                "type": "cpu_sample",
+                "timestamp_monotonic_ns": time.monotonic_ns(),
+                "clock": "CLOCK_MONOTONIC (time.monotonic_ns)",
+                "workload_label": self.label,
+                "sample_pass": self.sample_passes,
+                "actor": actor,
+                "role": role,
+                "logfile": logfile,
+                "pid": process.pid,
+                "sc_clk_tck": self.sc_clk_tck,
+            }
+            exit_status = process.poll()
+            if exit_status is not None:
+                self._record(base, "process", None, None, "unavailable",
+                             "process_exited", exit_status=exit_status)
+                continue
+            stat, reason = read_proc_cpu_stat(Path("/proc") / str(process.pid) / "stat")
+            identity = self.identities.get(actor)
+            if stat is None:
+                self._record(base, "process", None, None, "unavailable",
+                             reason, exit_status=exit_status)
+                continue
+            if identity is not None and stat["starttime"] != identity:
+                self._record(base, "process", None, stat, "unavailable",
+                             "pid_reuse_detected", expected_starttime=identity,
+                             exit_status=exit_status)
+                continue
+            self.identities[actor] = stat["starttime"]
+            self._record(base, "process", None, stat, "ok", exit_status=exit_status)
+            self._sample_threads(base, process, exit_status)
+
+    def _sample_threads(self, base, process, exit_status):
+        task_dir = Path("/proc") / str(process.pid) / "task"
+        try:
+            tids = sorted(int(entry.name) for entry in task_dir.iterdir()
+                          if entry.name.isdigit())
+        except (FileNotFoundError, ProcessLookupError):
+            self._record(base, "thread", None, None, "unavailable",
+                         "process_exited", exit_status=exit_status)
+            return
+        except OSError as exc:
+            self._record(base, "thread", None, None, "unavailable",
+                         "unavailable: {}".format(exc.__class__.__name__),
+                         exit_status=exit_status)
+            return
+        if not tids:
+            self._record(base, "thread", None, None, "unavailable",
+                         "no_task_entries", exit_status=exit_status)
+            return
+        for tid in tids:
+            stat, reason = read_proc_cpu_stat(task_dir / str(tid) / "stat")
+            self._record(base, "thread", tid, stat, "ok" if stat else "unavailable",
+                         reason, exit_status=exit_status)
+
+    def close(self):
+        if self.stream is None:
+            return
+        ended_ns = time.monotonic_ns()
+        self._write({
+            "type": "sampling_boundary",
+            "event": "end",
+            "timestamp_monotonic_ns": ended_ns,
+            "start_timestamp_monotonic_ns": self.started_ns,
+            "elapsed_seconds": (ended_ns - self.started_ns) / 1000000000.0,
+            "clock": "CLOCK_MONOTONIC (time.monotonic_ns)",
+            "workload_label": self.label,
+            "sample_passes": self.sample_passes,
+            "unavailable_samples": self.unavailable_samples,
+            "sc_clk_tck": self.sc_clk_tck,
+            "alignment_note": CPU_SAMPLE_ALIGNMENT_NOTE,
+            "boundary_note": ("end is recorded in the run finally block before "
+                              "stop_processes, so it includes post-loop summary work"),
+        })
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+
+
 def wait_for_log(log_path, pattern, timeout_s, process=None):
     deadline = time.time() + timeout_s
     compiled = re.compile(pattern)
@@ -1888,14 +2121,23 @@ class ProviderReadinessError(RuntimeError):
         self.readiness = readiness
 
 
+def hello_service_registration_pattern(provider_id):
+    return (
+        r"(?:Provider {} registered service /HELLO(?=\s|$)|"
+        r"Registered service handler for /HELLO(?=\s|$)|"
+        r"registered scoped service prefix=/(?:8=)?HELLO generation=[1-9][0-9]*(?=\s|$))"
+    ).format(re.escape(provider_id))
+
+
 def provider_ready_state(log_path, provider_id):
     text = log_path.read_text(errors="replace") if log_path.exists() else ""
+    service_registration = hello_service_registration_pattern(provider_id)
     event_patterns = {
         "provider_process_start": r"\[MiniNDN Harness\] event=provider_process_start timestamp_us=(\d+)",
         "provider_cert_server_ready": r"^([0-9]+\.[0-9]+)\s+.*Serving certificate name=/example/hello/provider/{}".format(
             re.escape(provider_id)),
         "provider_svs_ready": r"^([0-9]+\.[0-9]+)\s+.*Register NDNSF Messages in ndn-svs",
-        "provider_service_registered": r"^([0-9]+\.[0-9]+)\s+.*Registered service handler for /HELLO",
+        "provider_service_registered": r"^([0-9]+\.[0-9]+)\s+.*" + service_registration,
     }
     timestamps = {}
     for key, pattern in event_patterns.items():
@@ -1906,12 +2148,10 @@ def provider_ready_state(log_path, provider_id):
     checks = {
         "split_signing_ecdsa": bool(re.search(
             r"NDNSF_CERT_SELECTION role=provider .*splitSigning=true", text)),
-        "service_registered": bool(re.search(
-            r"Provider {} registered service /HELLO|Registered service handler for /HELLO".format(
-                re.escape(provider_id)), text)),
+        "service_registered": bool(re.search(service_registration, text)),
         "provider_permission_installed": bool(re.search(
-            r"Installed provider permission provider=/example/hello/provider/{}/HELLO service=/HELLO".format(
-                re.escape(provider_id)), text)),
+            (r"Installed provider permission provider=/example/hello/provider/{}/HELLO "
+             r"service=/(?:8=)?HELLO(?:\s|$)").format(re.escape(provider_id)), text)),
         "svs_initialized_or_subscribed": bool(re.search(
             r"Register NDNSF Messages in ndn-svs|SVS request subscription regex|"
             r"\^\(<>.*\)<NDNSF><REQUEST><1><HELLO>", text)),
@@ -2061,6 +2301,39 @@ def percentile(values, pct):
     ordered = sorted(values)
     index = int((pct / 100.0) * len(ordered) + 0.999999) - 1
     return ordered[max(0, min(index, len(ordered) - 1))]
+
+
+def parse_loaded_rtt(path, start_ns, end_ns):
+    """Summarize ndnping replies received inside the observer window."""
+    if type(start_ns) is not int or type(end_ns) is not int or not 0 < start_ns < end_ns:
+        raise ValueError("invalid RTT measurement window")
+    reply = re.compile(r"content from (\S+): seq=(\d+) time=(\d+(?:\.\d+)?) ms")
+    samples = []
+    sequences = set()
+    with path.open() as stream:
+        for number, line in enumerate(stream, 1):
+            stamp, separator, output = line.partition(" ")
+            if not separator or not stamp.isdecimal():
+                raise ValueError("invalid RTT timestamp on line {}".format(number))
+            if not start_ns <= int(stamp) < end_ns or not output.strip():
+                continue
+            match = reply.fullmatch(output.strip())
+            if not match or match[1] != CONNECTIVITY_PREFIX:
+                raise ValueError("unexpected RTT probe output on line {}".format(number))
+            sequence, rtt_ms = int(match[2]), float(match[3])
+            if sequence in sequences or not 0 < rtt_ms < float("inf"):
+                raise ValueError("duplicate or invalid RTT reply on line {}".format(number))
+            sequences.add(sequence)
+            samples.append(rtt_ms)
+    if not samples:
+        raise RuntimeError("no ndnping replies in observer window")
+    return {
+        "samples": len(samples),
+        "mean_ms": statistics.mean(samples),
+        "p50_ms": percentile(samples, 50),
+        "p95_ms": percentile(samples, 95),
+        "p99_ms": percentile(samples, 99),
+    }
 
 
 def parse_key_values(line):
@@ -2227,7 +2500,7 @@ def collect_startup_timestamps(output_dir):
                 (r"^([0-9]+\.[0-9]+).*Register NDNSF Messages in ndn-svs", "sec"),
             ]),
             "provider_service_registered": first_timestamp_us_from_log(log_path, [
-                (r"^([0-9]+\.[0-9]+).*Registered service handler for /HELLO", "sec"),
+                (r"^([0-9]+\.[0-9]+).*" + hello_service_registration_pattern(provider_id), "sec"),
             ]),
             "first_ack_published": first_timestamp_us_from_log(log_path, [
                 (r"event=ACK_PUBLISHED timestamp_us=(\d+)", "us"),
@@ -2426,7 +2699,395 @@ def collect_crypto_diagnostics(output_dir):
     }
 
 
-def collect_post_ack_pipeline(output_dir, sent_request_ids=None):
+def current_trace_markers():
+    # Unlike the legacy [NDNSF_TRACE] lines these markers have no brackets.
+    return ("NDNSF_CONTROL_TIMING ", "NDNSF_PHASE_TIMING ", "NDNSF_TIMELINE ")
+
+
+def logs_contain_marker(output_dir, marker):
+    for log_path in sorted(output_dir.glob("*.log")):
+        with log_path.open(errors="replace") as f:
+            for line in f:
+                if marker in line:
+                    return True
+    return False
+
+
+def collect_current_telemetry_events(output_dir):
+    """Return every current-format event, including events outside the cohort."""
+    markers = current_trace_markers()
+    events = []
+    for log_path in sorted(output_dir.glob("*.log")):
+        with log_path.open(errors="replace") as f:
+            for line in f:
+                marker = next((item for item in markers if item in line), None)
+                if marker is None:
+                    continue
+                kv = parse_key_values(line[line.index(marker):])
+                if not kv:
+                    continue
+                row = dict(kv)
+                row["source_log"] = log_path.name
+                row["trace_marker"] = marker.strip()
+                events.append(row)
+    return events
+
+
+def current_event_steady_us(row):
+    value = row.get("steady_us", "")
+    if value in ("", None):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def current_event_attempt(row):
+    value = str(row.get("attempt", "") or "")
+    if value in ("", "0", "none", "request"):
+        return ""
+    return value
+
+
+def group_current_rows_by_attempt(rows):
+    """Separate retries; unassigned rows are ambiguous only with several attempts."""
+    explicit = sorted({current_event_attempt(row) for row in rows} - {""})
+    groups = defaultdict(list)
+    unassigned = []
+    for row in rows:
+        attempt = current_event_attempt(row)
+        if attempt:
+            groups[attempt].append(row)
+        else:
+            unassigned.append(row)
+    if not explicit:
+        groups["request"].extend(unassigned)
+        unassigned = []
+    elif len(explicit) == 1:
+        groups[explicit[0]].extend(unassigned)
+        unassigned = []
+    return groups, unassigned, bool(unassigned)
+
+
+def current_first_steady(rows, role, event):
+    candidates = []
+    for index, row in enumerate(rows):
+        if row.get("role", "") != role or row.get("event", "") != event:
+            continue
+        steady_us = current_event_steady_us(row)
+        if steady_us is None:
+            continue
+        candidates.append((steady_us, index))
+    return min(candidates)[0] if candidates else None
+
+
+def current_interval(rows, role, start_event, end_event):
+    start_us = current_first_steady(rows, role, start_event)
+    if start_us is None:
+        return {
+            "start_us": None, "end_us": None, "interval_us": None,
+            "status": "missing_start", "valid": False,
+        }
+    # Keep the raw first-to-first delta so an out-of-order pair remains
+    # negative and visible instead of being silently clamped or retried.
+    end_us = current_first_steady(rows, role, end_event)
+    if end_us is None:
+        return {
+            "start_us": start_us, "end_us": None, "interval_us": None,
+            "status": "missing_end", "valid": False,
+        }
+    interval_us = end_us - start_us
+    status = "valid" if interval_us >= 0 else "negative"
+    return {
+        "start_us": start_us, "end_us": end_us, "interval_us": interval_us,
+        "status": status, "valid": status == "valid",
+    }
+
+
+def current_interval_specs():
+    return (
+        ("user_queued_local_to_admitted", "user", "QUEUED_LOCAL", "ADMITTED"),
+        ("user_admitted_to_request_published", "user", "ADMITTED", "REQUEST_PUBLISHED"),
+        ("user_request_published_to_ack_observed", "user", "REQUEST_PUBLISHED", "ACK_OBSERVED"),
+        ("user_ack_observed_to_ack_matched", "user", "ACK_OBSERVED", "ACK_MATCHED"),
+        ("user_ack_matched_to_provider_selected", "user", "ACK_MATCHED", "PROVIDER_SELECTED"),
+        ("user_provider_selected_to_selection_published", "user", "PROVIDER_SELECTED", "SELECTION_PUBLISHED"),
+        ("user_selection_published_to_response_observed", "user", "SELECTION_PUBLISHED", "RESPONSE_OBSERVED"),
+        ("user_response_observed_to_response_decrypted", "user", "RESPONSE_OBSERVED", "RESPONSE_DECRYPTED"),
+        ("user_response_decrypted_to_callback_fired", "user", "RESPONSE_DECRYPTED", "CALLBACK_FIRED"),
+        ("user_callback_fired_to_completed", "user", "CALLBACK_FIRED", "COMPLETED"),
+        ("user_queued_local_to_completed", "user", "QUEUED_LOCAL", "COMPLETED"),
+        ("provider_request_received_to_ack_published", "provider", "REQUEST_RECEIVED", "ACK_PUBLISHED"),
+        ("provider_ack_published_to_selection_received", "provider", "ACK_PUBLISHED", "SELECTION_RECEIVED"),
+        ("provider_selection_received_to_scoped_input_acquire_begin", "provider",
+         "SELECTION_RECEIVED", "SCOPED_INPUT_ACQUIRE_BEGIN"),
+        ("provider_scoped_input_acquire_begin_to_ready", "provider",
+         "SCOPED_INPUT_ACQUIRE_BEGIN", "SCOPED_INPUT_READY"),
+        ("provider_scoped_input_ready_to_dispatch_enter", "provider",
+         "SCOPED_INPUT_READY", "SCOPED_INPUT_DISPATCH_ENTER"),
+        ("provider_scoped_input_dispatch_enter_to_execution_done", "provider",
+         "SCOPED_INPUT_DISPATCH_ENTER", "EXECUTION_DONE"),
+        ("provider_execution_done_to_response_published", "provider",
+         "EXECUTION_DONE", "RESPONSE_PUBLISHED"),
+        ("provider_request_received_to_response_published", "provider",
+         "REQUEST_RECEIVED", "RESPONSE_PUBLISHED"),
+    )
+
+
+def collect_current_post_ack_pipeline(output_dir, events=None, sent_request_ids=None):
+    """Current CONTROL/PHASE/TIMELINE schema; intervals are steady-clock deltas."""
+    events = collect_current_telemetry_events(output_dir) if events is None else events
+    cohort = set(sent_request_ids or [])
+    by_request = defaultdict(list)
+    for event in events:
+        if event.get("requestId"):
+            by_request[event["requestId"]].append(event)
+    all_request_ids = sorted(by_request)
+    request_ids = [rid for rid in all_request_ids if not cohort or rid in cohort]
+
+    raw_path = output_dir / "post_ack_pipeline_events.jsonl"
+    with raw_path.open("w") as f:
+        for row in events:
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+
+    rows = []
+    interval_names = [spec[0] for spec in current_interval_specs()]
+    publish_rows = []
+    ambiguous_requests = 0
+    for request_id in request_ids:
+        request_events = by_request[request_id]
+        groups, unassigned, ambiguous = group_current_rows_by_attempt(request_events)
+        if ambiguous:
+            ambiguous_requests += 1
+            groups["ambiguous"] = unassigned
+        for attempt, group in sorted(groups.items()):
+            row = {
+                "request_id": request_id,
+                "attempt": attempt,
+                "attempt_ambiguous": bool(ambiguous and attempt == "ambiguous"),
+                "source_logs": ",".join(sorted({item.get("source_log", "")
+                                                for item in group})),
+                "event_count": len(group),
+            }
+            valid_count = missing_count = negative_count = 0
+            for name, role, start_event, end_event in current_interval_specs():
+                interval = current_interval(group, role, start_event, end_event)
+                row[name] = interval
+                if interval["valid"]:
+                    valid_count += 1
+                elif interval["status"] == "negative":
+                    negative_count += 1
+                else:
+                    missing_count += 1
+            row["valid_interval_count"] = valid_count
+            row["missing_interval_count"] = missing_count
+            row["negative_interval_count"] = negative_count
+            row["complete_sample"] = bool(
+                not row["attempt_ambiguous"] and missing_count == 0 and negative_count == 0)
+            rows.append(row)
+
+        # Publish intervals are SDK publication completion, not Face sends.
+        explicit = sorted({current_event_attempt(item) for item in request_events} - {""})
+        publish_groups = defaultdict(list)
+        publish_ambiguous = []
+        for item in request_events:
+            if item.get("trace_marker") != "NDNSF_CONTROL_TIMING":
+                continue
+            event = item.get("event", "")
+            if event not in ("SVS_PUBLISH_BEGIN", "SVS_PUBLISH_DONE"):
+                continue
+            attempt = current_event_attempt(item)
+            if not attempt and len(explicit) == 1:
+                attempt = explicit[0]
+            elif not attempt and not explicit:
+                attempt = "request"
+            if not attempt:
+                publish_ambiguous.append(item)
+                continue
+            publish_groups[(attempt, item.get("role", ""),
+                            item.get("messageType", ""))].append(item)
+        for (attempt, role, message_type), items in sorted(publish_groups.items()):
+            pending = []
+            for item in items:
+                if item.get("event") == "SVS_PUBLISH_BEGIN":
+                    pending.append(item)
+                    continue
+                begin = pending.pop(0) if pending else None
+                begin_us = current_event_steady_us(begin) if begin else None
+                end_us = current_event_steady_us(item)
+                if begin_us is None or end_us is None:
+                    interval_us, status = None, "missing_begin"
+                else:
+                    interval_us = end_us - begin_us
+                    status = "valid" if interval_us >= 0 else "negative"
+                publish_rows.append({
+                    "request_id": request_id, "attempt": attempt, "role": role,
+                    "message_type": message_type,
+                    "begin_us": begin_us, "end_us": end_us,
+                    "interval_us": interval_us, "status": status,
+                    "valid": status == "valid",
+                    "begin_source_log": begin.get("source_log", "") if begin else "",
+                    "end_source_log": item.get("source_log", ""),
+                })
+            for begin in pending:
+                publish_rows.append({
+                    "request_id": request_id, "attempt": attempt, "role": role,
+                    "message_type": message_type,
+                    "begin_us": current_event_steady_us(begin), "end_us": None,
+                    "interval_us": None, "status": "missing_end", "valid": False,
+                    "begin_source_log": begin.get("source_log", ""),
+                    "end_source_log": "",
+                })
+        for item in publish_ambiguous:
+            publish_rows.append({
+                "request_id": request_id, "attempt": "ambiguous",
+                "role": item.get("role", ""),
+                "message_type": item.get("messageType", ""),
+                "begin_us": current_event_steady_us(item)
+                if item.get("event") == "SVS_PUBLISH_BEGIN" else None,
+                "end_us": current_event_steady_us(item)
+                if item.get("event") == "SVS_PUBLISH_DONE" else None,
+                "interval_us": None, "status": "ambiguous_attempt", "valid": False,
+                "begin_source_log": item.get("source_log", "")
+                if item.get("event") == "SVS_PUBLISH_BEGIN" else "",
+                "end_source_log": item.get("source_log", "")
+                if item.get("event") == "SVS_PUBLISH_DONE" else "",
+            })
+
+    interval_stats = {}
+    for name in interval_names:
+        intervals = [row[name] for row in rows]
+        values = [item["interval_us"] for item in intervals if item["valid"]]
+        interval_stats[name] = {
+            "count": len(intervals),
+            "valid_count": len(values),
+            "missing_count": sum(1 for item in intervals
+                                 if item["status"] in ("missing_start", "missing_end")),
+            "negative_count": sum(1 for item in intervals if item["status"] == "negative"),
+            "min_us": min(values) if values else None,
+            "mean_us": sum(values) / len(values) if values else None,
+            "p50_us": percentile(values, 50) if values else None,
+            "p95_us": percentile(values, 95) if values else None,
+            "p99_us": percentile(values, 99) if values else None,
+            "max_us": max(values) if values else None,
+        }
+
+    publish_stats = {}
+    publish_groups = defaultdict(list)
+    for row in publish_rows:
+        publish_groups[(row["role"], row["message_type"])].append(row)
+    for (role, message_type), items in sorted(publish_groups.items()):
+        values = [item["interval_us"] for item in items if item["valid"]]
+        publish_stats["{}.{}".format(role, message_type)] = {
+            "count": len(items), "valid_count": len(values),
+            "missing_count": sum(1 for item in items
+                                 if item["status"] in ("missing_begin", "missing_end")),
+            "negative_count": sum(1 for item in items if item["status"] == "negative"),
+            "ambiguous_count": sum(1 for item in items
+                                   if item["status"] == "ambiguous_attempt"),
+            "mean_us": sum(values) / len(values) if values else None,
+            "p50_us": percentile(values, 50) if values else None,
+            "p95_us": percentile(values, 95) if values else None,
+            "p99_us": percentile(values, 99) if values else None,
+        }
+
+    fieldnames = [
+        "request_id", "attempt", "attempt_ambiguous", "source_logs", "event_count",
+        "valid_interval_count", "missing_interval_count", "negative_interval_count",
+        "complete_sample",
+    ]
+    for name in interval_names:
+        fieldnames.extend([name + "_us", name + "_status"])
+    csv_path = output_dir / "post_ack_pipeline.csv"
+    with csv_path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            flat = {key: row[key] for key in fieldnames if key in row}
+            for name in interval_names:
+                flat[name + "_us"] = row[name]["interval_us"]
+                flat[name + "_status"] = row[name]["status"]
+            writer.writerow(flat)
+
+    publish_csv_path = output_dir / "post_ack_pipeline_publish_intervals.csv"
+    publish_fieldnames = [
+        "request_id", "attempt", "role", "message_type", "begin_us", "end_us",
+        "interval_us", "status", "valid", "begin_source_log", "end_source_log",
+    ]
+    with publish_csv_path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=publish_fieldnames)
+        writer.writeheader()
+        writer.writerows(publish_rows)
+
+    complete_count = sum(1 for row in rows if row["complete_sample"])
+    trace_requests = len(all_request_ids)
+    if not events:
+        status = "unavailable"
+    elif complete_count == 0:
+        status = "incomplete"
+    elif complete_count == len(rows):
+        status = "complete"
+    else:
+        status = "partial"
+    legacy_keys = [
+        "pending_created", "request_pending_completed", "request_pending_timeout",
+        "request_pending_erased", "ack_match_attempt", "ack_match_attempt_pre_decrypt",
+        "ack_match_attempt_decoded", "ack_matched_pending_call",
+        "ack_match_failed_no_pending", "ack_match_failed_expired_call",
+        "ack_match_failed_request_id_mismatch", "ack_match_skipped_pre_decrypt",
+        "selection_invoked", "selection_completed", "selection_attempted",
+        "selection_scheduled", "selection_published", "selection_publish_failed",
+        "selection_skipped", "selection_rejected", "selection_no_pending",
+        "callback_skipped_no_pending", "callback_skipped_timeout",
+        "requests_with_no_selection", "requests_timed_out_before_selection",
+        "requests_timed_out_after_selection_before_selection",
+    ]
+    summary = {key: 0 for key in legacy_keys}
+    summary.update({
+        "schema": "current_control_timing_v1",
+        "status": status,
+        "current_event_count": len(events),
+        "request_count": len(request_ids),
+        "attempt_row_count": len(rows),
+        "trace_request_count": trace_requests,
+        "cohort_request_count": len(cohort),
+        "complete_sample_count": complete_count,
+        "incomplete_sample_count": len(rows) - complete_count,
+        "attempt_ambiguous_request_count": ambiguous_requests,
+        "failure_classification_status": "not_available_current_schema",
+        "failure_buckets": {},
+        "failed_request_count_classified": 0,
+        "sampling_coverage": {
+            "mode": "request_id_sample_rate_filtered",
+            "note": ("CONTROL/TIMELINE are request-sampled; PHASE may be unsampled. "
+                     "Endpoint presence alone does not establish a complete path. "
+                     "Absent events are not necessarily execution failures."),
+            "trace_request_count": trace_requests,
+            "cohort_request_count": len(cohort),
+            "analyzed_request_count": len(request_ids),
+            "requests_with_complete_samples": complete_count,
+        },
+        "clock_scope": "same_host_minindn_steady_us",
+        "publish_interval_semantics": (
+            "SVS_PUBLISH_BEGIN to SVS_PUBLISH_DONE SDK publication completion, "
+            "not a Face send callback"),
+        "interval_stats": interval_stats,
+        "publish_interval_stats": publish_stats,
+    })
+    json_path = output_dir / "post_ack_pipeline_summary.json"
+    json_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    return {
+        "summary": summary,
+        "csv": str(csv_path),
+        "json": str(json_path),
+        "raw_jsonl": str(raw_path),
+        "publish_csv": str(publish_csv_path),
+    }
+
+
+def collect_legacy_post_ack_pipeline(output_dir, sent_request_ids=None,
+                                     trace_present=True):
     user_log = output_dir / "user.log"
     sent_request_ids = set(sent_request_ids or [])
     per_request = defaultdict(lambda: {
@@ -2858,12 +3519,35 @@ def collect_post_ack_pipeline(output_dir, sent_request_ids=None):
     summary["request_count"] = len(all_request_ids)
     summary["failed_request_count_classified"] = failed_count
     summary["failure_buckets"] = failure_buckets
+    summary["schema"] = "legacy_ndnsf_trace"
+    summary["status"] = "legacy_available" if trace_present else "unavailable"
+    summary["sampling_coverage"] = {
+        "mode": "legacy_trace_lines",
+        "note": ("Legacy [NDNSF_TRACE] failure buckets are only meaningful for "
+                 "runs that emitted that schema."),
+        "trace_present": bool(trace_present),
+        "request_count": len(all_request_ids),
+    }
     json_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     return {
         "summary": summary,
         "csv": str(csv_path),
         "json": str(json_path),
     }
+
+
+def collect_post_ack_pipeline(output_dir, sent_request_ids=None):
+    current_events = collect_current_telemetry_events(output_dir)
+    has_control = any(row.get("trace_marker") == "NDNSF_CONTROL_TIMING"
+                      and row.get("event") for row in current_events)
+    legacy_present = logs_contain_marker(output_dir, "[NDNSF_TRACE]")
+    # CONTROL is the authoritative current schema. PHASE/TIMELINE alone still
+    # mean a nonzero current trace, so report incomplete instead of unavailable.
+    if has_control or (current_events and not legacy_present):
+        return collect_current_post_ack_pipeline(
+            output_dir, current_events, sent_request_ids)
+    return collect_legacy_post_ack_pipeline(
+        output_dir, sent_request_ids, trace_present=legacy_present)
 
 
 def parse_results(output_dir, app_csv, request_csv, args, readiness=None):
@@ -3103,6 +3787,20 @@ def parse_results(output_dir, app_csv, request_csv, args, readiness=None):
         completion_throughput = (
             float(summary_success) / configured_duration) if configured_duration > 0.0 else 0.0
         timestamp_metrics["actual_successful_responses_per_second"] = completion_throughput
+    measurement_duration_s = parse_float_like(
+        open_loop_summary.get("measurement_window_s"), float(args.duration or 0.0))
+    issued_in_window = parse_int_like(open_loop_summary.get("issued_in_window"), None)
+    completed_in_window = parse_int_like(open_loop_summary.get("completed_in_window"), None)
+    measurement_window = None
+    if (measurement_duration_s > 0
+            and issued_in_window is not None and completed_in_window is not None):
+        measurement_window = {
+            "duration_s": measurement_duration_s,
+            "issued_count": issued_in_window,
+            "completed_count": completed_in_window,
+            "issued_per_second": issued_in_window / measurement_duration_s,
+            "completed_per_second": completed_in_window / measurement_duration_s,
+        }
     selected_distribution = dict(Counter(
         row["selected_provider"] for row in rows if row["selected_provider"]))
     provider_skew = selected_provider_skew(selected_distribution)
@@ -3127,6 +3825,7 @@ def parse_results(output_dir, app_csv, request_csv, args, readiness=None):
             timestamp_metrics["actual_successful_responses_per_second"]),
         "achieved_offered_ratio": (achieved / offered) if offered > 0.0 else 0.0,
         "completion_throughput_rps": completion_throughput,
+        "measurement_window": measurement_window,
         "request_timestamp_span_s": timestamp_metrics["request_timestamp_span_s"],
         "perf_request_sent_count": timestamp_metrics["perf_request_sent_count"],
         "first_request_sent_ts": timestamp_metrics["first_request_sent_ts"],
@@ -3218,6 +3917,14 @@ def parse_results(output_dir, app_csv, request_csv, args, readiness=None):
         "requests_csv": str(request_csv),
     }
     summary["achieved_rate_warning"] = achieved_rate_warning(summary)
+    if getattr(args, "sample_rtt", False):
+        start = int(open_loop_summary.get("measurement_start_monotonic_ns", 0))
+        end = int(open_loop_summary.get("measurement_end_monotonic_ns", 0))
+        rtt = parse_loaded_rtt(output_dir / "loaded-ndnping.log", start, end)
+        if abs(rtt["samples"] - (end - start) / (RTT_INTERVAL_MS * 1_000_000)) > 1:
+            raise RuntimeError("Incomplete or inconsistent loaded RTT sampling window")
+        rtt.update(provider=selected_provider_nodes(args)[0], start_ns=start, end_ns=end)
+        summary["loaded_rtt"] = rtt
     summary["failure_breakdown"] = {
         "request_generation_skipped": outstanding_limit_skip_count,
         "request_timeout": timed_out_count,
@@ -3588,6 +4295,10 @@ def write_summary(output_dir, summary):
         "workload notes:",
     ]
     lines.extend("  - {}".format(note) for note in summary["workload_notes"])
+    if "loaded_rtt" in summary:
+        lines.append("Loaded RTT to {provider} over {samples} replies, mean {mean_ms:.3f} ms, "
+                     "p50 {p50_ms:.3f} ms, p95 {p95_ms:.3f} ms, p99 {p99_ms:.3f} ms"
+                     .format(**summary["loaded_rtt"]))
     lines.extend([
         "strategy: {}".format(summary["strategy"]),
         "App_User exit status: {}".format(summary["app_user_exit_status"]),
@@ -3775,6 +4486,10 @@ def dry_run(args):
         log("measured_requests={}".format(measured_count(args)))
         log("warmup_requests={}".format(warmup_count(args)))
     log("apps={}".format({name: str(path) for name, path in APP_TARGETS.items()}))
+    if getattr(args, "app_prefix", ""):
+        log("app_prefix={}".format(args.app_prefix))
+    if getattr(args, "sample_cpu", False):
+        log("sample_cpu={}".format(args.sample_cpu))
     log("connectivity_check={}".format(args.connectivity_check))
     log("dump_nfd_state={}".format(args.dump_nfd_state))
     log("svs_smoke={}".format(args.svs_smoke))
@@ -3861,9 +4576,45 @@ def benchmark_timeout_seconds(args, remaining_budget_s=None):
     return timeout_s
 
 
+@contextmanager
+def loaded_rtt_probe(ndn, args, output_dir):
+    def record_replies(stream):
+        # Use the same host clock as App_User. RTT itself comes from ndnping.
+        with stream, (output_dir / "loaded-ndnping.log").open("w", buffering=1) as log_file:
+            for line in stream:
+                log_file.write("{} {}".format(time.monotonic_ns(), line.decode()))
+
+    provider = ndn.net[selected_provider_nodes(args)[0]]
+    user = ndn.net[args.user_node]
+    processes = []
+    with ThreadPoolExecutor(max_workers=1) as reader, \
+            (output_dir / "loaded-ndnpingserver.log").open("wb") as server_log, \
+            (output_dir / "loaded-ndnping.err").open("wb") as client_err:
+        try:
+            server = getPopen(provider, ["stdbuf", "-oL", "ndnpingserver", CONNECTIVITY_PREFIX],
+                              stdout=server_log, stderr=subprocess.STDOUT)
+            processes.append((server, server_log))
+            time.sleep(1)
+            client = getPopen(user, ["stdbuf", "-oL", "ndnping", "-i", str(RTT_INTERVAL_MS),
+                                     "-o", "1000", CONNECTIVITY_PREFIX],
+                              stdout=subprocess.PIPE, stderr=client_err)
+            processes.append((client, client_err))
+            observer = reader.submit(record_replies, client.stdout)
+            yield
+            if client_err.tell() or server.poll() is not None or client.poll() is not None:
+                raise RuntimeError("RTT probe failed or exited before the workload finished")
+        finally:
+            stop_processes(processes)
+        observer.result()
+
+
 def run_workload_once(ndn, args, output_dir, label="workload", remaining_budget_s=None):
     processes = []
+    cpu_sampler = None
+    probes = ExitStack()
     try:
+        if getattr(args, "sample_rtt", False):
+            probes.enter_context(loaded_rtt_probe(ndn, args, output_dir))
         processes, user_proc, user_log, app_csv, readiness = launch_apps(ndn, args, output_dir)
         write_provider_cert_runtime_diagnostics(output_dir, args, "{}-after-provider-ready".format(label))
         dump_face_counters(ndn, output_dir, "{}-after-app-startup".format(label))
@@ -3885,7 +4636,12 @@ def run_workload_once(ndn, args, output_dir, label="workload", remaining_budget_
             log("Waiting for benchmark to finish; timeout={}s measured_requests={} warmup_requests={}".format(
                 timeout_s, measured_count(args), warmup_count(args)))
             deadline = time.time() + timeout_s
+        if getattr(args, "sample_cpu", False):
+            cpu_sampler = CpuSampler(output_dir, label, processes)
+            log("CPU sampling: {}".format(cpu_sampler.path))
         while user_proc.poll() is None and time.time() < deadline:
+            if cpu_sampler is not None:
+                cpu_sampler.sample(processes)
             time.sleep(0.5)
         if user_proc.poll() is None:
             if rate_mode and args.workload_mode != "open-loop":
@@ -3904,6 +4660,7 @@ def run_workload_once(ndn, args, output_dir, label="workload", remaining_budget_
             raise RuntimeError("Benchmark CSV was not generated: {}".format(app_csv))
         args.app_user_exit_status = user_proc.returncode
         analyze_app_user_exit(output_dir, user_log, user_proc.returncode, label)
+        probes.close()
 
         request_csv = output_dir / "requests.csv"
         summary = parse_results(output_dir, app_csv, request_csv, args, readiness)
@@ -3923,7 +4680,12 @@ def run_workload_once(ndn, args, output_dir, label="workload", remaining_budget_
             ])
         return summary
     finally:
-        stop_processes(processes)
+        try:
+            if cpu_sampler is not None:
+                cpu_sampler.close()
+            stop_processes(processes)
+        finally:
+            probes.close()
 
 
 def make_rate_args(args, rate):

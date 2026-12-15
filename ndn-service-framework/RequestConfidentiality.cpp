@@ -1,16 +1,19 @@
 #include "RequestConfidentiality.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
+#include "detail/digest.hpp"
 #include "utils.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
-#include <iomanip>
 #include <limits>
+#include <openssl/evp.h>
+#include <openssl/kdf.h>
 #include <openssl/rand.h>
 #include <openssl/crypto.h>
 #include <openssl/sha.h>
-#include <sstream>
 #include <stdexcept>
+#include <tuple>
 
 namespace ndn_service_framework {
 namespace {
@@ -33,6 +36,7 @@ enum : uint32_t {
   EnvelopeExpiresAt = 0xF835,
   CompactEnvelopeSchema = 0xF856,
   CompactEnvelopeBindingDigest = 0xF857,
+  EnvelopeSessionId = 0xF836,
   AeadAlgorithm = 0xF821,
   AeadKeyId = 0xF822,
   AeadNonce = 0xF823,
@@ -121,17 +125,6 @@ isHexDigest(const std::string& value)
   return std::all_of(value.begin() + 7, value.end(), [] (unsigned char c) {
     return std::isxdigit(c) != 0;
   });
-}
-
-std::string
-hexEncode(ndn::span<const uint8_t> bytes)
-{
-  std::ostringstream stream;
-  stream << std::hex << std::setfill('0');
-  for (const auto byte : bytes) {
-    stream << std::setw(2) << static_cast<unsigned>(byte);
-  }
-  return stream.str();
 }
 
 ndn::Buffer
@@ -535,9 +528,7 @@ RequestSecurityBinding::canonicalAad() const
 std::string
 RequestSecurityBinding::digestHex() const
 {
-  const auto aad = canonicalAad();
-  const auto digest = sha256(ndn::span<const uint8_t>(aad.data(), aad.size()));
-  return "sha256:" + hexEncode(ndn::span<const uint8_t>(digest.data(), digest.size()));
+  return detail::sha256DigestString(canonicalAad());
 }
 
 bool
@@ -570,10 +561,19 @@ RequestKeyBundle::zeroize() noexcept
 bool
 SelectionKeyEnvelope::isValid(uint64_t nowMs) const
 {
-  return (isCompact() ? bindingDigest.size() == SHA256_DIGEST_LENGTH : binding.isValid()) &&
-         envelopeAlgorithm == "RSA-OAEP-SHA256" &&
-         !wrappedKeys.empty() && createdAtMs > 0 && expiresAtMs > createdAtMs &&
-         nowMs < expiresAtMs;
+  const bool bindingOk = isCompact() ? bindingDigest.size() == SHA256_DIGEST_LENGTH
+                                     : binding.isValid();
+  if (!bindingOk || createdAtMs == 0 || expiresAtMs <= createdAtMs || nowMs >= expiresAtMs) {
+    return false;
+  }
+  if (envelopeAlgorithm == REQUEST_ENVELOPE_ALGORITHM_LEGACY) {
+    return !wrappedKeys.empty() && sessionId.empty();
+  }
+  if (envelopeAlgorithm == REQUEST_ENVELOPE_ALGORITHM_SESSION) {
+    // Establishing envelopes carry the wrapped session secret; per-request envelopes carry none.
+    return sessionId.size() == REQUEST_SESSION_ID_SIZE && wrappedKeys.size() <= 4096;
+  }
+  return false;
 }
 
 void SelectionKeyEnvelope::useCompactBinding()
@@ -594,23 +594,118 @@ SelectionKeyEnvelope::wireEncode() const
   if (isCompact()) {
     block.push_back(ndn::makeNonNegativeIntegerBlock(CompactEnvelopeSchema, 1));
     block.push_back(ndn::makeBinaryBlock(CompactEnvelopeBindingDigest, bindingDigest));
+    if (isSessionForm()) {
+      block.push_back(ndn::makeStringBlock(EnvelopeAlgorithm, envelopeAlgorithm));
+    }
   }
   else {
     block.push_back(binding.wireEncode());
     block.push_back(ndn::makeStringBlock(EnvelopeAlgorithm, envelopeAlgorithm));
   }
-  block.push_back(ndn::makeBinaryBlock(EnvelopeWrappedKeys,
-                                       wrappedKeys.begin(), wrappedKeys.end()));
+  if (!wrappedKeys.empty() || !isSessionForm()) {
+    block.push_back(ndn::makeBinaryBlock(EnvelopeWrappedKeys,
+                                         wrappedKeys.begin(), wrappedKeys.end()));
+  }
+  if (!sessionId.empty()) {
+    block.push_back(ndn::makeBinaryBlock(EnvelopeSessionId, sessionId.begin(), sessionId.end()));
+  }
   block.push_back(ndn::makeNonNegativeIntegerBlock(EnvelopeCreatedAt, createdAtMs));
   block.push_back(ndn::makeNonNegativeIntegerBlock(EnvelopeExpiresAt, expiresAtMs));
   block.encode();
   return block;
 }
 
+namespace {
+
+/** Parse the session envelope form; the legacy form keeps its own parser below. */
+bool
+decodeSessionEnvelope(const ndn::Block& block, SelectionKeyEnvelope& out)
+{
+  SelectionKeyEnvelope decoded;
+  bool compact = false;
+  bool algorithmSeen = false;
+  bool bindingSeen = false;
+  bool digestSeen = false;
+  bool wrappedSeen = false;
+  bool sessionSeen = false;
+  bool createdSeen = false;
+  bool expiresSeen = false;
+  try {
+    block.parse();
+    for (const auto& field : block.elements()) {
+      switch (field.type()) {
+      case CompactEnvelopeSchema:
+        if (compact || ndn::readNonNegativeInteger(field) != 1) return false;
+        compact = true;
+        break;
+      case CompactEnvelopeBindingDigest:
+        if (digestSeen || !decodeBuffer(field, decoded.bindingDigest)) return false;
+        digestSeen = true;
+        break;
+      case RequestSecurityBinding::TYPE:
+        if (bindingSeen || !decoded.binding.wireDecode(field)) return false;
+        bindingSeen = true;
+        break;
+      case EnvelopeAlgorithm:
+        if (algorithmSeen || !decodeString(field, decoded.envelopeAlgorithm)) return false;
+        algorithmSeen = true;
+        break;
+      case EnvelopeWrappedKeys:
+        if (wrappedSeen || !decodeBuffer(field, decoded.wrappedKeys) ||
+            decoded.wrappedKeys.size() > 4096) return false;
+        wrappedSeen = true;
+        break;
+      case EnvelopeSessionId:
+        if (sessionSeen || !decodeBuffer(field, decoded.sessionId) ||
+            decoded.sessionId.size() != REQUEST_SESSION_ID_SIZE) return false;
+        sessionSeen = true;
+        break;
+      case EnvelopeCreatedAt:
+        if (createdSeen || !decodeUint64(field, decoded.createdAtMs)) return false;
+        createdSeen = true;
+        break;
+      case EnvelopeExpiresAt:
+        if (expiresSeen || !decodeUint64(field, decoded.expiresAtMs)) return false;
+        expiresSeen = true;
+        break;
+      default:
+        return false;
+      }
+    }
+  }
+  catch (const std::exception&) {
+    return false;
+  }
+  if (!algorithmSeen || decoded.envelopeAlgorithm != REQUEST_ENVELOPE_ALGORITHM_SESSION ||
+      !sessionSeen || !createdSeen || !expiresSeen || compact == (bindingSeen && !digestSeen) ||
+      (bindingSeen == digestSeen)) {
+    return false;
+  }
+  if (!decoded.isValid(decoded.createdAtMs) ||
+      decoded.wireEncode() != block) {
+    return false;
+  }
+  out = std::move(decoded);
+  return true;
+}
+
+} // namespace
+
 bool
 SelectionKeyEnvelope::wireDecode(const ndn::Block& block)
 {
   if (block.type() != TYPE) return false;
+  try {
+    block.parse();
+  }
+  catch (const std::exception&) {
+    return false;
+  }
+  for (const auto& field : block.elements()) {
+    if (field.type() == EnvelopeSessionId) {
+      return decodeSessionEnvelope(block, *this);
+    }
+  }
   SelectionKeyEnvelope decoded;
   bool bindingSeen = false;
   bool algorithmSeen = false;
@@ -750,7 +845,7 @@ generateRequestKeyBundle(uint64_t nowMs, uint64_t expiresAtMs)
   RequestKeyBundle keys;
   keys.inputKey = randomBytes(HybridMessageCrypto::MESSAGE_KEY_SIZE);
   keys.responseKey = randomBytes(HybridMessageCrypto::MESSAGE_KEY_SIZE);
-  keys.keyId = hexEncode(randomBytes(16));
+  keys.keyId = detail::hexEncode(randomBytes(16));
   keys.createdAtMs = nowMs;
   keys.expiresAtMs = expiresAtMs;
   return keys;
@@ -836,6 +931,186 @@ unwrapSelectionKeyEnvelope(const SelectionKeyEnvelope& envelope,
     return false;
   }
   return true;
+}
+
+
+namespace {
+
+bool
+validateRequestSessionEnvelope(const SelectionKeyEnvelope& envelope,
+                               const RequestSecurityBinding& expectedBinding,
+                               uint64_t nowMs, RequestCryptoFailure* failure)
+{
+  setFailure(failure, RequestCryptoFailure::NONE);
+  if (!envelope.isSessionForm() ||
+      envelope.sessionId.size() != REQUEST_SESSION_ID_SIZE ||
+      envelope.envelopeAlgorithm != REQUEST_ENVELOPE_ALGORITHM_SESSION ||
+      envelope.createdAtMs == 0 || envelope.expiresAtMs <= envelope.createdAtMs) {
+    setFailure(failure, RequestCryptoFailure::INVALID_ENVELOPE);
+    return false;
+  }
+  if (!envelope.isValid(nowMs)) {
+    setFailure(failure, nowMs >= envelope.expiresAtMs ? RequestCryptoFailure::EXPIRED_KEY
+                                                     : RequestCryptoFailure::INVALID_ENVELOPE);
+    return false;
+  }
+  if (!expectedBinding.isValid()) {
+    setFailure(failure, RequestCryptoFailure::INVALID_BINDING);
+    return false;
+  }
+  // The Provider enforces the configured maximum lifetime itself; a peer cannot extend a session by declaring a
+  // distant expiry.
+  if (envelope.expiresAtMs - envelope.createdAtMs > REQUEST_SESSION_MAX_LIFETIME_MS) {
+    setFailure(failure, RequestCryptoFailure::INVALID_ENVELOPE);
+    return false;
+  }
+  if (envelope.isCompact()) {
+    const auto expectedDigest = sha256(expectedBinding.canonicalAad());
+    if (envelope.bindingDigest.size() != SHA256_DIGEST_LENGTH ||
+        CRYPTO_memcmp(envelope.bindingDigest.data(), expectedDigest.data(),
+                      SHA256_DIGEST_LENGTH) != 0) {
+      setFailure(failure, RequestCryptoFailure::INVALID_BINDING);
+      return false;
+    }
+  }
+  else if (!sameBlock(envelope.binding.wireEncode(), expectedBinding.wireEncode())) {
+    setFailure(failure, RequestCryptoFailure::INVALID_BINDING);
+    return false;
+  }
+  return true;
+}
+
+} // namespace
+
+bool
+unwrapRequestSessionSecret(const SelectionKeyEnvelope& envelope,
+                           const RequestSecurityBinding& expectedBinding,
+                           const ndn::Name& recipientCertificateName,
+                           const ndn::security::KeyChain& keyChain,
+                           uint64_t nowMs,
+                           RequestSessionMaterial& material,
+                           RequestCryptoFailure* failure)
+{
+  if (!envelope.establishesSession()) {
+    setFailure(failure, RequestCryptoFailure::INVALID_ENVELOPE);
+    return false;
+  }
+  if (!validateRequestSessionEnvelope(envelope, expectedBinding, nowMs, failure)) {
+    return false;
+  }
+  ndn::Buffer decoded;
+  try {
+    decoded = unwrapSelectionGatedInputKey(envelope.wrappedKeys,
+                                            recipientCertificateName, keyChain);
+  }
+  catch (const std::exception&) {
+    setFailure(failure, RequestCryptoFailure::WRONG_RECIPIENT);
+    return false;
+  }
+  if (decoded.size() != REQUEST_SESSION_SECRET_SIZE) {
+    if (!decoded.empty()) OPENSSL_cleanse(decoded.data(), decoded.size());
+    setFailure(failure, RequestCryptoFailure::INVALID_KEY_BUNDLE);
+    return false;
+  }
+  RequestSessionMaterial result;
+  result.secret = std::move(decoded);
+  result.sessionId = envelope.sessionId;
+  result.createdAtMs = envelope.createdAtMs;
+  result.expiresAtMs = envelope.expiresAtMs;
+  result.lastUsedMs = nowMs;
+  material = std::move(result);
+  return true;
+}
+
+
+
+bool
+resolveRequestSessionKeys(RequestSessionStore& store,
+                          const SelectionKeyEnvelope& envelope,
+                          const RequestSecurityBinding& expected,
+                          const ndn::Name& requesterName,
+                          const ndn::Name& providerName,
+                          const ndn::Name& serviceName,
+                          const ndn::Name& recipientCertName,
+                          const ndn::security::KeyChain& keyChain,
+                          uint64_t nowMs,
+                          RequestKeyBundle& keys,
+                          RequestCryptoFailure* failure)
+{
+  keys.zeroize();
+  if (!validateRequestSessionEnvelope(envelope, expected, nowMs, failure)) {
+    return false;
+  }
+  RequestSessionKey sessionKey{requesterName, providerName, serviceName,
+                               ControllerVersion{0, expected.controllerVersion.controllerEpoch}};
+  if (envelope.establishesSession()) {
+    RequestSessionMaterial material;
+    if (!unwrapRequestSessionSecret(envelope, expected, recipientCertName, keyChain, nowMs,
+                                    material, failure)) {
+      return false;
+    }
+    if (!store.insert(sessionKey, material)) {
+      setFailure(failure, RequestCryptoFailure::INVALID_KEY_BUNDLE);
+      return false;
+    }
+    try {
+      keys = deriveRequestKeyBundle(material.secret, material.sessionId, expected,
+                                    envelope.createdAtMs, envelope.expiresAtMs);
+    }
+    catch (const std::exception&) {
+      setFailure(failure, RequestCryptoFailure::INVALID_KEY_BUNDLE);
+      return false;
+    }
+    return true;
+  }
+  auto material = store.lookup(sessionKey, envelope.sessionId, nowMs);
+  if (!material) {
+    // The Provider cannot rebuild the keys of a session it no longer holds; the User must re-establish.
+    setFailure(failure, RequestCryptoFailure::EXPIRED_KEY);
+    return false;
+  }
+  if (envelope.createdAtMs != material->createdAtMs ||
+      envelope.expiresAtMs != material->expiresAtMs) {
+    setFailure(failure, RequestCryptoFailure::INVALID_ENVELOPE);
+    return false;
+  }
+  try {
+    keys = deriveRequestKeyBundle(material->secret, material->sessionId, expected,
+                                  envelope.createdAtMs, envelope.expiresAtMs);
+  }
+  catch (const std::exception&) {
+    setFailure(failure, RequestCryptoFailure::INVALID_KEY_BUNDLE);
+    return false;
+  }
+  return true;
+}
+
+SelectionKeyEnvelope
+wrapRequestSessionEnvelope(const RequestSessionMaterial& material,
+                           const RequestSecurityBinding& binding,
+                           ndn::span<const uint8_t> recipientPublicKey,
+                           bool establishing)
+{
+  if (material.secret.size() != REQUEST_SESSION_SECRET_SIZE ||
+      material.sessionId.size() != REQUEST_SESSION_ID_SIZE ||
+      material.expiresAtMs <= material.createdAtMs || !binding.isValid()) {
+    throw std::invalid_argument("invalid request session material or binding");
+  }
+  SelectionKeyEnvelope envelope;
+  envelope.envelopeAlgorithm = REQUEST_ENVELOPE_ALGORITHM_SESSION;
+  envelope.sessionId = material.sessionId;
+  envelope.createdAtMs = material.createdAtMs;
+  envelope.expiresAtMs = material.expiresAtMs;
+  // Both forms use the compact binding: the Provider rebuilds the same binding and compares the digest, and the
+  // Selection message declares the compact envelope mode.
+  envelope.bindingDigest = sha256(binding.canonicalAad());
+  if (establishing) {
+    envelope.wrappedKeys = wrapSelectionGatedInputKey(material.secret, recipientPublicKey);
+  }
+  if (!envelope.isValid(material.createdAtMs)) {
+    throw std::invalid_argument("invalid request session envelope");
+  }
+  return envelope;
 }
 
 AeadEnvelope
@@ -998,6 +1273,264 @@ NonceRegistry::clearExpired(std::chrono::steady_clock::time_point now)
 
 size_t
 NonceRegistry::size() const
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return m_entries.size();
+}
+
+
+namespace {
+
+/** HKDF-SHA256 over the session secret; output is cleansed by the caller. */
+bool
+hkdfSha256(ndn::span<const uint8_t> ikm, ndn::span<const uint8_t> salt,
+           ndn::span<const uint8_t> info, ndn::span<uint8_t> out) noexcept
+{
+  EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, nullptr);
+  if (ctx == nullptr) return false;
+  size_t outLen = out.size();
+  const bool ok =
+      EVP_PKEY_derive_init(ctx) == 1 &&
+      EVP_PKEY_CTX_set_hkdf_md(ctx, EVP_sha256()) == 1 &&
+      EVP_PKEY_CTX_set1_hkdf_salt(ctx, salt.data(), static_cast<int>(salt.size())) == 1 &&
+      EVP_PKEY_CTX_set1_hkdf_key(ctx, ikm.data(), static_cast<int>(ikm.size())) == 1 &&
+      EVP_PKEY_CTX_add1_hkdf_info(ctx, info.data(), static_cast<int>(info.size())) == 1 &&
+      EVP_PKEY_derive(ctx, out.data(), &outLen) == 1 && outLen == out.size();
+  EVP_PKEY_CTX_free(ctx);
+  return ok;
+}
+
+} // namespace
+
+
+std::optional<std::string>
+requestSessionFailureReason(bool isSessionForm, RequestCryptoFailure failure)
+{
+  if (!isSessionForm) {
+    return std::nullopt;
+  }
+  // Only a missing, mismatched or expired session is recoverable by re-establishing. A wrong recipient, a
+  // malformed envelope, a malformed key bundle or a binding mismatch is a protocol or configuration fault: the
+  // User must not be told to re-establish, because it would repeat the same rejection and redo the private-key
+  // unwrap on every attempt. Those keep their detailed diagnostic.
+  if (failure == RequestCryptoFailure::EXPIRED_KEY) {
+    return std::string(REQUEST_SESSION_LOSS_REASON);
+  }
+  return std::nullopt;
+}
+
+RequestSessionResponseAction
+classifyRequestSessionResponse(bool succeeded, const std::string& errorInfo)
+{
+  if (errorInfo.find(REQUEST_SESSION_LOSS_REASON) != std::string::npos) {
+    return RequestSessionResponseAction::Reestablish;
+  }
+  return succeeded ? RequestSessionResponseAction::Confirm
+                   : RequestSessionResponseAction::Ignore;
+}
+
+RequestKeyBundle
+deriveRequestKeyBundle(const ndn::Buffer& sessionSecret,
+                       const ndn::Buffer& sessionId,
+                       const RequestSecurityBinding& binding,
+                       uint64_t createdAtMs,
+                       uint64_t expiresAtMs)
+{
+  if (sessionSecret.size() != REQUEST_SESSION_SECRET_SIZE ||
+      sessionId.size() != REQUEST_SESSION_ID_SIZE) {
+    throw std::invalid_argument("invalid request session material");
+  }
+  if (!binding.isValid() || expiresAtMs <= createdAtMs) {
+    throw std::invalid_argument("invalid request binding for session derivation");
+  }
+  const auto aad = binding.canonicalAad();
+  const auto aadDigest = sha256(ndn::span<const uint8_t>(aad.data(), aad.size()));
+
+  std::vector<uint8_t> info(REQUEST_SESSION_KEY_INFO.size());
+  std::copy(REQUEST_SESSION_KEY_INFO.begin(), REQUEST_SESSION_KEY_INFO.end(), info.begin());
+  info.insert(info.end(), aadDigest.begin(), aadDigest.end());
+
+  std::array<uint8_t, 64> okm{};
+  const bool derived = hkdfSha256(
+      ndn::span<const uint8_t>(sessionSecret.data(), sessionSecret.size()),
+      ndn::span<const uint8_t>(sessionId.data(), sessionId.size()),
+      ndn::span<const uint8_t>(info.data(), info.size()),
+      ndn::span<uint8_t>(okm.data(), okm.size()));
+  if (!derived) {
+    OPENSSL_cleanse(okm.data(), okm.size());
+    throw std::runtime_error("request session key derivation failed");
+  }
+
+  std::vector<uint8_t> keyIdInfo(REQUEST_SESSION_KEY_ID_INFO.size());
+  std::copy(REQUEST_SESSION_KEY_ID_INFO.begin(), REQUEST_SESSION_KEY_ID_INFO.end(),
+            keyIdInfo.begin());
+  keyIdInfo.insert(keyIdInfo.end(), aadDigest.begin(), aadDigest.end());
+  uint8_t keyIdDigest[SHA256_DIGEST_LENGTH];
+  SHA256(keyIdInfo.data(), keyIdInfo.size(), keyIdDigest);
+
+  RequestKeyBundle keys;
+  keys.inputKey.assign(okm.begin(), okm.begin() + 32);
+  keys.responseKey.assign(okm.begin() + 32, okm.end());
+  keys.keyId = "sess-" + detail::hexEncode(ndn::span<const uint8_t>(keyIdDigest, 16));
+  keys.createdAtMs = createdAtMs;
+  keys.expiresAtMs = expiresAtMs;
+  OPENSSL_cleanse(okm.data(), okm.size());
+  return keys;
+}
+
+bool
+RequestSessionKey::operator<(const RequestSessionKey& other) const
+{
+  if (user != other.user) return user < other.user;
+  if (provider != other.provider) return provider < other.provider;
+  if (service != other.service) return service < other.service;
+  if (controllerVersion.controllerEpoch != other.controllerVersion.controllerEpoch) {
+    return controllerVersion.controllerEpoch < other.controllerVersion.controllerEpoch;
+  }
+  return controllerVersion.controllerGenerationTimestamp <
+         other.controllerVersion.controllerGenerationTimestamp;
+}
+
+RequestSessionMaterial::~RequestSessionMaterial()
+{
+  zeroize();
+}
+
+RequestSessionMaterial&
+RequestSessionMaterial::operator=(const RequestSessionMaterial& other)
+{
+  if (this != &other) {
+    RequestSessionMaterial copy(other);
+    *this = std::move(copy);
+  }
+  return *this;
+}
+
+RequestSessionMaterial&
+RequestSessionMaterial::operator=(RequestSessionMaterial&& other) noexcept
+{
+  if (this != &other) {
+    zeroize();
+    secret = std::move(other.secret);
+    sessionId = std::move(other.sessionId);
+    createdAtMs = other.createdAtMs;
+    expiresAtMs = other.expiresAtMs;
+    lastUsedMs = other.lastUsedMs;
+  }
+  return *this;
+}
+
+void
+RequestSessionMaterial::zeroize() noexcept
+{
+  if (!secret.empty()) OPENSSL_cleanse(secret.data(), secret.size());
+  secret.clear();
+}
+
+RequestSessionStore::RequestSessionStore(size_t limit)
+  : m_limit(limit == 0 ? 1 : limit)
+{
+}
+
+bool
+RequestSessionStore::insert(const RequestSessionKey& key, RequestSessionMaterial material)
+{
+  if (material.secret.size() != REQUEST_SESSION_SECRET_SIZE ||
+      material.sessionId.size() != REQUEST_SESSION_ID_SIZE ||
+      material.expiresAtMs <= material.createdAtMs) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(m_mutex);
+  auto existing = m_entries.find(key);
+  if (existing != m_entries.end()) {
+    m_entries.erase(existing);
+  }
+  while (m_entries.size() >= m_limit) {
+    auto oldest = m_entries.begin();
+    for (auto it = m_entries.begin(); it != m_entries.end(); ++it) {
+      if (it->second.lastUsedMs < oldest->second.lastUsedMs) oldest = it;
+    }
+    m_entries.erase(oldest);
+  }
+  m_entries.emplace(key, std::move(material));
+  return true;
+}
+
+std::optional<RequestSessionMaterial>
+RequestSessionStore::lookup(const RequestSessionKey& key, const ndn::Buffer& sessionId,
+                            uint64_t nowMs)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  auto it = m_entries.find(key);
+  if (it == m_entries.end()) return std::nullopt;
+  if (nowMs >= it->second.expiresAtMs) {
+    m_entries.erase(it);
+    return std::nullopt;
+  }
+  if (it->second.sessionId.size() != sessionId.size() ||
+      CRYPTO_memcmp(it->second.sessionId.data(), sessionId.data(), sessionId.size()) != 0) {
+    // A stale or replayed envelope must not destroy the live session: report a miss and keep the entry.
+    return std::nullopt;
+  }
+  it->second.lastUsedMs = nowMs;
+  return it->second;
+}
+
+void
+RequestSessionStore::invalidateService(const ndn::Name& provider, const ndn::Name& service)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  for (auto it = m_entries.begin(); it != m_entries.end();) {
+    if (it->first.provider == provider && it->first.service == service) {
+      it = m_entries.erase(it);
+    }
+    else {
+      ++it;
+    }
+  }
+}
+
+void
+RequestSessionStore::invalidateOtherEpochs(const ndn::Name& provider, const ndn::Name& service,
+                                           uint64_t currentEpoch)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  for (auto it = m_entries.begin(); it != m_entries.end();) {
+    if (it->first.provider == provider && it->first.service == service &&
+        it->first.controllerVersion.controllerEpoch != currentEpoch) {
+      it = m_entries.erase(it);
+    }
+    else {
+      ++it;
+    }
+  }
+}
+
+void
+RequestSessionStore::invalidateUser(const ndn::Name& user, const ndn::Name& provider,
+                                    const ndn::Name& service)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  for (auto it = m_entries.begin(); it != m_entries.end();) {
+    if (it->first.user == user && it->first.provider == provider &&
+        it->first.service == service) {
+      it = m_entries.erase(it);
+    }
+    else {
+      ++it;
+    }
+  }
+}
+
+void
+RequestSessionStore::clear() noexcept
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_entries.clear();
+}
+
+size_t
+RequestSessionStore::size() const
 {
   std::lock_guard<std::mutex> lock(m_mutex);
   return m_entries.size();

@@ -1,8 +1,7 @@
 #include "RevocationState.hpp"
+#include "detail/digest.hpp"
 
 #include <ndn-cxx/security/certificate.hpp>
-#include <ndn-cxx/util/sha256.hpp>
-#include <ndn-cxx/util/string-helper.hpp>
 
 #include <algorithm>
 #include <array>
@@ -214,8 +213,7 @@ RevocationState::authorizeLocalCredentials(const ndn::security::Certificate& rec
   if (recipient.getIdentity() != signer.getIdentity())
     return {false, "local_credential_identity_mismatch"};
   const auto digest = [] (const ndn::Block& wire) {
-    return "sha256:" + ndn::toHex(*ndn::util::Sha256::computeDigest(
-      ndn::span<const uint8_t>(wire.data(), wire.size())), false);
+    return detail::sha256DigestString(ndn::span<const uint8_t>(wire.data(), wire.size()));
   };
   const auto& recipientWire = recipient.wireEncode();
   const auto& signingWire = signer.wireEncode();

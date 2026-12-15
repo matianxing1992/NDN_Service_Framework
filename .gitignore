@@ -7,6 +7,14 @@
 /build/
 # Fixed instrumented build tree: ASAN/UBSAN diagnostics only, never installed.
 /build-ASAN-UBSAN/
+# Build tree configured against the retained SDK headers. The default /build/ tree
+# resolves ndn-svs from /usr/local/include, whose SVSPubSubOptions lacks
+# useMappingPiggyback, so profile-tests cannot compile there.
+# Configure: PKG_CONFIG_PATH=/opt/onnxruntime-1.26.0/lib/pkgconfig:$P/lib/pkgconfig
+#   python3 waf configure -o build-svs-retained --with-tests \
+#   --ndn-svs-source-tree=$P/include --ndn-svs-build-tree=$P/lib \
+#   --onnx-prefix=/opt/onnx-1.17.0
+/build-svs-retained/
 /build-uav-static/
 .local-boost171/
 .waf-*-*/

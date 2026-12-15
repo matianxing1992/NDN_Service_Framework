@@ -42,7 +42,6 @@ FILES = (
     "Experiments/TigerCluster/runtime/processes.py",
     "patches/nac-abe",
     "patches/openabe",
-    "tools/ndn-svs/publication-latency.patch",
     "libndn-service-framework.pc.in",
     ".waf-tools",
     "ndn-service-framework",

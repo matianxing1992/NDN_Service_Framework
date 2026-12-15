@@ -712,12 +712,16 @@ def configure(conf):
     # older ``.local-boost171/lib/libndn-svs.so`` could satisfy ``-lndn-svs``
     # before the selected Experimental library was considered.  Put the
     # selected SVS directory at the front of the common NDN_CXX path set so
-    # every target resolves the header/library pair consistently.
+    # every target resolves the header/library pair consistently.  Waf emits
+    # static search paths before dynamic ones, so the static tokenizer
+    # bridge's /usr/local/lib would win here; mirror the directory into
+    # STLIBPATH.  The later '.' prepend keeps current build outputs first.
     svs_libpaths = list(conf.env.LIBPATH_NDN_SVS or [])
     conf.env.LIBPATH_NDN_CXX = svs_libpaths + [
         path for path in list(conf.env.LIBPATH_NDN_CXX or [])
         if path not in svs_libpaths
     ]
+    conf.env.prepend_value('STLIBPATH', svs_libpaths)
     # The build-tree framework is loaded by examples from $ORIGIN/.. .  Do
     # not place the installed system libdir ahead of that runpath: an older
     # /usr/local/libndn-service-framework can otherwise satisfy the SONAME and
@@ -1056,7 +1060,117 @@ int main() {{ return requiredApi == nullptr; }}
         for key in list(conf.env.keys()):
             if key == 'INCLUDES' or key.startswith('INCLUDES_'):
                 conf.env[key] = svs_includes + [
-                    path for path in list(conf.env[key] or []) if path not in svs_includes]
+                    path for path in Utils.to_list(conf.env[key]) if path not in svs_includes]
+
+    # The optional isolated transport owner needs the SDK constructor that
+    # accepts an application I/O context.  A header-only probe would accept a
+    # newer header paired with an older SONAME, so compile and link a real call
+    # against the selected include/library order and gate the private
+    # implementation macro on that result.
+    isolated_transport_probe = '''
+#include <boost/asio/io_context.hpp>
+#include <ndn-cxx/face.hpp>
+#include <ndn-svs/svspubsub.hpp>
+int main() {
+  boost::asio::io_context io;
+  ndn::Face face(io);
+  ndn::svs::SVSPubSub pubSub(
+    ndn::Name("/probe"), ndn::Name("/probe/node"), face,
+    [] (const auto&) {}, {}, ndn::svs::SecurityOptions::DEFAULT, io);
+  return 0;
+}
+'''
+    isolated_transport_available = bool(conf.check(
+        features='cxx cxxprogram', fragment=isolated_transport_probe,
+        use='NDN_SVS NDN_CXX', mandatory=False,
+        msg='Checking NDN-SVS seven-argument PubSub compile/link closure'))
+    conf.env.DEFINES = [
+        define for define in Utils.to_list(conf.env.DEFINES)
+        if define != 'NDNSF_SVS_HAS_ISOLATED_TRANSPORT']
+    if isolated_transport_available:
+        conf.env.append_value(
+            'DEFINES', ['NDNSF_SVS_HAS_ISOLATED_TRANSPORT'])
+        conf.msg('NDN-SVS isolated transport', 'available')
+    else:
+        conf.msg('NDN-SVS isolated transport',
+                 'unavailable; default single-Face transport remains')
+
+    guarded_publish_available = bool(conf.check(
+        features='cxx cxxprogram', use='NDN_SVS NDN_CXX', mandatory=False,
+        msg='Checking NDN-SVS guarded publication compile/link closure',
+        fragment='''
+#include <ndn-svs/svspubsub.hpp>
+int main() {
+  ndn::Face face;
+  ndn::svs::SVSPubSub pubSub(
+    ndn::Name("/probe"), ndn::Name("/probe/node"), face, [] (const auto&) {});
+  pubSub.publishAsync(ndn::Name("/probe/publication"), ndn::Buffer{},
+    [] (auto, auto) {}, ndn::Name(), ndn::time::milliseconds(10), {}, [] { return true; });
+  return 0;
+}
+'''))
+    conf.env.DEFINES = [
+        define for define in Utils.to_list(conf.env.DEFINES)
+        if define != 'NDNSF_SVS_HAS_GUARDED_PUBLICATION']
+    if guarded_publish_available:
+        conf.env.append_value('DEFINES', ['NDNSF_SVS_HAS_GUARDED_PUBLICATION'])
+
+    capacity_error_available = guarded_publish_available and bool(conf.check(
+        features='cxx cxxprogram', use='NDN_SVS NDN_CXX', mandatory=False,
+        msg='Checking NDN-SVS temporary publication capacity error',
+        fragment='''
+#include <ndn-svs/svspubsub.hpp>
+int main() {
+  ndn::svs::PublicationCapacityError error;
+  return error.what() == nullptr;
+}
+'''))
+    conf.env.DEFINES = [
+        define for define in Utils.to_list(conf.env.DEFINES)
+        if define != 'NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR']
+    if capacity_error_available:
+        conf.env.append_value('DEFINES', ['NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR'])
+
+    for member, define in (
+            ('useMappingPiggyback', 'NDNSF_SVS_HAS_MAPPING_PIGGYBACK_OPTION'),
+            ('parallelInlineValidation', 'NDNSF_SVS_HAS_PARALLEL_INLINE_VALIDATION'),
+            ('suppressUnsolicitedData', 'NDNSF_SVS_HAS_SUPPRESS_UNSOLICITED_DATA')):
+        available = conf.check(
+            features='cxx cxxprogram', use='NDN_SVS NDN_CXX', mandatory=False,
+            msg='Checking NDN-SVS option ' + member,
+            fragment='''
+#include <ndn-svs/svspubsub.hpp>
+int main() {
+  ndn::svs::SVSPubSubOptions options;
+  options.%s = true;
+  return 0;
+}
+''' % member)
+        conf.env.DEFINES = [
+            item for item in Utils.to_list(conf.env.DEFINES) if item != define]
+        if available:
+            conf.env.append_value('DEFINES', [define])
+
+    publication_callback_available = bool(conf.check(
+        features='cxx cxxprogram', use='NDN_SVS NDN_CXX', mandatory=False,
+        msg='Checking NDN-SVS callback publication compile/link closure',
+        fragment='''
+#include <ndn-svs/svspubsub.hpp>
+int main() {
+  ndn::Face face;
+  ndn::svs::SVSPubSub pubSub(
+    ndn::Name("/probe"), ndn::Name("/probe/node"), face, [] (const auto&) {});
+  pubSub.publishAsync(ndn::Name("/probe/publication"), ndn::Buffer{},
+    [] (ndn::svs::SeqNo, std::exception_ptr) {});
+  return 0;
+}
+'''))
+    conf.env.DEFINES = [
+        define for define in Utils.to_list(conf.env.DEFINES)
+        if define != 'NDNSF_SVS_HAS_PUBLICATION_CALLBACK']
+    if publication_callback_available:
+        conf.env.append_value(
+            'DEFINES', ['NDNSF_SVS_HAS_PUBLICATION_CALLBACK'])
 
     conf.define_cond('HAVE_TESTS', conf.env.WITH_TESTS)
     conf.define_cond('HAVE_ONNXRUNTIME_CPP', conf.env.HAVE_ONNXRUNTIME_CPP)

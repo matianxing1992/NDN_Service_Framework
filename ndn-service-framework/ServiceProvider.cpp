@@ -2,6 +2,7 @@
 #include "CertificateBootstrap.hpp"
 #include "detail/controller-lease-budget.hpp"
 #include "detail/controller-version-floor.hpp"
+#include "detail/digest.hpp"
 #include "ServiceUser.hpp"
 #include "detail/collaboration-envelope.hpp"
 #include "detail/collaboration-input-budget.hpp"
@@ -94,7 +95,7 @@ namespace ndn_service_framework
   constexpr std::size_t MAX_RETAINED_PACKET_REQUESTS = 256;
   constexpr std::uint64_t MAX_IN_MEMORY_RESPONSE_SEGMENTS = 256;
 
-  std::string sha256DigestString(ndn::span<const std::uint8_t> payload);
+  using detail::sha256DigestString;
   }
 
   class ScopedProtectedObjectKeys
@@ -317,6 +318,7 @@ namespace ndn_service_framework
             }
         }
 
+
         void
         configureSvsProtocol(ndn::svs::SVSPubSubOptions& options)
         {
@@ -419,6 +421,29 @@ namespace ndn_service_framework
                            [] (unsigned char c) { return static_cast<char>(std::tolower(c)); });
             return !(text.empty() || text == "0" || text == "false" ||
                      text == "no" || text == "off");
+        }
+
+        /**
+         * FR-014 sub-stage diagnostic for the request-scoped input chain. Off by default; when
+         * the switch is unset this returns immediately and emits nothing, so ordering and
+         * behavior are unchanged. The line format is the one
+         * `evidence/analyze-session-stages.py` parses.
+         */
+        inline void
+        emitRequestSessionStage(const char* stage, const ndn::Name& requestId)
+        {
+            static const bool enabled = isTruthyEnv("NDNSF_SESSION_TIMING");
+            if (!enabled) {
+                return;
+            }
+            const auto now = std::chrono::steady_clock::now().time_since_epoch();
+            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+            // WARN level, like the other NDNSF_ diagnostics: the Provider's default level
+            // is WARN, so an INFO line would never reach provider-A.log and the record
+            // would silently be empty.
+            NDN_LOG_WARN("NDNSF_SESSION_TIMING stage=" << stage
+                        << " steady_us=" << us
+                        << " requestId=" << requestId.toUri());
         }
 
         bool
@@ -644,25 +669,6 @@ namespace ndn_service_framework
             return std::max<size_t>(1, std::min<size_t>(
                 static_cast<size_t>(configured),
                 std::max<size_t>(1, thresholdBytes)));
-        }
-
-        std::string
-        sha256DigestString(ndn::span<const std::uint8_t> payload)
-        {
-            ndn::util::Sha256 digest;
-            if (!payload.empty()) {
-                digest.update(payload);
-            }
-            // Canonical NDNSF digest strings are lowercase.  ServiceUser's
-            // digest helper emits the same canonical form, so an uppercase
-            // hex value here breaks every cross-role comparison (for example
-            // the externalized collaboration-assignment digest check).
-            auto hex = digest.toString();
-            std::transform(hex.begin(), hex.end(), hex.begin(),
-                           [] (unsigned char value) {
-                               return static_cast<char>(std::tolower(value));
-                           });
-            return "sha256:" + hex;
         }
 
   ndn::Name
@@ -1190,9 +1196,11 @@ namespace ndn_service_framework
             if (svs == nullptr) {
                 return 0;
             }
+#ifdef NDNSF_SVS_HAS_PUBLICATION_CALLBACK
             if (useAsyncSvsPublish()) {
                 return svs->publishAsync(name, content);
             }
+#endif
             return svs->publish(name, content);
         }
 
@@ -1208,9 +1216,11 @@ namespace ndn_service_framework
             const auto freshness = ndn::time::milliseconds(
                 freshnessMs <= 0 ? 60000 : freshnessMs);
             const ndn::span<const uint8_t> bytes(content.data(), content.size());
+#ifdef NDNSF_SVS_HAS_PUBLICATION_CALLBACK
             if (useAsyncSvsPublish()) {
                 return svs->publishAsync(name, bytes, ndn::Name(), freshness);
             }
+#endif
             return svs->publish(name, bytes, ndn::Name(), freshness);
         }
 
@@ -1508,20 +1518,6 @@ namespace ndn_service_framework
             return response.WireDecode(block);
         }
 
-        bool
-        hasProviderPermission(const ndn::Name& providerIdentity,
-                              const ndn::Name& serviceName,
-                              const ServiceAuthorizationTable& permissionTable)
-        {
-            const ndn::Name fullServiceName =
-                providerIdentity.isPrefixOf(serviceName)
-                    ? serviceName
-                    : ndn::Name(providerIdentity.toUri()).append(serviceName);
-            return permissionTable.contains(fullServiceName.toUri(),
-                                            serviceName.toUri(),
-                                            tlv::ProviderPermission);
-        }
-
         ndn::Name
         makePermissionFullServiceName(const ndn::Name& providerName,
                                       const ndn::Name& serviceName)
@@ -1532,6 +1528,16 @@ namespace ndn_service_framework
             ndn::Name fullName(providerName);
             fullName.append(serviceName);
             return fullName;
+        }
+
+        bool
+        hasProviderPermission(const ndn::Name& providerIdentity,
+                              const ndn::Name& serviceName,
+                              const ServiceAuthorizationTable& permissionTable)
+        {
+            return permissionTable.containsNames(
+                makePermissionFullServiceName(providerIdentity, serviceName),
+                serviceName, tlv::ProviderPermission);
         }
 
         ndn::Name
@@ -4209,25 +4215,14 @@ namespace ndn_service_framework
         NDN_LOG_WARN("NDNSF_PROVIDER_INIT_STAGE stage=content_filters_registered provider="
                      << identity.toUri());
 
-        ndn::svs::SecurityOptions secOpts(m_keyChain);
-        secOpts.interestSigner = std::make_shared<CommandInterestSigner>(m_keyChain);
-        secOpts.interestSigner->signingInfo.setSignedInterestFormat(ndn::security::SignedInterestFormat::V03);
-        const auto signingKeyName = signingCert.getKeyName();
-        const auto signingCertName = signingCert.getName();
-        secOpts.interestSigner->signingInfo.setSigningKeyName(signingKeyName);
-        secOpts.dataSigner->signingInfo.setSigningCertName(signingCertName);
-        secOpts.dataSigner->signingInfo.setSignedInterestFormat(ndn::security::SignedInterestFormat::V03);
-        secOpts.pubSigner->signingInfo.setSigningCertName(signingCertName);
-        secOpts.pubSigner->signingInfo.setSignedInterestFormat(ndn::security::SignedInterestFormat::V03);
-        secOpts.validator = validator;
-        secOpts.encapsulatedDataValidator = validator->makeEncapsulatedValidator();
+        auto secOpts = makeSvsSigningOptions(m_keyChain, signingCert);
+        configureSvsValidation(secOpts, m_face, trustSchemaPath, validator);
 
         // Do not fetch publications older than 10 seconds
         ndn::svs::SVSPubSubOptions opts;
         configureSvsProtocol(opts);
         NDN_LOG_INFO("NDNSF_SVS_OPTIONS role=provider"
-                     << " maxApplicationParametersSize=" << opts.maxApplicationParametersSize
-                     << " maxPiggyDataSize=" << opts.maxPiggyDataSize);
+                     << " maxApplicationParametersSize=" << opts.maxApplicationParametersSize);
         #ifdef USE_TIMESTAMP
         opts.useTimestamp = true;
         // opts.maxPubAge = ndn::time::seconds(0);
@@ -4277,7 +4272,7 @@ namespace ndn_service_framework
         {
             const auto svsLockPath = userScopedLockPath("/tmp/ndnsf-svs-registration");
             FileLock svsRegistrationLock(svsLockPath.c_str());
-            m_svsps = std::make_shared<ndn::svs::SVSPubSub>(
+            m_svsps = makeSvsTransportPubSub(
                 ndn::Name(group_prefix),
                 ndn::Name(node_id),
                 m_face,
@@ -4300,61 +4295,6 @@ namespace ndn_service_framework
             }
             NDN_LOG_INFO("NDNSF_SVS_ASYNC_PUBLISH role=provider "
                          << (useAsyncSvsPublish() ? "enabled" : "disabled"));
-            // Parallel Sync receive processing is an experimental optimization.
-            // Replaying a fixed mobility trace showed that worker results can
-            // delay a reconnected Provider's state beyond the ACK window.  Keep
-            // the serial correctness path as the default until that state
-            // transition is repaired in NDN-SVS.
-            const bool enableParallelSync =
-                std::getenv("NDNSF_SVS_PARALLEL_SYNC") != nullptr &&
-                isTruthyEnv("NDNSF_SVS_PARALLEL_SYNC");
-            if (enableParallelSync) {
-                const int workers = std::max(1, intEnvOrDefault("NDNSF_SVS_PARALLEL_WORKERS", 4));
-                const int queue = std::max(1, intEnvOrDefault("NDNSF_SVS_PARALLEL_QUEUE", 256));
-                m_svsps->getSVSync().getCore().setParallelSyncProcessing(
-                    true, static_cast<size_t>(workers), static_cast<size_t>(queue));
-                NDN_LOG_INFO("NDNSF_SVS_PARALLEL_SYNC enabled role=provider workers="
-                             << workers << " queue=" << queue);
-            }
-            else {
-                NDN_LOG_INFO("NDNSF_SVS_PARALLEL_SYNC disabled role=provider"
-                             " reason=explicit-opt-in-required");
-            }
-            // Parallel Sync production is an experimental optimization.  A
-            // mobility regression showed that it can delay a reconnected
-            // producer's state until another peer gossips that state.  Keep
-            // the serial correctness path as the default and require an
-            // explicit opt-in while the production state machine is repaired.
-            const bool enableParallelProduction =
-                std::getenv("NDNSF_SVS_PARALLEL_PRODUCTION") != nullptr &&
-                isTruthyEnv("NDNSF_SVS_PARALLEL_PRODUCTION");
-            if (enableParallelProduction) {
-                const int workers = std::max(
-                    1, intEnvOrDefault("NDNSF_SVS_PARALLEL_PRODUCTION",
-                                       intEnvOrDefault("NDNSF_SVS_PARALLEL_WORKERS", 4)));
-                const int queue = std::max(1, intEnvOrDefault("NDNSF_SVS_PARALLEL_QUEUE", 256));
-                // Keep Sync Interest signing on the Face/io_context thread by
-                // default. Worker signing can assign monotonically increasing
-                // timestamps in an order different from expressInterest(),
-                // which lets remote validators observe reordered timestamps.
-                const bool signInWorker =
-                    std::getenv("NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING") != nullptr &&
-                    isTruthyEnv("NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING");
-                const bool extraBlockInWorker =
-                    std::getenv("NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK") == nullptr ||
-                    isTruthyEnv("NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK");
-                m_svsps->getSVSync().getCore().setParallelSyncProduction(
-                    true, static_cast<size_t>(workers), static_cast<size_t>(queue),
-                    signInWorker, extraBlockInWorker);
-                NDN_LOG_INFO("NDNSF_SVS_PARALLEL_PRODUCTION enabled role=provider workers="
-                             << workers << " queue=" << queue
-                             << " signInWorker=" << signInWorker
-                             << " extraBlockInWorker=" << extraBlockInWorker);
-            }
-            else {
-                NDN_LOG_INFO("NDNSF_SVS_PARALLEL_PRODUCTION disabled role=provider"
-                             " reason=explicit-opt-in-required");
-            }
             if (isTruthyEnv("NDNSF_SVS_SYNC_BATCHING")) {
                 const int windowMs = std::max(0, intEnvOrDefault("NDNSF_SVS_SYNC_BATCH_MS", 5));
                 m_svsps->getSVSync().getCore().setSyncInterestBatching(
@@ -4735,6 +4675,8 @@ namespace ndn_service_framework
 
     ServiceProvider::~ServiceProvider()
     {
+        // Session material is secret: drop it before any late callback can reach it.
+        m_requestSessions.clear();
         stopProducerPacketValidation();
         {
             std::lock_guard<std::mutex> lock(m_controllerVersionMutex);
@@ -4779,23 +4721,6 @@ namespace ndn_service_framework
         m_fetchPool.shutdown();
         m_retainedPacketReadPool.shutdown();
         if (m_svsps != nullptr) {
-            const auto stats = m_svsps->getSVSync().getCore().getSyncProcessingStats();
-            NDN_LOG_INFO("NDNSF_SVS_SYNC_STATS role=provider"
-                         << " submitted=" << stats.syncJobsSubmitted
-                         << " completed=" << stats.syncJobsCompleted
-                         << " dropped=" << stats.syncJobsDropped
-                         << " stale=" << stats.syncJobsStale
-                         << " queueDepth=" << stats.syncWorkerQueueDepth
-                         << " workerMs=" << stats.syncWorkerProcessingMs
-                         << " publishMs=" << stats.syncMainThreadPublishMs
-	                         << " serialMs=" << stats.syncInterestSerialHandlerMs
-	                         << " parallelTotalMs=" << stats.syncInterestParallelTotalMs
-	                         << " mainBlockingMs=" << stats.syncInterestMainThreadBlockingMs
-	                         << " productionSubmitted=" << stats.syncProductionJobsSubmitted
-	                         << " productionCompleted=" << stats.syncProductionJobsCompleted
-	                         << " productionDropped=" << stats.syncProductionJobsDropped
-	                         << " productionStale=" << stats.syncProductionJobsStale
-	                         << " productionQueueDepth=" << stats.syncProductionWorkerQueueDepth);
             const auto rejection = m_svsps->getSVSync().getCore().getSyncRejectionStats();
             // The system NDN-SVS ABI used by this build exposes the core
             // rejection counters but not the newer fetch/piggyback counters.
@@ -7115,7 +7040,8 @@ namespace ndn_service_framework
       {
         std::unique_lock<std::mutex> lock(state->mutex);
         while (!state->done) {
-          if (io.stopped() || !current()) { state->done = true; return false; }
+          // A timed Face pump stops its io_context between runs.
+          if (m_fetchStopping->load() || !current()) { state->done = true; return false; }
           state->wake.wait_until(lock, std::min(deadline,
             std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
         }
@@ -8899,16 +8825,18 @@ namespace ndn_service_framework
                   << " selectionLagUs=" << status.selectionLagUs
                   << " finalStatus="
                   << (status.finalStatus.empty() ? "-" : status.finalStatus));
-        logControlTiming("provider",
-                         providerRequestLifecycleStateToString(state),
-                         requestId,
-                         {{"serviceName", status.serviceName.empty() ? "-" : status.serviceName.toUri()},
-                          {"providerName", identity.toUri()},
-                          {"suppressionReason", status.suppressionReason.empty() ? "-" : status.suppressionReason},
-                          {"pendingAtDecision", std::to_string(status.providerPendingCountAtDecision)},
-                          {"selectionLagUs", std::to_string(status.selectionLagUs)},
-                          {"eventLoopLagUs", std::to_string(status.eventLoopLagUs)},
-                          {"finalStatus", status.finalStatus.empty() ? "-" : status.finalStatus}});
+        if (controlTimingEnvEnabled()) {
+            logControlTiming("provider",
+                             providerRequestLifecycleStateToString(state),
+                             requestId,
+                             {{"serviceName", status.serviceName.empty() ? "-" : status.serviceName.toUri()},
+                              {"providerName", identity.toUri()},
+                              {"suppressionReason", status.suppressionReason.empty() ? "-" : status.suppressionReason},
+                              {"pendingAtDecision", std::to_string(status.providerPendingCountAtDecision)},
+                              {"selectionLagUs", std::to_string(status.selectionLagUs)},
+                              {"eventLoopLagUs", std::to_string(status.eventLoopLagUs)},
+                              {"finalStatus", status.finalStatus.empty() ? "-" : status.finalStatus}});
+        }
         return status;
     }
 
@@ -9428,12 +9356,14 @@ namespace ndn_service_framework
                                       {"queueDepth", std::to_string(
                                            m_ackPool.getQueueSize())}});
                 }
-                logControlTiming("provider", "ack_handler_start", requestId,
-                                 {{"providerName", identity.toUri()},
-                                  {"requesterName", requesterIdentity.toUri()},
-                                  {"serviceName", serviceName.toUri()},
-                                  {"queueDepth", std::to_string(
-                                       m_ackPool.getQueueSize())}});
+                if (controlTimingEnvEnabled()) {
+                    logControlTiming("provider", "ack_handler_start", requestId,
+                                     {{"providerName", identity.toUri()},
+                                      {"requesterName", requesterIdentity.toUri()},
+                                      {"serviceName", serviceName.toUri()},
+                                      {"queueDepth", std::to_string(
+                                           m_ackPool.getQueueSize())}});
+                }
                 AckDecision decision;
                 if (registrationState && registrationState->closed) {
                     // spec182: the scoped registration retired while the ack
@@ -9466,10 +9396,12 @@ namespace ndn_service_framework
                                       {"serviceName", serviceName.toUri()},
                                       {"status", decision.status ? "true" : "false"}});
                 }
-                logControlTiming("provider", "ack_handler_done", requestId,
-                                 {{"providerName", identity.toUri()},
-                                  {"serviceName", serviceName.toUri()},
-                                  {"status", decision.status ? "true" : "false"}});
+                if (controlTimingEnvEnabled()) {
+                    logControlTiming("provider", "ack_handler_done", requestId,
+                                     {{"providerName", identity.toUri()},
+                                      {"serviceName", serviceName.toUri()},
+                                      {"status", decision.status ? "true" : "false"}});
+                }
 
                 // Queued callbacks acquire ownership only when dispatched by the Face.
                 {
@@ -9500,9 +9432,11 @@ namespace ndn_service_framework
                                      {{"providerName", identity.toUri()},
                                       {"serviceName", serviceName.toUri()}});
                 }
-                logControlTiming("provider", "ack_finish_posted", requestId,
-                                 {{"providerName", identity.toUri()},
-                                  {"serviceName", serviceName.toUri()}});
+                if (controlTimingEnvEnabled()) {
+                    logControlTiming("provider", "ack_finish_posted", requestId,
+                                     {{"providerName", identity.toUri()},
+                                      {"serviceName", serviceName.toUri()}});
+                }
             });
 
         if (!queued) {
@@ -9673,11 +9607,13 @@ namespace ndn_service_framework
                               {"serviceName", serviceName.toUri()},
                               {"status", decision.status ? "true" : "false"}});
         }
-        logControlTiming("provider", "ack_finish_enter", requestId,
-                         {{"providerName", identity.toUri()},
-                          {"requesterName", requesterIdentity.toUri()},
-                          {"serviceName", serviceName.toUri()},
-                          {"status", decision.status ? "true" : "false"}});
+        if (controlTimingEnvEnabled()) {
+            logControlTiming("provider", "ack_finish_enter", requestId,
+                             {{"providerName", identity.toUri()},
+                              {"requesterName", requesterIdentity.toUri()},
+                              {"serviceName", serviceName.toUri()},
+                              {"status", decision.status ? "true" : "false"}});
+        }
         ndn::Name pendingKey = ndn::Name(requesterIdentity.toUri())
                                    .append(serviceName)
                                    .append(requestId);
@@ -10032,7 +9968,7 @@ namespace ndn_service_framework
                 "Protected Targeted registration changed before dispatch", selectionDigest);
             return true;
         }
-        NDN_LOG_WARN("NDNSF_TARGETED_REQUEST_DISPATCH provider="
+        NDN_LOG_TRACE("NDNSF_TARGETED_REQUEST_DISPATCH provider="
                      << identity.toUri()
                      << " requester=" << requesterIdentity.toUri()
                      << " service=" << serviceName.toUri()
@@ -10276,7 +10212,7 @@ namespace ndn_service_framework
             requestMessage.getRequestMode() == tlv::TargetedRequest ||
             requestMessage.getRequestMode() == tlv::TargetedBootstrapRequest;
         if (targetedMode) {
-            NDN_LOG_WARN("NDNSF_PROVIDER_TARGETED_ROUTE_CHECK provider="
+            NDN_LOG_TRACE("NDNSF_PROVIDER_TARGETED_ROUTE_CHECK provider="
                          << identity.toUri()
                          << " requester=" << requesterName.toUri()
                          << " service=" << serviceName.toUri()
@@ -12098,11 +12034,12 @@ namespace ndn_service_framework
                     requestScopedState->keys, std::move(binding), threshold,
                     ndn::DEFAULT_FRESHNESS_PERIOD, mayCommit,
                     [this, requesterName, providerName, serviceName, requestId, selectionDigest,
+                     registrationState,
                      requestScopedState, userToken = requestMessage.getUserToken()]
                     (LargeDataReferenceResponseResult prepared) {
                         commitExecutedRequestResponse(requesterName, providerName, serviceName,
                             requestId, selectionDigest, userToken, requestScopedState,
-                            std::move(prepared));
+                            std::move(prepared), registrationState);
                     }, requestMessage.requiresResponseManifest());
                 if (!prepared) return;
                 optimizedResponse = std::move(*prepared);
@@ -12136,7 +12073,7 @@ namespace ndn_service_framework
         }
         commitExecutedRequestResponse(requesterName, providerName, serviceName, requestId,
             selectionDigest, requestMessage.getUserToken(), requestScopedState,
-            std::move(optimizedResponse));
+            std::move(optimizedResponse), std::move(registrationState));
     }
 
     void
@@ -12145,7 +12082,8 @@ namespace ndn_service_framework
         const ndn::Name& serviceName, const ndn::Name& requestId,
         const std::string& selectionDigest, const std::string& userToken,
         const std::optional<RequestScopedInvocationState>& requestScopedState,
-        LargeDataReferenceResponseResult optimizedResponse)
+        LargeDataReferenceResponseResult optimizedResponse,
+        std::shared_ptr<RegistrationState> registrationState)
     {
         const bool traceSpec192Status = isSpec192StatusService(serviceName);
         const bool requestScopedResponse = requestScopedState.has_value();
@@ -12258,8 +12196,39 @@ namespace ndn_service_framework
             if (traceSpec192Status) {
                 traceSpec192StatusResponse("response-publish-call-entered");
             }
-            PublishMessage(responseName, responseNameWithoutPrefix, response, false,
-                ResponseNameV2{providerName, requesterName, serviceName, requestId});
+#ifdef NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR
+            std::shared_ptr<std::atomic_uint64_t> responseGeneration;
+            if (m_svsps != nullptr && useAsyncSvsPublish() && !selectionDigest.empty()) {
+                responseGeneration = std::make_shared<std::atomic_uint64_t>(0);
+                const auto expiresAt = requestScopedResponse
+                    ? requestScopedState->keys.expiresAtMs : std::numeric_limits<uint64_t>::max();
+                const auto expectedState = response.getStatus()
+                    ? SelectionExecutionState::Completed : SelectionExecutionState::Failed;
+                auto retryCurrent = [this, selectionDigest, responseName, responseGeneration,
+                                     registrationState, expectedState, expiresAt] {
+                    const auto generation = responseGeneration->load();
+                    if (generation == 0 || nowMilliseconds() >= expiresAt ||
+                        (registrationState && registrationState->closed)) {
+                        return false;
+                    }
+                    const auto current = getSelectionExecutionStatus(selectionDigest);
+                    return current && current->responseName == responseName &&
+                           current->updatedAtUs == generation &&
+                           current->state == expectedState;
+                };
+                const auto wire = response.WireEncode();
+                std::vector<ndn::Buffer> candidates;
+                candidates.emplace_back(wire.begin(), wire.end());
+                publishHybridMessageCandidates(responseName, std::move(candidates), false,
+                    ResponseNameV2{providerName, requesterName, serviceName, requestId},
+                    std::move(retryCurrent));
+            }
+            else
+#endif
+            {
+                PublishMessage(responseName, responseNameWithoutPrefix, response, false,
+                    ResponseNameV2{providerName, requesterName, serviceName, requestId});
+            }
             if (traceSpec192Status) {
                 traceSpec192StatusResponse("response-publish-call-returned");
             }
@@ -12282,6 +12251,13 @@ namespace ndn_service_framework
                                                "response published" :
                                                response.getErrorInfo(),
                                            responseName);
+#ifdef NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR
+            if (responseGeneration) {
+                const auto current = getSelectionExecutionStatus(selectionDigest);
+                if (current && current->responseName == responseName)
+                    responseGeneration->store(current->updatedAtUs);
+            }
+#endif
             size_t selectedOutstanding =
                 m_selectedOutstandingRequests.load(std::memory_order_relaxed);
             while (selectedOutstanding > 0 &&
@@ -12348,7 +12324,14 @@ namespace ndn_service_framework
         auto completed = std::make_shared<std::atomic_bool>(false);
         const ndn::Buffer assignmentPayloadCopy = assignmentPayload;
 
-        const auto finishFailure =
+        // Share immutable callbacks to avoid cloning messages in each continuation.
+        const auto shareCallback = [](auto callback) {
+            auto shared = std::make_shared<const decltype(callback)>(std::move(callback));
+            return [shared = std::move(shared)](auto&&... args) {
+                (*shared)(std::forward<decltype(args)>(args)...);
+            };
+        };
+        const auto finishFailure = shareCallback(
             [this, requesterName, providerName, serviceName, requestId,
              requestMessage, selectionDigest, completed, inputAttempt, acquireOwner](std::string reason) {
                 auto ownerLease = acquireOwner();
@@ -12374,7 +12357,7 @@ namespace ndn_service_framework
                             "request-scoped input unavailable: " + reason,
                             selectionDigest);
                     });
-            };
+            });
 
         if (!requestMessage.hasRequestCapabilities() ||
             !requestMessage.getRequestCapabilities().hasField(
@@ -12385,6 +12368,17 @@ namespace ndn_service_framework
             !selectionMessage.hasControllerVersion() ||
             !requestMessage.hasUserEncryptionCertificate()) {
             finishFailure("missing request-scoped capability, certificate, version, or envelope");
+            return;
+        }
+        emitRequestSessionStage("acquire_begin", requestId);
+
+        // FR-008: a User that requires the session key envelope form must not be
+        // silently downgraded to the legacy per-request form. The field is
+        // additive - a User that does not send it is processed exactly as today.
+        if (requestMessage.getRequestCapabilities().hasField("NDNSF_SessionKeyV1") &&
+            requestMessage.getRequestCapabilities().getField("NDNSF_SessionKeyV1") == "required" &&
+            !requestSessionKeysEnabled()) {
+            finishFailure("session key envelope form is not supported by this Provider");
             return;
         }
 
@@ -12426,647 +12420,765 @@ namespace ndn_service_framework
             finishFailure("key envelope encoding mode mismatch");
             return;
         }
+        emitRequestSessionStage("decode", requestId);
+        const auto continueInput =
+            [this, pendingKey, requesterName, providerName, serviceName, requestId,
+             requestMessage, selectionMessage, assignmentPayloadCopy, selectionDigest,
+             targetedTokenConsumed, acceptedRegistration, acquireOwner, completed,
+             finishFailure, expected, requireInputManifest, shareCallback]
+            (RequestKeyBundle keys, bool offloaded) {
+            emitRequestSessionStage("ready", requestId);
+            auto ownerLease = acquireOwner();
+            if (!ownerLease) {
+                keys.zeroize();
+                return;
+            }
+            if (offloaded && (!keys.isValid(nowMilliseconds()) ||
+                !authorizeControllerTransition(serviceName, ProtectedTransition::PROVIDER_EXECUTION) ||
+                !isAcceptableControllerVersion(serviceName, expected.controllerVersion))) {
+                keys.zeroize();
+                finishFailure("request-scoped input authority or lifetime changed during key unwrap");
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
+                if (m_requestScopedInvocations.find(pendingKey) !=
+                    m_requestScopedInvocations.end()) {
+                    finishFailure("request-scoped key bundle replayed");
+                    return;
+                }
+                m_requestScopedInvocations.emplace(
+                    pendingKey, RequestScopedInvocationState{keys, expected});
+            }
+
+            const auto dispatchPlaintext = shareCallback(
+                [this, requesterName, providerName, serviceName, requestId,
+                 requestMessage, selectionMessage, assignmentPayloadCopy,
+                 selectionDigest, targetedTokenConsumed, acceptedRegistration,
+                 inputKeyId = keys.keyId, acquireOwner]
+                (ndn::Buffer plaintext, std::uint64_t inputPackets) {
+                    auto ownerLease = acquireOwner();
+                    if (!ownerLease) return;
+                    // Data signature/name, AEAD and nonce replay checks completed.
+                    // This is input readiness, not authorization to execute a handler.
+                    logScopedInputStage("SCOPED_INPUT_READY", requesterName,
+                                        providerName, serviceName, requestId,
+                                        selectionMessage.getAttempt());
+                    boost::asio::post(m_face.getIoContext(),
+                                [this, requesterName, providerName, serviceName,
+                                 requestId, requestMessage, selectionMessage,
+                                 assignmentPayloadCopy, plaintext = std::move(plaintext),
+                                 selectionDigest, targetedTokenConsumed, acceptedRegistration,
+                                 inputKeyId, inputPackets, acquireOwner]() mutable {
+                                    auto ownerLease = acquireOwner();
+                                    if (!ownerLease) return;
+                                    logScopedInputStage("SCOPED_INPUT_DISPATCH_ENTER", requesterName,
+                                                        providerName, serviceName, requestId,
+                                                        selectionMessage.getAttempt());
+                                    RequestMessage readyRequest(requestMessage);
+                                    if (targetedTokenConsumed) {
+                                        bool registrationCurrent = false;
+                                        {
+                                            std::lock_guard<std::mutex> regLock(m_registrationControl->mutex);
+                                            const auto service = m_services.find(serviceName);
+                                            registrationCurrent = acceptedRegistration &&
+                                                !acceptedRegistration->closed &&
+                                                service != m_services.end() &&
+                                                service->second.registrationState == acceptedRegistration;
+                                        }
+                                        if (!registrationCurrent ||
+                                            readyRequest.getRequestMode() != tlv::TargetedRequest ||
+                                            !authorizeControllerTransition(serviceName,
+                                                ProtectedTransition::PROVIDER_EXECUTION) ||
+                                            !isAcceptablePolicyEpoch(serviceName, readyRequest.getPolicyEpoch()) ||
+                                            !readyRequest.hasControllerVersion() ||
+                                            !isAcceptableControllerVersion(serviceName,
+                                                readyRequest.getControllerVersion())) {
+                                            publishExecutionFailureOnEventLoop(
+                                                requesterName, providerName, serviceName, requestId,
+                                                readyRequest, "Protected Targeted authority changed before execution",
+                                                selectionDigest);
+                                            return;
+                                        }
+                                    }
+                                    const ndn::Name inputKey = ndn::Name(requesterName)
+                                        .append(serviceName).append(requestId);
+                                    {
+                                        std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
+                                        const auto input = m_requestScopedInvocations.find(inputKey);
+                                        if (input != m_requestScopedInvocations.end() &&
+                                            input->second.keys.keyId == inputKeyId &&
+                                            input->second.binding.requestId == requestId &&
+                                            input->second.binding.serviceName == serviceName &&
+                                            input->second.binding.attempt == selectionMessage.getAttempt()) {
+                                            auto& receipt = input->second;
+                                            receipt.inputBytes = plaintext.size();
+                                            receipt.inputPackets = inputPackets;
+                                            receipt.inputAttempt = selectionMessage.getAttempt();
+                                            receipt.inputObserved = true;
+                                            receipt.inputNestedInSelection =
+                                                selectionMessage.hasInlineSignedInputData();
+                                            receipt.inputNestedInRequest = !receipt.inputNestedInSelection &&
+                                                detail::hasOptionalInlineTargetedInput(requestMessage) &&
+                                                requestMessage.getPayloadSize() != 0;
+                                        }
+                                    }
+                                    readyRequest.setPayload(plaintext, plaintext.size());
+                                    if ((!hasService(serviceName) &&
+                                         m_collaborationServices.find(serviceName) ==
+                                             m_collaborationServices.end()) ||
+                                        readyRequest.hasDeploymentIntent()) {
+                                        publishExecutionFailureOnEventLoop(
+                                            requesterName, providerName, serviceName,
+                                            requestId, readyRequest,
+                                            "request-scoped confidentiality requires a unary service handler",
+                                            selectionDigest);
+                                        return;
+                                    }
+                                    const auto readyRequestMode =
+                                        readyRequest.getRequestMode();
+                                    if (readyRequestMode == tlv::TargetedRequest ||
+                                        readyRequestMode ==
+                                            tlv::TargetedBootstrapRequest) {
+                                        NDN_LOG_TRACE(
+                                            "NDNSF_PROVIDER_DECRYPTED_TARGETED_ROUTE provider="
+                                            << providerName.toUri()
+                                            << " requester=" << requesterName.toUri()
+                                            << " service=" << serviceName.toUri()
+                                            << " requestId=" << requestId.toUri()
+                                            << " requestMode="
+                                            << static_cast<unsigned int>(readyRequestMode));
+                                        finishTargetedRequestOnEventLoop(
+                                            requesterName, serviceName, requestId,
+                                            std::move(readyRequest), selectionDigest,
+                                            readyRequestMode == tlv::TargetedRequest && !targetedTokenConsumed,
+                                            targetedTokenConsumed ? acceptedRegistration : nullptr);
+                                        return;
+                                    }
+                                    if (readyRequest.hasStreamRequestOptions()) {
+                                        // A streamed collaboration gives the event
+                                        // key only to its terminal role.  A
+                                        // nonterminal role still carries a
+                                        // structured CollaborationAssignmentEnvelope
+                                        // and must execute its stage without a
+                                        // user-facing event publisher.  Ordinary
+                                        // streamed requests and unstructured
+                                        // assignments remain fail-closed when the
+                                        // Selection grant is absent.
+                                        const bool hasGrant =
+                                            selectionMessage.hasStreamEventKeyGrant();
+                                        const bool canRunWithoutGrant =
+                                            isStructuredCollaborationPayload(assignmentPayloadCopy);
+                                        if ((!hasGrant && !canRunWithoutGrant) ||
+                                            (hasGrant && !initializeStreamPublisher(
+                                                requesterName, providerName, serviceName,
+                                                requestId, readyRequest, selectionMessage,
+                                                selectionDigest))) {
+                                            publishExecutionFailureOnEventLoop(
+                                                requesterName, providerName, serviceName,
+                                                requestId, readyRequest,
+                                                "request-scoped stream grant rejected",
+                                                selectionDigest);
+                                            return;
+                                        }
+                                    }
+                                    const auto collaboration =
+                                        m_collaborationServices.find(serviceName);
+                                    if (collaboration != m_collaborationServices.end()) {
+                                        try {
+                                            const bool structured =
+                                                isStructuredCollaborationPayload(assignmentPayloadCopy);
+                                            const auto rolePayloads = collaborationRolePayloads(
+                                                assignmentPayloadCopy, structured);
+                                            const auto handlerThreads = rolePayloads.size() > 1
+                                                ? getHandlerThreads() : 0;
+                                            std::vector<CollaborationAssignment> assignments;
+                                            assignments.reserve(rolePayloads.size());
+                                            for (const auto& rolePayload : rolePayloads) {
+                                                auto assignment = parseCollaborationAssignment(
+                                                    serviceName, rolePayload);
+                                                applyCollaborationSelectionMetadata(assignment,
+                                                    selectionMessage, structured ||
+                                                    m_opaqueSelectionParticipants.count(serviceName) != 0);
+                                                assignment.selectionDigest = selectionDigest;
+                                                assignment.ownsStreamTerminal =
+                                                    readyRequest.hasStreamRequestOptions() &&
+                                                    selectionMessage.hasStreamEventKeyGrant();
+                                                assignment.localDispatchHandlerThreads = handlerThreads;
+                                                assignments.push_back(std::move(assignment));
+                                            }
+                                            bindLocalDispatchRoles(assignments);
+                                            if (assignments.size() > 1) {
+                                                std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
+                                                m_collaborationLocalRolesRemaining.emplace(
+                                                    inputKey, assignments.size());
+                                            }
+                                            bool dispatched = false;
+                                            for (auto& assignment : assignments) {
+                                                dispatched = dispatchCollaborationExecutionAsync(
+                                                    requesterName, providerName, serviceName, requestId,
+                                                    readyRequest, std::move(assignment), selectionDigest) ||
+                                                    dispatched;
+                                            }
+                                            if (dispatched) return;
+                                        }
+                                        catch (const std::exception& error) {
+                                            publishExecutionFailureOnEventLoop(
+                                                requesterName, providerName, serviceName,
+                                                requestId, readyRequest,
+                                                std::string("request-scoped collaboration assignment rejected: ") +
+                                                    error.what(),
+                                                selectionDigest);
+                                            return;
+                                        }
+                                        publishExecutionFailureOnEventLoop(
+                                            requesterName, providerName, serviceName,
+                                            requestId, readyRequest,
+                                            "request-scoped collaboration handler unavailable",
+                                            selectionDigest);
+                                        return;
+                                    }
+                                    std::shared_ptr<RegistrationState>
+                                        inlineRegistrationState;
+                                    if (dispatchRequestExecutionAsync(
+                                            requesterName, providerName, serviceName,
+                                            requestId, readyRequest, selectionDigest,
+                                            &inlineRegistrationState)) {
+                                        return;
+                                    }
+                                    // spec182: a pool-0 inline dispatch applies
+                                    // the same generation fence as the async
+                                    // path; refusal already published its
+                                    // failure.
+                                    if (!gateInlineRequestExecution(
+                                            requesterName, providerName, serviceName,
+                                            requestId, readyRequest, selectionDigest,
+                                            inlineRegistrationState)) {
+                                        return;
+                                    }
+                                    auto response = dispatchRequest(
+                                        requesterName, providerName, serviceName,
+                                        requestId, readyRequest);
+                                    finishRequestExecutionOnEventLoop(
+                                        requesterName, providerName, serviceName,
+                                        requestId, readyRequest, std::move(response),
+                                        selectionDigest, inlineRegistrationState);
+                                });
+                });
+
+            const auto decryptEnvelopes =
+                [this, expected, keys, completed, finishFailure, dispatchPlaintext, acquireOwner]
+                (const std::vector<AeadEnvelope>& envelopes) {
+                    auto ownerLease = acquireOwner();
+                    if (!ownerLease) return;
+                    if (envelopes.empty() || envelopes.size() > SegmentManifestVerifier::MAX_SOURCE_PACKETS) {
+                        finishFailure("request-scoped input segment count is invalid");
+                        return;
+                    }
+                    const auto nowMs = nowMilliseconds();
+                    if (completed->load() || !keys.isValid(nowMs)) {
+                        finishFailure("request-scoped input key expired before admission");
+                        return;
+                    }
+                    const auto lifetimeMs = std::chrono::milliseconds(keys.expiresAtMs - nowMs);
+                    ndn::Buffer plaintext;
+                    std::vector<ndn::Buffer> nonces;
+                    nonces.reserve(envelopes.size());
+                    for (std::size_t index = 0; index < envelopes.size(); ++index) {
+                        auto binding = expected;
+                        binding.segmentOrEventId = envelopes.size() == 1 ?
+                            "request-input" :
+                            "request-input/" + std::to_string(index);
+                        ndn::Buffer segmentPlaintext;
+                        RequestCryptoFailure failure = RequestCryptoFailure::NONE;
+                        if (!decryptRequestContent(keys.inputKey, keys.keyId, binding,
+                                                    envelopes[index], segmentPlaintext, &failure)) {
+                            finishFailure(std::string("input AEAD rejected: ") +
+                                          requestCryptoFailureName(failure));
+                            return;
+                        }
+                        if (plaintext.size() + segmentPlaintext.size() > MAX_REQUEST_INPUT_BYTES) {
+                            finishFailure("request-scoped input exceeds bounded plaintext size");
+                            return;
+                        }
+                        plaintext.insert(plaintext.end(), segmentPlaintext.begin(),
+                                         segmentPlaintext.end());
+                        nonces.push_back(envelopes[index].nonce);
+                    }
+                    // Only authenticated input may consume replay state; a
+                    // forged segment must not poison a later valid publication.
+                    if (!m_requestScopedNonceRegistry.reserveBatch(
+                            keys.keyId, nonces, lifetimeMs)) {
+                        finishFailure("input AEAD nonce replayed");
+                        return;
+                    }
+                    if (completed->exchange(true)) return;
+                    dispatchPlaintext(std::move(plaintext), envelopes.size());
+                };
+
+            const auto startSegmentedFetch =
+                [this, expected, requesterName, keys, completed, finishFailure, decryptEnvelopes,
+                 acquireOwner]() {
+                    auto ownerLease = acquireOwner();
+                    if (!ownerLease) return;
+                    ndn::Interest segmentInterest(expected.inputDataName);
+                    segmentInterest.setCanBePrefix(true);
+                    segmentInterest.setMustBeFresh(true);
+                    segmentInterest.setInterestLifetime(ndn::time::milliseconds(1000));
+                    try {
+                        constexpr std::size_t inputMaxSegments = 4096;
+                        constexpr std::size_t inputMaxEncodedBytes = 20 * 1024 * 1024;
+                        auto fetcherHolder =
+                            std::make_shared<std::shared_ptr<ndn::SegmentFetcher>>();
+                        auto observedSegments = std::make_shared<std::size_t>(0);
+                        auto observedEncodedBytes = std::make_shared<std::size_t>(0);
+                        ndn::SegmentFetcher::Options options;
+                        options.probeLatestVersion = false;
+                        options.useConstantCwnd = true;
+                        options.initCwnd = 8;
+                        options.maxTimeout = ndn::time::seconds(10);
+                        options.interestLifetime = ndn::time::milliseconds(1000);
+                        auto transportValidator = validator;
+                        auto fetcher = ndn::SegmentFetcher::start(
+                            m_face, segmentInterest,
+                            transportValidator->getConfiguredValidatorForSegmentFetcher(),
+                            options);
+                        *fetcherHolder = fetcher;
+                        const auto nowMs = nowMilliseconds();
+                        if (keys.expiresAtMs <= nowMs) {
+                            *fetcherHolder = nullptr;
+                            fetcher->stop();
+                            finishFailure("request-scoped input key expired before fetch");
+                            return;
+                        }
+                        // SegmentFetcher bounds the idle gap between successful
+                        // segments, but a valid publisher could otherwise keep
+                        // the invocation alive indefinitely by sending one
+                        // segment just before each idle timeout.  Tie the whole
+                        // transfer to the request key expiry as an absolute
+                        // deadline and stop the fetcher when it is reached.
+                        m_scheduler.schedule(
+                            ndn::time::milliseconds(keys.expiresAtMs - nowMs),
+                            [fetcherHolder, completed, finishFailure] {
+                                if (completed->load()) return;
+                                auto fetcher = std::move(*fetcherHolder);
+                                if (fetcher) fetcher->stop();
+                                finishFailure("request-scoped input fetch exceeded key lifetime");
+                            });
+                        fetcher->afterSegmentValidated.connect(
+                            [expected, requesterName, completed, finishFailure,
+                             fetcherHolder, observedSegments, observedEncodedBytes](
+                                const ndn::Data& data) {
+                                if (completed->load()) return;
+                                const auto& name = data.getName();
+                                const auto fail = [fetcherHolder, finishFailure](const std::string& reason) {
+                                    auto fetcher = std::move(*fetcherHolder);
+                                    if (fetcher) fetcher->stop();
+                                    finishFailure(reason);
+                                };
+                                if (!expected.inputDataName.isPrefixOf(name) ||
+                                    name.size() != expected.inputDataName.size() + 1 ||
+                                    !name.at(-1).isSegment() ||
+                                    !isSignedByIdentity(data, requesterName)) {
+                                    fail("segmented input Data identity or name mismatch");
+                                    return;
+                                }
+                                if (name.at(-1).toSegment() >= 4096 ||
+                                    ++*observedSegments > inputMaxSegments ||
+                                    data.getContent().value_size() > inputMaxEncodedBytes ||
+                                    (*observedEncodedBytes += data.getContent().value_size()) >
+                                        inputMaxEncodedBytes) {
+                                    fail("segmented input exceeds encoded transfer bounds");
+                                    return;
+                                }
+                                if (data.getFinalBlock() &&
+                                    (!data.getFinalBlock()->isSegment() ||
+                                     data.getFinalBlock()->toSegment() >= inputMaxSegments)) {
+                                    fail("segmented input FinalBlock exceeds transfer bounds");
+                                    return;
+                                }
+                            });
+                        fetcher->onComplete.connect(
+                            [completed, finishFailure, decryptEnvelopes, fetcherHolder](
+                                ndn::ConstBufferPtr buffer) {
+                                if (completed->load()) return;
+                                *fetcherHolder = nullptr;
+                                if (buffer->size() > 20 * 1024 * 1024) {
+                                    finishFailure("segmented input exceeds encoded transfer bounds");
+                                    return;
+                                }
+                                std::vector<AeadEnvelope> envelopes;
+                                std::size_t offset = 0;
+                                try {
+                                    while (offset < buffer->size()) {
+                                        auto [parsed, block] = ndn::Block::fromBuffer(
+                                            ndn::span<const uint8_t>(buffer->data() + offset,
+                                                                      buffer->size() - offset));
+                                        if (!parsed || block.size() == 0) {
+                                            finishFailure("malformed segmented input envelope");
+                                            return;
+                                        }
+                                        offset += block.size();
+                                        AeadEnvelope envelope;
+                                        if (!envelope.wireDecode(block)) {
+                                            finishFailure("malformed segmented input AEAD envelope");
+                                            return;
+                                        }
+                                        if (envelope.ciphertext.size() > 4096) {
+                                            finishFailure("segmented input ciphertext exceeds chunk bound");
+                                            return;
+                                        }
+                                        envelopes.push_back(std::move(envelope));
+                                    }
+                                }
+                                catch (const std::exception&) {
+                                    finishFailure("malformed segmented input envelope");
+                                    return;
+                                }
+                                decryptEnvelopes(envelopes);
+                            });
+                        fetcher->onError.connect(
+                            [completed, finishFailure, fetcherHolder](uint32_t code,
+                                                                       const std::string& reason) {
+                                if (completed->load()) return;
+                                *fetcherHolder = nullptr;
+                                finishFailure("segmented input fetch failed: " +
+                                              std::to_string(code) + ": " + reason);
+                            });
+                    }
+                    catch (const std::exception& error) {
+                        finishFailure(std::string("segmented input fetch setup failed: ") +
+                                      error.what());
+                    }
+                };
+
+            const auto startManifestFetch =
+                [this, requesterName, expected, pendingKey, keys, completed, finishFailure,
+                 decryptEnvelopes, acquireOwner](const ndn::Data& root) {
+                    auto ownerLease = acquireOwner();
+                    if (!ownerLease || completed->load()) return;
+                    const auto nowMs = nowMilliseconds();
+                    if (!keys.isValid(nowMs)) {
+                        finishFailure("request-scoped input key expired before manifest fetch");
+                        return;
+                    }
+                    try {
+                        const auto scope = getRequestInputManifestScope(expected, requesterName);
+                        const auto groupAt = [scope](uint32_t group)
+                            -> std::optional<detail::SegmentManifestFetch::Group> {
+                            if (group != 0) return std::nullopt;
+                            return detail::SegmentManifestFetch::Group{scope,
+                                {SegmentManifestVerifier::MAX_SOURCE_PACKETS,
+                                 MAX_REQUEST_INPUT_MANIFEST_WIRE_BYTES, std::nullopt}};
+                        };
+                        auto envelopes = std::make_shared<std::vector<AeadEnvelope>>();
+                        const auto consume = [envelopes](const ndn::Block& content) {
+                            const auto wire = content.blockFromValue();
+                            AeadEnvelope envelope;
+                            if (wire.size() != content.value_size() || !envelope.wireDecode(wire) ||
+                                envelope.ciphertext.empty() ||
+                                envelope.ciphertext.size() > REQUEST_INPUT_CHUNK_BYTES)
+                                throw std::runtime_error("invalid signed input segment envelope");
+                            envelopes->push_back(std::move(envelope));
+                        };
+                        const auto finish = [this, envelopes, decryptEnvelopes, finishFailure, scope,
+                                             acquireOwner, pendingKey, keyId = keys.keyId](
+                            std::string error, uint32_t roots, uint64_t members) {
+                            auto ownerLease = acquireOwner();
+                            if (!ownerLease) return;
+                            {
+                                std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
+                                const auto it = m_requestScopedInvocations.find(pendingKey);
+                                if (it == m_requestScopedInvocations.end() || it->second.keys.keyId != keyId)
+                                    return;
+                                it->second.inputManifestFetch.reset();
+                            }
+                            if (!error.empty()) {
+                                finishFailure(std::move(error));
+                                return;
+                            }
+                            NDN_LOG_INFO("NDNSF_REQUEST_SCOPED_INPUT_MANIFEST_VERIFIED name="
+                                << scope.objectPrefix << " certificate_validations=" << roots
+                                << " hash_verified_members=" << members);
+                            decryptEnvelopes(*envelopes);
+                        };
+                        const auto lifetime = ndn::time::milliseconds(
+                            std::min<uint64_t>(1000, keys.expiresAtMs - nowMs));
+                        const auto fetch = std::make_shared<detail::SegmentManifestFetch>(
+                            m_face, validator, lifetime, 8, groupAt, consume, finish);
+                        {
+                            std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
+                            const auto it = m_requestScopedInvocations.find(pendingKey);
+                            if (it == m_requestScopedInvocations.end() || it->second.keys.keyId != keys.keyId)
+                                return;
+                            it->second.inputManifestFetch = fetch;
+                        }
+                        fetch->expireAfter(m_scheduler, ndn::time::milliseconds(keys.expiresAtMs - nowMs));
+                        fetch->start(&root);
+                    }
+                    catch (const std::exception& error) {
+                        finishFailure(std::string("signed input manifest setup failed: ") + error.what());
+                    }
+                };
+
+            const auto validateSingleInput =
+                [this, requesterName, expected, completed, finishFailure, decryptEnvelopes,
+                 requireInputManifest, acquireOwner]
+                (const ndn::Data& data, std::shared_ptr<const ndn::Data> owner) {
+                    auto ownerLease = acquireOwner();
+                    if (!ownerLease) return;
+                    const auto inputValidator = validator;
+                    inputValidator->validate(
+                        data,
+                        [this, requesterName, expected, completed, finishFailure,
+                         decryptEnvelopes, requireInputManifest, owner, inputValidator](
+                            const ndn::Data& validated) {
+                            if (completed->load()) return;
+                            if (validated.getName() != expected.inputDataName ||
+                                !isSignedByIdentity(validated, requesterName)) {
+                                finishFailure("input Data signer identity mismatch");
+                                return;
+                            }
+                            AeadEnvelope envelope;
+                            bool decoded = false;
+                            try {
+                                const auto& content = validated.getContent();
+                                auto [ok, block] = ndn::Block::fromBuffer(
+                                    ndn::span<const uint8_t>(content.value(), content.value_size()));
+                                decoded = ok && envelope.wireDecode(block);
+                            }
+                            catch (const std::exception&) {}
+                            if (!decoded || (requireInputManifest &&
+                                envelope.ciphertext.size() > REQUEST_INPUT_CHUNK_BYTES)) {
+                                finishFailure("malformed input AEAD envelope");
+                                return;
+                            }
+                            decryptEnvelopes({std::move(envelope)});
+                        },
+                        [finishFailure, owner, inputValidator](const ndn::Data&,
+                                              const ndn::security::ValidationError& error) {
+                            finishFailure("input Data signature validation failed: " + error.getInfo());
+                        });
+                };
+
+            if (selectionMessage.hasOptionalInlineSignedInput() &&
+                requestMessage.getRequestMode() != tlv::NormalRequest) {
+                finishFailure("Selection inline input mode requires normal invocation");
+                return;
+            }
+            if (selectionMessage.hasInlineSignedInputData()) {
+                try {
+                    auto data = std::make_shared<ndn::Data>(selectionMessage.getInlineSignedInputData());
+                    if (data->getName() != expected.inputDataName)
+                        throw std::invalid_argument("inline input Data name mismatch");
+                    validateSingleInput(*data, data);
+                }
+                catch (const std::exception& error) {
+                    finishFailure(std::string("inline signed input rejected: ") + error.what());
+                }
+                return;
+            }
+            if (detail::hasOptionalInlineTargetedInput(requestMessage) &&
+                requestMessage.getPayloadSize() != 0) {
+                logScopedInputStage("SCOPED_INPUT_INLINE_BEGIN", requesterName,
+                                    providerName, serviceName, requestId, expected.attempt);
+                try {
+                    const auto payload = requestMessage.getPayload();
+                    if (payload.size() > detail::TARGETED_INLINE_INPUT_MAX_BYTES)
+                        throw std::length_error("inline signed input exceeds bounds");
+                    if (requestMessage.WireEncode().size() > detail::TARGETED_INLINE_REQUEST_MAX_BYTES)
+                        throw std::length_error("inline protected Request exceeds bounds");
+                    auto [ok, block] = ndn::Block::fromBuffer(
+                        ndn::span<const uint8_t>(payload.data(), payload.size()));
+                    if (!ok || block.type() != ndn::tlv::Data || block.size() != payload.size())
+                        throw std::invalid_argument("inline input is not one complete signed Data");
+                    auto data = std::make_shared<ndn::Data>(block);
+                    if (data->getName() != expected.inputDataName)
+                        throw std::invalid_argument("inline input Data name mismatch");
+                    validateSingleInput(*data, data);
+                }
+                catch (const std::exception& error) {
+                    finishFailure(std::string("inline signed input rejected: ") + error.what());
+                }
+                return;
+            }
+
+            NDN_LOG_INFO("NDNSF_REQUEST_SCOPED_INPUT_FETCH requestId="
+                         << requestId.toUri()
+                         << " providerName=" << providerName.toUri()
+                         << " dataName=" << expected.inputDataName.toUri());
+            logScopedInputStage("SCOPED_INPUT_FETCH_BEGIN", requesterName,
+                                providerName, serviceName, requestId, expected.attempt);
+            // Preserve bounded acquisition when the first Interest is lost; retries
+            // must not extend the request key lifetime or outlive the Provider.
+            const auto fetchInput =
+                [this, expected, completed, finishFailure, validateSingleInput,
+                 startSegmentedFetch, startManifestFetch, requireInputManifest,
+                 requestId, providerName, acquireOwner,
+                 expiresAtMs = keys.expiresAtMs,
+                 deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000)]
+                (const auto& self, unsigned attempt) -> void {
+                if (completed->load()) return;
+                auto ownerLease = acquireOwner();
+                if (!ownerLease) return;
+                const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now()).count();
+                const auto nowMs = nowMilliseconds();
+                if (attempt >= 3 || remainingMs <= 0 || nowMs >= expiresAtMs) {
+                    finishFailure("input Data fetch timeout");
+                    return;
+                }
+                ndn::Interest interest(expected.inputDataName);
+                interest.setCanBePrefix(!requireInputManifest);
+                interest.setMustBeFresh(true);
+                const auto keyLifetimeMs = std::min<uint64_t>(1000, expiresAtMs - nowMs);
+                interest.setInterestLifetime(ndn::time::milliseconds(
+                    std::min<int64_t>(remainingMs, static_cast<int64_t>(keyLifetimeMs))));
+                if (attempt != 0) {
+                    NDN_LOG_WARN("NDNSF_REQUEST_SCOPED_INPUT_RETRY requestId="
+                                 << requestId.toUri() << " providerName=" << providerName.toUri()
+                                 << " attempt=" << attempt + 1);
+                }
+                m_face.expressInterest(
+                interest,
+                [expected, completed, finishFailure, validateSingleInput,
+                 startSegmentedFetch, startManifestFetch, requireInputManifest](
+                    const ndn::Interest&, const ndn::Data& data) {
+                    if (completed->load()) return;
+                    if (data.getName() == expected.inputDataName) {
+                        if (requireInputManifest && SegmentManifestVerifier::hasRootContent(data))
+                            startManifestFetch(data);
+                        else
+                            validateSingleInput(data, {});
+                        return;
+                    }
+                    if (!requireInputManifest && expected.inputDataName.isPrefixOf(data.getName()) &&
+                        data.getName().size() == expected.inputDataName.size() + 1 &&
+                        data.getName().at(-1).isSegment()) {
+                        startSegmentedFetch();
+                        return;
+                    }
+                    finishFailure("input Data name mismatch");
+                },
+                [finishFailure](const ndn::Interest&, const ndn::lp::Nack& nack) {
+                    finishFailure("input Data Nack: " +
+                                  std::to_string(static_cast<int>(nack.getReason())));
+                },
+                [self, attempt](const ndn::Interest&) {
+                    self(self, attempt + 1);
+                });
+            };
+            fetchInput(fetchInput, 0);
+        };
+        const auto& tpmLocator = m_keyChain.getTpm().getTpmLocator();
+        if (isTruthyEnv("NDNSF_PROVIDER_ASYNC_SCOPED_UNWRAP") &&
+            !m_testSigningKeyChain && tpmLocator.rfind("tpm-file:", 0) == 0 &&
+            m_fetchPool.getThreadCount() != 0) {
+            const auto providerCertName = identityCert.getName();
+            const auto control = m_registrationControl;
+            if (!m_fetchPool.post(
+                [this, control, acquireOwner, envelope = std::move(envelope), expected,
+                 providerCertName, tpmLocator, continueInput, finishFailure,
+                 requesterName, providerName, serviceName, requestId]() {
+                    auto ownerLease = acquireOwner();
+                    if (!ownerLease) return;
+                    auto* owner = this;
+                    struct PendingUnwrapKeys
+                    {
+                        RequestKeyBundle bundle;
+                        ~PendingUnwrapKeys() { bundle.zeroize(); }
+                    };
+                    try {
+                        auto pending = std::make_shared<PendingUnwrapKeys>();
+                        auto failure = RequestCryptoFailure::NONE;
+                        {
+                            std::lock_guard lock(control->scopedInputUnwrapMutex);
+                            if (!control->scopedInputUnwrapKeyChain) {
+                                control->scopedInputUnwrapKeyChain =
+                                    std::make_unique<ndn::KeyChain>("pib-memory:", tpmLocator);
+                                NDN_LOG_INFO("Request-scoped key unwrap uses an independent file TPM");
+                            }
+                            // Same marker as the synchronous path: the offloaded unwrap
+                            // pays the private-key cost too, so leaving it unmarked would
+                            // understate the record.
+                            if (!envelope.isSessionForm()) {
+                                emitRequestSessionStage("unwrap", requestId);
+                            }
+                            if (!owner->resolveRequestKeys(
+                                    envelope, expected, requesterName, providerName, serviceName,
+                                    providerCertName, *control->scopedInputUnwrapKeyChain,
+                                    nowMilliseconds(), pending->bundle, &failure)) {
+                                finishFailure(requestSessionFailureReason(envelope.isSessionForm(), failure)
+                                                  .value_or(std::string("Selection key envelope rejected: ") +
+                                                            requestCryptoFailureName(failure)));
+                                return;
+                            }
+                        }
+                        boost::asio::post(m_face.getIoContext(),
+                            [continueInput, pending = std::move(pending)]() mutable {
+                                continueInput(std::move(pending->bundle), true);
+                            });
+                    }
+                    catch (const std::exception& error) {
+                        finishFailure(std::string("Selection unwrap worker failed: ") + error.what());
+                    }
+                })) {
+                finishFailure("request-scoped input unwrap queue is full");
+            }
+            return;
+        }
         RequestKeyBundle keys;
         RequestCryptoFailure failure = RequestCryptoFailure::NONE;
         auto& activeKeyChain = m_testSigningKeyChain ?
             *m_testSigningKeyChain : m_keyChain;
-        if (!unwrapSelectionKeyEnvelope(
-                envelope, expected, identityCert.getName(), activeKeyChain,
-                nowMs, keys, &failure)) {
-            finishFailure(std::string("Selection key envelope rejected: ") +
-                          requestCryptoFailureName(failure));
+        // The legacy per-request form pays a private-key unwrap; the session form does
+        // not. Marking only the legacy path lets the sub-stage record show which requests
+        // paid that cost, so its absence on the steady state is evidence rather than a gap.
+        if (!envelope.isSessionForm()) {
+            emitRequestSessionStage("unwrap", requestId);
+        }
+        if (!resolveRequestKeys(envelope, expected, requesterName, providerName, serviceName,
+                                identityCert.getName(), activeKeyChain, nowMs, keys, &failure)) {
+            finishFailure(requestSessionFailureReason(envelope.isSessionForm(), failure)
+                              .value_or(std::string("Selection key envelope rejected: ") +
+                                        requestCryptoFailureName(failure)));
             return;
         }
 
-        {
-            std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
-            if (m_requestScopedInvocations.find(pendingKey) !=
-                m_requestScopedInvocations.end()) {
-                finishFailure("request-scoped key bundle replayed");
-                return;
-            }
-            m_requestScopedInvocations.emplace(
-                pendingKey, RequestScopedInvocationState{keys, expected});
+        continueInput(std::move(keys), false);
+    }
+
+
+    bool
+    ServiceProvider::requestSessionKeysEnabled() const noexcept
+    {
+        return isTruthyEnv("NDNSF_REQUEST_SESSION_KEYS");
+    }
+
+    bool
+    ServiceProvider::resolveRequestKeys(const SelectionKeyEnvelope& envelope,
+                                        const RequestSecurityBinding& expected,
+                                        const ndn::Name& requesterName,
+                                        const ndn::Name& providerName,
+                                        const ndn::Name& serviceName,
+                                        const ndn::Name& recipientCertName,
+                                        const ndn::security::KeyChain& keyChain,
+                                        uint64_t nowMs,
+                                        RequestKeyBundle& keys,
+                                        RequestCryptoFailure* failure)
+    {
+        if (!envelope.isSessionForm()) {
+            return unwrapSelectionKeyEnvelope(envelope, expected, recipientCertName, keyChain,
+                                              nowMs, keys, failure);
         }
-
-        const auto dispatchPlaintext =
-            [this, requesterName, providerName, serviceName, requestId,
-             requestMessage, selectionMessage, assignmentPayloadCopy,
-             selectionDigest, targetedTokenConsumed, acceptedRegistration,
-             inputKeyId = keys.keyId, acquireOwner]
-            (ndn::Buffer plaintext, std::uint64_t inputPackets) {
-                auto ownerLease = acquireOwner();
-                if (!ownerLease) return;
-                // Data signature/name, AEAD and nonce replay checks completed.
-                // This is input readiness, not authorization to execute a handler.
-                logScopedInputStage("SCOPED_INPUT_READY", requesterName,
-                                    providerName, serviceName, requestId,
-                                    selectionMessage.getAttempt());
-                boost::asio::post(m_face.getIoContext(),
-                            [this, requesterName, providerName, serviceName,
-                             requestId, requestMessage, selectionMessage,
-                             assignmentPayloadCopy, plaintext = std::move(plaintext),
-                             selectionDigest, targetedTokenConsumed, acceptedRegistration,
-                             inputKeyId, inputPackets, acquireOwner]() mutable {
-                                auto ownerLease = acquireOwner();
-                                if (!ownerLease) return;
-                                logScopedInputStage("SCOPED_INPUT_DISPATCH_ENTER", requesterName,
-                                                    providerName, serviceName, requestId,
-                                                    selectionMessage.getAttempt());
-                                RequestMessage readyRequest(requestMessage);
-                                if (targetedTokenConsumed) {
-                                    bool registrationCurrent = false;
-                                    {
-                                        std::lock_guard<std::mutex> regLock(m_registrationControl->mutex);
-                                        const auto service = m_services.find(serviceName);
-                                        registrationCurrent = acceptedRegistration &&
-                                            !acceptedRegistration->closed &&
-                                            service != m_services.end() &&
-                                            service->second.registrationState == acceptedRegistration;
-                                    }
-                                    if (!registrationCurrent ||
-                                        readyRequest.getRequestMode() != tlv::TargetedRequest ||
-                                        !authorizeControllerTransition(serviceName,
-                                            ProtectedTransition::PROVIDER_EXECUTION) ||
-                                        !isAcceptablePolicyEpoch(serviceName, readyRequest.getPolicyEpoch()) ||
-                                        !readyRequest.hasControllerVersion() ||
-                                        !isAcceptableControllerVersion(serviceName,
-                                            readyRequest.getControllerVersion())) {
-                                        publishExecutionFailureOnEventLoop(
-                                            requesterName, providerName, serviceName, requestId,
-                                            readyRequest, "Protected Targeted authority changed before execution",
-                                            selectionDigest);
-                                        return;
-                                    }
-                                }
-                                const ndn::Name inputKey = ndn::Name(requesterName)
-                                    .append(serviceName).append(requestId);
-                                {
-                                    std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
-                                    const auto input = m_requestScopedInvocations.find(inputKey);
-                                    if (input != m_requestScopedInvocations.end() &&
-                                        input->second.keys.keyId == inputKeyId &&
-                                        input->second.binding.requestId == requestId &&
-                                        input->second.binding.serviceName == serviceName &&
-                                        input->second.binding.attempt == selectionMessage.getAttempt()) {
-                                        auto& receipt = input->second;
-                                        receipt.inputBytes = plaintext.size();
-                                        receipt.inputPackets = inputPackets;
-                                        receipt.inputAttempt = selectionMessage.getAttempt();
-                                        receipt.inputObserved = true;
-                                        receipt.inputNestedInSelection =
-                                            selectionMessage.hasInlineSignedInputData();
-                                        receipt.inputNestedInRequest = !receipt.inputNestedInSelection &&
-                                            detail::hasOptionalInlineTargetedInput(requestMessage) &&
-                                            requestMessage.getPayloadSize() != 0;
-                                    }
-                                }
-                                readyRequest.setPayload(plaintext, plaintext.size());
-                                if ((!hasService(serviceName) &&
-                                     m_collaborationServices.find(serviceName) ==
-                                         m_collaborationServices.end()) ||
-                                    readyRequest.hasDeploymentIntent()) {
-                                    publishExecutionFailureOnEventLoop(
-                                        requesterName, providerName, serviceName,
-                                        requestId, readyRequest,
-                                        "request-scoped confidentiality requires a unary service handler",
-                                        selectionDigest);
-                                    return;
-                                }
-                                const auto readyRequestMode =
-                                    readyRequest.getRequestMode();
-                                if (readyRequestMode == tlv::TargetedRequest ||
-                                    readyRequestMode ==
-                                        tlv::TargetedBootstrapRequest) {
-                                    NDN_LOG_WARN(
-                                        "NDNSF_PROVIDER_DECRYPTED_TARGETED_ROUTE provider="
-                                        << providerName.toUri()
-                                        << " requester=" << requesterName.toUri()
-                                        << " service=" << serviceName.toUri()
-                                        << " requestId=" << requestId.toUri()
-                                        << " requestMode="
-                                        << static_cast<unsigned int>(readyRequestMode));
-                                    finishTargetedRequestOnEventLoop(
-                                        requesterName, serviceName, requestId,
-                                        std::move(readyRequest), selectionDigest,
-                                        readyRequestMode == tlv::TargetedRequest && !targetedTokenConsumed,
-                                        targetedTokenConsumed ? acceptedRegistration : nullptr);
-                                    return;
-                                }
-                                if (readyRequest.hasStreamRequestOptions()) {
-                                    // A streamed collaboration gives the event
-                                    // key only to its terminal role.  A
-                                    // nonterminal role still carries a
-                                    // structured CollaborationAssignmentEnvelope
-                                    // and must execute its stage without a
-                                    // user-facing event publisher.  Ordinary
-                                    // streamed requests and unstructured
-                                    // assignments remain fail-closed when the
-                                    // Selection grant is absent.
-                                    const bool hasGrant =
-                                        selectionMessage.hasStreamEventKeyGrant();
-                                    const bool canRunWithoutGrant =
-                                        isStructuredCollaborationPayload(assignmentPayloadCopy);
-                                    if ((!hasGrant && !canRunWithoutGrant) ||
-                                        (hasGrant && !initializeStreamPublisher(
-                                            requesterName, providerName, serviceName,
-                                            requestId, readyRequest, selectionMessage,
-                                            selectionDigest))) {
-                                        publishExecutionFailureOnEventLoop(
-                                            requesterName, providerName, serviceName,
-                                            requestId, readyRequest,
-                                            "request-scoped stream grant rejected",
-                                            selectionDigest);
-                                        return;
-                                    }
-                                }
-                                const auto collaboration =
-                                    m_collaborationServices.find(serviceName);
-                                if (collaboration != m_collaborationServices.end()) {
-                                    try {
-                                        const bool structured =
-                                            isStructuredCollaborationPayload(assignmentPayloadCopy);
-                                        const auto rolePayloads = collaborationRolePayloads(
-                                            assignmentPayloadCopy, structured);
-                                        const auto handlerThreads = rolePayloads.size() > 1
-                                            ? getHandlerThreads() : 0;
-                                        std::vector<CollaborationAssignment> assignments;
-                                        assignments.reserve(rolePayloads.size());
-                                        for (const auto& rolePayload : rolePayloads) {
-                                            auto assignment = parseCollaborationAssignment(
-                                                serviceName, rolePayload);
-                                            applyCollaborationSelectionMetadata(assignment,
-                                                selectionMessage, structured ||
-                                                m_opaqueSelectionParticipants.count(serviceName) != 0);
-                                            assignment.selectionDigest = selectionDigest;
-                                            assignment.ownsStreamTerminal =
-                                                readyRequest.hasStreamRequestOptions() &&
-                                                selectionMessage.hasStreamEventKeyGrant();
-                                            assignment.localDispatchHandlerThreads = handlerThreads;
-                                            assignments.push_back(std::move(assignment));
-                                        }
-                                        bindLocalDispatchRoles(assignments);
-                                        if (assignments.size() > 1) {
-                                            std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
-                                            m_collaborationLocalRolesRemaining.emplace(
-                                                inputKey, assignments.size());
-                                        }
-                                        bool dispatched = false;
-                                        for (auto& assignment : assignments) {
-                                            dispatched = dispatchCollaborationExecutionAsync(
-                                                requesterName, providerName, serviceName, requestId,
-                                                readyRequest, std::move(assignment), selectionDigest) ||
-                                                dispatched;
-                                        }
-                                        if (dispatched) return;
-                                    }
-                                    catch (const std::exception& error) {
-                                        publishExecutionFailureOnEventLoop(
-                                            requesterName, providerName, serviceName,
-                                            requestId, readyRequest,
-                                            std::string("request-scoped collaboration assignment rejected: ") +
-                                                error.what(),
-                                            selectionDigest);
-                                        return;
-                                    }
-                                    publishExecutionFailureOnEventLoop(
-                                        requesterName, providerName, serviceName,
-                                        requestId, readyRequest,
-                                        "request-scoped collaboration handler unavailable",
-                                        selectionDigest);
-                                    return;
-                                }
-                                std::shared_ptr<RegistrationState>
-                                    inlineRegistrationState;
-                                if (dispatchRequestExecutionAsync(
-                                        requesterName, providerName, serviceName,
-                                        requestId, readyRequest, selectionDigest,
-                                        &inlineRegistrationState)) {
-                                    return;
-                                }
-                                // spec182: a pool-0 inline dispatch applies
-                                // the same generation fence as the async
-                                // path; refusal already published its
-                                // failure.
-                                if (!gateInlineRequestExecution(
-                                        requesterName, providerName, serviceName,
-                                        requestId, readyRequest, selectionDigest,
-                                        inlineRegistrationState)) {
-                                    return;
-                                }
-                                auto response = dispatchRequest(
-                                    requesterName, providerName, serviceName,
-                                    requestId, readyRequest);
-                                finishRequestExecutionOnEventLoop(
-                                    requesterName, providerName, serviceName,
-                                    requestId, readyRequest, std::move(response),
-                                    selectionDigest, inlineRegistrationState);
-                            });
-            };
-
-        const auto decryptEnvelopes =
-            [this, expected, keys, completed, finishFailure, dispatchPlaintext, acquireOwner]
-            (const std::vector<AeadEnvelope>& envelopes) {
-                auto ownerLease = acquireOwner();
-                if (!ownerLease) return;
-                if (envelopes.empty() || envelopes.size() > SegmentManifestVerifier::MAX_SOURCE_PACKETS) {
-                    finishFailure("request-scoped input segment count is invalid");
-                    return;
-                }
-                const auto nowMs = nowMilliseconds();
-                if (completed->load() || !keys.isValid(nowMs)) {
-                    finishFailure("request-scoped input key expired before admission");
-                    return;
-                }
-                const auto lifetimeMs = std::chrono::milliseconds(keys.expiresAtMs - nowMs);
-                ndn::Buffer plaintext;
-                std::vector<ndn::Buffer> nonces;
-                nonces.reserve(envelopes.size());
-                for (std::size_t index = 0; index < envelopes.size(); ++index) {
-                    auto binding = expected;
-                    binding.segmentOrEventId = envelopes.size() == 1 ?
-                        "request-input" :
-                        "request-input/" + std::to_string(index);
-                    ndn::Buffer segmentPlaintext;
-                    RequestCryptoFailure failure = RequestCryptoFailure::NONE;
-                    if (!decryptRequestContent(keys.inputKey, keys.keyId, binding,
-                                                envelopes[index], segmentPlaintext, &failure)) {
-                        finishFailure(std::string("input AEAD rejected: ") +
-                                      requestCryptoFailureName(failure));
-                        return;
-                    }
-                    if (plaintext.size() + segmentPlaintext.size() > MAX_REQUEST_INPUT_BYTES) {
-                        finishFailure("request-scoped input exceeds bounded plaintext size");
-                        return;
-                    }
-                    plaintext.insert(plaintext.end(), segmentPlaintext.begin(),
-                                     segmentPlaintext.end());
-                    nonces.push_back(envelopes[index].nonce);
-                }
-                // Only authenticated input may consume replay state; a
-                // forged segment must not poison a later valid publication.
-                if (!m_requestScopedNonceRegistry.reserveBatch(
-                        keys.keyId, nonces, lifetimeMs)) {
-                    finishFailure("input AEAD nonce replayed");
-                    return;
-                }
-                if (completed->exchange(true)) return;
-                dispatchPlaintext(std::move(plaintext), envelopes.size());
-            };
-
-        const auto startSegmentedFetch =
-            [this, expected, requesterName, keys, completed, finishFailure, decryptEnvelopes,
-             acquireOwner]() {
-                auto ownerLease = acquireOwner();
-                if (!ownerLease) return;
-                ndn::Interest segmentInterest(expected.inputDataName);
-                segmentInterest.setCanBePrefix(true);
-                segmentInterest.setMustBeFresh(true);
-                segmentInterest.setInterestLifetime(ndn::time::milliseconds(1000));
-                try {
-                    constexpr std::size_t inputMaxSegments = 4096;
-                    constexpr std::size_t inputMaxEncodedBytes = 20 * 1024 * 1024;
-                    auto fetcherHolder =
-                        std::make_shared<std::shared_ptr<ndn::SegmentFetcher>>();
-                    auto observedSegments = std::make_shared<std::size_t>(0);
-                    auto observedEncodedBytes = std::make_shared<std::size_t>(0);
-                    ndn::SegmentFetcher::Options options;
-                    options.probeLatestVersion = false;
-                    options.useConstantCwnd = true;
-                    options.initCwnd = 8;
-                    options.maxTimeout = ndn::time::seconds(10);
-                    options.interestLifetime = ndn::time::milliseconds(1000);
-                    auto transportValidator = validator;
-                    auto fetcher = ndn::SegmentFetcher::start(
-                        m_face, segmentInterest,
-                        transportValidator->getConfiguredValidatorForSegmentFetcher(),
-                        options);
-                    *fetcherHolder = fetcher;
-                    const auto nowMs = nowMilliseconds();
-                    if (keys.expiresAtMs <= nowMs) {
-                        *fetcherHolder = nullptr;
-                        fetcher->stop();
-                        finishFailure("request-scoped input key expired before fetch");
-                        return;
-                    }
-                    // SegmentFetcher bounds the idle gap between successful
-                    // segments, but a valid publisher could otherwise keep
-                    // the invocation alive indefinitely by sending one
-                    // segment just before each idle timeout.  Tie the whole
-                    // transfer to the request key expiry as an absolute
-                    // deadline and stop the fetcher when it is reached.
-                    m_scheduler.schedule(
-                        ndn::time::milliseconds(keys.expiresAtMs - nowMs),
-                        [fetcherHolder, completed, finishFailure] {
-                            if (completed->load()) return;
-                            auto fetcher = std::move(*fetcherHolder);
-                            if (fetcher) fetcher->stop();
-                            finishFailure("request-scoped input fetch exceeded key lifetime");
-                        });
-                    fetcher->afterSegmentValidated.connect(
-                        [expected, requesterName, completed, finishFailure,
-                         fetcherHolder, observedSegments, observedEncodedBytes](
-                            const ndn::Data& data) {
-                            if (completed->load()) return;
-                            const auto& name = data.getName();
-                            const auto fail = [fetcherHolder, finishFailure](const std::string& reason) {
-                                auto fetcher = std::move(*fetcherHolder);
-                                if (fetcher) fetcher->stop();
-                                finishFailure(reason);
-                            };
-                            if (!expected.inputDataName.isPrefixOf(name) ||
-                                name.size() != expected.inputDataName.size() + 1 ||
-                                !name.at(-1).isSegment() ||
-                                !isSignedByIdentity(data, requesterName)) {
-                                fail("segmented input Data identity or name mismatch");
-                                return;
-                            }
-                            if (name.at(-1).toSegment() >= 4096 ||
-                                ++*observedSegments > inputMaxSegments ||
-                                data.getContent().value_size() > inputMaxEncodedBytes ||
-                                (*observedEncodedBytes += data.getContent().value_size()) >
-                                    inputMaxEncodedBytes) {
-                                fail("segmented input exceeds encoded transfer bounds");
-                                return;
-                            }
-                            if (data.getFinalBlock() &&
-                                (!data.getFinalBlock()->isSegment() ||
-                                 data.getFinalBlock()->toSegment() >= inputMaxSegments)) {
-                                fail("segmented input FinalBlock exceeds transfer bounds");
-                                return;
-                            }
-                        });
-                    fetcher->onComplete.connect(
-                        [completed, finishFailure, decryptEnvelopes, fetcherHolder](
-                            ndn::ConstBufferPtr buffer) {
-                            if (completed->load()) return;
-                            *fetcherHolder = nullptr;
-                            if (buffer->size() > 20 * 1024 * 1024) {
-                                finishFailure("segmented input exceeds encoded transfer bounds");
-                                return;
-                            }
-                            std::vector<AeadEnvelope> envelopes;
-                            std::size_t offset = 0;
-                            try {
-                                while (offset < buffer->size()) {
-                                    auto [parsed, block] = ndn::Block::fromBuffer(
-                                        ndn::span<const uint8_t>(buffer->data() + offset,
-                                                                  buffer->size() - offset));
-                                    if (!parsed || block.size() == 0) {
-                                        finishFailure("malformed segmented input envelope");
-                                        return;
-                                    }
-                                    offset += block.size();
-                                    AeadEnvelope envelope;
-                                    if (!envelope.wireDecode(block)) {
-                                        finishFailure("malformed segmented input AEAD envelope");
-                                        return;
-                                    }
-                                    if (envelope.ciphertext.size() > 4096) {
-                                        finishFailure("segmented input ciphertext exceeds chunk bound");
-                                        return;
-                                    }
-                                    envelopes.push_back(std::move(envelope));
-                                }
-                            }
-                            catch (const std::exception&) {
-                                finishFailure("malformed segmented input envelope");
-                                return;
-                            }
-                            decryptEnvelopes(envelopes);
-                        });
-                    fetcher->onError.connect(
-                        [completed, finishFailure, fetcherHolder](uint32_t code,
-                                                                   const std::string& reason) {
-                            if (completed->load()) return;
-                            *fetcherHolder = nullptr;
-                            finishFailure("segmented input fetch failed: " +
-                                          std::to_string(code) + ": " + reason);
-                        });
-                }
-                catch (const std::exception& error) {
-                    finishFailure(std::string("segmented input fetch setup failed: ") +
-                                  error.what());
-                }
-            };
-
-        const auto startManifestFetch =
-            [this, requesterName, expected, pendingKey, keys, completed, finishFailure,
-             decryptEnvelopes, acquireOwner](const ndn::Data& root) {
-                auto ownerLease = acquireOwner();
-                if (!ownerLease || completed->load()) return;
-                const auto nowMs = nowMilliseconds();
-                if (!keys.isValid(nowMs)) {
-                    finishFailure("request-scoped input key expired before manifest fetch");
-                    return;
-                }
-                try {
-                    const auto scope = getRequestInputManifestScope(expected, requesterName);
-                    const auto groupAt = [scope](uint32_t group)
-                        -> std::optional<detail::SegmentManifestFetch::Group> {
-                        if (group != 0) return std::nullopt;
-                        return detail::SegmentManifestFetch::Group{scope,
-                            {SegmentManifestVerifier::MAX_SOURCE_PACKETS,
-                             MAX_REQUEST_INPUT_MANIFEST_WIRE_BYTES, std::nullopt}};
-                    };
-                    auto envelopes = std::make_shared<std::vector<AeadEnvelope>>();
-                    const auto consume = [envelopes](const ndn::Block& content) {
-                        const auto wire = content.blockFromValue();
-                        AeadEnvelope envelope;
-                        if (wire.size() != content.value_size() || !envelope.wireDecode(wire) ||
-                            envelope.ciphertext.empty() ||
-                            envelope.ciphertext.size() > REQUEST_INPUT_CHUNK_BYTES)
-                            throw std::runtime_error("invalid signed input segment envelope");
-                        envelopes->push_back(std::move(envelope));
-                    };
-                    const auto finish = [this, envelopes, decryptEnvelopes, finishFailure, scope,
-                                         acquireOwner, pendingKey, keyId = keys.keyId](
-                        std::string error, uint32_t roots, uint64_t members) {
-                        auto ownerLease = acquireOwner();
-                        if (!ownerLease) return;
-                        {
-                            std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
-                            const auto it = m_requestScopedInvocations.find(pendingKey);
-                            if (it == m_requestScopedInvocations.end() || it->second.keys.keyId != keyId)
-                                return;
-                            it->second.inputManifestFetch.reset();
-                        }
-                        if (!error.empty()) {
-                            finishFailure(std::move(error));
-                            return;
-                        }
-                        NDN_LOG_INFO("NDNSF_REQUEST_SCOPED_INPUT_MANIFEST_VERIFIED name="
-                            << scope.objectPrefix << " certificate_validations=" << roots
-                            << " hash_verified_members=" << members);
-                        decryptEnvelopes(*envelopes);
-                    };
-                    const auto lifetime = ndn::time::milliseconds(
-                        std::min<uint64_t>(1000, keys.expiresAtMs - nowMs));
-                    const auto fetch = std::make_shared<detail::SegmentManifestFetch>(
-                        m_face, validator, lifetime, 8, groupAt, consume, finish);
-                    {
-                        std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
-                        const auto it = m_requestScopedInvocations.find(pendingKey);
-                        if (it == m_requestScopedInvocations.end() || it->second.keys.keyId != keys.keyId)
-                            return;
-                        it->second.inputManifestFetch = fetch;
-                    }
-                    fetch->expireAfter(m_scheduler, ndn::time::milliseconds(keys.expiresAtMs - nowMs));
-                    fetch->start(&root);
-                }
-                catch (const std::exception& error) {
-                    finishFailure(std::string("signed input manifest setup failed: ") + error.what());
-                }
-            };
-
-        const auto validateSingleInput =
-            [this, requesterName, expected, completed, finishFailure, decryptEnvelopes,
-             requireInputManifest, acquireOwner]
-            (const ndn::Data& data, std::shared_ptr<const ndn::Data> owner) {
-                auto ownerLease = acquireOwner();
-                if (!ownerLease) return;
-                const auto inputValidator = validator;
-                inputValidator->validate(
-                    data,
-                    [requesterName, expected, completed, finishFailure,
-                     decryptEnvelopes, requireInputManifest, owner, inputValidator](
-                        const ndn::Data& validated) {
-                        if (completed->load()) return;
-                        if (validated.getName() != expected.inputDataName ||
-                            !isSignedByIdentity(validated, requesterName)) {
-                            finishFailure("input Data signer identity mismatch");
-                            return;
-                        }
-                        AeadEnvelope envelope;
-                        bool decoded = false;
-                        try {
-                            const auto& content = validated.getContent();
-                            auto [ok, block] = ndn::Block::fromBuffer(
-                                ndn::span<const uint8_t>(content.value(), content.value_size()));
-                            decoded = ok && envelope.wireDecode(block);
-                        }
-                        catch (const std::exception&) {}
-                        if (!decoded || (requireInputManifest &&
-                            envelope.ciphertext.size() > REQUEST_INPUT_CHUNK_BYTES)) {
-                            finishFailure("malformed input AEAD envelope");
-                            return;
-                        }
-                        decryptEnvelopes({std::move(envelope)});
-                    },
-                    [finishFailure, owner, inputValidator](const ndn::Data&,
-                                          const ndn::security::ValidationError& error) {
-                        finishFailure("input Data signature validation failed: " + error.getInfo());
-                    });
-            };
-
-        if (selectionMessage.hasOptionalInlineSignedInput() &&
-            requestMessage.getRequestMode() != tlv::NormalRequest) {
-            finishFailure("Selection inline input mode requires normal invocation");
-            return;
+        if (!requestSessionKeysEnabled()) {
+            // The switch is off: a session envelope is not accepted on any path.
+            if (failure) *failure = RequestCryptoFailure::INVALID_ENVELOPE;
+            return false;
         }
-        if (selectionMessage.hasInlineSignedInputData()) {
-            try {
-                auto data = std::make_shared<ndn::Data>(selectionMessage.getInlineSignedInputData());
-                if (data->getName() != expected.inputDataName)
-                    throw std::invalid_argument("inline input Data name mismatch");
-                validateSingleInput(*data, data);
-            }
-            catch (const std::exception& error) {
-                finishFailure(std::string("inline signed input rejected: ") + error.what());
-            }
-            return;
-        }
-        if (detail::hasOptionalInlineTargetedInput(requestMessage) &&
-            requestMessage.getPayloadSize() != 0) {
-            logScopedInputStage("SCOPED_INPUT_INLINE_BEGIN", requesterName,
-                                providerName, serviceName, requestId, expected.attempt);
-            try {
-                const auto payload = requestMessage.getPayload();
-                if (payload.size() > detail::TARGETED_INLINE_INPUT_MAX_BYTES)
-                    throw std::length_error("inline signed input exceeds bounds");
-                if (requestMessage.WireEncode().size() > detail::TARGETED_INLINE_REQUEST_MAX_BYTES)
-                    throw std::length_error("inline protected Request exceeds bounds");
-                auto [ok, block] = ndn::Block::fromBuffer(
-                    ndn::span<const uint8_t>(payload.data(), payload.size()));
-                if (!ok || block.type() != ndn::tlv::Data || block.size() != payload.size())
-                    throw std::invalid_argument("inline input is not one complete signed Data");
-                auto data = std::make_shared<ndn::Data>(block);
-                if (data->getName() != expected.inputDataName)
-                    throw std::invalid_argument("inline input Data name mismatch");
-                validateSingleInput(*data, data);
-            }
-            catch (const std::exception& error) {
-                finishFailure(std::string("inline signed input rejected: ") + error.what());
-            }
-            return;
-        }
-
-        NDN_LOG_INFO("NDNSF_REQUEST_SCOPED_INPUT_FETCH requestId="
-                     << requestId.toUri()
-                     << " providerName=" << providerName.toUri()
-                     << " dataName=" << expected.inputDataName.toUri());
-        logScopedInputStage("SCOPED_INPUT_FETCH_BEGIN", requesterName,
-                            providerName, serviceName, requestId, expected.attempt);
-        // Preserve bounded acquisition when the first Interest is lost; retries
-        // must not extend the request key lifetime or outlive the Provider.
-        const auto fetchInput =
-            [this, expected, completed, finishFailure, validateSingleInput,
-             startSegmentedFetch, startManifestFetch, requireInputManifest,
-             requestId, providerName, acquireOwner,
-             expiresAtMs = keys.expiresAtMs,
-             deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000)]
-            (const auto& self, unsigned attempt) -> void {
-            if (completed->load()) return;
-            auto ownerLease = acquireOwner();
-            if (!ownerLease) return;
-            const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - std::chrono::steady_clock::now()).count();
-            const auto nowMs = nowMilliseconds();
-            if (attempt >= 3 || remainingMs <= 0 || nowMs >= expiresAtMs) {
-                finishFailure("input Data fetch timeout");
-                return;
-            }
-            ndn::Interest interest(expected.inputDataName);
-            interest.setCanBePrefix(!requireInputManifest);
-            interest.setMustBeFresh(true);
-            const auto keyLifetimeMs = std::min<uint64_t>(1000, expiresAtMs - nowMs);
-            interest.setInterestLifetime(ndn::time::milliseconds(
-                std::min<int64_t>(remainingMs, static_cast<int64_t>(keyLifetimeMs))));
-            if (attempt != 0) {
-                NDN_LOG_WARN("NDNSF_REQUEST_SCOPED_INPUT_RETRY requestId="
-                             << requestId.toUri() << " providerName=" << providerName.toUri()
-                             << " attempt=" << attempt + 1);
-            }
-            m_face.expressInterest(
-            interest,
-            [expected, completed, finishFailure, validateSingleInput,
-             startSegmentedFetch, startManifestFetch, requireInputManifest](
-                const ndn::Interest&, const ndn::Data& data) {
-                if (completed->load()) return;
-                if (data.getName() == expected.inputDataName) {
-                    if (requireInputManifest && SegmentManifestVerifier::hasRootContent(data))
-                        startManifestFetch(data);
-                    else
-                        validateSingleInput(data, {});
-                    return;
-                }
-                if (!requireInputManifest && expected.inputDataName.isPrefixOf(data.getName()) &&
-                    data.getName().size() == expected.inputDataName.size() + 1 &&
-                    data.getName().at(-1).isSegment()) {
-                    startSegmentedFetch();
-                    return;
-                }
-                finishFailure("input Data name mismatch");
-            },
-            [finishFailure](const ndn::Interest&, const ndn::lp::Nack& nack) {
-                finishFailure("input Data Nack: " +
-                              std::to_string(static_cast<int>(nack.getReason())));
-            },
-            [self, attempt](const ndn::Interest&) {
-                self(self, attempt + 1);
-            });
-        };
-        fetchInput(fetchInput, 0);
+        return resolveRequestSessionKeys(m_requestSessions, envelope, expected, requesterName,
+                                         providerName, serviceName, recipientCertName, keyChain,
+                                         nowMs, keys, failure);
     }
 
     void ServiceProvider::publishExecutionFailureOnEventLoop(
@@ -19765,7 +19877,8 @@ namespace ndn_service_framework
         const ndn::Name& messageName,
         std::vector<ndn::Buffer> plaintextCandidates,
         bool deferLocalPublication,
-        std::optional<ResponseNameV2> responseContext)
+        std::optional<ResponseNameV2> responseContext,
+        std::function<bool()> retryCurrent)
     {
         if (plaintextCandidates.empty())
             return;
@@ -19795,10 +19908,11 @@ namespace ndn_service_framework
         }
         boost::asio::post(m_face.getIoContext(),
             [this, messageName, responseContext = std::move(responseContext),
+             retryCurrent = std::move(retryCurrent),
              plaintextCandidates = std::move(plaintextCandidates)]() mutable {
                 try {
                     publishHybridEncodedMessageCandidates(messageName, std::move(plaintextCandidates),
-                                                           std::move(responseContext));
+                        std::move(responseContext), std::move(retryCurrent));
                 }
                 catch (const std::exception& error) {
                     NDN_LOG_ERROR("Hybrid publication preparation failed: " << error.what());
@@ -19866,7 +19980,8 @@ namespace ndn_service_framework
     void ServiceProvider::publishHybridEncodedMessageCandidates(
         const ndn::Name& messageName,
         std::vector<ndn::Buffer> plaintextCandidates,
-        std::optional<ResponseNameV2> responseContext)
+        std::optional<ResponseNameV2> responseContext,
+        std::function<bool()> retryCurrent)
     {
         if (plaintextCandidates.empty())
             return;
@@ -20053,12 +20168,13 @@ namespace ndn_service_framework
 
         auto encryptAndPost = [this, messageName, requestId, serviceName, messageType,
                                traceSpec192Status, traceSpec192StatusAck, wrappingVersion,
+                               retryCurrent = std::move(retryCurrent),
                                keyId = key.keyId, epochId = key.epochId,
                                keyBytes = key.key, ad = std::move(ad),
                                plaintext = std::move(plaintextCandidates.front()),
                                envelope = std::move(envelope)]() mutable {
             const auto aesStartUs = timelineSteadyMicroseconds();
-            ndn::Buffer buffer;
+            ndn::Block contentBlock;
             size_t ciphertextBytes = 0;
             bool wrappedKeyAttached = envelope.hasWrappedMessageKey();
             std::string error;
@@ -20068,11 +20184,10 @@ namespace ndn_service_framework
                     ndn::span<const uint8_t>(plaintext.data(), plaintext.size()),
                     ndn::span<const uint8_t>(ad.data(), ad.size()));
                 envelope.setNonce(encrypted.nonce);
-                envelope.setCipherText(encrypted.ciphertext);
-                envelope.setAuthTag(encrypted.tag);
                 ciphertextBytes = encrypted.ciphertext.size();
-                auto envelopeBlock = envelope.WireEncode();
-                buffer = ndn::Buffer(envelopeBlock.begin(), envelopeBlock.end());
+                envelope.setCipherText(std::move(encrypted.ciphertext));
+                envelope.setAuthTag(encrypted.tag);
+                contentBlock = envelope.WireEncode();
             }
             catch (const std::exception& e) {
                 error = e.what();
@@ -20089,7 +20204,8 @@ namespace ndn_service_framework
                  traceSpec192Status, traceSpec192StatusAck, wrappingVersion,
                  keyId, epochId, aesStartUs, aesEndUs, wrappedKeyAttached,
                  ciphertextBytes, error = std::move(error),
-                 buffer = std::move(buffer)]() mutable {
+                 retryCurrent = std::move(retryCurrent),
+                 contentBlock = std::move(contentBlock)]() mutable {
                 if (getControllerVersion(serviceName) != wrappingVersion ||
                     !authorizeControllerTransition(serviceName, ProtectedTransition::PROVIDER_EXECUTION,
                                                    true))
@@ -20130,7 +20246,6 @@ namespace ndn_service_framework
                               << " epochId=" << epochId
                               << " wrappedKeyAttached=" << wrappedKeyAttached
                               << " ciphertextBytes=" << ciphertextBytes);
-                ndn::Block contentBlock(buffer);
                 const auto beginUs = nowMicroseconds();
                 NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=SVS_PUBLISH_BEGIN timestamp_us="
                           << beginUs
@@ -20139,15 +20254,17 @@ namespace ndn_service_framework
                           << " contentBytes=" << contentBlock.value_size()
                           << " eventLoopLagUs=" << (beginUs >= queuedAtUs ? beginUs - queuedAtUs : 0)
                           << " mode=hybrid-message-crypto");
-                logControlTiming("provider", "SVS_PUBLISH_BEGIN", requestId,
-                                 {{"serviceName", serviceName.toUri()},
-                                  {"providerName", identity.toUri()},
-                                  {"messageType", messageType},
-                                  {"messageName", messageName.toUri()},
-                                  {"contentBytes", std::to_string(contentBlock.value_size())},
-                                  {"eventLoopLagUs", std::to_string(beginUs >= queuedAtUs ?
-                                                                    beginUs - queuedAtUs : 0)},
-                                  {"mode", "hybrid-message-crypto"}});
+                if (controlTimingEnvEnabled()) {
+                    logControlTiming("provider", "SVS_PUBLISH_BEGIN", requestId,
+                                     {{"serviceName", serviceName.toUri()},
+                                      {"providerName", identity.toUri()},
+                                      {"messageType", messageType},
+                                      {"messageName", messageName.toUri()},
+                                      {"contentBytes", std::to_string(contentBlock.value_size())},
+                                      {"eventLoopLagUs", std::to_string(beginUs >= queuedAtUs ?
+                                                                        beginUs - queuedAtUs : 0)},
+                                      {"mode", "hybrid-message-crypto"}});
+                }
                 if (m_timelineTrace) {
                     const auto& rid = requestId;
                     const auto& svc = serviceName;
@@ -20159,45 +20276,102 @@ namespace ndn_service_framework
                                           {"mode", "hybrid"}});
                     }
                 }
-                const bool asyncPublish = useAsyncSvsPublish();
                 if (traceSpec192Status) {
                     traceSpec192StatusResponse("svs-publish-entered");
                 }
                 if (traceSpec192StatusAck) {
                     traceSpec192StatusAcknowledgement("svs-publish-entered");
                 }
-                const auto publishedSeqNo = publishSvs(m_svsps, messageName, contentBlock);
-                if (traceSpec192Status) {
-                    traceSpec192StatusResponse("svs-publish-returned");
-                }
-                if (traceSpec192StatusAck) {
-                    traceSpec192StatusAcknowledgement("svs-publish-returned");
-                }
-                NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event="
-                              << (asyncPublish ? "SVS_PUBLISH_ACCEPTED" : "SVS_PUBLISH_DONE")
-                              << " timestamp_us=" << nowMicroseconds()
-                              << " requestId=" << requestId.toUri()
-                              << " providerName=" << identity.toUri()
-                              << " messageName=" << messageName.toUri()
-                              << " seqNo=" << publishedSeqNo
-                              << " mode=hybrid-message-crypto");
-                logControlTiming("provider", "SVS_PUBLISH_DONE", requestId,
-                                 {{"serviceName", serviceName.toUri()},
-                                  {"providerName", identity.toUri()},
-                                  {"messageType", messageType},
-                                  {"messageName", messageName.toUri()},
-                                  {"contentBytes", std::to_string(contentBlock.value_size())},
-                                  {"mode", "hybrid-message-crypto"}});
-                if (m_timelineTrace) {
-                    const auto& rid = requestId;
-                    const auto& svc = serviceName;
-                    if (!rid.empty()) {
-                        logTimelineTrace("provider", cryptoStageForName(messageName, identity) + "_publish_done",
-                                         rid,
-                                         {{"serviceName", svc.toUri()},
-                                          {"messageName", messageName.toUri()},
-                                          {"mode", "hybrid"}});
+                const bool asyncPublish = useAsyncSvsPublish();
+                const bool callbackPublish =
+                    asyncPublish && (messageType == "ACK" || messageType == "RESPONSE");
+                const bool reservedPublish = asyncPublish && !callbackPublish;
+                const auto publishFinished = [messageName, requestId, serviceName, messageType,
+                                              producer = identity,
+                                              contentBytes = contentBlock.value_size(),
+                                              timelineTrace = m_timelineTrace,
+                                              traceSpec192Status, traceSpec192StatusAck,
+                                              reservedPublish]
+                    (ndn::svs::SeqNo publishedSeqNo, std::exception_ptr failure) {
+                    if (failure) {
+                        try {
+                            std::rethrow_exception(failure);
+                        }
+                        catch (const std::exception& cause) {
+                            NDN_LOG_WARN("Provider publication failed name=" << messageName
+                                         << " reason=" << cause.what());
+                        }
+                        catch (...) {
+                            NDN_LOG_WARN("Provider publication failed name=" << messageName);
+                        }
+                        return;
                     }
+                    if (traceSpec192Status) {
+                        traceSpec192StatusResponse("svs-publish-returned");
+                    }
+                    if (traceSpec192StatusAck) {
+                        traceSpec192StatusAcknowledgement("svs-publish-returned");
+                    }
+                    NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event="
+                                  << (reservedPublish ? "SVS_PUBLISH_ACCEPTED" : "SVS_PUBLISH_DONE")
+                                  << " timestamp_us=" << nowMicroseconds()
+                                  << " requestId=" << requestId.toUri()
+                                  << " providerName=" << producer.toUri()
+                                  << " messageName=" << messageName.toUri()
+                                  << " seqNo=" << publishedSeqNo
+                                  << " mode=hybrid-message-crypto");
+                    if (controlTimingEnvEnabled()) {
+                        logControlTiming("provider", "SVS_PUBLISH_DONE", requestId,
+                                         {{"serviceName", serviceName.toUri()},
+                                          {"providerName", producer.toUri()},
+                                          {"messageType", messageType},
+                                          {"messageName", messageName.toUri()},
+                                          {"contentBytes", std::to_string(contentBytes)},
+                                          {"mode", "hybrid-message-crypto"}});
+                    }
+                    if (timelineTrace) {
+                        const auto& rid = requestId;
+                        const auto& svc = serviceName;
+                        if (!rid.empty()) {
+                            logTimelineTrace("provider", cryptoStageForName(messageName, producer) + "_publish_done",
+                                             rid,
+                                             {{"serviceName", svc.toUri()},
+                                              {"messageName", messageName.toUri()},
+                                              {"mode", "hybrid"}});
+                        }
+                    }
+                };
+                try {
+                    if (!m_svsps) throw std::runtime_error("SVS publisher unavailable");
+                    if (callbackPublish) {
+#ifdef NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR
+                        if (retryCurrent && contentBlock.size() <= 8192) {
+                            auto mayRetry = [this, serviceName, wrappingVersion,
+                                             retryCurrent = std::move(retryCurrent)] {
+                                return retryCurrent() &&
+                                    getControllerVersion(serviceName) == wrappingVersion &&
+                                    authorizeControllerTransition(
+                                        serviceName, ProtectedTransition::PROVIDER_EXECUTION, true);
+                            };
+                            submitRetryableControlPublication(messageName, std::move(contentBlock),
+                                publishFinished, std::move(mayRetry),
+                                std::chrono::steady_clock::now() + std::chrono::milliseconds(40));
+                            return;
+                        }
+#endif
+#ifdef NDNSF_SVS_HAS_PUBLICATION_CALLBACK
+                        m_svsps->publishAsync(messageName,
+                            ndn::Buffer(contentBlock.begin(), contentBlock.end()), publishFinished);
+#else
+                        publishFinished(publishSvs(m_svsps, messageName, contentBlock), {});
+#endif
+                    }
+                    else {
+                        publishFinished(publishSvs(m_svsps, messageName, contentBlock), {});
+                    }
+                }
+                catch (...) {
+                    publishFinished(0, std::current_exception());
                 }
             });
         };
@@ -20214,6 +20388,71 @@ namespace ndn_service_framework
             return;
         }
         encryptAndPost();
+    }
+
+    void
+    ServiceProvider::submitRetryableControlPublication(
+        const ndn::Name& messageName, ndn::Block contentBlock,
+        std::function<void(uint64_t, std::exception_ptr)> completion,
+        std::function<bool()> retryCurrent,
+        std::chrono::steady_clock::time_point retryDeadline, unsigned retries)
+    {
+        try {
+            ndn::Buffer payload(contentBlock.begin(), contentBlock.end());
+#ifdef NDNSF_SVS_HAS_PUBLICATION_CALLBACK
+            m_svsps->publishAsync(messageName, std::move(payload), completion);
+#else
+            completion(publishSvsBytes(m_svsps, messageName, payload, 60000), {});
+#endif
+        }
+#ifdef NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR
+        catch (const ndn::svs::PublicationCapacityError&) {
+            if (retries == 5) {
+                completion(0, std::make_exception_ptr(
+                    std::runtime_error("SVS publication retry attempts exhausted")));
+                return;
+            }
+            if (m_controlPublicationRetries >= 32) {
+                completion(0, std::make_exception_ptr(
+                    std::runtime_error("SVS publication retry queue full")));
+                return;
+            }
+            const auto delay = std::chrono::milliseconds(1U << retries);
+            if (std::chrono::steady_clock::now() + delay >= retryDeadline) {
+                completion(0, std::make_exception_ptr(
+                    std::runtime_error("SVS publication retry deadline expired")));
+                return;
+            }
+            std::weak_ptr<RegistrationControl> weak = m_registrationControl;
+            m_scheduler.schedule(ndn::time::milliseconds(delay.count()),
+                [weak, messageName, contentBlock = std::move(contentBlock),
+                 completion = std::move(completion),
+                 retryCurrent = std::move(retryCurrent), retryDeadline, retries]() mutable {
+                    const auto control = weak.lock();
+                    auto* owner = control ? control->acquireOwner() : nullptr;
+                    if (!owner)
+                        return;
+                    const auto release = ndn::make_scope_exit([&] { control->releaseOwner(); });
+                    --owner->m_controlPublicationRetries;
+                    if (std::chrono::steady_clock::now() >= retryDeadline) {
+                        completion(0, std::make_exception_ptr(
+                            std::runtime_error("SVS publication retry deadline expired")));
+                        return;
+                    }
+                    if (!retryCurrent()) {
+                        completion(0, std::make_exception_ptr(
+                            std::runtime_error("SVS publication retry owner is no longer current")));
+                        return;
+                    }
+                    owner->submitRetryableControlPublication(messageName, std::move(contentBlock),
+                        std::move(completion), std::move(retryCurrent), retryDeadline, retries + 1);
+                });
+            ++m_controlPublicationRetries;
+        }
+#endif
+        catch (...) {
+            completion(0, std::current_exception());
+        }
     }
 
     bool ServiceProvider::decryptHybridMessage(const ndn::Name& messageName,
@@ -20257,23 +20496,27 @@ namespace ndn_service_framework
                 const bool ok = hybridAesGcmDecrypt(
                     key, envelope, ndn::span<const uint8_t>(ad.data(), ad.size()), plaintext);
                 const auto aesDoneUs = timelineSteadyMicroseconds();
-                logHybridCryptoTiming("provider", "hybrid_decrypt_aes_done", requestId,
-                                      {{"messageType", envelope.getMessageType()},
-                                       {"aesUs", std::to_string(aesDoneUs - aesStartUs)},
-                                       {"entryToKeyReadyUs", std::to_string(keyReadyUs - decryptEntryUs)},
-                                       {"keyReadyToAesStartUs", std::to_string(aesStartUs - keyReadyUs)},
-                                       {"cipherBytes", std::to_string(envelope.getCipherText().size())},
-                                       {"ok", ok ? "true" : "false"}});
+                if (hybridCryptoTimingEnvEnabled()) {
+                    logHybridCryptoTiming("provider", "hybrid_decrypt_aes_done", requestId,
+                                          {{"messageType", envelope.getMessageType()},
+                                           {"aesUs", std::to_string(aesDoneUs - aesStartUs)},
+                                           {"entryToKeyReadyUs", std::to_string(keyReadyUs - decryptEntryUs)},
+                                           {"keyReadyToAesStartUs", std::to_string(aesStartUs - keyReadyUs)},
+                                           {"cipherBytes", std::to_string(envelope.getCipherText().size())},
+                                           {"ok", ok ? "true" : "false"}});
+                }
                 boost::asio::post(m_face.getIoContext(),
                     [this, ok, envelope, plaintext = std::move(plaintext), requestId,
                      aesDoneUs,
                      onSuccess = std::move(onSuccess),
                      onError = std::move(onError)]() mutable {
                     const auto callbackUs = timelineSteadyMicroseconds();
-                    logHybridCryptoTiming("provider", "hybrid_decrypt_callback_dispatch", requestId,
-                                          {{"messageType", envelope.getMessageType()},
-                                           {"aesDoneToCallbackUs", std::to_string(callbackUs - aesDoneUs)},
-                                           {"ok", ok ? "true" : "false"}});
+                    if (hybridCryptoTimingEnvEnabled()) {
+                        logHybridCryptoTiming("provider", "hybrid_decrypt_callback_dispatch", requestId,
+                                              {{"messageType", envelope.getMessageType()},
+                                               {"aesDoneToCallbackUs", std::to_string(callbackUs - aesDoneUs)},
+                                               {"ok", ok ? "true" : "false"}});
+                    }
                     if (!ok) {
                         ++m_hybridCryptoCounters.auth_decrypt_failure_count;
                         if (onError) {
@@ -20305,11 +20548,13 @@ namespace ndn_service_framework
         ndn::Buffer key;
         if (m_hybridMessageCrypto.findReceiveKey(envelope.getKeyId(), key,
                                                  m_hybridCryptoCounters)) {
-            logHybridCryptoTiming("provider", "hybrid_decrypt_key_cache", requestId,
-                                  {{"messageType", envelope.getMessageType()},
-                                   {"hit", "true"},
-                                   {"entryToCacheLookupUs",
-                                    std::to_string(timelineSteadyMicroseconds() - decryptEntryUs)}});
+            if (hybridCryptoTimingEnvEnabled()) {
+                logHybridCryptoTiming("provider", "hybrid_decrypt_key_cache", requestId,
+                                      {{"messageType", envelope.getMessageType()},
+                                       {"hit", "true"},
+                                       {"entryToCacheLookupUs",
+                                        std::to_string(timelineSteadyMicroseconds() - decryptEntryUs)}});
+            }
             finish(key);
             return true;
         }
@@ -20387,24 +20632,19 @@ namespace ndn_service_framework
         bool scheduleTimer = false;
         {
             std::lock_guard<std::mutex> lock(m_pendingCleanupDeadlineMutex);
-            const auto existing = m_pendingCleanupDeadlines.find(pendingKey);
-            if (existing == m_pendingCleanupDeadlines.end()) {
-                scheduleTimer = true;
-            }
-            else if (!authoritative ||
-                     m_authoritativePendingCleanupDeadlines.find(pendingKey) !=
-                         m_authoritativePendingCleanupDeadlines.end()) {
+            auto [entry, inserted] = m_pendingCleanupDeadlines.try_emplace(pendingKey);
+            scheduleTimer = inserted;
+            if (!inserted && (!authoritative ||
+                              m_authoritativePendingCleanupDeadlines.count(pendingKey) != 0)) {
                 // Duplicate Request traffic cannot extend the provisional
                 // horizon, and duplicate ACKs cannot extend the first
                 // Provider-authorized horizon.
                 return;
             }
-            const auto deadline = std::chrono::steady_clock::now() +
+            entry->second = std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(total.count());
-            const auto expiry = nowMilliseconds() +
+            m_pendingCleanupExpiryUnixMs[pendingKey] = nowMilliseconds() +
                 static_cast<uint64_t>(std::max<int64_t>(1, total.count()));
-            m_pendingCleanupDeadlines[pendingKey] = deadline;
-            m_pendingCleanupExpiryUnixMs[pendingKey] = expiry;
             if (authoritative) {
                 m_authoritativePendingCleanupDeadlines.insert(pendingKey);
             }
@@ -20606,23 +20846,21 @@ namespace ndn_service_framework
                       << " requestId=" << requestV2->requestId.toUri()
                       << " serviceName=" << requestV2->serviceName.toUri()
                       << " requestName=" << subscription.name.toUri());
-            logControlTiming("provider", "REQUEST_RECEIVED", requestV2->requestId,
-                             {{"serviceName", requestV2->serviceName.toUri()},
-                              {"providerName", identity.toUri()},
-                              {"requesterName", requestV2->requesterName.toUri()},
-                              {"requestName", subscription.name.toUri()},
-                              {"contentBytes", std::to_string(subscription.data.size())}});
+            if (controlTimingEnvEnabled()) {
+                logControlTiming("provider", "REQUEST_RECEIVED", requestV2->requestId,
+                                 {{"serviceName", requestV2->serviceName.toUri()},
+                                  {"providerName", identity.toUri()},
+                                  {"requesterName", requestV2->requesterName.toUri()},
+                                  {"requestName", subscription.name.toUri()},
+                                  {"contentBytes", std::to_string(subscription.data.size())}});
+            }
             if (m_timelineTrace) {
                 logTimelineTrace("provider", "request_observed", requestV2->requestId,
                                  {{"serviceName", requestV2->serviceName.toUri()},
                                   {"requesterName", requestV2->requesterName.toUri()},
                                   {"requestName", subscription.name.toUri()}});
             }
-            const ndn::Name fullServiceName =
-                makePermissionFullServiceName(identity, requestV2->serviceName);
-            if (!m_authorizations.contains(fullServiceName.toUri(),
-                                           requestV2->serviceName.toUri(),
-                                           tlv::ProviderPermission))
+            if (!hasProviderPermission(identity, requestV2->serviceName, m_authorizations))
             {
                 NDN_LOG_INFO("[ServiceProvider] OnRequest missing permission provider="
                           << identity.toUri()
@@ -20703,6 +20941,16 @@ void ServiceProvider::OnRequestDecryptionSuccessCallbackV2(
         catch (const std::exception& e) {
             NDN_LOG_ERROR("OnRequestDecryptionSuccessCallbackV2: RequestMessage decode failed: "
                           << e.what());
+            return;
+        }
+
+        // Small decoded requests already on the Face owner can finish inline.
+        if (raw->size() <= HybridMessageCrypto::INLINE_CRYPTO_MAX_BYTES &&
+            m_face.getIoContext().get_executor().running_in_this_thread()) {
+            finishDecodedRequestOnEventLoop(requesterIdentity,
+                                            serviceName,
+                                            requestId,
+                                            std::move(requestMessage));
             return;
         }
 
@@ -23940,7 +24188,30 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             makeRequestAckNameWithoutPrefixV2(requesterIdentity,
                                               serviceName,
                                               requestId);
-        if (!diCapabilityOfferFallbacks.empty() && m_svsps != nullptr) {
+        std::function<bool()> retryCurrent;
+#ifdef NDNSF_SVS_HAS_PUBLICATION_CAPACITY_ERROR
+        if (status && m_svsps != nullptr && useAsyncSvsPublish()) {
+            const auto pendingKey = ndn::Name(requesterIdentity).append(serviceName).append(requestId);
+            std::lock_guard lock(m_pendingRequestMutex);
+            const auto pending = pendingRequests.find(pendingKey);
+            if (pending != pendingRequests.end()) {
+                std::weak_ptr<RequestMessage> expected = pending->second;
+                const auto registered = m_pendingRegistrationStates.find(pendingKey);
+                const auto registration = registered != m_pendingRegistrationStates.end()
+                    ? registered->second : nullptr;
+                retryCurrent = [this, pendingKey, expected, registration] {
+                    const auto request = expected.lock();
+                    if (!request || (registration && registration->closed))
+                        return false;
+                    std::lock_guard lock(m_pendingRequestMutex);
+                    const auto current = pendingRequests.find(pendingKey);
+                    return current != pendingRequests.end() && current->second == request &&
+                           m_selectedProviderRequests.count(pendingKey) == 0;
+                };
+            }
+        }
+#endif
+        if (m_svsps != nullptr && (retryCurrent || !diCapabilityOfferFallbacks.empty())) {
             std::vector<ndn::Buffer> plaintextCandidates;
             plaintextCandidates.reserve(diCapabilityOfferFallbacks.size() + 1);
             auto serializeAck = [&] (const RequestAckMessage& candidate) {
@@ -23957,7 +24228,8 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                 serializeAck(candidate);
             }
             publishHybridMessageCandidates(
-                name, std::move(plaintextCandidates), deferExternalCallbacks);
+                name, std::move(plaintextCandidates), deferExternalCallbacks, std::nullopt,
+                std::move(retryCurrent));
         }
         else {
             PublishMessage(name, nameWithoutPrefix, requestAckMessage,
@@ -24017,12 +24289,14 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                               << " selectionName=" << selectionName.toUri()
                               << " dataName=" << data.getName().toUri()
                               << " contentBytes=" << data.getContent().value_size());
-                logControlTiming("provider", "SELECTION_TARGETED_PREFETCH_DATA", requestId,
-                                 {{"serviceName", serviceName.toUri()},
-                                  {"requesterName", requesterIdentity.toUri()},
-                                  {"providerName", identity.toUri()},
-                                  {"selectionName", selectionName.toUri()},
-                                  {"contentBytes", std::to_string(data.getContent().value_size())}});
+                if (controlTimingEnvEnabled()) {
+                    logControlTiming("provider", "SELECTION_TARGETED_PREFETCH_DATA", requestId,
+                                     {{"serviceName", serviceName.toUri()},
+                                      {"requesterName", requesterIdentity.toUri()},
+                                      {"providerName", identity.toUri()},
+                                      {"selectionName", selectionName.toUri()},
+                                      {"contentBytes", std::to_string(data.getContent().value_size())}});
+                }
                 if (!validator) return;
                 validator->validateData(data,
                     [this, requesterIdentity](const ndn::Data& validated) {
@@ -24155,14 +24429,16 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                 }
                 m_selectionDecryptsInFlight.insert(selectionKey);
             }
-            logControlTiming("provider", "SELECTION_OBSERVED",
-                             selectionV2->requestId,
-                             {{"serviceName", selectionV2->serviceName.toUri()},
-                              {"requesterName", selectionV2->requesterName.toUri()},
-                              {"providerName", selectionV2->providerName.toUri()},
-                              {"selectionName", subscription.name.toUri()},
-                              {"contentBytes", std::to_string(subscription.data.size())},
-                              {"compactSelection", "0"}});
+            if (controlTimingEnvEnabled()) {
+                logControlTiming("provider", "SELECTION_OBSERVED",
+                                 selectionV2->requestId,
+                                 {{"serviceName", selectionV2->serviceName.toUri()},
+                                  {"requesterName", selectionV2->requesterName.toUri()},
+                                  {"providerName", selectionV2->providerName.toUri()},
+                                  {"selectionName", subscription.name.toUri()},
+                                  {"contentBytes", std::to_string(subscription.data.size())},
+                                  {"compactSelection", "0"}});
+            }
 
             if(subscription.data.size() > 0){
                 const auto decryptStartUs = nowMicroseconds();
@@ -24575,6 +24851,9 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
               lost.push_back(served);
           }
           if (!lost.empty()) {
+            for (const auto& withdrawn : lost) {
+                m_requestSessions.invalidateService(identity, ndn::Name(withdrawn));
+            }
             NDN_LOG_WARN("NDNSF_PROVIDER_AUTHORITY_WITHDRAWN lost=" << lost.size()
                          << " of=" << previouslyServed.size()
                          << " epoch=" << response.getPolicyEpoch());
@@ -25035,6 +25314,10 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
 
         const auto serviceUri = serviceName.toUri();
         const auto hybridKeys = m_hybridMessageCrypto.invalidateService(serviceName);
+        // A Controller version change ends the epoch the stored sessions belong to; drop them before the next
+        // invocation can be admitted under the new version.
+        m_requestSessions.invalidateOtherEpochs(identity, serviceName,
+                                                version.controllerEpoch);
         if (m_securityProfiles) m_securityProfiles->invalidate();
         // NAC-ABE's DKEY and encrypted-CK caches are scoped to the local
         // identity/authority rather than to an NDNSF service name.  Clear the
@@ -26979,11 +27262,14 @@ opaque_selection_committed:
         }
 
         auto& byName = m_publicationSeqMap[basePrefix];
-        const auto publicationIt = byName.find(subscription.name);
-        if (publicationIt != byName.end() && subscription.seqNo <= publicationIt->second) {
+        auto [publication, inserted] = byName.try_emplace(subscription.name, subscription.seqNo);
+        if (inserted) {
+            return true;
+        }
+        if (subscription.seqNo <= publication->second) {
             return false;
         }
-        byName[subscription.name] = subscription.seqNo;
+        publication->second = subscription.seqNo;
         return true;
     }
 

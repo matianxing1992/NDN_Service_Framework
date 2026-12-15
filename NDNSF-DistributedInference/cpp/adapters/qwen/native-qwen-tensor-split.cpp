@@ -21,6 +21,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -2298,12 +2300,34 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
     throw std::runtime_error(
       "tensor-parallel entry assembly source exceeds the protobuf parse limit");
   }
-  onnx::ModelProto parsed;
-  if (!parsed.ParseFromArray(graphBytes.data(), static_cast<int>(graphBytes.size()))) {
-    throw std::runtime_error("tensor-parallel entry assembly could not parse the source graph");
-  }
+  // Cache one immutable classification model by digest. Each caller retains its
+  // snapshot if another graph replaces the entry. Extraction below still parses
+  // per entry because it consumes that entry's model.
+  const auto probeOwner = [&] () -> std::shared_ptr<const onnx::ModelProto> {
+    static std::mutex cacheMutex;
+    static std::string cacheKey;
+    static std::shared_ptr<const onnx::ModelProto> cacheValue;
+    const auto key = nativePlanningDigest(
+      std::string(reinterpret_cast<const char*>(graphBytes.data()), graphBytes.size()));
+    {
+      std::lock_guard<std::mutex> lock(cacheMutex);
+      if (cacheKey == key && cacheValue) {
+        return cacheValue;
+      }
+    }
+    auto parsed = std::make_shared<onnx::ModelProto>();
+    if (!parsed->ParseFromArray(graphBytes.data(), static_cast<int>(graphBytes.size()))) {
+      throw std::runtime_error("tensor-parallel entry assembly could not parse the source graph");
+    }
+    {
+      std::lock_guard<std::mutex> lock(cacheMutex);
+      cacheKey = key;
+      cacheValue = parsed;
+    }
+    return parsed;
+  }();
   // One read-only parsed model serves classification and every entry extraction.
-  const auto& source = parsed;
+  const auto& source = *probeOwner;
   // Graph-aware classification, so a constant-derived node follows its consumer
   // instead of being filed under INIT by name.
   const bool fullK = !shards.fullKRankRanges.empty();

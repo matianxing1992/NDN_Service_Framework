@@ -776,6 +776,8 @@
     "tests/integration-tests/wan-checkpoint-oracle.t.cpp": "di",
     "tests/main.cpp": "core",
     "tests/minindn/public-trust-installer.cpp": "core",
+    "tests/minindn/crypto-timing-probe.cpp": "core",
+    "tests/minindn/rpc-timeline-probe.cpp": "core",
     "tests/native-external-runner/runner.cpp": "di",
     "tests/sanitizer/dependency-wait-scheduler-sanitizer.cpp": "di",
     "tests/standalone/cached-signer-fixture.cpp": "core",

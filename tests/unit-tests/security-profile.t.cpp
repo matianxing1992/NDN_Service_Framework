@@ -10,6 +10,7 @@
 #include <ndn-cxx/ims/in-memory-storage-fifo.hpp>
 #include <ndn-cxx/util/dummy-client-face.hpp>
 #include <ndn-cxx/util/io.hpp>
+#include <ndn-cxx/util/scope.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/security/validator-config.hpp>
 #include <ndn-cxx/security/validity-period.hpp>
@@ -67,10 +68,10 @@ struct InvocationNamesOracle
     pending.serviceName = service;
     user.m_pendingCalls.emplace(id, std::move(pending));
   }
-  static std::optional<RequestNameV2>
+  static auto
   publicationContext(const ServiceUser& user, const ndn::Name& name)
   {
-    return user.resolvePendingPublicationContext(name);
+    return user.resolvePendingPublication(name);
   }
   static std::optional<ResponseNameV2>
   replyContext(const ServiceUser& user, const ndn::Name& name, const std::string& category,
@@ -294,6 +295,30 @@ struct InvocationNamesOracle
   { return user.prepareBasicProfileReference(message, service); }
   static void signingKeys(ServiceUser& user, ndn::security::KeyChain& keys, const ndn::Name& identity)
   { user.m_testSigningKeyChain = &keys; user.m_signingInfo = ndn::security::signingByIdentity(identity); }
+  static RequestSessionMaterial session(ServiceUser& user, const ndn::Name& provider,
+                                        const ndn::Name& service, uint64_t epoch, uint64_t now)
+  {
+    RequestSessionMaterial material;
+    user.beginUserRequestSession(provider, service, ControllerVersion{1, epoch},
+                                 now, 1000, material);
+    return material;
+  }
+  static bool confirmSession(ServiceUser& user, const ndn::Name& provider,
+                             const ndn::Name& service, const ndn::Buffer& id)
+  {
+    user.markUserRequestSessionEstablished(provider, service, id);
+    for (const auto& entry : user.m_userRequestSessions) {
+      if (entry.second.material.sessionId == id)
+        return entry.second.established;
+    }
+    return false;
+  }
+  static size_t sessions(const ServiceUser& user) { return user.m_userRequestSessions.size(); }
+  static void revokeSessions(ServiceUser& user, const ndn::Name& service, uint64_t epoch)
+  {
+    user.invalidateControllerScopedCaches(service, ControllerVersion{1, epoch}, false,
+                                         nullptr, false, false, true);
+  }
   static void expireReaders(ServiceUser& user)
   { for (auto& [key, observation] : user.m_profileReaderObservations) observation.expiresAtMs = 0; }
   static void invalidateReaders(ServiceUser& user, const ndn::Name& service)
@@ -398,6 +423,57 @@ struct PlaintextAckScope
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec205SecurityProfile)
+
+BOOST_FIXTURE_TEST_CASE(MessageValidatorRejectsUnsignedSvsInterest, ProfileFixture)
+{
+  ndn::Interest interest(ndn::Name("/spec205/group/v=2/123"));
+  bool successCalled = false;
+  bool failureCalled = false;
+  validator->validate(
+    interest,
+    [&] (const ndn::Interest&) { successCalled = true; },
+    [&] (const ndn::Interest&, const ndn::security::ValidationError&) { failureCalled = true; });
+  pump();
+  BOOST_CHECK(!successCalled);
+  BOOST_CHECK(failureCalled);
+  BOOST_CHECK_EQUAL(validator->getFailureCountForTesting(), 1U);
+}
+
+BOOST_FIXTURE_TEST_CASE(UserSessionCacheIsBoundedAndInvalidatesAtProductionBoundary, ProfileFixture)
+{
+  ServiceUser user(ServiceUser::LocalMockTag{}, face, ndn::Name("/spec205/group"),
+                   profile.certificate, profile.certificate, profile.certificate, schema->path());
+  const ndn::Name service("/service/session");
+  for (size_t i = 0; i < REQUEST_SESSION_STORE_LIMIT + 2; ++i) {
+    InvocationNamesOracle::session(user, ndn::Name("/provider").appendNumber(i), service, 7, 1000);
+  }
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::sessions(user), REQUEST_SESSION_STORE_LIMIT);
+  const ndn::Name provider("/provider/epoch");
+  const auto original = InvocationNamesOracle::session(user, provider, service, 7, 1000);
+  const auto reused = InvocationNamesOracle::session(user, provider, service, 7, 1500);
+  BOOST_CHECK(original.sessionId == reused.sessionId);
+  const char* oldSetting = std::getenv("NDNSF_REQUEST_SESSION_KEYS");
+  const std::optional<std::string> previous = oldSetting
+    ? std::optional<std::string>(oldSetting) : std::nullopt;
+  auto restore = ndn::make_scope_exit([&] {
+    if (previous) ::setenv("NDNSF_REQUEST_SESSION_KEYS", previous->c_str(), 1);
+    else ::unsetenv("NDNSF_REQUEST_SESSION_KEYS");
+  });
+  ::setenv("NDNSF_REQUEST_SESSION_KEYS", "1", 1);
+  const ndn::Name otherProvider("/provider/other");
+  InvocationNamesOracle::session(user, otherProvider, service, 7, 1500);
+  BOOST_CHECK(!InvocationNamesOracle::confirmSession(user, otherProvider, service,
+                                                    original.sessionId));
+  BOOST_CHECK(InvocationNamesOracle::confirmSession(user, provider, service, original.sessionId));
+  const auto next = InvocationNamesOracle::session(user, provider, service, 8, 1500);
+  BOOST_CHECK(original.sessionId != next.sessionId);
+  // Real Controller invalidation must clear User state, not just the Provider store.
+  InvocationNamesOracle::revokeSessions(user, service, 8);
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::sessions(user), 0U);
+  InvocationNamesOracle::session(user, provider, service, 8, 1500);
+  InvocationNamesOracle::session(user, provider, service, 8, 3000);
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::sessions(user), 1U);
+}
 
 BOOST_AUTO_TEST_CASE(CollaborationSnapshotIncludesUnreportedSelectedProvider)
 {
@@ -642,16 +718,20 @@ BOOST_FIXTURE_TEST_CASE(PublicationContextResolvesRequestSelectionAndDecision, P
   }
   for (const ndn::Name id : {ndn::Name("/17"), ndn::Name("/arbitrary/NDNSF/REQUEST/tail")}) {
     InvocationNamesOracle::seedPublication(user, id, service);
-    for (const auto& name : {
-           makeRequestNameV2(producer, service, id),
-           makeServiceSelectionNameV2(producer, provider, service, id),
-           makeServiceSelectionDecisionNameV2(producer, provider, service, id, 1)}) {
+    const auto expectContext = [&](const ndn::Name& name, const ndn::Name& expectedProvider,
+                                   bool expectedAttempt) {
       const auto context = InvocationNamesOracle::publicationContext(user, name);
       BOOST_REQUIRE(context.has_value());
-      BOOST_CHECK_EQUAL(context->requesterName, producer);
-      BOOST_CHECK_EQUAL(context->serviceName, service);
-      BOOST_CHECK_EQUAL(context->requestId, id);
-    }
+      BOOST_CHECK_EQUAL(context->request.requesterName, producer);
+      BOOST_CHECK_EQUAL(context->request.serviceName, service);
+      BOOST_CHECK_EQUAL(context->request.requestId, id);
+      BOOST_CHECK_EQUAL(context->provider, expectedProvider);
+      BOOST_CHECK_EQUAL(context->hasAttempt, expectedAttempt);
+    };
+    expectContext(makeRequestNameV2(producer, service, id), ndn::Name(), false);
+    expectContext(makeServiceSelectionNameV2(producer, provider, service, id), provider, false);
+    expectContext(makeServiceSelectionDecisionNameV2(producer, provider, service, id, 1),
+                  provider, true);
   }
   const auto request = makeRequestNameV2(producer, service, ndn::Name("/17"));
   BOOST_CHECK(!InvocationNamesOracle::publicationContext(user,
@@ -695,7 +775,7 @@ BOOST_FIXTURE_TEST_CASE(PublicationContextRejectsAmbiguousServiceAndDecisionBoun
   const auto decision = makeServiceSelectionDecisionNameV2(producer, provider, service, decisionId, 1);
   const auto context = InvocationNamesOracle::publicationContext(user, decision);
   BOOST_REQUIRE(context.has_value());
-  BOOST_CHECK_EQUAL(context->requestId, decisionId);
+  BOOST_CHECK_EQUAL(context->request.requestId, decisionId);
   InvocationNamesOracle::seedPublication(user, ndn::Name(decisionId).append("1"), service);
   BOOST_CHECK_EXCEPTION(InvocationNamesOracle::publicationContext(user, decision), std::runtime_error,
     [](const std::runtime_error& error) {
@@ -1376,8 +1456,8 @@ BOOST_AUTO_TEST_CASE(FrameworkSvsPackingDefaultsRespectExplicitBounds)
   {
     std::map<std::string, std::optional<std::string>> values;
     Restore() {
-      for (const auto* name : {"NDNSF_SVS_MAX_APP_PARAMS_BYTES", "NDNSF_SVS_MAX_PIGGYDATA_BYTES",
-                               "NDNSF_SVS_PERIODIC_SYNC_MS"}) {
+      for (const auto* name : {"NDNSF_SVS_MAX_APP_PARAMS_BYTES", "NDNSF_SVS_PERIODIC_SYNC_MS",
+                               "NDNSF_SVS_SUPPRESS_UNSOLICITED_DATA"}) {
         const auto* value = std::getenv(name);
         values[name] = value ? std::optional<std::string>(value) : std::nullopt;
         ::unsetenv(name);
@@ -1393,24 +1473,36 @@ BOOST_AUTO_TEST_CASE(FrameworkSvsPackingDefaultsRespectExplicitBounds)
   ndn::svs::SVSPubSubOptions options;
   configureSvsPubSubOptionsFromEnvironment(options);
   BOOST_CHECK_EQUAL(options.maxApplicationParametersSize, 6144);
-  BOOST_CHECK_EQUAL(options.maxPiggyDataSize, 4096);
+  BOOST_CHECK(options.useMappingPiggyback);
   BOOST_REQUIRE(options.syncProtocol.periodicTimeout.has_value());
   BOOST_CHECK(*options.syncProtocol.periodicTimeout == ndn::time::seconds(1));
   BOOST_CHECK_LT(options.maxApplicationParametersSize, ndn::MAX_NDN_PACKET_SIZE);
   options.maxApplicationParametersSize = 2048;
-  options.maxPiggyDataSize = 512;
   options.syncProtocol.periodicTimeout = ndn::time::seconds(7);
   configureSvsPubSubOptionsFromEnvironment(options);
   BOOST_CHECK_EQUAL(options.maxApplicationParametersSize, 2048);
-  BOOST_CHECK_EQUAL(options.maxPiggyDataSize, 512);
   BOOST_CHECK(*options.syncProtocol.periodicTimeout == ndn::time::seconds(7));
   ::setenv("NDNSF_SVS_MAX_APP_PARAMS_BYTES", "3072", 1);
-  ::setenv("NDNSF_SVS_MAX_PIGGYDATA_BYTES", "1024", 1);
   ::setenv("NDNSF_SVS_PERIODIC_SYNC_MS", "250", 1);
   configureSvsPubSubOptionsFromEnvironment(options);
   BOOST_CHECK_EQUAL(options.maxApplicationParametersSize, 3072);
-  BOOST_CHECK_EQUAL(options.maxPiggyDataSize, 1024);
   BOOST_CHECK(*options.syncProtocol.periodicTimeout == ndn::time::milliseconds(250));
+  const auto* setting = "NDNSF_SVS_SUPPRESS_UNSOLICITED_DATA";
+#ifdef NDNSF_SVS_HAS_SUPPRESS_UNSOLICITED_DATA
+  BOOST_CHECK(!options.suppressUnsolicitedData);
+  ::setenv(setting, "1", 1);
+  configureSvsPubSubOptionsFromEnvironment(options);
+  BOOST_CHECK(options.suppressUnsolicitedData);
+  BOOST_CHECK(options.useMappingPiggyback);
+  ::setenv(setting, "0", 1);
+  configureSvsPubSubOptionsFromEnvironment(options);
+  BOOST_CHECK(!options.suppressUnsolicitedData);
+#else
+  ::setenv(setting, "1", 1);
+  BOOST_CHECK_THROW(configureSvsPubSubOptionsFromEnvironment(options), std::invalid_argument);
+#endif
+  ::setenv(setting, "yes", 1);
+  BOOST_CHECK_THROW(configureSvsPubSubOptionsFromEnvironment(options), std::invalid_argument);
 }
 
 BOOST_FIXTURE_TEST_CASE(CompactResponseRecipientMetadataRetainsOriginalWire, ProfileFixture)

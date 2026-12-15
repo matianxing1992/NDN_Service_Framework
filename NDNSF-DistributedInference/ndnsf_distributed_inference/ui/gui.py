@@ -53,10 +53,6 @@ class NdnsfSvsEnvConfig:
     protocol_version: str = "v3"
     max_suppression_ms: str = ""
     periodic_sync_ms: str = ""
-    parallel_sync: bool = True
-    parallel_workers: str = ""
-    parallel_queue: str = ""
-    parallel_production: bool = True
     sync_batching: bool = False
     sync_batch_ms: str = ""
 
@@ -84,16 +80,12 @@ class NdnsfSvsEnvConfig:
             "publication_fetch_window": "NDNSF_SVS_PUBLICATION_FETCH_WINDOW",
             "max_suppression_ms": "NDNSF_SVS_MAX_SUPPRESSION_MS",
             "periodic_sync_ms": "NDNSF_SVS_PERIODIC_SYNC_MS",
-            "parallel_workers": "NDNSF_SVS_PARALLEL_WORKERS",
-            "parallel_queue": "NDNSF_SVS_PARALLEL_QUEUE",
             "sync_batch_ms": "NDNSF_SVS_SYNC_BATCH_MS",
         }
         for field_name, env_name in mapping.items():
             value = str(getattr(self, field_name, "")).strip()
             if value:
                 values[env_name] = value
-        values["NDNSF_SVS_PARALLEL_SYNC"] = "1" if self.parallel_sync else "0"
-        values["NDNSF_SVS_PARALLEL_PRODUCTION"] = "1" if self.parallel_production else "0"
         if self.sync_batching:
             values["NDNSF_SVS_SYNC_BATCHING"] = "1"
         return values
@@ -2074,8 +2066,6 @@ class DirectRoleTab(ttk.Frame):
         self._field(frame, row, "SVS protocol (v2/v3)", "env_protocol_version", "v3"); row += 1
         self._field(frame, row, "SVS suppression override ms", "env_suppression_ms", ""); row += 1
         self._field(frame, row, "SVS periodic sync ms", "env_periodic_ms", ""); row += 1
-        self._check(frame, row, "Parallel Sync", "env_parallel_sync", True); row += 1
-        self._check(frame, row, "Parallel Production", "env_parallel_production", True); row += 1
         self._check(frame, row, "Sync batching", "env_sync_batching", False); row += 1
         self._field(frame, row, "Sync batch ms", "env_sync_batch_ms", ""); row += 1
         return frame
@@ -2092,8 +2082,6 @@ class DirectRoleTab(ttk.Frame):
             protocol_version=self.value("env_protocol_version"),
             max_suppression_ms=self.value("env_suppression_ms"),
             periodic_sync_ms=self.value("env_periodic_ms"),
-            parallel_sync=self.bool_value("env_parallel_sync"),
-            parallel_production=self.bool_value("env_parallel_production"),
             sync_batching=self.bool_value("env_sync_batching"),
             sync_batch_ms=self.value("env_sync_batch_ms"),
         )
@@ -2133,8 +2121,6 @@ class DirectRoleTab(ttk.Frame):
         self.fields["env_protocol_version"].set(env.protocol_version)  # type: ignore[union-attr]
         self.fields["env_suppression_ms"].set(env.max_suppression_ms)  # type: ignore[union-attr]
         self.fields["env_periodic_ms"].set(env.periodic_sync_ms)  # type: ignore[union-attr]
-        self.fields["env_parallel_sync"].set(env.parallel_sync)  # type: ignore[union-attr]
-        self.fields["env_parallel_production"].set(env.parallel_production)  # type: ignore[union-attr]
         self.fields["env_sync_batching"].set(env.sync_batching)  # type: ignore[union-attr]
         self.fields["env_sync_batch_ms"].set(env.sync_batch_ms)  # type: ignore[union-attr]
 

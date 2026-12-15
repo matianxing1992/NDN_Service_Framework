@@ -116,17 +116,15 @@ BOOST_AUTO_TEST_CASE(EcdsaPreferredSigningInfoFallsBackToRsa)
                     dualRsa.getName());
 }
 
-BOOST_AUTO_TEST_CASE(ConfiguredPiggybackLimitOverridesSvsDefault)
+BOOST_AUTO_TEST_CASE(ConfiguredMappingBudgetOverridesSvsDefault)
 {
-  ScopedEnvironmentVariable configuredLimit("NDNSF_SVS_MAX_PIGGYDATA_BYTES", "4096");
   ScopedEnvironmentVariable configuredApplicationParameters(
     "NDNSF_SVS_MAX_APP_PARAMS_BYTES", "5000");
   ndn::svs::SVSPubSubOptions options;
 
-  BOOST_REQUIRE_EQUAL(options.maxPiggyDataSize, 800);
   configureSvsPubSubOptionsFromEnvironment(options);
 
-  BOOST_CHECK_EQUAL(options.maxPiggyDataSize, 4096);
+  BOOST_CHECK(options.useMappingPiggyback);
   BOOST_CHECK_EQUAL(options.maxApplicationParametersSize, 5000);
 }
 

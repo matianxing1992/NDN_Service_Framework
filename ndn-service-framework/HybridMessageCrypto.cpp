@@ -1,6 +1,7 @@
 #include "HybridMessageCrypto.hpp"
 #include "utils.hpp"
 #include "ProducerDataNaming.hpp"
+#include "detail/digest.hpp"
 #include "ProtectedBlobManifest.hpp"
 #include <ndn-cxx/util/segmenter.hpp>
 #include <ndn-cxx/util/segment-fetcher.hpp>
@@ -12,11 +13,9 @@
 #include <boost/scope_exit.hpp>
 #include <nac-abe/consumer.hpp>
 
-#include <iomanip>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
-#include <sstream>
 #include <stdexcept>
 
 #include <openssl/crypto.h>
@@ -39,16 +38,7 @@ randomBuffer(size_t size)
     return buffer;
 }
 
-std::string
-hexEncode(ndn::span<const uint8_t> bytes)
-{
-    std::ostringstream os;
-    os << std::hex << std::setfill('0');
-    for (uint8_t b : bytes) {
-        os << std::setw(2) << static_cast<unsigned>(b);
-    }
-    return os.str();
-}
+using detail::hexEncode;
 
 std::string
 wrappedCipherDigest(ndn::span<const uint8_t> cipher)
@@ -1109,18 +1099,22 @@ decodeSecureStatusKeyHex(const std::string& value)
 
 std::string selectionGatedHex(ndn::span<const uint8_t> value) { return hexEncode(value); }
 
-ndn::Buffer selectionGatedUnhex(const std::string& value)
+ndn::Buffer
+selectionGatedUnhex(const std::string& value)
 {
-    if (value.size() % 2 != 0) return {};
-    ndn::Buffer result(value.size() / 2);
-    for (size_t i = 0; i < result.size(); ++i) {
-        const auto part = value.substr(i * 2, 2);
-        char* end = nullptr;
-        const auto byte = std::strtoul(part.c_str(), &end, 16);
-        if (end == nullptr || *end != '\0' || byte > 255) return {};
-        result[i] = static_cast<uint8_t>(byte);
+  if (value.size() % 2 != 0) {
+    return {};
+  }
+  ndn::Buffer result(value.size() / 2);
+  for (size_t i = 0; i < result.size(); ++i) {
+    const int high = ndn::fromHexChar(value[2 * i]);
+    const int low = ndn::fromHexChar(value[2 * i + 1]);
+    if (high < 0 || low < 0) {
+      return {};
     }
-    return result;
+    result[i] = static_cast<uint8_t>((high << 4) | low);
+  }
+  return result;
 }
 
 ndn::Buffer selectionGatedInputAssociatedData(const ndn::Name& requester,

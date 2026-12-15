@@ -2254,7 +2254,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
     auto result = std::async(std::launch::async, [fetch = std::move(fetch)] {
       return fetch().value();
     });
-    return {std::move(result), std::move(firstReadStarted), {}, {}, std::move(notifyFirstRead)};
+    return {std::move(result), std::move(firstReadStarted), {}, {}, std::move(notifyFirstRead), {}};
   }
   auto resultPromise = std::make_shared<std::promise<TensorBundle>>();
   auto result = resultPromise->get_future();
@@ -2380,7 +2380,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
   return {std::move(result), std::move(firstReadStarted),
           [readiness] (std::function<void()> observer) {
             readiness->result.subscribe(std::move(observer));
-          }, std::move(neededByStep), std::move(notifyFirstRead)};
+          }, std::move(neededByStep), std::move(notifyFirstRead),
+          {readiness, &readiness->result}};
 }
 
 bool

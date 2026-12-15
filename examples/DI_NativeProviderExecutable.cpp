@@ -66,6 +66,7 @@
 #include <ndn-cxx/util/sha256.hpp>
 #include <ndn-cxx/util/io.hpp>
 
+#include <boost/asio/io_context.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 
@@ -1936,7 +1937,8 @@ main(int argc, char** argv)
     if (options.serve) {
       logRuntimeEvidence("NDNSF_DI_NATIVE_PROVIDER_FACE_CREATING");
       const auto ggufDeployments = nativeGgufPipelineDeployments(specs);
-      ndn::Face face;
+      boost::asio::io_context faceIoContext(1);
+      ndn::Face face(faceIoContext);
       ndn::KeyChain keyChain;
       logRuntimeEvidence("NDNSF_DI_NATIVE_PROVIDER_FACE_READY");
 

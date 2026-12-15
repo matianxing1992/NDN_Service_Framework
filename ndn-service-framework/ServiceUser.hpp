@@ -1683,6 +1683,14 @@ namespace ndn_service_framework{
             
 
         private:
+            void
+            publishPreparedMessage(const ndn::Name& messageName, const ndn::Block& wire,
+                                   std::function<void(bool, const std::string&)> onPublished);
+
+            void
+            postHybridMessage(const ndn::Name& messageName, const ndn::Block& plaintextBlock,
+                              std::function<void(bool, const std::string&)> onPublished);
+
             void PublishRequestV2(const std::vector<ndn::Name>& serviceProviderNames,
                                   const ndn::Name& serviceName,
                                   const ndn::Name& requestId,
@@ -1721,8 +1729,15 @@ namespace ndn_service_framework{
                 const ndn::Name& responseName, const ndn::Name& serviceName,
                 const ndn::Name& requestId, const ndn::Name& providerName);
 
-            std::optional<RequestNameV2>
-            resolvePendingPublicationContext(const ndn::Name& messageName) const;
+            struct PendingPublicationContext
+            {
+              RequestNameV2 request;
+              ndn::Name provider; // Empty for Request.
+              bool hasAttempt = false;
+            };
+
+            std::optional<PendingPublicationContext>
+            resolvePendingPublication(const ndn::Name& messageName) const;
 
             std::optional<ResponseNameV2>
             resolvePendingReplyContext(const ndn::Name& name, const std::string& category,
@@ -1817,6 +1832,17 @@ namespace ndn_service_framework{
                 bool providerSelected = false;
                 bool targetedMode = false;
                 bool timedOut = false;
+                std::shared_ptr<std::atomic_bool> selectionCommitPermit;
+                void invalidateSelectionCommit()
+                {
+                    if (selectionCommitPermit)
+                        selectionCommitPermit->store(false);
+                }
+                void markTimedOut()
+                {
+                    invalidateSelectionCommit();
+                    timedOut = true;
+                }
                 bool timeoutGraceActive = false;
                 ndn::scheduler::EventId requestTimeoutEvent;
                 ndn::scheduler::EventId responseAttemptTimeoutEvent;
@@ -1852,6 +1878,9 @@ namespace ndn_service_framework{
                     RequestKeyBundle keys;
                     RequestSecurityBinding binding;
                     ndn::Name inputDataName;
+                    // Session form only; empty when the legacy per-request envelope is used.
+                    RequestSessionMaterial sessionMaterial;
+                    bool sessionEstablishing = false;
                 };
                 ndn::Buffer requestScopedPlaintext;
                 std::optional<RequestKeyBundle> requestScopedKeys;
@@ -2167,6 +2196,7 @@ namespace ndn_service_framework{
                 const ndn::Name& serviceName,
                 const ndn::Name& requestId);
 
+            void replacePendingCall(const ndn::Name& requestId, PendingCall&& pendingCall);
             void cleanupPendingCallState(const ndn::Name& requestId);
             bool handleProviderReadyInterest(const ndn::Interest& interest);
             void maybeActivateReadyDeployment(const ndn::Name& requestId,
@@ -2408,6 +2438,42 @@ namespace ndn_service_framework{
             std::mutex svs_mutex;
 
             std::map<ndn::Name, PendingCall> m_pendingCalls;
+            // Session-derived per-request keys. Key: provider, service and Controller version. The material is
+            // zeroized on replacement and on destruction; the switch is opt-in.
+            struct UserSessionEntry
+            {
+                RequestSessionMaterial material;
+                bool established = false;
+            };
+            struct UserSessionCacheKey
+            {
+                ndn::Name provider;
+                ndn::Name service;
+                ControllerVersion controllerVersion;
+
+                bool operator<(const UserSessionCacheKey& other) const;
+            };
+            std::map<UserSessionCacheKey, UserSessionEntry> m_userRequestSessions;
+            bool requestSessionKeysEnabled() const noexcept;
+            /** Reuse an established session or start one; returns true when this invocation establishes it. */
+            bool beginUserRequestSession(const ndn::Name& providerName, const ndn::Name& serviceName,
+                                         const ControllerVersion& controllerVersion,
+                                         uint64_t nowMs,
+                                         uint64_t requestedLifetimeMs,
+                                         RequestSessionMaterial& material);
+            /** Mark the session whose id matches a successful establishing invocation. */
+            void markUserRequestSessionEstablished(const ndn::Name& providerName,
+                                                   const ndn::Name& serviceName,
+                                                   const ndn::Buffer& sessionId);
+            /** Drop the sessions of one Provider service so the next invocation re-establishes them. */
+            void clearUserRequestSessions(const ndn::Name& serviceName, const ndn::Name& providerName);
+            struct SelectionCommitOwner
+            {
+                std::mutex mutex;
+                bool closing = false;
+            };
+            std::shared_ptr<SelectionCommitOwner> m_selectionCommitOwner =
+                std::make_shared<SelectionCommitOwner>();
             std::mutex m_verifiedCollaborationMutex;
             std::condition_variable m_verifiedCollaborationCv;
             std::map<ndn::Name, std::map<KeyScope, ndn::Buffer>>

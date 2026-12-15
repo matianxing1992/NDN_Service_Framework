@@ -95,7 +95,13 @@ def main(argv=None):
                 placement = _read_json(args.cpu_placement)
                 if not isinstance(placement, dict):
                     parser.error('--cpu-placement requires an actor-to-CPU mapping')
-                options.get('repo_benchmark', options)['cpu_placement'] = placement
+                # run_cluster takes cpu_placement as its own keyword. Writing it
+                # into the (absent) repo_benchmark dict left the inference path with
+                # no placement, so --cpu-placement was accepted and silently ignored.
+                if args.cluster_command == 'benchmark-repo':
+                    options.setdefault('repo_benchmark', {})['cpu_placement'] = placement
+                else:
+                    options['cpu_placement'] = placement
             if getattr(args, 'actor', None) is not None:
                 options['actor_id'] = args.actor
             if getattr(args, 'warmup_first_turn', False):

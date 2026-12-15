@@ -839,23 +839,14 @@ install_external_dependencies
     assert "UNEXPECTED" not in result.stdout
 
 
-@pytest.mark.parametrize('initial', ['clean', 'preapplied', 'incompatible'])
 @pytest.mark.parametrize('fail_build', [False, True])
-def test_waf_dependency_patch_lifecycle_and_quoted_source_path(tmp_path, initial, fail_build):
+def test_waf_dependency_build_and_quoted_source_path(tmp_path, fail_build):
     source = tmp_path / "source ' with spaces" / "ndn-svs"
     source.mkdir(parents=True)
-    original = {'clean': 'original\n', 'preapplied': 'updated\n',
-                'incompatible': 'unrelated\n'}[initial]
-    (source / 'value.txt').write_text(original)
-    project = tmp_path / 'project'
-    patch = project / 'tools/ndn-svs/publication-latency.patch'
-    patch.parent.mkdir(parents=True)
-    patch.write_text('diff --git a/value.txt b/value.txt\n'
-                     '--- a/value.txt\n+++ b/value.txt\n'
-                     '@@ -1 +1 @@\n-original\n+updated\n')
+    (source / 'value.txt').write_text('original\n')
     waf = source / "waf"
     waf.write_text('import os, sys\nfrom pathlib import Path\n'
-                   'assert Path(__file__).with_name("value.txt").read_text() == "updated\\n"\n'
+                   'assert Path(__file__).with_name("value.txt").read_text() == "original\\n"\n'
                    'print("FAKE_WAF:" + os.getcwd() + ":" + " ".join(sys.argv[1:]))\n'
                    'if "build" in sys.argv and os.environ["NDNSF_TEST_FAIL_BUILD"] == "1":\n'
                    '    raise SystemExit(19)\n'
@@ -866,7 +857,7 @@ def test_waf_dependency_patch_lifecycle_and_quoted_source_path(tmp_path, initial
                    '    target.write_text("payload")\n')
     prefix = tmp_path / 'prefix'
     env = dict(os.environ, NDNSF_DISK_RESERVE_BYTES='0', NDNSF_TEST_PREFIX=str(prefix),
-               NDNSF_TEST_ROOT=str(project), NDNSF_TEST_BUILD=str(tmp_path / 'build'),
+               NDNSF_TEST_ROOT=str(tmp_path / 'project'), NDNSF_TEST_BUILD=str(tmp_path / 'build'),
                NDNSF_TEST_SOURCE=str(source), NDNSF_TEST_FAIL_BUILD=str(int(fail_build)))
     result = shell(DEFINITIONS + '''
 ROOT="$NDNSF_TEST_ROOT"
@@ -879,12 +870,9 @@ install_manifest_tree() { mkdir -p "$2"; cp -a "$1/." "$2"; echo STAGED_INSTALL;
 record_source_receipt() { echo SOURCE_RECEIPT; }
 build_waf_dependency ndn-svs libndn-svs invalid-url 0.1
 ''', "--deps-dir", str(source.parent), "--jobs", "2", env=env)
-    expected = 1 if initial == 'incompatible' else 19 if fail_build else 0
+    expected = 19 if fail_build else 0
     assert result.returncode == expected, result.stderr
-    assert (source / 'value.txt').read_text() == original
-    if initial == 'incompatible':
-        assert 'FAKE_WAF' not in result.stdout
-        return
+    assert (source / 'value.txt').read_text() == 'original\n'
     output = tmp_path / 'build/waf-dependencies/ndn-svs'
     assert f"configure --prefix={prefix}" in result.stdout
     assert f"FAKE_WAF:{output}:" in result.stdout
@@ -980,7 +968,7 @@ def test_plan_is_offline_and_uses_experimental_pins(tmp_path):
                              '--', '--with-tests'], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert 'ref=Experimental' in result.stdout
-    assert '9f2d8a47cd2a25a5f9ade661c9dbe8acd6416a20' in result.stdout
+    assert '5bafc70e8e6496e240c6aa7614471aec977a7d4e' in result.stdout
     assert '--with-tests' in result.stdout
     assert 'host SDKs pinned in packaging/host-sdk-dependencies.lock.json' in result.stdout
     assert 'Configure-only mode requires' in result.stdout

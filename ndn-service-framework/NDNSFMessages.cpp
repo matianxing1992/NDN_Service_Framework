@@ -1,13 +1,12 @@
 #include "NDNSFMessages.hpp"
 #include "HybridMessageCrypto.hpp"
 #include "ProducerDataNaming.hpp"
+#include "detail/digest.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <iomanip>
 #include <ndn-cxx/security/certificate.hpp>
 #include <openssl/sha.h>
-#include <sstream>
 #include <utility>
 
 namespace ndn_service_framework {
@@ -36,17 +35,6 @@ detail::matchResponseProviderIdentity(
 namespace {
 
 constexpr size_t MAX_COLLABORATION_SCOPE_KEY_SET_BYTES = 128 * 1024;
-
-std::string
-hexEncodeBytes(const uint8_t* bytes, size_t size)
-{
-    std::ostringstream os;
-    os << std::hex << std::setfill('0');
-    for (size_t i = 0; i < size; ++i) {
-        os << std::setw(2) << static_cast<unsigned>(bytes[i]);
-    }
-    return os.str();
-}
 
 bool
 decodeFixedHex(const std::string& text, size_t expectedBytes, ndn::Buffer& result)
@@ -316,10 +304,7 @@ std::string DeploymentControlMessage::computeDigest() const
     const auto wire = WireEncode();
     unsigned char digest[SHA256_DIGEST_LENGTH];
     SHA256(&*wire.begin(), wire.size(), digest);
-    std::ostringstream os;
-    os << std::hex << std::setfill('0');
-    for (unsigned char byte : digest) os << std::setw(2) << unsigned(byte);
-    return os.str();
+    return detail::hexEncode(digest);
 }
 
 DeploymentIntent::DeploymentIntent() : DeploymentControlMessage(tlv::DeploymentIntentType) {}
@@ -2551,7 +2536,7 @@ bool HybridMessageEnvelope::WireDecode(const ndn::Block& block) {
         }
         else if (b.type() == tlv::KeyIdType) {
             if (version_ >= 2 && b.value_size() == 8) {
-                keyId_ = hexEncodeBytes(b.value(), b.value_size());
+                keyId_ = detail::hexEncode(b.value_bytes());
             }
             else {
                 keyId_ = ndn::readString(b);
@@ -2559,7 +2544,7 @@ bool HybridMessageEnvelope::WireDecode(const ndn::Block& block) {
         }
         else if (b.type() == tlv::EpochIdType) {
             if (version_ >= 2 && b.value_size() == 8) {
-                epochId_ = hexEncodeBytes(b.value(), b.value_size());
+                epochId_ = detail::hexEncode(b.value_bytes());
             }
             else {
                 epochId_ = ndn::readString(b);

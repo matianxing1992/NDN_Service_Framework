@@ -25,10 +25,15 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace ndnsf::di {
+
+namespace detail {
+class WorkReadyNotification;
+}
 
 struct InputFetchTiming
 {
@@ -206,6 +211,8 @@ public:
     // Optional one-shot notification when firstReadStarted settles. Registration
     // may notify inline. The observer may only wake its executor.
     ReadyRegistration notifyWhenFirstReadSettles = {};
+    // Optional readiness of the same settled result observed by notifyWhenReady.
+    std::shared_ptr<const detail::WorkReadyNotification> resultReadiness = {};
   };
 
   virtual PrefetchOperation
@@ -394,9 +401,12 @@ private:
 
   struct PendingStepInput
   {
+    bool isReady();
+
     std::future<TensorBundle> result;
     PromptCancellableDependencyIo::PrefetchOperation::ReadyRegistration notifyWhenReady;
     std::shared_ptr<std::atomic_bool> neededByStep = {};
+    std::shared_ptr<const detail::WorkReadyNotification> resultReadiness = {};
   };
 
   struct WorkItem
@@ -478,11 +488,24 @@ private:
   /** One suspended step, waiting for the single contribution it needs. */
   struct SuspendedStepWait
   {
+    SuspendedStepWait(WorkItem&& work, DependencyEdge input,
+                      std::future<TensorBundle>&& result,
+                      std::chrono::steady_clock::time_point now)
+      : item(std::move(work))
+      , edge(std::move(input))
+      , pending(std::move(result))
+      , suspendedAt(now)
+      , nextGuardCheck(now)
+    {
+    }
+
     WorkItem item;
     DependencyEdge edge;
     std::future<TensorBundle> pending;
     std::chrono::steady_clock::time_point suspendedAt;
     std::chrono::steady_clock::time_point nextGuardCheck;
+    // The event-based path publishes readiness only after the future settles.
+    std::atomic_bool resultReady{false};
     bool checkingGuard = false;
   };
 
@@ -493,6 +516,7 @@ private:
     InputFetchTiming timing;
     PromptCancellableDependencyIo::PrefetchOperation::ReadyRegistration notifyWhenReady;
     std::shared_ptr<std::atomic_bool> neededByStep = {};
+    std::shared_ptr<const detail::WorkReadyNotification> resultReadiness = {};
   };
 
   struct PreparationItem
@@ -611,7 +635,7 @@ private:
    *          wait for a peer contribution.
    */
   std::optional<ProviderRoleResult>
-  runSealedSteps(const RoleExecutionContext& ctx, WorkItem& item);
+  runSealedSteps(RoleExecutionContext& ctx, WorkItem& item);
 
   void
   runSealedInterval(WorkItem& item, const NativeStepInterval& interval,

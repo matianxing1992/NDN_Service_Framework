@@ -5880,11 +5880,13 @@ def main() -> None:
                               "ndnping RTT and NFD network-face counters at this interval. "
                               "Adds probe traffic; do not use for canonical latency numbers."))
     parser.add_argument("--parallel-svs-runtime", action="store_true",
-                        help="Enable NDNSF async/parallel SVS publish/sync/production for a runtime-overhead comparison")
+                        help="Legacy spelling: enable asynchronous SVS control publication "
+                             "(NDNSF_SVS_ASYNC_PUBLISH=1) even with non-native providers")
     parser.add_argument("--serial-svs-runtime", action="store_true",
-                        help="Force the older serial NDNSF/SVS runtime even when native providers are used")
+                        help="Legacy spelling: skip auto-enabling asynchronous SVS control "
+                             "publication for native providers")
     parser.add_argument("--sync-svs-publish", action="store_true",
-                        help="keep parallel SVS processing/production but publish local control messages synchronously")
+                        help="Publish local control messages synchronously when async is enabled by the launcher")
     parser.add_argument("--ndn-packet-trace", action="store_true",
                         help=("last-resort external NDN packet capture for SVS/control diagnostics; "
                               "prefer 60s --control-timing runs for latency analysis"))
@@ -6260,16 +6262,10 @@ def main() -> None:
         crypto_diagnostics=False,
         diag_plaintext_ack=False,
         diag_plaintext_response=False,
-        svs_parallel_sync_processing=False,
-        svs_parallel_workers=4,
-        svs_parallel_queue=256,
+        # The retired SVS worker-pool knobs are not passed to the shared
+        # helper; only its supported synchronous-publication and Sync
+        # batching controls remain.
         svs_sync_publish=True,
-        svs_disable_parallel_production=False,
-        svs_parallel_production_workers=None,
-        svs_disable_parallel_production_signing=False,
-        svs_parallel_production_signing=False,
-        svs_disable_parallel_production_extra_block=False,
-        svs_parallel_production_extra_block=False,
         svs_sync_batching=False,
         svs_sync_batch_ms=0,
         ack_threads=1,
@@ -6359,10 +6355,9 @@ def main() -> None:
         if args_cli.native_providers or args_cli.native_requester:
             # Explicit packet budgets must also reach the normal verbose
             # native profile; the shared perf helper sets them in quiet mode.
-            for key in ("NDNSF_SVS_MAX_APP_PARAMS_BYTES", "NDNSF_SVS_MAX_PIGGYDATA_BYTES"):
-                value = os.environ.get(key, "")
-                if value:
-                    env[key] = value
+            mapping_budget = os.environ.get("NDNSF_SVS_MAX_APP_PARAMS_BYTES")
+            if mapping_budget:
+                env["NDNSF_SVS_MAX_APP_PARAMS_BYTES"] = mapping_budget
         if args_cli.native_providers:
             env["LD_LIBRARY_PATH"] = native_library_path
         runtime_state_dir = OUT / "runtime-state" / (
@@ -6385,34 +6380,15 @@ def main() -> None:
             args_cli.ndnsf_ack_threads
             if args_cli.ndnsf_ack_threads >= 0
             else int(os.environ.get("NDNSF_ACK_THREADS", default_runtime_threads)))
-        use_parallel_runtime = (
+        enable_async_publish = (
             args_cli.parallel_svs_runtime or
             (args_cli.native_providers and not args_cli.serial_svs_runtime)
         )
-        if use_parallel_runtime:
+        if enable_async_publish:
             env["NDNSF_SVS_ASYNC_PUBLISH"] = "0" if args_cli.sync_svs_publish else "1"
-            env["NDNSF_SVS_PARALLEL_SYNC"] = "1"
-            env["NDNSF_SVS_PARALLEL_WORKERS"] = os.environ.get(
-                "NDNSF_SVS_PARALLEL_WORKERS", "4")
-            env["NDNSF_SVS_PARALLEL_QUEUE"] = os.environ.get(
-                "NDNSF_SVS_PARALLEL_QUEUE", "256")
-            env["NDNSF_SVS_PARALLEL_PRODUCTION"] = os.environ.get(
-                "NDNSF_SVS_PARALLEL_PRODUCTION", "4")
-            env["NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING"] = os.environ.get(
-                "NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING", "0")
-            env["NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK"] = os.environ.get(
-                "NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK", "1")
         else:
             env["NDNSF_SVS_ASYNC_PUBLISH"] = os.environ.get(
                 "NDNSF_SVS_ASYNC_PUBLISH", "0")
-            env["NDNSF_SVS_PARALLEL_SYNC"] = os.environ.get(
-                "NDNSF_SVS_PARALLEL_SYNC", "0")
-            env["NDNSF_SVS_PARALLEL_PRODUCTION"] = os.environ.get(
-                "NDNSF_SVS_PARALLEL_PRODUCTION", "0")
-            env["NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING"] = os.environ.get(
-                "NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING", "0")
-            env["NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK"] = os.environ.get(
-                "NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK", "0")
         if args_cli.native_providers and not args_cli.disable_exact_segment_fetch:
             env["NDNSF_COLLAB_LARGE_EXACT_SEGMENT_FETCH"] = "1"
             env["NDNSF_SELECTION_TARGETED_PREFETCH"] = os.environ.get(

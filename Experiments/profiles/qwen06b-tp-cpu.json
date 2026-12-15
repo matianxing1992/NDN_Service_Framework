@@ -65,5 +65,6 @@
     "storageBytes": 25769803776,
     "journalBytes": 67108864
   },
-  "qualification": "Two Provider CPU TP, three consecutive turns, 96 independently checked generated tokens. CUDA and saved-KV restore are outside this profile."
+  "qualification": "Two Provider CPU TP, three consecutive turns, 96 independently checked generated tokens. CUDA and saved-KV restore are outside this profile.",
+  "providerSigning": "ecdsa"
 }

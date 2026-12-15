@@ -108,14 +108,14 @@ private:
 };
 
 size_t
-envSizeOption(const char* name, size_t defaultValue)
+envSizeOption(const char* name, size_t defaultValue, size_t minimumValue = 1)
 {
   const char* value = std::getenv(name);
   if (value == nullptr || *value == '\0') {
     return defaultValue;
   }
   try {
-    return std::max<size_t>(1, static_cast<size_t>(std::stoull(value)));
+    return std::max(minimumValue, static_cast<size_t>(std::stoull(value)));
   }
   catch (...) {
     return defaultValue;
@@ -524,6 +524,14 @@ struct BenchmarkResult
   std::string responsePayload;
 };
 
+struct OpenLoopWindowCounts
+{
+  uint64_t issued = 0;
+  uint64_t completed = 0;
+  uint64_t issuedDuringWarmup = 0;
+  uint64_t issuedDuringDrain = 0;
+};
+
 struct OpenLoopRequestState
 {
   std::string requestId;
@@ -635,6 +643,30 @@ openLoopPacingJitter(uint64_t sequence, int jitterUs)
   static constexpr int pattern[] = {-100, -50, 75, 25, 100, -75, 50, -25};
   const int scaledUs = (jitterUs * pattern[sequence % std::size(pattern)]) / 100;
   return std::chrono::microseconds(scaledUs);
+}
+
+uint64_t
+nominalOpenLoopTickCount(double rateRps, double durationSeconds)
+{
+  if (!(rateRps > 0.0) || !(durationSeconds > 0.0)) {
+    return 0;
+  }
+  double ticks = rateRps * durationSeconds;
+  if (!(ticks >= 0.0 && ticks < static_cast<double>(std::numeric_limits<uint64_t>::max()))) {
+    throw std::invalid_argument("invalid open-loop tick count");
+  }
+  // rateRps is parsed as a binary double, so an integral decimal product can
+  // land a few ULPs above it (for example 8.3 * 60). Step back before the
+  // ceiling so representation error does not manufacture a tick.
+  for (int i = 0; i < 4; ++i) {
+    ticks = std::nextafter(ticks, 0.0);
+  }
+  if (!(ticks > 0.0)) {
+    // A positive rate and duration still schedule tick zero even if their
+    // product underflowed.
+    return 1;
+  }
+  return static_cast<uint64_t>(std::ceil(ticks));
 }
 
 } // namespace
@@ -1016,14 +1048,14 @@ main(int argc, char** argv)
         }
         *csv << "request_id,success,latency_ms,response_payload\n";
         std::shared_ptr<std::ofstream> lifecycleCsv;
-        if (timelineTrace) {
+        const auto benchmarkLifecycleSampleRate =
+          envSizeOption("NDNSF_BENCHMARK_LIFECYCLE_SAMPLE_RATE", 0, 0);
+        if (timelineTrace || benchmarkLifecycleSampleRate > 0) {
           const auto lifecycleCsvPath =
             std::filesystem::path(outputCsv).parent_path() / "request_lifecycle.csv";
           lifecycleCsv = std::make_shared<std::ofstream>(lifecycleCsvPath);
         }
         if (lifecycleCsv && *lifecycleCsv) {
-          const auto lifecycleSampleRate =
-            envSizeOption("NDNSF_TIMELINE_TRACE_SAMPLE_RATE", 100);
           *lifecycleCsv
             << "application_task_id,request_id,service_name,state,selected_provider,"
             << "enqueue_timestamp_us,admission_timestamp_us,publish_timestamp_us,"
@@ -1033,12 +1065,9 @@ main(int argc, char** argv)
             << "completion_timestamp_us,timeout_timestamp_us,queued_duration_ms,"
             << "inflight_duration_ms,end_to_end_latency_ms,"
             << "delayed_by_admission_control,final_cleanup_reason\n";
-          user.setRequestLifecycleCallback(
-            [lifecycleCsv, lifecycleSampleRate](
+          const auto writeLifecycleStatus =
+            [lifecycleCsv](
               const ndn_service_framework::ServiceUser::RequestLifecycleStatus& status) {
-              if (!sampleByRequestId(status.requestId, lifecycleSampleRate)) {
-                return;
-              }
               *lifecycleCsv
                 << csvEscape(status.applicationTaskId) << ","
                 << csvEscape(status.requestId.toUri()) << ","
@@ -1062,7 +1091,43 @@ main(int argc, char** argv)
                 << status.endToEndLatencyMs << ","
                 << status.delayedByAdmissionControl << ","
                 << csvEscape(status.finalCleanupReason) << "\n";
-            });
+            };
+          if (timelineTrace) {
+            const auto lifecycleSampleRate =
+              envSizeOption("NDNSF_TIMELINE_TRACE_SAMPLE_RATE", 100);
+            user.setRequestLifecycleCallback(
+              [lifecycleSampleRate, writeLifecycleStatus](
+                const ndn_service_framework::ServiceUser::RequestLifecycleStatus& status) {
+                if (!sampleByRequestId(status.requestId, lifecycleSampleRate)) {
+                  return;
+                }
+                writeLifecycleStatus(status);
+              });
+          }
+          else {
+            const int hardTargetLatencyMs = adaptiveAdmission.hardTargetLatencyMs;
+            user.setRequestLifecycleCallback(
+              [benchmarkLifecycleSampleRate, hardTargetLatencyMs, writeLifecycleStatus](
+                const ndn_service_framework::ServiceUser::RequestLifecycleStatus& status) {
+                using LifecycleState =
+                  ndn_service_framework::ServiceUser::RequestLifecycleState;
+                switch (status.state) {
+                case LifecycleState::TIMED_OUT:
+                case LifecycleState::CANCELLED_OR_DROPPED:
+                  writeLifecycleStatus(status);
+                  return;
+                case LifecycleState::COMPLETED:
+                  break;
+                default:
+                  // The narrow sampler ignores nonterminal and admission-rejected events.
+                  return;
+                }
+                if (status.endToEndLatencyMs >= hardTargetLatencyMs ||
+                    sampleByRequestId(status.requestId, benchmarkLifecycleSampleRate)) {
+                  writeLifecycleStatus(status);
+                }
+              });
+          }
         }
 
         const ndn::Name benchmarkServiceName(serviceNameText);
@@ -1073,6 +1138,15 @@ main(int argc, char** argv)
         const size_t benchmarkStrategy = parseBenchmarkStrategy(benchmarkStrategyText);
         const auto intervalNs = static_cast<int64_t>(
           std::max(1.0, 1000000000.0 / rateRps));
+        // The declared generation horizon runs from start to stop, including
+        // warm-up. Cap adaptive nominal ticks at that horizon's scheduled
+        // indices so intervalNs truncation cannot add a tick at the boundary.
+        const auto nominalTickCount = adaptiveAdmission.enabled
+          ? nominalOpenLoopTickCount(
+            rateRps,
+            static_cast<double>(benchmarkWarmup) +
+              static_cast<double>(openLoopDurationSeconds))
+          : 0;
         const auto startTime = std::make_shared<std::chrono::steady_clock::time_point>();
         const auto measurementStartAt =
           std::make_shared<std::chrono::steady_clock::time_point>();
@@ -1085,6 +1159,7 @@ main(int argc, char** argv)
         auto completedRequestIds = std::make_shared<std::set<std::string>>();
         auto admissionRejectedRequestIds = std::make_shared<std::set<std::string>>();
         auto sentCount = std::make_shared<uint64_t>(0);
+        auto windowCounts = std::make_shared<OpenLoopWindowCounts>();
         auto firstRequestSentAt =
           std::make_shared<std::chrono::steady_clock::time_point>();
         auto lastRequestSentAt =
@@ -1360,7 +1435,8 @@ main(int argc, char** argv)
         };
 
         *maybeFinish = [&, csv, states, sendStopped, drainDeadline, sentCount, successCount,
-                        timeoutCount, lateResponseCount, outstandingLimitSkips, latencies,
+                        windowCounts, timeoutCount, lateResponseCount, outstandingLimitSkips,
+                        latencies,
                         outstandingSamples, maxOutstandingObserved, measurementStartAt,
                         stopSendingAt, rateRps, maybeFinish]() {
           if (!*sendStopped) {
@@ -1412,6 +1488,11 @@ main(int argc, char** argv)
 
           NDN_LOG_WARN( std::fixed << std::setprecision(3)
                     << "OPEN_LOOP_SUMMARY sent=" << *sentCount
+                    << " issued_in_window=" << windowCounts->issued
+                    << " completed_in_window=" << windowCounts->completed
+                    << " issued_during_warmup=" << windowCounts->issuedDuringWarmup
+                    << " issued_during_drain=" << windowCounts->issuedDuringDrain
+                    << " measurement_window_s=" << configuredDurationSeconds
                     << " success=" << *successCount
                     << " timeout=" << *timeoutCount
                     << " late_response=" << *lateResponseCount
@@ -1480,6 +1561,12 @@ main(int argc, char** argv)
                     << " target_rps=" << rateRps
                     << " achieved_rps=" << achievedRps
                     << " warmup_s=" << benchmarkWarmup
+                    << " measurement_start_monotonic_ns="
+                    << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         measurementStartAt->time_since_epoch()).count()
+                    << " measurement_end_monotonic_ns="
+                    << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         stopSendingAt->time_since_epoch()).count()
                     << " send_window_s=" << sendWindowSeconds
                     << " remaining_outstanding=" << states->size()
                     << " median_outstanding=" << medianSize(*outstandingSamples)
@@ -1503,10 +1590,11 @@ main(int argc, char** argv)
 
         *sendNext = [&, csv, benchmarkServiceName, useBenchmarkCustomSelection,
                      useBenchmarkRandomSelection, benchmarkStrategy,
-                     intervalNs, startTime, measurementStartAt, stopSendingAt,
-                     drainDeadline, nextDueAt, nextSequence,
+                     intervalNs, nominalTickCount, startTime, measurementStartAt,
+                     stopSendingAt, drainDeadline, nextDueAt, nextSequence,
                      sendStopped, states, completedRequestIds, sentCount, successCount,
-                     timeoutCount, lateResponseCount, outstandingLimitSkips, latencies,
+                     windowCounts, timeoutCount, lateResponseCount, outstandingLimitSkips,
+                     latencies,
                      sampleOutstanding, sendNext, maybeFinish]() {
           const auto now = std::chrono::steady_clock::now();
           // Both admission modes share the same absolute warm-up and measured
@@ -1514,24 +1602,12 @@ main(int argc, char** argv)
           // than the scheduled ticks; extending the wall-clock window until a
           // target count is reached would make the comparison unmatched.
           const bool generating = now < *stopSendingAt;
-          if (!generating &&
-              (!adaptiveAdmission.enabled || *queuedTasks == 0 ||
-               now >= *drainDeadline)) {
-            *sendStopped = true;
-            (*maybeFinish)();
-            return;
-          }
 
-          auto scheduleNext = [&](std::chrono::nanoseconds delay) {
-            scheduler.schedule(ndn::time::nanoseconds(delay.count()),
-                               [sendNext] { (*sendNext)(); });
-          };
-          const auto retryDelay = std::chrono::nanoseconds(std::chrono::milliseconds(10));
           auto accrueOpenLoopTicks = [&]() {
-            if (!generating) {
-              return;
-            }
             if (!adaptiveAdmission.enabled) {
+              if (!generating) {
+                return;
+              }
               if (*queuedTasks == 0) {
                 *queuedTasks = 1;
                 (*sampleAdaptive)();
@@ -1539,7 +1615,13 @@ main(int argc, char** argv)
               return;
             }
             uint64_t dueExclusive = *nextSequence;
-            if (intervalNs > 0) {
+            if (!generating) {
+              // The first callback after the stop boundary still owns ticks
+              // that were scheduled before it. Accruing to the nominal horizon
+              // is idempotent once nextSequence reaches the cap.
+              dueExclusive = nominalTickCount;
+            }
+            else if (intervalNs > 0) {
               const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 now - *startTime).count();
               if (elapsedNs > 0) {
@@ -1548,29 +1630,21 @@ main(int argc, char** argv)
                   static_cast<uint64_t>(elapsedNs / intervalNs) + 1);
               }
             }
+            // intervalNs truncation can put one more scheduled index inside
+            // [start, stop); the nominal horizon excludes that extra tick.
+            dueExclusive = std::min(dueExclusive, nominalTickCount);
             if (dueExclusive <= *nextSequence) {
               return;
             }
             const uint64_t dueTicks = dueExclusive - *nextSequence;
-            const auto currentQueueLimits = adaptiveQueueLimitsForWindow(
-              user.getAdaptiveAdmissionWindow(),
-              adaptiveAdmission.softQueueLimit,
-              adaptiveAdmission.hardQueueLimit);
-            const size_t creditLimit = adaptiveAdmission.enabled ?
-              std::max<size_t>(
-                4,
-                std::min<size_t>(
-                  currentQueueLimits.second,
-                  static_cast<size_t>(std::ceil(std::max(1.0, rateRps) * 0.25)))) :
-              static_cast<size_t>(maxOutstanding);
+            // Each rate has a small scheduling reserve. At higher rates,
+            // keep at most a quarter second of debt. ServiceUser owns request admission.
+            const size_t creditLimit = std::max<size_t>(
+              4, static_cast<size_t>(std::ceil(std::max(1.0, rateRps) * 0.25)));
             const size_t room = *queuedTasks >= creditLimit ?
               0 : creditLimit - *queuedTasks;
-            const uint64_t perDispatchLimit = 1;
             const size_t acceptedTicks = static_cast<size_t>(
-              std::min<uint64_t>(
-                dueTicks,
-                std::min<uint64_t>(static_cast<uint64_t>(room),
-                                   perDispatchLimit)));
+              std::min<uint64_t>(dueTicks, static_cast<uint64_t>(room)));
             if (acceptedTicks > 0) {
               *queuedTasks += acceptedTicks;
               (*sampleAdaptive)();
@@ -1581,14 +1655,45 @@ main(int argc, char** argv)
             }
             *nextSequence = dueExclusive;
           };
-        auto delayUntilNextOpenLoopTick = [&]() {
-          if (!generating || intervalNs <= 0) {
-            return retryDelay;
+
+          if (adaptiveAdmission.enabled && !generating) {
+            // Close the nominal horizon before the stop decision so a single
+            // late callback cannot discard the final due ticks.
+            accrueOpenLoopTicks();
           }
-          if (!adaptiveAdmission.enabled) {
-            return std::max(std::chrono::nanoseconds(0),
-                            *nextDueAt - std::chrono::steady_clock::now());
+
+          if (!generating &&
+              (!adaptiveAdmission.enabled || *queuedTasks == 0 ||
+               now >= *drainDeadline)) {
+            if (adaptiveAdmission.enabled && *queuedTasks > 0) {
+              // The drain deadline expired. Credits that never became sends
+              // stay in the existing dropped tick accounting.
+              *delayedPublications += *queuedTasks;
+              *queuedTasks = 0;
+              (*sampleAdaptive)();
+            }
+            *sendStopped = true;
+            (*maybeFinish)();
+            return;
           }
+
+          auto scheduleNext = [&](std::chrono::nanoseconds delay) {
+            scheduler.schedule(ndn::time::nanoseconds(delay.count()),
+                               [sendNext] { (*sendNext)(); });
+          };
+          const auto retryDelay = std::chrono::nanoseconds(std::chrono::milliseconds(10));
+          auto delayUntilNextOpenLoopTick = [&]() {
+            if (!generating || intervalNs <= 0) {
+              return retryDelay;
+            }
+            if (!adaptiveAdmission.enabled) {
+              return std::max(std::chrono::nanoseconds(0),
+                              *nextDueAt - std::chrono::steady_clock::now());
+            }
+            if (*nextSequence >= nominalTickCount) {
+              return std::max(std::chrono::nanoseconds(0),
+                              *stopSendingAt - std::chrono::steady_clock::now());
+            }
             const auto nextDue = *startTime +
               std::chrono::nanoseconds(intervalNs * static_cast<int64_t>(*nextSequence)) +
               openLoopPacingJitter(*nextSequence, openLoopPacingJitterUs);
@@ -1764,7 +1869,11 @@ main(int argc, char** argv)
                 scheduledNextTickBeforeSend = true;
               }
               else {
-                scheduleNext(delayUntilNextOpenLoopTick());
+                // Drain more than one credited task one request per callback
+                // without compressing the absolute schedule for the last one.
+                scheduleNext(*queuedTasks > 1 ?
+                             std::chrono::nanoseconds(0) :
+                             delayUntilNextOpenLoopTick());
                 scheduledNextTickBeforeSend = true;
               }
             }
@@ -1781,7 +1890,10 @@ main(int argc, char** argv)
 
             auto state = std::make_shared<OpenLoopRequestState>();
             state->start = now;
-            state->measured = now >= *measurementStartAt;
+            // Queue drain after the measured window remains visible in sent
+            // totals but must not count as in-window throughput.
+            state->measured =
+              now >= *measurementStartAt && now < *stopSendingAt;
 
             auto onTimeout = std::function<void(const ndn::Name&)>(
               [&, csv, states, completedRequestIds, timeoutCount,
@@ -1809,6 +1921,22 @@ main(int argc, char** argv)
                     if (measured) {
                       ++(*timeoutCount);
                       ++(*intervalTimeouts);
+                      if (const auto status = user.getRequestStatus(timedOutRequestId)) {
+                        NDN_LOG_WARN("PERF_REQUEST_TIMEOUT_STAGE id=" << requestIdText
+                                     << " state="
+                                     << user.requestLifecycleStateToString(status->state)
+                                     << " admitted=" << (status->admissionTimestampUs != 0)
+                                     << " published=" << (status->publishTimestampUs != 0)
+                                     << " ack_matched=" << (status->ackMatchedTimestampUs != 0)
+                                     << " selected=" << (status->providerSelectionTimestampUs != 0)
+                                     << " selection_published="
+                                     << (status->selectionPublishTimestampUs != 0)
+                                     << " response_observed="
+                                     << (status->responseObservedTimestampUs != 0)
+                                     << " response_decrypted="
+                                     << (status->responseDecryptedTimestampUs != 0)
+                                     << " reason=" << status->finalCleanupReason);
+                      }
                     }
                     // In no-admission benchmark mode, timeouts are recorded
                     // but must not trigger an additional app-side congestion
@@ -1836,7 +1964,7 @@ main(int argc, char** argv)
             auto onResponse = std::function<void(const ndn_service_framework::ResponseMessage&)>(
               [&, csv, states, completedRequestIds, state, successCount, lateResponseCount,
                intervalLateResponses, intervalSuccesses, latencies, intervalLatencies,
-               sampleOutstanding, sampleAdaptive](
+               measurementStartAt, stopSendingAt, windowCounts, sampleOutstanding, sampleAdaptive](
                 const ndn_service_framework::ResponseMessage& response) {
                 const auto payload = response.getPayload();
                 const std::string responseText(
@@ -1845,8 +1973,8 @@ main(int argc, char** argv)
                 boost::asio::post(face.getIoContext(),
                   [&, csv, states, completedRequestIds, state, successCount,
                    lateResponseCount, intervalLateResponses, intervalSuccesses,
-                   latencies, intervalLatencies, sampleOutstanding, sampleAdaptive,
-                   responseText] {
+                   latencies, intervalLatencies, measurementStartAt, stopSendingAt, windowCounts,
+                   sampleOutstanding, sampleAdaptive, responseText] {
                     const std::string requestIdText = state->requestId;
                     if (requestIdText.empty()) {
                       return;
@@ -1864,8 +1992,12 @@ main(int argc, char** argv)
                     }
                     completedRequestIds->insert(requestIdText);
 
+                    const auto completedAt = std::chrono::steady_clock::now();
+                    if (completedAt >= *measurementStartAt && completedAt < *stopSendingAt) {
+                      ++windowCounts->completed;
+                    }
                     const double latencyMs = std::chrono::duration<double, std::milli>(
-                      std::chrono::steady_clock::now() - state->start).count();
+                      completedAt - state->start).count();
                     if (state->measured) {
                       ++(*successCount);
                       ++(*intervalSuccesses);
@@ -1941,6 +2073,15 @@ main(int argc, char** argv)
             }
             *lastRequestSentAt = now;
             ++(*sentCount);
+            if (state->measured) {
+              ++windowCounts->issued;
+            }
+            else if (now < *measurementStartAt) {
+              ++windowCounts->issuedDuringWarmup;
+            }
+            else {
+              ++windowCounts->issuedDuringDrain;
+            }
             (*sampleOutstanding)();
             (*sampleAdaptive)();
             if (!performanceMode && perfLogGate->allow()) {
@@ -1963,20 +2104,8 @@ main(int argc, char** argv)
           }
 
           if (!scheduledNextTickBeforeSend) {
-            const auto nextDue = adaptiveAdmission.enabled ?
-              *startTime + std::chrono::nanoseconds(
-                intervalNs * static_cast<int64_t>(*nextSequence)) +
-              openLoopPacingJitter(*nextSequence, openLoopPacingJitterUs) :
-              *nextDueAt;
-            auto delay = std::max(std::chrono::nanoseconds(0),
-                                  nextDue - std::chrono::steady_clock::now());
-            if (*queuedTasks > 0) {
-              delay = std::chrono::nanoseconds(0);
-            }
-            else if (!generating) {
-              delay = std::chrono::nanoseconds(std::chrono::milliseconds(10));
-            }
-            scheduleNext(delay);
+            scheduleNext(*queuedTasks > 0 ? std::chrono::nanoseconds(0) :
+                                           delayUntilNextOpenLoopTick());
           }
         };
 

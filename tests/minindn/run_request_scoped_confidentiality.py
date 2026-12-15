@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -28,7 +29,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Sequence, Tuple
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TOPOLOGY = Path(__file__).with_name("spec179-topology.conf")
+TOPOLOGY = Path(__file__).with_name("topology.conf")
 POLICY = ROOT / "examples/spec179-revocation.policies"
 POLICY_GRANT_ONLY = ROOT / "examples/spec179-revocation-grantonly.policies"
 POLICY_PROVIDER_GRANT = ROOT / "examples/spec179-provider-grant.policies"
@@ -322,6 +323,31 @@ def _prepare_shared_keychain(output: Path) -> Path:
         if mode.lower() != "wal":
             raise RuntimeError("shared MiniNDN PIB requires WAL journal mode")
     return shared_keychain
+
+
+def _provision_fixture_trust(output: Path, shared_keychain: Path,
+                             identities: Sequence[str]) -> Path:
+    root = "/example/hello"
+    environment = dict(os.environ,
+                       NDN_CLIENT_PIB="pib-sqlite3:%s" % (shared_keychain / "pib"),
+                       NDN_CLIENT_TPM="tpm-file:%s" % (shared_keychain / "tpm"))
+    not_before = (datetime.now(timezone.utc) - timedelta(minutes=1)).strftime("%Y%m%d%H%M%S")
+
+    def ndnsec(arguments: Sequence[str], request: bytes | None = None) -> bytes:
+        return subprocess.run(["ndnsec", *arguments], input=request, env=environment,
+                              stdout=subprocess.PIPE, check=True, timeout=30).stdout
+
+    ndnsec(["key-gen", "-t", "r", root])
+    (output / "root.cert").write_bytes(ndnsec(["cert-dump", "-i", root]))
+    for identity in identities:
+        request = ndnsec(["key-gen", "-t", "r", identity])
+        certificate = ndnsec(["cert-gen", "-s", root, "-i", "fixture",
+                              "--not-before", not_before, "-"], request)
+        ndnsec(["cert-install", "-I", "-"], certificate)
+
+    schema = output / TRUST_SCHEMA.name
+    shutil.copyfile(TRUST_SCHEMA, schema)
+    return schema
 
 
 def _launch_process(ndn: Any, node_name: str, process_name: str, command: str,
@@ -912,7 +938,7 @@ def preflight(build_dir: str | Path | None = None) -> Dict[str, Any]:
     missing_files = [str(path) for path in required_files if not path.is_file()]
     commands = {
         command: shutil.which(command) is not None
-        for command in ("nfd", "nfdc", "infoconv")
+        for command in ("nfd", "nfdc", "ndnsec", "infoconv")
     }
     try:
         import minindn  # noqa: F401
@@ -1002,18 +1028,9 @@ def execute_gate(output: Path, scenario: str = SCENARIOS[0],
     _checks_dir = Path(__file__).resolve().parent
     if str(_checks_dir) not in _sys.path:
         _sys.path.insert(0, str(_checks_dir))
-    from spec179_scenario_checks import evaluate as scenario_evaluate
+    from scenario_checks import evaluate as scenario_evaluate
     report = preflight(build_dir)
     output.mkdir(parents=True, exist_ok=True)
-    # Fresh durable authority state per run.  The generation store persists
-    # revocations and a writer lease; a rerun into the same output directory
-    # would reload the previous run's revocations and its scheduled
-    # revocation would be rejected as a duplicate (revoke() -> false).
-    for stale in ("controller-generation.state",
-                  "controller-generation.state.lock"):
-        stale_path = output / stale
-        if stale_path.is_file():
-            stale_path.unlink()
     (output / "preflight.json").write_text(
         json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -1033,7 +1050,7 @@ def execute_gate(output: Path, scenario: str = SCENARIOS[0],
         report.update({
             "schema": "ndnsf-spec179-revocation-result/v1",
             "status": "preflight-failed",
-            "reason": "nfd/nfdc/infoconv command dependency is missing",
+            "reason": "nfd/nfdc/ndnsec/infoconv command dependency is missing",
             "networkEvidence": False,
         })
         return report
@@ -1079,7 +1096,10 @@ def execute_gate(output: Path, scenario: str = SCENARIOS[0],
     launcher_error = ""
     route_path = output / "routes.json"
     manifest_path = output / "manifest.json"
-    shared_keychain = _prepare_shared_keychain(output)
+    # Keep the fixture trust and generation state private and fresh even when
+    # the caller chooses an existing output directory.
+    security_dir = Path(tempfile.mkdtemp(prefix="security-", dir=output)).resolve()
+    shared_keychain = _prepare_shared_keychain(security_dir)
 
     def q(value: Any) -> str:
         return shlex.quote(str(value))
@@ -1087,18 +1107,29 @@ def execute_gate(output: Path, scenario: str = SCENARIOS[0],
     controller_binary = Path(report["roleBinaries"]["App_ServiceController"])
     user_binary = Path(report["roleBinaries"]["App_User"])
     provider_binary = Path(report["roleBinaries"]["App_Provider"])
-    ensure_identities = ",".join([
+    identities = [
         PROVIDER_ROOT + "/A", PROVIDER_ROOT + "/B",
         USER_ROOT + "/A", USER_ROOT + "/B",
-    ])
-    controller_state = output / "controller-generation.state"
+    ]
+    ensure_identities = ",".join(identities)
+    trust_schema = _provision_fixture_trust(
+        security_dir, shared_keychain, [CONTROLLER_PREFIX, *identities])
+    controller_state = security_dir / "controller-generation.state"
+    controller_keyring = security_dir / "controller.keyring"
+    with os.fdopen(os.open(controller_keyring, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                   "w") as stream:
+        stream.write("controller-abe " + os.urandom(32).hex() + "\n")
+    controller_env = {
+        "NDNSF_CONTROLLER_GENERATION_STATE": str(controller_state),
+        "NDNSF_FILE_KEYRING": str(controller_keyring),
+    }
 
     def controller_command(revoke: bool, run_for_ms: int,
                            revoke_after_ms: Optional[int] = None) -> str:
         args = [
             q(controller_binary),
             "--policy-file", q(str(config.get("policyFile", POLICY))),
-            "--trust-schema", q(TRUST_SCHEMA),
+            "--trust-schema", q(trust_schema),
             "--controller-prefix", q(CONTROLLER_PREFIX),
             "--ensure-identities", q(ensure_identities),
             "--run-for-ms", str(run_for_ms),
@@ -1140,7 +1171,7 @@ def execute_gate(output: Path, scenario: str = SCENARIOS[0],
             "--provider-root", q(PROVIDER_ROOT),
             "--group-prefix", q(GROUP_PREFIX),
             "--controller-prefix", q(CONTROLLER_PREFIX),
-            "--trust-schema", q(TRUST_SCHEMA),
+            "--trust-schema", q(trust_schema),
             "--run-for-ms", str(lifetime_ms + 3000),
             "--benchmark", "--timeline-trace", "--provider-lifecycle-csv",
             q(provider_log),
@@ -1166,7 +1197,7 @@ def execute_gate(output: Path, scenario: str = SCENARIOS[0],
                 user_id, "A" if config["mode"] == "targeted" else "A,B"),
             "--group-prefix", q(GROUP_PREFIX),
             "--controller-prefix", q(CONTROLLER_PREFIX),
-            "--trust-schema", q(TRUST_SCHEMA),
+            "--trust-schema", q(trust_schema),
             "--benchmark", "--workload-mode", "open-loop",
             "--rate-rps", "1", "--count", str(int(config.get("requestCount", 8))),
             "--warmup", "0",
@@ -1215,7 +1246,7 @@ def execute_gate(output: Path, scenario: str = SCENARIOS[0],
                 not bool(config.get("grantOnlyAdvance")),
                 controller_run_ms if config["controllerRestart"] else lifetime_ms),
             output, shared_keychain, processes,
-            {"NDNSF_CONTROLLER_GENERATION_STATE": str(controller_state),
+            {**controller_env,
              **({"NDNSF_CONTROLLER_FAULT_INJECT_ABE_ROTATE": "once"}
                 if config.get("rotationFaultOnce") else {})})
         _wait_marker(output / "controller-1.log", "ServiceController started...",
@@ -1322,7 +1353,7 @@ def execute_gate(output: Path, scenario: str = SCENARIOS[0],
                 ndn, "controller", "controller-2",
                 controller_command(True, lifetime_ms, revoke_after_ms=c2_revoke_ms),
                 output, shared_keychain, processes,
-                {"NDNSF_CONTROLLER_GENERATION_STATE": str(controller_state)})
+                controller_env)
             _wait_marker(output / "controller-2.log", "ServiceController started...",
                          processes, 30)
 
@@ -1414,7 +1445,7 @@ def execute_gate(output: Path, scenario: str = SCENARIOS[0],
         "config": config,
         "topology": str(TOPOLOGY),
         "policy": str(config.get("policyFile", POLICY)),
-        "trustSchema": str(TRUST_SCHEMA),
+        "trustSchema": str(trust_schema),
         "buildDir": report["buildDir"],
         "provenance": provenance,
         "minindnWorkDir": str(_minindn_work_dir(output)),

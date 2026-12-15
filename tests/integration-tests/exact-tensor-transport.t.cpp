@@ -11,6 +11,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanProjectionBuilder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-ready-notification.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
 #include "ndn-service-framework/ProtectedBlobManifest.hpp"
@@ -23,6 +24,7 @@
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/transport/unix-transport.hpp>
 #include <ndn-cxx/util/scheduler.hpp>
+#include <ndn-cxx/util/scope.hpp>
 #include <boost/asio/post.hpp>
 
 #include <algorithm>
@@ -113,6 +115,27 @@ struct TensorOriginalOracle
   static void remember(ServiceProvider& provider, const ndn::Interest& interest)
   {
     provider.rememberPendingImsInterest(interest);
+  }
+
+  static void expire(ServiceProvider& provider, const ndn::Interest& interest)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    for (auto& item : provider.m_pendingExactImsInterests) {
+      if (item.interest.getName() == interest.getName() &&
+          item.interest.getMustBeFresh() == interest.getMustBeFresh())
+        item.expiresAt = {};
+    }
+  }
+
+  static bool isWaiting(ServiceProvider& provider, const ndn::Interest& interest)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    const auto bucket = provider.m_pendingImsInterestsByName.find(interest.getName());
+    if (bucket == provider.m_pendingImsInterestsByName.end()) return false;
+    return std::any_of(bucket->second.begin(), bucket->second.end(),
+      [&] (const auto item) {
+        return item->interest.getMustBeFresh() == interest.getMustBeFresh();
+      });
   }
 
   static bool replyFromIms(ServiceProvider& provider,
@@ -321,6 +344,57 @@ makeLegacyPackedTensorBundle(const std::vector<std::uint8_t>& raw)
 }
 
 BOOST_AUTO_TEST_SUITE(Spec181ExactTensorTransport)
+
+BOOST_AUTO_TEST_CASE(ExpiredExactWaiterCannotEvictItsNewerOccurrence)
+{
+  using namespace ndn_service_framework::test;
+  BootstrapProfile profile;
+  profile.providerCount = 1;
+  NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == EnvironmentStatus::Ready);
+  auto& provider = environment.provider(0);
+  const char* const limit = "NDNSF_PENDING_IMS_INTEREST_MAX";
+  const char* const configured = std::getenv(limit);
+  const auto original = configured ? std::optional<std::string>(configured) : std::nullopt;
+  BOOST_REQUIRE_EQUAL(::setenv(limit, "2", 1), 0);
+  const auto restore = ndn::make_scope_exit([&] {
+    if (original) ::setenv(limit, original->c_str(), 1);
+    else ::unsetenv(limit);
+  });
+  const auto prefix = ndn::Name(provider.getName()).append("pending-exact");
+  const auto interest = [&] (const char* suffix) {
+    ndn::Interest value(ndn::Name(prefix).append(suffix));
+    value.setCanBePrefix(false);
+    value.setInterestLifetime(ndn::time::seconds(10));
+    return value;
+  };
+  const auto a = interest("a");
+  const auto b = interest("b");
+  const auto c = interest("c");
+  TensorOriginalOracle::remember(provider, a);
+  TensorOriginalOracle::remember(provider, b);
+  BOOST_REQUIRE(TensorOriginalOracle::isWaiting(provider, a));
+  BOOST_REQUIRE(TensorOriginalOracle::isWaiting(provider, b));
+  TensorOriginalOracle::expire(provider, a);
+  TensorOriginalOracle::remember(provider, a);
+  TensorOriginalOracle::remember(provider, c);
+
+  BOOST_CHECK(TensorOriginalOracle::isWaiting(provider, a));
+  BOOST_CHECK(!TensorOriginalOracle::isWaiting(provider, b));
+  BOOST_CHECK(TensorOriginalOracle::isWaiting(provider, c));
+
+  BOOST_REQUIRE_EQUAL(::setenv(limit, "3", 1), 0);
+  auto fresh = a;
+  fresh.setMustBeFresh(true);
+  TensorOriginalOracle::remember(provider, fresh);
+  TensorOriginalOracle::expire(provider, a);
+  TensorOriginalOracle::remember(provider, b);
+  BOOST_CHECK(!TensorOriginalOracle::isWaiting(provider, a));
+  BOOST_CHECK(TensorOriginalOracle::isWaiting(provider, fresh));
+  BOOST_CHECK(TensorOriginalOracle::isWaiting(provider, b));
+  BOOST_CHECK(TensorOriginalOracle::isWaiting(provider, c));
+}
 
 BOOST_AUTO_TEST_CASE(WorkerPublicationReturnsBeforeFacePumpAndPreservesOriginal)
 {
@@ -1738,6 +1812,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     auto operation = consumerIo.prefetchInputWithFirstReadBarrier("session-v3", rejectedEdge);
     unsigned notifications = 0;
     BOOST_REQUIRE(operation.notifyWhenReady);
+    BOOST_REQUIRE(operation.resultReadiness);
+    BOOST_CHECK(operation.resultReadiness->isReady());
     operation.notifyWhenReady([&] { ++notifications; });
     BOOST_CHECK_EQUAL(notifications, 1U);
     BOOST_CHECK_THROW(operation.notifyWhenReady([] {}), std::logic_error);
@@ -2136,6 +2212,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     auto completions = std::make_shared<std::atomic<unsigned>>(0);
     auto firstReads = std::make_shared<std::atomic<unsigned>>(0);
     BOOST_REQUIRE(fetchOperation.notifyWhenReady);
+    BOOST_REQUIRE(fetchOperation.resultReadiness);
     fetchOperation.notifyWhenReady([completions] { ++*completions; });
     BOOST_REQUIRE(fetchOperation.notifyWhenFirstReadSettles);
     fetchOperation.notifyWhenFirstReadSettles([firstReads] { ++*firstReads; });
@@ -2175,6 +2252,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       BOOST_CHECK(sentinelReady.wait_for(500ms) == std::future_status::ready);
     }
     BOOST_CHECK(fetched.wait_for(0ms) != std::future_status::ready);
+    BOOST_CHECK(!fetchOperation.resultReadiness->isReady());
     BOOST_CHECK_EQUAL(completions->load(), 0U);
     auto overflow = consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge);
     BOOST_REQUIRE(overflow.result.wait_for(0ms) == std::future_status::ready);
@@ -2188,6 +2266,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       consumerIo.drainPendingPrefetches();
       BOOST_REQUIRE(fetched.wait_for(0ms) == std::future_status::ready);
       BOOST_CHECK_THROW(fetched.get(), std::runtime_error);
+      BOOST_CHECK(fetchOperation.resultReadiness->isReady());
       BOOST_CHECK(!ndnsf::di::PrefetchWorkerOracle::hasCompatibilityWorkers(consumerIo));
       consumerFace.receive(*heldManifestMember);
       const auto executor = consumerFace.getIoContext().get_executor();
@@ -2204,6 +2283,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     consumerFace.receive(*heldManifestMember);
     environment.pumpUntil([&] { return completions->load() != 0; });
     BOOST_CHECK_EQUAL(completions->load(), 1U);
+    BOOST_CHECK(fetchOperation.resultReadiness->isReady());
     if (manifestAuthenticated || inlineOversize || inlineWithMembers) {
       BOOST_REQUIRE(consumerWork);
       const auto counts = consumerWork->snapshot().counts;

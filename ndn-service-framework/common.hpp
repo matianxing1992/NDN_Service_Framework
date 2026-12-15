@@ -8,6 +8,8 @@
 #include "trust-schema-resources.hpp"
 
 #include <iostream>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <thread>
@@ -73,6 +75,41 @@ namespace ndn_service_framework{
       struct InvocationNamesOracle;
       struct ProducerPacketValidationOracle;
     }
+
+  /** Give the SDK separate mutable KeyChain state while retaining the same signing identity. */
+  ndn::svs::SecurityOptions
+  makeSvsSigningOptions(ndn::KeyChain& applicationKeys,
+                         const ndn::security::Certificate& certificate);
+
+  /**
+   * Create the SVS PubSub through the configured transport owner.
+   *
+   * The returned object owns its transport resources.  With
+   * NDNSF_SVS_ISOLATED_TRANSPORT=1, application callbacks run on @p face's I/O
+   * context while SVS network and timer work runs on a private Face and thread;
+   * destruction stops and joins that thread before releasing the PubSub and its
+   * transport Face.  The caller must keep @p face and its I/O context alive
+   * until the returned object is destroyed.  An unset or "0" value selects the
+   * original single-Face constructor.  "1" requires a library whose
+   * seven-argument SVSPubSub(..., applicationIo) constructor was detected at
+   * configure time and otherwise fails at construction.
+   */
+  std::shared_ptr<ndn::svs::SVSPubSub>
+  makeSvsTransportPubSub(const ndn::Name& group, const ndn::Name& node, ndn::Face& face,
+                         ndn::svs::UpdateCallback onUpdate,
+                         const ndn::svs::SVSPubSubOptions& options,
+                         const ndn::svs::SecurityOptions& security);
+
+  class MessageValidator;
+
+  /** Configure the SVS validators with the same trust schema as the application.
+   *  Explicitly isolated validation keeps segmented application Data on the
+   *  application's validator.
+   */
+  void
+  configureSvsValidation(ndn::svs::SecurityOptions& security, ndn::Face& applicationFace,
+                         const std::string& trustSchema,
+                         const std::shared_ptr<MessageValidator>& applicationValidator);
 
   /** Configured ndn-cxx validation with pinned, currently valid trust anchors. */
   class TrustSchemaValidator : public ndn::security::Validator
@@ -397,9 +434,15 @@ namespace ndn_service_framework{
 
         struct AttachedSource
         {
+            explicit AttachedSource(WorkSource run)
+                : run(std::move(run))
+            {
+            }
+
             WorkSource run;
             WorkDeadline deadline = WorkDeadline::max();
             bool notified = false;
+            std::atomic_bool polling{false};
         };
 
         /** Attach one bounded application queue to a running serial executor.
@@ -410,7 +453,7 @@ namespace ndn_service_framework{
             if (!run || !isCurrentThread()) {
                 throw std::logic_error("work source requires its serial executor");
             }
-            auto source = std::make_shared<AttachedSource>(AttachedSource{std::move(run)});
+            auto source = std::make_shared<AttachedSource>(std::move(run));
             std::lock_guard lock(m_mutex);
             if (m_stopping || m_threadCount != 1 || !m_source.expired()) {
                 throw std::logic_error("worker pool cannot attach another work source");
@@ -425,6 +468,7 @@ namespace ndn_service_framework{
             {
                 std::lock_guard lock(m_mutex);
                 source->notified = true;
+                source->polling.store(false, std::memory_order_relaxed);
             }
             m_cv.notify_one();
         }
@@ -460,6 +504,7 @@ namespace ndn_service_framework{
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_tasks.splice(m_tasks.end(), task);
+                interruptSourcePoll();
                 --m_reservedContinuations;
                 finishingShutdown = m_stopping && m_reservedContinuations == 0;
             }
@@ -476,6 +521,14 @@ namespace ndn_service_framework{
 
     private:
         void
+        interruptSourcePoll()
+        {
+            if (auto source = m_source.lock()) {
+                source->polling.store(false, std::memory_order_relaxed);
+            }
+        }
+
+        void
         stopWorkers()
         {
             {
@@ -484,6 +537,7 @@ namespace ndn_service_framework{
                     return;
                 }
                 m_stopping = true;
+                interruptSourcePoll();
             }
             m_cv.notify_all();
             for (auto& worker : m_workers) {
@@ -507,6 +561,7 @@ namespace ndn_service_framework{
                 std::shared_ptr<AttachedSource> source;
                 {
                     std::unique_lock<std::mutex> lock(m_mutex);
+                    bool mayPoll = true;
                     for (;;) {
                         if (m_stopping && m_tasks.empty() && m_reservedContinuations == 0) return;
                         source = m_source.lock();
@@ -516,6 +571,25 @@ namespace ndn_service_framework{
                             break;
                         }
                         const auto deadline = source ? source->deadline : WorkDeadline::max();
+                        if (mayPoll && source && deadline != WorkDeadline::max() &&
+                            deadline > std::chrono::steady_clock::now() && m_tasks.empty() &&
+                            !m_stopping) {
+                            // Give a pending source one short chance to receive its I/O
+                            // completion before parking the existing serial worker.
+                            mayPoll = false;
+                            const auto until = std::min(
+                                deadline, std::chrono::steady_clock::now() +
+                                std::chrono::microseconds(250));
+                            source->polling.store(true, std::memory_order_relaxed);
+                            lock.unlock();
+                            while (source->polling.load(std::memory_order_relaxed) &&
+                                   std::chrono::steady_clock::now() < until) {
+                            }
+                            lock.lock();
+                            source->polling.store(false, std::memory_order_relaxed);
+                            source.reset();
+                            continue;
+                        }
                         source.reset();
                         if (!m_tasks.empty()) {
                             task = std::move(m_tasks.front());
@@ -596,6 +670,7 @@ namespace ndn_service_framework{
                 }
             }
             m_tasks.emplace_back(std::move(task));
+            interruptSourcePoll();
         }
         m_cv.notify_one();
         return true;
@@ -658,6 +733,28 @@ namespace ndn_service_framework{
     {
         friend struct ServiceProviderTestAccess;
         friend struct test::ProducerPacketValidationOracle;
+        struct ValidationTiming
+        {
+            static std::shared_ptr<ValidationTiming> make(const ndn::Data& data,
+                                                    const char* role = "outer");
+            void entered();
+            void returned();
+            void finished();
+
+            std::string name;
+            // A wire digest, because an outer Data and its inner encapsulated Data can
+            // share one name. Without it the two are indistinguishable in the record and
+            // their validation order cannot be read.
+            std::string digest;
+            // Which validator ran: "outer" for the publication validator, "inner" for the
+            // encapsulated one. The entry point determines it, so the record can separate
+            // the two approvals of one delivery decision.
+            const char* role = "outer";
+            uint64_t id = 0;
+            uint64_t queuedNs = 0;
+            uint64_t enteredNs = 0;
+            uint64_t enteredCpuNs = 0;
+        };
     public:
         MessageValidator(std::string trustSchemaPath,
                          std::optional<ndn::Name> = std::nullopt,
@@ -786,18 +883,53 @@ namespace ndn_service_framework{
                     auto ownedData = data;
                     auto ownedSuccessCb = successCb;
                     auto ownedFailureCb = failureCb;
+                    auto timing = ValidationTiming::make(data);
                     boost::asio::post(
                       *m_callbackIo,
                       [self, data = std::move(ownedData),
                        success = std::move(ownedSuccessCb),
-                       failure = std::move(ownedFailureCb)]() mutable {
+                       failure = std::move(ownedFailureCb), timing]() mutable {
+                        if (timing) {
+                            timing->entered();
+                            auto originalSuccess = std::move(success);
+                            auto originalFailure = std::move(failure);
+                            success = [timing, originalSuccess](const ndn::Data& validated) {
+                                timing->finished();
+                                if (originalSuccess) originalSuccess(validated);
+                            };
+                            failure = [timing, originalFailure](const ndn::Data& rejected,
+                                const ndn::security::ValidationError& error) {
+                                timing->finished();
+                                if (originalFailure) originalFailure(rejected, error);
+                            };
+                        }
                         self->validateDataOnFace(
                           data, std::move(success), std::move(failure));
+                        if (timing) timing->returned();
                       });
                     return;
                 }
             }
-            validateDataOnFace(data, successCb, failureCb);
+            // Fallback when there is no callback executor or no shared owner: this
+            // path also bypasses the traced post above, so record it here or the
+            // validation count would miss it.
+            auto timing = ValidationTiming::make(data);
+            ndn::security::DataValidationSuccessCallback tracedSuccess = successCb;
+            ndn::security::DataValidationFailureCallback tracedFailure = failureCb;
+            if (timing) {
+                timing->entered();
+                tracedSuccess = [timing, original = successCb](const ndn::Data& validated) {
+                    timing->finished();
+                    if (original) original(validated);
+                };
+                tracedFailure = [timing, original = failureCb](const ndn::Data& rejected,
+                    const ndn::security::ValidationError& error) {
+                    timing->finished();
+                    if (original) original(rejected, error);
+                };
+            }
+            validateDataOnFace(data, std::move(tracedSuccess), std::move(tracedFailure));
+            if (timing) timing->returned();
         }
 
         void
@@ -811,8 +943,8 @@ namespace ndn_service_framework{
             // keeps one signer identity.
             const auto owner = weak_from_this().lock();
             // Every escaping callback below retains the shared owner.
-            const auto admittedSuccess = std::move(successCb);
-            successCb = [owner, this, admittedSuccess, failureCb](const ndn::Data& validated) {
+            successCb = [owner, this, admittedSuccess = std::move(successCb),
+                         failureCb](const ndn::Data& validated) {
                 if (!acceptValidatedInvocationSegmentSigner(validated)) {
                     ++m_failureCount;
                     dispatchValidationCallback("segment signer rejection", failureCb,
@@ -867,11 +999,10 @@ namespace ndn_service_framework{
                 dispatchValidationCallback("rejected Data", failureCb, data, fastError);
                 return;
             }
-            auto ownedSuccessCb = successCb;
-            auto ownedFailureCb = failureCb;
             m_validator.validate(
                 data,
-                [owner, success = std::move(ownedSuccessCb)](const ndn::Data& validatedData)
+                [owner, success = std::move(successCb)]
+                (const ndn::Data& validatedData)
                 {
                     NDN_LOG_DEBUG(
                       "MessageValidator Data validated through configured validator "
@@ -879,7 +1010,7 @@ namespace ndn_service_framework{
                     owner->dispatchValidationCallback(
                         "validated Data", success, validatedData);
                 },
-                [owner, failure = std::move(ownedFailureCb)](
+                [owner, failure = std::move(failureCb)](
                     const ndn::Data& failedData,
                     const ndn::security::ValidationError& error)
                 {
@@ -900,13 +1031,35 @@ namespace ndn_service_framework{
         void
         validate(const ndn::Interest &interest,
                  const ndn::security::InterestValidationSuccessCallback &successCb,
-                 const ndn::security::InterestValidationFailureCallback&) override
+                 const ndn::security::InterestValidationFailureCallback &failureCb) override
         {
-            // SVS handles these transport notifications separately from
-            // application admission. Piggybacked publications and retrieved
-            // application Data must both pass the encapsulated Data validator
-            // before delivery; accepting this Interest does not admit them.
-            dispatchValidationCallback("validated Interest", successCb, interest);
+            // SVS V2 carries the state vector in the signed Interest itself, so it
+            // must pass the configured validator before the core merges that state.
+            // V3 validation enters through validateData() instead.
+            auto owner = weak_from_this().lock();
+            if (!owner) {
+                ++m_failureCount;
+                dispatchValidationCallback("missing validator owner", failureCb, interest,
+                    ndn::security::ValidationError(
+                        ndn::security::ValidationError::IMPLEMENTATION_ERROR,
+                        "signed Interest validation requires a shared MessageValidator owner"));
+                return;
+            }
+            m_validator.validate(
+                interest,
+                [owner, success = std::move(successCb)]
+                (const ndn::Interest& validated) {
+                    owner->dispatchValidationCallback("validated Interest", success, validated);
+                },
+                [owner, failure = std::move(failureCb)]
+                (const ndn::Interest& failed,
+                 const ndn::security::ValidationError& error) {
+                    NDN_LOG_ERROR("MessageValidator Interest validation failed name="
+                                  << failed.getName() << " reason=" << error);
+                    ++owner->m_failureCount;
+                    owner->dispatchValidationCallback(
+                        "rejected Interest", failure, failed, error);
+                });
         }
 
     private:
@@ -943,7 +1096,27 @@ namespace ndn_service_framework{
             // ordering or running validation concurrently from workers.
             if (m_callbackIo && m_callbackIo->get_executor().running_in_this_thread() &&
                 data.wireEncode().size() <= 4096) {
-                validateDataOnFace(data, success, failure);
+                // This fast path bypasses validateData, which is where the validation
+                // count diagnostic records. Without a record here an encapsulated
+                // object validated on the Face would not appear in the count at all,
+                // so a repeated validation could not be seen.
+                auto timing = ValidationTiming::make(data, "inner");
+                ndn::security::DataValidationSuccessCallback tracedSuccess = success;
+                ndn::security::DataValidationFailureCallback tracedFailure = failure;
+                if (timing) {
+                    timing->entered();
+                    tracedSuccess = [timing, original = success](const ndn::Data& validated) {
+                        timing->finished();
+                        if (original) original(validated);
+                    };
+                    tracedFailure = [timing, originalFailure = failure](const ndn::Data& rejected,
+                        const ndn::security::ValidationError& error) {
+                        timing->finished();
+                        if (originalFailure) originalFailure(rejected, error);
+                    };
+                }
+                validateDataOnFace(data, std::move(tracedSuccess), std::move(tracedFailure));
+                if (timing) timing->returned();
                 return;
             }
             validateData(data, success, failure);

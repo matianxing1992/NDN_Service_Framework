@@ -66,7 +66,7 @@ def build(bld):
                     includes=['..'],
                     use='ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD DL',
                     linkflags=['-Wl,-rpath,$ORIGIN/..'],
-                    install_path=None)
+                    install_path='${BINDIR}' if bld.env.INSTALL_EXPERIMENT_FIXTURES else None)
 
         bld.program(name='App_User',
                     target='App_User',
@@ -74,7 +74,7 @@ def build(bld):
                     includes=['..'],
                     use='ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD DL',
                     linkflags=['-Wl,-rpath,$ORIGIN/..'],
-                    install_path=None)
+                    install_path='${BINDIR}' if bld.env.INSTALL_EXPERIMENT_FIXTURES else None)
 
         bld.program(name='LiveStreamProvider',
                     target='LiveStreamProvider',

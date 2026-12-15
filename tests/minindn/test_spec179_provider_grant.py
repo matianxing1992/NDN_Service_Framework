@@ -8,7 +8,7 @@ import pytest
 
 
 def evaluator():
-    path = Path(__file__).with_name("spec179_scenario_checks.py")
+    path = Path(__file__).with_name("scenario_checks.py")
     spec = importlib.util.spec_from_file_location("provider_grant_checks", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
