@@ -48,7 +48,10 @@ canonicalExactMemberDataName(const ndn::Name& producer, const ndn::Name& name)
 
 constexpr std::string_view COMPACT_SEGMENT_BUNDLE_MARKER =
   "NDNSF_DATA_V1_SEGMENT_BUNDLE_COMPACT";
-constexpr std::string_view EP_DIRECTION_MARKER = "NDNSF_EP_DIRECTION_V2";
+constexpr std::string_view EP_DIRECTION_MARKER = "EP3";
+static_assert(ProviderGroupCoordinator::EP_SEGMENT_OVERHEAD ==
+              4 * sizeof(std::uint64_t) + EP_DIRECTION_MARKER.size() +
+              DIGEST_BYTES + NONCE_BYTES + TAG_BYTES);
 
 void
 appendU64(Bytes& out, std::uint64_t value)
@@ -2150,7 +2153,7 @@ encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
                      const NdnsfDataV1Segment& segment, const std::string& digest,
                      const Bytes& digestBytes, bool directionMac = false)
 {
-  // The private v2 encoder only receives envelopes validated at sealing.
+  // The private EP encoder only receives envelopes validated at sealing.
   // Public encoders and decoders always require the legacy inner HMAC.
   if (!directionMac)
     segment.validate();
@@ -2174,8 +2177,9 @@ encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
     throw std::invalid_argument("NDNSF_DATA_V1 compact rank is not canonical");
   }
   const auto marker = directionMac ? EP_DIRECTION_MARKER : COMPACT_SEGMENT_BUNDLE_MARKER;
-  // Marker length, rank, segment number and three or four crypto field lengths.
-  const auto fixedHeaderBytes = (directionMac ? 6 : 7) * sizeof(std::uint64_t);
+  // EP3 fixes the GCM nonce and tag widths. Only the marker and ciphertext
+  // have length fields, alongside the rank and segment number.
+  const auto fixedHeaderBytes = (directionMac ? 4 : 7) * sizeof(std::uint64_t);
   constexpr std::size_t MAX_WIRE_BYTES = 64U << 20;
   const auto fixedBytes = fixedHeaderBytes + marker.size() + digestBytes.size() +
                           segment.nonce.size() + segment.authTag.size() + segment.hmac.size();
@@ -2188,11 +2192,17 @@ encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
   wire.insert(wire.end(), digestBytes.begin(), digestBytes.end());
   appendU64(wire, producerRank);
   appendU64(wire, segment.descriptor.segmentNo);
-  appendBytes(wire, segment.nonce);
-  appendBytes(wire, segment.ciphertext);
-  appendBytes(wire, segment.authTag);
-  if (!directionMac)
+  if (directionMac) {
+    wire.insert(wire.end(), segment.nonce.begin(), segment.nonce.end());
+    appendBytes(wire, segment.ciphertext);
+    wire.insert(wire.end(), segment.authTag.begin(), segment.authTag.end());
+  }
+  else {
+    appendBytes(wire, segment.nonce);
+    appendBytes(wire, segment.ciphertext);
+    appendBytes(wire, segment.authTag);
     appendBytes(wire, segment.hmac);
+  }
   return wire;
 }
 
@@ -2291,9 +2301,11 @@ ProviderGroupCoordinator::decodeSegmentImpl(
     segment.descriptor.operationIndex = 0;
     segment.descriptor.producerRank = manifest.producerRank;
     segment.descriptor.segmentNo = segmentNo;
-    segment.nonce = cursor.readBytes(NONCE_BYTES);
+    segment.nonce = directionMac ? cursor.readFixedBytes(NONCE_BYTES) :
+                                   cursor.readBytes(NONCE_BYTES);
     const auto wireCiphertext = cursor.readSpan(16U << 20);
-    segment.authTag = cursor.readBytes(16);
+    segment.authTag = directionMac ? cursor.readFixedBytes(TAG_BYTES) :
+                                     cursor.readBytes(TAG_BYTES);
     if (!directionMac)
       segment.hmac = cursor.readBytes(DIGEST_BYTES);
     if (borrowedCiphertext == nullptr) {

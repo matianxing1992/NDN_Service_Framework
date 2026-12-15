@@ -7560,6 +7560,7 @@ runThreeSelectedProviders(NativeExpertStream::DecodeTransfer mode)
     std::set<std::size_t> observedKeys;
     bool invalidTag = false;
     ProviderGroupBytes firstSegment;
+    std::array<std::set<ndn::Name>, rankCount> exactSegments;
     std::string error;
   };
   auto state = std::make_shared<State>();
@@ -7668,6 +7669,9 @@ runThreeSelectedProviders(NativeExpertStream::DecodeTransfer mode)
         if (!prefix.isPrefixOf(name))
           return;
         std::lock_guard<std::mutex> lock(state->receiptMutex);
+        if (name.get(-1).isSegment() && name.get(-2) == ndn::name::Component("DATA") &&
+            !data.getFinalBlock())
+          state->exactSegments[rank].insert(name);
         if (directional) {
           std::size_t matches = 0;
           for (std::size_t k = 0; k < directionKeys.size(); ++k) {
@@ -7806,12 +7810,18 @@ runThreeSelectedProviders(NativeExpertStream::DecodeTransfer mode)
     BOOST_CHECK_EQUAL(state->observedKeys.size(), directionKeys.size());
     // A direction envelope must never enter a legacy segment decoder.
     const auto& wire = state->firstSegment;
-    const std::string marker = "NDNSF_EP_DIRECTION_V2";
+    const std::string marker = "EP3";
     BOOST_REQUIRE_GT(wire.size(), 8 + marker.size());
     BOOST_CHECK(std::equal(marker.begin(), marker.end(), wire.begin() + 8));
     BOOST_CHECK_THROW(ProviderGroupCoordinator::decodeSegment(wire, "/legacy/segment"),
                       std::invalid_argument);
   }
+  // One row per exact operation in this fixture. The legacy format splits
+  // every row. EP3 keeps the entire row in one authenticated packet.
+  const auto packets = directional ? 1U : 2U;
+  BOOST_CHECK_EQUAL(state->exactSegments[0].size(), 3 * packets);
+  BOOST_CHECK_EQUAL(state->exactSegments[1].size(), packets);
+  BOOST_CHECK_EQUAL(state->exactSegments[2].size(), 2 * packets);
   // Both first decode assignments keep their roots. The second decode goes
   // only to rank two, and that dispatch and both terminal dispatches use exact members.
   BOOST_CHECK_EQUAL(state->roots[0].size(), 4U);

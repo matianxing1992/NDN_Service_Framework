@@ -335,7 +335,7 @@ struct Workload
     if (exactDecodeDispatches)
       binding["exactDecodeDispatches"] = true;
     if (directionMac)
-      binding["directionMac"] = true;
+      binding["directionMac"] = "EP3";
     return nativePlanningDigest(nativeCanonicalJson(binding));
   }
 };

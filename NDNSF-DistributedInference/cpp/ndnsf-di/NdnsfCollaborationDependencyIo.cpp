@@ -354,11 +354,22 @@ struct ValidatedTensorNames
   ndn::Name manifestName;
 };
 
+// The admitted EP3 layout fixes the total size and the minimum packet count.
+// Balance chunks so a short tensor uses one Data and the last is never empty.
+std::size_t
+expertChunkBytes(const DependencyEdge& edge)
+{
+  if (!edge.expectedSegments || edge.expectedSegments > edge.expectedBytes)
+    throw std::invalid_argument("invalid expert segment geometry");
+  return 1 + (edge.expectedBytes - 1) / edge.expectedSegments;
+}
+
 ValidatedTensorNames
 validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
                         const ndn::Name& producerName,
                         const GroupCapabilityV1& capability,
-                        const std::shared_ptr<NativeWorkStatistics>& statistics = {})
+                        const std::shared_ptr<NativeWorkStatistics>& statistics = {},
+                        bool directionMac = false)
 {
   NativeWorkScope validationWork(statistics, "tensor-reference-validate", NativeWorkKind::LOCAL);
   using namespace ndn_service_framework;
@@ -371,7 +382,8 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
       ((edge.operationKind != "EXPERT_RETURN" && edge.operationKind != "EXPERT_DISPATCH") ||
        edge.consumerRoles.size() != 1 ||
        !edge.segmentManifest || !edge.segmentManifest->discoverSourceSegments ||
-       edge.inlineFirstSegment || edge.expectedSegments < 2 || edge.expectedBytes == 0 ||
+       edge.inlineFirstSegment || edge.expectedSegments < (directionMac ? 1U : 2U) ||
+       edge.expectedBytes == 0 ||
        !member.supportsEdgeSalt || capability.orderedMembers.size() != 2 ||
        capability.wrappedEdgeSaltDigestByProvider.size() != 2))
     throw std::invalid_argument("exact expert transfer has no admitted geometry or edge authority");
@@ -1030,7 +1042,8 @@ NdnsfCollaborationDependencyIo::retireSerialMemberOutput(const DependencyEdge& e
   if (!producer || producer->name != m_ctx.localProvider())
     throw std::invalid_argument("retirement requires the local Producer");
   const auto names = validateTensorReference(edge, producer->member, producer->name,
-                                             m_groupCoordinator->capability());
+                                             m_groupCoordinator->capability(), {},
+                                             m_dispatchMacKey != nullptr);
   const auto& wire = names.plannedName.wireEncode();
   std::string key(reinterpret_cast<const char*>(wire.value()), wire.value_size());
   std::lock_guard<std::mutex> lock(m_tensorPublicationMutex);
@@ -1196,7 +1209,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       if (!producer)
         throw std::invalid_argument("tensor Producer rank is not in the capability");
       auto validatedNames = validateTensorReference(edge, producer->member, producer->name,
-                                                     capability, m_workStatistics);
+                                                     capability, m_workStatistics,
+                                                     m_dispatchMacKey != nullptr);
       if (!m_groupCoordinator->beginOperation(nowEpochMs())) {
         throw std::runtime_error(
           "NDNSF_DATA_V1 group cannot begin dependency operation");
@@ -1330,10 +1344,13 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       const auto count = edge.expectedSegments > 0
         ? edge.expectedSegments
         : edge.segmentManifest->sourceSegments;
-      const auto segmentPayloadBytes = edge.segmentManifest
-        ? edge.segmentManifest->segmentPayloadBytes : edge.prefetchSegmentBytes;
+      const bool packedExpert = m_dispatchMacKey && edge.memberOnlyDataPlane;
+      const auto segmentPayloadBytes = packedExpert ? expertChunkBytes(edge) :
+        (edge.segmentManifest ? edge.segmentManifest->segmentPayloadBytes :
+                                edge.prefetchSegmentBytes);
       const auto key = memberKey(edge);
-      if (count < 2 || count > authority.operation.maxSegments || count > edge.maxSegments ||
+      if (count < (packedExpert ? 1U : 2U) ||
+          count > authority.operation.maxSegments || count > edge.maxSegments ||
           count > ndn_service_framework::SegmentManifestVerifier::MAX_SOURCE_PACKETS ||
           segmentPayloadBytes == 0 ||
           segmentPayloadBytes > ndn::MAX_NDN_PACKET_SIZE || !key) {
@@ -1448,6 +1465,11 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         const auto ciphertext = borrowedCiphertext.data() != nullptr ? borrowedCiphertext
           : ndn::span<const std::uint8_t>(decoded.segments.front().ciphertext.data(),
                                           decoded.segments.front().ciphertext.size());
+        if (packedExpert) {
+          const auto remaining = edge.expectedBytes - sealedTotalBytes;
+          if (ciphertext.size() != std::min<std::size_t>(segmentPayloadBytes, remaining))
+            throw std::runtime_error("EP segment length differs from the admitted geometry");
+        }
         sealedTotalBytes += ciphertext.size();
         sealedSegmentSize = std::max<std::uint64_t>(sealedSegmentSize, ciphertext.size());
         decodedMembers.push_back({std::move(exactName), std::move(decoded), ciphertext,
@@ -2939,7 +2961,8 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       throw std::invalid_argument("tensor Producer is not the local Provider");
     const std::string producerRank(producer->rank);
     const auto validatedNames = validateTensorReference(edge, producer->member, producer->name,
-                                                         capability, m_workStatistics);
+                                                         capability, m_workStatistics,
+                                                         m_dispatchMacKey != nullptr);
     if (producer->name != m_ctx.localProvider())
       throw std::invalid_argument("tensor Producer is not the local Provider");
     if (!m_groupCoordinator->beginOperation(nowEpochMs())) {
@@ -2960,7 +2983,8 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
     const auto& packedPayload = packed ? *packed : bundleForWire.payload;
     const auto unpackedBytes = packed ? bundleForWire.payload.size() : 0;
     NativeWorkScope chunksWork(m_workStatistics, "tensor-segment-build", NativeWorkKind::LOCAL);
-    const auto chunkSize = std::max<std::size_t>(1, m_maxSegmentSize);
+    const auto chunkSize = m_dispatchMacKey && edge.memberOnlyDataPlane
+      ? expertChunkBytes(edge) : std::max<std::size_t>(1, m_maxSegmentSize);
     // Borrow bounded read-only views from the immutable materialized bundle or
     // packed payload. The payload outlives this synchronous seal-and-encode
     // call, so publication never copies the plaintext chunks.

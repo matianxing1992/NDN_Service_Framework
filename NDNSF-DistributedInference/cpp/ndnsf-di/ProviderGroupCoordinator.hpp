@@ -329,6 +329,9 @@ public:
   verifyTensorObjectManifest(const ProviderGroupBytes& signingBytes,
                              const ProviderGroupBytes& signature) const;
 
+  /** EP3 compact envelope bytes excluding ciphertext. Verified by the codec. */
+  static constexpr std::size_t EP_SEGMENT_OVERHEAD = 95;
+
   /** Bounded transport framing for the signed manifest followed by segments. */
   static ProviderGroupBytes
   encodeOperation(const SealedCollectiveOperationV1& operation);

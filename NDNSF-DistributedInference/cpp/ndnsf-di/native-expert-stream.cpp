@@ -23,14 +23,32 @@ constexpr std::uint32_t SEGMENT_BYTES = 7000;
 constexpr std::size_t MAX_OPERATIONS = 1U << 20;
 
 void
-setExactGeometry(DependencyEdge& edge, std::size_t routes, std::size_t rows, std::size_t width)
+setExactGeometry(DependencyEdge& edge, std::size_t routes, std::size_t rows, std::size_t width,
+                 NativeExpertStream::DecodeTransfer mode)
 {
   const auto encodedBytes = tensorBundleEncodedSize({
     {edge.bundleTensorNames.at(0).size(), 1, routes * sizeof(std::int64_t)},
     {edge.bundleTensorNames.at(1).size(), 2, rows * width * sizeof(float)}});
   edge.expectedBytes = encodedBytes;
-  edge.expectedSegments = 1 + (encodedBytes - 1) / SEGMENT_BYTES;
-  if (edge.expectedSegments < 2 || edge.expectedSegments > edge.maxSegments ||
+  const bool direction = mode == NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC;
+  std::size_t capacity = SEGMENT_BYTES;
+  if (direction) {
+    // Budget the longest segment Name, MetaInfo, Content TLV, HMAC signature,
+    // outer TLV and local link framing. Never drop a Producer component to fit.
+    // 4 outer + 4 Content + 6 MetaInfo (60s) + 5 SignatureInfo +
+    // 34 SignatureValue, with 17 bytes reserved for link framing.
+    constexpr std::size_t DATA_FRAMING_BYTES = 70;
+    const auto base = edge.projectedTensorName
+      ? ndn::Name(edge.projectedTensorName->wire()) : ndn::Name(edge.plannedDataName);
+    const auto last = makeTensorSegmentDataName(base, edge.maxSegments - 1);
+    const auto overhead = last.wireEncode().size() + DATA_FRAMING_BYTES +
+                          ProviderGroupCoordinator::EP_SEGMENT_OVERHEAD;
+    if (overhead >= ndn::MAX_NDN_PACKET_SIZE)
+      throw std::invalid_argument("DI_EP_NAME_TOO_LONG");
+    capacity = ndn::MAX_NDN_PACKET_SIZE - overhead;
+  }
+  edge.expectedSegments = 1 + (encodedBytes - 1) / capacity;
+  if ((!direction && edge.expectedSegments < 2) || edge.expectedSegments > edge.maxSegments ||
       !edge.segmentManifest || !edge.segmentManifest->discoverSourceSegments)
     throw std::invalid_argument("DI_EP_EXACT_GEOMETRY");
   edge.memberOnlyDataPlane = true;
@@ -100,7 +118,7 @@ NativeExpertStream::operations(const Plan& plan, std::size_t maxBlocks, std::siz
     if (returned && transfer != DecodeTransfer::MANIFESTS)
       layout["exactDecodeReturnSegments"] = true;
     if (transfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC)
-      layout["directionMac"] = true;
+      layout["directionMac"] = "EP3";
     if (!returned && (transfer == DecodeTransfer::EXACT_BOTH ||
                       transfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC))
       layout["exactDecodeDispatchAfterFirst"] = true;
@@ -326,7 +344,7 @@ NativeExpertStream::edge(std::size_t rank, bool returned) const
   if (!returned && channel.hasDecoded &&
       (channel.decodeTransfer == DecodeTransfer::EXACT_BOTH ||
        channel.decodeTransfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC))
-    setExactGeometry(edge, m_plan.topK(), 1, m_plan.width());
+    setExactGeometry(edge, m_plan.topK(), 1, m_plan.width(), channel.decodeTransfer);
   return edge;
 }
 
@@ -485,7 +503,7 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
     throw std::invalid_argument("DI_EP_FIXED_DISPATCH");
   if (channel.decodeTransfer != DecodeTransfer::MANIFESTS && !terminal && !batch.isPrompt()) {
     const auto rows = batch.contributionRows();
-    setExactGeometry(input, rows, rows, m_plan.width());
+    setExactGeometry(input, rows, rows, m_plan.width(), channel.decodeTransfer);
   }
   auto ids = ndn::span<const std::int64_t>(batch.expertIds);
   std::array<std::int64_t, Batch::MAX_TOP_K> paddedIds;
@@ -560,7 +578,7 @@ NativeExpertStream::serve(const Compute& compute)
           throw std::invalid_argument("DI_EP_BOUNDS");
         if (channel.decodeTransfer != DecodeTransfer::MANIFESTS && !batch.isPrompt()) {
           const auto rows = batch.contributionRows();
-          setExactGeometry(output, rows, rows, m_plan.width());
+          setExactGeometry(output, rows, rows, m_plan.width(), channel.decodeTransfer);
         }
       }
       // The next admitted dispatch acknowledges the previous return.
