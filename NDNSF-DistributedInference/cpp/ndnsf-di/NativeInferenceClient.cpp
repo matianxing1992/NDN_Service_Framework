@@ -3319,12 +3319,23 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           std::shared_ptr<NativePlacementProbeRoundV1>)>>();
         const std::weak_ptr<std::function<void(
           std::shared_ptr<NativePlacementProbeRoundV1>)>> weakResume = resume;
-        *resume = [operation, sourceAttempt, coreRequestId, closure, weakResume, decodeCache](
+        struct OfferFetchState
+        {
+          std::mutex mutex;
+          std::size_t pending = 0;
+          bool launching = true;
+          bool resumed = false;
+          std::map<std::string, std::string> objects;
+        };
+        auto offerFetches = std::make_shared<OfferFetchState>();
+        *resume = [operation, sourceAttempt, coreRequestId, closure, weakResume, decodeCache,
+                   offerFetches](
             std::shared_ptr<NativePlacementProbeRoundV1> probeRound) {
           const auto continuation = weakResume.lock();
           if (!continuation) return;
           enqueueOperation(operation, [operation, sourceAttempt, coreRequestId,
-                                       closure, probeRound, continuation, decodeCache] {
+                                       closure, probeRound, continuation, decodeCache,
+                                       offerFetches] {
           std::shared_ptr<const NativeRequestRuntime> runtime;
           NativeRequestOptions coreOptions;
           std::shared_ptr<const NativeInspectedModel> inspected;
@@ -3406,6 +3417,13 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           if (operation->advice) {
             if (!planningRuntime) planningRuntime.emplace(*runtime);
             planningRuntime->advice = operation->advice;
+          }
+          {
+            std::lock_guard<std::mutex> lock(offerFetches->mutex);
+            if (!offerFetches->objects.empty()) {
+              if (!planningRuntime) planningRuntime.emplace(*runtime);
+              planningRuntime->placementOfferObjects = offerFetches->objects;
+            }
           }
           auto planned = planNativeRequestCooperative(planningRuntime ? *planningRuntime : *runtime,
             coreOptions, *inspected, encoded,
@@ -3597,7 +3615,73 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           });
           }, "ACK_CLOSED", sourceAttempt, operation->adviceWorker);
         };
-        (*resume)(nullptr);
+        auto maybeResume = [offerFetches, resume] {
+          bool start = false;
+          {
+            std::lock_guard<std::mutex> lock(offerFetches->mutex);
+            if (!offerFetches->resumed && !offerFetches->launching &&
+                offerFetches->pending == 0) {
+              offerFetches->resumed = true;
+              start = true;
+            }
+          }
+          if (start)
+            (*resume)(nullptr);
+        };
+        for (const auto& candidate : closure.candidates) {
+          if (!candidate.ack.hasProviderCapabilityOffer())
+            continue;
+          const auto& capabilities = candidate.ack.getProviderCapabilityOffer();
+          if (capabilities.hasField(NATIVE_PROVIDER_OFFER_V4_FIELD) ||
+              !capabilities.hasField(NATIVE_PROVIDER_OFFER_V4_REF_FIELD))
+            continue;
+          const auto ref = parseNativeProviderOfferV4Reference(
+            capabilities.getField(NATIVE_PROVIDER_OFFER_V4_REF_FIELD));
+          if (!ref)
+            continue;
+          {
+            std::lock_guard<std::mutex> lock(offerFetches->mutex);
+            if (!offerFetches->objects.emplace(ref->digest, std::string{}).second)
+              continue;
+            ++offerFetches->pending;
+          }
+          const auto digest = ref->digest;
+          const auto refName = ndn::Name(ref->name);
+          const auto expectedSigner = candidate.providerName;
+          const auto finish = [offerFetches, digest, maybeResume] {
+            {
+              std::lock_guard<std::mutex> lock(offerFetches->mutex);
+              --offerFetches->pending;
+            }
+            maybeResume();
+          };
+          try {
+            operation->user->fetchSignedAppData(
+              refName, expectedSigner, 1000,
+              [offerFetches, digest, finish] (const ndn::Data& data) {
+                const auto& content = data.getContent();
+                const std::string wire(reinterpret_cast<const char*>(content.value()),
+                                       content.value_size());
+                {
+                  std::lock_guard<std::mutex> lock(offerFetches->mutex);
+                  if (!wire.empty() && nativePlanningDigest(wire) == digest)
+                    offerFetches->objects[digest] = wire;
+                }
+                finish();
+              },
+              [finish] (const ndn::Name&, const std::string&) {
+                finish();
+              });
+          }
+          catch (const std::exception&) {
+            finish();
+          }
+        }
+        {
+          std::lock_guard<std::mutex> lock(offerFetches->mutex);
+          offerFetches->launching = false;
+        }
+        maybeResume();
       };
       const auto response = [operation, sourceAttempt](
         const ndn_service_framework::ResponseMessage& message) {

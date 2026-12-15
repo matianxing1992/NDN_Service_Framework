@@ -487,6 +487,7 @@ bool sameOfferBindingContext(const NativeOfferBindingContext& left,
     left.placementObservationSnapshot == right.placementObservationSnapshot &&
     left.placementObservationSnapshotDigest == right.placementObservationSnapshotDigest &&
     left.placementObservationFallbackReason == right.placementObservationFallbackReason &&
+    left.placementOfferObjects == right.placementOfferObjects &&
     left.placementProbeRoundCompleted == right.placementProbeRoundCompleted &&
     left.requiredExecutionCapabilities == right.requiredExecutionCapabilities &&
     left.distinctProviderPairs == right.distinctProviderPairs &&
@@ -1890,6 +1891,7 @@ NativePlannedRequest planNativeRequestImpl(
   context.requireResourceEvidence = runtime.requireResourceEvidence;
   context.allowedRttPairs = encoded.allowedRttPairs;
   context.allowedGoodputEdges = encoded.allowedGoodputEdges;
+  context.placementOfferObjects = runtime.placementOfferObjects;
   context.placementProbeRoundCompleted = placementProbeRound != nullptr || observationFallback;
   if (observationFallback)
     context.placementObservationFallbackReason = "SNAPSHOT_STALE";

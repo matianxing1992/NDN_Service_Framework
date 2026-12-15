@@ -22380,22 +22380,35 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         const auto namespacePrefix = ndn::Name(identity).append("NDNSF-DI");
         if (identity.empty() || payload.empty() || freshnessMs <= 0 ||
             exactName.size() <= namespacePrefix.size() ||
-            !namespacePrefix.isPrefixOf(exactName))
+            !namespacePrefix.isPrefixOf(exactName)) {
+            NDN_LOG_WARN("publishProviderExactData rejected binding name="
+                         << exactName.toUri() << " identity=" << identity.toUri());
             return false;
+        }
         try {
-            ndn::Data data(exactName);
-            data.setFreshnessPeriod(ndn::time::milliseconds(freshnessMs));
-            data.setContent(payload);
+            // The ndn-cxx IMS retains Data through enable_shared_from_this, so
+            // the packet must remain heap-owned while it is inserted.
+            auto packet = std::make_shared<ndn::Data>(exactName);
+            packet->setFreshnessPeriod(ndn::time::milliseconds(freshnessMs));
+            packet->setContent(payload);
             auto& keyChain = m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain;
-            keyChain.sign(data, m_signingInfo);
-            if (!validator->isProducerSignerAuthorized(data, identity))
+            keyChain.sign(*packet, m_signingInfo);
+            if (!validator->isProducerSignerAuthorized(*packet, identity)) {
+                NDN_LOG_WARN("publishProviderExactData rejected signer name="
+                             << exactName.toUri() << " identity=" << identity.toUri());
                 return false;
-            if (data.wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
+            }
+            if (packet->wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE) {
+                NDN_LOG_WARN("publishProviderExactData rejected wire size="
+                             << packet->wireEncode().size() << " name=" << exactName.toUri());
                 return false;
-            insertDataIntoIMS(data, ndn::time::milliseconds(freshnessMs));
+            }
+            insertDataIntoIMS(*packet, ndn::time::milliseconds(freshnessMs));
             return true;
         }
-        catch (const std::exception&) {
+        catch (const std::exception& error) {
+            NDN_LOG_WARN("publishProviderExactData failed name=" << exactName.toUri()
+                         << " error=" << error.what());
             return false;
         }
     }

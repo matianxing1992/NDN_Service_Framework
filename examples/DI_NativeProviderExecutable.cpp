@@ -2490,6 +2490,25 @@ main(int argc, char** argv)
             static_cast<double>(options.queueWaitBoundMsPerItem);
         v4Config.signerKeyId = nativeOfferConfig->signerKeyId;
         v4Config.signDigest = nativeOfferConfig->signDigest;
+        v4Config.publishOfferObject =
+          [weakProvider = std::weak_ptr<ndn_service_framework::ServiceProvider>(provider),
+           localProvider = options.providerName] (const std::string& offerWire) {
+            const auto owner = weakProvider.lock();
+            if (!owner)
+              return std::string{};
+            try {
+              const auto name = makeNativeProviderOfferV4ObjectName(
+                localProvider, offerWire);
+              const ndn::Buffer payload(
+                reinterpret_cast<const std::uint8_t*>(offerWire.data()), offerWire.size());
+              if (!owner->publishProviderExactData(ndn::Name(name), payload, 60000))
+                return std::string{};
+              return name;
+            }
+            catch (const std::exception&) {
+              return std::string{};
+            }
+          };
         nativeService.asyncAckHandler = makeNativeProviderObservationAckHandlerV4(
           makeBaseAckDecision, std::move(v4Config),
           [telemetryCollector, leaseCharges] {

@@ -39,6 +39,9 @@ struct NativeRequestRuntime
   NativeSecurityPolicySnapshot security;
   NativeCandidateBudget budget;
   bool requireResourceEvidence = false;
+  /** Out-of-line V4 offer objects fetched for the current ACK closure, keyed
+   * by the ACK reference digest. Never authorization material by itself. */
+  std::map<std::string, std::string> placementOfferObjects;
   std::shared_ptr<const NativePlacementCalibration> placementCalibration;
   NativePlacementAdvisorMode advisor = NativePlacementAdvisorMode::Off;
   std::shared_ptr<NativePlacementAdviceState> advice;
