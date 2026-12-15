@@ -6,7 +6,10 @@
 #include "detail/NativeSelectionJsonValues.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
 
+#include <ndn-cxx/util/span.hpp>
+
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstring>
 #include <limits>
@@ -20,28 +23,29 @@ constexpr std::uint32_t SEGMENT_BYTES = 7000;
 constexpr std::size_t MAX_OPERATIONS = 1U << 20;
 
 void
-setExactReturnGeometry(DependencyEdge& edge, std::size_t rows, std::size_t width)
+setExactGeometry(DependencyEdge& edge, std::size_t routes, std::size_t rows, std::size_t width)
 {
   const auto encodedBytes = tensorBundleEncodedSize({
-    {edge.bundleTensorNames.at(0).size(), 1, rows * sizeof(std::int64_t)},
+    {edge.bundleTensorNames.at(0).size(), 1, routes * sizeof(std::int64_t)},
     {edge.bundleTensorNames.at(1).size(), 2, rows * width * sizeof(float)}});
   edge.expectedBytes = encodedBytes;
   edge.expectedSegments = 1 + (encodedBytes - 1) / SEGMENT_BYTES;
   if (edge.expectedSegments < 2 || edge.expectedSegments > edge.maxSegments ||
       !edge.segmentManifest || !edge.segmentManifest->discoverSourceSegments)
-    throw std::invalid_argument("DI_EP_EXACT_RETURN_GEOMETRY");
+    throw std::invalid_argument("DI_EP_EXACT_GEOMETRY");
   edge.memberOnlyDataPlane = true;
 }
 
-template<typename T>
+template<typename Container>
 ndn::span<const std::uint8_t>
-bytes(const std::vector<T>& values)
+bytes(const Container& values)
 {
-  return {reinterpret_cast<const std::uint8_t*>(values.data()), values.size() * sizeof(T)};
+  return {reinterpret_cast<const std::uint8_t*>(values.data()),
+          values.size() * sizeof(typename Container::value_type)};
 }
 
 TensorBundle
-encode(const DependencyEdge& edge, const std::vector<std::int64_t>& ids,
+encode(const DependencyEdge& edge, ndn::span<const std::int64_t> ids,
        const std::vector<float>& values, std::size_t width)
 {
   const auto& names = edge.bundleTensorNames;
@@ -71,6 +75,14 @@ std::vector<GroupOperationRunV1>
 NativeExpertStream::operations(const Plan& plan, std::size_t maxBlocks, std::size_t rank,
                                bool exactDecodeReturns)
 {
+  return operations(plan, maxBlocks, rank, exactDecodeReturns ? DecodeTransfer::EXACT_RETURNS :
+                                                               DecodeTransfer::MANIFESTS);
+}
+
+std::vector<GroupOperationRunV1>
+NativeExpertStream::operations(const Plan& plan, std::size_t maxBlocks, std::size_t rank,
+                               DecodeTransfer transfer)
+{
   constexpr std::size_t stride = 2;
   if (!rank || rank >= plan.degree() || !maxBlocks || maxBlocks >= MAX_OPERATIONS / stride)
     throw std::invalid_argument("DI_EP_OPERATION_COUNT");
@@ -85,8 +97,10 @@ NativeExpertStream::operations(const Plan& plan, std::size_t maxBlocks, std::siz
       {"schema", "striped-ep-v1"}, {"kind", op.kind}, {"layers", plan.layers()},
       {"experts", plan.experts()}, {"top_k", plan.topK()}, {"width", plan.width()},
       {"degree", plan.degree()}, {"rank", rank}, {"blocks", maxBlocks}};
-    if (returned && exactDecodeReturns)
+    if (returned && transfer != DecodeTransfer::MANIFESTS)
       layout["exactDecodeReturnSegments"] = true;
+    if (!returned && transfer == DecodeTransfer::EXACT_BOTH)
+      layout["exactDecodeDispatchAfterFirst"] = true;
     op.tensorLayoutDigest = nativePlanningDigest(nativeCanonicalJson(layout));
     const auto routes = Batch::MAX_ROWS * plan.topK();
     const auto rows = returned ? routes : Batch::MAX_ROWS;
@@ -192,15 +206,21 @@ NativeExpertStream::NativeExpertStream(Context& context,
               cap.epoch != installed.front().epoch ||
               cap.hardDeadlineMs != installed.front().hardDeadlineMs))
       throw std::invalid_argument("DI_EP_MIXED_ATTEMPTS");
-    if (cap.operation(1).tensorLayoutDigest != channel.runs[1].first.tensorLayoutDigest) {
-      auto exact = operations(m_plan, maxBlocks, rank, true);
-      if (cap.operation(1).tensorLayoutDigest != exact[1].first.tensorLayoutDigest ||
-          !cap.wrappedEdgeSaltByProvider.count(local) ||
-          m_plan.width() * sizeof(float) < SEGMENT_BYTES)
-        throw std::invalid_argument("DI_EP_RETURN_PROTECTION");
-      channel.runs = std::move(exact);
-      channel.exactDecodeReturns = true;
+    if (cap.operation(0).tensorLayoutDigest != channel.runs[0].first.tensorLayoutDigest) {
+      channel.decodeTransfer = DecodeTransfer::EXACT_BOTH;
     }
+    else if (cap.operation(1).tensorLayoutDigest != channel.runs[1].first.tensorLayoutDigest) {
+      channel.decodeTransfer = DecodeTransfer::EXACT_RETURNS;
+    }
+    if (channel.decodeTransfer != DecodeTransfer::MANIFESTS) {
+      if (!cap.wrappedEdgeSaltByProvider.count(local) ||
+          m_plan.width() * sizeof(float) < SEGMENT_BYTES)
+        throw std::invalid_argument("DI_EP_DECODE_PROTECTION");
+      channel.runs = operations(m_plan, maxBlocks, rank, channel.decodeTransfer);
+    }
+    if (cap.operation(0).tensorLayoutDigest != channel.runs[0].first.tensorLayoutDigest ||
+        cap.operation(1).tensorLayoutDigest != channel.runs[1].first.tensorLayoutDigest)
+      throw std::invalid_argument("DI_EP_DECODE_PROTECTION");
     channel.digest = cap.capabilityDigest;
     m_timeout = std::chrono::milliseconds(cap.hardDeadlineMs);
     installed.push_back(cap);
@@ -294,7 +314,10 @@ NativeExpertStream::edge(std::size_t rank, bool returned) const
     ep.segmentManifest = TensorSegmentManifestGeometry{
       static_cast<std::uint32_t>(op.maxSegments), SEGMENT_BYTES, true};
   NativePlanProjectionBuilder::certifyEndpoint(ep);
-  return projectTensorEndpoint(ep, cap.groupId, ep.producerNamespace);
+  auto edge = projectTensorEndpoint(ep, cap.groupId, ep.producerNamespace);
+  if (!returned && channel.decodeTransfer == DecodeTransfer::EXACT_BOTH && channel.hasDecoded)
+    setExactGeometry(edge, m_plan.topK(), 1, m_plan.width());
+  return edge;
 }
 
 NativeExpertStream::Batch
@@ -325,6 +348,18 @@ NativeExpertStream::receive(const std::shared_future<TensorBundle>& pending,
     throw std::runtime_error("DI_EP_TENSOR_SIZE");
   std::memcpy(batch.expertIds.data(), views[0].payload.data(), views[0].payload.size());
   std::memcpy(batch.activations.data(), views[1].payload.data(), views[1].payload.size());
+  if (!returned && input.memberOnlyDataPlane) {
+    // The first decode batch has already authenticated the phase change.
+    // Strip only a suffix of padding. An all-padding block ends the stream.
+    auto padding = std::find(batch.expertIds.begin(), batch.expertIds.end(), -1);
+    if (batch.rowCount != 1 || batch.expertIds.size() != m_plan.topK() ||
+        (padding != batch.expertIds.begin() && batch.isPrompt()) ||
+        !std::all_of(padding, batch.expertIds.end(), [](auto id) { return id == -1; }))
+      throw std::invalid_argument("DI_EP_FIXED_DISPATCH");
+    if (padding == batch.expertIds.begin())
+      ++padding;
+    batch.expertIds.erase(padding, batch.expertIds.end());
+  }
   return batch;
 }
 
@@ -435,10 +470,21 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
   }
   auto output = edge(rank, false);
   auto input = edge(rank, true);
-  if (channel.exactDecodeReturns && !terminal && !batch.isPrompt())
-    setExactReturnGeometry(input, batch.contributionRows(), m_plan.width());
+  if (output.memberOnlyDataPlane && !terminal && batch.isPrompt())
+    throw std::invalid_argument("DI_EP_FIXED_DISPATCH");
+  if (channel.decodeTransfer != DecodeTransfer::MANIFESTS && !terminal && !batch.isPrompt()) {
+    const auto rows = batch.contributionRows();
+    setExactGeometry(input, rows, rows, m_plan.width());
+  }
+  auto ids = ndn::span<const std::int64_t>(batch.expertIds);
+  std::array<std::int64_t, Batch::MAX_TOP_K> paddedIds;
+  if (output.memberOnlyDataPlane) {
+    paddedIds.fill(-1);
+    std::copy(ids.begin(), ids.end(), paddedIds.begin());
+    ids = {paddedIds.data(), m_plan.topK()};
+  }
   channel.io->publishOutput(m_context.sessionId(), output,
-                            encode(output, batch.expertIds, batch.activations, m_plan.width()));
+                            encode(output, ids, batch.activations, m_plan.width()));
   auto pending = channel.io->prefetchInput(m_context.sessionId(), input).share();
   return [this, &channel, input = std::move(input), output = std::move(output),
           pending = std::move(pending), terminal] (const Batch& dispatched) {
@@ -450,8 +496,10 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
     m_plan.validateReturn(dispatched, result);
     channel.io->retireSerialMemberOutput(output);
     ++channel.sequence;
-    if (!terminal)
+    if (!terminal) {
+      channel.hasDecoded |= !dispatched.isPrompt();
       ++(dispatched.isPrompt() ? m_counts.prompt : m_counts.decode);
+    }
     return result;
   };
 }
@@ -488,8 +536,10 @@ NativeExpertStream::serve(const Compute& compute)
         m_plan.validateAssignment(m_rank, batch);
         if (channel.sequence >= m_limit || (!batch.isPrompt() && batch.rowCount != 1))
           throw std::invalid_argument("DI_EP_BOUNDS");
-        if (channel.exactDecodeReturns && !batch.isPrompt())
-          setExactReturnGeometry(output, batch.contributionRows(), m_plan.width());
+        if (channel.decodeTransfer != DecodeTransfer::MANIFESTS && !batch.isPrompt()) {
+          const auto rows = batch.contributionRows();
+          setExactGeometry(output, rows, rows, m_plan.width());
+        }
       }
       // The next admitted dispatch acknowledges the previous return.
       if (channel.pending)
@@ -513,6 +563,7 @@ NativeExpertStream::serve(const Compute& compute)
         break;
       channel.pending = std::move(output);
       ++channel.sequence;
+      channel.hasDecoded |= !batch.isPrompt();
       ++(batch.isPrompt() ? m_counts.prompt : m_counts.decode);
     }
   }

@@ -20,6 +20,13 @@ public:
   using Batch = deepseek::ExpertBatch;
   using Result = deepseek::ExpertContributions;
 
+  enum class DecodeTransfer
+  {
+    MANIFESTS,
+    EXACT_RETURNS,
+    EXACT_BOTH,
+  };
+
   /** The requester uses these runs to seal the same plan as the Providers.
    * maxBlocks excludes the terminal operation.
    */
@@ -31,6 +38,12 @@ public:
    */
   static std::vector<GroupOperationRunV1>
   operations(const Plan& plan, std::size_t maxBlocks, std::size_t rank, bool exactDecodeReturns);
+
+  /** EXACT_BOTH also seals the fixed dispatch layout used after the first
+   * admitted decode batch on each peer's stream.
+   */
+  static std::vector<GroupOperationRunV1>
+  operations(const Plan& plan, std::size_t maxBlocks, std::size_t rank, DecodeTransfer transfer);
 
   /** One independently sealed two-member group per peer. The router gets
    * its projections in rank order. An expert receives only its own.
@@ -122,7 +135,8 @@ private:
     std::unique_ptr<NdnsfCollaborationDependencyIo> io;
     std::optional<DependencyEdge> pending;
     std::size_t sequence = 0;
-    bool exactDecodeReturns = false;
+    DecodeTransfer decodeTransfer = DecodeTransfer::MANIFESTS;
+    bool hasDecoded = false;
   };
 
   void

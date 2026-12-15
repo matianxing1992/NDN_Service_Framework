@@ -7549,6 +7549,7 @@ BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
   std::vector<std::int64_t> prompt, expected;
   auto backend = selectedExpertBackend(nullptr, prompt, expected);
   backend.environment.front() = "NDNSF_EP_CHILD=threeProviders";
+  backend.blocks = 3;
   const NativeExpertStream::Plan placement(backend.launch.totalLayers, 10, 4, 2048, providers);
   const ndn::Name requestId("/spec285/three-selected-experts");
   const std::string groupId = "spec285-three-experts";
@@ -7563,7 +7564,8 @@ BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
     };
     capabilities.push_back(sealer.createCapabilityFromRuns(
       requestId.toUri(), "1", planDigest, groupId + "-" + std::to_string(rank), 1,
-      members, NativeExpertStream::operations(placement, backend.blocks, rank, true),
+      members, NativeExpertStream::operations(placement, backend.blocks, rank,
+                                              NativeExpertStream::DecodeTransfer::EXACT_BOTH),
       1U << 20, 10000, timeoutMs));
   }
   BOOST_REQUIRE_NE(capabilities[0].epochKeyId, capabilities[1].epochKeyId);
@@ -7708,7 +7710,9 @@ BOOST_AUTO_TEST_CASE(ThreeSelectedProvidersExecuteNativeExpertStream)
   BOOST_REQUIRE_MESSAGE(!state->failed.load(), state->error);
   BOOST_REQUIRE(finished());
   BOOST_CHECK(state->firstPeerReturnReleased);
-  BOOST_CHECK_EQUAL(state->roots[0].size(), 6U);
+  // Both first decode assignments keep their roots. The second decode goes
+  // only to rank two, and that dispatch and both terminal dispatches use exact members.
+  BOOST_CHECK_EQUAL(state->roots[0].size(), 4U);
   BOOST_CHECK_EQUAL(state->roots[1].size(), 2U);
   BOOST_CHECK_EQUAL(state->roots[2].size(), 2U);
 }

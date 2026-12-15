@@ -368,12 +368,13 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
       edge.round != edge.collectiveOperationIndex || edge.plannedDataName.empty())
     throw std::invalid_argument("C04 tensor reference is incomplete");
   if (edge.memberOnlyDataPlane &&
-      (edge.operationKind != "EXPERT_RETURN" || edge.consumerRoles.size() != 1 ||
+      ((edge.operationKind != "EXPERT_RETURN" && edge.operationKind != "EXPERT_DISPATCH") ||
+       edge.consumerRoles.size() != 1 ||
        !edge.segmentManifest || !edge.segmentManifest->discoverSourceSegments ||
        edge.inlineFirstSegment || edge.expectedSegments < 2 || edge.expectedBytes == 0 ||
        !member.supportsEdgeSalt || capability.orderedMembers.size() != 2 ||
        capability.wrappedEdgeSaltDigestByProvider.size() != 2))
-    throw std::invalid_argument("exact expert return has no admitted geometry or edge authority");
+    throw std::invalid_argument("exact expert transfer has no admitted geometry or edge authority");
   // The sealed projection may carry the exact Name TLV it already built. Reuse
   // it only for the same canonical URI; a stale or aliased public name keeps
   // the ordinary URI parse and undergoes the same checks as before.
@@ -1056,8 +1057,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       "NdnsfCollaborationDependencyIo requires plannedDataName for input " +
       edge.scope);
   }
-  // A serial expert return can derive exact member geometry from the
-  // dispatch. Other streams use the mode selected by their owner.
+  // A serial expert exchange can derive exact member geometry from its
+  // admitted phase or dispatch. Other streams use the mode selected by their owner.
   const bool memberOnly = m_memberOnly || edge.memberOnlyDataPlane;
   const auto cancelled = m_pendingPrefetchCancelled;
   if (std::getenv("NDNSF_MEMBER_ONLY_DIAG") != nullptr) {
@@ -1315,25 +1316,32 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       // validation cannot starve the same Face's Interest completions.
       const auto memberWindow =
         std::clamp<std::uint64_t>(memberWireLimit / ndn::MAX_NDN_PACKET_SIZE, 1, 32);
-      const bool exactReturn = edge.memberOnlyDataPlane;
       const auto noProgress = std::chrono::milliseconds(edge.noProgressDeadlineMs);
-      const auto progress = exactReturn ? std::make_shared<ProgressDeadline>(
-        std::min(authority.deadline, ReadClock::now() + noProgress).time_since_epoch().count())
+      // A peer can be skipped by the router. A dispatch starts the transfer's
+      // progress clock when its first member arrives, under the same hard deadline.
+      const bool waitForDispatch = edge.operationKind == "EXPERT_DISPATCH";
+      const auto progress = edge.memberOnlyDataPlane ? std::make_shared<ProgressDeadline>(
+        waitForDispatch ? 0 :
+          std::min(authority.deadline, ReadClock::now() + noProgress).time_since_epoch().count())
         : nullptr;
+      const auto stalled = [progress] (ReadClock::time_point now) {
+        const auto ticks = progress ? progress->load(std::memory_order_acquire) : 0;
+        return ticks != 0 && now.time_since_epoch().count() >= ticks;
+      };
       auto memberOperation = m_ctx.startMemberAuthenticatedExactData(
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
         memberNames, memberProducerName, authority.deadline,
-        [cancelled, coordinator = m_groupCoordinator, progress] {
+        [cancelled, coordinator = m_groupCoordinator, stalled] {
           return cancelled->load(std::memory_order_acquire) || coordinator->terminal() ||
-            (progress && ReadClock::now().time_since_epoch().count() >=
-              progress->load(std::memory_order_acquire));
+            stalled(ReadClock::now());
         },
         reportFirstRead, [progress, noProgress, deadline = authority.deadline,
                           coordinator = m_groupCoordinator] {
           if (!progress) return true;
           const auto now = ReadClock::now();
-          if (now.time_since_epoch().count() >= progress->load(std::memory_order_acquire) ||
-              !coordinator->recordProgress(nowEpochMs()))
+          const auto ticks = progress->load(std::memory_order_acquire);
+          if (ticks == 0 ? !coordinator->beginOperation(nowEpochMs()) :
+              (now.time_since_epoch().count() >= ticks || !coordinator->recordProgress(nowEpochMs())))
             return false;
           progress->store(std::min(deadline, now + noProgress).time_since_epoch().count(),
                           std::memory_order_release);
@@ -1355,9 +1363,10 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                   << std::endl;
       }
       if (!memberBatch || memberBatch->contents.size() != count) {
-        if (progress &&
-            ReadClock::now().time_since_epoch().count() >= progress->load(std::memory_order_acquire))
-          throw std::runtime_error("exact expert return exceeded its no-progress deadline");
+        if (stalled(ReadClock::now()))
+          throw std::runtime_error(edge.operationKind == "EXPERT_RETURN" ?
+            "exact expert return exceeded its no-progress deadline" :
+            "exact expert dispatch exceeded its no-progress deadline");
         throw std::runtime_error("member-only tensor batch incomplete");
       }
       // Pass 1: decode every member. The sealed AAD binds the plaintext

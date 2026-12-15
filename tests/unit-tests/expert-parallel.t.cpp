@@ -234,10 +234,12 @@ BOOST_AUTO_TEST_CASE(BackendChild)
       BOOST_REQUIRE(receivedHeader == header && result == expectedRows);
     };
     const auto p = ExpertBatch::PROMPT;
+    const auto nextLayer = std::int64_t{1} << 32;
     if (rank == 0) {
       exchange({3, 2, p + 5, p + 1, p + 257}, rows({{1, 2}, {3, 4}}),
                rows({{5, 10}, {1, 2}, {3, 4}}));
       exchange({2, 1, 5, 1}, rows({{4, 7}}), rows({{20, 35}, {4, 7}}));
+      exchange({1, 1, nextLayer + 5}, rows({{2, 3}}), rows({{10, 15}}));
       std::cout << "T 7\nDONE 1 3 1 1 length 0 0 0\n" << std::flush;
     }
     else if (rank == 1) {
@@ -249,6 +251,7 @@ BOOST_AUTO_TEST_CASE(BackendChild)
       BOOST_REQUIRE_EQUAL(rank, 2);
       exchange({1, 1, p + 5}, rows({{1, 2}}), rows({{5, 10}}));
       exchange({1, 1, 5}, rows({{4, 7}}), rows({{20, 35}}));
+      exchange({1, 1, nextLayer + 5}, rows({{2, 3}}), rows({{10, 15}}));
     }
     std::getline(std::cin, line);
     return;

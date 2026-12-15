@@ -253,6 +253,7 @@ struct Workload
   std::string profile;
   bool edgeMac;
   bool exactDecodeReturns;
+  bool exactDecodeDispatches;
 
   explicit Workload(const NativeJson& config)
     : inputs(config.at("inputs").get<std::size_t>())
@@ -262,21 +263,36 @@ struct Workload
     , profile(config.at("profile").get<std::string>())
     , edgeMac(config.value("edgeMac", false))
     , exactDecodeReturns(config.value("exactDecodeReturns", false))
+    , exactDecodeDispatches(config.value("exactDecodeDispatches", false))
   {
     if (!inputs || inputs > 4096 || !outputs || outputs > 512 || profile.size() != 71 ||
         !rounds || rounds > 2)
       throw std::invalid_argument("EP workload geometry");
     if (exactDecodeReturns && !edgeMac)
       throw std::invalid_argument("EP exact decode returns require an admitted edge MAC");
+    if (exactDecodeDispatches && !exactDecodeReturns)
+      throw std::invalid_argument("EP exact decode dispatches require exact decode returns");
+  }
+
+  NativeExpertStream::DecodeTransfer
+  decodeTransfer() const
+  {
+    using Transfer = NativeExpertStream::DecodeTransfer;
+    if (exactDecodeDispatches)
+      return Transfer::EXACT_BOTH;
+    return exactDecodeReturns ? Transfer::EXACT_RETURNS : Transfer::MANIFESTS;
   }
 
   std::string
   digest(const std::string& request) const
   {
-    return nativePlanningDigest(nativeCanonicalJson(NativeJson{
+    NativeJson binding{
       {"profile", profile}, {"request", request}, {"promptSize", inputs}, {"maxNew", outputs},
       {"main", MAIN.toUri()}, {"remote", REMOTE.toUri()}, {"service", SERVICE.toUri()},
-      {"edgeMac", edgeMac}, {"exactDecodeReturns", exactDecodeReturns}}));
+      {"edgeMac", edgeMac}, {"exactDecodeReturns", exactDecodeReturns}};
+    if (exactDecodeDispatches)
+      binding["exactDecodeDispatches"] = true;
+    return nativePlanningDigest(nativeCanonicalJson(binding));
   }
 };
 
@@ -348,7 +364,7 @@ request(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema,
   }
   const auto cap = sealer.createCapabilityFromRuns(
     id.toUri(), "1", digest, GROUP_ID, 1, members,
-    NativeExpertStream::operations(job.placement, job.blocks, 1, job.exactDecodeReturns),
+    NativeExpertStream::operations(job.placement, job.blocks, 1, job.decodeTransfer()),
     3U << 20, 10000, TIMEOUT_MS);
   CollaborationPlan plan;
   plan.ackCollectionTimeMs = ACK_MS;
@@ -446,7 +462,7 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
         const auto localSalt = cap.wrappedEdgeSaltByProvider.count(local.toUri());
         const auto& salts = cap.wrappedEdgeSaltDigestByProvider;
         const auto operations = NativeExpertStream::operations(
-          job.placement, job.blocks, 1, job.exactDecodeReturns);
+          job.placement, job.blocks, 1, job.decodeTransfer());
         const bool edgeKeysMatch = job.edgeMac ?
           localSalt == 1 && cap.wrappedEdgeSaltByProvider.size() == 1 && salts.size() == 2 &&
             salts.count(MAIN.toUri()) == 1 && salts.count(REMOTE.toUri()) == 1 :
@@ -456,6 +472,7 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
             cap.hardDeadlineMs > TIMEOUT_MS || cap.maxInflightBytes > (3U << 20) ||
             !edgeKeysMatch || std::any_of(cap.orderedMembers.begin(), cap.orderedMembers.end(),
               [&](const auto& member) { return member.supportsEdgeSalt != job.edgeMac; }) ||
+            cap.operation(0).tensorLayoutDigest != operations[0].first.tensorLayoutDigest ||
             cap.operation(1).tensorLayoutDigest != operations[1].first.tensorLayoutDigest)
           throw std::invalid_argument("EP assignment outside frozen plan");
         ProviderGroupCoordinatorOptions options;

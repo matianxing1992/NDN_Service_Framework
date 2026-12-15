@@ -140,15 +140,18 @@ def check_roles(output, receipt):
                                  map(int, records[0])))
     receipt['traffic'] = traffic
     rounds = receipt['rounds']
-    completed = traffic['main']['roots'] - rounds
+    if requests['main'] != requests['remote']:
+        return False
+    completed = sum(item['promptBlocks'] + item['decodeBlocks'] for item in requests['main'])
     receipt.update(coverage_receipt(logs['main'], logs['remote'], completed,
                                     inputs=receipt['inputs'], outputs=receipt['outputs'],
                                     rounds=rounds))
+    expected_dispatch_roots = (receipt['promptBlocks'] if receipt.get('exactDecodeDispatches')
+                               else completed) + rounds
     expected_return_roots = (receipt['promptBlocks'] if receipt.get('exactDecodeReturns')
                              else completed) + rounds
     receipt['backendInstances'] = instances
-    if (requests['main'] != requests['remote'] or
-            len({item['requestId'] for item in requests['main']}) != rounds or
+    if (len({item['requestId'] for item in requests['main']}) != rounds or
             any(item['promptBlocks'] == 0 or item['decodeBlocks'] == 0
                 for item in requests['main']) or
             any(sum(item[key] for item in requests['main']) != receipt[key]
@@ -156,7 +159,8 @@ def check_roles(output, receipt):
             not record_tokens(output, receipt, logs['main'], requests['main'])):
         return False
     return (receipt['coverageMatch'] and receipt['promptBlocks'] > 0 and
-            receipt['decodeBlocks'] > 0 and traffic['remote']['roots'] == expected_return_roots and
+            receipt['decodeBlocks'] > 0 and traffic['main']['roots'] == expected_dispatch_roots and
+            traffic['remote']['roots'] == expected_return_roots and
             receipt.get('splitGpu', False) and len(receipt.get('gpuProcesses', {})) == 2)
 
 
@@ -317,7 +321,7 @@ def sha256(path):
     return checksum.hexdigest()
 
 
-def prepare(config, work, edge_mac, exact_decode_returns, rounds):
+def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches=False):
     settings = json.loads(config.read_text())
     backend = {key: settings[key] for key in ('arguments', 'environment')}
     profile = json.dumps(backend, sort_keys=True, separators=(',', ':')).encode()
@@ -325,7 +329,8 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds):
     oracle = json.loads(ref.read_text())
     common = dict(inputs=len(oracle['promptTokenIds']), outputs=oracle['maxNewTokens'],
                   profile='sha256:' + hashlib.sha256(profile).hexdigest(), edgeMac=edge_mac,
-                  exactDecodeReturns=exact_decode_returns, rounds=rounds)
+                  exactDecodeReturns=exact_decode_returns,
+                  exactDecodeDispatches=exact_decode_dispatches, rounds=rounds)
     (work / 'providers.json').write_text(json.dumps(dict(common, backend=backend)))
     (work / 'user.json').write_text(json.dumps(dict(
         common, reference=str(ref), referenceSha256=settings['referenceSha256'])))
@@ -339,9 +344,9 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds):
 
 
 def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False,
-        rounds=1, provider_cpus=None):
+        rounds=1, provider_cpus=None, exact_decode_dispatches=False):
     provider_cpus = provider_cpus or {}
-    receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds)
+    receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches)
     receipt['providerCpus'] = {
         'hostAllowed': sorted(os.sched_getaffinity(0)),
         'requested': {role: sorted(cpus) for role, cpus in provider_cpus.items()},
@@ -481,6 +486,8 @@ if __name__ == '__main__':
                         help='use plan-issued edge MACs for the private EP tensor stream')
     parser.add_argument('--exact-decode-returns', action='store_true',
                         help='fetch authenticated decode return segments with plan-derived sizes')
+    parser.add_argument('--exact-decode-dispatches', action='store_true',
+                        help='fetch fixed-size dispatch segments after the first decode dispatch')
     parser.add_argument('--rounds', type=int, choices=(1, 2), default=1,
                         help='run a cold request, optionally followed by a retained-backend warm request')
     parser.add_argument('--provider-cpus', nargs=2, metavar=('MAIN', 'REMOTE'),
@@ -488,6 +495,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.exact_decode_returns and not args.edge_mac:
         parser.error('--exact-decode-returns needs --edge-mac')
+    if args.exact_decode_dispatches and not args.exact_decode_returns:
+        parser.error('--exact-decode-dispatches needs --exact-decode-returns')
     provider_cpus = {}
     if args.provider_cpus is not None:
         allowed = os.sched_getaffinity(0)
@@ -505,4 +514,4 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='ep-actors-', dir='/tmp') as temp:
         run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
             args.timing, args.edge_mac, args.exact_decode_returns, args.rounds,
-            provider_cpus)
+            provider_cpus, args.exact_decode_dispatches)
