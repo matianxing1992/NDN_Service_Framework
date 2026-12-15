@@ -79,7 +79,6 @@ def test_source_archive_excludes_host_binaries_and_build_output(tmp_path):
         "Experiments/TigerCluster/adapters/slurm-apptainer/scripts/stage-sif.sh",
         "NDNSF-DistributedInference/ndnsf_distributed_inference/ops/deployment_config.py",
         "patches/openabe/series.json", "NDNSF-DistributedRepo/apps/DistributedRepoServer.cpp",
-        "tools/ndn-svs/publication-latency.patch",
         "ndnsf-di/api.hpp", "ndnsf-di/provider.hpp",
         "NDNSF-UAV-APP/shared/uav-person-backend.cpp", "examples/DI_NativeRequester.cpp",
     ):
@@ -163,7 +162,7 @@ def test_relocated_export_runs_actual_installer_and_locked_patch_reader(tmp_path
     original = json.loads((output / "source-seal.json").read_text())
     assert {path.as_posix() for path in select(moved)} == {
         row["path"] for row in original["files"]}
-    for relative in ("scripts/configure_dependencies.py", "tools/ndn-svs/publication-latency.patch",
+    for relative in ("scripts/configure_dependencies.py",
                      "ndnsf-di/api.hpp", "ndnsf-di/provider.hpp",
                      "packaging/ndnsf-di-container/lib/allocation_topology.py",
                      "packaging/ndnsf-di-container/lib/adapters/slurm_apptainer.py",

@@ -2809,7 +2809,7 @@ build_waf_dependency() {
   local pkg="$2"
   local url="$3"
   local minimum="$4"
-  local dir dependency_patch
+  local dir
   local build_out="$BUILD_DIR/waf-dependencies/$name"
   local install_stage="$build_out/install-stage"
   local -a waf_env
@@ -2849,26 +2849,6 @@ build_waf_dependency() {
   )
   (
     cd "$dir"
-    case "$name" in
-      ndn-svs) dependency_patch="$ROOT/tools/ndn-svs/publication-latency.patch" ;;
-      *) dependency_patch='' ;;
-    esac
-    if [[ -n "$dependency_patch" ]]; then
-      if git apply --check "$dependency_patch"; then
-        run git apply "$dependency_patch"
-        # Restore only our patch, so the pinned-source clean-tree check remains
-        # valid on retries. Preserve the original build/install failure status.
-        trap 'build_status=$?; if ! git apply --reverse "$dependency_patch"; then
-          echo "Could not restore the installer-owned $name patch in $dir" >&2
-          if (( build_status == 0 )); then build_status=1; fi
-        fi; exit "$build_status"' EXIT
-      elif git apply --reverse --check "$dependency_patch"; then
-        echo "==> $name patch already present; retaining it"
-      else
-        echo "$name source is incompatible with $dependency_patch; preserving it" >&2
-        exit 1
-      fi
-    fi
     build_and_stage_waf_dependency "$dir" "$build_out" "$name" "${waf_env[@]}"
   )
   if [[ "$name" == NFD && ! -e /usr/local/etc/ndn/nfd.conf && \
