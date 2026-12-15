@@ -968,7 +968,7 @@ def test_plan_is_offline_and_uses_experimental_pins(tmp_path):
                              '--', '--with-tests'], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert 'ref=Experimental' in result.stdout
-    assert '5bafc70e8e6496e240c6aa7614471aec977a7d4e' in result.stdout
+    assert '3aeee9fc86dd284518310b7409ae457e458dedd2' in result.stdout
     assert '--with-tests' in result.stdout
     assert 'host SDKs pinned in packaging/host-sdk-dependencies.lock.json' in result.stdout
     assert 'Configure-only mode requires' in result.stdout
