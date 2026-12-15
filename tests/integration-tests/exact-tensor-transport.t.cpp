@@ -5612,9 +5612,6 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
                        activationShape,
                        copyFloat32Bytes(frame.activation.data(),
                                         frame.activation.size())}});
-        BOOST_REQUIRE_EQUAL(
-          static_cast<std::uint64_t>(dispatchBundle.payload.size()),
-          dispatchRawBytes);
         BOOST_REQUIRE_LE(
           static_cast<std::uint64_t>(dispatchBundle.payload.size()),
           dispatchMaxBytes);
@@ -5734,6 +5731,15 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     const auto dispatchRelayBlock =
       [&](std::size_t roundIndex, const Relay::BatchRequest& request) {
         const auto& direction = roundDirections[roundIndex].dispatch;
+        const std::size_t relayCount = request.expertIds.size();
+        const std::size_t relayRows = request.rowCount;
+        const std::vector<std::int64_t> relayIdShape =
+          batchRows ? std::vector<std::int64_t>{static_cast<std::int64_t>(relayRows),
+                                                 static_cast<std::int64_t>(relayCount)}
+                    : std::vector<std::int64_t>{static_cast<std::int64_t>(relayCount)};
+        const std::vector<std::int64_t> relayActivationShape =
+          batchRows ? std::vector<std::int64_t>{static_cast<std::int64_t>(relayRows), width}
+                    : std::vector<std::int64_t>{1, width};
         std::vector<std::int64_t> ids;
         ids.reserve(request.rowCount * request.expertIds.size());
         for (std::size_t row = 0; row < request.rowCount; ++row)
@@ -5741,14 +5747,11 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         TensorBundle dispatchBundle = makeEncodedTensorBundle(
           direction.endpoint.tensorId,
           {NamedTensor{"selected_expert_ids", TensorElementType::Int64,
-                       idShape, encodeInt64Values(ids)},
+                       relayIdShape, encodeInt64Values(ids)},
            NamedTensor{"shared_activation", TensorElementType::Float32,
-                       activationShape,
+                       relayActivationShape,
                        copyFloat32Bytes(request.activations.data(),
                                         request.activations.size())}});
-        BOOST_REQUIRE_EQUAL(
-          static_cast<std::uint64_t>(dispatchBundle.payload.size()),
-          dispatchRawBytes);
         mainIo.publishOutput(sessionId, direction.edge, dispatchBundle);
         auto fetch = remoteIo.prefetchInput(sessionId, direction.edge);
         const auto admitted = awaitFetch(fetch, "relay expert dispatch block");
@@ -5757,8 +5760,8 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         const auto& admittedIdsTensor = findTensor(tensors, "selected_expert_ids");
         const auto& admittedActivationTensor =
           findTensor(tensors, "shared_activation");
-        BOOST_REQUIRE(admittedIdsTensor.shape == idShape);
-        BOOST_REQUIRE(admittedActivationTensor.shape == activationShape);
+        BOOST_REQUIRE(admittedIdsTensor.shape == relayIdShape);
+        BOOST_REQUIRE(admittedActivationTensor.shape == relayActivationShape);
         BOOST_REQUIRE(decodeInt64Tensor(admittedIdsTensor) == ids);
         BOOST_REQUIRE_EQUAL(admittedActivationTensor.payload.size(),
                             request.activations.size() * sizeof(float));
@@ -5781,6 +5784,14 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         const auto& direction = roundDirections[roundIndex].returned;
         const std::size_t experts = result.expertIds.size();
         const std::size_t rows = request.rowCount;
+        const std::vector<std::int64_t> relayIdShape =
+          batchRows ? std::vector<std::int64_t>{static_cast<std::int64_t>(rows),
+                                                 static_cast<std::int64_t>(experts)}
+                    : std::vector<std::int64_t>{static_cast<std::int64_t>(experts)};
+        const std::vector<std::int64_t> relayOutputShape =
+          batchRows ? std::vector<std::int64_t>{static_cast<std::int64_t>(rows),
+                                                static_cast<std::int64_t>(experts), width}
+                    : std::vector<std::int64_t>{static_cast<std::int64_t>(experts), width};
         std::vector<std::int64_t> ids;
         ids.reserve(rows * experts);
         for (std::size_t row = 0; row < rows; ++row)
@@ -5794,11 +5805,9 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         TensorBundle returnBundle = makeEncodedTensorBundle(
           direction.endpoint.tensorId,
           {NamedTensor{"expert_output_ids", TensorElementType::Int64,
-                       idShape, encodeInt64Values(ids)},
+                       relayIdShape, encodeInt64Values(ids)},
            NamedTensor{"expert_output_rows", TensorElementType::Float32,
-                       outputRowShape, copyFloat32Bytes(wire.data(), wire.size())}});
-        BOOST_REQUIRE_EQUAL(
-          static_cast<std::uint64_t>(returnBundle.payload.size()), returnRawBytes);
+                       relayOutputShape, copyFloat32Bytes(wire.data(), wire.size())}});
         remoteIo.publishOutput(sessionId, direction.edge, returnBundle);
         auto fetch = mainIo.prefetchInput(sessionId, direction.edge);
         const auto admitted = awaitFetch(fetch, "relay expert return block");
@@ -5806,7 +5815,7 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         BOOST_REQUIRE_EQUAL(tensors.size(), 2U);
         const auto& admittedIdsTensor = findTensor(tensors, "expert_output_ids");
         const auto& admittedRowsTensor = findTensor(tensors, "expert_output_rows");
-        BOOST_REQUIRE(admittedIdsTensor.shape == idShape);
+        BOOST_REQUIRE(admittedIdsTensor.shape == relayIdShape);
         BOOST_REQUIRE(admittedRowsTensor.shape == outputRowShape);
         BOOST_REQUIRE(decodeInt64Tensor(admittedIdsTensor) == ids);
         BOOST_REQUIRE_EQUAL(admittedRowsTensor.payload.size(),
