@@ -64,6 +64,9 @@ public:
   SparseExpertRelay(
     int mainFd, int remoteFd,
     std::chrono::milliseconds frameTimeout = std::chrono::seconds(60));
+  SparseExpertRelay(
+    int mainFd, int remoteFd, int peerMainFd, int peerRemoteFd,
+    std::chrono::milliseconds frameTimeout = std::chrono::seconds(60));
   ~SparseExpertRelay();
 
   SparseExpertRelay(const SparseExpertRelay&) = delete;
@@ -117,6 +120,19 @@ public:
   std::size_t
   runBatched(const BatchDispatchHandler& dispatch, const BatchReturnHandler& returned);
 
+  /**
+   * Run the peer-computes relay loop. The main backend writes a dispatch
+   * frame to m_mainFd; the admitted request is forwarded to peerMainFd (the
+   * expert role), whose admission and contribution frames are read from
+   * peerRemoteFd and forwarded to m_remoteFd (the main backend). The return
+   * handler still performs the protected NDN return exchange, so the main
+   * backend receives an authenticated contribution. The main backend never
+   * reads m_mainFd for this job.
+   */
+  std::size_t
+  runPeerBatched(const BatchDispatchHandler& dispatch,
+                 const BatchReturnHandler& returned);
+
 private:
   static constexpr std::size_t ID_BYTES = 8;
   static constexpr std::size_t FLOAT_BYTES = 4;
@@ -129,6 +145,8 @@ private:
 
   int m_mainFd = -1;
   int m_remoteFd = -1;
+  int m_peerMainFd = -1;
+  int m_peerRemoteFd = -1;
   std::chrono::milliseconds m_frameTimeout;
 
   static bool
@@ -446,12 +464,37 @@ inline SparseExpertRelay::SparseExpertRelay(
   m_remoteFd = remoteFd;
 }
 
+inline SparseExpertRelay::SparseExpertRelay(
+  int mainFd, int remoteFd, int peerMainFd, int peerRemoteFd,
+  std::chrono::milliseconds frameTimeout)
+  : m_frameTimeout(frameTimeout)
+{
+  if (mainFd == remoteFd || mainFd == peerMainFd || mainFd == peerRemoteFd ||
+      remoteFd == peerMainFd || remoteFd == peerRemoteFd ||
+      peerMainFd == peerRemoteFd)
+    throw std::invalid_argument("relay descriptors must all differ");
+  if (!validDescriptor(mainFd) || !validDescriptor(remoteFd) ||
+      !validDescriptor(peerMainFd) || !validDescriptor(peerRemoteFd))
+    throw std::invalid_argument(
+      "relay descriptors must be connected Unix stream sockets above stderr");
+  if (frameTimeout <= std::chrono::milliseconds::zero())
+    throw std::invalid_argument("relay frame timeout must be positive");
+  m_mainFd = mainFd;
+  m_remoteFd = remoteFd;
+  m_peerMainFd = peerMainFd;
+  m_peerRemoteFd = peerRemoteFd;
+}
+
 inline SparseExpertRelay::~SparseExpertRelay()
 {
   if (m_mainFd >= 0)
     ::close(m_mainFd);
   if (m_remoteFd >= 0)
     ::close(m_remoteFd);
+  if (m_peerMainFd >= 0)
+    ::close(m_peerMainFd);
+  if (m_peerRemoteFd >= 0)
+    ::close(m_peerRemoteFd);
 }
 
 inline std::size_t
@@ -752,6 +795,107 @@ SparseExpertRelay::runBatched(const BatchDispatchHandler& dispatch,
                Clock::now() + m_frameTimeout, "main");
     writeFrame(m_mainFd, admittedResultBytes.data(), admittedResultBytes.size(),
                Clock::now() + m_frameTimeout, "main");
+    ++completed;
+  }
+  return completed;
+}
+
+
+inline std::size_t
+SparseExpertRelay::runPeerBatched(const BatchDispatchHandler& dispatch,
+                                  const BatchReturnHandler& returned)
+{
+  if (!dispatch || !returned)
+    throw std::invalid_argument("relay handlers must be set");
+  if (m_peerMainFd < 0 || m_peerRemoteFd < 0)
+    throw std::logic_error("peer relay descriptors are not configured");
+  std::size_t completed = 0;
+  std::vector<std::uint8_t> headerBytes(HEADER_BYTES);
+  while (true) {
+    if (!readFrame(m_mainFd, headerBytes.data(), HEADER_BYTES,
+                   Clock::now() + m_frameTimeout, "main")) {
+      if (completed == 0)
+        throw std::runtime_error(
+          "main relay stream ended before a completed dispatch");
+      break;
+    }
+    if (completed == MAX_DISPATCHES)
+      throw std::runtime_error(
+        "relay accepts at most " + std::to_string(MAX_DISPATCHES) +
+        " dispatches");
+    std::size_t experts = 0;
+    std::size_t rows = 0;
+    decodeBatchHeader(headerBytes, experts, rows);
+    if (experts == 0 || experts > MAX_BATCH_EXPERTS || rows == 0 ||
+        rows > MAX_BATCH_ROWS)
+      throw std::runtime_error("batched relay frame declares an unsupported geometry");
+    std::vector<std::uint8_t> requestBytes(
+      experts * ID_BYTES + rows * WIDTH * FLOAT_BYTES);
+    if (!readFrame(m_mainFd, requestBytes.data(), requestBytes.size(),
+                   Clock::now() + m_frameTimeout, "main"))
+      throw std::runtime_error("main relay stream ended inside a batch");
+    const BatchRequest request = decodeBatchRequest(requestBytes, experts, rows);
+    validateBatchRequest(request);
+
+    const BatchRequest admitted = dispatch(completed, request);
+    if (!sameBatchRequest(admitted, request))
+      throw std::runtime_error(
+        "admitted dispatch differs from the main backend frame");
+
+    // Dispatch the admitted request to the expert-role process.
+    const auto admittedHeader = encodeBatchHeader(experts, rows);
+    const auto admittedBytes = encodeBatchRequest(admitted);
+    writeFrame(m_peerMainFd, admittedHeader.data(), admittedHeader.size(),
+               Clock::now() + m_frameTimeout, "peer-main");
+    writeFrame(m_peerMainFd, admittedBytes.data(), admittedBytes.size(),
+               Clock::now() + m_frameTimeout, "peer-main");
+
+    // Expert role: admission echoes the dispatch; forward it to the main
+    // backend's receive stream first, then its contribution.
+    if (!readFrame(m_peerRemoteFd, headerBytes.data(), HEADER_BYTES,
+                   Clock::now() + m_frameTimeout, "peer-remote"))
+      throw std::runtime_error("peer relay stream ended before admission");
+    std::size_t admittedExperts = 0;
+    std::size_t admittedRows = 0;
+    decodeBatchHeader(headerBytes, admittedExperts, admittedRows);
+    if (admittedExperts != experts || admittedRows != rows)
+      throw std::runtime_error("peer admission declares a different geometry");
+    if (!readFrame(m_peerRemoteFd, requestBytes.data(), requestBytes.size(),
+                   Clock::now() + m_frameTimeout, "peer-remote"))
+      throw std::runtime_error("peer relay stream ended inside admission");
+    const BatchRequest admission = decodeBatchRequest(requestBytes, experts, rows);
+    if (!sameBatchRequest(admission, request))
+      throw std::runtime_error("peer admission differs from the dispatch frame");
+    writeFrame(m_remoteFd, admittedHeader.data(), admittedHeader.size(),
+               Clock::now() + m_frameTimeout, "main-out");
+    writeFrame(m_remoteFd, requestBytes.data(), requestBytes.size(),
+               Clock::now() + m_frameTimeout, "main-out");
+
+    if (!readFrame(m_peerRemoteFd, headerBytes.data(), HEADER_BYTES,
+                   Clock::now() + m_frameTimeout, "peer-remote"))
+      throw std::runtime_error("peer relay stream ended before a contribution");
+    std::size_t returnedExperts = 0;
+    std::size_t returnedRows = 0;
+    decodeBatchHeader(headerBytes, returnedExperts, returnedRows);
+    if (returnedExperts != experts || returnedRows != rows)
+      throw std::runtime_error("peer contribution declares a different geometry");
+    std::vector<std::uint8_t> resultBytes(
+      experts * ID_BYTES + experts * rows * WIDTH * FLOAT_BYTES);
+    if (!readFrame(m_peerRemoteFd, resultBytes.data(), resultBytes.size(),
+                   Clock::now() + m_frameTimeout, "peer-remote"))
+      throw std::runtime_error("peer relay stream ended inside a contribution");
+    const BatchResult result = decodeBatchResult(resultBytes, experts, rows);
+    validateBatchResult(result, request);
+
+    const BatchResult admittedResult = returned(completed, result, request);
+    if (!sameBatchResult(admittedResult, result))
+      throw std::runtime_error(
+        "admitted return differs from the remote backend frame");
+    const auto admittedResultBytes = encodeBatchResult(admittedResult);
+    writeFrame(m_remoteFd, admittedHeader.data(), admittedHeader.size(),
+               Clock::now() + m_frameTimeout, "main-out");
+    writeFrame(m_remoteFd, admittedResultBytes.data(), admittedResultBytes.size(),
+               Clock::now() + m_frameTimeout, "main-out");
     ++completed;
   }
   return completed;

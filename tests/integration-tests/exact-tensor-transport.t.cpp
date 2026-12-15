@@ -4176,6 +4176,9 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   const bool relayMode = epMainFdConfigured;
   int relayMainFd = -1;
   int relayRemoteFd = -1;
+  int peerMainFd = -1;
+  int peerRemoteFd = -1;
+  bool peerRelayMode = false;
   if (relayMode) {
     // Opt-in host experiment: the two inherited streams replace only local
     // synthetic expert execution. Cross-Provider frames still use DI/NDN.
@@ -4203,6 +4206,31 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     BOOST_REQUIRE_MESSAGE(relayMainFd != relayRemoteFd,
                           "backend relay descriptors must be distinct");
     BOOST_TEST_MESSAGE("T012 sparse-expert backend relay=real-ndn");
+    const char* const epPeerMainFdValue =
+      std::getenv("NDNSF_MOE_PROBE_EP_PEER_MAIN_FD");
+    const char* const epPeerRemoteFdValue =
+      std::getenv("NDNSF_MOE_PROBE_EP_PEER_REMOTE_FD");
+    const bool peerMainConfigured =
+      epPeerMainFdValue != nullptr && *epPeerMainFdValue != '\0';
+    const bool peerRemoteConfigured =
+      epPeerRemoteFdValue != nullptr && *epPeerRemoteFdValue != '\0';
+    BOOST_REQUIRE_MESSAGE(
+      peerMainConfigured == peerRemoteConfigured,
+      "NDNSF_MOE_PROBE_EP_PEER_MAIN_FD and "
+      "NDNSF_MOE_PROBE_EP_PEER_REMOTE_FD must be supplied together");
+    if (peerMainConfigured) {
+      peerMainFd = parseDescriptor(
+        epPeerMainFdValue, "NDNSF_MOE_PROBE_EP_PEER_MAIN_FD");
+      peerRemoteFd = parseDescriptor(
+        epPeerRemoteFdValue, "NDNSF_MOE_PROBE_EP_PEER_REMOTE_FD");
+      BOOST_REQUIRE_MESSAGE(
+        peerMainFd != peerRemoteFd &&
+        peerMainFd != relayMainFd && peerMainFd != relayRemoteFd &&
+        peerRemoteFd != relayMainFd && peerRemoteFd != relayRemoteFd,
+        "peer relay descriptors must all differ from the main relay descriptors");
+      peerRelayMode = true;
+      BOOST_TEST_MESSAGE("T012 sparse-expert backend relay=peer-computes");
+    }
   }
 
   bool probeManifest = false;
@@ -5408,9 +5436,12 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     // geometry, never the intercepted Data vector. Manifest mode seals the
     // raw source count rather than the packed transport size.
     const auto manifest = endpoint.segmentManifest;
-    const auto expectedPages = manifest
+    const bool memberOnly =
+      std::getenv("NDNSF_MOE_PROBE_MEMBER_MAC") != nullptr &&
+      std::string(std::getenv("NDNSF_MOE_PROBE_MEMBER_MAC")) == "memberonly";
+    const auto expectedPages = (manifest && !memberOnly)
       ? SegmentManifestVerifier::pageCountFor(static_cast<std::uint32_t>(expectedSegments)) : 0U;
-    const auto expectedData = 1 + expectedPages + expectedSegments;
+    const auto expectedData = (memberOnly ? 0 : 1 + expectedPages) + expectedSegments;
     const ndn::Name objectPrefix(tensorObjectNamePrefix(endpoint));
     const ndn_service_framework::SegmentManifestScope manifestScope{
       ndn::Name(endpoint.producerNamespace), objectPrefix};
@@ -5418,9 +5449,12 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
                        << snapshot.interests.size() << ", exact Data="
                        << snapshot.data.size() << ", exact Data wire bytes="
                        << snapshot.dataWireBytes);
-    std::set<ndn::Name> expectedNames{manifestScope.rootName()};
-    for (std::uint32_t page = 0; page < expectedPages; ++page)
-      expectedNames.emplace(manifestScope.pageName(page));
+    std::set<ndn::Name> expectedNames;
+    if (!memberOnly) {
+      expectedNames.emplace(manifestScope.rootName());
+      for (std::uint32_t page = 0; page < expectedPages; ++page)
+        expectedNames.emplace(manifestScope.pageName(page));
+    }
     for (std::size_t index = 0; index < expectedSegments; ++index) {
       expectedNames.emplace(
         manifestScope.sourceName(static_cast<std::uint32_t>(index)));
@@ -5443,7 +5477,17 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     const std::set<ndn::Name> observedInterests(snapshot.interests.begin(),
                                                 snapshot.interests.end());
     auto expectedInterests = expectedNames;
-    if (manifest) {
+    if (memberOnly) {
+      // Without a signed root the consumer does not know a member's full
+      // digest before requesting it; member Interests carry the bare exact
+      // Data name, and each Data is admitted by its per-object MAC.
+      expectedInterests = expectedNames;
+      for (const auto& packet : snapshot.observations) {
+        BOOST_CHECK_EQUAL(packet.fullName.getPrefix(-1), packet.name);
+        BOOST_CHECK(packet.fullName.at(-1).isImplicitSha256Digest());
+      }
+    }
+    else if (manifest) {
       expectedInterests = {manifestScope.rootName()};
       for (const auto& packet : snapshot.observations) {
         // All Data have an implicit full-name digest. Only the root Interest
@@ -5511,7 +5555,17 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     // bounded signed-root dependency IO created above. Fixture admission is a
     // directly installed capability, not production Selection, so this proves
     // the transport and handoff rather than participant selection policy.
-    Relay relay(relayMainFd, relayRemoteFd, std::chrono::seconds(180));
+    std::unique_ptr<Relay> relayStorage;
+    if (peerRelayMode) {
+      relayStorage = std::make_unique<Relay>(
+        relayMainFd, relayRemoteFd, peerMainFd, peerRemoteFd,
+        std::chrono::seconds(180));
+    }
+    else {
+      relayStorage = std::make_unique<Relay>(
+        relayMainFd, relayRemoteFd, std::chrono::seconds(180));
+    }
+    Relay& relay = *relayStorage;
 
     struct RelayWireRecord
     {
@@ -5774,7 +5828,14 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
       };
 
     const bool blockProtocol = std::getenv("NDNSF_MOE_PROBE_EP_BLOCK") != nullptr;
-    if (blockProtocol) {
+    BOOST_REQUIRE_MESSAGE(
+      !peerRelayMode || blockProtocol,
+      "NDNSF_MOE_PROBE_EP_PEER_MAIN_FD/REMOTE_FD require "
+      "NDNSF_MOE_PROBE_EP_BLOCK");
+    if (peerRelayMode) {
+      relayCompleted = relay.runPeerBatched(dispatchRelayBlock, returnRelayBlock);
+    }
+    else if (blockProtocol) {
       relayCompleted = relay.runBatched(dispatchRelayBlock, returnRelayBlock);
     }
     else if (selfBlockRows == 0) {
