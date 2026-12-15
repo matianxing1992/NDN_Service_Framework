@@ -4241,7 +4241,7 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     const std::string text(manifestValue);
     BOOST_REQUIRE_MESSAGE(text == "0" || text == "1" || text == "bounded",
                           "NDNSF_MOE_PROBE_MANIFEST must be 0, 1 or bounded");
-    boundedManifest = text == "bounded";
+    boundedManifest = text == "bounded" || (peerRelayMode && text == "1");
     probeManifest = text == "1" || boundedManifest;
   }
   BOOST_REQUIRE_MESSAGE(
@@ -4449,10 +4449,11 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     BOOST_REQUIRE_LE(dispatchMaxBytes + returnMaxBytes, MOE_GROUP_BYTES);
   }
 
-  if (boundedManifest) {
-    const std::size_t maxRows =
-      relayMode ? static_cast<std::size_t>(rowCount) : MAX_MOE_PROBE_ROWS;
-    constexpr std::uint64_t maxRelayExperts = 4;
+  using ExpertRelay = ndn_service_framework::test::SparseExpertRelay;
+  if (boundedManifest || peerRelayMode) {
+    const auto maxRows = relayMode ? rowCount : MAX_MOE_PROBE_ROWS;
+    const auto maxRelayExperts = relayMode && !selfBlockRows
+      ? ExpertRelay::MAX_BATCH_EXPERTS : ExpertRelay::EXPERT_COUNT;
     const auto rowBytes = static_cast<std::uint64_t>(width) * sizeof(float);
     const auto idsBytes =
       std::uint64_t{maxRows} * maxRelayExperts * sizeof(std::int64_t);
@@ -4496,32 +4497,13 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
 
   constexpr std::uint64_t MOE_RELAY_NO_PROGRESS_MS = 60U * 1000U;
   constexpr std::uint64_t MOE_RELAY_HARD_DEADLINE_MS = 10U * 60U * 1000U;
-  const std::size_t plannedRoundCount =
-    relayMode ? ndn_service_framework::test::SparseExpertRelay::MAX_DISPATCHES
-              : roundCount;
-  std::vector<GroupOperationV1> permittedOperations;
-  permittedOperations.reserve(2 * plannedRoundCount);
-  for (std::size_t roundIndex = 0; roundIndex < plannedRoundCount; ++roundIndex) {
-    GroupOperationV1 dispatchOperation;
-    dispatchOperation.operationIndex = 2 * roundIndex;
-    dispatchOperation.kind = "EXPERT_DISPATCH";
-    dispatchOperation.producerRanks = {"0"};
-    dispatchOperation.consumerRanks = {"1"};
-    dispatchOperation.tensorLayoutDigest = dispatchLayout;
-    dispatchOperation.maxBytes = dispatchMaxBytes;
-    dispatchOperation.maxSegments = dispatchMaxSegments;
-    permittedOperations.push_back(std::move(dispatchOperation));
-
-    GroupOperationV1 returnOperation;
-    returnOperation.operationIndex = 2 * roundIndex + 1;
-    returnOperation.kind = "EXPERT_RETURN";
-    returnOperation.producerRanks = {"1"};
-    returnOperation.consumerRanks = {"0"};
-    returnOperation.tensorLayoutDigest = returnLayout;
-    returnOperation.maxBytes = returnMaxBytes;
-    returnOperation.maxSegments = returnMaxSegments;
-    permittedOperations.push_back(std::move(returnOperation));
-  }
+  const std::size_t plannedRoundCount = peerRelayMode ? ExpertRelay::MAX_PEER_DISPATCHES :
+    relayMode ? ExpertRelay::MAX_DISPATCHES : roundCount;
+  const std::uint64_t stride = plannedRoundCount == 1 ? 0 : 2;
+  const GroupOperationV1 dispatchOp{0, "EXPERT_DISPATCH", {"0"}, {"1"}, dispatchLayout,
+                                    dispatchMaxBytes, dispatchMaxSegments};
+  const GroupOperationV1 returnOp{1, "EXPERT_RETURN", {"1"}, {"0"}, returnLayout,
+                                  returnMaxBytes, returnMaxSegments};
 
   const auto makeCoordinatorOptions = [&](ServiceProvider& local) {
     ProviderGroupCoordinatorOptions options;
@@ -4561,13 +4543,14 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   auto mainOptions = makeCoordinatorOptions(mainProvider);
   auto mainCoordinator =
     std::make_shared<ProviderGroupCoordinator>(std::move(mainOptions));
-  const auto capability = mainCoordinator->createCapability(
+  const auto capability = mainCoordinator->createCapabilityFromRuns(
     requestId.toUri(), "attempt-1", planDigest, groupId, epoch,
     {{mainProvider.getName().toUri(), 0, "offer-main",
       mainProvider.getName().toUri(), std::getenv("NDNSF_MOE_PROBE_NO_EDGE_SALT") == nullptr},
      {remoteProvider.getName().toUri(), 1, "offer-remote",
       remoteProvider.getName().toUri(), std::getenv("NDNSF_MOE_PROBE_NO_EDGE_SALT") == nullptr}},
-    permittedOperations, MOE_GROUP_BYTES,
+    {{dispatchOp, plannedRoundCount, stride}, {returnOp, plannedRoundCount, stride}},
+    MOE_GROUP_BYTES,
     relayMode ? MOE_RELAY_NO_PROGRESS_MS : 5000,
     relayMode ? MOE_RELAY_HARD_DEADLINE_MS : 30000);
   BOOST_REQUIRE_EQUAL(capability.operationCount(), 2U * plannedRoundCount);
@@ -4631,32 +4614,6 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     MoeTransportDirection dispatch;
     MoeTransportDirection returned;
   };
-  std::vector<MoeRoundDirections> roundDirections;
-  roundDirections.reserve(plannedRoundCount);
-  std::vector<ndn::Name> dispatchObjectPrefixes;
-  std::vector<ndn::Name> returnObjectPrefixes;
-  dispatchObjectPrefixes.reserve(plannedRoundCount);
-  returnObjectPrefixes.reserve(plannedRoundCount);
-  for (std::size_t roundIndex = 0; roundIndex < plannedRoundCount; ++roundIndex) {
-    auto dispatchDirection = makeMoeTransportDirection(
-      mainProvider.getName(), profile.userIdentity, requestId.toUri(), planDigest,
-      groupId, epoch, permittedOperations[2 * roundIndex], "main", 0, "remote",
-      "expert_dispatch", dispatchTensorDigest, dispatchLayout, returnLayout,
-      dispatchManifestDigest, {"selected_expert_ids", "shared_activation"},
-      capability, dispatchManifestGeometry);
-    auto returnDirection = makeMoeTransportDirection(
-      remoteProvider.getName(), profile.userIdentity, requestId.toUri(),
-      planDigest, groupId, epoch, permittedOperations[2 * roundIndex + 1],
-      "remote", 1, "main", "expert_return", returnTensorDigest, returnLayout,
-      dispatchLayout, returnManifestDigest,
-      {"expert_output_ids", "expert_output_rows"}, capability,
-      returnManifestGeometry);
-    dispatchObjectPrefixes.emplace_back(dispatchDirection.edge.plannedDataName);
-    returnObjectPrefixes.emplace_back(returnDirection.edge.plannedDataName);
-    roundDirections.push_back(
-      {std::move(dispatchDirection), std::move(returnDirection)});
-  }
-
   const auto mainProducerPrefix = ndn_service_framework::makeProducerDataPrefix(
     mainProvider.getName(), "NDNSF-DI", "tensor");
   const auto remoteProducerPrefix = ndn_service_framework::makeProducerDataPrefix(
@@ -4665,27 +4622,43 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
   BOOST_CHECK(remoteProvider.getName().isPrefixOf(remoteProducerPrefix));
   BOOST_CHECK(!mainProducerPrefix.isPrefixOf(remoteProducerPrefix));
   BOOST_CHECK(!remoteProducerPrefix.isPrefixOf(mainProducerPrefix));
-  for (std::size_t roundIndex = 0; roundIndex < plannedRoundCount; ++roundIndex) {
-    BOOST_CHECK(mainProducerPrefix.isPrefixOf(dispatchObjectPrefixes[roundIndex]));
-    BOOST_CHECK(remoteProducerPrefix.isPrefixOf(returnObjectPrefixes[roundIndex]));
-    BOOST_CHECK(dispatchObjectPrefixes[roundIndex] !=
-                returnObjectPrefixes[roundIndex]);
-    BOOST_CHECK(!dispatchObjectPrefixes[roundIndex].isPrefixOf(
-                  returnObjectPrefixes[roundIndex]));
-    BOOST_CHECK(!returnObjectPrefixes[roundIndex].isPrefixOf(
-                  dispatchObjectPrefixes[roundIndex]));
-    for (std::size_t previous = 0; previous < roundIndex; ++previous) {
-      BOOST_CHECK(dispatchObjectPrefixes[roundIndex] !=
-                  dispatchObjectPrefixes[previous]);
-      BOOST_CHECK(returnObjectPrefixes[roundIndex] !=
-                  returnObjectPrefixes[previous]);
-    }
+  std::set<ndn::Name> dispatchPrefixes;
+  std::set<ndn::Name> returnPrefixes;
+  const auto makeRound = [&](std::size_t roundIndex) {
+    auto dispatchDirection = makeMoeTransportDirection(
+      mainProvider.getName(), profile.userIdentity, requestId.toUri(), planDigest,
+      groupId, epoch, capability.operation(2 * roundIndex), "main", 0, "remote",
+      "expert_dispatch", dispatchTensorDigest, dispatchLayout, returnLayout,
+      dispatchManifestDigest, {"selected_expert_ids", "shared_activation"},
+      capability, dispatchManifestGeometry);
+    auto returnDirection = makeMoeTransportDirection(
+      remoteProvider.getName(), profile.userIdentity, requestId.toUri(),
+      planDigest, groupId, epoch, capability.operation(2 * roundIndex + 1),
+      "remote", 1, "main", "expert_return", returnTensorDigest, returnLayout,
+      dispatchLayout, returnManifestDigest,
+      {"expert_output_ids", "expert_output_rows"}, capability,
+      returnManifestGeometry);
+    const ndn::Name dispatchName(dispatchDirection.edge.plannedDataName);
+    const ndn::Name returnName(returnDirection.edge.plannedDataName);
+    BOOST_REQUIRE(mainProducerPrefix.isPrefixOf(dispatchName));
+    BOOST_REQUIRE(remoteProducerPrefix.isPrefixOf(returnName));
+    BOOST_REQUIRE(!dispatchName.isPrefixOf(returnName));
+    BOOST_REQUIRE(!returnName.isPrefixOf(dispatchName));
+    const bool newDispatch = dispatchPrefixes.insert(dispatchName).second;
+    const bool newReturn = returnPrefixes.insert(returnName).second;
+    BOOST_REQUIRE(newDispatch);
+    BOOST_REQUIRE(newReturn);
+    return MoeRoundDirections{std::move(dispatchDirection), std::move(returnDirection)};
+  };
+  // The peer stream has one block in flight. Construct large direction
+  // descriptors only when that block is received, keeping exact name uniqueness.
+  std::vector<MoeRoundDirections> roundDirections;
+  if (!peerRelayMode) {
+    roundDirections.reserve(plannedRoundCount);
+    for (std::size_t index = 0; index < plannedRoundCount; ++index)
+      roundDirections.push_back(makeRound(index));
   }
-
-  const std::set<ndn::Name> dispatchPrefixes(dispatchObjectPrefixes.begin(),
-                                             dispatchObjectPrefixes.end());
-  const std::set<ndn::Name> returnPrefixes(returnObjectPrefixes.begin(),
-                                           returnObjectPrefixes.end());
+  std::optional<MoeRoundDirections> peerRound;
   const auto matchesAuthorizedPrefix =
     [](const ndn::Name& name, const std::set<ndn::Name>& prefixes) {
       const auto it = prefixes.upper_bound(name);
@@ -5287,9 +5260,11 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     const auto other = std::make_shared<const std::vector<std::uint8_t>>(32, 0x3C);
     const bool mismatch = std::string(macMode) == "mismatch";
     const bool edgeSalt = std::string(macMode) == "edge";
-    mainIo.setMemberSessionMacKey(key);
-    remoteIo.setMemberSessionMacKey(mismatch ? other : key);
     const bool memberOnly = std::string(macMode) == "memberonly";
+    if (!memberOnly) {
+      mainIo.setMemberSessionMacKey(key);
+      remoteIo.setMemberSessionMacKey(mismatch ? other : key);
+    }
     if (edgeSalt || memberOnly) {
       // Approved Spec 285 edge-salt exception: the manifest root is
       // authenticated with the per-object MAC too.
@@ -5487,6 +5462,7 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
       // Data name, and each Data is admitted by its per-object MAC.
       expectedInterests = expectedNames;
       for (const auto& packet : snapshot.observations) {
+        BOOST_CHECK_EQUAL(packet.signatureType, ndn::tlv::SignatureHmacWithSha256);
         BOOST_CHECK_EQUAL(packet.fullName.getPrefix(-1), packet.name);
         BOOST_CHECK(packet.fullName.at(-1).isImplicitSha256Digest());
       }
@@ -5582,7 +5558,83 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
       std::vector<ndn::Block> receivedData;
     };
     std::vector<RelayWireRecord> relayWireRecords;
-    relayWireRecords.reserve(2 * plannedRoundCount);
+    if (!peerRelayMode)
+      relayWireRecords.reserve(2 * plannedRoundCount);
+
+    const auto verifyRelayWire = [&](const RelayWireRecord& record,
+                                      const MoeRoundDirections& directions) {
+      const auto expectedSegments = probeManifest
+        ? segmentCountForBytes(record.bundlePayload.size())
+        : expectedSegmentCountForPayload(record.bundlePayload);
+      const auto& authorizedPrefixes =
+        record.isReturn ? returnPrefixes : dispatchPrefixes;
+      MoeNDNProbe probe;
+      for (const auto& rawWire : record.sentInterests) {
+        const auto netBlock = unwrapNetworkBlock(rawWire);
+        if (netBlock && netBlock->type() == ndn::tlv::Interest) {
+          ndn::Interest interest(*netBlock);
+          if (matchesAuthorizedPrefix(interest.getName(), authorizedPrefixes)) {
+            probe.noteInterest(interest);
+          }
+        }
+      }
+      for (const auto& rawWire : record.sentData) {
+        const auto netBlock = unwrapNetworkBlock(rawWire);
+        if (netBlock && netBlock->type() == ndn::tlv::Data) {
+          ndn::Data data(*netBlock);
+          if (matchesAuthorizedPrefix(data.getName(), authorizedPrefixes)) {
+            probe.noteData(data);
+          }
+        }
+      }
+      std::size_t observedFromNfd = 0;
+      for (const auto& rawWire : record.receivedData) {
+        const auto netBlock = unwrapNetworkBlock(rawWire);
+        if (netBlock && netBlock->type() == ndn::tlv::Data) {
+          ndn::Data data(*netBlock);
+          if (matchesAuthorizedPrefix(data.getName(), authorizedPrefixes)) {
+            ++observedFromNfd;
+          }
+        }
+      }
+      const auto snapshot = probe.takeSnapshot();
+      if (!record.isReturn) {
+        BOOST_REQUIRE_LE(expectedSegments, dispatchMaxSegments);
+        if (!peerRelayMode)
+          std::cout << "NDNSF_MOE_PROBE_DISPATCH_WALL_MS " << record.wallMs
+                  << " mode=relay round=" << record.roundIndex << '\n';
+        const auto& direction = directions.dispatch;
+        const auto expectedData = checkWireSnapshot(
+          snapshot, direction.endpoint, expectedSegments,
+          activeMainProvider.getSigningCertificateName(),
+          "relay dispatch " + std::to_string(record.roundIndex));
+        expectedDispatchData += expectedData;
+        overallDispatchData += snapshot.data.size();
+        overallDispatchInterests += snapshot.interests.size();
+        if (realTransport) {
+          BOOST_CHECK_EQUAL(observedFromNfd, snapshot.data.size());
+          overallDispatchDataFromNfd += observedFromNfd;
+        }
+      }
+      else {
+        BOOST_REQUIRE_LE(expectedSegments, returnMaxSegments);
+        if (!peerRelayMode)
+          std::cout << "NDNSF_MOE_PROBE_RETURN_WALL_MS " << record.wallMs
+                  << " mode=relay round=" << record.roundIndex << '\n';
+        const auto& direction = directions.returned;
+        const auto expectedData = checkWireSnapshot(
+          snapshot, direction.endpoint, expectedSegments,
+          activeRemoteProvider.getSigningCertificateName(),
+          "relay return " + std::to_string(record.roundIndex));
+        expectedReturnData += expectedData;
+        overallReturnData += snapshot.data.size();
+        overallReturnInterests += snapshot.interests.size();
+        if (realTransport) {
+          BOOST_CHECK_EQUAL(observedFromNfd, snapshot.data.size());
+          overallReturnDataFromNfd += observedFromNfd;
+        }
+      }
+    };
 
     const auto copyFloat32Bytes = [](const float* values, std::size_t count) {
       std::vector<std::uint8_t> bytes(count * sizeof(float));
@@ -5732,9 +5784,13 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     // Block handlers: one block frame becomes one multi-row NDN exchange. The wire
     // bundles keep the sealed row-major layout, so the block's [expert][row]
     // contributions are transposed for the wire and back.
+    const bool retirePeerOutputs = peerRelayMode && std::getenv("NDNSF_MOE_PROBE_MEMBER_MAC") &&
+      std::string(std::getenv("NDNSF_MOE_PROBE_MEMBER_MAC")) == "memberonly";
     const auto dispatchRelayBlock =
       [&](std::size_t roundIndex, const Relay::BatchRequest& request) {
-        auto& direction = roundDirections[roundIndex].dispatch;
+        if (peerRelayMode)
+          peerRound = makeRound(roundIndex);
+        auto& direction = peerRelayMode ? peerRound->dispatch : roundDirections.at(roundIndex).dispatch;
         const std::size_t relayCount = request.expertIds.size();
         const std::size_t relayRows = request.rowCount;
         const std::vector<std::int64_t> relayIdShape =
@@ -5759,6 +5815,14 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         direction.edge.expectedSegments =
           static_cast<std::size_t>(segmentCountForBytes(dispatchBundle.payload.size()));
         direction.edge.expectedBytes = dispatchBundle.payload.size();
+        RelayWireRecord trace{};
+        trace.isReturn = false;
+        trace.roundIndex = roundIndex;
+        if (peerRelayMode) {
+          relayWireObserver.setActive(trace.isReturn, &trace.sentInterests,
+                                      &trace.sentData, &trace.receivedData);
+        }
+        const auto clearObserver = ndn::make_scope_exit([&] { relayWireObserver.clear(); });
         mainIo.publishOutput(sessionId, direction.edge, dispatchBundle);
         auto fetch = remoteIo.prefetchInput(sessionId, direction.edge);
         const auto admitted = awaitFetch(fetch, "relay expert dispatch block");
@@ -5782,13 +5846,25 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         std::memcpy(admittedRequest.activations.data(),
                     admittedActivationTensor.payload.data(),
                     admittedActivationTensor.payload.size());
+        if (peerRelayMode) {
+          trace.bundlePayload.swap(dispatchBundle.payload);
+          verifyRelayWire(trace, *peerRound);
+          trace.bundlePayload.swap(dispatchBundle.payload);
+        }
+        if (retirePeerOutputs) {
+          mainIo.retireSerialMemberOutput(direction.edge);
+          if (roundIndex == 0) {
+            BOOST_CHECK_THROW(mainIo.publishOutput(sessionId, direction.edge, dispatchBundle),
+                              std::logic_error);
+          }
+        }
         return admittedRequest;
       };
 
     const auto returnRelayBlock =
       [&](std::size_t roundIndex, const Relay::BatchResult& result,
           const Relay::BatchRequest& request) {
-        auto& direction = roundDirections[roundIndex].returned;
+        auto& direction = peerRelayMode ? peerRound->returned : roundDirections.at(roundIndex).returned;
         const std::size_t experts = result.expertIds.size();
         const std::size_t rows = request.rowCount;
         const std::vector<std::int64_t> relayIdShape =
@@ -5818,6 +5894,14 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
         direction.edge.expectedSegments =
           static_cast<std::size_t>(segmentCountForBytes(returnBundle.payload.size()));
         direction.edge.expectedBytes = returnBundle.payload.size();
+        RelayWireRecord trace{};
+        trace.isReturn = true;
+        trace.roundIndex = roundIndex;
+        if (peerRelayMode) {
+          relayWireObserver.setActive(trace.isReturn, &trace.sentInterests,
+                                      &trace.sentData, &trace.receivedData);
+        }
+        const auto clearObserver = ndn::make_scope_exit([&] { relayWireObserver.clear(); });
         remoteIo.publishOutput(sessionId, direction.edge, returnBundle);
         auto fetch = mainIo.prefetchInput(sessionId, direction.edge);
         const auto admitted = awaitFetch(fetch, "relay expert return block");
@@ -5843,6 +5927,12 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
             std::memcpy(&admittedResult.contributions[(expert * rows + row) * width],
                         &admittedWire[(row * experts + expert) * width],
                         static_cast<std::size_t>(width) * sizeof(float));
+        if (peerRelayMode) {
+          trace.bundlePayload = std::move(returnBundle.payload);
+          verifyRelayWire(trace, *peerRound);
+        }
+        if (retirePeerOutputs)
+          remoteIo.retireSerialMemberOutput(direction.edge);
         return admittedResult;
       };
 
@@ -5953,76 +6043,8 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
       relayCompleted = blockCompleted;
       BOOST_TEST_MESSAGE("T012 self-driven block exchange rows=" << selfBlockRows);
     }
-    for (const auto& record : relayWireRecords) {
-      const auto expectedSegments =
-        expectedSegmentCountForPayload(record.bundlePayload);
-      const auto& authorizedPrefixes =
-        record.isReturn ? returnPrefixes : dispatchPrefixes;
-      MoeNDNProbe probe;
-      for (const auto& rawWire : record.sentInterests) {
-        const auto netBlock = unwrapNetworkBlock(rawWire);
-        if (netBlock && netBlock->type() == ndn::tlv::Interest) {
-          ndn::Interest interest(*netBlock);
-          if (matchesAuthorizedPrefix(interest.getName(), authorizedPrefixes)) {
-            probe.noteInterest(interest);
-          }
-        }
-      }
-      for (const auto& rawWire : record.sentData) {
-        const auto netBlock = unwrapNetworkBlock(rawWire);
-        if (netBlock && netBlock->type() == ndn::tlv::Data) {
-          ndn::Data data(*netBlock);
-          if (matchesAuthorizedPrefix(data.getName(), authorizedPrefixes)) {
-            probe.noteData(data);
-          }
-        }
-      }
-      std::size_t observedFromNfd = 0;
-      for (const auto& rawWire : record.receivedData) {
-        const auto netBlock = unwrapNetworkBlock(rawWire);
-        if (netBlock && netBlock->type() == ndn::tlv::Data) {
-          ndn::Data data(*netBlock);
-          if (matchesAuthorizedPrefix(data.getName(), authorizedPrefixes)) {
-            ++observedFromNfd;
-          }
-        }
-      }
-      const auto snapshot = probe.takeSnapshot();
-      if (!record.isReturn) {
-        BOOST_REQUIRE_LE(expectedSegments, dispatchMaxSegments);
-        std::cout << "NDNSF_MOE_PROBE_DISPATCH_WALL_MS " << record.wallMs
-                  << " mode=relay round=" << record.roundIndex << '\n';
-        const auto& direction = roundDirections[record.roundIndex].dispatch;
-        const auto expectedData = checkWireSnapshot(
-          snapshot, direction.endpoint, expectedSegments,
-          activeMainProvider.getSigningCertificateName(),
-          "relay dispatch " + std::to_string(record.roundIndex));
-        expectedDispatchData += expectedData;
-        overallDispatchData += snapshot.data.size();
-        overallDispatchInterests += snapshot.interests.size();
-        if (realTransport) {
-          BOOST_CHECK_EQUAL(observedFromNfd, expectedData);
-          overallDispatchDataFromNfd += observedFromNfd;
-        }
-      }
-      else {
-        BOOST_REQUIRE_LE(expectedSegments, returnMaxSegments);
-        std::cout << "NDNSF_MOE_PROBE_RETURN_WALL_MS " << record.wallMs
-                  << " mode=relay round=" << record.roundIndex << '\n';
-        const auto& direction = roundDirections[record.roundIndex].returned;
-        const auto expectedData = checkWireSnapshot(
-          snapshot, direction.endpoint, expectedSegments,
-          activeRemoteProvider.getSigningCertificateName(),
-          "relay return " + std::to_string(record.roundIndex));
-        expectedReturnData += expectedData;
-        overallReturnData += snapshot.data.size();
-        overallReturnInterests += snapshot.interests.size();
-        if (realTransport) {
-          BOOST_CHECK_EQUAL(observedFromNfd, expectedData);
-          overallReturnDataFromNfd += observedFromNfd;
-        }
-      }
-    }
+    for (const auto& record : relayWireRecords)
+      verifyRelayWire(record, roundDirections.at(record.roundIndex));
     std::cout << std::flush;
     BOOST_REQUIRE_GE(relayCompleted, 1U);
     BOOST_TEST_MESSAGE("T012 sparse-expert relay dispatched="
@@ -8804,27 +8826,27 @@ BOOST_AUTO_TEST_CASE(BlockRelayExchangesEveryRowAndEndsOnCleanEof)
   BOOST_REQUIRE_EQUAL(::socketpair(AF_UNIX, SOCK_STREAM, 0, mainPair), 0);
   BOOST_REQUIRE_EQUAL(::socketpair(AF_UNIX, SOCK_STREAM, 0, remotePair), 0);
 
-  const std::vector<std::int64_t> ids{7, 9};
+  const std::vector<std::int64_t> ids{1, 3, 5, 7, 9, 11, 13, 15};
   const std::vector<float> activations = rowValues(3, 0.0F);
-  const std::vector<float> contributions(2 * 3 * kWidth, 0.0F);
+  const std::vector<float> contributions(ids.size() * 3 * kWidth, 0.0F);
   const auto requestBytes = blockPayload(ids, activations);
   const auto resultBytes = blockPayload(ids, contributions);
 
   std::string backendError;
   std::thread backend([&] {
     try {
-      BOOST_REQUIRE(writeAllBytes(mainPair[0], blockHeader(2, 3)));
+      BOOST_REQUIRE(writeAllBytes(mainPair[0], blockHeader(ids.size(), 3)));
       BOOST_REQUIRE(writeAllBytes(mainPair[0], requestBytes));
       std::vector<std::uint8_t> admittedHeader(kHeaderBytes);
       BOOST_REQUIRE(readAllBytes(remotePair[0], admittedHeader));
-      BOOST_REQUIRE(admittedHeader == blockHeader(2, 3));
+      BOOST_REQUIRE(admittedHeader == blockHeader(ids.size(), 3));
       std::vector<std::uint8_t> admitted(requestBytes.size());
       BOOST_REQUIRE(readAllBytes(remotePair[0], admitted));
       BOOST_REQUIRE(admitted == requestBytes);
-      BOOST_REQUIRE(writeAllBytes(remotePair[0], blockHeader(2, 3)));
+      BOOST_REQUIRE(writeAllBytes(remotePair[0], blockHeader(ids.size(), 3)));
       BOOST_REQUIRE(writeAllBytes(remotePair[0], resultBytes));
       BOOST_REQUIRE(readAllBytes(mainPair[0], admittedHeader));
-      BOOST_REQUIRE(admittedHeader == blockHeader(2, 3));
+      BOOST_REQUIRE(admittedHeader == blockHeader(ids.size(), 3));
       std::vector<std::uint8_t> admittedResult(resultBytes.size());
       BOOST_REQUIRE(readAllBytes(mainPair[0], admittedResult));
       BOOST_REQUIRE(admittedResult == resultBytes);
@@ -8852,7 +8874,7 @@ BOOST_AUTO_TEST_CASE(BlockRelayExchangesEveryRowAndEndsOnCleanEof)
 
   BOOST_CHECK_EQUAL(completed, 1U);
   BOOST_CHECK_EQUAL(dispatchedRows, 3U);
-  BOOST_CHECK_EQUAL(returnedContributions, 6U);
+  BOOST_CHECK_EQUAL(returnedContributions, 24U);
   BOOST_CHECK(backendError.empty());
   ::close(mainPair[1]);
   ::close(remotePair[1]);
@@ -8893,7 +8915,8 @@ BOOST_AUTO_TEST_CASE(BlockRelayRejectsAGeometryMismatch)
   ::close(remotePair[1]);
 }
 
-BOOST_AUTO_TEST_CASE(BlockRelayRejectsDuplicateExpertIds)
+void
+checkInvalidExpertIds(const std::vector<std::int64_t>& ids)
 {
   int mainPair[2] = {-1, -1};
   int remotePair[2] = {-1, -1};
@@ -8902,7 +8925,7 @@ BOOST_AUTO_TEST_CASE(BlockRelayRejectsDuplicateExpertIds)
 
   std::thread backend([&] {
     writeAllBytes(mainPair[0], blockHeader(2, 1));
-    writeAllBytes(mainPair[0], blockPayload({5, 5}, rowValues(1, 0.0F)));
+    writeAllBytes(mainPair[0], blockPayload(ids, rowValues(1, 0.0F)));
     ::close(mainPair[0]);
     ::close(remotePair[0]);
   });
@@ -8917,6 +8940,16 @@ BOOST_AUTO_TEST_CASE(BlockRelayRejectsDuplicateExpertIds)
   backend.join();
   ::close(mainPair[1]);
   ::close(remotePair[1]);
+}
+
+BOOST_AUTO_TEST_CASE(BlockRelayRejectsDuplicateExpertIds)
+{
+  checkInvalidExpertIds({5, 5});
+}
+
+BOOST_AUTO_TEST_CASE(BlockRelayRejectsMixedLayers)
+{
+  checkInvalidExpertIds({5, (1LL << 32) | 6});
 }
 
 BOOST_AUTO_TEST_SUITE_END()

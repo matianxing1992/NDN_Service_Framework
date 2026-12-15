@@ -43,6 +43,8 @@ public:
   static constexpr std::size_t WIDTH = 2048;
   static constexpr std::size_t EXPERT_COUNT = 2;
   static constexpr std::size_t MAX_DISPATCHES = 1024;
+  // One peer block per participating layer, including warm-up and two generations.
+  static constexpr std::size_t MAX_PEER_DISPATCHES = 49152;
 
   struct Input
   {
@@ -84,7 +86,7 @@ public:
   run(const DispatchHandler& dispatch, const ReturnHandler& returned);
 
   static constexpr std::size_t MAX_BATCH_ROWS = 32;
-  static constexpr std::size_t MAX_BATCH_EXPERTS = 4;
+  static constexpr std::size_t MAX_BATCH_EXPERTS = 8;
 
   /** One block of de-duplicated activation rows for a fixed expert set. */
   struct BatchRequest
@@ -682,6 +684,9 @@ SparseExpertRelay::validateBatchRequest(const BatchRequest& request)
     throw std::runtime_error("batched relay activation size does not match its row count");
   for (const auto id : request.expertIds) {
     const auto expert = static_cast<std::uint64_t>(id) & 0xffffffffULL;
+    const auto layer = static_cast<std::uint64_t>(id) >> 32;
+    if (layer != (static_cast<std::uint64_t>(request.expertIds.front()) >> 32))
+      throw std::runtime_error("relay input spans multiple layers");
     if (expert > 255)
       throw std::runtime_error("relay input expert ID is outside 0..255");
   }
@@ -821,9 +826,9 @@ SparseExpertRelay::runPeerBatched(const BatchDispatchHandler& dispatch,
           "main relay stream ended before a completed dispatch");
       break;
     }
-    if (completed == MAX_DISPATCHES)
+    if (completed == MAX_PEER_DISPATCHES)
       throw std::runtime_error(
-        "relay accepts at most " + std::to_string(MAX_DISPATCHES) +
+        "relay accepts at most " + std::to_string(MAX_PEER_DISPATCHES) +
         " dispatches");
     std::size_t experts = 0;
     std::size_t rows = 0;

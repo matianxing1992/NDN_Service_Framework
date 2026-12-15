@@ -19,7 +19,11 @@ parser.add_argument("--remote-slots", type=int, default=64)
 args = parser.parse_args()
 configuration = json.loads(args.config.read_text())
 reference_path = Path(configuration["reference"])
-reference = json.loads(reference_path.read_bytes())
+reference_bytes = reference_path.read_bytes()
+reference_hash = hashlib.sha256(reference_bytes).hexdigest()
+if configuration.get("referenceSha256", reference_hash) != reference_hash:
+    raise ValueError("sealed token reference digest mismatch")
+reference = json.loads(reference_bytes)
 prompt, tokens = reference["promptTokenIds"], reference["tokenIds"]
 assert len(prompt) == 4096 and len(tokens) == reference["maxNewTokens"] == 512
 argv = list(configuration["arguments"])
@@ -40,7 +44,7 @@ if fd:
 args.output.mkdir()
 (args.output / "config.json").write_text(json.dumps(dict(
     arguments=argv, environment=env, reference=str(reference_path),
-    referenceSha256=hashlib.sha256(reference_path.read_bytes()).hexdigest()), indent=2) + "\n")
+    referenceSha256=reference_hash), indent=2) + "\n")
 def interrupted(signum, frame):
     raise InterruptedError(f"benchmark interrupted by signal {signum}")
 
@@ -100,7 +104,11 @@ with (args.output / "stderr.log").open("w") as errors, (args.output / "stdout.lo
                     fields = line.split()
                     if fields[1:3] != ["512", "4096"] or len(received) != 512:
                         raise RuntimeError(line)
-                    row = dict(round=issued, ttft_s=emitted[0]-started,
+                    intervals = sorted(1000 * (later - earlier)
+                                       for earlier, later in zip(emitted, emitted[1:]))
+                    row = dict(round=issued, intervals=len(intervals),
+                               inter_token_ms={str(q): intervals[(len(intervals)*q+99)//100-1]
+                                               for q in (50, 95, 99)}, ttft_s=emitted[0]-started,
                                decode_tok_s=511 / (emitted[-1] - emitted[0]), total_s=end-started,
                                token_match=not mismatch, first_mismatch=mismatch[:1],
                                mismatches=len(mismatch), status_line=line,

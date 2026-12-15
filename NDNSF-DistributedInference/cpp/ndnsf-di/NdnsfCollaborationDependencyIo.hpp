@@ -128,8 +128,19 @@ public:
                 const DependencyEdge& edge,
                 const TensorBundle& bundle) override;
 
+  /**
+   * Retire the sole outstanding publication of a serial single-consumer stream
+   * after the consumer admitted it. No operation through this index may be
+   * published again on this IO. The Core FIFO retains its bounded wire copies.
+   */
+  void
+  retireSerialMemberOutput(const DependencyEdge& edge);
+
 private:
   friend struct PrefetchWorkerOracle;
+
+  std::shared_ptr<const std::vector<std::uint8_t>>
+  memberKey(const DependencyEdge& edge) const;
 
   PrefetchOperation
   startPrefetch(const std::string& sessionId, const DependencyEdge& edge, bool observeFirstRead);
@@ -170,6 +181,7 @@ private:
   // Exact lookup by the complete component sequence of the validated Name.
   std::unordered_map<std::string, CachedTensorPublication> m_tensorPublications;
   std::size_t m_tensorPublicationBytes = 0;
+  std::optional<std::uint64_t> m_retiredThrough;
   // One invocation-owned advisory, learned only from a fully admitted decode
   // object. It never authorizes input or replaces the next signed manifest.
   struct DecodedTensorSizing {

@@ -950,6 +950,42 @@ NdnsfCollaborationDependencyIo::~NdnsfCollaborationDependencyIo()
   }
 }
 
+std::shared_ptr<const std::vector<std::uint8_t>>
+NdnsfCollaborationDependencyIo::memberKey(const DependencyEdge& edge) const
+{
+  if (m_signaturePathOnly)
+    return {};
+  if (m_sessionMacKey)
+    return m_sessionMacKey;
+  auto salt = m_groupCoordinator->unwrapEdgeSalt(edge.collectiveOperationIndex);
+  if (!salt || salt->empty())
+    return {};
+  return std::make_shared<const std::vector<std::uint8_t>>(std::move(*salt));
+}
+
+void
+NdnsfCollaborationDependencyIo::retireSerialMemberOutput(const DependencyEdge& edge)
+{
+  if (!m_memberOnly || !edge.useNdnsfDataV1 || edge.consumerRoles.size() != 1 ||
+      !m_groupCoordinator || m_exactPacketDiskBudget != 0)
+    throw std::invalid_argument("retirement requires a serial member stream");
+  const auto producer = findProducerForEdge(*m_groupCoordinator, edge);
+  if (!producer || producer->name != m_ctx.localProvider())
+    throw std::invalid_argument("retirement requires the local Producer");
+  const auto names = validateTensorReference(edge, producer->member, producer->name,
+                                             m_groupCoordinator->capability());
+  const auto& wire = names.plannedName.wireEncode();
+  std::string key(reinterpret_cast<const char*>(wire.value()), wire.value_size());
+  std::lock_guard<std::mutex> lock(m_tensorPublicationMutex);
+  const auto entry = m_tensorPublications.find(key);
+  if (m_tensorPublications.size() != 1 || entry == m_tensorPublications.end() ||
+      entry->second.originals.empty() || entry->second.wireBytes != m_tensorPublicationBytes)
+    throw std::logic_error("expected one outstanding member publication");
+  m_retiredThrough = edge.collectiveOperationIndex;
+  m_tensorPublications.erase(entry);
+  m_tensorPublicationBytes = 0;
+}
+
 std::future<TensorBundle>
 NdnsfCollaborationDependencyIo::prefetchInput(const std::string& sessionId,
                                               const DependencyEdge& edge)
@@ -1116,15 +1152,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           : std::optional<std::uint32_t>(geometry.sourceSegments);
       CollaborationTransferMetrics memberAuthMetrics;
       if (!m_signaturePathOnly) {
-        std::shared_ptr<const std::vector<std::uint8_t>> manifestKey = m_sessionMacKey;
-        if (!manifestKey) {
-          const auto salt = m_groupCoordinator->unwrapEdgeSalt(edge.collectiveOperationIndex);
-          if (salt && !salt->empty()) {
-            manifestKey = std::make_shared<const std::vector<std::uint8_t>>(
-              salt->begin(), salt->end());
-          }
-        }
-        if (manifestKey) {
+        if (const auto manifestKey = memberKey(edge)) {
           memberAuthMetrics.memberAuthMode =
             CollaborationTransferMetrics::MemberAuthMode::SessionMac;
           memberAuthMetrics.sessionMacKey = manifestKey;
@@ -1220,9 +1248,11 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         : edge.segmentManifest->sourceSegments;
       const auto segmentPayloadBytes = edge.segmentManifest
         ? edge.segmentManifest->segmentPayloadBytes : edge.prefetchSegmentBytes;
-      if (count < 2 || count > ndn_service_framework::SegmentManifestVerifier::MAX_SOURCE_PACKETS ||
+      const auto key = memberKey(edge);
+      if (count < 2 || count > authority.operation.maxSegments || count > edge.maxSegments ||
+          count > ndn_service_framework::SegmentManifestVerifier::MAX_SOURCE_PACKETS ||
           segmentPayloadBytes == 0 ||
-          segmentPayloadBytes > ndn::MAX_NDN_PACKET_SIZE || !m_sessionMacKey) {
+          segmentPayloadBytes > ndn::MAX_NDN_PACKET_SIZE || !key) {
         throw std::invalid_argument("member-only tensor exceeds sealed geometry or has no edge salt");
       }
       std::vector<ndn::Name> memberNames;
@@ -1233,7 +1263,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       CollaborationTransferMetrics memberAuthMetrics;
       memberAuthMetrics.memberAuthMode =
         CollaborationTransferMetrics::MemberAuthMode::SessionMac;
-      memberAuthMetrics.sessionMacKey = m_sessionMacKey;
+      memberAuthMetrics.sessionMacKey = key;
       memberAuthMetrics.rootUsesMemberMac = true;
       const auto memberWireLimit =
         std::min<std::uint64_t>(memberCapability.maxInflightBytes, 64U << 20);
@@ -1309,6 +1339,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         decodedMembers.push_back({std::move(exactName), std::move(decoded), ciphertext,
                                   std::move(memberData)});
       }
+      if (sealedTotalBytes > authority.operation.maxBytes ||
+          (edge.expectedBytes != 0 && edge.expectedBytes != sealedTotalBytes))
+        throw std::runtime_error("member-only byte count differs from the admitted operation");
       // Pass 2: restore the plan bindings with the exact sealed geometry and
       // accept each member.
       std::map<std::uint64_t, std::vector<std::uint8_t>> plaintextBySegment;
@@ -1433,14 +1466,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           segmentMetrics.localWorkObserver =
             detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge));
           if (!m_signaturePathOnly) {
-            std::shared_ptr<const std::vector<std::uint8_t>> fetchKey = m_sessionMacKey;
-            if (!fetchKey) {
-              const auto salt = m_groupCoordinator->unwrapEdgeSalt(edge.collectiveOperationIndex);
-              if (salt && !salt->empty()) {
-                fetchKey = std::make_shared<const std::vector<std::uint8_t>>(salt->begin(), salt->end());
-              }
-            }
-            if (fetchKey) {
+            if (const auto fetchKey = memberKey(edge)) {
               segmentMetrics.memberAuthMode =
                 CollaborationTransferMetrics::MemberAuthMode::SessionMac;
               segmentMetrics.sessionMacKey = fetchKey;
@@ -1556,14 +1582,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               result.metrics.localWorkObserver =
                 detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge));
               if (!m_signaturePathOnly) {
-                std::shared_ptr<const std::vector<std::uint8_t>> fetchKey = m_sessionMacKey;
-                if (!fetchKey) {
-                  const auto salt = m_groupCoordinator->unwrapEdgeSalt(edge.collectiveOperationIndex);
-                  if (salt && !salt->empty()) {
-                    fetchKey = std::make_shared<const std::vector<std::uint8_t>>(salt->begin(), salt->end());
-                  }
-                }
-                if (fetchKey) {
+                if (const auto fetchKey = memberKey(edge)) {
                   result.metrics.memberAuthMode =
                     CollaborationTransferMetrics::MemberAuthMode::SessionMac;
                   result.metrics.sessionMacKey = fetchKey;
@@ -2947,6 +2966,8 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       NativeWorkScope cacheLockWork(m_workStatistics, "tensor-publication-lock", NativeWorkKind::WAIT);
       originalLock.lock();
       cacheLockWork.finish();
+      if (m_retiredThrough && edge.collectiveOperationIndex <= *m_retiredThrough)
+        throw std::logic_error("cannot republish a retired tensor operation");
       auto cached = m_tensorPublications.find(objectKey);
       if (cached != m_tensorPublications.end()) {
         if (cached->second.fingerprint != fingerprint)
@@ -3100,21 +3121,15 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       transportMetrics.localWorkObserver = detail::makeCollaborationWorkObserver(
         m_workStatistics, publicationInferenceEpochForEdge(edge));
       if (!m_signaturePathOnly) {
-        std::shared_ptr<const std::vector<std::uint8_t>> publishKey = m_sessionMacKey;
-        if (!publishKey) {
-          const auto salt = m_groupCoordinator->unwrapEdgeSalt(edge.collectiveOperationIndex);
-          if (salt && !salt->empty()) {
-            publishKey = std::make_shared<const std::vector<std::uint8_t>>(
-              salt->begin(), salt->end());
-          }
-        }
-        if (publishKey) {
+        if (const auto publishKey = memberKey(edge)) {
           transportMetrics.memberAuthMode =
             CollaborationTransferMetrics::MemberAuthMode::SessionMac;
           transportMetrics.sessionMacKey = publishKey;
           transportMetrics.rootUsesMemberMac = true;
         }
       }
+      if (m_memberOnly && !transportMetrics.sessionMacKey)
+        throw std::invalid_argument("member-only publication requires an admitted edge key");
       const auto saltDone = std::chrono::steady_clock::now();
       bool published = false;
       // Phase 2: the plan carries the geometry, so no root/manifest object is
