@@ -318,6 +318,24 @@ def sample_gpus(receipt):
                 receipt['gpuProcesses'] = processes
 
 
+def check_tensor_cpu(processes, cpu, *, bind=False):
+    counts = {}
+    for role in ('main', 'remote', 'fast'):
+        child = processes[role]
+        if child.poll() is not None:
+            raise RuntimeError(f'{role} exited before CPU affinity check')
+        # Only the actor's threads, never its already running GPU child.
+        tasks = Path(f'/proc/{child.pid}/task')
+        if bind:
+            for task in tasks.iterdir():
+                os.sched_setaffinity(int(task.name), {cpu})
+        masks = [os.sched_getaffinity(int(task.name)) for task in tasks.iterdir()]
+        if not masks or any(mask != {cpu} for mask in masks):
+            raise RuntimeError(f'{role} threads not confined to tensor CPU {cpu}')
+        counts[role] = len(masks)
+    return counts
+
+
 def sha256(path):
     checksum = hashlib.sha256()
     with path.open('rb') as stream:
@@ -352,7 +370,7 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_d
 
 def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False,
         rounds=1, provider_cpus=None, exact_decode_dispatches=False, direction_mac=False,
-        fast_forwarder=False):
+        fast_forwarder=False, tensor_cpu=None):
     provider_cpus = provider_cpus or {}
     receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches,
                       direction_mac)
@@ -481,12 +499,21 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                 if any(failed_role(output / (role + '.log')) for role in ('main', 'remote')):
                     raise RuntimeError('provider failed, see role logs')
                 sample_gpus(receipt)
+                if (tensor_cpu is not None and 'tensorCpu' not in receipt and
+                        'gpuProcesses' in receipt):
+                    counts = check_tensor_cpu(processes, tensor_cpu, bind=True)
+                    receipt['tensorCpu'] = dict(cpu=tensor_cpu, boundUs=time.monotonic_ns() // 1000,
+                                                threads=counts, rounds=[])
                 sample_memory(receipt, processes)
                 time.sleep(1)
             if user.returncode != 0 or 'EP_MATCH ' not in (output / (requester + '.log')).read_text():
                 raise RuntimeError(f'{requester} exited {user.returncode}, see its log')
             for role in ('main', 'remote'):
                 wait_for(role, f'EP_ROLE_DONE role={role} round={round_id} ', 15)
+            if tensor_cpu is not None:
+                if 'tensorCpu' not in receipt:
+                    raise RuntimeError('both GPU backends required before tensor CPU binding')
+                receipt['tensorCpu']['rounds'].append(check_tensor_cpu(processes, tensor_cpu))
         receipt['success'] = True
     finally:
         stop.touch()
@@ -523,8 +550,11 @@ if __name__ == '__main__':
                         help='route exact tensor packets over private Fast sockets, keeping NFD control')
     parser.add_argument('--rounds', type=int, choices=(1, 2), default=1,
                         help='run a cold request, optionally followed by a retained-backend warm request')
-    parser.add_argument('--provider-cpus', nargs=2, metavar=('MAIN', 'REMOTE'),
-                        help='pin the C++ main and remote EP providers to nonoverlapping CPU lists')
+    placement = parser.add_mutually_exclusive_group()
+    placement.add_argument('--provider-cpus', nargs=2, metavar=('MAIN', 'REMOTE'),
+                           help='pin main and remote EP providers to nonoverlapping CPU lists')
+    placement.add_argument('--tensor-cpu', type=int, metavar='CPU',
+                           help='pin both Provider processes and Fast to one CPU after GPU startup')
     args = parser.parse_args()
     if args.exact_decode_returns and not args.edge_mac:
         parser.error('--exact-decode-returns needs --edge-mac')
@@ -532,6 +562,11 @@ if __name__ == '__main__':
         parser.error('--exact-decode-dispatches needs --exact-decode-returns')
     if args.direction_mac and not args.exact_decode_dispatches:
         parser.error('--direction-mac needs --exact-decode-dispatches')
+    if args.tensor_cpu is not None:
+        if not args.fast_forwarder:
+            parser.error('--tensor-cpu needs --fast-forwarder')
+        if args.tensor_cpu not in os.sched_getaffinity(0):
+            parser.error('--tensor-cpu outside allowed CPUs')
     provider_cpus = {}
     if args.provider_cpus is not None:
         allowed = os.sched_getaffinity(0)
@@ -549,4 +584,5 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='ep-actors-', dir='/tmp') as temp:
         run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
             args.timing, args.edge_mac, args.exact_decode_returns, args.rounds,
-            provider_cpus, args.exact_decode_dispatches, args.direction_mac, args.fast_forwarder)
+            provider_cpus, args.exact_decode_dispatches, args.direction_mac, args.fast_forwarder,
+            args.tensor_cpu)
