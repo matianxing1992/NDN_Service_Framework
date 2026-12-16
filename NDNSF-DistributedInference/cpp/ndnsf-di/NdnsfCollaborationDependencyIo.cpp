@@ -1079,6 +1079,27 @@ NdnsfCollaborationDependencyIo::prefetchInput(const std::string& sessionId,
   return std::move(operation.result);
 }
 
+struct NdnsfCollaborationDependencyIo::SerialRead
+{
+  const std::string& sessionId;
+  const DependencyEdge& edge;
+  const std::function<void()>& checkActive;
+  const std::function<void()>& afterStart;
+  TensorBundle result;
+};
+
+TensorBundle
+NdnsfCollaborationDependencyIo::readSerialMemberInput(
+  const std::string& sessionId, const DependencyEdge& edge,
+  const std::function<void()>& checkActive, const std::function<void()>& afterStart)
+{
+  if (!edge.useNdnsfDataV1 || !edge.memberOnlyDataPlane || !edge.expectedSegments || !checkActive)
+    throw std::invalid_argument("serial read requires an exact member batch and activity guard");
+  SerialRead read{sessionId, edge, checkActive, afterStart, {}};
+  startPrefetch(sessionId, edge, Notify::NONE, &read);
+  return std::move(read.result);
+}
+
 PromptCancellableDependencyIo::PrefetchOperation
 NdnsfCollaborationDependencyIo::prefetchInputWithFirstReadBarrier(
   const std::string& sessionId,
@@ -1097,7 +1118,7 @@ NdnsfCollaborationDependencyIo::prefetchInputWithCompletion(const std::string& s
 PromptCancellableDependencyIo::PrefetchOperation
 NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                                             const DependencyEdge& edge,
-                                            Notify notify)
+                                            Notify notify, SerialRead* serial)
 {
   const bool observeFirstRead = notify == Notify::FIRST_READ;
   if (edge.plannedDataName.empty() && !edge.useNdnsfDataV1) {
@@ -1266,9 +1287,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge)),
         std::move(onComplete), &memberAuthMetrics);
     };
-  // The arm and fetch phases run after this call returns, so they share one
-  // immutable request snapshot instead of borrowing the caller's lvalues or
-  // deep-copying the session and edge into each callback.
+  // Only the synchronous serial read can borrow the caller's inputs. Async
+  // arm and fetch callbacks share an immutable snapshot.
   struct ReadSnapshot
   {
     ReadSnapshot(const std::string& sessionId, const DependencyEdge& edge)
@@ -1280,11 +1300,11 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
     std::string sessionId;
     DependencyEdge edge;
   };
-  const auto snapshot = std::make_shared<const ReadSnapshot>(sessionId, edge);
-  auto fetch = [this, snapshot, cancelled, reportFirstRead, authorize,
+  const auto snapshot = serial ? nullptr : std::make_shared<const ReadSnapshot>(sessionId, edge);
+  auto fetch = [this, snapshot, serial, cancelled, reportFirstRead, authorize,
                 startManifestRead, memberOnly](PendingRoot* ready = nullptr) -> std::optional<TensorBundle> {
-   const std::string& sessionId = snapshot->sessionId;
-   const DependencyEdge& edge = snapshot->edge;
+   const std::string& sessionId = serial ? serial->sessionId : snapshot->sessionId;
+   const DependencyEdge& edge = serial ? serial->edge : snapshot->edge;
    NativeWorkScope workerWork(m_workStatistics, "dependency-prefetch-worker",
                               NativeWorkKind::LOCAL, inferenceEpochForEdge(edge));
    if (ready && m_prefetchQueue->applicationReady && m_workStatistics) {
@@ -1397,6 +1417,15 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         std::cout << "NDNSF_MEMBER_ONLY_FETCH role=" << edge.consumerRole
                   << " count=" << count << " first=" << memberNames.front().toUri()
                   << std::endl;
+      }
+      if (serial) {
+        if (serial->afterStart)
+          serial->afterStart();
+        // Preserve the stream's activity checks and the exact operation's
+        // own deadline/abort path in get(). Unwinding cancels the operation.
+        while (ReadClock::now() < authority.deadline &&
+               memberOperation.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready)
+          serial->checkActive();
       }
       auto memberBatch = memberOperation.get();
       if (memberDiag) {
@@ -2680,6 +2709,10 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
      throw;
    }
   };
+  if (serial) {
+    serial->result = fetch().value();
+    return {};
+  }
   if (std::getenv("NDNSF_MEMBER_ONLY_DIAG") != nullptr) {
     std::cout << "NDNSF_PREFETCH_DISPATCH queue=" << (m_prefetchQueue ? 1 : 0) << std::endl;
   }

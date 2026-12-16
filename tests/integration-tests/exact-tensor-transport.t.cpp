@@ -796,6 +796,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     mode == "inline-deferred-cancel";
   const bool deferredBarrier = mode == "inline-deferred-barrier";
   const bool cancelManifestMembers = mode == "manifest-authenticated-cancel";
+  const bool cancelSerial = mode == "serial-member-cancel";
   const bool manifestMac = mode == "manifest-authenticated-mac";
   const bool manifestAuthenticated =
     mode == "manifest-authenticated" || cancelManifestMembers || manifestMac;
@@ -1106,7 +1107,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool feedback = mode == "feedback" || mode == "feedback-next" || semanticFeedback;
   operation.operationIndex = feedback ? (mode == "feedback" ? 2 : 5) : 7;
   if (observedSizing && mode != "inline-observed-prefill") operation.operationIndex = 15;
-  operation.kind = feedback ? "TOKEN_FEEDBACK" :
+  operation.kind = cancelSerial ? "EXPERT_DISPATCH" : feedback ? "TOKEN_FEEDBACK" :
     (sharedFanout || deferredInlineRoot || deferredBarrier) ? "TENSOR_PARTIAL" :
     "PIPELINE_TRANSFER";
   operation.producerRanks = {"0"};
@@ -1138,8 +1139,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       });
   }
   std::vector<GroupMemberV1> members{
-    {producer.getName().toUri(), 0, "offer-producer", producer.getName().toUri()},
-    {consumer.getName().toUri(), 1, "offer-consumer", consumer.getName().toUri()}};
+    {producer.getName().toUri(), 0, "offer-producer", producer.getName().toUri(), cancelSerial},
+    {consumer.getName().toUri(), 1, "offer-consumer", consumer.getName().toUri(), cancelSerial}};
   if (sharedFanout) {
     const auto name = environment.provider(2).getName().toUri();
     members.push_back({name, 2, "offer-second-consumer", name});
@@ -1187,6 +1188,10 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   endpoint.inlineFirstSegment = inlineDelivery;
   if (manifestAuthenticated) {
     endpoint.segmentManifest = TensorSegmentManifestGeometry{manifestSourceSegments, 7000};
+  }
+  if (cancelSerial) {
+    endpoint.segmentManifest = TensorSegmentManifestGeometry{
+      static_cast<std::uint32_t>(operation.maxSegments), 7000, true};
   }
   if (semanticFeedback) {
     endpoint.namingStepId = "token-feedback";
@@ -1522,6 +1527,45 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     // The failed reservation must leave this same endpoint publishable.
   }
   const auto expectedSegments = 1 + (original.payload.size() - 1) / chunkSize;
+  if (cancelSerial) {
+    consumerIo.setMemberSessionMacKey(manifestKey);
+    BOOST_CHECK_THROW(consumerIo.readSerialMemberInput("session-v3", edge, [] {}),
+                      std::invalid_argument);
+    edge.memberOnlyDataPlane = true;
+    edge.expectedSegments = expectedSegments;
+    edge.expectedBytes = original.payload.size();
+    // Leave the Data unpublished and interrupt the actual read after the
+    // Face has expressed an Interest. Both callbacks belong to the consumer.
+    std::atomic_bool interrupt{false};
+    std::thread::id reader, armed, checked;
+    auto read = std::async(std::launch::async, [&] {
+      reader = std::this_thread::get_id();
+      return consumerIo.readSerialMemberInput("session-v3", edge, [&] {
+        checked = std::this_thread::get_id();
+        if (interrupt.load())
+          throw std::runtime_error("serial consumer stopped");
+      }, [&] { armed = std::this_thread::get_id(); });
+    });
+    environment.pumpUntil([&] {
+      if (segmentInterests != 0)
+        interrupt.store(true);
+      return read.wait_for(0ms) == std::future_status::ready;
+    });
+    BOOST_REQUIRE(read.wait_for(0ms) == std::future_status::ready);
+    BOOST_CHECK_EXCEPTION(read.get(), std::runtime_error, [] (const auto& error) {
+      return std::string(error.what()) == "serial consumer stopped";
+    });
+    BOOST_CHECK(reader == armed && reader == checked);
+    BOOST_CHECK(!PrefetchWorkerOracle::hasCompatibilityWorkers(consumerIo));
+    BOOST_CHECK_EQUAL(manifestInterests.load(), 0U);
+    BOOST_REQUIRE(!issuedSourceInterests.empty());
+    bool drained = false;
+    boost::asio::post(consumerFace.getIoContext(), [&] { drained = true; });
+    environment.pumpUntil([&] { return drained; });
+    probeCancelledSourcePending(consumerFace, environment.keyChain(),
+                                producer.getName(), issuedSourceInterests);
+    return;
+  }
   if (prefetch) {
     edge.prefetchBundleBytes = original.payload.size();
     edge.prefetchSegmentBytes = chunkSize;
@@ -2935,6 +2979,11 @@ BOOST_AUTO_TEST_CASE(ManifestTensorUsesProvenDigestNamesAndReplaysOriginals)
 BOOST_AUTO_TEST_CASE(MacManifestTensorRejectsKeyChangeAndReplaysOriginals)
 {
   runTransfer("manifest-authenticated-mac", true, 0, 1);
+}
+
+BOOST_AUTO_TEST_CASE(SerialMemberGuardCancelsOutstandingInterestsOnReader)
+{
+  runTransfer("serial-member-cancel", true, 0, 1);
 }
 
 BOOST_AUTO_TEST_CASE(AuthenticatedMemberContentChargesFullWire)

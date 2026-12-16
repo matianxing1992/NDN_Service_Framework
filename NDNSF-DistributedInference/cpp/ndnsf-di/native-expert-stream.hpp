@@ -158,8 +158,9 @@ private:
   dispatch(std::size_t rank, const Batch& batch, bool terminal);
 
   Batch
-  receive(const std::shared_future<TensorBundle>& pending, const DependencyEdge& input,
-          bool returned);
+  receive(Peer& channel, const DependencyEdge& input, bool returned,
+          const std::shared_future<TensorBundle>& pending,
+          const std::function<void()>& afterStart = {});
 
 private:
   Context& m_context;

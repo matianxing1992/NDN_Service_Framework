@@ -104,6 +104,17 @@ public:
   std::future<TensorBundle>
   prefetchInput(const std::string& sessionId, const DependencyEdge& edge) override;
 
+  /**
+   * Read one exact member batch on its serial consumer's worker. The caller
+   * owns the stream until return and must not run on the Face thread.
+   * afterStart may prepare local work while the Face fetches the members.
+   * checkActive may throw to cancel an outstanding read.
+   */
+  TensorBundle
+  readSerialMemberInput(const std::string& sessionId, const DependencyEdge& edge,
+                        const std::function<void()>& checkActive,
+                        const std::function<void()>& afterStart = {});
+
   PromptCancellableDependencyIo::PrefetchOperation
   prefetchInputWithFirstReadBarrier(
     const std::string& sessionId, const DependencyEdge& edge) override;
@@ -159,8 +170,11 @@ private:
 
   enum class Notify { NONE, RESULT, FIRST_READ };
 
+  struct SerialRead;
+
   PrefetchOperation
-  startPrefetch(const std::string& sessionId, const DependencyEdge& edge, Notify notify);
+  startPrefetch(const std::string& sessionId, const DependencyEdge& edge, Notify notify,
+                SerialRead* serial = nullptr);
 
   ndn_service_framework::ServiceProvider::CollaborationContext& m_ctx;
   // CollaborationContext fixes the requester Name at construction. Keep its

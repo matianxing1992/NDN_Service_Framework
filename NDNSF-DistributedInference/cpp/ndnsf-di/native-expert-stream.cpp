@@ -366,12 +366,22 @@ NativeExpertStream::edge(std::size_t rank, bool returned)
 }
 
 NativeExpertStream::Batch
-NativeExpertStream::receive(const std::shared_future<TensorBundle>& pending,
-                            const DependencyEdge& input, bool returned)
+NativeExpertStream::receive(Peer& channel, const DependencyEdge& input, bool returned,
+                            const std::shared_future<TensorBundle>& pending,
+                            const std::function<void()>& afterStart)
 {
-  while (pending.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready)
-    requireActive();
-  const auto& bundle = pending.get();
+  TensorBundle local;
+  if (pending.valid()) {
+    if (afterStart)
+      afterStart();
+    while (pending.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready)
+      requireActive();
+  }
+  else {
+    local = channel.io->readSerialMemberInput(m_context.sessionId(), input,
+                                              [this] { requireActive(); }, afterStart);
+  }
+  const auto& bundle = pending.valid() ? pending.get() : local;
   requireActive();
   const auto views = decodeTensorBundleViews(bundle);
   const auto maxRows = Batch::MAX_ROWS * (returned ? m_plan.topK() : 1);
@@ -539,10 +549,16 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
   if (publish.enabled && !terminal && !batch.isPrompt())
     detail::logNativeWorkPhase(output.requestId, "expert_dispatch_publish", publish,
                                output.producerRole);
-  auto pending = channel.io->prefetchInput(m_context.sessionId(), input).share();
+  // With one peer the plan calls receive immediately. With several peers,
+  // start all their reads before waiting on the first one.
+  std::shared_future<TensorBundle> pending;
+  if (!input.memberOnlyDataPlane || m_plan.degree() > 2)
+    pending = channel.io->prefetchInput(m_context.sessionId(), input).share();
   return [this, &channel, input = std::move(input),
           pending = std::move(pending), terminal] (const Batch& dispatched) {
-    if (!terminal) {
+    const auto prepareNext = [&] {
+      if (terminal)
+        return;
       // All active peers have been dispatched. Every peer still needs at least
       // its terminal exchange, even if the router never selects it again.
       // Only project names and digests here. The next dispatch checks the live
@@ -554,8 +570,8 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
       if (started.enabled && !dispatched.isPrompt())
         detail::logNativeWorkPhase(input.requestId, "expert_next_projection", started,
                                    input.consumerRole);
-    }
-    auto response = receive(pending, input, true);
+    };
+    auto response = receive(channel, input, true, pending, prepareNext);
     const auto finish = detail::nativePhaseStarted();
     if (response.rowCount != dispatched.contributionRows() || (terminal && !isTerminal(response)))
       throw std::runtime_error("DI_EP_RESPONSE");
@@ -600,8 +616,10 @@ NativeExpertStream::serve(deepseek::GgufStrataSession& session)
     for (;;) {
       const auto input = edge(m_rank, false);
       auto output = edge(m_rank, true);
-      auto batch = receive(channel.io->prefetchInput(m_context.sessionId(), input).share(),
-                           input, false);
+      std::shared_future<TensorBundle> pending;
+      if (!input.memberOnlyDataPlane)
+        pending = channel.io->prefetchInput(m_context.sessionId(), input).share();
+      auto batch = receive(channel, input, false, pending);
       const bool end = isTerminal(batch);
       if (!end) {
         m_plan.validateAssignment(m_rank, batch);
