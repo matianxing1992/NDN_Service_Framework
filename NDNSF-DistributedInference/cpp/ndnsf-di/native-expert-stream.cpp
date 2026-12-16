@@ -532,6 +532,19 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
   auto pending = channel.io->prefetchInput(m_context.sessionId(), input).share();
   return [this, &channel, input = std::move(input), output = std::move(output),
           pending = std::move(pending), terminal] (const Batch& dispatched) {
+    if (!terminal) {
+      // All active peers have been dispatched. Every peer still needs at least
+      // its terminal exchange, even if the router never selects it again.
+      // Only project names and digests here. The next dispatch checks the live
+      // authority, signed operations, phase and actual row counts before I/O.
+      const auto started = detail::nativePhaseStarted();
+      const auto next = 2 * (channel.sequence + 1);
+      channel.endpoints[0]->prepare(next);
+      channel.endpoints[1]->prepare(next + 1);
+      if (started.enabled && !dispatched.isPrompt())
+        detail::logNativeWorkPhase(output.requestId, "expert_next_projection", started,
+                                   output.producerRole);
+    }
     auto response = receive(pending, input, true);
     const auto finish = detail::nativePhaseStarted();
     if (response.rowCount != dispatched.contributionRows() || (terminal && !isTerminal(response)))

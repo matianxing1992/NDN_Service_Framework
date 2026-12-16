@@ -454,9 +454,24 @@ projectTensorEndpoint(const NativeTensorEndpointV3& endpoint, std::string scope,
   return projectValidated(endpoint, std::move(scope), std::move(producer));
 }
 
+void
+detail::TensorEndpointSeries::prepare(std::uint64_t operationIndex)
+{
+  if (m_prepared)
+    throw std::logic_error("unconsumed tensor endpoint projection");
+  m_prepared.emplace(project(operationIndex));
+}
+
 DependencyEdge
 detail::TensorEndpointSeries::project(std::uint64_t operationIndex)
 {
+  if (m_prepared) {
+    if (m_prepared->collectiveOperationIndex != operationIndex)
+      throw std::logic_error("unexpected tensor endpoint operation index");
+    auto ready = std::move(*m_prepared);
+    m_prepared.reset();
+    return ready;
+  }
   // Only these fields vary. Reuse the canonical objects built for this direction.
   auto& ep = m_endpoint;
   ep.round = operationIndex;

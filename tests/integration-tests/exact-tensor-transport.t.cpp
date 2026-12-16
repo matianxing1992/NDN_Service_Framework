@@ -7764,6 +7764,16 @@ BOOST_AUTO_TEST_CASE(SerialEndpointMatchesCertifiedProjectionAtEveryIndex)
     reference.round = index;
     NativePlanProjectionBuilder::certifyEndpoint(reference);
     const auto edge = series.project(index);
+    series.prepare(index);
+    BOOST_CHECK_THROW(series.prepare(index + 2), std::logic_error);
+    BOOST_CHECK_THROW(series.project(index + 2), std::logic_error);
+    const auto ready = series.project(index);
+    BOOST_CHECK_EQUAL(ready.collectiveOperationIndex, index);
+    BOOST_CHECK_EQUAL(ready.endpointDigest, edge.endpointDigest);
+    BOOST_CHECK_EQUAL(ready.manifestContractDigest, edge.manifestContractDigest);
+    BOOST_CHECK_EQUAL(ready.executionObjectDigest, edge.executionObjectDigest);
+    BOOST_CHECK_EQUAL(ready.plannedDataName, edge.plannedDataName);
+    BOOST_CHECK_EQUAL(ready.manifestDataName, edge.manifestDataName);
     BOOST_CHECK_EQUAL(edge.endpointDigest, reference.endpointDigest);
     BOOST_CHECK_EQUAL(edge.manifestContractDigest, reference.manifestDigest);
     BOOST_CHECK_EQUAL(edge.executionObjectDigest, computeTensorExecutionObjectDigest(reference));
@@ -7779,6 +7789,7 @@ BOOST_AUTO_TEST_CASE(SerialEndpointMatchesCertifiedProjectionAtEveryIndex)
   }
   ep.consumerRoles.clear();
   ndnsf::di::detail::TensorEndpointSeries malformed(ep);
+  BOOST_CHECK_THROW(malformed.prepare(0), std::invalid_argument);
   BOOST_CHECK_THROW(malformed.project(0), std::invalid_argument);
   ep.endpointDigest = first.endpointDigest;
   BOOST_CHECK_THROW(ndnsf::di::detail::TensorEndpointSeries{ep}, std::invalid_argument);

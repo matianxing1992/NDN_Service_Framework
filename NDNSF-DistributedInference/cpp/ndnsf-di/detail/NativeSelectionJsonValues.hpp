@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include <boost/property_tree/ptree_fwd.hpp>
+#include <optional>
 #include <string_view>
 
 namespace ndnsf::di {
@@ -46,6 +47,12 @@ class TensorEndpointSeries
 public:
   explicit TensorEndpointSeries(NativeTensorEndpointV3 endpoint);
 
+  /** Prepare the next local projection without issuing a read or publication.
+   * The next project() must consume this exact index before another prepare().
+   */
+  void
+  prepare(std::uint64_t operationIndex);
+
   DependencyEdge
   project(std::uint64_t operationIndex);
 
@@ -53,6 +60,7 @@ private:
   NativeTensorEndpointV3 m_endpoint;
   NativeJson m_manifest;
   NativeJson m_identity;
+  std::optional<DependencyEdge> m_prepared;
 };
 
 NativeJson
