@@ -4177,7 +4177,7 @@ namespace ndn_service_framework
         // The io_context-aware IMS constructor enforces MustBeFresh. This is
         // required for streamed-event retention: an exact retry must not
         // retrieve an event after its advertised retention window.
-        m_IMS(m_face.getIoContext(), 50000)
+        m_indexedIms(m_face.getIoContext(), 50000)
     {
         // spec182 scoped registrations hand ownership to this provider; the
         // destructor serializes against the Face-side cleanup through this
@@ -4472,7 +4472,7 @@ namespace ndn_service_framework
                     encryptionCert, attrAuthorityCertificate),
         nacProducer(m_face, m_keyChain, nac_validator, encryptionCert, attrAuthorityCertificate),
         random(ndn::random::getRandomNumberEngine()),
-        m_IMS(m_face.getIoContext(), 50000),
+        m_indexedIms(m_face.getIoContext(), 50000),
         m_configManager("/tmp/ndnsf-service-provider-local-mock.conf")
     {
         m_registrationControl = std::make_shared<RegistrationControl>();
@@ -4705,6 +4705,38 @@ namespace ndn_service_framework
         m_hybridMessageCrypto.cacheReceiveKey(keyId, epochId, key);
     }
 
+    ndn::InMemoryStorageFifo&
+    ServiceProvider::indexedImsLocked()
+    {
+      // Preserve insertion order for retries, competing publications and
+      // prefix/implicit-digest lookups. The caller owns _cache_mutex.
+      if (!m_unindexedMembers.empty()) {
+        // IMS populates Data's mutable full name. Decode from the same signed
+        // wire so a reader of the original never races that lazy write.
+        for (const auto& packet : m_unindexedMembers)
+          m_indexedIms.insert(*std::make_shared<ndn::Data>(packet->wireEncode()));
+        m_unindexedMembers.clear();
+      }
+      return m_indexedIms;
+    }
+
+    std::shared_ptr<const ndn::Data>
+    ServiceProvider::findImsLocked(const ndn::Interest& interest)
+    {
+      const auto& name = interest.getName();
+      if (interest.getCanBePrefix() || (!name.empty() && name.get(-1).isImplicitSha256Digest()))
+        return indexedImsLocked().find(interest);
+
+      // The next operation can arrive before the previous acknowledgement.
+      // Exact members have an infinite Producer freshness window and no other
+      // same-name variant. Keep unrelated lookups off their full-name index.
+      for (const auto& packet : m_unindexedMembers) {
+        if (interest.matchesData(*packet))
+          return std::make_shared<const ndn::Data>(*packet);
+      }
+      return m_indexedIms.find(interest);
+    }
+
     size_t
     ServiceProvider::evictImsPrefixForTest(const ndn::Name& prefix)
     {
@@ -4712,9 +4744,10 @@ namespace ndn_service_framework
         throw std::invalid_argument("IMS eviction requires a LocalMock Producer prefix");
       }
       std::lock_guard<std::mutex> lock(_cache_mutex);
-      const auto previous = m_IMS.size();
-      m_IMS.erase(prefix);
-      return previous - m_IMS.size();
+      auto& ims = indexedImsLocked();
+      const auto previous = ims.size();
+      ims.erase(prefix);
+      return previous - ims.size();
     }
 
     HybridMessageKey
@@ -7928,6 +7961,14 @@ namespace ndn_service_framework
             }
         }
         std::lock_guard<std::mutex> lock(m_provider._cache_mutex);
+        auto& batch = m_provider.m_unindexedMembers;
+        // All old exact waiters were drained at publication. A later matching
+        // Interest must hit these originals or force indexing before it can
+        // become pending. Other operations may already have live waiters.
+        if (std::equal(batch.begin(), batch.end(), originals.begin(), originals.end())) {
+          batch.clear();
+          return;
+        }
         for (const auto& packet : originals) {
             m_provider.retireSerialPacketLocked(packet->getFullName(), packet->getName());
         }
@@ -7974,7 +8015,7 @@ namespace ndn_service_framework
         if (publication.m_retired) {
             return false;
         }
-        auto& ims = m_provider.m_IMS;
+        auto& ims = m_provider.indexedImsLocked();
         std::vector<const ndn::Data*> missing;
         std::map<ndn::Name, const ndn::Data*> present;
         size_t wireBytes = 0;
@@ -9313,7 +9354,7 @@ namespace ndn_service_framework
                                 expiryLease(control.get(), releaseOwner);
                             {
                                 std::lock_guard<std::mutex> lock(owner->_cache_mutex);
-                                owner->m_IMS.erase(retainedEventName);
+                                owner->indexedImsLocked().erase(retainedEventName);
                             }
                             StreamRetentionExpiryObserverForTest observer;
                             {
@@ -14814,17 +14855,19 @@ namespace ndn_service_framework
         std::vector<PreparedData> prepared;
         prepared.reserve(objects.size());
         std::unique_lock<std::mutex> immutableLock(_cache_mutex);
+        auto& ims = indexedImsLocked();
+        bool reusedOriginal = false;
         std::map<ndn::Name, const ndn::Buffer*> requestedContent;
         // Name lookup ignores freshness and also sees same-name wire variants.
         // A miss proves absence; hits still need the complete conflict scan.
         for (const auto& object : objects) {
-          if (m_IMS.find(object.first)) {
+          if (ims.find(object.first)) {
             requestedContent.emplace(object.first, &object.second);
           }
         }
         std::map<ndn::Name, const ndn::Data*> existingOriginals;
         // Installed IMS begin() dereferences its first entry even when empty.
-        if (!requestedContent.empty()) for (const auto& existing : m_IMS) {
+        if (!requestedContent.empty()) for (const auto& existing : ims) {
             const auto requested = requestedContent.find(existing.getName());
             if (requested == requestedContent.end()) continue;
             const auto& content = existing.getContent();
@@ -14840,7 +14883,7 @@ namespace ndn_service_framework
         }
         for (const auto& object : objects) {
             std::shared_ptr<const ndn::Data> existing =
-                requestedContent.empty() ? nullptr : m_IMS.find(object.first);
+                requestedContent.empty() ? nullptr : ims.find(object.first);
             const auto [retained, index] = findRetainedExactPacket(object.first);
             if (retained) {
                 auto original = std::make_shared<ndn::Data>(
@@ -14859,6 +14902,7 @@ namespace ndn_service_framework
                     content.value_size() != object.second.size() ||
                     !std::equal(content.value_begin(), content.value_end(), object.second.begin()))
                     throw std::invalid_argument("immutable exact Data publication conflict");
+                reusedOriginal = true;
                 prepared.push_back({existing, existing->wireEncode().size()});
                 continue;
             }
@@ -14919,20 +14963,28 @@ namespace ndn_service_framework
         // Admit the whole batch before exposing any original, IMS entry or
         // pending-Interest reply. Explicit Context revocation shares this lock.
         if (m_fetchStopping->load() || (current && !current())) return false;
+        // A serial consumer normally acknowledges these immutable originals
+        // before any lookup. Never postpone an eviction or a same-name decision.
+        const bool deferIndex = originals && !retain && !reusedOriginal && metrics &&
+            metrics->memberAuthMode == CollaborationMemberAuthMode::DirectionMac &&
+            prepared.size() <= MAX_IN_MEMORY_RESPONSE_SEGMENTS &&
+            prepared.size() <= ims.getLimit() - ims.size();
         if (originals != nullptr || retain) {
             std::vector<std::shared_ptr<const ndn::Data>> admitted;
             admitted.reserve(prepared.size());
             for (const auto& item : prepared) admitted.push_back(item.data);
             if (retain) retain(admitted);
+            if (deferIndex) m_unindexedMembers = admitted;
             if (originals) originals->swap(admitted);
         }
-        for (const auto& item : prepared) {
+        if (!deferIndex) {
+          // Keep Producer originals servable while retained. Their wire
+          // FreshnessPeriod does not expire work authority.
+          for (const auto& item : prepared) {
             runWithLocalWorkObserver(workObserver, "core-tensor-ims-insert", [&] {
-                // This bounded FIFO holds the Producer's immutable originals,
-                // not a downstream cache. Keep them servable while retained;
-                // their wire FreshnessPeriod does not expire work authority.
-                if (!retain) m_IMS.insert(*item.data);
+              if (!retain) ims.insert(*item.data);
             });
+          }
         }
         if (authorityLock.owns_lock()) authorityLock.unlock();
         // Face dispatch must not run under the Context authority mutex.
@@ -14941,7 +14993,10 @@ namespace ndn_service_framework
             toSend.reserve(prepared.size());
         for (const auto& item : prepared) {
             runWithLocalWorkObserver(workObserver, "core-tensor-pending-satisfy", [&] {
-                collectPendingImsInterestsLocked(*item.data, false, false, toSend, item.data);
+                // A later partial acknowledgement can populate the lazy full name.
+                // Give the Face its own snapshot while sharing the wire buffer.
+                collectPendingImsInterestsLocked(*item.data, false, false, toSend,
+                                                 deferIndex ? nullptr : item.data);
             });
             NDN_LOG_DEBUG("NDNSF_DI_EXACT_DATA_PUBLISHED"
                           << " requestId=" << requestId.toUri()
@@ -14950,6 +15005,10 @@ namespace ndn_service_framework
                           << " bytes=" << item.data->getContent().value_size()
                           << " wireBytes=" << item.wireSize);
         }
+        // An earlier full-name Interest may still require cleanup on retirement.
+        // Keep the shortcut only when every old exact waiter has been drained.
+        if (deferIndex && !m_pendingExactImsInterests.empty())
+          indexedImsLocked();
         immutableLock.unlock();
         if (!toSend.empty()) {
             runWithLocalWorkObserver(workObserver, "core-tensor-pending-satisfy", [&] {
@@ -15019,7 +15078,8 @@ namespace ndn_service_framework
             payloadBytes += packet->getContent().value_size();
             wireBytes += packet->wireEncode().size();
         }
-        if (m_IMS.size() != 0) for (const auto& existing : m_IMS) {
+        auto& ims = indexedImsLocked();
+        if (ims.size() != 0) for (const auto& existing : ims) {
             const auto original = expected.find(existing.getName());
             if (original != expected.end() &&
                 existing.wireEncode() != original->second->wireEncode())
@@ -15032,7 +15092,7 @@ namespace ndn_service_framework
         for (const auto& packet : originals)
             // Match first publication without changing any original wire byte.
             if (!retain && !findRetainedExactPacket(packet->getName()).first)
-                m_IMS.insert(*packet);
+                ims.insert(*packet);
         if (authorityLock.owns_lock()) authorityLock.unlock();
         std::vector<std::shared_ptr<const ndn::Data>> toSend;
         if (!m_pendingExactImsInterests.empty() || !m_pendingPrefixImsInterests.empty())
@@ -22445,7 +22505,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         std::shared_ptr<const ndn::Data> dataToSend;
         {
             std::lock_guard<std::mutex> lock(_cache_mutex);
-            dataToSend = m_IMS.find(interest);
+            dataToSend = findImsLocked(interest);
         }
         if (dataToSend)
         {
@@ -22465,7 +22525,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                     bool hasNext = false;
                     {
                         std::lock_guard<std::mutex> lock(_cache_mutex);
-                        hasNext = static_cast<bool>(m_IMS.find(nextName));
+                        hasNext = static_cast<bool>(indexedImsLocked().find(nextName));
                     }
                     if (!hasNext)
                         break;
@@ -22495,10 +22555,6 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                              << " cursor=" << streamEvent->cursor);
             }
             NDN_LOG_TRACE("Not Found In IMS: " << interest.getName().toUri());
-            // for(auto d:m_IMS)
-            // {
-            //     NDN_LOG_TRACE("In IMS: " << d.getName().toUri());
-            // }
         }
         return false;
     }
@@ -22508,7 +22564,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
     {
         // The serial consumer acknowledged this immutable packet. Drop both
         // forms of exact waiter, never a shared prefix or another operation.
-        m_IMS.erase(fullName, false);
+        indexedImsLocked().erase(fullName, false);
         const auto forget = [this](const ndn::Name& name) {
             const auto bucket = m_pendingImsInterestsByName.find(name);
             if (bucket == m_pendingImsInterestsByName.end())
@@ -22566,7 +22622,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         std::unique_lock<std::mutex> lock(_cache_mutex);
         // A publication may have completed after the first IMS lookup.
         if (!interest.getCanBePrefix()) {
-            if (auto data = m_IMS.find(interest)) {
+            if (auto data = findImsLocked(interest)) {
                 lock.unlock();
                 if (isTruthyEnv("NDNSF_PENDING_IMS_TIMING")) {
                     NDN_LOG_WARN("NDNSF_PENDING_IMS_TIMING event=recheck-hit"
@@ -22763,7 +22819,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             auto& bucket = bucketIt->second;
             for (auto pos = bucket.begin(); pos != bucket.end();) {
                 const auto waiter = *pos;
-                if (auto data = m_IMS.find(waiter->interest)) {
+                if (auto data = findImsLocked(waiter->interest)) {
                     if (timingEnabled) {
                         const auto ageUs = ndn::time::duration_cast<ndn::time::microseconds>(
                             now - waiter->requestedAt).count();
@@ -22794,7 +22850,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         std::vector<PendingImsInterest> pendingPrefix;
         pendingPrefix.reserve(m_pendingPrefixImsInterests.size());
         for (const auto& item : m_pendingPrefixImsInterests) {
-            if (auto data = m_IMS.find(item.interest)) {
+            if (auto data = indexedImsLocked().find(item.interest)) {
                 if (timingEnabled) {
                     const auto ageUs = ndn::time::duration_cast<ndn::time::microseconds>(
                         now - item.requestedAt).count();
@@ -22820,7 +22876,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
     {
         const bool ownedStreamEvent = parseOwnedStreamEventName(data.getName()).has_value();
         std::lock_guard<std::mutex> lock(_cache_mutex);
-        m_IMS.insert(data);
+        indexedImsLocked().insert(data);
         satisfyPendingImsInterestsLocked(data, ownedStreamEvent);
     }
 
@@ -22829,7 +22885,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
     {
         const bool ownedStreamEvent = parseOwnedStreamEventName(data.getName()).has_value();
         std::lock_guard<std::mutex> lock(_cache_mutex);
-        m_IMS.insert(data, freshness);
+        indexedImsLocked().insert(data, freshness);
         satisfyPendingImsInterestsLocked(data, ownedStreamEvent);
     }
 
@@ -22858,7 +22914,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         record->profile = std::move(profile);
         {
             std::lock_guard<std::mutex> lock(_cache_mutex);
-            m_IMS.insert(*record->packet, record->packet->getFreshnessPeriod());
+            indexedImsLocked().insert(*record->packet, record->packet->getFreshnessPeriod());
             satisfyPendingImsInterestsLocked(*record->packet, false);
         }
         std::atomic_store(&m_localSecurityProfile,
@@ -22934,10 +22990,11 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                 throw std::invalid_argument("wrapped key original batch conflict");
         }
         std::lock_guard<std::mutex> lock(_cache_mutex);
+        auto& ims = indexedImsLocked();
         for (const auto& [name, original] : originals) {
           // Check every full-name digest variant before accepting an original.
-          for (auto entry = detail::imsLowerBound(m_IMS, name);
-               entry != m_IMS.end() && name.isPrefixOf(entry->getFullName()); ++entry) {
+          for (auto entry = detail::imsLowerBound(ims, name);
+               entry != ims.end() && name.isPrefixOf(entry->getFullName()); ++entry) {
             const auto& existing = *entry;
             if (existing.getName() == name && existing.wireEncode() != original->wireEncode()) {
               throw std::invalid_argument("immutable wrapped key original conflict");
@@ -22945,7 +23002,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
           }
         }
         for (const auto& original : originals) {
-            m_IMS.insert(*original.second);
+            ims.insert(*original.second);
             satisfyPendingImsInterestsLocked(*original.second, false);
         }
     }

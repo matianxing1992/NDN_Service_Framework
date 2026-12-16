@@ -3732,7 +3732,15 @@ namespace ndn_service_framework{
 
             ndn::random::RandomNumberEngine random;
 
-            ndn::InMemoryStorageFifo m_IMS;
+        private:
+            // One admitted batch may occupy unused FIFO slots without computing
+            // implicit digests. Only an explicit exact lookup can skip indexing.
+            ndn::InMemoryStorageFifo m_indexedIms;
+            std::vector<std::shared_ptr<const ndn::Data>> m_unindexedMembers;
+
+        protected:
+            ndn::InMemoryStorageFifo& indexedImsLocked();
+            std::shared_ptr<const ndn::Data> findImsLocked(const ndn::Interest& interest);
             std::mutex _cache_mutex;
             struct PendingImsInterest
             {

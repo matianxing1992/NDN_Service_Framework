@@ -188,7 +188,7 @@ struct InvocationNamesOracle
   static void cachePacket(ServiceProvider& provider, const ndn::Data& packet)
   {
     std::lock_guard<std::mutex> lock(provider._cache_mutex);
-    provider.m_IMS.insert(packet);
+    provider.indexedImsLocked().insert(packet);
   }
   static void ack(ServiceUser& user, const ndn::Name& id, const ndn::Name& provider,
                   RequestAckMessage message)

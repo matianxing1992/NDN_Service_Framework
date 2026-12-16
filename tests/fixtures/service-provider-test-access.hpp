@@ -78,7 +78,7 @@ struct ServiceProviderTestAccess
   static bool hasRetainedStreamEvent(ServiceProvider& provider, const ndn::Name& name)
   {
     std::lock_guard<std::mutex> lock(provider._cache_mutex);
-    return static_cast<bool>(provider.m_IMS.find(ndn::Interest(name)));
+    return static_cast<bool>(provider.indexedImsLocked().find(ndn::Interest(name)));
   }
 
   static void setCollaborationPublicationInterceptor(ServiceProvider& provider,

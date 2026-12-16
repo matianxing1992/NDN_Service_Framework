@@ -282,18 +282,19 @@ struct TensorOriginalOracle
                                    std::size_t count)
   {
     std::lock_guard<std::mutex> lock(provider._cache_mutex);
-    if (provider.m_IMS.getLimit() < count + 64) {
+    auto& ims = provider.indexedImsLocked();
+    if (ims.getLimit() < count + 64) {
       throw std::logic_error("publication probe exceeds the existing IMS limit");
     }
-    while (provider.m_IMS.size() < count) {
+    while (ims.size() < count) {
       auto name = ndn::Name(provider.getName()).append("SPEC216").append("UNRELATED")
-                    .appendNumber(provider.m_IMS.size());
+                    .appendNumber(ims.size());
       auto data = std::make_shared<ndn::Data>(name);
       data->setContent(ndn::Buffer{0x42});
       keys.sign(*data, ndn::security::signingWithSha256());
-      provider.m_IMS.insert(*data);
+      ims.insert(*data);
     }
-    return provider.m_IMS.size();
+    return ims.size();
   }
 
   static bool publish(ServiceProvider& provider, const ndn::Name& name,
@@ -326,13 +327,13 @@ struct TensorOriginalOracle
   static void poison(ServiceProvider& provider, const ndn::Data& packet)
   {
     std::lock_guard<std::mutex> lock(provider._cache_mutex);
-    provider.m_IMS.insert(packet);
+    provider.indexedImsLocked().insert(packet);
   }
 
   static void poisonStale(ServiceProvider& provider, const ndn::Data& packet)
   {
     std::lock_guard<std::mutex> lock(provider._cache_mutex);
-    provider.m_IMS.insert(packet, ndn::time::milliseconds(0));
+    provider.indexedImsLocked().insert(packet, ndn::time::milliseconds(0));
   }
 
   static bool contains(ServiceProvider& provider, const ndn::Name& name, bool fresh = false)
@@ -341,16 +342,24 @@ struct TensorOriginalOracle
     ndn::Interest interest(name);
     interest.setCanBePrefix(false);
     interest.setMustBeFresh(fresh);
-    return static_cast<bool>(provider.m_IMS.find(interest));
+    return static_cast<bool>(provider.indexedImsLocked().find(interest));
+  }
+
+  static std::size_t unindexedCount(ServiceProvider& provider)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    return provider.m_unindexedMembers.size();
   }
 
   static bool publishBatch(ServiceProvider& provider,
                            const std::vector<std::pair<ndn::Name, ndn::Buffer>>& objects,
-                           std::vector<std::shared_ptr<const ndn::Data>>& originals)
+                           std::vector<std::shared_ptr<const ndn::Data>>& originals,
+                           CollaborationTransferMetrics* metrics = nullptr,
+                           std::size_t budget = 64U * 1024U * 1024U)
   {
     return provider.publishCollaborationOwnedExactData(
       ndn::Name("/spec216/publication-probe"), "publication-probe",
-      objects, 60000, nullptr, &originals, 64U * 1024U * 1024U);
+      objects, 60000, metrics, &originals, budget);
   }
 };
 }
@@ -3079,6 +3088,110 @@ BOOST_AUTO_TEST_CASE(AuthenticatedMemberContentChargesFullWire)
       BOOST_CHECK_EQUAL_COLLECTIONS(actual.begin(), actual.end(), payload.begin(), payload.end());
     }
   }
+}
+
+BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)
+{
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  using ContextOracle = ndn_service_framework::test::ExactPublicationOracle;
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 1;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  auto& producer = environment.provider(0);
+  ServiceProvider::CollaborationAssignment assignment;
+  assignment.role = "ep-member";
+  assignment.service = profile.serviceName;
+  assignment.workDeadline = std::chrono::steady_clock::now() + 60s;
+  assignment.workCurrent = [] { return true; };
+  ServiceProvider::CollaborationContext context(
+    producer, profile.userIdentity, ndn::Name("/request/defer"), RequestMessage(), assignment);
+  const auto base = ndn::Name(producer.getName()).append("defer");
+  const auto first = ndn::Name(base).appendSegment(0);
+  const auto second = ndn::Name(base).appendSegment(1);
+  const std::vector<std::pair<ndn::Name, ndn::Buffer>> batch{
+    {first, ndn::Buffer(512)}, {second, ndn::Buffer(512)}};
+  CollaborationTransferMetrics metrics;
+  metrics.memberAuthMode = CollaborationMemberAuthMode::DirectionMac;
+  metrics.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5a);
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  std::vector<ndn::Block> sent;
+  ndn::signal::ScopedConnection connection =
+    environment.providerFace(0).onSendData.connect([&] (const ndn::Data& data) {
+      if (base.isPrefixOf(data.getName()))
+        sent.emplace_back(data.wireEncode());
+    });
+  Oracle::remember(producer, Oracle::pendingInterest(first));
+  Oracle::remember(producer, Oracle::pendingInterest(second));
+  BOOST_CHECK_THROW(Oracle::publishBatch(producer, batch, originals, &metrics, 1024),
+                    std::length_error);
+  BOOST_CHECK(originals.empty());
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 2U);
+  BOOST_CHECK(!Oracle::contains(producer, first));
+  BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &metrics));
+  BOOST_REQUIRE_EQUAL(originals.size(), 2U);
+  BOOST_REQUIRE_EQUAL(Oracle::unindexedCount(producer), 2U);
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 0U);
+  // Acknowledge before the Face runs. Both queued replies must survive.
+  ContextOracle::retireMembers(context, originals);
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  BOOST_CHECK(!Oracle::contains(producer, first));
+  BOOST_CHECK(!Oracle::contains(producer, second));
+  environment.pumpUntil([&] { return sent.size() >= 2; });
+  BOOST_REQUIRE_EQUAL(sent.size(), 2U);
+  BOOST_CHECK(sent[0] == originals[0]->wireEncode());
+  BOOST_CHECK(sent[1] == originals[1]->wireEncode());
+
+  BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &metrics));
+  BOOST_REQUIRE_EQUAL(Oracle::unindexedCount(producer), 2U);
+  const auto full = ndn::Data(sent[1]).getFullName();
+  BOOST_REQUIRE(Oracle::replyFromIms(producer, Oracle::pendingInterest(full)));
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  environment.pumpUntil([&] { return sent.size() >= 3; });
+  BOOST_REQUIRE_EQUAL(sent.size(), 3U);
+  BOOST_CHECK(sent[2] == sent[1]);
+  ContextOracle::retireMembers(context, originals);
+
+  BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &metrics));
+  ContextOracle::retireMembers(context, {originals.front()});
+  BOOST_CHECK(!Oracle::contains(producer, first));
+  BOOST_CHECK(Oracle::contains(producer, full));
+  ContextOracle::retireMembers(context, {originals.back()});
+  BOOST_CHECK(!Oracle::contains(producer, full));
+
+  BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &metrics));
+  std::vector<std::shared_ptr<const ndn::Data>> rejected;
+  BOOST_CHECK_THROW(Oracle::publish(producer, second, ndn::Buffer{3}, rejected, &metrics),
+                    std::invalid_argument);
+  BOOST_CHECK(rejected.empty());
+  BOOST_CHECK(Oracle::contains(producer, full));
+  ContextOracle::retireMembers(context, originals);
+
+  // In the stream, a new Interest frequently beats the preceding acknowledgement.
+  BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &metrics));
+  const auto next = ndn::Name(base).appendSegment(2);
+  BOOST_CHECK(!Oracle::replyFromIms(producer, Oracle::pendingInterest(next)));
+  Oracle::remember(producer, Oracle::pendingInterest(next));
+  Oracle::remember(producer, Oracle::pendingInterest(first));
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 1U);
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 2U);
+  ContextOracle::retireMembers(context, originals);
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  BOOST_CHECK(Oracle::pendingExactContains(producer, next, true));
+  BOOST_CHECK(Oracle::satisfy(producer, next));
+  environment.pumpUntil([&] { return sent.size() >= 4; });
+  BOOST_REQUIRE_EQUAL(sent.size(), 4U);
+  BOOST_CHECK(sent.back() == sent.front());
+
+  // A full-name waiter that predates publication still requires exact cleanup.
+  Oracle::remember(producer, Oracle::pendingInterest(full));
+  BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &metrics));
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  ContextOracle::retireMembers(context, originals);
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 0U);
+  BOOST_CHECK(!Oracle::contains(producer, full));
 }
 
 BOOST_AUTO_TEST_CASE(RetireMemberDropsOnlyAcknowledgedPacketAndExactWaiters)
