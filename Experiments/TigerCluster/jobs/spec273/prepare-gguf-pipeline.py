@@ -202,8 +202,9 @@ def render(profile, root, operator):
         offers.append(dict(provider=provider, service=network["service"], signerKeyId=signer,
                            keyLocatorPrefix=key["keyName"], certificateName=key["certificateName"]))
         backend = backends[role]
-        metadata = dict(ggufShardDirectory=str(scratch / "work" / deployment_id / "gguf-material" /
-                                               name / role),
+        shard_directory = profile.get("stageDirectories", {}).get(
+            role, str(scratch / "work" / deployment_id / "gguf-material" / name / role))
+        metadata = dict(ggufShardDirectory=str(shard_directory),
                         ggufMaterialIndex=material["index"], ggufRoleIndex=material["inventory"],
                         ggufModelManifestDigest=model_digest, ggufMaterialIndexDigest=pin,
                         ggufBackendAbi=ABIS[backend], ggufCpuLimits=canonical(stage["cpu_limits"]))

@@ -25,6 +25,8 @@ def main():
                    default=Path("/usr/local/share/ndnsf/stack-install-manifest.json"))
     p.add_argument("--index-tool", type=Path, default=Path("/usr/local/bin/ndnsf-di-gguf-index"))
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--stage-root", type=Path,
+                   help="prepared role directory root (default: requester parent)")
     p.add_argument("--model-name", default="/Model/DeepSeekV41Flash1214")
     p.add_argument("--source-revision", default="d84dcdef7b153330554f89c54070152486b12b8f")
     p.add_argument("--quantization", default="ud-iq1-m")
@@ -37,6 +39,7 @@ def main():
     args = p.parse_args()
     requester = json.loads(args.requester.read_bytes())
     source = requester["catalog"]["source"]
+    stage_root = (args.stage_root or args.requester.parent).resolve()
     plan = json.loads(subprocess.run(
         [str(args.index_tool), "--pipeline-material", str(args.requester)],
         check=True, capture_output=True, text=True).stdout)
@@ -86,6 +89,8 @@ def main():
                     "manifest": str(args.release_manifest.resolve(strict=True))},
         "nodes": nodes,
         "stages": stages,
+        "stageDirectories": {"Stage0": str(stage_root / "Stage0"),
+                             "Stage1": str(stage_root / "Stage1")},
         "material": {
             "index": source["gguf_material_index"],
             "inventory": source["gguf_role_index"],
