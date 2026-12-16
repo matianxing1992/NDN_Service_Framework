@@ -1,0 +1,137 @@
+{
+  "schema": "ndnsf-spec290-sequential-validation-v1",
+  "baseline": [
+    {
+      "k": 1,
+      "n": 3,
+      "warm_ms": [
+        4934.902849,
+        5303.920503,
+        5433.056434
+      ],
+      "cold_ms": [
+        9255.170503,
+        9421.921597,
+        9495.20181
+      ],
+      "warm_mean_ms": 5224.0,
+      "warm_stdev_ms": 258.5
+    },
+    {
+      "k": 14,
+      "n": 3,
+      "warm_ms": [
+        5178.366132,
+        5577.787756,
+        5983.838386
+      ],
+      "cold_ms": [
+        9208.754555,
+        9257.079573,
+        9356.172353
+      ],
+      "warm_mean_ms": 5580.0,
+      "warm_stdev_ms": 402.7
+    },
+    {
+      "k": 27,
+      "n": 3,
+      "warm_ms": [
+        5464.825724,
+        5676.728074,
+        5782.368505
+      ],
+      "cold_ms": [
+        8196.341205,
+        8210.817972,
+        8735.979773
+      ],
+      "warm_mean_ms": 5641.3,
+      "warm_stdev_ms": 161.7
+    }
+  ],
+  "ack_timeout_5000_samples": [
+    {
+      "cell": "k01-bw10-d1ms-l1",
+      "k": 1,
+      "bandwidth_mbps": 10,
+      "delay": "1ms",
+      "loss_percent": "1",
+      "status": "COMPLETE",
+      "failure": null,
+      "turn_wall_ms": [
+        12597.4,
+        11709.6
+      ]
+    },
+    {
+      "cell": "k01-bw10-d30ms-l1",
+      "k": 1,
+      "bandwidth_mbps": 10,
+      "delay": "30ms",
+      "loss_percent": "1",
+      "status": "FAILED",
+      "failure": "cluster-up-exit,oracle",
+      "turn_wall_ms": [
+        6070.6
+      ]
+    },
+    {
+      "cell": "k01-bw1000-d30ms-l1",
+      "k": 1,
+      "bandwidth_mbps": 1000,
+      "delay": "30ms",
+      "loss_percent": "1",
+      "status": "COMPLETE",
+      "failure": null,
+      "turn_wall_ms": [
+        28101.2,
+        17427.4
+      ]
+    },
+    {
+      "cell": "k02-bw10-d10ms-l1",
+      "k": 2,
+      "bandwidth_mbps": 10,
+      "delay": "10ms",
+      "loss_percent": "1",
+      "status": "COMPLETE",
+      "failure": null,
+      "turn_wall_ms": [
+        17995.7,
+        15602.4
+      ]
+    },
+    {
+      "cell": "k04-bw1000-d1ms-l1",
+      "k": 4,
+      "bandwidth_mbps": 1000,
+      "delay": "1ms",
+      "loss_percent": "1",
+      "status": "COMPLETE",
+      "failure": null,
+      "turn_wall_ms": [
+        18129.0,
+        14021.1
+      ]
+    },
+    {
+      "cell": "k06-bw1000-d10ms-l1",
+      "k": 6,
+      "bandwidth_mbps": 1000,
+      "delay": "10ms",
+      "loss_percent": "1",
+      "status": "COMPLETE",
+      "failure": null,
+      "turn_wall_ms": [
+        21469.0,
+        14795.0
+      ]
+    }
+  ],
+  "notes": [
+    "baseline repeats were sequential with ack_timeout_ms=5000 and warm per-k cache",
+    "T1/T2 original matrix used 8 concurrent workers; original ack timeout was 1000 ms",
+    "one 5s ACK sample still failed at placement capacity, not at ACK collection"
+  ]
+}

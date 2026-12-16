@@ -1624,7 +1624,7 @@ def slurm_single_node_projection_summary(profile, local_projection, placement, r
 def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, namespace,
             install_receipt, ndnsec, openssl, env, resources, interpreter, facilities, placement=None,
             explicit_inputs=None, image_tools=False, local_projection=None, *, provider_cpus=None,
-            model_cache=None):
+            model_cache=None, ack_timeout_ms=1000):
     dynamic = local_projection is not None and local_projection.get("placement_mode") == "dynamic"
     use_conversation = local_projection is None or bool(placement and placement.get("mps"))
     selection_providers = local_projection.get("provider_resources", {}) if local_projection else {}
@@ -2082,7 +2082,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     request = dict(service=network["service"], task="text-generation", generation_mode="TOKEN_STREAMING",
         options_file=turns[0]["options_file"], provider_names=[identities[actor] for actor in provider_roles],
         max_candidates=1, max_reentries=1, max_policy_ms=60000, max_event_retries=8,
-        ack_timeout_ms=1000, interest_lifetime_ms=5000,
+        ack_timeout_ms=ack_timeout_ms, interest_lifetime_ms=5000,
         timeout_ms=profile["budgets"]["requestTimeoutMs"], no_progress_ms=profile["budgets"]["noProgressMs"],
         task_descriptor_digest=profile["requestIdentities"]["taskDescriptor"],
         adapter_composition_digest=profile["requestIdentities"]["adapterComposition"],
@@ -2318,6 +2318,9 @@ def main(argv=None):
     parser.add_argument("--skip-gpu-precheck", action="store_true",
                         help="local projection validation only: report the GPU precheck as SKIPPED "
                              "instead of requiring the requested allocation; never use for submission")
+    parser.add_argument("--ack-timeout-ms", type=int, default=1000,
+                        help="ACK collection window in milliseconds (default 1000; "
+                             "the native RequestOptions default is 5000)")
     parser.add_argument("--offline", action="store_true", help="all inputs must be local; this tool never downloads")
     parser.add_argument("--plan", action="store_true", help="validate prerequisites and print the preparation plan without writes")
     args = parser.parse_args(argv)
@@ -2587,7 +2590,8 @@ def main(argv=None):
                              args.namespace, receipt, ndnsec, openssl, env, resources,
                              interpreter, facilities, placement, explicit_inputs,
                              args.slurm_image_tools, local_projection,
-                             provider_cpus=args.provider_cpus, model_cache=model_cache)
+                             provider_cpus=args.provider_cpus, model_cache=model_cache,
+                             ack_timeout_ms=args.ack_timeout_ms)
         finally:
             signal.signal(signal.SIGTERM, previous)
             os.umask(mask)

@@ -48,9 +48,9 @@ struct NativeProviderOfferV4Config
    * signed Data object. Returns the exact object name on success and an empty
    * string on failure; when absent the offer stays inline in the ACK. */
   std::function<std::string(const std::string&)> publishOfferObject;
-  std::uint64_t telemetryMaxAgeMs = 5000;
+  std::uint64_t telemetryMaxAgeMs = 30000;
   // Observation freshness only; does not limit the base ACK execution lifetime.
-  std::uint64_t offerTtlMs = 5000;
+  std::uint64_t offerTtlMs = 30000;
   bool segmentManifestEnabled = true;
   /** Optional conservative wait bound per queued item, in milliseconds. */
   double queueWaitBoundMsPerItem = 0.0;

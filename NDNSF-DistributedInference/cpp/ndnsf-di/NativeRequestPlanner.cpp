@@ -3622,7 +3622,7 @@ buildNativePlacementObservationSnapshotV4(
   const NativeJson* requestTransferProfile,
   const NativeEncodedRequest* initialRequest)
 {
-  constexpr std::uint64_t MAX_PROVIDER_OBSERVATION_AGE_MS = 5000;
+  constexpr std::uint64_t MAX_PROVIDER_OBSERVATION_AGE_MS = 30000;
   if (context.requestId.empty() || context.attempt == 0 ||
       context.requesterIdentity.empty() ||
       ndn::Name(context.requesterIdentity).toUri() != context.requesterIdentity ||

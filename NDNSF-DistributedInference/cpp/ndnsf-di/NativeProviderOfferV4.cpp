@@ -1187,27 +1187,25 @@ makeNativeProviderObservationAckHandlerV4(
             offerRef.reset();
           }
         }
+        // Keep the observation inline as the preferred ACK field.  The
+        // out-of-line reference remains a fallback for a packet-size limit,
+        // but a single lost object-fetch Interest must not remove the
+        // placement evidence required for a lossy request.
+        decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_FIELD] =
+          v4->capabilityFieldValue;
+        decision.providerCapabilityFields.insert(transportFields.begin(), transportFields.end());
+        for (const auto& fallback : v4->fallbackCapabilityFieldValues) {
+          auto fields = transportFields;
+          fields.emplace(NATIVE_PROVIDER_OFFER_V4_FIELD, fallback);
+          decision.providerCapabilityFieldFallbacks.push_back(std::move(fields));
+        }
         if (offerRef) {
-          decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_REF_FIELD] = *offerRef;
-          decision.providerCapabilityFields.insert(transportFields.begin(), transportFields.end());
-          for (const auto& fallback : v4->fallbackCapabilityFieldValues) {
-            (void)fallback;
-          }
-          decision.providerCapabilityFieldFallbacks.push_back(
-            transportRequested ? transportFields : std::map<std::string, std::string>{});
+          auto refFields = transportFields;
+          refFields.emplace(NATIVE_PROVIDER_OFFER_V4_REF_FIELD, *offerRef);
+          decision.providerCapabilityFieldFallbacks.push_back(std::move(refFields));
         }
-        else {
-          decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_FIELD] =
-            v4->capabilityFieldValue;
-          decision.providerCapabilityFields.insert(transportFields.begin(), transportFields.end());
-          for (const auto& fallback : v4->fallbackCapabilityFieldValues) {
-            auto fields = transportFields;
-            fields.emplace(NATIVE_PROVIDER_OFFER_V4_FIELD, fallback);
-            decision.providerCapabilityFieldFallbacks.push_back(std::move(fields));
-          }
-          decision.providerCapabilityFieldFallbacks.push_back(
-            transportRequested ? transportFields : std::map<std::string, std::string>{});
-        }
+        decision.providerCapabilityFieldFallbacks.push_back(
+          transportRequested ? transportFields : std::map<std::string, std::string>{});
         // Optional observation freshness must not shorten base admission:
         // the base capability remains executable after the V4 view expires.
       }
