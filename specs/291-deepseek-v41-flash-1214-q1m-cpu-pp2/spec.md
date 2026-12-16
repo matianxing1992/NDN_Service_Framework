@@ -553,10 +553,10 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
   Stage0/Stage1 成功、保留 material/role/metadata、删除 source 后用 retained
   requester 重新验证成功；真实 1214 staging 仍待 source 下载完成。
 - T04：已新增 `render-deepseek-v41-flash-1214-q1m-profile.py`，并由
-  `prepare-gguf-pipeline.py` 的本地 `minindn` 路径在合成模型上完成 deployment/cluster-check
-  验证；当前 `/usr/local` 安装 manifest 已按重建后的二进制刷新。合成 `cluster up` 已启动
-  Controller/Authority/两 Provider；修正 requester limits 的 `max_prepared_bytes` 后，失败点
-  已推进到 synthetic dummy input bundle 在 generation contract 处被拒绝。真实 1214
+  `prepare-gguf-pipeline.py` 的本地 `minindn` 路径在合成三阶段 fixture 上完成
+  deployment/cluster-check；修正 `max_prepared_bytes`、使用 prepared role
+  directories、设置 fixture context 8 后，`ndnsf-di cluster up` 完整返回
+  `execution=COMPLETE`，两 Provider/Requester 均以 zero exit 干净退出。真实 1214
   profile/catalog 与 cut-20 仍待 source 下载完成。
 - T05/T06/T07：仍待真实 1214 source/prepared cache 完成后的 Provider READY、真实
   MiniNDN CPU PP-2、独立 oracle、source 删除后 repeat 与清理验收。已从 Tiger 复制
