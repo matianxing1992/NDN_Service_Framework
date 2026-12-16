@@ -126,6 +126,26 @@ struct TensorOriginalOracle
     return provider.m_fetchPool.getStartedThreadCount();
   }
 
+  static std::function<bool()>
+  executionFence(ServiceProvider& provider, const ndn::Name& requester, const ndn::Name& request,
+                 const ndn::Name& service, ControllerVersion version)
+  {
+    {
+      std::lock_guard<std::mutex> lock(provider.m_collaborationMutex);
+      provider.m_collaborationServiceNamesByRequest[request] = service;
+    }
+    return provider.makeCollaborationWorkFence(requester, request, service, version).current;
+  }
+
+  static bool
+  installStatus(ServiceProvider& provider, const PolicyStatusData& status, uint64_t now)
+  {
+    std::lock_guard<std::mutex> lock(provider.m_controllerVersionMutex);
+    const auto& service = status.getServiceName();
+    auto entry = provider.m_revocationStates.try_emplace(service.toUri(), service);
+    return entry.first->second.acceptStatus(status, now);
+  }
+
   static void remember(ServiceProvider& provider, const ndn::Interest& interest)
   {
     provider.rememberPendingImsInterest(interest);
@@ -356,6 +376,51 @@ makeLegacyPackedTensorBundle(const std::vector<std::uint8_t>& raw)
 }
 
 BOOST_AUTO_TEST_SUITE(Spec181ExactTensorTransport)
+
+BOOST_AUTO_TEST_CASE(ExecutionFenceRechecksControllerStatusOnEveryUse)
+{
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 1;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  auto& provider = environment.provider(0);
+  const ndn::Name service("/ep/execution-fence");
+  const ndn::Name request("/ep/execution-fence/request");
+  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
+  PolicyStatusData status;
+  status.setControllerVersion({6300, 1});
+  status.setValidity(now - 1000, now + 60000);
+  status.setPolicyDigest("sha256:" + std::string(64, 'a'));
+  status.setServiceName(service);
+  status.setControllerCertificate(ndn::Name("/controller/KEY/signing/v=1"));
+  status.setSignature(ndn::Buffer{1, 2, 3});
+  BOOST_REQUIRE(Oracle::installStatus(provider, status, now));
+  const auto first = Oracle::executionFence(provider, profile.userIdentity, request,
+                                             service, {6300, 1});
+  BOOST_REQUIRE(first());
+  BOOST_CHECK(first());
+  status.setControllerVersion({6300, 2});
+  BOOST_REQUIRE(Oracle::installStatus(provider, status, now));
+  BOOST_CHECK(!first());
+  const auto second = Oracle::executionFence(provider, profile.userIdentity, request,
+                                              service, {6300, 2});
+  BOOST_REQUIRE(second());
+  RevocationTarget target;
+  target.kind = RevocationKind::SERVICE_AUTHORIZATION;
+  target.targetIdentity = ndn::Name(provider.getName());
+  target.serviceName = service;
+  target.authorizationAttribute = ndn::Name("/SERVICE").append(service);
+  status.addRevocation(target);
+  status.setControllerVersion({6300, 3});
+  BOOST_REQUIRE(Oracle::installStatus(provider, status, now));
+  BOOST_CHECK(!second());
+  const auto withdrawn = Oracle::executionFence(provider, profile.userIdentity, request,
+                                                 service, {6300, 3});
+  BOOST_CHECK(!withdrawn());
+}
 
 BOOST_AUTO_TEST_CASE(WorkerPublicationReturnsBeforeFacePumpAndPreservesOriginal)
 {

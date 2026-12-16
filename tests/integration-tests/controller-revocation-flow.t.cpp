@@ -2762,6 +2762,50 @@ BOOST_AUTO_TEST_CASE(IdentityRevocationDeniesEveryCutPointForBothRoles)
   }
 }
 
+BOOST_AUTO_TEST_CASE(LocalCertificateTargetsCheckBothCurrentWires)
+{
+  ndn::KeyChain keys("pib-memory:local-credential-pair", "tpm-memory:local-credential-pair");
+  const auto actor = keys.createIdentity(ndn::Name("/provider/p1"), ndn::EcKeyParams());
+  const auto recipient = actor.getDefaultKey().getDefaultCertificate();
+  const auto signer = keys.createKey(actor, ndn::EcKeyParams()).getDefaultCertificate();
+  const auto replacement = keys.createKey(actor, ndn::EcKeyParams()).getDefaultCertificate();
+  const auto other = keys.createIdentity(ndn::Name("/provider/p2"), ndn::EcKeyParams())
+                       .getDefaultKey().getDefaultCertificate();
+  const ndn::Name service(SERVICE);
+  const auto attribute = ndn::Name("/SERVICE").append(service);
+  const auto transition = ProtectedTransition::PROVIDER_EXECUTION;
+  RevocationState state(service);
+  const auto allowed = [&](const auto& encryption, const auto& signing) {
+    return state.authorizeLocalCredentials(encryption, signing, service, attribute,
+                                           transition, 1000).allowed;
+  };
+  BOOST_CHECK(!allowed(recipient, signer));
+  BOOST_REQUIRE(state.acceptStatus(statusFor({6200, 1}), 1000));
+  BOOST_CHECK(allowed(recipient, signer));
+  BOOST_CHECK(!allowed(recipient, other));
+  BOOST_CHECK(!state.authorize({recipient.getIdentity(), {}, service, attribute},
+                               transition, 1000).allowed);
+
+  const auto recipientDigest = ServiceControllerTestAccess::certificateDigest(recipient);
+  const auto signerDigest = ServiceControllerTestAccess::certificateDigest(signer);
+  BOOST_REQUIRE(recipientDigest != signerDigest);
+  const auto unrelated = makeCertificateRevocation("/provider/p2", signerDigest.c_str());
+  const auto withdrawn = makeCertificateRevocation("/provider/p1", signerDigest.c_str());
+  const auto global = makeCertificateRevocation("", recipientDigest.c_str());
+  BOOST_REQUIRE(state.acceptStatus(statusFor({6200, 2}, {unrelated}), 1000));
+  BOOST_CHECK(allowed(recipient, signer));
+  BOOST_REQUIRE(state.acceptStatus(statusFor({6200, 3}, {unrelated, withdrawn}), 1000));
+  BOOST_CHECK(!allowed(recipient, signer));
+  BOOST_CHECK(!allowed(signer, recipient));
+  BOOST_CHECK(allowed(recipient, replacement));
+  BOOST_REQUIRE(state.acceptStatus(statusFor({6200, 4}, {unrelated, withdrawn, global}), 1000));
+  BOOST_CHECK(!allowed(recipient, replacement));
+  BOOST_CHECK(!allowed(recipient, recipient));
+  BOOST_CHECK(allowed(replacement, replacement));
+  BOOST_CHECK(state.expireStatus({6200, 4}, 5000));
+  BOOST_CHECK(!allowed(replacement, replacement));
+}
+
 BOOST_AUTO_TEST_CASE(CertificateRevocationKeepsReplacementAndUnrelatedIdentityLive)
 {
   RevocationState state{ndn::Name(SERVICE)};

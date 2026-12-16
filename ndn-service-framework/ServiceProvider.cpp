@@ -18934,16 +18934,24 @@ namespace ndn_service_framework
         }
         const auto stopping = m_fetchStopping;
         return {deadline,
-                [this, stopping, requestId, serviceName, version, deadline,
-                 registrationState] {
+                [this, stopping, requestId, serviceName, version, deadline, registrationState,
+                 serviceUri = serviceName.toUri(),
+                 attribute = makeProviderAuthorizationAttribute(serviceName)] {
             if (stopping->load() || std::chrono::steady_clock::now() >= deadline ||
-                // spec182: a retired scoped registration fences all work
-                // queued against it.
-                (registrationState && registrationState->closed) ||
-                !isAcceptableControllerVersion(serviceName, version) ||
-                !authorizeControllerTransition(serviceName,
-                                               ProtectedTransition::PROVIDER_EXECUTION)) {
+                (registrationState && registrationState->closed) || serviceName.empty()) {
                 return false;
+            }
+            // Only the lookup key and permission name are immutable. Check
+            // version, lease and revocations against one live status snapshot.
+            {
+                std::lock_guard<std::mutex> lock(m_controllerVersionMutex);
+                const auto* state = findRevocationStateLocked(serviceUri);
+                if (!acceptsControllerVersionLocked(state, version) ||
+                    !authorizeControllerTransitionLocked(state, serviceName, attribute,
+                                                          ProtectedTransition::PROVIDER_EXECUTION,
+                                                          false)) {
+                    return false;
+                }
             }
             // The captured deadline stays fixed even if ACK/token bookkeeping
             // changes. Revocation and shutdown also fence the collaboration.
@@ -25941,10 +25949,23 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             return false;
         }
         std::lock_guard<std::mutex> lock(m_controllerVersionMutex);
-        const auto it = m_revocationStates.find(serviceName.toUri());
-        if (it != m_revocationStates.end() && it->second.hasCurrentStatus()) {
-            return messageVersion &&
-                   *messageVersion == it->second.currentVersion();
+        return acceptsControllerVersionLocked(findRevocationStateLocked(serviceName.toUri()),
+                                              messageVersion);
+    }
+
+    const RevocationState*
+    ServiceProvider::findRevocationStateLocked(const std::string& serviceUri) const
+    {
+        const auto it = m_revocationStates.find(serviceUri);
+        return it == m_revocationStates.end() ? nullptr : &it->second;
+    }
+
+    bool
+    ServiceProvider::acceptsControllerVersionLocked(
+        const RevocationState* state, const std::optional<ControllerVersion>& messageVersion) const
+    {
+        if (state && state->hasCurrentStatus()) {
+            return messageVersion && *messageVersion == state->currentVersion();
         }
         if (m_controllerPrefix.empty()) {
             if (!m_controllerVersion) {
@@ -25964,15 +25985,24 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         }
 
         std::lock_guard<std::mutex> lock(m_controllerVersionMutex);
-        const auto it = m_revocationStates.find(serviceName.toUri());
-        if (it == m_revocationStates.end()) {
+        return authorizeControllerTransitionLocked(findRevocationStateLocked(serviceName.toUri()),
+            serviceName, makeProviderAuthorizationAttribute(serviceName), transition,
+            requireNacProducerBinding);
+    }
+
+    bool
+    ServiceProvider::authorizeControllerTransitionLocked(
+        const RevocationState* state, const ndn::Name& serviceName, const ndn::Name& attribute,
+        ProtectedTransition transition, bool requireNacProducerBinding) const
+    {
+        if (!state) {
             // Permissions alone are not an authority snapshot.  Fail closed
             // for configured Controller runtimes until this service has an
             // authenticated non-zero PolicyStatus.
             return m_controllerPrefix.empty() && (!requireNacProducerBinding || m_isLocalMock);
         }
-        const auto decision = it->second.authorizeLocalCredentials(
-            identityCert, signingCert, serviceName, makeProviderAuthorizationAttribute(serviceName),
+        const auto decision = state->authorizeLocalCredentials(
+            identityCert, signingCert, serviceName, attribute,
             transition, nowMilliseconds());
         if (!decision.allowed) {
             NDN_LOG_WARN("NDNSF_PROVIDER_REVOCATION_REJECT service="
@@ -25981,7 +26011,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                          << " reason=" << decision.reason);
         }
         if (decision.allowed && requireNacProducerBinding) {
-            const auto& status = it->second.currentStatus();
+            const auto& status = state->currentStatus();
             const auto& name = status.getAbePublicParametersName();
             const auto& digest = status.getAbePublicParametersDigest();
             if (m_isLocalMock && name.empty())

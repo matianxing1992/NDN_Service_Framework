@@ -72,9 +72,11 @@ public:
   void clearInvalidationEvidence();
 
 private:
-  RevocationDecision evaluate(const AuthorizationSubject& subject, ProtectedTransition transition,
-                             uint64_t nowMs, const std::string& signingDigest) const;
-  bool isRevoked(const AuthorizationSubject& subject, const std::string& signingDigest) const;
+  template<typename MatchesCertificate>
+  RevocationDecision evaluate(const ndn::Name& identity, bool hasCredential,
+                              const ndn::Name& service, const ndn::Name& attribute,
+                              ProtectedTransition transition, uint64_t nowMs,
+                              MatchesCertificate matchesCertificate) const;
   void invalidateAllFamilies();
 
   ndn::Name m_serviceName;

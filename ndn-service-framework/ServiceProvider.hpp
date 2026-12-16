@@ -2415,6 +2415,17 @@ namespace ndn_service_framework{
         private:
             friend struct PythonStreamFaultTestAccess;
 
+            // All three helpers require m_controllerVersionMutex. Never retain
+            // a status pointer after releasing it.
+            const RevocationState* findRevocationStateLocked(const std::string& serviceUri) const;
+            bool acceptsControllerVersionLocked(
+                const RevocationState* state,
+                const std::optional<ControllerVersion>& messageVersion) const;
+            bool authorizeControllerTransitionLocked(
+                const RevocationState* state, const ndn::Name& serviceName,
+                const ndn::Name& attribute, ProtectedTransition transition,
+                bool requireNacProducerBinding) const;
+
             using StreamPublicationInterceptorForTest =
                 std::function<bool(const ndn::Data& data)>;
             using StreamRetentionInterceptorForTest =
