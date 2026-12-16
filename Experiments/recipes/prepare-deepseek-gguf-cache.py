@@ -7,6 +7,7 @@ This helper never generates that catalog and never deletes source unless the
 caller passes --delete-source after both stage verifications succeed.
 """
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -48,6 +49,42 @@ def main():
     source = args.source.resolve(strict=True)
     cache = args.cache_root.resolve()
     cache.mkdir(parents=True, exist_ok=False)
+    original = json.loads(requester.read_bytes())
+    catalog = original["catalog"]
+    source_config = catalog["source"]
+    metadata_directory = Path(source_config["gguf_metadata_directory"]).resolve(strict=True)
+    material_index = Path(source_config["gguf_material_index"]).resolve(strict=True)
+    role_index = Path(source_config["gguf_role_index"]).resolve(strict=True)
+    prepared = cache / "prepared"
+    prepared_metadata = prepared / "metadata"
+    prepared.mkdir(parents=True)
+    prepared_metadata.mkdir()
+    shutil.copy2(material_index, prepared / "material-index.json")
+    shutil.copy2(role_index, prepared / "role-materials.json")
+    material = json.loads(material_index.read_bytes())
+    metadata_shard = None
+    for row in material.get("shards", []):
+        if "deepseek41.block_count" in (row.get("metadata") or {}):
+            metadata_shard = Path(row["path"]).name
+            break
+    if not metadata_shard:
+        raise SystemExit("material index has no metadata shard")
+    for candidate in (metadata_directory / metadata_shard, source / metadata_shard,
+                      material_index.parent / metadata_shard):
+        if candidate.is_file():
+            shutil.copy2(candidate, prepared_metadata / metadata_shard)
+            break
+    else:
+        raise SystemExit("metadata shard is not available for retention: " + metadata_shard)
+    prepared_requester = copy.deepcopy(original)
+    prepared_source = prepared_requester["catalog"]["source"]
+    prepared_source["gguf_material_index"] = str(prepared / "material-index.json")
+    prepared_source["gguf_role_index"] = str(prepared / "role-materials.json")
+    prepared_source["gguf_metadata_directory"] = str(prepared_metadata)
+    prepared_requester_path = cache / "requester.json"
+    prepared_requester_path.write_text(
+        json.dumps(prepared_requester, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    requester = prepared_requester_path
     plan = json.loads(run([tool, "--pipeline-material", str(requester)]))
     declared = [row["role"] for row in plan.get("roles", [])]
     selected = args.roles or declared
@@ -56,6 +93,7 @@ def main():
     receipt = {
         "schema": "ndnsf-prepare-deepseek-gguf-cache-v1",
         "requester": str(requester),
+        "preparedRequester": str(requester),
         "source": str(source),
         "cacheRoot": str(cache),
         "materialIndexDigest": plan.get("materialIndexDigest"),
@@ -88,7 +126,21 @@ def main():
             "files": files,
         })
     if args.delete_source:
+        expected = []
+        for row in plan["roles"]:
+            destination = cache / row["role"]
+            rechecked = json.loads(run([tool, "--pipeline-material", str(requester),
+                                        row["role"], str(destination)]))
+            if rechecked != dict(plan, roles=[row], stagedMaterialVerified=True):
+                raise SystemExit("post-delete cache verification differs for " + row["role"])
+            expected.append(row["role"])
         shutil.rmtree(source)
+        for row in plan["roles"]:
+            destination = cache / row["role"]
+            rechecked = json.loads(run([tool, "--pipeline-material", str(requester),
+                                        row["role"], str(destination)]))
+            if rechecked != dict(plan, roles=[row], stagedMaterialVerified=True):
+                raise SystemExit("post-delete cache verification differs for " + row["role"])
         receipt["sourceDeleted"] = True
     receipt["finishedAt"] = int(time.time())
     (cache / "prepared-cache.json").write_text(
