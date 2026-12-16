@@ -554,8 +554,10 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
   requester 重新验证成功；真实 1214 staging 仍待 source 下载完成。
 - T04：已新增 `render-deepseek-v41-flash-1214-q1m-profile.py`，并由
   `prepare-gguf-pipeline.py` 的本地 `minindn` 路径在合成模型上完成 deployment/cluster-check
-  验证；当前 `/usr/local` 安装 manifest 已按重建后的二进制刷新。真实 1214 profile/catalog
-  与 cut-20 仍待 source 下载完成。
+  验证；当前 `/usr/local` 安装 manifest 已按重建后的二进制刷新。合成 `cluster up` 已启动
+  Controller/Authority/两 Provider；修正 requester limits 的 `max_prepared_bytes` 后，失败点
+  已推进到 synthetic dummy input bundle 在 generation contract 处被拒绝。真实 1214
+  profile/catalog 与 cut-20 仍待 source 下载完成。
 - T05/T06/T07：仍待真实 1214 source/prepared cache 完成后的 Provider READY、真实
   MiniNDN CPU PP-2、独立 oracle、source 删除后 repeat 与清理验收。已从 Tiger 复制
   pinned llama.cpp b11870 CPU reference `llama-cli`（SHA-256
