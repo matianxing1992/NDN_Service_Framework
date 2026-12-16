@@ -83,6 +83,9 @@ def verify_installed_files(prefix, roster, profiles):
     if any('repo-owner-delete' in row.get('facilities', [])
            for profile in profiles for row in roster['profiles'][profile]['targets']):
         required.add(prefix / 'bin/ndnsf-repo-owner-delete')
+    if any('fast-ndn-forwarding' in row.get('facilities', [])
+           for profile in profiles for row in roster['profiles'][profile]['targets']):
+        required.add(prefix / 'bin/fast-ndn-forwarding')
     if any('repo-legacy-import' in row.get('facilities', [])
            for profile in profiles for row in roster['profiles'][profile]['targets']):
         required.add(prefix / 'libexec/ndnsf-tests/ndnsf-repo-import')
@@ -206,6 +209,12 @@ def target_environment(target, environ, prefix, build_root, routine=False, compo
         if not binary.is_file() or not os.access(binary, os.X_OK):
             raise ValueError('REPO_OWNER_DELETE_TEST_INPUT_MISSING: ' + str(binary))
         result['NDNSF_REPO_OWNER_DELETE_BIN'] = str(binary)
+    if 'fast-ndn-forwarding' in target.get('facilities', []):
+        root = prefix / 'bin' if prefix is not None else build_root
+        binary = root / 'fast-ndn-forwarding'
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise ValueError('FAST_NDN_FORWARDING_TEST_INPUT_MISSING: ' + str(binary))
+        result['NDNSF_SPEC182_BIN_DIR'] = str(root)
     if 'repo-legacy-import' in target.get('facilities', []):
         binary = (prefix / 'libexec/ndnsf-tests/ndnsf-repo-import' if prefix is not None else
                   build_root / 'NDNSF-DistributedRepo/ndnsf-repo-import')
@@ -243,7 +252,7 @@ def check_facilities(roster, profiles, environ, prefix=None, build_root=None):
         for target in roster['profiles'][profile]['targets']:
             for facility in target.get('facilities', []):
                 if facility in ('gpu-query-fixtures', 'identity-check', 'repo-owner-delete',
-                                'repo-legacy-import', 'wan-checkpoint-oracle'):
+                                'repo-legacy-import', 'wan-checkpoint-oracle', 'fast-ndn-forwarding'):
                     try:
                         target_environment(target, environ, prefix, build_root)
                     except (OSError, ValueError) as error:

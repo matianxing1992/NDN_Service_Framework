@@ -1,45 +1,65 @@
 # FastNDNFowarding
 
-Local NDN face hub for the EP-2 two-provider setup. It speaks the same raw
-concatenated NDN-TLV stream as ndn-cxx `unix://` faces, so a Provider can use a
-normal `ndn::Face` with:
+This local forwarder carries concatenated NDN-TLV frames over Unix streams.
+It has two independent modes. Use a private directory and fresh socket paths.
+The process refuses an existing path and removes the sockets it owns at exit.
 
-```text
-unix:///path/to/faces.sock
+## Directed tensor forwarding
+
+Assign one Unix socket to each Provider's complete tensor prefix. For example,
+
+```sh
+dir=$(mktemp -d)
+fast-ndn-forwarding --route /example/a/NDNSF-DI/tensor "$dir/a.sock" \
+                    --route /example/b/NDNSF-DI/tensor "$dir/b.sock" \
+                    --route /example/c/NDNSF-DI/tensor "$dir/c.sock"
 ```
 
-Run (default 2 forwarding workers):
+Each Provider connects to its own socket once to both send and receive. Use 2
+to 64 distinct prefix/path pairs. An exact Interest goes to the longest
+matching binary component prefix. Missing, offline and self destinations
+receive no traffic. Returning Data must arrive on that Producer connection
+and match the pending Name. For an Interest ending in an implicit SHA-256
+digest, the forwarder hashes the original Data wire once and checks the
+requested digest before consuming the entry. It sends the original bytes once
+to each unexpired requester and consumes those entries. Disconnects cannot
+transfer pending requests to a new connection. There is no content cache.
 
-```text
+The supported subset is bare Interest (Name, optional MustBeFresh, Nonce and
+InterestLifetime up to one hour) and Data within the ndn-cxx packet limit.
+No CanBePrefix, LP fragments, forwarding hints or management commands.
+Each Producer connection tracks at most 1024 pending name/requester pairs.
+A retry refreshes its entry and goes to the Producer again. At capacity new
+pairs time out. An unread destination can queue at most 4 MiB before it is
+disconnected. Other destinations continue independently.
+
+The operator controls access to the sockets. Routes are forwarding hints only.
+Endpoints still check object names, signatures, service authorization and
+request bindings. Keep NFD for registration, discovery and control. The
+two-Provider launcher `Experiments/qwen4-ep/run-expert-stream.py` accepts
+`--fast-forwarder` to run both processes and use Fast for tensor packets.
+
+## Shared socket
+
+```sh
 fast-ndn-forwarding --socket /path/to/faces.sock
 ```
 
-Use `--workers N` to select a different fixed worker count. Each worker owns its
-connections' receive buffers and parses complete frames; the frame is sent
-unchanged to all other faces. No worker is created per packet and there is no
-packet queue between workers.
+The original hub forwards each complete frame unchanged to every other
+connection without echo. It allows a larger backlog (one maximum hub frame)
+for compatibility. Its registration-free connections must keep their reads
+active. Normal ndn-cxx prefix registration requires NFD.
 
-The process binds one `AF_UNIX` stream socket. Every complete NDN-TLV block
-received from a connected face is forwarded unchanged to every other connected
-face; the source face receives no echo. It does not decode Interest or Data,
-does not re-encode, and does not log per packet. The forwarding path is a single
-poll loop: read directly into the connection buffer, parse only the TLV length,
-and hand the same buffer to `send()` for each destination.
+Both modes use two workers by default. Set `--workers N` for 1 to 32 workers.
+`--timing` reports the time to route each complete frame and hand it to
+send or a bounded output queue. It excludes socket delivery and receiver
+scheduling. `--duration SECONDS` bounds a standalone run.
 
-`--timing` enables one bounded summary at exit (normal operation is silent). It
-reports the time from a complete frame being received to the last destination
-`send()` returning:
+Build the Waf targets `fast-ndn-forwarding` and `fast-ndn-forwarding-tests`.
+The native test uses four connections. The existing host smoke test checks
+the hub's fan-out, no echo and timing counters.
 
-```text
-fast-ndn-forwarding --socket /path/to/faces.sock --timing --duration 8
-```
-
-Host-side smoke and latency measurement:
-
-```text
+```sh
+build/fast-ndn-forwarding-tests
 python3 NDNSF-DistributedInference/FastNDNFowarding/benchmark.py build/fast-ndn-forwarding
 ```
-
-The benchmark uses 7000-byte Data frames and small Interest frames, checks
-fan-out without source echo, and prints the forwarder's `DATA`/`INTEREST` timing
-summary.

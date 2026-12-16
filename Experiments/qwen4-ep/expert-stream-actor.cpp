@@ -40,8 +40,9 @@ class TensorTransport final : public ndn::UnixTransport
 {
 public:
   TensorTransport(const std::string& socket, const ndn::Name& producer, const ndn::Name& peer,
-                  bool edgeMac, std::size_t rounds)
+                  bool edgeMac, std::size_t rounds, const char* tensorSocket)
     : ndn::UnixTransport(socket)
+    , m_fast(tensorSocket ? std::make_unique<ndn::UnixTransport>(tensorSocket) : nullptr)
     , m_local(makeProducerDataPrefix(producer, "NDNSF-DI", "tensor"))
     , m_peer(makeProducerDataPrefix(peer, "NDNSF-DI", "tensor"))
     , m_edgeMac(edgeMac)
@@ -53,23 +54,58 @@ public:
   void
   connect(boost::asio::io_context& io, ReceiveCallback callback) override
   {
-    ndn::UnixTransport::connect(io, [this, receive = std::move(callback)](const ndn::Block& wire) {
-      if (m_timing) {
+    if (m_fast) {
+      m_fast->connect(io, [this, receive = callback](const ndn::Block& wire) {
+        if (!observe(wire, false))
+          throw std::runtime_error("unexpected Fast tensor frame");
+        receive(wire);
+      });
+    }
+    auto control = [this, receive = std::move(callback)](const ndn::Block& wire) {
+      if (m_timing || m_fast) {
         try {
-          observe(wire, false);
+          if (observe(wire, false) && m_fast)
+            throw std::runtime_error("unexpected tensor on NFD control socket");
         }
         catch (const ndn::tlv::Error&) {
           // The Face owns packet admission. The observer only counts complete wire packets.
         }
       }
       receive(wire);
-    });
+    };
+    ndn::UnixTransport::connect(io, std::move(control));
+  }
+
+  bool
+  startTensorReads()
+  {
+    if (!m_fast)
+      return true;
+    // A producer may receive the first Interest before it sends anything.
+    if (m_fast->getState() == State::PAUSED)
+      m_fast->resume();
+    return m_fast->getState() == State::RUNNING;
+  }
+
+  void
+  close() override
+  {
+    if (m_fast && m_fast->getState() != State::CLOSED)
+      m_fast->close();
+    ndn::UnixTransport::close();
   }
 
   void
   send(const ndn::Block& wire) override
   {
-    observe(wire, true);
+    const bool tensor = observe(wire, true);
+    if (tensor && m_fast) {
+      if (wire.type() != ndn::tlv::Data && wire.type() != ndn::tlv::Interest)
+        throw std::runtime_error("Fast requires bare tensor packets");
+      m_fast->send(wire);
+      ++m_fastFrames;
+      return;
+    }
     ndn::UnixTransport::send(wire);
   }
 
@@ -98,9 +134,12 @@ public:
     }
     if (m_exchangeWireTruncated)
       std::cout << "EP_EXCHANGE_WIRE_LIMIT reached\n";
+    if (m_fast && m_fastFrames != m_packets + m_interests)
+      throw std::runtime_error("incomplete Fast tensor forwarding");
     std::cout << "EP_TRAFFIC roots=" << m_roots.size() << " data=" << m_packets
               << " dataBytes=" << m_dataBytes << " interests=" << m_interests
-              << " interestBytes=" << m_interestBytes << std::endl;
+              << " interestBytes=" << m_interestBytes
+              << " fastFrames=" << m_fastFrames << std::endl;
     if (m_roots.size() <= 1 || m_roots.size() > m_rootLimit || m_interests == 0 ||
         m_wrongRootSignature)
       throw std::runtime_error("EP unexpected traffic or manifest protection");
@@ -183,7 +222,7 @@ private:
     }
   }
 
-  void
+  bool
   observe(const ndn::Block& wire, bool outgoing)
   {
     const auto at = m_timing ? std::chrono::steady_clock::now()
@@ -192,7 +231,7 @@ private:
     if (wire.type() == ndn::lp::tlv::LpPacket) {
       const ndn::lp::Packet lp(wire);
       if (lp.has<ndn::lp::FragCountField>() && lp.get<ndn::lp::FragCountField>() > 1)
-        return;
+        return false;
       if (lp.has<ndn::lp::FragmentField>()) {
         const auto bytes = lp.get<ndn::lp::FragmentField>();
         packet = ndn::Block(ndn::span<const uint8_t>(bytes.first, bytes.second));
@@ -202,7 +241,7 @@ private:
       const ndn::Data data(packet);
       const auto& name = data.getName();
       if (!(outgoing ? m_local : m_peer).isPrefixOf(name))
-        return;
+        return false;
       if (m_timing) {
         reportRoot(at, name, outgoing ? "dataSent" : "dataReceived");
         recordExchange(name, (outgoing ? m_local : m_peer).size(), wire.size(),
@@ -225,7 +264,7 @@ private:
       const ndn::Interest interest(packet);
       const auto& name = interest.getName();
       if (!(outgoing ? m_peer : m_local).isPrefixOf(name))
-        return;
+        return false;
       if (m_timing) {
         reportRoot(at, name, outgoing ? "interestSent" : "interestReceived");
         recordExchange(name, (outgoing ? m_peer : m_local).size(), wire.size(),
@@ -236,6 +275,10 @@ private:
         m_interestBytes += wire.size();
       }
     }
+    else {
+      return false;
+    }
+    return true;
   }
 
   void
@@ -255,6 +298,8 @@ private:
               << " name=" << name.toUri() << '\n';
   }
 
+  std::unique_ptr<ndn::UnixTransport> m_fast;
+  std::size_t m_fastFrames = 0;
   ndn::Name m_local;
   ndn::Name m_peer;
   const bool m_edgeMac;
@@ -611,8 +656,9 @@ main(int argc, char** argv)
       boost::asio::io_context io;
       auto transport = std::make_shared<TensorTransport>(
         std::string(uri + 7), role == "main" ? MAIN : REMOTE, role == "main" ? REMOTE : MAIN,
-        job.edgeMac, job.rounds);
+        job.edgeMac, job.rounds, std::getenv("NDNSF_EP_TENSOR_SOCKET"));
       ndn::Face face(transport, io, keys);
+      pump(face, 5s, [&] { return transport->startTensorReads(); });
       provide(face, keys, argv[2], job, config, role, argv[4]);
       transport->report();
     }

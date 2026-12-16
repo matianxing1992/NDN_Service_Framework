@@ -47,6 +47,20 @@
           "target": "integration-tests"
         },
         {
+          "facilities": [
+            "fast-ndn-forwarding"
+          ],
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "*"
+            ]
+          },
+          "target": "fast-ndn-forwarding-tests"
+        },
+        {
           "requiresComponents": [
             "di"
           ],
@@ -742,6 +756,7 @@
     "tests/integration-tests/encrypted-repo-publication.t.cpp": "repo",
     "tests/integration-tests/exact-data-wire.t.cpp": "core",
     "tests/integration-tests/exact-tensor-transport.t.cpp": "di",
+    "tests/integration-tests/fast-ndn-forwarding.t.cpp": "di",
     "tests/integration-tests/invocation-names.t.cpp": "core",
     "tests/integration-tests/invocation-stream-flow.t.cpp": "di",
     "tests/integration-tests/large-fetch-lifetime.t.cpp": "core",

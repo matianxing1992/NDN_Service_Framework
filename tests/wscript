@@ -2420,6 +2420,7 @@ def build(bld):
                 source=[bld.path.parent.find_node('tests/main.cpp'),
                         bld.path.find_node('unit-tests/ndn-svs-smoke.t.cpp')] +
                        bld.path.ant_glob('integration-tests/*.t.cpp', excl=[
+                           'integration-tests/fast-ndn-forwarding.t.cpp',
                            # These owners need their registered DI seam or UAV object groups.
                            'integration-tests/di-prepared-provider.t.cpp',
                            'integration-tests/di-prepared-request.t.cpp',
@@ -2788,6 +2789,11 @@ def build(bld):
     for fixture in fixtures:
         bld.install_as(tests_share + '/fixtures/' +
                        str(fixture.path_from(fixtures_root)), fixture)
+
+    bld.program(target='../fast-ndn-forwarding-tests', name='fast-ndn-forwarding-tests',
+                source=['main.cpp', 'integration-tests/fast-ndn-forwarding.t.cpp'],
+                includes=['..'], use='NDN_CXX BOOST', cxxflags=['-std=c++17', '-O0', '-g0'],
+                install_path='${PREFIX}/libexec/ndnsf-tests')
 
     component_tools = runpy.run_path(bld.path.find_node('build-components.py').abspath())
     roster = json.loads(bld.path.find_node('check-profiles.json').read())

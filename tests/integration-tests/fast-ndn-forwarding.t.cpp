@@ -1,0 +1,314 @@
+// Exercise the production forwarder with real NDN packets over Unix streams.
+#include "tests/boost-test.hpp"
+#include "tests/fixtures/test-resource-paths.hpp"
+
+#include <ndn-cxx/data.hpp>
+#include <ndn-cxx/interest.hpp>
+#include <ndn-cxx/security/key-chain.hpp>
+#include <ndn-cxx/security/signing-helpers.hpp>
+
+#include <boost/asio/local/stream_protocol.hpp>
+#include <boost/asio/read.hpp>
+#include <boost/asio/write.hpp>
+
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace std::chrono_literals;
+using Socket = boost::asio::local::stream_protocol::socket;
+
+void
+check(bool ok, const char* message)
+{
+  BOOST_REQUIRE_MESSAGE(ok, message);
+}
+
+class Forwarder
+{
+public:
+  explicit
+  Forwarder(const char* binary)
+  {
+    auto path = (std::filesystem::temp_directory_path() / "ndnsf-forward-XXXXXX").string();
+    check(mkdtemp(path.data()) != nullptr, "mkdtemp");
+    m_path = path;
+    m_child = fork();
+    if (m_child == 0) {
+      alarm(30);
+      if (chdir(path.c_str()) == 0)
+        execl(binary, binary, "--route", "/ep", "a", "--route", "/ep/b", "b",
+              "--route", "/ep/c", "c", "--route", "/ep/d", "d", "--timing",
+              static_cast<char*>(nullptr));
+      _exit(126);
+    }
+    if (m_child < 0) {
+      rmdir(path.c_str());
+      throw std::runtime_error("fork");
+    }
+  }
+
+  ~Forwarder()
+  {
+    if (m_child > 0)
+      stop();
+    std::error_code ec;
+    std::filesystem::remove_all(m_path, ec);
+  }
+
+  bool
+  stop()
+  {
+    kill(m_child, SIGTERM);
+    int status = -1;
+    while (waitpid(m_child, &status, 0) < 0 && errno == EINTR) {
+    }
+    m_child = -1;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+           std::filesystem::is_empty(m_path);
+  }
+
+  Socket
+  connect(const std::string& name)
+  {
+    for (unsigned i = 0; i < 300; ++i) {
+      Socket socket(m_io);
+      boost::system::error_code error;
+      socket.connect(boost::asio::local::stream_protocol::endpoint(m_path + "/" + name), error);
+      if (!error)
+        return socket;
+      std::this_thread::sleep_for(10ms);
+    }
+    throw std::runtime_error("forwarder not ready");
+  }
+
+private:
+  std::string m_path;
+  pid_t m_child = -1;
+  boost::asio::io_context m_io;
+};
+
+void
+sendFrame(Socket& socket, const ndn::Block& block)
+{
+  boost::asio::write(socket, boost::asio::buffer(block.data(), block.size()));
+}
+
+void
+expectFrame(Socket& socket, const ndn::Block& block)
+{
+  std::vector<std::uint8_t> bytes(block.size());
+  boost::asio::read(socket, boost::asio::buffer(bytes));
+  check(std::equal(bytes.begin(), bytes.end(), block.data()), "wrong wire packet");
+}
+
+void
+expectQuiet(Socket& socket)
+{
+  pollfd fd{socket.native_handle(), POLLIN, 0};
+  check(poll(&fd, 1, 25) == 0, "unrequested frame or disconnect");
+}
+
+ndn::Block
+interest(const ndn::Name& name)
+{
+  return ndn::Interest(name).setMustBeFresh(true).wireEncode();
+}
+
+void
+test(const char* binary)
+{
+  Forwarder server(binary);
+  auto a = server.connect("a");
+  auto b = server.connect("b");
+  auto c = server.connect("c");
+  auto d = server.connect("d");
+  // A duplicate live connection cannot replace the Producer.
+  auto duplicate = server.connect("d");
+  std::uint8_t byte;
+  boost::system::error_code ec;
+  duplicate.read_some(boost::asio::buffer(&byte, 1), ec);
+  check(ec == boost::asio::error::eof, "duplicate face");
+
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  auto data = [&keys](const ndn::Name& name) {
+    ndn::Data packet(name);
+    packet.setContent(std::vector<std::uint8_t>(8192, 0x52));
+    keys.sign(packet, ndn::signingWithSha256());
+    return packet.wireEncode();
+  };
+  const auto na = ndn::Name("/ep/bb").appendSegment(252);
+  const auto nb = ndn::Name("/ep/b").appendSegment(252);
+  const auto nc = ndn::Name("/ep/c").appendSegment(252);
+  const auto ia = interest(na), ib = interest(nb), ic = interest(nc);
+  const auto da = data(na), db = data(nb), dc = data(nc);
+
+  // 252 is the final single-octet VAR-NUMBER, including in a Name length.
+  const auto boundary = ndn::Name("/ep/b").append(std::string(243, 'v'));
+  BOOST_REQUIRE_EQUAL(boundary.wireEncode().value_size(), 252);
+  const auto request = interest(boundary);
+  const auto response = data(boundary);
+  sendFrame(a, request);
+  expectFrame(b, request);
+  sendFrame(b, response);
+  expectFrame(a, response);
+
+  // The EP manifest binds each source segment by implicit digest. An
+  // unrelated encoding of the same explicit Name cannot consume that entry.
+  const auto full = interest(ndn::Data(db).getFullName());
+  ndn::Data other(nb);
+  other.setContent(std::vector<std::uint8_t>(8192, 0x51));
+  keys.sign(other, ndn::signingWithSha256());
+  sendFrame(a, full);
+  expectFrame(b, full);
+  sendFrame(c, ib);
+  expectFrame(b, ib);
+  sendFrame(b, other.wireEncode());
+  expectFrame(c, other.wireEncode());
+  expectQuiet(a);
+  sendFrame(b, db);
+  expectFrame(a, db);
+  expectQuiet(c);
+  sendFrame(a, full);
+  expectFrame(b, full);
+  sendFrame(a, ib);
+  expectFrame(b, ib);
+  sendFrame(b, db);
+  expectFrame(a, db);
+  expectQuiet(a);
+
+  // Concurrent directed ring. Each connection both produces and consumes.
+  for (int i = 0; i < 100; ++i) {
+    sendFrame(a, ib);
+    sendFrame(b, ic);
+    sendFrame(c, ia);
+    expectFrame(a, ia);
+    expectFrame(b, ib);
+    expectFrame(c, ic);
+    sendFrame(a, da);
+    sendFrame(b, db);
+    sendFrame(c, dc);
+    expectFrame(a, db);
+    expectFrame(b, dc);
+    expectFrame(c, da);
+  }
+  expectQuiet(d);
+
+  // Fragmented writes, duplicate requests, two downstreams, and wrong source.
+  boost::asio::write(a, boost::asio::buffer(ib.data(), 1));
+  expectQuiet(b);
+  boost::asio::write(a, boost::asio::buffer(ib.data() + 1, ib.size() - 1));
+  expectFrame(b, ib);
+  sendFrame(a, ib);
+  expectFrame(b, ib);
+  sendFrame(c, ib);
+  expectFrame(b, ib);
+  sendFrame(d, db);
+  sendFrame(b, dc);
+  expectQuiet(a);
+  expectQuiet(c);
+  sendFrame(b, db);
+  expectFrame(a, db);
+  expectFrame(c, db);
+  sendFrame(b, db);
+  expectQuiet(a);
+  expectQuiet(c);
+  expectQuiet(b);
+  expectQuiet(d);
+
+  sendFrame(a, interest(ndn::Name("/elsewhere")));
+  sendFrame(a, ndn::Interest(nb).setCanBePrefix(true).wireEncode());
+  expectQuiet(b);
+  const auto brief = ndn::Interest(nb, ndn::time::milliseconds(10)).wireEncode();
+  sendFrame(a, brief);
+  expectFrame(b, brief);
+  std::this_thread::sleep_for(25ms);
+  sendFrame(b, db);
+  expectQuiet(a);
+
+  sendFrame(c, ib);
+  expectFrame(b, ib);
+  c.close();
+  std::this_thread::sleep_for(100ms);
+  c = server.connect("c");
+  sendFrame(c, ia);
+  expectFrame(a, ia);
+  sendFrame(b, db);
+  expectQuiet(c);
+  sendFrame(a, da);
+  expectFrame(c, da);
+
+  // Queue more than the kernel send buffer to an unread D. An Interest
+  // behind those frames must still reach C before D starts reading.
+  std::vector<ndn::Block> burst;
+  for (int i = 0; i < 440; ++i) {
+    burst.push_back(interest(ndn::Name("/ep/d").append(std::string(8192, 'z')).appendSegment(i)));
+    sendFrame(a, burst.back());
+  }
+  sendFrame(a, ic);
+  expectFrame(c, ic);
+  sendFrame(c, dc);
+  expectFrame(a, dc);
+  for (const auto& frame : burst)
+    expectFrame(d, frame);
+
+  // Repeated Interests refresh existing entries. Only D is disconnected
+  // on overflow. No shutdown path depends on D draining its socket.
+  for (int pass = 0; pass < 2; ++pass) {
+    for (const auto& frame : burst)
+      sendFrame(a, frame);
+  }
+  sendFrame(a, ib);
+  expectFrame(b, ib);
+  sendFrame(b, db);
+  expectFrame(a, db);
+  std::vector<std::uint8_t> drain(65536);
+  while (d.read_some(boost::asio::buffer(drain), ec) > 0) {
+  }
+  check(ec == boost::asio::error::eof, "slow client did not disconnect");
+
+  // An offline longer route cannot fall back to A. Pending records are
+  // bounded per Producer and disappear with that Producer connection.
+  sendFrame(c, burst.front());
+  expectQuiet(a);
+  for (int i = 0; i < 1024; ++i) {
+    const auto frame = interest(ndn::Name("/ep/c").appendSequenceNumber(i));
+    sendFrame(a, frame);
+    expectFrame(c, frame);
+  }
+  sendFrame(a, ic);
+  expectQuiet(c);
+  c.close();
+  std::this_thread::sleep_for(100ms);
+  c = server.connect("c");
+  sendFrame(c, ia);
+  expectFrame(a, ia);
+  sendFrame(a, da);
+  expectFrame(c, da);
+  sendFrame(a, ic);
+  expectFrame(c, ic);
+  sendFrame(c, dc);
+  expectFrame(a, dc);
+  check(server.stop(), "unclean shutdown");
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(FastNdnForwardingRoutesExactPackets)
+{
+  const auto binary = ndnsf::test::testBinaryPath("fast-ndn-forwarding");
+  test(binary.c_str());
+}

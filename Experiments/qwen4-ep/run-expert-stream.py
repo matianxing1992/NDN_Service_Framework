@@ -44,7 +44,7 @@ def group_alive(pid):
 
 
 def reap(name, child, receipt):
-    if name in ('controller', 'nfd') and child.poll() is None:
+    if name in ('controller', 'nfd', 'fast') and child.poll() is None:
         child.terminate()
     try:
         child.wait(timeout=15)
@@ -138,6 +138,11 @@ def check_roles(output, receipt):
             return False
         traffic[role] = dict(zip(('roots', 'data', 'dataBytes', 'interests', 'interestBytes'),
                                  map(int, records[0])))
+        if receipt.get('fastForwarder'):
+            counts = re.findall(r'EP_TRAFFIC .* fastFrames=(\d+)', logs[role])
+            if counts != [str(traffic[role]['data'] + traffic[role]['interests'])]:
+                return False
+            traffic[role]['fastFrames'] = int(counts[0])
     receipt['traffic'] = traffic
     rounds = receipt['rounds']
     if requests['main'] != requests['remote']:
@@ -346,7 +351,8 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_d
 
 
 def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False,
-        rounds=1, provider_cpus=None, exact_decode_dispatches=False, direction_mac=False):
+        rounds=1, provider_cpus=None, exact_decode_dispatches=False, direction_mac=False,
+        fast_forwarder=False):
     provider_cpus = provider_cpus or {}
     receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches,
                       direction_mac)
@@ -360,6 +366,14 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
     private = work / 'private'
     schema = private / 'config/trust-schema.conf'
     socket = work / 'nfd.sock'
+    routes = {}
+    if fast_forwarder:
+        fast = BINDIR / 'fast-ndn-forwarding'
+        receipt['sha256'][str(fast)] = sha256(fast)
+        routes = {'main': '/example/uav/compute/NDNSF-DI/tensor',
+                  'remote': '/example/uav/source-adapter/UAV1/NDNSF-DI/tensor'}
+        receipt['fastForwarder'] = routes
+    sockets = {role: work / (role + '.sock') for role in routes}
     env = dict(PATH='/usr/local/bin:/usr/bin:/bin', LD_LIBRARY_PATH='/usr/local/lib',
                NDN_CLIENT_TRANSPORT='unix://' + str(socket), NDN_LOG='*=WARN')
     with (output / 'trust.log').open('w') as log:
@@ -390,6 +404,8 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                      NDNSF_CONFIG=str(home / 'ndnsf.conf'),
                      NDN_CLIENT_PIB='pib-sqlite3:' + str(store / 'pib'),
                      NDN_CLIENT_TPM='tpm-file:' + str(store / 'tpm'))
+        if name in sockets:
+            local['NDNSF_EP_TENSOR_SOCKET'] = str(sockets[name])
         if name == 'controller':
             local.update(NDNSF_FILE_KEYRING=str(ring),
                          NDNSF_CONTROLLER_GENERATION_STATE=str(ring.with_name('generation.state')))
@@ -410,7 +426,10 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
             for label, proc in processes.items():
                 if proc.poll() is not None and label not in ('user', 'user-warm'):
                     raise RuntimeError(f'{label} exited {proc.returncode}, see {label}.log')
-            if name == 'nfd':
+            if name == 'fast':
+                if all(path.is_socket() for path in sockets.values()):
+                    return
+            elif name == 'nfd':
                 if socket.is_socket():
                     return
             else:
@@ -423,6 +442,11 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
     try:
         launch('nfd', None, BINDIR / 'nfd', '--config', work / 'nfd.conf')
         wait_for('nfd', 'socket', 10)
+        if fast_forwarder:
+            flags = [arg for role, prefix in routes.items()
+                     for arg in ('--route', prefix, sockets[role])]
+            launch('fast', None, fast, *flags)
+            wait_for('fast', 'sockets', 10)
         launch('controller', 'controller', CONTROLLER, '--controller-prefix',
                '/example/uav/controller', '--policy-file', POLICY, '--trust-schema', schema,
                '--run-for-ms', str(3900000 * rounds))
@@ -449,7 +473,9 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                 check_interrupted()
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f'{requester} did not finish')
-                for name in ('controller', 'main', 'remote', 'nfd'):
+                for name in processes:
+                    if name in ('user', 'user-warm'):
+                        continue
                     if processes[name].poll() is not None:
                         raise RuntimeError(f'{name} stopped during {requester}')
                 if any(failed_role(output / (role + '.log')) for role in ('main', 'remote')):
@@ -493,6 +519,8 @@ if __name__ == '__main__':
                         help='fetch fixed-size dispatch segments after the first decode dispatch')
     parser.add_argument('--direction-mac', action='store_true',
                         help='enable direction MACs for the native EP transfer')
+    parser.add_argument('--fast-forwarder', action='store_true',
+                        help='route exact tensor packets over private Fast sockets, keeping NFD control')
     parser.add_argument('--rounds', type=int, choices=(1, 2), default=1,
                         help='run a cold request, optionally followed by a retained-backend warm request')
     parser.add_argument('--provider-cpus', nargs=2, metavar=('MAIN', 'REMOTE'),
@@ -521,4 +549,4 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='ep-actors-', dir='/tmp') as temp:
         run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
             args.timing, args.edge_mac, args.exact_decode_returns, args.rounds,
-            provider_cpus, args.exact_decode_dispatches, args.direction_mac)
+            provider_cpus, args.exact_decode_dispatches, args.direction_mac, args.fast_forwarder)
