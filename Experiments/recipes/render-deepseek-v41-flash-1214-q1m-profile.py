@@ -63,7 +63,13 @@ def main():
                   "gguf_role_index": str(role_index),
                   "gguf_metadata_directory": str(args.metadata.resolve(strict=True)),
                   "digest": pin}
-        stage_root = (args.stage_root or material_index.parent).resolve()
+        inferred = material_index.parent
+        if args.stage_root:
+            stage_root = args.stage_root.resolve()
+        elif inferred.name == "prepared":
+            stage_root = inferred.parent
+        else:
+            stage_root = inferred
         total_bytes = sum(int(row.get("bytes", 0))
                           for row in json.loads(material_index.read_bytes()).get("shards", []))
         roles = {"Stage0": {"role": "Stage0", "sourceBytes": total_bytes},
