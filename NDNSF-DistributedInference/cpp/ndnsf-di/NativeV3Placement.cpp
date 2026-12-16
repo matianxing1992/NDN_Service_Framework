@@ -174,7 +174,7 @@ struct ProviderResourceUsage
 
   bool
   fits(const NativeSelectionRoleV3& role, std::string_view backend, const NativeJson* offer,
-       bool requireEvidence) const
+       bool requireEvidence, std::string* firstShortfall = nullptr) const
   {
     const auto host = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
                                                   backend, role.requiredDeviceMemoryMb);
@@ -182,23 +182,32 @@ struct ProviderResourceUsage
       return false;
 
     // A legacy offer may omit a dimension. Even there, reject addition overflow.
-    const auto fitsLimit = [requireEvidence](std::uint64_t used, std::uint64_t requested,
-                                             std::optional<std::uint64_t> capacity) {
+    const auto fitsLimit = [&](const char* dimension, std::uint64_t used, std::uint64_t requested,
+                               std::optional<std::uint64_t> capacity) {
       if (requested == 0)
         return true;
       if (!capacity && requireEvidence)
         return false;
       const auto limit = capacity.value_or(std::numeric_limits<std::uint64_t>::max());
-      return used <= limit && requested <= limit - used;
+      if (used <= limit && requested <= limit - used)
+        return true;
+      // Report one measured constraint only. A missing observation is not a zero budget.
+      if (capacity && firstShortfall && firstShortfall->empty()) {
+        *firstShortfall = " firstShortfall=" + std::string(dimension) +
+          " provider=" + offer->at("provider").get<std::string>() +
+          " capacity=" + std::to_string(limit) + " assigned=" + std::to_string(used) +
+          " requested=" + std::to_string(requested);
+      }
+      return false;
     };
     const auto cpu = detail::roleCpuMillicores(backend);
     if (requireEvidence && (!offer || *host == 0 || cpu == 0))
       return false;
-    return fitsLimit(hostBytes, *host,
+    return fitsLimit("host_bytes", hostBytes, *host,
                      offer ? detail::advertisedHostMemoryBytes(*offer) : std::nullopt) &&
-           fitsLimit(stagingBytes, role.maxAssembledBytes,
+           fitsLimit("staging_bytes", stagingBytes, role.maxAssembledBytes,
                      offer ? detail::advertisedDiskBytes(*offer) : std::nullopt) &&
-           fitsLimit(cpuMillicores, cpu,
+           fitsLimit("cpu_millicores", cpuMillicores, cpu,
                      offer ? detail::advertisedCpuMillicores(*offer) : std::nullopt);
   }
 
@@ -726,6 +735,7 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
     std::vector<Cost> choices;
     std::vector<Cost> distinctChoices;
     std::vector<Cost> preferredChoices;
+    std::string firstShortfall;
     const auto fitsReservation = [&](const Cost& choice) {
       const auto& provider = std::get<8>(choice);
       const auto& device = std::get<9>(choice);
@@ -767,7 +777,8 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
         nowMs, control, v4ProviderOffers ? facts : nullptr);
       for (const auto& choice : eligible) {
         if (control) control->requireActive();
-        if (!usage.fits(role, std::get<10>(choice), facts, context.requireResourceEvidence) ||
+        if (!usage.fits(role, std::get<10>(choice), facts, context.requireResourceEvidence,
+                        &firstShortfall) ||
             !fitsReservation(choice))
           continue;
         const auto device = std::get<9>(choice);
@@ -785,7 +796,9 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
     // but only after current admission and device/resource feasibility checks.
     if (!preferredChoices.empty()) choices.swap(preferredChoices);
     else if (!distinctChoices.empty()) choices.swap(distinctChoices);
-    if (choices.empty()) throw NativeNoFeasiblePlacement("no feasible Provider for V3 role " + role.role);
+    if (choices.empty())
+      throw NativeNoFeasiblePlacement("no feasible Provider for V3 role " + role.role +
+                                      firstShortfall);
     const auto choice = *std::min_element(choices.begin(), choices.end());
     const auto provider = std::get<8>(choice), device = std::get<9>(choice);
     if (!result.providerByRole.emplace(key, provider).second)

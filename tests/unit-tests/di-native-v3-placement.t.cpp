@@ -7818,7 +7818,7 @@ BOOST_AUTO_TEST_CASE(StrictResourceEvidenceRejectsPartialAndStaleOffers)
     bind(complete, fallback);
     const auto accepted = choose();
     BOOST_CHECK_NO_THROW(validateNativeRolePlacement(accepted, input.roles, input.offers, 200));
-    for (unsigned bad = 0; bad < 6; ++bad) {
+    for (unsigned bad = 0; bad < 7; ++bad) {
       auto resources = complete;
       switch (bad) {
         case 0: resources.erase("host_available_memory_bytes"); break;
@@ -7830,9 +7830,21 @@ BOOST_AUTO_TEST_CASE(StrictResourceEvidenceRejectsPartialAndStaleOffers)
           break;
         case 4: resources["host_available_memory_bytes"] = 2 * mib - 1; break;
         case 5: resources["staging_available_bytes"] = 4095U; break;
+        case 6: resources["limits"]["cpu_millicores"] = 999U; break;
       }
       bind(resources, fallback);
-      BOOST_CHECK_THROW(choose(), NativeNoFeasiblePlacement);
+      BOOST_CHECK_EXCEPTION(choose(), NativeNoFeasiblePlacement, [bad](const auto& error) {
+        const std::string reason = error.what();
+        if (bad < 4)
+          return reason.find("firstShortfall=") == std::string::npos;
+        const auto dimension = bad == 4 ? "host_bytes" :
+                               bad == 5 ? "staging_bytes" : "cpu_millicores";
+        const auto required = bad == 4 ? 2097152 : bad == 5 ? 4096 : 1000;
+        return reason.find(std::string("firstShortfall=") + dimension +
+                           " provider=/provider/") != std::string::npos &&
+               reason.find(" capacity=" + std::to_string(required - 1) +
+                           " assigned=0 requested=" + std::to_string(required)) != std::string::npos;
+      });
       auto forged = accepted;
       forged.context = input.context;
       BOOST_CHECK_EXCEPTION(validateNativeRolePlacement(forged, input.roles, input.offers, 200),
