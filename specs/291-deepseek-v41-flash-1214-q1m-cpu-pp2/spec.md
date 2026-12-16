@@ -552,11 +552,16 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
   staging/verify/source-deletion helper；该 helper 已在合成三阶段 fixture 上验证：
   Stage0/Stage1 成功、保留 material/role/metadata、删除 source 后用 retained
   requester 重新验证成功；真实 1214 staging 仍待 source 下载完成。
-- T04：`prepare-gguf-pipeline.py` 已支持 `platform.kind=minindn` 的本地命令路径，并新增
-  `tests/minindn/fixtures/spec291-deepseek-q1m.conf` 两 Provider 拓扑；等待
-  1214 source/prepared cache 后生成实际 1214 profile/catalog 与 cut-20 验证。
+- T04：已新增 `render-deepseek-v41-flash-1214-q1m-profile.py`，并由
+  `prepare-gguf-pipeline.py` 的本地 `minindn` 路径在合成模型上完成 deployment/cluster-check
+  验证；当前 `/usr/local` 安装 manifest 已按重建后的二进制刷新。真实 1214 profile/catalog
+  与 cut-20 仍待 source 下载完成。
 - T05/T06/T07：仍待真实 1214 source/prepared cache 完成后的 Provider READY、真实
-  MiniNDN CPU PP-2、独立 oracle、source 删除后 repeat 与清理验收。
+  MiniNDN CPU PP-2、独立 oracle、source 删除后 repeat 与清理验收。已从 Tiger 复制
+  pinned llama.cpp b11870 CPU reference `llama-cli`（SHA-256
+  `a29cdcc1954e838a0564e9870ad8ada1153b1d048aaafec9f8bd37d8687384e4`）到
+  `<model-root>/reference/llama-b11870`，并已用官方 tokenizer 生成固定 prompt
+  `Hello`（token `[19923]`，无 BOS）的 `work/input.bundle`。
 - 另修复了单 component service/request-ID 名字在 publication context 和
   contextual parser 中的请求 ID 解码路径；该修复由合成 fixture 首轮暴露，已加入
   本分支并通过重新构建及安装。
