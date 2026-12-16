@@ -193,6 +193,25 @@ BOOST_AUTO_TEST_CASE(BackendChild)
     std::getline(std::cin, line);
     return;
   }
+  if (std::string_view(mode) == "fragmented") {
+    // One contribution per row lets the child echo the complete frame. Return
+    // it in pieces that split the first ID and cross the ID/value boundary.
+    BOOST_REQUIRE(remote);
+    constexpr auto rows = ExpertBatch::MAX_ROWS;
+    std::vector<std::uint8_t> frame(16 + rows * (8 + 2048 * sizeof(float)));
+    BOOST_REQUIRE_EQUAL(::recv(mainFd, frame.data(), frame.size(), MSG_WAITALL),
+                        static_cast<ssize_t>(frame.size()));
+    std::size_t offset = 0;
+    for (auto end : {std::size_t{19}, 16 + rows * 8 + 3, frame.size()}) {
+      while (offset < end) {
+        const auto n = ::send(peerFd, frame.data() + offset, end - offset, MSG_NOSIGNAL);
+        BOOST_REQUIRE_GT(n, 0);
+        offset += static_cast<std::size_t>(n);
+      }
+    }
+    std::getline(std::cin, line);
+    return;
+  }
   if (std::string_view(mode) == "threeProviders") {
     constexpr std::size_t width = 2048;
     const auto rank = std::stoi(std::getenv("STRATA_NDNSF_EP_PARTITION"));
@@ -278,6 +297,10 @@ BOOST_AUTO_TEST_CASE(BackendChild)
   transfer(mainFd, wireActivation, !remote);
   BOOST_REQUIRE(wireHeader == header && wireActivation == activation);
   auto wireResult = result;
+  if (std::string_view(mode) == "truncated") {
+    BOOST_REQUIRE_EQUAL(::send(peerFd, wireHeader.data(), 19, MSG_NOSIGNAL), 19);
+    return;
+  }
   if (std::string(mode) == "corrupt")
     ++wireHeader.back();
   transfer(peerFd, wireHeader, remote);
@@ -335,6 +358,24 @@ BOOST_AUTO_TEST_CASE(OwnedBackendChannelsAndOriginalSlots)
   ExpertBatch remote{{5}, std::vector<float>(2048), 1};
   BOOST_CHECK_THROW(peer.computeExperts(remote, [] {}), std::logic_error);
   BOOST_CHECK(peer.isAlive());
+}
+
+BOOST_AUTO_TEST_CASE(FragmentedPromptPreservesRouteAndValueBoundaries)
+{
+  ExpertParallelPlan plan(2, 10, 4, 2048, {"/a", "/b"});
+  GgufStrataSession peer(fixtureArguments(), 16, 8, std::chrono::seconds(5),
+                         fixtureEnvironment("fragmented"), {plan, 1, 4, {}});
+  ExpertBatch batch;
+  batch.rowCount = ExpertBatch::MAX_ROWS;
+  for (std::size_t row = 0; row < batch.rowCount; ++row)
+    batch.expertIds.push_back(ExpertBatch::PROMPT + (row << 8) + 1);
+  batch.activations.resize(batch.rowCount * plan.width());
+  for (std::size_t i = 0; i < batch.activations.size(); ++i)
+    batch.activations[i] = static_cast<float>(i + 1);
+  const auto result = peer.computeExperts(batch, [] {});
+  BOOST_CHECK(result.expertIds == batch.expertIds);
+  BOOST_CHECK(result.contributions == batch.activations);
+  BOOST_CHECK(peer.close());
 }
 
 BOOST_AUTO_TEST_CASE(ExpertBackendReuseDropsCompletedRequestCallbacks)
@@ -445,7 +486,7 @@ BOOST_AUTO_TEST_CASE(InterruptedBackendCannotReusePartialAssignment)
   batch.activations[2] = batch.activations[3] = 0;
   batch.activations[2048] = 3;
   batch.activations[2049] = 4;
-  for (const std::string mode : {"closed", "corrupt", "stall", "cancel"}) {
+  for (const std::string mode : {"closed", "truncated", "corrupt", "stall", "cancel"}) {
     GgufStrataSession peer(fixtureArguments(), 16, 8, std::chrono::seconds(5),
                            fixtureEnvironment(mode), {plan, 1, 4, {}});
     const auto guard = [&] {
