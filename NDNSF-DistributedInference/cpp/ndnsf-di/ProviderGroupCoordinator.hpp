@@ -371,6 +371,9 @@ public:
   public:
     explicit ExactSegmentName(ndn::Name name);
 
+    /** Borrow the first member only during construction to reuse a matching URI prefix. */
+    ExactSegmentName(ndn::Name name, const ExactSegmentName* first);
+
     const ndn::Name&
     name() const noexcept;
 

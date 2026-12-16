@@ -46,6 +46,22 @@ canonicalExactMemberDataName(const ndn::Name& producer, const ndn::Name& name)
   return name.toUri(ndn::name::UriFormat::CANONICAL);
 }
 
+std::string
+canonicalSiblingUri(const ndn::Name& name, const ndn::Name& first, const std::string& firstUri)
+{
+  constexpr auto format = ndn::name::UriFormat::CANONICAL;
+  if (name.empty() || name.size() != first.size() ||
+      name.compare(0, name.size() - 1, first, 0, name.size() - 1) != 0) {
+    return name.toUri(format);
+  }
+  // Canonical component URIs escape embedded slashes. Compare typed components
+  // above and replace only the last component of the internally generated URI.
+  auto uri = firstUri;
+  uri.resize(uri.rfind('/') + 1);
+  uri += name.get(-1).toUri(format);
+  return uri;
+}
+
 constexpr std::string_view COMPACT_SEGMENT_BUNDLE_MARKER =
   "NDNSF_DATA_V1_SEGMENT_BUNDLE_COMPACT";
 constexpr std::string_view EP_DIRECTION_MARKER = "EP3";
@@ -458,8 +474,15 @@ appendCapabilityOperations(Bytes& output, const std::vector<GroupOperationV1>& o
 } // namespace
 
 ProviderGroupCoordinator::ExactSegmentName::ExactSegmentName(ndn::Name name)
+  : ExactSegmentName(std::move(name), nullptr)
+{
+}
+
+ProviderGroupCoordinator::ExactSegmentName::ExactSegmentName(
+  ndn::Name name, const ExactSegmentName* first)
   : m_name(std::move(name))
-  , m_uri(m_name.toUri(ndn::name::UriFormat::CANONICAL))
+  , m_uri(first ? canonicalSiblingUri(m_name, first->name(), first->uri())
+                : m_name.toUri(ndn::name::UriFormat::CANONICAL))
 {
 }
 
@@ -1859,7 +1882,10 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
   // compare equal; names keeps its storage throughout this call.
   std::set<std::string_view> uniqueNames;
   for (const auto& name : exactDataNames) {
-    names.push_back(canonicalExactMemberDataName(producer, name));
+    requireExactMemberDataName(producer, name);
+    names.push_back(names.empty()
+      ? name.toUri(ndn::name::UriFormat::CANONICAL)
+      : canonicalSiblingUri(name, exactDataNames.front(), names.front()));
     if (!uniqueNames.insert(names.back()).second)
       throw std::invalid_argument("member tensor Data names repeat a segment");
   }

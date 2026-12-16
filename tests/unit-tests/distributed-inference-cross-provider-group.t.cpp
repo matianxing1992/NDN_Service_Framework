@@ -859,6 +859,54 @@ BOOST_AUTO_TEST_CASE(SerialExpertInputsRetainOnlyTheCurrentOperation)
   BOOST_CHECK(accept(next, 0) == Result::Duplicate);
 }
 
+BOOST_AUTO_TEST_CASE(BatchedExactNamesMatchIndependentCanonicalUris)
+{
+  using ExactName = ProviderGroupCoordinator::ExactSegmentName;
+  constexpr auto format = ndn::name::UriFormat::CANONICAL;
+  const ndn::Name prefix("/provider/P0/%2F%25%00/..../DATA");
+  const ExactName first(ndn::Name(prefix).append("%/"));
+  for (const auto& name : std::vector<ndn::Name>{
+         ndn::Name(prefix).appendSegment(0), ndn::Name(prefix).appendSegment(255),
+         ndn::Name(prefix).appendSegment(256), ndn::Name(prefix).append("..."),
+         ndn::Name(prefix).append("/%"), prefix, ndn::Name(), ndn::Name("/single")}) {
+    const ExactName member(name, &first);
+    BOOST_CHECK_EQUAL(member.name(), name);
+    BOOST_CHECK_EQUAL(member.uri(), name.toUri(format));
+  }
+
+  ProviderGroupCoordinator producer(makeCoordinatorOptions());
+  const auto operation = makeGroupOperation();
+  const auto capability = producer.createCapability(
+    "/request/batch-names", "attempt-1", "sha256:plan", "group-1", 9,
+    {{"/provider/P0", 0, "offer-0", "/provider/P0/NDNSF-DI"},
+     {"/provider/P1", 1, "offer-1", "/provider/P1/NDNSF-DI"}},
+    {operation}, 32, 100, 500);
+  // The third name differs from the first only in one component's type.
+  std::vector<ndn::Name> names{
+    ndn::Name("/provider/P0/8=%00/DATA/seg=0"), ndn::Name("/provider/P0/8=%00/DATA/seg=1"),
+    ndn::Name("/provider/P0/50=%00/DATA/seg=0")};
+  const std::vector<ProviderGroupBytes> plaintext{{'a'}, {'b'}, {'c'}};
+  const auto seal = [&] {
+    return producer.sealOperationWithNames(operation, "0", "src", "dst", "tensor",
+                                            plaintext, 1000, names);
+  };
+  const auto sealed = seal();
+  BOOST_REQUIRE_EQUAL(sealed.segments.size(), names.size());
+  ProviderGroupCoordinator consumer(makeCoordinatorOptions());
+  consumer.installCapability(capability, std::vector<uint8_t>(32, 0x5a), true);
+  const ExactName initial(names.front());
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    const auto uri = names[i].toUri(format);
+    BOOST_CHECK_EQUAL(sealed.segments[i].dataName, uri);
+    BOOST_CHECK_EQUAL(ExactName(names[i], &initial).uri(), uri);
+    BOOST_CHECK(consumer.openSegment(sealed.manifest, sealed.segments[i], uri) == plaintext[i]);
+  }
+  names.back() = names.front();
+  BOOST_CHECK_THROW(seal(), std::invalid_argument);
+  names.back() = ndn::Name("/provider/P1/8=%00/DATA/seg=2");
+  BOOST_CHECK_THROW(seal(), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(TypedExactNameAdmissionSharesReplayAndRejectsForeignMember)
 {
   ProviderGroupCoordinator producer(makeCoordinatorOptions());

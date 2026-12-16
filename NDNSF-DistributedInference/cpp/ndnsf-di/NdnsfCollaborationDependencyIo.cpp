@@ -1447,7 +1447,14 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       // plaintext size.
       struct DecodedMember
       {
-        ProviderGroupCoordinator::ExactSegmentName exactName;
+        using ExactName = ProviderGroupCoordinator::ExactSegmentName;
+
+        DecodedMember(ndn::Name&& name, const ExactName* first)
+          : exactName(std::move(name), first)
+        {
+        }
+
+        ExactName exactName;
         SealedCollectiveOperationV1 decoded;
         ndn::span<const std::uint8_t> ciphertext;
       };
@@ -1463,11 +1470,15 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         }
         // Core charged the full authenticated wire against memberWireLimit.
         // memberBatch owns the Content bytes through both passes.
-        ProviderGroupCoordinator::ExactSegmentName exactName(memberNames[index]);
+        // The exact fetch is complete. Keep its names in their final slots
+        // through both passes, without copying the immutable Name and URI.
+        auto& member = decodedMembers.emplace_back(
+          std::move(memberNames[index]), index == 0 ? nullptr : &decodedMembers.front().exactName);
         ndn::span<const std::uint8_t> borrowedCiphertext;
-        auto decoded = ProviderGroupCoordinator::decodeSegmentImpl(
+        auto& decoded = member.decoded;
+        decoded = ProviderGroupCoordinator::decodeSegmentImpl(
           ndn::span<const std::uint8_t>(content.data(), content.size()),
-          exactName.uri(), &borrowedCiphertext, m_dispatchMacKey != nullptr);
+          member.exactName.uri(), &borrowedCiphertext, m_dispatchMacKey != nullptr);
         if (decoded.segments.size() != 1) {
           throw std::runtime_error("NDNSF_DATA_V1 segment inner manifest mismatch");
         }
@@ -1481,7 +1492,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         }
         sealedTotalBytes += ciphertext.size();
         sealedSegmentSize = std::max<std::uint64_t>(sealedSegmentSize, ciphertext.size());
-        decodedMembers.push_back({std::move(exactName), std::move(decoded), ciphertext});
+        member.ciphertext = ciphertext;
       }
       if (sealedTotalBytes > authority.operation.maxBytes ||
           (edge.expectedBytes != 0 && edge.expectedBytes != sealedTotalBytes) ||
