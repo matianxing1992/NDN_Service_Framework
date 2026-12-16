@@ -144,8 +144,12 @@ def render(profile, root, operator):
                     backend_abi_by_role={role: ABIS[backend] for role, backend in backends.items()},
                     quantization=quantization), input_format="OPAQUE",
         max_payload_bytes=4096)
-    limits = dict(bootstrap_ms=120000, max_source_bytes=material["metadata_budget_bytes"],
-                  max_assembled_bytes=1 << 20)
+    max_source_bytes = int(material["metadata_budget_bytes"])
+    max_prepared_bytes = int(profile.get(
+        "max_prepared_bytes", 2 * max_source_bytes + (256 << 20)))
+    limits = dict(bootstrap_ms=120000, max_source_bytes=max_source_bytes,
+                  max_assembled_bytes=1 << 20,
+                  max_prepared_bytes=max_prepared_bytes, max_prepared_entries=8)
     root.mkdir(mode=0o700)
     if not local_platform:
         base["check_slurm_image_inputs"](profile, CHECKOUT / "Experiments", os.environ, seconds=600)
