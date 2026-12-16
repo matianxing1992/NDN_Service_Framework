@@ -544,8 +544,8 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
     detail::logNativeWorkPhase(output.requestId, "expert_dispatch_prepare", prepare,
                                output.producerRole);
   const auto publish = detail::nativePhaseStarted();
-  channel.io->publishOutput(m_context.sessionId(), output,
-                            encode(output, ids, batch.activations, m_plan.width()));
+  channel.io->publishSerialExpertOutput(m_context.sessionId(), output,
+    encode(output, ids, batch.activations, m_plan.width()));
   if (publish.enabled && !terminal && !batch.isPrompt())
     detail::logNativeWorkPhase(output.requestId, "expert_dispatch_publish", publish,
                                output.producerRole);
@@ -650,7 +650,7 @@ NativeExpertStream::serve(deepseek::GgufStrataSession& session)
       }();
       requireActive();
       const auto publish = detail::nativePhaseStarted();
-      channel.io->publishOutput(m_context.sessionId(), output,
+      channel.io->publishSerialExpertOutput(m_context.sessionId(), output,
         encode(output, result.expertIds, result.contributions, m_plan.width()));
       if (publish.enabled && !end && !batch.isPrompt())
         detail::logNativeWorkPhase(output.requestId, "expert_return_publish", publish,

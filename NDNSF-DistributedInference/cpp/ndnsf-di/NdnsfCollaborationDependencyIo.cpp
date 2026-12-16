@@ -2909,6 +2909,24 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
                                               const DependencyEdge& edge,
                                               const TensorBundle& bundle)
 {
+  publishOutputImpl(sessionId, edge, bundle, false);
+}
+
+void
+NdnsfCollaborationDependencyIo::publishSerialExpertOutput(
+  const std::string& sessionId, const DependencyEdge& edge, const TensorBundle& bundle)
+{
+  if (!edge.useNdnsfDataV1 || m_exactPacketDiskBudget || edge.consumerRoles.size() != 1 ||
+      (edge.operationKind != "EXPERT_DISPATCH" && edge.operationKind != "EXPERT_RETURN"))
+    throw std::invalid_argument("expected an in-memory single-consumer expert output");
+  publishOutputImpl(sessionId, edge, bundle, true);
+}
+
+void
+NdnsfCollaborationDependencyIo::publishOutputImpl(
+  const std::string& sessionId, const DependencyEdge& edge, const TensorBundle& bundle,
+  bool serialExpert)
+{
   const bool memberOnly = m_memberOnly || edge.memberOnlyDataPlane;
   NativeWorkScope publicationWork(m_workStatistics, "tensor-output-publication",
                                  NativeWorkKind::LOCAL, publicationInferenceEpochForEdge(edge));
@@ -3056,76 +3074,81 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       NativeWorkScope fingerprintWork(m_workStatistics, "tensor-publication-fingerprint",
                                       NativeWorkKind::LOCAL);
       const std::string& requesterCanonical = m_requesterCanonicalUri;
-      const auto payloadDigest = sha256TensorBytes(bundleForWire.payload);
+      // Exact members have no manifest digest. Serial streams serve retries
+      // from retained Data, so they never compare a second local payload.
+      const auto payloadDigest = serialExpert && memberOnly ? std::string{} :
+                                 sha256TensorBytes(bundleForWire.payload);
       const auto publishKey = memberKey(edge);
       if (memberOnly && !publishKey)
         throw std::invalid_argument("member-only publication requires an admitted edge key");
       std::string fingerprint;
-      fingerprint.reserve(1024);
-      const auto appendField = [&fingerprint](std::string_view value) {
-        fingerprint.append(std::to_string(value.size()));
-        fingerprint.push_back(':');
-        fingerprint.append(value.data(), value.size());
-        fingerprint.push_back(';');
-      };
-      const auto appendUint = [&fingerprint](std::uint64_t value) {
-        fingerprint.append(std::to_string(value));
-        fingerprint.push_back(';');
-      };
-      const auto appendVec = [&fingerprint, &appendField](const std::vector<std::string>& values) {
-        fingerprint.append(std::to_string(values.size()));
-        fingerprint.push_back('[');
-        for (const auto& item : values) appendField(item);
-        fingerprint.push_back(']');
-      };
-      appendField(edge.endpointDigest);
-      appendField(edge.executionObjectDigest);
-      appendField(capability.capabilityDigest);
-      appendField(capability.epochKeyId);
-      appendField(requesterCanonical);
-      // The cache key below binds the exact object Name. Its MANIFEST child
-      // is fixed by validateTensorReference(), so the fingerprint binds only
-      // the remaining publication parameters and payload.
-      appendField(edge.transportScope.empty() ? edge.scope : edge.transportScope);
-      appendUint(chunkSize);
-      appendUint(static_cast<std::uint64_t>(m_freshnessMs));
-      appendUint(edge.inlineFirstSegment ? 1U : 0U);
-      appendUint(memberOnly ? 1U : 0U);
-      appendUint(m_dispatchMacKey != nullptr);
-      appendField(publishKey ? sha256TensorBytes(*publishKey) : std::string{});
-      appendUint(edge.collectiveOperationIndex);
-      appendField(edge.collectiveSourceLayoutDigest);
-      appendField(edge.collectiveTargetLayoutDigest);
-      appendField(edge.tensorDigest);
-      appendUint(edge.maxSegments);
-      appendField(edge.requestId);
-      appendUint(edge.attemptEpoch);
-      appendField(edge.planDigest);
-      appendField(edge.manifestContractDigest);
-      appendField(edge.securityProfile);
-      appendField(edge.operationKind);
-      appendUint(edge.round);
-      appendUint(edge.namingOperationStride);
-      appendUint(edge.microbatch);
-      appendField(edge.producerRole);
-      appendField(producerRank);
-      if (edge.consumerRoles.empty()) {
-        fingerprint.append("1[");
-        appendField(edge.consumerRole);
-        fingerprint.push_back(']');
+      if (!serialExpert) {
+        fingerprint.reserve(1024);
+        const auto appendField = [&fingerprint](std::string_view value) {
+          fingerprint.append(std::to_string(value.size()));
+          fingerprint.push_back(':');
+          fingerprint.append(value.data(), value.size());
+          fingerprint.push_back(';');
+        };
+        const auto appendUint = [&fingerprint](std::uint64_t value) {
+          fingerprint.append(std::to_string(value));
+          fingerprint.push_back(';');
+        };
+        const auto appendVec = [&fingerprint, &appendField](const std::vector<std::string>& values) {
+          fingerprint.append(std::to_string(values.size()));
+          fingerprint.push_back('[');
+          for (const auto& item : values) appendField(item);
+          fingerprint.push_back(']');
+        };
+        appendField(edge.endpointDigest);
+        appendField(edge.executionObjectDigest);
+        appendField(capability.capabilityDigest);
+        appendField(capability.epochKeyId);
+        appendField(requesterCanonical);
+        // The cache key below binds the exact object Name. Its MANIFEST child
+        // is fixed by validateTensorReference(), so the fingerprint binds only
+        // the remaining publication parameters and payload.
+        appendField(edge.transportScope.empty() ? edge.scope : edge.transportScope);
+        appendUint(chunkSize);
+        appendUint(static_cast<std::uint64_t>(m_freshnessMs));
+        appendUint(edge.inlineFirstSegment ? 1U : 0U);
+        appendUint(memberOnly ? 1U : 0U);
+        appendUint(m_dispatchMacKey != nullptr);
+        appendField(publishKey ? sha256TensorBytes(*publishKey) : std::string{});
+        appendUint(edge.collectiveOperationIndex);
+        appendField(edge.collectiveSourceLayoutDigest);
+        appendField(edge.collectiveTargetLayoutDigest);
+        appendField(edge.tensorDigest);
+        appendUint(edge.maxSegments);
+        appendField(edge.requestId);
+        appendUint(edge.attemptEpoch);
+        appendField(edge.planDigest);
+        appendField(edge.manifestContractDigest);
+        appendField(edge.securityProfile);
+        appendField(edge.operationKind);
+        appendUint(edge.round);
+        appendUint(edge.namingOperationStride);
+        appendUint(edge.microbatch);
+        appendField(edge.producerRole);
+        appendField(producerRank);
+        if (edge.consumerRoles.empty()) {
+          fingerprint.append("1[");
+          appendField(edge.consumerRole);
+          fingerprint.push_back(']');
+        }
+        else {
+          appendVec(edge.consumerRoles);
+        }
+        appendVec(edge.tensors);
+        appendVec(edge.bundleTensorNames);
+        appendUint(edge.noProgressDeadlineMs);
+        appendUint(edge.hardDeadlineMs);
+        appendField(bundle.name);
+        appendField(payloadDigest);
+        appendUint(unpackedBytes);
+        appendUint(bundle.expectedBytes);
+        appendUint(bundle.expectedSegments);
       }
-      else {
-        appendVec(edge.consumerRoles);
-      }
-      appendVec(edge.tensors);
-      appendVec(edge.bundleTensorNames);
-      appendUint(edge.noProgressDeadlineMs);
-      appendUint(edge.hardDeadlineMs);
-      appendField(bundle.name);
-      appendField(payloadDigest);
-      appendUint(unpackedBytes);
-      appendUint(bundle.expectedBytes);
-      appendUint(bundle.expectedSegments);
       fingerprintWork.finish();
       // checkNamingNameSize() already encoded the validated Name. Its value
       // contains every component, without the outer header that Name comparison ignores.
@@ -3138,6 +3161,11 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       cacheLockWork.finish();
       if (m_retiredThrough && edge.collectiveOperationIndex <= *m_retiredThrough)
         throw std::logic_error("cannot republish a retired tensor operation");
+      // Keep both entry points exclusive while a single-use output is live.
+      // In particular, a failed duplicate must not re-seal or replace it.
+      if (!m_tensorPublications.empty() &&
+          (serialExpert || m_tensorPublications.begin()->second.fingerprint.empty()))
+        throw std::logic_error("unacknowledged serial expert output");
       auto cached = m_tensorPublications.find(objectKey);
       if (cached != m_tensorPublications.end()) {
         if (cached->second.fingerprint != fingerprint)

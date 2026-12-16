@@ -1,4 +1,5 @@
 #include "tests/boost-test.hpp"
+#include "tests/fixtures/expert-backend-child.hpp"
 #include "tests/fixtures/service-provider-test-access.hpp"
 #include "exact-publication-oracle.hpp"
 #include "isolated-test-trust.hpp"
@@ -796,7 +797,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     mode == "inline-deferred-cancel";
   const bool deferredBarrier = mode == "inline-deferred-barrier";
   const bool cancelManifestMembers = mode == "manifest-authenticated-cancel";
-  const bool cancelSerial = mode == "serial-member-cancel";
+  const bool serialMember = mode == "serial-member-cancel" || mode == "serial-member-publish";
   const bool manifestMac = mode == "manifest-authenticated-mac";
   const bool manifestAuthenticated =
     mode == "manifest-authenticated" || cancelManifestMembers || manifestMac;
@@ -1107,7 +1108,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool feedback = mode == "feedback" || mode == "feedback-next" || semanticFeedback;
   operation.operationIndex = feedback ? (mode == "feedback" ? 2 : 5) : 7;
   if (observedSizing && mode != "inline-observed-prefill") operation.operationIndex = 15;
-  operation.kind = cancelSerial ? "EXPERT_DISPATCH" : feedback ? "TOKEN_FEEDBACK" :
+  operation.kind = serialMember ? "EXPERT_DISPATCH" : feedback ? "TOKEN_FEEDBACK" :
     (sharedFanout || deferredInlineRoot || deferredBarrier) ? "TENSOR_PARTIAL" :
     "PIPELINE_TRANSFER";
   operation.producerRanks = {"0"};
@@ -1139,8 +1140,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       });
   }
   std::vector<GroupMemberV1> members{
-    {producer.getName().toUri(), 0, "offer-producer", producer.getName().toUri(), cancelSerial},
-    {consumer.getName().toUri(), 1, "offer-consumer", consumer.getName().toUri(), cancelSerial}};
+    {producer.getName().toUri(), 0, "offer-producer", producer.getName().toUri(), serialMember},
+    {consumer.getName().toUri(), 1, "offer-consumer", consumer.getName().toUri(), serialMember}};
   if (sharedFanout) {
     const auto name = environment.provider(2).getName().toUri();
     members.push_back({name, 2, "offer-second-consumer", name});
@@ -1189,7 +1190,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   if (manifestAuthenticated) {
     endpoint.segmentManifest = TensorSegmentManifestGeometry{manifestSourceSegments, 7000};
   }
-  if (cancelSerial) {
+  if (serialMember) {
     endpoint.segmentManifest = TensorSegmentManifestGeometry{
       static_cast<std::uint32_t>(operation.maxSegments), 7000, true};
   }
@@ -1303,6 +1304,15 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     mode.empty() ? 200 * 7000 + 17 : legacy ? 19 : 7017);
   for (std::size_t index = 0; index < original.payload.size(); ++index) {
     original.payload[index] = static_cast<std::uint8_t>(index * 31 + 7);
+  }
+  if (mode == "serial-member-publish") {
+    // Unlike cancellation before delivery, a completed exact transfer
+    // admits an encoded tensor bundle after opening all of its members.
+    const auto count = static_cast<std::int64_t>(original.payload.size());
+    original = makeEncodedTensorBundle(endpoint.tensorId, {
+      NamedTensor{endpoint.tensorId, TensorElementType::UInt8, {count}, std::move(original.payload)}});
+    BOOST_REQUIRE_GT(original.payload.size(), chunkSize);
+    BOOST_REQUIRE_LE(original.payload.size(), inflightBudget);
   }
   if (largeDiskPublication) {
     std::vector<std::uint8_t> data((56U << 20) - 256);
@@ -1527,13 +1537,48 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     // The failed reservation must leave this same endpoint publishable.
   }
   const auto expectedSegments = 1 + (original.payload.size() - 1) / chunkSize;
-  if (cancelSerial) {
+  if (serialMember) {
     consumerIo.setMemberSessionMacKey(manifestKey);
     BOOST_CHECK_THROW(consumerIo.readSerialMemberInput("session-v3", edge, [] {}),
                       std::invalid_argument);
     edge.memberOnlyDataPlane = true;
     edge.expectedSegments = expectedSegments;
     edge.expectedBytes = original.payload.size();
+    if (mode == "serial-member-publish") {
+      producerIo.setMemberSessionMacKey(manifestKey);
+      auto publish = [&](const TensorBundle& value) {
+        producerIo.publishSerialExpertOutput("session-v3", edge, value);
+      };
+      auto fetch = [&] {
+        auto pending = consumerIo.prefetchInput("session-v3", edge);
+        environment.pumpUntil([&] { return pending.wait_for(0ms) == std::future_status::ready; });
+        BOOST_REQUIRE(pending.wait_for(0ms) == std::future_status::ready);
+        BOOST_CHECK(pending.get().payload == original.payload);
+      };
+      auto changed = original;
+      changed.payload.back() ^= 1;
+      auto misbound = edge;
+      misbound.consumerRoles.push_back("extra");
+      BOOST_CHECK_THROW(producerIo.publishSerialExpertOutput("session-v3", misbound, original),
+                        std::invalid_argument);
+      BOOST_REQUIRE_NO_THROW(publish(original));
+      fetch();
+      BOOST_REQUIRE_EQUAL(uniquePackets.size(), expectedSegments);
+      const auto first = uniquePackets;
+      BOOST_CHECK_THROW(publish(original), std::logic_error);
+      BOOST_CHECK_THROW(publish(changed), std::logic_error);
+      BOOST_CHECK_THROW(producerIo.publishOutput("session-v3", edge, original), std::logic_error);
+      BOOST_CHECK_THROW(producerIo.retireSerialMemberOutput(edge.collectiveOperationIndex + 1),
+                        std::logic_error);
+      captureReplayedWires = true;
+      fetch();
+      BOOST_CHECK(replayedWires == first);
+      BOOST_CHECK_EQUAL(manifestInterests.load(), 0U);
+      producerIo.retireSerialMemberOutput(edge.collectiveOperationIndex);
+      BOOST_CHECK_THROW(publish(original), std::logic_error);
+      BOOST_CHECK_THROW(publish(changed), std::logic_error);
+      return;
+    }
     // Leave the Data unpublished and interrupt the actual read after the
     // Face has expressed an Interest. Both callbacks belong to the consumer.
     std::atomic_bool interrupt{false};
@@ -2979,6 +3024,11 @@ BOOST_AUTO_TEST_CASE(ManifestTensorUsesProvenDigestNamesAndReplaysOriginals)
 BOOST_AUTO_TEST_CASE(MacManifestTensorRejectsKeyChangeAndReplaysOriginals)
 {
   runTransfer("manifest-authenticated-mac", true, 0, 1);
+}
+
+BOOST_AUTO_TEST_CASE(SerialExpertPublicationRejectsResubmitAndServesOriginalWire)
+{
+  runTransfer("serial-member-publish", true, 0, 1);
 }
 
 BOOST_AUTO_TEST_CASE(SerialMemberGuardCancelsOutstandingInterestsOnReader)
@@ -6922,15 +6972,12 @@ selectedExpertBackend(const char* config, std::vector<std::int64_t>& prompt,
   SelectedExpertBackend backend;
   auto& launch = backend.launch;
   if (!config) {
-    launch.arguments = {"/proc/self/exe", "--run_test=ExpertParallel/BackendChild",
-                        "--log_level=nothing", "--report_level=no", "--", "--expert-cache", "1"};
+    launch.arguments = ndnsf::di::deepseek::tests::expertChildArguments();
     launch.contextTokens = 16;
     launch.vocabularySize = 8;
     launch.maxNewTokens = 1;
     launch.totalLayers = 2;
-    backend.environment = {"NDNSF_EP_CHILD=twoPhases"};
-    if (const auto* path = std::getenv("LD_LIBRARY_PATH"))
-      backend.environment.push_back(std::string("LD_LIBRARY_PATH=") + path);
+    backend.environment = ndnsf::di::deepseek::tests::expertChildEnvironment("twoPhases");
     prompt = {1, 2, 3};
     expected = {7};
     return backend;
@@ -7950,7 +7997,7 @@ runThreeSelectedProviders(NativeExpertStream::DecodeTransfer mode)
 
   std::vector<std::int64_t> prompt, expected;
   auto backend = selectedExpertBackend(nullptr, prompt, expected);
-  backend.environment.front() = "NDNSF_EP_CHILD=threeProviders";
+  backend.environment = ndnsf::di::deepseek::tests::expertChildEnvironment("threeProviders");
   backend.blocks = 3;
   const NativeExpertStream::Plan placement(backend.launch.totalLayers, 10, 4, 2048, providers);
   const ndn::Name requestId("/spec285/three-selected-experts");

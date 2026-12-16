@@ -2038,6 +2038,10 @@ def build(bld):
                 linkflags=['-Wl,--no-relax'],
                 rpath=[bld.bldnode.abspath()], install_path=None)
 
+    # Both EP suites exec /proc/self/exe. Every owner must link the same
+    # child fixture, including the umbrella binaries and focused transports.
+    expert_child = 'expert-backend-child ' if 'di' in bld.env.NDNSF_COMPONENTS else ''
+
     # Exercise the shared native projection and model-specific merge contract
     bld.program(target='../exact-tensor-transport',
                 name='exact-tensor-transport',
@@ -2046,7 +2050,7 @@ def build(bld):
                         bld.path.find_node('integration-tests/exact-tensor-transport.t.cpp'),
                         bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp')],
                 includes=framework_includes,
-                use=di_integration_use + 'ndnsf-distributed-inference ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
+                use=expert_child + di_integration_use + 'ndnsf-distributed-inference ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
                 cxxflags=['-fPIC'], linkflags=['-Wl,--no-relax'],
                 rpath=[bld.bldnode.abspath()], install_path=None)
 
@@ -2069,7 +2073,7 @@ def build(bld):
                         bld.path.find_node('integration-tests/exact-tensor-transport.t.cpp'),
                         bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp')],
                 includes=framework_includes,
-                use='ndnsf-distributed-inference ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
+                use=expert_child + 'ndnsf-distributed-inference ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
                 defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0', '-g0'],
                 linkflags=['-Wl,--no-relax'], rpath=[bld.bldnode.abspath()], install_path=None)
 
@@ -2082,7 +2086,7 @@ def build(bld):
                         bld.path.find_node('integration-tests/exact-tensor-transport.t.cpp'),
                         bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp')],
                 includes=framework_includes,
-                use='ndnsf-distributed-inference ndnsf-distributed-repo ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
+                use=expert_child + 'ndnsf-distributed-inference ndnsf-distributed-repo ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
                 defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0', '-g0'],
                 linkflags=['-Wl,--no-relax'], rpath=[bld.bldnode.abspath()], install_path=None)
 
@@ -2371,7 +2375,7 @@ def build(bld):
                           '../NDNSF-DistributedRepo/include',
                           '../NDNSF-DistributedInference/cpp/adapters/onnx',
                           '../NDNSF-UAV-APP/shared'],
-                use=('NDN_CXX NDN_SVS PROTOBUF ONNX NAC-ABE NDNSD BOOST OPENSSL ZLIB ONNXRUNTIME '
+                use=expert_child + ('NDN_CXX NDN_SVS PROTOBUF ONNX NAC-ABE NDNSD BOOST OPENSSL ZLIB ONNXRUNTIME '
                      'GSTREAMER GMODULE FFI PCRE DL TOKENIZER_BRIDGE sqlite3'
                      + (' gtkmm' if 'uav' in bld.env.NDNSF_COMPONENTS else '')
                      + (' UAV_OPENCV' if bld.env.HAVE_UAV_OPENCV else '')),
@@ -2460,7 +2464,7 @@ def build(bld):
                         bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp')] +
                        framework_sources + di_integration_sources,
                 includes=framework_includes,
-                use=di_integration_use + framework_use + ' ONNXRUNTIME',
+                use=expert_child + di_integration_use + framework_use + ' ONNXRUNTIME',
                 # Keep NAC-ABE's test visibility contract enabled for the
                 # integration target as well as the unit-test target.
                 defines=['HAVE_TESTS',
@@ -2814,3 +2818,7 @@ def build(bld):
         bld.objects(name='di-test-fixture-objects', source=di_fixture_sources,
                     includes=framework_includes, use=di_fixture_use, defines=di_fixture_defines,
                     cxxflags=['-fPIC', '-O0', '-g0'])
+
+    if expert_child:
+        bld.objects(name='expert-backend-child', source=['fixtures/expert-backend-child.cpp'],
+                    includes=['..'], use='BOOST', cxxflags=['-fPIC'])

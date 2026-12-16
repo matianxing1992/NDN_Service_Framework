@@ -144,6 +144,15 @@ public:
                 const TensorBundle& bundle) override;
 
   /**
+   * Publish once on a serial expert stream. The peer may re-fetch the
+   * immutable Data until acknowledgement, but the local role must never
+   * resubmit an operation. Only one output may be outstanding on this IO.
+   */
+  void
+  publishSerialExpertOutput(const std::string& sessionId, const DependencyEdge& edge,
+                            const TensorBundle& bundle);
+
+  /**
    * Retire the sole outstanding publication of a serial single-consumer stream
    * after the consumer admitted it. Match the index against the locally
    * admitted publication and release its manifest or exact expert packets.
@@ -160,6 +169,10 @@ public:
 
 private:
   friend struct PrefetchWorkerOracle;
+
+  void
+  publishOutputImpl(const std::string& sessionId, const DependencyEdge& edge,
+                    const TensorBundle& bundle, bool serialExpert);
 
   std::shared_ptr<const std::vector<std::uint8_t>>
   memberKey(const DependencyEdge& edge) const;
@@ -210,6 +223,7 @@ private:
   // re-encrypted; changed plaintext or protection bindings fail explicitly.
   struct CachedTensorPublication
   {
+    // Empty only for a single-use publication that forbids local retries.
     std::string fingerprint;
     std::vector<std::shared_ptr<const ndn::Data>> originals;
     std::size_t wireBytes = 0;

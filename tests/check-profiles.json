@@ -697,6 +697,7 @@
   },
   "schema": "ndnsf-check-profiles-v1",
   "sourceComponents": {
+    "tests/fixtures/expert-backend-child.cpp": "di",
     "tests/fixtures/gpu-query.cpp": "di",
     "tests/fixtures/naming-installed-consumer.cpp": "core",
     "tests/fixtures/spec180/fake-cuda-identity.cpp": "core",
