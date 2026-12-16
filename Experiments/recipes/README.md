@@ -683,7 +683,10 @@ The explicit text-only 1214 source is
 revision, five `UD-IQ1_M` shards, the official tokenizer/config identities and
 the local prepared-cache procedure. `prepare-deepseek-gguf-cache.py` stages both
 roles from a requester catalog, verifies them from a fresh process, records a
-receipt and only then optionally retires the source shards. Q1_M is a mixed dynamic quantization; the
+receipt and only then optionally retires the source shards.
+`render-deepseek-v41-flash-1214-q1m-profile.py` renders the local MiniNDN
+profile from that cache requester, source manifest, tokenizer and frozen input
+bundle; the profile is consumed by `prepare-gguf-pipeline.py`. Q1_M is a mixed dynamic quantization; the
 native CPU tensor-type census and mappings are part of Spec 291. It is not a
 default install input; model acquisition and stage/qualification must select
 this recipe explicitly.
