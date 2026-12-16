@@ -134,12 +134,12 @@ public:
 
   /**
    * Retire the sole outstanding publication of a serial single-consumer stream
-   * after the consumer admitted it. No operation through this index may be
-   * published again on this IO. Release acknowledged manifest packets from
-   * Core's IMS. Unmanifested packets use the bounded FIFO.
+   * after the consumer admitted it. Match the index against the locally
+   * admitted publication and release its manifest or exact expert packets.
+   * No operation through this index may be published again on this IO.
    */
   void
-  retireSerialMemberOutput(const DependencyEdge& edge);
+  retireSerialMemberOutput(std::uint64_t operationIndex);
 
   /** Withdraw outstanding serial manifest packets on failure. Only the
    * final acknowledgement is allowed to outlive a completed stream.
@@ -186,15 +186,23 @@ private:
   const bool m_deferInlineRootSetup;
   const std::uint64_t m_exactPacketDiskBudget;
   const std::size_t m_prefetchReadLimit;
+  struct SerialOutput
+  {
+    std::uint64_t operationIndex;
+    bool exactMembers;
+    std::string manifestScope;
+  };
   // Invocation-owned immutable originals. A live entry is never evicted or
   // re-encrypted; changed plaintext or protection bindings fail explicitly.
-  struct CachedTensorPublication {
+  struct CachedTensorPublication
+  {
     std::string fingerprint;
     std::vector<std::shared_ptr<const ndn::Data>> originals;
     std::size_t wireBytes = 0;
     std::shared_ptr<const ndn_service_framework::ServiceProvider::CollaborationContext::
       ExactManifestPublication> manifest;
     std::optional<ndn_service_framework::CollaborationTransferMetrics> retainedMetrics;
+    std::optional<SerialOutput> serial;
   };
   std::mutex m_tensorPublicationMutex;
   // Exact lookup by the complete component sequence of the validated Name.

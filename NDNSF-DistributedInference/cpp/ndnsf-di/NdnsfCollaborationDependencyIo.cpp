@@ -1031,36 +1031,23 @@ NdnsfCollaborationDependencyIo::memberKey(const DependencyEdge& edge) const
 }
 
 void
-NdnsfCollaborationDependencyIo::retireSerialMemberOutput(const DependencyEdge& edge)
+NdnsfCollaborationDependencyIo::retireSerialMemberOutput(std::uint64_t operationIndex)
 {
-  const bool expert = edge.operationKind == "EXPERT_DISPATCH" ||
-                      edge.operationKind == "EXPERT_RETURN";
-  if ((!m_memberOnly && !expert) || !edge.useNdnsfDataV1 || edge.consumerRoles.size() != 1 ||
-      !m_groupCoordinator || m_exactPacketDiskBudget != 0)
-    throw std::invalid_argument("retirement requires a serial member stream");
-  const auto producer = findProducerForEdge(*m_groupCoordinator, edge);
-  if (!producer || producer->name != m_ctx.localProvider())
-    throw std::invalid_argument("retirement requires the local Producer");
-  const auto names = validateTensorReference(edge, producer->member, producer->name,
-                                             m_groupCoordinator->capability(), {},
-                                             m_dispatchMacKey != nullptr);
-  const auto& wire = names.plannedName.wireEncode();
-  std::string key(reinterpret_cast<const char*>(wire.value()), wire.value_size());
   std::lock_guard<std::mutex> lock(m_tensorPublicationMutex);
-  const auto entry = m_tensorPublications.find(key);
-  if (m_tensorPublications.size() != 1 || entry == m_tensorPublications.end() ||
-      (entry->second.originals.empty() && !entry->second.manifest) ||
-      entry->second.wireBytes != m_tensorPublicationBytes)
+  if (m_tensorPublications.size() != 1)
     throw std::logic_error("expected one outstanding member publication");
-  if (entry->second.manifest) {
-    m_ctx.retireManifestAuthenticatedExactData(
-      edge.transportScope.empty() ? edge.scope : edge.transportScope, *entry->second.manifest);
+  const auto& entry = m_tensorPublications.begin()->second;
+  if (!entry.serial || entry.serial->operationIndex != operationIndex ||
+      (entry.originals.empty() && !entry.manifest) || entry.wireBytes != m_tensorPublicationBytes)
+    throw std::logic_error("unmatched serial member acknowledgement");
+  if (entry.manifest) {
+    m_ctx.retireManifestAuthenticatedExactData(entry.serial->manifestScope, *entry.manifest);
   }
-  else if (edge.memberOnlyDataPlane) {
-    m_ctx.retireMemberAuthenticatedExactData(entry->second.originals);
+  else if (entry.serial->exactMembers) {
+    m_ctx.retireMemberAuthenticatedExactData(entry.originals);
   }
-  m_retiredThrough = edge.collectiveOperationIndex;
-  m_tensorPublications.erase(entry);
+  m_retiredThrough = operationIndex;
+  m_tensorPublications.clear();
   m_tensorPublicationBytes = 0;
 }
 
@@ -3155,9 +3142,20 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
           throw std::length_error("tensor original cache entry capacity");
         if (m_exactPacketDiskBudget == 0 && m_tensorPublicationBytes >= MAX_ORIGINAL_BYTES)
           throw std::length_error("tensor original cache byte capacity");
-        cached = m_tensorPublications.emplace(
-          std::move(objectKey),
-          CachedTensorPublication{std::move(fingerprint), {}, 0, {}, {}}).first;
+        // Only a validated local publication can be acknowledged. Keep its
+        // retirement facts with the originals, so the caller never supplies
+        // a second, potentially different Producer, Name or protection mode.
+        CachedTensorPublication publication;
+        publication.fingerprint = std::move(fingerprint);
+        if (!m_exactPacketDiskBudget && edge.consumerRoles.size() == 1 &&
+            (m_memberOnly || operation.kind == "EXPERT_DISPATCH" ||
+             operation.kind == "EXPERT_RETURN")) {
+          publication.serial = SerialOutput{operation.operationIndex, edge.memberOnlyDataPlane, {}};
+          if (edge.segmentManifest && !memberOnly)
+            publication.serial->manifestScope = edge.transportScope.empty() ? edge.scope :
+                                                edge.transportScope;
+        }
+        cached = m_tensorPublications.emplace(std::move(objectKey), std::move(publication)).first;
       }
       auto& cachedPublication = cached->second;
       const auto batchWireBudget = m_exactPacketDiskBudget == 0

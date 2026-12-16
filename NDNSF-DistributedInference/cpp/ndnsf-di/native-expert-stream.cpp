@@ -295,6 +295,16 @@ NativeExpertStream::peer(std::size_t rank)
   return channel;
 }
 
+void
+NativeExpertStream::Peer::acknowledge(std::uint64_t inputIndex)
+{
+  // Each peer alternates dispatch and return. Only a complete, in-order
+  // input acknowledges its predecessor. The first dispatch has none.
+  group->retireSerialExpertInput(inputIndex);
+  if (inputIndex != 0)
+    io->retireSerialMemberOutput(inputIndex - 1);
+}
+
 DependencyEdge
 NativeExpertStream::edge(std::size_t rank, bool returned)
 {
@@ -505,7 +515,7 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
     if (channel.sequence >= m_limit || (!batch.isPrompt() && batch.rowCount != 1))
       throw std::invalid_argument("DI_EP_BOUNDS");
   }
-  auto output = edge(rank, false);
+  const auto output = edge(rank, false);
   auto input = edge(rank, true);
   if (output.memberOnlyDataPlane && !terminal && batch.isPrompt())
     throw std::invalid_argument("DI_EP_FIXED_DISPATCH");
@@ -530,7 +540,7 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
     detail::logNativeWorkPhase(output.requestId, "expert_dispatch_publish", publish,
                                output.producerRole);
   auto pending = channel.io->prefetchInput(m_context.sessionId(), input).share();
-  return [this, &channel, input = std::move(input), output = std::move(output),
+  return [this, &channel, input = std::move(input),
           pending = std::move(pending), terminal] (const Batch& dispatched) {
     if (!terminal) {
       // All active peers have been dispatched. Every peer still needs at least
@@ -542,8 +552,8 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
       channel.endpoints[0]->prepare(next);
       channel.endpoints[1]->prepare(next + 1);
       if (started.enabled && !dispatched.isPrompt())
-        detail::logNativeWorkPhase(output.requestId, "expert_next_projection", started,
-                                   output.producerRole);
+        detail::logNativeWorkPhase(input.requestId, "expert_next_projection", started,
+                                   input.consumerRole);
     }
     auto response = receive(pending, input, true);
     const auto finish = detail::nativePhaseStarted();
@@ -552,11 +562,10 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
     Result result{std::move(response.expertIds), std::move(response.activations),
                   dispatched.rowCount};
     m_plan.validateReturn(dispatched, result);
-    channel.group->retireSerialExpertInput(input.collectiveOperationIndex);
-    channel.io->retireSerialMemberOutput(output);
+    channel.acknowledge(input.collectiveOperationIndex);
     if (finish.enabled && !terminal && !dispatched.isPrompt())
-      detail::logNativeWorkPhase(output.requestId, "expert_dispatch_retire", finish,
-                                 output.producerRole);
+      detail::logNativeWorkPhase(input.requestId, "expert_dispatch_retire", finish,
+                                 input.consumerRole);
     ++channel.sequence;
     if (!terminal) {
       channel.hasDecoded |= !dispatched.isPrompt();
@@ -603,11 +612,8 @@ NativeExpertStream::serve(deepseek::GgufStrataSession& session)
           setExactGeometry(output, rows, rows, m_plan.width(), channel.decodeTransfer);
         }
       }
-      // The next admitted dispatch acknowledges the previous return.
       const auto retire = detail::nativePhaseStarted();
-      channel.group->retireSerialExpertInput(input.collectiveOperationIndex);
-      if (channel.pending)
-        channel.io->retireSerialMemberOutput(*channel.pending);
+      channel.acknowledge(input.collectiveOperationIndex);
       if (retire.enabled && !end && !batch.isPrompt())
         detail::logNativeWorkPhase(output.requestId, "expert_return_retire", retire,
                                    output.producerRole);
@@ -633,7 +639,6 @@ NativeExpertStream::serve(deepseek::GgufStrataSession& session)
                                    output.producerRole);
       if (end)
         break;
-      channel.pending = std::move(output);
       ++channel.sequence;
       channel.hasDecoded |= !batch.isPrompt();
       ++(batch.isPrompt() ? m_counts.prompt : m_counts.decode);

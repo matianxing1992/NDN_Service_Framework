@@ -2699,6 +2699,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       BOOST_CHECK_MESSAGE(callbackOwner.expired(), "completed batch retained its callback");
     };
     BOOST_REQUIRE_NO_THROW(producerIo.publishOutput("session-v3", edge, original));
+    BOOST_CHECK_THROW(producerIo.retireSerialMemberOutput(edge.collectiveOperationIndex),
+                      std::logic_error);
     auto anotherProjection = edge;
     anotherProjection.consumerRole = "S1R1";
     BOOST_REQUIRE_NO_THROW(producerIo.publishOutput("session-v3", anotherProjection, original));
@@ -6099,7 +6101,7 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
           trace.bundlePayload.swap(dispatchBundle.payload);
         }
         if (retirePeerOutputs) {
-          mainIo.retireSerialMemberOutput(direction.edge);
+          mainIo.retireSerialMemberOutput(direction.edge.collectiveOperationIndex);
           if (roundIndex == 0) {
             BOOST_CHECK_THROW(mainIo.publishOutput(sessionId, direction.edge, dispatchBundle),
                               std::logic_error);
@@ -6179,7 +6181,7 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
           verifyRelayWire(trace, *peerRound);
         }
         if (retirePeerOutputs)
-          remoteIo.retireSerialMemberOutput(direction.edge);
+          remoteIo.retireSerialMemberOutput(direction.edge.collectiveOperationIndex);
         return admittedResult;
       };
 
@@ -7253,6 +7255,27 @@ runSelectedExpertProviders(bool native, bool exactDecodeReturns = false,
         state->returnIds = returnedIds;
         state->returnRows = returnedRows;
       }
+
+      const auto expectLogicError = [] (const char* message, const auto& action) {
+        try {
+          action();
+        }
+        catch (const std::logic_error&) {
+          return;
+        }
+        throw std::runtime_error(std::string(message) + " was accepted");
+      };
+      const auto dispatchIndex = directions.dispatch.edge.collectiveOperationIndex;
+      expectLogicError("incorrect retirement index", [&] {
+        io.retireSerialMemberOutput(dispatchIndex + 1);
+      });
+      io.retireSerialMemberOutput(dispatchIndex);
+      expectLogicError("duplicate retirement", [&] {
+        io.retireSerialMemberOutput(dispatchIndex);
+      });
+      expectLogicError("dispatch republish after retirement", [&] {
+        io.publishOutput(sessionId, directions.dispatch.edge, dispatchBundle);
+      });
 
       const auto localRow = toyExpertOutput(0, activation);
       const std::vector<std::int64_t> routeOrder{2, 0, 1};

@@ -132,11 +132,13 @@ private:
 private:
   struct Peer
   {
+    void
+    acknowledge(std::uint64_t inputIndex);
+
     std::shared_ptr<ProviderGroupCoordinator> group;
     std::string digest;
     std::vector<GroupOperationRunV1> runs;
     std::unique_ptr<NdnsfCollaborationDependencyIo> io;
-    std::optional<DependencyEdge> pending;
     std::unique_ptr<detail::TensorEndpointSeries> endpoints[2];
     std::size_t sequence = 0;
     DecodeTransfer decodeTransfer = DecodeTransfer::MANIFESTS;
