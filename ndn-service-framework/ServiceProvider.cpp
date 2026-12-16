@@ -26037,13 +26037,20 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                         providerTokenAccepted = true;
                     }
                     else if (!receivedProviderTokenProofHash.empty()) {
-                        const auto expectedProofHash =
-                            computeSelectionProviderTokenProofHash(requesterName,
-                                                                   providerName,
-                                                                   serviceName,
-                                                                   providerTokenIt->second);
-                        providerTokenAccepted =
-                            receivedProviderTokenProofHash == expectedProofHash;
+                        if (receivedProviderTokenProofHash == providerTokenIt->second) {
+                            providerTokenAccepted = true;
+                        }
+                        else {
+                            // Backward-compatible verification for selections
+                            // emitted before the raw challenge was returned.
+                            const auto expectedProofHash =
+                                computeSelectionProviderTokenProofHash(requesterName,
+                                                                       providerName,
+                                                                       serviceName,
+                                                                       providerTokenIt->second);
+                            providerTokenAccepted =
+                                receivedProviderTokenProofHash == expectedProofHash;
+                        }
                     }
                 }
             }
@@ -26888,7 +26895,9 @@ opaque_selection_committed:
         if (serviceName.empty() || !m_svsps) {
             return;
         }
-        ndn::Name regexServiceName(serviceName);
+        ndn::Name regexServiceName;
+        if (serviceName.size() <= 1) regexServiceName = serviceName;
+        else regexServiceName.append(makeReversibleNameComponent(serviceName));
         const std::string regex =
             "^(<>*)" + NameToRegexString(ndn::Name("/NDNSF/REQUEST")) +
             ndn_service_framework::NameToRegexString(regexServiceName) +

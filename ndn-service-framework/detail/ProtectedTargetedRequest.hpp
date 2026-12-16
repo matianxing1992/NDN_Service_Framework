@@ -169,8 +169,8 @@ inline ServiceSelectionMessage makeProtectedTargetedBindingSelection(
   binding.setAssignmentPayload(transcript);
   SelectionProviderEntry entry;
   entry.providerName = provider;
-  entry.providerTokenHash = computeSelectionProviderTokenProofHash(
-    requester, provider, service, request.getProviderToken());
+  // Selection carries the Provider's original ACK challenge.
+  entry.providerTokenHash = request.getProviderToken();
   binding.addProviderEntry(entry);
   return binding;
 }
