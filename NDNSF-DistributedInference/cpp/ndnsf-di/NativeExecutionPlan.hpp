@@ -354,6 +354,10 @@ public:
   explicit
   ProjectedTensorName(const ndn::Name& name);
 
+  /** Size of the complete segment Name TLV, subject to the publishing name budget. */
+  std::size_t
+  segmentWireSize(std::uint64_t segmentNo) const;
+
   const std::string&
   uri() const noexcept
   {

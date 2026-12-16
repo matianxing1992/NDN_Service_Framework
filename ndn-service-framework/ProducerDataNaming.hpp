@@ -69,7 +69,12 @@ std::optional<ndn::Name> parseReversibleNameComponent(const ndn::name::Component
  * the owner must validate the category's suffix and signer authorization. */
 std::optional<ParsedProducerDataName> parseProducerDataName(
   const ndn::Name& name, const ndn::Name& expectedProducer);
-void checkNamingNameSize(const ndn::Name& name, std::size_t maxNameWireBytes = 1024);
+inline constexpr std::size_t MAX_NAMING_WIRE_BYTES = 1024;
+
+/** Apply the same budget to a complete Name TLV sized before construction. */
+void checkNamingWireSize(std::size_t wireBytes, std::size_t maximum = MAX_NAMING_WIRE_BYTES);
+void checkNamingNameSize(const ndn::Name& name,
+                         std::size_t maxNameWireBytes = MAX_NAMING_WIRE_BYTES);
 
 /** For independent RPC replies only; paper invocation messages retain utils.hpp builders. */
 ndn::Name makeProducerRpcName(const ndn::Name& replyProducer,

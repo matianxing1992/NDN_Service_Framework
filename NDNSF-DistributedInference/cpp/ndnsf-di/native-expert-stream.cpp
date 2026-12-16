@@ -37,10 +37,12 @@ setExactGeometry(DependencyEdge& edge, std::size_t routes, std::size_t rows, std
     // 4 outer + 4 Content + 6 MetaInfo (60s) + 5 SignatureInfo +
     // 34 SignatureValue, with 17 bytes reserved for link framing.
     constexpr std::size_t DATA_FRAMING_BYTES = 70;
-    const auto base = edge.projectedTensorName
-      ? ndn::Name(edge.projectedTensorName->wire()) : ndn::Name(edge.plannedDataName);
-    const auto last = makeTensorSegmentDataName(base, edge.maxSegments - 1);
-    const auto overhead = last.wireEncode().size() + DATA_FRAMING_BYTES +
+    const auto& projected = edge.projectedTensorName;
+    const auto last = edge.maxSegments - 1;
+    const auto nameBytes = projected && projected->uri() == edge.plannedDataName
+      ? projected->segmentWireSize(last)
+      : makeTensorSegmentDataName(ndn::Name(edge.plannedDataName), last).wireEncode().size();
+    const auto overhead = nameBytes + DATA_FRAMING_BYTES +
                           ProviderGroupCoordinator::EP_SEGMENT_OVERHEAD;
     if (overhead >= ndn::MAX_NDN_PACKET_SIZE)
       throw std::invalid_argument("DI_EP_NAME_TOO_LONG");

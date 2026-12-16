@@ -251,6 +251,29 @@ ProjectedTensorName::ProjectedTensorName(const ndn::Name& name)
 {
 }
 
+namespace {
+
+const ndn::name::Component&
+tensorDataComponent()
+{
+  static const ndn::name::Component component("DATA");
+  return component;
+}
+
+} // namespace
+
+std::size_t
+ProjectedTensorName::segmentWireSize(std::uint64_t segmentNo) const
+{
+  // The Name length field can grow when the two suffix components are appended.
+  const auto length = m_wire.value_size() + tensorDataComponent().size() +
+                      ndn::name::Component::fromSegment(segmentNo).size();
+  const auto size = ndn::tlv::sizeOfVarNumber(m_wire.type()) +
+                    ndn::tlv::sizeOfVarNumber(length) + length;
+  ndn_service_framework::checkNamingWireSize(size);
+  return size;
+}
+
 std::string
 tensorObjectNamePrefix(const NativeTensorEndpointV3& endpoint)
 {
@@ -496,7 +519,8 @@ tensorObjectManifestName(const NativeTensorEndpointV3& endpoint)
 ndn::Name
 makeTensorSegmentDataName(const ndn::Name& objectPrefix, std::uint64_t segmentNo)
 {
-  auto name = ndn::Name(objectPrefix).append("DATA").appendSegment(segmentNo);
+  ndn::Name name(objectPrefix);
+  name.append(tensorDataComponent()).appendSegment(segmentNo);
   ndn_service_framework::checkNamingNameSize(name);
   return name;
 }

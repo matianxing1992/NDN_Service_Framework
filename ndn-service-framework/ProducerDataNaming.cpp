@@ -288,10 +288,16 @@ std::optional<ParsedProducerDataName> parseProducerDataName(
   return ParsedProducerDataName{producer, category, name.getSubName(boundary + 2), nameSpace};
 }
 
-void checkNamingNameSize(const ndn::Name& name, size_t maximum)
+void
+checkNamingNameSize(const ndn::Name& name, std::size_t maximum)
+{
+  checkNamingWireSize(name.wireEncode().size(), maximum);
+}
+
+void
+checkNamingWireSize(std::size_t size, std::size_t maximum)
 {
   if (maximum == 0) throw std::invalid_argument("zero naming wire budget");
-  const auto size = name.wireEncode().size();
   if (size > maximum)
     throw std::length_error("NAME_TOO_LONG: wire=" + std::to_string(size) +
                             " limit=" + std::to_string(maximum));
