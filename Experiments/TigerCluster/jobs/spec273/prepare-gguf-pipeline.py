@@ -57,8 +57,9 @@ def render(profile, root, operator):
     network = dict(group=namespace + "/group", service=namespace + "/infer",
                    artifact_service=namespace + "/grants")
     platform, release = profile["platform"], profile["release"]
-    if platform["kind"] != "slurm-apptainer":
-        raise ValueError("the GGUF pipeline profile requires Slurm Apptainer")
+    if platform["kind"] not in ("slurm-apptainer", "minindn"):
+        raise ValueError("the GGUF pipeline profile requires Slurm Apptainer or MiniNDN")
+    local_platform = platform["kind"] == "minindn"
     prefix = Path(release["prefix"])
     native_prefix = prefix / "bin"
     scratch = Path("/tmp") / ("ndnsf-di-" + deployment_id)
@@ -69,6 +70,8 @@ def render(profile, root, operator):
         node["nfd"]["socket"] = str(scratch / "sockets" / (node["id"] + ".sock"))
 
     def native_command(home, argv, inputs=()):
+        if local_platform:
+            return [str(item) for item in argv]
         return base["slurm_image_command"](profile, home, argv, inputs, env=os.environ)
 
     stages = profile["stages"]
@@ -144,7 +147,8 @@ def render(profile, root, operator):
     limits = dict(bootstrap_ms=120000, max_source_bytes=material["metadata_budget_bytes"],
                   max_assembled_bytes=1 << 20)
     root.mkdir(mode=0o700)
-    base["check_slurm_image_inputs"](profile, CHECKOUT / "Experiments", os.environ, seconds=600)
+    if not local_platform:
+        base["check_slurm_image_inputs"](profile, CHECKOUT / "Experiments", os.environ, seconds=600)
     environments, certificates, trust = credentials["prepare_identities"](
         root, prefix, namespace, network["group"], actors, native_command=native_command)
     credentials["prepare_file_keyrings"](root, actors, "gguf-model")

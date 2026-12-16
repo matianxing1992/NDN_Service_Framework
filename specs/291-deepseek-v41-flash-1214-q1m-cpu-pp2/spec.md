@@ -548,8 +548,12 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
   合成 fixture 的原生 CPU PP-2 运行能完成两轮、3 个 token，但该 fixture 的旧
   `ndnsf-di-gguf-compare` 参考 capture 与当前 capture policy 不一致，尚未作为
   1214 实模型的资格结果。
-- T03/T04/T05/T06/T07：仍待真实 1214 source/prepared cache 完成后的 staging、
-  profile/catalog、真实模型端到端运行、source 删除后 repeat 与 oracle 验收。
+- T03：已新增 `Experiments/recipes/prepare-deepseek-gguf-cache.py` 作为 prepared-cache
+  staging/verify/source-deletion helper；真实 1214 staging 仍待 source 下载完成。
+- T04：`prepare-gguf-pipeline.py` 已支持 `platform.kind=minindn` 的本地命令路径，等待
+  1214 source/prepared cache 后生成实际 1214 profile/catalog 与 cut-20 验证。
+- T05/T06/T07：仍待真实 1214 source/prepared cache 完成后的 Provider READY、真实
+  MiniNDN CPU PP-2、独立 oracle、source 删除后 repeat 与清理验收。
 - 另修复了单 component service/request-ID 名字在 publication context 和
   contextual parser 中的请求 ID 解码路径；该修复由合成 fixture 首轮暴露，已加入
   本分支并通过重新构建及安装。
