@@ -76,6 +76,10 @@ def main():
             break
     else:
         raise SystemExit("metadata shard is not available for retention: " + metadata_shard)
+    for name in ("tokenizer.json", "tokenizer_config.json", "config.json"):
+        candidate = source / name
+        if candidate.is_file() and not candidate.is_symlink():
+            shutil.copy2(candidate, prepared / name)
     prepared_requester = copy.deepcopy(original)
     prepared_source = prepared_requester["catalog"]["source"]
     prepared_source["gguf_material_index"] = str(prepared / "material-index.json")
