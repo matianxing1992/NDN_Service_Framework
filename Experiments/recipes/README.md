@@ -688,7 +688,9 @@ receipt and only then optionally retires the source shards.
 profile from that cache requester, source manifest, tokenizer and frozen input
 bundle; the profile is consumed by `prepare-gguf-pipeline.py`.
 `run-deepseek-v41-flash-1214-q1m-reference.sh` invokes the pinned llama.cpp
-b11870 CPU runner for the independent prompt-token oracle. Q1_M is a mixed dynamic quantization; the
+b11870 CPU runner for the independent prompt-token oracle.
+`verify-deepseek-v41-flash-1214-q1m.py` compares the first/repeat MiniNDN
+outputs with that reference and records the token-comparison receipt. Q1_M is a mixed dynamic quantization; the
 native CPU tensor-type census and mappings are part of Spec 291. It is not a
 default install input; model acquisition and stage/qualification must select
 this recipe explicitly.
