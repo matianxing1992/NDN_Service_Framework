@@ -675,6 +675,7 @@ BOOST_AUTO_TEST_CASE(V2RequestAndResponseNames)
   BOOST_REQUIRE(parsedStructuredRequest);
   BOOST_CHECK_EQUAL(parsedStructuredRequest->serviceName, serviceName);
   BOOST_CHECK_EQUAL(parsedStructuredRequest->requestId, structuredRequestId);
+  BOOST_CHECK_EQUAL(structuredRequest.size(), requester.size() + 4);
 
   const auto structuredResponse = makeResponseNameV2(
     provider, requester, serviceName, structuredRequestId);

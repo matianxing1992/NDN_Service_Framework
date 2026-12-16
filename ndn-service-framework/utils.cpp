@@ -320,6 +320,28 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
             dst.append(ndn::name::Component(value.toUri(ndn::name::UriFormat::CANONICAL)));
         }
 
+        // Protocol message names keep one component per logical service/request
+        // identifier.  A single-component identifier stays raw; a multi-component
+        // application Name is carried as one reversible URI component.
+        void
+        appendProtocolNameComponent(ndn::Name& dst, const ndn::Name& value)
+        {
+            if (value.size() <= 1) dst.append(value);
+            else dst.append(makeReversibleNameComponent(value));
+        }
+
+        std::optional<ndn::Name>
+        parseProtocolNameComponent(const ndn::Name& name, size_t index)
+        {
+            if (index >= name.size()) return std::nullopt;
+            const auto& component = name.get(index);
+            if (component.type() != ndn::tlv::GenericNameComponent) return std::nullopt;
+            if (auto parsed = parseReversibleNameComponent(component)) return parsed;
+            ndn::Name single;
+            single.append(component);
+            return single;
+        }
+
         void
         appendCollaborationRequestId(ndn::Name& dst, const ndn::Name& requestId)
         {
@@ -511,8 +533,8 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
     {
         ndn::Name requestName;
         requestName.append(requesterName).append(ndn::Name("/NDNSF/REQUEST"));
-        requestName.append(serviceName);
-        requestName.append(requestId);
+        appendProtocolNameComponent(requestName, serviceName);
+        appendProtocolNameComponent(requestName, requestId);
         return requestName;
     }
 
@@ -521,8 +543,8 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
     {
         ndn::Name requestName;
         requestName.append(ndn::Name("/NDNSF/REQUEST"));
-        requestName.append(serviceName);
-        requestName.append(requestId);
+        appendProtocolNameComponent(requestName, serviceName);
+        appendProtocolNameComponent(requestName, requestId);
         return requestName;
     }
 
@@ -536,6 +558,16 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         const size_t index = *marker + 2;
         if (index + 2 > requestName.size()) {
             return std::nullopt;
+        }
+        if (index + 2 == requestName.size()) {
+            const auto service = parseProtocolNameComponent(requestName, index);
+            const auto requestId = parseProtocolNameComponent(requestName, index + 1);
+            if (service && requestId) {
+                return RequestNameV2{
+                    getSubNameByComponentCount(requestName, 0, *marker),
+                    *service,
+                    *requestId};
+            }
         }
         const size_t requestIdStart = requestIdStartOrFinal(requestName, index);
         if (requestIdStart <= index) {
@@ -557,8 +589,8 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         ndn::Name responseName;
         responseName.append(providerName).append(ndn::Name("/NDNSF/RESPONSE"));
         appendNameUriComponent(responseName, requesterName);
-        responseName.append(serviceName);
-        responseName.append(requestId);
+        appendProtocolNameComponent(responseName, serviceName);
+        appendProtocolNameComponent(responseName, requestId);
         return responseName;
     }
 
@@ -569,8 +601,8 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         ndn::Name responseName;
         responseName.append(ndn::Name("/NDNSF/RESPONSE"));
         appendNameUriComponent(responseName, requesterName);
-        responseName.append(serviceName);
-        responseName.append(requestId);
+        appendProtocolNameComponent(responseName, serviceName);
+        appendProtocolNameComponent(responseName, requestId);
         return responseName;
     }
 
@@ -603,6 +635,17 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
             return std::nullopt;
         }
         const size_t serviceIndex = index + 1;
+        if (serviceIndex + 2 == baseName.size()) {
+            const auto service = parseProtocolNameComponent(baseName, serviceIndex);
+            const auto requestId = parseProtocolNameComponent(baseName, serviceIndex + 1);
+            if (service && requestId) {
+                return ResponseNameV2{
+                    getSubNameByComponentCount(baseName, 0, *marker),
+                    *requesterName,
+                    *service,
+                    *requestId};
+            }
+        }
         const size_t requestIdStart = requestIdStartOrFinal(baseName, serviceIndex);
         if (requestIdStart <= serviceIndex) {
             return std::nullopt;
@@ -624,8 +667,8 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         ndn::Name requestAckName;
         requestAckName.append(providerName).append(ndn::Name("/NDNSF/ACK"));
         appendNameUriComponent(requestAckName, requesterName);
-        requestAckName.append(serviceName);
-        requestAckName.append(requestId);
+        appendProtocolNameComponent(requestAckName, serviceName);
+        appendProtocolNameComponent(requestAckName, requestId);
         return requestAckName;
     }
 
@@ -636,8 +679,8 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         ndn::Name requestAckName;
         requestAckName.append(ndn::Name("/NDNSF/ACK"));
         appendNameUriComponent(requestAckName, requesterName);
-        requestAckName.append(serviceName);
-        requestAckName.append(requestId);
+        appendProtocolNameComponent(requestAckName, serviceName);
+        appendProtocolNameComponent(requestAckName, requestId);
         return requestAckName;
     }
 
@@ -657,6 +700,17 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
             return std::nullopt;
         }
         const size_t serviceIndex = index + 1;
+        if (serviceIndex + 2 == requestAckName.size()) {
+            const auto service = parseProtocolNameComponent(requestAckName, serviceIndex);
+            const auto requestId = parseProtocolNameComponent(requestAckName, serviceIndex + 1);
+            if (service && requestId) {
+                return RequestAckNameV2{
+                    getSubNameByComponentCount(requestAckName, 0, *marker),
+                    *requesterName,
+                    *service,
+                    *requestId};
+            }
+        }
         const size_t requestIdStart = requestIdStartOrFinal(requestAckName, serviceIndex);
         if (requestIdStart <= serviceIndex) {
             return std::nullopt;
@@ -679,8 +733,8 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         ndn::Name serviceSelectionName;
         serviceSelectionName.append(requesterName).append(ndn::Name("/NDNSF/SELECTION"));
         appendNameUriComponent(serviceSelectionName, providerName);
-        serviceSelectionName.append(serviceName);
-        serviceSelectionName.append(requestId);
+        appendProtocolNameComponent(serviceSelectionName, serviceName);
+        appendProtocolNameComponent(serviceSelectionName, requestId);
         return serviceSelectionName;
     }
 
@@ -691,8 +745,8 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         ndn::Name serviceSelectionName;
         serviceSelectionName.append(ndn::Name("/NDNSF/SELECTION"));
         appendNameUriComponent(serviceSelectionName, providerName);
-        serviceSelectionName.append(serviceName);
-        serviceSelectionName.append(requestId);
+        appendProtocolNameComponent(serviceSelectionName, serviceName);
+        appendProtocolNameComponent(serviceSelectionName, requestId);
         return serviceSelectionName;
     }
 
@@ -737,6 +791,17 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
             return std::nullopt;
         }
         const size_t serviceIndex = index + 1;
+        if (serviceIndex + 2 == serviceSelectionName.size()) {
+            const auto service = parseProtocolNameComponent(serviceSelectionName, serviceIndex);
+            const auto requestId = parseProtocolNameComponent(serviceSelectionName, serviceIndex + 1);
+            if (service && requestId) {
+                return ServiceSelectionNameV2{
+                    getSubNameByComponentCount(serviceSelectionName, 0, *marker),
+                    *providerName,
+                    *service,
+                    *requestId};
+            }
+        }
         const size_t requestIdStart = requestIdStartOrFinal(serviceSelectionName, serviceIndex);
         if (requestIdStart <= serviceIndex) {
             return std::nullopt;
@@ -827,10 +892,17 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         if (actor.empty() || service.empty() || !actor.isPrefixOf(name)) return std::nullopt;
         const size_t marker = actor.size();
         const size_t serviceStart = marker + 2 + (recipient ? 1 : 0);
+        if (name.size() <= serviceStart ||
+            name[marker] != ndn::name::Component("NDNSF") ||
+            name[marker + 1] != ndn::name::Component(category)) return std::nullopt;
+        if (const auto decoded = parseProtocolNameComponent(name, serviceStart);
+            decoded && *decoded == service) {
+            const size_t requestStart = serviceStart + 1;
+            if (name.size() <= requestStart) return std::nullopt;
+            return requestStart;
+        }
         const size_t requestStart = serviceStart + service.size();
         if (name.size() <= requestStart ||
-            name[marker] != ndn::name::Component("NDNSF") ||
-            name[marker + 1] != ndn::name::Component(category) ||
             name.getSubName(serviceStart, service.size()) != service) return std::nullopt;
         return requestStart;
     }
@@ -899,8 +971,8 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
     {
         ndn::Name serviceSelectionName;
         serviceSelectionName.append(requesterName).append(ndn::Name("/NDNSF/SELECTION"));
-        serviceSelectionName.append(serviceName);
-        serviceSelectionName.append(requestId);
+        appendProtocolNameComponent(serviceSelectionName, serviceName);
+        appendProtocolNameComponent(serviceSelectionName, requestId);
         return serviceSelectionName;
     }
 
@@ -909,8 +981,8 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
     {
         ndn::Name serviceSelectionName;
         serviceSelectionName.append(ndn::Name("/NDNSF/SELECTION"));
-        serviceSelectionName.append(serviceName);
-        serviceSelectionName.append(requestId);
+        appendProtocolNameComponent(serviceSelectionName, serviceName);
+        appendProtocolNameComponent(serviceSelectionName, requestId);
         return serviceSelectionName;
     }
 
@@ -947,6 +1019,16 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         }
         if (serviceIndex + 2 > serviceSelectionName.size()) {
             return std::nullopt;
+        }
+        if (serviceIndex + 2 == serviceSelectionName.size()) {
+            const auto service = parseProtocolNameComponent(serviceSelectionName, serviceIndex);
+            const auto requestId = parseProtocolNameComponent(serviceSelectionName, serviceIndex + 1);
+            if (service && requestId) {
+                return CompactServiceSelectionNameV2{
+                    getSubNameByComponentCount(serviceSelectionName, 0, *marker),
+                    *service,
+                    *requestId};
+            }
         }
         const size_t serviceComponentCount = serviceSelectionName.size() - serviceIndex - 1;
         return CompactServiceSelectionNameV2{

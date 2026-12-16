@@ -364,3 +364,67 @@ T2 仍未重跑，正式全矩阵仍未做 10 次串行重复。
 - [图例竖排、标题含交换量的主方向图](evidence/qwen06b-pp2-warm-e2e-conditions.png)
 - [交换数据量随 k 图](evidence/qwen06b-pp2-exchange-volume.png)
 - [逐 cell 交换量 CSV](evidence/qwen06b-pp2-exchange-volume.csv)
+
+## 任务 T31 — NDNSF 协议命名、nonce/challenge 与 ACK metadata 一致性（2026-12-15）
+
+来源：lanwang 与 Tianxing 的 Review 对话。目标是把实现与已确认的协议语义对齐，
+同时把尚未定案的安全设计明确列出，不把它们伪装成已完成。
+
+### 已确认需求
+
+1. **RequestNonce 保留，但不承担 request correlation**
+   - request-ID 仍是 Request/ACK/Response 的关联键；
+   - RequestNonce 是对受保护 Request content 的持有性证明，Provider 在 ACK/Response 中返回它；
+   - 当前实现中对应字段为 `userToken`，本任务不改变其语义。
+2. **service name 与 request ID 作为单个 opaque name component**
+   - 应用 API 仍接受 `ndn::Name`（可含多个 components）；
+   - 协议 Data name 构造时把多 component 的 service / request ID 编码为一个
+     reversible URI component；单 component 保持单 component；
+   - Request、ACK、Response、Selection 的 name parser 必须能以同一规则恢复完整
+     Name，并保留旧的多 component 解析 fallback，避免破坏历史名字。
+3. **Selection 中的 ProviderChallenge 改为原值，不再传派生 hash**
+   - current implementation 对应 `providerTokenHash`；改为在 Selection 中返回原始
+     `providerToken`，Provider 校验 raw token（兼容旧 hash 输入用于回退验证）。
+4. **字段命名**
+   - paper/design 中的 AckMetaData 对应现有 `GenericAckMetadata` payload；本任务不改变
+     wire payload 结构，只记录这一对应关系。
+   - paper/design 中的 ProviderChallenge 在实现中对应 `providerToken`；Selection 侧
+     字段改为返回原始 challenge；代码中的历史 `userToken`/`providerToken` 名称在
+     本任务中保留，避免引入无必要的全局 API 重命名。
+5. **不进入本任务的开放设计项**
+   - 单对称密钥 vs input/response 双密钥、移除显式 encryption certificate、采用 ABE
+     分发对称密钥、Selection 只带 input name、每 Provider 独立 response key；
+   - 这些项在对话中有讨论但未形成可执行的最终指令；保留在 Spec 记录，不在
+     T31 中改变当前 request-scoped key 架构。
+   - Response 的 Status 与 Error Information 关系、paper 图/文字字段顺序也不属于
+     本任务的代码变更。
+
+### 验收
+
+- 多 component service/request-ID 的 V2 Request/ACK/Response/Selection name 编码可往返，
+  单 component 与旧格式解析不回归；
+- Selection 返回 raw providerToken 后，正常 Selection 与 replay 检查仍通过；
+- 相关 C++ unit/integration 与 Python tests 通过；文档与证据记录保留。
+
+### T31 状态（2026-12-15）
+
+已完成本任务中可执行且已确认的部分：
+
+- `utils.cpp` 增加协议逻辑名 component 编解码：单 component 保持原样，多 component
+  service / request-ID 以 reversible URI component 写入 V2 Request、ACK、Response、
+  Selection name；parser 先走新格式，再保留旧多 component fallback；Provider request
+  订阅 regex 按新 service component 生成。
+- Selection 不再为 Provider challenge 发送派生 hash：`ServiceUser` 和
+  `ProtectedTargetedRequest` 写入原始 Provider token，Provider 同时接受 raw token
+  和旧 hash 以保持回退兼容；RequestNonce/userToken 的既有返回语义不变。
+- 未改变 `GenericAckMetadata` / ACK payload 的 wire 结构；未做全局的
+  `userToken`/`providerToken` API 重命名；单对称密钥、移除 encryption certificate、
+  ABE 分发和 Selection 数据放置等开放设计项仍按上文保留为后续任务。
+
+验证：
+
+- `./waf build --targets=ndn-service-framework,unit-tests` 通过。
+- `GenericDynamicApi`：132 个 test cases 通过。
+- `GenericOpaqueSelection` + `GenericAdmissionLease`：21 个 test cases 通过。
+- Python ACK/metadata tests：17 passed。
+- `V2RequestAndResponseNames` 新增断言确认多 component request-ID 编码为一个 component。

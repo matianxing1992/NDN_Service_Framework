@@ -12850,6 +12850,32 @@ namespace ndn_service_framework
       std::optional<ResponseNameV2> result;
       bool ambiguous = false;
       const auto inspect = [&](const ndn::Name& candidateName) {
+        // The V2 parser first handles the canonical single-component service
+        // and request-ID shape (including multi-component Names encoded as one
+        // reversible component).  The legacy pending-name scan below remains
+        // for historical multi-component wire names.
+        {
+          std::optional<ResponseNameV2> direct;
+          if (category == "ACK") {
+            const auto ack = parseRequestAckNameV2(candidateName);
+            if (ack) {
+              direct = ResponseNameV2{ack->providerName, ack->requesterName,
+                                      ack->serviceName, ack->requestId};
+            }
+          }
+          else {
+            direct = parseResponseNameV2(candidateName);
+          }
+          const auto pending = direct ? m_pendingCalls.find(direct->requestId)
+                                      : m_pendingCalls.end();
+          if (direct && pending != m_pendingCalls.end() &&
+              pending->second.serviceName == direct->serviceName &&
+              direct->requesterName == identity &&
+              (expectedProducer.empty() || direct->providerName == expectedProducer)) {
+            result = std::move(direct);
+            return;
+          }
+        }
         // Producer, NDNSF, category, recipient and service are all nonempty.
         // Pending hits fix the service length and hence the Producer boundary.
         for (size_t start = 5; start < candidateName.size(); ++start) {
@@ -14363,8 +14389,10 @@ namespace ndn_service_framework
         entry.providerName = ack.providerName;
         const auto token = pending->second.providerTokens.find(ack.providerName.toUri());
         if (m_useTokens && token != pending->second.providerTokens.end()) {
-            entry.providerTokenHash = computeSelectionProviderTokenProofHash(
-                identity, ack.providerName, ack.serviceName, token->second);
+            // Selection returns the original Provider challenge token (AckNonce);
+            // the request-ID only correlates messages and cannot prove that the
+            // selected Provider returned this challenge.
+            entry.providerTokenHash = token->second;
         }
         if (selected) {
             const auto assignment = pending->second.collaborationAssignments.find(
@@ -17122,11 +17150,9 @@ void ServiceUser::finishRequestAckOnEventLoop(
             auto tokenIt =
                 pendingIt->second.providerTokens.find(providerName.toUri());
             if (m_useTokens && tokenIt != pendingIt->second.providerTokens.end()) {
-                providerEntry.providerTokenHash =
-                    computeSelectionProviderTokenProofHash(identity,
-                                                           providerName,
-                                                           serviceName,
-                                                           tokenIt->second);
+                // Keep the Provider's original challenge in Selection; the
+                // legacy derived-hash form is still accepted by providers.
+                providerEntry.providerTokenHash = tokenIt->second;
                 providerTokenPresent = true;
             }
         }
