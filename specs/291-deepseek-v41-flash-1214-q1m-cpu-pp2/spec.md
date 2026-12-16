@@ -549,8 +549,11 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
   `ndnsf-di-gguf-compare` 参考 capture 与当前 capture policy 不一致，尚未作为
   1214 实模型的资格结果。
 - T03：已新增 `Experiments/recipes/prepare-deepseek-gguf-cache.py` 作为 prepared-cache
-  staging/verify/source-deletion helper；真实 1214 staging 仍待 source 下载完成。
-- T04：`prepare-gguf-pipeline.py` 已支持 `platform.kind=minindn` 的本地命令路径，等待
+  staging/verify/source-deletion helper；该 helper 已在合成三阶段 fixture 上验证：
+  Stage0/Stage1 成功、保留 material/role/metadata、删除 source 后用 retained
+  requester 重新验证成功；真实 1214 staging 仍待 source 下载完成。
+- T04：`prepare-gguf-pipeline.py` 已支持 `platform.kind=minindn` 的本地命令路径，并新增
+  `tests/minindn/fixtures/spec291-deepseek-q1m.conf` 两 Provider 拓扑；等待
   1214 source/prepared cache 后生成实际 1214 profile/catalog 与 cut-20 验证。
 - T05/T06/T07：仍待真实 1214 source/prepared cache 完成后的 Provider READY、真实
   MiniNDN CPU PP-2、独立 oracle、source 删除后 repeat 与清理验收。
