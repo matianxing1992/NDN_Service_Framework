@@ -414,6 +414,15 @@ public:
                                const NdnsfDataV1Segment& segment,
                                const ExactSegmentName& expectedDataName);
 
+  /** Restrict a fresh two-Provider expert group to one ordered input at a time.
+   * Dispatches use even indices and returns use odd indices. */
+  void
+  enableSerialExpertInputs(bool receiveReturns);
+
+  /** Release a complete input after consumer validation. Reject late packets. */
+  void
+  retireSerialExpertInput(std::uint64_t operationIndex);
+
   /**
    * Start a new transport operation without extending the group hard
    * deadline.  The no-progress clock is scoped to the operation; runner
@@ -612,6 +621,7 @@ private:
   std::string m_terminalReason;
   std::uint64_t m_groupStartedAtMs = 0;
   std::uint64_t m_lastProgressMs = 0;
+  std::optional<std::uint64_t> m_serialExpertInput;
   std::map<std::string, std::unique_ptr<DataSegmentReplayWindow>> m_replayWindows;
   mutable std::mutex m_stateMutex;
   std::uint64_t m_keyGeneration = 0;

@@ -289,6 +289,7 @@ NativeExpertStream::peer(std::size_t rank)
       false);
     if (channel.decodeTransfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC)
       io->enableExpertDirectionMac();
+    channel.group->enableSerialExpertInputs(m_rank == 0);
     channel.io = std::move(io);
   }
   return channel;
@@ -538,6 +539,7 @@ NativeExpertStream::dispatch(std::size_t rank, const Batch& batch, bool terminal
     Result result{std::move(response.expertIds), std::move(response.activations),
                   dispatched.rowCount};
     m_plan.validateReturn(dispatched, result);
+    channel.group->retireSerialExpertInput(input.collectiveOperationIndex);
     channel.io->retireSerialMemberOutput(output);
     if (finish.enabled && !terminal && !dispatched.isPrompt())
       detail::logNativeWorkPhase(output.requestId, "expert_dispatch_retire", finish,
@@ -590,6 +592,7 @@ NativeExpertStream::serve(deepseek::GgufStrataSession& session)
       }
       // The next admitted dispatch acknowledges the previous return.
       const auto retire = detail::nativePhaseStarted();
+      channel.group->retireSerialExpertInput(input.collectiveOperationIndex);
       if (channel.pending)
         channel.io->retireSerialMemberOutput(*channel.pending);
       if (retire.enabled && !end && !batch.isPrompt())

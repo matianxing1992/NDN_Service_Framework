@@ -604,21 +604,32 @@ DataSegmentReplayWindow::acceptAuthenticated(const NdnsfDataV1Segment& segment,
     throw std::runtime_error("NDNSF_DATA_V1 replay epoch/operation mismatch");
   }
 
-  const auto digest = hexDigest(
-    ciphertext,
-    ndn::span<const std::uint8_t>(segment.authTag.data(), segment.authTag.size()));
-  const auto found = m_seenDigests.find(segment.descriptor.segmentNo);
-  if (found != m_seenDigests.end()) {
-    if (found->second == digest) {
-      return Result::Duplicate;
-    }
-    throw std::runtime_error("NDNSF_DATA_V1 conflicting duplicate segment");
-  }
-  if (m_seenDigests.size() >= m_maxSegments ||
-      plaintextBytes > m_maxBytes - m_acceptedBytes) {
+  const auto number = segment.descriptor.segmentNo;
+  const auto found = m_seen.find(number);
+  if (found == m_seen.end() && (m_seen.size() >= m_maxSegments ||
+      plaintextBytes > m_maxBytes - m_acceptedBytes)) {
     throw std::invalid_argument("NDNSF_DATA_V1 replay window byte bound exceeded");
   }
-  m_seenDigests.emplace(segment.descriptor.segmentNo, digest);
+
+  // Only an authenticated segment reaches this point. GCM preserves length
+  // and uses a fixed-size tag, so this is an unambiguous, byte-bounded key.
+  std::string fingerprint;
+  if (m_storeSealedBytes) {
+    fingerprint.reserve(ciphertext.size() + segment.authTag.size());
+    fingerprint.append(reinterpret_cast<const char*>(ciphertext.data()), ciphertext.size());
+    fingerprint.append(reinterpret_cast<const char*>(segment.authTag.data()),
+                       segment.authTag.size());
+  }
+  else {
+    fingerprint = hexDigest(ciphertext,
+      ndn::span<const std::uint8_t>(segment.authTag.data(), segment.authTag.size()));
+  }
+  if (found != m_seen.end()) {
+    if (found->second == fingerprint)
+      return Result::Duplicate;
+    throw std::runtime_error("NDNSF_DATA_V1 conflicting duplicate segment");
+  }
+  m_seen.emplace(number, std::move(fingerprint));
   m_acceptedBytes += plaintextBytes;
   return Result::Accepted;
 }
@@ -626,14 +637,14 @@ DataSegmentReplayWindow::acceptAuthenticated(const NdnsfDataV1Segment& segment,
 bool
 DataSegmentReplayWindow::complete() const
 {
-  return m_bound && m_seenDigests.size() == m_segmentCount &&
+  return m_bound && m_seen.size() == m_segmentCount &&
          m_acceptedBytes == m_totalBytes;
 }
 
 std::size_t
 DataSegmentReplayWindow::acceptedSegments() const noexcept
 {
-  return m_seenDigests.size();
+  return m_seen.size();
 }
 
 std::size_t

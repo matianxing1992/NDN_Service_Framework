@@ -799,6 +799,66 @@ BOOST_AUTO_TEST_CASE(ExplicitMemberReferencesRejectMissingForeignAndRankAliasesB
               DataSegmentReplayWindow::Result::Duplicate);
 }
 
+BOOST_AUTO_TEST_CASE(SerialExpertInputsRetainOnlyTheCurrentOperation)
+{
+  ProviderGroupCoordinator producer(makeCoordinatorOptions());
+  auto dispatch = makeGroupOperation();
+  dispatch.operationIndex = 0;
+  dispatch.kind = "EXPERT_DISPATCH";
+  auto response = dispatch;
+  response.operationIndex = 1;
+  response.kind = "EXPERT_RETURN";
+  response.producerRanks = {"1"};
+  response.consumerRanks = {"0"};
+  const auto capability = producer.createCapabilityFromRuns(
+    "/request/serial", "attempt-1", "sha256:plan", "group-1", 9,
+    {{"/provider/P0", 0, "offer-0", "/provider/P0/NDNSF-DI"},
+     {"/provider/P1", 1, "offer-1", "/provider/P1/NDNSF-DI"}},
+    {{dispatch, 2, 2}, {response, 2, 2}}, 32, 100, 500);
+  ProviderGroupCoordinator consumer(makeCoordinatorOptions());
+  const ProviderGroupBytes key(32, 0x5a);
+  consumer.installCapability(capability, key, true);
+  consumer.enableSerialExpertInputs(false);
+  const auto seal = [&](std::uint64_t index, const std::string& tensor) {
+    return sealCryptoFixture(producer, capability.operation(index), "0", "src", "dst",
+                             tensor, {{0, 1, 0}, {3, 0}}, 1000 + index);
+  };
+  const auto first = seal(0, "first");
+  const auto conflict = seal(0, "conflict");
+  const auto next = seal(2, "next");
+  const auto accept = [&](const auto& sealed, std::size_t index) {
+    const auto& segment = sealed.segments.at(index);
+    return consumer.acceptSegment(sealed.manifest, segment, segment.dataName);
+  };
+  using Result = DataSegmentReplayWindow::Result;
+  BOOST_CHECK_THROW(consumer.enableSerialExpertInputs(false), std::logic_error);
+  BOOST_CHECK_THROW(accept(next, 0), std::runtime_error);
+  BOOST_CHECK(accept(first, 1) == Result::Accepted);
+  BOOST_CHECK(accept(first, 1) == Result::Duplicate);
+  BOOST_CHECK_THROW(consumer.retireSerialExpertInput(0), std::logic_error);
+  BOOST_CHECK_THROW(accept(conflict, 0), std::runtime_error);
+  auto damaged = first;
+  damaged.segments[0].ciphertext.front() ^= 1;
+  BOOST_CHECK_THROW(accept(damaged, 0), std::runtime_error);
+  BOOST_CHECK(accept(first, 0) == Result::Accepted);
+  BOOST_CHECK_THROW(consumer.retireSerialExpertInput(2), std::logic_error);
+  consumer.retireSerialExpertInput(0);
+  BOOST_CHECK_THROW(accept(first, 0), std::runtime_error);
+  BOOST_CHECK_THROW(consumer.retireSerialExpertInput(0), std::logic_error);
+  BOOST_CHECK(accept(next, 0) == Result::Accepted);
+  BOOST_CHECK_THROW(accept(first, 1), std::runtime_error);
+  BOOST_CHECK(accept(next, 1) == Result::Accepted);
+  consumer.retireSerialExpertInput(2);
+  consumer.cancel("complete");
+  BOOST_CHECK_THROW(accept(next, 1), std::runtime_error);
+
+  // A new installation has independent replay state and no serial restriction.
+  consumer.installCapability(capability, key, true);
+  BOOST_CHECK(accept(next, 0) == Result::Accepted);
+  BOOST_CHECK(accept(first, 0) == Result::Accepted);
+  BOOST_CHECK(accept(next, 0) == Result::Duplicate);
+}
+
 BOOST_AUTO_TEST_CASE(TypedExactNameAdmissionSharesReplayAndRejectsForeignMember)
 {
   ProviderGroupCoordinator producer(makeCoordinatorOptions());

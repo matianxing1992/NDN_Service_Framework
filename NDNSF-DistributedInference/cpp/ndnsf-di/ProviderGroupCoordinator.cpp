@@ -2492,20 +2492,50 @@ ProviderGroupCoordinator::openBoundSegment(
   return {std::move(plaintext), std::move(digest)};
 }
 
+void
+ProviderGroupCoordinator::enableSerialExpertInputs(bool receiveReturns)
+{
+  std::lock_guard<std::mutex> lock(m_stateMutex);
+  if (!m_hasCapability || terminal() || m_epochKey.empty() || m_serialExpertInput ||
+      !m_replayWindows.empty() || m_capability.orderedMembers.size() != 2 ||
+      findOperationBorrowed(0).kind != "EXPERT_DISPATCH" ||
+      findOperationBorrowed(1).kind != "EXPERT_RETURN")
+    throw std::logic_error("invalid serial expert input group");
+  m_serialExpertInput = receiveReturns ? 1 : 0;
+}
+
+void
+ProviderGroupCoordinator::retireSerialExpertInput(std::uint64_t operationIndex)
+{
+  std::lock_guard<std::mutex> lock(m_stateMutex);
+  if (!m_serialExpertInput || *m_serialExpertInput != operationIndex ||
+      m_replayWindows.size() != 1 || !m_replayWindows.begin()->second->complete() ||
+      operationIndex > std::numeric_limits<std::uint64_t>::max() - 2)
+    throw std::logic_error("serial expert input is not complete");
+  m_replayWindows.clear();
+  *m_serialExpertInput += 2;
+}
+
 DataSegmentReplayWindow&
 ProviderGroupCoordinator::replayWindow(std::uint64_t operationIndex,
                                        const std::string& manifestDigest)
 {
-  // The caller holds m_stateMutex through replay admission.
+  // The caller holds m_stateMutex through replay admission. A late open
+  // cannot recreate an old window after the consumer advances its cursor.
+  if (m_serialExpertInput && *m_serialExpertInput != operationIndex)
+    throw std::runtime_error("out-of-order serial expert input");
   auto found = m_replayWindows.find(manifestDigest);
   if (found != m_replayWindows.end()) {
     return *found->second;
   }
+  if (m_serialExpertInput && !m_replayWindows.empty())
+    throw std::runtime_error("conflicting serial expert manifest");
   const auto& operation = findOperationBorrowed(operationIndex);
   auto window = std::make_unique<DataSegmentReplayWindow>(
     operation.maxSegments,
     static_cast<std::size_t>(std::min<std::uint64_t>(
       operation.maxBytes, std::numeric_limits<std::size_t>::max())));
+  window->m_storeSealedBytes = m_serialExpertInput.has_value();
   auto* result = window.get();
   m_replayWindows.emplace(manifestDigest, std::move(window));
   return *result;
@@ -2730,6 +2760,7 @@ ProviderGroupCoordinator::clearEpochKeyLocked() noexcept
 {
   ++m_keyGeneration;
   cleanse(m_epochKey);
+  m_serialExpertInput.reset();
   m_replayWindows.clear();
 }
 

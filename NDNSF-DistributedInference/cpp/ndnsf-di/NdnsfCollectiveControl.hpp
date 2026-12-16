@@ -156,7 +156,9 @@ private:
   std::uint64_t m_segmentCount = 0;
   std::uint64_t m_totalBytes = 0;
   std::size_t m_acceptedBytes = 0;
-  std::map<std::uint64_t, std::string> m_seenDigests;
+  // A serial EP receiver owns only one window and can compare exact sealed bytes.
+  bool m_storeSealedBytes = false;
+  std::map<std::uint64_t, std::string> m_seen;
 };
 
 } // namespace ndnsf::di
