@@ -1,0 +1,102 @@
+{
+  "schema": "ndnsf-spec290-ack-timeout-sweep-v1",
+  "runs": [
+    {
+      "cell": "k01-bw10-d30ms-l1",
+      "k": 1,
+      "bandwidth_mbps": 10,
+      "delay": "30ms",
+      "loss_percent": "1",
+      "ack_timeout_ms": 1000,
+      "status": "COMPLETE",
+      "failure": null,
+      "turn_wall_ms": [
+        24842.2,
+        20096.2
+      ]
+    },
+    {
+      "cell": "k01-bw10-d30ms-l1",
+      "k": 1,
+      "bandwidth_mbps": 10,
+      "delay": "30ms",
+      "loss_percent": "1",
+      "ack_timeout_ms": 3000,
+      "status": "COMPLETE",
+      "failure": null,
+      "turn_wall_ms": [
+        21462.2,
+        15362.2
+      ]
+    },
+    {
+      "cell": "k01-bw10-d30ms-l1",
+      "k": 1,
+      "bandwidth_mbps": 10,
+      "delay": "30ms",
+      "loss_percent": "1",
+      "ack_timeout_ms": 5000,
+      "status": "COMPLETE",
+      "failure": null,
+      "turn_wall_ms": [
+        24227.5,
+        17899.2
+      ]
+    },
+    {
+      "cell": "k01-bw10-d30ms-l1",
+      "k": 1,
+      "bandwidth_mbps": 10,
+      "delay": "30ms",
+      "loss_percent": "1",
+      "ack_timeout_ms": 7000,
+      "status": "COMPLETE",
+      "failure": null,
+      "turn_wall_ms": [
+        23685.5,
+        18499.6
+      ]
+    },
+    {
+      "cell": "k04-bw1000-d1ms-l1",
+      "k": 4,
+      "bandwidth_mbps": 1000,
+      "delay": "1ms",
+      "loss_percent": "1",
+      "ack_timeout_ms": 1000,
+      "status": "FAILED",
+      "failure": "cluster-up-exit,oracle",
+      "turn_wall_ms": [
+        1111.2
+      ]
+    },
+    {
+      "cell": "k04-bw1000-d1ms-l1",
+      "k": 4,
+      "bandwidth_mbps": 1000,
+      "delay": "1ms",
+      "loss_percent": "1",
+      "ack_timeout_ms": 3000,
+      "status": "COMPLETE",
+      "failure": null,
+      "turn_wall_ms": [
+        12895.8,
+        10884.5
+      ]
+    },
+    {
+      "cell": "k04-bw1000-d1ms-l1",
+      "k": 4,
+      "bandwidth_mbps": 1000,
+      "delay": "1ms",
+      "loss_percent": "1",
+      "ack_timeout_ms": 5000,
+      "status": "FAILED",
+      "failure": "cluster-up-exit,oracle",
+      "turn_wall_ms": [
+        5093.5
+      ]
+    }
+  ],
+  "note": "Sequential single-deployment runs; k04 examples show ACK collection nondeterminism at 1% loss; k01 10Mbps/30ms/1% completed at 1000/3000/5000/7000 ms in this sweep while a separate 5000 ms validation run previously failed at placement capacity."
+}

@@ -913,6 +913,31 @@ void validateRolePlacementReferences(
     if (!usage.fits(**original, role.backend, facts, proposal.context.requireResourceEvidence)) {
       if (!usage.fitsNic(**original, facts))
         throw std::invalid_argument("placement exceeds Provider NIC capacity or lacks its offer");
+      const auto requestedHost = detail::roleHostMemoryBytes(
+        (*original)->maxSourceBytes, (*original)->maxAssembledBytes, role.backend,
+        (*original)->requiredDeviceMemoryMb);
+      const auto advertisedHost = facts
+        ? detail::advertisedHostMemoryBytes(*facts) : std::nullopt;
+      const auto advertisedDisk = facts
+        ? detail::advertisedDiskBytes(*facts) : std::nullopt;
+      const auto advertisedCpu = facts
+        ? detail::advertisedCpuMillicores(*facts) : std::nullopt;
+      logRuntimeEvidence(std::string("NDNSF_DI_V3_PLACEMENT_CAPACITY_FAIL requestId=") +
+        proposal.context.requestId + " provider=" + assignment->second +
+        " role=" + (*original)->role + " backend=" + role.backend +
+        " requireEvidence=" + (proposal.context.requireResourceEvidence ? "1" : "0") +
+        " usedHost=" + std::to_string(usage.hostBytes) +
+        " requestedHost=" + std::to_string(requestedHost.value_or(0)) +
+        " usedStaging=" + std::to_string(usage.stagingBytes) +
+        " requestedStaging=" + std::to_string((*original)->maxAssembledBytes) +
+        " usedCpu=" + std::to_string(usage.cpuMillicores) +
+        " requestedCpu=" + std::to_string(detail::roleCpuMillicores(role.backend)) +
+        " advertisedHost=" + std::to_string(advertisedHost.value_or(0)) +
+        " advertisedDisk=" + std::to_string(advertisedDisk.value_or(0)) +
+        " advertisedCpu=" + std::to_string(advertisedCpu.value_or(0)) +
+        " facts=" + (facts ? "1" : "0") +
+        " snapshot=" + (proposal.context.placementObservationSnapshotDigest.empty() ? "0" : "1") +
+        " fallback=" + proposal.context.placementObservationFallbackReason);
       throw std::invalid_argument("placement exceeds Provider host, staging or CPU capacity");
     }
     usage.add(**original, role.backend);

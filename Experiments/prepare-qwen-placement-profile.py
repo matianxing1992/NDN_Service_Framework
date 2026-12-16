@@ -22,6 +22,9 @@ LAYOUTS = {
     'pp4': ([7, 7, 7, 7], [1, 1, 1, 1]),
     'tp2x2': ([14, 14], [2, 2]),
 }
+# Spec 290 PP-2 cuts: front k layers, back 28-k layers.
+for _k in range(1, 28):
+    LAYOUTS[f'pp{_k:02d}'] = ([_k, 28 - _k], [1, 1])
 
 
 def freeze(args):
@@ -58,6 +61,10 @@ def freeze(args):
     tensor = any(max(layout['tensor_degrees']) > 1 for layout in specs)
     derived['recipe']['max_assembled_bytes'] = (
         2 * derived['recipe']['max_source_bytes'] if tensor else 1088 * mib)
+    if args.max_assembled_bytes is not None:
+        if args.max_assembled_bytes <= 0:
+            raise ValueError('max assembled bytes must be positive')
+        derived['recipe']['max_assembled_bytes'] = args.max_assembled_bytes
     split = derived['splitter']
     for layout in split.get('layouts', [split]):
         for role, (begin, end) in zip(layout['roles'], layout['layer_ranges']):
@@ -81,9 +88,20 @@ def freeze(args):
     if tokens['decodedText'] != text or tokens['addSpecialTokens'] or len(tokens['tokenIds']) != args.input_tokens:
         raise ValueError('Unexpected Qwen prompt encoding')
     turn = dict(input_tokens=tokens['tokenIds'], generation=dict(maxNewTokens=args.output_tokens))
-    names = ['control', 'worker', 'worker2', 'worker3'][:args.providers]
-    links = [f'{a}:{b} delay=0.5ms bw=1000' for a, b in combinations(names, 2)]
-    topology = '[nodes]\n' + ''.join(f'{n}: _\n' for n in names) + '\n[links]\n' + '\n'.join(links) + '\n'
+    if args.star_topology:
+        if args.providers != 2:
+            raise ValueError('Star topology requires exactly two Providers')
+        node_names = ['requester', 'provider0', 'provider1', 'router']
+        names = ['provider0', 'provider1']
+        link = (f'delay={args.link_delay} bw={args.link_bandwidth} '
+                f'loss={args.link_loss}')
+        links = [f'{leaf}:router {link}' for leaf in ('requester', 'provider0', 'provider1')]
+        topology = ('[nodes]\n' + ''.join(f'{n}: _\n' for n in node_names) +
+                    '\n[links]\n' + '\n'.join(links) + '\n')
+    else:
+        names = ['control', 'worker', 'worker2', 'worker3'][:args.providers]
+        links = [f'{a}:{b} delay=0.5ms bw=1000' for a, b in combinations(names, 2)]
+        topology = '[nodes]\n' + ''.join(f'{n}: _\n' for n in names) + '\n[links]\n' + '\n'.join(links) + '\n'
     profile = {key: base[key] for key in
                ('model', 'canonicalGraphIdentity', 'requestIdentities', 'budgets')}
     profile['budgets']['maxPreparedBytes'] = 6417469728
@@ -97,12 +115,21 @@ def freeze(args):
                    catalog=artifact('catalog.json', catalog),
                    generationOptions=artifact('generation.json',
                                               (resources / base['generationOptions']).read_bytes()),
-                   platform=dict(kind='minindn', topology=artifact('topology.conf', topology.encode())),
+                   platform=dict(kind='minindn', topology=artifact('topology.conf', topology.encode()),
+                                 **({'default_node': 'requester',
+                                     'actor_nodes': {'controller': 'requester',
+                                                     'authority': 'requester',
+                                                     'requester': 'requester',
+                                                     'repo': 'requester'}}
+                                    if args.star_topology else {})),
                    providers=[dict(node=name, gpu_devices=[], resources={
                        'cpus': 1, 'limit-memory-mib': args.memory_mib,
                        'limit-disk-mib': 4096,
                        'limit-nic-mbps': 1000, 'disk-media': 'ssd', 'nic-interface': name + '-eth0',
                    }) for name in names])
+    if args.star_topology:
+        profile['nodes'] = [dict(id=name, host=name, cpus=2, gpu_devices=[])
+                            for name in node_names]
     if args.provider_lease_ms is not None:
         for provider in profile['providers']:
             provider['resources']['admission-lease-ttl-ms'] = args.provider_lease_ms
@@ -176,6 +203,16 @@ if __name__ == '__main__':
     parser.add_argument('--advisor', choices=['off', 'shadow', 'online'], default='off')
     parser.add_argument('--weights', type=Path)
     parser.add_argument('--apply-weights', action='store_true')
+    parser.add_argument('--star-topology', action='store_true',
+                        help='generate requester/provider0/provider1/router star topology')
+    parser.add_argument('--link-bandwidth', type=int, default=1000,
+                        help='leaf-router link bandwidth in Mbps for star topology')
+    parser.add_argument('--link-delay', default='1ms',
+                        help='leaf-router one-way delay for star topology')
+    parser.add_argument('--link-loss', default='0',
+                        help='leaf-router loss percentage for star topology')
+    parser.add_argument('--max-assembled-bytes', type=int, default=None,
+                        help='override catalog recipe maxAssembledBytes for large stages')
     options = parser.parse_args()
     options.output = options.output.absolute()
     freeze(options)

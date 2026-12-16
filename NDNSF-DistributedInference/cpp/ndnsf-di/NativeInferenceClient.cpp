@@ -3643,7 +3643,11 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
             std::lock_guard<std::mutex> lock(offerFetches->mutex);
             if (!offerFetches->objects.emplace(ref->digest, std::string{}).second)
               continue;
-            ++offerFetches->pending;
+            // The offer object is a single NDN Data object; one lost Interest
+            // must not erase the resource evidence needed by placement.  Send
+            // a bounded set of concurrent fetch attempts and let any one fill
+            // the immutable object entry before planning resumes.
+            offerFetches->pending += 3;
           }
           const auto digest = ref->digest;
           const auto refName = ndn::Name(ref->name);
@@ -3655,26 +3659,28 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
             }
             maybeResume();
           };
-          try {
-            operation->user->fetchSignedAppData(
-              refName, expectedSigner, 1000,
-              [offerFetches, digest, finish] (const ndn::Data& data) {
-                const auto& content = data.getContent();
-                const std::string wire(reinterpret_cast<const char*>(content.value()),
-                                       content.value_size());
-                {
-                  std::lock_guard<std::mutex> lock(offerFetches->mutex);
-                  if (!wire.empty() && nativePlanningDigest(wire) == digest)
-                    offerFetches->objects[digest] = wire;
-                }
-                finish();
-              },
-              [finish] (const ndn::Name&, const std::string&) {
-                finish();
-              });
-          }
-          catch (const std::exception&) {
-            finish();
+          for (int attempt = 0; attempt < 3; ++attempt) {
+            try {
+              operation->user->fetchSignedAppData(
+                refName, expectedSigner, 2000,
+                [offerFetches, digest, finish] (const ndn::Data& data) {
+                  const auto& content = data.getContent();
+                  const std::string wire(reinterpret_cast<const char*>(content.value()),
+                                         content.value_size());
+                  {
+                    std::lock_guard<std::mutex> lock(offerFetches->mutex);
+                    if (!wire.empty() && nativePlanningDigest(wire) == digest)
+                      offerFetches->objects[digest] = wire;
+                  }
+                  finish();
+                },
+                [finish] (const ndn::Name&, const std::string&) {
+                  finish();
+                });
+            }
+            catch (const std::exception&) {
+              finish();
+            }
           }
         }
         {

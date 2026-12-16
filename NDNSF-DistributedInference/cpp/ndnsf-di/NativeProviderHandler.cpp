@@ -4061,7 +4061,16 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
               NativeFixedRoleSourceV1{dataName, digest, bytes, {}}, ctx.requesterName().toUri(), role);
             sourceReference.finish();
             NativeWorkScope sourceWait(workStatistics, "fixed-source-fetch", NativeWorkKind::WAIT);
-            const auto data = ctx.fetchEncryptedLargeDataCurrent(ndn::Name(dataName), sourceDeadline);
+            std::optional<ndn::Buffer> data;
+            // A source object can span multiple encrypted segments.  Under
+            // packet loss one failed segment fetch must not discard the whole
+            // request; retry the bounded read while the source deadline
+            // remains valid.
+            for (int sourceAttempt = 0; sourceAttempt < 3 && !data; ++sourceAttempt) {
+              data = ctx.fetchEncryptedLargeDataCurrent(ndn::Name(dataName), sourceDeadline);
+              if (!data && std::chrono::steady_clock::now() >= sourceDeadline)
+                break;
+            }
             sourceWait.finish();
             NativeWorkScope sourceDecode(workStatistics, "fixed-source-decode", NativeWorkKind::LOCAL);
             if (workStatistics && data) {

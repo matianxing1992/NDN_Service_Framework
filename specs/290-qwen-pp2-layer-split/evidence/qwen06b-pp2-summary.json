@@ -1,0 +1,2138 @@
+{
+  "schema": "ndnsf-spec290-results-summary-v1",
+  "generated_at": "2026-12-15T05:44:50",
+  "t0": {
+    "k1": {
+      "turns_ms": [
+        44375.867,
+        5439.076
+      ],
+      "oracle_pass": true
+    },
+    "k14": {
+      "turns_ms": [
+        37787.953,
+        5398.18
+      ],
+      "oracle_pass": true
+    },
+    "k27": {
+      "turns_ms": [
+        39421.507,
+        5422.035
+      ],
+      "oracle_pass": true
+    },
+    "baseline_cold_cells_complete": 27
+  },
+  "t1": {
+    "attempted": 486,
+    "complete": 432,
+    "failed": 54,
+    "failure_reason_counts": {
+      "1%-loss ACK/placement admission": 54
+    },
+    "failures": [
+      {
+        "cell": "k01-bw10-d1ms-l1",
+        "k": 1,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k01-bw10-d30ms-l1",
+        "k": 1,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k01-bw1000-d30ms-l1",
+        "k": 1,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k02-bw10-d10ms-l1",
+        "k": 2,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k02-bw10-d1ms-l1",
+        "k": 2,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k02-bw1000-d30ms-l1",
+        "k": 2,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k03-bw10-d1ms-l1",
+        "k": 3,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k03-bw10-d30ms-l1",
+        "k": 3,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k03-bw1000-d30ms-l1",
+        "k": 3,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k04-bw1000-d1ms-l1",
+        "k": 4,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k04-bw1000-d30ms-l1",
+        "k": 4,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k05-bw10-d10ms-l1",
+        "k": 5,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k05-bw1000-d30ms-l1",
+        "k": 5,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k06-bw10-d30ms-l1",
+        "k": 6,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k06-bw1000-d10ms-l1",
+        "k": 6,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k06-bw1000-d30ms-l1",
+        "k": 6,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k07-bw10-d10ms-l1",
+        "k": 7,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k07-bw1000-d30ms-l1",
+        "k": 7,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k08-bw10-d30ms-l1",
+        "k": 8,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k08-bw1000-d30ms-l1",
+        "k": 8,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k09-bw1000-d10ms-l1",
+        "k": 9,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k10-bw10-d10ms-l1",
+        "k": 10,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k11-bw10-d30ms-l1",
+        "k": 11,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k11-bw1000-d10ms-l1",
+        "k": 11,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k12-bw10-d1ms-l1",
+        "k": 12,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k12-bw10-d30ms-l1",
+        "k": 12,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k12-bw1000-d30ms-l1",
+        "k": 12,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k13-bw10-d10ms-l1",
+        "k": 13,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k14-bw1000-d10ms-l1",
+        "k": 14,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k14-bw1000-d30ms-l1",
+        "k": 14,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k15-bw10-d10ms-l1",
+        "k": 15,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k15-bw10-d30ms-l1",
+        "k": 15,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k15-bw1000-d10ms-l1",
+        "k": 15,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k15-bw1000-d1ms-l1",
+        "k": 15,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k15-bw1000-d30ms-l1",
+        "k": 15,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k16-bw10-d1ms-l1",
+        "k": 16,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k16-bw10-d30ms-l1",
+        "k": 16,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k16-bw1000-d1ms-l1",
+        "k": 16,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k17-bw1000-d1ms-l1",
+        "k": 17,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k19-bw10-d1ms-l1",
+        "k": 19,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k19-bw10-d30ms-l1",
+        "k": 19,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k19-bw1000-d30ms-l1",
+        "k": 19,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k20-bw10-d1ms-l1",
+        "k": 20,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k20-bw10-d30ms-l1",
+        "k": 20,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k20-bw1000-d30ms-l1",
+        "k": 20,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k21-bw10-d10ms-l1",
+        "k": 21,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k21-bw10-d30ms-l1",
+        "k": 21,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k22-bw1000-d30ms-l1",
+        "k": 22,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k23-bw10-d1ms-l1",
+        "k": 23,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k23-bw1000-d30ms-l1",
+        "k": 23,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k25-bw1000-d30ms-l1",
+        "k": 25,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k26-bw10-d10ms-l1",
+        "k": 26,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k27-bw10-d30ms-l1",
+        "k": 27,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      },
+      {
+        "cell": "k27-bw1000-d30ms-l1",
+        "k": 27,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle"
+      }
+    ]
+  },
+  "t2": {
+    "attempted": 183,
+    "complete": 167,
+    "failed": 16,
+    "baseline_attempted": 81,
+    "baseline_complete": 81,
+    "network_selected_cells": 34,
+    "failures": [
+      {
+        "cell": "k07-bw10-d1ms-l1",
+        "k": 7,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 1
+      },
+      {
+        "cell": "k09-bw10-d30ms-l1",
+        "k": 9,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 1
+      },
+      {
+        "cell": "k17-bw10-d30ms-l1",
+        "k": 17,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 1
+      },
+      {
+        "cell": "k17-bw1000-d10ms-l1",
+        "k": 17,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 1
+      },
+      {
+        "cell": "k18-bw10-d10ms-l1",
+        "k": 18,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 1
+      },
+      {
+        "cell": "k20-bw1000-d1ms-l1",
+        "k": 20,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 1
+      },
+      {
+        "cell": "k21-bw1000-d30ms-l1",
+        "k": 21,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 1
+      },
+      {
+        "cell": "k27-bw10-d10ms-l1",
+        "k": 27,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 1
+      },
+      {
+        "cell": "k07-bw10-d1ms-l1",
+        "k": 7,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 2
+      },
+      {
+        "cell": "k12-bw1000-d10ms-l1",
+        "k": 12,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 2
+      },
+      {
+        "cell": "k17-bw1000-d30ms-l1",
+        "k": 17,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 2
+      },
+      {
+        "cell": "k18-bw10-d10ms-l1",
+        "k": 18,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 2
+      },
+      {
+        "cell": "k11-bw1000-d1ms-l1",
+        "k": 11,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 3
+      },
+      {
+        "cell": "k17-bw1000-d10ms-l1",
+        "k": 17,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 3
+      },
+      {
+        "cell": "k17-bw1000-d30ms-l1",
+        "k": 17,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 3
+      },
+      {
+        "cell": "k20-bw1000-d1ms-l1",
+        "k": 20,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "failure": "cluster-up-exit,oracle",
+        "repeat": 3
+      }
+    ],
+    "per_cell_statistics": [
+      {
+        "k": 1,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "0.01",
+        "n": 3,
+        "min_ms": 5851.568,
+        "q1_ms": 6106.932,
+        "median_ms": 6362.296,
+        "q3_ms": 6398.851,
+        "max_ms": 6435.407,
+        "iqr_ms": 291.919,
+        "mean_ms": 6216.424,
+        "stdev_ms": 318.082
+      },
+      {
+        "k": 1,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 11912.256,
+        "q1_ms": 12161.455,
+        "median_ms": 12410.653,
+        "q3_ms": 12420.527,
+        "max_ms": 12430.401,
+        "iqr_ms": 259.073,
+        "mean_ms": 12251.103,
+        "stdev_ms": 293.617
+      },
+      {
+        "k": 1,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5960.901,
+        "q1_ms": 5961.272,
+        "median_ms": 5961.642,
+        "q3_ms": 5962.616,
+        "max_ms": 5963.59,
+        "iqr_ms": 1.345,
+        "mean_ms": 5962.044,
+        "stdev_ms": 1.389
+      },
+      {
+        "k": 1,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "0.01",
+        "n": 3,
+        "min_ms": 11334.753,
+        "q1_ms": 11340.226,
+        "median_ms": 11345.698,
+        "q3_ms": 11508.503,
+        "max_ms": 11671.307,
+        "iqr_ms": 168.277,
+        "mean_ms": 11450.586,
+        "stdev_ms": 191.228
+      },
+      {
+        "k": 2,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 7588.162,
+        "q1_ms": 7778.17,
+        "median_ms": 7968.179,
+        "q3_ms": 8001.812,
+        "max_ms": 8035.445,
+        "iqr_ms": 223.641,
+        "mean_ms": 7863.929,
+        "stdev_ms": 241.178
+      },
+      {
+        "k": 2,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "0.01",
+        "n": 3,
+        "min_ms": 11768.855,
+        "q1_ms": 11930.35,
+        "median_ms": 12091.845,
+        "q3_ms": 12176.922,
+        "max_ms": 12262.0,
+        "iqr_ms": 246.572,
+        "mean_ms": 12040.9,
+        "stdev_ms": 250.489
+      },
+      {
+        "k": 2,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5449.282,
+        "q1_ms": 5472.896,
+        "median_ms": 5496.51,
+        "q3_ms": 5518.847,
+        "max_ms": 5541.184,
+        "iqr_ms": 45.951,
+        "mean_ms": 5495.659,
+        "stdev_ms": 45.957
+      },
+      {
+        "k": 2,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 11133.997,
+        "q1_ms": 11343.971,
+        "median_ms": 11553.946,
+        "q3_ms": 11740.546,
+        "max_ms": 11927.146,
+        "iqr_ms": 396.575,
+        "mean_ms": 11538.363,
+        "stdev_ms": 396.804
+      },
+      {
+        "k": 3,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5714.369,
+        "q1_ms": 5790.635,
+        "median_ms": 5866.901,
+        "q3_ms": 5915.595,
+        "max_ms": 5964.29,
+        "iqr_ms": 124.96,
+        "mean_ms": 5848.52,
+        "stdev_ms": 125.97
+      },
+      {
+        "k": 4,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5607.177,
+        "q1_ms": 5610.729,
+        "median_ms": 5614.28,
+        "q3_ms": 5705.969,
+        "max_ms": 5797.659,
+        "iqr_ms": 95.241,
+        "mean_ms": 5673.039,
+        "stdev_ms": 107.983
+      },
+      {
+        "k": 5,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5569.872,
+        "q1_ms": 5587.734,
+        "median_ms": 5605.596,
+        "q3_ms": 5606.247,
+        "max_ms": 5606.897,
+        "iqr_ms": 18.512,
+        "mean_ms": 5594.122,
+        "stdev_ms": 21.011
+      },
+      {
+        "k": 6,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "0.01",
+        "n": 3,
+        "min_ms": 7891.242,
+        "q1_ms": 7891.949,
+        "median_ms": 7892.656,
+        "q3_ms": 8027.516,
+        "max_ms": 8162.375,
+        "iqr_ms": 135.566,
+        "mean_ms": 7982.091,
+        "stdev_ms": 156.132
+      },
+      {
+        "k": 6,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5201.104,
+        "q1_ms": 5420.334,
+        "median_ms": 5639.565,
+        "q3_ms": 5648.559,
+        "max_ms": 5657.552,
+        "iqr_ms": 228.224,
+        "mean_ms": 5499.407,
+        "stdev_ms": 258.495
+      },
+      {
+        "k": 7,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "n": 1,
+        "min_ms": 11187.787,
+        "q1_ms": 11187.787,
+        "median_ms": 11187.787,
+        "q3_ms": 11187.787,
+        "max_ms": 11187.787,
+        "iqr_ms": 0.0,
+        "mean_ms": 11187.787,
+        "stdev_ms": 0.0
+      },
+      {
+        "k": 7,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5102.494,
+        "q1_ms": 5177.805,
+        "median_ms": 5253.116,
+        "q3_ms": 5362.113,
+        "max_ms": 5471.11,
+        "iqr_ms": 184.308,
+        "mean_ms": 5275.573,
+        "stdev_ms": 185.331
+      },
+      {
+        "k": 8,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5361.534,
+        "q1_ms": 5502.508,
+        "median_ms": 5643.482,
+        "q3_ms": 5845.765,
+        "max_ms": 6048.049,
+        "iqr_ms": 343.257,
+        "mean_ms": 5684.355,
+        "stdev_ms": 345.077
+      },
+      {
+        "k": 9,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "n": 2,
+        "min_ms": 14902.399,
+        "q1_ms": 15651.494,
+        "median_ms": 16400.59,
+        "q3_ms": 17149.686,
+        "max_ms": 17898.781,
+        "iqr_ms": 1498.191,
+        "mean_ms": 16400.59,
+        "stdev_ms": 2118.762
+      },
+      {
+        "k": 9,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5434.052,
+        "q1_ms": 5511.964,
+        "median_ms": 5589.876,
+        "q3_ms": 5598.922,
+        "max_ms": 5607.968,
+        "iqr_ms": 86.958,
+        "mean_ms": 5543.965,
+        "stdev_ms": 95.616
+      },
+      {
+        "k": 10,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 7946.787,
+        "q1_ms": 7959.679,
+        "median_ms": 7972.571,
+        "q3_ms": 8325.419,
+        "max_ms": 8678.267,
+        "iqr_ms": 365.74,
+        "mean_ms": 8199.208,
+        "stdev_ms": 415.077
+      },
+      {
+        "k": 10,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "0.01",
+        "n": 3,
+        "min_ms": 7330.423,
+        "q1_ms": 7418.801,
+        "median_ms": 7507.179,
+        "q3_ms": 7523.311,
+        "max_ms": 7539.444,
+        "iqr_ms": 104.511,
+        "mean_ms": 7459.015,
+        "stdev_ms": 112.527
+      },
+      {
+        "k": 10,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5430.815,
+        "q1_ms": 5505.661,
+        "median_ms": 5580.507,
+        "q3_ms": 5799.561,
+        "max_ms": 6018.616,
+        "iqr_ms": 293.9,
+        "mean_ms": 5676.646,
+        "stdev_ms": 305.466
+      },
+      {
+        "k": 11,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5258.275,
+        "q1_ms": 5401.934,
+        "median_ms": 5545.594,
+        "q3_ms": 5589.384,
+        "max_ms": 5633.174,
+        "iqr_ms": 187.45,
+        "mean_ms": 5479.014,
+        "stdev_ms": 196.117
+      },
+      {
+        "k": 11,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "n": 2,
+        "min_ms": 9268.922,
+        "q1_ms": 9774.626,
+        "median_ms": 10280.33,
+        "q3_ms": 10786.034,
+        "max_ms": 11291.737,
+        "iqr_ms": 1011.408,
+        "mean_ms": 10280.33,
+        "stdev_ms": 1430.347
+      },
+      {
+        "k": 12,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "0.01",
+        "n": 3,
+        "min_ms": 6097.25,
+        "q1_ms": 6158.403,
+        "median_ms": 6219.557,
+        "q3_ms": 6588.432,
+        "max_ms": 6957.307,
+        "iqr_ms": 430.028,
+        "mean_ms": 6424.705,
+        "stdev_ms": 465.283
+      },
+      {
+        "k": 12,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "n": 2,
+        "min_ms": 10351.137,
+        "q1_ms": 11574.413,
+        "median_ms": 12797.688,
+        "q3_ms": 14020.964,
+        "max_ms": 15244.24,
+        "iqr_ms": 2446.552,
+        "mean_ms": 12797.688,
+        "stdev_ms": 3459.947
+      },
+      {
+        "k": 12,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5176.286,
+        "q1_ms": 5200.355,
+        "median_ms": 5224.425,
+        "q3_ms": 5240.116,
+        "max_ms": 5255.807,
+        "iqr_ms": 39.761,
+        "mean_ms": 5218.839,
+        "stdev_ms": 40.054
+      },
+      {
+        "k": 13,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "0.01",
+        "n": 3,
+        "min_ms": 7928.884,
+        "q1_ms": 7930.658,
+        "median_ms": 7932.433,
+        "q3_ms": 8028.247,
+        "max_ms": 8124.061,
+        "iqr_ms": 97.589,
+        "mean_ms": 7995.126,
+        "stdev_ms": 111.675
+      },
+      {
+        "k": 13,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "n": 3,
+        "min_ms": 11141.652,
+        "q1_ms": 12710.88,
+        "median_ms": 14280.108,
+        "q3_ms": 14460.668,
+        "max_ms": 14641.227,
+        "iqr_ms": 1749.788,
+        "mean_ms": 13354.329,
+        "stdev_ms": 1924.723
+      },
+      {
+        "k": 13,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5687.831,
+        "q1_ms": 5713.145,
+        "median_ms": 5738.459,
+        "q3_ms": 5766.212,
+        "max_ms": 5793.964,
+        "iqr_ms": 53.066,
+        "mean_ms": 5740.085,
+        "stdev_ms": 53.085
+      },
+      {
+        "k": 14,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5191.491,
+        "q1_ms": 5365.748,
+        "median_ms": 5540.005,
+        "q3_ms": 5590.524,
+        "max_ms": 5641.042,
+        "iqr_ms": 224.775,
+        "mean_ms": 5457.513,
+        "stdev_ms": 235.855
+      },
+      {
+        "k": 15,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5814.766,
+        "q1_ms": 5849.879,
+        "median_ms": 5884.992,
+        "q3_ms": 6144.632,
+        "max_ms": 6404.272,
+        "iqr_ms": 294.753,
+        "mean_ms": 6034.677,
+        "stdev_ms": 321.999
+      },
+      {
+        "k": 15,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "0.01",
+        "n": 3,
+        "min_ms": 11847.925,
+        "q1_ms": 11959.151,
+        "median_ms": 12070.377,
+        "q3_ms": 12313.484,
+        "max_ms": 12556.59,
+        "iqr_ms": 354.333,
+        "mean_ms": 12158.298,
+        "stdev_ms": 362.421
+      },
+      {
+        "k": 15,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 7261.689,
+        "q1_ms": 7296.912,
+        "median_ms": 7332.135,
+        "q3_ms": 7505.725,
+        "max_ms": 7679.315,
+        "iqr_ms": 208.813,
+        "mean_ms": 7424.38,
+        "stdev_ms": 223.573
+      },
+      {
+        "k": 15,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5596.92,
+        "q1_ms": 5613.916,
+        "median_ms": 5630.912,
+        "q3_ms": 5708.304,
+        "max_ms": 5785.695,
+        "iqr_ms": 94.387,
+        "mean_ms": 5671.176,
+        "stdev_ms": 100.622
+      },
+      {
+        "k": 15,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 11487.18,
+        "q1_ms": 11570.723,
+        "median_ms": 11654.265,
+        "q3_ms": 11655.217,
+        "max_ms": 11656.17,
+        "iqr_ms": 84.495,
+        "mean_ms": 11599.205,
+        "stdev_ms": 97.021
+      },
+      {
+        "k": 16,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5251.681,
+        "q1_ms": 5368.773,
+        "median_ms": 5485.866,
+        "q3_ms": 5580.077,
+        "max_ms": 5674.288,
+        "iqr_ms": 211.303,
+        "mean_ms": 5470.612,
+        "stdev_ms": 211.716
+      },
+      {
+        "k": 16,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0.01",
+        "n": 3,
+        "min_ms": 5463.709,
+        "q1_ms": 5716.391,
+        "median_ms": 5969.072,
+        "q3_ms": 6320.098,
+        "max_ms": 6671.125,
+        "iqr_ms": 603.708,
+        "mean_ms": 6034.635,
+        "stdev_ms": 606.372
+      },
+      {
+        "k": 17,
+        "bandwidth_mbps": 10,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5667.141,
+        "q1_ms": 5726.07,
+        "median_ms": 5784.999,
+        "q3_ms": 5946.198,
+        "max_ms": 6107.397,
+        "iqr_ms": 220.128,
+        "mean_ms": 5853.179,
+        "stdev_ms": 227.91
+      },
+      {
+        "k": 17,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "n": 2,
+        "min_ms": 16660.363,
+        "q1_ms": 16900.839,
+        "median_ms": 17141.315,
+        "q3_ms": 17381.791,
+        "max_ms": 17622.267,
+        "iqr_ms": 480.952,
+        "mean_ms": 17141.315,
+        "stdev_ms": 680.169
+      },
+      {
+        "k": 17,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "n": 1,
+        "min_ms": 10736.801,
+        "q1_ms": 10736.801,
+        "median_ms": 10736.801,
+        "q3_ms": 10736.801,
+        "max_ms": 10736.801,
+        "iqr_ms": 0.0,
+        "mean_ms": 10736.801,
+        "stdev_ms": 0.0
+      },
+      {
+        "k": 17,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5561.958,
+        "q1_ms": 5588.963,
+        "median_ms": 5615.968,
+        "q3_ms": 5806.842,
+        "max_ms": 5997.716,
+        "iqr_ms": 217.879,
+        "mean_ms": 5725.214,
+        "stdev_ms": 237.534
+      },
+      {
+        "k": 17,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "n": 1,
+        "min_ms": 17999.072,
+        "q1_ms": 17999.072,
+        "median_ms": 17999.072,
+        "q3_ms": 17999.072,
+        "max_ms": 17999.072,
+        "iqr_ms": 0.0,
+        "mean_ms": 17999.072,
+        "stdev_ms": 0.0
+      },
+      {
+        "k": 18,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "n": 1,
+        "min_ms": 11924.641,
+        "q1_ms": 11924.641,
+        "median_ms": 11924.641,
+        "q3_ms": 11924.641,
+        "max_ms": 11924.641,
+        "iqr_ms": 0.0,
+        "mean_ms": 11924.641,
+        "stdev_ms": 0.0
+      },
+      {
+        "k": 18,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5345.731,
+        "q1_ms": 5346.184,
+        "median_ms": 5346.638,
+        "q3_ms": 5719.955,
+        "max_ms": 6093.273,
+        "iqr_ms": 373.771,
+        "mean_ms": 5595.214,
+        "stdev_ms": 431.332
+      },
+      {
+        "k": 19,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "0.01",
+        "n": 3,
+        "min_ms": 7299.769,
+        "q1_ms": 7561.57,
+        "median_ms": 7823.372,
+        "q3_ms": 7974.828,
+        "max_ms": 8126.285,
+        "iqr_ms": 413.258,
+        "mean_ms": 7749.808,
+        "stdev_ms": 418.14
+      },
+      {
+        "k": 19,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 4964.887,
+        "q1_ms": 5241.651,
+        "median_ms": 5518.416,
+        "q3_ms": 5629.707,
+        "max_ms": 5740.999,
+        "iqr_ms": 388.056,
+        "mean_ms": 5408.1,
+        "stdev_ms": 399.643
+      },
+      {
+        "k": 20,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5138.45,
+        "q1_ms": 5269.916,
+        "median_ms": 5401.383,
+        "q3_ms": 5448.86,
+        "max_ms": 5496.337,
+        "iqr_ms": 178.944,
+        "mean_ms": 5345.39,
+        "stdev_ms": 185.398
+      },
+      {
+        "k": 20,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "1",
+        "n": 1,
+        "min_ms": 11232.09,
+        "q1_ms": 11232.09,
+        "median_ms": 11232.09,
+        "q3_ms": 11232.09,
+        "max_ms": 11232.09,
+        "iqr_ms": 0.0,
+        "mean_ms": 11232.09,
+        "stdev_ms": 0.0
+      },
+      {
+        "k": 21,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5046.801,
+        "q1_ms": 5297.718,
+        "median_ms": 5548.636,
+        "q3_ms": 5838.535,
+        "max_ms": 6128.435,
+        "iqr_ms": 540.817,
+        "mean_ms": 5574.624,
+        "stdev_ms": 541.285
+      },
+      {
+        "k": 21,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "1",
+        "n": 2,
+        "min_ms": 14851.874,
+        "q1_ms": 15659.713,
+        "median_ms": 16467.552,
+        "q3_ms": 17275.391,
+        "max_ms": 18083.23,
+        "iqr_ms": 1615.678,
+        "mean_ms": 16467.552,
+        "stdev_ms": 2284.914
+      },
+      {
+        "k": 22,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5388.037,
+        "q1_ms": 5413.284,
+        "median_ms": 5438.532,
+        "q3_ms": 5542.378,
+        "max_ms": 5646.225,
+        "iqr_ms": 129.094,
+        "mean_ms": 5490.931,
+        "stdev_ms": 136.838
+      },
+      {
+        "k": 22,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0.01",
+        "n": 3,
+        "min_ms": 5679.084,
+        "q1_ms": 5899.709,
+        "median_ms": 6120.333,
+        "q3_ms": 6222.137,
+        "max_ms": 6323.941,
+        "iqr_ms": 322.429,
+        "mean_ms": 6041.119,
+        "stdev_ms": 329.646
+      },
+      {
+        "k": 23,
+        "bandwidth_mbps": 1000,
+        "delay": "10ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 7062.92,
+        "q1_ms": 7110.797,
+        "median_ms": 7158.674,
+        "q3_ms": 7408.739,
+        "max_ms": 7658.804,
+        "iqr_ms": 297.942,
+        "mean_ms": 7293.466,
+        "stdev_ms": 319.994
+      },
+      {
+        "k": 23,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5197.343,
+        "q1_ms": 5346.534,
+        "median_ms": 5495.724,
+        "q3_ms": 5588.429,
+        "max_ms": 5681.134,
+        "iqr_ms": 241.895,
+        "mean_ms": 5458.067,
+        "stdev_ms": 244.084
+      },
+      {
+        "k": 24,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5330.614,
+        "q1_ms": 5347.647,
+        "median_ms": 5364.679,
+        "q3_ms": 5636.782,
+        "max_ms": 5908.886,
+        "iqr_ms": 289.136,
+        "mean_ms": 5534.726,
+        "stdev_ms": 324.479
+      },
+      {
+        "k": 25,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5713.351,
+        "q1_ms": 5722.68,
+        "median_ms": 5732.009,
+        "q3_ms": 5934.172,
+        "max_ms": 6136.335,
+        "iqr_ms": 211.492,
+        "mean_ms": 5860.565,
+        "stdev_ms": 239.006
+      },
+      {
+        "k": 25,
+        "bandwidth_mbps": 1000,
+        "delay": "30ms",
+        "loss_percent": "0.01",
+        "n": 3,
+        "min_ms": 11331.32,
+        "q1_ms": 11428.66,
+        "median_ms": 11525.999,
+        "q3_ms": 11606.631,
+        "max_ms": 11687.263,
+        "iqr_ms": 177.972,
+        "mean_ms": 11514.861,
+        "stdev_ms": 178.233
+      },
+      {
+        "k": 26,
+        "bandwidth_mbps": 10,
+        "delay": "30ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 11727.408,
+        "q1_ms": 11783.405,
+        "median_ms": 11839.401,
+        "q3_ms": 11955.37,
+        "max_ms": 12071.339,
+        "iqr_ms": 171.965,
+        "mean_ms": 11879.383,
+        "stdev_ms": 175.417
+      },
+      {
+        "k": 26,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5104.385,
+        "q1_ms": 5123.757,
+        "median_ms": 5143.128,
+        "q3_ms": 5551.269,
+        "max_ms": 5959.41,
+        "iqr_ms": 427.512,
+        "mean_ms": 5402.308,
+        "stdev_ms": 482.853
+      },
+      {
+        "k": 27,
+        "bandwidth_mbps": 10,
+        "delay": "10ms",
+        "loss_percent": "1",
+        "n": 2,
+        "min_ms": 11409.935,
+        "q1_ms": 11996.251,
+        "median_ms": 12582.567,
+        "q3_ms": 13168.883,
+        "max_ms": 13755.199,
+        "iqr_ms": 1172.632,
+        "mean_ms": 12582.567,
+        "stdev_ms": 1658.352
+      },
+      {
+        "k": 27,
+        "bandwidth_mbps": 1000,
+        "delay": "1ms",
+        "loss_percent": "0",
+        "n": 3,
+        "min_ms": 5214.18,
+        "q1_ms": 5217.675,
+        "median_ms": 5221.171,
+        "q3_ms": 5586.808,
+        "max_ms": 5952.444,
+        "iqr_ms": 369.132,
+        "mean_ms": 5462.598,
+        "stdev_ms": 424.233
+      }
+    ]
+  },
+  "per_state": [
+    {
+      "bandwidth_mbps": 10,
+      "delay": "1ms",
+      "loss_percent": "0",
+      "n_complete": 27,
+      "best_plotted": {
+        "k": 17,
+        "warm_ms": 6159.97
+      },
+      "worst_plotted": {
+        "k": 15,
+        "warm_ms": 7694.4
+      },
+      "t1_best": {
+        "k": 17,
+        "warm_ms": 6159.97
+      }
+    },
+    {
+      "bandwidth_mbps": 10,
+      "delay": "1ms",
+      "loss_percent": "0.01",
+      "n_complete": 27,
+      "best_plotted": {
+        "k": 1,
+        "warm_ms": 5917.028
+      },
+      "worst_plotted": {
+        "k": 12,
+        "warm_ms": 7560.225
+      },
+      "t1_best": {
+        "k": 1,
+        "warm_ms": 5917.028
+      }
+    },
+    {
+      "bandwidth_mbps": 10,
+      "delay": "1ms",
+      "loss_percent": "1",
+      "n_complete": 19,
+      "best_plotted": {
+        "k": 7,
+        "warm_ms": 10168.4
+      },
+      "worst_plotted": {
+        "k": 13,
+        "warm_ms": 16489.906
+      },
+      "t1_best": {
+        "k": 7,
+        "warm_ms": 10168.4
+      }
+    },
+    {
+      "bandwidth_mbps": 10,
+      "delay": "10ms",
+      "loss_percent": "0",
+      "n_complete": 27,
+      "best_plotted": {
+        "k": 2,
+        "warm_ms": 7775.951
+      },
+      "worst_plotted": {
+        "k": 10,
+        "warm_ms": 9258.734
+      },
+      "t1_best": {
+        "k": 2,
+        "warm_ms": 7775.951
+      }
+    },
+    {
+      "bandwidth_mbps": 10,
+      "delay": "10ms",
+      "loss_percent": "0.01",
+      "n_complete": 27,
+      "best_plotted": {
+        "k": 6,
+        "warm_ms": 7800.276
+      },
+      "worst_plotted": {
+        "k": 13,
+        "warm_ms": 9542.878
+      },
+      "t1_best": {
+        "k": 6,
+        "warm_ms": 7800.276
+      }
+    },
+    {
+      "bandwidth_mbps": 10,
+      "delay": "10ms",
+      "loss_percent": "1",
+      "n_complete": 19,
+      "best_plotted": {
+        "k": 27,
+        "warm_ms": 12095.986
+      },
+      "worst_plotted": {
+        "k": 18,
+        "warm_ms": 18143.458
+      },
+      "t1_best": {
+        "k": 27,
+        "warm_ms": 12095.986
+      }
+    },
+    {
+      "bandwidth_mbps": 10,
+      "delay": "30ms",
+      "loss_percent": "0",
+      "n_complete": 27,
+      "best_plotted": {
+        "k": 1,
+        "warm_ms": 12143.18
+      },
+      "worst_plotted": {
+        "k": 26,
+        "warm_ms": 13120.799
+      },
+      "t1_best": {
+        "k": 1,
+        "warm_ms": 12143.18
+      }
+    },
+    {
+      "bandwidth_mbps": 10,
+      "delay": "30ms",
+      "loss_percent": "0.01",
+      "n_complete": 27,
+      "best_plotted": {
+        "k": 2,
+        "warm_ms": 12058.805
+      },
+      "worst_plotted": {
+        "k": 15,
+        "warm_ms": 13673.988
+      },
+      "t1_best": {
+        "k": 2,
+        "warm_ms": 12058.805
+      }
+    },
+    {
+      "bandwidth_mbps": 10,
+      "delay": "30ms",
+      "loss_percent": "1",
+      "n_complete": 15,
+      "best_plotted": {
+        "k": 17,
+        "warm_ms": 16375.399
+      },
+      "worst_plotted": {
+        "k": 9,
+        "warm_ms": 21131.553
+      },
+      "t1_best": {
+        "k": 17,
+        "warm_ms": 16375.399
+      }
+    },
+    {
+      "bandwidth_mbps": 1000,
+      "delay": "1ms",
+      "loss_percent": "0",
+      "n_complete": 27,
+      "best_plotted": {
+        "k": 12,
+        "warm_ms": 5218.839
+      },
+      "worst_plotted": {
+        "k": 1,
+        "warm_ms": 5962.044
+      },
+      "t1_best": {
+        "k": 3,
+        "warm_ms": 5287.314
+      }
+    },
+    {
+      "bandwidth_mbps": 1000,
+      "delay": "1ms",
+      "loss_percent": "0.01",
+      "n_complete": 27,
+      "best_plotted": {
+        "k": 16,
+        "warm_ms": 5279.97
+      },
+      "worst_plotted": {
+        "k": 22,
+        "warm_ms": 7308.475
+      },
+      "t1_best": {
+        "k": 16,
+        "warm_ms": 5279.97
+      }
+    },
+    {
+      "bandwidth_mbps": 1000,
+      "delay": "1ms",
+      "loss_percent": "1",
+      "n_complete": 23,
+      "best_plotted": {
+        "k": 11,
+        "warm_ms": 8023.518
+      },
+      "worst_plotted": {
+        "k": 20,
+        "warm_ms": 13737.225
+      },
+      "t1_best": {
+        "k": 11,
+        "warm_ms": 8023.518
+      }
+    },
+    {
+      "bandwidth_mbps": 1000,
+      "delay": "10ms",
+      "loss_percent": "0",
+      "n_complete": 27,
+      "best_plotted": {
+        "k": 15,
+        "warm_ms": 7350.401
+      },
+      "worst_plotted": {
+        "k": 23,
+        "warm_ms": 8685.178
+      },
+      "t1_best": {
+        "k": 15,
+        "warm_ms": 7350.401
+      }
+    },
+    {
+      "bandwidth_mbps": 1000,
+      "delay": "10ms",
+      "loss_percent": "0.01",
+      "n_complete": 27,
+      "best_plotted": {
+        "k": 10,
+        "warm_ms": 7309.054
+      },
+      "worst_plotted": {
+        "k": 19,
+        "warm_ms": 8739.101
+      },
+      "t1_best": {
+        "k": 10,
+        "warm_ms": 7309.054
+      }
+    },
+    {
+      "bandwidth_mbps": 1000,
+      "delay": "10ms",
+      "loss_percent": "1",
+      "n_complete": 22,
+      "best_plotted": {
+        "k": 12,
+        "warm_ms": 9279.336
+      },
+      "worst_plotted": {
+        "k": 17,
+        "warm_ms": 19298.591
+      },
+      "t1_best": {
+        "k": 12,
+        "warm_ms": 9279.336
+      }
+    },
+    {
+      "bandwidth_mbps": 1000,
+      "delay": "30ms",
+      "loss_percent": "0",
+      "n_complete": 27,
+      "best_plotted": {
+        "k": 2,
+        "warm_ms": 11494.823
+      },
+      "worst_plotted": {
+        "k": 15,
+        "warm_ms": 12725.933
+      },
+      "t1_best": {
+        "k": 2,
+        "warm_ms": 11494.823
+      }
+    },
+    {
+      "bandwidth_mbps": 1000,
+      "delay": "30ms",
+      "loss_percent": "0.01",
+      "n_complete": 27,
+      "best_plotted": {
+        "k": 1,
+        "warm_ms": 11463.109
+      },
+      "worst_plotted": {
+        "k": 25,
+        "warm_ms": 12892.734
+      },
+      "t1_best": {
+        "k": 1,
+        "warm_ms": 11463.109
+      }
+    },
+    {
+      "bandwidth_mbps": 1000,
+      "delay": "30ms",
+      "loss_percent": "1",
+      "n_complete": 10,
+      "best_plotted": {
+        "k": 21,
+        "warm_ms": 16428.305
+      },
+      "worst_plotted": {
+        "k": 17,
+        "warm_ms": 20203.471
+      },
+      "t1_best": {
+        "k": 21,
+        "warm_ms": 16428.305
+      }
+    }
+  ],
+  "method": {
+    "t1_baseline": 27,
+    "t1_baseline_provider_cache": "cold-empty shared per-k cache",
+    "t1_nonbaseline_provider_cache": "warm shared per-k cache",
+    "t1_concurrency": "up to 8 concurrent MiniNDN cells (baseline cells sequential)",
+    "t2_concurrency": "up to 8 concurrent k groups; repeats within a cell serial",
+    "figure_baseline": "T2 mean; other cells T1 single run; error bars T2 stdev where available",
+    "failure_handling": "failed T1/T2 cells retained as named failures, not plotted as zero"
+  },
+  "figure": {
+    "png": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-warm-e2e.png",
+    "csv": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-warm-e2e.csv",
+    "cold_baseline_png": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-cold-baseline.png",
+    "cold_baseline_csv": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-cold-baseline.csv",
+    "sha256": "2953e62134302faa1687379f1765d170aae62ecfead9d8c093a077977d6e24d2",
+    "conditions_png": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-warm-e2e-conditions.png",
+    "repeat_pilot_png": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-repeat-pilot.png"
+  },
+  "qualification": "diagnostic-provisional",
+  "review": {
+    "concurrency": "nonbaseline T1 and T2 used up to 8 concurrent MiniNDN deployments; peak ~11 with k25-27 helper; formal timing must serialize/isolate",
+    "ack_timeout": "original runs used hardcoded ack_timeout_ms=1000 from experiment harness; native RequestOptions default is 5000; a k04 1% loss diagnostic with 5000 completed and oracle passed",
+    "warm_cache": "nonbaseline T1 cells use prewarmed per-k Provider cache; only 27 baseline cells are cold-cache evidence",
+    "single_sample": "T1 is one sample per cell; T2 only repeats T1-selected best/worst",
+    "invalid_inference": "do not treat plotted best k, 1% state medians, or concurrency-contaminated timings as formal results"
+  },
+  "sequential_validation": {
+    "json": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-sequential-validation.json",
+    "log": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-sequential-validation.log",
+    "baseline_k_repeats": 3,
+    "ack_timeout_ms": 5000,
+    "ack5_samples": 6,
+    "ack5_complete": 5,
+    "ack5_failed": 1,
+    "residual_failure": "k01-bw10-d30ms-l1: placement exceeds Provider host, staging or CPU capacity",
+    "ack_sweep": {
+      "json": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-ack-sweep.json",
+      "log": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-ack-sweep.log",
+      "runs": 7,
+      "note": "5 s ACK window is not a deterministic fix; candidateCount can remain 0 and placement capacity failure was also observed."
+    }
+  },
+  "final_formal_matrix": "not run; 3 repeats per cell plus T2 requires long serial run and production ACK/placement fix",
+  "repeat_pilot": {
+    "protocol": "sequential, fresh deployment per attempt, ack_timeout_ms=5000, warm per-k provider cache",
+    "cells": [
+      {
+        "cell": [
+          1,
+          10,
+          "30ms",
+          "1"
+        ],
+        "complete": 4,
+        "attempts": 5,
+        "mean_ms": 17940.4816385,
+        "median_ms": 17714.6010505,
+        "stdev_ms": 2060.9832557599234,
+        "ci95_half_width_ms": 3279.024359914038,
+        "failure_rate": 0.2
+      },
+      {
+        "cell": [
+          1,
+          1000,
+          "1ms",
+          "0"
+        ],
+        "complete": 5,
+        "attempts": 5,
+        "mean_ms": 5355.1390134,
+        "median_ms": 5433.056434,
+        "stdev_ms": 256.749866905901,
+        "ci95_half_width_ms": 318.7459583977912,
+        "failure_rate": 0.0
+      },
+      {
+        "cell": [
+          4,
+          1000,
+          "1ms",
+          "1"
+        ],
+        "complete": 2,
+        "attempts": 5,
+        "mean_ms": 10474.820287999999,
+        "median_ms": 10474.820287999999,
+        "stdev_ms": 254.00290985558567,
+        "ci95_half_width_ms": 2282.0888290799994,
+        "failure_rate": 0.6
+      },
+      {
+        "cell": [
+          14,
+          1000,
+          "1ms",
+          "0"
+        ],
+        "complete": 5,
+        "attempts": 5,
+        "mean_ms": 5663.0045882,
+        "median_ms": 5731.012958,
+        "stdev_ms": 309.21738138140887,
+        "ci95_half_width_ms": 383.8825381662046,
+        "failure_rate": 0.0
+      },
+      {
+        "cell": [
+          14,
+          1000,
+          "1ms",
+          "1"
+        ],
+        "complete": 2,
+        "attempts": 5,
+        "mean_ms": 18207.222698999998,
+        "median_ms": 18207.222698999998,
+        "stdev_ms": 3950.788703103937,
+        "ci95_half_width_ms": 35495.85621099799,
+        "failure_rate": 0.6
+      },
+      {
+        "cell": [
+          27,
+          1000,
+          "1ms",
+          "0"
+        ],
+        "complete": 5,
+        "attempts": 5,
+        "mean_ms": 5655.8388658,
+        "median_ms": 5676.728074,
+        "stdev_ms": 123.83550033280297,
+        "ci95_half_width_ms": 153.73743212772845,
+        "failure_rate": 0.0
+      }
+    ],
+    "decision": "do not start full 486x5 matrix: 5 repeats remain unstable and 1% admission failures are unresolved",
+    "figure": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-repeat-pilot.png",
+    "csv": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-repeat-pilot.csv",
+    "json": "specs/290-qwen-pp2-layer-split/evidence/qwen06b-pp2-repeat-pilot.json"
+  },
+  "t1_repair": {
+    "complete": 54,
+    "failed": 0,
+    "phase": "t1-repair",
+    "note": "all 54 original T1 failures rerun with inline V4 offer, offer-fetch retry, source-fetch retry, and extended observation freshness"
+  },
+  "t1_after_repair": {
+    "complete": 486,
+    "failed": 0,
+    "note": "plotting merges t1-repair over original diagnostic failures"
+  },
+  "repeat_pilot_10": {
+    "protocol": "sequential, fresh deployment per attempt, 10 observations per representative cell, ack_timeout_ms=5000, warm per-k provider cache",
+    "cells": [
+      {
+        "cell": [
+          1,
+          10,
+          "30ms",
+          "1"
+        ],
+        "attempts": 10,
+        "complete": 10,
+        "failed": 0,
+        "failure_rate": 0.0,
+        "mean_ms": 19342.2989151,
+        "median_ms": 19202.7802585,
+        "stdev_ms": 2063.6658031735465,
+        "ci95_half_width_ms": 1476.1550212924717
+      },
+      {
+        "cell": [
+          1,
+          1000,
+          "1ms",
+          "0"
+        ],
+        "attempts": 10,
+        "complete": 10,
+        "failed": 0,
+        "failure_rate": 0.0,
+        "mean_ms": 5362.8595732,
+        "median_ms": 5399.3041945,
+        "stdev_ms": 176.7444007408439,
+        "ci95_half_width_ms": 126.42654359911624
+      },
+      {
+        "cell": [
+          4,
+          1000,
+          "1ms",
+          "1"
+        ],
+        "attempts": 10,
+        "complete": 10,
+        "failed": 0,
+        "failure_rate": 0.0,
+        "mean_ms": 12333.983755199999,
+        "median_ms": 12305.4161385,
+        "stdev_ms": 1607.1969941295138,
+        "ci95_half_width_ms": 1149.6395925357751
+      },
+      {
+        "cell": [
+          14,
+          1000,
+          "1ms",
+          "0"
+        ],
+        "attempts": 10,
+        "complete": 10,
+        "failed": 0,
+        "failure_rate": 0.0,
+        "mean_ms": 5725.8827894,
+        "median_ms": 5776.464669999999,
+        "stdev_ms": 223.4226951971839,
+        "ci95_half_width_ms": 159.81586402160534
+      },
+      {
+        "cell": [
+          14,
+          1000,
+          "1ms",
+          "1"
+        ],
+        "attempts": 10,
+        "complete": 9,
+        "failed": 1,
+        "failure_rate": 0.1,
+        "mean_ms": 11535.882307555556,
+        "median_ms": 11813.18611,
+        "stdev_ms": 1898.426287227238,
+        "ci95_half_width_ms": 1459.2570061153367
+      },
+      {
+        "cell": [
+          27,
+          1000,
+          "1ms",
+          "0"
+        ],
+        "attempts": 10,
+        "complete": 9,
+        "failed": 1,
+        "failure_rate": 0.1,
+        "mean_ms": 5572.794403555556,
+        "median_ms": 5615.436971,
+        "stdev_ms": 181.3926202385051,
+        "ci95_half_width_ms": 139.43046075666425
+      }
+    ],
+    "note": "representative cells: baseline k=1,14,27; 1% k=4,14,1(10M/30ms); failures remain visible in chart"
+  },
+  "exchange_volume": {
+    "source": "T1 provider_statistics request records, sender-side direction=send transfers",
+    "cells": 486,
+    "per_2_turn_trial": {
+      "tensor_bytes_mean": 903090,
+      "wire_bytes_mean": 1187366.79218107,
+      "wire_overhead_bytes_mean": 284276.79218106996,
+      "provider_control_counter_bytes_mean": 701376
+    },
+    "per_turn": {
+      "tensor_bytes_mean": 451545,
+      "wire_bytes_mean": 593683.396090535
+    },
+    "note": "tensor payload, NDN wire bytes of tensor transfers, and provider control counters are separate metrics; wire bytes include framing/metadata, control counters are not added to tensor wire bytes"
+  },
+  "conditions_figure_sha256": "9ddccd01e9236e93c3d5bfa9060f9451ef96afb8fbe5241cf72a395229bae309"
+}

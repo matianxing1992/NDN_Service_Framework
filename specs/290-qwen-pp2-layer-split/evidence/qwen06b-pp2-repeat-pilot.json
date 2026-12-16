@@ -1,0 +1,359 @@
+{
+  "schema": "ndnsf-spec290-repeat-pilot-v1",
+  "protocol": "sequential, fresh deployment per attempt, ack_timeout_ms=5000, warm per-k provider cache",
+  "cells": [
+    {
+      "cell": [
+        1,
+        10,
+        "30ms",
+        "1"
+      ],
+      "attempts": 5,
+      "complete": 4,
+      "failed": 1,
+      "failure_rate": 0.2,
+      "warm_ms": [
+        16121.818211,
+        16269.169053,
+        19160.033048,
+        20210.906242
+      ],
+      "mean_ms": 17940.4816385,
+      "median_ms": 17714.6010505,
+      "stdev_ms": 2060.9832557599234,
+      "q1_ms": 16232.3313425,
+      "q3_ms": 19422.7513465,
+      "iqr_ms": 3190.4200040000014,
+      "min_ms": 16121.818211,
+      "max_ms": 20210.906242,
+      "ci95_half_width_ms": 3279.024359914038,
+      "attempts_detail": [
+        {
+          "attempt": 1,
+          "status": "COMPLETE",
+          "warm_ms": 16269.169053,
+          "failure": null
+        },
+        {
+          "attempt": 2,
+          "status": "COMPLETE",
+          "warm_ms": 19160.033048,
+          "failure": null
+        },
+        {
+          "attempt": 3,
+          "status": "COMPLETE",
+          "warm_ms": 20210.906242,
+          "failure": null
+        },
+        {
+          "attempt": 4,
+          "status": "COMPLETE",
+          "warm_ms": 16121.818211,
+          "failure": null
+        },
+        {
+          "attempt": 5,
+          "status": "FAILED",
+          "warm_ms": 1909.509606,
+          "failure": "cluster-up-exit,oracle"
+        }
+      ]
+    },
+    {
+      "cell": [
+        1,
+        1000,
+        "1ms",
+        "0"
+      ],
+      "attempts": 5,
+      "complete": 5,
+      "failed": 0,
+      "failure_rate": 0.0,
+      "warm_ms": [
+        4934.902849,
+        5303.920503,
+        5433.056434,
+        5530.075356,
+        5573.739925
+      ],
+      "mean_ms": 5355.1390134,
+      "median_ms": 5433.056434,
+      "stdev_ms": 256.749866905901,
+      "q1_ms": 5303.920503,
+      "q3_ms": 5530.075356,
+      "iqr_ms": 226.154853,
+      "min_ms": 4934.902849,
+      "max_ms": 5573.739925,
+      "ci95_half_width_ms": 318.7459583977912,
+      "attempts_detail": [
+        {
+          "attempt": 1,
+          "status": "COMPLETE",
+          "warm_ms": 4934.902849,
+          "failure": null
+        },
+        {
+          "attempt": 2,
+          "status": "COMPLETE",
+          "warm_ms": 5433.056434,
+          "failure": null
+        },
+        {
+          "attempt": 3,
+          "status": "COMPLETE",
+          "warm_ms": 5303.920503,
+          "failure": null
+        },
+        {
+          "attempt": 4,
+          "status": "COMPLETE",
+          "warm_ms": 5573.739925,
+          "failure": null
+        },
+        {
+          "attempt": 5,
+          "status": "COMPLETE",
+          "warm_ms": 5530.075356,
+          "failure": null
+        }
+      ]
+    },
+    {
+      "cell": [
+        4,
+        1000,
+        "1ms",
+        "1"
+      ],
+      "attempts": 5,
+      "complete": 2,
+      "failed": 3,
+      "failure_rate": 0.6,
+      "warm_ms": [
+        10295.213108,
+        10654.427468
+      ],
+      "mean_ms": 10474.820287999999,
+      "median_ms": 10474.820287999999,
+      "stdev_ms": 254.00290985558567,
+      "q1_ms": 10385.016698,
+      "q3_ms": 10564.623878,
+      "iqr_ms": 179.60718000000088,
+      "min_ms": 10295.213108,
+      "max_ms": 10654.427468,
+      "ci95_half_width_ms": 2282.0888290799994,
+      "attempts_detail": [
+        {
+          "attempt": 1,
+          "status": "FAILED",
+          "warm_ms": null,
+          "failure": "cluster-up-exit,oracle"
+        },
+        {
+          "attempt": 2,
+          "status": "FAILED",
+          "warm_ms": null,
+          "failure": "cluster-up-exit,oracle"
+        },
+        {
+          "attempt": 3,
+          "status": "COMPLETE",
+          "warm_ms": 10295.213108,
+          "failure": null
+        },
+        {
+          "attempt": 4,
+          "status": "FAILED",
+          "warm_ms": 1042.626742,
+          "failure": "cluster-up-exit,oracle"
+        },
+        {
+          "attempt": 5,
+          "status": "COMPLETE",
+          "warm_ms": 10654.427468,
+          "failure": null
+        }
+      ]
+    },
+    {
+      "cell": [
+        14,
+        1000,
+        "1ms",
+        "0"
+      ],
+      "attempts": 5,
+      "complete": 5,
+      "failed": 0,
+      "failure_rate": 0.0,
+      "warm_ms": [
+        5178.366132,
+        5577.787756,
+        5731.012958,
+        5844.017709,
+        5983.838386
+      ],
+      "mean_ms": 5663.0045882,
+      "median_ms": 5731.012958,
+      "stdev_ms": 309.21738138140887,
+      "q1_ms": 5577.787756,
+      "q3_ms": 5844.017709,
+      "iqr_ms": 266.229953,
+      "min_ms": 5178.366132,
+      "max_ms": 5983.838386,
+      "ci95_half_width_ms": 383.8825381662046,
+      "attempts_detail": [
+        {
+          "attempt": 1,
+          "status": "COMPLETE",
+          "warm_ms": 5983.838386,
+          "failure": null
+        },
+        {
+          "attempt": 2,
+          "status": "COMPLETE",
+          "warm_ms": 5577.787756,
+          "failure": null
+        },
+        {
+          "attempt": 3,
+          "status": "COMPLETE",
+          "warm_ms": 5178.366132,
+          "failure": null
+        },
+        {
+          "attempt": 4,
+          "status": "COMPLETE",
+          "warm_ms": 5844.017709,
+          "failure": null
+        },
+        {
+          "attempt": 5,
+          "status": "COMPLETE",
+          "warm_ms": 5731.012958,
+          "failure": null
+        }
+      ]
+    },
+    {
+      "cell": [
+        14,
+        1000,
+        "1ms",
+        "1"
+      ],
+      "attempts": 5,
+      "complete": 2,
+      "failed": 3,
+      "failure_rate": 0.6,
+      "warm_ms": [
+        15413.593216,
+        21000.852182
+      ],
+      "mean_ms": 18207.222698999998,
+      "median_ms": 18207.222698999998,
+      "stdev_ms": 3950.788703103937,
+      "q1_ms": 16810.4079575,
+      "q3_ms": 19604.037440499997,
+      "iqr_ms": 2793.629482999997,
+      "min_ms": 15413.593216,
+      "max_ms": 21000.852182,
+      "ci95_half_width_ms": 35495.85621099799,
+      "attempts_detail": [
+        {
+          "attempt": 1,
+          "status": "COMPLETE",
+          "warm_ms": 21000.852182,
+          "failure": null
+        },
+        {
+          "attempt": 2,
+          "status": "FAILED",
+          "warm_ms": 2181.077903,
+          "failure": "cluster-up-exit,oracle"
+        },
+        {
+          "attempt": 3,
+          "status": "COMPLETE",
+          "warm_ms": 15413.593216,
+          "failure": null
+        },
+        {
+          "attempt": 4,
+          "status": "FAILED",
+          "warm_ms": 1046.881511,
+          "failure": "cluster-up-exit,oracle"
+        },
+        {
+          "attempt": 5,
+          "status": "FAILED",
+          "warm_ms": null,
+          "failure": "cluster-up-exit,oracle"
+        }
+      ]
+    },
+    {
+      "cell": [
+        27,
+        1000,
+        "1ms",
+        "0"
+      ],
+      "attempts": 5,
+      "complete": 5,
+      "failed": 0,
+      "failure_rate": 0.0,
+      "warm_ms": [
+        5464.825724,
+        5616.568164,
+        5676.728074,
+        5738.703862,
+        5782.368505
+      ],
+      "mean_ms": 5655.8388658,
+      "median_ms": 5676.728074,
+      "stdev_ms": 123.83550033280297,
+      "q1_ms": 5616.568164,
+      "q3_ms": 5738.703862,
+      "iqr_ms": 122.13569800000005,
+      "min_ms": 5464.825724,
+      "max_ms": 5782.368505,
+      "ci95_half_width_ms": 153.73743212772845,
+      "attempts_detail": [
+        {
+          "attempt": 1,
+          "status": "COMPLETE",
+          "warm_ms": 5464.825724,
+          "failure": null
+        },
+        {
+          "attempt": 2,
+          "status": "COMPLETE",
+          "warm_ms": 5782.368505,
+          "failure": null
+        },
+        {
+          "attempt": 3,
+          "status": "COMPLETE",
+          "warm_ms": 5676.728074,
+          "failure": null
+        },
+        {
+          "attempt": 4,
+          "status": "COMPLETE",
+          "warm_ms": 5616.568164,
+          "failure": null
+        },
+        {
+          "attempt": 5,
+          "status": "COMPLETE",
+          "warm_ms": 5738.703862,
+          "failure": null
+        }
+      ]
+    }
+  ]
+}

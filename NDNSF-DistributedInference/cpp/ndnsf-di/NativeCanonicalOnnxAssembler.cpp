@@ -4319,8 +4319,15 @@ prepareNativeCanonicalOnnxRole(
         }
         for (std::size_t index = 0; index < workerNodeCount; ++index)
           workerRecipe.nodeIndices.push_back(index);
-        if (workerRecipe.roleKind != "COMPONENT_SET")
+        if (workerRecipe.roleKind != "COMPONENT_SET") {
+          // The worker sees a dense, re-indexed transformed graph. Keep its
+          // layer interval consistent with that node cover; using only
+          // nodeCount as layerEnd leaves layerBegin from the original stage
+          // and fails for shallow final stages (for example Qwen stage 1 with
+          // layerBegin=27 and only 24 transformed nodes).
+          workerRecipe.layerBegin = 0;
           workerRecipe.layerEnd = workerRecipe.nodeIndices.size();
+        }
         workerRecipe.materializedRole = true;
         workerRecipe.recipeDigest = nativePlanningDigest(
           canonicalNativeOnnxRecipeJson(workerRecipe));
