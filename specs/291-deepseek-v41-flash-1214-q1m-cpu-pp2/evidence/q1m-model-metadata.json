@@ -1,0 +1,16 @@
+{
+  "deepseek41.block_count": 40,
+  "deepseek41.context_length": 1048576,
+  "deepseek41.embedding_length": 5120,
+  "deepseek41.engram.compressed_vocab_size": 99092,
+  "deepseek41.engram.vocab_size": 16000000,
+  "deepseek41.expert_count": 384,
+  "deepseek41.expert_shared_count": 1,
+  "deepseek41.expert_used_count": 6,
+  "deepseek41.expert_weights_scale": 1.5,
+  "engram_layer_ids_from_tensors": [
+    1,
+    14
+  ],
+  "tokenizer.ggml.eos_token_id": 1
+}
