@@ -681,7 +681,9 @@ The explicit text-only 1214 source is
 `deepseek-v41-flash-1214-q1m-gguf.md` with the resumable downloader
 `download-deepseek-v41-flash-1214-q1m-gguf.sh`. It records the frozen Unsloth
 revision, five `UD-IQ1_M` shards, the official tokenizer/config identities and
-the local prepared-cache procedure. Q1_M is a mixed dynamic quantization; the
+the local prepared-cache procedure. `prepare-deepseek-gguf-cache.py` stages both
+roles from a requester catalog, verifies them from a fresh process, records a
+receipt and only then optionally retires the source shards. Q1_M is a mixed dynamic quantization; the
 native CPU tensor-type census and mappings are part of Spec 291. It is not a
 default install input; model acquisition and stage/qualification must select
 this recipe explicitly.
