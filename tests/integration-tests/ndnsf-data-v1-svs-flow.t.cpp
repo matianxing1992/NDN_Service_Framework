@@ -170,12 +170,9 @@ BOOST_AUTO_TEST_CASE(IndependentSegmentsUseSvsMappingRepairAndReplayFence)
   auto securityOptions = makeSecurityOptions(keyChain);
   ndn::svs::SVSPubSubOptions svsOptions;
   svsOptions.useTimestamp = false;
-  svsOptions.repairRequestRepeatCount = 1;
   svsOptions.publicationFetchRetries = 2;
   svsOptions.publicationFetchInnerRetries = 1;
   svsOptions.publicationFetchInterestLifetime = ndn::time::milliseconds(50);
-  svsOptions.publicationFetchMinInterestLifetime = ndn::time::milliseconds(50);
-  svsOptions.publicationFetchMaxInterestLifetime = ndn::time::milliseconds(200);
 
   const ndn::Name syncPrefix("/ndnsf/data-v1-svs/sync");
   const ndn::Name p0Node("/ndnsf/data-v1-svs/p0");
@@ -344,12 +341,9 @@ BOOST_AUTO_TEST_CASE(ProductionProviderContextUsesSvsSegments)
   auto securityOptions = makeSecurityOptions(keyChain);
   ndn::svs::SVSPubSubOptions svsOptions;
   svsOptions.useTimestamp = false;
-  svsOptions.repairRequestRepeatCount = 1;
   svsOptions.publicationFetchRetries = 2;
   svsOptions.publicationFetchInnerRetries = 1;
   svsOptions.publicationFetchInterestLifetime = ndn::time::milliseconds(50);
-  svsOptions.publicationFetchMinInterestLifetime = ndn::time::milliseconds(50);
-  svsOptions.publicationFetchMaxInterestLifetime = ndn::time::milliseconds(200);
 
   const ndn::Name syncPrefix("/ndnsf/data-v1-provider-context/sync");
   const ndn::Name producerNode("/test/provider/data-v1-producer");

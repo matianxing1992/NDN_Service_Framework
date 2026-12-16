@@ -1313,12 +1313,11 @@ configureSvsPubSubOptionsFromEnvironment(ndn::svs::SVSPubSubOptions& options)
   const ndn::svs::SVSPubSubOptions libraryDefaults;
   const auto applicationBudget = options.maxApplicationParametersSize == libraryDefaults.maxApplicationParametersSize ?
       6144 : options.maxApplicationParametersSize;
-  const auto piggyBudget = options.maxPiggyDataSize == libraryDefaults.maxPiggyDataSize ?
-      4096 : options.maxPiggyDataSize;
   options.maxApplicationParametersSize = readSizeEnvironment(
     "NDNSF_SVS_MAX_APP_PARAMS_BYTES", applicationBudget);
-  options.maxPiggyDataSize = readSizeEnvironment(
-    "NDNSF_SVS_MAX_PIGGYDATA_BYTES", piggyBudget);
+  // The pinned ndn-svs Experimental revision replaced maxPiggyDataSize with
+  // useMappingPiggyback; preserve the framework's former piggyback default.
+  options.useMappingPiggyback = true;
   // Interactive ACK collection cannot recover a lost final announcement by
   // waiting for the library's 30-second refresh. Configure the first timer at
   // construction; preserve explicit options and the existing environment knob.

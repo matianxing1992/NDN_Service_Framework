@@ -286,9 +286,6 @@ def fingerprint(data, name, prefix, upstream_prefix=None):
               'build_recipe_revision': source['build_recipe_revision'],
               'source_helper': digest(__file__), 'upstream': upstream,
               'library_realpath': str(library.resolve()), 'library_sha256': digest(library)}
-    if name == 'ndn-svs':
-        patch = Path(__file__).resolve().parents[1] / 'tools/ndn-svs/publication-latency.patch'
-        result['patches'] = {'publication-latency.patch': digest(patch)}
     return result
 
 

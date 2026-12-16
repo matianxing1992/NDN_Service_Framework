@@ -839,65 +839,6 @@ install_external_dependencies
     assert "UNEXPECTED" not in result.stdout
 
 
-@pytest.mark.parametrize('initial', ['clean', 'preapplied', 'incompatible'])
-@pytest.mark.parametrize('fail_build', [False, True])
-def test_waf_dependency_patch_lifecycle_and_quoted_source_path(tmp_path, initial, fail_build):
-    source = tmp_path / "source ' with spaces" / "ndn-svs"
-    source.mkdir(parents=True)
-    original = {'clean': 'original\n', 'preapplied': 'updated\n',
-                'incompatible': 'unrelated\n'}[initial]
-    (source / 'value.txt').write_text(original)
-    project = tmp_path / 'project'
-    patch = project / 'tools/ndn-svs/publication-latency.patch'
-    patch.parent.mkdir(parents=True)
-    patch.write_text('diff --git a/value.txt b/value.txt\n'
-                     '--- a/value.txt\n+++ b/value.txt\n'
-                     '@@ -1 +1 @@\n-original\n+updated\n')
-    waf = source / "waf"
-    waf.write_text('import os, sys\nfrom pathlib import Path\n'
-                   'assert Path(__file__).with_name("value.txt").read_text() == "updated\\n"\n'
-                   'print("FAKE_WAF:" + os.getcwd() + ":" + " ".join(sys.argv[1:]))\n'
-                   'if "build" in sys.argv and os.environ["NDNSF_TEST_FAIL_BUILD"] == "1":\n'
-                   '    raise SystemExit(19)\n'
-                   'if "install" in sys.argv:\n'
-                   '    stage = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--destdir="))\n'
-                   '    target = Path(stage + os.environ["NDNSF_TEST_PREFIX"]) / "lib/test-file"\n'
-                   '    target.parent.mkdir(parents=True)\n'
-                   '    target.write_text("payload")\n')
-    prefix = tmp_path / 'prefix'
-    env = dict(os.environ, NDNSF_DISK_RESERVE_BYTES='0', NDNSF_TEST_PREFIX=str(prefix),
-               NDNSF_TEST_ROOT=str(project), NDNSF_TEST_BUILD=str(tmp_path / 'build'),
-               NDNSF_TEST_SOURCE=str(source), NDNSF_TEST_FAIL_BUILD=str(int(fail_build)))
-    result = shell(DEFINITIONS + '''
-ROOT="$NDNSF_TEST_ROOT"
-BUILD_DIR="$NDNSF_TEST_BUILD"
-GLOBAL_DEPENDENCY_PREFIX="$NDNSF_TEST_PREFIX"
-FORCE_DEPENDENCIES=1
-sudo_run() { :; }
-ensure_source_tree() { printf '%s\n' "$NDNSF_TEST_SOURCE"; }
-install_manifest_tree() { mkdir -p "$2"; cp -a "$1/." "$2"; echo STAGED_INSTALL; }
-record_source_receipt() { echo SOURCE_RECEIPT; }
-build_waf_dependency ndn-svs libndn-svs invalid-url 0.1
-''', "--deps-dir", str(source.parent), "--jobs", "2", env=env)
-    expected = 1 if initial == 'incompatible' else 19 if fail_build else 0
-    assert result.returncode == expected, result.stderr
-    assert (source / 'value.txt').read_text() == original
-    if initial == 'incompatible':
-        assert 'FAKE_WAF' not in result.stdout
-        return
-    output = tmp_path / 'build/waf-dependencies/ndn-svs'
-    assert f"configure --prefix={prefix}" in result.stdout
-    assert f"FAKE_WAF:{output}:" in result.stdout
-    assert f"--out={output}" in result.stdout
-    assert " build -j2" in result.stdout
-    assert "distclean" not in result.stdout
-    assert ('STAGED_INSTALL' in result.stdout) == (not fail_build)
-    assert ('SOURCE_RECEIPT' in result.stdout) == (not fail_build)
-    install_call = f"install --destdir={output / 'install-stage'}"
-    assert (install_call in result.stdout) == (not fail_build)
-    assert not (output / 'install-stage').exists()
-
-
 @pytest.mark.parametrize("tracking_installed", [True, False])
 def test_install_refreshes_loader_before_python_and_limits_jobs(tmp_path, tracking_installed):
     prefix = tmp_path / 'runtime'
@@ -980,7 +921,7 @@ def test_plan_is_offline_and_uses_experimental_pins(tmp_path):
                              '--', '--with-tests'], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert 'ref=Experimental' in result.stdout
-    assert '9f2d8a47cd2a25a5f9ade661c9dbe8acd6416a20' in result.stdout
+    assert '3aeee9fc86dd284518310b7409ae457e458dedd2' in result.stdout
     assert '--with-tests' in result.stdout
     assert 'host SDKs pinned in packaging/host-sdk-dependencies.lock.json' in result.stdout
     assert 'Configure-only mode requires' in result.stdout

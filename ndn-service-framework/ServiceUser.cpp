@@ -3001,7 +3001,7 @@ namespace ndn_service_framework
         configureSvsProtocol(opts);
         NDN_LOG_INFO("NDNSF_SVS_OPTIONS role=user"
                      << " maxApplicationParametersSize=" << opts.maxApplicationParametersSize
-                     << " maxPiggyDataSize=" << opts.maxPiggyDataSize);
+                     << " useMappingPiggyback=" << opts.useMappingPiggyback);
         #ifdef USE_TIMESTAMP
         opts.useTimestamp = true;
         // opts.maxPubAge = ndn::time::seconds(0);
@@ -3074,61 +3074,9 @@ namespace ndn_service_framework
             }
             NDN_LOG_INFO("NDNSF_SVS_ASYNC_PUBLISH role=user "
                          << (useAsyncSvsPublish() ? "enabled" : "disabled"));
-            // Parallel Sync receive processing is an experimental optimization.
-            // Replaying a fixed mobility trace showed that worker results can
-            // delay a reconnected Provider's state beyond the ACK window.  Keep
-            // the serial correctness path as the default until that state
-            // transition is repaired in NDN-SVS.
-            const bool enableParallelSync =
-                std::getenv("NDNSF_SVS_PARALLEL_SYNC") != nullptr &&
-                isTruthyEnv("NDNSF_SVS_PARALLEL_SYNC");
-            if (enableParallelSync) {
-                const int workers = std::max(1, intEnvOrDefault("NDNSF_SVS_PARALLEL_WORKERS", 4));
-                const int queue = std::max(1, intEnvOrDefault("NDNSF_SVS_PARALLEL_QUEUE", 256));
-                m_svsps->getSVSync().getCore().setParallelSyncProcessing(
-                    true, static_cast<size_t>(workers), static_cast<size_t>(queue));
-                NDN_LOG_INFO("NDNSF_SVS_PARALLEL_SYNC enabled role=user workers="
-                             << workers << " queue=" << queue);
-            }
-            else {
-                NDN_LOG_INFO("NDNSF_SVS_PARALLEL_SYNC disabled role=user"
-                             " reason=explicit-opt-in-required");
-            }
-            // Parallel Sync production is an experimental optimization.  A
-            // mobility regression showed that it can delay a reconnected
-            // producer's state until another peer gossips that state.  Keep
-            // the serial correctness path as the default and require an
-            // explicit opt-in while the production state machine is repaired.
-            const bool enableParallelProduction =
-                std::getenv("NDNSF_SVS_PARALLEL_PRODUCTION") != nullptr &&
-                isTruthyEnv("NDNSF_SVS_PARALLEL_PRODUCTION");
-            if (enableParallelProduction) {
-                const int workers = std::max(
-                    1, intEnvOrDefault("NDNSF_SVS_PARALLEL_PRODUCTION",
-                                       intEnvOrDefault("NDNSF_SVS_PARALLEL_WORKERS", 4)));
-                const int queue = std::max(1, intEnvOrDefault("NDNSF_SVS_PARALLEL_QUEUE", 256));
-                // Keep Sync Interest signing on the Face/io_context thread by
-                // default. Worker signing can assign monotonically increasing
-                // timestamps in an order different from expressInterest(),
-                // which lets remote validators observe reordered timestamps.
-                const bool signInWorker =
-                    std::getenv("NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING") != nullptr &&
-                    isTruthyEnv("NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING");
-                const bool extraBlockInWorker =
-                    std::getenv("NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK") == nullptr ||
-                    isTruthyEnv("NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK");
-                m_svsps->getSVSync().getCore().setParallelSyncProduction(
-                    true, static_cast<size_t>(workers), static_cast<size_t>(queue),
-                    signInWorker, extraBlockInWorker);
-                NDN_LOG_INFO("NDNSF_SVS_PARALLEL_PRODUCTION enabled role=user workers="
-                             << workers << " queue=" << queue
-                             << " signInWorker=" << signInWorker
-                             << " extraBlockInWorker=" << extraBlockInWorker);
-            }
-            else {
-                NDN_LOG_INFO("NDNSF_SVS_PARALLEL_PRODUCTION disabled role=user"
-                             " reason=explicit-opt-in-required");
-            }
+            // Sync processing and production are worker-owned in the pinned
+            // ndn-svs Experimental revision; the legacy parallel toggles have
+            // no counterpart and are intentionally not applied.
             if (isTruthyEnv("NDNSF_SVS_SYNC_BATCHING")) {
                 const int windowMs = std::max(0, intEnvOrDefault("NDNSF_SVS_SYNC_BATCH_MS", 5));
                 m_svsps->getSVSync().getCore().setSyncInterestBatching(
@@ -3399,23 +3347,6 @@ namespace ndn_service_framework
         // The scoped handle also unregisters a successfully installed route.
         m_identityRegistration.reset();
         if (m_svsps != nullptr) {
-            const auto stats = m_svsps->getSVSync().getCore().getSyncProcessingStats();
-            NDN_LOG_INFO("NDNSF_SVS_SYNC_STATS role=user"
-                         << " submitted=" << stats.syncJobsSubmitted
-                         << " completed=" << stats.syncJobsCompleted
-                         << " dropped=" << stats.syncJobsDropped
-                         << " stale=" << stats.syncJobsStale
-                         << " queueDepth=" << stats.syncWorkerQueueDepth
-                         << " workerMs=" << stats.syncWorkerProcessingMs
-                         << " publishMs=" << stats.syncMainThreadPublishMs
-	                         << " serialMs=" << stats.syncInterestSerialHandlerMs
-	                         << " parallelTotalMs=" << stats.syncInterestParallelTotalMs
-	                         << " mainBlockingMs=" << stats.syncInterestMainThreadBlockingMs
-	                         << " productionSubmitted=" << stats.syncProductionJobsSubmitted
-	                         << " productionCompleted=" << stats.syncProductionJobsCompleted
-	                         << " productionDropped=" << stats.syncProductionJobsDropped
-	                         << " productionStale=" << stats.syncProductionJobsStale
-	                         << " productionQueueDepth=" << stats.syncProductionWorkerQueueDepth);
             const auto rejection = m_svsps->getSVSync().getCore().getSyncRejectionStats();
             // The system NDN-SVS ABI used by this build exposes the core
             // rejection counters but not the newer fetch/piggyback counters.

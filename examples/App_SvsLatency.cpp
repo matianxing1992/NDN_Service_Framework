@@ -198,16 +198,6 @@ main(int argc, char** argv)
                           [] (const std::vector<ndn::svs::MissingDataInfo>&) {},
                           svsOptions,
                           securityOptions);
-  if (parallelSync) {
-    svs.getSVSync().getCore().setParallelSyncProcessing(true,
-                                                        static_cast<size_t>(parallelWorkers),
-                                                        static_cast<size_t>(parallelQueue));
-  }
-  if (maxSuppressionMs >= 0) {
-    svs.getSVSync().getCore().setMaxSuppressionTime(
-      ndn::time::milliseconds(maxSuppressionMs));
-    NDN_LOG_INFO("App_SvsLatency maxSuppressionMs=" << maxSuppressionMs);
-  }
   if (syncBatching) {
     svs.getSVSync().getCore().setSyncInterestBatching(true,
                                                       ndn::time::milliseconds(syncBatchMs));
@@ -388,67 +378,19 @@ main(int argc, char** argv)
   }
 
   if (role == "ping") {
-    auto syncStats = svs.getSVSync().getCore().getSyncProcessingStats();
-    NDN_LOG_INFO("SVS_SYNC_STATS role=" << role
-                 << " submitted=" << syncStats.syncJobsSubmitted
-                 << " completed=" << syncStats.syncJobsCompleted
-                 << " dropped=" << syncStats.syncJobsDropped
-                 << " stale=" << syncStats.syncJobsStale
-                 << " queueDepth=" << syncStats.syncWorkerQueueDepth
-                 << " workerMs=" << syncStats.syncWorkerProcessingMs
-                 << " publishMs=" << syncStats.syncMainThreadPublishMs
-                 << " serialMs=" << syncStats.syncInterestSerialHandlerMs
-                 << " parallelTotalMs=" << syncStats.syncInterestParallelTotalMs
-                 << " mainBlockingMs=" << syncStats.syncInterestMainThreadBlockingMs);
     NDN_LOG_INFO("App_SvsLatency summary sent=" << sent
                  << " received=" << received);
     return received == count ? 0 : 1;
   }
   if (role == "pub") {
-    auto syncStats = svs.getSVSync().getCore().getSyncProcessingStats();
-    NDN_LOG_INFO("SVS_SYNC_STATS role=" << role
-                 << " submitted=" << syncStats.syncJobsSubmitted
-                 << " completed=" << syncStats.syncJobsCompleted
-                 << " dropped=" << syncStats.syncJobsDropped
-                 << " stale=" << syncStats.syncJobsStale
-                 << " queueDepth=" << syncStats.syncWorkerQueueDepth
-                 << " workerMs=" << syncStats.syncWorkerProcessingMs
-                 << " publishMs=" << syncStats.syncMainThreadPublishMs
-                 << " serialMs=" << syncStats.syncInterestSerialHandlerMs
-                 << " parallelTotalMs=" << syncStats.syncInterestParallelTotalMs
-                 << " mainBlockingMs=" << syncStats.syncInterestMainThreadBlockingMs);
     NDN_LOG_INFO("App_SvsLatency summary sent=" << sent);
     return sent == count ? 0 : 1;
   }
   if (role == "sub") {
-    auto syncStats = svs.getSVSync().getCore().getSyncProcessingStats();
-    NDN_LOG_INFO("SVS_SYNC_STATS role=" << role
-                 << " submitted=" << syncStats.syncJobsSubmitted
-                 << " completed=" << syncStats.syncJobsCompleted
-                 << " dropped=" << syncStats.syncJobsDropped
-                 << " stale=" << syncStats.syncJobsStale
-                 << " queueDepth=" << syncStats.syncWorkerQueueDepth
-                 << " workerMs=" << syncStats.syncWorkerProcessingMs
-                 << " publishMs=" << syncStats.syncMainThreadPublishMs
-                 << " serialMs=" << syncStats.syncInterestSerialHandlerMs
-                 << " parallelTotalMs=" << syncStats.syncInterestParallelTotalMs
-                 << " mainBlockingMs=" << syncStats.syncInterestMainThreadBlockingMs);
     NDN_LOG_INFO("App_SvsLatency summary received=" << received);
     return received == count ? 0 : 1;
   }
 
-  auto syncStats = svs.getSVSync().getCore().getSyncProcessingStats();
-  NDN_LOG_INFO("SVS_SYNC_STATS role=" << role
-               << " submitted=" << syncStats.syncJobsSubmitted
-               << " completed=" << syncStats.syncJobsCompleted
-               << " dropped=" << syncStats.syncJobsDropped
-               << " stale=" << syncStats.syncJobsStale
-               << " queueDepth=" << syncStats.syncWorkerQueueDepth
-               << " workerMs=" << syncStats.syncWorkerProcessingMs
-               << " publishMs=" << syncStats.syncMainThreadPublishMs
-               << " serialMs=" << syncStats.syncInterestSerialHandlerMs
-               << " parallelTotalMs=" << syncStats.syncInterestParallelTotalMs
-               << " mainBlockingMs=" << syncStats.syncInterestMainThreadBlockingMs);
   NDN_LOG_INFO("App_SvsLatency summary echoed=" << echoed);
   return 0;
 }
