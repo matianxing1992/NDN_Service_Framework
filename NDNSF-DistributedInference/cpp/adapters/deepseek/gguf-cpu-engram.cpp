@@ -40,6 +40,7 @@ projectionType(GgufTensorType type)
 {
   switch (type) {
     case GgufTensorType::Q5_K: return GGML_TYPE_Q5_K;
+    case GgufTensorType::Q6_K: return GGML_TYPE_Q6_K;
     case GgufTensorType::F32: return GGML_TYPE_F32;
     default: throw std::invalid_argument("GGUF_CPU_ENGRAM_PROJECTION_TYPE");
   }

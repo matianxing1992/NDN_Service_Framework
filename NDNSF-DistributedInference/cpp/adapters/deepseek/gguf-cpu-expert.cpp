@@ -72,9 +72,12 @@ matrixType(GgufTensorType type)
     case GgufTensorType::Q4_K: return GGML_TYPE_Q4_K;
     case GgufTensorType::Q5_K: return GGML_TYPE_Q5_K;
     case GgufTensorType::Q6_K: return GGML_TYPE_Q6_K;
+    case GgufTensorType::Q8_0: return GGML_TYPE_Q8_0;
+    case GgufTensorType::IQ1_S: return GGML_TYPE_IQ1_S;
     case GgufTensorType::IQ1_M: return GGML_TYPE_IQ1_M;
     case GgufTensorType::IQ2_XXS: return GGML_TYPE_IQ2_XXS;
     case GgufTensorType::IQ2_XS: return GGML_TYPE_IQ2_XS;
+    case GgufTensorType::IQ2_S: return GGML_TYPE_IQ2_S;
     default: throw std::invalid_argument("GGUF_CPU_EXPERT_TYPE");
   }
 }

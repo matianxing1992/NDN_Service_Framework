@@ -23,6 +23,7 @@ cpuType(GgufTensorType type)
     case GgufTensorType::F32: return GGML_TYPE_F32;
     case GgufTensorType::Q8_0: return GGML_TYPE_Q8_0;
     case GgufTensorType::Q5_K: return GGML_TYPE_Q5_K;
+    case GgufTensorType::Q6_K: return GGML_TYPE_Q6_K;
     default: throw std::invalid_argument("GGUF_CPU_SWA_WEIGHT_TYPE");
   }
 }

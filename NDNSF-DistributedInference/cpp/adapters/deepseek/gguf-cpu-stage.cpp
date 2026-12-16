@@ -43,6 +43,8 @@ edgeType(const Weight& weight)
     return GGML_TYPE_F32;
   if (weight.tensor->type == GgufTensorType::Q5_K)
     return GGML_TYPE_Q5_K;
+  if (weight.tensor->type == GgufTensorType::Q6_K)
+    return GGML_TYPE_Q6_K;
   if (weight.tensor->type == GgufTensorType::Q8_0)
     return GGML_TYPE_Q8_0;
   throw std::invalid_argument("GGUF_CPU_STAGE_EDGE_TYPE: " + weight.tensor->name);
