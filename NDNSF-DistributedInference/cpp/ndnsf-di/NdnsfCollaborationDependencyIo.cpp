@@ -3015,9 +3015,11 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
     if (!producer)
       throw std::invalid_argument("tensor Producer is not the local Provider");
     const std::string producerRank(producer->rank);
+    const auto referenceStarted = stamp();
     const auto validatedNames = validateTensorReference(edge, producer->member, producer->name,
                                                          capability, m_workStatistics,
                                                          m_dispatchMacKey != nullptr);
+    const auto referenceDone = stamp();
     if (producer->name != m_ctx.localProvider())
       throw std::invalid_argument("tensor Producer is not the local Provider");
     if (!m_groupCoordinator->beginOperation(nowEpochMs())) {
@@ -3054,6 +3056,7 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
       chunks.emplace_back(packedPayload.data() + offset, count);
     }
     chunksWork.finish();
+    const auto chunksDone = stamp();
     if (memberOnly && ((edge.expectedSegments != 0 && edge.expectedSegments != chunks.size()) ||
                        (edge.expectedBytes != 0 && edge.expectedBytes != packedPayload.size()))) {
       throw std::invalid_argument("member-only tensor size differs from the planned geometry");
@@ -3247,6 +3250,7 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
         }
         else accountOriginals();
       });
+      const auto reserved = stamp();
       std::vector<ndn::Name> exactSegmentNames;
       exactSegmentNames.reserve(chunks.size());
       for (std::size_t index = 0; index < chunks.size(); ++index) {
@@ -3341,6 +3345,7 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
         m_workStatistics, publicationInferenceEpochForEdge(edge));
       configureMac(transportMetrics, publishKey);
       const auto saltDone = stamp();
+      std::chrono::steady_clock::time_point coreBegin, coreEnd;
       bool published = false;
       // Phase 2: the plan carries the geometry, so no root/manifest object is
       // published. The fetch side must be switched to the member-only read.
@@ -3438,6 +3443,7 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
                       << " first=" << publications.front().first.toUri()
                       << std::endl;
           }
+          coreBegin = stamp();
           const auto coreStarted = detail::nativePhaseStarted();
           if (!m_ctx.publishOwnedExactData(
                 edge.transportScope.empty() ? edge.scope : edge.transportScope,
@@ -3445,6 +3451,7 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
                 cachedPublication.originals, batchWireBudget, m_exactPacketDiskBudget)) {
             throw std::runtime_error("failed to publish exact signed NDNSF_DATA_V1 tensor object");
           }
+          coreEnd = stamp();
           if (memberOnly)
             detail::logNativeWorkPhase(edge.requestId, "tensor_members_core_publish", coreStarted,
                                        edge.producerRole);
@@ -3497,6 +3504,27 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
       }
       logDependencyObject(sessionId, edge, "publish-exact-ndn",
                           bundleForWire.payload.size(), "ok", packedPayload.size());
+      if (publishTiming && memberOnly) {
+        const auto finished = stamp();
+        try {
+          const auto us = [](auto point) {
+            return std::chrono::duration_cast<std::chrono::microseconds>(
+              point.time_since_epoch()).count();
+          };
+          std::ostringstream record;
+          record << "NDNSF_DI_MEMBER_PUBLISH_US requestId=" << edge.requestId
+                 << " role=" << edge.producerRole << " op=" << edge.collectiveOperationIndex
+                 << " begin=" << us(publishStarted) << " reference=" << us(referenceStarted)
+                 << " checked=" << us(referenceDone) << " chunks=" << us(chunksDone)
+                 << " reserved=" << us(reserved) << " seal=" << us(sealStarted)
+                 << " encoded=" << us(manifestStarted) << " core=" << us(coreBegin)
+                 << " published=" << us(coreEnd) << " finish=" << us(finished);
+          logRuntimeEvidence(record.str());
+        }
+        catch (...) {
+          // Tracing cannot change the result of a successful publication.
+        }
+      }
       return;
     }
     throw std::invalid_argument("C04 tensor endpoint is required for network publication");

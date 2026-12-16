@@ -63,8 +63,9 @@ inline void logNativeWorkPhase(const RequestId& requestId, const char* phase,
 {
   if (!started.enabled) return;
   try {
+    const auto ended = std::chrono::steady_clock::now();
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::steady_clock::now() - started.wall).count();
+      ended - started.wall).count();
     const auto cpuEnded = nativeThreadCpuTimeNs();
     std::ostringstream record;
     record << "NDNSF_DI_NATIVE_WORK_PHASE requestId=" << requestId
@@ -73,6 +74,8 @@ inline void logNativeWorkPhase(const RequestId& requestId, const char* phase,
     if (attempt != 0) record << " attempt=" << attempt;
     if (started.threadCpuNs >= 0 && cpuEnded >= started.threadCpuNs)
       record << " thread_cpu_us=" << (cpuEnded - started.threadCpuNs) / 1000;
+    record << " steady_us=" << std::chrono::duration_cast<std::chrono::microseconds>(
+      ended.time_since_epoch()).count();
     logRuntimeEvidence(record.str());
   }
   catch (...) {
