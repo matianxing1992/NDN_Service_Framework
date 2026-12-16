@@ -31,6 +31,7 @@ def main():
     p.add_argument("--source-revision", default="d84dcdef7b153330554f89c54070152486b12b8f")
     p.add_argument("--quantization", default="ud-iq1-m")
     p.add_argument("--cut", type=int, default=20)
+    p.add_argument("--context-tokens", type=int, default=64)
     p.add_argument("--layer-count", type=int, default=40)
     p.add_argument("--metadata-budget-bytes", type=int, default=256 * 1024**3)
     p.add_argument("--storage-budget-bytes", type=int, default=600 * 1024**3)
@@ -59,7 +60,7 @@ def main():
          "nfd": {"mode": "managed", "address": "127.0.0.1", "port": 6366}},
     ]
     limits = {
-        "context_tokens": 64, "threads": 6, "state_bytes": 4 * 1024**3,
+        "context_tokens": args.context_tokens, "threads": 6, "state_bytes": 4 * 1024**3,
         "host_expert_cache_bytes": 4 * 1024**3, "expert_workspace_bytes": 2 * 1024**3,
         "layer_workspace_bytes": 2 * 1024**3, "attention_workspace_bytes": 1024**3,
         "index_workspace_bytes": 1024**3, "compressor_workspace_bytes": 1024**3,
