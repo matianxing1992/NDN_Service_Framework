@@ -14716,7 +14716,10 @@ namespace ndn_service_framework
       ndn::SignatureInfo info;
       info.setSignatureType(ndn::tlv::SignatureHmacWithSha256);
       data.setSignatureInfo(info);
-      ndn::EncodingBuffer buffer;
+      // Encode backwards, leaving only the HMAC SignatureValue TLV at the
+      // end. The default 400-byte tail forces full-size members to grow.
+      constexpr std::size_t SIGNATURE_VALUE_BYTES = 2 + 32;
+      ndn::EncodingBuffer buffer(ndn::MAX_NDN_PACKET_SIZE, SIGNATURE_VALUE_BYTES);
       data.wireEncode(buffer, true);
       const ndn::span<const std::uint8_t> body(buffer.data(), buffer.size());
       if (mode == CollaborationMemberAuthMode::DirectionMac) {

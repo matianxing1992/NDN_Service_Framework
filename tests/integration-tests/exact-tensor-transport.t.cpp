@@ -6897,6 +6897,22 @@ BOOST_AUTO_TEST_CASE(DirectionMacAuthenticatesOriginalSignedBytes)
   BOOST_CHECK(!ServiceProvider::verifyCollaborationDataMac(changed, key, mode));
   ServiceProvider::signCollaborationDataWithSessionMac(changed, key);
   BOOST_CHECK(!ServiceProvider::verifyCollaborationDataMac(changed, key, mode));
+
+  // Both Content and Data already use the same TLV length widths at 7000
+  // bytes as at the packet limit. Fill exactly the remaining wire budget.
+  const auto& wire = received.wireEncode();
+  BOOST_REQUIRE_LT(wire.size(), ndn::MAX_NDN_PACKET_SIZE);
+  const auto capacity = received.getContent().value_size() + ndn::MAX_NDN_PACKET_SIZE - wire.size();
+  ndn::Data full(received);
+  full.setContent(std::vector<std::uint8_t>(capacity, 0x41));
+  ServiceProvider::signCollaborationDataWithMac(full, key, mode);
+  const auto& encoded = full.wireEncode();
+  BOOST_REQUIRE_EQUAL(encoded.size(), ndn::MAX_NDN_PACKET_SIZE);
+  BOOST_CHECK_LE(encoded.getBuffer()->size(), ndn::MAX_NDN_PACKET_SIZE);
+  const ndn::Data decoded(encoded);
+  BOOST_CHECK_EQUAL(decoded.getContent().value_size(), capacity);
+  BOOST_CHECK(matchesDirectionTag(decoded, key));
+  BOOST_CHECK(ServiceProvider::verifyCollaborationDataMac(decoded, key, mode));
 }
 
 static SelectedExpertBackend
