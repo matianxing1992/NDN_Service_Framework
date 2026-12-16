@@ -2795,7 +2795,9 @@ build_waf_dependency() {
   (
     cd "$dir"
     case "$name" in
-      ndn-svs) dependency_patch="$ROOT/tools/ndn-svs/publication-latency.patch" ;;
+      # The pinned ndn-svs Experimental revision supersedes the old
+      # publication-latency patch (prefix signing and signed publication
+      # payload bound are now upstream).
       *) dependency_patch='' ;;
     esac
     if [[ -n "$dependency_patch" ]]; then

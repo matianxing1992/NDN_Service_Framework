@@ -1376,7 +1376,7 @@ BOOST_AUTO_TEST_CASE(FrameworkSvsPackingDefaultsRespectExplicitBounds)
   {
     std::map<std::string, std::optional<std::string>> values;
     Restore() {
-      for (const auto* name : {"NDNSF_SVS_MAX_APP_PARAMS_BYTES", "NDNSF_SVS_MAX_PIGGYDATA_BYTES",
+      for (const auto* name : {"NDNSF_SVS_MAX_APP_PARAMS_BYTES",
                                "NDNSF_SVS_PERIODIC_SYNC_MS"}) {
         const auto* value = std::getenv(name);
         values[name] = value ? std::optional<std::string>(value) : std::nullopt;
@@ -1393,23 +1393,19 @@ BOOST_AUTO_TEST_CASE(FrameworkSvsPackingDefaultsRespectExplicitBounds)
   ndn::svs::SVSPubSubOptions options;
   configureSvsPubSubOptionsFromEnvironment(options);
   BOOST_CHECK_EQUAL(options.maxApplicationParametersSize, 6144);
-  BOOST_CHECK_EQUAL(options.maxPiggyDataSize, 4096);
+  BOOST_CHECK(options.useMappingPiggyback);
   BOOST_REQUIRE(options.syncProtocol.periodicTimeout.has_value());
   BOOST_CHECK(*options.syncProtocol.periodicTimeout == ndn::time::seconds(1));
   BOOST_CHECK_LT(options.maxApplicationParametersSize, ndn::MAX_NDN_PACKET_SIZE);
   options.maxApplicationParametersSize = 2048;
-  options.maxPiggyDataSize = 512;
   options.syncProtocol.periodicTimeout = ndn::time::seconds(7);
   configureSvsPubSubOptionsFromEnvironment(options);
   BOOST_CHECK_EQUAL(options.maxApplicationParametersSize, 2048);
-  BOOST_CHECK_EQUAL(options.maxPiggyDataSize, 512);
   BOOST_CHECK(*options.syncProtocol.periodicTimeout == ndn::time::seconds(7));
   ::setenv("NDNSF_SVS_MAX_APP_PARAMS_BYTES", "3072", 1);
-  ::setenv("NDNSF_SVS_MAX_PIGGYDATA_BYTES", "1024", 1);
   ::setenv("NDNSF_SVS_PERIODIC_SYNC_MS", "250", 1);
   configureSvsPubSubOptionsFromEnvironment(options);
   BOOST_CHECK_EQUAL(options.maxApplicationParametersSize, 3072);
-  BOOST_CHECK_EQUAL(options.maxPiggyDataSize, 1024);
   BOOST_CHECK(*options.syncProtocol.periodicTimeout == ndn::time::milliseconds(250));
 }
 

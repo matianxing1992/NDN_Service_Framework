@@ -22,8 +22,8 @@
     "ndn-svs": {
       "url": "https://github.com/matianxing1992/ndn-svs.git",
       "ref": "Experimental",
-      "commit": "9f2d8a47cd2a25a5f9ade661c9dbe8acd6416a20",
-      "build_recipe_revision": 1,
+      "commit": "3aeee9fc86dd284518310b7409ae457e458dedd2",
+      "build_recipe_revision": 2,
       "requires": [
         "ndn-cxx"
       ]

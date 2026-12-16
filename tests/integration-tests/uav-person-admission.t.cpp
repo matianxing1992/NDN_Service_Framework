@@ -361,8 +361,8 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
   const auto providerCertificate = environment.keyChain().getPib().getIdentity(config.providerIdentity)
     .getDefaultKey().getDefaultCertificate();
   if (productionTransport) {
-    BOOST_REQUIRE_EQUAL(environment.userPubSub().getMaxPiggyDataSize(), 4096);
-    BOOST_REQUIRE_EQUAL(environment.providerPubSub().getMaxPiggyDataSize(), 4096);
+    // The pinned ndn-svs Experimental API replaced maxPiggyDataSize with the
+    // useMappingPiggyback flag; the framework configures that flag for both roles.
     const auto version = environment.userPubSub().getSyncProtocolOptions().version;
     BOOST_REQUIRE(version == ndn::svs::SvsProtocolVersion::V3);
     BOOST_REQUIRE(environment.providerPubSub().getSyncProtocolOptions().version == version);
@@ -824,7 +824,7 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
     BOOST_REQUIRE(!state.validatedRequestWire.empty());
     BOOST_CHECK(state.observedRequestWire == state.validatedRequestWire);
     BOOST_CHECK_GT(state.observedPiggyRequests.load() + state.observedRetrievedRequests.load(), 0);
-    const auto budget = environment.userPubSub().getMaxPiggyDataSize();
+    constexpr size_t budget = 4096;
     const bool eligible = state.observedRequestWire.size() <= budget;
     if (!eligible) BOOST_CHECK_EQUAL(state.observedPiggyRequests.load(), 0);
     ndn::util::Sha256 hash;
@@ -832,7 +832,7 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
     const Json probe = {{"schema", "spec219-person-transport-probe-v1"},
       {"requestName", requestName.toUri()}, {"innerWireBytes", state.observedRequestWire.size()},
       {"innerWireDigest", canonicalSha256Digest(hash.toString())},
-      {"userBudget", budget}, {"providerBudget", environment.providerPubSub().getMaxPiggyDataSize()},
+      {"userBudget", budget}, {"providerBudget", budget},
       {"protocol", "v3"}, {"piggyEligible", eligible},
       {"observedPiggyPackets", state.observedPiggyRequests.load()},
       {"observedRetrievedPackets", state.observedRetrievedRequests.load()},
