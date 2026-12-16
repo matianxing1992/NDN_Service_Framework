@@ -13,7 +13,11 @@ def sha(path):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--requester", type=Path, required=True)
+    p.add_argument("--requester", type=Path,
+                   help="optional requester config; otherwise use explicit material paths")
+    p.add_argument("--material-index", type=Path)
+    p.add_argument("--role-index", type=Path)
+    p.add_argument("--metadata", type=Path)
     p.add_argument("--source-manifest", type=Path, required=True)
     p.add_argument("--tokenizer", type=Path, required=True)
     p.add_argument("--input", type=Path, required=True)
@@ -38,13 +42,32 @@ def main():
     p.add_argument("--request-timeout-ms", type=int, default=3600000)
     p.add_argument("--no-progress-ms", type=int, default=900000)
     args = p.parse_args()
-    requester = json.loads(args.requester.read_bytes())
-    source = requester["catalog"]["source"]
-    stage_root = (args.stage_root or args.requester.parent).resolve()
-    plan = json.loads(subprocess.run(
-        [str(args.index_tool), "--pipeline-material", str(args.requester)],
-        check=True, capture_output=True, text=True).stdout)
-    roles = {row["role"]: row for row in plan["roles"]}
+    if args.requester:
+        requester = json.loads(args.requester.read_bytes())
+        source = requester["catalog"]["source"]
+        stage_root = (args.stage_root or args.requester.parent).resolve()
+        plan = json.loads(subprocess.run(
+            [str(args.index_tool), "--pipeline-material", str(args.requester)],
+            check=True, capture_output=True, text=True).stdout)
+        roles = {row["role"]: row for row in plan["roles"]}
+    else:
+        if not (args.material_index and args.role_index and args.metadata):
+            raise SystemExit("provide --requester or --material-index/--role-index/--metadata")
+        material_index = args.material_index.resolve(strict=True)
+        role_index = args.role_index.resolve(strict=True)
+        role_document = json.loads(role_index.read_bytes())
+        pin = role_document.get("materialIndexDigest")
+        if not isinstance(pin, str) or not pin.startswith("sha256:"):
+            raise SystemExit("role index has no materialIndexDigest")
+        source = {"gguf_material_index": str(material_index),
+                  "gguf_role_index": str(role_index),
+                  "gguf_metadata_directory": str(args.metadata.resolve(strict=True)),
+                  "digest": pin}
+        stage_root = (args.stage_root or material_index.parent).resolve()
+        total_bytes = sum(int(row.get("bytes", 0))
+                          for row in json.loads(material_index.read_bytes()).get("shards", []))
+        roles = {"Stage0": {"role": "Stage0", "sourceBytes": total_bytes},
+                 "Stage1": {"role": "Stage1", "sourceBytes": total_bytes}}
     if set(roles) != {"Stage0", "Stage1"}:
         raise SystemExit("pipeline material must contain Stage0 and Stage1")
     if args.cut < 0 or args.cut >= args.layer_count:

@@ -685,7 +685,8 @@ the local prepared-cache procedure. `prepare-deepseek-gguf-cache.py` stages both
 roles from a requester catalog, verifies them from a fresh process, records a
 receipt and only then optionally retires the source shards.
 `render-deepseek-v41-flash-1214-q1m-profile.py` renders the local MiniNDN
-profile from that cache requester, source manifest, tokenizer and frozen input
+profile either from that cache requester or directly from material index,
+role index and metadata paths, plus source manifest, tokenizer and frozen input
 bundle; the profile is consumed by `prepare-gguf-pipeline.py`.
 `run-deepseek-v41-flash-1214-q1m-reference.sh` invokes the pinned llama.cpp
 b11870 CPU runner for the independent prompt-token oracle.
