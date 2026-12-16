@@ -136,6 +136,21 @@ class GgufMaterialPreparationTest(unittest.TestCase):
         self.assertEqual(roles["shardCount"], 2)
         self.assertTrue((output / "preparation.json").is_file())
 
+    def test_five_shard_1214_layout_is_sealed(self):
+        shards = []
+        for index in range(5):
+            shard = self.root / (
+                f"DeepSeek-V4.1-Flash-1214-UD-IQ1_M-{index + 1:05d}-of-00005.gguf")
+            shard.write_bytes(b"GGUF" + bytes([index]))
+            shards.append(shard)
+        output = self.root / "material-five"
+        receipt = prepare.prepare(output, shards, self.tool)
+        self.assertEqual(len(receipt["shards"]), 5)
+        material = json.loads((output / "material-index.json").read_text())
+        self.assertEqual(len(material["shards"]), 5)
+        roles = json.loads((output / "role-materials.json").read_text())
+        self.assertEqual(roles["shardCount"], 5)
+
     def test_tool_failure_leaves_no_output(self):
         output = self.root / "material"
         environment = os.environ.copy()
