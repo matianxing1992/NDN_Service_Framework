@@ -551,7 +551,10 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
 - T03：已新增 `Experiments/recipes/prepare-deepseek-gguf-cache.py` 作为 prepared-cache
   staging/verify/source-deletion helper；该 helper 已在合成三阶段 fixture 上验证：
   Stage0/Stage1 成功、保留 material/role/metadata、删除 source 后用 retained
-  requester 重新验证成功；真实 1214 staging 仍待 source 下载完成。
+  requester 重新验证成功；并已用 `prepare-gguf-pipeline.py` 生成的
+  `material-preflight.json` 直接完成合成 T03 staging，验证了 material index ->
+  profile/deployment/preflight -> staging 的非循环顺序。真实 1214 staging 仍待 source
+  下载完成。
 - T04：已新增 `render-deepseek-v41-flash-1214-q1m-profile.py`，并由
   `prepare-gguf-pipeline.py` 的本地 `minindn` 路径在合成三阶段 fixture 上完成
   deployment/cluster-check；修正 `max_prepared_bytes`、使用 prepared role
