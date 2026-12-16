@@ -3591,6 +3591,29 @@ BOOST_AUTO_TEST_CASE(StrataSessionDrainsCanceledTokensBeforeReuse)
   BOOST_CHECK(!session.next());
 }
 
+BOOST_AUTO_TEST_CASE(StrataSessionAllowsBoundedCleanupAfterWholeGeneration)
+{
+  const auto closeAfterDone = [](std::chrono::milliseconds timeout) {
+    GgufStrataSession session({"/bin/sh", "-c", R"SH(
+      printf 'READY 4 stop\n'
+      IFS= read -r line && [ "$line" = 'GEN 1 2' ] || exit 2
+      printf 'T 3\nDONE 1 1 0.0 0.0 length 0 0 0\n'
+      if IFS= read -r line; then exit 3; fi
+      exec /bin/sleep 2.5
+    )SH"}, 4, 7, timeout);
+    session.start({2}, 1);
+    const auto token = session.next();
+    BOOST_REQUIRE(token);
+    BOOST_CHECK_EQUAL(*token, 3);
+    BOOST_REQUIRE(!session.next());
+    const auto clean = session.close();
+    BOOST_CHECK(!session.isUsable());
+    return clean;
+  };
+  BOOST_CHECK(closeAfterDone(std::chrono::seconds(5)));
+  BOOST_CHECK(!closeAfterDone(std::chrono::seconds(1)));
+}
+
 BOOST_AUTO_TEST_CASE(StrataSessionPoisonsMismatchedTerminalCount)
 {
   GgufStrataSession session({"/bin/sh", "-c", R"SH(

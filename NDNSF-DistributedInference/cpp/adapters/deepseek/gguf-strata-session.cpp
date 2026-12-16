@@ -39,7 +39,7 @@ constexpr std::size_t kMaxLineBytes = 64 * 1024;
 constexpr std::size_t kMaxTokensPerLine = 256;
 constexpr std::chrono::milliseconds kMaxTimeout{24 * 60 * 60 * 1000};
 constexpr std::chrono::milliseconds kCleanupGrace{2000};
-constexpr std::chrono::milliseconds kExpertCleanupGrace{10000};
+constexpr std::chrono::milliseconds kIdleCleanupGrace{10000};
 constexpr std::chrono::milliseconds kTermGrace{500};
 constexpr std::chrono::milliseconds kKillGrace{2000};
 constexpr int kExecutionGuardPollMs = 10;
@@ -248,9 +248,9 @@ GgufStrataSession::Process::cleanup(bool graceful) noexcept
   if (m_child > 0) {
     bool reaped = false;
     if (graceful) {
-      // Released EP children must unregister their host expert arenas and free device memory.
-      const auto limit = m_expertExecutionReleased && !m_poisoned ? kExpertCleanupGrace
-                                                               : kCleanupGrace;
+      // Whole-model children also unregister pinned experts after a completed generation.
+      const bool idle = m_role ? m_expertExecutionReleased : !m_active && m_maxNew != 0;
+      const auto limit = idle && !m_poisoned ? kIdleCleanupGrace : kCleanupGrace;
       reaped = waitForExit(std::min(m_timeout, limit));
     }
     if (!reaped) {
