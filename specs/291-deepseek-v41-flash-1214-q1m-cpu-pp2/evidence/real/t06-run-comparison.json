@@ -1,8 +1,8 @@
 {
   "comparatorLayerBoundaryDiagnostic": {
-    "command": "",
+    "command": "sudo -n env LD_LIBRARY_PATH=/home/tma1/NDN/NDNSF/build /home/tma1/NDN/NDNSF/build/ndnsf-di-gguf-compare /var/lib/ndnsf-di/spec291-real-deploy/oracle-policy.json /home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-first /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/281708d464b34126bf229b5c021d66f2/stage0-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/281708d464b34126bf229b5c021d66f2/stage1-statistics.jsonl.kv-complete /tmp/spec291-requester-oracle-tokens-diagnostic.json /NDNSF/DI/REQUEST/f80d97d4341d86eadf40f713a0aa4209-1",
     "exitCode": 1,
-    "note": "diagnostic only: requester token file substituted with oracle tokens to reach layer comparison; not a qualification result",
+    "note": "diagnostic only: temporary requester token file substituted with oracle tokens to reach layer comparison; not a qualification result; command is comparatorReal command with that file substituted",
     "stdout": {
       "matched": false,
       "matchedEpochs": 0,
@@ -12,7 +12,7 @@
     }
   },
   "comparatorReal": {
-    "command": "ndnsf-di-gguf-compare <policy> oracle-first <stage0-capture> <stage1-capture> output/first.json <request>",
+    "command": "sudo -n env LD_LIBRARY_PATH=/home/tma1/NDN/NDNSF/build /home/tma1/NDN/NDNSF/build/ndnsf-di-gguf-compare /var/lib/ndnsf-di/spec291-real-deploy/oracle-policy.json /home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-first /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/281708d464b34126bf229b5c021d66f2/stage0-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/281708d464b34126bf229b5c021d66f2/stage1-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/output/first.json /NDNSF/DI/REQUEST/f80d97d4341d86eadf40f713a0aa4209-1",
     "exitCode": 1,
     "stderr": "GGUF PP oracle: Requester final result differs from the reference",
     "stdout": ""

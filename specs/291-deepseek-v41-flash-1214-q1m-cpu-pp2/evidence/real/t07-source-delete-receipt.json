@@ -142,7 +142,8 @@
   "retention": "evidence/real/t07-retention.json",
   "schema": "ndnsf-spec291-t07-source-delete-receipt-v1",
   "source": {
-    "deletedAt": 1797479441,
+    "deletedAt": 1797478809,
+    "deletedAtUnix": 1797478809,
     "exitCode": 0,
     "helperLog": "{\"cacheRoot\": \"/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache\", \"roles\": [\"Stage0\", \"Stage1\"], \"sourceDeleted\": true}",
     "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/source",
