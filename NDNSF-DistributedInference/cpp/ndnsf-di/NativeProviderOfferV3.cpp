@@ -207,6 +207,8 @@ canonicalResidentDeviceMemory(const NativeProviderOfferV3Config& config,
       {"runtime_generation", row.runtimeGeneration}, {"fencing_token", instance}};
     proof[warm ? "resident_warm_device_memory_mb" : "resident_device_memory_mb"] =
       warm ? row.residentWarmDeviceMemoryMb : row.residentDeviceMemoryMb;
+    if (warm && row.residentHostPrivateBytes != 0)
+      proof["resident_host_private_bytes"] = row.residentHostPrivateBytes;
     rows.push_back(std::move(proof));
   }
   return nativeCanonicalJson(rows);

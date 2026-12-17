@@ -1112,7 +1112,9 @@ GgufResidentSlot::observeIdleDeviceMemory() const
     return std::nullopt;
   if (m_identity.warmDeviceMemoryMb != 0 &&
       std::holds_alternative<std::unique_ptr<GgufStrataSession>>(m_child) && childUsable()) {
-    return DeviceMemoryObservation{m_identity, m_generation, 0, m_identity.warmDeviceMemoryMb};
+    const auto& strata = std::get<std::unique_ptr<GgufStrataSession>>(m_child);
+    return DeviceMemoryObservation{m_identity, m_generation, 0, m_identity.warmDeviceMemoryMb,
+                                   strata->privateHostBytes()};
   }
   const auto* serve = std::get_if<std::unique_ptr<GgufServeBackend>>(&m_child);
   if (serve == nullptr || !*serve)

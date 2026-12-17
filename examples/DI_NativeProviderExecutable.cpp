@@ -2010,6 +2010,7 @@ main(int argc, char** argv)
               row.runtimeGeneration = observed->runtimeGeneration;
               row.residentDeviceMemoryMb = observed->memoryMb;
               row.residentWarmDeviceMemoryMb = observed->warmDeviceMemoryMb;
+              row.residentHostPrivateBytes = observed->privateHostBytes;
               observations.push_back(std::move(row));
             }
             return observations;

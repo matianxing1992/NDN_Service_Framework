@@ -44,7 +44,7 @@ advertisedCpuMillicores(const NativeJson& v4OfferRow)
  * quantities instead of treating them as zero.
  */
 inline std::optional<std::uint64_t>
-advertisedHostMemoryBytes(const NativeJson& v4OfferRow)
+advertisedHostMemoryBytes(const NativeJson& v4OfferRow, std::uint64_t residentBytes = 0)
 {
   if (!v4OfferRow.is_object() || !v4OfferRow.contains("values"))
     return std::nullopt;
@@ -62,6 +62,16 @@ advertisedHostMemoryBytes(const NativeJson& v4OfferRow)
   // means the Provider has no memory headroom.
   if (bytes == 0 && resources.value("host_total_memory_bytes", std::uint64_t{0}) == 0)
     return std::nullopt;
+  // For one exact loaded role, account for its private pages already absent
+  // from MemAvailable. The operator's limit still covers the entire role.
+  if (residentBytes != 0 && bytes != 0) {
+    const auto total = resources.find("host_total_memory_bytes");
+    if (total != resources.end() && total->is_number_unsigned()) {
+      const auto physical = total->get<std::uint64_t>();
+      if (bytes <= physical && residentBytes <= physical - bytes)
+        bytes += residentBytes;
+    }
+  }
   if (resources.contains("limits")) {
     const auto& limits = resources.at("limits");
     if (limits.is_object() && limits.contains("host_memory_bytes")) {

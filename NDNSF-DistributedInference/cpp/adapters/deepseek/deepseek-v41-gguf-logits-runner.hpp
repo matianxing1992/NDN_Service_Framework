@@ -336,6 +336,7 @@ public:
     std::uint64_t runtimeGeneration;
     std::uint64_t memoryMb;
     std::uint64_t warmDeviceMemoryMb = 0;
+    std::uint64_t privateHostBytes = 0;
   };
 
   GgufResidentSlot() = default;
@@ -354,7 +355,7 @@ public:
 
   /** Snapshot a live, cleared serve child without reserving it for a request.
    *
-   * A Strata child has no observed device-memory contract and is ignored.
+   * Whole Strata reports warm GPU headroom and observed private host memory.
    */
   std::optional<DeviceMemoryObservation>
   observeIdleDeviceMemory() const;

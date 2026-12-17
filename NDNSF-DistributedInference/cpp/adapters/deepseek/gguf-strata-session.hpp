@@ -162,6 +162,9 @@ public:
   /** Probe a child outside the token path without reaping it. */
   bool isAlive() const noexcept;
 
+  /** Sample the idle child's private anonymous footprint outside the token path. */
+  std::uint64_t privateHostBytes() const;
+
   /** Provider-local identity of the live process instance. */
   std::uint64_t instanceIdentity() const noexcept;
 

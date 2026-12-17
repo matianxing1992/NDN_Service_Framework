@@ -10,6 +10,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderResourceProbe.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
@@ -406,6 +407,15 @@ public:
       }
       else {
         m_residentLease = m_residentSlot->acquireStrata(identity, [&] {
+          // An ACK does not pin a child. If it vanished or the identity changed,
+          // the slot discards it before this factory runs. Recheck the full cold
+          // source against current host and cgroup headroom before launching.
+          ProviderResourceProbeConfig probe;
+          probe.providerName = spec.metadata.at("evidence.providerName");
+          probe.providerBootId = spec.metadata.at("evidence.providerBootId");
+          const auto host = LinuxProviderResourceProbe(probe).sample(probe.readTimeout);
+          if (!host.isMeasured() || host.effectiveAvailableMemoryBytes() < m_role->maxSourceBytes)
+            throw std::runtime_error("DI_GGUF_STRATA_HOST_CAPACITY");
           requireDeviceCapacity(m_role->requiredDeviceMemoryMb);
           return std::make_unique<GgufStrataSession>(args, m_contextTokens,
             m_strata->vocabularySize, std::chrono::milliseconds(timeout),

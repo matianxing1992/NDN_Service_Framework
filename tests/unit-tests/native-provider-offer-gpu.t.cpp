@@ -110,6 +110,7 @@ BOOST_AUTO_TEST_CASE(ResidentDeviceMemoryIsSignedWithExactIdentityAndUnchangedFr
     row.runtimeGeneration = 2;
     row.residentDeviceMemoryMb = residentMb;
     row.residentWarmDeviceMemoryMb = warmMb;
+    row.residentHostPrivateBytes = warmMb ? (5ULL << 30) : 0;
     return std::vector<NativeResidencyObservationV3>{row};
   };
   std::string signedDigest;
@@ -154,6 +155,7 @@ BOOST_AUTO_TEST_CASE(ResidentDeviceMemoryIsSignedWithExactIdentityAndUnchangedFr
   const auto headroom = measure();
   BOOST_REQUIRE_EQUAL(headroom.residency.size(), 1u);
   BOOST_CHECK_EQUAL(headroom.residency.front().residentWarmDeviceMemoryMb, 1024u);
+  BOOST_CHECK_EQUAL(headroom.residency.front().residentHostPrivateBytes, 5ULL << 30);
   BOOST_CHECK_EQUAL(headroom.residency.front().residentDeviceMemoryMb, 0u);
   BOOST_CHECK_EQUAL(headroom.resources.front().freeMemoryMb, 2622u);
   warmMb = 2623;

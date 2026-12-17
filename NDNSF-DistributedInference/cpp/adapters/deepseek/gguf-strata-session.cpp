@@ -1,5 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-strata-session.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/cuda-device-memory.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderResourceProbe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1097,6 +1098,15 @@ GgufStrataSession::isAlive() const noexcept
   siginfo_t status{};
   return ::waitid(P_PID, m_process->m_child, &status, WEXITED | WNOHANG | WNOWAIT) == 0 &&
          status.si_pid == 0;
+}
+
+std::uint64_t
+GgufStrataSession::privateHostBytes() const
+{
+  if (!isAlive() || m_process->m_active)
+    return 0;
+  const auto bytes = LinuxProviderResourceProbe::privateAnonymousBytes(m_process->m_child);
+  return isAlive() ? bytes : 0;
 }
 
 std::uint64_t
