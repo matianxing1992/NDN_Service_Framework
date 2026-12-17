@@ -6828,8 +6828,8 @@ namespace ndn_service_framework
         return std::optional<ndn::Buffer>(std::move(result.plaintext));
     }
 
-    std::function<bool()>
-    ServiceProvider::CollaborationContext::currentWorkPredicate(
+    auto
+    ServiceProvider::CollaborationContext::makeCurrentWorkCheck(
         std::chrono::steady_clock::time_point deadline) const
     {
         deadline = std::min(deadline, m_assignment.workDeadline);
@@ -6843,8 +6843,8 @@ namespace ndn_service_framework
         // Their authority is the captured dispatch fence; they do not own a
         // User-facing stream lifecycle. Fence an attached lifecycle too, but
         // do not require one merely because the shared Request is streamed.
-        return [workCurrent = m_assignment.workCurrent, workAuthorityRevoked,
-                deadline, lifecycle, control, stopping] {
+        return [workAuthorityRevoked, deadline, lifecycle, control, stopping]
+               (const std::function<bool()>& workCurrent) {
             if (stopping->load()) return false;
             auto* owner = control->acquireOwner();
             if (!owner) return false;
@@ -6859,6 +6859,15 @@ namespace ndn_service_framework
                 (!lifecycle || (
                  !lifecycle->terminalAuthority()->isTerminal() &&
                  !lifecycle->terminalAuthority()->isFenced()));
+        };
+    }
+
+    std::function<bool()>
+    ServiceProvider::CollaborationContext::currentWorkPredicate(
+        std::chrono::steady_clock::time_point deadline) const
+    {
+        return [check = makeCurrentWorkCheck(deadline), current = m_assignment.workCurrent] {
+            return check(current);
         };
     }
 
@@ -6999,7 +7008,8 @@ namespace ndn_service_framework
     ServiceProvider::CollaborationContext::hasCurrentWorkAuthority() const noexcept
     {
         try {
-            return currentWorkPredicate(m_assignment.workDeadline)();
+            // Only an escaping callback needs its own copy of the dispatch fence.
+            return makeCurrentWorkCheck(m_assignment.workDeadline)(m_assignment.workCurrent);
         }
         catch (...) {
             return false;

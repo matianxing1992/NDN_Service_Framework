@@ -3694,6 +3694,40 @@ BOOST_AUTO_TEST_CASE(NextEpochFeedbackUsesSignedStrideAndActualC04Interests)
 }
 BOOST_AUTO_TEST_CASE(CollectiveReferencesRejectInvalidOwnerKindKeyAndStrideBeforeIo) { runTransfer("admission"); }
 
+BOOST_AUTO_TEST_CASE(SynchronousAuthorityChecksBorrowTheLiveDispatchFence)
+{
+  ndn_service_framework::test::BootstrapProfile profile;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  ServiceProvider::CollaborationAssignment assignment;
+  assignment.role = "fixed-assignment";
+  assignment.service = profile.serviceName;
+  assignment.workDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  const auto owner = std::make_shared<bool>(true);
+  long ownersDuringCheck = 0;
+  int calls = 0;
+  assignment.workCurrent = [owner, &ownersDuringCheck, &calls] {
+    ownersDuringCheck = owner.use_count();
+    if (++calls == 3)
+      throw std::runtime_error("authority unavailable");
+    return *owner;
+  };
+  ServiceProvider::CollaborationContext context(environment.provider(0), profile.userIdentity,
+    ndn::Name("/request/live-fence"), RequestMessage(), std::move(assignment));
+  const auto owners = owner.use_count();
+  BOOST_REQUIRE(context.hasCurrentWorkAuthority());
+  BOOST_CHECK_EQUAL(ownersDuringCheck, owners);
+  *owner = false;
+  BOOST_CHECK(!context.hasCurrentWorkAuthority());
+  *owner = true;
+  BOOST_CHECK(!context.hasCurrentWorkAuthority());
+  BOOST_CHECK(context.hasCurrentWorkAuthority());
+  BOOST_REQUIRE(context.revokeCurrentWorkAuthority());
+  BOOST_CHECK(!context.hasCurrentWorkAuthority());
+  BOOST_CHECK_EQUAL(calls, 4);
+}
+
 BOOST_AUTO_TEST_CASE(CurrentLargeFetchRejectsMissingExpiredOrCancelledFenceBeforeIo)
 {
   ndn_service_framework::test::BootstrapProfile profile;
@@ -3722,6 +3756,7 @@ BOOST_AUTO_TEST_CASE(CurrentLargeFetchRejectsMissingExpiredOrCancelledFenceBefor
   const auto future = std::chrono::steady_clock::now() + std::chrono::seconds(1);
   ServiceProvider::CollaborationContext missing(
     provider, profile.userIdentity, requestId, RequestMessage(), assignment);
+  BOOST_CHECK(!missing.hasCurrentWorkAuthority());
   BOOST_CHECK(!missing.fetchEncryptedLargeDataCurrent(source, future));
   assignment.workDeadline = future;
   assignment.workCurrent = [] { return false; };
@@ -3732,6 +3767,7 @@ BOOST_AUTO_TEST_CASE(CurrentLargeFetchRejectsMissingExpiredOrCancelledFenceBefor
   assignment.workDeadline = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
   ServiceProvider::CollaborationContext expired(
     provider, profile.userIdentity, requestId, RequestMessage(), assignment);
+  BOOST_CHECK(!expired.hasCurrentWorkAuthority());
   BOOST_CHECK(!expired.fetchEncryptedLargeDataCurrent(source, future));
   assignment.workDeadline = future;
   ServiceProvider::CollaborationContext callerExpired(

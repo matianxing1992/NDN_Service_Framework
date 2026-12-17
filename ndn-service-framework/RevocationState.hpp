@@ -73,7 +73,8 @@ public:
 
 private:
   template<typename MatchesCertificate>
-  RevocationDecision evaluate(const ndn::Name& identity, bool hasCredential,
+  RevocationDecision evaluate(const ndn::Name& subjectName, size_t identitySize,
+                              bool hasCredential,
                               const ndn::Name& service, const ndn::Name& attribute,
                               ProtectedTransition transition, uint64_t nowMs,
                               MatchesCertificate matchesCertificate) const;

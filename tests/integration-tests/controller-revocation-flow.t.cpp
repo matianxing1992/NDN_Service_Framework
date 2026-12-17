@@ -2783,6 +2783,11 @@ BOOST_AUTO_TEST_CASE(LocalCertificateTargetsCheckBothCurrentWires)
   BOOST_REQUIRE(state.acceptStatus(statusFor({6200, 1}), 1000));
   BOOST_CHECK(allowed(recipient, signer));
   BOOST_CHECK(!allowed(recipient, other));
+  const auto child = keys.createIdentity(ndn::Name("/provider/p1/child"), ndn::EcKeyParams())
+                       .getDefaultKey().getDefaultCertificate();
+  BOOST_CHECK(!allowed(recipient, child));
+  BOOST_CHECK(!allowed(child, recipient));
+  BOOST_CHECK(!allowed(ndn::security::Certificate(), ndn::security::Certificate()));
   BOOST_CHECK(!state.authorize({recipient.getIdentity(), {}, service, attribute},
                                transition, 1000).allowed);
 
@@ -2804,6 +2809,34 @@ BOOST_AUTO_TEST_CASE(LocalCertificateTargetsCheckBothCurrentWires)
   BOOST_CHECK(allowed(replacement, replacement));
   BOOST_CHECK(state.expireStatus({6200, 4}, 5000));
   BOOST_CHECK(!allowed(replacement, replacement));
+}
+
+BOOST_AUTO_TEST_CASE(LocalCredentialIdentityMatchesOnlyCompleteTypedComponents)
+{
+  ndn::KeyChain keys("pib-memory:local-identity", "tpm-memory:local-identity");
+  const auto cert = [&](const ndn::Name& name) {
+    return keys.createIdentity(name, ndn::EcKeyParams()).getDefaultKey().getDefaultCertificate();
+  };
+  const auto parent = cert(ndn::Name("/provider"));
+  const auto actor = cert(ndn::Name("/provider/A"));
+  const auto child = cert(ndn::Name("/provider/A/child"));
+  const auto typed = cert(ndn::Name("/provider").appendSegment(65));
+  const ndn::Name service(SERVICE);
+  const auto attribute = ndn::Name("/SERVICE").append(service);
+  for (const auto& target : {makeIdentityRevocation("/provider/A"),
+                             makeServiceRevocation("/provider/A")}) {
+    RevocationState state(service);
+    BOOST_REQUIRE(state.acceptStatus(statusFor({6200, 1}, {target}), 1000));
+    const auto allowed = [&](const auto& recipient, const auto& signer) {
+      return state.authorizeLocalCredentials(recipient, signer, service, attribute,
+                                              ProtectedTransition::PROVIDER_EXECUTION, 1000).allowed;
+    };
+    BOOST_CHECK(!allowed(actor, actor));
+    BOOST_CHECK(allowed(parent, parent));
+    BOOST_CHECK(allowed(child, child));
+    BOOST_CHECK(allowed(typed, typed));
+    BOOST_CHECK(!allowed(typed, actor));
+  }
 }
 
 BOOST_AUTO_TEST_CASE(CertificateRevocationKeepsReplacementAndUnrelatedIdentityLive)

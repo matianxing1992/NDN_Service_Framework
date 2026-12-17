@@ -1297,6 +1297,7 @@ namespace ndn_service_framework{
                 std::optional<ndn::Buffer> fetchProtectedDataCurrent(
                     const ndn::Name& dataName, const ndn::Name& expectedProducer,
                     std::chrono::steady_clock::time_point deadline);
+                auto makeCurrentWorkCheck(std::chrono::steady_clock::time_point deadline) const;
                 std::function<bool()> currentWorkPredicate(
                     std::chrono::steady_clock::time_point deadline) const;
                 std::function<bool()> currentExactPublicationPredicate() const;

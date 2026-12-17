@@ -172,14 +172,14 @@ RevocationState::currentStatus() const
 
 template<typename MatchesCertificate>
 RevocationDecision
-RevocationState::evaluate(const ndn::Name& identity, bool hasCredential,
+RevocationState::evaluate(const ndn::Name& subjectName, size_t identitySize, bool hasCredential,
                           const ndn::Name& service, const ndn::Name& attribute,
                           ProtectedTransition transition, uint64_t nowMs,
                           MatchesCertificate matchesCertificate) const
 {
   if (!m_hasStatus)
     return {false, "no_authenticated_controller_status"};
-  if (identity.empty() || !hasCredential)
+  if (identitySize == 0 || !hasCredential)
     return {false, "incomplete_authorization_subject"};
   if (service != m_status.getServiceName())
     return {false, "service_scope_mismatch"};
@@ -194,17 +194,19 @@ RevocationState::evaluate(const ndn::Name& identity, bool hasCredential,
     return {false, "controller_status_expired"};
 
   for (const auto& target : targets) {
+    const bool sameIdentity = target.targetIdentity.size() == identitySize &&
+                              subjectName.compare(0, identitySize, target.targetIdentity) == 0;
     bool revoked = false;
     switch (target.kind) {
     case RevocationKind::IDENTITY:
-      revoked = target.targetIdentity == identity;
+      revoked = sameIdentity;
       break;
     case RevocationKind::CERTIFICATE:
-      revoked = (target.targetIdentity.empty() || target.targetIdentity == identity) &&
+      revoked = (target.targetIdentity.empty() || sameIdentity) &&
                 matchesCertificate(target.certificateDigest);
       break;
     case RevocationKind::SERVICE_AUTHORIZATION:
-      revoked = target.targetIdentity == identity && target.serviceName == service &&
+      revoked = sameIdentity && target.serviceName == service &&
                 target.authorizationAttribute == attribute;
       break;
     }
@@ -219,8 +221,9 @@ RevocationState::authorize(const AuthorizationSubject& subject,
                            ProtectedTransition transition,
                            uint64_t nowMs) const
 {
-  return evaluate(subject.identity, !subject.certificateDigest.empty(), subject.serviceName,
-                  subject.authorizationAttribute, transition, nowMs, [&](const auto& digest) {
+  return evaluate(subject.identity, subject.identity.size(), !subject.certificateDigest.empty(),
+                  subject.serviceName, subject.authorizationAttribute, transition, nowMs,
+                  [&](const auto& digest) {
     return sameCertificateDigest(digest, subject.certificateDigest);
   });
 }
@@ -231,8 +234,16 @@ RevocationState::authorizeLocalCredentials(const ndn::security::Certificate& rec
                                            const ndn::Name& service, const ndn::Name& attribute,
                                            ProtectedTransition transition, uint64_t nowMs) const
 {
-  const auto identity = recipient.getIdentity();
-  if (identity != signer.getIdentity())
+  // Compare the exact identity components in the live certificate names.
+  // Materializing both getIdentity() prefixes allocates on every dispatch check.
+  using ndn::security::Certificate;
+  const auto& name = recipient.getName();
+  const auto& signingName = signer.getName();
+  if (!Certificate::isValidName(name) || !Certificate::isValidName(signingName))
+    return {false, "incomplete_authorization_subject"};
+  const auto identitySize = name.size() - Certificate::MIN_CERT_NAME_LENGTH;
+  if (name.size() != signingName.size() ||
+      name.compare(0, identitySize, signingName, 0, identitySize) != 0)
     return {false, "local_credential_identity_mismatch"};
   const auto digest = [] (const ndn::Block& wire) {
     return "sha256:" + ndn::toHex(*ndn::util::Sha256::computeDigest(
@@ -245,7 +256,7 @@ RevocationState::authorizeLocalCredentials(const ndn::security::Certificate& rec
   // and revocation updates take effect on the next check.
   std::string recipientDigest;
   std::string signingDigest;
-  return evaluate(identity, recipientWire.hasWire() && signingWire.hasWire(),
+  return evaluate(name, identitySize, recipientWire.hasWire() && signingWire.hasWire(),
                   service, attribute, transition, nowMs, [&](const auto& target) {
     if (recipientDigest.empty()) {
       recipientDigest = digest(recipientWire);
