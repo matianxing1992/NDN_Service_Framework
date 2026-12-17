@@ -806,7 +806,9 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     mode == "inline-deferred-cancel";
   const bool deferredBarrier = mode == "inline-deferred-barrier";
   const bool cancelManifestMembers = mode == "manifest-authenticated-cancel";
-  const bool serialMember = mode == "serial-member-cancel" || mode == "serial-member-publish";
+  const bool failPreparation = mode == "serial-member-prepare-failure";
+  const bool serialMember = failPreparation || mode == "serial-member-cancel" ||
+                            mode == "serial-member-publish";
   const bool manifestMac = mode == "manifest-authenticated-mac";
   const bool manifestAuthenticated =
     mode == "manifest-authenticated" || cancelManifestMembers || manifestMac;
@@ -1590,26 +1592,39 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     }
     // Leave the Data unpublished and interrupt the actual read after the
     // Face has expressed an Interest. Both callbacks belong to the consumer.
-    std::atomic_bool interrupt{false};
+    std::promise<void> issued;
+    auto interrupt = issued.get_future();
+    bool signalled = false;
     std::thread::id reader, armed, checked;
     auto read = std::async(std::launch::async, [&] {
       reader = std::this_thread::get_id();
       return consumerIo.readSerialMemberInput("session-v3", edge, [&] {
         checked = std::this_thread::get_id();
-        if (interrupt.load())
+        if (interrupt.wait_for(0ms) == std::future_status::ready)
           throw std::runtime_error("serial consumer stopped");
-      }, [&] { armed = std::this_thread::get_id(); });
+      }, [&] {
+        armed = std::this_thread::get_id();
+        if (failPreparation) {
+          if (interrupt.wait_for(5s) != std::future_status::ready)
+            throw std::runtime_error("no Interest during preparation");
+          throw std::runtime_error("reply preparation failed");
+        }
+      });
     });
     environment.pumpUntil([&] {
-      if (segmentInterests != 0)
-        interrupt.store(true);
+      if (segmentInterests != 0 && !signalled) {
+        issued.set_value();
+        signalled = true;
+      }
       return read.wait_for(0ms) == std::future_status::ready;
     });
     BOOST_REQUIRE(read.wait_for(0ms) == std::future_status::ready);
-    BOOST_CHECK_EXCEPTION(read.get(), std::runtime_error, [] (const auto& error) {
-      return std::string(error.what()) == "serial consumer stopped";
+    BOOST_CHECK_EXCEPTION(read.get(), std::runtime_error, [&] (const auto& error) {
+      return std::string(error.what()) ==
+        (failPreparation ? "reply preparation failed" : "serial consumer stopped");
     });
-    BOOST_CHECK(reader == armed && reader == checked);
+    BOOST_CHECK(reader == armed);
+    BOOST_CHECK(checked == (failPreparation ? std::thread::id{} : reader));
     BOOST_CHECK(!PrefetchWorkerOracle::hasCompatibilityWorkers(consumerIo));
     BOOST_CHECK_EQUAL(manifestInterests.load(), 0U);
     BOOST_REQUIRE(!issuedSourceInterests.empty());
@@ -3043,6 +3058,11 @@ BOOST_AUTO_TEST_CASE(SerialExpertPublicationRejectsResubmitAndServesOriginalWire
 BOOST_AUTO_TEST_CASE(SerialMemberGuardCancelsOutstandingInterestsOnReader)
 {
   runTransfer("serial-member-cancel", true, 0, 1);
+}
+
+BOOST_AUTO_TEST_CASE(SerialReplyPreparationFailureCancelsOutstandingInterests)
+{
+  runTransfer("serial-member-prepare-failure", true, 0, 1);
 }
 
 BOOST_AUTO_TEST_CASE(AuthenticatedMemberContentChargesFullWire)
