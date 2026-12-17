@@ -7127,13 +7127,20 @@ installSparseExpertPolicy(ndn_service_framework::test::NdnsfIntegrationEnvironme
 }
 
 static void
-runSelectedExpertProviders(bool native, bool exactDecodeReturns = false,
+runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer transfer =
+                             NativeExpertStream::DecodeTransfer::MANIFESTS,
                            bool dropDecodeReturn = false)
 {
+  const bool exactDecodeReturns = transfer != NativeExpertStream::DecodeTransfer::MANIFESTS;
+  const bool fixed = transfer == NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC;
   const auto* config = native && !exactDecodeReturns ?
     std::getenv("NDNSF_EP_STRATA_TEST_CONFIG") : nullptr;
   std::vector<std::int64_t> prompt, expected;
-  const auto backend = selectedExpertBackend(config, prompt, expected);
+  auto backend = selectedExpertBackend(config, prompt, expected);
+  if (fixed) {
+    backend.environment = ndnsf::di::deepseek::tests::expertChildEnvironment("serialDecode");
+    backend.blocks = 3;
+  }
   const int timeoutMs = config ? 3600000 : 30000;
   auto state = std::make_shared<SparseExpertDispatchState>();
   ndn_service_framework::test::BootstrapProfile profile;
@@ -7218,7 +7225,7 @@ runSelectedExpertProviders(bool native, bool exactDecodeReturns = false,
      exactDecodeReturns}};
   const auto capability = native ? sealer.createCapabilityFromRuns(
     requestIdUri, "1", planDigest, groupId, epoch, members,
-    NativeExpertStream::operations(placement, backend.blocks, 1, exactDecodeReturns),
+    NativeExpertStream::operations(placement, backend.blocks, 1, transfer),
     3U << 20, dropDecodeReturn ? 1000 : 10000, timeoutMs) :
     sealer.createCapability(requestIdUri, "1", planDigest, groupId, epoch, members,
       {dispatchOperation, returnOperation}, 1U << 20, 10000, 60000);
@@ -7727,11 +7734,15 @@ runSelectedExpertProviders(bool native, bool exactDecodeReturns = false,
   const auto firstDroppedReturnMs = std::make_shared<std::atomic<std::int64_t>>(0);
   if (dropDecodeReturn) {
     FaultProfile faults;
-    faults.dropDataPredicate = [firstDroppedReturnMs, returnPrefix] (const ndn::Data& packet) {
+    faults.dropDataPredicate = [firstDroppedReturnMs, returnPrefix, fixed]
+                               (const ndn::Data& packet) {
       const auto& name = packet.getName();
+      // Leave the first row available on the two-segment fixed return.
       const bool drop = returnPrefix.isPrefixOf(name) && name.get(-1).isSegment() &&
+        (!fixed || name.get(-1).toSegment() == 1) &&
         name.toUri(ndn::name::UriFormat::CANONICAL).find(
-          "/8=OP/8=EXPERT_RETURN/8=INDEX/8=3/") != std::string::npos;
+          fixed ? "/8=OP/8=EXPERT_RETURN/8=INDEX/8=5/" :
+                  "/8=OP/8=EXPERT_RETURN/8=INDEX/8=3/") != std::string::npos;
       if (drop) {
         auto expected = std::int64_t{0};
         firstDroppedReturnMs->compare_exchange_strong(expected,
@@ -7909,7 +7920,6 @@ runSelectedExpertProviders(bool native, bool exactDecodeReturns = false,
     if (exactDecodeReturns) {
       // The acknowledged decode members are gone. Only the prompt
       // response and the terminal confirmation have roots.
-      BOOST_CHECK_EQUAL(traffic[0].roots.size(), 3U);
       BOOST_CHECK_EQUAL(traffic[1].roots.size(), 2U);
     }
     else {
@@ -7919,7 +7929,7 @@ runSelectedExpertProviders(bool native, bool exactDecodeReturns = false,
     if (config)
       BOOST_CHECK_GT(traffic[0].roots.size(), backend.launch.totalLayers);
     else
-      BOOST_CHECK_EQUAL(traffic[0].roots.size(), 3U);
+      BOOST_CHECK_EQUAL(traffic[0].roots.size(), fixed ? 2U : 3U);
     BOOST_TEST_MESSAGE("Selected EP prompt=" << prompt.size() << " generated=" << expected.size()
       << " dispatchInterests=" << dispatchInterests << " returnInterests=" << returnInterests
       << " pairs=" << traffic[0].roots.size()
@@ -7971,12 +7981,23 @@ BOOST_AUTO_TEST_CASE(SelectedProvidersExecuteNativeExpertStream)
 
 BOOST_AUTO_TEST_CASE(SelectedProvidersDeriveExactDecodeReturnGeometry)
 {
-  runSelectedExpertProviders(true, true);
+  runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::EXACT_RETURNS);
 }
 
 BOOST_AUTO_TEST_CASE(SelectedProvidersEndExactDecodeReadOnMissingProgress)
 {
-  runSelectedExpertProviders(true, true, true);
+  runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::EXACT_RETURNS, true);
+}
+
+BOOST_AUTO_TEST_CASE(SerialFixedDecodePreservesBothContributionRows)
+{
+  runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC);
+}
+
+BOOST_AUTO_TEST_CASE(SerialFixedDecodeFailsOnMissingSecondReturnSegment)
+{
+  runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC,
+                             true);
 }
 
 BOOST_AUTO_TEST_CASE(SerialEndpointMatchesCertifiedProjectionAtEveryIndex)

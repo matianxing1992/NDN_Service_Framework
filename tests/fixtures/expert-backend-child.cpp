@@ -74,7 +74,8 @@ BOOST_AUTO_TEST_CASE(BackendChild, *boost::unit_test::disabled())
     std::getline(std::cin, line);
     return;
   }
-  if (std::string_view(mode) == "threeProviders") {
+  const bool serialDecode = std::string_view(mode) == "serialDecode";
+  if (serialDecode || std::string_view(mode) == "threeProviders") {
     constexpr std::size_t width = 2048;
     const auto rank = std::stoi(std::getenv("STRATA_NDNSF_EP_PARTITION"));
     const auto rows = [](std::initializer_list<std::pair<float, float>> values) {
@@ -116,14 +117,22 @@ BOOST_AUTO_TEST_CASE(BackendChild, *boost::unit_test::disabled())
     };
     const auto p = ExpertBatch::PROMPT;
     const auto nextLayer = std::int64_t{1} << 32;
-    if (rank == 0) {
+    if (serialDecode || rank == 0) {
       exchange({3, 2, p + 5, p + 1, p + 257}, rows({{1, 2}, {3, 4}}),
                rows({{5, 10}, {1, 2}, {3, 4}}));
+    }
+    if (serialDecode) {
+      // A single peer owns every odd expert. Change both the layer and
+      // activation on the fixed dispatch so stale replies cannot pass.
+      exchange({1, 1, 5}, rows({{4, 7}}), rows({{20, 35}}));
+      exchange({2, 1, nextLayer + 7, nextLayer + 3}, rows({{2, 3}}),
+               rows({{14, 21}, {6, 9}}));
+    }
+    else if (rank == 0) {
       exchange({2, 1, 5, 1}, rows({{4, 7}}), rows({{20, 35}, {4, 7}}));
       // Two exact return rows from one peer, deliberately in descending expert order.
       exchange({2, 1, nextLayer + 8, nextLayer + 5}, rows({{2, 3}}),
                rows({{16, 24}, {10, 15}}));
-      std::cout << "T 7\nDONE 1 3 1 1 length 0 0 0\n" << std::flush;
     }
     else if (rank == 1) {
       exchange({2, 2, p + 1, p + 257}, rows({{1, 2}, {3, 4}}),
@@ -137,6 +146,8 @@ BOOST_AUTO_TEST_CASE(BackendChild, *boost::unit_test::disabled())
       exchange({2, 1, nextLayer + 8, nextLayer + 5}, rows({{2, 3}}),
                rows({{16, 24}, {10, 15}}));
     }
+    if (rank == 0)
+      std::cout << "T 7\nDONE 1 3 1 1 length 0 0 0\n" << std::flush;
     std::getline(std::cin, line);
     return;
   }
