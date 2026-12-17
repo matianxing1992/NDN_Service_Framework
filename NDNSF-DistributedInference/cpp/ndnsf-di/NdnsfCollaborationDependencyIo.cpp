@@ -2458,6 +2458,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         std::chrono::steady_clock::duration decodeImplTime{};
         std::chrono::steady_clock::duration decodeRestTime{};
         ProviderGroupCoordinator::DirectionBatch batch;
+        using ExactName = ProviderGroupCoordinator::ExactSegmentName;
+        std::optional<ExactName> firstName;
         const auto decodeLoopStarted = std::chrono::steady_clock::now();
         for (std::size_t segmentIndex = 0;
              segmentIndex < collected.segments.size(); ++segmentIndex) {
@@ -2466,11 +2468,12 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           // The bounded view is rebuilt from the stored owner and offset, so
           // it stays valid after this request has been parked and resumed.
           const auto wire = fetched.view();
-          // The stored Name is the exact fetched identity. Move it into the
-          // admission value so canonical spelling is derived once and the
-          // decoded segment cannot fall back to its own wire field.
-          ProviderGroupCoordinator::ExactSegmentName exactName(
-            std::move(fetched.name));
+          // Keep the exact fetched identities authoritative. ExactName reuses
+          // the first URI prefix only after comparing the typed components.
+          std::optional<ExactName> sibling;
+          const auto& exactName = firstName
+            ? sibling.emplace(std::move(fetched.name), &*firstName)
+            : firstName.emplace(std::move(fetched.name));
           // The outer signed TensorObject manifest is the authority for the
           // complete ciphertext object. Compact inner segments therefore
           // carry only the operation digest and crypto envelope; restore the
