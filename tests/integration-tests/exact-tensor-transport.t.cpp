@@ -3073,21 +3073,39 @@ BOOST_AUTO_TEST_CASE(AuthenticatedMemberContentChargesFullWire)
       if (interest.getName() == name)
         issued = true;
     });
-  for (auto limit : {bytes - 1, bytes}) {
-    issued = false;
-    auto fetch = Oracle::fetchContent(consumer, name, producer.getName(), metrics, limit);
-    environment.pumpUntil([&] { return issued; });
-    BOOST_REQUIRE(issued);
-    face.receive(data);
-    environment.pumpUntil([&] { return fetch.wait_for(0ms) == std::future_status::ready; });
-    const auto result = fetch.get();
-    BOOST_REQUIRE_EQUAL(static_cast<bool>(result), limit == bytes);
-    if (result) {
-      BOOST_REQUIRE_EQUAL(result->contents.size(), 1U);
-      const auto& actual = result->contents.front();
-      BOOST_CHECK_EQUAL_COLLECTIONS(actual.begin(), actual.end(), payload.begin(), payload.end());
+  const auto checkRead = [&] (std::size_t limit, bool cancel) {
+    // Use a distinct owner so the producer's key cannot mask a stale read.
+    std::weak_ptr<const std::vector<std::uint8_t>> readKey;
+    {
+      auto auth = metrics;
+      auth.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(*metrics.sessionMacKey);
+      readKey = auth.sessionMacKey;
+      issued = false;
+      auto fetch = Oracle::fetchContent(consumer, name, producer.getName(), auth, limit);
+      auth.sessionMacKey.reset();
+      environment.pumpUntil([&] { return issued; });
+      BOOST_REQUIRE(issued);
+      BOOST_REQUIRE(!readKey.expired());
+      if (cancel)
+        fetch.cancel();
+      else
+        face.receive(data);
+      environment.pumpUntil([&] { return fetch.wait_for(0ms) == std::future_status::ready; });
+      const auto result = fetch.get();
+      BOOST_REQUIRE_EQUAL(static_cast<bool>(result), !cancel && limit == bytes);
+      if (result) {
+        BOOST_REQUIRE_EQUAL(result->contents.size(), 1U);
+        const auto& actual = result->contents.front();
+        BOOST_CHECK_EQUAL_COLLECTIONS(actual.begin(), actual.end(), payload.begin(), payload.end());
+      }
     }
-  }
+    // Drain already queued Face cleanup without waiting for a readiness renewal.
+    face.processEvents(ndn::time::milliseconds(-1));
+    BOOST_CHECK(readKey.expired());
+  };
+  checkRead(bytes - 1, false);
+  checkRead(bytes, false);
+  checkRead(bytes, true);
 }
 
 BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)

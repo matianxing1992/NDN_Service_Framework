@@ -15562,6 +15562,9 @@ namespace ndn_service_framework
             std::atomic<std::size_t> sentInterests{0};
             bool retryQueued = false;
             std::size_t lastClaimedRetryAttempt = 0;
+            // Face-thread only. Readiness renewal and the final repair RTO
+            // are mutually exclusive for a given attempt.
+            ndn::scheduler::EventId attemptEvent;
             ndn::ScopedPendingInterestHandle pendingInterest;
             bool inFlight = false;
             ExactClock::time_point sentAt, retryAt;
@@ -16171,16 +16174,23 @@ namespace ndn_service_framework
                 for (auto& handle : pending) cancelPending(std::move(handle));
                 if (completed) {
                     reportFirstRead(std::move(firstReadError));
-                    if (const auto owner = weakOperation.lock()) {
+                    const auto owner = weakOperation.lock();
+                    if (owner) {
                         owner->metrics = state->metrics;
                         owner->recovery.reset();
-                        boost::asio::dispatch(m_face.getIoContext(), [owner] {
+                    }
+                    boost::asio::dispatch(m_face.getIoContext(), [owner, state] {
+                        // A scheduled callback retains the batch and its read keys.
+                        for (auto& member : state->slots) {
+                            member.attemptEvent.cancel();
+                        }
+                        if (owner) {
                             owner->deadlineEvent.cancel();
                             owner->deadlineEvent.reset();
                             owner->cancelEvent.cancel();
                             owner->cancelEvent.reset();
-                        });
-                    }
+                        }
+                    });
                 }
                 else if (retryRecovery) {
                     try {
@@ -17445,6 +17455,9 @@ namespace ndn_service_framework
                 }
 
                 try {
+                    if (attempt > 1) {
+                        slot->attemptEvent.cancel();
+                    }
                     if (awaitsPublication &&
                         issuedLifetimeMs > readinessIntervalMs && (!state->strict || attempt < 6)) {
                         // Renew a long-lived readiness Interest before it expires.
@@ -17452,7 +17465,8 @@ namespace ndn_service_framework
                         // After publication, the replacement uses the published RTO.
                         // This timer is not a loss signal. The Face reports timeout
                         // if the replacement actually expires.
-                        m_scheduler.schedule(ndn::time::milliseconds(readinessIntervalMs),
+                        slot->attemptEvent = m_scheduler.schedule(
+                            ndn::time::milliseconds(readinessIntervalMs),
                             [state, slot, weakRetry, attempt, finish, ownedRequest, index] {
                                 if (!state->completed.load() && !slot->completed.load() &&
                                     !slot->networkExhausted.load(std::memory_order_acquire) &&
@@ -17476,7 +17490,8 @@ namespace ndn_service_framework
                     // Nack/timeout callback harmless; the slot and operation
                     // still share their original attempt budget and deadline.
                     if (recoverMissing && !slot->optional && state->strict && attempt == 6) {
-                        m_scheduler.schedule(ndn::time::milliseconds(issuedLifetimeMs),
+                        slot->attemptEvent = m_scheduler.schedule(
+                            ndn::time::milliseconds(issuedLifetimeMs),
                             [state, slot, retry, attempt] {
                                 if (!state->completed.load() && !slot->completed.load() &&
                                     slot->attempts.load(std::memory_order_relaxed) == attempt) {
