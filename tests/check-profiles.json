@@ -614,6 +614,7 @@
               "TensorParallel/GenerationReuse/ASecondTurnReusesThePreparedUnitAndItsChildSessions",
               "TensorParallel/GenerationReuse/ASecondTurnFindsThePublishedRunnerAndReusesEveryChildSession",
               "TensorParallel/GenerationReuse/AUnitWithoutKvChildrenStillReportsItsOwnState",
+              "Spec217ProviderOfferGpu/StrataExpertReserveChecksReadyAndWarmRebind",
               "Spec217ProviderOfferGpu/CudaMemoryUsesRuntimeUuidInsteadOfNvmlIndex",
               "Spec217ProviderOfferGpu/CudaMemoryRejectsVendorFailuresAndInvalidSizes",
               "Spec217ProviderOfferGpu/OwnedCudaQueryReadsFreshValuesAndDrainsItsSession",
@@ -637,6 +638,7 @@
           ],
           "selector": {
             "include": [
+              "Spec217ProviderOfferGpu/StrataExpertReserveChecksReadyAndWarmRebind",
               "Spec217ProviderOfferGpu/CudaMemoryUsesRuntimeUuidInsteadOfNvmlIndex",
               "Spec217ProviderOfferGpu/CudaMemoryRejectsVendorFailuresAndInvalidSizes",
               "Spec217ProviderOfferGpu/OwnedCudaQueryReadsFreshValuesAndDrainsItsSession",
