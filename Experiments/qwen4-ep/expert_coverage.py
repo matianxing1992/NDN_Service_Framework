@@ -98,8 +98,12 @@ def _fields(line):
     return dict(item.split('=', 1) for item in line.split() if '=' in item)
 
 
-class DecodeTiming:
-    """Join serial two-role decode markers by request, operation and planned name."""
+_PROMPT_PEER = re.compile(
+    r'NDNSF_EP_PROMPT_PEER layer=(\d+) start=(\d+) rows=(\d+) hot=(\d+) cold=(\d+)')
+
+
+class ExchangeTiming:
+    """Join serial two-role markers by request, operation and planned name."""
 
     def __init__(self, requests):
         self.requests = requests
@@ -109,16 +113,44 @@ class DecodeTiming:
         self.packets = defaultdict(dict)
         self._seal = defaultdict(deque)
         self._active = None
+        self._reading = {}
+        self._blocks = {}
 
-    def observe(self, role, line):
+    def _publication_sample(self, role, line):
         # A logger line can share its newline with a stdout measurement.
         if 'NDNSF_DI_SEAL_SPLIT_MS ' in line:
             line, _, sample = line.partition('NDNSF_DI_SEAL_SPLIT_MS ')
             fields = _fields(sample)
-            self._seal[role].append((int(fields['segments']), float(fields['seal']),
-                                     float(fields['encode'])))
+            self._seal[role].append(dict(segments=int(fields['segments']),
+                                         seal=float(fields['seal']), encode=float(fields['encode'])))
+        # These three stdout records are serialized by the publishing worker.
+        # Attach the two manifest-only splits to that worker's last seal.
+        for marker, keys in (
+                ('NDNSF_CORE_PUBLISH_SPLIT_MS ', ('prepare', 'packet_copy', 'commit')),
+                ('NDNSF_DI_PUBLISH_SPLIT_MS ', ('manifest_build', 'manifest_sign',
+                                               'manifest_encode'))):
+            if marker not in line:
+                continue
+            line, _, sample = line.partition(marker)
+            fields = _fields(sample)
+            if not self._seal[role]:
+                raise ValueError('EP publication split before seal')
+            split = self._seal[role][-1]
+            for key in keys:
+                value = float(fields[key])
+                if key in split or not isfinite(value) or value < 0:
+                    raise ValueError('invalid EP publication split')
+                split[key] = value
+        return line
+
+    def observe(self, role, line):
+        if '_SPLIT_MS ' in line:
+            line = self._publication_sample(role, line)
         if 'stage=DEPENDENCY_FETCH ' in line:
-            fields = _fields(line)
+            # A Face trace can precede or follow the stage on the same line.
+            # Both have steady_us. Only the stage clock bounds the fetch.
+            stage_line = line.split('stage=DEPENDENCY_FETCH ', 1)[1]
+            fields = _fields(stage_line.partition('EP_ROOT_WIRE ')[0])
             op = int(fields['operationIndex'])
             key = fields['requestId'], op
             stage = fields['status']
@@ -128,8 +160,31 @@ class DecodeTiming:
             if name != fields['plannedName'] or stage in marks:
                 raise ValueError('ambiguous EP fetch markers')
             marks[stage] = int(fields['steady_us'])
+            if stage == 'begin':
+                if role in self._reading:
+                    raise ValueError('overlapping EP reads')
+                self._reading[role] = key
+            elif self._reading.pop(role, None) != key:
+                raise ValueError('unmatched EP read completion')
             if role == 'remote':
                 self._active = key if stage == 'complete' else None
+        elif 'NDNSF_EP_PROMPT_PEER ' in line:
+            match = _PROMPT_PEER.search(line)
+            if (role != 'remote' or not match or not self._active or
+                    self._active in self._blocks):
+                raise ValueError('unmatched EP prefill block')
+            self._blocks[self._active] = tuple(map(int, match.groups()))
+        elif ('phase=tensor_segments_decode_decrypt ' in line or
+              'phase=tensor_reconstruct_validate ' in line):
+            fields = _fields(line)
+            key = self._reading.get(role)
+            if not key or key[0] != fields['requestId'] or role != fields['role']:
+                raise ValueError('unmatched EP input phase')
+            marks = self.fetch[key][1]
+            phase, duration = fields['phase'], int(fields['duration_us'])
+            if duration < 0 or phase in marks:
+                raise ValueError('invalid EP input phase')
+            marks[phase] = duration
         elif 'phase=expert_backend_decode ' in line:
             fields = _fields(line)
             if (role != 'remote' or not self._active or self._active in self.backend or
@@ -156,7 +211,7 @@ class DecodeTiming:
             'interests', 'interestBytes', 'data', 'dataBytes', 'receivedInterests',
             'receivedData', 'firstInterestUs', 'lastDataUs', 'segmentInterestUs', 'segmentDataUs')}
 
-    def _direction(self, request_id, op, exact):
+    def _direction(self, request_id, op, exact, prefill):
         name, marks = self.fetch.pop((request_id, op))
         # stdout sealing measurements and logger publications can interleave.
         # Each stream is serial. Consume both in plan order, including prefill
@@ -164,7 +219,8 @@ class DecodeTiming:
         role = 'remote' if op % 2 else 'main'
         if not self._seal[role] or not self.publish[role]:
             raise ValueError('missing EP publication or sealing measurement')
-        segments, seal, encode = self._seal[role].popleft()
+        split = self._seal[role].popleft()
+        segments, seal, encode = split['segments'], split['seal'], split['encode']
         if segments <= 0 or not all(isfinite(x) and x >= 0 for x in (seal, encode)):
             raise ValueError('invalid EP sealing sample')
         session, published = self.publish[role].popleft()
@@ -180,21 +236,38 @@ class DecodeTiming:
         first, last = int(consumer['firstInterestUs']), int(consumer['lastDataUs'])
         if not 0 < marks['begin'] <= first <= last <= marks['complete']:
             raise ValueError('noncausal EP fetch window')
+        result = dict(interests=int(consumer['interests']),
+                      interestBytes=int(consumer['interestBytes']),
+                      data=int(producer['data']), dataBytes=int(producer['dataBytes']),
+                      sealMs=seal, encodeMs=encode, faceUs=last - first,
+                      beginUs=marks['begin'], firstInterestUs=first,
+                      lastDataUs=last, completeUs=marks['complete'])
+        if prefill:
+            # Counts include the manifest, pages and any retries. A manifest
+            # transfer cannot be timed from the first ten member samples.
+            if min(result['data'], result['interests'], int(consumer['receivedData'])) <= segments:
+                raise ValueError('incomplete EP prefill wire counts')
+            if (marks['tensor_segments_decode_decrypt'] + marks['tensor_reconstruct_validate'] >
+                    marks['complete'] - marks['begin']):
+                raise ValueError('EP prefill input phases exceed fetch window')
+            result.update(segments=segments, manifestBuildMs=split['manifest_build'],
+                          manifestSignMs=split['manifest_sign'],
+                          manifestEncodeMs=split['manifest_encode'], corePrepareMs=split['prepare'],
+                          packetCopyMs=split['packet_copy'], commitMs=split['commit'],
+                          openUs=marks['tensor_segments_decode_decrypt'],
+                          reconstructUs=marks['tensor_reconstruct_validate'])
+            return result
         # The first dispatch discovers the phase through a manifest. Its
         # segment stamps alone cannot describe the complete exchange.
         span = _member_window(producer, consumer) if exact else None
         if span and segments != int(producer['data']):
             raise ValueError('EP seal and wire segment counts differ')
-        return dict(interests=int(consumer['interests']), interestBytes=int(consumer['interestBytes']),
-                    data=int(producer['data']), dataBytes=int(producer['dataBytes']),
-                    sealMs=seal, encodeMs=encode, faceUs=last - first,
-                    beginUs=marks['begin'], firstInterestUs=first,
-                    lastDataUs=last, completeUs=marks['complete'],
-                    **(span or dict(firstArrivalUs=None, lastArrivalUs=None,
-                                    firstSendUs=None, lastSendUs=None)))
+        result.update(span or dict(firstArrivalUs=None, lastArrivalUs=None,
+                                   firstSendUs=None, lastSendUs=None))
+        return result
 
     def rows(self):
-        """Report one row per active decode exchange. Face windows can overlap."""
+        """Report each active prefill and decode exchange. Face windows can overlap."""
         for request in self.requests:
             rid = request['requestId']
             first = request['promptBlocks']
@@ -202,27 +275,34 @@ class DecodeTiming:
             end = first + request['decodeBlocks']
             previous_dispatch = previous_reply = 0
             for i in range(end + 1):
-                dispatch = self._direction(rid, 2 * i, first < i < end)
-                reply = self._direction(rid, 2 * i + 1, first <= i < end)
+                dispatch = self._direction(rid, 2 * i, first < i < end, i < first)
+                reply = self._direction(rid, 2 * i + 1, first <= i < end, i < first)
                 if dispatch['beginUs'] < previous_dispatch or reply['beginUs'] < previous_reply:
                     raise ValueError('out-of-order serial EP fetch')
                 previous_dispatch, previous_reply = dispatch['completeUs'], reply['completeUs']
-                if not first <= i < end:
+                if i == end:
                     continue
-                token = bisect_left(times, reply['completeUs'])
-                backend, backend_end = self.backend.pop((rid, 2 * i))
-                earliest = dispatch['completeUs'] + backend
-                latest = reply['firstSendUs'] or reply['lastDataUs']
-                if (token == len(times) or backend < 0 or earliest > latest or
-                        (backend_end is not None and not earliest <= backend_end <= latest)):
-                    raise ValueError('EP decode markers outside the exchange')
-                row = dict(requestId=rid, phase=request['phase'], token=token + 1,
-                           exchange=i, backendAndIpcUs=backend, backendEndUs=backend_end)
+                if i < first:
+                    layer, start, rows, hot, cold = self._blocks.pop((rid, 2 * i))
+                    if dispatch['completeUs'] > reply['lastDataUs']:
+                        raise ValueError('noncausal EP prefill return')
+                    row = dict(requestId=rid, phase=request['phase'], exchange=i, layer=layer,
+                               start=start, rows=rows, hot=hot, cold=cold)
+                else:
+                    token = bisect_left(times, reply['completeUs'])
+                    backend, backend_end = self.backend.pop((rid, 2 * i))
+                    earliest = dispatch['completeUs'] + backend
+                    latest = reply['firstSendUs'] or reply['lastDataUs']
+                    if (token == len(times) or backend < 0 or earliest > latest or
+                            (backend_end is not None and not earliest <= backend_end <= latest)):
+                        raise ValueError('EP decode markers outside the exchange')
+                    row = dict(requestId=rid, phase=request['phase'], token=token + 1,
+                               exchange=i, backendAndIpcUs=backend, backendEndUs=backend_end)
                 for direction, data in [('dispatch', dispatch), ('return', reply)]:
                     row.update((direction + '_' + k, v) for k, v in data.items())
                 yield row
-        if (self.backend or self.fetch or self.packets or any(self._seal.values()) or
-                any(self.publish.values())):
+        if (self._blocks or self.backend or self.fetch or self.packets or
+                any(self._seal.values()) or any(self.publish.values())):
             raise ValueError('unmatched EP timing markers')
 
 
@@ -314,8 +394,7 @@ def coverage_receipt(main, remote, completed, *, inputs=4096, outputs=512, round
         info['rows'] += active
         info['routes'] += routes
         info['blocks'] += blocks
-    for match in re.finditer(r'NDNSF_EP_PROMPT_PEER layer=(\d+) start=(\d+) rows=(\d+) hot=(\d+) cold=(\d+)',
-                             remote):
+    for match in _PROMPT_PEER.finditer(remote):
         layer, start, active, hot, cold = map(int, match.groups())
         peer_blocks.append((layer, start, active, hot, cold))
         info = peer_prompt.setdefault(layer, dict(rows=0, hot=0, cold=0, blocks=0))

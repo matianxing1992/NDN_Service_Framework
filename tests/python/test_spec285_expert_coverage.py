@@ -1,4 +1,4 @@
-"""Host-side reconciliation of the Strata routing and EP decode logs."""
+"""Host-side reconciliation of the Strata routing and EP exchange logs."""
 
 from pathlib import Path
 import runpy
@@ -99,13 +99,16 @@ class ExpertCoverageTest(unittest.TestCase):
         self.assertFalse(check(main, peer)['promptMatch'])
 
 
-class DecodeTimingTest(unittest.TestCase):
+class ExchangeTimingTest(unittest.TestCase):
     def sample(self, *, wrong_name=False, wrong_count=False, extra_seal=False, retry=False,
-               overlap=False):
-        # One first decode, one fixed-size dispatch, then the terminal echo.
-        timing = coverage['DecodeTiming']([dict(requestId='r', phase='warm', promptBlocks=0,
-                                                decodeBlocks=2, timesUs=[90, 190])])
-        for op in range(6):
+               overlap=False, prefill=False, defect=None):
+        # Optional prompt block, first decode, fixed dispatch, terminal echo.
+        offset = 100 if prefill else 0
+        request = dict(requestId='r', phase='warm', promptBlocks=int(prefill),
+                       decodeBlocks=2, timesUs=[offset + 90, offset + 190])
+        timing = coverage['ExchangeTiming']([request])
+        for op in range(6 + 2 * int(prefill)):
+            block = prefill and op < 2
             reply = op % 2
             producer, consumer = ('remote', 'main') if reply else ('main', 'remote')
             kind = 'EXPERT_RETURN' if reply else 'EXPERT_DISPATCH'
@@ -113,25 +116,50 @@ class DecodeTimingTest(unittest.TestCase):
             name = key + '/8=RANK/8=0'
             t = 50 * op - (70 if overlap and op == 2 else 0)
             for stage, stamp in [('begin', t + 1), ('complete', t + 40)]:
-                timing.observe(consumer, f'stage=DEPENDENCY_FETCH status={stage} requestId=r '
-                               f'operationIndex={op} plannedName={name} steady_us={stamp}')
-            segments = 2 if op == 3 and wrong_count else 1
+                if block and stage == 'complete':
+                    rid = 'other' if defect == 'wrong_session' else 'r'
+                    duration = 35 if defect == 'overrun' else op + 2
+                    for phase in ('tensor_segments_decode_decrypt', 'tensor_reconstruct_validate'):
+                        timing.observe(consumer, f'phase={phase} requestId={rid} '
+                                       f'duration_us={duration} role={consumer}')
+                line = (f'stage=DEPENDENCY_FETCH status={stage} requestId=r '
+                        f'steady_us={stamp} plannedName={name} operationIndex={op} microbatch=0')
+                if block:
+                    trace = f'EP_ROOT_WIRE kind=dataSent steady_us={stamp + 1} name=/other'
+                    line = trace + line if stage == 'begin' else line + trace
+                timing.observe(consumer, line)
+            if block and not reply and defect != 'missing_block':
+                peer = 'NDNSF_EP_PROMPT_PEER layer=3 start=64 rows=2 hot=5 cold=1'
+                timing.observe('remote', peer)
+                if defect == 'extra_block':
+                    timing.observe('remote', peer)
+            segments = (2 + op) if block else (2 if op == 3 and wrong_count else 1)
             seal = f'NDNSF_DI_SEAL_SPLIT_MS segments={segments} seal=0.1 encode=0.01'
-            if reply and op < 4:
+            if reply and not block and op < 4 + 2 * int(prefill):
                 # stdout can be appended to the logger's last field.
                 seal = (f'phase=expert_backend_decode requestId=r duration_us=5 '
                         f'steady_us={t + 2}' + seal)
             timing.observe(producer, seal)
+            if block:
+                core = (f'NDNSF_CORE_PUBLISH_SPLIT_MS prepare={op + 1} '
+                        'packet_copy=0.02 commit=0.03')
+                if defect != 'missing_core':
+                    timing.observe(producer, core)
+                if defect == 'duplicate_core':
+                    timing.observe(producer, core)
+                timing.observe(producer, 'NDNSF_DI_PUBLISH_SPLIT_MS manifest_build=0.1 '
+                               'manifest_sign=0.01 manifest_encode=0.04')
             if wrong_name and op == 3:
                 name += '/8=changed'
             timing.observe(producer, f'direction=publish-exact-ndn producer={producer} '
                            f'session=r planned_name={name}')
             for role in (producer, consumer):
                 sent = role == producer
+                packets = segments + int(defect != 'no_root') if block else 1
                 timing.record_wire(role, dict(
-                    name=key, data=int(sent), receivedData=int(not sent), dataBytes=80,
-                    interests=2 if retry and op == 3 else int(not sent), interestBytes=10,
-                    receivedInterests=int(sent), firstInterestUs=t + 5, lastDataUs=t + 30,
+                    name=key, data=packets * sent, receivedData=packets * (not sent), dataBytes=80,
+                    interests=2 if retry and op == 3 else packets * (not sent), interestBytes=10,
+                    receivedInterests=packets * sent, firstInterestUs=t + 5, lastDataUs=t + 30,
                     segmentInterestUs=str(t + (8 if sent else 5)),
                     segmentDataUs=str(t + (20 if sent else 30))))
         if extra_seal:
@@ -152,6 +180,28 @@ class DecodeTimingTest(unittest.TestCase):
         for defect in ('wrong_name', 'wrong_count', 'extra_seal', 'overlap'):
             with self.subTest(defect=defect), self.assertRaises(ValueError):
                 self.sample(**{defect: True})
+
+    def test_prefill_and_decode_are_separate(self):
+        block, first, second = self.sample(prefill=True)
+        self.assertEqual((block['layer'], block['start'], block['rows'], block['hot'],
+                          block['cold']), (3, 64, 2, 5, 1))
+        self.assertEqual((block['dispatch_segments'], block['return_segments']), (2, 3))
+        self.assertEqual((block['dispatch_data'], block['return_data']), (3, 4))
+        self.assertEqual((block['dispatch_corePrepareMs'], block['return_corePrepareMs']), (1, 2))
+        self.assertEqual((block['dispatch_openUs'], block['return_reconstructUs']), (2, 3))
+        self.assertEqual((block['dispatch_beginUs'], block['dispatch_completeUs']), (1, 40))
+        self.assertEqual((block['return_beginUs'], block['return_completeUs']), (51, 90))
+        self.assertNotIn('token', block)
+        self.assertNotIn('return_firstSendUs', block)
+        self.assertEqual([first['token'], second['token']], [1, 2])
+        self.assertIsNone(first['dispatch_firstSendUs'])
+        self.assertEqual(second['dispatch_firstSendUs'], 220)
+
+    def test_invalid_prefill_measurements(self):
+        for defect in ('wrong_session', 'missing_block', 'extra_block', 'no_root',
+                       'missing_core', 'duplicate_core', 'overrun'):
+            with self.subTest(defect=defect), self.assertRaises((ValueError, KeyError)):
+                self.sample(prefill=True, defect=defect)
 
 
 class MemberWindowTest(unittest.TestCase):

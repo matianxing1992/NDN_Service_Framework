@@ -14,7 +14,8 @@ import subprocess
 import tempfile
 import time
 
-from expert_coverage import DecodeTiming, coverage_receipt, timing_summary, transfer_timing_receipt
+from expert_coverage import (ExchangeTiming, coverage_receipt, timing_summary,
+                             transfer_timing_receipt)
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE.parents[1] / 'tests/minindn'
@@ -223,7 +224,7 @@ def paired_transfer_timing(output, receipt):
 def exchange_wire_receipt(output, receipt):
     fields = ('interests', 'interestBytes', 'data', 'dataBytes')
     wire = {}
-    decode = DecodeTiming(receipt['requests']) if receipt.get('exactDecodeDispatches') else None
+    timing = ExchangeTiming(receipt['requests']) if receipt.get('exactDecodeDispatches') else None
     for role in ('main', 'remote'):
         totals = dict.fromkeys(fields, 0)
         names = set()
@@ -234,12 +235,12 @@ def exchange_wire_receipt(output, receipt):
                 if line.startswith('EP_EXCHANGE_WIRE_LIMIT '):
                     truncated = True
                 if not line.startswith('EP_EXCHANGE_WIRE name='):
-                    if decode:
-                        decode.observe(role, line)
+                    if timing:
+                        timing.observe(role, line)
                     continue
                 record = dict(item.split('=', 1) for item in line.split()[1:])
-                if decode:
-                    decode.record_wire(role, record)
+                if timing:
+                    timing.record_wire(role, record)
                 names.add(record['name'])
                 for field in fields:
                     totals[field] += int(record[field])
@@ -255,21 +256,32 @@ def exchange_wire_receipt(output, receipt):
             'interestToLastDataFaceWindowMs': timing_summary(face_windows_ms),
             'traceLimitReached': truncated,
         }
-    if decode:
+    if timing:
         if not all(stats['coverageMatchesFaceTotals'] for stats in wire.values()):
             raise ValueError('incomplete EP exchange trace')
-        path = output / 'decode-exchanges.csv'
+        decode_path = output / 'decode-exchanges.csv'
+        prefill_path = output / 'prefill-exchanges.csv'
         counts = dict(rows=0, pairedDispatches=0, pairedReturns=0)
-        with path.open('x', newline='') as stream:
-            for row in decode.rows():
+        blocks = 0
+        with decode_path.open('x', newline='') as decode, \
+                prefill_path.open('x', newline='') as prefill:
+            for row in timing.rows():
+                if 'layer' in row:
+                    if not blocks:
+                        block_writer = csv.DictWriter(prefill, fieldnames=row.keys())
+                        block_writer.writeheader()
+                    block_writer.writerow(row)
+                    blocks += 1
+                    continue
                 if not counts['rows']:
-                    writer = csv.DictWriter(stream, fieldnames=row.keys())
+                    writer = csv.DictWriter(decode, fieldnames=row.keys())
                     writer.writeheader()
                 writer.writerow(row)
                 counts['rows'] += 1
                 counts['pairedDispatches'] += row['dispatch_firstSendUs'] is not None
                 counts['pairedReturns'] += row['return_firstSendUs'] is not None
-        receipt['decodeTiming'] = dict(file=path.name, **counts)
+        receipt['decodeTiming'] = dict(file=decode_path.name, **counts)
+        receipt['prefillTiming'] = dict(file=prefill_path.name, rows=blocks)
     return wire
 
 
