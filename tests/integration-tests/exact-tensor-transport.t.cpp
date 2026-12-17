@@ -7096,6 +7096,45 @@ BOOST_AUTO_TEST_CASE(DirectionMacAuthenticatesOriginalSignedBytes)
   BOOST_CHECK(ServiceProvider::verifyCollaborationDataMac(decoded, key, mode));
 }
 
+BOOST_AUTO_TEST_CASE(SelectedExpertBackendUsesProfileBudgets)
+{
+  NativeJson settings = {
+    {"arguments", {"/strata", "--gpu", "0", "--expert-cache", "3200", "--max-context", "4608"}},
+    {"environment", NativeJson::object()}};
+  const auto backend = gpuExpertBackend(settings, 4096, 512);
+  BOOST_CHECK_EQUAL(backend.hotSlots, 3200);
+  BOOST_CHECK_EQUAL(backend.launch.contextTokens, 4608);
+  BOOST_CHECK_THROW(gpuExpertBackend(settings, 4096, 513), std::invalid_argument);
+
+  auto& args = settings.at("arguments");
+  args.at(6) = "4607";
+  BOOST_CHECK_THROW(gpuExpertBackend(settings, 4096, 512), std::invalid_argument);
+  args.at(6) = "8192";
+  args.at(4) = "4800";
+  const auto original = gpuExpertBackend(settings, 4096, 512);
+  BOOST_CHECK_EQUAL(original.hotSlots, 4800);
+  BOOST_CHECK_EQUAL(original.launch.contextTokens, 8192);
+
+  for (const auto index : {4, 6}) {
+    const auto saved = args.at(index);
+    for (const auto* invalid : {"", "-1", "0", "1x", "2147483648", "auto"}) {
+      args.at(index) = invalid;
+      BOOST_CHECK_THROW(gpuExpertBackend(settings, 97, 16), std::invalid_argument);
+    }
+    args.at(index) = saved;
+    const auto option = args.at(index - 1);
+    args.at(index - 1) = "--other";
+    BOOST_CHECK_THROW(gpuExpertBackend(settings, 97, 16), std::invalid_argument);
+    args.at(index - 1) = option;
+    auto duplicate = settings;
+    duplicate.at("arguments").push_back(option);
+    duplicate.at("arguments").push_back(saved);
+    BOOST_CHECK_THROW(gpuExpertBackend(duplicate, 97, 16), std::invalid_argument);
+  }
+  args.erase(args.end() - 1);
+  BOOST_CHECK_THROW(gpuExpertBackend(settings, 97, 16), std::invalid_argument);
+}
+
 static SelectedExpertBackend
 selectedExpertBackend(const char* config, std::vector<std::int64_t>& prompt,
                       std::vector<std::int64_t>& expected)

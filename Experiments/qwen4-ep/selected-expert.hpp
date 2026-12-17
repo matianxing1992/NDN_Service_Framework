@@ -12,7 +12,9 @@
 #include <openssl/crypto.h>
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
+#include <iterator>
 #include <set>
 
 namespace ndnsf::di::ep {
@@ -148,13 +150,30 @@ gpuExpertBackend(const NativeJson& settings, std::size_t promptSize, std::size_t
       std::count(args.begin(), args.end(), "--gpu") != 1 ||
       settings.at("environment").contains("CUDA_VISIBLE_DEVICES"))
     throw std::invalid_argument("EP profile requires a single unmasked --gpu 0");
+  // The role adapter rewrites the cache arguments for each GPU. Carry the
+  // admitted budget through that rewrite and the context through READY.
+  const auto positiveOption = [&](const std::string& option) {
+    const auto it = std::find(args.begin(), args.end(), option);
+    if (it == args.end() || std::next(it) == args.end() ||
+        std::find(std::next(it), args.end(), option) != args.end())
+      throw std::invalid_argument("EP profile requires a single " + option);
+    const auto& text = *std::next(it);
+    const auto* end = text.data() + text.size();
+    int value = 0;
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value <= 0)
+      throw std::invalid_argument("EP profile requires a positive integer for " + option);
+    return value;
+  };
+  backend.hotSlots = positiveOption("--expert-cache");
+  launch.contextTokens = positiveOption("--max-context");
+  if (promptSize + maxNew > launch.contextTokens)
+    throw std::invalid_argument("EP workload exceeds profile context");
   launch.arguments.insert(launch.arguments.end(), {"--ple-io", "direct"});
-  launch.contextTokens = 8192;
   launch.vocabularySize = 248320;
   launch.totalLayers = 40;
   for (const auto& [name, field] : settings.at("environment").items())
     backend.environment.push_back(name + "=" + field.get<std::string>());
-  backend.hotSlots = 4800;
   backend.blocks = launch.totalLayers * ((promptSize + 30) / 32 + launch.maxNewTokens);
   return backend;
 }
