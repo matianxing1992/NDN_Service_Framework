@@ -318,7 +318,7 @@ def sample_gpus(receipt):
                 receipt['gpuProcesses'] = processes
 
 
-def check_tensor_cpu(processes, cpu, *, bind=False):
+def check_tensor_cpu(processes, cpu, *, bind=False, batch_workers=False):
     counts = {}
     for role in ('main', 'remote', 'fast'):
         child = processes[role]
@@ -329,10 +329,21 @@ def check_tensor_cpu(processes, cpu, *, bind=False):
         if bind:
             for task in tasks.iterdir():
                 os.sched_setaffinity(int(task.name), {cpu})
-        masks = [os.sched_getaffinity(int(task.name)) for task in tasks.iterdir()]
-        if not masks or any(mask != {cpu} for mask in masks):
+        tids = [int(task.name) for task in tasks.iterdir()]
+        if not tids or any(os.sched_getaffinity(tid) != {cpu} for tid in tids):
             raise RuntimeError(f'{role} threads not confined to tensor CPU {cpu}')
-        counts[role] = len(masks)
+        if batch_workers:
+            # The actor's main thread pumps its Face. Keep it and Fast on SCHED_OTHER.
+            for tid in tids:
+                worker = role != 'fast' and tid != child.pid
+                if bind and worker:
+                    if os.sched_getscheduler(tid) != os.SCHED_OTHER:
+                        raise RuntimeError(f'{role} worker {tid} needs normal scheduling')
+                    os.sched_setscheduler(tid, os.SCHED_BATCH, os.sched_param(0))
+                expected = os.SCHED_BATCH if worker else os.SCHED_OTHER
+                if os.sched_getscheduler(tid) != expected:
+                    raise RuntimeError(f'{role} thread {tid} has unexpected scheduling policy')
+        counts[role] = len(tids)
     return counts
 
 
@@ -370,7 +381,7 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_d
 
 def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False,
         rounds=1, provider_cpus=None, exact_decode_dispatches=False, direction_mac=False,
-        fast_forwarder=False, tensor_cpu=None):
+        fast_forwarder=False, tensor_cpu=None, tensor_batch_workers=False):
     provider_cpus = provider_cpus or {}
     receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches,
                       direction_mac)
@@ -501,9 +512,12 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                 sample_gpus(receipt)
                 if (tensor_cpu is not None and 'tensorCpu' not in receipt and
                         'gpuProcesses' in receipt):
-                    counts = check_tensor_cpu(processes, tensor_cpu, bind=True)
+                    counts = check_tensor_cpu(processes, tensor_cpu, bind=True,
+                                              batch_workers=tensor_batch_workers)
                     receipt['tensorCpu'] = dict(cpu=tensor_cpu, boundUs=time.monotonic_ns() // 1000,
                                                 threads=counts, rounds=[])
+                    if tensor_batch_workers:
+                        receipt['tensorCpu']['batchWorkers'] = True
                 sample_memory(receipt, processes)
                 time.sleep(1)
             if user.returncode != 0 or 'EP_MATCH ' not in (output / (requester + '.log')).read_text():
@@ -513,7 +527,8 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
             if tensor_cpu is not None:
                 if 'tensorCpu' not in receipt:
                     raise RuntimeError('both GPU backends required before tensor CPU binding')
-                receipt['tensorCpu']['rounds'].append(check_tensor_cpu(processes, tensor_cpu))
+                counts = check_tensor_cpu(processes, tensor_cpu, batch_workers=tensor_batch_workers)
+                receipt['tensorCpu']['rounds'].append(counts)
         receipt['success'] = True
     finally:
         stop.touch()
@@ -555,6 +570,8 @@ if __name__ == '__main__':
                            help='pin main and remote EP providers to nonoverlapping CPU lists')
     placement.add_argument('--tensor-cpu', type=int, metavar='CPU',
                            help='pin both Provider processes and Fast to one CPU after GPU startup')
+    parser.add_argument('--tensor-batch-workers', action='store_true',
+                        help='with --tensor-cpu, use Linux SCHED_BATCH for non-main Provider threads')
     args = parser.parse_args()
     if args.exact_decode_returns and not args.edge_mac:
         parser.error('--exact-decode-returns needs --edge-mac')
@@ -562,6 +579,8 @@ if __name__ == '__main__':
         parser.error('--exact-decode-dispatches needs --exact-decode-returns')
     if args.direction_mac and not args.exact_decode_dispatches:
         parser.error('--direction-mac needs --exact-decode-dispatches')
+    if args.tensor_batch_workers and args.tensor_cpu is None:
+        parser.error('--tensor-batch-workers needs --tensor-cpu')
     if args.tensor_cpu is not None:
         if not args.fast_forwarder:
             parser.error('--tensor-cpu needs --fast-forwarder')
@@ -585,4 +604,4 @@ if __name__ == '__main__':
         run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
             args.timing, args.edge_mac, args.exact_decode_returns, args.rounds,
             provider_cpus, args.exact_decode_dispatches, args.direction_mac, args.fast_forwarder,
-            args.tensor_cpu)
+            args.tensor_cpu, args.tensor_batch_workers)
