@@ -2096,6 +2096,16 @@ BOOST_AUTO_TEST_CASE(NativeTensorEndpointUsesOneExactManifestAndSegmentGrammar)
   BOOST_CHECK_THROW(makeTensorSegmentDataName(full, 0), std::length_error);
 }
 
+BOOST_AUTO_TEST_CASE(NativePlanningDigestPreservesBinaryInput)
+{
+  const std::uint8_t binary[] = {0, 128, 255, 0};
+  BOOST_CHECK_EQUAL(nativePlanningDigest(binary, sizeof(binary)),
+    "sha256:8233fa52c030218cf2dfaeba9adb96645f22cc83766d412166335a2d49fc73bb");
+  BOOST_CHECK_EQUAL(nativePlanningDigest(nullptr, 0),
+    "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  BOOST_CHECK_THROW(nativePlanningDigest(nullptr, 1), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(NativeTensorC04WireGoldensBindCompleteEndpointAndSignedStride)
 {
   auto value = endpoint(std::string(80, 'r'), "sink", digest('f'));

@@ -8046,6 +8046,11 @@ BOOST_AUTO_TEST_CASE(SerialEndpointMatchesCertifiedProjectionAtEveryIndex)
 
   ndnsf::di::detail::TensorEndpointSeries series(ep);
   const auto first = series.project(0);
+  // Pin the bounded manifest transcript independently of the shared projection helpers.
+  BOOST_CHECK_EQUAL(first.endpointDigest,
+    "sha256:09ec52641b4d12455b541ea58fbfb1c63cc5090bbf343925ef20208f162a76c6");
+  BOOST_CHECK_EQUAL(first.executionObjectDigest,
+    "31fcb995a5577e6191d6e98d55947f10fe90601a0608f1843dcee1849398c38c");
   for (const auto index : {0, 2, 100, 10000, 51036, 2}) {
     auto reference = ep;
     reference.round = index;
