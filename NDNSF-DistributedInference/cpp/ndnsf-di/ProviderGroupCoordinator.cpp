@@ -1790,8 +1790,13 @@ deriveNonceWithDigest(
   std::uint64_t segmentNo)
 {
   requireNonEmpty(exactDataName, "exactDataName");
+  constexpr std::string_view DOMAIN = "NDNSF_DATA_V1/NONCE";
   Bytes input;
-  appendString(input, "NDNSF_DATA_V1/NONCE");
+  // The transcript includes six length prefixes and three fixed-width integers.
+  input.reserve(9 * sizeof(std::uint64_t) + DOMAIN.size() + capability.capabilityDigest.size() +
+                manifest.producerRank.size() + manifest.tensorDigest.size() +
+                manifestDigest.size() + exactDataName.size());
+  appendString(input, DOMAIN);
   appendString(input, capability.capabilityDigest);
   appendU64(input, capability.epoch);
   appendU64(input, manifest.operationIndex);
@@ -1800,8 +1805,9 @@ deriveNonceWithDigest(
   appendString(input, manifestDigest);
   appendString(input, exactDataName);
   appendU64(input, segmentNo);
-  const auto digest = sha256(input);
-  return Bytes(digest.begin(), digest.begin() + NONCE_BYTES);
+  auto digest = sha256(input);
+  digest.resize(NONCE_BYTES);
+  return digest;
 }
 
 } // namespace

@@ -1125,6 +1125,12 @@ BOOST_AUTO_TEST_CASE(CompactExpertReturnPreservesOperationKeyTranscript)
   const auto actual = ProviderGroupCoordinator::deriveOperationKey(
     ProviderGroupBytes(32, 0x5a), capability, manifest);
   BOOST_CHECK(actual == expected);
+  // Independent SHA-256 vector: the first 12 bytes of the nonce digest.
+  const ProviderGroupBytes expectedNonce{
+    0x2d, 0xd5, 0x84, 0x18, 0x80, 0xe3, 0x73, 0xf6, 0x10, 0xe0, 0x2f, 0x5e
+  };
+  BOOST_CHECK(ProviderGroupCoordinator::deriveNonce(
+    capability, manifest, "/provider/P2/return/seg=257", 257) == expectedNonce);
 }
 
 BOOST_AUTO_TEST_CASE(OperationKeyAndNonceBindExactTensorAndDataName)
