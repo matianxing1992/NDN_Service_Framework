@@ -1241,6 +1241,74 @@ BOOST_AUTO_TEST_CASE(SignedPacketLimitAndRejectedBatchVisibility)
                               "core-exact-data-admission"), 2U);
 }
 
+BOOST_AUTO_TEST_CASE(ExactBatchPreservesOrderAndRejectsDuplicateNamesBeforeIo)
+{
+  BootstrapProfile profile;
+  profile.providerCount = 2;
+  NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == EnvironmentStatus::Ready);
+  environment.enableProductionIngressForTest();
+
+  auto& producer = environment.provider(0);
+  auto& consumer = environment.provider(1);
+  auto& producerFace = environment.providerFace(0);
+  auto& consumerFace = environment.providerFace(1);
+  const auto prefix = ndn::Name(producer.getName()).append("exact-order");
+  const auto a = ndn::Name(prefix).appendSegment(255);
+  const auto b = ndn::Name(prefix).appendSegment(256);
+  const auto c = ndn::Name(prefix).appendSegment(257);
+  std::size_t sent = 0;
+  ndn::signal::ScopedConnection interests = consumerFace.onSendInterest.connect(
+    [&] (const ndn::Interest& interest) {
+      if (prefix.isPrefixOf(interest.getName()))
+        ++sent;
+      producerFace.receive(interest);
+    });
+  ndn::signal::ScopedConnection data = producerFace.onSendData.connect(
+    [&] (const ndn::Data& packet) { consumerFace.receive(packet); });
+
+  ServiceProvider::CollaborationAssignment assignment;
+  assignment.role = "producer";
+  assignment.service = profile.serviceName;
+  assignment.workDeadline = std::chrono::steady_clock::now() + 90s;
+  assignment.workCurrent = [] { return true; };
+  const ndn::Name request("/exact-order/request");
+  ServiceProvider::CollaborationContext publisher(
+    producer, profile.userIdentity, request, RequestMessage(), assignment);
+  ServiceProvider::CollaborationContext receiver(
+    consumer, profile.userIdentity, request, RequestMessage(), assignment);
+  auto read = [&] (const std::vector<ndn::Name>& names) {
+    return receiver.startSignedExactDataBatch("order", names, producer.getName(), 5000,
+      {}, {}, ServiceProvider::ExactDataFetchPhase::Published);
+  };
+  const ndn::Buffer one{1}, two{2}, three{3};
+  const auto before = consumerFace.getNPendingInterests();
+  for (const auto& names : std::vector<std::vector<ndn::Name>>{
+         {a, b, b}, {a, b, a}, {a, ndn::Name(), b}}) {
+    BOOST_CHECK(!publisher.publishSignedExactData(
+      "order", {{names[0], three}, {names[1], two}, {names[2], one}}, 60000));
+    auto rejected = read(names);
+    BOOST_REQUIRE(rejected.wait_for(0ms) == std::future_status::ready);
+    BOOST_CHECK(!rejected.get());
+  }
+  BOOST_REQUIRE(publisher.publishSignedExactData("order", {{b, two}, {c, three}, {a, one}},
+                                                60000));
+  for (const auto& names : std::vector<std::vector<ndn::Name>>{{a, b, c}, {c, a, b}}) {
+    auto batch = read(names);
+    environment.pumpUntil([&] { return batch.wait_for(0ms) == std::future_status::ready; });
+    const auto result = batch.get();
+    BOOST_REQUIRE(result);
+    BOOST_REQUIRE_EQUAL(result->contents.size(), names.size());
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      BOOST_REQUIRE_EQUAL(result->contents[i].size(), 1U);
+      BOOST_CHECK_EQUAL(result->contents[i].front(), names[i][-1].toSegment() - 254);
+    }
+    BOOST_CHECK_EQUAL(consumerFace.getNPendingInterests(), before);
+  }
+  BOOST_CHECK_EQUAL(sent, 6U);
+}
+
 BOOST_AUTO_TEST_CASE(Spec231ExactPublicationRejectsMissingExpiredAndRevokedAuthority)
 {
   runSpec231ExactPublicationAuthorityCase(false);
