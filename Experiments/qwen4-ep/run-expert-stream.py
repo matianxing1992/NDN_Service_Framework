@@ -1,6 +1,7 @@
 """Run cold and optional warm pinned EP requests through installed C++ actors."""
 
 import argparse
+import csv
 import hashlib
 from itertools import takewhile
 import json
@@ -13,7 +14,7 @@ import subprocess
 import tempfile
 import time
 
-from expert_coverage import coverage_receipt, timing_summary, transfer_timing_receipt
+from expert_coverage import DecodeTiming, coverage_receipt, timing_summary, transfer_timing_receipt
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE.parents[1] / 'tests/minindn'
@@ -222,6 +223,7 @@ def paired_transfer_timing(output, receipt):
 def exchange_wire_receipt(output, receipt):
     fields = ('interests', 'interestBytes', 'data', 'dataBytes')
     wire = {}
+    decode = DecodeTiming(receipt['requests']) if receipt.get('exactDecodeDispatches') else None
     for role in ('main', 'remote'):
         totals = dict.fromkeys(fields, 0)
         names = set()
@@ -232,8 +234,12 @@ def exchange_wire_receipt(output, receipt):
                 if line.startswith('EP_EXCHANGE_WIRE_LIMIT '):
                     truncated = True
                 if not line.startswith('EP_EXCHANGE_WIRE name='):
+                    if decode:
+                        decode.observe(role, line)
                     continue
                 record = dict(item.split('=', 1) for item in line.split()[1:])
+                if decode:
+                    decode.record_wire(role, record)
                 names.add(record['name'])
                 for field in fields:
                     totals[field] += int(record[field])
@@ -249,6 +255,21 @@ def exchange_wire_receipt(output, receipt):
             'interestToLastDataFaceWindowMs': timing_summary(face_windows_ms),
             'traceLimitReached': truncated,
         }
+    if decode:
+        if not all(stats['coverageMatchesFaceTotals'] for stats in wire.values()):
+            raise ValueError('incomplete EP exchange trace')
+        path = output / 'decode-exchanges.csv'
+        counts = dict(rows=0, pairedDispatches=0, pairedReturns=0)
+        with path.open('x', newline='') as stream:
+            for row in decode.rows():
+                if not counts['rows']:
+                    writer = csv.DictWriter(stream, fieldnames=row.keys())
+                    writer.writeheader()
+                writer.writerow(row)
+                counts['rows'] += 1
+                counts['pairedDispatches'] += row['dispatch_firstSendUs'] is not None
+                counts['pairedReturns'] += row['return_firstSendUs'] is not None
+        receipt['decodeTiming'] = dict(file=path.name, **counts)
     return wire
 
 
@@ -548,8 +569,11 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
         if receipt['success']:
             receipt['success'] = check_roles(output, receipt)
         if receipt['success'] and timing:
-            receipt['transferTiming'] = paired_transfer_timing(output, receipt)
-            receipt['exchangeWire'] = exchange_wire_receipt(output, receipt)
+            try:
+                receipt['transferTiming'] = paired_transfer_timing(output, receipt)
+                receipt['exchangeWire'] = exchange_wire_receipt(output, receipt)
+            except (KeyError, ValueError, OSError) as error:
+                receipt.update(success=False, timingError=str(error))
         receipt['wall'] = time.time() - receipt['start']
         (output / 'result.json').write_text(json.dumps(receipt, indent=2) + '\n')
     if not receipt['success']:

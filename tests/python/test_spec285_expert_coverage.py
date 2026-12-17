@@ -1,4 +1,4 @@
-"""Host-side reconciliation of the two Strata prefill logs."""
+"""Host-side reconciliation of the Strata routing and EP decode logs."""
 
 from pathlib import Path
 import runpy
@@ -6,8 +6,9 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-coverage_receipt = runpy.run_path(str(ROOT / 'Experiments/qwen4-ep/expert_coverage.py'))[
-    'coverage_receipt']
+coverage = runpy.run_path(str(ROOT / 'Experiments/qwen4-ep/expert_coverage.py'))
+coverage_receipt = coverage['coverage_receipt']
+_member_window = coverage['_member_window']
 
 
 def records(rounds):
@@ -96,6 +97,97 @@ class ExpertCoverageTest(unittest.TestCase):
         peer[0] = peer[0].replace('hot=5', 'hot=4')
         peer[40] = peer[40].replace('hot=0', 'hot=1')
         self.assertFalse(check(main, peer)['promptMatch'])
+
+
+class DecodeTimingTest(unittest.TestCase):
+    def sample(self, *, wrong_name=False, wrong_count=False, extra_seal=False, retry=False,
+               overlap=False):
+        # One first decode, one fixed-size dispatch, then the terminal echo.
+        timing = coverage['DecodeTiming']([dict(requestId='r', phase='warm', promptBlocks=0,
+                                                decodeBlocks=2, timesUs=[90, 190])])
+        for op in range(6):
+            reply = op % 2
+            producer, consumer = ('remote', 'main') if reply else ('main', 'remote')
+            kind = 'EXPERT_RETURN' if reply else 'EXPERT_DISPATCH'
+            key = f'/8={producer}/8=OP/8={kind}/8=INDEX/8={op}'
+            name = key + '/8=RANK/8=0'
+            t = 50 * op - (70 if overlap and op == 2 else 0)
+            for stage, stamp in [('begin', t + 1), ('complete', t + 40)]:
+                timing.observe(consumer, f'stage=DEPENDENCY_FETCH status={stage} requestId=r '
+                               f'operationIndex={op} plannedName={name} steady_us={stamp}')
+            segments = 2 if op == 3 and wrong_count else 1
+            seal = f'NDNSF_DI_SEAL_SPLIT_MS segments={segments} seal=0.1 encode=0.01'
+            if reply and op < 4:
+                # stdout can be appended to the logger's last field.
+                seal = (f'phase=expert_backend_decode requestId=r duration_us=5 '
+                        f'steady_us={t + 2}' + seal)
+            timing.observe(producer, seal)
+            if wrong_name and op == 3:
+                name += '/8=changed'
+            timing.observe(producer, f'direction=publish-exact-ndn producer={producer} '
+                           f'session=r planned_name={name}')
+            for role in (producer, consumer):
+                sent = role == producer
+                timing.record_wire(role, dict(
+                    name=key, data=int(sent), receivedData=int(not sent), dataBytes=80,
+                    interests=2 if retry and op == 3 else int(not sent), interestBytes=10,
+                    receivedInterests=int(sent), firstInterestUs=t + 5, lastDataUs=t + 30,
+                    segmentInterestUs=str(t + (8 if sent else 5)),
+                    segmentDataUs=str(t + (20 if sent else 30))))
+        if extra_seal:
+            timing.observe('main', seal)
+        return list(timing.rows())
+
+    def test_token_boundary_and_first_dispatch(self):
+        first, second = self.sample()
+        self.assertEqual([first['token'], second['token']], [1, 2])
+        self.assertIsNone(first['dispatch_firstSendUs'])
+        self.assertEqual(second['dispatch_firstSendUs'], 120)
+        self.assertEqual(second['backendEndUs'], 152)
+        self.assertEqual(second['return_faceUs'], 25)
+        self.assertEqual(second['return_firstSendUs'], 170)
+        self.assertIsNone(self.sample(retry=True)[1]['return_firstSendUs'])
+
+    def test_bad_joins(self):
+        for defect in ('wrong_name', 'wrong_count', 'extra_seal', 'overlap'):
+            with self.subTest(defect=defect), self.assertRaises(ValueError):
+                self.sample(**{defect: True})
+
+
+class MemberWindowTest(unittest.TestCase):
+    def test_member_window_and_invalid_exchanges(self):
+        def valid():
+            producer = {
+                'data': '2', 'receivedInterests': '2',
+                'segmentInterestUs': '17,12,0,0,0,0,0,0,0,0',
+                'segmentDataUs': '20,18,0,0,0,0,0,0,0,0',
+            }
+            consumer = {
+                'interests': '2', 'receivedData': '2',
+                'firstInterestUs': '10', 'lastDataUs': '23',
+                'segmentInterestUs': '15,10,0,0,0,0,0,0,0,0',
+                'segmentDataUs': '23,22,0,0,0,0,0,0,0,0',
+            }
+            return producer, consumer
+
+        self.assertEqual(_member_window(*valid()),
+                         dict(firstArrivalUs=12, lastArrivalUs=17, firstSendUs=18, lastSendUs=20))
+        cases = [
+            ({'receivedInterests': '3'}, {'interests': '3'}),
+            ({'segmentDataUs': '20,0,0,0,0,0,0,0,0,0'}, {}),
+            ({'segmentDataUs': '20,18,5,0,0,0,0,0,0,0'}, {}),
+            ({}, {'firstInterestUs': '15'}),
+            ({}, {'lastDataUs': '22'}),
+            ({'segmentInterestUs': '17,9,0,0,0,0,0,0,0,0'}, {}),
+            ({'segmentDataUs': '16,18,0,0,0,0,0,0,0,0'}, {}),
+            ({'segmentDataUs': '24,18,0,0,0,0,0,0,0,0'}, {}),
+        ]
+        for producer_edit, consumer_edit in cases:
+            producer, consumer = valid()
+            producer.update(producer_edit)
+            consumer.update(consumer_edit)
+            with self.subTest(producer=producer_edit, consumer=consumer_edit):
+                self.assertIsNone(_member_window(producer, consumer))
 
 
 if __name__ == '__main__':
