@@ -1,0 +1,189 @@
+{
+  "catalog": {
+    "input_format": "OPAQUE",
+    "max_payload_bytes": 4096,
+    "model": {
+      "adapter": {
+        "abi": "ndnsf-deepseek-v41-gguf-cpu-v1",
+        "backends": [
+          "deepseek-v41-gguf-cpu",
+          "deepseek-v41-gguf-cuda"
+        ],
+        "deterministic_analysis": true,
+        "graph_inspectable": true,
+        "graph_schema_digest": "sha256:557b99c83824b11fa834f86cd08285c487281de864452e5332ce1525b8898cf1",
+        "input_schema_digest": "sha256:557b99c83824b11fa834f86cd08285c487281de864452e5332ce1525b8898cf1",
+        "model_formats": [
+          "gguf"
+        ],
+        "name": "deepseek-v41",
+        "options_schema_digest": "sha256:557b99c83824b11fa834f86cd08285c487281de864452e5332ce1525b8898cf1",
+        "precisions": [
+          "float32"
+        ],
+        "result_schema_digest": "sha256:557b99c83824b11fa834f86cd08285c487281de864452e5332ce1525b8898cf1",
+        "split_schema_digest": "sha256:557b99c83824b11fa834f86cd08285c487281de864452e5332ce1525b8898cf1",
+        "splittable": true,
+        "state_digest": "sha256:557b99c83824b11fa834f86cd08285c487281de864452e5332ce1525b8898cf1",
+        "state_schema_digest": "sha256:557b99c83824b11fa834f86cd08285c487281de864452e5332ce1525b8898cf1",
+        "tasks": [
+          "task"
+        ],
+        "version": "1"
+      },
+      "content_digest": "sha256:1f8fe563f6fdafc27b006ba4abdbe6ce3f17486c1ac133b9245ede5d9aedd730",
+      "graph_digest": "sha256:a21937c10cac6336b040185eda93c496c04f5cc5811729bd5dfa9e709eafa6dd",
+      "model_format": "gguf",
+      "model_name": "/Model/DeepSeekV41Flash1214",
+      "precision": "float32",
+      "semantics_digest": "sha256:557b99c83824b11fa834f86cd08285c487281de864452e5332ce1525b8898cf1",
+      "source_revision": "d84dcdef7b153330554f89c54070152486b12b8f"
+    },
+    "recipe": {
+      "artifact_profile_digest": "sha256:76b718a5f4a6a6b4aa0ce319cf0ce7574c81b399249588dc2527ee6eb3363c85",
+      "backend_abi_by_role": {
+        "Stage0": "ndnsf-deepseek-v41-gguf-cpu-v1",
+        "Stage1": "ndnsf-deepseek-v41-gguf-cpu-v1"
+      },
+      "protection_epoch": "epoch-1",
+      "quantization": "iq1-m-iq4-nl"
+    },
+    "schema": "ndnsf-di-native-request-catalog-v1",
+    "source": {
+      "canonical_graph_digest": "sha256:a21937c10cac6336b040185eda93c496c04f5cc5811729bd5dfa9e709eafa6dd",
+      "data_name": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/requester/model/1f8fe563f6fdafc27b006ba4abdbe6ce3f17486c1ac133b9245ede5d9aedd730",
+      "digest": "sha256:1f8fe563f6fdafc27b006ba4abdbe6ce3f17486c1ac133b9245ede5d9aedd730",
+      "gguf_material_index": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/material-index.json",
+      "gguf_metadata_directory": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/metadata",
+      "gguf_role_index": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/role-materials.json",
+      "model_manifest_digest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b"
+    },
+    "splitter": {
+      "cuts": [
+        20
+      ],
+      "kind": "DEEPSEEK_V41_GGUF",
+      "resources_by_role": {
+        "Stage0": {
+          "activation_bytes": 0,
+          "backends": [
+            "deepseek-v41-gguf-cpu"
+          ],
+          "kv_bytes": 0,
+          "safety_margin": 1.0,
+          "transient_bytes": 0,
+          "weight_bytes": 209601186301,
+          "workspace_bytes": 0
+        },
+        "Stage1": {
+          "activation_bytes": 0,
+          "backends": [
+            "deepseek-v41-gguf-cpu"
+          ],
+          "kv_bytes": 0,
+          "safety_margin": 1.0,
+          "transient_bytes": 0,
+          "weight_bytes": 139809064829,
+          "workspace_bytes": 0
+        }
+      },
+      "roles": [
+        "Stage0",
+        "Stage1"
+      ]
+    }
+  },
+  "core": {
+    "authority_identity": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/controller",
+    "group": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/group",
+    "requester_identity": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/requester",
+    "trust_schema_file": "/var/lib/ndnsf-di/spec291-real-deploy-2/trust-schema.conf"
+  },
+  "fixed_placement": {
+    "role_providers": {
+      "Stage0": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0",
+      "Stage1": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1"
+    }
+  },
+  "grant": {
+    "authority_identity": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/authority",
+    "authority_public_key_file": "/var/lib/ndnsf-di/spec291-real-deploy-2/artifact-keys/issuer-public.pem",
+    "authority_service": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/grants",
+    "protection_epoch": "epoch-1",
+    "requester_private_key_file": "/var/lib/ndnsf-di/spec291-real-deploy-2/artifact-keys/requester-private.pem"
+  },
+  "limits": {
+    "bootstrap_ms": 120000,
+    "max_assembled_bytes": 1048576,
+    "max_prepared_bytes": 550024249344,
+    "max_prepared_entries": 8,
+    "max_source_bytes": 274877906944
+  },
+  "offer_admission": {
+    "candidate_digest": "sha256:f9c665538c6223353d58792347f6bf5ed15b7ad7b0695dc37fb56e7132e831c0",
+    "policy": {
+      "candidateDigest": "sha256:f9c665538c6223353d58792347f6bf5ed15b7ad7b0695dc37fb56e7132e831c0",
+      "candidateId": "deepseek-v41-flash-1214-q1m-cpu-pp2",
+      "entries": [
+        {
+          "certificateName": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0/KEY/%E5%12%CEW%DA%CC%B9w/spec242/v=1797545731220",
+          "keyLocatorPrefix": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0/KEY/%E5%12%CEW%DA%CC%B9w",
+          "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0",
+          "service": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/infer",
+          "signerKeyId": "sha256:74a37534c97f6b3eb4b86589880ef47a92f000432f91f21226aab0f29927d6bc"
+        },
+        {
+          "certificateName": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1/KEY/%25%5C%9E%0Dq%7D%D7x/spec242/v=1797545731347",
+          "keyLocatorPrefix": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1/KEY/%25%5C%9E%0Dq%7D%D7x",
+          "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1",
+          "service": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/infer",
+          "signerKeyId": "sha256:85d6987aa8476af3cf03ad9ab8aeae9b13d9ddf43fa3967778aaecc6ef3b988b"
+        }
+      ],
+      "schema": "spec180-provider-offer-trust-v1",
+      "trustSchema": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/trust"
+    },
+    "public_key_files": {
+      "sha256:74a37534c97f6b3eb4b86589880ef47a92f000432f91f21226aab0f29927d6bc": "/var/lib/ndnsf-di/spec291-real-deploy-2/artifact-keys/stage0-offer-public.pem",
+      "sha256:85d6987aa8476af3cf03ad9ab8aeae9b13d9ddf43fa3967778aaecc6ef3b988b": "/var/lib/ndnsf-di/spec291-real-deploy-2/artifact-keys/stage1-offer-public.pem"
+    }
+  },
+  "request": {
+    "ack_timeout_ms": 5000,
+    "adapter_composition_digest": "sha256:feb0f8bbf6b707ad04ab2c88cd920f8bfd45fc3c7d8d2e1696c41cc78c157494",
+    "generation_mode": "TOKEN_STREAMING",
+    "independent_requests": true,
+    "input_layout_digest": "sha256:557b99c83824b11fa834f86cd08285c487281de864452e5332ce1525b8898cf1",
+    "interest_lifetime_ms": 5000,
+    "max_candidates": 1,
+    "max_event_retries": 8,
+    "max_policy_ms": 5000,
+    "no_progress_ms": 900000,
+    "options_file": "/var/lib/ndnsf-di/spec291-real-deploy-2/generation-options.json",
+    "provider_names": [
+      "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0",
+      "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1"
+    ],
+    "schema": "ndnsf-di-native-request-runtime-v1",
+    "security_policy_digest": "sha256:f83a0c16b7521073d7cef5c65b8171fdc03371545f7d6e8a8d51d4550f9cd7af",
+    "service": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/infer",
+    "task": "task",
+    "task_descriptor_digest": "sha256:557b99c83824b11fa834f86cd08285c487281de864452e5332ce1525b8898cf1",
+    "timeout_ms": 3600000,
+    "tokenizer_digest": "sha256:c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
+  },
+  "schema": "ndnsf-di-native-requester-v1",
+  "statistics_file": "/tmp/spec291-t04/stats2.base.jsonl",
+  "turns": [
+    {
+      "input_file": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/input.bundle",
+      "options_file": "/var/lib/ndnsf-di/spec291-real-deploy-2/generation-options.json",
+      "output_file": "/var/lib/ndnsf-di/spec291-real-deploy-2/output/first.json"
+    },
+    {
+      "input_file": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/input.bundle",
+      "options_file": "/var/lib/ndnsf-di/spec291-real-deploy-2/generation-options.json",
+      "output_file": "/var/lib/ndnsf-di/spec291-real-deploy-2/output/repeat.json"
+    }
+  ]
+}

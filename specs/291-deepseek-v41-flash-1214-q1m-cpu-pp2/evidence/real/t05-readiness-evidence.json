@@ -1,33 +1,77 @@
 {
-  "alignedRunMonitor": {
-    "maxProviderRss": 1195077632,
-    "maxTotalRss": 1512808448,
-    "memTotal": 468968001536,
-    "minDiskAvail": 320011698176,
-    "minMemAvailable": 457581707264,
-    "note": "monitor samples ps over matching processes; peak provider RSS is an upper bound because command lines containing provider/stage are included",
-    "samples": 79,
-    "swapTotal": 0
+  "diagnosticCommand": "NDNSF_DI_DIAGNOSTIC_LOG_FILTER='*=WARN' ndnsf-di cluster up --config ... --debug",
+  "diagnosticLogging": true,
+  "openChecks": [],
+  "openat": {
+    "allUnderPreparedCache": true,
+    "command": "sudo -n env NDNSF_DI_DIAGNOSTIC_LOG_FILTER='*=WARN' strace -f -e trace=openat -o /tmp/spec291-t04/openat.log /usr/local/bin/ndnsf-di cluster up --config /var/lib/ndnsf-di/spec291-real-deploy-2/deployment.json --debug --timeout 18000",
+    "failedGgufOpens": [],
+    "fullLogRetained": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/t05-openat.log",
+    "note": "openat sampling covers the strace debug boot e5583957; full log retained outside Git; all .gguf opens are Stage0/Stage1/metadata under prepared cache.",
+    "schema": "ndnsf-spec291-t05-shard-openat-v1",
+    "sourcePathOpenLines": [],
+    "uniqueGgufPaths": [
+      {
+        "opens": 22,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf"
+      },
+      {
+        "opens": 3914,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf"
+      },
+      {
+        "opens": 878,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf"
+      },
+      {
+        "opens": 14,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf"
+      },
+      {
+        "opens": 16,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf"
+      },
+      {
+        "opens": 14,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf"
+      },
+      {
+        "opens": 2270,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf"
+      },
+      {
+        "opens": 2498,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf"
+      },
+      {
+        "opens": 2,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/metadata/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf"
+      }
+    ]
   },
-  "diagnosticLogging": false,
-  "openChecks": [
-    "literal NDNSF_DI_NATIVE_PROVIDER_READY marker not captured because diagnostic_logging=false",
-    "opened shard path tracing not captured; admission evidence shows prepared-cache artifact digests and source path absent"
-  ],
-  "recordedAt": 1797479441,
+  "recordedAt": 1797546765,
+  "roleAndMaterialDigests": {
+    "Stage0": "sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5",
+    "Stage1": "sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336",
+    "materialIndexDigest": "sha256:1f8fe563f6fdafc27b006ba4abdbe6ce3f17486c1ac133b9245ede5d9aedd730",
+    "modelManifestDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b"
+  },
+  "root": "/var/lib/ndnsf-di/spec291-real-deploy-2",
   "runs": [
     {
-      "bootId": "e70ba673ccfb4b58a483b6c4557e173f",
-      "operation": "COMPLETE",
+      "bootId": "7c466514b9c44a1b9b9b8985967a47ac",
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy-2/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/7c466514b9c44a1b9b9b8985967a47ac",
       "providers": {
         "stage0": {
           "admittedArtifactDigest": "sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5",
           "admittedModelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+          "executionEvidenceObservedLine": "1797545763.724488  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_EXECUTION_EVIDENCE_OBSERVED {\"schema\":\"ndnsf-di-execution-evidence-v1\",\"providerName\":\"\\/ndnsf-di\\/spec273\\/deepseek-v41-flash-1214-q1m-cpu-pp2\\/stage0\",\"providerBootId\":\"1797545749527614\",\"evidenceEpoch\":\"1\",\"runnerKind\":\"deepseek-v41-gguf-cpu\",\"realCompute\":\"true\",\"device\":{\"kind\":\"cpu\",\"id\":\"0\",\"ids\":[\"0\"]},\"runtimeVersion\":\"ndnsf-deepseek-v41-gguf-cpu-v1\",\"modelDigest\":\"sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b\",\"planDigest\":\"sha256:bf2a90e776794c502124922180952374515a8bd1335075b7171cdc59637aea27\",\"artifactDigests\":{\"Stage0\":\"sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5\"},\"roles\":[\"Stage0\"],\"nodeProviderAssignments\":\"\",\"cpuFallbackUsed\":\"false\",\"loadCompleted\":\"true\",\"warmupCompleted\":\"false\",\"warmupSkippedUnrankedInput\":\"false\",\"warmupDeferredDependencyInput\":\"true\",\"gpuUuid\":\"\",\"providerProfilePath\":\"\",\"createdAtMs\":\"1797545749518\",\"processId\":\"152035\",\"cudaVisibleDevices\":\"\",\"gpuIdentitySource\":\"\",\"requestId\":\"\\/NDNSF\\/DI\\/REQUEST\\/ecaeaa559971d7531e990daf7f894a83-1\",\"attemptEpoch\":\"1\",\"executionCompleted\":\"true\",\"exactForwardCacheHit\":\"false\",\"profileRequestId\":\"\",\"profileAttemptEpoch\":\"0\"}",
           "finalExecutionEvidence": {
             "artifactDigests": {
               "Stage0": "sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5"
             },
             "cpuFallbackUsed": "false",
+            "cudaVisibleDevices": "",
             "device": {
               "id": "0",
               "ids": [
@@ -38,30 +82,32 @@
             "executionCompleted": "true",
             "loadCompleted": "true",
             "modelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
-            "planDigest": "sha256:a2508946736e4133f7b8e7c809a20dc2b8fae7ac815c4dc3d22c7382e068b984",
+            "planDigest": "sha256:bf2a90e776794c502124922180952374515a8bd1335075b7171cdc59637aea27",
             "realCompute": "true",
-            "runnerKind": "deepseek-v41-gguf-cpu",
-            "runtimeVersion": "ndnsf-deepseek-v41-gguf-cpu-v1"
+            "runnerKind": "deepseek-v41-gguf-cpu"
           },
-          "planDigest": "sha256:a2508946736e4133f7b8e7c809a20dc2b8fae7ac815c4dc3d22c7382e068b984",
-          "providerBootId": "1797498954657997",
-          "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1",
-          "requests": 2,
-          "serveReady": {
-            "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0",
-            "providerBootId": "1797498954657997",
-            "schema": "ndnsf-di-native-request-statistics-v1",
-            "type": "serve-ready"
-          }
+          "literalNativeProviderReady": [
+            "1797545750.261943  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_NATIVE_PROVIDER_READY provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0 activeRoles=1"
+          ],
+          "planDigest": "sha256:bf2a90e776794c502124922180952374515a8bd1335075b7171cdc59637aea27",
+          "providerBootReadyMarker": [
+            "1797545750.261847  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_PROVIDER_BOOT_READY provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0 providerBootId=1797545749527614 attemptAuthority=fresh kvState=fresh"
+          ],
+          "runnerReadyLines": [
+            "1797545752.074377  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_PROVIDER_STAGE stage=RUNNER_READY status=observed requestId=/NDNSF/DI/REQUEST/ecaeaa559971d7531e990daf7f894a83-1 provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0 role=Stage0 planDigest=sha256:bf2a90e776794c502124922180952374515a8bd1335075b7171cdc59637aea27 attemptEpoch=1 steady_us=136763028710 preparationId=1",
+            "1797545826.133674  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_PROVIDER_STAGE stage=RUNNER_READY status=observed requestId=/NDNSF/DI/REQUEST/ecaeaa559971d7531e990daf7f894a83-2 provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0 role=Stage0 planDigest=sha256:28efb494ce0b892140e425c3f57fcec95411914c3c0f39bb68b8a57133d01748 attemptEpoch=1 steady_us=136837087997 preparationId=1"
+          ]
         },
         "stage1": {
           "admittedArtifactDigest": "sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336",
           "admittedModelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+          "executionEvidenceObservedLine": "1797545776.363017  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_EXECUTION_EVIDENCE_OBSERVED {\"schema\":\"ndnsf-di-execution-evidence-v1\",\"providerName\":\"\\/ndnsf-di\\/spec273\\/deepseek-v41-flash-1214-q1m-cpu-pp2\\/stage1\",\"providerBootId\":\"1797545749551145\",\"evidenceEpoch\":\"1\",\"runnerKind\":\"deepseek-v41-gguf-cpu\",\"realCompute\":\"true\",\"device\":{\"kind\":\"cpu\",\"id\":\"0\",\"ids\":[\"0\"]},\"runtimeVersion\":\"ndnsf-deepseek-v41-gguf-cpu-v1\",\"modelDigest\":\"sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b\",\"planDigest\":\"sha256:bf2a90e776794c502124922180952374515a8bd1335075b7171cdc59637aea27\",\"artifactDigests\":{\"Stage1\":\"sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336\"},\"roles\":[\"Stage1\"],\"nodeProviderAssignments\":\"\",\"cpuFallbackUsed\":\"false\",\"loadCompleted\":\"true\",\"warmupCompleted\":\"false\",\"warmupSkippedUnrankedInput\":\"false\",\"warmupDeferredDependencyInput\":\"true\",\"gpuUuid\":\"\",\"providerProfilePath\":\"\",\"createdAtMs\":\"1797545749542\",\"processId\":\"152037\",\"cudaVisibleDevices\":\"\",\"gpuIdentitySource\":\"\",\"requestId\":\"\\/NDNSF\\/DI\\/REQUEST\\/ecaeaa559971d7531e990daf7f894a83-1\",\"attemptEpoch\":\"1\",\"executionCompleted\":\"true\",\"exactForwardCacheHit\":\"false\",\"profileRequestId\":\"\",\"profileAttemptEpoch\":\"0\"}",
           "finalExecutionEvidence": {
             "artifactDigests": {
               "Stage1": "sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336"
             },
             "cpuFallbackUsed": "false",
+            "cudaVisibleDevices": "",
             "device": {
               "id": "0",
               "ids": [
@@ -72,37 +118,38 @@
             "executionCompleted": "true",
             "loadCompleted": "true",
             "modelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
-            "planDigest": "sha256:a2508946736e4133f7b8e7c809a20dc2b8fae7ac815c4dc3d22c7382e068b984",
+            "planDigest": "sha256:bf2a90e776794c502124922180952374515a8bd1335075b7171cdc59637aea27",
             "realCompute": "true",
-            "runnerKind": "deepseek-v41-gguf-cpu",
-            "runtimeVersion": "ndnsf-deepseek-v41-gguf-cpu-v1"
+            "runnerKind": "deepseek-v41-gguf-cpu"
           },
-          "planDigest": "sha256:a2508946736e4133f7b8e7c809a20dc2b8fae7ac815c4dc3d22c7382e068b984",
-          "providerBootId": "1797498954669959",
-          "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1",
-          "requests": 2,
-          "serveReady": {
-            "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1",
-            "providerBootId": "1797498954669959",
-            "schema": "ndnsf-di-native-request-statistics-v1",
-            "type": "serve-ready"
-          }
+          "literalNativeProviderReady": [
+            "1797545750.261988  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_NATIVE_PROVIDER_READY provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1 activeRoles=1"
+          ],
+          "planDigest": "sha256:bf2a90e776794c502124922180952374515a8bd1335075b7171cdc59637aea27",
+          "providerBootReadyMarker": [
+            "1797545750.261859  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_PROVIDER_BOOT_READY provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1 providerBootId=1797545749551145 attemptAuthority=fresh kvState=fresh"
+          ],
+          "runnerReadyLines": [
+            "1797545752.034280  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_PROVIDER_STAGE stage=RUNNER_READY status=observed requestId=/NDNSF/DI/REQUEST/ecaeaa559971d7531e990daf7f894a83-1 provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1 role=Stage1 planDigest=sha256:bf2a90e776794c502124922180952374515a8bd1335075b7171cdc59637aea27 attemptEpoch=1 steady_us=136762988613 preparationId=1",
+            "1797545826.078462  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_PROVIDER_STAGE stage=RUNNER_READY status=observed requestId=/NDNSF/DI/REQUEST/ecaeaa559971d7531e990daf7f894a83-2 provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1 role=Stage1 planDigest=sha256:28efb494ce0b892140e425c3f57fcec95411914c3c0f39bb68b8a57133d01748 attemptEpoch=1 steady_us=136837032795 preparationId=1"
+          ]
         }
-      },
-      "requesterStatisticsCount": 2
+      }
     },
     {
-      "bootId": "a45d4f57bad347b4890c9b4bd627a587",
-      "operation": "COMPLETE",
+      "bootId": "e5583957667c469ea16d584cdddb8f37",
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy-2/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/e5583957667c469ea16d584cdddb8f37",
       "providers": {
         "stage0": {
           "admittedArtifactDigest": "sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5",
           "admittedModelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+          "executionEvidenceObservedLine": "1797545976.444018  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_EXECUTION_EVIDENCE_OBSERVED {\"schema\":\"ndnsf-di-execution-evidence-v1\",\"providerName\":\"\\/ndnsf-di\\/spec273\\/deepseek-v41-flash-1214-q1m-cpu-pp2\\/stage0\",\"providerBootId\":\"1797545948078700\",\"evidenceEpoch\":\"1\",\"runnerKind\":\"deepseek-v41-gguf-cpu\",\"realCompute\":\"true\",\"device\":{\"kind\":\"cpu\",\"id\":\"0\",\"ids\":[\"0\"]},\"runtimeVersion\":\"ndnsf-deepseek-v41-gguf-cpu-v1\",\"modelDigest\":\"sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b\",\"planDigest\":\"sha256:4e414a03961829b2f1ff95a8ddfde72b939e9d3881a05dbcc40f4972f13bb68b\",\"artifactDigests\":{\"Stage0\":\"sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5\"},\"roles\":[\"Stage0\"],\"nodeProviderAssignments\":\"\",\"cpuFallbackUsed\":\"false\",\"loadCompleted\":\"true\",\"warmupCompleted\":\"false\",\"warmupSkippedUnrankedInput\":\"false\",\"warmupDeferredDependencyInput\":\"true\",\"gpuUuid\":\"\",\"providerProfilePath\":\"\",\"createdAtMs\":\"1797545948022\",\"processId\":\"152530\",\"cudaVisibleDevices\":\"\",\"gpuIdentitySource\":\"\",\"requestId\":\"\\/NDNSF\\/DI\\/REQUEST\\/619b61236e093b0b38ddee566423e789-1\",\"attemptEpoch\":\"1\",\"executionCompleted\":\"true\",\"exactForwardCacheHit\":\"false\",\"profileRequestId\":\"\",\"profileAttemptEpoch\":\"0\"}",
           "finalExecutionEvidence": {
             "artifactDigests": {
               "Stage0": "sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5"
             },
             "cpuFallbackUsed": "false",
+            "cudaVisibleDevices": "",
             "device": {
               "id": "0",
               "ids": [
@@ -113,30 +160,32 @@
             "executionCompleted": "true",
             "loadCompleted": "true",
             "modelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
-            "planDigest": "sha256:273eccf1f982f0a1cf6e5646123b01a2b724335602523fac0bb3da765021eb0b",
+            "planDigest": "sha256:4e414a03961829b2f1ff95a8ddfde72b939e9d3881a05dbcc40f4972f13bb68b",
             "realCompute": "true",
-            "runnerKind": "deepseek-v41-gguf-cpu",
-            "runtimeVersion": "ndnsf-deepseek-v41-gguf-cpu-v1"
+            "runnerKind": "deepseek-v41-gguf-cpu"
           },
-          "planDigest": "sha256:273eccf1f982f0a1cf6e5646123b01a2b724335602523fac0bb3da765021eb0b",
-          "providerBootId": "1797499130691762",
-          "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
-          "requests": 2,
-          "serveReady": {
-            "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0",
-            "providerBootId": "1797499130691762",
-            "schema": "ndnsf-di-native-request-statistics-v1",
-            "type": "serve-ready"
-          }
+          "literalNativeProviderReady": [
+            "1797545949.017693  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_NATIVE_PROVIDER_READY provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0 activeRoles=1"
+          ],
+          "planDigest": "sha256:4e414a03961829b2f1ff95a8ddfde72b939e9d3881a05dbcc40f4972f13bb68b",
+          "providerBootReadyMarker": [
+            "1797545949.016933  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_PROVIDER_BOOT_READY provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0 providerBootId=1797545948078700 attemptAuthority=fresh kvState=fresh"
+          ],
+          "runnerReadyLines": [
+            "1797545963.616893  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_PROVIDER_STAGE stage=RUNNER_READY status=observed requestId=/NDNSF/DI/REQUEST/619b61236e093b0b38ddee566423e789-1 provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0 role=Stage0 planDigest=sha256:4e414a03961829b2f1ff95a8ddfde72b939e9d3881a05dbcc40f4972f13bb68b attemptEpoch=1 steady_us=136974571225 preparationId=1",
+            "1797546050.784760  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_PROVIDER_STAGE stage=RUNNER_READY status=observed requestId=/NDNSF/DI/REQUEST/619b61236e093b0b38ddee566423e789-2 provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0 role=Stage0 planDigest=sha256:f50d49cb2dae61b1e43e64ee1fd41355844c75fd871de434a1282a40f833d5c7 attemptEpoch=1 steady_us=137061739093 preparationId=1"
+          ]
         },
         "stage1": {
           "admittedArtifactDigest": "sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336",
           "admittedModelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+          "executionEvidenceObservedLine": "1797545990.212180  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_EXECUTION_EVIDENCE_OBSERVED {\"schema\":\"ndnsf-di-execution-evidence-v1\",\"providerName\":\"\\/ndnsf-di\\/spec273\\/deepseek-v41-flash-1214-q1m-cpu-pp2\\/stage1\",\"providerBootId\":\"1797545948097451\",\"evidenceEpoch\":\"1\",\"runnerKind\":\"deepseek-v41-gguf-cpu\",\"realCompute\":\"true\",\"device\":{\"kind\":\"cpu\",\"id\":\"0\",\"ids\":[\"0\"]},\"runtimeVersion\":\"ndnsf-deepseek-v41-gguf-cpu-v1\",\"modelDigest\":\"sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b\",\"planDigest\":\"sha256:4e414a03961829b2f1ff95a8ddfde72b939e9d3881a05dbcc40f4972f13bb68b\",\"artifactDigests\":{\"Stage1\":\"sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336\"},\"roles\":[\"Stage1\"],\"nodeProviderAssignments\":\"\",\"cpuFallbackUsed\":\"false\",\"loadCompleted\":\"true\",\"warmupCompleted\":\"false\",\"warmupSkippedUnrankedInput\":\"false\",\"warmupDeferredDependencyInput\":\"true\",\"gpuUuid\":\"\",\"providerProfilePath\":\"\",\"createdAtMs\":\"1797545948046\",\"processId\":\"152532\",\"cudaVisibleDevices\":\"\",\"gpuIdentitySource\":\"\",\"requestId\":\"\\/NDNSF\\/DI\\/REQUEST\\/619b61236e093b0b38ddee566423e789-1\",\"attemptEpoch\":\"1\",\"executionCompleted\":\"true\",\"exactForwardCacheHit\":\"false\",\"profileRequestId\":\"\",\"profileAttemptEpoch\":\"0\"}",
           "finalExecutionEvidence": {
             "artifactDigests": {
               "Stage1": "sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336"
             },
             "cpuFallbackUsed": "false",
+            "cudaVisibleDevices": "",
             "device": {
               "id": "0",
               "ids": [
@@ -147,27 +196,34 @@
             "executionCompleted": "true",
             "loadCompleted": "true",
             "modelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
-            "planDigest": "sha256:273eccf1f982f0a1cf6e5646123b01a2b724335602523fac0bb3da765021eb0b",
+            "planDigest": "sha256:4e414a03961829b2f1ff95a8ddfde72b939e9d3881a05dbcc40f4972f13bb68b",
             "realCompute": "true",
-            "runnerKind": "deepseek-v41-gguf-cpu",
-            "runtimeVersion": "ndnsf-deepseek-v41-gguf-cpu-v1"
+            "runnerKind": "deepseek-v41-gguf-cpu"
           },
-          "planDigest": "sha256:273eccf1f982f0a1cf6e5646123b01a2b724335602523fac0bb3da765021eb0b",
-          "providerBootId": "1797499130711583",
-          "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
-          "requests": 2,
-          "serveReady": {
-            "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1",
-            "providerBootId": "1797499130711583",
-            "schema": "ndnsf-di-native-request-statistics-v1",
-            "type": "serve-ready"
-          }
+          "literalNativeProviderReady": [
+            "1797545948.976580  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_NATIVE_PROVIDER_READY provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1 activeRoles=1"
+          ],
+          "planDigest": "sha256:4e414a03961829b2f1ff95a8ddfde72b939e9d3881a05dbcc40f4972f13bb68b",
+          "providerBootReadyMarker": [
+            "1797545948.976116  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_PROVIDER_BOOT_READY provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1 providerBootId=1797545948097451 attemptAuthority=fresh kvState=fresh"
+          ],
+          "runnerReadyLines": [
+            "1797545963.691756  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_PROVIDER_STAGE stage=RUNNER_READY status=observed requestId=/NDNSF/DI/REQUEST/619b61236e093b0b38ddee566423e789-1 provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1 role=Stage1 planDigest=sha256:4e414a03961829b2f1ff95a8ddfde72b939e9d3881a05dbcc40f4972f13bb68b attemptEpoch=1 steady_us=136974646088 preparationId=1",
+            "1797546050.970434  WARN: [ndnsf.di.RuntimeEvidence] NDNSF_DI_PROVIDER_STAGE stage=RUNNER_READY status=observed requestId=/NDNSF/DI/REQUEST/619b61236e093b0b38ddee566423e789-2 provider=/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1 role=Stage1 planDigest=sha256:f50d49cb2dae61b1e43e64ee1fd41355844c75fd871de434a1282a40f833d5c7 attemptEpoch=1 steady_us=137061924767 preparationId=1"
+          ]
         }
-      },
-      "requesterStatisticsCount": 2
+      }
     }
   ],
-  "schema": "ndnsf-spec291-t05-readiness-v1",
+  "schema": "ndnsf-spec291-t05-readiness-v2",
+  "shardPathSampling": "evidence/real/t05-shard-openat.json",
   "sourceExists": false,
-  "sourcePath": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/source"
+  "sourcePath": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/source",
+  "statePorts": {
+    "comparator": "matched=true matchedEpochs=3 for 7c4665 and e558",
+    "requiredStateSlices": [
+      "h.20",
+      "pre_mix.20"
+    ]
+  }
 }

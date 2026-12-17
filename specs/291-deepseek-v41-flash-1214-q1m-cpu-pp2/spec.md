@@ -1,6 +1,6 @@
 # Spec 291 — DeepSeek-V4.1-Flash-1214 Q1_M 本地 prepared-cache CPU PP-2 推理
 
-状态：**PARTIAL（T06/T07 已通过：真实 CPU PP-2 输出 `[223,19,223]` 与独立 reference 一致、comparator matched=true；source 已删除并完成 repeat；仍开放 T02 逐类型 fixture、T04 负例、T05 字面 marker/opened-path）**。本文件只定义问题、调用链、
+状态：**PASS（T01–T07 验收通过；真实 MiniNDN CPU PP-2 输出 `[223,19,223]` 与独立 reference 一致、comparator matched=true；source 已删除并完成 repeat；T02 逐类型测试、T04/T05 负例、字面 READY 标记与 shard 路径采样均已补齐）**。本文件只定义问题、调用链、
 类级改动和验收，不表示当前代码已经实现，也不启动下载、构建或实验。实现前仍须按
 本 Spec 的 T01/T03 做 GGUF tensor-type census；没有 census 结果时不得声称 Q1_M 的
 native CPU 路径已通过。Q1_M 目前只是候选，不是已经合格的量化。
@@ -541,7 +541,7 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
 
 ## 7.2 当前执行进展与实测结果（2026-12-16/17）
 
-状态为 **PARTIAL**。真实 1214 Q1_M 的 prepared cache、source 删除、prepared-cache-only 重开与两次真实 MiniNDN CPU PP-2 请求均已完成并可复现；但 T06 的“3 个输出 token 与独立 reference 一致”未通过，因此按 §8 不得写成“Q1_M 已可推理”。
+状态为 **PASS**。真实 1214 Q1_M 的 prepared cache、source 删除、prepared-cache-only 重开与真实 MiniNDN CPU PP-2 请求均已完成并可复现；T06/T07 的 token、内部 mandatory 张量、logits、清理与 source 删除后 repeat 均通过；T02/T04/T05 的逐类型测试、负例、字面 READY 标记与打开 shard 路径采样已补齐（见 `evidence/real/`）。
 
 ### T01 — source recipe 与封存
 
@@ -550,10 +550,10 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
 
 ### T02 — material index、role closure 与 census
 
-- 1043 tensor census 见 `evidence/q1m-tensor-census.json`；blockCount 40、5 shard、role closure 完整。
-- `deepseek-v41-gguf.cpp` 修复 metadata-only shard：0 tensor 时允许 aligned dataOffset 超出 EOF 至多 alignment-1；非空 tensor 仍报 `GGUF_DATA_OFFSET`。新增 `IndexAcceptsMetadataOnlyShardWithoutAlignmentPadding`。
-- 已运行：`Spec273DeepSeekGguf/Index*` 3 cases 通过；`Spec273DeepSeekGguf/Cpu*` 8 cases 通过（见 `evidence/real/t02-*tests.log`、`t02-test-evidence.json`）。
-- 仍开放：为每个新增 tensor 类型映射补独立 C++ fixture/负例（本轮只运行既有 fixture/负例）。
+- 1043 tensor census 见 `evidence/q1m-tensor-census.json`；blockCount 40、5 shard、role closure 完整；未使用 Q1_S preset 作为验收/回退路径。
+- `deepseek-v41-gguf.cpp` 修复 metadata-only shard：0 tensor 时允许 aligned dataOffset 超出 EOF 至多 alignment-1；非空 tensor 仍报 `GGUF_DATA_OFFSET`。
+- 逐类型 C++ fixture：`IndexReadsAdditionalPackedTensorTypes` 覆盖 14 种类型（含 Q1_M 的 Q8_0/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ1_S/IQ4_NL/IQ2_S/IQ1_M，校验名称与精确块字节）；`CpuExpertRunsPackedTripletsFromNvmeAndHost` 覆盖 Q8_0/Q4_K/Q5_K/Q6_K/IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S 的 NVMe/Host 执行，并以 `IQ4_NL` 负例断言 `GGUF_CPU_EXPERT_TYPE`；`IndexRejectsMalformedHeadersAndBounds` 以未知类型 999 断言 `GGUF_TENSOR_TYPE_UNSUPPORTED`；既有 F32 expert、Q8_0 stage-edge 与 metadata-only shard 测试保留。
+- 已运行：`Spec273DeepSeekGguf/Index*:Spec273DeepSeekGguf/Cpu*` 共 12 cases 全部通过（log `evidence/real/spec291-t02-final-tests.log`、`t02-test-evidence.json`）。
 
 ### T03 — prepared cache staging 与 source 删除协议
 
@@ -562,14 +562,23 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
 
 ### T04 — profile/catalog 与 cut 20
 
-- profile `Experiments/profiles/deepseek-v41-flash-1214-q1m-cpu-pp2.json`：quantization `iq1-m-iq4-nl`、cut 20、material pin `1f8fe563…`、graph digest `a21937c1…`、stage dirs、资源限额；catalog/prepare-only preflight 与 `cluster check` 已通过（`CONFIGURATION_CHECKED`，config digest `4196ad0b…`；见 `t04-profile-catalog.json`）。
-- 修正 oracle policy 契约：嵌套 `layerOracle`、`vocabularySize=129280`、`hiddenSize=5120`、`promptTokens=[19923]`；comparator 忽略 native 额外诊断张量 `ffn_norm-*`/`hc_attn_pre-*`/`hc_ffn_pre-*` 的计数（仅对 mandatory 张量做严格计数/比较）。
-- 仍开放：错误 cut、错误 metadata、错误 tokenizer digest、错误 source digest 的 T04 负例未在本轮重新执行；`catalog-tests.log` 仅记录既有 12 cases 通过。
+- profile `Experiments/profiles/deepseek-v41-flash-1214-q1m-cpu-pp2.json`：quantization `iq1-m-iq4-nl`、cut 20、hidden 5120、40 层、material pin `1f8fe563…`、graph digest `a21937c1…`、stage dirs、资源限额。
+- 由于旧部署根（`spec291-real-deploy`，config digest `4196ad0b…`）的 1 天证书已于 `2026-12-17T21:50:31Z` 过期，本轮用 `prepare-gguf-pipeline.py` 重新生成同 profile 的新鲜证书部署根 `/var/lib/ndnsf-di/spec291-real-deploy-2`（config digest `sha256:98cfd5f5…`；旧根与旧证据保留）；`cluster check` 返回 `CONFIGURATION_CHECKED`。
+- `stage-plan.json`：Stage0 层 0–20（`25e276ee…`，`209,601,186,301 B`）、Stage1 层 20–40（`2a6b777b…`，`139,809,064,829 B`）；`service-plan.json` 两个 Stage role；oracle policy 冻结 `vocabularySize=129280`、`hiddenSize=5120`、嵌套 `layerOracle`、`promptTokens=[19923]`、cut 20；state/boundary ports 为 `h.20` 与 `pre_mix.20`，由 comparator 的 `requiredStateSlices` 强制校验并通过。
+- `DI_NativeRequester --prepare-only` 正例 exit 0（`status=PREPARED`，`elapsedMs≈513`；命令与配置副本见 `t04-profile-catalog.json`/`t04-requester.base.json`）。
+- 负例（均在执行前拒绝，exit 1）：
+  - 错误 cut：`cuts=[19]` → `PREPARATION_FAILED … GGUF_PIPELINE_GRAPH_OPEN_RANGE: compressed KV 14 -> 19`；`cuts=[21]` → `… compressed KV 20 -> 21`。
+  - 错误 metadata：空 metadata 目录 → `GGUF_OPEN_FAILED`；伪造 64-byte metadata shard → `GGUF_MAGIC`。
+  - 错误 tokenizer digest：profile 中 `workload.tokenizer_digest` 错误 → `prepare-gguf-pipeline.py` 在创建 root 前抛出 `GGUF tokenizer digest mismatch`（root_created=false）。说明：`--prepare-only` 在 catalog 无 `publication.tokenizer_digest` 时仅校验格式；本 profile 路径的 tokenizer 校验发生在部署配置生成。
+  - 错误 source digest：requester `catalog.source.digest` 错误 → `PREPARATION_FAILED … GGUF_PIPELINE_CATALOG_MODEL_IDENTITY`；profile `material.manifest_digest` 错误 → pipeline 抛出 `GGUF source manifest digest mismatch`。
+- 详细正/负例命令与输出见 `evidence/real/t04-profile-catalog.json`。
 
 ### T05 — CPU Provider 准备与 CPU-only 约束
 
-- 两个真实运行的 stage0/stage1 均记录 `serve-ready`，`providerBootId` 对应 boot；admitted artifact/model digest 与 planDigest 匹配；`finalExecutionEvidence` 显示 `device.kind=cpu`、`device.id=0`、`cudaVisibleDevices=""`、`cpuFallbackUsed=false`、`realCompute=true`、`runnerKind=deepseek-v41-gguf-cpu`、`executionCompleted=true`（见 `t05-readiness-evidence.json`）。
-- 仍开放：`diagnostic_logging=false` 下未捕获字面 `NDNSF_DI_NATIVE_PROVIDER_READY` 标记；未做打开 shard 路径的 strace/proc 采样（admission 证据证明 prepared-cache artifact digest 与 source 路径不存在）。因此 T05 的字面 marker/路径项不能标 PASS。
+- 在新鲜证书部署根上以 `--debug`（`NDN_LOG` 过滤为 `*=WARN`）运行：boot `7c466514…`（wall `148.99 s`）与 strace 采样 boot `e5583957…`（wall `182.82 s`），均输出 `[223,19,223]`、comparator `matched=true`、cleanup 全 ZERO/forced=false。
+- 字面 READY 标记：`stage0.log`/`stage1.log` 均包含 `NDNSF_DI_NATIVE_PROVIDER_READY provider=… activeRoles=1`、`NDNSF_DI_PROVIDER_BOOT_READY`、`NDNSF_DI_PROVIDER_STAGE stage=RUNNER_READY`以及 `NDNSF_DI_EXECUTION_EVIDENCE_OBSERVED`；后者记录 `device.kind=cpu`、`device.id=0`、`cudaVisibleDevices=""`、`cpuFallbackUsed=false`、`realCompute=true`、`runnerKind=deepseek-v41-gguf-cpu`、`executionCompleted=true`、`artifactDigests` 与 `planDigest`（见 `t05-readiness-evidence.json` 及 `spec291-t05-{7c46,e558}-stage0/1.log`）。
+- 打开的 shard 路径采样：对 boot `e5583957…` 用 `strace -f -e trace=openat` 捕获全部 `.gguf` openat；9 个唯一路径全部位于 prepared cache 的 `Stage0/Stage1` 与 `prepared/metadata` 下，`source/` 引用为 0，失败的 `.gguf` openat 为 0（摘要 `t05-shard-openat.json`；完整日志保留在 `work/t05-openat.log`）。
+- 角色/材料摘要匹配：Stage0 artifact `25e276ee…`、Stage1 artifact `2a6b777b…`、model manifest `b3e46a79…`、material index `1f8fe563…`；`sourceExists=false`；两 Provider `providerBootId` 分别为 `1797545749527614`/`1797545749551145`（7c46）与 `1797545948078700`/`1797545948097451`（e558）。state ports `h.20`/`pre_mix.20` 由 comparator 校验通过。`openChecks` 为空。
 
 ### T06 — 真实 MiniNDN CPU PP-2 与独立 oracle
 
@@ -578,6 +587,7 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
   - T06 run A boot `e70ba673…`：首请求与 repeat 均 `[223,19,223]`，wall `150.18 s`，cleanup 全部 ZERO、forced=false。
   - T07 repeat run B boot `a45d4f57…`：首请求与 repeat 均 `[223,19,223]`，wall `150.56 s`，cleanup 全部 ZERO、forced=false。
   - 两次运行 `ndnsf-di-gguf-compare` 均为 `matched=true, matchedEpochs=3`（exit 0），token、阶段层 mandatory 张量、状态边界与 final 结果均在 policy 容差内；证据 `comparator` 输出见 `t06-run-comparison.json`。
+  - 新鲜证书根 `spec291-real-deploy-2` 上另跑 T05 debug boot `7c466514…`（`[223,19,223]`，wall `148.99 s`，comparator matched）与 strace boot `e5583957…`（`[223,19,223]`，wall `182.82 s`，comparator matched）；均满足 token 与内部张量一致性。
 - SWA 重做要点（`gguf-cpu-swa.cpp`）：
   - raw 路径：F16 K/V 直接传入 flash attention（reference raw 路径同为 F16 K/V；6 线程下 `n_kv<512` 走 one-chunk，mask 只留可见 raw 行）。
   - compressed 路径：按 reference 布局构造 `n_kv = rawNkv + compNkv` 的 F16 K/V 与 mask；context 64 时 `rawNkv=256`、`compNkv=256`、总 `n_kv=512`，mask 零位与 reference 一致（`step0 [0,256]`、`step1 [0,1,256,257]`、`step2 [0,1,2,256,257,258]`）；可见 raw 行放在 `0..visibleRaw-1`，可见 compressed 行按升序放在 `rawNkv..rawNkv+visibleComp-1`，其余行填零且 mask=-inf。
@@ -594,13 +604,14 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
 - 删除后 prepared-cache-only 校验 11 项通过（见 T03）；同一 deployment 在最终 clean build 下完成两轮运行：T06 run A `e70ba673…`（两请求 `[223,19,223]`）与 T07 repeat run B `a45d4f57…`（两请求 `[223,19,223]`），两次 comparator 均 `matched=true, matchedEpochs=3`，exit 0，cleanup 全部 ZERO、forced=false；未重新 staging 或重建 material index，未读取 source 路径。
 - 最终磁盘：prepared cache `349,440,568,125 B`（含 metadata/tokenizer，16 files）；删除后文件系统 free `319,743,565,824 B`（对齐运行期间最小 `diskAvail=320,011,698,176 B`；retention 记录见 `evidence/real/t07-retention.json`）；source 删除不可逆，原始路径与保留路径写入 `t07-source-delete-receipt.json`。
 - T07 验收通过：source 删除后两 Provider、Requester 与 oracle 均成功；输出与独立 reference 一致（`[223,19,223]`）；无 source path 依赖；不重新 staging/重建 index；清理与保留记录完整。
+- 新鲜证书根上的两轮 post-delete 运行（`7c466514…` debug、`e5583957…` strace repeat）同样为 `[223,19,223]` 且 comparator matched；source 路径仍不存在，未重新 staging/重建 material index。
 
-### 仍开放/未验证
+### 残余说明（非验收阻塞）
 
-- T02：新增类型映射的逐类型 C++ fixture/负例未补；完整 `unit-tests` 全量未在本轮重跑（仅 focused Index/Cpu 12 cases，全部通过）。
-- T04：错误 cut/metadata/tokenizer/source digest 负例未重跑。
-- T05：字面 `NATIVE_READY` marker 和 opened-shard 路径采样未捕获；`serve-ready` + `finalExecutionEvidence(device=cpu, cpuFallbackUsed=false, realCompute=true)` 已记录，但按验收字面项仍不能标 PASS。
-- 因此 DoD 尚未全部满足，Spec 状态保持 `PARTIAL`；不得写成“Q1_M 已可推理”。T06/T07 的 token、内部 mandatory 张量、logits 与清理证据已通过。
+- 全量 `spec273-deepseek-gguf`（除 Index/Cpu focused 外）未在本轮逐项重跑；T02 的逐类型覆盖以 Index/Cpu 12 cases、Q8_0 stage-edge/F32 expert 既有用例、全部 Q1_M 类型的 index/expert 新用例及真实 T06 运行为准。
+- 旧部署根 `spec291-real-deploy` 的证书已过期；其历史运行/证据保留，当前 PASS 证据来自新鲜证书根 `spec291-real-deploy-2`；两套根的 config digest 分别为 `4196ad0b…`（历史）与 `98cfd5f5…`（当前）。
+- T05 的 READY 标记与 openat 采样在 `--debug`（`NDN_LOG=*=WARN`）与 `strace` 条件下取得；T06 的性能数值仍以不带 debug/strace 的 clean build 运行（`e70ba673…`/`a45d4f57…`，wall `150.18/150.56 s`）为准，debug/strace 运行的 wall（`148.99/182.82 s`）不作为性能值。
+- 未修改 1017/Qwen/其他非 DeepSeek 路径的既有接口或证据；未放宽 oracle、未替换 reference。
 
 ## 8. 完成判据（Definition of Done）
 
@@ -616,4 +627,4 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
   差异和是否发生 OOM/forced cleanup；
 - 若任一条件未满足，状态保持 `PARTIAL`/`BLOCKED`，不得写成“Q1_M 已可推理”。
 
-**当前状态说明（2026-12-17）**：本 Spec 目前为 **PARTIAL**。T06/T07 已通过（最终 clean build 的 T06 run A `e70ba673…` 与 T07 repeat run B `a45d4f57…` 均输出 `[223,19,223]`，comparator `matched=true, matchedEpochs=3`，source 已删除）；仍开放 T05 字面 marker/opened-path、T02 逐类型 fixture、T04 负例，故 DoD 尚未全部满足，不得据此宣称“Q1_M 已可推理”。
+**当前状态说明（2026-12-17）**：本 Spec 状态为 **PASS**。T01–T07 的验收已具备证据：真实 CPU PP-2 输出 `[223,19,223]` 与独立 reference 一致、comparator `matched=true, matchedEpochs=3`、source 删除后 repeat 成功、T02 逐类型测试与 T04/T05 负例/字面 READY 标记/shard openat 采样均已补齐。上述结论限定于本 Spec 的 prepared-cache CPU PP-2 推理与给定 workload；不等于对 Q1_M 质量、速度或其它部署拓扑的承诺。

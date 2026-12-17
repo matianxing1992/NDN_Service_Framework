@@ -31,6 +31,7 @@
     }
   },
   "history": {
+    "deploy2Runs": "T05 debug runs on fresh-certificate root deploy-2: 7c4665 (148.99s) and e558 (182.82s, strace); both [223,19,223], comparator matched=true.",
     "failedRuns": [
       "1fb0b7aa74f3489694a13e790569aa52",
       "94e468807d044ec192c023b8703f0e89",
@@ -544,6 +545,60 @@
       ],
       "tokensMatchOracle": true,
       "wallSeconds": 150.5586711109936
+    },
+    {
+      "bootId": "e5583957667c469ea16d584cdddb8f37",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "evidence/real/spec291-t05-e558-cluster-up.log",
+      "comparator": {
+        "matched": true,
+        "matchedEpochs": 3,
+        "policyDigest": "sha256:f96aeccfe2e2d625da0060c81854c4371940289deca75e50cf57fab300a712f3",
+        "reason": "",
+        "requestId": "/NDNSF/DI/REQUEST/619b61236e093b0b38ddee566423e789-1"
+      },
+      "comparatorMatched": true,
+      "diagnosticLogging": true,
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy-2/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/e5583957667c469ea16d584cdddb8f37",
+      "execution": "COMPLETE",
+      "note": "deploy-2 debug run (e558 also strace-sampled)",
+      "requestId": "/NDNSF/DI/REQUEST/619b61236e093b0b38ddee566423e789-1",
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        223,
+        19,
+        223
+      ],
+      "tokensMatchOracle": true,
+      "wallSeconds": 182.81540194098488
+    },
+    {
+      "bootId": "7c466514b9c44a1b9b9b8985967a47ac",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "evidence/real/spec291-t05-7c46-cluster-up.log",
+      "comparator": {
+        "matched": true,
+        "matchedEpochs": 3,
+        "policyDigest": "sha256:f96aeccfe2e2d625da0060c81854c4371940289deca75e50cf57fab300a712f3",
+        "reason": "",
+        "requestId": "/NDNSF/DI/REQUEST/ecaeaa559971d7531e990daf7f894a83-1"
+      },
+      "comparatorMatched": true,
+      "diagnosticLogging": true,
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy-2/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/7c466514b9c44a1b9b9b8985967a47ac",
+      "execution": "COMPLETE",
+      "note": "deploy-2 debug run (e558 also strace-sampled)",
+      "requestId": "/NDNSF/DI/REQUEST/ecaeaa559971d7531e990daf7f894a83-1",
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        223,
+        19,
+        223
+      ],
+      "tokensMatchOracle": true,
+      "wallSeconds": 148.99168906200794
     }
   ],
   "schema": "ndnsf-spec291-t06-run-comparison-v1"

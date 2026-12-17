@@ -3,6 +3,31 @@
     "allCleanupStatusZero": true,
     "forced": false
   },
+  "deploy2Root": "/var/lib/ndnsf-di/spec291-real-deploy-2",
+  "deploy2Runs": [
+    {
+      "bootId": "7c466514b9c44a1b9b9b8985967a47ac",
+      "comparatorMatched": true,
+      "role": "post-delete debug run on fresh root",
+      "tokens": [
+        223,
+        19,
+        223
+      ],
+      "wallSeconds": 148.99168906200794
+    },
+    {
+      "bootId": "e5583957667c469ea16d584cdddb8f37",
+      "comparatorMatched": true,
+      "role": "post-delete repeat strace run on fresh root",
+      "tokens": [
+        223,
+        19,
+        223
+      ],
+      "wallSeconds": 182.81540194098488
+    }
+  ],
   "disk": {
     "freeBytesAfterDelete": 319743565824,
     "totalBytes": 726680199168,
@@ -69,62 +94,16 @@
   },
   "recordedAt": 1797479441,
   "repeatRun": {
-    "bootId": "a45d4f57bad347b4890c9b4bd627a587",
-    "cleanupAllZeroAndUnforced": true,
-    "cleanupForced": false,
-    "clusterUpLog": "/tmp/spec291-opta-runB.log",
-    "comparator": {
-      "matched": true,
-      "matchedEpochs": 3,
-      "policyDigest": "sha256:e9eb45f22488677b848aa53b3a1029b8947c9578af6db5cefc68781b3472aa51",
-      "reason": "",
-      "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1"
-    },
+    "bootId": "e5583957667c469ea16d584cdddb8f37",
     "comparatorMatched": true,
-    "diagnosticLogging": false,
-    "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/a45d4f57bad347b4890c9b4bd627a587",
-    "execution": "COMPLETE",
-    "layerRawDiff": {
-      "epoch0": {
-        "diagMaxAbs": 5.000000136146099e-10,
-        "engramMaxAbs": 4.999999969612645e-09,
-        "logitsMaxAbs": 5.000000058430487e-08,
-        "nativeArgmax": 223,
-        "oracleArgmax": 223,
-        "shexpMaxAbs": 4.999999703159119e-08,
-        "topkDiffCount": 0,
-        "weightsMaxAbs": 4.997405822493306e-10
-      },
-      "epoch1": {
-        "diagMaxAbs": 4.99816882326698e-10,
-        "engramMaxAbs": 4.999999969612645e-09,
-        "logitsMaxAbs": 4.9975586335904154e-08,
-        "nativeArgmax": 19,
-        "oracleArgmax": 19,
-        "shexpMaxAbs": 1.669921800839802e-07,
-        "topkDiffCount": 0,
-        "weightsMaxAbs": 4.987182888882558e-10
-      },
-      "epoch2": {
-        "diagMaxAbs": 4.999542446704197e-10,
-        "engramMaxAbs": 4.999999969612645e-09,
-        "logitsMaxAbs": 4.969482425565275e-08,
-        "nativeArgmax": 223,
-        "oracleArgmax": 223,
-        "shexpMaxAbs": 4.5312501129046723e-07,
-        "topkDiffCount": 0,
-        "weightsMaxAbs": 4.987945612100475e-10
-      }
-    },
-    "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
-    "status": "COMPLETE",
-    "tokensArgmax": [
+    "requestId": "/NDNSF/DI/REQUEST/619b61236e093b0b38ddee566423e789-1",
+    "role": "T07 repeat round on fresh root after source deletion",
+    "tokens": [
       223,
       19,
       223
     ],
-    "tokensMatchOracle": true,
-    "wallSeconds": 150.5586711109936
+    "wallSeconds": 182.81540194098488
   },
   "retainedPaths": [
     {

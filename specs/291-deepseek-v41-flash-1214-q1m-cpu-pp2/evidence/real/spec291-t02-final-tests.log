@@ -1,0 +1,32 @@
+Running 12 test cases...
+[1;34;49mEntering test module "ndn_rpc_framework"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(121): Entering test suite "Spec273DeepSeekGguf"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(685): Entering test case "IndexValidatesTypesShapesOffsetsAndMetadata"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(685): Leaving test case "IndexValidatesTypesShapesOffsetsAndMetadata"; testing time: 1008us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(715): Entering test case "IndexAcceptsMetadataOnlyShardWithoutAlignmentPadding"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(715): Leaving test case "IndexAcceptsMetadataOnlyShardWithoutAlignmentPadding"; testing time: 550us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(753): Entering test case "IndexReadsAdditionalPackedTensorTypes"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(753): Leaving test case "IndexReadsAdditionalPackedTensorTypes"; testing time: 3443us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(774): Entering test case "IndexRejectsMalformedHeadersAndBounds"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(774): Leaving test case "IndexRejectsMalformedHeadersAndBounds"; testing time: 696us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(1696): Entering test case "CpuExpertRunsThePinnedTripletFromColdAndCachedWeights"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(1696): Leaving test case "CpuExpertRunsThePinnedTripletFromColdAndCachedWeights"; testing time: 32491us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(1957): Entering test case "CpuExpertRunsPackedTripletsFromNvmeAndHost"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(1957): Leaving test case "CpuExpertRunsPackedTripletsFromNvmeAndHost"; testing time: 2344141us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2180): Entering test case "CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorState"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2180): Leaving test case "CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorState"; testing time: 4415us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2272): Entering test case "CpuKvCompressorPairsRowsAcrossChunksAndRejectsWrongState"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2272): Leaving test case "CpuKvCompressorPairsRowsAcrossChunksAndRejectsWrongState"; testing time: 3647us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2364): Entering test case "CpuIndexerPinsNewestBlockAndRefinesOnlyVisibleCandidates"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2364): Leaving test case "CpuIndexerPinsNewestBlockAndRefinesOnlyVisibleCandidates"; testing time: 2163us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2437): Entering test case "CpuAttentionCombinesWindowAndCompressedRowsUsingOneSoftmax"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2437): Leaving test case "CpuAttentionCombinesWindowAndCompressedRowsUsingOneSoftmax"; testing time: 6741us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2543): Entering test case "CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2543): Leaving test case "CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure"; testing time: 854081us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2898): Entering test case "CpuStageRunsQ8_0EdgesAgainstF32Fixture"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2898): Leaving test case "CpuStageRunsQ8_0EdgesAgainstF32Fixture"; testing time: 135467us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(121): Leaving test suite "Spec273DeepSeekGguf"; testing time: 3389132us
+[0;39;49m[1;34;49mLeaving test module "ndn_rpc_framework"; testing time: 3389149us
+[0;39;49m
+[1;32;49m*** No errors detected
+[0;39;49m
