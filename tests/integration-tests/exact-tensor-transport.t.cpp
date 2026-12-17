@@ -8317,12 +8317,12 @@ runThreeSelectedProviders(NativeExpertStream::DecodeTransfer mode)
     BOOST_CHECK_THROW(ProviderGroupCoordinator::decodeSegment(wire, "/legacy/segment"),
                       std::invalid_argument);
   }
-  // One row per exact operation in this fixture. The legacy format splits
-  // every row. EP3 keeps the entire row in one authenticated packet.
+  // Every exact dispatch has one input row. Rank two returns one row for
+  // the first decode and two rows for the second, under a new operation key.
   const auto packets = directional ? 1U : 2U;
   BOOST_CHECK_EQUAL(state->exactSegments[0].size(), 3 * packets);
   BOOST_CHECK_EQUAL(state->exactSegments[1].size(), packets);
-  BOOST_CHECK_EQUAL(state->exactSegments[2].size(), 2 * packets);
+  BOOST_CHECK_EQUAL(state->exactSegments[2].size(), packets + (directional ? 2U : 3U));
   // Both first decode assignments keep their roots. The second decode goes
   // only to rank two, and that dispatch and both terminal dispatches use exact members.
   BOOST_CHECK_EQUAL(state->roots[0].size(), 4U);

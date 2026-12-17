@@ -1103,6 +1103,30 @@ BOOST_AUTO_TEST_CASE(CapabilityProjectionDisclosesOnlyLocalWrappedKey)
               capability.wrappedEpochKeyDigestByProvider);
 }
 
+BOOST_AUTO_TEST_CASE(CompactExpertReturnPreservesOperationKeyTranscript)
+{
+  GroupCapabilityV1 capability;
+  capability.capabilityDigest.assign(64, 'a');
+  capability.epoch = 0x0102030405060708ULL;
+  CollectiveOperationManifestV1 manifest;
+  manifest.externalSegmentDigests = true;
+  manifest.transportManifestDigest.assign(64, 'b');
+  manifest.operationIndex = 513;
+  manifest.operationKind = "EXPERT_RETURN";
+  manifest.producerRank = "2";
+  manifest.sourceLayoutDigest = "src";
+  manifest.targetLayoutDigest = "dst";
+  manifest.tensorDigest = "tensor";
+  // Independent HKDF-SHA256 vector with big-endian 64-bit lengths and integers.
+  const ProviderGroupBytes expected{
+    0xcf, 0x40, 0x56, 0x44, 0x04, 0xe8, 0xa6, 0x8d, 0xfa, 0x28, 0x9e, 0x2d, 0x5e, 0x2c, 0x26, 0x3e,
+    0x22, 0xf6, 0x50, 0x83, 0x2e, 0x91, 0xea, 0x22, 0xb9, 0x3c, 0x85, 0x67, 0xf3, 0xfd, 0x1d, 0x3d
+  };
+  const auto actual = ProviderGroupCoordinator::deriveOperationKey(
+    ProviderGroupBytes(32, 0x5a), capability, manifest);
+  BOOST_CHECK(actual == expected);
+}
+
 BOOST_AUTO_TEST_CASE(OperationKeyAndNonceBindExactTensorAndDataName)
 {
   ProviderGroupCoordinator producer(makeCoordinatorOptions());
