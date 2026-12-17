@@ -303,7 +303,8 @@ BOOST_AUTO_TEST_CASE(InterruptedBackendCannotReusePartialAssignment)
   batch.activations[2] = batch.activations[3] = 0;
   batch.activations[2048] = 3;
   batch.activations[2049] = 4;
-  for (const std::string mode : {"closed", "truncated", "corrupt", "stall", "cancel"}) {
+  for (const std::string mode : {"closed", "truncated", "corrupt", "badRoutes", "badRows",
+                                 "stall", "cancel"}) {
     GgufStrataSession peer(expertChildArguments(), 16, 8, std::chrono::seconds(5),
                            expertChildEnvironment(mode), {plan, 1, 4, {}});
     const auto guard = [&] {
@@ -316,6 +317,16 @@ BOOST_AUTO_TEST_CASE(InterruptedBackendCannotReusePartialAssignment)
       peer.bindExpertExecution({plan, 1, 4, {}, [] {}}, std::chrono::milliseconds(750));
       BOOST_CHECK_EXCEPTION(peer.computeExperts(batch, guard), std::runtime_error,
         [](const auto& error) { return std::string_view(error.what()) == "GGUF_STRATA_EP_TIMEOUT"; });
+    }
+    else if (mode == "badRoutes" || mode == "badRows") {
+      BOOST_CHECK_EXCEPTION(peer.computeExperts(batch, guard), std::runtime_error,
+        [](const auto& error) {
+          return std::string_view(error.what()) == "GGUF_STRATA_EP_RETURN_SHAPE";
+        });
+    }
+    else if (mode == "corrupt") {
+      BOOST_CHECK_EXCEPTION(peer.computeExperts(batch, guard), std::invalid_argument,
+        [](const auto& error) { return std::string_view(error.what()) == "DI_EP_RETURN"; });
     }
     else {
       BOOST_CHECK_THROW(peer.computeExperts(batch, guard), std::exception);

@@ -5,6 +5,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <string_view>
@@ -172,6 +173,18 @@ BOOST_AUTO_TEST_CASE(BackendChild, *boost::unit_test::disabled())
   transfer(mainFd, wireHeader, !remote);
   transfer(mainFd, wireActivation, !remote);
   BOOST_REQUIRE(wireHeader == header && wireActivation == activation);
+  if (remote && (std::string_view(mode) == "badRoutes" ||
+                 std::string_view(mode) == "badRows")) {
+    std::array<std::uint64_t, 2> reply{
+      static_cast<std::uint64_t>(wireHeader[0]),
+      static_cast<std::uint64_t>(wireHeader[1])};
+    if (std::string_view(mode) == "badRoutes")
+      ++reply[0];
+    else
+      ++reply[1];
+    transfer(peerFd, reply, true);
+    return;
+  }
   auto wireResult = result;
   if (std::string_view(mode) == "truncated") {
     BOOST_REQUIRE_EQUAL(::send(peerFd, wireHeader.data(), 19, MSG_NOSIGNAL), 19);
