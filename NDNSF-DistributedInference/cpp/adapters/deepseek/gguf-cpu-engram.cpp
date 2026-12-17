@@ -46,6 +46,17 @@ projectionType(GgufTensorType type)
   }
 }
 
+// Match ggml_compute_forward_rms_norm_f32's float rounding order.
+float
+rmsScale(const float* row, std::size_t cols, float epsilon)
+{
+  double sum = 0;
+  for (std::size_t i = 0; i < cols; ++i)
+    sum += static_cast<double>(row[i] * row[i]);
+  const float mean = static_cast<float>(sum / static_cast<double>(cols));
+  return 1.0f / std::sqrt(mean + epsilon);
+}
+
 } // namespace
 
 class GgufCpuEngram::Impl
@@ -191,6 +202,7 @@ public:
       throw std::runtime_error("GGUF_CPU_ENGRAM_PROJECTION");
     active();
     const auto gate = weights.gate.read();
+    const auto scale = 1.0f / std::sqrt(static_cast<float>(m_hidden));
     std::vector<float> output(hidden.size());
     for (std::size_t token = 0; token < tokens; ++token) {
       active();
@@ -200,24 +212,32 @@ public:
         const auto offset = (token * STREAMS + stream) * m_hidden;
         const auto* h = hidden.data() + offset;
         const auto* k = key + stream * m_hidden;
-        double qSquare = 0, kSquare = 0, sum = 0;
+        const auto hScale = rmsScale(h, m_hidden, m_rms);
+        const auto kScale = rmsScale(k, m_hidden, m_rms);
+        // Match build_engram's graph: rms_norm(x) * rms_norm(key) * egate,
+        // sum_rows (double accumulation), scale, abs/clamp/sqrt, step,
+        // sigmoid, then x + value * gate.
+        double sum = 0;
         for (std::size_t col = 0; col < m_hidden; ++col) {
           float factor;
           std::memcpy(&factor, gate.data() + (stream * m_hidden + col) * sizeof(float),
                       sizeof(float));
-          sum += double(h[col]) * k[col] * factor;
-          qSquare += double(h[col]) * h[col];
-          kSquare += double(k[col]) * k[col];
+          const auto normalizedH = h[col] * hScale;
+          const auto normalizedK = k[col] * kScale;
+          const auto product = normalizedH * normalizedK;
+          const auto gated = product * factor;
+          sum += static_cast<double>(gated);
         }
-        const auto dot = float(sum / std::sqrt((qSquare/m_hidden + m_rms) *
-                                               (kSquare/m_hidden + m_rms) * m_hidden));
+        const auto dot = static_cast<float>(sum) * scale;
         if (!std::isfinite(dot))
           throw std::runtime_error("GGUF_CPU_ENGRAM_GATE_NUMERICS");
-        const auto magnitude = std::sqrt(std::max(std::abs(dot), 1e-6f));
-        const auto scalar = 1.0f / (1.0f + std::exp(dot < 0 ? magnitude : -magnitude));
+        const auto magnitude = std::sqrt(std::max(std::fabs(dot), 1e-6f));
+        const auto sign = -dot > 0.0f ? -1.0f : 1.0f;
+        const auto scalar = 1.0f / (1.0f + std::exp((-magnitude) * sign));
         for (std::size_t col = 0; col < m_hidden; ++col) {
           auto& target = output[offset + col];
-          target = h[col] + scalar * value[col];
+          const auto added = value[col] * scalar;
+          target = h[col] + added;
           if (!std::isfinite(target))
             throw std::runtime_error("GGUF_CPU_ENGRAM_OUTPUT_NUMERICS");
         }

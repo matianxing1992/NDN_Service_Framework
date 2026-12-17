@@ -58,10 +58,12 @@ readWeight(const Weight& weight)
 float
 inverseRms(const float* row, std::size_t cols, float epsilon)
 {
+  // Reproduce ggml_compute_forward_rms_norm_f32's rounding order.
   double sum = 0;
   for (std::size_t i = 0; i < cols; ++i)
-    sum += double(row[i]) * row[i];
-  return static_cast<float>(1.0 / std::sqrt(sum / cols + epsilon));
+    sum += static_cast<double>(row[i] * row[i]);
+  const float mean = static_cast<float>(sum / static_cast<double>(cols));
+  return 1.0f / std::sqrt(mean + epsilon);
 }
 
 void
@@ -69,41 +71,6 @@ requireFinite(const std::vector<float>& input, const char* error)
 {
   if (!std::all_of(input.begin(), input.end(), [](float x) { return std::isfinite(x); }))
     throw std::runtime_error(error);
-}
-
-void
-sinkhorn(float* matrix, float epsilon, std::size_t iterations)
-{
-  for (std::size_t src = 0; src < STREAMS; ++src) {
-    auto* row = matrix + src * STREAMS;
-    const auto maximum = *std::max_element(row, row + STREAMS);
-    float sum = 0;
-    for (std::size_t dst = 0; dst < STREAMS; ++dst) {
-      row[dst] = std::exp(row[dst] - maximum);
-      sum += row[dst];
-    }
-    for (std::size_t dst = 0; dst < STREAMS; ++dst)
-      row[dst] = row[dst] / sum + epsilon;
-  }
-  for (std::size_t iteration = 0; iteration < iterations; ++iteration) {
-    if (iteration > 0) {
-      for (std::size_t src = 0; src < STREAMS; ++src) {
-        auto* row = matrix + src * STREAMS;
-        float sum = 0;
-        for (std::size_t dst = 0; dst < STREAMS; ++dst)
-          sum += row[dst];
-        for (std::size_t dst = 0; dst < STREAMS; ++dst)
-          row[dst] /= sum + epsilon;
-      }
-    }
-    for (std::size_t dst = 0; dst < STREAMS; ++dst) {
-      float sum = 0;
-      for (std::size_t src = 0; src < STREAMS; ++src)
-        sum += matrix[src * STREAMS + dst];
-      for (std::size_t src = 0; src < STREAMS; ++src)
-        matrix[src * STREAMS + dst] /= sum + epsilon;
-    }
-  }
 }
 
 } // namespace
@@ -118,6 +85,7 @@ public:
     , m_expert(m_materials, maxHostCacheBytes, maxExpertWorkspaceBytes, threads,
                std::move(expertBackend))
     , m_workspace(maxBoundaryWorkspaceBytes)
+    , m_threads(threads)
   {
     const auto graph = nativeReadGgufPipelineGraph(*m_materials);
     if (graph.hiddenStreams != STREAMS || graph.rmsEpsilon <= 0 ||
@@ -192,8 +160,9 @@ public:
     // Two expanded hidden tensors, four collapsed tensors, two sets of mixes,
     // plus the largest verified weight read and its materialized FP32 copy.
     const auto expandedTensors = usesEngram ? 3 : 2;
-    const auto bytesPerToken = (expandedTensors * stride + 4 * m_hidden + 2 * MIX_COLS) *
-                               sizeof(float);
+    const auto bytesPerToken =
+      (expandedTensors * stride + 4 * m_hidden + 2 * MIX_COLS + stride + MIX_COLS +
+       STREAMS * STREAMS) * sizeof(float);
     const auto readBytes = (2 * MIX_COLS * stride + MIX_COLS + 3) * sizeof(float) + (1U << 20);
     if (m_workspace < readBytes || tokens > (m_workspace - readBytes) / bytesPerToken ||
         tokens > std::numeric_limits<std::size_t>::max() / bytesPerToken) {
@@ -243,32 +212,54 @@ private:
     const auto tokens = hidden.size() / stride;
     Mix result{std::vector<float>(tokens * STREAMS), std::vector<float>(tokens * STREAMS),
                std::vector<float>(tokens * STREAMS * STREAMS)};
+    // Use the same ggml kernels as the reference graph for the mHC parameter
+    // computation: rms_norm -> mul_mat -> affine/sigmoid -> dsv4_hc_comb.
+    constexpr int GRAPH_NODES = 16;
+    const auto graphBytes = ggml_tensor_overhead() * GRAPH_NODES +
+                            ggml_graph_overhead_custom(GRAPH_NODES, false);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
+      ggml_init({graphBytes, nullptr, true}), ggml_free);
+    if (!context)
+      throw std::runtime_error("GGUF_CPU_LAYER_MHC_GRAPH");
+    std::vector<float> flatNormData(tokens * stride);
+    std::vector<float> mixData(tokens * MIX_COLS);
+    std::vector<float> combData(tokens * STREAMS * STREAMS);
+    auto* flat = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, stride, tokens);
+    auto* projectionT = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, stride, MIX_COLS);
+    auto* scaleT = ggml_new_tensor_1d(context.get(), GGML_TYPE_F32, 3);
+    auto* baseT = ggml_new_tensor_1d(context.get(), GGML_TYPE_F32, MIX_COLS);
+    flat->data = const_cast<float*>(hidden.data());
+    projectionT->data = const_cast<float*>(projection.data());
+    scaleT->data = const_cast<float*>(scale.data());
+    baseT->data = const_cast<float*>(base.data());
+    auto* flatNorm = ggml_rms_norm(context.get(), flat, m_rms);
+    flatNorm->data = flatNormData.data();
+    auto* mixes = ggml_mul_mat(context.get(), projectionT, flatNorm);
+    mixes->data = mixData.data();
+    auto* combT = ggml_dsv4_hc_comb(context.get(), mixes, scaleT, baseT, m_epsilon,
+                                    static_cast<std::int32_t>(m_iterations));
+    combT->data = combData.data();
+    auto* graph = ggml_new_graph_custom(context.get(), GRAPH_NODES, false);
+    ggml_build_forward_expand(graph, combT);
+    auto plan = ggml_graph_plan(graph, m_threads, nullptr);
+    if (computeGgufCpuGraph(graph, plan, active) != GGML_STATUS_SUCCESS)
+      throw std::runtime_error("GGUF_CPU_LAYER_MHC_COMPUTE");
     const auto sigmoid = [](float value) {
       return 1.0f / (1.0f + std::exp(-value));
     };
     for (std::size_t token = 0; token < tokens; ++token) {
-      active();
-      const auto* row = hidden.data() + token * stride;
-      const auto inv = inverseRms(row, stride, m_rms);
-      auto* comb = result.comb.data() + token * STREAMS * STREAMS;
       for (std::size_t col = 0; col < MIX_COLS; ++col) {
-        const auto* coefficients = projection.data() + col * stride;
-        double dot = 0;
-        for (std::size_t i = 0; i < stride; ++i)
-          dot += double(row[i] * inv) * coefficients[i];
         const auto group = std::min(col / STREAMS, std::size_t{2});
-        const auto value = static_cast<float>(dot) * scale[group] + base[col];
+        const auto value = mixData[token * MIX_COLS + col] * scale[group] + base[col];
         if (!std::isfinite(value))
           throw std::runtime_error("GGUF_CPU_LAYER_MHC_NUMERICS");
         if (col < STREAMS)
           result.pre[token * STREAMS + col] = sigmoid(value) + m_epsilon;
         else if (col < 2 * STREAMS)
           result.post[token * STREAMS + col - STREAMS] = 2.0f * sigmoid(value);
-        else
-          comb[col - 2 * STREAMS] = value;
       }
-      sinkhorn(comb, m_epsilon, m_iterations);
     }
+    std::copy(combData.begin(), combData.end(), result.comb.begin());
     return result;
   }
 
@@ -340,6 +331,7 @@ private:
   std::shared_ptr<const GgufPipelineMaterials> m_materials;
   GgufCpuExpert m_expert;
   std::uint64_t m_workspace;
+  int m_threads = 1;
   std::size_t m_hidden = 0;
   std::uint64_t m_first = 0;
   float m_rms = 0;

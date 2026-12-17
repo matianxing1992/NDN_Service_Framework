@@ -1,0 +1,157 @@
+{
+  "diagnosticLogging": false,
+  "openChecks": [
+    "literal NDNSF_DI_NATIVE_PROVIDER_READY marker not captured because diagnostic_logging=false",
+    "opened shard path tracing not captured; admission evidence shows prepared-cache artifact digests and source path absent"
+  ],
+  "recordedAt": 1797479441,
+  "runs": [
+    {
+      "bootId": "94e468807d044ec192c023b8703f0e89",
+      "operation": "COMPLETE",
+      "providers": {
+        "stage0": {
+          "admittedArtifactDigest": "sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5",
+          "admittedModelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+          "finalExecutionEvidence": {
+            "artifactDigests": {
+              "Stage0": "sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5"
+            },
+            "cpuFallbackUsed": "false",
+            "device": {
+              "id": "0",
+              "ids": [
+                "0"
+              ],
+              "kind": "cpu"
+            },
+            "executionCompleted": "true",
+            "loadCompleted": "true",
+            "modelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+            "planDigest": "sha256:44eb708c0904ef7e8699e486c607a5b1db30ee6137033fb566a9d134c36f287f",
+            "realCompute": "true",
+            "runnerKind": "deepseek-v41-gguf-cpu",
+            "runtimeVersion": "ndnsf-deepseek-v41-gguf-cpu-v1"
+          },
+          "planDigest": "sha256:44eb708c0904ef7e8699e486c607a5b1db30ee6137033fb566a9d134c36f287f",
+          "providerBootId": "1797477813432881",
+          "requests": 2,
+          "serveReady": {
+            "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0",
+            "providerBootId": "1797477813432881",
+            "schema": "ndnsf-di-native-request-statistics-v1",
+            "type": "serve-ready"
+          }
+        },
+        "stage1": {
+          "admittedArtifactDigest": "sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336",
+          "admittedModelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+          "finalExecutionEvidence": {
+            "artifactDigests": {
+              "Stage1": "sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336"
+            },
+            "cpuFallbackUsed": "false",
+            "device": {
+              "id": "0",
+              "ids": [
+                "0"
+              ],
+              "kind": "cpu"
+            },
+            "executionCompleted": "true",
+            "loadCompleted": "true",
+            "modelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+            "planDigest": "sha256:44eb708c0904ef7e8699e486c607a5b1db30ee6137033fb566a9d134c36f287f",
+            "realCompute": "true",
+            "runnerKind": "deepseek-v41-gguf-cpu",
+            "runtimeVersion": "ndnsf-deepseek-v41-gguf-cpu-v1"
+          },
+          "planDigest": "sha256:44eb708c0904ef7e8699e486c607a5b1db30ee6137033fb566a9d134c36f287f",
+          "providerBootId": "1797477813458277",
+          "requests": 2,
+          "serveReady": {
+            "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1",
+            "providerBootId": "1797477813458277",
+            "schema": "ndnsf-di-native-request-statistics-v1",
+            "type": "serve-ready"
+          }
+        }
+      },
+      "requesterStatisticsCount": 2
+    },
+    {
+      "bootId": "281708d464b34126bf229b5c021d66f2",
+      "operation": "COMPLETE",
+      "providers": {
+        "stage0": {
+          "admittedArtifactDigest": "sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5",
+          "admittedModelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+          "finalExecutionEvidence": {
+            "artifactDigests": {
+              "Stage0": "sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5"
+            },
+            "cpuFallbackUsed": "false",
+            "device": {
+              "id": "0",
+              "ids": [
+                "0"
+              ],
+              "kind": "cpu"
+            },
+            "executionCompleted": "true",
+            "loadCompleted": "true",
+            "modelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+            "planDigest": "sha256:cb362e6094ae2d781eac871f1656f0dd1bc17d4059828f634e763916f96dbda7",
+            "realCompute": "true",
+            "runnerKind": "deepseek-v41-gguf-cpu",
+            "runtimeVersion": "ndnsf-deepseek-v41-gguf-cpu-v1"
+          },
+          "planDigest": "sha256:cb362e6094ae2d781eac871f1656f0dd1bc17d4059828f634e763916f96dbda7",
+          "providerBootId": "1797479104747507",
+          "requests": 2,
+          "serveReady": {
+            "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0",
+            "providerBootId": "1797479104747507",
+            "schema": "ndnsf-di-native-request-statistics-v1",
+            "type": "serve-ready"
+          }
+        },
+        "stage1": {
+          "admittedArtifactDigest": "sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336",
+          "admittedModelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+          "finalExecutionEvidence": {
+            "artifactDigests": {
+              "Stage1": "sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336"
+            },
+            "cpuFallbackUsed": "false",
+            "device": {
+              "id": "0",
+              "ids": [
+                "0"
+              ],
+              "kind": "cpu"
+            },
+            "executionCompleted": "true",
+            "loadCompleted": "true",
+            "modelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+            "planDigest": "sha256:cb362e6094ae2d781eac871f1656f0dd1bc17d4059828f634e763916f96dbda7",
+            "realCompute": "true",
+            "runnerKind": "deepseek-v41-gguf-cpu",
+            "runtimeVersion": "ndnsf-deepseek-v41-gguf-cpu-v1"
+          },
+          "planDigest": "sha256:cb362e6094ae2d781eac871f1656f0dd1bc17d4059828f634e763916f96dbda7",
+          "providerBootId": "1797479104768387",
+          "requests": 2,
+          "serveReady": {
+            "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1",
+            "providerBootId": "1797479104768387",
+            "schema": "ndnsf-di-native-request-statistics-v1",
+            "type": "serve-ready"
+          }
+        }
+      },
+      "requesterStatisticsCount": 2
+    }
+  ],
+  "schema": "ndnsf-spec291-t05-readiness-v1"
+}

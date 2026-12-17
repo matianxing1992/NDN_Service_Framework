@@ -491,31 +491,56 @@ private:
     const auto router = readFixedWeight(weights.router);
     const auto bias = readFixedWeight(weights.bias);
     const auto* correction = reinterpret_cast<const float*>(bias->data());
-    std::vector<float> affinities(tokens * count);
-    std::vector<float> decoded(m_hidden);
-    // The upstream BF16 gate path requests F32 source precision for a
-    // non-quantized gate weight and accumulates in F32.  Convert the BF16
-    // weight rows to F32 and keep the activation in F32; use float (not double)
-    // accumulation to match the reference kernel.
-    for (std::size_t id = 0; id < count; ++id) {
-      if (requireActive)
-        requireActive();
-      const auto offset = id * m_hidden;
-      const float* row;
-      if (weights.router.tensor->type == GgufTensorType::BF16) {
+    std::vector<float> logits(tokens * count);
+    if (weights.router.tensor->type == GgufTensorType::F32) {
+      // Reference computes the router logits with ggml_mul_mat over the F32
+      // gate weight and F32 input, accumulating in F32.
+      constexpr int GRAPH_NODES = 8;
+      const auto graphBytes = ggml_tensor_overhead() * GRAPH_NODES +
+                              ggml_graph_overhead_custom(GRAPH_NODES, false);
+      std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
+        ggml_init({graphBytes, nullptr, true}), ggml_free);
+      if (!context)
+        throw std::runtime_error("GGUF_CPU_MOE_ROUTER_GRAPH");
+      auto* matrix = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, m_hidden, count);
+      auto* sourceT = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, m_hidden, tokens);
+      auto* logitsT = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, count, tokens);
+      matrix->data = const_cast<std::uint8_t*>(router->data());
+      sourceT->data = const_cast<float*>(input.data());
+      logitsT->data = logits.data();
+      auto* node = ggml_mul_mat(context.get(), matrix, sourceT);
+      node->data = logits.data();
+      auto* graph = ggml_new_graph_custom(context.get(), GRAPH_NODES, false);
+      ggml_build_forward_expand(graph, node);
+      auto plan = ggml_graph_plan(graph, m_threads, nullptr);
+      if (computeGgufCpuGraph(graph, plan, requireActive) != GGML_STATUS_SUCCESS)
+        throw std::runtime_error("GGUF_CPU_MOE_ROUTER_COMPUTE");
+    }
+    else {
+      // The upstream BF16 gate path requests F32 source precision for a
+      // non-quantized gate weight and accumulates in F32.  Convert the BF16
+      // weight rows to F32 and keep the activation in F32; use float (not double)
+      // accumulation to match the reference kernel.
+      std::vector<float> decoded(m_hidden);
+      for (std::size_t id = 0; id < count; ++id) {
+        if (requireActive)
+          requireActive();
+        const auto offset = id * m_hidden;
         ggml_cpu_bf16_to_fp32(reinterpret_cast<const ggml_bf16_t*>(router->data()) + offset,
                               decoded.data(), m_hidden);
-        row = decoded.data();
+        for (std::size_t token = 0; token < tokens; ++token) {
+          const auto* source = input.data() + token * m_hidden;
+          float dot = 0.0f;
+          for (std::size_t col = 0; col < m_hidden; ++col)
+            dot += decoded[col] * source[col];
+          logits[token * count + id] = dot;
+        }
       }
-      else {
-        row = reinterpret_cast<const float*>(router->data()) + offset;
-      }
-      for (std::size_t token = 0; token < tokens; ++token) {
-        const auto* source = input.data() + token * m_hidden;
-        float dot = 0.0f;
-        for (std::size_t col = 0; col < m_hidden; ++col)
-          dot += row[col] * source[col];
-        const auto logit = dot;
+    }
+    std::vector<float> affinities(tokens * count);
+    for (std::size_t token = 0; token < tokens; ++token) {
+      for (std::size_t id = 0; id < count; ++id) {
+        const auto logit = logits[token * count + id];
         const auto probability = std::sqrt(logit > 20.f ? logit : std::log1p(std::exp(logit)));
         if (!std::isfinite(logit) || !std::isfinite(probability + correction[id]))
           throw std::runtime_error("GGUF_CPU_MOE_ROUTER_NUMERICS");
@@ -537,13 +562,14 @@ private:
       auto& route = routes[token];
       route.expertIds.assign(ids.begin(), ids.begin() + m_routing.topK);
       route.weights.reserve(m_routing.topK);
-      float total = 0;
+      double total = 0;
       for (const auto id : route.expertIds)
         total += row[id];
+      const auto denominator = static_cast<float>(total) + 1e-20f;
       for (const auto id : route.expertIds) {
         auto weight = row[id];
         if (*m_routing.normalizeWeights && m_routing.topK > 1)
-          weight /= total + 1e-20f;
+          weight /= denominator;
         if (*m_routing.weightScale != 0.0f)
           weight *= *m_routing.weightScale;
         if (!std::isfinite(weight))

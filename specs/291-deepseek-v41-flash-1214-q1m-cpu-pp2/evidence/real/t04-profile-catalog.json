@@ -1,0 +1,67 @@
+{
+  "catalog": {
+    "artifactProfileDigest": "sha256:76b718a5f4a6a6b4aa0ce319cf0ce7574c81b399249588dc2527ee6eb3363c85",
+    "graphDigest": "sha256:a21937c10cac6336b040185eda93c496c04f5cc5811729bd5dfa9e709eafa6dd",
+    "materialIndexDigest": "sha256:1f8fe563f6fdafc27b006ba4abdbe6ce3f17486c1ac133b9245ede5d9aedd730",
+    "modelManifestDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+    "requester": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/requester.json",
+    "requesterSha256": "sha256:e29e84ae74578ab6671f85e1a9832db18823dab4bf68119eb81084a796c85d19"
+  },
+  "catalogTestsLog": {
+    "path": "/tmp/spec291-catalog-tests.log",
+    "tail": "Running 12 test cases...\n\n\u001b[1;32;49m*** No errors detected\n\u001b[0;39;49m"
+  },
+  "clusterCheck": {
+    "configurationDigest": "sha256:4196ad0bcdcbbc7658f6c720146213aca3d4ba19dcc989b5395395709cdabc95",
+    "nodes": 4,
+    "ownedActors": 5,
+    "readiness": "NOT_RUN",
+    "status": "CONFIGURATION_CHECKED"
+  },
+  "openChecks": [
+    "negative wrong-cut/wrong-metadata/wrong-tokenizer/wrong-source-digest cases were not re-executed in this session"
+  ],
+  "profile": {
+    "cut": 20,
+    "layerCount": 40,
+    "modelName": "/Model/DeepSeekV41Flash1214",
+    "path": "Experiments/profiles/deepseek-v41-flash-1214-q1m-cpu-pp2.json",
+    "quantization": "iq1-m-iq4-nl",
+    "sha256": "sha256:b593c123602a2656360d57d1dab00646148c2f2d165fd4ce36227c5d244f10c3",
+    "sourceRevision": "d84dcdef7b153330554f89c54070152486b12b8f"
+  },
+  "recordedAt": 1797479441,
+  "schema": "ndnsf-spec291-t04-profile-catalog-v1",
+  "stagePlan": {
+    "materialIndexDigest": "sha256:1f8fe563f6fdafc27b006ba4abdbe6ce3f17486c1ac133b9245ede5d9aedd730",
+    "modelManifestDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+    "roles": [
+      {
+        "artifactDigest": "sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5",
+        "layerBegin": 0,
+        "layerEnd": 20,
+        "role": "Stage0",
+        "shards": [
+          "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+          "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf",
+          "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf",
+          "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf"
+        ],
+        "sourceBytes": 209601186301
+      },
+      {
+        "artifactDigest": "sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336",
+        "layerBegin": 20,
+        "layerEnd": 40,
+        "role": "Stage1",
+        "shards": [
+          "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+          "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf",
+          "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf",
+          "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf"
+        ],
+        "sourceBytes": 139809064829
+      }
+    ]
+  }
+}

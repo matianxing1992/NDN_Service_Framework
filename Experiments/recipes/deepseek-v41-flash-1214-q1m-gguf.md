@@ -60,7 +60,6 @@ as identity history.
 - Local CPU path uses the native `deepseek-v41-gguf-cpu` stage runner. The
   expert matrix mapping supports `IQ1_M`; non-expert tensor types and Engram
   projection types must pass T02 before claiming support.
-- Q1_S is not a supported fallback for this path (native expert has no
-  `IQ1_S` mapping). Q2/Q4 are not success or fallback paths for Spec 291.
+- The Q1_S quant preset is not a supported fallback for this path. UD-IQ1_M tensors do include `IQ1_S`/`IQ2_S` block types, and the native CPU expert path maps them (see `evidence/q1m-tensor-census.json`). Q2/Q4 are not success or fallback paths for Spec 291.
 - The workload is a functional MiniNDN CPU PP-2 check, not a production
   quality/throughput benchmark. Use the official tokenizer identity above.

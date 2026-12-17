@@ -1,0 +1,16 @@
+Running 4 test cases...
+[1;34;49mEntering test module "ndn_rpc_framework"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(121): Entering test suite "Spec273DeepSeekGguf"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(685): Entering test case "IndexValidatesTypesShapesOffsetsAndMetadata"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(685): Leaving test case "IndexValidatesTypesShapesOffsetsAndMetadata"; testing time: 462us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(715): Entering test case "IndexAcceptsMetadataOnlyShardWithoutAlignmentPadding"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(715): Leaving test case "IndexAcceptsMetadataOnlyShardWithoutAlignmentPadding"; testing time: 405us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(753): Entering test case "IndexReadsAdditionalPackedTensorTypes"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(753): Leaving test case "IndexReadsAdditionalPackedTensorTypes"; testing time: 1496us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(769): Entering test case "IndexRejectsMalformedHeadersAndBounds"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(769): Leaving test case "IndexRejectsMalformedHeadersAndBounds"; testing time: 661us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(121): Leaving test suite "Spec273DeepSeekGguf"; testing time: 3111us
+[0;39;49m[1;34;49mLeaving test module "ndn_rpc_framework"; testing time: 3122us
+[0;39;49m
+[1;32;49m*** No errors detected
+[0;39;49m

@@ -1,0 +1,74 @@
+{
+  "cacheRoot": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache",
+  "finishedAt": 1797456650,
+  "materialIndexDigest": "sha256:1f8fe563f6fdafc27b006ba4abdbe6ce3f17486c1ac133b9245ede5d9aedd730",
+  "modelManifestDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+  "preparedRequester": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/requester.json",
+  "receiptReconciledAt": 1797478766,
+  "receiptReconciliation": "role artifactDigests reconciled to current --pipeline-material plan (25e276ee.../2a6b777b...); stage bytes verified before source deletion",
+  "requester": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/requester.json",
+  "roles": [
+    {
+      "artifactDigest": "sha256:25e276ee8f0eff18844203229c7b502376c1346bbc5105e12a25dec27fee1ab5",
+      "files": [
+        {
+          "bytes": 5782365,
+          "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+          "sha256": "sha256:0043c09c0d63783321477d5fafd0193f005630fb1c57e949b491e33548cbb183"
+        },
+        {
+          "bytes": 49707334240,
+          "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf",
+          "sha256": "sha256:36bc7270971093bad1e2300ef99302121973e85c5b124c96bbc5608fa4f406eb"
+        },
+        {
+          "bytes": 49292779104,
+          "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf",
+          "sha256": "sha256:630f1151db692d98b0f40d3c24c780233f741e5de2be0379454b51c57e3e3dc4"
+        },
+        {
+          "bytes": 110595290592,
+          "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf",
+          "sha256": "sha256:64315411878314acf0910127e2c8693ad854d37517953218bf9570ac8bff5371"
+        }
+      ],
+      "layerBegin": 0,
+      "layerEnd": 20,
+      "role": "Stage0",
+      "sourceBytes": 209601186301
+    },
+    {
+      "artifactDigest": "sha256:2a6b777bbedb8c555c84f9da71b6640bc888d17a9906629e691b735cf09cb336",
+      "files": [
+        {
+          "bytes": 5782365,
+          "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+          "sha256": "sha256:0043c09c0d63783321477d5fafd0193f005630fb1c57e949b491e33548cbb183"
+        },
+        {
+          "bytes": 49707334240,
+          "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf",
+          "sha256": "sha256:36bc7270971093bad1e2300ef99302121973e85c5b124c96bbc5608fa4f406eb"
+        },
+        {
+          "bytes": 49292779104,
+          "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf",
+          "sha256": "sha256:630f1151db692d98b0f40d3c24c780233f741e5de2be0379454b51c57e3e3dc4"
+        },
+        {
+          "bytes": 40803169120,
+          "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf",
+          "sha256": "sha256:0d67a5048cb6c18923149553d6690c5baf0b7fa4870aaf356b88d43ffd06e751"
+        }
+      ],
+      "layerBegin": 20,
+      "layerEnd": 40,
+      "role": "Stage1",
+      "sourceBytes": 139809064829
+    }
+  ],
+  "schema": "ndnsf-prepare-deepseek-gguf-cache-v1",
+  "source": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/source",
+  "sourceDeleted": false,
+  "startedAt": 1797453904
+}

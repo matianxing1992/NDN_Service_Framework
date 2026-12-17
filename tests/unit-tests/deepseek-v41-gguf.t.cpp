@@ -712,6 +712,44 @@ BOOST_AUTO_TEST_CASE(IndexValidatesTypesShapesOffsetsAndMetadata)
   BOOST_CHECK_EQUAL(nativeGgufTensorBytes(GgufTensorType::IQ4_NL, {32}), 18u);
 }
 
+BOOST_AUTO_TEST_CASE(IndexAcceptsMetadataOnlyShardWithoutAlignmentPadding)
+{
+  TempDirectory directory;
+  const auto path = directory.path("metadata-only.gguf");
+  // Metadata-only shards have zero tensors and may end before the alignment
+  // padding of the tensor-info table; the aligned data offset can exceed EOF
+  // by up to alignment-1 bytes.
+  Bytes bytes;
+  bytes.raw("GGUF");
+  bytes.u32(3);
+  bytes.u64(0);
+  bytes.u64(2);
+  bytes.string("general.alignment");
+  bytes.scalar(4, 32);
+  bytes.string("split.no");
+  bytes.scalar(4, 0);
+  const auto headerBytes = bytes.value.size();
+  while (bytes.value.size() % 32 != 0)
+    bytes.value.push_back(0);
+  BOOST_REQUIRE_GT(bytes.value.size(), headerBytes);
+  bytes.value.resize(headerBytes);
+  writeFile(path, bytes.value);
+
+  const auto index = nativeReadGgufShardIndex(path);
+  BOOST_CHECK(index.tensors.empty());
+  BOOST_CHECK_EQUAL(index.fileSize, headerBytes);
+  BOOST_CHECK_EQUAL(index.dataOffset, headerBytes);
+  BOOST_CHECK_EQUAL(index.dataOffset, index.fileSize);
+
+  // A non-empty shard whose aligned data offset exceeds EOF must still fail.
+  const auto unexpected = directory.path("truncated-payload.gguf");
+  auto truncated = makeShard({kGate}, false, 3, 0);
+  BOOST_REQUIRE_EQUAL(truncated.size() % 32, 0u);
+  truncated.resize(truncated.size() - 1);
+  writeFile(unexpected, truncated);
+  BOOST_CHECK_EQUAL(errorCode(unexpected).rfind("GGUF_DATA_OFFSET", 0), 0u);
+}
+
 BOOST_AUTO_TEST_CASE(IndexReadsAdditionalPackedTensorTypes)
 {
   TempDirectory directory;

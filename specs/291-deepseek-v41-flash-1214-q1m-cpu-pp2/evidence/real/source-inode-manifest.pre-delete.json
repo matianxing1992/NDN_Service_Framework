@@ -1,0 +1,63 @@
+{
+  "files": [
+    {
+      "bytes": 5782365,
+      "dev": 64513,
+      "ino": 2580649,
+      "mtime": 1797411729,
+      "name": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf"
+    },
+    {
+      "bytes": 49707334240,
+      "dev": 64513,
+      "ino": 2580651,
+      "mtime": 1797428348,
+      "name": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf"
+    },
+    {
+      "bytes": 49292779104,
+      "dev": 64513,
+      "ino": 2580650,
+      "mtime": 1797428512,
+      "name": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf"
+    },
+    {
+      "bytes": 40803169120,
+      "dev": 64513,
+      "ino": 2580652,
+      "mtime": 1797427607,
+      "name": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf"
+    },
+    {
+      "bytes": 110595290592,
+      "dev": 64513,
+      "ino": 2580653,
+      "mtime": 1797433581,
+      "name": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf"
+    },
+    {
+      "bytes": 3311,
+      "dev": 64513,
+      "ino": 2580633,
+      "mtime": 1797410534,
+      "name": "config.json"
+    },
+    {
+      "bytes": 6367257,
+      "dev": 64513,
+      "ino": 2580631,
+      "mtime": 1797410533,
+      "name": "tokenizer.json"
+    },
+    {
+      "bytes": 801,
+      "dev": 64513,
+      "ino": 2580632,
+      "mtime": 1797410533,
+      "name": "tokenizer_config.json"
+    }
+  ],
+  "recordedAt": 1797478788,
+  "schema": "ndnsf-spec291-source-inode-manifest-v1",
+  "source": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/source"
+}

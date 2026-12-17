@@ -1164,8 +1164,13 @@ nativeReadGgufShardIndex(const std::filesystem::path& path, std::uint64_t maxInd
   // The tensor-info table itself is part of the metadata region; the tensor
   // payload starts only after the aligned end of all tensor headers.
   index.dataOffset = alignUp(reader.position(), index.alignment);
-  if (index.dataOffset > reader.readLimit())
-    fail("GGUF_DATA_OFFSET");
+  if (index.dataOffset > reader.readLimit()) {
+    // A metadata-only shard has no tensor payload; its aligned data offset may
+    // be up to alignment-1 bytes past EOF.
+    if (!index.tensors.empty())
+      fail("GGUF_DATA_OFFSET");
+    index.dataOffset = reader.readLimit();
+  }
   const auto dataBytes = reader.size() - index.dataOffset;
   for (auto& tensor : index.tensors) {
     if (tensor.relativeOffset > dataBytes ||

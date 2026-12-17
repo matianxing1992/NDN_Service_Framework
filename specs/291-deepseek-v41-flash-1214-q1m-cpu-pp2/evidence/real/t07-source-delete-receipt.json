@@ -1,0 +1,153 @@
+{
+  "cleanup": {
+    "allCleanupStatusZero": true,
+    "forced": false
+  },
+  "disk": {
+    "freeBytesAfterDelete": 319743565824,
+    "totalBytes": 726680199168,
+    "usedBytesAfterDelete": 406919856128
+  },
+  "oraclePostDelete": {
+    "complete": {
+      "context": 64,
+      "cut": 20,
+      "eosToken": 1,
+      "generatedTokens": [
+        223,
+        19,
+        223
+      ],
+      "llamaContext": 256,
+      "maxNewTokens": 3,
+      "promptTokens": [
+        19923
+      ]
+    },
+    "hardlinkView": [
+      {
+        "bytes": 5782365,
+        "dev": 64513,
+        "ino": 3355827,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-shards-post-delete/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf"
+      },
+      {
+        "bytes": 49707334240,
+        "dev": 64513,
+        "ino": 3355828,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-shards-post-delete/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf"
+      },
+      {
+        "bytes": 49292779104,
+        "dev": 64513,
+        "ino": 3355829,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-shards-post-delete/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf"
+      },
+      {
+        "bytes": 40803169120,
+        "dev": 64513,
+        "ino": 3355835,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-shards-post-delete/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf"
+      },
+      {
+        "bytes": 110595290592,
+        "dev": 64513,
+        "ino": 3355830,
+        "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-shards-post-delete/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf"
+      }
+    ],
+    "oracleOutputDir": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-post-delete"
+  },
+  "postDeleteVerification": "evidence/real/t03-prepared-cache-fresh-verify.json",
+  "preparedCache": {
+    "cacheBytes": 349440568125,
+    "cacheRoot": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache",
+    "materialIndexDigest": null,
+    "receipt": "evidence/real/t03-prepared-cache-receipt.pre-delete.json",
+    "sourceDeleted": true
+  },
+  "recordedAt": 1797479441,
+  "repeatRun": {
+    "bootId": "281708d464b34126bf229b5c021d66f2",
+    "cleanupAllZeroAndUnforced": true,
+    "cleanupForced": false,
+    "clusterUpLog": "/tmp/spec291-t07-repeat-final.log",
+    "diagnosticLogging": false,
+    "epochs": [
+      {
+        "epoch": 0,
+        "logitsDiff": {
+          "cosine": 0.9839656649807578,
+          "maxabs": 3.2323851613342285,
+          "meanabs": 0.5162985597645201
+        },
+        "nativeArgmax": 223,
+        "oracleArgmax": 223
+      },
+      {
+        "epoch": 1,
+        "logitsDiff": {
+          "cosine": 0.9649720619850387,
+          "maxabs": 5.499994275498047,
+          "meanabs": 0.7895124141239249
+        },
+        "nativeArgmax": 19,
+        "oracleArgmax": 19
+      },
+      {
+        "epoch": 2,
+        "logitsDiff": {
+          "cosine": 0.9322675595289737,
+          "maxabs": 5.2028850316833495,
+          "meanabs": 0.7866615147981276
+        },
+        "nativeArgmax": 201,
+        "oracleArgmax": 223
+      }
+    ],
+    "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/281708d464b34126bf229b5c021d66f2",
+    "execution": "COMPLETE",
+    "requesterExitCode": 0,
+    "status": "COMPLETE",
+    "tokensArgmax": [
+      223,
+      19,
+      201
+    ],
+    "tokensMatchOracle": false,
+    "wallSeconds": 147.93086332199164
+  },
+  "retainedPaths": [
+    {
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache",
+      "reason": "prepared cache Stage0/Stage1 + metadata/tokenizer + receipt (source retired)"
+    },
+    {
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-first",
+      "reason": "original independent reference oracle baseline"
+    },
+    {
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-post-delete",
+      "reason": "post-delete oracle repeat evidence"
+    },
+    {
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-shards-post-delete",
+      "reason": "hardlink view of 5 prepared shards for post-delete oracle; can be retired after evidence retention"
+    },
+    {
+      "path": "/var/lib/ndnsf-di/spec291-real-deploy",
+      "reason": "deployment root, credentials, run evidence and operation receipts"
+    }
+  ],
+  "retention": "evidence/real/t07-retention.json",
+  "schema": "ndnsf-spec291-t07-source-delete-receipt-v1",
+  "source": {
+    "deletedAt": 1797479441,
+    "exitCode": 0,
+    "helperLog": "{\"cacheRoot\": \"/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache\", \"roles\": [\"Stage0\", \"Stage1\"], \"sourceDeleted\": true}",
+    "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/source",
+    "preDeleteInodeManifest": "evidence/real/source-inode-manifest.pre-delete.json",
+    "sourceManifest": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/source-manifest.json",
+    "sourceManifestSha256": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b"
+  }
+}

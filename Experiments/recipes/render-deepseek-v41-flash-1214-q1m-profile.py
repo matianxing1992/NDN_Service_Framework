@@ -33,7 +33,7 @@ def main():
                    help="prepared role directory root (default: requester parent)")
     p.add_argument("--model-name", default="/Model/DeepSeekV41Flash1214")
     p.add_argument("--source-revision", default="d84dcdef7b153330554f89c54070152486b12b8f")
-    p.add_argument("--quantization", default="ud-iq1-m")
+    p.add_argument("--quantization", default="iq1-m-iq4-nl")
     p.add_argument("--cut", type=int, default=20)
     p.add_argument("--context-tokens", type=int, default=64)
     p.add_argument("--layer-count", type=int, default=40)
@@ -134,12 +134,15 @@ def main():
                      "tokenizer_digest": sha(args.tokenizer),
                      "input": str(args.input.resolve(strict=True)),
                      "input_digest": sha(args.input),
-                     "prompt_tokens": args.prompt_tokens},
+                     "prompt_tokens": args.prompt_tokens, "prompt_token_ids": [19923]},
         "oracle": {
-            "expertCount": 384, "topK": 6, "engramLayers": [1, 14],
-            "engramHeads": 24, "engramHeadWidth": 256, "engramRowCount": 768022850,
-            "routeWeightAbsoluteTolerance": 1e-4, "sharedExpertAbsoluteTolerance": 1e-4,
-            "engramRowsAbsoluteTolerance": 1e-4, "engramOutputAbsoluteTolerance": 1e-4,
+            "vocabularySize": 129280, "hiddenSize": 5120,
+            "layerOracle": {
+                "expertCount": 384, "topK": 6, "engramLayers": [1, 14],
+                "engramHeads": 24, "engramHeadWidth": 256, "engramRowCount": 768022850,
+                "routeWeightAbsoluteTolerance": 1e-4, "sharedExpertAbsoluteTolerance": 1e-4,
+                "engramRowsAbsoluteTolerance": 1e-4, "engramOutputAbsoluteTolerance": 1e-4,
+            },
             "logitsAbsoluteTolerance": 1e-3, "stateAbsoluteTolerance": 1e-3,
         },
     }

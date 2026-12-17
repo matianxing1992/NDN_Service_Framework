@@ -286,7 +286,7 @@ def render(profile, root, operator):
         schema="ndnsf-di-gguf-pp-oracle-v1", modelDigest=model_digest,
         sourceRevision=profile["source_revision"], tokenizerDigest=tokenizer_digest,
         context=stages[0]["cpu_limits"]["context_tokens"], layerCount=profile["layer_count"],
-        cut=profile["cut"], promptTokens=workload["prompt_tokens"], eosToken=1,
+        cut=profile["cut"], promptTokens=workload.get("prompt_token_ids", [workload["prompt_tokens"]]), eosToken=1,
         minNewTokens=3, maxNewTokens=3,
         participants=[dict(provider=placements[row["role"]], artifactDigest=row["artifactDigest"])
                       for row in summary["roles"]]))
