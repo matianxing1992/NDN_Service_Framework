@@ -72,8 +72,54 @@ def transfer_timing_receipt(main, remote, prompt_blocks, decode_blocks):
     return {'rootWire': wire, 'decodeStages': work, 'traceLimitReached': limited}
 
 
+def _match_prompt_blocks(chunks, peer_blocks, batched, rounds, layers, boundaries):
+    """Match ordered sparse Strata blocks to each routed layer of each prompt chunk."""
+    counts = []
+    ends = []
+    next_layer = first = cursor = count = chunk_tokens = 0
+    for index, chunk in enumerate(chunks, 1):
+        layer, start, tokens, rows, routes, blocks = chunk
+        if layer != next_layer or start != first or not 0 < tokens <= batched - start:
+            return []
+        if layer == 0:
+            chunk_tokens = tokens
+        elif tokens != chunk_tokens:
+            return []
+        if blocks > (tokens + 31) // 32 or cursor + blocks > len(peer_blocks):
+            return []
+        previous = start - 1
+        for _ in range(blocks):
+            peer_layer, position, active, hot, cold = peer_blocks[cursor]
+            # Strata compacts the active rows within each 32-token block. Entirely
+            # local blocks have no peer record, so gaps are legal but repeats are not.
+            if (peer_layer != layer or position <= previous or (position - start) % 32 or
+                    not 0 < active <= min(32, start + tokens - position) or
+                    not active <= hot + cold <= 8 * active):
+                return []
+            previous = position
+            rows -= active
+            routes -= hot + cold
+            cursor += 1
+        if rows or routes:
+            return []
+        count += blocks
+        next_layer += 1
+        if next_layer == layers:
+            next_layer = 0
+            first += tokens
+            if first == batched:
+                ends.append((index, cursor))
+                counts.append(count)
+                first = count = 0
+    if next_layer or first or cursor != len(peer_blocks) or len(counts) != rounds:
+        return []
+    if boundaries is not None and ends != boundaries:
+        return []
+    return counts
+
+
 def coverage_receipt(main, remote, completed, *, inputs=4096, outputs=512, rounds=1,
-                     all_layers=True, target_layer=0, strict=True):
+                     all_layers=True, target_layer=0, strict=True, prompt_boundaries=None):
     batched = inputs - 1
     if batched <= 0:
         raise ValueError("two-phase coverage needs at least two input tokens")
@@ -99,11 +145,14 @@ def coverage_receipt(main, remote, completed, *, inputs=4096, outputs=512, round
     # The last prompt token produces the first output in the single-row loop.
     prompt = {}
     peer_prompt = {}
+    chunks = []
+    peer_blocks = []
     prompt_ok = True
     for match in re.finditer(r'NDNSF_EP_PROMPT layer=(\d+) start=(\d+) tokens=(\d+) peerRows=(\d+) '
                              r'peerRoutes=(\d+) peerBlocks=(\d+)',
                              main):
         layer, start, tokens, active, routes, blocks = map(int, match.groups())
+        chunks.append((layer, start, tokens, active, routes, blocks))
         info = prompt.setdefault(layer, dict(tokens=0, rows=0, routes=0, blocks=0))
         prompt_ok &= (info['tokens'] % batched == start and 0 < tokens <= batched - start and
                       blocks <= active <= tokens and active <= routes <= 8 * active)
@@ -114,6 +163,7 @@ def coverage_receipt(main, remote, completed, *, inputs=4096, outputs=512, round
     for match in re.finditer(r'NDNSF_EP_PROMPT_PEER layer=(\d+) start=(\d+) rows=(\d+) hot=(\d+) cold=(\d+)',
                              remote):
         layer, start, active, hot, cold = map(int, match.groups())
+        peer_blocks.append((layer, start, active, hot, cold))
         info = peer_prompt.setdefault(layer, dict(rows=0, hot=0, cold=0, blocks=0))
         prompt_ok &= 0 <= start < batched and 0 < active <= min(32, batched - start)
         info['rows'] += active
@@ -122,12 +172,10 @@ def coverage_receipt(main, remote, completed, *, inputs=4096, outputs=512, round
         info['blocks'] += 1
     summary.update(promptRouting=prompt, promptCoverage=peer_prompt)
     if strict and all_layers:
-        prompt_ok &= (set(prompt) == set(peer_prompt) == expected and
-                      all(item['tokens'] == batched * rounds and
-                          item['blocks'] == peer_prompt[layer]['blocks'] and
-                          item['rows'] == peer_prompt[layer]['rows'] and
-                          item['routes'] == peer_prompt[layer]['hot'] + peer_prompt[layer]['cold']
-                          for layer, item in prompt.items()))
+        counts = _match_prompt_blocks(chunks, peer_blocks, batched, rounds, len(expected),
+                                      prompt_boundaries)
+        summary['promptBlocksByRound'] = counts
+        prompt_ok &= bool(counts) and set(prompt) == set(peer_prompt) == expected
     summary['promptMatch'] = prompt_ok
     summary['promptBlocks'] = sum(item['blocks'] for item in peer_prompt.values())
     summary['decodeBlocks'] = sum(item['blocks'] for item in coverage.values())

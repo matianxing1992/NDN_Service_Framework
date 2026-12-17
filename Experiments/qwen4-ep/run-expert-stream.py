@@ -110,17 +110,24 @@ def check_roles(output, receipt):
     traffic = {}
     instances = {}
     requests = {}
+    boundaries = {}
     for role in ('main', 'remote'):
         lines = []
         records = []
+        boundaries[role] = []
+        prompt_marker = 'NDNSF_EP_PROMPT ' if role == 'main' else 'NDNSF_EP_PROMPT_PEER '
+        prompt_records = 0
         with (output / (role + '.log')).open(errors='replace') as log:
             for line in role_log(log):
                 if line.startswith(('NDNSF_EP_', 'EP_TRAFFIC ', 'EP_TOKEN_TIMES ')):
                     lines.append(line)
+                if line.startswith(prompt_marker):
+                    prompt_records += 1
                 if line.startswith('EP_ROLE_DONE '):
                     match = ROLE_DONE.match(line)
                     if not match or match[1] != role:
                         return False
+                    boundaries[role].append(prompt_records)
                     records.append(match.groups()[1:])
         logs[role] = ''.join(lines)
         if [int(record[0]) for record in records] != list(range(1, receipt['rounds'] + 1)):
@@ -148,15 +155,17 @@ def check_roles(output, receipt):
     if requests['main'] != requests['remote']:
         return False
     completed = sum(item['promptBlocks'] + item['decodeBlocks'] for item in requests['main'])
-    receipt.update(coverage_receipt(logs['main'], logs['remote'], completed,
-                                    inputs=receipt['inputs'], outputs=receipt['outputs'],
-                                    rounds=rounds))
+    receipt.update(coverage_receipt(
+        logs['main'], logs['remote'], completed, inputs=receipt['inputs'],
+        outputs=receipt['outputs'], rounds=rounds,
+        prompt_boundaries=list(zip(boundaries['main'], boundaries['remote']))))
     expected_dispatch_roots = (receipt['promptBlocks'] if receipt.get('exactDecodeDispatches')
                                else completed) + rounds
     expected_return_roots = (receipt['promptBlocks'] if receipt.get('exactDecodeReturns')
                              else completed) + rounds
     receipt['backendInstances'] = instances
     if (len({item['requestId'] for item in requests['main']}) != rounds or
+            receipt['promptBlocksByRound'] != [item['promptBlocks'] for item in requests['main']] or
             any(item['promptBlocks'] == 0 or item['decodeBlocks'] == 0
                 for item in requests['main']) or
             any(sum(item[key] for item in requests['main']) != receipt[key]
