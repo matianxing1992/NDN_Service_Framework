@@ -15470,18 +15470,21 @@ namespace ndn_service_framework
             }
             return rejected();
         }
-        // Async slot callbacks outlive this call. Share one immutable owner
-        // for the request names and schedule fields rather than copying the
-        // full batch and every string into each per-slot closure.
+        // All ordinary Interest handlers run on the Face owner. Share their
+        // predicates with the batch names, keeping the separate copies used by
+        // cancellation and recovery. Each invocation still checks live state.
         struct ExactRequestOwner
         {
             std::vector<ndn::Name> dataNames;
             ndn::Name expectedProducer;
             ndn::Name requestId;
             std::string keyScope;
+            std::function<bool()> shouldCancel;
+            std::function<bool()> onValidatedData;
         };
         const auto ownedRequest = std::make_shared<const ExactRequestOwner>(
-            ExactRequestOwner{dataNames, expectedProducer, requestId, keyScope});
+            ExactRequestOwner{dataNames, expectedProducer, requestId, keyScope,
+                              shouldCancel, onValidatedData});
 
         struct ManifestProgress
         {
@@ -16688,7 +16691,7 @@ namespace ndn_service_framework
             std::weak_ptr<std::function<void(const char*, std::size_t)>> weakRetry = retry;
             const bool recoveryEnabled = static_cast<bool>(recoverMissing) && !slot->optional;
             *retry = [this, state, slot, finish, finishSlot, weakExpress, ownedRequest,
-                      shouldCancel, recoveryEnabled, inBandRecovery, index, refill, slotPhase](
+                      recoveryEnabled, inBandRecovery, index, refill, slotPhase](
                           const char* reason, std::size_t expectedAttempt) {
                 const auto& dataName = ownedRequest->dataNames[index];
                 const auto& requestId = ownedRequest->requestId;
@@ -16698,7 +16701,7 @@ namespace ndn_service_framework
                     slot->attempts.load(std::memory_order_relaxed) != expectedAttempt) {
                     return;
                 }
-                if (shouldCancel && shouldCancel()) {
+                if (ownedRequest->shouldCancel && ownedRequest->shouldCancel()) {
                     finish({}, "cancelled while fetching " + dataName.toUri());
                     return;
                 }
@@ -16802,17 +16805,16 @@ namespace ndn_service_framework
                 }
             };
             *express = [this, state, slot, finish, retry, ownedRequest,
-                        interestLifetimeMs, backsOffReadiness,
-                        maximumRtoMs, shouldCancel,
+                        interestLifetimeMs, backsOffReadiness, maximumRtoMs,
                         reportFirstRead, observeFirstRead = static_cast<bool>(onFirstReadStarted),
-                        cancelPending, slotPhase, weakRetry, onValidatedData,
+                        cancelPending, slotPhase, weakRetry,
                         localWorkObserver, retainOriginalWire, signatureRejected,
                         recoverMissing, hybridKeyBootstrap, inBandRecovery, index] {
                 const auto& dataName = ownedRequest->dataNames[index];
                 if (state->completed.load() || slot->completed.load()) {
                     return;
                 }
-                if (shouldCancel && shouldCancel()) {
+                if (ownedRequest->shouldCancel && ownedRequest->shouldCancel()) {
                     finish({}, "cancelled while fetching " + dataName.toUri());
                     return;
                 }
@@ -16919,8 +16921,8 @@ namespace ndn_service_framework
                 // belongs to state and must never retain a callback owning state.
                 auto dataHandler =
                     [this, state, slot, finish, ownedRequest, index,
-                     onValidatedData, localWorkObserver, retainOriginalWire, signatureRejected,
-                     hybridKeyBootstrap, inBandRecovery, shouldCancel]
+                     localWorkObserver, retainOriginalWire, signatureRejected,
+                     hybridKeyBootstrap, inBandRecovery]
                     (const ndn::Interest& interest, const ndn::Data& data) {
                         const auto& dataName = ownedRequest->dataNames[index];
                         const auto& requestId = ownedRequest->requestId;
@@ -17062,7 +17064,7 @@ namespace ndn_service_framework
                             ndn::Buffer payload;
                             try {
                                 if (ExactClock::now() >= state->deadline ||
-                                    (shouldCancel && shouldCancel())) {
+                                    (ownedRequest->shouldCancel && ownedRequest->shouldCancel())) {
                                     throw std::runtime_error("manifest member authority expired");
                                 }
                                 const bool source = index >= state->manifest->firstSource();
@@ -17088,7 +17090,8 @@ namespace ndn_service_framework
                                     ++state->metrics.manifestVerifiedMembers;
                                     state->metrics.validatedOriginalWireBytes += wireSize;
                                 }
-                                if (source && onValidatedData && !onValidatedData()) {
+                                if (source && ownedRequest->onValidatedData &&
+                                    !ownedRequest->onValidatedData()) {
                                     throw std::runtime_error("exact Data progress rejected");
                                 }
                             }
@@ -17221,10 +17224,9 @@ namespace ndn_service_framework
                         };
                         auto timing = timeValidator ? std::make_shared<ValidatorTiming>() : nullptr;
                         auto onValidatedExactData =
-                            [state, slot, ownedRequest, index, onValidatedData,
+                            [state, slot, ownedRequest, index,
                              completeValidation, localWorkObserver, retainOriginalWire,
-                             signatureRejected, hybridKeyBootstrap, inBandRecovery,
-                             shouldCancel, timing]
+                             signatureRejected, hybridKeyBootstrap, inBandRecovery, timing]
                             (const ndn::Data& validated) {
                                 if (timing) timing->report(index, true);
                                 const auto& dataName = ownedRequest->dataNames[index];
@@ -17243,9 +17245,9 @@ namespace ndn_service_framework
                                         return;
                                     }
                                     shouldComplete = true;
-                                    if (shouldCancel) {
+                                    if (ownedRequest->shouldCancel) {
                                         try {
-                                            if (shouldCancel()) {
+                                            if (ownedRequest->shouldCancel()) {
                                                 error = "cancelled before exact Data admission for " +
                                                     dataName.toUri();
                                                 return;
@@ -17280,9 +17282,9 @@ namespace ndn_service_framework
                                             dataName.toUri();
                                         return;
                                     }
-                                    if (onValidatedData) {
+                                    if (ownedRequest->onValidatedData) {
                                         try {
-                                            if (!onValidatedData()) {
+                                            if (!ownedRequest->onValidatedData()) {
                                                 error = "exact Data progress rejected for " +
                                                     dataName.toUri();
                                                 return;

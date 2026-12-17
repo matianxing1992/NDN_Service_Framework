@@ -1319,6 +1319,54 @@ BOOST_AUTO_TEST_CASE(Spec231ExactReadOwnedCancellationOutlivesContext)
   BOOST_CHECK(std::chrono::steady_clock::now() - cancelledAt < 1s);
 }
 
+BOOST_AUTO_TEST_CASE(ExactReadFacePredicateOwnersDoNotScaleWithWindow)
+{
+  BootstrapProfile profile;
+  profile.providerCount = 2;
+  NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == EnvironmentStatus::Ready);
+  ServiceProvider::CollaborationAssignment assignment;
+  assignment.role = "read-window";
+  assignment.service = profile.serviceName;
+  assignment.workDeadline = std::chrono::steady_clock::now() + 90s;
+  assignment.workCurrent = [] { return true; };
+  ServiceProvider::CollaborationContext context(
+    environment.provider(1), profile.userIdentity, ndn::Name("/test/read-window"),
+    RequestMessage(), assignment);
+  const auto producer = environment.provider(0).getName();
+  const auto observe = [&](std::size_t count) {
+    std::vector<ndn::Name> names;
+    for (std::size_t i = 0; i < count; ++i) {
+      names.push_back(ndn::Name(producer).append("missing").appendNumber(count).appendNumber(i));
+    }
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    auto progress = std::make_shared<std::atomic<unsigned>>(0);
+    auto operation = context.startSignedExactDataBatch("read-window", names, producer, 5000,
+      [cancelled] { return cancelled->load(); },
+      [started](std::exception_ptr error) { started->store(!error); },
+      ServiceProvider::ExactDataFetchPhase::AwaitPublication,
+      [progress] { ++*progress; return true; }, count);
+    environment.pumpUntil([&] { return started->load(); });
+    BOOST_REQUIRE(started->load());
+    // Each captured token counts live copies of its predicate after dispatch.
+    const auto owners = std::make_pair(cancelled.use_count(), progress.use_count());
+    cancelled->store(true);
+    environment.pumpUntil([&] { return operation.wait_for(0ms) == std::future_status::ready; });
+    BOOST_REQUIRE(operation.wait_for(0ms) == std::future_status::ready);
+    BOOST_CHECK(!operation.get());
+    BOOST_CHECK_EQUAL(progress->load(), 0U);
+    return owners;
+  };
+  const auto one = observe(1);
+  const auto eight = observe(8);
+  BOOST_CHECK_GT(one.first, 1);
+  BOOST_CHECK_GT(one.second, 1);
+  BOOST_CHECK_EQUAL(eight.first, one.first);
+  BOOST_CHECK_EQUAL(eight.second, one.second);
+}
+
 BOOST_AUTO_TEST_CASE(Spec231ExactReadChecksCancellationAtValidatedAdmission)
 {
   BootstrapProfile profile;
