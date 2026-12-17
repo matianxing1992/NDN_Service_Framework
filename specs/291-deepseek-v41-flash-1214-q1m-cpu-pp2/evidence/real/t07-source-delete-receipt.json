@@ -56,6 +56,7 @@
         "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-shards-post-delete/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf"
       }
     ],
+    "log": "/tmp/spec291-t07-oracle-post-delete.log (base evidence: evidence/real/spec291-t07-oracle-post-delete.log)",
     "oracleOutputDir": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-post-delete"
   },
   "postDeleteVerification": "evidence/real/t03-prepared-cache-fresh-verify.json",
@@ -68,54 +69,62 @@
   },
   "recordedAt": 1797479441,
   "repeatRun": {
-    "bootId": "281708d464b34126bf229b5c021d66f2",
+    "bootId": "a45d4f57bad347b4890c9b4bd627a587",
     "cleanupAllZeroAndUnforced": true,
     "cleanupForced": false,
-    "clusterUpLog": "/tmp/spec291-t07-repeat-final.log",
+    "clusterUpLog": "/tmp/spec291-opta-runB.log",
+    "comparator": {
+      "matched": true,
+      "matchedEpochs": 3,
+      "policyDigest": "sha256:e9eb45f22488677b848aa53b3a1029b8947c9578af6db5cefc68781b3472aa51",
+      "reason": "",
+      "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1"
+    },
+    "comparatorMatched": true,
     "diagnosticLogging": false,
-    "epochs": [
-      {
-        "epoch": 0,
-        "logitsDiff": {
-          "cosine": 0.9839656649807578,
-          "maxabs": 3.2323851613342285,
-          "meanabs": 0.5162985597645201
-        },
-        "nativeArgmax": 223,
-        "oracleArgmax": 223
-      },
-      {
-        "epoch": 1,
-        "logitsDiff": {
-          "cosine": 0.9649720619850387,
-          "maxabs": 5.499994275498047,
-          "meanabs": 0.7895124141239249
-        },
-        "nativeArgmax": 19,
-        "oracleArgmax": 19
-      },
-      {
-        "epoch": 2,
-        "logitsDiff": {
-          "cosine": 0.9322675595289737,
-          "maxabs": 5.2028850316833495,
-          "meanabs": 0.7866615147981276
-        },
-        "nativeArgmax": 201,
-        "oracleArgmax": 223
-      }
-    ],
-    "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/281708d464b34126bf229b5c021d66f2",
+    "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/a45d4f57bad347b4890c9b4bd627a587",
     "execution": "COMPLETE",
-    "requesterExitCode": 0,
+    "layerRawDiff": {
+      "epoch0": {
+        "diagMaxAbs": 5.000000136146099e-10,
+        "engramMaxAbs": 4.999999969612645e-09,
+        "logitsMaxAbs": 5.000000058430487e-08,
+        "nativeArgmax": 223,
+        "oracleArgmax": 223,
+        "shexpMaxAbs": 4.999999703159119e-08,
+        "topkDiffCount": 0,
+        "weightsMaxAbs": 4.997405822493306e-10
+      },
+      "epoch1": {
+        "diagMaxAbs": 4.99816882326698e-10,
+        "engramMaxAbs": 4.999999969612645e-09,
+        "logitsMaxAbs": 4.9975586335904154e-08,
+        "nativeArgmax": 19,
+        "oracleArgmax": 19,
+        "shexpMaxAbs": 1.669921800839802e-07,
+        "topkDiffCount": 0,
+        "weightsMaxAbs": 4.987182888882558e-10
+      },
+      "epoch2": {
+        "diagMaxAbs": 4.999542446704197e-10,
+        "engramMaxAbs": 4.999999969612645e-09,
+        "logitsMaxAbs": 4.969482425565275e-08,
+        "nativeArgmax": 223,
+        "oracleArgmax": 223,
+        "shexpMaxAbs": 4.5312501129046723e-07,
+        "topkDiffCount": 0,
+        "weightsMaxAbs": 4.987945612100475e-10
+      }
+    },
+    "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
     "status": "COMPLETE",
     "tokensArgmax": [
       223,
       19,
-      201
+      223
     ],
-    "tokensMatchOracle": false,
-    "wallSeconds": 147.93086332199164
+    "tokensMatchOracle": true,
+    "wallSeconds": 150.5586711109936
   },
   "retainedPaths": [
     {
@@ -150,5 +159,31 @@
     "preDeleteInodeManifest": "evidence/real/source-inode-manifest.pre-delete.json",
     "sourceManifest": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/source-manifest.json",
     "sourceManifestSha256": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b"
-  }
+  },
+  "t06Runs": [
+    {
+      "bootId": "e70ba673ccfb4b58a483b6c4557e173f",
+      "comparatorMatched": true,
+      "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1",
+      "role": "T06 clean run after source deletion / first+repeat requests",
+      "tokens": [
+        223,
+        19,
+        223
+      ],
+      "wallSeconds": 150.18187163901166
+    },
+    {
+      "bootId": "a45d4f57bad347b4890c9b4bd627a587",
+      "comparatorMatched": true,
+      "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
+      "role": "T07 repeat round",
+      "tokens": [
+        223,
+        19,
+        223
+      ],
+      "wallSeconds": 150.5586711109936
+    }
+  ]
 }

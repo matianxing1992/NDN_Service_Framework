@@ -1,4 +1,14 @@
 {
+  "alignedRunMonitor": {
+    "maxProviderRss": 1195077632,
+    "maxTotalRss": 1512808448,
+    "memTotal": 468968001536,
+    "minDiskAvail": 320011698176,
+    "minMemAvailable": 457581707264,
+    "note": "monitor samples ps over matching processes; peak provider RSS is an upper bound because command lines containing provider/stage are included",
+    "samples": 79,
+    "swapTotal": 0
+  },
   "diagnosticLogging": false,
   "openChecks": [
     "literal NDNSF_DI_NATIVE_PROVIDER_READY marker not captured because diagnostic_logging=false",
@@ -7,7 +17,7 @@
   "recordedAt": 1797479441,
   "runs": [
     {
-      "bootId": "94e468807d044ec192c023b8703f0e89",
+      "bootId": "e70ba673ccfb4b58a483b6c4557e173f",
       "operation": "COMPLETE",
       "providers": {
         "stage0": {
@@ -28,17 +38,18 @@
             "executionCompleted": "true",
             "loadCompleted": "true",
             "modelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
-            "planDigest": "sha256:44eb708c0904ef7e8699e486c607a5b1db30ee6137033fb566a9d134c36f287f",
+            "planDigest": "sha256:a2508946736e4133f7b8e7c809a20dc2b8fae7ac815c4dc3d22c7382e068b984",
             "realCompute": "true",
             "runnerKind": "deepseek-v41-gguf-cpu",
             "runtimeVersion": "ndnsf-deepseek-v41-gguf-cpu-v1"
           },
-          "planDigest": "sha256:44eb708c0904ef7e8699e486c607a5b1db30ee6137033fb566a9d134c36f287f",
-          "providerBootId": "1797477813432881",
+          "planDigest": "sha256:a2508946736e4133f7b8e7c809a20dc2b8fae7ac815c4dc3d22c7382e068b984",
+          "providerBootId": "1797498954657997",
+          "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1",
           "requests": 2,
           "serveReady": {
             "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0",
-            "providerBootId": "1797477813432881",
+            "providerBootId": "1797498954657997",
             "schema": "ndnsf-di-native-request-statistics-v1",
             "type": "serve-ready"
           }
@@ -61,17 +72,18 @@
             "executionCompleted": "true",
             "loadCompleted": "true",
             "modelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
-            "planDigest": "sha256:44eb708c0904ef7e8699e486c607a5b1db30ee6137033fb566a9d134c36f287f",
+            "planDigest": "sha256:a2508946736e4133f7b8e7c809a20dc2b8fae7ac815c4dc3d22c7382e068b984",
             "realCompute": "true",
             "runnerKind": "deepseek-v41-gguf-cpu",
             "runtimeVersion": "ndnsf-deepseek-v41-gguf-cpu-v1"
           },
-          "planDigest": "sha256:44eb708c0904ef7e8699e486c607a5b1db30ee6137033fb566a9d134c36f287f",
-          "providerBootId": "1797477813458277",
+          "planDigest": "sha256:a2508946736e4133f7b8e7c809a20dc2b8fae7ac815c4dc3d22c7382e068b984",
+          "providerBootId": "1797498954669959",
+          "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1",
           "requests": 2,
           "serveReady": {
             "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1",
-            "providerBootId": "1797477813458277",
+            "providerBootId": "1797498954669959",
             "schema": "ndnsf-di-native-request-statistics-v1",
             "type": "serve-ready"
           }
@@ -80,7 +92,7 @@
       "requesterStatisticsCount": 2
     },
     {
-      "bootId": "281708d464b34126bf229b5c021d66f2",
+      "bootId": "a45d4f57bad347b4890c9b4bd627a587",
       "operation": "COMPLETE",
       "providers": {
         "stage0": {
@@ -101,17 +113,18 @@
             "executionCompleted": "true",
             "loadCompleted": "true",
             "modelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
-            "planDigest": "sha256:cb362e6094ae2d781eac871f1656f0dd1bc17d4059828f634e763916f96dbda7",
+            "planDigest": "sha256:273eccf1f982f0a1cf6e5646123b01a2b724335602523fac0bb3da765021eb0b",
             "realCompute": "true",
             "runnerKind": "deepseek-v41-gguf-cpu",
             "runtimeVersion": "ndnsf-deepseek-v41-gguf-cpu-v1"
           },
-          "planDigest": "sha256:cb362e6094ae2d781eac871f1656f0dd1bc17d4059828f634e763916f96dbda7",
-          "providerBootId": "1797479104747507",
+          "planDigest": "sha256:273eccf1f982f0a1cf6e5646123b01a2b724335602523fac0bb3da765021eb0b",
+          "providerBootId": "1797499130691762",
+          "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
           "requests": 2,
           "serveReady": {
             "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage0",
-            "providerBootId": "1797479104747507",
+            "providerBootId": "1797499130691762",
             "schema": "ndnsf-di-native-request-statistics-v1",
             "type": "serve-ready"
           }
@@ -134,17 +147,18 @@
             "executionCompleted": "true",
             "loadCompleted": "true",
             "modelDigest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
-            "planDigest": "sha256:cb362e6094ae2d781eac871f1656f0dd1bc17d4059828f634e763916f96dbda7",
+            "planDigest": "sha256:273eccf1f982f0a1cf6e5646123b01a2b724335602523fac0bb3da765021eb0b",
             "realCompute": "true",
             "runnerKind": "deepseek-v41-gguf-cpu",
             "runtimeVersion": "ndnsf-deepseek-v41-gguf-cpu-v1"
           },
-          "planDigest": "sha256:cb362e6094ae2d781eac871f1656f0dd1bc17d4059828f634e763916f96dbda7",
-          "providerBootId": "1797479104768387",
+          "planDigest": "sha256:273eccf1f982f0a1cf6e5646123b01a2b724335602523fac0bb3da765021eb0b",
+          "providerBootId": "1797499130711583",
+          "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
           "requests": 2,
           "serveReady": {
             "provider": "/ndnsf-di/spec273/deepseek-v41-flash-1214-q1m-cpu-pp2/stage1",
-            "providerBootId": "1797479104768387",
+            "providerBootId": "1797499130711583",
             "schema": "ndnsf-di-native-request-statistics-v1",
             "type": "serve-ready"
           }
@@ -153,5 +167,7 @@
       "requesterStatisticsCount": 2
     }
   ],
-  "schema": "ndnsf-spec291-t05-readiness-v1"
+  "schema": "ndnsf-spec291-t05-readiness-v1",
+  "sourceExists": false,
+  "sourcePath": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/source"
 }

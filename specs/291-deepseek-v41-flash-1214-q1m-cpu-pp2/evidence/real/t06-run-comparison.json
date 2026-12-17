@@ -1,420 +1,87 @@
 {
   "comparatorLayerBoundaryDiagnostic": {
-    "command": "sudo -n env LD_LIBRARY_PATH=/home/tma1/NDN/NDNSF/build /home/tma1/NDN/NDNSF/build/ndnsf-di-gguf-compare /var/lib/ndnsf-di/spec291-real-deploy/oracle-policy.json /home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-first /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/281708d464b34126bf229b5c021d66f2/stage0-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/281708d464b34126bf229b5c021d66f2/stage1-statistics.jsonl.kv-complete /tmp/spec291-requester-oracle-tokens-diagnostic.json /NDNSF/DI/REQUEST/f80d97d4341d86eadf40f713a0aa4209-1",
-    "exitCode": 1,
-    "note": "diagnostic only: temporary requester token file substituted with oracle tokens to reach layer comparison; not a qualification result; command is comparatorReal command with that file substituted",
-    "stdout": {
-      "matched": false,
-      "matchedEpochs": 0,
-      "policyDigest": "sha256:e9eb45f22488677b848aa53b3a1029b8947c9578af6db5cefc68781b3472aa51",
-      "reason": "layer integer differs: ffn_moe_topk-22 at 3",
-      "requestId": "/NDNSF/DI/REQUEST/f80d97d4341d86eadf40f713a0aa4209-1"
-    }
+    "note": "historical diagnostic from before SWA rewrite: with oracle tokens substituted to reach layer compare it failed at ffn_moe_topk-22 at 3; retained as prior failure, not current status"
   },
   "comparatorReal": {
-    "command": "sudo -n env LD_LIBRARY_PATH=/home/tma1/NDN/NDNSF/build /home/tma1/NDN/NDNSF/build/ndnsf-di-gguf-compare /var/lib/ndnsf-di/spec291-real-deploy/oracle-policy.json /home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-first /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/281708d464b34126bf229b5c021d66f2/stage0-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/281708d464b34126bf229b5c021d66f2/stage1-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/output/first.json /NDNSF/DI/REQUEST/f80d97d4341d86eadf40f713a0aa4209-1",
-    "exitCode": 1,
-    "stderr": "GGUF PP oracle: Requester final result differs from the reference",
-    "stdout": ""
+    "bootId": "e70ba673ccfb4b58a483b6c4557e173f",
+    "command": "sudo -n env LD_LIBRARY_PATH=/home/tma1/NDN/NDNSF/build /home/tma1/NDN/NDNSF/build/ndnsf-di-gguf-compare /var/lib/ndnsf-di/spec291-real-deploy/oracle-policy.json /home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-first /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/e70ba673ccfb4b58a483b6c4557e173f/stage0-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/e70ba673ccfb4b58a483b6c4557e173f/stage1-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/output/first.json /NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1",
+    "exitCode": 0,
+    "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1",
+    "stderr": "",
+    "stdout": {
+      "matched": true,
+      "matchedEpochs": 3,
+      "policyDigest": "sha256:e9eb45f22488677b848aa53b3a1029b8947c9578af6db5cefc68781b3472aa51",
+      "reason": "",
+      "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1"
+    }
+  },
+  "comparatorRunB": {
+    "bootId": "a45d4f57bad347b4890c9b4bd627a587",
+    "command": "sudo -n env LD_LIBRARY_PATH=/home/tma1/NDN/NDNSF/build /home/tma1/NDN/NDNSF/build/ndnsf-di-gguf-compare /var/lib/ndnsf-di/spec291-real-deploy/oracle-policy.json /home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-first /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/a45d4f57bad347b4890c9b4bd627a587/stage0-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/a45d4f57bad347b4890c9b4bd627a587/stage1-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/output/first.json /NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
+    "exitCode": 0,
+    "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
+    "stderr": "",
+    "stdout": {
+      "matched": true,
+      "matchedEpochs": 3,
+      "policyDigest": "sha256:e9eb45f22488677b848aa53b3a1029b8947c9578af6db5cefc68781b3472aa51",
+      "reason": "",
+      "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1"
+    }
+  },
+  "history": {
+    "failedRuns": [
+      "1fb0b7aa74f3489694a13e790569aa52",
+      "94e468807d044ec192c023b8703f0e89",
+      "12b5253417d54a79ae4d498e3970e9e3",
+      "bf723379556d4687b8f074e75bd3992f",
+      "281708d464b34126bf229b5c021d66f2"
+    ],
+    "note": "previously failed runs retained: 1fb0b7aa [271,271,271], 94e46880 [223,19,201], 12b52534/bf723379 [223,643,27], 281708d4 [223,19,201]; T06 now passes on clean build with [223,19,223].",
+    "oldFirstFailureBoundary": "before SWA rewrite: epoch0 Stage0 layers0-19 mandatory weights/shexp/engram already differed at layer0 because raw/compressed attention reduction order differed; first major hidden divergence at layer0 raw attention; layer20 HCA residual 1.43e-6."
   },
   "layerComparisonFinalBoot": {
     "epoch0": {
-      "diagDiff": {
-        "ffn_norm-0": {
-          "maxabs": 4.999237135372425e-10
-        },
-        "hc_attn_pre-0": {
-          "maxabs": 5.000000136146099e-10
-        },
-        "hc_ffn_pre-0": {
-          "maxabs": 4.997558478159192e-10
-        }
-      },
-      "engramDiffKeys": [
-        "engram_out-1",
-        "engram_out-14",
-        "engram_rows-1",
-        "engram_rows-14"
-      ],
-      "shexpDiffLayers": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-        29,
-        30,
-        31,
-        32,
-        33,
-        34,
-        35,
-        36,
-        37,
-        38,
-        39
-      ],
-      "shexpDiffLayers_first": 0,
-      "topkDiffLayers": [
-        22,
-        24,
-        25,
-        26,
-        32,
-        34,
-        35,
-        36,
-        37,
-        38,
-        39
-      ],
-      "topkDiffLayers_first": 22,
-      "weightDiffLayers": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-        29,
-        30,
-        31,
-        32,
-        33,
-        34,
-        35,
-        36,
-        37,
-        38,
-        39
-      ],
-      "weightDiffLayers_first": 0
+      "diagMaxAbs": 5.000000136146099e-10,
+      "engramMaxAbs": 4.999999969612645e-09,
+      "logitsMaxAbs": 5.000000058430487e-08,
+      "nativeArgmax": 223,
+      "oracleArgmax": 223,
+      "shexpMaxAbs": 4.999999703159119e-08,
+      "topkDiffCount": 0,
+      "weightsMaxAbs": 4.997405822493306e-10
     },
     "epoch1": {
-      "diagDiff": {
-        "ffn_norm-0": {
-          "maxabs": 0.0022231642116622985
-        },
-        "hc_attn_pre-0": {
-          "maxabs": 4.5898435052649234e-10
-        },
-        "hc_ffn_pre-0": {
-          "maxabs": 0.000871764957483292
-        }
-      },
-      "engramDiffKeys": [
-        "engram_out-1",
-        "engram_out-14",
-        "engram_rows-1",
-        "engram_rows-14"
-      ],
-      "shexpDiffLayers": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-        29,
-        30,
-        31,
-        32,
-        33,
-        34,
-        35,
-        36,
-        37,
-        38,
-        39
-      ],
-      "shexpDiffLayers_first": 0,
-      "topkDiffLayers": [
-        3,
-        8,
-        9,
-        11,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-        29,
-        30,
-        31,
-        32,
-        33,
-        34,
-        35,
-        36,
-        37,
-        38,
-        39
-      ],
-      "topkDiffLayers_first": 3,
-      "weightDiffLayers": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-        29,
-        30,
-        31,
-        32,
-        33,
-        34,
-        35,
-        36,
-        37,
-        38,
-        39
-      ],
-      "weightDiffLayers_first": 0
+      "diagMaxAbs": 4.99816882326698e-10,
+      "engramMaxAbs": 4.999999969612645e-09,
+      "logitsMaxAbs": 4.9975586335904154e-08,
+      "nativeArgmax": 19,
+      "oracleArgmax": 19,
+      "shexpMaxAbs": 1.669921800839802e-07,
+      "topkDiffCount": 0,
+      "weightsMaxAbs": 4.987182888882558e-10
     },
     "epoch2": {
-      "diagDiff": {
-        "ffn_norm-0": {
-          "maxabs": 0.0022592698193817096
-        },
-        "hc_attn_pre-0": {
-          "maxabs": 4.863281166667122e-10
-        },
-        "hc_ffn_pre-0": {
-          "maxabs": 0.0011853654991264284
-        }
-      },
-      "engramDiffKeys": [
-        "engram_out-1",
-        "engram_out-14",
-        "engram_rows-1",
-        "engram_rows-14"
-      ],
-      "shexpDiffLayers": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-        29,
-        30,
-        31,
-        32,
-        33,
-        34,
-        35,
-        36,
-        37,
-        38,
-        39
-      ],
-      "shexpDiffLayers_first": 0,
-      "topkDiffLayers": [
-        1,
-        6,
-        7,
-        8,
-        9,
-        10,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-        20,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-        29,
-        30,
-        31,
-        32,
-        33,
-        34,
-        35,
-        36,
-        37,
-        38,
-        39
-      ],
-      "topkDiffLayers_first": 1,
-      "weightDiffLayers": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-        29,
-        30,
-        31,
-        32,
-        33,
-        34,
-        35,
-        36,
-        37,
-        38,
-        39
-      ],
-      "weightDiffLayers_first": 0
+      "diagMaxAbs": 4.999542446704197e-10,
+      "engramMaxAbs": 4.999999969612645e-09,
+      "logitsMaxAbs": 4.969482425565275e-08,
+      "nativeArgmax": 223,
+      "oracleArgmax": 223,
+      "shexpMaxAbs": 4.5312501129046723e-07,
+      "topkDiffCount": 0,
+      "weightsMaxAbs": 4.987945612100475e-10
     }
+  },
+  "monitorAlignedRun": {
+    "maxProviderRss": 1195077632,
+    "maxTotalRss": 1512808448,
+    "memTotal": 468968001536,
+    "minDiskAvail": 320011698176,
+    "minMemAvailable": 457581707264,
+    "note": "monitor samples ps over matching processes; peak provider RSS is an upper bound because command lines containing provider/stage are included",
+    "samples": 79,
+    "swapTotal": 0
   },
   "monitorOriginalRun": {
     "maxProviderRss": 1175392256,
@@ -437,9 +104,10 @@
     "unixStart": 1797459289.298
   },
   "notes": [
-    "first failure boundary for aligned product: epoch0 Stage0 layers 0-19 exact; layer20 HCA compressed attention differs (reference pads to n_kv=512 and uses split-KV F16 partials; native gather uses visible keys and F32 V); drift reaches ffn_moe_topk-22 at index 3 in comparator diagnostic.",
-    "epoch1 raw attention uses F32 V in native vs F16 V path in reference (1 ULP-scale drift at layer0 through multi-key accumulation).",
-    "monitor covers the original pre-alignment run (same workload/config), not aligned runs; aligned runs recorded wall/cleanup only."
+    "SWA rewrite now builds reference-layout padded K/V (256 raw + 256 compressed = 512 keys) with visible rows at raw 0..visibleRaw-1 and compressed rawNkv..rawNkv+visibleComp-1, zeroing masked rows, and passes F16 K/V so flash attention selects the reference split-KV path (6 threads, per-chunk F16 partials, F32 merge, sink in chunk0).",
+    "Clean build run A boot e70ba673 and run B boot a45d4f57 both output [223,19,223] for first and repeat requests, comparator matched=true matchedEpochs=3.",
+    "Layer raw diffs are at JSON 9-digit capture precision (topk exact; weights ~5e-10; shexp up to 4.5e-7; engram ~5e-9; logits maxabs ~5e-8, argmax identical).",
+    "Aligned-run monitor: minMemAvailable 457,581,707,264 B of memTotal 468,968,001,536 B, swap 0, minDisk 320,011,698,176 B; max provider RSS 1,195,077,632 B (upper bound), max total RSS 1,512,808,448 B."
   ],
   "oracle": {
     "complete": {
@@ -477,23 +145,36 @@
     "runnerSha256": "sha256:dc8bc62391a47329cf698ca2f90ab7d7d8990104ec7fc00298afccb313d964fe"
   },
   "probeBoundaries": {
-    "engramLayer1": "exact",
-    "layer0": {
-      "attentionInput": "exact",
-      "hidden": "exact",
-      "preMix": "exact"
-    },
-    "layer20CompressedAttentionF32V": "maxabs=1.4305115e-06 nd=4242",
-    "layer20FfnNorm": "maxabs=2.682209e-07 nd=3821",
-    "layer20Weights": "maxabs=5.9604645e-08 nd=4",
-    "referenceCompressedKvShape": 512,
-    "referenceCompressedMaskZeros": [
-      0,
-      256
-    ],
-    "router": {
-      "topk": "exact",
-      "weights": "exact"
+    "note": "default 6-significant-digit JSON reference inputs caused an apparent 0.019 probe artifact; 9-digit capture and final clean build are exact",
+    "probeResult": "layer0 raw, layer2 CSA, layer20 HCA: max=0 nd=0 across steps0-2 with 9-digit reference inputs (see t06-swa-probe.json)",
+    "referenceLayout": {
+      "compNkv": 256,
+      "kvType": "F16",
+      "maskZeros": {
+        "step0": [
+          0,
+          256
+        ],
+        "step1": [
+          0,
+          1,
+          256,
+          257
+        ],
+        "step2": [
+          0,
+          1,
+          2,
+          256,
+          257,
+          258
+        ]
+      },
+      "rawNkv": 256,
+      "splitKvPath": true,
+      "threads": 6,
+      "totalNkv": 512,
+      "vType": "F16"
     }
   },
   "recordedAt": 1797479441,
@@ -747,6 +428,122 @@
       ],
       "tokensMatchOracle": false,
       "wallSeconds": 147.93086332199164
+    },
+    {
+      "bootId": "e70ba673ccfb4b58a483b6c4557e173f",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "/tmp/spec291-opta-runA.log",
+      "comparator": {
+        "matched": true,
+        "matchedEpochs": 3,
+        "policyDigest": "sha256:e9eb45f22488677b848aa53b3a1029b8947c9578af6db5cefc68781b3472aa51",
+        "reason": "",
+        "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1"
+      },
+      "comparatorMatched": true,
+      "diagnosticLogging": false,
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/e70ba673ccfb4b58a483b6c4557e173f",
+      "execution": "COMPLETE",
+      "layerRawDiff": {
+        "epoch0": {
+          "diagMaxAbs": 5.000000136146099e-10,
+          "engramMaxAbs": 4.999999969612645e-09,
+          "logitsMaxAbs": 5.000000058430487e-08,
+          "nativeArgmax": 223,
+          "oracleArgmax": 223,
+          "shexpMaxAbs": 4.999999703159119e-08,
+          "topkDiffCount": 0,
+          "weightsMaxAbs": 4.997405822493306e-10
+        },
+        "epoch1": {
+          "diagMaxAbs": 4.99816882326698e-10,
+          "engramMaxAbs": 4.999999969612645e-09,
+          "logitsMaxAbs": 4.9975586335904154e-08,
+          "nativeArgmax": 19,
+          "oracleArgmax": 19,
+          "shexpMaxAbs": 1.669921800839802e-07,
+          "topkDiffCount": 0,
+          "weightsMaxAbs": 4.987182888882558e-10
+        },
+        "epoch2": {
+          "diagMaxAbs": 4.999542446704197e-10,
+          "engramMaxAbs": 4.999999969612645e-09,
+          "logitsMaxAbs": 4.969482425565275e-08,
+          "nativeArgmax": 223,
+          "oracleArgmax": 223,
+          "shexpMaxAbs": 4.5312501129046723e-07,
+          "topkDiffCount": 0,
+          "weightsMaxAbs": 4.987945612100475e-10
+        }
+      },
+      "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1",
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        223,
+        19,
+        223
+      ],
+      "tokensMatchOracle": true,
+      "wallSeconds": 150.18187163901166
+    },
+    {
+      "bootId": "a45d4f57bad347b4890c9b4bd627a587",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "/tmp/spec291-opta-runB.log",
+      "comparator": {
+        "matched": true,
+        "matchedEpochs": 3,
+        "policyDigest": "sha256:e9eb45f22488677b848aa53b3a1029b8947c9578af6db5cefc68781b3472aa51",
+        "reason": "",
+        "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1"
+      },
+      "comparatorMatched": true,
+      "diagnosticLogging": false,
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/a45d4f57bad347b4890c9b4bd627a587",
+      "execution": "COMPLETE",
+      "layerRawDiff": {
+        "epoch0": {
+          "diagMaxAbs": 5.000000136146099e-10,
+          "engramMaxAbs": 4.999999969612645e-09,
+          "logitsMaxAbs": 5.000000058430487e-08,
+          "nativeArgmax": 223,
+          "oracleArgmax": 223,
+          "shexpMaxAbs": 4.999999703159119e-08,
+          "topkDiffCount": 0,
+          "weightsMaxAbs": 4.997405822493306e-10
+        },
+        "epoch1": {
+          "diagMaxAbs": 4.99816882326698e-10,
+          "engramMaxAbs": 4.999999969612645e-09,
+          "logitsMaxAbs": 4.9975586335904154e-08,
+          "nativeArgmax": 19,
+          "oracleArgmax": 19,
+          "shexpMaxAbs": 1.669921800839802e-07,
+          "topkDiffCount": 0,
+          "weightsMaxAbs": 4.987182888882558e-10
+        },
+        "epoch2": {
+          "diagMaxAbs": 4.999542446704197e-10,
+          "engramMaxAbs": 4.999999969612645e-09,
+          "logitsMaxAbs": 4.969482425565275e-08,
+          "nativeArgmax": 223,
+          "oracleArgmax": 223,
+          "shexpMaxAbs": 4.5312501129046723e-07,
+          "topkDiffCount": 0,
+          "weightsMaxAbs": 4.987945612100475e-10
+        }
+      },
+      "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        223,
+        19,
+        223
+      ],
+      "tokensMatchOracle": true,
+      "wallSeconds": 150.5586711109936
     }
   ],
   "schema": "ndnsf-spec291-t06-run-comparison-v1"

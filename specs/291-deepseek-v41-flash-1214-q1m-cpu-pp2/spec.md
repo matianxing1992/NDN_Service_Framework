@@ -1,6 +1,6 @@
 # Spec 291 — DeepSeek-V4.1-Flash-1214 Q1_M 本地 prepared-cache CPU PP-2 推理
 
-状态：**PARTIAL（真实 MiniNDN CPU PP-2 已运行；T06 的 3-token 门未通过；prepared-cache-only source 删除与重启已完成；T02/T04 部分负例与测试仍开放）**。本文件只定义问题、调用链、
+状态：**PARTIAL（T06/T07 已通过：真实 CPU PP-2 输出 `[223,19,223]` 与独立 reference 一致、comparator matched=true；source 已删除并完成 repeat；仍开放 T02 逐类型 fixture、T04 负例、T05 字面 marker/opened-path）**。本文件只定义问题、调用链、
 类级改动和验收，不表示当前代码已经实现，也不启动下载、构建或实验。实现前仍须按
 本 Spec 的 T01/T03 做 GGUF tensor-type census；没有 census 结果时不得声称 Q1_M 的
 native CPU 路径已通过。Q1_M 目前只是候选，不是已经合格的量化。
@@ -325,7 +325,7 @@ NativeProviderHandler
 | `tests/minindn/run-spec273-gguf.py` | 3 层 fixture 入口 | 不复用为真实模型入口；新增 1214 实模型 MiniNDN 入口 | T06：读取真实 prepared cache、完成两 Provider 两请求 |
 
 
-**T06 实测后的算术对齐说明（2026-12-16）**：真实运行显示 native CPU 路径与 pinned llama.cpp b11870 reference 在 mHC、router 与 Engram gate 上存在 1 ULP 级差异，且 reference 对输入扰动呈混沌敏感性。因此对 `gguf-cpu-layer.cpp`、`gguf-cpu-expert.cpp`、`gguf-cpu-engram.cpp` 做了上述最小算术对齐；`gguf-cpu-swa.cpp` 的 raw/compressed 注意力尝试改用 F16 V 后使其它 token 偏离，已回退并保留 F32 V 作为 product 行为。T06 首失败边界见 §7.2；不因算术对齐而放宽 oracle 或容差。
+**T06 实测后的算术对齐说明（2026-12-17）**：真实运行显示 native CPU 路径与 pinned llama.cpp b11870 reference 在 mHC、router、Engram gate 与注意力归约顺序上存在 1 ULP 级差异，且 reference 对输入扰动呈混沌敏感性。因此对 `gguf-cpu-layer.cpp`、`gguf-cpu-expert.cpp`、`gguf-cpu-engram.cpp` 做了最小算术对齐，并按 reference 的 pad/mask/split-KV 结构重做 `gguf-cpu-swa.cpp` 的 raw/compressed 注意力（F16 K/V、raw 256 + compressed 256 = 512 键布局、6 线程 split-KV）；`gguf-cpu-swa.cpp` 的最终行为见 §7.2。T06 曾记录的首失败边界保留在证据 JSON 历史中；不因算术对齐而放宽 oracle 或容差。
 
 **类型处理原则**：census 已完成。实际 Q1_M 的 `IQ1_S`/`IQ2_S` 是混合动态量化的
 tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S quant preset”并不矛盾。
@@ -573,30 +573,34 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
 
 ### T06 — 真实 MiniNDN CPU PP-2 与独立 oracle
 
-- 独立 oracle：llama.cpp b11870 CPU runner（`work/oracle-first`，prompt `[19923]`、cut 20、context 64、max new 3、greedy、无 BOS、EOS 1）输出 3 token `[223,19,223]`，首 token logits 已捕获；见 `t06-run-comparison.json`。
-- 真实运行（同一 deployment，CPU PP-2，两请求，无 CUDA/fallback，cleanup 全部 ZERO 且 forced=false）：
-  - 预对齐基线 boot `1fb0b7aa…`：两请求 `[271,271,271]`；epoch logits maxabs/meanabs/corr ≈ 11.81/1.83/0.754、17.68/2.78/0.317、13.78/2.00/0.574。
-  - 算术对齐后 boot `94e46880…`：两请求 `[223,19,201]`（前 2 token 与 oracle 一致，第 3 个不一致）；epoch logits maxabs/meanabs/corr ≈ 3.232/0.516/0.982、5.50/0.790/0.957、5.203/0.787/0.932；wall 149.02 s。
-  - 混合 F16-V 实验 boot `12b52534…`/`bf723379…`：两请求 `[223,643,27]`，较基线更差，已回退；作为中间失败记录保留在证据 JSON。
-  - 最终 product（回退 SWA 实验后）删除后 repeat boot `281708d4…`：两请求 `[223,19,201]`，wall 147.93 s，cleanup 全部 ZERO、forced=false。
-- **首失败边界**：epoch 0 的 Stage0 层 0–19 的 mandatory 捕获（topk/weights/shexp/engram）与 oracle 逐位一致；Stage1 首个差异来自 layer 20 HCA（compress ratio=1）压缩注意力：reference 将 256 个 window 槽 + 256 个 compressed 槽 pad 到 `n_kv=512`（mask 可见索引 `[0,256]`）并走 split-KV（per-chunk F16 累加后 F32 归并），native 仅 gather 可见键并使用 F32 V；探针 `layer20 attn_out` 最大差 `1.4305115e-6`（4242 元素），随后 `ffn_norm-20` 差 `2.682209e-7`、router weights-20 差 `5.9604645e-8`，epoch0 在 layer22 首次出现 topk 整数不一致。`ndnsf-di-gguf-compare` 对真实 requester 文件在 token 检查即失败（`Requester final result differs from the reference`）；仅作诊断地把 requester token 替换为 oracle tokens 以进入层比较时，首个失败为 `ffn_moe_topk-22 at 3`（明确标注为 diagnostic，非资格结果）。
-- epoch 1 的首个差异来自 raw window attention（层 0）：native 用 F32 V 累加，reference 用 F16 V 路径（单 chunk F16 累加）；探针在 ref 输入下 F32 V 输出差 `0.01355`（全 5120 元素），F16 V 则逐位一致；但 F16 V 与 compressed split-KV 不兼容（layer20 差 0.036），故未作为最终 product。该差异导致 epoch 1/2 Stage0 偏离并最终使第 3 个 token 从 oracle 的 223 变为 201。
-- 资源/清理：monitor 覆盖原基线运行窗口（t=20.36–169.05 s）：`memTotal=468,968,001,536 B`，最小 `MemAvailable=457,119,424,512 B`（headroom 远大于 32 GiB），max provider RSS `1,175,392,256 B`，max total RSS `1,499,422,720 B`，`swapTotal=0`；对齐运行记录 wall/cleanup，未另开 monitor（见 evidence notes）。无 forced cleanup。
+- 独立 oracle：llama.cpp b11870 CPU runner（`work/oracle-first`；删除 source 后另用 prepared Stage0/Stage1 硬链接视图运行 `work/oracle-post-delete`），prompt `[19923]`、cut 20、context 64、max new 3、greedy、无 BOS、EOS 1，均输出 `[223,19,223]`。
+- 最终 clean build（移除调试导出后重新构建并安装）真实运行，同一 deployment、CPU PP-2、无 CUDA/fallback：
+  - T06 run A boot `e70ba673…`：首请求与 repeat 均 `[223,19,223]`，wall `150.18 s`，cleanup 全部 ZERO、forced=false。
+  - T07 repeat run B boot `a45d4f57…`：首请求与 repeat 均 `[223,19,223]`，wall `150.56 s`，cleanup 全部 ZERO、forced=false。
+  - 两次运行 `ndnsf-di-gguf-compare` 均为 `matched=true, matchedEpochs=3`（exit 0），token、阶段层 mandatory 张量、状态边界与 final 结果均在 policy 容差内；证据 `comparator` 输出见 `t06-run-comparison.json`。
+- SWA 重做要点（`gguf-cpu-swa.cpp`）：
+  - raw 路径：F16 K/V 直接传入 flash attention（reference raw 路径同为 F16 K/V；6 线程下 `n_kv<512` 走 one-chunk，mask 只留可见 raw 行）。
+  - compressed 路径：按 reference 布局构造 `n_kv = rawNkv + compNkv` 的 F16 K/V 与 mask；context 64 时 `rawNkv=256`、`compNkv=256`、总 `n_kv=512`，mask 零位与 reference 一致（`step0 [0,256]`、`step1 [0,1,256,257]`、`step2 [0,1,2,256,257,258]`）；可见 raw 行放在 `0..visibleRaw-1`，可见 compressed 行按升序放在 `rawNkv..rawNkv+visibleComp-1`，其余行填零且 mask=-inf。
+  - K/V 使用 F16，且 `n_kv=512` 触发 flash attention split-KV 路径（6 线程、per-chunk F16 累加后 F32 归并、sink 在 chunk0 应用），与 reference 的 `use_split_kv_path` 结构一致。
+- 探针验证（`t06-swa-probe.json`）：9 位精度 reference 输入下，layer 0（raw）、layer 2（CSA ratio 2，`n_kv=512`）、layer 20（HCA ratio 1，`n_kv=512`）在 steps 0/1/2 的 native 输出对 reference `attn_out` 均为 `max=0, nd=0`；最终 clean build 复验同样逐位一致。此前 6 位有效数字 JSON 引用输入曾产生 0.019 的假差异，已由 9 位精度捕获排除。
+- 分层/ logits 原始差异（run A；对 oracle-first 的 129 个 mandatory 张量）：三个 epoch 的 `ffn_moe_topk` 全部整数一致（`topkDiffCount=0`）；`ffn_moe_weights_scaled` 最大差约 `5e-10`；`ffn_shexp` 最大差约 `5e-8…4.5e-7`；engram 最大差约 `5e-9`；logits maxabs 约 `5e-8`，三个 epoch 的 argmax 均与 reference 一致（223/19/223）。这些量级为 JSON 9 位捕获精度/浮点末位差异，远小于 comparator 容差（1e-4/1e-3）。
+- 历史失败记录（保留不删除）：预对齐 boot `1fb0b7aa…` 两请求 `[271,271,271]`；首次算术对齐 boot `94e46880…` `[223,19,201]`；F16-V 不完整实验 boot `12b52534…`/`bf723379…` `[223,643,27]`；回退后旧 product boot `281708d4…` `[223,19,201]`。旧的首失败边界（layer0 raw/compressed 归约顺序差异，以及 layer20 HCA 在缺少 pad/split-KV 时的 1.43e-6 残差）已在本次 SWA 重做中消除。
+- 资源/清理：对齐运行 monitor（`spec291-t06-aligned-monitor.jsonl`）记录 `memTotal=468,968,001,536 B`、最小 `MemAvailable=457,581,707,264 B`（headroom 远大于 32 GiB）、`swapTotal=0`、最小 `diskAvail=320,011,698,176 B`；max provider RSS `1,195,077,632 B`（ps 命令行匹配得到的上界）、max total RSS `1,512,808,448 B`。早先原始基线 monitor（min MemAvailable `457,119,424,512 B`，max provider RSS `1,175,392,256 B`）保留在历史字段。OOM 未发生，无 forced cleanup。
 
 ### T07 — 删除 source 后的 repeat 与清理证据
 
 - 删除前已归档 source inode/hash 清单、pre-delete prepared-cache receipt；删除只执行 `source/`（helper `prepare-deepseek-gguf-cache.py --delete-existing-source --delete-source`，exit 0），保留 index/role/metadata/tokenizer/Stage0/Stage1。
 - 删除后 oracle：从 prepared Stage0/Stage1 五 shard 的硬链接视图（`work/oracle-shards-post-delete`）运行 reference，输出 `[223,19,223]`（与删除前 oracle 一致）；oracle 不读取原 source 路径。
-- 删除后 prepared-cache-only 校验 11 项通过（见 T03）；再次运行同一 deployment：boot `281708d4…`，两请求均 `[223,19,201]`，exit 0，cleanup 全部 ZERO、forced=false；未重新 staging 或重建 material index。
-- 最终磁盘：prepared cache `349,440,568,125 B`（含 metadata/tokenizer，16 files）；删除后文件系统 free `319,743,565,824 B`（retention 记录见 `evidence/real/t07-retention.json`）；source 删除不可逆，原始路径与保留路径写入 `t07-source-delete-receipt.json`。
-- T07 的结构性验收（source 删除后两 Provider/Requester/oracle 仍成功、无 source path 依赖、不重新 staging、清理与保留记录）通过；但 DoD 的“输出与独立 reference 一致”继承 T06 失败，故 T07 不能单独判为完成。
+- 删除后 prepared-cache-only 校验 11 项通过（见 T03）；同一 deployment 在最终 clean build 下完成两轮运行：T06 run A `e70ba673…`（两请求 `[223,19,223]`）与 T07 repeat run B `a45d4f57…`（两请求 `[223,19,223]`），两次 comparator 均 `matched=true, matchedEpochs=3`，exit 0，cleanup 全部 ZERO、forced=false；未重新 staging 或重建 material index，未读取 source 路径。
+- 最终磁盘：prepared cache `349,440,568,125 B`（含 metadata/tokenizer，16 files）；删除后文件系统 free `319,743,565,824 B`（对齐运行期间最小 `diskAvail=320,011,698,176 B`；retention 记录见 `evidence/real/t07-retention.json`）；source 删除不可逆，原始路径与保留路径写入 `t07-source-delete-receipt.json`。
+- T07 验收通过：source 删除后两 Provider、Requester 与 oracle 均成功；输出与独立 reference 一致（`[223,19,223]`）；无 source path 依赖；不重新 staging/重建 index；清理与保留记录完整。
 
 ### 仍开放/未验证
 
-- T02：新增类型映射的逐类型 C++ fixture/负例未补；完整 `unit-tests` 全量未在本轮重跑（仅 focused Index/Cpu cases）。
+- T02：新增类型映射的逐类型 C++ fixture/负例未补；完整 `unit-tests` 全量未在本轮重跑（仅 focused Index/Cpu 12 cases，全部通过）。
 - T04：错误 cut/metadata/tokenizer/source digest 负例未重跑。
-- T05：字面 `NATIVE_READY` marker 和 opened-shard 路径采样未捕获。
-- T06/T07：token 一致性门未过；根因已定位到 compressed attention split-KV/键集与 raw V 类型不对称，需要按 reference 的 pad/mask/split-KV 结构重做 `gguf-cpu-swa.cpp`（或等价的参考路径复用）后才可能通过；本轮未放宽 tolerance、未替换 oracle、未把 PARTIAL 写成 PASS。
+- T05：字面 `NATIVE_READY` marker 和 opened-shard 路径采样未捕获；`serve-ready` + `finalExecutionEvidence(device=cpu, cpuFallbackUsed=false, realCompute=true)` 已记录，但按验收字面项仍不能标 PASS。
+- 因此 DoD 尚未全部满足，Spec 状态保持 `PARTIAL`；不得写成“Q1_M 已可推理”。T06/T07 的 token、内部 mandatory 张量、logits 与清理证据已通过。
 
 ## 8. 完成判据（Definition of Done）
 
@@ -612,4 +616,4 @@ tensor 类型，必须支持它们才能运行 Q1_M；这与“不选择 Q1_S qu
   差异和是否发生 OOM/forced cleanup；
 - 若任一条件未满足，状态保持 `PARTIAL`/`BLOCKED`，不得写成“Q1_M 已可推理”。
 
-**当前状态说明（2026-12-17）**：本 Spec 目前为 **PARTIAL**。T06 的 3-token 门未通过（对齐后真实运行 `[223,19,201]` vs reference `[223,19,223]`），T05 字面 marker/opened-path、T02 逐类型 fixture、T04 负例仍开放；真实运行、prepared-cache-only 重启、source 删除与清理证据均已归档。不得据此宣称“Q1_M 已可推理”。
+**当前状态说明（2026-12-17）**：本 Spec 目前为 **PARTIAL**。T06/T07 已通过（最终 clean build 的 T06 run A `e70ba673…` 与 T07 repeat run B `a45d4f57…` 均输出 `[223,19,223]`，comparator `matched=true, matchedEpochs=3`，source 已删除）；仍开放 T05 字面 marker/opened-path、T02 逐类型 fixture、T04 负例，故 DoD 尚未全部满足，不得据此宣称“Q1_M 已可推理”。

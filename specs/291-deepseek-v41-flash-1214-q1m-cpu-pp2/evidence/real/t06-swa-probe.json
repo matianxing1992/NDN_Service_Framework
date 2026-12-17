@@ -1,0 +1,75 @@
+{
+  "maskZeros": {
+    "step0": [
+      0,
+      256
+    ],
+    "step1": [
+      0,
+      1,
+      256,
+      257
+    ],
+    "step2": [
+      0,
+      1,
+      2,
+      256,
+      257,
+      258
+    ]
+  },
+  "method": "reference capture with 9-significant-digit JSON; native probe with NDNSF_PROBE_THREADS=6; layers 0 (raw), 2 (CSA ratio2), 20 (HCA ratio1); chunks = reference attn_norm for steps 0,1,2",
+  "note": "probes were verified twice: once with debug-instrumented build and again with final clean build; both exact. Earlier 6-significant-digit reference inputs produced a false 0.019 discrepancy; 9-digit capture resolves it.",
+  "oracleLayers": {
+    "layer0": "raw/window path",
+    "layer2": "compressed CSA ratio 2, total n_kv=512 split-KV",
+    "layer20": "compressed HCA ratio 1, total n_kv=512 split-KV"
+  },
+  "recordedAt": 1797499326,
+  "results": {
+    "layer0": {
+      "step0": {
+        "max": 0.0,
+        "nd": 0
+      },
+      "step1": {
+        "max": 0.0,
+        "nd": 0
+      },
+      "step2": {
+        "max": 0.0,
+        "nd": 0
+      }
+    },
+    "layer2": {
+      "step0": {
+        "max": 0.0,
+        "nd": 0
+      },
+      "step1": {
+        "max": 0.0,
+        "nd": 0
+      },
+      "step2": {
+        "max": 0.0,
+        "nd": 0
+      }
+    },
+    "layer20": {
+      "step0": {
+        "max": 0.0,
+        "nd": 0
+      },
+      "step1": {
+        "max": 0.0,
+        "nd": 0
+      },
+      "step2": {
+        "max": 0.0,
+        "nd": 0
+      }
+    }
+  },
+  "schema": "ndnsf-spec291-t06-swa-probe-v1"
+}
