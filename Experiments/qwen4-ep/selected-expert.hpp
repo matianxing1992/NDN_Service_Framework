@@ -145,19 +145,13 @@ gpuExpertBackend(const NativeJson& settings, std::size_t promptSize, std::size_t
   launch.maxNewTokens = maxNew;
   launch.arguments = settings.at("arguments").get<std::vector<std::string>>();
   const auto& args = launch.arguments;
-  const auto gpu = std::find(args.begin(), args.end(), "--gpu");
-  if (gpu == args.end() || std::next(gpu) == args.end() || *std::next(gpu) != "0" ||
-      std::count(args.begin(), args.end(), "--gpu") != 1 ||
+  if (deepseek::requireStrataOption(args, "--gpu") != "0" ||
       settings.at("environment").contains("CUDA_VISIBLE_DEVICES"))
     throw std::invalid_argument("EP profile requires a single unmasked --gpu 0");
   // The role adapter rewrites the cache arguments for each GPU. Carry the
   // admitted budget through that rewrite and the context through READY.
   const auto positiveOption = [&](const std::string& option) {
-    const auto it = std::find(args.begin(), args.end(), option);
-    if (it == args.end() || std::next(it) == args.end() ||
-        std::find(std::next(it), args.end(), option) != args.end())
-      throw std::invalid_argument("EP profile requires a single " + option);
-    const auto& text = *std::next(it);
+    const auto& text = deepseek::requireStrataOption(args, option);
     const auto* end = text.data() + text.size();
     int value = 0;
     const auto parsed = std::from_chars(text.data(), end, value);

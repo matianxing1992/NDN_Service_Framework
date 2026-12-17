@@ -9,9 +9,26 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ndnsf::di::deepseek {
+
+/** Read a required single-valued option from the bound backend arguments. */
+const std::string&
+requireStrataOption(const std::vector<std::string>& args, std::string_view name);
+
+/** Fixed CUDA reserve checked after READY and before each resident reuse. */
+struct GgufStrataDeviceBudget
+{
+  explicit GgufStrataDeviceBudget(const std::vector<std::string>& args);
+
+  void
+  requireHeadroom() const;
+
+  int device = 0;
+  std::uint64_t reserveMiB = 0;
+};
 
 /** One local role of a selected EP group. The exchange callback must carry
  * remote requests and results through admitted DI tensor dependencies.

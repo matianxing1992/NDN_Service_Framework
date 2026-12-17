@@ -383,7 +383,7 @@ def build(bld):
                 install_path='${LIBEXECDIR}/ndnsf-tests')
     if 'di' in bld.env.NDNSF_COMPONENTS:
         offer_test_sources = ['main.cpp', 'unit-tests/native-provider-offer-gpu.t.cpp']
-        offer_use = 'ndnsf-distributed-inference NAC-ABE BOOST OPENSSL DL'
+        offer_use = 'ndnsf-distributed-inference expert-backend-child NAC-ABE BOOST OPENSSL DL'
         bld.program(target='../provider-offer-tests', name='provider-offer-tests',
                     source=offer_test_sources, includes=['..'], use=offer_use,
                     cxxflags=['-std=c++17', '-O0', '-g0', '-pthread'],

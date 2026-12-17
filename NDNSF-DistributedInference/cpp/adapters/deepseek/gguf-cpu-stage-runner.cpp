@@ -365,24 +365,11 @@ public:
         throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_GEOMETRY");
       }
       const auto& args = m_strata->arguments;
-      const auto option = [&args](std::string_view name) -> std::string_view {
-        const auto first = std::find(args.begin(), args.end(), name);
-        if (first == args.end() || std::next(first) == args.end() ||
-            std::find(std::next(first), args.end(), name) != args.end())
-          throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_OPTIONS");
-        return *std::next(first);
-      };
       const auto card = folderCudaDevice(m_role->deviceSet.front());
-      const auto headroomText = option("--vram-reserve-mib");
-      std::uint64_t headroom = 0;
-      const auto [end, ec] = std::from_chars(
-        headroomText.data(), headroomText.data() + headroomText.size(), headroom);
-      if (ec != std::errc{} || end != headroomText.data() + headroomText.size() ||
-          headroom == 0 || headroom > m_role->requiredDeviceMemoryMb ||
-          option("--gpu") != std::to_string(card) ||
-          option("--max-context") != std::to_string(m_contextTokens) ||
-          option("--pcie-frac") != "1" ||
-          std::find(args.begin(), args.end(), "--vram-elastic") != args.end() ||
+      const GgufStrataDeviceBudget budget(args);
+      if (budget.reserveMiB > m_role->requiredDeviceMemoryMb || budget.device != card ||
+          requireStrataOption(args, "--max-context") != std::to_string(m_contextTokens) ||
+          requireStrataOption(args, "--pcie-frac") != "1" ||
           std::count(args.begin(), args.end(), "--serve") != 1 ||
           std::count(args.begin(), args.end(), "--deterministic") != 1) {
         throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_OPTIONS");
@@ -391,7 +378,7 @@ public:
       auto identity = makeResidentIdentity(spec, args.front(),
         "context=" + std::to_string(m_contextTokens) + ";timeout_ms=" + std::to_string(timeout));
       if (!m_strataRange)
-        identity.warmDeviceMemoryMb = headroom;
+        identity.warmDeviceMemoryMb = budget.reserveMiB;
       if (std::find(identity.shards.begin(), identity.shards.end(), identity.executable) ==
           identity.shards.end())
         throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_EXECUTABLE");
@@ -402,7 +389,8 @@ public:
           throw std::runtime_error("DI_GGUF_STRATA_DEVICE_CAPACITY");
       };
       if (m_strataRange) {
-        if (option("--prefill") != std::to_string(NATIVE_PREFILL_CHUNK_TOKENS_V1))
+        if (requireStrataOption(args, "--prefill") !=
+            std::to_string(NATIVE_PREFILL_CHUNK_TOKENS_V1))
           throw std::invalid_argument("DI_GGUF_STRATA_RANGE_CHUNK");
         m_residentLease = m_residentSlot->acquire(identity, [&] {
           requireDeviceCapacity(m_role->requiredDeviceMemoryMb);
@@ -424,7 +412,7 @@ public:
             std::vector<std::string>{"STRATA_NO_ARENA_THP=1", "STRATA_PREFILL_CPU_SHARE=0"});
         });
       }
-      requireDeviceCapacity(headroom);
+      budget.requireHeadroom();
     }
     else if (m_residentSlot) {
       const auto config = readFolderRunnerConfig(spec, m_contextTokens, cuda);

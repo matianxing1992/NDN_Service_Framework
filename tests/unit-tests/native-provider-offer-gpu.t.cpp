@@ -1,10 +1,13 @@
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-strata-session.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/cuda-device-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/vendor/nlohmann/json.hpp"
+#include "tests/fixtures/expert-backend-child.hpp"
 
 #include <boost/test/unit_test.hpp>
+#include <ndn-cxx/util/scope.hpp>
 #include <openssl/sha.h>
 
 #include <atomic>
@@ -295,6 +298,58 @@ BOOST_AUTO_TEST_CASE(InvalidGpuObservationsAreNeverSigned)
   }
 }
 
+BOOST_AUTO_TEST_CASE(StrataRejectsAmbiguousDeviceBudgets)
+{
+  const auto parse = [](const std::vector<std::string>& args) {
+    return deepseek::GgufStrataDeviceBudget(args);
+  };
+  BOOST_CHECK_THROW(parse({"--gpu", "0"}), std::invalid_argument);
+  BOOST_CHECK_THROW(parse({"--vram-reserve-mib", "1"}), std::invalid_argument);
+  BOOST_CHECK_THROW(parse({"--gpu", "0", "--gpu", "1", "--vram-reserve-mib", "1"}),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(parse({"--gpu", "0", "--vram-reserve-mib", "1", "--vram-reserve-mib", "2"}),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(parse({"--gpu", "0", "--vram-reserve-mib", "1", "--vram-elastic"}),
+                    std::invalid_argument);
+  for (const auto* bad : {"", "-1", "2x", "2147483648"}) {
+    BOOST_CHECK_THROW(parse({"--gpu", bad, "--vram-reserve-mib", "1"}), std::invalid_argument);
+    BOOST_CHECK_THROW(parse({"--gpu", "0", "--vram-reserve-mib", bad}), std::invalid_argument);
+  }
+  BOOST_CHECK_THROW(parse({"--gpu", "0", "--vram-reserve-mib", "0"}), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(StrataExpertReserveChecksReadyAndWarmRebind)
+{
+  using namespace deepseek;
+  ExpertParallelPlan plan(2, 10, 4, 2048, {"/a", "/b"});
+  const auto makeRole = [&] { return GgufStrataExpertRole{plan, 1, 4, {}, [] {}}; };
+  auto args = deepseek::tests::expertChildArguments();
+  args.insert(args.end(), {"--gpu", "1", "--vram-reserve-mib", "1001"});
+  const auto env = deepseek::tests::expertChildEnvironment("stall");
+  const auto timeout = std::chrono::seconds(5);
+  const auto capacityError = [](const std::runtime_error& e) {
+    return std::string(e.what()) == "DI_GGUF_STRATA_DEVICE_CAPACITY";
+  };
+  // The fixture exposes 18000 MiB on CUDA 0 and 1000 MiB on CUDA 1.
+  BOOST_CHECK_EXCEPTION(GgufStrataSession(args, 16, 8, timeout, env, makeRole()),
+                        std::runtime_error, capacityError);
+  args.back() = "1000";
+  GgufStrataSession peer(args, 16, 8, timeout, env, makeRole());
+  peer.releaseExpertExecution();
+  const auto* key = "SPEC217_GPU_FIXTURE_SCENARIO";
+  BOOST_REQUIRE(!std::getenv(key));
+  const auto restore = ndn::make_scope_exit([key] { ::unsetenv(key); });
+  BOOST_REQUIRE_EQUAL(::setenv(key, "memory-low", 1), 0);
+  BOOST_CHECK_EXCEPTION(peer.bindExpertExecution(makeRole(), timeout),
+                        std::runtime_error, capacityError);
+  BOOST_REQUIRE_EQUAL(::setenv(key, "memory-error", 1), 0);
+  BOOST_CHECK_THROW(peer.bindExpertExecution(makeRole(), timeout), std::runtime_error);
+  BOOST_REQUIRE_EQUAL(::unsetenv(key), 0);
+  peer.bindExpertExecution(makeRole(), timeout);
+  peer.releaseExpertExecution();
+  BOOST_CHECK(peer.close());
+}
+
 BOOST_AUTO_TEST_CASE(CudaMemoryUsesRuntimeUuidInsteadOfNvmlIndex)
 {
   const auto statistics = makeNativeWorkStatistics();
@@ -373,7 +428,7 @@ BOOST_AUTO_TEST_CASE(OwnedCudaQueryReadsFreshValuesAndDrainsItsSession)
   BOOST_CHECK_EQUAL(accounted,
                    *wrapper.lastFinishedSteadyNs - *wrapper.firstStartedSteadyNs);
   BOOST_REQUIRE_EQUAL(::setenv(key, "memory-low", 1), 0);
-  const auto next = owner->query(101, 2, 3, statistics);
+  const auto next = owner->query(101, 2, 3, statistics, false);
   BOOST_CHECK_EQUAL(next.freeMemoryMb, 50U);
   BOOST_CHECK_EQUAL(next.capturedAtMs, 101U);
   BOOST_CHECK_EQUAL(next.resourceSequence, 2U);
@@ -477,9 +532,12 @@ BOOST_AUTO_TEST_CASE(OwnedCudaQueryReadsFreshValuesAndDrainsItsSession)
     BOOST_CHECK_EQUAL(offerWork->phases.count("gpu-resource-initialize"), 0U);
     BOOST_CHECK_EQUAL(count(3), 1U);
     BOOST_REQUIRE_EQUAL(::setenv(key, "memory-low", 1), 0);
-    BOOST_CHECK_EQUAL(prepared->query(5001, 5, 0).freeMemoryMb, 50U);
+    BOOST_CHECK_EQUAL(prepared->query(5001, 5, 0, {}, false).freeMemoryMb, 50U);
     BOOST_CHECK_EQUAL(count(0), 2U);
     BOOST_CHECK_EQUAL(count(3), 2U);
+    // The default idle-provider observation polls until three unchanged readings.
+    BOOST_CHECK_EQUAL(prepared->query(5002, 6, 0).freeMemoryMb, 50U);
+    BOOST_CHECK_EQUAL(count(3), 6U);
     BOOST_REQUIRE_EQUAL(::unsetenv(key), 0);
   }
   BOOST_CHECK_EQUAL(count(1), 2U);

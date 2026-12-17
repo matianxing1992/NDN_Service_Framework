@@ -418,7 +418,7 @@ answer(const std::vector<std::int64_t>& tokens)
 
 void
 request(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema,
-        const Workload& job, const NativeJson& config)
+        const Workload& job, const NativeJson& config, const std::string& shutdown)
 {
   std::vector<std::int64_t> prompt, expected;
   readExpertReference(config, prompt, expected);
@@ -430,7 +430,11 @@ request(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema,
   user.init();
   user.fetchPermissionsFromController(CONTROLLER);
   const std::vector<ndn::Name> providers{MAIN, REMOTE};
-  pump(face, 45s, [&] { return user.isRequestBootstrapReady(SERVICE, providers); });
+  pump(face, 45s, [&] {
+    if (std::filesystem::exists(shutdown))
+      throw std::runtime_error("EP bootstrap cancelled");
+    return user.isRequestBootstrapReady(SERVICE, providers);
+  });
   std::cout << "EP_USER_READY" << std::endl;
 
   ndn::Buffer nonce(16);
@@ -498,7 +502,13 @@ request(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema,
       }
       return acks.count(MAIN) && acks.count(REMOTE);
     }, capabilities);
-  pump(face, std::chrono::milliseconds(TIMEOUT_MS), [&] { return result.load() != 0; });
+  pump(face, std::chrono::milliseconds(TIMEOUT_MS), [&] {
+    return result.load() != 0 || std::filesystem::exists(shutdown);
+  });
+  if (result.load() == 0) {
+    user.CancelCollaboration(id);
+    throw std::runtime_error("EP request cancelled");
+  }
   if (result.load() != 1)
     throw std::runtime_error("EP request failed at stage " + std::to_string(result.load()));
   const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start);
@@ -645,7 +655,7 @@ main(int argc, char** argv)
     ndn::KeyChain keys;
     if (role == "user") {
       ndn::Face face;
-      request(face, keys, argv[2], job, config);
+      request(face, keys, argv[2], job, config, argv[4]);
     }
     else if (role == "main" || role == "remote") {
       const auto* uri = std::getenv("NDN_CLIENT_TRANSPORT");

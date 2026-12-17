@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-strata-session.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/cuda-device-memory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <poll.h>
@@ -111,6 +113,40 @@ parseFiniteDouble(std::string_view text, double& value)
 
 } // namespace
 
+const std::string&
+requireStrataOption(const std::vector<std::string>& args, std::string_view name)
+{
+  const auto it = std::find(args.begin(), args.end(), name);
+  if (it == args.end() || std::next(it) == args.end() ||
+      std::find(std::next(it), args.end(), name) != args.end())
+    throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_OPTIONS");
+  return *std::next(it);
+}
+
+GgufStrataDeviceBudget::GgufStrataDeviceBudget(const std::vector<std::string>& args)
+{
+  const auto& gpu = requireStrataOption(args, "--gpu");
+  const auto& reserve = requireStrataOption(args, "--vram-reserve-mib");
+  std::uint64_t ordinal = 0;
+  if (!parseU64(gpu, ordinal) || ordinal > std::numeric_limits<int>::max() ||
+      gpu != std::to_string(ordinal) || !parseU64(reserve, reserveMiB) ||
+      reserveMiB == 0 || reserveMiB > std::numeric_limits<int>::max() ||
+      std::find(args.begin(), args.end(), "--vram-elastic") != args.end())
+    throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_OPTIONS");
+  device = static_cast<int>(ordinal);
+}
+
+void
+GgufStrataDeviceBudget::requireHeadroom() const
+{
+  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
+  // The child is loaded. Idle-device recovery polling cannot free its resident weights.
+  CudaDeviceMemoryQuery query(device);
+  if (query.query(now, 1, 1, {}, false).freeMemoryMb < reserveMiB)
+    throw std::runtime_error("DI_GGUF_STRATA_DEVICE_CAPACITY");
+}
+
 struct GgufStrataSession::Process
 {
   ~Process();
@@ -146,6 +182,7 @@ struct GgufStrataSession::Process
   void closeRelayChildren() noexcept;
 
   std::optional<GgufStrataExpertRole> m_role;
+  std::optional<GgufStrataDeviceBudget> m_expertDevice;
   int m_relay = -1;
   int m_relayChild[2] = {-1, -1};
   std::uint64_t m_remainingBlocks = 0;
@@ -916,6 +953,9 @@ GgufStrataSession::GgufStrataSession(std::vector<std::string> argv, std::uint32_
   if (cache == argv.end() || std::next(cache) == argv.end() ||
       std::count(argv.begin(), argv.end(), "--expert-cache") != 1)
     throw std::invalid_argument("GGUF_STRATA_EP_CACHE");
+  if (std::find(argv.begin(), argv.end(), "--gpu") != argv.end() ||
+      std::find(argv.begin(), argv.end(), "--vram-reserve-mib") != argv.end())
+    m_process->m_expertDevice.emplace(argv);
   *std::next(cache) = role.rank ? "1" : std::to_string(role.hotSlots);
   const auto share = std::to_string(role.rank) + "/" + std::to_string(role.plan.degree());
   argv.insert(argv.end(), {"--expert-partition", share, "--expert-cache-device1",
@@ -936,6 +976,8 @@ GgufStrataSession::GgufStrataSession(std::vector<std::string> argv, std::uint32_
     "STRATA_NDNSF_EP_REMOTE_FD=" + std::to_string(m_process->m_relayChild[1])});
   m_process->m_role.emplace(std::move(role));
   launch(std::move(argv), contextTokens, vocabularySize, timeout, environment);
+  if (m_process->m_expertDevice)
+    m_process->m_expertDevice->requireHeadroom();
 }
 
 void
@@ -951,6 +993,8 @@ GgufStrataSession::bindExpertExecution(GgufStrataExpertRole role, std::chrono::m
   pollfd pending[] = {{m_process->m_output, POLLIN, 0}, {m_process->m_relay, POLLIN, 0}};
   if (!m_process->m_pending.empty() || ::poll(pending, 2, 0) != 0)
     m_process->fail("GGUF_STRATA_EP_TRAILING_OUTPUT");
+  if (m_process->m_expertDevice)
+    m_process->m_expertDevice->requireHeadroom();
   m_process->m_timeout = timeout;
   bound->dispatch = std::move(role.dispatch);
   m_process->m_expertExecutionReleased = false;
