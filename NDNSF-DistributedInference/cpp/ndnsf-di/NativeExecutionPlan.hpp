@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ostream>
@@ -339,6 +340,14 @@ struct NativeTensorEndpointV3
   std::string publicRequestId;
 };
 
+namespace detail {
+struct TensorBundleNaming;
+}
+
+/** Reuse only a matching immutable ordered list. No execution facts are cached. */
+std::string
+computeTensorBundleNamesDigest(const DependencyEdge& edge);
+
 /**
  * Immutable compact identity of one sealed tensor object name.
  *
@@ -352,7 +361,8 @@ class ProjectedTensorName
 {
 public:
   explicit
-  ProjectedTensorName(const ndn::Name& name);
+  ProjectedTensorName(const ndn::Name& name,
+                      std::shared_ptr<const detail::TensorBundleNaming> bundle = {});
 
   /** Size of the complete segment Name TLV, subject to the publishing name budget. */
   std::size_t
@@ -373,6 +383,10 @@ public:
 private:
   const std::string m_uri;
   const ndn::Block m_wire;
+  const std::shared_ptr<const detail::TensorBundleNaming> m_bundle;
+
+  friend std::string
+  computeTensorBundleNamesDigest(const DependencyEdge& edge);
 };
 
 /** Build the typed, canonical base Name of one V3 tensor object.

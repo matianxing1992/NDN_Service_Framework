@@ -60,6 +60,7 @@ private:
   NativeTensorEndpointV3 m_endpoint;
   NativeJson m_manifest;
   NativeJson m_identity;
+  std::shared_ptr<const TensorBundleNaming> m_bundle;
   std::optional<DependencyEdge> m_prepared;
 };
 

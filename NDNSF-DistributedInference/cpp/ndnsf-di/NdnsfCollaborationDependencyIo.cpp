@@ -451,25 +451,7 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
   facts.securityProfile = edge.securityProfile;
   // Framing facts come from the sealed edge: the plan-time segment bound, the selected bundle and the inline rule.
   facts.segmentCount = edge.maxSegments;
-  std::string bundle;
-  if (edge.bundleTensorNames.size() == 1) {
-    const auto& only = edge.bundleTensorNames.front();
-    const bool simpleAscii = std::all_of(only.begin(), only.end(), [] (unsigned char ch) {
-      return ch >= 0x20 && ch < 0x7f && ch != '"' && ch != '\\';
-    });
-    if (simpleAscii) {
-      bundle.reserve(only.size() + 4);
-      bundle.append("[\"");
-      bundle.append(only);
-      bundle.append("\"]");
-    }
-  }
-  if (bundle.empty()) {
-    bundle = ndnsf::di::nativeCanonicalJson(ndnsf::di::NativeJson(edge.bundleTensorNames));
-  }
-  facts.bundleTensorNamesDigest = ndn_service_framework::computeNamingDigest(
-    "ndnsf-naming/tensor-bundle",
-    {{1, 5, std::vector<std::uint8_t>(bundle.begin(), bundle.end())}});
+  facts.bundleTensorNamesDigest = computeTensorBundleNamesDigest(edge);
   facts.inlineFirstSegment = edge.inlineFirstSegment ? 1 : 0;
   facts.segmentManifest = edge.segmentManifest;
   facts.namingCapabilityDigest = edge.namingCapabilityDigest;

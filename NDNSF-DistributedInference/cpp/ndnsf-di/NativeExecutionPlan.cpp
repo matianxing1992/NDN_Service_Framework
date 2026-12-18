@@ -189,13 +189,35 @@ nativeStateInitialValueFromSpelling(const std::string& text)
 namespace {
 
 std::string
-executionDigest(const NativeTensorEndpointV3& endpoint)
+encodeBundleNames(const std::vector<std::string>& names)
+{
+  if (names.size() == 1) {
+    std::string encoded;
+    encoded.reserve(names.front().size() + 4);
+    encoded += '[';
+    if (canonical_json_detail::appendUnescapedAsciiString(encoded, names.front())) {
+      encoded += ']';
+      return encoded;
+    }
+  }
+  return nativeCanonicalJson(NativeJson(names));
+}
+
+std::string
+bundleNamesDigest(const std::string& encoded)
+{
+  return ndn_service_framework::computeNamingDigest(
+    "ndnsf-naming/tensor-bundle", {stringField(1, 5, encoded)});
+}
+
+std::string
+executionDigest(const NativeTensorEndpointV3& endpoint, const std::string& encodedBundle)
 {
   auto fields = std::vector<ndn_service_framework::NamingDigestField>{
     stringField(1, 2, endpoint.tensorDigest), stringField(2, 2, endpoint.layoutDigest),
     stringField(3, 2, endpoint.targetLayoutDigest), stringField(4, 2, endpoint.manifestDigest),
     stringField(5, 2, endpoint.securityProfile),
-    stringField(6, 5, nativeCanonicalJson(NativeJson(endpoint.bundleTensorNames)))};
+    stringField(6, 5, encodedBundle)};
   if (!endpoint.namingStepId.empty()) {
     // The N5 coordinates are source-side execution facts, so they belong to the object commitment. The phase is not
     // among them: it is derived from the round and the stride when the name is built.
@@ -219,7 +241,7 @@ std::string
 computeTensorExecutionObjectDigest(const NativeTensorEndpointV3& endpoint)
 {
   detail::validateTensorEndpointForNaming(endpoint);
-  return executionDigest(endpoint);
+  return executionDigest(endpoint, encodeBundleNames(endpoint.bundleTensorNames));
 }
 
 std::string
@@ -246,9 +268,39 @@ tensorPublicationRound(const std::string& operation, std::uint64_t operationEpoc
     ? operationEpoch - 1 : operationEpoch;
 }
 
-ProjectedTensorName::ProjectedTensorName(const ndn::Name& name)
+// One immutable value per serial direction, shared with its outstanding projections.
+// The input is retained to check equality even if a caller edits a copied edge.
+struct detail::TensorBundleNaming
+{
+  explicit
+  TensorBundleNaming(const std::vector<std::string>& values)
+    : names(values)
+    , encoded(encodeBundleNames(names))
+    , digest(bundleNamesDigest(encoded))
+  {
+  }
+
+  const std::vector<std::string> names;
+  const std::string encoded;
+  const std::string digest;
+};
+
+std::string
+computeTensorBundleNamesDigest(const DependencyEdge& edge)
+{
+  if (edge.projectedTensorName) {
+    const auto& bundle = edge.projectedTensorName->m_bundle;
+    if (bundle && bundle->names == edge.bundleTensorNames)
+      return bundle->digest;
+  }
+  return bundleNamesDigest(encodeBundleNames(edge.bundleTensorNames));
+}
+
+ProjectedTensorName::ProjectedTensorName(const ndn::Name& name,
+                                         std::shared_ptr<const detail::TensorBundleNaming> bundle)
   : m_uri(name.toUri(ndn::name::UriFormat::CANONICAL))
   , m_wire(nameWireBlock(name))
+  , m_bundle(std::move(bundle))
 {
 }
 
@@ -289,7 +341,7 @@ tensorObjectNamePrefix(const NativeTensorEndpointV3& endpoint)
 namespace {
 
 ndn::Name
-tensorName(const NativeTensorEndpointV3& endpoint)
+tensorName(const NativeTensorEndpointV3& endpoint, const std::string& bundleDigest)
 {
   const bool input = endpoint.sourceKind == "APPLICATION_INPUT";
   const auto stride = endpoint.namingOperationStride;
@@ -319,10 +371,7 @@ tensorName(const NativeTensorEndpointV3& endpoint)
   facts.targetLayoutDigest = endpoint.targetLayoutDigest;
   facts.securityProfile = endpoint.securityProfile;
   facts.segmentCount = endpoint.segmentCount;
-  const auto bundle = nativeCanonicalJson(NativeJson(endpoint.bundleTensorNames));
-  facts.bundleTensorNamesDigest = ndn_service_framework::computeNamingDigest(
-    "ndnsf-naming/tensor-bundle",
-    {{1, 5, std::vector<std::uint8_t>(bundle.begin(), bundle.end())}});
+  facts.bundleTensorNamesDigest = bundleDigest;
   facts.inlineFirstSegment = endpoint.inlineFirstSegment ? 1 : 0;
   facts.segmentManifest = endpoint.segmentManifest;
   facts.namingCapabilityDigest = endpoint.namingCapabilityDigest;
@@ -385,14 +434,15 @@ ndn::Name
 makeTensorObjectName(const NativeTensorEndpointV3& endpoint)
 {
   detail::validateTensorEndpointForNaming(endpoint);
-  return tensorName(endpoint);
+  return tensorName(endpoint, bundleNamesDigest(encodeBundleNames(endpoint.bundleTensorNames)));
 }
 
 namespace {
 
 // Both identities consume the same locally checked endpoint.
 DependencyEdge
-projectValidated(const NativeTensorEndpointV3& endpoint, std::string scope, std::string producer)
+projectValidated(const NativeTensorEndpointV3& endpoint, std::string scope, std::string producer,
+                 const std::shared_ptr<const detail::TensorBundleNaming>& bundle = {})
 {
   DependencyEdge edge;
   // Separate local tensor storage scopes without changing the transport
@@ -409,8 +459,10 @@ projectValidated(const NativeTensorEndpointV3& endpoint, std::string scope, std:
   // Build the typed object name once. The compact sidecar keeps its exact
   // wire TLV for validation, while the public URI and manifest name are
   // derived from the same local Name without a round trip through text.
-  auto tensorObjectName = tensorName(endpoint);
-  auto projectedTensorName = std::make_shared<const ProjectedTensorName>(tensorObjectName);
+  const auto encoded = bundle ? std::string{} : encodeBundleNames(endpoint.bundleTensorNames);
+  auto tensorObjectName = tensorName(endpoint,
+                                     bundle ? bundle->digest : bundleNamesDigest(encoded));
+  auto projectedTensorName = std::make_shared<const ProjectedTensorName>(tensorObjectName, bundle);
   edge.projectedTensorName = projectedTensorName;
   edge.plannedDataName = projectedTensorName->uri();
   edge.expectedSegments = 0;
@@ -440,7 +492,7 @@ projectValidated(const NativeTensorEndpointV3& endpoint, std::string scope, std:
   edge.manifestDataName = edge.plannedDataName + manifestSuffix;
   edge.maxSegments = endpoint.segmentCount;
   edge.endpointDigest = endpoint.endpointDigest;
-  edge.executionObjectDigest = executionDigest(endpoint);
+  edge.executionObjectDigest = executionDigest(endpoint, bundle ? bundle->encoded : encoded);
   edge.planDigest = endpoint.planDigest;
   edge.manifestContractDigest = endpoint.manifestDigest;
   edge.tensorDigest = endpoint.tensorDigest;
@@ -510,7 +562,9 @@ detail::TensorEndpointSeries::project(std::uint64_t operationIndex)
   m_identity.at("manifest_digest") = ep.manifestDigest;
   ep.endpointDigest = nativePlanningDigest(nativeCanonicalJson(m_identity));
   validateTensorNamingFields(ep);
-  return projectValidated(ep, ep.groupId, ep.producerNamespace);
+  if (!m_bundle)
+    m_bundle = std::make_shared<const TensorBundleNaming>(ep.bundleTensorNames);
+  return projectValidated(ep, ep.groupId, ep.producerNamespace, m_bundle);
 }
 
 std::string

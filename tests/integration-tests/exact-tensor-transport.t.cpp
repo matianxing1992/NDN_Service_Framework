@@ -1513,6 +1513,21 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     bad = edge; bad.producerRole.clear(); invalid.push_back(bad);
     bad = edge; bad.namingOperationStride = 3; invalid.push_back(bad);
     bad = edge;
+    // An unchanged typed name cannot authorize a different ordered bundle.
+    auto serial = endpoint;
+    serial.manifestDigest.clear();
+    serial.endpointDigest.clear();
+    serial.bundleTensorNames = {"first", "second"};
+    ndnsf::di::detail::TensorEndpointSeries sequence(std::move(serial));
+    auto projected = sequence.project(endpoint.round);
+    std::swap(projected.bundleTensorNames[0], projected.bundleTensorNames[1]);
+    const auto wrongBundle = [](const std::invalid_argument& error) {
+      return std::string_view(error.what()) == "C04 tensor readable fields or commitment mismatch";
+    };
+    BOOST_CHECK_EXCEPTION(producerIo.publishOutput("session-v3", projected, original),
+                          std::invalid_argument, wrongBundle);
+    BOOST_CHECK_EXCEPTION(consumerIo.prefetchInput("session-v3", projected).get(),
+                          std::invalid_argument, wrongBundle);
     // The copy keeps the original compact sidecar, so these stale public
     // planned/manifest names must fall back to the ordinary URI path and fail.
     auto foreignCategory = producer.getName(); foreignCategory.append("NDNSF-DI").append("blob");
@@ -8466,6 +8481,25 @@ BOOST_AUTO_TEST_CASE(SerialEndpointMatchesCertifiedProjectionAtEveryIndex)
 
   ndnsf::di::detail::TensorEndpointSeries series(ep);
   const auto first = series.project(0);
+  const auto checkBundle = [](const DependencyEdge& edge) {
+    const auto json = nativeCanonicalJson(NativeJson(edge.bundleTensorNames));
+    const auto digest = computeNamingDigest("ndnsf-naming/tensor-bundle",
+      {{1, 5, std::vector<std::uint8_t>(json.begin(), json.end())}});
+    BOOST_CHECK_EQUAL(computeTensorBundleNamesDigest(edge), digest);
+  };
+  checkBundle(first);
+  auto changed = first;
+  std::swap(changed.bundleTensorNames[0], changed.bundleTensorNames[1]);
+  checkBundle(changed);
+  BOOST_CHECK_NE(computeTensorBundleNamesDigest(changed), computeTensorBundleNamesDigest(first));
+  for (const auto& names : std::vector<std::vector<std::string>>{
+         {}, {""}, {"single"}, {"quoted\""}, {"a\\b", "中文", std::string("a\0b", 3)}}) {
+    changed = first;
+    changed.bundleTensorNames = names;
+    checkBundle(changed);
+    changed.projectedTensorName.reset();
+    checkBundle(changed);
+  }
   // Pin the bounded manifest transcript independently of the shared projection helpers.
   BOOST_CHECK_EQUAL(first.endpointDigest,
     "sha256:09ec52641b4d12455b541ea58fbfb1c63cc5090bbf343925ef20208f162a76c6");
