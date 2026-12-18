@@ -248,8 +248,8 @@ def paired_transfer_timing(output, receipt):
 def exchange_wire_receipt(output, receipt):
     fields = ('interests', 'interestBytes', 'data', 'dataBytes')
     wire = {}
-    timing = (ExchangeTiming(receipt['requests']) if receipt.get('exactDecodeDispatches')
-              and not receipt.get('dualTrunk') else None)
+    timing = (ExchangeTiming(receipt['requests'], gather=receipt.get('dualTrunk', False))
+              if receipt.get('exactDecodeDispatches') else None)
     for role in ('main', 'remote'):
         totals = dict.fromkeys(fields, 0)
         names = set()
@@ -291,7 +291,7 @@ def exchange_wire_receipt(output, receipt):
         with decode_path.open('x', newline='') as decode, \
                 prefill_path.open('x', newline='') as prefill:
             for row in timing.rows():
-                if 'layer' in row:
+                if 'token' not in row:
                     if not blocks:
                         block_writer = csv.DictWriter(prefill, fieldnames=row.keys())
                         block_writer.writeheader()

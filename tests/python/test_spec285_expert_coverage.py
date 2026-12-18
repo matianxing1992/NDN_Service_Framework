@@ -204,6 +204,71 @@ class ExchangeTimingTest(unittest.TestCase):
                 self.sample(prefill=True, defect=defect)
 
 
+class GatherTimingTest(unittest.TestCase):
+    def sample(self, *, retry=False, defect=None):
+        request = dict(requestId='r', phase='warm', promptBlocks=1,
+                       decodeBlocks=40, timesUs=[4000 if defect == 'token_clock' else 4100])
+        timing = coverage['ExchangeTiming']([request], gather=True)
+        for i in range(42):
+            t = 100 * i + 10
+            for op in (2 * i, 2 * i + 1):
+                reply = op % 2
+                producer, consumer = ('remote', 'main') if reply else ('main', 'remote')
+                kind = 'EXPERT_RETURN' if reply else 'EXPERT_DISPATCH'
+                key = f'/8={producer}/8=OP/8={kind}/8=INDEX/8={op}'
+                name = key + '/8=RANK/8=0'
+                for stage, stamp in [('begin', t + 1), ('complete', t + 40)]:
+                    timing.observe(consumer, f'stage=DEPENDENCY_FETCH status={stage} '
+                                   f'requestId=r steady_us={stamp} plannedName={name} '
+                                   f'operationIndex={op} microbatch=0')
+                    if stage == 'begin':
+                        opened = 50 if defect == 'open_overrun' else 2
+                        timing.observe(consumer, f'phase=tensor_members_decode_open '
+                                       f'requestId=r duration_us={opened} role={consumer}')
+                if i == 0 and reply and defect != 'missing_chunk':
+                    timing.observe('main', 'NDNSF_EP_PROMPT layer=0 start=0 tokens=32 '
+                                   'peerRows=32 peerRoutes=128 peerBlocks=1')
+                pub_role = consumer if defect == 'wrong_direction' else producer
+                p = t + {'late_clock': 50, 'late_core': 15}.get(defect, 0)
+                clock = (f'NDNSF_DI_MEMBER_PUBLISH_US requestId=r role={pub_role} op={op} '
+                         f'begin={p + 1} reference={p + 2} checked={p + 3} chunks={p + 4} '
+                         f'reserved={p + 5} seal={p + 6} encoded={p + 7} core={p + 8} '
+                         f'published={p + 9} finish={p + 10}')
+                if defect != 'missing_clock' or op != 83:
+                    timing.observe(producer, clock)
+                if defect == 'duplicate_clock':
+                    timing.observe(producer, clock)
+                timing.observe(producer, f'direction=publish-exact-ndn producer={producer} '
+                               f'session=r planned_name={name}')
+                for role in (producer, consumer):
+                    sent = role == producer
+                    timing.record_wire(role, dict(
+                        name=key, data=int(sent), receivedData=int(not sent), dataBytes=80,
+                        interests=2 if retry and op == 3 else int(not sent), interestBytes=10,
+                        receivedInterests=int(sent), firstInterestUs=t + 5, lastDataUs=t + 30,
+                        segmentInterestUs=str(t + (8 if sent else 5)),
+                        segmentDataUs=str(t + (20 if sent else 30))))
+        return list(timing.rows())
+
+    def test_gather_rows_and_windows(self):
+        rows = self.sample()
+        self.assertEqual(len(rows), 41)
+        block = rows[0]
+        self.assertNotIn('token', block)
+        self.assertEqual((block['layer'], block['start'], block['rows']), (0, 0, 32))
+        self.assertEqual([(row['token'], row['layer']) for row in rows[1:]],
+                         [(1, layer) for layer in range(40)])
+        self.assertEqual(block['dispatch_firstSendUs'], 30)
+        self.assertEqual(block['return_openUs'], 2)
+        self.assertIsNone(self.sample(retry=True)[1]['return_firstSendUs'])
+
+    def test_invalid_gather_timings(self):
+        for defect in ('missing_clock', 'wrong_direction', 'open_overrun', 'token_clock',
+                       'missing_chunk', 'duplicate_clock', 'late_clock', 'late_core'):
+            with self.subTest(defect=defect), self.assertRaises((ValueError, KeyError)):
+                self.sample(defect=defect)
+
+
 class MemberWindowTest(unittest.TestCase):
     def test_member_window_and_invalid_exchanges(self):
         def valid():
