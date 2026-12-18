@@ -8,6 +8,7 @@
 #include "detail/exact-data-window.hpp"
 #include "detail/exact-packet-index.hpp"
 #include "detail/finite-packet-layout.hpp"
+#include "detail/member-validation-handoff.hpp"
 #include "detail/nac-consumer-transport.hpp"
 #include "detail/OriginalPacketFile.hpp"
 #include "NetworkProbeRate.hpp"
@@ -15172,6 +15173,7 @@ namespace ndn_service_framework
 
     struct ServiceProvider::ExactDataFetchOperation::Impl
     {
+        detail::MemberValidationHandoff validation;
         using Retry = std::function<void(const char*, std::size_t, bool)>;
         std::future<std::optional<ExactDataBatchResult>> result;
         std::future<std::optional<ndn::Buffer>> verifiedManifest;
@@ -15254,6 +15256,16 @@ namespace ndn_service_framework
     {
         return m_impl && m_impl->result.valid()
             ? m_impl->result.wait_for(duration) : std::future_status::ready;
+    }
+
+    void
+    ServiceProvider::ExactDataFetchOperation::pollMemberDataUntil(
+        std::chrono::steady_clock::time_point until)
+    {
+        if (!m_impl || !m_impl->result.valid()) return;
+        m_impl->validation.pollUntil(std::min(until, m_impl->deadline), [this] {
+            return wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+        });
     }
 
     std::optional<ServiceProvider::ExactDataBatchResult>
@@ -16869,7 +16881,7 @@ namespace ndn_service_framework
                         });
                 }
             };
-            *express = [this, state, slot, finish, retry, ownedRequest,
+            *express = [this, state, slot, finish, retry, ownedRequest, weakOperation,
                         interestLifetimeMs, backsOffReadiness, maximumRtoMs,
                         reportFirstRead, observeFirstRead = static_cast<bool>(onFirstReadStarted),
                         cancelPending, slotPhase, weakRetry,
@@ -16985,7 +16997,7 @@ namespace ndn_service_framework
                 // The Face owns the callback until the Interest settles. The slot
                 // belongs to state and must never retain a callback owning state.
                 auto dataHandler =
-                    [this, state, slot, finish, ownedRequest, index, attempt,
+                    [this, state, slot, finish, ownedRequest, index, attempt, weakOperation,
                      localWorkObserver, retainOriginalWire, signatureRejected,
                      hybridKeyBootstrap, inBandRecovery]
                     (const ndn::Interest& interest, const ndn::Data& data) {
@@ -17424,8 +17436,52 @@ namespace ndn_service_framework
                                     "core-exact-data-admission", reject);
                                 completeValidation({}, std::move(reason));
                             };
-                        // Exact Data already arrives on the Face owner. Keep the
-                        // complete validator path without posting it back there.
+                        const auto reportMac = [] (const ndn::Data& packet, bool ok,
+                                                   const auto& accept, const auto& reject) {
+                            if (ok) {
+                                accept(packet);
+                                return;
+                            }
+                            if (std::getenv("NDNSF_MANIFEST_ROOT_MAC_DIAG") != nullptr) {
+                                std::cout << "NDNSF_MEMBER_MAC_REJECT name="
+                                          << packet.getName().toUri()
+                                          << " type=" << packet.getSignatureType() << std::endl;
+                            }
+                            reject(packet, ndn::security::ValidationError(
+                                ndn::security::ValidationError::INVALID_SIGNATURE,
+                                "exact Data member MAC verification failed for " +
+                                packet.getName().toUri()));
+                        };
+                        // Only the immutable packet and key cross to the polling reader.
+                        // All admission decisions, progress and completion stay on Face.
+                        if (slot->memberMode == CollaborationMemberAuthMode::DirectionMac &&
+                            state->strict && !inBandRecovery && !timing && !canObserveValidation) {
+                            const auto owner = weakOperation.lock();
+                            if (owner && owner->validation.available()) {
+                                auto packet = data.weak_from_this().lock();
+                                if (packet && owner->validation.tryPost(
+                                    [io = &m_face.getIoContext(), packet, state, slot, finish,
+                                     reportMac, onValidatedExactData, onRejectedExactData] {
+                                        if (state->completed.load() || slot->completed.load())
+                                            return;
+                                        try {
+                                            const bool ok = verifyCollaborationDataMac(
+                                                *packet, *slot->memberMacKey, slot->memberMode);
+                                            boost::asio::post(*io,
+                                                [packet, ok, reportMac, onValidatedExactData,
+                                                 onRejectedExactData] {
+                                                    reportMac(*packet, ok, onValidatedExactData,
+                                                              onRejectedExactData);
+                                                });
+                                        }
+                                        catch (...) {
+                                            finish({}, "exact Data member verification failed");
+                                        }
+                                    })) {
+                                    return;
+                                }
+                            }
+                        }
                         auto validate = [&] {
                             if (timing) {
                                 // Only MAC verification is synchronous on this thread.
@@ -17434,22 +17490,9 @@ namespace ndn_service_framework
                                 timing->wall = std::chrono::steady_clock::now();
                             }
                             if (slot->memberMacKey) {
-                                if (verifyCollaborationDataMac(data, *slot->memberMacKey,
-                                                               slot->memberMode)) {
-                                    onValidatedExactData(data);
-                                }
-                                else {
-                                    if (std::getenv("NDNSF_MANIFEST_ROOT_MAC_DIAG") != nullptr) {
-                                        std::cout << "NDNSF_MEMBER_MAC_REJECT name="
-                                                  << data.getName().toUri()
-                                                  << " type=" << data.getSignatureType()
-                                                  << std::endl;
-                                    }
-                                    onRejectedExactData(data, ndn::security::ValidationError(
-                                        ndn::security::ValidationError::INVALID_SIGNATURE,
-                                        "exact Data member MAC verification failed for " +
-                                        data.getName().toUri()));
-                                }
+                                const bool ok = verifyCollaborationDataMac(
+                                    data, *slot->memberMacKey, slot->memberMode);
+                                reportMac(data, ok, onValidatedExactData, onRejectedExactData);
                                 return;
                             }
                             if (m_face.getIoContext().get_executor().running_in_this_thread()) {

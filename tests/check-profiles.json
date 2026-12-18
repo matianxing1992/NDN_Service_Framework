@@ -799,6 +799,7 @@
     "tests/standalone/cached-signer-fixture.cpp": "core",
     "tests/standalone/calibration-provider.cpp": "core",
     "tests/standalone/installed-consumer.cpp": "di",
+    "tests/standalone/member-validation-handoff.cpp": "core",
     "tests/standalone/native-counterexample.cpp": "core",
     "tests/standalone/native-grant-requester-process.cpp": "di",
     "tests/standalone/native-source-inspect.cpp": "di",

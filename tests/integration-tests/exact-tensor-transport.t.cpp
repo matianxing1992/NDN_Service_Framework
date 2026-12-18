@@ -3188,6 +3188,31 @@ BOOST_AUTO_TEST_CASE(ExactBatchNamesRemainOwnedAndOrdered)
   BOOST_CHECK(result->contents[0] == ndn::Buffer{7});
   BOOST_CHECK(result->contents[1] == ndn::Buffer{9});
 
+  // Drive the same Face from its owner while the reader assists verification.
+  // A rejected packet cannot satisfy a later read with the correct key.
+  for (const bool correctKey : {false, true}) {
+    issued.clear();
+    auto readAuth = auth;
+    if (!correctKey)
+      readAuth.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x3c);
+    auto read = Oracle::fetchContent(consumer, {high}, producer.getName(), readAuth, 4096);
+    auto waiter = std::async(std::launch::async, [&] {
+      read.pollMemberDataUntil(std::chrono::steady_clock::now() + 1s);
+    });
+    environment.pumpUntil([&] { return !issued.empty(); });
+    BOOST_REQUIRE(issued.size() == 1 && issued.front() == high);
+    face.receive(*originals.front());
+    environment.pumpUntil([&] { return waiter.wait_for(0ms) == std::future_status::ready; });
+    waiter.get();
+    BOOST_REQUIRE(read.wait_for(0ms) == std::future_status::ready);
+    const auto checked = read.get();
+    BOOST_REQUIRE_EQUAL(checked.has_value(), correctKey);
+    if (correctKey) {
+      BOOST_REQUIRE_EQUAL(checked->contents.size(), 1U);
+      BOOST_CHECK(checked->contents.front() == ndn::Buffer{7});
+    }
+  }
+
   // Cancel a partially satisfied batch after the second Interest is renewed.
   // Synchronous late replies must find neither the original nor its replacement.
   issued.clear();

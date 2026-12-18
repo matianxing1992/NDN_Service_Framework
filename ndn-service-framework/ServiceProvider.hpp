@@ -291,6 +291,10 @@ namespace ndn_service_framework{
                 ExactDataFetchOperation& operator=(ExactDataFetchOperation&&) noexcept;
                 ~ExactDataFetchOperation();
                 std::future_status wait_for(std::chrono::milliseconds duration) const;
+                /** Poll on the sole waiting worker, assisting direction MAC checks.
+                 *  Stop accepting checks at until and finish the last accepted check.
+                 *  Face retains admission, progress and completion. */
+                void pollMemberDataUntil(std::chrono::steady_clock::time_point until);
                 std::optional<ExactDataBatchResult> get();
                 CollaborationTransferMetrics metricsSnapshot() const;
                 /** Notify once when a batch settles, or when a manifest read

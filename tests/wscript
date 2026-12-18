@@ -2822,3 +2822,12 @@ def build(bld):
     if expert_child:
         bld.objects(name='expert-backend-child', source=['fixtures/expert-backend-child.cpp'],
                     includes=['..'], use='BOOST', cxxflags=['-fPIC'])
+
+    # Exercise the production single-reader handoff under ThreadSanitizer.
+    if 'core' in bld.env.NDNSF_COMPONENTS and not bld.env.sanitize_di:
+        bld.program(target='../member-validation-handoff-tsan',
+                    name='member-validation-handoff-tsan',
+                    source=['standalone/member-validation-handoff.cpp'],
+                    includes=['..'], cxxflags=['-std=c++17', '-O1', '-g1', '-pthread',
+                                              '-fsanitize=thread', '-fno-omit-frame-pointer'],
+                    linkflags=['-no-pie', '-fsanitize=thread', '-pthread'], install_path=None)
