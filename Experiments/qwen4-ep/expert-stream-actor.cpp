@@ -1,6 +1,7 @@
 #include "selected-expert.hpp"
 #include "tensor-segment.hpp"
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/runtime-logging.hpp"
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
 #include "ndn-service-framework/common.hpp"
@@ -721,6 +722,9 @@ main(int argc, char** argv)
     const std::string role = argv[1];
     const auto config = nativeParseJson(readExpertFile(argv[3]), 8);
     const Workload job(config);
+    // Keep the logging thread off the workers used for dual-trunk exchange.
+    if (job.gather)
+      ndnsf::di::detail::configureSynchronousLogging(std::clog);
     ndn::KeyChain keys;
     if (role == "user") {
       ndn::Face face;
