@@ -90,6 +90,34 @@ ExpertParallelPlan::validate(const ExpertBatch& batch) const
   }
 }
 
+std::size_t
+ExpertParallelPlan::gatherRows(std::size_t rank, const std::vector<std::int64_t>& ids,
+                               std::size_t rows) const
+{
+  if (degree() != 2 || rank >= degree() || !rows || rows > ExpertBatch::MAX_ROWS ||
+      ids.size() != rows * m_topK)
+    throw std::invalid_argument("DI_EP_GATHER_ROUTES");
+  const auto prefix = ids.front() & ~0xffffLL;
+  const bool prompt = (prefix & ExpertBatch::PROMPT) != 0;
+  if (prefix < 0 || static_cast<std::size_t>((prefix & ~ExpertBatch::PROMPT) >> 32) >= m_layers ||
+      (!prompt && (rows != 1 || (prefix & 0xffff0000LL))) ||
+      static_cast<std::size_t>((prefix >> 16) & 65535) + rows > 65536)
+    throw std::invalid_argument("DI_EP_GATHER_POSITION");
+  std::size_t count = 0;
+  for (std::size_t row = 0; row < rows; ++row) {
+    std::bitset<256> seen;
+    for (std::size_t slot = 0; slot < m_topK; ++slot) {
+      const auto id = ids[row * m_topK + slot];
+      const auto expert = id & 255;
+      if ((id & ~255LL) != (prefix | static_cast<std::int64_t>(row << 8)) || seen.test(expert))
+        throw std::invalid_argument("DI_EP_GATHER_SLOT");
+      count += owner(expert) == rank;
+      seen.set(expert);
+    }
+  }
+  return count;
+}
+
 void
 ExpertParallelPlan::validateAssignment(std::size_t rank, const ExpertBatch& batch) const
 {

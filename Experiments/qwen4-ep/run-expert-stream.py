@@ -100,6 +100,8 @@ def role_log(log):
     for line in log:
         # The diagnostic logger and the actor may share one output descriptor.
         marker = line.find('EP_ROLE_DONE ')
+        if marker < 0:
+            marker = line.find('EP_GATHER ')
         if marker > 0:
             yield line[:marker] + '\n'
             yield line[marker:]
@@ -121,7 +123,7 @@ def check_roles(output, receipt):
         prompt_records = 0
         with (output / (role + '.log')).open(errors='replace') as log:
             for line in role_log(log):
-                if line.startswith(('NDNSF_EP_', 'EP_TRAFFIC ', 'EP_TOKEN_TIMES ')):
+                if line.startswith(('NDNSF_EP_', 'EP_TRAFFIC ', 'EP_TOKEN_TIMES ', 'EP_GATHER ')):
                     lines.append(line)
                 if line.startswith(prompt_marker):
                     prompt_records += 1
@@ -157,14 +159,36 @@ def check_roles(output, receipt):
     if requests['main'] != requests['remote']:
         return False
     completed = sum(item['promptBlocks'] + item['decodeBlocks'] for item in requests['main'])
+    gather = receipt.get('dualTrunk', False)
     receipt.update(coverage_receipt(
         logs['main'], logs['remote'], completed, inputs=receipt['inputs'],
-        outputs=receipt['outputs'], rounds=rounds,
+        outputs=receipt['outputs'], rounds=rounds, gather=gather,
         prompt_boundaries=list(zip(boundaries['main'], boundaries['remote']))))
     expected_dispatch_roots = (receipt['promptBlocks'] if receipt.get('exactDecodeDispatches')
                                else completed) + rounds
     expected_return_roots = (receipt['promptBlocks'] if receipt.get('exactDecodeReturns')
                              else completed) + rounds
+    if gather:
+        expected_dispatch_roots = expected_return_roots = 0
+        receipt['gatherDecodeMsPerLayer'] = {}
+        for role, log in logs.items():
+            samples = re.findall(r'EP_GATHER round=(\d+) decode=(\d+) exchange_ns=(\d+)', log)
+            if len(samples) != rounds or any(
+                    int(number) != i + 1 or int(count) != 40 * receipt['outputs'] or int(ns) <= 0
+                    for i, (number, count, ns) in enumerate(samples)):
+                return False
+            receipt['gatherDecodeMsPerLayer'][role] = [
+                int(ns) / int(count) / 1e6 for _, count, ns in samples]
+        reverse = coverage_receipt(logs['remote'], logs['main'], completed, inputs=receipt['inputs'],
+                                   outputs=receipt['outputs'], rounds=rounds, gather=True)
+        receipt['mainCoverage'] = reverse['remoteCoverage']
+        receipt['remoteRouting'] = reverse['mainRouting']
+        receipt['mainPromptCoverage'] = reverse['promptCoverage']
+        receipt['coverageMatch'] &= reverse['coverageMatch'] and all(
+            reverse['mainRouting'][layer]['peer'] + route['peer'] == route['slots'] and
+            reverse['promptRouting'][layer]['routes'] + receipt['promptRouting'][layer]['routes']
+            == 8 * (receipt['inputs'] - 1) * rounds
+            for layer, route in receipt['mainRouting'].items())
     receipt['backendInstances'] = instances
     if (len({item['requestId'] for item in requests['main']}) != rounds or
             receipt['promptBlocksByRound'] != [item['promptBlocks'] for item in requests['main']] or
@@ -224,7 +248,8 @@ def paired_transfer_timing(output, receipt):
 def exchange_wire_receipt(output, receipt):
     fields = ('interests', 'interestBytes', 'data', 'dataBytes')
     wire = {}
-    timing = ExchangeTiming(receipt['requests']) if receipt.get('exactDecodeDispatches') else None
+    timing = (ExchangeTiming(receipt['requests']) if receipt.get('exactDecodeDispatches')
+              and not receipt.get('dualTrunk') else None)
     for role in ('main', 'remote'):
         totals = dict.fromkeys(fields, 0)
         names = set()
@@ -398,7 +423,7 @@ def sha256(path):
 
 
 def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches=False,
-            direction_mac=False):
+            direction_mac=False, dual_trunk=False):
     settings = json.loads(config.read_text())
     backend = {key: settings[key] for key in ('arguments', 'environment')}
     profile = json.dumps(backend, sort_keys=True, separators=(',', ':')).encode()
@@ -409,6 +434,9 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_d
                   exactDecodeReturns=exact_decode_returns,
                   exactDecodeDispatches=exact_decode_dispatches, directionMac=direction_mac,
                   rounds=rounds)
+    if dual_trunk:
+        common.update(dualTrunk=True, edgeMac=True, directionMac=True, exactDecodeReturns=True,
+                      exactDecodeDispatches=True)
     (work / 'providers.json').write_text(json.dumps(dict(common, backend=backend)))
     (work / 'user.json').write_text(json.dumps(dict(
         common, reference=str(ref), referenceSha256=settings['referenceSha256'])))
@@ -423,10 +451,10 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_d
 
 def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False,
         rounds=1, provider_cpus=None, exact_decode_dispatches=False, direction_mac=False,
-        fast_forwarder=False, tensor_cpu=None, tensor_batch_workers=False):
+        fast_forwarder=False, tensor_cpu=None, tensor_batch_workers=False, dual_trunk=False):
     provider_cpus = provider_cpus or {}
     receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches,
-                      direction_mac)
+                      direction_mac, dual_trunk)
     receipt['providerCpus'] = {
         'hostAllowed': sorted(os.sched_getaffinity(0)),
         'requested': {role: sorted(cpus) for role, cpus in provider_cpus.items()},
@@ -606,6 +634,8 @@ if __name__ == '__main__':
                         help='fetch fixed-size dispatch segments after the first decode dispatch')
     parser.add_argument('--direction-mac', action='store_true',
                         help='enable direction MACs for the native EP transfer')
+    parser.add_argument('--dual-trunk', action='store_true',
+                        help='authorize both trunks and exchange local expert rows with EP3')
     parser.add_argument('--fast-forwarder', action='store_true',
                         help='route exact tensor packets over private Fast sockets, keeping NFD control')
     parser.add_argument('--rounds', type=int, choices=(1, 2), default=1,
@@ -649,4 +679,4 @@ if __name__ == '__main__':
         run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
             args.timing, args.edge_mac, args.exact_decode_returns, args.rounds,
             provider_cpus, args.exact_decode_dispatches, args.direction_mac, args.fast_forwarder,
-            args.tensor_cpu, args.tensor_batch_workers)
+            args.tensor_cpu, args.tensor_batch_workers, args.dual_trunk)

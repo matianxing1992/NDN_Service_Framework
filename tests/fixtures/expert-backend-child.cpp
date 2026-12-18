@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string_view>
 
 #include <sys/socket.h>
@@ -76,7 +77,8 @@ BOOST_AUTO_TEST_CASE(BackendChild, *boost::unit_test::disabled())
     return;
   }
   const bool serialDecode = std::string_view(mode) == "serialDecode";
-  if (serialDecode || std::string_view(mode) == "threeProviders") {
+  const bool gather = std::getenv("STRATA_NDNSF_EP_GATHER") != nullptr;
+  if (gather || serialDecode || std::string_view(mode) == "threeProviders") {
     constexpr std::size_t width = 2048;
     const auto rank = std::stoi(std::getenv("STRATA_NDNSF_EP_PARTITION"));
     const auto rows = [](std::initializer_list<std::pair<float, float>> values) {
@@ -93,6 +95,8 @@ BOOST_AUTO_TEST_CASE(BackendChild, *boost::unit_test::disabled())
                               const std::vector<float>& input,
                               const std::vector<float>& expectedRows) {
       const auto transfer = [](int fd, auto& buffer, bool write) {
+        if (buffer.empty())
+          return;
         const auto bytes = buffer.size() * sizeof(buffer.front());
         const auto n = write ? ::send(fd, buffer.data(), bytes, MSG_NOSIGNAL) :
                                ::recv(fd, buffer.data(), bytes, MSG_WAITALL);
@@ -118,6 +122,31 @@ BOOST_AUTO_TEST_CASE(BackendChild, *boost::unit_test::disabled())
     };
     const auto p = ExpertBatch::PROMPT;
     const auto nextLayer = std::int64_t{1} << 32;
+    if (gather) {
+      BOOST_REQUIRE(!remote);
+      for (int block = 0; block < 4; ++block) {
+        const bool prefill = block < 2;
+        const int count = prefill ? 16 : 8;
+        std::vector<std::int64_t> header{std::numeric_limits<std::int64_t>::min() + count,
+                                         prefill ? 2 : 1};
+        std::vector<float> local, peer;
+        for (int slot = 0; slot < count; ++slot) {
+          // Interleaved prefill followed by an all-remote and an all-local layer.
+          const int expert = prefill ? 7 - slot % 8 : 2 * slot + (block == 2);
+          const auto prefix = (block % 2 ? nextLayer : 0) | (prefill ? p : 0);
+          header.push_back(prefix | ((slot / 8) << 8) | expert);
+          auto& values = expert % 2 == rank ? local : peer;
+          values.insert(values.end(), width, static_cast<float>(100 * block + slot + 1));
+        }
+        if (block == 1 && rank && std::string_view(mode) == "gatherOrder")
+          std::swap(header[2], header[3]);
+        exchange(header, local, peer);
+      }
+      const auto token = rank && std::string_view(mode) == "gatherToken" ? 6 : 7;
+      std::cout << "T " << token << "\nDONE 1 3 1 1 length 0 0 0\n" << std::flush;
+      std::getline(std::cin, line);
+      return;
+    }
     if (serialDecode || rank == 0) {
       exchange({3, 2, p + 5, p + 1, p + 257}, rows({{1, 2}, {3, 4}}),
                rows({{5, 10}, {1, 2}, {3, 4}}));

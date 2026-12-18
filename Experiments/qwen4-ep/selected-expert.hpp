@@ -191,10 +191,11 @@ runSelectedExpertBackend(NativeExpertStream& stream, SelectedExpertBackend local
 }
 
 // A 4096-token prompt exceeds the inline assignment limit. The ordinary
-// protected request carries one opaque envelope readable only by the router.
+// protected request carries one ciphertext. A second key wrap is only
+// issued for an explicitly selected dual-trunk placement.
 inline ndn::Buffer
 sealExpertPrompt(const std::vector<std::int64_t>& prompt, ndn::span<const uint8_t> publicKey,
-                 const ndn::Buffer& aad)
+                 const ndn::Buffer& aad, ndn::span<const uint8_t> peerKey = {})
 {
   const auto input = nativeCanonicalJson(NativeJson(prompt));
   ndn::Buffer key(HybridMessageCrypto::MESSAGE_KEY_SIZE);
@@ -203,15 +204,19 @@ sealExpertPrompt(const std::vector<std::int64_t>& prompt, ndn::span<const uint8_
   const auto sealed = hybridAesGcmEncrypt(key,
     {reinterpret_cast<const std::uint8_t*>(input.data()), input.size()}, aad);
   const auto wrapped = wrapSelectionGatedInputKey(key, publicKey);
-  const auto wire = nativeCanonicalJson(NativeJson{
+  NativeJson envelope{
     {"key", selectionGatedHex(wrapped)}, {"nonce", selectionGatedHex(sealed.nonce)},
-    {"body", selectionGatedHex(sealed.ciphertext)}, {"tag", selectionGatedHex(sealed.tag)}});
+    {"body", selectionGatedHex(sealed.ciphertext)}, {"tag", selectionGatedHex(sealed.tag)}};
+  if (!peerKey.empty())
+    envelope["peerKey"] = selectionGatedHex(wrapSelectionGatedInputKey(key, peerKey));
+  const auto wire = nativeCanonicalJson(envelope);
   return ndn::Buffer(wire.begin(), wire.end());
 }
 
 inline std::vector<std::int64_t>
 openExpertPrompt(const ndn::Buffer& payload, const ndn::Name& certificate,
-                 const ndn::KeyChain& keys, const ndn::Buffer& aad)
+                 const ndn::KeyChain& keys, const ndn::Buffer& aad,
+                 bool peer = false)
 {
   if (payload.size() > 128 * 1024)
     throw std::invalid_argument("EP envelope exceeds budget");
@@ -220,7 +225,7 @@ openExpertPrompt(const ndn::Buffer& payload, const ndn::Name& certificate,
     return selectionGatedUnhex(encrypted.at(name).get<std::string>());
   };
   ndn::Buffer input;
-  auto key = unwrapSelectionGatedInputKey(unwrap("key"), certificate, keys);
+  auto key = unwrapSelectionGatedInputKey(unwrap(peer ? "peerKey" : "key"), certificate, keys);
   const auto erase = ndn::make_scope_exit([&] { OPENSSL_cleanse(key.data(), key.size()); });
   if (!hybridAesGcmDecrypt(key, unwrap("nonce"), unwrap("body"), unwrap("tag"), aad, input))
     throw std::runtime_error("EP prompt authentication");

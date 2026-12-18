@@ -70,6 +70,10 @@ public:
   void
   validate(const ExpertBatch& batch) const;
 
+  /** Validate the complete row-major routing decision and count this owner's slots. */
+  std::size_t
+  gatherRows(std::size_t rank, const std::vector<std::int64_t>& ids, std::size_t rows) const;
+
   void
   validateAssignment(std::size_t rank, const ExpertBatch& batch) const;
 

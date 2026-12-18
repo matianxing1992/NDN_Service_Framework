@@ -40,6 +40,18 @@ struct GgufStrataExpertRole
   std::size_t hotSlots;
   ExpertParallelPlan::Dispatch dispatch;
   std::function<void()> requireActive = {};
+  // All ordered IDs accompany just this rank's compact rows. The callback
+  // verifies the peer's identical route sequence before returning its rows.
+  using Gather = std::function<std::vector<float>(const ExpertContributions&)>;
+  Gather gather = {};
+
+  bool
+  validCallbacks() const
+  {
+    if (gather)
+      return !dispatch && plan.degree() == 2 && plan.topK() == 8 && plan.layers() <= 65536;
+    return (rank == 0) == static_cast<bool>(dispatch);
+  }
 };
 
 /** One owned local Strata 0.1.77 `--serve` child process.

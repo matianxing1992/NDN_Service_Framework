@@ -110,7 +110,7 @@ public:
   }
 
   void
-  report() const
+  report(bool gather) const
   {
     for (const auto& [name, exchange] : m_exchangeWire) {
       std::cout << "EP_EXCHANGE_WIRE name=" << name.toUri(ndn::name::UriFormat::CANONICAL)
@@ -140,7 +140,8 @@ public:
               << " dataBytes=" << m_dataBytes << " interests=" << m_interests
               << " interestBytes=" << m_interestBytes
               << " fastFrames=" << m_fastFrames << std::endl;
-    if (m_roots.size() <= 1 || m_roots.size() > m_rootLimit || m_interests == 0 ||
+    if ((gather ? !m_roots.empty() : m_roots.size() <= 1) || m_roots.size() > m_rootLimit ||
+        m_interests == 0 || m_packets == 0 ||
         m_wrongRootSignature)
       throw std::runtime_error("EP unexpected traffic or manifest protection");
   }
@@ -336,6 +337,7 @@ struct Workload
   bool exactDecodeReturns;
   bool exactDecodeDispatches;
   bool directionMac;
+  bool gather;
 
   explicit Workload(const NativeJson& config)
     : inputs(config.at("inputs").get<std::size_t>())
@@ -347,10 +349,13 @@ struct Workload
     , exactDecodeReturns(config.value("exactDecodeReturns", false))
     , exactDecodeDispatches(config.value("exactDecodeDispatches", false))
     , directionMac(config.value("directionMac", false))
+    , gather(config.value("dualTrunk", false))
   {
     if (!inputs || inputs > 4096 || !outputs || outputs > 512 || profile.size() != 71 ||
         !rounds || rounds > 2)
       throw std::invalid_argument("EP workload geometry");
+    if (gather && !directionMac)
+      throw std::invalid_argument("dual trunk requires exact direction MAC");
     if (exactDecodeReturns && !edgeMac)
       throw std::invalid_argument("EP exact decode returns require an admitted edge MAC");
     if (directionMac && !exactDecodeDispatches)
@@ -363,6 +368,8 @@ struct Workload
   decodeTransfer() const
   {
     using Transfer = NativeExpertStream::DecodeTransfer;
+    if (gather)
+      return Transfer::GATHER;
     if (directionMac)
       return Transfer::EXACT_BOTH_DIRECTION_MAC;
     if (exactDecodeDispatches)
@@ -381,7 +388,20 @@ struct Workload
       binding["exactDecodeDispatches"] = true;
     if (directionMac)
       binding["directionMac"] = "EP3";
+    if (gather)
+      binding["dualTrunk"] = true;
     return nativePlanningDigest(nativeCanonicalJson(binding));
+  }
+
+  ndn::Buffer
+  promptContext(const ndn::Name& id, const std::string& digest) const
+  {
+    auto aad = recipientAssignmentAssociatedData(USER, MAIN, SERVICE, id, GROUP_ID, digest);
+    if (gather) {
+      const auto peer = recipientAssignmentAssociatedData(USER, REMOTE, SERVICE, id, GROUP_ID, digest);
+      aad.insert(aad.end(), peer.begin(), peer.end());
+    }
+    return aad;
   }
 };
 
@@ -471,8 +491,11 @@ request(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema,
   }
   plan.participantSelector = std::make_shared<SparseExpertProjectionSelection>(
     std::map<std::string, ndn::Name>{{"main", MAIN}, {"remote", REMOTE}}, cap, 2);
-  const auto aad = recipientAssignmentAssociatedData(USER, MAIN, SERVICE, id, GROUP_ID, digest);
-  const auto payload = sealExpertPrompt(prompt, certificate(keys, MAIN).getPublicKey(), aad);
+  const auto aad = job.promptContext(id, digest);
+  const auto router = certificate(keys, MAIN);
+  const auto payload = job.gather ?
+    sealExpertPrompt(prompt, router.getPublicKey(), aad, certificate(keys, REMOTE).getPublicKey()) :
+    sealExpertPrompt(prompt, router.getPublicKey(), aad);
   std::atomic<int> result{0};
   RequestCapabilities capabilities;
   capabilities.setField("RequestScopedConfidentialityV1", "required");
@@ -587,10 +610,9 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
         group->installCapability(std::move(cap), ProviderGroupBytes{}, true);
         NativeExpertStream stream(ctx, group, job.placement, job.blocks);
         std::vector<std::int64_t> prompt;
-        if (router) {
-          const auto aad = recipientAssignmentAssociatedData(
-            USER, MAIN, SERVICE, ndn::Name(ctx.sessionId()), GROUP_ID, digest);
-          prompt = openExpertPrompt(request.getPayload(), cert.getName(), keys, aad);
+        if (router || job.gather) {
+          const auto aad = job.promptContext(ndn::Name(ctx.sessionId()), digest);
+          prompt = openExpertPrompt(request.getPayload(), cert.getName(), keys, aad, !router);
           if (prompt.size() != job.inputs)
             throw std::invalid_argument("EP input geometry");
         }
@@ -613,6 +635,9 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
                     << nativeCanonicalJson(NativeJson(times)) << std::endl;
         const auto instance = backend.instanceIdentity();
         const auto counts = stream.exchangeCounts();
+        if (job.gather)
+          std::cout << "EP_GATHER round=" << round << " decode=" << counts.decode
+                    << " exchange_ns=" << counts.gatherDecodeTime.count() << std::endl;
         release.release();
         active = false;
         std::cout << "EP_ROLE_DONE role=" << role << " round=" << round
@@ -670,7 +695,7 @@ main(int argc, char** argv)
       ndn::Face face(transport, io, keys);
       pump(face, 5s, [&] { return transport->startTensorReads(); });
       provide(face, keys, argv[2], job, config, role, argv[4]);
-      transport->report();
+      transport->report(job.gather);
     }
     else
       throw std::invalid_argument("unsupported EP role");

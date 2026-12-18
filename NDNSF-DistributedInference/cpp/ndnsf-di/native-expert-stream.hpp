@@ -12,9 +12,10 @@ class TensorEndpointSeries;
 }
 
 /** One selected role, one invocation. A rank has its own serial operation
- * sequence, so an empty partition needs no packet or out-of-band skip.
+ * sequence. The single-trunk modes skip empty partitions.
  * The terminal is a protected dispatch with the reserved ID -1 and a zero
- * row. Its reflected return confirms that all earlier work was drained.
+ * row. GATHER always exchanges route IDs, even for an empty contribution,
+ * and confirms the prompt and output digest in its terminal reply.
  */
 class NativeExpertStream
 {
@@ -30,6 +31,7 @@ public:
     EXACT_RETURNS,
     EXACT_BOTH,
     EXACT_BOTH_DIRECTION_MAC,
+    GATHER, ///< EP-2, both trunks publish ordered local contributions concurrently
   };
 
   /** The requester uses these runs to seal the same plan as the Providers.
@@ -97,6 +99,7 @@ public:
   {
     std::size_t prompt = 0;
     std::size_t decode = 0;
+    std::chrono::nanoseconds gatherDecodeTime{0};
   };
 
   ExchangeCounts
@@ -104,7 +107,8 @@ public:
 
   /** Run an admitted Provider-local launch, never argv from the request.
    * The router consumes the prompt and returns the complete answer. A peer
-   * sees only its admitted activation rows and returns no text.
+   * sees only its admitted activation rows and returns no text. In GATHER
+   * both consume independently authorized prompts and only rank zero answers.
    */
   std::vector<std::int64_t>
   runStrata(const deepseek::GgufPipelineMaterials::StrataExecution& local,
@@ -122,6 +126,9 @@ private:
   /** Callbacks are valid only for the current invocation. */
   deepseek::GgufStrataExpertRole
   role(std::size_t hotSlots);
+
+  std::vector<float>
+  gather(const Result& local, bool terminal);
 
   void
   finish();

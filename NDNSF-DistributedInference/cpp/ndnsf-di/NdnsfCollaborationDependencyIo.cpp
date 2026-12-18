@@ -971,7 +971,7 @@ NdnsfCollaborationDependencyIo::~NdnsfCollaborationDependencyIo()
 }
 
 void
-NdnsfCollaborationDependencyIo::enableExpertDirectionMac()
+NdnsfCollaborationDependencyIo::enableExpertDirectionMac(bool gather)
 {
   if (m_dispatchMacKey || m_signaturePathOnly || m_sessionMacKey || !m_groupCoordinator ||
       !m_groupCoordinator->hasCapability())
@@ -995,6 +995,7 @@ NdnsfCollaborationDependencyIo::enableExpertDirectionMac()
   auto dispatch = derive("EXPERT_DISPATCH");
   m_returnMacKey = derive("EXPERT_RETURN");
   m_dispatchMacKey = std::move(dispatch);
+  m_gather = gather;
 }
 
 void
@@ -1034,11 +1035,24 @@ void
 NdnsfCollaborationDependencyIo::retireSerialMemberOutput(std::uint64_t operationIndex)
 {
   std::lock_guard<std::mutex> lock(m_tensorPublicationMutex);
-  if (m_tensorPublications.size() != 1)
-    throw std::logic_error("expected one outstanding member publication");
-  const auto& entry = m_tensorPublications.begin()->second;
+  const auto count = m_tensorPublications.size();
+  if (!count || count > (m_gather ? 2U : 1U))
+    throw std::logic_error("unexpected serial publication count");
+  auto oldest = m_tensorPublications.begin();
+  auto remaining = m_tensorPublicationBytes;
+  if (count == 2) {
+    auto other = std::next(oldest);
+    if (!oldest->second.serial || !other->second.serial)
+      throw std::logic_error("missing serial publication");
+    if (other->second.serial->operationIndex < oldest->second.serial->operationIndex)
+      std::swap(oldest, other);
+    if (other->second.wireBytes > remaining)
+      throw std::logic_error("invalid serial publication size");
+    remaining -= other->second.wireBytes;
+  }
+  const auto& entry = oldest->second;
   if (!entry.serial || entry.serial->operationIndex != operationIndex ||
-      (entry.originals.empty() && !entry.manifest) || entry.wireBytes != m_tensorPublicationBytes)
+      (entry.originals.empty() && !entry.manifest) || entry.wireBytes != remaining)
     throw std::logic_error("unmatched serial member acknowledgement");
   if (entry.manifest) {
     m_ctx.retireManifestAuthenticatedExactData(entry.serial->manifestScope, *entry.manifest);
@@ -1047,25 +1061,28 @@ NdnsfCollaborationDependencyIo::retireSerialMemberOutput(std::uint64_t operation
     m_ctx.retireMemberAuthenticatedExactData(entry.originals);
   }
   m_retiredThrough = operationIndex;
-  m_tensorPublications.clear();
-  m_tensorPublicationBytes = 0;
+  m_tensorPublicationBytes -= entry.wireBytes;
+  m_tensorPublications.erase(oldest);
 }
 
 void
 NdnsfCollaborationDependencyIo::closeSerialMemberStream(bool retainFinalReply)
 {
   std::lock_guard<std::mutex> lock(m_tensorPublicationMutex);
-  if (!m_groupCoordinator || m_exactPacketDiskBudget || m_tensorPublications.size() > 1)
+  if (!m_groupCoordinator || m_exactPacketDiskBudget ||
+      m_tensorPublications.size() > (m_gather && !retainFinalReply ? 2U : 1U))
     throw std::logic_error("expected a serial in-memory stream");
   if (m_tensorPublications.empty())
     return;
-  const auto& entry = m_tensorPublications.begin()->second;
-  if (entry.manifest)
-    m_ctx.retireManifestAuthenticatedExactData(m_groupCoordinator->capability().groupId,
-                                               *entry.manifest, retainFinalReply);
-  else if (!retainFinalReply && !entry.originals.empty() &&
-           entry.originals.front()->getSignatureType() == ndn::tlv::SignatureHmacWithSha256)
-    m_ctx.retireMemberAuthenticatedExactData(entry.originals);
+  for (const auto& item : m_tensorPublications) {
+    const auto& entry = item.second;
+    if (entry.manifest)
+      m_ctx.retireManifestAuthenticatedExactData(m_groupCoordinator->capability().groupId,
+                                                 *entry.manifest, retainFinalReply);
+    else if (!retainFinalReply && !entry.originals.empty() &&
+             entry.originals.front()->getSignatureType() == ndn::tlv::SignatureHmacWithSha256)
+      m_ctx.retireMemberAuthenticatedExactData(entry.originals);
+  }
   m_retiredThrough = std::numeric_limits<std::uint64_t>::max();
   m_tensorPublications.clear();
   m_tensorPublicationBytes = 0;
@@ -1379,9 +1396,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       const auto memberWindow =
         std::clamp<std::uint64_t>(memberWireLimit / ndn::MAX_NDN_PACKET_SIZE, 1, 32);
       const auto noProgress = std::chrono::milliseconds(edge.noProgressDeadlineMs);
-      // A peer can be skipped by the router. A dispatch starts the transfer's
+      // Only a single-trunk router can skip a peer. Its dispatch starts the
       // progress clock when its first member arrives, under the same hard deadline.
-      const bool waitForDispatch = edge.operationKind == "EXPERT_DISPATCH";
+      const bool waitForDispatch = !m_gather && edge.operationKind == "EXPERT_DISPATCH";
       const auto progress = edge.memberOnlyDataPlane ? std::make_shared<ProgressDeadline>(
         waitForDispatch ? 0 :
           std::min(authority.deadline, ReadClock::now() + noProgress).time_since_epoch().count())
@@ -3181,8 +3198,16 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
       // Keep both entry points exclusive while a single-use output is live.
       // In particular, a failed duplicate must not re-seal or replace it.
       if (!m_tensorPublications.empty() &&
-          (serialExpert || m_tensorPublications.begin()->second.fingerprint.empty()))
-        throw std::logic_error("unacknowledged serial expert output");
+          (serialExpert || m_tensorPublications.begin()->second.fingerprint.empty())) {
+        // A simultaneous exchange only confirms consumption of the previous
+        // round. Preserve its original wire until the next input is admitted.
+        const auto& last = m_tensorPublications.begin()->second;
+        if (!m_gather || !serialExpert || !edge.memberOnlyDataPlane ||
+            m_tensorPublications.size() != 1 || !last.serial || !last.serial->exactMembers ||
+            !last.fingerprint.empty() || edge.collectiveOperationIndex < 2 ||
+            last.serial->operationIndex != edge.collectiveOperationIndex - 2)
+          throw std::logic_error("unacknowledged serial expert output");
+      }
       auto cached = m_tensorPublications.find(objectKey);
       if (cached != m_tensorPublications.end()) {
         if (cached->second.fingerprint != fingerprint)

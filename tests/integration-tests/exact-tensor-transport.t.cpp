@@ -7242,14 +7242,20 @@ installSparseExpertPolicy(ndn_service_framework::test::NdnsfIntegrationEnvironme
 static void
 runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer transfer =
                              NativeExpertStream::DecodeTransfer::MANIFESTS,
-                           bool dropDecodeReturn = false)
+                           bool dropDecodeReturn = false, const std::string& fault = {})
 {
   const bool exactDecodeReturns = transfer != NativeExpertStream::DecodeTransfer::MANIFESTS;
+  const bool gather = transfer == NativeExpertStream::DecodeTransfer::GATHER;
   const bool fixed = transfer == NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC;
   const auto* config = native && !exactDecodeReturns ?
     std::getenv("NDNSF_EP_STRATA_TEST_CONFIG") : nullptr;
   std::vector<std::int64_t> prompt, expected;
   auto backend = selectedExpertBackend(config, prompt, expected);
+  if (gather) {
+    backend.environment = ndnsf::di::deepseek::tests::expertChildEnvironment(
+      fault.empty() ? "gather" : fault);
+    backend.blocks = 4;
+  }
   if (fixed) {
     backend.environment = ndnsf::di::deepseek::tests::expertChildEnvironment("serialDecode");
     backend.blocks = 3;
@@ -7280,7 +7286,7 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
   const std::string sessionId = requestIdUri;
   const auto planDigest = native ? nativePlanningDigest(nativeCanonicalJson(NativeJson{
     {"requestId", requestIdUri}, {"tokens", prompt}, {"maxNew", backend.launch.maxNewTokens},
-    {"layers", backend.launch.totalLayers}, {"experts", config ? 256 : 10},
+    {"layers", backend.launch.totalLayers}, {"experts", config ? 256 : (gather ? 16 : 10)},
     {"main", mainProviderName.toUri()}, {"remote", remoteProviderName.toUri()}}))
     : sparseExpertDigest('1');
   const std::uint64_t epoch = 11;
@@ -7328,8 +7334,8 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
     return ProviderGroupBytes(wrapped.begin(), wrapped.end());
   };
   ProviderGroupCoordinator sealer(std::move(sealerOptions));
-  const NativeExpertStream::Plan placement(backend.launch.totalLayers, config ? 256 : 10,
-    config ? 8 : 4, 2048,
+  const NativeExpertStream::Plan placement(backend.launch.totalLayers, config ? 256 : (gather ? 16 : 10),
+    config || gather ? 8 : 4, 2048,
     {mainProviderName.toUri(), remoteProviderName.toUri()});
   const std::vector<GroupMemberV1> members{
     {mainProviderName.toUri(), 0, sparseExpertDigest('8'), mainProviderName.toUri(),
@@ -7519,8 +7525,14 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
   };
 
   const auto mainCertificate = certificateByProvider.at(mainProviderName.toUri());
-  const auto inputAad = recipientAssignmentAssociatedData(
+  auto inputAad = recipientAssignmentAssociatedData(
     requester, mainProviderName, serviceName, requestId, groupId, planDigest);
+  const auto remoteCertificate = certificateByProvider.at(remoteProviderName.toUri());
+  if (gather) {
+    const auto peer = recipientAssignmentAssociatedData(
+      requester, remoteProviderName, serviceName, requestId, groupId, planDigest);
+    inputAad.insert(inputAad.end(), peer.begin(), peer.end());
+  }
   auto mainHandler =
     [state, recordError, installProjection, native, placement, backend,
      keyChain, mainCertificate, inputAad, selectedExpertIds, activation,
@@ -7666,13 +7678,13 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
 
   auto remoteHandler =
     [state, recordError, installProjection, native, placement, backend,
-     selectedExpertIds, activation,
+     gather, remoteCertificate, keyChain, inputAad, selectedExpertIds, activation,
      expectedMain = mainProviderName, expectedRemote = remoteProviderName,
      sessionId, requester, requestId, planDigest, groupId, epoch,
      dispatchOperation, returnOperation, idShape, activationShape,
      outputRowsShape, decodeInt64, decodeFloat32] (
       ServiceProvider::CollaborationContext& context,
-      const RequestMessage&) {
+      const RequestMessage& request) {
     state->handlerCalls[1].fetch_add(1);
     {
       std::lock_guard<std::mutex> lock(state->mutex);
@@ -7687,7 +7699,13 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
         installProjection(context, "remote", expectedRemote, 1);
       if (native) {
         NativeExpertStream stream(context, coordinator, placement, backend.blocks);
-        if (!runSelectedExpertBackend(stream, backend, {}).empty())
+        std::vector<std::int64_t> prompt;
+        if (gather) {
+          std::lock_guard<std::mutex> lock(state->keyChainMutex);
+          prompt = openExpertPrompt(request.getPayload(), remoteCertificate, *keyChain, inputAad, true);
+        }
+        auto local = prepareSelectedExpertBackend(backend, false);
+        if (!stream.runStrata(local, prompt).empty())
           throw std::runtime_error("expert peer generated tokens");
         if (!context.completeRole())
           throw std::runtime_error("native expert terminal rejected");
@@ -7819,12 +7837,23 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
     reinterpret_cast<const std::uint8_t*>(requestText.data()),
     requestText.size());
   if (native) {
-    // The common request is visible to every selected role. Only the router
-    // receives a usable key for the prompt, bound to this plan and request.
+    // Both recipients must use their own wrap and the same bound ciphertext.
     const auto mainKey = environment.provider(0).getSigningKeyName();
     const auto publicKey = environment.keyChain().getPib()
       .getIdentity(mainKey.getPrefix(-2)).getKey(mainKey).getPublicKey();
-    requestPayload = sealExpertPrompt(prompt, publicKey, inputAad);
+    if (gather) {
+      const auto key = environment.provider(1).getSigningKeyName();
+      const auto peerKey = environment.keyChain().getPib()
+        .getIdentity(key.getPrefix(-2)).getKey(key).getPublicKey();
+      requestPayload = sealExpertPrompt(prompt, publicKey, inputAad, peerKey);
+      BOOST_CHECK_THROW(openExpertPrompt(requestPayload, remoteCertificate,
+        environment.keyChain(), ndn::Buffer{}, true), std::exception);
+    }
+    else {
+      requestPayload = sealExpertPrompt(prompt, publicKey, inputAad);
+      BOOST_CHECK_THROW(openExpertPrompt(requestPayload, remoteCertificate,
+        environment.keyChain(), inputAad, true), std::exception);
+    }
     const auto envelope = nativeParseJson(std::string(requestPayload.begin(), requestPayload.end()), 2);
     const auto wrapped = selectionGatedUnhex(envelope.at("key").get<std::string>());
     BOOST_CHECK_THROW(unwrapSelectionGatedInputKey(wrapped,
@@ -7975,6 +8004,18 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
   }
   BOOST_REQUIRE_MESSAGE(reachedTerminal,
     "sparse expert collaboration did not reach a terminal state");
+  if (!fault.empty()) {
+    // A rejected terminal has no echo. Drive both Faces through the same
+    // bounded drain above so the other role can observe its progress deadline.
+    BOOST_REQUIRE(state->mainFinished.load() && state->remoteFinished.load());
+    BOOST_CHECK(state->failed.load());
+    BOOST_CHECK(!state->responseStatus.load());
+    BOOST_CHECK(!state->timedOut.load());
+    BOOST_CHECK_NE(state->error.find("DI_EP_GATHER_MISMATCH"), std::string::npos);
+    BOOST_CHECK_EQUAL(environment.provider(0).evictImsPrefixForTest(dispatchPrefix), 0U);
+    BOOST_CHECK_EQUAL(environment.provider(1).evictImsPrefixForTest(returnPrefix), 0U);
+    return;
+  }
   BOOST_REQUIRE_MESSAGE(state->error.empty(), state->error);
   BOOST_REQUIRE(state->mainFinished.load());
   BOOST_REQUIRE(state->remoteFinished.load());
@@ -8029,6 +8070,14 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
     // return is still needed for terminal retransmission (root + 2 segments).
     BOOST_CHECK_EQUAL(environment.provider(0).evictImsPrefixForTest(dispatchPrefix), 0U);
     const auto returnPackets = environment.provider(1).evictImsPrefixForTest(returnPrefix);
+    if (gather) {
+      BOOST_CHECK_EQUAL(returnPackets, 1U);
+      for (int i = 0; i < 2; ++i) {
+        BOOST_CHECK(traffic[i].roots.empty());
+        BOOST_CHECK_GE(traffic[i].packets, 5U);
+      }
+      return;
+    }
     BOOST_CHECK_EQUAL(returnPackets, 3U);
     if (exactDecodeReturns) {
       // The acknowledged decode members are gone. Only the prompt
@@ -8100,6 +8149,21 @@ BOOST_AUTO_TEST_CASE(SelectedProvidersDeriveExactDecodeReturnGeometry)
 BOOST_AUTO_TEST_CASE(SelectedProvidersEndExactDecodeReadOnMissingProgress)
 {
   runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::EXACT_RETURNS, true);
+}
+
+BOOST_AUTO_TEST_CASE(DualTrunksExchangeOrderedRowsAndRetirePreviousRound)
+{
+  runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::GATHER);
+}
+
+BOOST_AUTO_TEST_CASE(DualTrunksRejectDifferentSlotOrder)
+{
+  runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::GATHER, false, "gatherOrder");
+}
+
+BOOST_AUTO_TEST_CASE(DualTrunksRejectDifferentLastToken)
+{
+  runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::GATHER, false, "gatherToken");
 }
 
 BOOST_AUTO_TEST_CASE(SerialFixedDecodePreservesBothContributionRows)

@@ -65,7 +65,7 @@ public:
 
   /** Called once before use by the stream after verifying both signed EP layouts. */
   void
-  enableExpertDirectionMac();
+  enableExpertDirectionMac(bool gather = false);
 
   /** Enable the per-object member MAC for this IO's exact Data members.
    *
@@ -146,14 +146,15 @@ public:
   /**
    * Publish once on a serial expert stream. The peer may re-fetch the
    * immutable Data until acknowledgement, but the local role must never
-   * resubmit an operation. Only one output may be outstanding on this IO.
+   * resubmit an operation. One output may be outstanding, plus the immediately
+   * preceding one during a simultaneous gather.
    */
   void
   publishSerialExpertOutput(const std::string& sessionId, const DependencyEdge& edge,
                             const TensorBundle& bundle);
 
   /**
-   * Retire the sole outstanding publication of a serial single-consumer stream
+   * Retire the oldest outstanding publication of a serial single-consumer stream
    * after the consumer admitted it. Match the index against the locally
    * admitted publication and release its manifest or exact expert packets.
    * No operation through this index may be published again on this IO.
@@ -237,6 +238,7 @@ private:
   std::unordered_map<std::string, CachedTensorPublication> m_tensorPublications;
   std::size_t m_tensorPublicationBytes = 0;
   std::optional<std::uint64_t> m_retiredThrough;
+  bool m_gather = false;
   // One invocation-owned advisory, learned only from a fully admitted decode
   // object. It never authorizes input or replaces the next signed manifest.
   struct DecodedTensorSizing {

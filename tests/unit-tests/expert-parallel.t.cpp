@@ -336,6 +336,74 @@ BOOST_AUTO_TEST_CASE(InterruptedBackendCannotReusePartialAssignment)
   }
 }
 
+BOOST_AUTO_TEST_CASE(GatherRowsSelectsOwnedSlotsAndValidatesLayouts)
+{
+  const ExpertParallelPlan plan(2, 16, 8, 2048, {"/a", "/b"});
+  const auto tag = ExpertBatch::PROMPT | (5LL << 16);
+  const auto id = [tag] (std::size_t row, std::int64_t expert) {
+    return tag | (static_cast<std::int64_t>(row) << 8) | expert;
+  };
+  std::vector<std::int64_t> prompt{
+    id(0, 2), id(0, 0), id(0, 4), id(0, 6), id(0, 8), id(0, 1), id(0, 3), id(0, 5),
+    id(1, 14), id(1, 1), id(1, 3), id(1, 5), id(1, 7), id(1, 9), id(1, 11), id(1, 13)};
+  BOOST_CHECK_EQUAL(plan.gatherRows(0, prompt, 2), 6U);
+  BOOST_CHECK_EQUAL(plan.gatherRows(1, prompt, 2), 10U);
+
+  const std::vector<std::int64_t> local{0, 2, 4, 6, 8, 10, 12, 14};
+  const std::vector<std::int64_t> peer{1, 3, 5, 7, 9, 11, 13, 15};
+  BOOST_CHECK_EQUAL(plan.gatherRows(0, local, 1), 8U);
+  BOOST_CHECK_EQUAL(plan.gatherRows(1, local, 1), 0U);
+  BOOST_CHECK_EQUAL(plan.gatherRows(0, peer, 1), 0U);
+  BOOST_CHECK_EQUAL(plan.gatherRows(1, peer, 1), 8U);
+
+  BOOST_CHECK_THROW(plan.gatherRows(0, {}, 0), std::invalid_argument);
+  BOOST_CHECK_THROW(plan.gatherRows(0, {}, 1), std::invalid_argument);
+  auto missing = prompt;
+  missing.pop_back();
+  BOOST_CHECK_THROW(plan.gatherRows(0, missing, 2), std::invalid_argument);
+  auto duplicate = prompt;
+  duplicate[1] = duplicate[0];
+  BOOST_CHECK_THROW(plan.gatherRows(0, duplicate, 2), std::invalid_argument);
+  auto swapped = prompt;
+  std::swap(swapped[0], swapped[8]);
+  BOOST_CHECK_THROW(plan.gatherRows(0, swapped, 2), std::invalid_argument);
+  auto wrongPrefix = prompt;
+  wrongPrefix.back() ^= 1LL << 32;
+  BOOST_CHECK_THROW(plan.gatherRows(0, wrongPrefix, 2), std::invalid_argument);
+  std::vector<std::int64_t> badLayer;
+  const auto badTag = ExpertBatch::PROMPT | (2LL << 32);
+  for (std::int64_t expert = 0; expert < 8; ++expert)
+    badLayer.push_back(badTag | expert);
+  BOOST_CHECK_THROW(plan.gatherRows(0, badLayer, 1), std::invalid_argument);
+  std::vector<std::int64_t> multiDecode;
+  for (std::size_t row = 0; row < 2; ++row)
+    for (std::int64_t expert = 0; expert < 8; ++expert)
+      multiDecode.push_back((static_cast<std::int64_t>(row) << 8) | expert);
+  BOOST_CHECK_THROW(plan.gatherRows(0, multiDecode, 2), std::invalid_argument);
+  std::vector<std::int64_t> tooMany;
+  for (std::size_t row = 0; row <= ExpertBatch::MAX_ROWS; ++row)
+    for (std::int64_t expert = 0; expert < 8; ++expert)
+      tooMany.push_back(ExpertBatch::PROMPT | (static_cast<std::int64_t>(row) << 8) | expert);
+  BOOST_CHECK_THROW(plan.gatherRows(0, tooMany, ExpertBatch::MAX_ROWS + 1),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(plan.gatherRows(2, local, 1), std::invalid_argument);
+  const ExpertParallelPlan three(2, 16, 8, 2048, {"/a", "/b", "/c"});
+  BOOST_CHECK_THROW(three.gatherRows(0, prompt, 2), std::invalid_argument);
+
+  const auto gather = NativeExpertStream::operations(
+    plan, 3, 1, NativeExpertStream::DecodeTransfer::GATHER);
+  const auto mac = NativeExpertStream::operations(
+    plan, 3, 1, NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC);
+  BOOST_REQUIRE_EQUAL(gather.size(), 2U);
+  BOOST_REQUIRE_EQUAL(mac.size(), 2U);
+  BOOST_CHECK_EQUAL(gather[0].first.maxBytes, gather[1].first.maxBytes);
+  BOOST_CHECK_GE(gather[0].first.maxBytes, 32U * 8U * 2048U * 4U);
+  for (std::size_t i = 0; i < gather.size(); ++i)
+    BOOST_CHECK_NE(gather[i].first.tensorLayoutDigest, mac[i].first.tensorLayoutDigest);
+  BOOST_CHECK_THROW(NativeExpertStream::operations(
+    three, 3, 1, NativeExpertStream::DecodeTransfer::GATHER), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 } // namespace ndnsf::di::deepseek::tests

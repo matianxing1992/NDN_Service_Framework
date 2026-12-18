@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <set>
@@ -29,7 +30,8 @@ setExactGeometry(DependencyEdge& edge, std::size_t routes, std::size_t rows, std
     {edge.bundleTensorNames.at(0).size(), 1, routes * sizeof(std::int64_t)},
     {edge.bundleTensorNames.at(1).size(), 2, rows * width * sizeof(float)}});
   edge.expectedBytes = encodedBytes;
-  const bool direction = mode == NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC;
+  const bool direction = mode == NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC ||
+                         mode == NativeExpertStream::DecodeTransfer::GATHER;
   std::size_t capacity = SEGMENT_BYTES;
   if (direction) {
     // Budget the longest segment Name, MetaInfo, Content TLV, HMAC signature,
@@ -105,6 +107,9 @@ NativeExpertStream::operations(const Plan& plan, std::size_t maxBlocks, std::siz
   constexpr std::size_t stride = 2;
   if (!rank || rank >= plan.degree() || !maxBlocks || maxBlocks >= MAX_OPERATIONS / stride)
     throw std::invalid_argument("DI_EP_OPERATION_COUNT");
+  const bool gather = transfer == DecodeTransfer::GATHER;
+  if (gather && (plan.degree() != 2 || plan.topK() != 8 || plan.width() != 2048))
+    throw std::invalid_argument("DI_EP_GATHER_PLAN");
   std::vector<GroupOperationRunV1> runs;
   for (const bool returned : {false, true}) {
     GroupOperationV1 op;
@@ -116,16 +121,18 @@ NativeExpertStream::operations(const Plan& plan, std::size_t maxBlocks, std::siz
       {"schema", "striped-ep-v1"}, {"kind", op.kind}, {"layers", plan.layers()},
       {"experts", plan.experts()}, {"top_k", plan.topK()}, {"width", plan.width()},
       {"degree", plan.degree()}, {"rank", rank}, {"blocks", maxBlocks}};
-    if (returned && transfer != DecodeTransfer::MANIFESTS)
+    if (gather)
+      layout["schema"] = "striped-ep-gather-v1";
+    else if (returned && transfer != DecodeTransfer::MANIFESTS)
       layout["exactDecodeReturnSegments"] = true;
-    if (transfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC)
+    if (gather || transfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC)
       layout["directionMac"] = "EP3";
     if (!returned && (transfer == DecodeTransfer::EXACT_BOTH ||
                       transfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC))
       layout["exactDecodeDispatchAfterFirst"] = true;
     op.tensorLayoutDigest = nativePlanningDigest(nativeCanonicalJson(layout));
     const auto routes = Batch::MAX_ROWS * plan.topK();
-    const auto rows = returned ? routes : Batch::MAX_ROWS;
+    const auto rows = returned || gather ? routes : Batch::MAX_ROWS;
     op.maxBytes = rows * plan.width() * sizeof(float) + routes * sizeof(std::int64_t) + 1024;
     op.maxSegments = (op.maxBytes + SEGMENT_BYTES - 1) / SEGMENT_BYTES;
     runs.push_back({std::move(op), maxBlocks + 1, stride});
@@ -231,7 +238,11 @@ NativeExpertStream::NativeExpertStream(Context& context,
     const auto dispatch = cap.operation(0).tensorLayoutDigest;
     const auto returned = cap.operation(1).tensorLayoutDigest;
     for (auto mode : {DecodeTransfer::MANIFESTS, DecodeTransfer::EXACT_RETURNS,
-                      DecodeTransfer::EXACT_BOTH, DecodeTransfer::EXACT_BOTH_DIRECTION_MAC}) {
+                      DecodeTransfer::EXACT_BOTH, DecodeTransfer::EXACT_BOTH_DIRECTION_MAC,
+                      DecodeTransfer::GATHER}) {
+      if (mode == DecodeTransfer::GATHER &&
+          (m_plan.degree() != 2 || m_plan.topK() != 8 || m_plan.width() != 2048))
+        continue;
       auto runs = operations(m_plan, maxBlocks, rank, mode);
       if (dispatch == runs[0].first.tensorLayoutDigest &&
           returned == runs[1].first.tensorLayoutDigest) {
@@ -289,8 +300,9 @@ NativeExpertStream::peer(std::size_t rank)
       m_context, static_cast<int>(cap.hardDeadlineMs), SEGMENT_BYTES, 60000, channel.group,
       nullptr, 1, nullptr, 0, nullptr, ProviderRoleWorker::DependencyReadySubmitter{},
       false);
-    if (channel.decodeTransfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC)
-      io->enableExpertDirectionMac();
+    if (channel.decodeTransfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC ||
+        channel.decodeTransfer == DecodeTransfer::GATHER)
+      io->enableExpertDirectionMac(channel.decodeTransfer == DecodeTransfer::GATHER);
     channel.group->enableSerialExpertInputs(m_rank == 0);
     channel.io = std::move(io);
   }
@@ -341,7 +353,9 @@ NativeExpertStream::edge(std::size_t rank, bool returned)
     ep.consumerRole = m_roles[returned ? 0 : rank];
     ep.consumerRoles = {ep.consumerRole};
     ep.tensorId = returned ? "expert_return" : "expert_dispatch";
-    if (returned)
+    if (channel.decodeTransfer == DecodeTransfer::GATHER)
+      ep.bundleTensorNames = {"expert_route_ids", "expert_output_rows"};
+    else if (returned)
       ep.bundleTensorNames = {"expert_output_ids", "expert_output_rows"};
     else
       ep.bundleTensorNames = {"selected_expert_ids", "shared_activation"};
@@ -386,14 +400,15 @@ NativeExpertStream::receive(Peer& channel, const DependencyEdge& input, bool ret
   const auto& bundle = pending.valid() ? pending.get() : local;
   requireActive();
   const auto views = decodeTensorBundleViews(bundle);
-  const auto maxRows = Batch::MAX_ROWS * (returned ? m_plan.topK() : 1);
+  const bool gather = channel.decodeTransfer == DecodeTransfer::GATHER;
+  const auto maxRows = Batch::MAX_ROWS * (returned || gather ? m_plan.topK() : 1);
   if (views.size() != 2 || views[0].name != input.bundleTensorNames[0] ||
       views[1].name != input.bundleTensorNames[1] ||
       views[0].elementType != TensorElementType::Int64 || views[0].shape.size() != 1 ||
       views[0].shape[0] <= 0 ||
       static_cast<std::size_t>(views[0].shape[0]) > Batch::MAX_ROWS * m_plan.topK() ||
       views[1].elementType != TensorElementType::Float32 || views[1].shape.size() != 2 ||
-      views[1].shape[0] <= 0 || static_cast<std::size_t>(views[1].shape[0]) > maxRows ||
+      views[1].shape[0] < (gather ? 0 : 1) || static_cast<std::size_t>(views[1].shape[0]) > maxRows ||
       views[1].shape[1] != static_cast<std::int64_t>(m_plan.width()))
     throw std::runtime_error("DI_EP_TENSOR_CONTRACT");
   Batch batch;
@@ -404,8 +419,9 @@ NativeExpertStream::receive(Peer& channel, const DependencyEdge& input, bool ret
       views[1].payload.size() != bytes(batch.activations).size())
     throw std::runtime_error("DI_EP_TENSOR_SIZE");
   std::memcpy(batch.expertIds.data(), views[0].payload.data(), views[0].payload.size());
-  std::memcpy(batch.activations.data(), views[1].payload.data(), views[1].payload.size());
-  if (!returned && input.memberOnlyDataPlane) {
+  if (!batch.activations.empty())
+    std::memcpy(batch.activations.data(), views[1].payload.data(), views[1].payload.size());
+  if (!gather && !returned && input.memberOnlyDataPlane) {
     // The first decode batch has already authenticated the phase change.
     // Strip only a suffix of padding. An all-padding block ends the stream.
     auto padding = std::find(batch.expertIds.begin(), batch.expertIds.end(), -1);
@@ -459,8 +475,9 @@ NativeExpertStream::runStrata(StrataBackend& backend, const std::vector<std::int
   try {
     requireActive();
     const auto& local = backend.m_local;
+    const bool dual = m_peers[1].decodeTransfer == DecodeTransfer::GATHER;
     if (local.totalLayers != m_plan.layers() || !local.maxNewTokens ||
-        local.maxNewTokens >= local.contextTokens || prompt.empty() != (m_rank != 0) ||
+        local.maxNewTokens >= local.contextTokens || prompt.empty() != (m_rank != 0 && !dual) ||
         prompt.size() > local.contextTokens - local.maxNewTokens)
       throw std::invalid_argument("DI_EP_LOCAL_GEOMETRY");
     if (session) {
@@ -473,7 +490,7 @@ NativeExpertStream::runStrata(StrataBackend& backend, const std::vector<std::int
     }
     requireActive();
     std::vector<std::int64_t> tokens;
-    if (m_rank) {
+    if (m_rank && !dual) {
       serve(*session);
       m_peers[m_rank].io->closeSerialMemberStream(true);
     }
@@ -482,10 +499,23 @@ NativeExpertStream::runStrata(StrataBackend& backend, const std::vector<std::int
       tokens.reserve(local.maxNewTokens);
       while (auto token = session->next([this] { requireActive(); })) {
         tokens.push_back(*token);
-        if (onToken)
+        if (!m_rank && onToken)
           onToken();
       }
-      finish();
+      if (dual) {
+        // Confirm the whole prompt and generated transcript, including the
+        // last token for which there is no subsequent routing decision.
+        const auto hash = nativePlanningDigest(nativeCanonicalJson(NativeJson{prompt, tokens}));
+        Result end{{-1}, {}, 0};
+        end.expertIds.insert(end.expertIds.end(), hash.begin(), hash.end());
+        gather(end, true);
+        if (m_rank)
+          tokens.clear();
+        m_done = true;
+      }
+      else {
+        finish();
+      }
     }
     session->releaseExpertExecution();
     return tokens;
@@ -505,6 +535,10 @@ deepseek::GgufStrataExpertRole
 NativeExpertStream::role(std::size_t hotSlots)
 {
   requireActive();
+  if (m_peers[1].decodeTransfer == DecodeTransfer::GATHER) {
+    return {m_plan, m_rank, hotSlots, {}, [this] { requireActive(); },
+            [this] (const Result& local) { return gather(local, false); }};
+  }
   Plan::Dispatch callback;
   if (!m_rank) {
     callback = [this] (std::size_t rank, const Batch& batch) {
@@ -512,6 +546,67 @@ NativeExpertStream::role(std::size_t hotSlots)
     };
   }
   return {m_plan, m_rank, hotSlots, std::move(callback), [this] { requireActive(); }};
+}
+
+std::vector<float>
+NativeExpertStream::gather(const Result& local, bool terminal)
+{
+  const auto start = std::chrono::steady_clock::now();
+  auto& channel = peer(1);
+  if (channel.decodeTransfer != DecodeTransfer::GATHER || (!terminal && channel.sequence >= m_limit))
+    throw std::invalid_argument("DI_EP_GATHER_BOUNDS");
+  const auto width = m_plan.width();
+  const auto routes = local.expertIds.size();
+  // The adapter checked all original IDs and sized the compact local rows
+  // from their owners before reading any values from the backend.
+  const auto owned = local.contributions.size() / width;
+  const auto expected = terminal ? 0 : routes - owned;
+  auto output = edge(1, m_rank != 0);
+  auto input = edge(1, m_rank == 0);
+  setExactGeometry(output, routes, owned, width, channel.decodeTransfer);
+  setExactGeometry(input, routes, expected, width, channel.decodeTransfer);
+  const auto publish = [&] {
+    requireActive();
+    channel.io->publishSerialExpertOutput(m_context.sessionId(), output,
+      encode(output, local.expertIds, local.contributions, width));
+  };
+
+  // A serial echo at the end lets rank zero know that its peer agreed
+  // before the requester is answered. Ordinary layers have no such barrier.
+  if (!terminal || !m_rank)
+    publish();
+  auto remote = receive(channel, input, m_rank == 0, {}, [&] {
+    if (!terminal) {
+      const auto next = 2 * (channel.sequence + 1);
+      channel.endpoints[0]->prepare(next);
+      channel.endpoints[1]->prepare(next + 1);
+    }
+  });
+  if (remote.expertIds != local.expertIds || remote.rowCount != expected ||
+      !std::all_of(remote.activations.begin(), remote.activations.end(),
+                   [] (float value) { return std::isfinite(value); }))
+    throw std::runtime_error("DI_EP_GATHER_MISMATCH");
+  channel.group->retireSerialExpertInput(input.collectiveOperationIndex);
+  if (channel.sequence)
+    channel.io->retireSerialMemberOutput(output.collectiveOperationIndex - 2);
+  if (terminal) {
+    if (m_rank)
+      publish();
+    else
+      channel.io->retireSerialMemberOutput(output.collectiveOperationIndex);
+    channel.io->closeSerialMemberStream(m_rank != 0);
+  }
+  else {
+    ++channel.sequence;
+    if (local.expertIds.front() & Batch::PROMPT) {
+      ++m_counts.prompt;
+    }
+    else {
+      ++m_counts.decode;
+      m_counts.gatherDecodeTime += std::chrono::steady_clock::now() - start;
+    }
+  }
+  return std::move(remote.activations);
 }
 
 NativeExpertStream::Plan::Receive

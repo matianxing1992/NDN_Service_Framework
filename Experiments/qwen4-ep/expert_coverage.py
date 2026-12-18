@@ -306,7 +306,7 @@ class ExchangeTiming:
             raise ValueError('unmatched EP timing markers')
 
 
-def _match_prompt_blocks(chunks, peer_blocks, batched, rounds, layers, boundaries):
+def _match_prompt_blocks(chunks, peer_blocks, batched, rounds, layers, boundaries, gather=False):
     """Match ordered sparse Strata blocks to each routed layer of each prompt chunk."""
     counts = []
     ends = []
@@ -319,10 +319,17 @@ def _match_prompt_blocks(chunks, peer_blocks, batched, rounds, layers, boundarie
             chunk_tokens = tokens
         elif tokens != chunk_tokens:
             return []
-        if blocks > (tokens + 31) // 32 or cursor + blocks > len(peer_blocks):
+        limit = (tokens + 31) // 32
+        if gather and blocks != limit:
+            return []
+        if blocks > limit or (not gather and cursor + blocks > len(peer_blocks)):
             return []
         previous = start - 1
-        for _ in range(blocks):
+        for block in range(blocks):
+            # A zero-share gather exchanges routing IDs but runs no local kernel.
+            if gather and (cursor == len(peer_blocks) or
+                           peer_blocks[cursor][:2] != (layer, start + 32 * block)):
+                continue
             peer_layer, position, active, hot, cold = peer_blocks[cursor]
             # Strata compacts the active rows within each 32-token block. Entirely
             # local blocks have no peer record, so gaps are legal but repeats are not.
@@ -353,7 +360,7 @@ def _match_prompt_blocks(chunks, peer_blocks, batched, rounds, layers, boundarie
 
 
 def coverage_receipt(main, remote, completed, *, inputs=4096, outputs=512, rounds=1,
-                     all_layers=True, target_layer=0, strict=True, prompt_boundaries=None):
+                     all_layers=True, target_layer=0, strict=True, prompt_boundaries=None, gather=False):
     batched = inputs - 1
     if batched <= 0:
         raise ValueError("two-phase coverage needs at least two input tokens")
@@ -389,7 +396,7 @@ def coverage_receipt(main, remote, completed, *, inputs=4096, outputs=512, round
         chunks.append((layer, start, tokens, active, routes, blocks))
         info = prompt.setdefault(layer, dict(tokens=0, rows=0, routes=0, blocks=0))
         prompt_ok &= (info['tokens'] % batched == start and 0 < tokens <= batched - start and
-                      blocks <= active <= tokens and active <= routes <= 8 * active)
+                      (gather or blocks <= active) and active <= tokens and active <= routes <= 8 * active)
         info['tokens'] += tokens
         info['rows'] += active
         info['routes'] += routes
@@ -406,11 +413,16 @@ def coverage_receipt(main, remote, completed, *, inputs=4096, outputs=512, round
     summary.update(promptRouting=prompt, promptCoverage=peer_prompt)
     if strict and all_layers:
         counts = _match_prompt_blocks(chunks, peer_blocks, batched, rounds, len(expected),
-                                      prompt_boundaries)
+                                      prompt_boundaries, gather)
         summary['promptBlocksByRound'] = counts
+        if gather:
+            for layer in expected:
+                peer_prompt.setdefault(layer, dict(rows=0, hot=0, cold=0, blocks=0))
         prompt_ok &= bool(counts) and set(prompt) == set(peer_prompt) == expected
     summary['promptMatch'] = prompt_ok
     summary['promptBlocks'] = sum(item['blocks'] for item in peer_prompt.values())
+    if gather:
+        summary['promptBlocks'] = sum(item['blocks'] for item in prompt.values())
     summary['decodeBlocks'] = sum(item['blocks'] for item in coverage.values())
     summary['coverageMatch'] = (
         unique and prompt_ok and
@@ -418,6 +430,7 @@ def coverage_receipt(main, remote, completed, *, inputs=4096, outputs=512, round
         covered == expected and summary['decodeBlocks'] + summary['promptBlocks'] == completed and
         (not all_layers or set(routing) == expected) and
         all(layer in routing and routing[layer]['slots'] == outputs * 8 * rounds and
+            (not gather or routing[layer]['blocks'] == outputs * rounds) and
             routing[layer]['blocks'] == coverage[layer]['blocks'] and
             routing[layer]['peer'] == coverage[layer]['hot'] + coverage[layer]['cold']
             for layer in expected))
