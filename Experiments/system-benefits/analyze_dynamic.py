@@ -281,7 +281,9 @@ def analyze(directory):
         results[-1]["selected_snapshot_age_p50_ms"]=percentile(selection_ages,.5)
         if manifest.get("schema") in ("ndnsf-dynamic205-e2-v1", "ndnsf-dynamic205-e3-v1"):
             results[-1]["recovery_condition"] = manifest["recovery_condition"]
-            results[-1]["recovery_sensitive"] = recovery_cohort(terminals)
+            # The 3 s wiring check can end before the second planned visit.
+            single_visit = manifest["window_ms"] == 3000 and len(plan["tasks"]) == 1
+            results[-1]["recovery_sensitive"] = None if single_visit else recovery_cohort(terminals)
         if manifest.get("schema") == "ndnsf-dynamic205-e3-v1":
             results[-1]["availability_profile"] = manifest["availability_trace"]["profile"]
     return {"qualified": True, "schema": manifest.get("schema"),

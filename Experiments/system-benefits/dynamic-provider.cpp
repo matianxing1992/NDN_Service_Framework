@@ -213,6 +213,7 @@ int main(int argc,char** argv) try {
           if (before == 0 || (recoveryCondition == "prepared" ? after != before : after <= before))
             throw std::runtime_error("invalid recovery registration generation");
           records.write({{"event", "recovery_prepared"}, {"provider", identity.toUri()},
+                         {"boot_epoch", provider.getProviderBootEpoch()},
                          {"condition", recoveryCondition}, {"before_generation", before},
                          {"after_generation", after}, {"mono_ns", nowNs()}});
           prepared = true;

@@ -96,7 +96,9 @@ checkRecoveryRecords(const Json& manifest, const Json& run,
             "warmup material expires before planned recovery visit");
     }
     const auto boot = response.at("response_binding").at("targeted.providerBootEpoch").get<std::string>();
-    check(boot.rfind(std::string(name) + ":", 0) == 0, "warmup boot identity mismatch");
+    check(boot == prepared.at("boot_epoch") &&
+          boot == std::to_string(bindingNumber(response, "targeted.providerBootEpoch")),
+          "warmup boot identity mismatch");
     for (const auto& row : providers) {
       if (row.at("event") != "execution" || row.at("provider") != name) continue;
       if (decodeTaskInput(row.at("command").get<std::string>()).warmup) continue;
@@ -690,10 +692,11 @@ checkRecordFixtures()
   std::vector<Json> recoveryUsers;
   for (const auto& name : {a, b}) {
     Json binding{{"targeted.registrationGeneration", "1"},
-      {"targeted.providerBootEpoch", name + ":123"}, {"targeted.expiresAtMs", "1100000"}};
+      {"targeted.providerBootEpoch", name == a ? "123" : "456"}, {"targeted.expiresAtMs", "1100000"}};
     recoveryUsers.push_back({{"event", "warmup_response"}, {"provider", name},
       {"mono_ns", origin - 50}, {"response_binding", binding}});
     recoveryProviders.push_back({{"event", "recovery_prepared"}, {"provider", name},
+      {"boot_epoch", name == a ? "123" : "456"},
       {"condition", "reregister"}, {"before_generation", uint64_t{1}},
       {"after_generation", uint64_t{2}}, {"mono_ns", origin - 10}});
   }
@@ -714,7 +717,7 @@ checkRecordFixtures()
   bootstrapProviders.at(3)["request_mode"] = uint64_t{nsf::tlv::TargetedBootstrapRequest};
   auto bootstrapUsers = recoveryUsers;
   bootstrapUsers.back()["response_binding"] = {{"targeted.registrationGeneration", "2"},
-    {"targeted.providerBootEpoch", a + ":123"}, {"targeted.expiresAtMs", "1100000"}};
+    {"targeted.providerBootEpoch", "123"}, {"targeted.expiresAtMs", "1100000"}};
   checkRecoveryRecords(recoveryManifest, bootstrapRun, recoveryTasks, bootstrapUsers, bootstrapProviders);
   auto preparedManifest = recoveryManifest;
   preparedManifest["recovery_condition"] = "prepared";
@@ -822,6 +825,9 @@ checkRecordFixtures()
   brokenRecovery.at(3)["registration_generation"] = uint64_t{1};
   denyRecovery(recoveryUsers, brokenRecovery);
   auto brokenWarmup = recoveryUsers;
+  brokenWarmup.front()["response_binding"]["targeted.providerBootEpoch"] = "456";
+  denyRecovery(brokenWarmup, recoveryProviders);
+  brokenWarmup = recoveryUsers;
   brokenWarmup.front()["response_binding"]["targeted.expiresAtMs"] = "1";
   denyRecovery(brokenWarmup, recoveryProviders);
   brokenWarmup = recoveryUsers;
