@@ -296,24 +296,24 @@ payloadToString(const ndn_service_framework::RequestMessage& request)
 }
 
 ndn_service_framework::ResponseMessage
-makeResponse(bool status, const std::string& payload, const std::string& error = "No error")
+makeResponse(bool status, const std::string& payload, const std::string& error = "")
 {
   auto responsePayload = bufferFromString(payload);
   ndn_service_framework::ResponseMessage response;
   response.setStatus(status);
-  response.setErrorInfo(error);
+  if (!status && !error.empty()) response.setErrorInfo(error);
   response.setPayload(responsePayload, responsePayload.size());
   return response;
 }
 
 ndn_service_framework::ResponseMessage
 makeBinaryResponse(bool status, const std::vector<uint8_t>& payload,
-                   const std::string& error = "No error")
+                   const std::string& error = "")
 {
   ndn::Buffer responsePayload(payload.data(), payload.size());
   ndn_service_framework::ResponseMessage response;
   response.setStatus(status);
-  response.setErrorInfo(error);
+  if (!status && !error.empty()) response.setErrorInfo(error);
   response.setPayload(responsePayload, responsePayload.size());
   return response;
 }

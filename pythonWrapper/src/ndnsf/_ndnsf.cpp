@@ -520,7 +520,7 @@ selectionPolicyByName(const std::string& strategy)
   if (strategy == "all-selected" || strategy == "all-responders") {
     return nsf::strategy::AllSelected;
   }
-  if (strategy == "random-selection" || strategy == "load-balancing") {
+  if (strategy == "random" || strategy == "random-selection" || strategy == "load-balancing") {
     return nsf::strategy::RandomSelection;
   }
   return nsf::strategy::FirstResponding;
@@ -537,6 +537,21 @@ struct PyServiceResponse
   std::string providerIdentity;
   std::string wireDigest;
 };
+
+PyServiceResponse
+toServiceResponse(const nsf::ResponseMessage& response, std::string requestId = {})
+{
+  PyServiceResponse output;
+  output.status = response.getStatus();
+  output.payload = toPyBytes(response.getPayload());
+  output.error = response.getErrorInfo();
+  output.requestId = std::move(requestId);
+  output.dataName = response.getDataName();
+  output.signerCertificate = response.getSignerCertificate();
+  output.providerIdentity = response.getProviderIdentity();
+  output.wireDigest = response.getWireDigest();
+  return output;
+}
 
 struct PyAckDecision
 {
@@ -4079,14 +4094,14 @@ public:
             if (py::isinstance<PyServiceResponse>(result)) {
               auto pyResponse = result.cast<PyServiceResponse>();
               response.setStatus(pyResponse.status);
-              response.setErrorInfo(pyResponse.error.empty() ? "No error" : pyResponse.error);
+              if (!pyResponse.status && !pyResponse.error.empty())
+                response.setErrorInfo(pyResponse.error);
               auto payload = toBuffer(pyResponse.payload);
               response.setPayload(payload, payload.size());
             }
             else {
               auto payload = toBuffer(result.cast<py::bytes>());
               response.setStatus(true);
-              response.setErrorInfo("No error");
               response.setPayload(payload, payload.size());
             }
           }
@@ -5250,6 +5265,145 @@ public:
     return true;
   }
 
+  template<typename Start>
+  PyServiceResponse
+  requestSync(int timeoutMs, Start startRequest)
+  {
+    struct State
+    {
+      std::mutex mutex;
+      std::condition_variable cv;
+      std::optional<nsf::ResponseMessage> response;
+      std::string error;
+      std::string requestId;
+      bool submitted = false;
+      bool done = false;
+      bool retired = false;
+
+      void
+      finish(const nsf::ResponseMessage* value, std::string reason = {})
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (done || retired)
+          return;
+        if (value)
+          response = *value;
+        error = std::move(reason);
+        done = true;
+        cv.notify_one();
+      }
+    };
+    auto state = std::make_shared<State>();
+    auto submit = [weak = weak_from_this(), state, startRequest = std::move(startRequest)]() mutable {
+      const auto owner = weak.lock();
+      {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!owner || state->retired)
+          return;
+      }
+      ndn::Name id;
+      try {
+        id = startRequest(*owner->m_user,
+          [state](const nsf::ResponseMessage& response) { state->finish(&response); },
+          [state](const ndn::Name& name) { state->finish(nullptr, "timeout: " + name.toUri()); });
+        if (id.empty())
+          state->finish(nullptr, "request rejected");
+      }
+      catch (const std::exception& error) {
+        state->finish(nullptr, error.what());
+      }
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (!state->retired) {
+        state->requestId = id.toUri();
+        state->submitted = true;
+        state->cv.notify_one();
+      }
+    };
+    const auto ready = [state] { return state->done && state->submitted; };
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max(0, timeoutMs)) +
+                          std::chrono::seconds(3);
+    {
+      py::gil_scoped_release release;
+      const bool threaded = m_running.load();
+      std::unique_lock<std::mutex> callLock(m_callMutex, std::defer_lock);
+      if (threaded)
+        boost::asio::post(m_face.getIoContext(), std::move(submit));
+      else {
+        callLock.lock();
+        submit();
+      }
+      std::unique_lock<std::mutex> lock(state->mutex);
+      try {
+        if (threaded)
+          waitForRuntimeResult(state->cv, lock, deadline, ready);
+        else {
+          while (!ready() && std::chrono::steady_clock::now() < deadline) {
+            lock.unlock();
+            processFaceEvents(m_face, pythonFacePollTimeout());
+            lock.lock();
+          }
+        }
+      }
+      catch (...) {
+        if (!lock.owns_lock())
+          lock.lock();
+        state->retired = true;
+        throw;
+      }
+      state->retired = true;
+      if (!ready()) {
+        state->response.reset();
+        state->error = threaded && !m_running.load() ? "runtime stopped" : "local deadline";
+      }
+    }
+    if (state->response)
+      return toServiceResponse(*state->response, state->requestId);
+    PyServiceResponse output;
+    output.requestId = state->requestId;
+    output.error = state->error;
+    output.payload = py::bytes();
+    return output;
+  }
+
+  PyServiceResponse
+  requestOrdinary(const std::string& serviceName, const py::bytes& payload,
+                  int ackTimeoutMs, int timeoutMs, const std::string& strategy,
+                  const std::string& requestId,
+                  const std::optional<nsf::DeploymentIntent>& intent,
+                  const std::optional<nsf::RequestCapabilities>& capabilities,
+                  const std::optional<py::bytes>& discovery,
+                  nsf::ServiceUser::AckCandidatesHandler handler = {})
+  {
+    nsf::RequestMessage request;
+    auto bytes = toBuffer(payload);
+    request.setPayload(bytes, bytes.size());
+    if (intent) request.setDeploymentIntent(*intent);
+    if (capabilities) request.setRequestCapabilities(*capabilities);
+    if (discovery) {
+      auto descriptor = toBuffer(*discovery);
+      if (descriptor.size() > nsf::RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE)
+        throw std::invalid_argument("discovery payload exceeds 4096 bytes");
+      request.setDiscoveryPayload(descriptor);
+    }
+    const auto policy = selectionPolicyByName(strategy);
+    using Strategy = nsf::ServiceUser::AckSelectionStrategy;
+    const auto choice = policy == nsf::strategy::AllSelected ? Strategy::AllSelected :
+                        policy == nsf::strategy::RandomSelection ? Strategy::RandomSelection :
+                        Strategy::FirstRespondingSelection;
+    return requestSync(timeoutMs,
+      [serviceName, requestId, request, ackTimeoutMs, choice, timeoutMs,
+       handler = std::move(handler)](nsf::ServiceUser& user, auto response, auto timeout) mutable {
+        const auto id = requestId.empty() ? ndn::Name() : ndn::Name(requestId);
+        if (handler)
+          return user.RequestService({}, ndn::Name(serviceName), std::move(request), ackTimeoutMs,
+            std::move(handler), timeoutMs, timeout, response,
+            choice == Strategy::AllSelected ? nsf::tlv::AllSelected : nsf::tlv::FirstResponding, id);
+        return user.RequestService({}, ndn::Name(serviceName), std::move(request), ackTimeoutMs,
+                                   choice, timeoutMs, timeout, response, id);
+      });
+  }
+
   PyServiceResponse
   requestService(const std::string& serviceName,
                  const py::bytes& requestPayload,
@@ -5261,110 +5415,8 @@ public:
                  const std::optional<nsf::RequestCapabilities>& requestCapabilities = std::nullopt,
                  const std::optional<py::bytes>& discoveryPayload = std::nullopt)
   {
-    PyServiceResponse output;
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool done = false;
-
-    auto payload = toBuffer(requestPayload);
-    const auto discovery = discoveryPayload ?
-      std::optional<ndn::Buffer>(toBuffer(*discoveryPayload)) : std::nullopt;
-    if (discovery && discovery->size() > nsf::RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE) {
-      throw std::invalid_argument("discovery payload exceeds 4096 bytes");
-    }
-    auto selection = selectionPolicyByName(strategy);
-
-    auto submit = [&, payload, selection, deploymentIntent, requestCapabilities, discovery] {
-      auto onResponse = [&](const nsf::ResponseMessage& response) {
-          py::gil_scoped_acquire gil;
-          std::lock_guard<std::mutex> lock(mutex);
-          output.status = response.getStatus();
-          output.payload = toPyBytes(response.getPayload());
-          output.error = response.getErrorInfo();
-          output.dataName = response.getDataName();
-          output.signerCertificate = response.getSignerCertificate();
-          output.providerIdentity = response.getProviderIdentity();
-          output.wireDigest = response.getWireDigest();
-          done = true;
-          cv.notify_one();
-      };
-      auto onTimeout = [&](const ndn::Name& requestId) {
-          std::lock_guard<std::mutex> lock(mutex);
-          output.status = false;
-          output.error = "timeout: " + requestId.toUri();
-          done = true;
-          cv.notify_one();
-      };
-      try {
-        ndn::Name actualRequestId;
-        if (deploymentIntent || requestCapabilities || discovery) {
-        nsf::RequestMessage request;
-        auto mutablePayload = payload;
-        request.setPayload(mutablePayload, mutablePayload.size());
-        if (deploymentIntent) request.setDeploymentIntent(*deploymentIntent);
-        if (requestCapabilities) request.setRequestCapabilities(*requestCapabilities);
-        if (discovery) request.setDiscoveryPayload(*discovery);
-        const auto nativeSelection = strategy == "all-selected" ?
-          nsf::ServiceUser::AckSelectionStrategy::AllSelected :
-          (strategy == "random" ?
-             nsf::ServiceUser::AckSelectionStrategy::RandomSelection :
-             nsf::ServiceUser::AckSelectionStrategy::FirstRespondingSelection);
-        actualRequestId = m_user->RequestService(
-          {}, ndn::Name(serviceName), std::move(request), ackTimeoutMs,
-          nativeSelection, timeoutMs, onTimeout, onResponse,
-          requestedRequestId.empty() ? ndn::Name() : ndn::Name(requestedRequestId));
-      }
-      else {
-        actualRequestId = m_user->RequestService(
-          ndn::Name(serviceName), payload, ackTimeoutMs, selection, timeoutMs,
-          onResponse,
-          onTimeout,
-          requestedRequestId.empty() ? ndn::Name() : ndn::Name(requestedRequestId));
-      }
-        std::lock_guard<std::mutex> lock(mutex);
-        output.requestId = actualRequestId.toUri();
-      }
-      catch (const std::exception& error) {
-        std::lock_guard<std::mutex> lock(mutex);
-        output.status = false;
-        output.error = error.what();
-        done = true;
-        cv.notify_one();
-      }
-    };
-
-    if (m_running.load()) {
-      boost::asio::post(m_face.getIoContext(), submit);
-      const auto deadline = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(timeoutMs + 3000);
-      py::gil_scoped_release release;
-      std::unique_lock<std::mutex> lock(mutex);
-      if (waitForRuntimeResult(cv, lock, deadline, [&done] { return done; })) {
-        return output;
-      }
-      output.status = false;
-      output.error = m_running.load() ? "local deadline" : "runtime stopped";
-      return output;
-    }
-
-    std::lock_guard<std::mutex> callLock(m_callMutex);
-    submit();
-
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeoutMs + 3000);
-    while (std::chrono::steady_clock::now() < deadline) {
-      {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (done) {
-          return output;
-        }
-      }
-      py::gil_scoped_release release;
-      processFaceEvents(m_face, pythonFacePollTimeout());
-    }
-    output.status = false;
-    output.error = "local deadline";
-    return output;
+    return requestOrdinary(serviceName, requestPayload, ackTimeoutMs, timeoutMs, strategy,
+                           requestedRequestId, deploymentIntent, requestCapabilities, discoveryPayload);
   }
 
   PyServiceResponse
@@ -5373,105 +5425,13 @@ public:
                          const py::bytes& requestPayload,
                          int timeoutMs)
   {
-    struct TargetedSyncState
-    {
-      std::mutex mutex;
-      std::condition_variable cv;
-      std::optional<nsf::ResponseMessage> response;
-      std::string error;
-      std::atomic_bool terminalClaimed{false};
-      bool done = false;
-    };
-    auto state = std::make_shared<TargetedSyncState>();
-    // Core callbacks may release the last state reference on the Face thread.
-    // Only the Python caller converts the native response to Python objects.
-    const auto makeOutput = [&state] {
-      PyServiceResponse output;
-      if (const auto& response = state->response) {
-        output.status = response->getStatus();
-        output.payload = toPyBytes(response->getPayload());
-        output.error = response->getErrorInfo();
-        output.dataName = response->getDataName();
-        output.signerCertificate = response->getSignerCertificate();
-        output.providerIdentity = response->getProviderIdentity();
-        output.wireDigest = response->getWireDigest();
-      }
-      else {
-        output.error = state->error;
-      }
-      return output;
-    };
-
-    auto payload = toBuffer(requestPayload);
-    auto submit = [this, providerName, serviceName, payload, timeoutMs, state]() mutable {
+    return requestSync(timeoutMs, [providerName, serviceName, payload = toBuffer(requestPayload),
+                                   timeoutMs](nsf::ServiceUser& user, auto response, auto timeout) mutable {
       nsf::RequestMessage request;
       request.setPayload(payload, payload.size());
-      m_user->RequestServiceTargeted(
-        ndn::Name(providerName),
-        ndn::Name(serviceName),
-        std::move(request),
-        timeoutMs,
-        [state](const ndn::Name& requestId) {
-          if (state->terminalClaimed.exchange(true)) {
-            return;
-          }
-          std::lock_guard<std::mutex> lock(state->mutex);
-          state->error = "timeout: " + requestId.toUri();
-          state->done = true;
-          state->cv.notify_one();
-        },
-        [state](const nsf::ResponseMessage& response) {
-          if (state->terminalClaimed.exchange(true)) {
-            return;
-          }
-          std::lock_guard<std::mutex> lock(state->mutex);
-          state->response = response;
-          state->done = true;
-          state->cv.notify_one();
-        });
-    };
-
-    if (m_running.load()) {
-      boost::asio::post(m_face.getIoContext(), submit);
-      const auto deadline = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(std::max(timeoutMs, 0) + 500);
-      bool ready = false;
-      {
-        py::gil_scoped_release release;
-        std::unique_lock<std::mutex> lock(state->mutex);
-        ready = waitForRuntimeResult(state->cv, lock, deadline,
-                                     [state] { return state->done; });
-        if (!ready)
-          state->terminalClaimed.store(true);
-      }
-      if (ready) {
-        return makeOutput();
-      }
-      PyServiceResponse output;
-      output.status = false;
-      output.error = m_running.load() ? "local deadline" : "runtime stopped";
-      return output;
-    }
-
-    std::lock_guard<std::mutex> callLock(m_callMutex);
-    submit();
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(std::max(timeoutMs, 0) + 500);
-    while (std::chrono::steady_clock::now() < deadline) {
-      {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        if (state->done) {
-          return makeOutput();
-        }
-      }
-      py::gil_scoped_release release;
-      processFaceEvents(m_face, pythonFacePollTimeout());
-    }
-    state->terminalClaimed.store(true);
-    PyServiceResponse output;
-    output.status = false;
-    output.error = "local deadline";
-    return output;
+      return user.RequestServiceTargeted(ndn::Name(providerName), ndn::Name(serviceName),
+                                         std::move(request), timeoutMs, timeout, response);
+    });
   }
 
   PyLargeDataPublishResult
@@ -5883,79 +5843,12 @@ public:
                                        std::move(observer),
                                        dependencyTransport);
 
-    PyServiceResponse output;
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool done = false;
-    bool submitted = false;
-    auto payload = toBuffer(initialPayload);
-
-    auto submit = [&, payload, plan = std::move(plan), requestedRequestId]() mutable {
-      const auto requestId = m_user->RequestCollaboration(
-        ndn::Name(serviceName),
-        payload,
-        std::move(plan),
-        [&](const nsf::ResponseMessage& response) {
-          py::gil_scoped_acquire gil;
-          std::lock_guard<std::mutex> lock(mutex);
-          output.status = response.getStatus();
-          output.payload = toPyBytes(response.getPayload());
-          output.error = response.getErrorInfo();
-          output.dataName = response.getDataName();
-          output.signerCertificate = response.getSignerCertificate();
-          output.providerIdentity = response.getProviderIdentity();
-          output.wireDigest = response.getWireDigest();
-          done = true;
-          cv.notify_one();
-        },
-        [&](const ndn::Name& requestId) {
-          std::lock_guard<std::mutex> lock(mutex);
-          output.status = false;
-          output.error = "timeout: " + requestId.toUri();
-          done = true;
-          cv.notify_one();
-        },
-        requestedRequestId.empty() ? ndn::Name() : ndn::Name(requestedRequestId));
-      {
-        std::lock_guard<std::mutex> lock(mutex);
-        output.requestId = requestId.toUri();
-        submitted = true;
-      }
-      cv.notify_one();
-    };
-
-    if (m_running.load()) {
-      boost::asio::post(m_face.getIoContext(), std::move(submit));
-      const auto deadline = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(timeoutMs + 3000);
-      py::gil_scoped_release release;
-      std::unique_lock<std::mutex> lock(mutex);
-      if (waitForRuntimeResult(cv, lock, deadline,
-                               [&done, &submitted] { return done && submitted; })) {
-        return output;
-      }
-      output.status = false;
-      output.error = m_running.load() ? "local deadline" : "runtime stopped";
-      return output;
-    }
-
-    std::lock_guard<std::mutex> callLock(m_callMutex);
-    submit();
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeoutMs + 3000);
-    while (std::chrono::steady_clock::now() < deadline) {
-      {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (done && submitted) {
-          return output;
-        }
-      }
-      py::gil_scoped_release release;
-      processFaceEvents(m_face, pythonFacePollTimeout());
-    }
-    output.status = false;
-    output.error = "local deadline";
-    return output;
+    return requestSync(timeoutMs,
+      [serviceName, payload = toBuffer(initialPayload), plan = std::move(plan), requestedRequestId]
+      (nsf::ServiceUser& user, auto response, auto timeout) mutable {
+        return user.RequestCollaboration(ndn::Name(serviceName), payload, std::move(plan),
+          response, timeout, requestedRequestId.empty() ? ndn::Name() : ndn::Name(requestedRequestId));
+      });
   }
 
   std::string
@@ -6099,16 +5992,8 @@ public:
             [responseCallback, actualRequestId](
                 const nsf::ResponseMessage& response) {
               py::gil_scoped_acquire gil;
-              PyServiceResponse output;
-              output.status = response.getStatus();
-              output.payload = toPyBytes(response.getPayload());
-              output.error = response.getErrorInfo();
-              output.requestId = *actualRequestId;
-              output.dataName = response.getDataName();
-              output.signerCertificate = response.getSignerCertificate();
-              output.providerIdentity = response.getProviderIdentity();
-              output.wireDigest = response.getWireDigest();
-              try {
+              auto output = toServiceResponse(response, *actualRequestId);
+            try {
                 (*responseCallback)(output);
               }
               catch (const py::error_already_set& error) {
@@ -6514,15 +6399,7 @@ public:
           std::move(plan),
           [responseCallback, requestedRequestId](const nsf::ResponseMessage& response) mutable {
             py::gil_scoped_acquire gil;
-            PyServiceResponse output;
-            output.status = response.getStatus();
-            output.payload = toPyBytes(response.getPayload());
-            output.error = response.getErrorInfo();
-            output.requestId = requestedRequestId;
-            output.dataName = response.getDataName();
-            output.signerCertificate = response.getSignerCertificate();
-            output.providerIdentity = response.getProviderIdentity();
-            output.wireDigest = response.getWireDigest();
+            auto output = toServiceResponse(response, requestedRequestId);
             try {
               (*responseCallback)(output);
             }
@@ -6554,40 +6431,11 @@ public:
                        const std::optional<nsf::RequestCapabilities>& requestCapabilities = std::nullopt,
                        const std::optional<py::bytes>& discoveryPayload = std::nullopt)
   {
-    PyServiceResponse output;
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool done = false;
-
-    auto payload = toBuffer(requestPayload);
-    const auto discovery = discoveryPayload ?
-      std::optional<ndn::Buffer>(toBuffer(*discoveryPayload)) : std::nullopt;
-    if (discovery && discovery->size() > nsf::RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE) {
-      throw std::invalid_argument("discovery payload exceeds 4096 bytes");
-    }
     auto selectorFn = keepPyFunction(std::move(selector));
-    const size_t nativeStrategy =
-      (requestStrategy == "all-selected" || requestStrategy == "all-responders") ?
-      nsf::tlv::AllSelected : nsf::tlv::FirstResponding;
-
     nsf::ServiceUser::AckCandidatesHandler handler =
       [selectorFn](const std::vector<nsf::AckSelectionCandidate>& candidates) {
         py::gil_scoped_acquire gil;
-        py::list pyCandidates;
-        for (const auto& candidate : candidates) {
-          PyAckCandidate item;
-          item.providerName = candidate.providerName.toUri();
-          item.serviceName = candidate.serviceName.toUri();
-          item.requestId = candidate.requestId.toUri();
-          item.status = candidate.ack.getStatus();
-          item.message = candidate.ack.getMessage();
-          item.payload = toPyBytes(candidate.ack.getPayload());
-          if (candidate.telemetry) {
-            item.telemetry = networkTelemetrySnapshotToDict(*candidate.telemetry);
-          }
-          pyCandidates.append(py::cast(item));
-        }
-
+        auto pyCandidates = ackCandidatesToPyList(candidates);
         std::vector<std::string> selectedProviderNames;
         py::object selected = (*selectorFn)(pyCandidates);
         selectedProviderNames = selected.cast<std::vector<std::string>>();
@@ -6605,81 +6453,9 @@ public:
         return selectedCandidates;
       };
 
-    auto submit = [&, payload, handler, nativeStrategy, deploymentIntent, requestCapabilities,
-                   discovery] {
-      try {
-      nsf::RequestMessage requestMessage;
-      auto mutablePayload = payload;
-      requestMessage.setPayload(mutablePayload, mutablePayload.size());
-      requestMessage.setStrategy(nativeStrategy);
-      if (deploymentIntent) requestMessage.setDeploymentIntent(*deploymentIntent);
-      if (requestCapabilities) requestMessage.setRequestCapabilities(*requestCapabilities);
-      if (discovery) requestMessage.setDiscoveryPayload(*discovery);
-      m_user->RequestService(
-        std::vector<ndn::Name>{},
-        ndn::Name(serviceName),
-        requestMessage,
-        ackTimeoutMs,
-        handler,
-        timeoutMs,
-        [&](const ndn::Name& requestId) {
-          std::lock_guard<std::mutex> lock(mutex);
-          output.status = false;
-          output.error = "timeout: " + requestId.toUri();
-          done = true;
-          cv.notify_one();
-        },
-        [&](const nsf::ResponseMessage& response) {
-          py::gil_scoped_acquire gil;
-          std::lock_guard<std::mutex> lock(mutex);
-          output.status = response.getStatus();
-          output.payload = toPyBytes(response.getPayload());
-          output.error = response.getErrorInfo();
-          done = true;
-          cv.notify_one();
-        },
-        nativeStrategy);
-      }
-      catch (const std::exception& error) {
-        std::lock_guard<std::mutex> lock(mutex);
-        output.status = false;
-        output.error = error.what();
-        done = true;
-        cv.notify_one();
-      }
-    };
-
-    if (m_running.load()) {
-      boost::asio::post(m_face.getIoContext(), submit);
-      const auto deadline = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(timeoutMs + 3000);
-      py::gil_scoped_release release;
-      std::unique_lock<std::mutex> lock(mutex);
-      if (waitForRuntimeResult(cv, lock, deadline, [&done] { return done; })) {
-        return output;
-      }
-      output.status = false;
-      output.error = m_running.load() ? "local deadline" : "runtime stopped";
-      return output;
-    }
-
-    std::lock_guard<std::mutex> callLock(m_callMutex);
-    submit();
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeoutMs + 3000);
-    while (std::chrono::steady_clock::now() < deadline) {
-      {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (done) {
-          return output;
-        }
-      }
-      py::gil_scoped_release release;
-      processFaceEvents(m_face, pythonFacePollTimeout());
-    }
-    output.status = false;
-    output.error = "local deadline";
-    return output;
+    return requestOrdinary(serviceName, requestPayload, ackTimeoutMs, timeoutMs, requestStrategy,
+                           {}, deploymentIntent, requestCapabilities, discoveryPayload,
+                           std::move(handler));
   }
 
   void
@@ -6708,10 +6484,7 @@ public:
           timeoutMs,
           [responseCallback](const nsf::ResponseMessage& response) mutable {
             py::gil_scoped_acquire gil;
-            PyServiceResponse output;
-            output.status = response.getStatus();
-            output.payload = toPyBytes(response.getPayload());
-            output.error = response.getErrorInfo();
+            auto output = toServiceResponse(response);
             try {
               (*responseCallback)(output);
             }
@@ -6773,10 +6546,7 @@ public:
               return;
             }
             py::gil_scoped_acquire gil;
-            PyServiceResponse output;
-            output.status = response.getStatus();
-            output.payload = toPyBytes(response.getPayload());
-            output.error = response.getErrorInfo();
+            auto output = toServiceResponse(response);
             try {
               (*responseCallback)(output);
             }

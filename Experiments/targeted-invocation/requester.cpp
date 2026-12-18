@@ -10,7 +10,7 @@ ResponseVerdict checkResponse(const sim203::nsf::ResponseMessage& response,
                              const ndn::Name& target, const std::string& command) {
   const bool producer = !response.getDataName().empty() && target.isPrefixOf(ndn::Name(response.getDataName()));
   const bool identity = response.getProviderIdentity() == target.toUri() && producer &&
-                        !response.getWireDigest().empty();
+                        !response.getWireDigest().empty() && !response.getSignerCertificate().empty();
   const bool payload = response.getStatus() && identity && sim203::stringPayload(response.getPayload()) == command;
   const bool wrongProducer =
     (!response.getProviderIdentity().empty() && response.getProviderIdentity() != target.toUri()) ||
@@ -51,7 +51,9 @@ int main(int argc, char** argv) try {
   if (discoveryPayload.size() > nsf::RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE) {
     throw std::invalid_argument("discovery payload exceeds 4096 bytes");
   }
-  if (payloadBytes < 1 || payloadBytes > 64) throw std::invalid_argument("payload bytes must be 1..64");
+  if (payloadBytes != 64 && payloadBytes != 63 &&
+      !(payloadBytes == 12288 && count == 1 && !fixedRate))
+    throw std::invalid_argument("expected 64 B, 63 B negative or 12288 B functional probe");
   if (timeout == 0 || (window == 0 && count == 0)) throw std::invalid_argument("empty workload");
   Records records(options.get("--records"));
   ndn::Face face; ndn::KeyChain keys; ndn::Scheduler scheduler(face.getIoContext());
@@ -106,11 +108,13 @@ int main(int argc, char** argv) try {
       row["response_identity_verified"] = verdict.identity;
       row["provider"] = response->getProviderIdentity(); row["data_name"] = response->getDataName();
       row["wire_digest"] = response->getWireDigest(); row["error"] = response->getErrorInfo();
-      const auto boot = response->getTokens().find("targeted.providerBootEpoch");
-      if (boot != response->getTokens().end()) row["provider_boot"] = boot->second;
-      if (response->hasProviderSecurityProfile())
-        row["provider_security_profile"] = response->getProviderSecurityProfile().toUri();
-      row["terminal"] = verdict.invalid ? "invalid_response" : verdict.payload ? "success" : "response_error";
+      row["signer"] = response->getSignerCertificate();
+      row["provider_boot"] = std::to_string(response->getProviderBootEpoch());
+      row["registration_generation"] = response->getRegistrationGeneration();
+      row["batch_count"] = response->getValidatedBatchCount();
+      const auto expiry = response->getValidatedBatchExpiryMs();
+      row["batch_expiry_ms"] = expiry ? Json(*expiry) : Json(nullptr);
+      row["terminal"] = terminal == "local_error" ? terminal : verdict.invalid ? "invalid_response" : verdict.payload ? "success" : "response_error";
       if (verdict.invalid) ++invalid;
     }
     row["terminal_ns"] = nowNs();
@@ -244,14 +248,22 @@ int main(int argc, char** argv) try {
     };
     const auto onResponse = [&, attempt](const nsf::ResponseMessage& response) {
       boost::asio::post(face.getIoContext(), [&, attempt, response] {
-        if (fixedRate && !response.getDataName().empty()) {
+        if (response.getStatus() || !response.getDataName().empty() ||
+            !response.getSignerCertificate().empty() || !response.getProviderIdentity().empty()) {
           // The native callback selects an Attempt. Independently check its
           // wire name so concurrent requests cannot exchange valid echoes.
           const auto producer = ndn::Name(response.getProviderIdentity());
           const auto expected = nsf::makeResponseNameV2(
             producer, identity, service, ndn::Name(attempt->requestId));
           const auto actual = nsf::stripTrailingResponseSegments(ndn::Name(response.getDataName()));
-          if (producer.empty() || actual != expected) {
+          const auto signer = ndn::Name(response.getSignerCertificate());
+          const auto actor = ndn::security::Certificate::isValidName(signer)
+            ? ndn::security::extractIdentityFromCertName(signer)
+            : ndn::security::isValidKeyName(signer)
+              ? ndn::security::extractIdentityFromKeyName(signer) : ndn::Name();
+          const bool allowed = producer == target ||
+            ((mode == "all" || mode == "all-raw") && producer == other);
+          if (!allowed || actor != producer || actual != expected || response.getWireDigest().empty()) {
             ++invalid;
             records.write({{"event", attempt->prime ? "prime_response_binding_mismatch"
                                                   : "response_binding_mismatch"},
@@ -259,6 +271,10 @@ int main(int argc, char** argv) try {
             settle(attempt, "invalid_response", nullptr);
             return;
           }
+        }
+        else {
+          settle(attempt, "local_error", &response);
+          return;
         }
         if (mode == "all" || mode == "all-raw") {
           const auto& producer = response.getProviderIdentity();
@@ -268,6 +284,7 @@ int main(int argc, char** argv) try {
           records.write({{"event", attempt->prime ? "prime_all_response" : "all_response"},
                          {"request_id", attempt->requestId},
                          {"provider", producer}, {"data_name", response.getDataName()},
+                         {"signer", response.getSignerCertificate()}, {"wire_digest", response.getWireDigest()},
                          {"payload_verified", verdict.payload}, {"identity_verified", verdict.identity},
                          {"mono_ns", nowNs()}});
           if (!verdict.payload || !attempt->verifiedProviders.insert(producer).second) {

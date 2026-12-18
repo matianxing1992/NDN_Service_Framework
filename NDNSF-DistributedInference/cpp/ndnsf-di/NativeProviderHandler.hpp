@@ -285,7 +285,8 @@ struct NativeProviderHandlerConfig
   // Finite per-host KV retention policy; authenticated turn deadlines may
   // shorten it. Valid range: 1..3600000 ms. No per-turn sliding extension.
   std::uint64_t conversationRetentionMs = 300'000;
-  ndn_service_framework::ProviderExecutionLeaseTable* executionLeaseTable = nullptr;
+  // The registration's handlers may outlive the native host during drain.
+  std::shared_ptr<ndn_service_framework::ProviderExecutionLeaseTable> executionLeaseTable;
   uint64_t executionLeaseCleanupIntervalMs = 1000;
   std::string executionLeaseTargetService;
   uint64_t executionLeaseHardDeadlineMs = 120000;

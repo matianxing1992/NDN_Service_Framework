@@ -687,12 +687,7 @@ private:
 std::string
 targetedBatchCountEvidence(const ndn_service_framework::ResponseMessage& response)
 {
-  const auto& tokens = response.getTokens();
-  const auto found = tokens.find("targeted.count");
-  if (found == tokens.end() || found->second.empty() || found->second.size() > 3 ||
-      found->second.find_first_not_of("0123456789") != std::string::npos)
-    return "unavailable";
-  return found->second;
+  return std::to_string(response.getValidatedBatchCount());
 }
 
 void
@@ -877,7 +872,7 @@ struct NativeInferenceHandle::Operation
   std::shared_ptr<NativeRequestPreparation> preparation;
   std::optional<NativePreparedInput> preparedInput;
   std::string chatCacheHint;
-  std::shared_ptr<void> inputServingLease;
+  bool forceExternalInput = false;
   std::shared_ptr<const NativeRequestContract> requestContract;
   std::uint64_t wireDeadlineMs = 0;
   std::optional<NativeEncodedRequest> encodedRequest;
@@ -1257,7 +1252,6 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
   bool deferConversationCleanup = false;
   std::function<void()> conversationTerminal;
   std::uint64_t terminalAttempt = 0;
-  std::shared_ptr<void> retiredInputServingLease;
   bool won = false;
   {
     std::lock_guard<std::mutex> lock(operation->mutex);
@@ -1344,7 +1338,6 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
     }
     operation->cleanupPending = cancelCore && !deferConversationCleanup;
     operation->phase = DiRequestPhase::Terminal;
-    retiredInputServingLease = std::move(operation->inputServingLease);
     cancelDeadline = std::move(operation->cancelDeadline);
     cancelBootstrapRetry = std::move(operation->cancelBootstrapRetry);
     cancelRecoveryRetry = std::move(operation->cancelRecoveryRetry);
@@ -1967,10 +1960,10 @@ void dispatchPlacementProbeIntentOnce(
         const auto found = currentBoots.find(provider);
         if (found != currentBoots.end() && found->is_string()) {
           const auto boot = found->get<std::string>();
-          // Production V4 epochs are numeric; Core bootstrap adds identity.
+          // Core binds the identity separately from the numeric boot epoch.
           if (!boot.empty() && std::all_of(boot.begin(), boot.end(),
                 [](unsigned char c) { return c >= '0' && c <= '9'; }))
-            tokens["targeted.expected_provider_boot"] = provider + ":" + boot;
+            tokens["targeted.expected_provider_boot"] = boot;
         }
         return tokens;
       };
@@ -2206,7 +2199,7 @@ void dispatchPlacementProbeIntentOnce(
                       requestId + " observer=" + observer +
                       " status=accepted payloadBytes=" +
                       std::to_string(bytes.size()) + " scopeDigest=" + scopeDigest +
-                      " intentNonce=" + nonce + " targetedTokenPairs=" +
+                      " intentNonce=" + nonce + " targetedBatchCount=" +
                       targetedBatchCountEvidence(response));
                     completeOne(std::move(parsed));
                   }
@@ -2349,7 +2342,7 @@ void dispatchPlacementProbeIntentOnce(
                   const auto bytes = response->getPayload();
                   diagnosis += " payloadBytes=" + std::to_string(bytes.size());
                   diagnosis += " signerMatches=" + std::to_string(signerMatches);
-                  diagnosis += " targetedTokenPairs=" + targetedBatchCountEvidence(*response);
+                  diagnosis += " targetedBatchCount=" + targetedBatchCountEvidence(*response);
                   if (signerMatches && !bytes.empty() && bytes.size() <= 512) {
                     try {
                       const std::string text(
@@ -3198,9 +3191,9 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
 void
 awaitCoreRequestBootstrap(
   const std::shared_ptr<NativeInferenceHandle::Operation>& operation, std::uint64_t sourceAttempt,
-  bool requireProducer, std::function<void()> ready, bool queryMissingStatus = true)
+  std::function<void()> ready, bool queryMissingStatus = true)
 {
-  operation->user->postToIo([operation, sourceAttempt, requireProducer,
+  operation->user->postToIo([operation, sourceAttempt,
                              ready = std::move(ready), queryMissingStatus] () mutable {
     try {
       {
@@ -3211,14 +3204,13 @@ awaitCoreRequestBootstrap(
       }
       // ServiceUser starts NAC-ABE and Controller permission discovery
       // asynchronously. Do not invoke BeginCollaboration until the
-      // protected requester can pass its admission checks. The same wait
-      // applies to protected input publication before request discovery. Retry
+      // protected requester can pass its admission checks. Retry
       // through the operation owner rather than sleeping or blocking the Face
       // I/O thread. The original request deadline remains the only budget.
       using BootstrapState = ndn_service_framework::ServiceUser::RequestBootstrapState;
       const auto bootstrap = operation->runtime ? operation->user->checkRequestBootstrap(
         ndn::Name(operation->runtime->contract.serviceName), operation->options.providerNames,
-        queryMissingStatus, requireProducer) : BootstrapState::READY;
+        queryMissingStatus, false) : BootstrapState::READY;
       if (bootstrap == BootstrapState::REVOKED)
         throw NativeDiError("NATIVE_REQUEST_AUTHORITY_WITHDRAWN", "authorization", "bootstrap",
           "Controller withdrew Requester authority for " + operation->runtime->contract.serviceName,
@@ -3232,7 +3224,7 @@ awaitCoreRequestBootstrap(
         auto ticket = operation->operationRuntime->acquire();
         auto cancelRetry = operation->operationRuntime->scheduleAt(
           ticket, std::min(operation->deadline, now + std::chrono::milliseconds(20)),
-          [operation, sourceAttempt, requireProducer, ready = std::move(ready)] () mutable {
+          [operation, sourceAttempt, ready = std::move(ready)] () mutable {
             {
               std::lock_guard<std::mutex> lock(operation->mutex);
               // The timer has fired and is no longer cancellable. Clear the
@@ -3242,7 +3234,7 @@ awaitCoreRequestBootstrap(
                   operation->attempt != sourceAttempt)
                 return;
             }
-            awaitCoreRequestBootstrap(operation, sourceAttempt, requireProducer,
+            awaitCoreRequestBootstrap(operation, sourceAttempt,
                                       std::move(ready), false);
           });
         bool retainRetry = false;
@@ -3272,7 +3264,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
 {
   const auto sourceAttempt = operation->attempt;
   const auto coreRequestId = operation->coreRequestId;
-  awaitCoreRequestBootstrap(operation, sourceAttempt, false,
+  awaitCoreRequestBootstrap(operation, sourceAttempt,
     [operation, sourceAttempt, coreRequestId] {
     try {
       {
@@ -3764,14 +3756,11 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                             generation ? NATIVE_GENERATION_SEGMENT_MANIFEST_REQUEST : "optional");
       capabilities.setField(ndn_service_framework::RequestCapabilities::PUBLIC_REQUEST_ID_FIELD,
                             operation->publicRequestId);
-      const bool supplyDiscovery = operation->encodedRequest && operation->encodedRequest->discoveryPayload &&
-        (operation->encodedRequest->automaticShapeSeed ||
-         operation->user->hasRequestScopedDefault());
-      if (supplyDiscovery)
-        capabilities.setField("RequestScopedConfidentialityV1", "required");
+      if (!operation->encodedRequest || !operation->encodedRequest->discoveryPayload)
+        throw NativeDiError("NATIVE_REQUEST_CONTRACT_INVALID", "planning", "discovery",
+                            "native offer summary is missing", operation->requestId, sourceAttempt);
       if (!operation->options.providerNames.empty() &&
           operation->options.providerNames.size() <= 16 &&
-          operation->encodedRequest &&
           !operation->encodedRequest->candidateArtifacts.empty() &&
           !operation->encodedRequest->candidateArtifactSetDigest.empty() &&
           !operation->encodedRequest->recovery) {
@@ -3902,17 +3891,15 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
             operation->requestId, sourceAttempt);
         }, "stream-error");
       };
-      std::optional<ndn::Buffer> discoveryPayload;
-      if (supplyDiscovery)
-        discoveryPayload.emplace(operation->encodedRequest->discoveryPayload->begin(),
-                                 operation->encodedRequest->discoveryPayload->end());
+      const auto& summary = *operation->encodedRequest->discoveryPayload;
+      ndn::Buffer discoveryPayload(summary.begin(), summary.end());
       operation->user->BeginCollaborationWithProviders(ndn::Name(operation->runtime->contract.serviceName),
         ndn::Buffer(operation->encodedRequest->wire.begin(), operation->encodedRequest->wire.end()),
         static_cast<int>(operation->coreOptions.ackTimeoutMs),
         static_cast<int>(operation->coreOptions.timeoutMs), ackClosed, response, timeout,
         ndn::Name(coreRequestId), std::move(ackCoverage), capabilities, operation->options.stream,
         streamEvent, streamComplete, streamError, operation->options.providerNames,
-        operation->controlStatistics, discoveryPayload);
+        operation->controlStatistics, discoveryPayload, operation->forceExternalInput);
     }
     catch (const NativeDiError& error) { failOperation(operation, error, sourceAttempt); }
     catch (...) { failOperation(operation, NativeDiError(
@@ -3930,7 +3917,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
 // constructor used by compatibility/component tests has no runtime and keeps
 // the structured not-ready failure instead of claiming a synthetic success.
 bool
-needsProtectedInputPublication(const NativeInferenceHandle::Operation& operation,
+requiresExternalInvocationInput(const NativeInferenceHandle::Operation& operation,
                                const NativePreparedInput& input)
 {
   const auto limit = operation.options.maxInlineInputBytes;
@@ -3943,50 +3930,14 @@ needsProtectedInputPublication(const NativeInferenceHandle::Operation& operation
   return input.payload.size() > *limit;
 }
 
-std::shared_ptr<void>
-publishRequestInput(const NativeInferenceHandle::Operation& operation, NativePreparedInput& input)
-{
-  NativeRequestControl control{operation.coreRequestId, operation.attempt, operation.deadline,
-    [cancelled = operation.cancelled] { return cancelled->load(); },
-    operation.options.workStatistics};
-  control.requireActive();
-  ndn_service_framework::PreparedServiceRequest context;
-  context.serviceName = ndn::Name(operation.runtime->contract.serviceName);
-  context.requestId = ndn::Name(operation.coreRequestId);
-  const auto label = "di-input-" + nativePlanningDigest(operation.coreRequestId).substr(7);
-  ndn_service_framework::LargeDataPublishOptions publicationOptions;
-  publicationOptions.requireSegmentManifests = operation.options.requireTensorSegmentManifests;
-  auto published = operation.user->publishEncryptedLargeDataFromWorker(
-    context, input.payload, label, ndn::DEFAULT_FRESHNESS_PERIOD, publicationOptions,
-    [&control] { control.requireActive(); });
-  control.requireActive();
-  if (!published.success || !published.servingLease || !published.encrypted ||
-      published.manifestName.empty() || published.plaintextSize != input.payload.size())
-    throw std::runtime_error("request input publication failed: " + published.errorMessage);
-  input.repositoryReference = nativeCanonicalJson(NativeJson{
-    {"dataName", published.manifestName.toUri(ndn::name::UriFormat::CANONICAL)},
-    {"encrypted", true}, {"plaintextSize", static_cast<std::uint64_t>(published.plaintextSize)},
-    {"authorizationScope", published.authorizationScope}, {"protectionEpoch", published.protectionEpoch},
-    {"manifestDigest", published.manifestDigest},
-    {"ciphertextDigest", published.ciphertextManifestDigest}, {"plaintextDigest", published.contentDigest}});
-  std::vector<std::uint8_t>().swap(input.payload);
-  input.validate();
-  if (control.workStatistics)
-    control.workStatistics->addCount("request.protectedInputPublishedBytes", published.plaintextSize);
-  return std::move(published.servingLease);
-}
-
 void
 dispatchOperation(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
-                  const std::function<std::chrono::steady_clock::time_point()>& now,
-                  std::shared_ptr<NativePreparedInput> pendingPublication = {})
+                  const std::function<std::chrono::steady_clock::time_point()>& now)
 {
   bool expired = false;
   {
     std::lock_guard<std::mutex> lock(operation->mutex);
-    const auto expectedPhase = pendingPublication ? DiRequestPhase::PreparingInput
-                                                  : DiRequestPhase::New;
-    if (operation->cancelled->load() || operation->phase != expectedPhase) {
+    if (operation->cancelled->load() || operation->phase != DiRequestPhase::New) {
       // cancel/close won the race: consume the late dispatch, do not resurrect.
       ++operation->staleCallbacks;
       return;
@@ -4003,68 +3954,50 @@ dispatchOperation(const std::shared_ptr<NativeInferenceHandle::Operation>& opera
   }
   if (operation->preparation) {
     NativePreparedInput prepared;
-    std::shared_ptr<void> inputServingLease;
+    bool forceExternal = false;
     try {
       const auto& input = operation->input;
       const auto& options = operation->options;
-      if (pendingPublication) {
-        prepared = std::move(*pendingPublication);
-        inputServingLease = publishRequestInput(*operation, prepared);
-      }
-      else {
-        if ((input.transportMode == NativeInputTransportMode::Inline &&
-             !input.repositoryReference.empty()) ||
-            (input.transportMode == NativeInputTransportMode::RepositoryReference &&
-             input.repositoryReference.empty()))
-          throw std::invalid_argument("native input transport and reference disagree");
-        if (input.transportMode != NativeInputTransportMode::Inline &&
-            input.transportMode != NativeInputTransportMode::RepositoryReference)
-          throw std::invalid_argument("native input transport is invalid");
-        if (!options.taskName.empty() && !input.taskName.empty() &&
-            options.taskName != input.taskName)
-          throw std::invalid_argument("request task names disagree");
-        prepared = operation->preparation->prepareInput(
-          operation->model, options.taskName.empty() ? input.taskName : options.taskName,
-          input.inputSchemaDigest, input.optionsSchemaDigest, input.payload,
-          input.repositoryReference, operation->deadline);
-        if (operation->runtime && operation->runtime->chatCacheHints &&
-            prepared.repositoryReference.empty()) {
-          auto tensors = decodeTensorBundle(prepared.payload, options.workStatistics);
-          if (tensors.size() != 1 || tensors.front().name != "chat_request" ||
-              tensors.front().elementType != TensorElementType::UInt8 ||
-              tensors.front().shape.size() != 1 || tensors.front().payload.size() > (1U << 20))
-            throw std::invalid_argument("LLAMA_CHAT_CACHE_HINT_INPUT_INVALID");
-          auto& tensor = tensors.front();
-          auto chat = nativeParseJson(std::string(tensor.payload.begin(), tensor.payload.end()), 32);
-          if (!chat.is_object() || chat.contains(LLAMA_CACHE_HINT_INPUT_FIELD))
-            throw std::invalid_argument("LLAMA_CHAT_CACHE_HINT_INPUT_INVALID");
-          auto normalized = chat;
-          const auto& runtime = *operation->runtime;
-          if (runtime.chatCacheHints->normalize(normalized)) {
-            const auto scope = NativeJson::array({runtime.requesterIdentity,
-                                                  runtime.contract.serviceName});
-            operation->chatCacheHint = runtime.chatCacheHints->fingerprint(scope, normalized);
-            chat[LLAMA_CACHE_HINT_INPUT_FIELD] = operation->chatCacheHint;
-            const auto wire = nativeCanonicalJson(chat);
-            tensor.payload.assign(wire.begin(), wire.end());
-            tensor.shape.front() = static_cast<std::int64_t>(wire.size());
-            prepared.payload = encodeTensorBundle(tensors, options.workStatistics);
-          }
-        }
-        if (needsProtectedInputPublication(*operation, prepared)) {
-          // Prepare once on the worker, then wait on the Face for the matching
-          // authorization and Producer parameters before publishing.
-          auto inputToPublish = std::make_shared<NativePreparedInput>(std::move(prepared));
-          const auto attempt = operation->attempt;
-          awaitCoreRequestBootstrap(operation, attempt, true,
-            [operation, now, inputToPublish = std::move(inputToPublish), attempt] {
-              enqueueOperation(operation, [operation, now, inputToPublish] {
-                dispatchOperation(operation, now, inputToPublish);
-              }, "prepareInput", attempt);
-            });
-          return;
+      if ((input.transportMode == NativeInputTransportMode::Inline &&
+           !input.repositoryReference.empty()) ||
+          (input.transportMode == NativeInputTransportMode::RepositoryReference &&
+           input.repositoryReference.empty()))
+        throw std::invalid_argument("native input transport and reference disagree");
+      if (input.transportMode != NativeInputTransportMode::Inline &&
+          input.transportMode != NativeInputTransportMode::RepositoryReference)
+        throw std::invalid_argument("native input transport is invalid");
+      if (!options.taskName.empty() && !input.taskName.empty() &&
+          options.taskName != input.taskName)
+        throw std::invalid_argument("request task names disagree");
+      prepared = operation->preparation->prepareInput(
+        operation->model, options.taskName.empty() ? input.taskName : options.taskName,
+        input.inputSchemaDigest, input.optionsSchemaDigest, input.payload,
+        input.repositoryReference, operation->deadline);
+      if (operation->runtime && operation->runtime->chatCacheHints &&
+          prepared.repositoryReference.empty()) {
+        auto tensors = decodeTensorBundle(prepared.payload, options.workStatistics);
+        if (tensors.size() != 1 || tensors.front().name != "chat_request" ||
+            tensors.front().elementType != TensorElementType::UInt8 ||
+            tensors.front().shape.size() != 1 || tensors.front().payload.size() > (1U << 20))
+          throw std::invalid_argument("LLAMA_CHAT_CACHE_HINT_INPUT_INVALID");
+        auto& tensor = tensors.front();
+        auto chat = nativeParseJson(std::string(tensor.payload.begin(), tensor.payload.end()), 32);
+        if (!chat.is_object() || chat.contains(LLAMA_CACHE_HINT_INPUT_FIELD))
+          throw std::invalid_argument("LLAMA_CHAT_CACHE_HINT_INPUT_INVALID");
+        auto normalized = chat;
+        const auto& runtime = *operation->runtime;
+        if (runtime.chatCacheHints->normalize(normalized)) {
+          const auto scope = NativeJson::array({runtime.requesterIdentity,
+                                                runtime.contract.serviceName});
+          operation->chatCacheHint = runtime.chatCacheHints->fingerprint(scope, normalized);
+          chat[LLAMA_CACHE_HINT_INPUT_FIELD] = operation->chatCacheHint;
+          const auto wire = nativeCanonicalJson(chat);
+          tensor.payload.assign(wire.begin(), wire.end());
+          tensor.shape.front() = static_cast<std::int64_t>(wire.size());
+          prepared.payload = encodeTensorBundle(tensors, options.workStatistics);
         }
       }
+      forceExternal = requiresExternalInvocationInput(*operation, prepared);
       if (operation->runtime && operation->runtime->automaticShapeSeedFactory) {
         if (!prepared.repositoryReference.empty())
           throw std::invalid_argument("automatic request has no shape binder or inline input");
@@ -4104,8 +4037,9 @@ dispatchOperation(const std::shared_ptr<NativeInferenceHandle::Operation>& opera
       }
       expired = now() >= operation->deadline;
       if (!expired) {
-        if (inputServingLease) std::vector<std::uint8_t>().swap(operation->input.payload);
-        operation->inputServingLease = std::move(inputServingLease);
+        operation->forceExternalInput = forceExternal;
+        if (!operation->options.generation)
+          std::vector<std::uint8_t>().swap(operation->input.payload);
         operation->preparedInput = std::move(prepared);
       }
     }
@@ -4775,6 +4709,11 @@ NativeInferenceClient::requestCooperative(
       throw NativeDiError("INVALID_REQUEST", "local", "request",
                           "native request arguments are invalid");
     }
+    if (m_user->usesInvocationV3() &&
+        (options.stream || options.conversation || !input.repositoryReference.empty() ||
+         (m_runtime && m_runtime->requiresStoredModelParts)))
+      throw NativeDiError("UNSUPPORTED_FEATURE", "local", "request",
+                          "stream, KV, external input or stored model keys require another contract");
     const NativeRequestContract* requestContract =
       m_runtime ? &m_runtime->contract : m_requestContract.get();
     if (options.requireTensorSegmentManifests && !m_runtime)

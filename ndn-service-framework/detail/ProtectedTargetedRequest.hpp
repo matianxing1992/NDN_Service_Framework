@@ -30,6 +30,22 @@ inline bool supportsBinaryTargetedKeyEnvelope(
   return protectedCarrierAllowed && binary != authenticatedOffer.end() && binary->second == "1";
 }
 
+inline bool hasUnsupportedInvocationContract(const RequestMessage& request)
+{
+  if (request.hasDeploymentIntent() || request.hasStreamRequestOptions() ||
+      request.hasEncryptedRequestInput())
+    return true;
+  if (!request.hasRequestCapabilities())
+    return false;
+  const auto& fields = request.getRequestCapabilities();
+  return (fields.hasField("DIReservationSelectionV1") &&
+          fields.getField("DIReservationSelectionV1") == "required") ||
+         fields.hasField(TARGETED_KEY_ENVELOPE_FIELD) ||
+         fields.hasField(TARGETED_BINARY_KEY_ENVELOPE_FIELD) ||
+         fields.hasField(TARGETED_COMPACT_KEY_ENVELOPE_FIELD) ||
+         fields.hasField(TARGETED_INLINE_INPUT_FIELD);
+}
+
 inline bool hasOptionalInlineTargetedInput(const RequestMessage& request)
 {
   return request.getRequestMode() == tlv::TargetedRequest &&

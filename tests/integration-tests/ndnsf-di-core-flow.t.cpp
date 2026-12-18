@@ -48,6 +48,7 @@
 #include "ndn-service-framework/EncryptedLargeDataRangeStore.hpp"
 #include "ndn-service-framework/InvocationStream.hpp"
 #include "ndnsf-integration-fixture.hpp"
+#include "fixture-controller-status.hpp"
 
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/security/verification-helpers.hpp>
@@ -535,6 +536,7 @@ makeHybrid212RunnerFactory(
 
 struct NativeIngressCaseResult
 {
+  bool invocationV3 = false;
   std::size_t responseCallbacks = 0;
   std::size_t pendingUserCalls = 0;
   std::size_t pendingProviderRequests = 0;
@@ -634,15 +636,6 @@ runNativeIngressCase(
   const std::string artifactDigest = "sha256:native-ingress-artifact";
   NativeIngressCaseResult result;
 
-  environment.user().setUseTokens(false);
-  environment.provider().setUseTokens(false);
-
-  const auto responseKey = environment.provider().prepareHybridSendKeyForTest(
-    serviceName, "RESPONSE");
-  environment.user().cacheHybridReceiveKeyForTest(
-    responseKey.keyId, responseKey.epochId, responseKey.key);
-  environment.provider().markHybridResponseKeyWrappedForTest(serviceName);
-
   NativeExecutionPlan plan;
   plan.serviceName = serviceName.toUri();
   plan.modelName = "integration-test-model";
@@ -706,7 +699,10 @@ runNativeIngressCase(
     });
 
   // Production subscriptions are installed only after service registration.
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
+  result.invocationV3 = environment.user().usesInvocationV3();
 
   // Publish a deterministic REQUEST-LARGE object without relying on NAC-ABE
   // key wrapping.  The Provider receives the exact test key through the
@@ -820,42 +816,6 @@ runNativeIngressCase(
     },
     true);
 
-  environment.user().setRequestPublisher(
-    [&] (const ndn::Name&, const ndn::Name& requestName,
-         const std::vector<ndn::Name>& providers,
-         const ndn::Name& publishedServiceName,
-         const RequestMessage& request, size_t strategy) {
-      if (providers.size() != 1 || providers.front() != providerName ||
-          publishedServiceName != serviceName || strategy != tlv::FirstResponding) {
-        throw std::runtime_error("native ingress request publisher received invalid request");
-      }
-      const auto requestBlock = request.WireEncode();
-      const auto encrypted = makeTestHybridPublication(
-        requestName, serviceName, requestId, requesterName, "REQUEST",
-        ndn::Buffer(requestBlock.data(), requestBlock.size()));
-      environment.provider().cacheHybridReceiveKeyForTest(
-        encrypted.key.keyId, encrypted.key.epochId, encrypted.key.key);
-      environment.userPubSub().publish(
-        requestName,
-        ndn::span<const uint8_t>(encrypted.wire.data(), encrypted.wire.size()));
-    });
-
-  // Deliver the deterministic ACK at the controlled fixture boundary.
-  // Responses use production encryption, decryption and callback dispatch.
-  environment.userPubSub().subscribeToProducer(
-    environment.profile().providerNode,
-    [&] (const ndn::svs::SVSPubSub::SubscriptionData& publication) {
-      if (const auto parsedAck = parseRequestAckNameV2(publication.name)) {
-        if (parsedAck->serviceName.equals(serviceName) &&
-            parsedAck->requestId.equals(requestId)) {
-          ndn::Block ackBlock(publication.data);
-          environment.user().handleRequestAckByName(publication.name, ackBlock);
-        }
-        return;
-      }
-    },
-    true);
-
   RequestMessage request;
   ndn::Buffer requestPayload(
     reinterpret_cast<const uint8_t*>(requestWireText.data()), requestWireText.size());
@@ -903,28 +863,7 @@ runNativeIngressCase(
     throw std::runtime_error("native ingress test request ID was not preserved");
   }
 
-  environment.pumpUntil([&] {
-    return result.requestObserved || result.timedOut;
-  });
-  if (!result.requestObserved ||
-      environment.provider().getPendingRequestCountForTesting() != 1) {
-    throw std::runtime_error("native ingress test did not reach provider pending request");
-  }
-
-  RequestAckMessage ack;
-  ack.setStatus(true);
-  ack.setMessage("native-ingress-ack");
-  const auto ackName = makeRequestAckNameV2(
-    providerName, requesterName, serviceName, requestId);
-  const auto ackBlock = ack.WireEncode();
-  environment.providerPubSub().publish(
-    ackName,
-    ndn::span<const uint8_t>(ackBlock.data(), ackBlock.size()));
-  if (!environment.user().handleRequestAckByName(ackName, ackBlock)) {
-    throw std::runtime_error("native ingress test ACK did not match pending request");
-  }
-
-  environment.pumpUntil([&] {
+  environment.pumpUntilWithAttributeAuthority([&] {
     if (!observedSelectionDigest.empty()) {
       const auto status = environment.provider().getSelectionExecutionStatus(
           observedSelectionDigest);
@@ -997,10 +936,29 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsNativePostSelectionAssignmentFetch)
   BOOST_CHECK(!result.timedOut);
 }
 
+// A legacy REPO_REF envelope lacks the v3 discovery binding. Its manifest
+// must never reach the input resolver, even when the object is available.
+void
+checkUnboundRepositoryInputRejected(const NativeIngressCaseResult& result)
+{
+  BOOST_REQUIRE(result.assignmentFetchCompleted);
+  BOOST_REQUIRE(result.handlerEntered);
+  BOOST_CHECK(result.requestObserved);
+  BOOST_CHECK(!result.providerInputMatches);
+  BOOST_CHECK(!result.responseReceived);
+  BOOST_CHECK(!result.timedOut);
+  BOOST_CHECK_EQUAL(result.responseCallbacks, 1U);
+  BOOST_CHECK_EQUAL(result.responseError, "DI_SELECTION_REQUEST_CONTRACT_MISMATCH");
+}
+
 BOOST_AUTO_TEST_CASE(ProductionIngressRunsNativeRepositoryReferenceIntoProvider)
 {
   const auto result = runNativeIngressCase(
     false, NativeIngressReferenceCase::Valid);
+  if (result.invocationV3) {
+    checkUnboundRepositoryInputRejected(result);
+    return;
+  }
   BOOST_CHECK(result.requestObserved);
   BOOST_CHECK(result.assignmentFetchCompleted);
   BOOST_CHECK(result.handlerEntered);
@@ -1014,6 +972,10 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRejectsMissingNativeRepositoryReference)
 {
   const auto result = runNativeIngressCase(
     false, NativeIngressReferenceCase::Missing);
+  if (result.invocationV3) {
+    checkUnboundRepositoryInputRejected(result);
+    return;
+  }
   BOOST_CHECK(result.requestObserved);
   BOOST_CHECK(result.assignmentFetchCompleted);
   BOOST_CHECK(result.handlerEntered);
@@ -1029,6 +991,10 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRejectsNativeRepositoryReferenceSizeMismat
 {
   const auto result = runNativeIngressCase(
     false, NativeIngressReferenceCase::SizeMismatch);
+  if (result.invocationV3) {
+    checkUnboundRepositoryInputRejected(result);
+    return;
+  }
   BOOST_CHECK(result.requestObserved);
   BOOST_CHECK(result.assignmentFetchCompleted);
   BOOST_CHECK(result.handlerEntered);
@@ -1142,13 +1108,6 @@ runNativeMultiRoleIngressCase(bool suppressBackboneOutput = false)
   const std::string artifactDataDigest = "sha256:native-multi-role-artifact";
   NativeMultiRoleIngressCaseResult result;
 
-  environment.user().setUseTokens(false);
-  environment.provider().setUseTokens(false);
-  const auto responseKey = environment.provider().prepareHybridSendKeyForTest(
-    serviceName, "RESPONSE");
-  environment.user().cacheHybridReceiveKeyForTest(
-    responseKey.keyId, responseKey.epochId, responseKey.key);
-
   NativeExecutionPlan plan;
   plan.serviceName = serviceName.toUri();
   plan.modelName = "integration-test-multi-role-model";
@@ -1236,8 +1195,9 @@ runNativeMultiRoleIngressCase(bool suppressBackboneOutput = false)
       nativeHandler(context, request);
     });
 
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
-  environment.provider().markHybridResponseKeyWrappedForTest(serviceName);
 
   // Publish one segmented REQUEST-LARGE object for the first envelope.  The
   // canonical assignment set is still used for all four roles; the remaining
@@ -1300,28 +1260,6 @@ runNativeMultiRoleIngressCase(bool suppressBackboneOutput = false)
     },
     true);
 
-  // Request publication is real and encrypted; only the test receive key is
-  // seeded so this gate remains independent of controller bootstrap timing.
-  environment.user().setRequestPublisher(
-    [&] (const ndn::Name&, const ndn::Name& requestName,
-         const std::vector<ndn::Name>& providers,
-         const ndn::Name& publishedServiceName,
-         const RequestMessage& request, size_t strategy) {
-      BOOST_REQUIRE_EQUAL(providers.size(), 1U);
-      BOOST_CHECK_EQUAL(providers.front(), providerName);
-      BOOST_CHECK_EQUAL(publishedServiceName, serviceName);
-      BOOST_CHECK_EQUAL(strategy, tlv::FirstResponding);
-      const auto requestBlock = request.WireEncode();
-      const auto encrypted = makeTestHybridPublication(
-        requestName, serviceName, requestId, requesterName, "REQUEST",
-        ndn::Buffer(requestBlock.data(), requestBlock.size()));
-      environment.provider().cacheHybridReceiveKeyForTest(
-        encrypted.key.keyId, encrypted.key.epochId, encrypted.key.key);
-      environment.userPubSub().publish(
-        requestName,
-        ndn::span<const uint8_t>(encrypted.wire.data(), encrypted.wire.size()));
-    });
-
   // Observe publication as well as the Requester's actual decrypted callback.
   auto observeResponse = [&] (
       const ndn::svs::SVSPubSub::SubscriptionData& publication) {
@@ -1332,7 +1270,7 @@ runNativeMultiRoleIngressCase(bool suppressBackboneOutput = false)
     }
     ndn::Block envelopeBlock(publication.data);
     HybridMessageEnvelope envelope;
-    result.responsePublished = envelope.WireDecode(envelopeBlock) &&
+    result.responsePublished = envelope.wireDecodeV3(envelopeBlock) &&
                                envelope.getMessageType() == "RESPONSE" &&
                                !envelope.getCipherText().empty();
   };
@@ -1401,24 +1339,7 @@ runNativeMultiRoleIngressCase(bool suppressBackboneOutput = false)
     requestId);
   BOOST_REQUIRE_EQUAL(returnedRequestId, requestId);
 
-  environment.pumpUntil([&] {
-    return result.requestObserved || result.timedOut;
-  });
-  BOOST_REQUIRE(result.requestObserved);
-  BOOST_REQUIRE_EQUAL(environment.provider().getPendingRequestCountForTesting(), 1U);
-
-  RequestAckMessage ack;
-  ack.setStatus(true);
-  ack.setMessage("native-multi-role-ack");
-  const auto ackName = makeRequestAckNameV2(
-    providerName, requesterName, serviceName, requestId);
-  const auto ackBlock = ack.WireEncode();
-  environment.providerPubSub().publish(
-    ackName,
-    ndn::span<const uint8_t>(ackBlock.data(), ackBlock.size()));
-  BOOST_REQUIRE(environment.user().handleRequestAckByName(ackName, ackBlock));
-
-  environment.pumpUntil([&] {
+  environment.pumpUntilWithAttributeAuthority([&] {
     if (!observedSelectionDigest.empty()) {
       const auto status = environment.provider().getSelectionExecutionStatus(
         observedSelectionDigest);
@@ -2379,6 +2300,8 @@ BOOST_AUTO_TEST_CASE(ExactTensorDataUsesSignedConsumerPullAndSameNameRetry)
   environment.bootstrap();
   BOOST_REQUIRE(environment.status() ==
                 ndn_service_framework::test::EnvironmentStatus::Ready);
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
 
   auto& producerFace = environment.providerFace(0);
@@ -2930,6 +2853,8 @@ BOOST_AUTO_TEST_CASE(V3DependencyIoPublishesManifestThenReconstructsExactSegment
     environment.bootstrap();
     BOOST_REQUIRE(environment.status() ==
                   ndn_service_framework::test::EnvironmentStatus::Ready);
+    if (!environment.user().getControllerVersion(environment.profile().serviceName))
+      installSignedFixtureStatus(environment);
     environment.enableProductionIngressForTest();
 
     auto& producerFace = environment.providerFace(0);
@@ -3102,6 +3027,8 @@ BOOST_AUTO_TEST_CASE(V3DependencyIoWaitsForInitialProducerReadiness)
   environment.bootstrap();
   BOOST_REQUIRE(environment.status() ==
                 ndn_service_framework::test::EnvironmentStatus::Ready);
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
 
   auto& producerFace = environment.providerFace(0);
@@ -3883,18 +3810,18 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsRequestSelectionAssignmentDispatch)
   environment.bootstrap();
 
   const auto serviceName = environment.profile().serviceName;
-  const auto requesterName = environment.user().getName();
   const auto providerName = environment.provider().getName();
   const auto requestId = ndn::Name("/production-ingress-request");
 
   std::atomic<bool> handlerCalled{false};
-  environment.provider().setUseTokens(false);
   environment.provider().addCollaborationHandler(
       serviceName,
       [&] (ServiceProvider::CollaborationContext&, const RequestMessage& request) {
         BOOST_CHECK_EQUAL(request.getPayload().size(), 18);
         handlerCalled = true;
       });
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
 
   RequestMessage request;
@@ -3903,53 +3830,24 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsRequestSelectionAssignmentDispatch)
   ndn::Buffer requestPayload(
       reinterpret_cast<const uint8_t*>(requestText.data()), requestText.size());
   request.setPayload(requestPayload, requestPayload.size());
-  const auto requestName = makeRequestNameV2(requesterName, serviceName, requestId);
-  const auto requestWire = request.WireEncode();
-  const auto encryptedRequest = makeTestHybridPublication(
-      requestName, serviceName, requestId, requesterName, "REQUEST",
-      ndn::Buffer(requestWire.data(), requestWire.size()));
-  environment.provider().cacheHybridReceiveKeyForTest(
-      encryptedRequest.key.keyId, encryptedRequest.key.epochId,
-      encryptedRequest.key.key);
-
-  environment.userPubSub().publish(
-      requestName,
-      ndn::span<const uint8_t>(encryptedRequest.wire.data(),
-                               encryptedRequest.wire.size()));
-  environment.pumpUntil([&] {
-    return environment.provider().getPendingRequestCountForTesting() == 1;
-  });
-  BOOST_CHECK_EQUAL(environment.provider().getPendingRequestCountForTesting(), 1U);
-
   CollaborationAssignmentEnvelope assignment;
   assignment.role = "backbone";
   assignment.assignedArtifact = ndn::Name("/artifact/backbone");
   const std::string opaqueText = "device=cpu;rank=0";
   assignment.opaquePayload = ndn::Buffer(
       reinterpret_cast<const uint8_t*>(opaqueText.data()), opaqueText.size());
-  SelectionProviderEntry providerEntry;
-  providerEntry.providerName = providerName;
-  providerEntry.assignmentPayload = encodeCollaborationAssignmentEnvelope(assignment);
-
-  ServiceSelectionMessage selection;
-  selection.setRequestIDs({requestId.toUri()});
-  selection.setAttempt(1);
-  selection.addProviderEntry(providerEntry);
-  const auto selectionName = makeServiceSelectionNameV2(
-      requesterName, providerName, serviceName, requestId);
-  const auto selectionWire = selection.WireEncode();
-  const auto encryptedSelection = makeTestHybridPublication(
-      selectionName, serviceName, requestId, requesterName, "SELECTION",
-      ndn::Buffer(selectionWire.data(), selectionWire.size()));
-  environment.provider().cacheHybridReceiveKeyForTest(
-      encryptedSelection.key.keyId, encryptedSelection.key.epochId,
-      encryptedSelection.key.key);
-
-  environment.userPubSub().publish(
-      selectionName,
-      ndn::span<const uint8_t>(encryptedSelection.wire.data(),
-                               encryptedSelection.wire.size()));
-  environment.pumpUntil([&] { return handlerCalled.load(); });
+  const auto submitted = environment.user().RequestService(
+    {providerName}, serviceName, request, 200,
+    ServiceUser::AckCandidatesHandler([&] (const std::vector<AckSelectionCandidate>& candidates) {
+      BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
+      BOOST_REQUIRE_EQUAL(candidates.front().providerName, providerName);
+      BOOST_REQUIRE(environment.user().setSelectionAssignmentPayloadForRequest(
+        requestId, providerName, encodeCollaborationAssignmentEnvelope(assignment)));
+      return candidates;
+    }),
+    3000, [] (const ndn::Name&) {}, [] (const ResponseMessage&) {}, tlv::AllSelected, requestId);
+  BOOST_REQUIRE_EQUAL(submitted, requestId);
+  environment.pumpUntilWithAttributeAuthority([&] { return handlerCalled.load(); });
 
   BOOST_CHECK(handlerCalled);
   BOOST_CHECK_EQUAL(environment.provider().getPendingRequestCountForTesting(), 0U);
@@ -3969,42 +3867,15 @@ BOOST_AUTO_TEST_CASE(DeferredCollaborationAdvertisesDataV1ProviderOffer)
   environment.bootstrap();
 
   const auto serviceName = environment.profile().serviceName;
-  const auto requesterName = environment.user().getName();
   const auto providerName = environment.provider().getName();
   const auto requestId = ndn::Name("/d2b-capability-offer");
 
-  environment.user().setUseTokens(false);
-  environment.provider().setUseTokens(false);
-  const auto ackKey = environment.provider().prepareHybridSendKeyForTest(
-    serviceName, "ACK");
-  environment.user().cacheHybridReceiveKeyForTest(
-    ackKey.keyId, ackKey.epochId, ackKey.key);
-  environment.provider().markHybridResponseKeyWrappedForTest(serviceName);
   environment.provider().addCollaborationHandler(
     serviceName,
     [] (ServiceProvider::CollaborationContext&, const RequestMessage&) {});
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
-
-  environment.user().setRequestPublisher(
-    [&] (const ndn::Name&, const ndn::Name& requestName,
-         const std::vector<ndn::Name>&, const ndn::Name& publishedService,
-         const RequestMessage& request, size_t strategy) {
-      BOOST_CHECK_EQUAL(publishedService, serviceName);
-      BOOST_CHECK_EQUAL(strategy, tlv::AllSelected);
-      BOOST_REQUIRE(request.hasRequestCapabilities());
-      BOOST_CHECK_EQUAL(
-        request.getRequestCapabilities().getField("NDNSF_DATA_V1"),
-        "required");
-      const auto requestBlock = request.WireEncode();
-      const auto encrypted = makeTestHybridPublication(
-        requestName, serviceName, requestId, requesterName, "REQUEST",
-        ndn::Buffer(requestBlock.data(), requestBlock.size()));
-      environment.provider().cacheHybridReceiveKeyForTest(
-        encrypted.key.keyId, encrypted.key.epochId, encrypted.key.key);
-      environment.userPubSub().publish(
-        requestName,
-        ndn::span<const uint8_t>(encrypted.wire.data(), encrypted.wire.size()));
-    });
 
   RequestCapabilities capabilities;
   capabilities.setField("NDNSF_DATA_V1", "required");
@@ -4023,29 +3894,20 @@ BOOST_AUTO_TEST_CASE(DeferredCollaborationAdvertisesDataV1ProviderOffer)
     capabilities);
   BOOST_REQUIRE_EQUAL(returnedRequestId, requestId);
 
-  environment.pumpUntil([&] { return closure.has_value() || timedOut; });
+  environment.pumpUntilWithAttributeAuthority([&] { return closure.has_value() || timedOut; });
   BOOST_REQUIRE(!timedOut);
   BOOST_REQUIRE(closure.has_value());
   BOOST_REQUIRE_EQUAL(closure->candidates.size(), 1U);
   const auto& candidate = closure->candidates.front();
   BOOST_CHECK_EQUAL(candidate.providerName, providerName);
-  BOOST_REQUIRE(candidate.ack.hasSelectionInputKeyOffer());
-  const auto& offer = candidate.ack.getSelectionInputKeyOffer();
-  BOOST_CHECK_EQUAL(offer.getField("recipient"), providerName.toUri());
-  BOOST_CHECK(!offer.getField("recipientPublicKey").empty());
-  BOOST_CHECK(!offer.getField("recipientCertName").empty());
-  BOOST_CHECK(!offer.getField("recipientCertDigest").empty());
-  BOOST_CHECK(!offer.getField("providerBootEpoch").empty());
-  BOOST_CHECK(!offer.getField("ndnsfDataV1EndpointPrefix").empty());
+  BOOST_CHECK(closure->invocationV3);
+  BOOST_CHECK(!candidate.ack.hasSelectionInputKeyOffer());
+  BOOST_CHECK(candidate.authenticationEvidence.trustSchemaValidated);
+  BOOST_CHECK_EQUAL(candidate.authenticationEvidence.signerIdentity, providerName.toUri());
+  BOOST_CHECK(!candidate.authenticationEvidence.wireDigest.empty());
 }
 
-/**
- * Full wire-level gate for the request -> ACK -> Selection/assignment ->
- * Response path.  The test uses deterministic Hybrid envelopes and seeded
- * receive keys so it does not depend on controller bootstrap, but every
- * packet is delivered through the real User/Provider SVSPubSub subscriptions;
- * no post-decryption callback is invoked by the test.
- */
+// All four publications traverse the real protected SVS subscriptions.
 BOOST_AUTO_TEST_CASE(ProductionIngressRunsEndToEndSelectionAssignmentResponse)
 {
   test::BootstrapProfile profile;
@@ -4054,19 +3916,15 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsEndToEndSelectionAssignmentResponse)
   environment.bootstrap();
 
   const auto serviceName = environment.profile().serviceName;
-  const auto requesterName = environment.user().getName();
   const auto providerName = environment.provider().getName();
   const auto requestId = ndn::Name("/production-e2e-request");
 
-  std::atomic<bool> requestObserved{false};
   std::atomic<bool> ackObserved{false};
   std::atomic<bool> selectionObserved{false};
   std::atomic<bool> assignmentDispatched{false};
   std::atomic<bool> responseReceived{false};
   std::atomic<bool> timedOut{false};
 
-  environment.user().setUseTokens(false);
-  environment.provider().setUseTokens(false);
   environment.provider().addCollaborationHandler(
       serviceName,
       [&] (ServiceProvider::CollaborationContext& context,
@@ -4076,45 +3934,16 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsEndToEndSelectionAssignmentResponse)
         for (const auto& roleProvider : context.assignment().roleProviders) {
           BOOST_CHECK_EQUAL(roleProvider.second, providerName.toUri());
         }
-        assignmentDispatched = true;
+        if (!assignmentDispatched.exchange(true)) {
+          const std::string reply = "e2e-response";
+          context.publishFinalResponse(ndn::Buffer(reply.begin(), reply.end()));
+        }
       });
   // Register the service before attaching production subscriptions so the
   // provider installs its service-specific REQUEST/SELECTION regexes.
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
-
-  // This observer is intentionally separate from the production callback. It
-  // records that the request publication reached the Provider's SVS node
-  // before the test injects the deterministic ACK.
-  environment.providerPubSub().subscribeToProducer(
-      environment.profile().userNode,
-      [&] (const ndn::svs::SVSPubSub::SubscriptionData& publication) {
-        const auto parsed = parseRequestNameV2(publication.name);
-        if (parsed && parsed->serviceName.equals(serviceName) &&
-            parsed->requestId.equals(requestId)) {
-          requestObserved = true;
-        }
-      },
-      true);
-
-  environment.user().setRequestPublisher(
-      [&] (const ndn::Name&, const ndn::Name& requestName,
-           const std::vector<ndn::Name>& providers,
-           const ndn::Name& publishedServiceName,
-           const RequestMessage& request, size_t strategy) {
-        BOOST_REQUIRE_EQUAL(providers.size(), 1U);
-        BOOST_CHECK_EQUAL(providers.front(), providerName);
-        BOOST_CHECK_EQUAL(publishedServiceName, serviceName);
-        BOOST_CHECK_EQUAL(strategy, tlv::FirstResponding);
-        const auto requestBlock = request.WireEncode();
-        const auto encrypted = makeTestHybridPublication(
-            requestName, serviceName, requestId, requesterName, "REQUEST",
-            ndn::Buffer(requestBlock.data(), requestBlock.size()));
-        environment.provider().cacheHybridReceiveKeyForTest(
-            encrypted.key.keyId, encrypted.key.epochId, encrypted.key.key);
-        environment.userPubSub().publish(
-            requestName,
-            ndn::span<const uint8_t>(encrypted.wire.data(), encrypted.wire.size()));
-      });
 
   RequestMessage request;
   const std::string payload = "e2e-payload";
@@ -4124,10 +3953,6 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsEndToEndSelectionAssignmentResponse)
   request.setPolicyEpoch(environment.user().getCurrentPolicyEpoch());
 
   const auto returnedRequestId = environment.user().RequestService(
-      // The ACK is injected only after the real Provider REQUEST subscription
-      // has observed and decrypted the publication.  A 40 ms window expires
-      // before that production-ingress round-trip on a loaded CI host, so it
-      // tests timer expiry instead of the Selection path.
       std::vector<ndn::Name>{providerName}, serviceName, request, 500,
       ServiceUser::AckCandidatesHandler(
           [&] (const std::vector<AckSelectionCandidate>& candidates) {
@@ -4163,7 +3988,7 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsEndToEndSelectionAssignmentResponse)
       3000,
       [&] (const ndn::Name&) { timedOut = true; },
       [&] (const ResponseMessage& response) {
-        responseReceived = response.getStatus() &&
+        responseReceived = response.getStatus() && response.getProviderIdentity() == providerName.toUri() &&
                            std::string(reinterpret_cast<const char*>(
                                response.getPayload().data()),
                                response.getPayload().size()) == "e2e-response";
@@ -4172,55 +3997,12 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsEndToEndSelectionAssignmentResponse)
       requestId);
   BOOST_REQUIRE_EQUAL(returnedRequestId, requestId);
 
-  environment.pumpUntil([&] {
-    return requestObserved.load() &&
-           environment.provider().getPendingRequestCountForTesting() == 1;
-  });
-  BOOST_CHECK(requestObserved);
-  BOOST_CHECK_EQUAL(environment.provider().getPendingRequestCountForTesting(), 1U);
-
-  RequestAckMessage ack;
-  ack.setStatus(true);
-  ack.setMessage("e2e-ack");
-  const auto ackName = makeRequestAckNameV2(
-      providerName, requesterName, serviceName, requestId);
-  const auto ackBlock = ack.WireEncode();
-  const auto encryptedAck = makeTestHybridPublication(
-      ackName, serviceName, requestId, providerName, "ACK",
-      ndn::Buffer(ackBlock.data(), ackBlock.size()));
-  environment.user().cacheHybridReceiveKeyForTest(
-      encryptedAck.key.keyId, encryptedAck.key.epochId, encryptedAck.key.key);
-  environment.providerPubSub().publish(
-      ackName,
-      ndn::span<const uint8_t>(encryptedAck.wire.data(), encryptedAck.wire.size()));
-
-  environment.pumpUntil([&] { return assignmentDispatched || timedOut; });
+  environment.pumpUntilWithAttributeAuthority([&] { return responseReceived || timedOut; });
   BOOST_CHECK(ackObserved);
   BOOST_CHECK(!timedOut);
   BOOST_CHECK(assignmentDispatched);
   BOOST_CHECK_EQUAL(environment.provider().getPendingRequestCountForTesting(), 0U);
 
-  ResponseMessage response;
-  response.setStatus(true);
-  const std::string responseText = "e2e-response";
-  ndn::Buffer responsePayload(
-      reinterpret_cast<const uint8_t*>(responseText.data()), responseText.size());
-  response.setPayload(responsePayload, responsePayload.size());
-  const auto responseName = makeResponseNameV2(
-      providerName, requesterName, serviceName, requestId);
-  const auto responseBlock = response.WireEncode();
-  const auto encryptedResponse = makeTestHybridPublication(
-      responseName, serviceName, requestId, providerName, "RESPONSE",
-      ndn::Buffer(responseBlock.data(), responseBlock.size()));
-  environment.user().cacheHybridReceiveKeyForTest(
-      encryptedResponse.key.keyId, encryptedResponse.key.epochId,
-      encryptedResponse.key.key);
-  environment.providerPubSub().publish(
-      responseName,
-      ndn::span<const uint8_t>(encryptedResponse.wire.data(),
-                               encryptedResponse.wire.size()));
-
-  environment.pumpUntil([&] { return responseReceived || timedOut; });
   BOOST_CHECK(selectionObserved);
   BOOST_CHECK(responseReceived);
   BOOST_CHECK(!timedOut);
@@ -4253,8 +4035,6 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsD2aAssignmentIntoTwoDeviceRuntime)
   std::atomic<size_t> runtimeOutputCount{0};
   std::atomic<size_t> runtimeMaxActive{0};
 
-  environment.user().setUseTokens(false);
-  environment.provider().setUseTokens(false);
   environment.provider().addCollaborationHandler(
       serviceName,
       [&] (ServiceProvider::CollaborationContext& context,
@@ -4312,6 +4092,8 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsD2aAssignmentIntoTwoDeviceRuntime)
 
   // Service registration must precede production SVS registration so the
   // service-specific REQUEST and SELECTION regexes are installed.
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
   environment.user().setRequestPublisher(
       [&] (const ndn::Name&, const ndn::Name& requestName,
@@ -4614,10 +4396,6 @@ runProductionD2bDataV1Case(ProductionD2bDataV1Fault fault)
   auto fetchFuture = fetchPromise->get_future();
   std::thread fetchThread;
 
-  environment.user().setUseTokens(false);
-  for (size_t index = 0; index < environment.providerCount(); ++index) {
-    environment.provider(index).setUseTokens(false);
-  }
   environment.provider(0).addCollaborationHandler(
       serviceName,
       [&] (ServiceProvider::CollaborationContext& context,
@@ -4666,6 +4444,8 @@ runProductionD2bDataV1Case(ProductionD2bDataV1Fault fault)
               }
             });
       });
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
 
   // CommitCollaborationPlan owns Selection publication.  Route its encrypted
@@ -5050,7 +4830,6 @@ runProductionNativeD2bCase(bool tamperCapability,
   for (size_t index = 0; index < environment.providerCount(); ++index) {
     auto& provider = environment.provider(index);
     if (!streamed) {
-      provider.setUseTokens(false);
     }
     provider.markHybridResponseKeyWrappedForTest(serviceName);
     if (!streamed) {
@@ -5162,9 +4941,10 @@ runProductionNativeD2bCase(bool tamperCapability,
       });
   }
 
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
   if (!streamed) {
-    environment.user().setUseTokens(false);
     const auto assignmentKey =
       environment.user().prepareHybridSendKeyForTest(
         serviceName, "REQUEST-LARGE");
@@ -6100,6 +5880,8 @@ runSpec175NativeTinyOneRoleCase(RequestStatisticsFault statisticsFault = Request
       nativeHandler(context, request);
     });
 
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
   environment.provider().markHybridResponseKeyWrappedForTest(serviceName);
   const auto selectionKey = environment.user().prepareHybridSendKeyForTest(
@@ -7288,6 +7070,8 @@ runSpec175NativeTinyMultiProviderCase(std::size_t providerCount,
       });
   }
 
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
   for (std::size_t index = 0; index < environment.providerCount(); ++index) {
     environment.provider(index).markHybridResponseKeyWrappedForTest(serviceName);
@@ -8568,53 +8352,6 @@ struct Spec231DiScopeExit
   }
 };
 
-ndn_service_framework::ControllerVersion
-spec231InstallStatus(ndn_service_framework::test::NdnsfIntegrationEnvironment& environment,
-                     std::optional<size_t> revokedProvider = std::nullopt,
-                     std::optional<ndn::Name> serviceOverride = std::nullopt,
-                     std::optional<ndn_service_framework::ControllerVersion> version = std::nullopt)
-{
-  using namespace ndn_service_framework;
-  const auto service = serviceOverride.value_or(environment.profile().serviceName);
-  const auto current = environment.user().getControllerVersion(service);
-  const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-    std::chrono::system_clock::now().time_since_epoch()).count());
-  const ControllerVersion next = version.value_or(current
-    ? ControllerVersion{current->controllerGenerationTimestamp, current->controllerEpoch + 1}
-    : ControllerVersion{now, 1});
-  const auto certificate = environment.keyChain().getPib()
-    .getIdentity(environment.profile().attributeAuthority).getDefaultKey().getDefaultCertificate();
-  PolicyStatusData status;
-  status.setServiceName(service);
-  status.setControllerVersion(next);
-  status.setValidity(now - 1000, now + 120000);
-  status.setPolicyDigest("sha256:" + std::string(64, revokedProvider ? 'b' : 'a'));
-  status.setAbePublicParametersName(environment.attributeAuthorityPublicParametersName());
-  status.setAbePublicParametersDigest(environment.attributeAuthorityPublicParametersDigest());
-  status.setControllerCertificate(certificate.getName());
-  if (revokedProvider) {
-    RevocationTarget target;
-    target.kind = RevocationKind::IDENTITY;
-    target.targetIdentity = environment.provider(*revokedProvider).getName();
-    status.addRevocation(target);
-  }
-  ndn::Data packet(makePolicyStatusName(certificate.getIdentity(), service, next));
-  packet.setContent(status.wireEncode());
-  environment.keyChain().sign(packet, ndn::security::signingByCertificate(certificate));
-  const auto valid = ndn::security::verifySignature(packet, certificate);
-  BOOST_REQUIRE(valid);
-  if (revokedProvider) {
-    BOOST_REQUIRE(environment.provider(*revokedProvider).installControllerStatus(status, valid));
-    BOOST_CHECK(environment.provider(*revokedProvider).getControllerVersion(service) == next);
-  }
-  else {
-    BOOST_REQUIRE(environment.user().installControllerStatus(status, valid));
-    for (size_t i = 0; i < environment.providerCount(); ++i)
-      BOOST_REQUIRE(environment.provider(i).installControllerStatus(status, valid));
-  }
-  return next;
-}
-
 std::optional<ndn::Name>
 spec231TensorSuffix(const ndn::Name& name, const ndn::Name& producer)
 {
@@ -8918,9 +8655,9 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   std::vector<ndn::signal::ScopedConnection> spec231Bridges;
   if (spec231) {
     BOOST_REQUIRE_EQUAL(environment.providerCount(), colocated ? 1U : 2U);
-    const auto version = spec231InstallStatus(environment);
+    const auto version = installSignedFixtureStatus(environment);
     if (spec231->useExecutionLeases)
-      spec231InstallStatus(environment, std::nullopt, ndn::Name(EXECUTION_LEASE_SERVICE_NAME), version);
+      installSignedFixtureStatus(environment, std::nullopt, ndn::Name(EXECUTION_LEASE_SERVICE_NAME), version);
     if (!colocated) spec231Bridges = spec231ConnectPeers(environment, *spec231);
     if (spec231->observeDependencyRoute) {
       const auto isDependencyPacket = [&environment](const ndn::Name& name) {
@@ -9994,6 +9731,8 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
       environment.provider(index).setUseTokens(true);
   }
 
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
   for (std::size_t index = 0; index < environment.providerCount(); ++index) {
     auto& provider = environment.provider(index);
@@ -10512,7 +10251,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
         spec231->release.store(true);
       }
       else if (spec231->fault == Spec231DiFault::REVOKE_NEXT_INPUT) {
-        spec231InstallStatus(environment, 0);
+        installSignedFixtureStatus(environment, 0);
         spec231->revokedStatusInstalled = true;
         spec231->release.store(true);
       }
@@ -12720,7 +12459,6 @@ BOOST_AUTO_TEST_CASE(ProductionNativeHandlersRunD2h121ToOracleResponse)
   };
   for (size_t provider = 0; provider < environment.providerCount(); ++provider) {
     auto& serviceProvider = environment.provider(provider);
-    serviceProvider.setUseTokens(false);
     const auto responseKey = serviceProvider.prepareHybridSendKeyForTest(
       serviceName, "RESPONSE");
     environment.user().cacheHybridReceiveKeyForTest(
@@ -12785,8 +12523,9 @@ BOOST_AUTO_TEST_CASE(ProductionNativeHandlersRunD2h121ToOracleResponse)
       });
   }
 
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
-  environment.user().setUseTokens(false);
   const auto assignmentKey = environment.user().prepareHybridSendKeyForTest(
     serviceName, "REQUEST-LARGE");
   for (size_t provider = 0; provider < environment.providerCount(); ++provider) {
@@ -13224,7 +12963,6 @@ BOOST_AUTO_TEST_CASE(ProductionNativeHandlersRunD2h212ToCompleteOracleResponse)
   };
   for (size_t provider = 0; provider < environment.providerCount(); ++provider) {
     auto& serviceProvider = environment.provider(provider);
-    serviceProvider.setUseTokens(false);
     const auto responseKey = serviceProvider.prepareHybridSendKeyForTest(
       serviceName, "RESPONSE");
     environment.user().cacheHybridReceiveKeyForTest(
@@ -13289,8 +13027,9 @@ BOOST_AUTO_TEST_CASE(ProductionNativeHandlersRunD2h212ToCompleteOracleResponse)
       });
   }
 
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
-  environment.user().setUseTokens(false);
   const auto assignmentKey = environment.user().prepareHybridSendKeyForTest(
     serviceName, "REQUEST-LARGE");
   for (size_t provider = 0; provider < environment.providerCount(); ++provider) {
@@ -13603,9 +13342,7 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsD2hFrozenHeterogeneousMappings)
     std::atomic<bool> ackObserved{false};
     std::atomic<bool> timedOut{false};
 
-    environment.user().setUseTokens(false);
     for (size_t index = 0; index < environment.providerCount(); ++index) {
-      environment.provider(index).setUseTokens(false);
       environment.provider(index).addCollaborationHandler(
           serviceName,
           [&, index, mappingCopy] (ServiceProvider::CollaborationContext& context,
@@ -13650,6 +13387,8 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsD2hFrozenHeterogeneousMappings)
           });
     }
 
+    if (!environment.user().getControllerVersion(environment.profile().serviceName))
+      installSignedFixtureStatus(environment);
     environment.enableProductionIngressForTest();
     environment.user().setRequestPublisher(
         [&] (const ndn::Name&, const ndn::Name& requestName,
@@ -13774,7 +13513,6 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsFourProviderRoleSplitRequestSelectionR
   environment.bootstrap();
 
   const auto serviceName = environment.profile().serviceName;
-  const auto requesterName = environment.user().getName();
   std::vector<ndn::Name> providerNames;
   providerNames.reserve(environment.providerCount());
   for (size_t index = 0; index < environment.providerCount(); ++index) {
@@ -13782,17 +13520,14 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsFourProviderRoleSplitRequestSelectionR
   }
   const auto requestId = ndn::Name("/production-four-provider-request");
 
-  std::array<std::atomic<bool>, 4> requestObserved{};
   std::array<std::atomic<bool>, 4> handlerCalled{};
   std::array<std::atomic<bool>, 4> responseObserved{};
   std::atomic<bool> ackObserved{false};
   std::atomic<bool> selectionPublished{false};
   std::atomic<bool> timedOut{false};
 
-  environment.user().setUseTokens(false);
   for (size_t index = 0; index < environment.providerCount(); ++index) {
     auto& provider = environment.provider(index);
-    provider.setUseTokens(false);
     provider.addCollaborationHandler(
         serviceName,
         [&, index] (ServiceProvider::CollaborationContext& context,
@@ -13810,44 +13545,14 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsFourProviderRoleSplitRequestSelectionR
           }
           BOOST_CHECK_EQUAL(roleIt->second, providerNames[index].toUri());
           handlerCalled[index] = true;
+          const auto reply = "d0-response-" + std::to_string(index);
+          context.publishFinalResponse(ndn::Buffer(reply.begin(), reply.end()));
         });
   }
   // Service registration must precede production SVS subscription setup.
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
-
-  for (size_t index = 0; index < environment.providerCount(); ++index) {
-    environment.providerPubSub(index).subscribeToProducer(
-        environment.profile().userNode,
-        [&, index] (const ndn::svs::SVSPubSub::SubscriptionData& publication) {
-          const auto parsed = parseRequestNameV2(publication.name);
-          if (parsed && parsed->serviceName.equals(serviceName) &&
-              parsed->requestId.equals(requestId)) {
-            requestObserved[index] = true;
-          }
-        },
-        true);
-  }
-
-  environment.user().setRequestPublisher(
-      [&] (const ndn::Name&, const ndn::Name& requestName,
-           const std::vector<ndn::Name>& providers,
-           const ndn::Name& publishedServiceName,
-           const RequestMessage& request, size_t strategy) {
-        BOOST_REQUIRE_EQUAL(providers.size(), providerNames.size());
-        BOOST_CHECK_EQUAL(publishedServiceName, serviceName);
-        BOOST_CHECK_EQUAL(strategy, tlv::AllSelected);
-        const auto requestBlock = request.WireEncode();
-        const auto encrypted = makeTestHybridPublication(
-            requestName, serviceName, requestId, requesterName, "REQUEST",
-            ndn::Buffer(requestBlock.data(), requestBlock.size()));
-        for (size_t index = 0; index < environment.providerCount(); ++index) {
-          environment.provider(index).cacheHybridReceiveKeyForTest(
-              encrypted.key.keyId, encrypted.key.epochId, encrypted.key.key);
-        }
-        environment.userPubSub().publish(
-            requestName,
-            ndn::span<const uint8_t>(encrypted.wire.data(), encrypted.wire.size()));
-      });
 
   RequestMessage request;
   const std::string payload = "four-provider";
@@ -13892,99 +13597,31 @@ BOOST_AUTO_TEST_CASE(ProductionIngressRunsFourProviderRoleSplitRequestSelectionR
       3000,
       [&] (const ndn::Name&) { timedOut = true; },
       [&] (const ResponseMessage& response) {
-        if (response.getStatus()) {
-          // The response callback is shared by the four selected Providers;
-          // the individual provider ingress is asserted below.
-          for (auto& seen : responseObserved) {
-            if (!seen.exchange(true)) {
-              break;
-            }
-          }
-        }
+        BOOST_REQUIRE(response.getStatus());
+        const auto it = std::find(providerNames.begin(), providerNames.end(),
+                                  ndn::Name(response.getProviderIdentity()));
+        BOOST_REQUIRE(it != providerNames.end());
+        const auto index = std::distance(providerNames.begin(), it);
+        const auto bytes = response.getPayload();
+        BOOST_CHECK_EQUAL(std::string(bytes.begin(), bytes.end()),
+                          "d0-response-" + std::to_string(index));
+        BOOST_CHECK(!responseObserved[index].exchange(true));
       },
       tlv::AllSelected,
       requestId);
   BOOST_REQUIRE_EQUAL(returnedRequestId, requestId);
 
-  environment.pumpUntil([&] {
-    bool allRequests = true;
-    for (const auto& observed : requestObserved) {
-      allRequests = allRequests && observed.load();
-    }
-    bool allPending = true;
-    for (size_t index = 0; index < environment.providerCount(); ++index) {
-      allPending = allPending &&
-          environment.provider(index).getPendingRequestCountForTesting() == 1;
-    }
-    return allRequests && allPending;
-  });
-  for (const auto& observed : requestObserved) {
-    BOOST_CHECK(observed);
-  }
-
-  for (size_t index = 0; index < environment.providerCount(); ++index) {
-    RequestAckMessage ack;
-    ack.setStatus(true);
-    ack.setMessage("d0-ack-" + std::to_string(index));
-    const auto ackName = makeRequestAckNameV2(
-        providerNames[index], requesterName, serviceName, requestId);
-    const auto ackBlock = ack.WireEncode();
-    const auto encrypted = makeTestHybridPublication(
-        ackName, serviceName, requestId, providerNames[index], "ACK",
-        ndn::Buffer(ackBlock.data(), ackBlock.size()));
-    environment.user().cacheHybridReceiveKeyForTest(
-        encrypted.key.keyId, encrypted.key.epochId, encrypted.key.key);
-    environment.providerPubSub(index).publish(
-        ackName,
-        ndn::span<const uint8_t>(encrypted.wire.data(), encrypted.wire.size()));
-  }
-
-  environment.pumpUntil([&] {
-    return ackObserved.load() || timedOut.load();
-  });
-  BOOST_CHECK(ackObserved);
-  BOOST_CHECK(selectionPublished);
-
-  environment.pumpUntil([&] {
-    bool allHandlers = true;
-    for (const auto& called : handlerCalled) {
-      allHandlers = allHandlers && called.load();
-    }
-    return allHandlers || timedOut.load();
-  });
-  for (const auto& called : handlerCalled) {
-    BOOST_CHECK(called);
-  }
-  BOOST_CHECK(!timedOut);
-
-  for (size_t index = 0; index < environment.providerCount(); ++index) {
-    ResponseMessage response;
-    response.setStatus(true);
-    const std::string responseText = "d0-response-" + std::to_string(index);
-    ndn::Buffer responsePayload(
-        reinterpret_cast<const uint8_t*>(responseText.data()),
-        responseText.size());
-    response.setPayload(responsePayload, responsePayload.size());
-    const auto responseName = makeResponseNameV2(
-        providerNames[index], requesterName, serviceName, requestId);
-    const auto responseBlock = response.WireEncode();
-    const auto encrypted = makeTestHybridPublication(
-        responseName, serviceName, requestId, providerNames[index], "RESPONSE",
-        ndn::Buffer(responseBlock.data(), responseBlock.size()));
-    environment.user().cacheHybridReceiveKeyForTest(
-        encrypted.key.keyId, encrypted.key.epochId, encrypted.key.key);
-    environment.providerPubSub(index).publish(
-        responseName,
-        ndn::span<const uint8_t>(encrypted.wire.data(), encrypted.wire.size()));
-  }
-
-  environment.pumpUntil([&] {
+  environment.pumpUntilWithAttributeAuthority([&] {
     bool allResponses = true;
     for (const auto& observed : responseObserved) {
       allResponses = allResponses && observed.load();
     }
     return allResponses || timedOut.load();
   });
+  BOOST_CHECK(ackObserved);
+  BOOST_CHECK(selectionPublished);
+  for (const auto& called : handlerCalled)
+    BOOST_CHECK(called);
   for (const auto& observed : responseObserved) {
     BOOST_CHECK(observed);
   }
@@ -14334,6 +13971,8 @@ BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsSameProviderMultiRoleCollaborat
         environment.markRequestPublished(scope);
       });
 
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
   environment.provider().markHybridResponseKeyWrappedForTest(serviceName);
   const auto ackKey = environment.provider().prepareHybridSendKeyForTest(
@@ -14508,6 +14147,8 @@ BOOST_AUTO_TEST_CASE(CoreCommitAssignmentSizeBoundariesRoundTrip)
             ServiceProvider::InputFetchDisposition::NOT_SCOPED);
           context.publishFinalResponse(ndn::Buffer{0x6f, 0x6b});
         });
+      if (!environment.user().getControllerVersion(environment.profile().serviceName))
+        installSignedFixtureStatus(environment);
       environment.enableProductionIngressForTest();
       environment.provider().markHybridResponseKeyWrappedForTest(serviceName);
       for (const auto* direction : {"ACK", "RESPONSE"}) {
@@ -14745,6 +14386,8 @@ BOOST_AUTO_TEST_CASE(Spec196CoreTargetedResponseMergesIntoPlacementSnapshot)
   BOOST_REQUIRE_MESSAGE(environment.status() == test::EnvironmentStatus::Ready,
                         environment.failureReason());
   environment.pumpUntilReady();
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
   environment.pumpUntilReady();
 

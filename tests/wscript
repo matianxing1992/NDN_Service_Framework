@@ -1892,15 +1892,16 @@ def build(bld):
                 name='placement-composition',
                 source=[bld.path.parent.find_node('tests/main.cpp'),
                         bld.path.find_node('integration-tests/di-prepared-request.t.cpp'),
-                        bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp')] +
-                       di_integration_sources,
+                        bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp'),
+                        bld.path.parent.find_node('NDNSF-DistributedInference/cpp/ndnsf-di/Provider.cpp')],
                 includes=framework_includes,
-                use='ndn-service-framework ' + di_integration_use + framework_use + ' ONNXRUNTIME',
+                use=di_integration_use + 'ndnsf-distributed-inference ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
                 defines=['HAVE_TESTS', 'NDNSF_DI_PROVIDER_TEST_SEAM',
                          'SPEC194_PLACEMENT_COMPOSITION_SELECTOR'],
                 cxxflags=['-fPIC', '-O0', '-g0', '-fno-inline'],
                 linkflags=['-Wl,--no-relax'],
-                rpath=[bld.bldnode.abspath()], install_path=None)
+                rpath=['$ORIGIN', '$ORIGIN/../../lib'],
+                install_path='${PREFIX}/libexec/ndnsf-tests')
 
     # Spec187's YOLO MiniNDN selector reuses the production-backed served
     # Provider fixture, but gives it an independent binary and suite identity.
@@ -2646,6 +2647,7 @@ def build(bld):
                 source=[bld.path.find_node('main.cpp'),
                         bld.path.find_node('integration-tests/uav-person-admission.t.cpp'),
                         bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp'),
+                        bld.path.parent.find_node('NDNSF-UAV-APP/tracking/UavTrackingCoordinator.cpp'),
                         bld.path.parent.find_node('NDNSF-UAV-APP/shared/UavProtocol.cpp'),
                         bld.path.parent.find_node('NDNSF-UAV-APP/shared/UavTrackingResultVerifier.cpp'),
                         bld.path.parent.find_node('NDNSF-UAV-APP/shared/uav-person-tracking-profile.cpp'),
@@ -2655,7 +2657,8 @@ def build(bld):
                         bld.path.parent.find_node('NDNSF-UAV-APP/shared/UavTrackingWorkerTransaction.cpp')],
                 includes=['..', '../ndn-service-framework'],
                 use='ndn-service-framework NDN_CXX NDN_SVS PROTOBUF NAC-ABE NDNSD BOOST OPENSSL DL',
-                defines=['HAVE_TESTS'], rpath=[bld.bldnode.abspath()], install_path=None)
+                defines=['HAVE_TESTS'], rpath=['$ORIGIN', '$ORIGIN/../../lib'],
+                install_path='${PREFIX}/libexec/ndnsf-tests')
 
     # Native frozen computation inventory and maintained signed request bindings.
     bld.program(target='../uav-person-computation-tests', name='uav-person-computation-tests',

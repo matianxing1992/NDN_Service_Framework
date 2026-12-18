@@ -1056,6 +1056,12 @@ namespace ndn_service_framework
         {
           if (selection.hasCollaborationDataflowMetadata()) {
             const auto& metadata = selection.getCollaborationDataflowMetadata();
+            for (const auto& [role, providers] : metadata.roleBindings) {
+              if (providers.size() == 1)
+                assignment.roleProviders.emplace(role, providers.front());
+            }
+            if (metadata.profile == "role-bindings-v1")
+              return;
             assignment.inputAdmissionProfile = metadata.profile;
             assignment.selectedRoleProviders = metadata.roleBindings;
             assignment.dependencyTransport.redundancy =
@@ -12575,7 +12581,11 @@ namespace ndn_service_framework
                                     try {
                                         const bool structured =
                                             isStructuredCollaborationPayload(assignmentPayloadCopy);
-                                        const auto rolePayloads = readyRequest.isInvocationV3() && structured ?
+                                        // A committed collaboration has one handler per role.
+                                        // Direct selectors also support a preconfigured local plan
+                                        // whose semicolon assignments form one execution unit.
+                                        const auto rolePayloads = readyRequest.isInvocationV3() &&
+                                            structured && selectionMessage.hasCollaborationDataflowMetadata() ?
                                             decodeOpaqueAssignmentSet(assignmentPayloadCopy) :
                                             collaborationRolePayloads(assignmentPayloadCopy, structured);
                                         const auto handlerThreads = rolePayloads.size() > 1
@@ -12594,6 +12604,14 @@ namespace ndn_service_framework
                                                 selectionMessage.hasStreamEventKeyGrant();
                                             assignment.localDispatchHandlerThreads = handlerThreads;
                                             assignments.push_back(std::move(assignment));
+                                        }
+                                        if (readyRequest.isInvocationV3() &&
+                                            !selectionMessage.hasCollaborationDataflowMetadata()) {
+                                            const auto roles = rolesFromAssignmentPayload(assignmentPayloadCopy);
+                                            for (auto& assignment : assignments) {
+                                                for (const auto& role : roles)
+                                                    assignment.roleProviders.emplace(role, providerName);
+                                            }
                                         }
                                         bindLocalDispatchRoles(assignments);
                                         if (assignments.size() > 1) {
@@ -20848,6 +20866,8 @@ void ServiceProvider::finishDecodedRequestOnEventLoop(
         return;
     }
 
+    if (requestMessage.isInvocationV3() && detail::hasUnsupportedInvocationContract(requestMessage))
+        return;
     if (requestMessage.isInvocationV3() && requestMessage.getRequestMode() != tlv::NormalRequest &&
         (!detail::hasTargetedPrefix(requestId) || requestMessage.getTargetProvider() != identity))
         return;
@@ -20920,6 +20940,9 @@ void ServiceProvider::finishDecodedRequestOnEventLoop(
             std::string error;
             if (!consumeTargetedProviderToken(requesterIdentity, serviceName,
                                               requestMessage, error, accepted)) {
+                NDN_LOG_INFO("NDNSF_PROTECTED_TARGETED_TOKEN_REJECTED provider=" << identity
+                             << " user=" << requesterIdentity << " service=" << serviceName
+                             << " requestId=" << requestId << " reason=" << error);
                 cleanupPendingRequestState(pendingKey);
                 return;
             }
@@ -24750,6 +24773,14 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             accepted = true;
             versionChanged = !previousVersion ||
                 status.getControllerVersion().compare(*previousVersion) > 0;
+            if (versionChanged && m_timelineTrace) {
+                const auto installedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                const auto& version = status.getControllerVersion();
+                NDN_LOG_INFO("NDNSF_PROVIDER_STATUS_INSTALL service=" << serviceKey
+                             << " generation=" << version.controllerGenerationTimestamp
+                             << " epoch=" << version.controllerEpoch << " mono_ns=" << installedNs);
+            }
             advancedFromInstalledStatus = versionChanged &&
                 previousVersion.has_value();
             // ABE public parameters are controller-global rather than

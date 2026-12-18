@@ -1055,31 +1055,34 @@ NdnsfIntegrationEnvironment::forwardInterest(ndn::DummyClientFace& destination,
       bool matched = false;
       for (auto& extension : decoded.extensions) {
         if (extension.type() != ndn::svs::tlv::MappingData) continue;
-        extension.parse();
-        ndn::Block replacement(ndn::svs::tlv::MappingData);
-        for (const auto& child : extension.elements()) {
-          if (child.type() != ndn::tlv::Data) {
-            replacement.push_back(child);
-            continue;
+        ndn::svs::MappingList mappings(extension, options.version);
+        for (auto& entry : mappings.pairs) {
+          for (auto& field : entry.second.second) {
+            if (field.type() != ndn::svs::tlv::InlinePublication) continue;
+            ndn::Data outer(field.blockFromValue());
+            ndn::Data inner(outer.getContent().blockFromValue());
+            if (!faults.tamperSignaturePiggyPredicate(inner)) continue;
+            matched = true;
+            if (faults.signatureDataFault == SignatureDataFault::OUTER_SIGNATURE)
+              continue; // Only the signed State Vector carrier is damaged below.
+            if (faults.signatureDataFault == SignatureDataFault::INNER_PROVIDER_SIGNER) {
+              const auto certificate = m_keyChain->getPib().getIdentity(m_profile.providerIdentity)
+                .getDefaultKey().getDefaultCertificate();
+              m_keyChain->sign(inner, ndn::security::signingByCertificate(certificate));
+            }
+            else {
+              damageSignature(inner);
+            }
+            outer.setContent(inner.wireEncode());
+            m_userSecurityOptions->dataSigner->sign(outer);
+            field = ndn::Block(ndn::svs::tlv::InlinePublication);
+            field.push_back(outer.wireEncode());
+            field.encode();
           }
-          ndn::Data inner(child);
-          if (!faults.tamperSignaturePiggyPredicate(inner)) {
-            replacement.push_back(child);
-            continue;
-          }
-          matched = true;
-          if (faults.signatureDataFault == SignatureDataFault::INNER_PROVIDER_SIGNER) {
-            const auto certificate = m_keyChain->getPib().getIdentity(m_profile.providerIdentity)
-              .getDefaultKey().getDefaultCertificate();
-            m_keyChain->sign(inner, ndn::security::signingByCertificate(certificate));
-          }
-          else if (faults.signatureDataFault == SignatureDataFault::INNER_SIGNATURE) {
-            damageSignature(inner);
-          }
-          replacement.push_back(inner.wireEncode());
         }
-        replacement.encode();
-        extension = std::move(replacement);
+        // MappingList encodes by prepending its entries.
+        std::reverse(mappings.pairs.begin(), mappings.pairs.end());
+        extension = mappings.encode();
       }
       if (matched) {
         {

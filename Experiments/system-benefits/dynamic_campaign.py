@@ -141,7 +141,7 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir",type=Path,required=True)
     parser.add_argument("--matrix",type=Path,required=True)
-    parser.add_argument("--workspace",default="/var/tmp/ndnsf-spec204-dynamic")
+    parser.add_argument("--workspace",default="/var/tmp/ndnsf-cp-dynamic")
     parser.add_argument("--budget-seconds",type=int,default=14400)
     args=parser.parse_args()
     matrix, matrix_raw, design = load_matrix(args.matrix)

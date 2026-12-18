@@ -128,7 +128,6 @@ makeResponse(const std::string& payload)
 {
   nsf::ResponseMessage response;
   response.setStatus(true);
-  response.setErrorInfo("No error");
   auto bytes = bufferFrom(payload);
   response.setPayload(bytes, bytes.size());
   return response;
@@ -1627,7 +1626,6 @@ installRuntimeHandlers(ProviderRuntime& runtime,
               auto bytes = bufferFrom(text);
               nsf::ResponseMessage response;
               response.setStatus(true);
-              response.setErrorInfo("No error");
               response.setPayload(bytes, bytes.size());
               return response;
             }
@@ -1663,7 +1661,6 @@ installRuntimeHandlers(ProviderRuntime& runtime,
               }
               nsf::ResponseMessage response;
               response.setStatus(true);
-              response.setErrorInfo("No error");
               response.setPayload(bytes, bytes.size());
               return response;
             }
@@ -4072,7 +4069,6 @@ struct UavTrackingProvider::Impl : std::enable_shared_from_this<UavTrackingProvi
                   auto bytes = bufferFrom(uav::renderUavSourceInfoResponse(response));
                   nsf::ResponseMessage message;
                   message.setStatus(true);
-                  message.setErrorInfo("No error");
                   message.setPayload(bytes, bytes.size());
                   return message;
                 }

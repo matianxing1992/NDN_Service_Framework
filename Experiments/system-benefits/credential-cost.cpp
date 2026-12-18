@@ -1,3 +1,4 @@
+#include <ndn-service-framework/HybridMessageCrypto.hpp>
 #include <nac-abe/algo/abe-support.hpp>
 #include <nac-abe/ndn-crypto/aes.hpp>
 #include <nac-abe/ndn-crypto/data-enc-dec.hpp>
@@ -69,12 +70,11 @@ std::optional<ndn::Buffer> acceptEnvelope(const ndn::Buffer& input,
   } catch(...) { return std::nullopt; }
 }
 ndn::Name service(int p) { return ndn::Name("/service/"+std::to_string(p)); }
-std::string attr(int p) { return "PERMISSION"+std::to_string(p); }
-std::string policy(int count) {
-  std::string result;
-  for (int p=0; p<count; ++p) result += (p ? " or " : "")+attr(p);
-  return result;
+std::string attr(int p)
+{
+  return ndn_service_framework::makeAbeServiceAttribute(service(p), "PERMISSION");
 }
+
 ndn::Buffer encodeKeys(const std::map<int, ndn::Buffer>& keys) {
   ndn::Block block(Material);
   for (const auto& item : keys) {
@@ -186,7 +186,7 @@ Cipher encrypt(State& state,int p,const ndn::Buffer& plain) {
     auto key=std::make_shared<alg::ContentKey>(
       std::string(reinterpret_cast<const char*>(bytes.data()),bytes.size()),ndn::Buffer());
     c.abe=alg::ABESupport::getInstance().encrypt(std::move(key),plain);
-  } else c.abe=alg::ABESupport::getInstance().kpEncrypt(state.params,{attr(p)},plain);
+  } else c.abe=alg::ABESupport::getInstance().cpEncrypt(state.params,attr(p),plain);
   return c;
 }
 bool access(State& state,int u,int p,const Cipher& c,const ndn::Buffer& plain) {
@@ -204,7 +204,7 @@ bool access(State& state,int u,int p,const Cipher& c,const ndn::Buffer& plain) {
     catch (...) { return false; }
   }
   for (const auto& key:state.abeKeys[u]) {
-    try { if (alg::ABESupport::getInstance().kpDecrypt(state.params,key,c.abe)==plain) return true; }
+    try { if (alg::ABESupport::getInstance().cpDecrypt(state.params,key,c.abe)==plain) return true; }
     catch (...) {}
   }
   return false;
@@ -242,8 +242,12 @@ void issue(State& state,int u,int count,bool delta,int epoch,Cost& cost,
     if(state.arm=="AGGREGATED_ABE") state.abeKeys[u].clear();
     for(int p=state.arm=="AGGREGATED_ABE"?count-1:(delta?count-1:0);p<count;++p) {
       const auto started=Clock::now();
-      auto key=support.kpPrvKeyGen(state.params,state.master,
-                                 state.arm=="AGGREGATED_ABE"?policy(count):attr(p));
+      std::set<std::string> attributes;
+      for (int i = state.arm == "AGGREGATED_ABE" ? 0 : p; i <= p; ++i)
+        attributes.insert(attr(i));
+      ndn_service_framework::addAbeRoleAttributes(attributes, principals[u]->name);
+      auto key = support.cpPrvKeyGen(state.params, state.master,
+                                     {attributes.begin(), attributes.end()});
       cost.keygenMs+=since(started);
       auto material=distribute(key.toBuffer(),*principals[u],epoch,state.arm,cost,
                               authority,cert,*principals[USERS],u==0);
@@ -263,7 +267,7 @@ void publishParams(State& state,int epoch,int recipients,Cost& cost,
   check(decoded.toBuffer()==bytes,"PP roundtrip changed material"); state.params=std::move(decoded);
   SHA256(bytes.data(),bytes.size(),digest);
   ndn::Name base(cert.getIdentity()); base.append("NDNSF").append("public-parameters")
-    .append(literal("name=KPABE")).appendVersion(epoch)
+    .append(literal("name=CPABE")).appendVersion(epoch)
     .append(ndn::name::Component(ndn::tlv::GenericNameComponent,{digest,sizeof(digest)}));
   std::vector<ndn::Data> packets;
   for(size_t offset=0,seq=0;offset<bytes.size();offset+=1500,++seq) {
@@ -343,7 +347,7 @@ void run(const std::string& arm,int p,int repetition,
   auto cpu=std::clock();
   if(arm=="BATCHED_RSA") {
     for(int s=0;s<p;++s) state.serviceKeys[s]=na::Aes::generateKey(ndn::AesKeyParams(256));
-  } else support.kpInit(state.params,state.master);
+  } else support.cpInit(state.params,state.master);
   initial.setupMs=since(started);
   initial.setupCpuMs=cpuSince(cpu);
   publishParams(state,1,USERS,initial,authority,cert);
@@ -374,7 +378,7 @@ void run(const std::string& arm,int p,int repetition,
   started=Clock::now(); cpu=std::clock();
   if(arm=="BATCHED_RSA") {
     for(int s=0;s<=p;++s) state.serviceKeys[s]=na::Aes::generateKey(ndn::AesKeyParams(256));
-  } else { support.kpInit(state.params,state.master); support.clearCachedContentKeys(); }
+  } else { support.cpInit(state.params,state.master); support.clearCachedContentKeys(); }
   revoke.setupMs=since(started);
   revoke.setupCpuMs=cpuSince(cpu);
   publishParams(state,3,USERS-1,revoke,authority,cert);

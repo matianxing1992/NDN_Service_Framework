@@ -111,7 +111,7 @@ def run(args, parser):
             topology.addHost(node)
         for peer in ("gs", "drone1", "drone2"):
             topology.addLink("relay", peer, delay="10ms", loss=0, bw=1000)
-        ndn = Minindn(parser=parser, topo=topology, workDir=str(root / "nodes"))
+        ndn = Minindn(parser=parser, controller=None, topo=topology, workDir=str(root / "nodes"))
         manifest = {"schema": "ndnsf-credential-network-cell-v1", "status": "PARTIAL",
                     "arm": args.arm, "permissions": args.permissions, "repetition": args.repetition,
                     "cache": args.cache, "negative": args.negative, "smoke": args.smoke,
@@ -321,7 +321,7 @@ def run(args, parser):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workspace", default="/var/tmp/ndnsf-spec204-credential-network")
+    parser.add_argument("--workspace", default="/var/tmp/ndnsf-cp-credential-network")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--archive", required=True)
     parser.add_argument("--archive-repetitions", type=int, choices=range(1, 6), required=True)

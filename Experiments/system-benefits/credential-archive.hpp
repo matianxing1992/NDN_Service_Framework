@@ -48,14 +48,15 @@ public:
   }
   void finishCase() {
     auto manifest=m_identity;
-    manifest["schema"]="ndnsf-credential-archive-v1";
+    manifest["schema"]="ndnsf-credential-archive-v2";
+    manifest["scheme"] = manifest.at("arm") == "BATCHED_RSA" ? "RSA-AES" : "CPABE";
     manifest["component_oracle"]=true; manifest["objects"]=m_records;
     writeJson(m_case/"manifest.json",manifest);
     m_cases.push_back(m_case.filename().string());
   }
   void finish(int repetitions) {
-    writeJson(m_root/"complete.json",{{"schema","ndnsf-credential-archive-v1"},
-      {"component_oracle",true},{"cases",m_cases},
+    writeJson(m_root/"complete.json",{{"schema","ndnsf-credential-archive-v2"},
+      {"abe_scheme","CPABE"},{"component_oracle",true},{"cases",m_cases},
       {"repetitions",repetitions},
       {"scope","component-generated original packets; not network measurement"}});
   }

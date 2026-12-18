@@ -23,6 +23,20 @@ def cell(directory):
             or manifest['business_delay_ms'] != 5
             or not manifest.get('smoke') and (manifest['window_seconds'] != 60 or manifest['warmup_seconds'] != 10)):
         failures.append('workload contract mismatch')
+    workload = manifest.get('workload_mode')
+    rate = manifest.get('rate_rps')
+    fixed = workload == 'open-loop'
+    if fixed:
+        if (rate not in (10, 30, 50, 70) or manifest['delay_ms'] is not None
+                or manifest.get('provider_count') != 1 or manifest['loss_percent'] != 0
+                or manifest.get('role_nodes') != {'gs': 'memphis', 'drone1': 'ucla'}
+                or manifest.get('topology_sha256') != hashlib.sha256(
+                    (Path(__file__).resolve().parents[1] / 'Topology/testbed(loss=0%).conf').read_bytes()
+                ).hexdigest()):
+            failures.append('wired conditions')
+    elif (workload != 'closed-loop' or rate != 0 or manifest.get('provider_count') != 2
+          or manifest['delay_ms'] is None):
+        failures.append('matched conditions')
     runs = [r for r in manifest['runs'] if r.get('purpose') == 'performance']
     expected_order = ['basic', 'targeted', 'grpc', 'nsc']
     offset = (manifest['block_seed'] - 20301) % 4
@@ -47,13 +61,35 @@ def cell(directory):
             failures.append(run['id'] + ': terminal cardinality')
         t0, t1 = ready[0]['t0_ns'], ready[0]['t1_ns']
         ready_times.append(ready[0].get('ready_ns', t0))
-        if run['arm'] in ['BASIC', 'TARGETED_STEADY'] and ready[0].get('mode') != arm_names[run['arm']]:
+        native = run['arm'] in ['BASIC', 'TARGETED_STEADY']
+        if native and ready[0].get('mode') != arm_names[run['arm']]:
             failures.append(run['id'] + ': native mode mismatch')
         if t0 - ready[0].get('ready_ns', t0) != manifest['warmup_seconds']*1000000000:
             failures.append(run['id'] + ': actual warmup mismatch')
         if t1-t0 != manifest['window_seconds']*1000000000:
             failures.append(run['id'] + ': window mismatch')
-        if run['arm'] in ['GRPC', 'NSC']:
+        if ready[0].get('rate_rps', 0) != rate:
+            failures.append(run['id'] + ': offered rate mismatch')
+        if fixed and rate in (10, 30, 50, 70):
+            planned = (manifest['window_seconds'] + manifest['warmup_seconds']) * rate
+            slots = [ready[0]['ready_ns'] + i * 1000000000 // rate for i in range(planned)]
+            key = 'scheduled_ns' if native else 'planned_ns'
+            if (sorted(r.get(key, -1) for r in terminals) != slots
+                    or any(r['begin_ns'] < r.get(key, -1) for r in terminals)):
+                failures.append(run['id'] + ': offered slots mismatch')
+            if native:
+                submissions = [r for r in rows if r['event'] == 'submitted']
+                def slot(r):
+                    return r['sequence'], r['scheduled_ns'], r['begin_ns'], r['request_id']
+                if (not ready[0].get('prime_completed') or len(submissions) != planned
+                        or len({r['request_id'] for r in submissions}) != planned
+                        or {slot(r) for r in submissions} != {slot(r) for r in terminals}):
+                    failures.append(run['id'] + ': native submission mismatch')
+        elif not fixed:
+            ordered = sorted(terminals, key=lambda r: r['begin_ns'])
+            if any(a['terminal_ns'] > b['begin_ns'] for a, b in zip(ordered, ordered[1:])):
+                failures.append(run['id'] + ': overlapping serial submissions')
+        if not native:
             provider_rows = read_rows(directory / run['provider_records'])
             target = 'drone1' if run['arm'] == 'GRPC' else '/muas/drone1'
             if (len([r for r in provider_rows if r['event'] == 'ready']) != 1
@@ -63,8 +99,8 @@ def cell(directory):
                 failures.append(run['id'] + ': TLS identity mismatch')
         else:
             owners = [o for o in manifest['provider_records'] if o['group'] == run['sync_group']]
-            if len(owners) != 2:
-                failures.append(run['id'] + ': missing native provider pair')
+            if len(owners) != manifest.get("provider_count"):
+                failures.append(run['id'] + ': native provider inventory')
             provider_rows = [r for o in owners for r in read_rows(directory / o['records'])]
             for owner in owners:
                 evidence = read_rows(directory / owner['records'])
@@ -78,12 +114,28 @@ def cell(directory):
                 executions[r['command']].append(r)
         measured = [r for r in terminals if r['measured']]
         modes = Counter()
+        outcomes = defaultdict(Counter)
+        def mode_of(r):
+            handlers = executions[r['command']]
+            if not handlers:
+                return 'no_execution'
+            return str(handlers[0].get('actual_mode', 'missing' if native else 'baseline'))
+        for row in measured:
+            outcomes[mode_of(row)][row['terminal']] += 1
         if not measured:
             failures.append(run['id'] + ': empty cohort')
         if len([c for c in manifest['children'] if c['label'] == run['id'] and c['exit'] == 0]) != 1:
             failures.append(run['id'] + ': requester exit')
         for r in terminals:
             handlers = executions[r['command']]
+            if native:
+                expected = (0,) if run['arm'] == 'BASIC' else (1, 2)
+                if any(h.get('request_id') != r.get('request_id')
+                       or h.get('actual_mode') not in expected for h in handlers):
+                    failures.append(run['id'] + ': wrong request or actual mode')
+                if r['terminal'] == 'success' and (not r.get('response_identity_verified')
+                        or not r.get('signer') or not r.get('wire_digest') or r.get('provider') != target):
+                    failures.append(run['id'] + ': missing authenticated response')
             if r['target'] != target or any(h['provider'] != target for h in handlers):
                 failures.append(run['id'] + ': wrong target')
             if len(r['command'].encode()) != 64:
@@ -113,6 +165,17 @@ def cell(directory):
         observed_counts = Counter(r['terminal'] for r in terminals)
         first = min(terminals, key=lambda r: r['begin_ns']) if terminals else None
         first_ms = (first['terminal_ns']-first['begin_ns'])/1000000 if first else None
+        if fixed and native:
+            primes = [r for r in rows if r['event'] == 'prime_terminal']
+            if len(primes) != 1 or primes[0]['terminal'] != 'success':
+                failures.append(run['id'] + ': invalid prime')
+            else:
+                first = primes[0]
+                first_ms = (first['terminal_ns'] - first['begin_ns']) / 1000000
+        if native and first and first['terminal'] == 'success':
+            if (mode_of(first) != ('0' if run['arm'] == 'BASIC' else '2')
+                    or len(executions[first['command']]) != 1):
+                failures.append(run['id'] + ': first-call mode')
         def mean_delay(records):
             return statistics.mean((r['terminal_ns']-r['begin_ns'])/1000000
                                    for r in records) if records else None
@@ -137,6 +200,8 @@ def cell(directory):
                         'observation_success': len(observed_successes),
                         'observation_timeout': observed_counts['timeout'],
                         'observation_error': len(terminals)-len(observed_successes)-observed_counts['timeout'],
+                        'mode_outcomes': dict(outcomes),
+                        'first_call_mode': mode_of(first) if first else None,
                         'first_call_terminal': first['terminal'] if first else None,
                         'first_call_latency_ms': first_ms,
                         'first_success_ms': first_ms if first and first['terminal'] == 'success' else None,
@@ -151,9 +216,9 @@ def cell(directory):
     if not manifest.get('controller_writer_released_after_wait'):
         failures.append('Controller writer cleanup')
     for child in manifest['children']:
-        if child['exit'] != (-2 if child['label'] == 'controller' else 0):
+        if child['exit'] != 0:
             failures.append(child['label'] + ': abnormal child exit')
-    return {'directory': str(directory), 'delay_ms': manifest['delay_ms'],
+    return {'workload_mode': workload, 'rate_rps': rate, 'directory': str(directory), 'delay_ms': manifest['delay_ms'],
             'loss': manifest['loss_percent'], 'seed': manifest['block_seed'], 'smoke': manifest['smoke'],
             'candidate': hashlib.sha256(json.dumps(manifest['candidate'], sort_keys=True).encode()).hexdigest(),
             'qualified': not failures, 'failures': failures, 'runs': results}
@@ -180,14 +245,19 @@ def main():
                          and not campaign.get('first_failure'))
     status = 'PASS' if (campaign_complete and observed == expected and len(cells) == 20
                         and len({c['candidate'] for c in cells}) == 1) else 'PARTIAL'
+    mode = cells[0]['workload_mode'] if cells else None
+    if mode == 'open-loop':
+        status = 'PASS' if (len(cells) == 4 and len({c['candidate'] for c in cells}) == 1
+                            and {c['rate_rps'] for c in cells if c['qualified'] and not c['smoke']
+                                 and c['workload_mode'] == mode} == {10, 30, 50, 70}) else 'PARTIAL'
     groups = defaultdict(list)
     for c in cells:
-        if c['qualified']:
+        if status == 'PASS':
             for row in c['runs']:
-                groups[(c['delay_ms'], c['loss'], row['arm'])].append(row)
+                groups[(c['rate_rps'], c['delay_ms'], c['loss'], row['arm'])].append(row)
     aggregates = []
-    for (delay, loss, arm), rows in sorted(groups.items()):
-        aggregates.append({'delay_ms': delay, 'loss': loss, 'arm': arm, 'blocks': len(rows),
+    for (offered, delay, loss, arm), rows in sorted(groups.items()):
+        aggregates.append({'workload_mode': mode, 'rate_rps': offered, 'delay_ms': delay, 'loss': loss, 'arm': arm, 'blocks': len(rows),
             'latency_blocks': sum(r['p50_ms'] is not None for r in rows),
             'first_success_blocks': sum(r['first_success_ms'] is not None for r in rows),
             'first_call_outcomes': dict(Counter(r['first_call_terminal'] for r in rows)),
@@ -204,7 +274,7 @@ def main():
     paired = []
     paired_means = []
     for delay, loss in [(1,0),(10,0),(50,0),(10,1)]:
-        selected = [c for c in cells if c['qualified'] and not c['smoke'] and (c['delay_ms'],c['loss']) == (delay,loss)]
+        selected = [c for c in cells if status == 'PASS' and mode == 'closed-loop' and (c['delay_ms'],c['loss']) == (delay,loss)]
         for reference in ['BASIC', 'GRPC', 'NSC']:
             for metric, description in [('p50_ms', 'block median'),
                                         ('mean_ms', 'successful block mean'),
@@ -222,9 +292,10 @@ def main():
                         'metric': 'reference minus targeted ' + description + ' (ms)', 'blocks': len(values),
                         'mean': statistics.mean(values), 'ci95': [quantile(resamples,.025), quantile(resamples,.975)],
                         'resampling_unit': 'paired block', 'bootstrap_seed': 20399})
-    summary = {'status': status, 'cells': cells, 'aggregates': aggregates, 'paired': paired,
+    summary = {'status': status, 'workload_mode': mode, 'cells': cells, 'aggregates': aggregates, 'paired': paired,
                'paired_means': paired_means,
-               'mean_scope': {'aggregation': 'equal-weight arithmetic mean of contributing block means',
+               'mean_scope': {'aggregation': ('one cell per offered rate' if mode == 'open-loop'
+                                              else 'equal-weight arithmetic mean of contributing block means'),
                               'measured': '60s submission window, successes and all-attempt terminals separate',
                               'observation': 'all submissions after reported readiness including 10s warmup',
                               'first_call': 'first API submission after readiness; prior setup is excluded'},

@@ -32,7 +32,7 @@ def candidate():
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir",type=Path,required=True)
-    parser.add_argument("--workspace",default="/var/tmp/ndnsf-spec204-permissions")
+    parser.add_argument("--workspace",default="/var/tmp/ndnsf-cp-permissions")
     args=parser.parse_args()
     if os.geteuid()!=0:raise SystemExit("MiniNDN campaign requires root")
     output=args.output_dir.resolve();output.mkdir(parents=True,exist_ok=False)

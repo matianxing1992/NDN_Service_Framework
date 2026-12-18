@@ -2458,8 +2458,8 @@ hasLlamaCacheHintCapability(const ndn_service_framework::RequestMessage& request
   const auto& fields = request.getRequestCapabilities();
   return fields.hasField(LLAMA_CACHE_HINT_CAPABILITY) &&
          fields.getField(LLAMA_CACHE_HINT_CAPABILITY) == "required" &&
-         fields.hasField("RequestScopedConfidentialityV1") &&
-         fields.getField("RequestScopedConfidentialityV1") == "required";
+         (request.isInvocationV3() || (fields.hasField("RequestScopedConfidentialityV1") &&
+          fields.getField("RequestScopedConfidentialityV1") == "required"));
 }
 
 ServiceProvider::AsyncTargetedRequestHandler
@@ -2514,8 +2514,8 @@ isNativeConversationHandoffBootstrap(
   if (request.hasRequestCapabilities()) {
     const auto& capabilities = request.getRequestCapabilities();
     if (request.getPayload().empty() &&
-        capabilities.hasField("RequestScopedConfidentialityV1") &&
-        capabilities.getField("RequestScopedConfidentialityV1") == "required" &&
+        (request.isInvocationV3() || (capabilities.hasField("RequestScopedConfidentialityV1") &&
+         capabilities.getField("RequestScopedConfidentialityV1") == "required")) &&
         ((capabilities.hasField("NativeConversationHandoffV1") &&
           capabilities.getField("NativeConversationHandoffV1") == "required") ||
          (capabilities.hasField("NativeConversationHandoffV2") &&
@@ -2589,6 +2589,8 @@ makeLeaseRouter(const std::shared_ptr<HostState>& host)
       return response;
     };
     try {
+      if (request.isInvocationV3() && request.getTargetProvider() != providerName)
+        throw std::invalid_argument("invalid lease recipient");
       const auto operation = decodeLeaseOperationRequest(payload);
       std::shared_ptr<Target> target;
       {
@@ -3959,7 +3961,10 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
         throw std::invalid_argument(
           "executionLeaseTable is owned by the host; pass a null table");
       }
-      effectiveConfig.executionLeaseTable = &host->sharedLease->table;
+      // Retain only the shared table and its lock, never the HostState that owns the handler.
+      effectiveConfig.executionLeaseTable =
+        std::shared_ptr<ndn_service_framework::ProviderExecutionLeaseTable>(
+          host->sharedLease, &host->sharedLease->table);
     }
     else if (config.executionLeaseTable != nullptr) {
       throw std::invalid_argument(

@@ -33,6 +33,25 @@ inline ndn::Buffer readBytes(const std::filesystem::path& path) {
 inline Json readJson(const std::filesystem::path& path) {
   const auto bytes=readBytes(path); return Json::parse(bytes.begin(),bytes.end());
 }
+inline void checkArchive(const Json& manifest)
+{
+  require(manifest.at("schema") == "ndnsf-credential-archive-v2" &&
+          manifest.at("component_oracle") == true, "incomplete or incompatible credential archive");
+}
+inline void checkRoot(const Json& root)
+{
+  checkArchive(root);
+  require(root.at("abe_scheme") == "CPABE", "unexpected archive ABE scheme");
+}
+inline void checkCase(const Json& manifest)
+{
+  checkArchive(manifest);
+  const auto& arm = manifest.at("arm");
+  require(arm == "AGGREGATED_ABE" || arm == "PERMISSION_ABE" || arm == "BATCHED_RSA",
+          "unknown credential arm");
+  require(manifest.at("scheme") == (arm == "BATCHED_RSA" ? "RSA-AES" : "CPABE"),
+          "credential arm and scheme disagree");
+}
 inline int boundedInt(const Json& value,int low,int high) {
   require(value.is_number_integer(),"non-integer archive number");
   if(value.is_number_unsigned()) {
@@ -94,7 +113,7 @@ public:
     require(base.size()==prefix.size()+(category=="credentials"?m_own.getIdentity().size()+3:3),"unexpected name component count");
     if(category=="credentials" || category=="public-parameters" || category=="component-data" || category=="content-key") {
       const auto& semantic=base.get(prefix.size());
-      const std::string expected=category=="credentials"?"name="+m_arm:category=="public-parameters"?"name=KPABE":"name=service-0";
+      const std::string expected=category=="credentials"?"name="+m_arm:category=="public-parameters"?"name=CPABE":"name=service-0";
       require(semantic.type()==ndn::tlv::GenericNameComponent && semantic.value_size()==expected.size() &&
         std::equal(semantic.value_begin(),semantic.value_end(),expected.begin()),"permission scheme name binding");
     }
@@ -195,7 +214,7 @@ public:
       } catch(...) { return false; }
     }
     for(const auto& key:m_abe) try {
-      if(alg::ABESupport::getInstance().kpDecrypt(m_params,key,cipher)==plain) return true;
+      if(alg::ABESupport::getInstance().cpDecrypt(m_params,key,cipher)==plain) return true;
     } catch(...) {}
     return false;
   }

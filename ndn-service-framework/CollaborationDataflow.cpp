@@ -61,7 +61,8 @@ void CollaborationAdmissionLimits::validate() const
 ndn::Block
 CollaborationDataflowMetadataV1::wireEncode() const
 {
-  require(profile == "data-admission-v1");
+  require(profile == "data-admission-v1" ||
+          (profile == "role-bindings-v1" && dependencyRecoveryProfile == "arq-v1"));
   require(dependencyRecoveryProfile == "arq-v1" ||
           dependencyRecoveryProfile == "xor-packet-set-v1");
   require(!roleBindings.empty());

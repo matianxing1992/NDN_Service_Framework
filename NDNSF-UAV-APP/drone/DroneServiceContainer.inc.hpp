@@ -1517,7 +1517,7 @@ public:
           const auto objectName = payloadToString(request);
           const auto payload = archivedPacketWire(objectName);
           return makeBinaryResponse(!payload.empty(), payload,
-                                    payload.empty() ? "archived signed packet not found" : "No error");
+                                    payload.empty() ? "archived signed packet not found" : "");
         });
       ensureRecordingFilterRegistered();
       NDN_LOG_INFO("CAMERA_RECORDING_CANONICAL drone=" << m_droneId
@@ -5054,7 +5054,7 @@ private:
                        << " reason=" << result.reason
                        << " verified_value=" << result.verifiedValue);
           return makeResponse(ok, encodeFields(result.toFields()),
-                              ok ? "No error" : result.reason);
+                              ok ? "" : result.reason);
         }),
       ServiceInvocationMode::NormalOnly);
 
@@ -5110,7 +5110,7 @@ private:
           result["backend"] = backend->description();
           result["drone_id"] = m_droneId;
           return makeResponse(ok, encodeFields(result),
-                              ok ? "No error" : "flight-controller rejected frame");
+                              ok ? "" : "flight-controller rejected frame");
         }),
       ServiceInvocationMode::TargetedOnly);
 
@@ -5307,7 +5307,7 @@ private:
           });
 
           return makeResponse(missionAccepted, encodeFields(responseFields),
-                              missionAccepted ? "No error" : "flight controller did not accept mission");
+                              missionAccepted ? "" : "flight controller did not accept mission");
         }),
       // A known single-drone assignment may use the Targeted fast path, while
       // compensation and discovery still use the ordinary ACK/Selection path.

@@ -218,6 +218,7 @@ namespace ndn_service_framework{
         std::string digest;
         uint64_t closedAtUs = 0;
         uint64_t requestDeadlineUs = 0;
+        bool invocationV3 = false;
     };
 
     using CollaborationAckClosedHandler =
@@ -676,6 +677,9 @@ namespace ndn_service_framework{
             std::optional<ControllerVersion> getControllerVersion() const;
             /// Whether ordinary calls default to protected, segmented request input.
             bool hasRequestScopedDefault() const;
+
+            /** False only for isolated, offline compatibility fixtures. */
+            bool usesInvocationV3() const { return m_svsps || !m_isLocalMock; }
             std::optional<ControllerVersion> getControllerVersion(
                 const ndn::Name& serviceName) const;
             size_t getCurrentPolicyEpoch() const;
@@ -1288,7 +1292,8 @@ namespace ndn_service_framework{
                                          const std::vector<ndn::Name>& providerNames,
                                          std::shared_ptr<ControlByteStatistics>
                                              controlStatistics,
-                                         const std::optional<ndn::Buffer>& discoveryPayload);
+                                         const std::optional<ndn::Buffer>& discoveryPayload,
+                                         bool forceExternalInput = false);
 
             /** Commit a plan against the immutable ACK closure.
              * @param requestId Pending deferred invocation, owned by this User.

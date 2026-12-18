@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-admission.hpp"
@@ -1212,7 +1213,6 @@ public:
 
   void
   completeExecutionLease(
-    ndn_service_framework::ProviderExecutionLeaseTable* table,
     const std::string& leaseId,
     const std::string& providerEpoch,
     const std::string& requesterName,
@@ -1221,7 +1221,7 @@ public:
     std::uint64_t deadline,
     bool completedLocalPlan)
   {
-    if (table == nullptr || leaseId.empty()) {
+    if (!executionLeaseTable || leaseId.empty()) {
       return;
     }
     bool shouldRelease = false;
@@ -1238,7 +1238,7 @@ public:
     }
     if (shouldRelease) {
       const auto now = static_cast<uint64_t>(std::max<long long>(0, epochMs()));
-      table->release(leaseId,
+      executionLeaseTable->release(leaseId,
                      providerEpoch,
                      requesterName,
                      "provider-complete:" + leaseId,
@@ -1268,7 +1268,7 @@ public:
   std::shared_ptr<ndn_service_framework::BoundedWorkerPool> dependencyReadyWorkers;
   NativeProviderRuntime runtime;
   std::atomic<std::uint64_t> saveBatchRowExportAttempts{0};
-  ndn_service_framework::ProviderExecutionLeaseTable* executionLeaseTable = nullptr;
+  std::shared_ptr<ndn_service_framework::ProviderExecutionLeaseTable> executionLeaseTable;
   uint64_t executionLeaseCleanupIntervalMs = 0;
   std::mutex executionLeaseCleanupMutex;
   std::condition_variable executionLeaseCleanupCondition;
@@ -1505,6 +1505,8 @@ initialInputsFromRequest(ndn_service_framework::ServiceProvider::CollaborationCo
   }
   auto payload = request.getPayload();
   if (const auto reference = ndn_service_framework::parseLargeDataReferencePayload(payload)) {
+    if (request.isInvocationV3())
+      throw std::invalid_argument("DI_INPUT_REPO_REF_UNSUPPORTED");
     auto fetched = ctx.fetchEncryptedLargeData(reference->dataName);
     if (!fetched) {
       throw std::runtime_error("failed to fetch request input large-data reference: " +
@@ -1521,6 +1523,8 @@ initialInputsFromRequest(ndn_service_framework::ServiceProvider::CollaborationCo
         const auto& root = *parsed;
         const auto transport = root.value("input_transport", std::string{});
         if (transport == "REPO_REF") {
+          if (request.isInvocationV3())
+            throw std::invalid_argument("DI_INPUT_REPO_REF_UNSUPPORTED");
           const auto& reference = root.at("input_reference");
           ndn_service_framework::ProtectedRequestInputReference bound;
           bound.requireSegmentManifests = request.requiresInputManifest();
@@ -3033,8 +3037,7 @@ struct NativeProviderInvocation : std::enable_shared_from_this<NativeProviderInv
   void
   completeExecutionLease()
   {
-    state->completeExecutionLease(config->executionLeaseTable,
-                                  activatedLeaseId,
+    state->completeExecutionLease(activatedLeaseId,
                                   activatedProviderEpoch,
                                   activatedRequester,
                                   activatedRole,
@@ -3926,6 +3929,17 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       const auto requestPayloadText = std::string(
         reinterpret_cast<const char*>(request.getPayload().data()),
         request.getPayload().size());
+      if (request.isInvocationV3()) {
+        const auto discovery = request.hasDiscoveryPayload() ?
+          request.getDiscoveryPayload() : ndn::Buffer{};
+        if ((config.selectionProvisionedRoles || !discovery.empty() ||
+             parseNativeRequestEnvelope(requestPayloadText)) &&
+            !matchesNativeRequestDiscovery(requestPayloadText,
+              std::string(discovery.begin(), discovery.end()))) {
+          failInvocation("DI_SELECTION_REQUEST_CONTRACT_MISMATCH");
+          return;
+        }
+      }
       const bool selectionGenerationOptions = detail::requiresSelectionGenerationOptions(
         requestPayloadText, config.allowSelectionGenerationOptions);
       const auto requestPayloadFirst = requestPayloadText.find_first_not_of(

@@ -456,8 +456,9 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
         check(state.at("task") == taskJson(task),"ACK task mismatch");
         check(candidate.at("authenticated") == true && candidate.at("signer") == name,
               "ACK without native trust evidence");
-        check(candidate.at("status") == (participationStudy && run.at("arm") == "ACK_ALL"
-              ? true : score > 0),"ACK eligibility mismatch");
+        check(candidate.at("status") == true &&
+              ((participationStudy && run.at("arm") == "ACK_ALL") || score > 0),
+              "ACK eligibility mismatch");
         check(std::any_of(acknowledgments.begin(),acknowledgments.end(),[&](const Json& ack) {
           return ack.at("provider") == name && ack.at("state") == state;
         }),"ACK not observed in real Provider callback");

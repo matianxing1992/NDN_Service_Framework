@@ -131,7 +131,11 @@ int main(int argc,char** argv) try {
         catch (const std::exception& error) {
           j["error"] = error.what();
         }
-        decision.message=j.dump();
+        const auto feedback = j.dump();
+        if (decision.status)
+          decision.payload = ndn::Buffer(feedback.begin(), feedback.end());
+        else
+          decision.message = feedback;
         records.write({{"event","ack_handler"},{"provider",identity.toUri()},{"state",j},{"mono_ns",now}});
         return decision;
       }),nsf::ServiceProvider::RequestHandler([&, generation](const ndn::Name&,const ndn::Name&,const ndn::Name&,
@@ -161,7 +165,8 @@ int main(int argc,char** argv) try {
                        {"compute_units",compute},{"memory_units",memory},
                        {"begin_ns",begin},{"end_ns",nowNs()}});
         nsf::ResponseMessage response;response.setStatus(eligible && valid);
-        response.setErrorInfo(!valid ? inputError : eligible ? "" : "task ineligible at admission");
+        if (!valid || !eligible)
+          response.setErrorInfo(!valid ? inputError : "task ineligible at admission");
         response.setPayload(payload,payload.size());return response;
       }),nsf::ServiceProvider::ServiceInvocationMode::NormalAndTargeted);
       const auto value = handle.generation();

@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import re
-from run_minindn import records
+from run_minindn import TARGET, USER, records
 
 
 def qualify(root):
@@ -72,19 +72,39 @@ def qualify(root):
         new_boot = {r.get('provider_boot') for r in post + bootstrap}
         require(len(old_boot) == len(new_boot) == 1 and None not in old_boot | new_boot
                 and old_boot != new_boot, 'missing or unchanged authenticated boot')
-        old_profiles = {r.get('provider_security_profile') for r in pre}
-        new_profiles = {r.get('provider_security_profile') for r in post + bootstrap}
-        profiles = old_profiles | new_profiles
-        require(len(old_profiles) == len(new_profiles) == 1 and None not in profiles, 'profile identity missing or unstable')
-        require((old_profiles != new_profiles) if rotation else (old_profiles == new_profiles),
-                'rotated profile did not change' if rotation else 'unchanged credentials did not reuse profile identity')
-        first_bootstrap = min(r['begin_ns'] for r in bootstrap)
+        from ndn.encoding import Name
+        def wire(name):
+            return bytes(Name.to_bytes(name))
+        def check_leaf(label, rows, leaf):
+            log = (root / ('drone1-provider-recovery' + label + '.log')).read_text(errors='replace')
+            selected = re.findall(r'NDNSF_CERT_SELECTION role=provider identity=(\S+) '
+                                  r'encryptionCert=(\S+) signingCert=(\S+) splitSigning=false', log)
+            require(len(selected) == 1, 'missing single RSA credential selection')
+            cert = leaf['certificate']
+            key = cert.rsplit('/', 2)[0]
+            require(leaf['identity'] == TARGET and leaf['signer'] in (
+                anchor, anchor.rsplit('/', 2)[0]), 'wrong leaf identity or issuer')
+            for actor, encryption, signing in selected:
+                require(wire(actor) == wire(TARGET) and wire(encryption) == wire(cert) and
+                        wire(signing) == wire(cert), 'wrong DKEY recipient or runtime certificate')
+            require(all(wire(r.get('signer', '')) in (wire(key), wire(cert)) and
+                        r['provider'] == TARGET for r in rows), 'response signer does not match leaf')
+            return key
+        anchor = manifest['candidate']['ndn_trust_root']['certificate']
+        old_key = check_leaf('', verified(old_exec, 2) + pre, cut['old_certificate'])
+        new_key = check_leaf('-restart', post + bootstrap, cut['new_certificate'])
+        require((old_key != new_key) == rotation, 'credential rotation inconsistent with run')
+        profiles = {old_key, new_key}
+        first_bootstrap = min(r['terminal_ns'] for r in bootstrap)
         require(all(r['begin_ns'] > first_bootstrap for r in post), 'warm recovery preceded bootstrap')
         log = (root / 'drone1-provider-recovery-restart.log').read_text(errors='replace')
-        received = set(re.findall(r'NDNSF_PROTECTED_TARGETED_TOKEN_REJECTED[^\n]*requestId=(\S+) reason=Targeted ProviderToken is unknown or expired', log))
+        received = set(re.findall(r'NDNSF_PROTECTED_TARGETED_TOKEN_REJECTED provider=' +
+                       re.escape(TARGET) + r' user=' + re.escape(USER) +
+                       r' service=/HELLO requestId=(\S+) reason=Unknown or stale targeted authorization', log))
         executed = {r['request_id'] for r in new_exec}
         old_bound = {r['request_id'] for r in terminals if r['begin_ns'] < first_bootstrap}
-        rejected = (received & old_bound) - executed
+        require(not received.intersection(executed), 'rejected request executed')
+        rejected = received & old_bound
         require(bool(rejected), 'old-token receipt without execution not observed')
     else:
         rejected = set()
@@ -94,7 +114,7 @@ def qualify(root):
             'post_bootstrap_successes': len(bootstrap), 'old_token_received_without_execution': len(rejected),
             'timeouts': sum(r['terminal'] == 'timeout' for r in terminals),
             'response_errors': sum(r['terminal'] == 'response_error' for r in terminals),
-            'certificate_rotation': rotation, 'profile_names': sorted(p for p in profiles if p),
+            'certificate_rotation': rotation, 'credential_keys': sorted(p for p in profiles if p),
             'session_before': cut.get('old_session'), 'session_after': cut.get('new_session')}
 
 

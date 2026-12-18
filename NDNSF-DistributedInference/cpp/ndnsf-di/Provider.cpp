@@ -692,6 +692,14 @@ const std::string& ProviderRegistration::serviceName() const noexcept
   return m_state ? m_state->serviceName : empty;
 }
 
+#if defined(NDNSF_DI_PROVIDER_TEST_SEAM)
+ndn_service_framework::ExecutionLeaseCounters
+ProviderRegistration::executionLeaseCountersForTest() const
+{
+  return m_state->native->executionLeaseCounters().value();
+}
+#endif
+
 struct Provider::State
 {
   std::shared_ptr<ProviderMetrics> metrics = std::make_shared<ProviderMetrics>();
@@ -1621,7 +1629,13 @@ ProviderRegistration Provider::serve(const ServiceDefinition& service)
   if (!m_state || !m_state->config)
     throw DiError("RUNTIME_CLOSED", "local", "provider", "Provider is empty");
   std::unique_lock<std::mutex> serveLock(m_state->serveMutex);
-  if (service.serviceName.empty() || service.allowedRoles.empty())
+  bool requireFixedRoles = true;
+#if defined(NDNSF_DI_PROVIDER_TEST_SEAM)
+  // A fixture supplying the capability ACK can exercise the same role-free
+  // NativeInferenceProvider registration as the standalone executable.
+  requireFixedRoles = !m_state->testAckHandler;
+#endif
+  if (service.serviceName.empty() || (requireFixedRoles && service.allowedRoles.empty()))
     throw DiError("INVALID_ARGUMENT", "local", "provider",
                   "Provider service requires name and allowedRoles");
   const auto canonicalName = [] (const std::string& value, const char* field) {
@@ -2129,6 +2143,8 @@ ProviderRegistration Provider::serve(const ServiceDefinition& service)
   definition.allowedRoles.assign(roles.begin(), roles.end());
 #if defined(NDNSF_DI_PROVIDER_TEST_SEAM)
   definition.ackHandler = m_state->testAckHandler;
+  if (roles.empty())
+    nativeConfig.executionLeaseTargetService = canonicalServiceName;
 #endif
   std::shared_ptr<NativeServiceRegistration> native;
   try {

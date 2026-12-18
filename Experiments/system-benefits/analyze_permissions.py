@@ -8,6 +8,32 @@ import re
 from analyze_dynamic import ip_counts, require, rows
 
 
+def access_key(row):
+    return (row["user"] if "user" in row else row["identity"], row["service"], row["request_id"])
+
+
+def check_installation(log, revoke, executions, revoked):
+    """Use the Provider's steady clock for both status commits and handler entry."""
+    events = re.findall(r"NDNSF_PROVIDER_STATUS_INSTALL service=(\S+) generation=(\d+) "
+                        r"epoch=(\d+) mono_ns=(\d+)", log)
+    evidence = {}
+    for service, field in (("/HELLO", "hello"), ("/EXTRA", "extra")):
+        version = revoke[field]
+        installs = [int(ns) for name, generation, epoch, ns in events
+                    if name == service and int(generation) == version["generation"]
+                    and int(epoch) == version["epoch"]]
+        if not installs:
+            continue
+        installed = min(installs)
+        starts = [row for row in executions if row["service"] == service
+                  and row["begin_ns"] >= installed]
+        require(all(row["user"] != revoked and row["request_epoch"] == version["epoch"]
+                    for row in starts), "unauthorized handler after status installation")
+        evidence[service] = {"installed_ns": installed, "observed_starts": len(starts),
+                             "violations": 0 if starts else None}
+    return evidence
+
+
 def analyze(directory):
     manifest=json.loads((directory/"manifest.json").read_text())
     grant_timeout=manifest["status"]=="MEASUREMENT_COMPLETE" and manifest.get("outcome")=="GRANT_TIMEOUT"
@@ -28,7 +54,7 @@ def analyze(directory):
             "controller private-key isolation")
     require(provider[-1]["event"]=="shutdown" and provider[-1]["ready"],"provider lifecycle")
     executions=[r for r in provider if r["event"]=="execution"]
-    execution_by_id={r["request_id"]:r for r in executions}
+    execution_by_id={access_key(r):r for r in executions}
     require(len(execution_by_id)==len(executions),"duplicate native execution")
     commits={r["phase"]:r for r in controller if r["event"]=="commit"}
     checkpoints={r["phase"]:r for r in controller if r["event"]=="recovery_checkpoint"}
@@ -37,14 +63,19 @@ def analyze(directory):
     require(grant["oracle"] and (grant_timeout or revoke["oracle"] and grant["mono_ns"]<revoke["begin_ns"]),"native mutation order")
     successful=failed=old_inflight=unresolved=revoked_old_success=0
     recovery=[];denied=[]
+    submissions={}
     for i,identity in enumerate(manifest["users"]):
         data=rows(directory/("user"+str(i)+".jsonl"))
         final=data[-1]
         require(final["event"]=="shutdown" and final["ready"] and final["invalid"]==0
                 and final["identity"]==identity,"User lifecycle/provenance")
         require(not any(r["event"].startswith("unexpected_revoked_") for r in data),"revoked callback")
-        submitted={r["request_id"]:r for r in data if r["event"]=="submitted" and r["request_id"]!="/"}
+        submitted={access_key(r):r for r in data if r["event"]=="submitted" and r["request_id"]!="/"}
         submitted_rows=[r for r in data if r["event"]=="submitted"]
+        require(all(r["identity"]==identity for r in submitted_rows)
+                and len(submitted)==sum(r["request_id"]!="/" for r in submitted_rows)
+                and not submissions.keys() & submitted.keys(), "invalid or duplicate submission")
+        submissions.update(submitted)
         terminals=[r for r in data if r["event"]=="terminal"]
         require(len({r["command"] for r in submitted_rows})==len(submitted_rows),"duplicate submission command")
         require(len({r["command"] for r in terminals})==len(terminals),"duplicate terminal command")
@@ -58,8 +89,10 @@ def analyze(directory):
             successful+=1
             require(grant_timeout or i!=0 or terminal.get("response_version")!=revoke["global"],"revoked identity succeeded in new epoch")
             require(not negative or grant_timeout or terminal.get("response_version")!=revoke["global"],"negative boundary has new-epoch success")
-            request=terminal["request_id"]
+            request=access_key(terminal)
             require(request in submitted and request in execution_by_id,"successful request missing native execution")
+            require(all(terminal[k]==submitted[request][k] for k in ("begin_ns","phase","command")),
+                    "submission and terminal disagree")
             execution=execution_by_id[request]
             require(execution["user"]==identity and execution["command"]==terminal["command"]
                     and execution["service"]==terminal["service"]
@@ -92,6 +125,12 @@ def analyze(directory):
             require(any(r["verified_success"] and r["request_id"]==first["request_id"]
                         and r["command"]==first["command"] for r in terminals),"recovery missing real successful access")
             recovery.append((first["mono_ns"]-revoke["mono_ns"])/1e6)
+    for key, execution in execution_by_id.items():
+        require(key in submissions and submissions[key]["command"] == execution["command"]
+                and submissions[key]["begin_ns"] <= execution["begin_ns"] <= execution["end_ns"],
+                "unmatched native handler execution")
+    installed = check_installation((directory/"provider.log").read_text(), revoke, executions,
+                                   manifest["users"][0]) if revoke else {}
     forbidden={r["command"] for r in denied}
     require(not any(r["command"] in forbidden for r in executions),"revoked command executed")
     grant_end=manifest["recovery_timeout"]["observed_ns"] if grant_timeout else manifest["barriers"]["grant-extra"]["observed_ns"]
@@ -169,6 +208,7 @@ def analyze(directory):
             "outcome":manifest["outcome"],"boundary":boundary,
             "scope":manifest["scope"],"permissions":manifest["permissions"],"seed":manifest["seed"],
             "successful_accesses":successful,"failed_accesses":failed,"inflight_crossing_revoke":None if grant_timeout else old_inflight,
+            "provider_status_installations":installed,
             "unresolved_at_shutdown":unresolved,"revoked_identity_old_epoch_successes_after_commit":None if grant_timeout else revoked_old_success,
             "revoked_gate_denials":None if grant_timeout else len(denied),"survivor_recovery_ms":recovery,"wire":wire,
             "management_object_dedup":"unreported; physical-link IP bytes include forwarding copies",

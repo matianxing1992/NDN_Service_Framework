@@ -359,12 +359,12 @@ splitCsv(const std::string& value)
 }
 
 ndn_service_framework::ResponseMessage
-makeResponse(bool status, const std::string& payload, const std::string& error = "No error")
+makeResponse(bool status, const std::string& payload, const std::string& error = "")
 {
   auto responsePayload = bufferFromString(payload);
   ndn_service_framework::ResponseMessage response;
   response.setStatus(status);
-  response.setErrorInfo(error);
+  if (!status && !error.empty()) response.setErrorInfo(error);
   response.setPayload(responsePayload, responsePayload.size());
   return response;
 }

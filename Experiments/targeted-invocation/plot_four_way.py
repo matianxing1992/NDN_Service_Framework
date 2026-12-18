@@ -17,8 +17,9 @@ def main():
     summary = json.loads(args.summary.read_text())
     if summary['status'] != 'PASS':
         raise ValueError('full matched qualification required')
-    rows = {(r['delay_ms'], r['loss'], r['arm']): r for r in summary['aggregates']}
-    conditions = [(1, 0), (10, 0), (50, 0), (10, 1)]
+    fixed = summary['workload_mode'] == 'open-loop'
+    rows = {(r['rate_rps'] if fixed else r['delay_ms'], r['loss'], r['arm']): r for r in summary['aggregates']}
+    conditions = [(rate, 0) for rate in (10, 30, 50, 70)] if fixed else [(1, 0), (10, 0), (50, 0), (10, 1)]
     series = [('BASIC', 'NDNSF basic', 'white', '//'),
               ('TARGETED_STEADY', 'NDNSF targeted', '0.7', ''),
               ('GRPC', 'gRPC', 'white', 'xx'), ('NSC', 'NSC', '0.9', '..')]
@@ -34,9 +35,9 @@ def main():
         ax.bar([j+(i-1.5)*width for j in range(4)], values, width,
                label=label, color=fill, hatch=hatch, edgecolor='black')
     ax.set_xticks(range(4))
-    ax.set_xticklabels(['1 ms\n0%', '10 ms\n0%', '50 ms\n0%', '10 ms\n1%'])
+    ax.set_xticklabels(['10', '30', '50', '70'] if fixed else ['1 ms\n0%', '10 ms\n0%', '50 ms\n0%', '10 ms\n1%'])
     ax.set_ylabel('Successful ' + ('mean' if args.metric == 'mean_ms' else 'median') + ' latency (ms)')
-    ax.set_xlabel('Per-link one-way delay / packet loss')
+    ax.set_xlabel('Offered requests per second' if fixed else 'Per-link one-way delay / packet loss')
     ax.set_axisbelow(True)
     ax.yaxis.grid(True, color='0.85', linewidth=.4)
     ax.legend(ncol=2, fontsize=7, loc='upper left', frameon=False)

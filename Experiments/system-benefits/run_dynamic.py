@@ -20,7 +20,7 @@ import time
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent / "targeted-invocation"))
-from run_minindn import (seed_keys, prepare_trust_schema, keychain_environment,
+from run_minindn import (controller_environment, verify_writer_released, seed_keys, prepare_trust_schema, keychain_environment,
                          prepare_tls, wait_marker, stop, digest, save, records)
 
 IDENTITIES = {"gs": ["/example/hello/controller", "/example/hello/user"],
@@ -205,7 +205,7 @@ def run(args, parser):
         topo.addHost(name)
     for left, right in [("gs", "relay"), ("relay", "drone1"), ("relay", "drone2")]:
         topo.addLink(left, right, delay="10ms", loss=0, bw=1000)
-    ndn = Minindn(parser=parser, topo=topo, workDir=str(root / "nodes"))
+    ndn = Minindn(parser=parser, controller=None, topo=topo, workDir=str(root / "nodes"))
     if ndn.args.resultDir:
         raise ValueError("--result-dir would move reusable state")
     now_before, wall, now_after = time.monotonic_ns(), time.time_ns(), time.monotonic_ns()
@@ -294,7 +294,7 @@ def run(args, parser):
             env["NDN_LOG"] = "ndn_service_framework.*=WARN"
         if label == "controller":
             env["NDN_LOG"] = "ndn_service_framework.*=INFO"
-            env["NDNSF_CONTROLLER_GENERATION_STATE"] = str(generation)
+            env.update(controller_environment(root, generation))
         if extra_env:
             env.update(extra_env)
         if node.name in ("gs", "drone1", "drone2"):
@@ -462,8 +462,8 @@ def run(args, parser):
                 if len(lines) != 1 or "/strategy/" + strategy + "/" not in lines[0]:
                     raise RuntimeError("strategy readback: " + node.name)
         controller, log = launch(ndn.net["gs"], "controller", ["/usr/local/bin/App_ServiceController",
-            "--policy-file", str(policy), "--trust-schema", str(trust)])
-        wait_marker(controller, log, "ServiceController listening on:")
+            "--controller-prefix", IDENTITIES["gs"][0], "--policy-file", str(policy), "--trust-schema", str(trust)])
+        wait_marker(controller, log, "NDNSF_CONTROLLER_READY identity=" + IDENTITIES["gs"][0])
         if "NDNSF_CONTROLLER_VERSION generation=" not in log.read_text(errors="replace"):
             raise RuntimeError("controller generation ownership unavailable; preserve existing writer lock")
         writer = generation_lock.read_bytes()
@@ -651,11 +651,8 @@ def run(args, parser):
                         except Exception as error:
                             manifest.setdefault("cleanup_errors", []).append(app.node.name+": "+str(error))
                             manifest["status"]="PARTIAL"
-            if controller and controller.poll() is not None and writer is not None and generation_lock.exists():
-                if generation_lock.read_bytes() != writer:
-                    raise RuntimeError("controller writer changed")
-                (output / "controller-writer-release.lock").write_bytes(writer)
-                generation_lock.unlink()
+            if controller and controller.poll() is not None and writer is not None:
+                verify_writer_released(generation_lock, writer)
             if generation.exists():
                 shutil.copy2(generation, output / generation.name)
         except Exception as error:
@@ -676,7 +673,7 @@ def run(args, parser):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workspace", default="/var/tmp/ndnsf-spec204-dynamic")
+    parser.add_argument("--workspace", default="/var/tmp/ndnsf-cp-dynamic")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--seed", type=int, default=20401)
     parser.add_argument("--dwell-ms", type=int, choices=(0, 500, 5000), default=0)

@@ -2547,10 +2547,29 @@ BOOST_AUTO_TEST_CASE(InlineGenerationOptionsRemainInRequestAndOutOfAckDiscovery)
   const std::string discovery(encoded.discoveryPayload->begin(), encoded.discoveryPayload->end());
   const auto offer = parseNativeRequestOffer(discovery);
   BOOST_REQUIRE(offer);
-  BOOST_CHECK(offer->at("options_payload_b64") == "");
-  BOOST_CHECK(offer->at("input_payload_b64") == "");
-  BOOST_CHECK(offer->at("input_manifest_digest") == encoded.inputManifestDigest);
-  BOOST_CHECK(!detail::requiresSelectionGenerationOptions(discovery, false));
+  for (const auto* key : {"input_payload_b64", "options_payload_b64", "input_reference",
+                          "input_manifest_digest", "model_reference"})
+    BOOST_CHECK(!offer->contains(key));
+  BOOST_CHECK(offer->at("request_contract_digest") == encoded.requestContractDigest);
+  const std::string wire(encoded.wire.begin(), encoded.wire.end());
+  BOOST_CHECK(matchesNativeRequestDiscovery(wire, discovery));
+  auto changed = *offer;
+  changed["attempt"] = 2;
+  BOOST_CHECK(!matchesNativeRequestDiscovery(wire, nativeCanonicalJson(changed)));
+  changed["input_reference"] = "/private/ref";
+  BOOST_CHECK_THROW(parseNativeRequestOffer(nativeCanonicalJson(changed)), std::invalid_argument);
+  NativeGenerationRecovery recovery{std::string(32, 'a'), "/request/large-options",
+    "/request/recovery", encoded.inputManifestDigest, digest("plan"), "/provider", {123456789}};
+  const auto retry = detail::encodeNativeRequestEnvelopeForRuntime(
+    descriptor, input, contract, recovery.recoveryRequestId, 2, 10000, recovery,
+    {}, std::nullopt, std::nullopt, {}, "INLINE", {});
+  BOOST_REQUIRE(retry.discoveryPayload);
+  const std::string retrySummary(retry.discoveryPayload->begin(), retry.discoveryPayload->end());
+  const std::string retryWire(retry.wire.begin(), retry.wire.end());
+  BOOST_CHECK(matchesNativeRequestDiscovery(retryWire, retrySummary));
+  BOOST_CHECK(retryWire.find("123456789") != std::string::npos);
+  BOOST_CHECK(retrySummary.find("generation_recovery") == std::string::npos);
+  BOOST_CHECK(retrySummary.find("123456789") == std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(SourcePartitionStrategyBuildsFullAndComponentPlans)

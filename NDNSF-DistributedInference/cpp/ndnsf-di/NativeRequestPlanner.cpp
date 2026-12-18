@@ -2598,6 +2598,11 @@ NativePlannedRequest planNativeRequestImpl(
     }();
     NativeExecutionPlan execution = matchesPreparedExecution
       ? preparedTemplate->execution(candidateIndex) : candidate.executionPlan;
+    if (closure.invocationV3 && (!execution.dependencies.empty() ||
+        (conversationTurn && conversationTurn->protectedKvReferences)))
+      throw NativeDiError("UNSUPPORTED_FEATURE", "planning", "dependencies",
+                          "recipient group keys are unavailable for this invocation",
+                          control.requestId, control.attempt);
     execution.serviceName = runtime.contract.serviceName;
     execution.modelName = model.descriptor.modelName;
     if (!matchesPreparedExecution) {
@@ -2765,6 +2770,11 @@ NativePlannedRequest planNativeRequestImpl(
     logPlanPhase(control.requestId, "sealing_input_prepare", sealingInputTiming);
     phaseStarted = planPhaseStarted();
     auto core = NativePlanSealer::sealCore(model, candidate, proposal, execution, offers, closure.digest, sealing);
+    if (closure.invocationV3 && (core.artifacts.ownerRecoverableObjects ||
+        (core.artifacts.modelObjectKeyIndex && core.artifacts.modelObjectKeyIndex->storedPublication)))
+      throw NativeDiError("UNSUPPORTED_FEATURE", "planning", "model-keys",
+                          "model key distribution requires recipient key admission",
+                          control.requestId, control.attempt);
     if (runtime.fixedRoleAssignments) {
       const auto& previous = sealing.previousFixedCore;
       core = NativePlanSealer::shareFixedCore(std::move(core), previous);

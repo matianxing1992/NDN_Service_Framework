@@ -98,6 +98,9 @@ public:
   bool closed() const noexcept;
   bool valid() const noexcept;
   const std::string& serviceName() const noexcept;
+#if defined(NDNSF_DI_PROVIDER_TEST_SEAM)
+  ndn_service_framework::ExecutionLeaseCounters executionLeaseCountersForTest() const;
+#endif
 
 private:
   struct State;

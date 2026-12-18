@@ -79,17 +79,22 @@ compactPlacementDiscovery(const NativeJson& envelope, const std::string& request
     {"request_contract_digest", requestDigest}};
   for (const auto* key : DISCOVERY_KEYS)
     summary[key] = envelope.at(key);
+  const auto& task = envelope.at("task");
+  summary["task"] = {{"adapter", task.at("adapter")},
+                     {"placement_profile", task.at("placement_profile")}};
+  if (task.at("placement_profile") == "DI_PLACEMENT_V3") {
+    return summary;
+  }
   for (const auto* key : PLACEMENT_DISCOVERY_KEYS)
     summary[key] = envelope.at(key);
-  summary["task"] = {{"adapter", envelope.at("task").at("adapter")},
-                     {"placement_profile", "DI_PLACEMENT_V4"}};
   const auto& roster = summary.at("candidate_providers");
   for (const auto* key : {"rtt_pairs", "goodput_edges"}) {
     auto indices = NativeJson::array();
     for (const auto& edge : summary.at(key)) {
       const auto from = std::find(roster.begin(), roster.end(), edge.at("src_provider"));
       const auto to = std::find(roster.begin(), roster.end(), edge.at("dst_provider"));
-      indices.push_back(NativeJson::array({from - roster.begin(), to - roster.begin()}));
+      indices.push_back(NativeJson::array({static_cast<std::size_t>(from - roster.begin()),
+                                           static_cast<std::size_t>(to - roster.begin())}));
     }
     summary[key] = std::move(indices);
   }
@@ -291,9 +296,8 @@ parseNativeRequestOffer(const std::string& wire)
     throw std::invalid_argument("invalid native request discovery version or adapter");
   const auto profile = value.at("task").value("placement_profile", NativeJson{});
   const bool v4 = profile == "DI_PLACEMENT_V4";
-  if ((!v4 && (compact || profile != "DI_PLACEMENT_V3")) ||
-      value.size() != (compact ? 18U : v4 ? 20U : 11U))
-    throw std::invalid_argument("invalid native discovery field cover");
+  if (!v4 && (packed || profile != "DI_PLACEMENT_V3"))
+    throw std::invalid_argument("invalid native discovery placement");
   std::set<std::string> keys{"schema", "schema_version", "request_contract_digest",
     "request_id", "attempt", "service", "model_identity_hash", "plan_deadline_ms", "task"};
   if (!compact) {
@@ -304,6 +308,8 @@ parseNativeRequestOffer(const std::string& wire)
     for (const auto* key : PLACEMENT_DISCOVERY_KEYS)
       keys.emplace(key);
   }
+  if (value.size() != keys.size())
+    throw std::invalid_argument("invalid native discovery field cover");
   for (const auto& key : keys) {
     if (!value.contains(key)) throw std::invalid_argument("native discovery omits a field");
   }
@@ -325,11 +331,32 @@ parseNativeRequestOffer(const std::string& wire)
   }
   if (v4 && !compact && value.at("graph_digest") != value.at("graphDigest"))
     throw std::invalid_argument("native discovery graph identities disagree");
-  if (compact)
+  if (compact && v4)
     expandPlacementDiscoveryPairs(value);
   if (packed)
     expandDiscoveryArtifacts(value);
   return value;
+}
+
+bool
+matchesNativeRequestDiscovery(const std::string& wire, const std::string& discovery)
+{
+  const auto request = parseNativeRequestEnvelope(wire);
+  const auto offer = parseNativeRequestOffer(discovery);
+  if (!request || !offer)
+    return false;
+  const auto digest = nativePlanningDigest(wire);
+  if (request->contains("automatic_shape_seed"))
+    return automaticDiscoverySummary(*request, digest) == *offer;
+  auto expected = compactPlacementDiscovery(*request, digest);
+  if (expected.contains("candidate_providers")) {
+    expandPlacementDiscoveryPairs(expected);
+    if (offer->at("schema") == PACKED_DISCOVERY_SCHEMA) {
+      expected["schema"] = PACKED_DISCOVERY_SCHEMA;
+      expected["schema_version"] = 3;
+    }
+  }
+  return expected == *offer;
 }
 
 void
@@ -883,32 +910,19 @@ NativeEncodedRequest encodeNativeRequestEnvelopeImpl(
   const auto encodeDiscovery = [&](const std::string& wire) {
     if (automaticShapeSeed)
       return nativeCanonicalJson(automaticDiscoverySummary(envelope, nativePlanningDigest(wire)));
-    auto& inputValue = envelope.at("input_payload_b64");
-    auto payload = std::move(inputValue);
-    inputValue = "";
-    // The ACK path validates options transport from the control fields.
-    // The actual options bytes belong to the protected request or Selection.
-    auto& optionsValue = envelope.at("options_payload_b64");
-    auto options = std::move(optionsValue);
-    optionsValue = "";
-    auto discovery = nativeCanonicalJson(envelope);
-    inputValue = std::move(payload);
-    optionsValue = std::move(options);
+    auto compact = compactPlacementDiscovery(envelope, nativePlanningDigest(wire));
+    auto discovery = nativeCanonicalJson(compact);
+    if (discovery.size() > ndn_service_framework::RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE &&
+        compact.contains("candidate_artifacts")) {
+      packDiscoveryArtifacts(compact);
+      discovery = nativeCanonicalJson(compact);
+    }
     return discovery;
   };
   auto wire = nativeCanonicalJson(envelope);
   if (automaticShapeSeed || prepareLegacyDiscovery) {
     using ndn_service_framework::RequestMessage;
     auto discovery = encodeDiscovery(wire);
-    if (!automaticShapeSeed && discovery.size() > RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE &&
-        envelope.at("task").at("placement_profile") == "DI_PLACEMENT_V4") {
-      auto compact = compactPlacementDiscovery(envelope, nativePlanningDigest(wire));
-      discovery = nativeCanonicalJson(compact);
-      if (discovery.size() > RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE) {
-        packDiscoveryArtifacts(compact);
-        discovery = nativeCanonicalJson(compact);
-      }
-    }
     if (discovery.size() > RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE &&
         envelope.at("task").at("placement_profile") == "DI_PLACEMENT_V4") {
       // Keep the optional V4 scope whole or use the existing V3 profile.

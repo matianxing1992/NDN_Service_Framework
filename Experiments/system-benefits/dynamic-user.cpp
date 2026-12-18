@@ -32,11 +32,13 @@ int main(int argc,char** argv) try {
   // Record only authenticated public binding metadata, never token key material.
   const auto responseBinding = [](const nsf::ResponseMessage& response) {
     Json binding = Json::object();
-    for (const auto* field : {"targeted.providerBootEpoch",
-                              "targeted.registrationGeneration", "targeted.expiresAtMs"}) {
-      const auto found = response.getTokens().find(field);
-      binding[field] = found == response.getTokens().end() ? Json(nullptr) : Json(found->second);
-    }
+    const auto expiry = response.getValidatedBatchExpiryMs();
+    const auto boot = response.getProviderBootEpoch();
+    const auto generation = response.getRegistrationGeneration();
+    binding["targeted.providerBootEpoch"] = boot ? Json(std::to_string(boot)) : Json(nullptr);
+    binding["targeted.registrationGeneration"] = generation ? Json(std::to_string(generation)) : Json(nullptr);
+    binding["targeted.expiresAtMs"] = expiry ? Json(std::to_string(*expiry)) : Json(nullptr);
+    binding["targeted.batchCount"] = response.getValidatedBatchCount();
     return binding;
   };
   ndn::Face face;ndn::KeyChain keys;ndn::Scheduler scheduler(face.getIoContext());
@@ -304,9 +306,9 @@ int main(int argc,char** argv) try {
             Json observed=Json::array();
             for(const auto& c:candidates) {
               observed.push_back({{"provider",c.providerName.toUri()},{"authenticated",c.authenticationEvidence.trustSchemaValidated},
-                {"signer",c.authenticationEvidence.signerIdentity},{"status",c.ack.getStatus()},{"message",c.ack.getMessage()}});
+                {"signer",c.authenticationEvidence.signerIdentity},{"status",c.ack.getStatus()},{"message",stringPayload(c.ack.getPayload())}});
               try {
-                const auto j=Json::parse(c.ack.getMessage());
+                const auto j=Json::parse(stringPayload(c.ack.getPayload()));
                 const auto observedNs = unsignedField(j,"observed_ns");
                 const auto selectionNow = nowNs();
                 if(c.authenticationEvidence.trustSchemaValidated
@@ -321,8 +323,8 @@ int main(int argc,char** argv) try {
             }
             std::sort(selected.begin(),selected.end(),[&](const auto& a,const auto& b) {
               if (participationStudy) return a.providerName < b.providerName;
-              const auto left = Json::parse(a.ack.getMessage());
-              const auto right = Json::parse(b.ack.getMessage());
+              const auto left = Json::parse(stringPayload(a.ack.getPayload()));
+              const auto right = Json::parse(stringPayload(b.ack.getPayload()));
               const auto leftScore = taskScore(attempt->task->description, true,
                 resourceUnits(left,"compute_units"), resourceUnits(left,"memory_units"));
               const auto rightScore = taskScore(attempt->task->description, true,

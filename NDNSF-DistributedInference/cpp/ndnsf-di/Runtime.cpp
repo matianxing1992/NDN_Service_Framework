@@ -1875,6 +1875,9 @@ User::publishInput(const PreparedModel& model, const std::vector<std::uint8_t>& 
     owner = m_state->coreOwner;
     if (m_state->phase != detail::RuntimeState::Phase::Open || !owner)
       throw DiError("RUNTIME_CLOSED", "local", "input-publication", "Runtime is closed");
+    if (!m_state->coreUser || m_state->coreUser->usesInvocationV3())
+      throw DiError("UNSUPPORTED_FEATURE", "local", "input-publication",
+                    "provide application input with the request for selected recipients");
     if ((owner->serviceUser && owner->serviceUser->isOnIoThread()) ||
         (owner->operationRuntime && owner->operationRuntime->isWorkerThread()))
       throw DiError("WOULD_DEADLOCK", "local", "input-publication",

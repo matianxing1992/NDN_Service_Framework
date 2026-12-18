@@ -22,6 +22,7 @@
 #include <openssl/evp.h>
 #include <future>
 #include "ndnsf-integration-fixture.hpp"
+#include "fixture-controller-status.hpp"
 #include "ndn-service-framework/PolicyStatus.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
 
@@ -114,8 +115,6 @@ BOOST_AUTO_TEST_CASE(AsyncTargetedOnlyCompletesOnceAndFencesClosedRegistration)
   NdnsfIntegrationEnvironment environment;
   environment.bootstrap();
   BOOST_REQUIRE(environment.status() == EnvironmentStatus::Ready);
-  environment.user().setUseTokens(false);
-  environment.provider().setUseTokens(false);
   environment.provider().setHandlerThreads(0);
   BOOST_CHECK_EQUAL(environment.provider().getHandlerThreads(), 0U);
 
@@ -138,6 +137,8 @@ BOOST_AUTO_TEST_CASE(AsyncTargetedOnlyCompletesOnceAndFencesClosedRegistration)
       handlerStarted = true;
       deferredCompletion = std::move(completion);
     });
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
 
   ndn_service_framework::RequestMessage request;
@@ -368,8 +369,6 @@ BOOST_AUTO_TEST_CASE(Spec184AuthorityIoOwnership)
 {
   NdnsfIntegrationEnvironment environment;
   environment.bootstrap();
-  environment.user().setUseTokens(false);
-  environment.provider().setUseTokens(false);
 
   const auto authorityIdentity = environment.provider().getName();
   const auto authorityService = environment.profile().serviceName;
@@ -405,6 +404,8 @@ BOOST_AUTO_TEST_CASE(Spec184AuthorityIoOwnership)
     });
   // Register the targeted handler before init() installs the provider's
   // Interest filters; production ingress snapshots the service table at init.
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
 
   std::mutex sendMutex;
@@ -498,8 +499,7 @@ BOOST_AUTO_TEST_CASE(Spec190AuthorityIoOwnershipWithTargetedTokens)
 
   // The production Runtime installs a ControllerVersion before issuing the
   // authority request. Keep that boundary in this regression: it is what
-  // makes the ordinary V2 request-scoped default visible to Targeted
-  // bootstrap transport.
+  // binds the targeted authority call to the admitted Controller state.
   const auto now = static_cast<std::uint64_t>(
     std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count());
@@ -553,6 +553,8 @@ BOOST_AUTO_TEST_CASE(Spec190AuthorityIoOwnershipWithTargetedTokens)
     ndn_service_framework::ServiceProvider::ServiceInvocationMode::TargetedOnly);
   environment.user().setUseTokens(true);
   environment.provider().setUseTokens(true);
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
 
   auto user = std::shared_ptr<ndn_service_framework::ServiceUser>(
@@ -595,8 +597,9 @@ BOOST_AUTO_TEST_CASE(Spec184AuthorityDispatchCancellationAndException)
 {
   NdnsfIntegrationEnvironment environment;
   environment.bootstrap();
+  if (!environment.user().getControllerVersion(environment.profile().serviceName))
+    installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
-  environment.user().setUseTokens(false);
 
   auto user = std::shared_ptr<ndn_service_framework::ServiceUser>(
     &environment.user(), [] (ndn_service_framework::ServiceUser*) {});

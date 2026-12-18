@@ -2432,7 +2432,6 @@ main(int argc, char** argv)
               NDN_LOG_INFO( "customSelectionStrategy candidate providerName="
                         << candidate.providerName.toUri()
                         << " status=" << candidate.ack.getStatus()
-                        << " message=" << candidate.ack.getMessage()
                         << " payload=" << payloadText);
               NDN_LOG_INFO( "customSelectionStrategy ACK received timestampMs="
                         << nowMilliseconds()

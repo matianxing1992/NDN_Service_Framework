@@ -4,6 +4,7 @@
 
 #include "NDNSF-UAV-APP/shared/UavNames.hpp"
 #include "NDNSF-UAV-APP/shared/UavProtocol.hpp"
+#include "NDNSF-UAV-APP/tracking/UavTrackingCoordinator.hpp"
 #include "NDNSF-UAV-APP/shared/UavTrackingResultVerifier.hpp"
 #include "NDNSF-UAV-APP/shared/UavTrackingWorkerTransaction.hpp"
 #include "NDNSF-UAV-APP/shared/uav-person-computation.hpp"
@@ -277,9 +278,15 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
   const auto requestName = nsf::makeRequestNameV2(config.userIdentity, config.serviceName, requestId);
   auto fields = makeUavPersonRequestBindingFields(state.profile, state.manifest);
   if (!wrongKey.empty()) fields.at(wrongKey) = "sha256:" + std::string(64, 'f');
+  fields["schema"] = "spec191-window-request-v1";
+  fields["tracking_request_timeout_ms"] = "10000";
   const auto payload = bufferOf(encodeFields(fields));
   nsf::RequestCapabilities capabilities;
-  capabilities.setField("RequestScopedConfidentialityV1", "required");
+  const auto discovery = makeUavTrackingDiscoveryFields(fields);
+  BOOST_REQUIRE(!discovery.count("tracking_profile_json"));
+  capabilities.setField("UavTrackingDiscoveryV1", "required");
+  for (const auto& [key, value] : discovery)
+    capabilities.setField("UavTracking." + key, value);
   nsf::CollaborationPlan plan;
   plan.ackCollectionTimeMs = 1000;
   plan.timeoutMs = 10000;
@@ -301,8 +308,6 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
   environment.bootstrap();
   auto& user = environment.user();
   auto& provider = environment.provider();
-  user.setUseTokens(false);
-  provider.setUseTokens(false);
   // Trusted fixture setup only; this does not establish controller network delivery.
   const auto controller = environment.createTestIdentityCertificate(
     ndn::Name(config.groupPrefix).append("controller"));
@@ -313,9 +318,10 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
   BOOST_REQUIRE(provider.installControllerStatus(status));
   auto registration = provider.addScopedCollaborationHandler(config.serviceName,
     {"Tracking-Compute"},
-    nsf::ServiceProvider::AckStrategyHandler([] (const nsf::RequestMessage&) {
+    nsf::ServiceProvider::AckStrategyHandler([discovery] (const nsf::RequestMessage& request) {
       nsf::ServiceProvider::AckDecision decision;
-      decision.status = true;
+      decision.status = request.isInvocationV3() && !request.hasPayload() &&
+                        readUavTrackingAckFields(request) == discovery;
       return decision;
     }),
     [&] (nsf::ServiceProvider::CollaborationContext& authority, const nsf::RequestMessage& request) {
@@ -327,10 +333,9 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
           throw std::runtime_error("native collaboration context was not admitted");
         }
         ++state.contextAdmissions;
-        if (!request.hasRequestCapabilities() ||
-            request.getRequestCapabilities().getField("RequestScopedConfidentialityV1") !=
-              "required" || !request.hasControllerVersion() ||
-            !request.getControllerVersion().isValid() || !request.hasUserEncryptionCertificate()) {
+        validateUavTrackingDiscoveryBinding(request);
+        if (!request.isInvocationV3() || !request.hasControllerVersion() ||
+            !request.getControllerVersion().isValid() || request.hasUserEncryptionCertificate()) {
           throw std::runtime_error("person admission request lacks scoped confidentiality");
         }
         ++state.scopedAdmissions;
@@ -397,9 +402,14 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
             ndn::security::verifySignature(*decoded.stateVectorData, userCertificate);
           for (auto extension : decoded.extensions) {
             if (extension.type() != ndn::svs::tlv::MappingData) continue;
-            extension.parse();
-            for (const auto& child : extension.elements()) {
-              if (child.type() == ndn::tlv::Data) observe(ndn::Data(child), true, validCarrier);
+            const ndn::svs::MappingList mappings(extension, version);
+            for (const auto& entry : mappings.pairs) {
+              for (const auto& field : entry.second.second) {
+                if (field.type() != ndn::svs::tlv::InlinePublication) continue;
+                const ndn::Data outer(field.blockFromValue());
+                observe(ndn::Data(outer.getContent().blockFromValue()), true, validCarrier &&
+                        ndn::security::verifySignature(outer, userCertificate));
+              }
             }
           }
         }
@@ -425,7 +435,7 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
       if (publication.name != requestName) return;
       try {
         nsf::HybridMessageEnvelope envelope;
-        if (!envelope.WireDecode(ndn::Block(publication.data)) ||
+        if (!envelope.wireDecodeV3(ndn::Block(publication.data)) ||
             envelope.getMessageType() != "REQUEST") {
           ++state.invalidEnvelopes;
           return;
@@ -590,36 +600,50 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
                 valid = valid && left == right;
                 continue;
               }
-              left.parse();
-              right.parse();
-              if (right.type() != left.type() || left.elements_size() != right.elements_size()) {
+              const ndn::svs::MappingList a(left, version);
+              const ndn::svs::MappingList b(right, version);
+              if (a.nodeId != b.nodeId || a.pairs.size() != b.pairs.size()) {
                 valid = false;
                 continue;
               }
-              for (size_t j = 0; j < left.elements_size(); ++j) {
-                const auto& a = left.elements()[j];
-                const auto& b = right.elements()[j];
-                if (a.type() != ndn::tlv::Data || ndn::Data(a).getName() != requestName) {
-                  valid = valid && a == b;
+              for (size_t j = 0; j < a.pairs.size(); ++j) {
+                const auto& [seq, entry] = a.pairs[j];
+                const auto& [nextSeq, next] = b.pairs[j];
+                if (seq != nextSeq || entry.first != next.first ||
+                    entry.second.size() != next.second.size()) {
+                  valid = false;
                   continue;
                 }
-                ++matched;
-                const ndn::Data innerBefore(a);
-                const ndn::Data innerAfter(b);
-                observeOriginal(innerBefore, true);
-                valid = valid && innerBefore.getName() == innerAfter.getName() &&
-                  innerBefore.getContent() == innerAfter.getContent() &&
-                  innerBefore.wireEncode().size() <= 4096;
-                if (wrongSigner) {
-                  valid = valid && ndn::security::verifySignature(innerAfter, providerCertificate) &&
-                    !ndn::security::verifySignature(innerAfter, userCertificate);
-                }
-                else if (damagedInner) {
-                  valid = valid && isOneBitDamage(a, b) &&
-                    !ndn::security::verifySignature(innerAfter, userCertificate);
-                }
-                else {
-                  valid = valid && a == b;
+                for (size_t k = 0; k < entry.second.size(); ++k) {
+                  const auto& originalField = entry.second[k];
+                  const auto& changedField = next.second[k];
+                  if (originalField.type() != ndn::svs::tlv::InlinePublication ||
+                      entry.first != requestName) {
+                    valid = valid && originalField == changedField;
+                    continue;
+                  }
+                  ++matched;
+                  const ndn::Data prior(originalField.blockFromValue());
+                  const ndn::Data updated(changedField.blockFromValue());
+                  const ndn::Data innerBefore(prior.getContent().blockFromValue());
+                  const ndn::Data innerAfter(updated.getContent().blockFromValue());
+                  observeOriginal(innerBefore, ndn::security::verifySignature(prior, userCertificate));
+                  valid = valid && prior.getName() == updated.getName() &&
+                    ndn::security::verifySignature(updated, userCertificate) &&
+                    innerBefore.getName() == requestName && innerAfter.getName() == requestName &&
+                    innerBefore.getContent() == innerAfter.getContent() &&
+                    prior.wireEncode().size() <= 3072;
+                  if (wrongSigner) {
+                    valid = valid && ndn::security::verifySignature(innerAfter, providerCertificate) &&
+                      !ndn::security::verifySignature(innerAfter, userCertificate);
+                  }
+                  else if (damagedInner) {
+                    valid = valid && isOneBitDamage(innerBefore.wireEncode(), innerAfter.wireEncode()) &&
+                      !ndn::security::verifySignature(innerAfter, userCertificate);
+                  }
+                  else {
+                    valid = valid && originalField == changedField;
+                  }
                 }
               }
             }
@@ -685,7 +709,7 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
         BOOST_CHECK_GT(current.tamperedSignaturePiggyPackets, 0);
         BOOST_CHECK_EQUAL(state.validPiggyMutations.load(), current.tamperedSignaturePiggyPackets);
         BOOST_CHECK_EQUAL(state.invalidPiggyMutations.load(), 0);
-        BOOST_CHECK_LE(state.requestInnerWireBytes.load(), 4096);
+        BOOST_CHECK_LE(state.requestInnerWireBytes.load(), 3072);
       }
       else {
         BOOST_CHECK_GT(current.tamperedSignatureDataPackets, 0);
@@ -697,7 +721,7 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
     checkMutationStats();
     BOOST_CHECK_GT(state.validOriginalTransports.load(), 0);
     BOOST_CHECK_EQUAL(state.invalidOriginalTransports.load(), 0);
-    // The older cases use 800 bytes; production-budget cases independently prove piggyback.
+    // The retrieval cases disable mapping piggyback. The other cases require it.
     BOOST_CHECK_GT(state.requestInnerWireBytes.load(), 800);
     if (wrongSigner) {
       BOOST_CHECK_GT(state.requestEnvelopes.load(), 0);
@@ -824,16 +848,14 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
     BOOST_REQUIRE(!state.validatedRequestWire.empty());
     BOOST_CHECK(state.observedRequestWire == state.validatedRequestWire);
     BOOST_CHECK_GT(state.observedPiggyRequests.load() + state.observedRetrievedRequests.load(), 0);
-    constexpr size_t budget = 4096;
-    const bool eligible = state.observedRequestWire.size() <= budget;
-    if (!eligible) BOOST_CHECK_EQUAL(state.observedPiggyRequests.load(), 0);
+    BOOST_CHECK_GT(state.observedPiggyRequests.load(), 0);
     ndn::util::Sha256 hash;
     hash << std::string(state.observedRequestWire.begin(), state.observedRequestWire.end());
     const Json probe = {{"schema", "spec219-person-transport-probe-v1"},
       {"requestName", requestName.toUri()}, {"innerWireBytes", state.observedRequestWire.size()},
       {"innerWireDigest", canonicalSha256Digest(hash.toString())},
-      {"userBudget", budget}, {"providerBudget", budget},
-      {"protocol", "v3"}, {"piggyEligible", eligible},
+      {"outerPublicationLimit", 3072}, {"syncParametersBudget", 6144},
+      {"protocol", "v3"},
       {"observedPiggyPackets", state.observedPiggyRequests.load()},
       {"observedRetrievedPackets", state.observedRetrievedRequests.load()},
       {"validatedWireEqualsObserved", true}, {"scope", "six-binding-field native fixture"}};

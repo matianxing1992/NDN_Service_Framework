@@ -17,7 +17,7 @@ import time
 HERE=Path(__file__).resolve().parent
 REPO=HERE.parents[1]
 sys.path.insert(0,str(HERE.parent/"targeted-invocation"))
-from run_minindn import (seed_keys,wait_marker,stop,save,digest,ndnsec,
+from run_minindn import (controller_environment, verify_writer_released, seed_keys,wait_marker,stop,save,digest,ndnsec,
                          keychain_environment,issue_certificate,certificate_info,
                          prepare_trust_schema)
 
@@ -154,7 +154,7 @@ def run(args,parser):
     for name in ("gs","relay","drone1","drone2"):topo.addHost(name)
     for left,right in [("gs","relay"),("relay","drone1"),("relay","drone2")]:
         topo.addLink(left,right,delay="10ms",loss=0,bw=1000)
-    ndn=Minindn(parser=parser,topo=topo,workDir=str(root/"nodes"))
+    ndn=Minindn(parser=parser, controller=None, topo=topo,workDir=str(root/"nodes"))
     if ndn.args.resultDir:raise ValueError("--result-dir would move fixed node state")
     before,wall,after=time.monotonic_ns(),time.time_ns(),time.monotonic_ns()
     manifest={"schema":"ndnsf-permission204-v1","status":"PARTIAL","permissions":args.permissions,
@@ -187,7 +187,7 @@ def run(args,parser):
         if home:
             prepared=keychain_environment(home)
             env.update({key:prepared[key] for key in ("HOME","NDN_CLIENT_PIB","NDN_CLIENT_TPM")})
-        if label=="controller":env["NDNSF_CONTROLLER_GENERATION_STATE"]=str(generation)
+        if label=="controller":env.update(controller_environment(root, generation))
         manifest.setdefault("actor_environment",{})[label]=env
         proc=getPopen(node,command,envDict=env,stdout=handle,stderr=subprocess.STDOUT)
         children.append((label,proc,handle));return proc,log
@@ -322,9 +322,8 @@ def run(args,parser):
                             code=stop(app.process);manifest["children"].append({"label":app.node.name+"-nfd","exit":code})
                             if code:raise RuntimeError("NFD nonzero exit")
                         except Exception as error:manifest["status"]="PARTIAL";manifest.setdefault("cleanup_errors",[]).append(str(error))
-            if controller and controller.poll() is not None and writer is not None and generation_lock.exists():
-                if generation_lock.read_bytes()!=writer:raise RuntimeError("writer ownership changed")
-                (output/"controller-writer-release.lock").write_bytes(writer);generation_lock.unlink()
+            if controller and controller.poll() is not None and writer is not None:
+                verify_writer_released(generation_lock, writer)
             if generation.exists() and generation.parent!=output:shutil.copy2(generation,output/generation.name)
         finally:
             try:ndn.stop()
@@ -353,7 +352,7 @@ def run(args,parser):
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workspace",default="/var/tmp/ndnsf-spec204-permissions")
+    parser.add_argument("--workspace",default="/var/tmp/ndnsf-cp-permissions")
     parser.add_argument("--output-dir",required=True)
     parser.add_argument("--permissions",type=int,choices=(1,16),default=1)
     parser.add_argument("--seed",type=int,choices=range(20401,20406),default=20401)

@@ -58,7 +58,7 @@ public:
      m_certificateName(options.get("--certificate-name")),m_certificateHash(options.get("--certificate-sha256")),
      m_cache(options.get("--cache")),m_arm(m_manifest.at("arm")),m_user(options.number("--user",9)) {
     require(m_user>=0 && m_user<8 && (m_cache=="reuse" || m_cache=="cold"),"client profile");
-    require(m_manifest.at("schema")=="ndnsf-credential-archive-v1" && m_manifest.at("component_oracle")==true,"incomplete case");
+    checkCase(m_manifest);
     require(m_certificateHash.size()==64 && m_certificateName.size()>0,"missing certificate pin");
     m_packets.resize(m_manifest.at("objects").size());
     for(size_t i=0;i<m_packets.size();++i) m_packets[i].resize(m_manifest.at("objects")[i].at("packets").size());
@@ -219,7 +219,9 @@ int main(int argc,char** argv) try {
   }
   require(role=="server","unknown network role");
   const std::filesystem::path root(options.get("--archive"));
+  checkRoot(readJson(root/"complete.json"));
   const auto dir=leaf(root,options.get("--case"));const auto manifest=readJson(dir/"manifest.json");
+  checkCase(manifest);
   const ndn::security::Certificate certificate{ndn::Block(readBytes(root/"authority.cert"))};
   require(certificate.isValid(),"server certificate expired");std::map<ndn::Name,ndn::Data> objects;
   objects.emplace(certificate.getName(),certificate);

@@ -209,6 +209,9 @@ def analyze(directory, oracle):
                 row["class"] in ("compute", "memory"),
                 "task plan row mismatch")
     runs = []
+    if feedback:
+        require(len(manifest["runs"]) == 2 and
+                len({run["id"] for run in manifest["runs"]}) == 2, "duplicate feedback run")
     for run in manifest["runs"]:
         if run["arm"] == "GRPC":
             outcomes, health_checks, attempts = grpc_outcomes(
@@ -294,12 +297,24 @@ def analyze(directory, oracle):
         if feedback:
             starts = {(row["sequence"], row["attempt"]): row["begin_ns"] for row in records
                       if row.get("event") == "attempt_submitted"}
-            selections = [row for row in records if row.get("event") == "ack_selection"]
-            require(all((row["sequence"], row["attempt"]) in starts for row in selections),
-                    "unbound selection timing")
+            decisions = [row for row in records if row.get("event") == "ack_selection"]
+            selections = {(row["sequence"], row["attempt"]): row for row in decisions}
+            require(len(starts) == attempts and len(selections) == len(decisions)
+                    and selections.keys() <= starts.keys(), "duplicate or unbound selection")
+            timings = []
+            for key, begin in starts.items():
+                row = selections.get(key)
+                if row is not None:
+                    require(row["mono_ns"] >= begin, "selection precedes submission")
+                timings.append({"task": key[0], "attempt": key[1],
+                                "decision": ("absent" if row is None else
+                                             "selected" if row["selected"] else "empty"),
+                                "callback_ms": (None if row is None else
+                                                (row["mono_ns"] - begin) / 1e6)})
             diagnostics = {
-                "coordination_ms": [(row["mono_ns"] - starts[(row["sequence"], row["attempt"])]) / 1e6
-                                    for row in selections],
+                "decisions": timings,
+                "coordination_ms": [r["callback_ms"] for r in timings
+                                    if r["callback_ms"] is not None],
                 "failed_attempts": attempts - sum(row["success"] for row in outcomes),
                 "ineligible_executions": sum(
                     row.get("event") == "execution" and row.get("eligible") is False

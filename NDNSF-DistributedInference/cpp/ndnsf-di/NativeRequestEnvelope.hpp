@@ -93,6 +93,10 @@ parseNativeRequestEnvelope(const std::string& wire);
 std::optional<NativeJson>
 parseNativeRequestOffer(const std::string& wire);
 
+/** Recompute the public offer fields from the admitted private request. */
+bool
+matchesNativeRequestDiscovery(const std::string& wire, const std::string& discovery);
+
 /** Validate the version boundary and read the portable automatic shape seed. */
 std::optional<NativeAutomaticShapeSeed>
 nativeRequestAutomaticShapeSeed(const NativeJson& envelope);

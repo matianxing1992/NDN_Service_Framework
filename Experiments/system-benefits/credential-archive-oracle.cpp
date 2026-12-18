@@ -42,6 +42,13 @@ size_t signedBoundaryFixtures(const std::filesystem::path& root) {
   }
   const auto dir=root/"AGGREGATED_ABE-p1-r1";
   const auto manifest=readJson(dir/"manifest.json");
+  checkCase(manifest);
+  auto legacy = manifest;
+  legacy["schema"] = "ndnsf-credential-archive-v1";
+  rejected([&]{ checkCase(legacy); });
+  auto mislabeled = manifest;
+  mislabeled["scheme"] = "KPABE";
+  rejected([&]{ checkCase(mislabeled); });
   for(const auto& object:manifest.at("objects")) {
     if(object.at("kind")!="management" || object.at("epoch")!=1 || object.at("recipient")!=own.getIdentity().toUri()) continue;
     std::vector<ndn::Data> valid,contradictory;
@@ -67,7 +74,7 @@ int main(int argc,char** argv) try {
   require(parsed==argument.size() && repetitions>=1 && repetitions<=5,"invalid expected repetitions");
   const std::filesystem::path root(argv[1]);
   auto complete=readJson(root/"complete.json");
-  require(complete.at("schema")=="ndnsf-credential-archive-v1" && complete.at("component_oracle")==true,"incomplete archive");
+  checkRoot(complete);
   const auto& names=complete.at("cases");
   require(boundedInt(complete.at("repetitions"),1,5)==repetitions,"archive repetitions differ from caller");
   require(names.is_array() && names.size()==static_cast<size_t>(9*repetitions),"incomplete archive matrix");
@@ -82,7 +89,7 @@ int main(int argc,char** argv) try {
     require(expected.count(name)==1 && seen.insert(name).second,"duplicate/unexpected archive case");
     const auto dir=leaf(root,caseName.get<std::string>());
     const auto manifest=readJson(dir/"manifest.json");
-    require(manifest.at("schema")=="ndnsf-credential-archive-v1" && manifest.at("component_oracle")==true,"incomplete case");
+    checkCase(manifest);
     const auto arm=manifest.at("arm").get<std::string>(); const int p=boundedInt(manifest.at("permissions"),1,16);
     const int repetition=boundedInt(manifest.at("repetition"),1,repetitions);
     require(name==arm+"-p"+std::to_string(p)+"-r"+std::to_string(repetition),"case manifest identity binding");

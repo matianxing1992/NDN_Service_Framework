@@ -137,8 +137,7 @@ NativeAuthenticatedGrantClient::Issue coreIssue(
     ndn_service_framework::RequestMessage message;
     ndn::Buffer payload(reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size());
     message.setPayload(payload, payload.size());
-    // Scoped authority calls cannot consume cached Targeted token pairs.
-    // Core applies this local hint only when the actual call is scoped.
+    // A grant is infrequent. Ask Core for one token when it refills the scoped pool.
     message.setTokens({{"targeted.scoped_batch_hint", "1"}});
     const auto now = std::chrono::system_clock::now();
     if (now >= control.deadline) {
@@ -196,6 +195,7 @@ NativeAuthenticatedGrantClient::Issue coreIssue(
     // This interval crosses workers: only the same-process steady clock is valid.
     queueStarted.threadCpuNs = -1;
     if (queueStarted.enabled) queueStarted.wall = std::chrono::steady_clock::now();
+    const ndn::Name authority(authorityIdentity);
     user->postToIo([user, pending, authorityIdentity = std::move(authorityIdentity),
                     authorityService = std::move(authorityService), message = std::move(message),
                     timeoutMs, control, coreStatistics, timeoutHandler, responseHandler,
@@ -254,6 +254,10 @@ NativeAuthenticatedGrantClient::Issue coreIssue(
     }
     control.check();
     if (pending->error) std::rethrow_exception(pending->error);
+    if (user->usesInvocationV3() &&
+        (pending->response.getProviderIdentity().empty() ||
+         ndn::Name(pending->response.getProviderIdentity()) != authority))
+      throw std::runtime_error("DI_PROTECTED_GRANT_REJECTED: authority identity mismatch");
     if (!pending->response.getStatus()) {
       throw std::runtime_error("DI_PROTECTED_GRANT_REJECTED: authority rejected request: " +
                                pending->response.getErrorInfo());

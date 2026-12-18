@@ -49,6 +49,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -1631,6 +1632,7 @@ BOOST_AUTO_TEST_CASE(AutomaticSourceFactsReachColdAndDiskCacheThroughAssignedEnc
       return std::move(inputs[next++]);
     }, io);
   const auto objects = nativeLoadStoredModelCatalog(publication.handle, io);
+  prepared.canonicalManifestJson = root;
   prepared.rootDataName = name("business-root");
   prepared.materialManifestDataName = name("material");
   prepared.materialReceiptDataName = name("receipt");
@@ -1798,21 +1800,42 @@ BOOST_AUTO_TEST_CASE(AutomaticFilesystemCacheReopensInFreshProcess)
                       std::exception);
     unchanged();
     const auto checkDamagedObject = [&](const std::string& digest) {
-      const auto hex = digest.substr(7);
-      const auto object = options.cacheCompatibilitySourceDir / "objects" / "sha256" /
-        hex.substr(0, 2) / hex;
+      // Damage only this object. The other objects may share its pack.
+      const auto packs = options.cacheCompatibilitySourceDir / "objects" / "packs";
+      const auto indexPath = packs / "index.txt";
+      const auto index = readCacheFixtureFile(indexPath);
+      std::istringstream lines(index);
+      std::ostringstream remaining;
+      std::uint64_t pack = 0, offset = 0, length = 0;
+      for (std::string line; std::getline(lines, line); ) {
+        std::istringstream record(line);
+        std::string hex;
+        record >> hex;
+        if ("sha256:" + hex == digest) {
+          BOOST_REQUIRE(record >> pack >> offset >> length);
+        }
+        else {
+          remaining << line << '\n';
+        }
+      }
+      BOOST_REQUIRE_GT(length, 0U);
+      std::ostringstream name;
+      name << "pack-" << std::setw(6) << std::setfill('0') << pack << ".bin";
+      const auto object = packs / name.str();
       const auto original = readCacheFixtureFile(object);
-      const auto backup = std::filesystem::path(object.string() + ".test-backup");
-      std::filesystem::rename(object, backup);
+      BOOST_REQUIRE_LE(length, original.size());
+      BOOST_REQUIRE_LE(offset, original.size() - length);
+      BOOST_REQUIRE_EQUAL(nativePlanningDigest(original.substr(offset, length)), digest);
       {
-        BOOST_SCOPE_EXIT_ALL(&) { std::filesystem::rename(backup, object); };
+        BOOST_SCOPE_EXIT_ALL(&) { writeCacheFixtureFile(indexPath, index); };
+        writeCacheFixtureFile(indexPath, remaining.str());
         BOOST_CHECK_THROW(tryLoadNativeCanonicalOnnxRoleFromCache(forbidden, projection, options),
                           std::exception);
         unchanged();
       }
       {
         BOOST_SCOPE_EXIT_ALL(&) { writeCacheFixtureFile(object, original); };
-        auto corrupt = original; corrupt[0] ^= 1;
+        auto corrupt = original; corrupt[offset] ^= 1;
         writeCacheFixtureFile(object, corrupt);
         BOOST_CHECK_THROW(tryLoadNativeCanonicalOnnxRoleFromCache(forbidden, projection, options),
                           std::exception);

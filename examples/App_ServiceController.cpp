@@ -67,7 +67,7 @@ prepareSignerHandoff(const ndn::Name& identity, const std::string& successorPath
       successor->getIdentity() != identity)
     throw std::invalid_argument("invalid signer handoff certificates");
 
-  ControllerGenerationStore store(statePath);
+  ControllerGenerationStore store(statePath, ControllerGenerationStore::Scheme::CP);
   store.setSecretSeal(std::move(seal->key), seal->keyId, true);
   store.setRecoveryCheckpoint(checkpointPath);
   if (!store.acquireWriter(identity.toUri(ndn::name::UriFormat::CANONICAL)))

@@ -75,7 +75,6 @@ struct JobFlowFixture : tracking_fixture::ConfigFixture
     environment->bootstrap();
     // One fixture policy applies to real and synthetic capability owners.
     for (size_t i = 0; i < 4; ++i) {
-      environment->provider(i).setUseTokens(false);
       environment->provider(i).setHandlerThreads(2);
     }
     // The shared Core fixture installs permissions but no service policy status.
@@ -124,7 +123,6 @@ struct JobFlowFixture : tracking_fixture::ConfigFixture
     environment->pumpUntilWithAttributeAuthority(ready);
     BOOST_REQUIRE(ready());
     environment->user().setHandlerThreads(0);
-    environment->user().setUseTokens(false);
     auto source = Json::parse(tracking_fixture::SOURCE_MANIFEST);
     source["windowCount"] = 1;
     const auto text = source.dump();

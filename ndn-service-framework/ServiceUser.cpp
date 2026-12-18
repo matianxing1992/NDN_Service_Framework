@@ -9920,10 +9920,10 @@ namespace ndn_service_framework
         const ndn::Name& requestId,
         std::optional<ndn::Buffer>& plaintext) const
     {
-        if (m_svsps || !m_isLocalMock) {
-            if (requestMessage.hasEncryptedRequestInput() ||
-                requestMessage.getExternalPayload() || requestMessage.hasStreamRequestOptions())
-                throw std::invalid_argument("UNSUPPORTED_FEATURE: incompatible execution input");
+        if (usesInvocationV3()) {
+            if (detail::hasUnsupportedInvocationContract(requestMessage) ||
+                requestMessage.getExternalPayload())
+                throw std::invalid_argument("UNSUPPORTED_FEATURE: incompatible invocation contract");
             if (requestMessage.getPayloadSize() > MAX_REQUEST_INPUT_BYTES)
                 throw std::length_error("execution input exceeds the signed manifest limit");
             if (requestMessage.hasPayload())
@@ -10651,7 +10651,8 @@ namespace ndn_service_framework
                 }
             }
             NDN_LOG_INFO("NDNSF_REQUEST_SCOPED_INPUT_MANIFEST_PUBLISHED name=" << inputName
-                << " source_segments=" << count << " plaintext_bytes=" << plaintext.size());
+                << " source_segments=" << count << " plaintext_bytes=" << plaintext.size()
+                << " requestId=" << requestId.toUri());
         }
         else {
             const auto segmentCount = (plaintext.size() + inputChunkBytes - 1) /
@@ -11574,7 +11575,8 @@ namespace ndn_service_framework
         std::function<void(const StreamedInvocationError&)> onStreamError,
         const std::vector<ndn::Name>& providerNames,
         std::shared_ptr<ControlByteStatistics> controlStatistics,
-        const std::optional<ndn::Buffer>& discoveryPayload)
+        const std::optional<ndn::Buffer>& discoveryPayload,
+        bool forceExternalInput)
     {
         if (!onAckClosed || ackCollectionTimeMs <= 0 ||
             timeoutMs <= ackCollectionTimeMs) {
@@ -11594,6 +11596,8 @@ namespace ndn_service_framework
         }
 
         ndn_service_framework::RequestMessage requestMessage;
+        if (forceExternalInput)
+            requestMessage.m_inlineInputLimit = 0;
         auto payload = initialRequest;
         requestMessage.setPayload(payload, payload.size());
         if (discoveryPayload) requestMessage.setDiscoveryPayload(*discoveryPayload);
@@ -14526,6 +14530,7 @@ namespace ndn_service_framework
 
         CollaborationAckClosure closure;
         closure.requestId = requestId;
+        closure.invocationV3 = pendingCall.requestMessage.isInvocationV3();
         closure.candidates = std::move(candidates);
         closure.digest = pendingCall.collaborationAckClosedDigest;
         closure.closedAtUs = pendingCall.collaborationAcksClosedAtUs;
@@ -17031,6 +17036,8 @@ void ServiceUser::finishRequestAckOnEventLoop(
             grant.setWrappedMessageKey(wrapped);
             selectionMessage.setStreamEventKeyGrant(grant.WireEncode());
         }
+        const bool v3 = pendingIt != m_pendingCalls.end() &&
+                        pendingIt->second.requestMessage.isInvocationV3();
         if (pendingIt != m_pendingCalls.end() &&
             pendingIt->second.isCollaboration) {
             const auto& plan = pendingIt->second.collaborationPlan;
@@ -17043,6 +17050,16 @@ void ServiceUser::finishRequestAckOnEventLoop(
                     metadata.roleBindings[participant.role].push_back(participant.provider);
                 selectionMessage.setCollaborationDataflowMetadata(metadata);
             }
+            else if (v3 && !pendingIt->second.collaborationCommittedParticipants.empty()) {
+                // Only routing is shared. Keep each participant's opaque assignment private.
+                CollaborationDataflowMetadataV1 metadata;
+                metadata.profile = "role-bindings-v1";
+                for (const auto& participant : pendingIt->second.collaborationCommittedParticipants)
+                    metadata.roleBindings[participant.role].push_back(participant.provider);
+                selectionMessage.setCollaborationDataflowMetadata(metadata);
+            }
+        }
+        if (!v3 && pendingIt != m_pendingCalls.end() && pendingIt->second.isCollaboration) {
             // Each collaboration projection contains one local
             // Provider entry. Keep the complete role binding in
             // framework-owned shared metadata so every Provider can resolve
@@ -17076,8 +17093,6 @@ void ServiceUser::finishRequestAckOnEventLoop(
                                 metadata.size()));
             }
         }
-        const bool v3 = pendingIt != m_pendingCalls.end() &&
-                        pendingIt->second.requestMessage.isInvocationV3();
         if (v3) {
             auto& call = pendingIt->second;
             if (providerEntry.providerTokenHash.empty() || !selectionMessage.hasControllerVersion() ||

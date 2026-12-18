@@ -9,6 +9,11 @@ int main(int argc, char** argv) try {
   const ndn::Name controller(options.get("--controller", "/example/hello/controller"));
   const ndn::Name service(options.get("--service", "/HELLO"));
   const int delay = options.number("--delay-ms", 5);
+  const auto payloadBytes = options.number("--payload-bytes", 64);
+  const bool slowProbe = options.number("--slow-probe", 0) != 0;
+  const auto run = options.get("--run-id");
+  if (payloadBytes != 64 && !(payloadBytes == 12288 && !run.empty() && run.size() <= 32))
+    throw std::invalid_argument("unsupported command size");
   Records records(options.get("--records"));
   ndn::Face face; ndn::KeyChain keys;
   ndn::Scheduler scheduler(face.getIoContext());
@@ -36,7 +41,7 @@ int main(int argc, char** argv) try {
   const auto registration = provider.addScopedService(service,
     nsf::ServiceProvider::AckStrategyHandler([&](const nsf::RequestMessage& request) {
       records.write({{"event", "ack_handler"}, {"provider", identity.toUri()},
-                     {"command", stringPayload(request.getPayload())}, {"mono_ns", nowNs()}});
+                     {"descriptor", stringPayload(request.getPayload())}, {"mono_ns", nowNs()}});
       nsf::ServiceProvider::AckDecision decision; decision.status = true;
       decision.message = "simulated service ready"; return decision;
     }),
@@ -44,14 +49,19 @@ int main(int argc, char** argv) try {
         const ndn::Name&, const ndn::Name& requestId, const nsf::RequestMessage& request) {
       const auto begin = nowNs();
       auto payload = request.getPayload();
-      const bool valid = payload.size() == 64;
-      std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+      auto expected = run + ":1";
+      expected.resize(payloadBytes, '_');
+      const bool valid = payload.size() == static_cast<size_t>(payloadBytes) &&
+                         (run.empty() || stringPayload(payload) == expected);
+      const bool late = slowProbe && stringPayload(payload).rfind("late-probe-", 0) == 0;
+      std::this_thread::sleep_for(std::chrono::milliseconds(late ? 1400 : delay));
       records.write({{"event", "execution"}, {"provider", identity.toUri()},
                      {"request_id", requestId.toUri()}, {"command", stringPayload(payload)},
                      {"actual_mode", request.getRequestMode()}, {"begin_ns", begin},
                      {"end_ns", nowNs()}, {"payload_valid", valid}});
       nsf::ResponseMessage response; response.setStatus(valid);
-      response.setErrorInfo(valid ? "" : "expected 64-byte command");
+      if (!valid)
+        response.setErrorInfo("expected 64-byte command");
       response.setPayload(payload, payload.size()); return response;
     }), nsf::ServiceProvider::ServiceInvocationMode::NormalAndTargeted);
   provider.init();

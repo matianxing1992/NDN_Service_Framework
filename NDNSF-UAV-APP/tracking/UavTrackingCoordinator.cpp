@@ -164,6 +164,10 @@ makeUavTrackingDiscoveryFields(const Fields& initialFields)
 Fields
 readUavTrackingAckFields(const ndn_service_framework::RequestMessage& request)
 {
+  if (request.isInvocationV3() &&
+      (!request.hasRequestCapabilities() || !request.getRequestCapabilities().hasField(DISCOVERY_MARKER) ||
+       request.hasDiscoveryPayload()))
+    throw std::invalid_argument("tracking discovery must use marked capabilities");
   if (!request.hasRequestCapabilities()) return formalFields(request);
   const auto& capabilities = request.getRequestCapabilities();
   Fields result;
@@ -183,8 +187,8 @@ readUavTrackingAckFields(const ndn_service_framework::RequestMessage& request)
     return formalFields(request);
   }
   if (capabilities.getField(DISCOVERY_MARKER) != "required" ||
-      !capabilities.hasField("RequestScopedConfidentialityV1") ||
-      capabilities.getField("RequestScopedConfidentialityV1") != "required") {
+      (!request.isInvocationV3() && (!capabilities.hasField("RequestScopedConfidentialityV1") ||
+       capabilities.getField("RequestScopedConfidentialityV1") != "required"))) {
     throw std::invalid_argument("tracking discovery protection capability mismatch");
   }
   return makeUavTrackingDiscoveryFields(result);
@@ -193,9 +197,11 @@ readUavTrackingAckFields(const ndn_service_framework::RequestMessage& request)
 void
 validateUavTrackingDiscoveryBinding(const ndn_service_framework::RequestMessage& request)
 {
-  if (!request.hasRequestCapabilities()) return;
+  if (!request.isInvocationV3() && !request.hasRequestCapabilities()) return;
+  if (!request.hasRequestCapabilities())
+    throw std::invalid_argument("tracking discovery capabilities missing");
   const auto& capabilities = request.getRequestCapabilities();
-  const bool hasDiscovery = capabilities.hasField(DISCOVERY_MARKER) || std::any_of(
+  const bool hasDiscovery = request.isInvocationV3() || capabilities.hasField(DISCOVERY_MARKER) || std::any_of(
     capabilities.getFields().begin(), capabilities.getFields().end(), [] (const auto& item) {
       return item.first.rfind(DISCOVERY_PREFIX, 0) == 0;
     });
@@ -332,12 +338,13 @@ UavTrackingCoordinator::begin(
     throw std::invalid_argument("invalid Spec191 collaboration inputs");
   }
   ndn_service_framework::RequestCapabilities capabilities;
-  if (user.hasRequestScopedDefault()) {
+  if (user.usesInvocationV3() || user.hasRequestScopedDefault()) {
     ndn_service_framework::RequestMessage input;
     auto bytes = initialRequest;
     input.setPayload(bytes, bytes.size());
     const auto discovery = makeUavTrackingDiscoveryFields(formalFields(input));
-    capabilities.setField("RequestScopedConfidentialityV1", "required");
+    if (!user.usesInvocationV3())
+      capabilities.setField("RequestScopedConfidentialityV1", "required");
     capabilities.setField(DISCOVERY_MARKER, "required");
     for (const auto& [key, value] : discovery) {
       capabilities.setField(std::string(DISCOVERY_PREFIX) + key, value);

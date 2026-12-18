@@ -391,7 +391,7 @@ BOOST_AUTO_TEST_CASE(PersistentWorkerPublicationRetainsAndServesEveryDurableObje
   const auto actor = makeRsaIdentity(keys, ndn::Name("/spec201/persistent-worker-owner"));
   const auto authority = makeRsaIdentity(keys, ndn::Name("/spec201/persistent-worker-authority"));
   ndn::security::ValidatorNull authorityValidator;
-  ndn::nacabe::KpAttributeAuthority attributeAuthority(
+  ndn::nacabe::CpAttributeAuthority attributeAuthority(
     authority, authorityFace, authorityValidator, keys);
   for (int round = 0; round < 4; ++round) {
     io.poll();
@@ -623,7 +623,7 @@ BOOST_AUTO_TEST_CASE(OwnerRecoverablePublicationRewrapsAfterUserReconstruction)
     {
       // The bounded original-packet oracle explicitly observes sentData.
       face.linkTo(authorityFace);
-      attributeAuthority = std::make_unique<ndn::nacabe::KpAttributeAuthority>(
+      attributeAuthority = std::make_unique<ndn::nacabe::CpAttributeAuthority>(
         authority, authorityFace, authorityValidator, keys);
       ownedUser = std::make_unique<LocalServiceUser>(face, ndn::Name("/spec220/raw"),
                                                      actor, authority, schema);
@@ -654,7 +654,7 @@ BOOST_AUTO_TEST_CASE(OwnerRecoverablePublicationRewrapsAfterUserReconstruction)
     ndn::DummyClientFace face;
     ndn::DummyClientFace authorityFace;
     ndn::security::ValidatorNull authorityValidator;
-    std::unique_ptr<ndn::nacabe::KpAttributeAuthority> attributeAuthority;
+    std::unique_ptr<ndn::nacabe::CpAttributeAuthority> attributeAuthority;
     std::unique_ptr<LocalServiceUser> ownedUser;
     LocalServiceUser*& user;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work;
@@ -1226,7 +1226,7 @@ BOOST_AUTO_TEST_CASE(ADurableRecordIsFoundThroughItsCoordinateFreeIdentity)
   const auto actor = makeRsaIdentity(keys, ndn::Name("/spec225/cross-shape-owner"));
   const auto authority = makeRsaIdentity(keys, ndn::Name("/spec225/cross-shape-authority"));
   ndn::security::ValidatorNull authorityValidator;
-  ndn::nacabe::KpAttributeAuthority attributeAuthority(
+  ndn::nacabe::CpAttributeAuthority attributeAuthority(
     authority, authorityFace, authorityValidator, keys);
   for (int round = 0; round < 4; ++round) { io.poll(); io.restart(); }
   const ndn::Name service("/spec225/model");

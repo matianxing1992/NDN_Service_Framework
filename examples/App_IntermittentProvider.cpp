@@ -316,7 +316,6 @@ main(int argc, char** argv)
 
           auto payload = makeBuffer("HELLO");
           response.setStatus(true);
-          response.setErrorInfo("No error");
           response.setPayload(payload, payload.size());
           return response;
         }));

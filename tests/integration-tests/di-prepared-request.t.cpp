@@ -4,6 +4,7 @@
 
 #include <ndn-cxx/util/io.hpp>
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeAuthenticatedGrantClient.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeOfferAdmission.hpp"
@@ -34,6 +35,8 @@
 #include "ndnsf-distributed-repo/RepoSourceProvider.hpp"
 #include "ndn-service-framework/PolicyStatus.hpp"
 #include "ndnsf-integration-fixture.hpp"
+#include "fixture-controller-status.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "isolated-test-trust.hpp"
 #include "tests/fixtures/spec182/native-model-fixture.hpp"
 #include "tests/unit-tests/generic-dynamic-api-fixture.hpp"
@@ -717,7 +720,8 @@ class RuntimeFixture
 {
 public:
   explicit RuntimeFixture(bool streaming = false, bool qwenStreaming = false,
-                          std::size_t maxPayloadBytes = 32, bool onnxHybrid = false)
+                          std::size_t maxPayloadBytes = 32, bool onnxHybrid = false,
+                          bool full = false)
     : root(std::filesystem::temp_directory_path() /
            ("di-prepared-request-" + std::to_string(::getpid()) + "-" +
             std::to_string(++sequence)))
@@ -905,7 +909,9 @@ public:
       catalog["publication"] = {{"artifact_root", "/fixture/artifacts"}};
       catalog["input_format"] = "OPAQUE";
       catalog["max_payload_bytes"] = maxPayloadBytes;
-      catalog["splitter"] = {
+      catalog["splitter"] = full ? NativeJson{
+        {"kind", "ONNX_SOURCE"}, {"selection_mode", "full"}, {"roles", {"FullModel"}},
+        {"input_ingress_role", "FullModel"}, {"result_egress_role", "FullModel"}} : NativeJson{
         {"kind", "ONNX_SOURCE"}, {"selection_mode", "component"},
         {"roles", {"Front", "Merge"}}, {"boundary_node", "onnx-node-1"},
         {"input_ingress_role", "Front"}, {"result_egress_role", "Merge"}};
@@ -2778,11 +2784,8 @@ makeLocalRepoOwner(const RuntimeFixture& fixture,
 }
 #endif
 
-#if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-BOOST_AUTO_TEST_CASE(FullPathV4PlacementCompletesThroughServedProvider)
-#else
-BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
-#endif
+static void
+runServedProvider(bool full)
 {
   // This is the production-chain counterpart to the Core collaboration
   // fixture above. Use the maintained compact ONNX oracle so the selector does
@@ -2791,7 +2794,7 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
   // pipeline; Spec194 also binds the signed V4 offer to the placement proposal.
   // The terminal float32 TensorBundle includes codec metadata beyond its
   // twelve-byte tensor payload.
-  RuntimeFixture fixture(false, false, 4096);
+  RuntimeFixture fixture(false, false, 4096, false, full);
   ndn_service_framework::test::BootstrapProfile profile;
   profile.groupPrefix = ndn::Name("/group");
   profile.syncPrefix = ndn::Name("/ndnsf/spec185/served-provider/sync");
@@ -2801,12 +2804,18 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
   profile.providerNode = ndn::Name(profile.providerIdentity).append("provider");
   profile.attributeAuthority = ndn::Name("/aa");
   profile.serviceName = ndn::Name("/Inference");
-  profile.providerRoles = {"/Front", "/Merge"};
+  profile.providerRoles = full ? std::vector<std::string>{"/FullModel"} :
+                                 std::vector<std::string>{"/Front", "/Merge"};
+  if (full)
+    profile.additionalServices.emplace_back(EXECUTION_LEASE_SERVICE_NAME);
   profile.deferBridgeDelivery = true;
   profile.providerFacesHaveDedicatedIoWorkers = true;
   auto environment = std::make_shared<
     ndn_service_framework::test::NdnsfIntegrationEnvironment>(profile);
   environment->bootstrap();
+  const auto version = installSignedFixtureStatus(*environment);
+  if (full)
+    installSignedFixtureStatus(*environment, std::nullopt, profile.additionalServices.front(), version);
 
   // This selector places both dependent roles on one Provider. Give each
   // role a ServiceProvider handler thread and a NativeProviderHandler worker,
@@ -2868,7 +2877,10 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
     ndnsf_distributed_repo::RepoEncryptedLargeDataStore>(repoOwner.repo);
   auto runtimeConfiguration = runtimeConfig(fixture);
   runtimeConfiguration.repositorySourceProvider = repoOwner.sourceProvider;
-  runtimeConfiguration.encryptedRangeStore = encryptedRangeStore;
+  // Durable owner recovery needs a recipient key table. The stateless case
+  // uses the normal transient Core model publication with the same source.
+  if (!full)
+    runtimeConfiguration.encryptedRangeStore = encryptedRangeStore;
   runtimeConfiguration.fixedPlacementStrategy =
     std::make_shared<Spec194RecordingV4Placement>(placementCapture);
   auto runtime = Runtime::open(std::move(runtimeConfiguration));
@@ -2878,18 +2890,21 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
   ndnsf::di::detail::RuntimeTestAccess::bindProviderFixture(
     runtime, environmentUser, earlyGrants, admission);
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-  environmentUser->setEncryptedLargeDataRangeStore(encryptedRangeStore);
+  if (!full)
+    environmentUser->setEncryptedLargeDataRangeStore(encryptedRangeStore);
 #endif
   auto prepared = prepareWithInProcessPump(runtime, *environment);
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
   const auto repoStats = repoOwner.concreteProvider->stats();
   BOOST_CHECK_GT(repoStats.lookups, 0U);
   BOOST_CHECK_GT(repoStats.missIngests, 0U);
-  const auto encryptedRepoObjects = repoOwner.repo->list();
-  BOOST_CHECK(std::any_of(encryptedRepoObjects.begin(), encryptedRepoObjects.end(),
-    [] (const auto& manifest) {
-      return manifest.objectType == "original-packet-set" && !manifest.publicationIdentity.empty();
-    }));
+  if (!full) {
+    const auto encryptedRepoObjects = repoOwner.repo->list();
+    BOOST_CHECK(std::any_of(encryptedRepoObjects.begin(), encryptedRepoObjects.end(),
+      [] (const auto& manifest) {
+        return manifest.objectType == "original-packet-set" && !manifest.publicationIdentity.empty();
+      }));
+  }
 #endif
   const auto package = ndnsf::di::DiPreparedModelTestAccess::package(prepared);
   const auto model = package->catalog.model.descriptor;
@@ -2916,6 +2931,12 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
   offerConfig.acceptedRoles = roles;
   offerConfig.backends = {"onnxruntime-cpu"};
   offerConfig.capabilities = {NATIVE_STEP_PLAN_CAPABILITY_V2};
+  if (full) {
+    offerConfig.acceptedRoles.clear();
+    offerConfig.canProvision = true;
+    offerConfig.capabilities.emplace_back(NATIVE_SELECTION_ROLE_PREPARATION_V1);
+    offerConfig.capabilities.emplace_back(NATIVE_EXECUTION_LEASE_CAPABILITY);
+  }
   offerConfig.hasModel = true;
   offerConfig.signDigest = [offerKey] (const std::string& value) {
     return signDigest(offerKey, value);
@@ -3170,6 +3191,12 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
     ackHandlerInvocations->fetch_add(1, std::memory_order_relaxed);
 #endif
     const auto payload = request.getPayload();
+    if (request.isInvocationV3()) {
+      const auto summary = parseNativeRequestOffer(std::string(payload.begin(), payload.end()));
+      if (!summary || summary->contains("input_payload_b64") || summary->contains("input_reference") ||
+          summary->contains("options_payload_b64") || !summary->contains("request_contract_digest"))
+        throw std::runtime_error("unsafe participation descriptor");
+    }
     const auto nowMs = static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
@@ -3227,16 +3254,8 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
 #endif
     {}, std::move(ackHandler), std::move(protectedGrantFetcher));
   environment->enableProductionIngressForTest();
-  auto served = facade.serve({serviceName, providerRoleNames});
+  auto served = facade.serve({serviceName, full ? std::vector<std::string>{} : providerRoleNames});
   BOOST_REQUIRE(served.valid());
-  environment->provider().markHybridResponseKeyWrappedForTest(serviceName);
-  const auto ackKey = environment->provider().prepareHybridSendKeyForTest(serviceName, "ACK");
-  const auto responseKey = environment->provider().prepareHybridSendKeyForTest(serviceName, "RESPONSE");
-  environment->user().cacheHybridReceiveKeyForTest(ackKey.keyId, ackKey.epochId, ackKey.key);
-  environment->user().cacheHybridReceiveKeyForTest(responseKey.keyId, responseKey.epochId, responseKey.key);
-  const auto selectionKey = environment->user().prepareHybridSendKeyForTest(serviceName, "SELECTION");
-  environment->provider().cacheHybridReceiveKeyForTest(selectionKey.keyId, selectionKey.epochId, selectionKey.key);
-
   InProcessRuntimeBinding binding;
   binding.environment = environment;
   binding.user = environmentUser;
@@ -3254,6 +3273,11 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
   options.placement = runtime->placementStrategy(
     "spec194-recording-observation-aware-v4");
 #endif
+  if (full) {
+    BOOST_CHECK_EXCEPTION(runtime->user().publishInput(prepared, {1}), DiError,
+                          [] (const DiError& error) { return error.code() == "UNSUPPORTED_FEATURE"; });
+    BOOST_CHECK_EQUAL(ackHandlerInvocations->load(), 0U);
+  }
   auto handle = runtime->user().request(prepared,
     Input::inlineBytes(fixtureTensor("images", 1, 2, 3).payload), options);
   auto observation = startConversationResultObservation(handle, requestResultTimeout);
@@ -3318,6 +3342,8 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
   }
 #endif
   const auto firstRequestRunnerCalls = runs->load(std::memory_order_relaxed);
+  if (full)
+    options.maxInlineInputBytes = 1;
   auto secondHandle = runtime->user().request(prepared,
     Input::inlineBytes(fixtureTensor("images", 4, 5, 6).payload), options);
   auto secondObservation = startConversationResultObservation(
@@ -3345,6 +3371,46 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
   BOOST_CHECK_EQUAL(residentCounters.residentEntries, roles.size());
   BOOST_CHECK_EQUAL(warmRunnersCreated, residentCounters.loads + residentCounters.hits);
 #endif
+  if (full) {
+    auto repeat = runtime->user().request(prepared,
+      Input::inlineBytes(fixtureTensor("images", 1, 2, 3).payload), options);
+    auto observed = startConversationResultObservation(repeat, requestResultTimeout);
+    pumpUntilConversationResultReady(*environment, observed, requestResultTimeout);
+    const auto replayed = observed->get();
+    BOOST_CHECK(replayed.payload == expected.payload);
+    BOOST_CHECK_EQUAL(runs->load(), 3U);
+    const auto leases = served.executionLeaseCountersForTest();
+    BOOST_CHECK_EQUAL(leases.prepared, 3U);
+    BOOST_CHECK_EQUAL(leases.committed, 3U);
+    BOOST_CHECK_EQUAL(leases.activated, 3U);
+    BOOST_CHECK_EQUAL(leases.released, 3U);
+    BOOST_CHECK_EQUAL(leases.activePrepared + leases.activeCommitted + leases.activeExecuting, 0U);
+
+    // Cancel after the Provider reserves capacity, before Selection can activate it.
+    // Keep pumping the same Faces so the pending PREPARE reply and ABORT both arrive.
+    auto cancelled = runtime->user().request(prepared,
+      Input::inlineBytes(fixtureTensor("images", 7, 8, 9).payload), options);
+    const auto until = std::chrono::steady_clock::now() + requestResultTimeout;
+    auto pumpUntilLease = [&](auto ready) {
+      while (!ready(served.executionLeaseCountersForTest()) &&
+             std::chrono::steady_clock::now() < until) {
+        environment->pumpUntil([&] { return ready(served.executionLeaseCountersForTest()); });
+      }
+      return ready(served.executionLeaseCountersForTest());
+    };
+    BOOST_REQUIRE(pumpUntilLease([](const auto& counts) { return counts.activePrepared == 1; }));
+    cancelled.cancel();
+    BOOST_REQUIRE(pumpUntilLease([&](const auto& counts) {
+      return counts.aborted == leases.aborted + 1;
+    }));
+    BOOST_CHECK(cancelled.status() == RequestStatus::Cancelled);
+    const auto afterCancel = served.executionLeaseCountersForTest();
+    BOOST_CHECK_EQUAL(afterCancel.activated, leases.activated);
+    BOOST_CHECK_EQUAL(afterCancel.activePrepared + afterCancel.activeCommitted +
+                      afterCancel.activeExecuting, 0U);
+    BOOST_CHECK_EQUAL(runs->load(), 3U);
+  }
+  const auto callsBeforeRevocation = runs->load();
   const auto dataFetchesBeforeMissing = grantDataFetches->load(std::memory_order_relaxed);
   const auto exactFetchesBeforeMissing = exactGrantFetches->load(std::memory_order_relaxed);
   BOOST_CHECK_EXCEPTION(
@@ -3372,7 +3438,9 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
   revokedStatus.setControllerVersion(ndn_service_framework::ControllerVersion{now, nextEpoch});
   revokedStatus.setValidity(now - 1000, now + 120000);
   revokedStatus.setPolicyDigest("sha256:" + std::string(64, '0'));
-  revokedStatus.setControllerCertificate(ndn::Name("/spec190/t007/controller"));
+  revokedStatus.setControllerCertificate(authorityCertificate.getName());
+  revokedStatus.setAbePublicParametersName(environment->attributeAuthorityPublicParametersName());
+  revokedStatus.setAbePublicParametersDigest(environment->attributeAuthorityPublicParametersDigest());
   ndn_service_framework::RevocationTarget revokedUser;
   revokedUser.kind = ndn_service_framework::RevocationKind::IDENTITY;
   revokedUser.targetIdentity = ndn::Name(requesterName);
@@ -3395,8 +3463,12 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
   BOOST_CHECK(revokedFailed);
   BOOST_CHECK(revokedHandle.status() == RequestStatus::Failed ||
               revokedHandle.status() == RequestStatus::Cancelled);
-  BOOST_CHECK_EQUAL(runs->load(std::memory_order_relaxed),
-                    firstRequestRunnerCalls + roles.size());
+  BOOST_CHECK_EQUAL(runs->load(std::memory_order_relaxed), callsBeforeRevocation);
+  if (full) {
+    const auto failed = served.executionLeaseCountersForTest();
+    BOOST_CHECK_EQUAL(failed.activated, 3U);
+    BOOST_CHECK_EQUAL(failed.activePrepared + failed.activeCommitted + failed.activeExecuting, 0U);
+  }
 #if !defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
   const auto afterRevokeCounters = sessionCache->counters();
   BOOST_CHECK_EQUAL(afterRevokeCounters.loads, residentCounters.loads);
@@ -3428,6 +3500,20 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
   served.close();
   facade.stop();
   BOOST_CHECK(facade.drain(std::chrono::seconds(2)));
+}
+
+#if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
+BOOST_AUTO_TEST_CASE(SingleRoleCpInvocationThroughServedProvider)
+{
+  runServedProvider(true);
+}
+
+BOOST_AUTO_TEST_CASE(FullPathV4PlacementCompletesThroughServedProvider)
+#else
+BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughServedProvider)
+#endif
+{
+  runServedProvider(false);
 }
 
 BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)

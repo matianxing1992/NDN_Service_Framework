@@ -506,7 +506,6 @@ main(int argc, char** argv)
 
           ndn_service_framework::ResponseMessage response;
           response.setStatus(true);
-          response.setErrorInfo("No error");
           response.setPayload(responsePayload, responsePayload.size());
           return response;
         }),

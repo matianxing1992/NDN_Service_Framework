@@ -1062,7 +1062,7 @@ BOOST_AUTO_TEST_CASE(Spec200OptionalObservationPreservesBaseExecutionLifetime)
     BOOST_REQUIRE(result->providerCapabilityFields.count(NATIVE_PROVIDER_OFFER_V4_FIELD));
     const auto offer = decodeNativeProviderOfferV4(
       result->providerCapabilityFields.at(NATIVE_PROVIDER_OFFER_V4_FIELD));
-    BOOST_CHECK_EQUAL(offer.expiresAtMs - offer.capturedAtMs, 5000U);
+    BOOST_CHECK_EQUAL(offer.expiresAtMs - offer.capturedAtMs, 30000U);
     BOOST_REQUIRE(!result->providerCapabilityFieldFallbacks.empty());
     BOOST_CHECK(result->providerCapabilityFieldFallbacks.back().empty());
   }
@@ -2319,12 +2319,12 @@ BOOST_AUTO_TEST_CASE(FreezesWholeRosterSnapshotWithBootTopologyAndLifetimeBindin
   const auto topologyA = nativePlanningDigest("topology-provider-a");
   const auto topologyB = nativePlanningDigest("topology-provider-b");
   const auto makeRow = [&](const std::string& peerBoot, const std::string& topology,
-                           std::uint64_t capturedAt = 2990) {
+                           std::uint64_t capturedAt = 2990, std::uint64_t expiry = 9000) {
     auto row = f.dataFetchRow();
     row["src_boot_epoch"] = peerBoot;
     row["topology_digest"] = topology;
     row["captured_at_ms"] = capturedAt;
-    row["expires_at_ms"] = 9000;
+    row["expires_at_ms"] = expiry;
     row.erase("source_digest");
     row["source_digest"] = nativePlanningDigest(nativeCanonicalJson(row));
     return row;
@@ -2397,8 +2397,10 @@ BOOST_AUTO_TEST_CASE(FreezesWholeRosterSnapshotWithBootTopologyAndLifetimeBindin
     {sampleB, sampleA}, cache, 1, 3200), std::invalid_argument);
   BOOST_CHECK_EQUAL(snapshot.value.at("plan_deadline_ms").get<std::uint64_t>(), 10000U);
   BOOST_CHECK_EQUAL(snapshot.capturedAtMs, 3200U);
-  BOOST_CHECK_EQUAL(snapshot.expiresAtMs, 7990U);
-  BOOST_CHECK_EQUAL(snapshot.value.at("expires_at_ms").get<std::uint64_t>(), 7990U);
+  // The 5 s Requester sample (3100 + 5000) expires before the Provider's
+  // 30 s telemetry budget, its signed rows (9000) and the plan (10000).
+  BOOST_CHECK_EQUAL(snapshot.expiresAtMs, 8100U);
+  BOOST_CHECK_EQUAL(snapshot.value.at("expires_at_ms").get<std::uint64_t>(), 8100U);
   BOOST_REQUIRE_EQUAL(snapshot.value.at("eligible_link_observations").size(), 1U);
   BOOST_CHECK_EQUAL(snapshot.value.at("eligible_link_observations")[0]
     .at("source_kind").get<std::string>(), "ACK_CACHE");
@@ -2546,7 +2548,7 @@ BOOST_AUTO_TEST_CASE(FreezesWholeRosterSnapshotWithBootTopologyAndLifetimeBindin
     const auto replaced = issueNativeProviderOfferV4(
       payload, configA,
       f.measuredTelemetry("/provider/a", "boot-provider-a-1", topologyA),
-      3000, {makeRow("boot-provider-b-1", topologyA, 950)});
+      3000, {makeRow("boot-provider-b-1", topologyA, 950, 5950)});
     if (!replaced)
       throw std::runtime_error("failed to issue stale link test offer");
     std::vector<NativeAdmittedOfferV4> rows{
@@ -2562,7 +2564,7 @@ BOOST_AUTO_TEST_CASE(FreezesWholeRosterSnapshotWithBootTopologyAndLifetimeBindin
 
   auto staleResidencyRow = f.residencyRow();
   staleResidencyRow["process_epoch"] = "boot-provider-b-1";
-  staleResidencyRow["expires_at_ms"] = 9000;
+  staleResidencyRow["expires_at_ms"] = 5950;
   NativeProviderResidencySnapshotV4 residency;
   residency.known = true;
   residency.rows = {staleResidencyRow};
@@ -3234,7 +3236,7 @@ BOOST_AUTO_TEST_CASE(OfferReferenceRoundTripAndRejectsForgedFields)
   BOOST_CHECK(!parseNativeProviderOfferV4Reference(std::string(4096, 'x')));
 }
 
-BOOST_AUTO_TEST_CASE(OfferReferenceMovesInlineBytesOutOfAckWhenPublisherSucceeds)
+BOOST_AUTO_TEST_CASE(OfferReferencePreservesInlinePreferenceAndBindsPublishedFallback)
 {
   using namespace ndn_service_framework;
   Fixture f;
@@ -3285,9 +3287,16 @@ BOOST_AUTO_TEST_CASE(OfferReferenceMovesInlineBytesOutOfAckWhenPublisherSucceeds
     result = std::move(decision);
   });
   BOOST_REQUIRE(result);
-  BOOST_CHECK(!result->providerCapabilityFields.count(NATIVE_PROVIDER_OFFER_V4_FIELD));
-  BOOST_REQUIRE(result->providerCapabilityFields.count(NATIVE_PROVIDER_OFFER_V4_REF_FIELD));
-  const auto ref = result->providerCapabilityFields.at(NATIVE_PROVIDER_OFFER_V4_REF_FIELD);
+  BOOST_CHECK_EQUAL(result->providerCapabilityFields.at(NATIVE_PROVIDER_OFFER_V4_FIELD),
+                    publishedWire);
+  BOOST_CHECK(!result->providerCapabilityFields.count(NATIVE_PROVIDER_OFFER_V4_REF_FIELD));
+  const auto& alternatives = result->providerCapabilityFieldFallbacks;
+  const auto fallback = std::find_if(alternatives.begin(), alternatives.end(), [](const auto& fields) {
+    return fields.count(NATIVE_PROVIDER_OFFER_V4_REF_FIELD) != 0;
+  });
+  BOOST_REQUIRE(fallback != alternatives.end());
+  BOOST_CHECK(!fallback->count(NATIVE_PROVIDER_OFFER_V4_FIELD));
+  const auto ref = fallback->at(NATIVE_PROVIDER_OFFER_V4_REF_FIELD);
   const auto parsed = parseNativeProviderOfferV4Reference(ref);
   BOOST_REQUIRE(parsed);
   BOOST_REQUIRE(!publishedWire.empty());

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Freeze and run exactly the required matched matrix, with a two-hour budget."""
+"""Freeze and run exactly the required matched matrix, within the selected campaign budget."""
 import argparse
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -8,13 +9,13 @@ import subprocess
 import signal
 import sys
 import time
-from run_minindn import candidate_identity, prepare_tls
+from run_minindn import candidate_identity, prepare_tls, prepare_trust_schema, seed_keys
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--workspace', default='/var/tmp/ndnsf-spec203')
+    parser.add_argument('--workspace', default='/var/tmp/ndnsf-targeted-cp-rsa')
     parser.add_argument('--wire-only', action='store_true')
     parser.add_argument('--four-way', action='store_true')
     args = parser.parse_args()
@@ -28,9 +29,18 @@ def main():
     if args.four_way:
         sources += list((here.parent / 'NDN_NSC').glob('*.cpp'))
     budget = 10800 if args.four_way else 1800 if args.wire_only else 7200
+    workspace = Path(args.workspace).resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
+    with (workspace / '.active.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        seed = seed_keys(workspace, fixed_root=True)
+        trust = root / 'trust-schema.conf'
+        prepare_trust_schema(seed, trust)
+        candidate = candidate_identity(trust=trust, seed=seed,
+                                       tls=prepare_tls(workspace) if args.four_way else None)
     frozen = {'status': 'PARTIAL', 'budget_seconds': budget, 'cells': cells,
               'measurement_family': 'four-way' if args.four_way else 'wire-supplement' if args.wire_only else 'primary',
-              'candidate': candidate_identity(tls=prepare_tls(Path(args.workspace)) if args.four_way else None),
+              'candidate': candidate,
               'start_wall_ns': time.time_ns(), 'bootstrap_seed': 20399,
               'source_sha256': {str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources},
               'completed': []}

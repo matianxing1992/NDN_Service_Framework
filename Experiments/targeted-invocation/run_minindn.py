@@ -11,9 +11,11 @@ import pwd
 from pathlib import Path
 import random
 import re
+import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -413,6 +415,25 @@ def reconcile_keys(seed, home):
                 raise RuntimeError('identity default certificate differs from its role: ' + info['identity'])
 
 
+def controller_environment(workspace, state):
+    """Keep the seal private and stable for this CP authority."""
+    ring = workspace / 'controller-abe.keyring'
+    if not ring.exists():
+        if state.exists() or Path(str(state) + '.lock').exists():
+            raise RuntimeError('existing controller ledger has no seal in this workspace')
+        with os.fdopen(os.open(ring, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
+            stream.write('controller-abe ' + secrets.token_hex(32) + '\n')
+    return {'NDNSF_CONTROLLER_GENERATION_STATE': str(state), 'NDNSF_FILE_KEYRING': str(ring)}
+
+
+def verify_writer_released(path, contents):
+    # The ledger requires its original lock inode even after clean shutdown.
+    with path.open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if lock.read() != contents:
+            raise RuntimeError('Controller writer ownership changed')
+
+
 def run_cell(args, parser):
     from mininet.topo import Topo
     from minindn.minindn import Minindn
@@ -444,7 +465,7 @@ def run_cell(args, parser):
     if args.wired_rate_rps:
         topology = REPO / 'Experiments/Topology/testbed(loss=0%).conf'
         node_names = {'gs': 'memphis', 'drone1': 'ucla'}
-        ndn = Minindn(parser=parser, topoFile=str(topology), workDir=str(root / 'nodes'))
+        ndn = Minindn(parser=parser, controller=None, topoFile=str(topology), workDir=str(root / 'nodes'))
     else:
         topo = Topo()
         for name in ('gs', 'relay', 'drone1', 'drone2'):
@@ -452,7 +473,7 @@ def run_cell(args, parser):
         for left, right in [('gs', 'relay'), ('relay', 'drone1'), ('relay', 'drone2')]:
             topo.addLink(left, right, delay=str(args.delay_ms) + 'ms',
                          loss=args.loss, bw=1000)
-        ndn = Minindn(parser=parser, topo=topo, workDir=str(root / 'nodes'))
+        ndn = Minindn(parser=parser, controller=None, topo=topo, workDir=str(root / 'nodes'))
     provider_roles = [('drone1', TARGET)]
     if not args.wired_rate_rps:
         provider_roles.append(('drone2', OTHER))
@@ -470,6 +491,7 @@ def run_cell(args, parser):
     mono_before, wall, mono_after = time.monotonic_ns(), time.time_ns(), time.monotonic_ns()
     manifest = {'schema': 'ndnsf-spec203-run-v1', 'status': 'PARTIAL',
                 'candidate': candidate,
+                'workload_mode': 'closed-loop', 'rate_rps': 0, 'provider_count': 2,
                 'smoke': args.smoke, 'delay_ms': args.delay_ms, 'loss_percent': args.loss,
                 'block_seed': args.seed, 'window_seconds': 45 if args.recovery_only else 3 if args.smoke else 60,
                 'warmup_seconds': 0 if args.smoke or args.recovery_only else 10, 'timeout_ms': 5000,
@@ -545,37 +567,40 @@ def run_cell(args, parser):
         # Diagnostic overrides are retained separately from timing campaign samples.
         manifest['diagnostic_logging'] = args.actor_log_level is not None
         if label == 'controller':
-            env['NDNSF_CONTROLLER_GENERATION_STATE'] = str(generation_state)
+            env.update(controller_environment(root, generation_state))
         manifest.setdefault('actor_environment', {})[label] = env
         manifest.setdefault('actor_commands', {})[label] = list(command)
         proc = getPopen(node, command, envDict=env, stdout=handle, stderr=subprocess.STDOUT)
         children.append((label, proc, handle))
         return proc, log
 
-    def provider_for(label, group, name, identity):
+    def provider_for(label, group, name, identity, payload_bytes=64):
         actor = name + '-' + label
         timeline = not args.wired_rate_rps or args.actor_log_level is not None
         proc, log = launch(actor_node(name), actor, ['/usr/local/bin/spec203-sim-provider',
             '--trust', str(trust), '--identity', identity, '--group', group,
             '--records', str(output / (actor + '.jsonl')), '--delay-ms', '5',
-            '--timeline-trace', '1' if timeline else '0'])
+            '--timeline-trace', '1' if timeline else '0',
+            '--payload-bytes', str(payload_bytes),
+            *(['--slow-probe', '1'] if label == 'python-descriptor' and identity == OTHER else []),
+            *(['--run-id', label] if args.all_responders_smoke else [])])
         manifest.setdefault('provider_records', []).append(
             {'label': actor, 'records': actor + '.jsonl', 'group': group, 'identity': identity})
         wait_marker(proc, log, 'SPEC203_PROVIDER_READY')
         return proc
 
-    def providers_for(label):
+    def providers_for(label, payload_bytes=64):
         # Equal-length group components keep basic/targeted wire naming matched.
         group = GROUP + '/spec203/' + hashlib.sha256(label.encode()).hexdigest()[:16]
         owners = []
         for name, identity in provider_roles:
-            owners.append(provider_for(label, group, name, identity))
+            owners.append(provider_for(label, group, name, identity, payload_bytes))
         return group, owners
 
     def client(run_id, mode, cold=False, purpose='performance', payload_bytes=64, scope=None,
                recovery=False):
         own_scope = scope is None
-        group, owners = providers_for(run_id) if own_scope else scope
+        group, owners = providers_for(run_id, payload_bytes if args.all_responders_smoke else 64) if own_scope else scope
         command = ['/usr/local/bin/spec203-sim-requester', '--trust', str(trust),
                    '--records', str(output / (run_id + '.jsonl')), '--run-id', run_id,
                    '--group', group,
@@ -625,7 +650,11 @@ def run_cell(args, parser):
                     if len(matches) != 1:
                         raise RuntimeError('missing unique persistent Provider session')
                     return int(matches[0])
-                recovery_row = {'requester_pid': proc.pid, 'old_provider_pid': owners[0].pid,
+                target_index = [actor for identities in NODE_IDENTITIES.values()
+                                for actor in identities].index(TARGET)
+                certificate = seed / ('leaf-' + str(target_index) + '.cert')
+                recovery_row = {'old_certificate': certificate_info(certificate),
+                    'requester_pid': proc.pid, 'old_provider_pid': owners[0].pid,
                     'stopped_ns': time.monotonic_ns(), 'old_session': session(),
                     'sync_group': group, 'credentials_unchanged': not args.rotate_certificate,
                     'certificate_rotation': args.rotate_certificate, 'interval_ms': 1000}
@@ -635,11 +664,8 @@ def run_cell(args, parser):
                 if args.rotate_certificate:
                     home = seed / 'drone1'
                     ndnsec(home, ['key-gen', '-t', 'r', TARGET])
-                    target_index = [identity for identities in NODE_IDENTITIES.values()
-                                    for identity in identities].index(TARGET)
-                    certificate = seed / ('leaf-' + str(target_index) + '.cert')
                     issue_certificate(seed, home, TARGET, certificate)
-                    recovery_row['new_certificate'] = certificate_info(certificate)
+                recovery_row['new_certificate'] = certificate_info(certificate)
                 replacement = provider_for(run_id + '-restart', group, 'drone1', TARGET)
                 owners.append(replacement)
                 recovery_row.update({'new_provider_pid': replacement.pid,
@@ -735,8 +761,35 @@ def run_cell(args, parser):
 
     try:
         ndn.start()
+        if args.delay_ms == 0.05:
+            settings = {}
+            for peer in ('gs', 'drone1', 'drone2'):
+                for interface in ndn.net['relay'].connectionsTo(ndn.net[peer])[0]:
+                    node = interface.node
+                    name = interface.name
+                    qdisc = node.cmd('tc qdisc show dev ' + name)
+                    classes = node.cmd('tc class show dev ' + name)
+                    # Older iproute2 truncates netem ticks twice. Here 0.05ms reads as 49us.
+                    # Preserve each qdisc readback alongside the exact requested delay.
+                    if not re.search(r'\bdelay (?:49us|50(?:\.0+)?us|0\.050*ms)\b', qdisc) or not re.search(
+                            r'\brate (?:1Gbit|1000Mbit)\b', classes):
+                        raise RuntimeError('wrong link parameters for ' + name + ': ' + qdisc + classes)
+                    settings[name] = {'qdisc': qdisc, 'classes': classes}
+            manifest['link_settings'] = settings
         nfd_manager = AppManager(ndn, ndn.net.hosts, Nfd, logLevel='WARN')
-        routing = NdnRoutingHelper(ndn.net, 'udp', 'link-state')
+        # MiniNDN 0.7 reads integer edge weights from topology metadata once.
+        # Use microseconds for the equal-weight smoke topology. The installed
+        # TC links above retain their original delay throughout the run.
+        weights = []
+        if args.delay_ms == 0.05:
+            weights = [(info, info['delay']) for _, _, info in ndn.net.topo.links(withInfo=True)]
+        try:
+            for info, delay in weights:
+                info['delay'] = str(round(float(delay[:-2]) * 1000))
+            routing = NdnRoutingHelper(ndn.net, 'udp', 'link-state')
+        finally:
+            for info, delay in weights:
+                info['delay'] = delay
         routing.addOrigin([actor_node('gs')], [CONTROLLER, USER, GROUP])
         if args.four_way:
             routing.addOrigin([actor_node('gs')], ['/muas/gs1'])
@@ -763,9 +816,10 @@ def run_cell(args, parser):
                 if node.name != node_names[owner] and not entries:
                     raise RuntimeError('missing FIB: ' + node.name + ' ' + prefix)
         controller, log = launch(actor_node('gs'), 'controller',
-            ['/usr/local/bin/App_ServiceController', '--policy-file', str(policy),
+            ['/usr/local/bin/App_ServiceController', '--controller-prefix', CONTROLLER,
+             '--policy-file', str(policy),
              '--trust-schema', str(trust)])
-        wait_marker(controller, log, 'ServiceController listening on:')
+        wait_marker(controller, log, 'NDNSF_CONTROLLER_READY identity=' + CONTROLLER)
         if 'NDNSF_CONTROLLER_VERSION generation=' not in log.read_text(errors='replace'):
             raise RuntimeError('Controller generation unavailable; no business dispatch')
         generation_lock_contents = generation_lock.read_bytes()
@@ -825,9 +879,11 @@ def run_cell(args, parser):
                     manifest['capture'][label]['stopped_ns'] = time.monotonic_ns()
                     stop(capture)
         if args.all_responders_smoke:
-            for label, mode in [('all-protected', 'all'), ('all-raw-protected', 'all-raw'),
-                                ('single-protected', 'single')]:
-                result = client(label, mode, cold=True, purpose='all-responders-qualification')
+            checks = []
+            for mode, size in ((m, n) for m in ('all', 'all-raw', 'single') for n in (64, 12288)):
+                label = mode + '-' + str(size)
+                result = client(label, mode, cold=True, purpose='all-responders-qualification',
+                                payload_bytes=size)
                 terminal = [row for row in result if row.get('event') == 'terminal']
                 if len(terminal) != 1 or terminal[0].get('terminal') != 'success':
                     raise RuntimeError(label + ': protected invocation did not complete')
@@ -836,16 +892,38 @@ def run_cell(args, parser):
                                if row.get('event') == 'execution']
                     for identity, node in [(TARGET, 'drone1'), (OTHER, 'drone2')]
                 }
-                command = terminal[0]['command']
+                command = (label + ':1').ljust(size, '_')
+                request_id = terminal[0]['request_id']
+                if terminal[0]['command'] != command:
+                    raise RuntimeError(label + ': command mismatch')
                 expected = (TARGET, OTHER) if mode in ('all', 'all-raw') else (TARGET,)
                 publication_log = (output / (label + '.log')).read_text(errors='replace')
-                published = re.findall(r'NDNSF_REQUEST_SCOPED_INPUT_PUBLISHED [^\n]*providerName=([^ ]+)',
+                published = re.findall(r'NDNSF_REQUEST_SCOPED_INPUT_MANIFEST_PUBLISHED name=(\S+) '
+                                       r'source_segments=(\d+) plaintext_bytes=(\d+) requestId=(\S+)',
                                        publication_log)
-                if sorted(published) != sorted(expected):
-                    raise RuntimeError(label + ': request-scoped input publication set mismatch')
-                for identity in expected:
+                external = size == 12288
+                if len(published) != int(external) or (external and
+                        published[0][1:] != ('3', str(size), request_id)):
+                    raise RuntimeError(label + ': input publication mismatch')
+                results = set()
+                for identity, node in [(TARGET, 'drone1'), (OTHER, 'drone2')]:
+                    log = (output / (node + '-' + label + '.log')).read_text(errors='replace')
+                    verified = re.findall(r'NDNSF_REQUEST_SCOPED_INPUT_MANIFEST_VERIFIED name=(\S+)', log)
+                    replies = re.findall(r'NDNSF_REQUEST_SCOPED_LARGE_RESPONSE_PUBLISHED name=(\S+) '
+                                         r'requestId=(\S+) serviceName=/HELLO plaintextBytes=(\d+) '
+                                         r'chunkBytes=(\d+) segments=(\d+)', log)
+                    if external and identity in expected:
+                        if verified != [published[0][0]] or len(replies) != 1 or replies[0][1:] != (
+                                request_id, str(size), '4096', '3'):
+                            raise RuntimeError(label + ': segment or reference mismatch for ' + identity)
+                        results.add(replies[0][0])
+                    elif verified or replies:
+                        raise RuntimeError(label + ': unexpected external object for ' + identity)
+                    if identity not in expected:
+                        continue
                     matches = executions[identity]
-                    if len(matches) != 1 or not matches[0].get('payload_valid') or matches[0].get('command') != command:
+                    if len(matches) != 1 or not matches[0].get('payload_valid') or (
+                            matches[0].get('command') != command or matches[0]['request_id'] != request_id):
                         raise RuntimeError(label + ': Provider input mismatch: ' + identity)
                 if mode in ('all', 'all-raw'):
                     received = [row for row in result if row.get('event') == 'all_response']
@@ -854,10 +932,14 @@ def run_cell(args, parser):
                         raise RuntimeError('All-Responders did not verify both returned results')
                 elif executions[OTHER]:
                     raise RuntimeError('nonselected Provider executed protected input')
-            manifest['all_responders_qualification'] = {
-                'selected': [TARGET, OTHER], 'nonselected_in_single': OTHER,
-                'input_bytes': 64, 'verified_results': 2,
-                'negative_oracle': 'nonselected Provider had no Selection key or execution'}
+                if external and len(results) != len(expected):
+                    raise RuntimeError(label + ': duplicate result object')
+                checks.append({'run': label, 'request_id': request_id, 'input_bytes': size,
+                               'payload_bytes': size, 'responders': sorted(expected),
+                               'verified_results': len(expected), 'input_objects': published,
+                               'result_objects': sorted(results)})
+            manifest['all_responders_qualification'] = checks
+            manifest.pop('payload_bytes')
         manifest['measurement_family'] = ('all-responders-qualification' if args.all_responders_smoke else
             'descriptor-qualification'
             if args.discovery_payload is not None else 'diagnostic' if args.actor_log_level else
@@ -873,7 +955,7 @@ def run_cell(args, parser):
             # Binding parity supplements the native C++ oracles; it does not replace them.
             group, owners = providers_for('python-descriptor')
             code = '''
-import hashlib,json,sys
+import hashlib,json,sys,threading,time
 from pathlib import Path
 from ndnsf import ServiceUser,_ndnsf
 from ndnsf import service as facade
@@ -881,31 +963,113 @@ payload=b"binding-private-input".ljust(64,b"_")
 user=ServiceUser(group=sys.argv[1],trust_schema=sys.argv[2],controller=sys.argv[4],
                  user=sys.argv[5],permission_wait_ms=15000)
 user.start()
+def verify(r, expected):
+    if (not r.status or r.payload!=expected or not r.wire_digest or not r.signer_certificate or
+            r.provider_identity not in sys.argv[6:8] or not r.data_name.startswith(r.provider_identity+"/")):
+        raise RuntimeError("response binding mismatch: "+str(r))
+checks=[]
+def choose(cs):
+    return [c.provider_name for c in cs if c.status][:1]
 try:
-    first=user.request_service("/HELLO",payload,discovery_payload=sys.argv[3].encode())
-    if not (first.status and first.payload==payload):
-        raise RuntimeError("first descriptor request failed: "+first.error)
-    rejected=user.request_service("/HELLO",payload,request_capabilities={"ApplicationMode":"explicit"},discovery_payload=b"")
-    if rejected.status or "requires request-scoped confidentiality" not in rejected.error:
-        raise RuntimeError("unprotected descriptor was not rejected: "+rejected.error)
-    second=user.request_service_select("/HELLO",payload,lambda cs:[c.provider_name for c in cs if c.status][:1],discovery_payload=sys.argv[3].encode())
-    if not (second.status and second.payload==payload):
-        raise RuntimeError("descriptor runtime did not survive rejection: "+second.error)
-    print("SPEC205_PYTHON_DESCRIPTOR_PASS "+json.dumps({"extension":_ndnsf.__file__,"extension_sha256":hashlib.sha256(Path(_ndnsf.__file__).read_bytes()).hexdigest(),"facade_sha256":hashlib.sha256(Path(facade.__file__).read_bytes()).hexdigest(),"invalid_call_rejected":True,"runtime_survived":True}),flush=True)
+    for api, args in [(user.request_service,()),(user.request_service_select,(choose,))]:
+        for descriptor in [None, b"", sys.argv[3].encode(), b"d"*4096]:
+            options={} if descriptor is None else {"discovery_payload":descriptor}
+            if descriptor==b"":
+                options["request_capabilities"]={"ApplicationMode":"explicit"}
+            verify(api("/HELLO",payload,*args,**options),payload)
+        try:
+            api("/HELLO",payload,*args,discovery_payload=b"d"*4097)
+        except ValueError as error:
+            if str(error)!="discovery payload exceeds 4096 bytes":
+                raise
+        else:
+            raise RuntimeError("oversize descriptor submitted")
+        verify(api("/HELLO",payload,*args),payload)
+    for alias in ("random","random-selection","load-balancing","all-selected","all-responders"):
+        for index,descriptor in enumerate([None,b"",b"alias"]):
+            echo=(alias+str(index)).encode().ljust(64,b"_")
+            args={} if descriptor is None else {"discovery_payload":descriptor}
+            result=user.request_service("/HELLO",echo,strategy=alias,**args)
+            verify(result,echo)
+            checks.append([result.request_id,echo.decode(),result.provider_identity,
+                           2 if alias.startswith("all-") else 1])
+    failed=user.request_service("/HELLO",payload[:-1])
+    if (failed.status or failed.error!="expected 64-byte command" or not failed.data_name
+            or not failed.signer_certificate or not failed.wire_digest
+            or failed.provider_identity not in sys.argv[6:8]):
+        raise RuntimeError("unauthenticated error: "+str(failed))
+    for mode in ("partial","timeout"):
+        echo=("late-probe-"+mode).encode().ljust(64,b"_")
+        if mode=="partial":
+            result=user.request_service("/HELLO",echo,strategy="all-selected",timeout_ms=900)
+            verify(result,echo)
+            if result.provider_identity!=sys.argv[6]:
+                raise RuntimeError("unexpected first response")
+        else:
+            result=user.request_service_select("/HELLO",echo,
+                lambda cs:[c.provider_name for c in cs if c.provider_name==sys.argv[7]],timeout_ms=900)
+            if (result.status or not result.error.startswith("timeout") or result.provider_identity
+                    or result.signer_certificate or result.data_name or result.wire_digest):
+                raise RuntimeError("expected local timeout: "+str(result))
+        checks.append([result.request_id,echo.decode(),result.provider_identity,
+                       2 if mode=="partial" else 1])
+        verify(user.request_service("/HELLO",payload),payload)
+        time.sleep(1.6)
+    replies=[]
+    done=threading.Event()
+    def receive(response):
+        replies.append(response)
+        if len(replies)>=2:
+            done.set()
+    user.request_service_async("/HELLO",payload,on_response=receive,
+                               on_timeout=lambda _:done.set(),strategy="all-selected")
+    if not done.wait(6) or len(replies)!=2 or {r.provider_identity for r in replies}!=set(sys.argv[6:8]):
+        raise RuntimeError("missing independent asynchronous results")
+    for response in replies:
+        verify(response,payload)
+    verify(user.request_service("/HELLO",payload),payload)
+    paths=[Path(_ndnsf.__file__).resolve(),Path(facade.__file__).resolve()]
+    paths+=sorted({Path(line.split()[-1]).resolve() for line in Path("/proc/self/maps").read_text().splitlines()
+                   if "/libndn-service-framework.so" in line})
+    if len(paths)!=3:
+        raise RuntimeError("unexpected native library closure")
+    print("SPEC205_PYTHON_DESCRIPTOR_PASS "+json.dumps({"loaded":{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths},
+          "interpreter":sys.executable,"selections":checks,"invalid_call_rejected":True,"runtime_survived":True}),flush=True)
 finally:
     user.stop()
 '''
             try:
                 proc, log = launch(ndn.net['gs'], 'python-descriptor',
-                                   ['python3', '-c', code, group, str(trust),
-                                    args.discovery_payload, CONTROLLER, USER])
+                                   [args.binding_python, '-I', '-c', code, group, str(trust),
+                                    args.discovery_payload, CONTROLLER, USER, TARGET, OTHER])
                 proc.wait(timeout=90)
                 text = log.read_text()
                 if proc.returncode or 'SPEC205_PYTHON_DESCRIPTOR_PASS ' not in text:
                     raise RuntimeError('installed Python descriptor/runtime oracle failed')
                 line = next(line for line in text.splitlines()
                             if line.startswith('SPEC205_PYTHON_DESCRIPTOR_PASS '))
-                manifest['python_descriptor'] = json.loads(line.split(' ', 1)[1])
+                binding = json.loads(line.split(' ', 1)[1])
+                for path, sha in binding['loaded'].items():
+                    if REPO in Path(path).parents or digest(path) != sha:
+                        raise RuntimeError('unexpected loaded binding: ' + path)
+                    if 'libndn-service-framework.so' in path and candidate['libraries'].get(path) != sha:
+                        raise RuntimeError('native framework mismatch')
+                executions = {}
+                for node, identity in provider_roles:
+                    for row in records(output / (node + '-python-descriptor.jsonl')):
+                        if row['event'] != 'execution':
+                            continue
+                        if row['provider'] != identity:
+                            raise RuntimeError('unexpected executor')
+                        executions.setdefault(row['request_id'], []).append(row)
+                for request, echo, responder, count in binding['selections']:
+                    rows = executions.get(request, [])
+                    providers = {r['provider'] for r in rows}
+                    if (len(rows) != count or len(providers) != count or
+                            (responder or OTHER) not in providers or
+                            any(r['command'] != echo or not r['payload_valid'] for r in rows)):
+                        raise RuntimeError('unexpected Selection for ' + request)
+                manifest['python_descriptor'] = binding
             finally:
                 for owner in owners:
                     stop(owner)
@@ -943,15 +1107,9 @@ finally:
                         except Exception as error:
                             manifest['status'] = 'PARTIAL'
                             manifest.setdefault('cleanup_errors', []).append(app.node.name + ': ' + str(error))
-            # The existing Controller app does not handle SIGINT gracefully;
-            # release only our exact lock after its PID is confirmed terminal.
             if controller and controller.poll() is not None and generation_lock_contents is not None:
-                if generation_lock.exists():
-                    if generation_lock.read_bytes() != generation_lock_contents:
-                        raise RuntimeError('Controller writer ownership changed; preserve lock')
-                    (output / 'controller-writer-release.lock').write_bytes(generation_lock_contents)
-                    generation_lock.unlink()
-                    manifest['controller_writer_released_after_wait'] = True
+                verify_writer_released(generation_lock, generation_lock_contents)
+                manifest['controller_writer_released_after_wait'] = True
             if generation_state.exists():
                 shutil.copy2(generation_state, output / 'controller-generation.state')
             for node in ndn.net.hosts:
@@ -977,9 +1135,11 @@ finally:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--workspace', default='/var/tmp/ndnsf-targeted-fixed-root')
+    parser.add_argument('--workspace')
+    parser.add_argument('--binding-python', default=sys.executable,
+                        help='absolute Python interpreter with the installed candidate wheel')
     parser.add_argument('--output-dir', required=True)
-    parser.add_argument('--delay-ms', type=int, choices=[1, 10, 50], default=10)
+    parser.add_argument('--delay-ms', type=float, choices=[0.05, 1, 10, 50], default=10)
     parser.add_argument('--loss', type=float, choices=[0, 1], default=0)
     parser.add_argument('--seed', type=int, choices=range(20301, 20306), default=20301)
     parser.add_argument('--smoke', action='store_true')
@@ -1000,6 +1160,15 @@ def main():
     parser.add_argument('--rotate-certificate', action='store_true')
     parser.add_argument('--expected-candidate')
     args, _ = parser.parse_known_args()
+    if args.delay_ms == 0.05 and (not args.smoke or args.wired_rate_rps):
+        parser.error('0.05 ms is for non-wired functional smoke')
+    if args.delay_ms != 0.05:
+        args.delay_ms = int(args.delay_ms)
+    if not args.workspace:
+        profile = 'dual' if args.wired_rate_rps else 'rotation' if args.rotate_certificate else 'rsa'
+        args.workspace = '/var/tmp/ndnsf-targeted-cp-' + profile
+    if args.discovery_payload is not None and not Path(args.binding_python).is_absolute():
+        parser.error('--binding-python must be absolute')
     if args.arms and (not args.wired_rate_rps or len(set(args.arms)) != len(args.arms)):
         parser.error('--arms requires --wired-rate-rps and distinct arm names')
     if args.wired_rate_rps and (not args.four_way or args.loss != 0 or args.baseline_check or
