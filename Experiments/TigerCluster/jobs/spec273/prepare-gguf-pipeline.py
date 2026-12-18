@@ -57,8 +57,9 @@ def render(profile, root, operator):
     network = dict(group=namespace + "/group", service=namespace + "/infer",
                    artifact_service=namespace + "/grants")
     platform, release = profile["platform"], profile["release"]
-    if platform["kind"] != "slurm-apptainer":
-        raise ValueError("the GGUF pipeline profile requires Slurm Apptainer")
+    if platform["kind"] not in ("slurm-apptainer", "minindn"):
+        raise ValueError("the GGUF pipeline profile requires Slurm Apptainer or MiniNDN")
+    local_platform = platform["kind"] == "minindn"
     prefix = Path(release["prefix"])
     native_prefix = prefix / "bin"
     scratch = Path("/tmp") / ("ndnsf-di-" + deployment_id)
@@ -69,6 +70,8 @@ def render(profile, root, operator):
         node["nfd"]["socket"] = str(scratch / "sockets" / (node["id"] + ".sock"))
 
     def native_command(home, argv, inputs=()):
+        if local_platform:
+            return [str(item) for item in argv]
         return base["slurm_image_command"](profile, home, argv, inputs, env=os.environ)
 
     stages = profile["stages"]
@@ -141,10 +144,15 @@ def render(profile, root, operator):
                     backend_abi_by_role={role: ABIS[backend] for role, backend in backends.items()},
                     quantization=quantization), input_format="OPAQUE",
         max_payload_bytes=4096)
-    limits = dict(bootstrap_ms=120000, max_source_bytes=material["metadata_budget_bytes"],
-                  max_assembled_bytes=1 << 20)
+    max_source_bytes = int(material["metadata_budget_bytes"])
+    max_prepared_bytes = int(profile.get(
+        "max_prepared_bytes", 2 * max_source_bytes + (256 << 20)))
+    limits = dict(bootstrap_ms=120000, max_source_bytes=max_source_bytes,
+                  max_assembled_bytes=1 << 20,
+                  max_prepared_bytes=max_prepared_bytes, max_prepared_entries=8)
     root.mkdir(mode=0o700)
-    base["check_slurm_image_inputs"](profile, CHECKOUT / "Experiments", os.environ, seconds=600)
+    if not local_platform:
+        base["check_slurm_image_inputs"](profile, CHECKOUT / "Experiments", os.environ, seconds=600)
     environments, certificates, trust = credentials["prepare_identities"](
         root, prefix, namespace, network["group"], actors, native_command=native_command)
     credentials["prepare_file_keyrings"](root, actors, "gguf-model")
@@ -194,8 +202,9 @@ def render(profile, root, operator):
         offers.append(dict(provider=provider, service=network["service"], signerKeyId=signer,
                            keyLocatorPrefix=key["keyName"], certificateName=key["certificateName"]))
         backend = backends[role]
-        metadata = dict(ggufShardDirectory=str(scratch / "work" / deployment_id / "gguf-material" /
-                                               name / role),
+        shard_directory = profile.get("stageDirectories", {}).get(
+            role, str(scratch / "work" / deployment_id / "gguf-material" / name / role))
+        metadata = dict(ggufShardDirectory=str(shard_directory),
                         ggufMaterialIndex=material["index"], ggufRoleIndex=material["inventory"],
                         ggufModelManifestDigest=model_digest, ggufMaterialIndexDigest=pin,
                         ggufBackendAbi=ABIS[backend], ggufCpuLimits=canonical(stage["cpu_limits"]))
@@ -277,7 +286,7 @@ def render(profile, root, operator):
         schema="ndnsf-di-gguf-pp-oracle-v1", modelDigest=model_digest,
         sourceRevision=profile["source_revision"], tokenizerDigest=tokenizer_digest,
         context=stages[0]["cpu_limits"]["context_tokens"], layerCount=profile["layer_count"],
-        cut=profile["cut"], promptTokens=workload["prompt_tokens"], eosToken=1,
+        cut=profile["cut"], promptTokens=workload.get("prompt_token_ids", [workload["prompt_tokens"]]), eosToken=1,
         minNewTokens=3, maxNewTokens=3,
         participants=[dict(provider=placements[row["role"]], artifactDigest=row["artifactDigest"])
                       for row in summary["roles"]]))

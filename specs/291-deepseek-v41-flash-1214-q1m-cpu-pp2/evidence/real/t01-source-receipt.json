@@ -1,0 +1,55 @@
+{
+  "ready": "sealed",
+  "recordedAt": 1797479441,
+  "schema": "ndnsf-spec291-t01-source-receipt-v1",
+  "sourceManifest": {
+    "files": [
+      {
+        "bytes": 5782365,
+        "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+        "sha256": "0043c09c0d63783321477d5fafd0193f005630fb1c57e949b491e33548cbb183"
+      },
+      {
+        "bytes": 49707334240,
+        "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf",
+        "sha256": "36bc7270971093bad1e2300ef99302121973e85c5b124c96bbc5608fa4f406eb"
+      },
+      {
+        "bytes": 49292779104,
+        "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf",
+        "sha256": "630f1151db692d98b0f40d3c24c780233f741e5de2be0379454b51c57e3e3dc4"
+      },
+      {
+        "bytes": 40803169120,
+        "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf",
+        "sha256": "0d67a5048cb6c18923149553d6690c5baf0b7fa4870aaf356b88d43ffd06e751"
+      },
+      {
+        "bytes": 110595290592,
+        "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf",
+        "sha256": "64315411878314acf0910127e2c8693ad854d37517953218bf9570ac8bff5371"
+      },
+      {
+        "bytes": 3311,
+        "path": "config.json",
+        "sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879"
+      },
+      {
+        "bytes": 6367257,
+        "path": "tokenizer.json",
+        "sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
+      },
+      {
+        "bytes": 801,
+        "path": "tokenizer_config.json",
+        "sha256": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547"
+      }
+    ],
+    "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+    "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+    "schema": "ndnsf-model-source-manifest-v1",
+    "totalBytes": 250410726790
+  },
+  "sourceManifestSha256": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+  "sourceRetired": true
+}

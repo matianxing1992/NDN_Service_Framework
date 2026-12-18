@@ -1,0 +1,80 @@
+{
+  "cacheBytes": 349440568125,
+  "cacheFileCount": 16,
+  "cacheFiles": [
+    {
+      "bytes": 5782365,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf"
+    },
+    {
+      "bytes": 49707334240,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf"
+    },
+    {
+      "bytes": 49292779104,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf"
+    },
+    {
+      "bytes": 110595290592,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf"
+    },
+    {
+      "bytes": 5782365,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf"
+    },
+    {
+      "bytes": 49707334240,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf"
+    },
+    {
+      "bytes": 49292779104,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf"
+    },
+    {
+      "bytes": 40803169120,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf"
+    },
+    {
+      "bytes": 3311,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/config.json"
+    },
+    {
+      "bytes": 17896812,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/material-index.json"
+    },
+    {
+      "bytes": 5782365,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/metadata/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf"
+    },
+    {
+      "bytes": 258545,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/role-materials.json"
+    },
+    {
+      "bytes": 6367257,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/tokenizer.json"
+    },
+    {
+      "bytes": 801,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/tokenizer_config.json"
+    },
+    {
+      "bytes": 3809,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared-cache.json"
+    },
+    {
+      "bytes": 4095,
+      "path": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/requester.json"
+    }
+  ],
+  "cacheRoot": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache",
+  "filesystem": {
+    "freeBytes": 319743565824,
+    "totalBytes": 726680199168,
+    "usedBytes": 406919856128
+  },
+  "schema": "ndnsf-spec291-retention-v1",
+  "source": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/source",
+  "sourceExists": false,
+  "sourceRetired": true
+}

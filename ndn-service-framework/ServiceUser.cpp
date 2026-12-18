@@ -18410,6 +18410,38 @@ void ServiceUser::finishRequestAckOnEventLoop(
         return std::nullopt;
       }
 
+      // Canonical V2 publication names encode multi-component service and
+      // request IDs as single reversible components.  Resolve that shape
+      // directly; the component-boundary scan below remains for legacy names.
+      if (type == "REQUEST") {
+        if (const auto parsed = parseRequestNameV2(messageName);
+            parsed && parsed->requesterName == identity) {
+          const auto pending = m_pendingCalls.find(parsed->requestId);
+          if (pending != m_pendingCalls.end() &&
+              pending->second.serviceName == parsed->serviceName) {
+            return parsed;
+          }
+        }
+      }
+      else {
+        if (const auto selection = parseServiceSelectionNameV2(messageName);
+            selection && selection->requesterName == identity) {
+          const auto pending = m_pendingCalls.find(selection->requestId);
+          if (pending != m_pendingCalls.end() &&
+              pending->second.serviceName == selection->serviceName) {
+            return RequestNameV2{identity, selection->serviceName, selection->requestId};
+          }
+        }
+        if (const auto decision = parseServiceSelectionDecisionNameV2(messageName);
+            decision && decision->requesterName == identity) {
+          const auto pending = m_pendingCalls.find(decision->requestId);
+          if (pending != m_pendingCalls.end() &&
+              pending->second.serviceName == decision->serviceName) {
+            return RequestNameV2{identity, decision->serviceName, decision->requestId};
+          }
+        }
+      }
+
       std::optional<RequestNameV2> result;
       const auto checkCandidate = [&](const ndn::Name& requestId) {
         const auto pending = m_pendingCalls.find(requestId);

@@ -712,14 +712,57 @@ BOOST_AUTO_TEST_CASE(IndexValidatesTypesShapesOffsetsAndMetadata)
   BOOST_CHECK_EQUAL(nativeGgufTensorBytes(GgufTensorType::IQ4_NL, {32}), 18u);
 }
 
+BOOST_AUTO_TEST_CASE(IndexAcceptsMetadataOnlyShardWithoutAlignmentPadding)
+{
+  TempDirectory directory;
+  const auto path = directory.path("metadata-only.gguf");
+  // Metadata-only shards have zero tensors and may end before the alignment
+  // padding of the tensor-info table; the aligned data offset can exceed EOF
+  // by up to alignment-1 bytes.
+  Bytes bytes;
+  bytes.raw("GGUF");
+  bytes.u32(3);
+  bytes.u64(0);
+  bytes.u64(2);
+  bytes.string("general.alignment");
+  bytes.scalar(4, 32);
+  bytes.string("split.no");
+  bytes.scalar(4, 0);
+  const auto headerBytes = bytes.value.size();
+  while (bytes.value.size() % 32 != 0)
+    bytes.value.push_back(0);
+  BOOST_REQUIRE_GT(bytes.value.size(), headerBytes);
+  bytes.value.resize(headerBytes);
+  writeFile(path, bytes.value);
+
+  const auto index = nativeReadGgufShardIndex(path);
+  BOOST_CHECK(index.tensors.empty());
+  BOOST_CHECK_EQUAL(index.fileSize, headerBytes);
+  BOOST_CHECK_EQUAL(index.dataOffset, headerBytes);
+  BOOST_CHECK_EQUAL(index.dataOffset, index.fileSize);
+
+  // A non-empty shard whose aligned data offset exceeds EOF must still fail.
+  const auto unexpected = directory.path("truncated-payload.gguf");
+  auto truncated = makeShard({kGate}, false, 3, 0);
+  BOOST_REQUIRE_EQUAL(truncated.size() % 32, 0u);
+  truncated.resize(truncated.size() - 1);
+  writeFile(unexpected, truncated);
+  BOOST_CHECK_EQUAL(errorCode(unexpected).rfind("GGUF_DATA_OFFSET", 0), 0u);
+}
+
 BOOST_AUTO_TEST_CASE(IndexReadsAdditionalPackedTensorTypes)
 {
   TempDirectory directory;
   const auto path = directory.path("packed.gguf");
   for (const auto& [id, block, bytes, name] :
-       std::array<std::tuple<std::uint32_t, std::uint64_t, std::uint64_t, const char*>, 5>{{
+       std::array<std::tuple<std::uint32_t, std::uint64_t, std::uint64_t, const char*>, 14>{{
          {34, 256, 54, "TQ1_0"}, {35, 256, 66, "TQ2_0"}, {39, 32, 17, "MXFP4"},
-         {40, 64, 36, "NVFP4"}, {41, 128, 18, "Q1_0"}}}) {
+         {40, 64, 36, "NVFP4"}, {41, 128, 18, "Q1_0"},
+         // Q1_M tensor types present in the frozen 1214 census.
+         {8, 32, 34, "Q8_0"}, {13, 256, 176, "Q5_K"}, {14, 256, 210, "Q6_K"},
+         {16, 256, 66, "IQ2_XXS"}, {17, 256, 74, "IQ2_XS"},
+         {19, 256, 50, "IQ1_S"}, {20, 32, 18, "IQ4_NL"},
+         {22, 256, 82, "IQ2_S"}, {29, 256, 56, "IQ1_M"}}}) {
     writeFile(path, makeShard({{"toy.weight", {block, 2}, id, 0}}));
     const auto index = nativeReadGgufShardIndex(path);
     BOOST_REQUIRE_EQUAL(index.tensors.size(), 1u);
@@ -1911,9 +1954,9 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
     [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
 }
 
-BOOST_AUTO_TEST_CASE(CpuExpertRunsKQuantPackedTripletsFromNvmeAndHost)
+BOOST_AUTO_TEST_CASE(CpuExpertRunsPackedTripletsFromNvmeAndHost)
 {
-  // Each K-quant super-block holds exactly one 256-wide matrix row.
+  // Q8_0 contains 8 blocks per 256-wide row; the K/IQ types contain one super-block per row.
   constexpr std::size_t WIDTH = 256;
   constexpr std::size_t EXPERTS = 2;
   struct Packing
@@ -1921,9 +1964,18 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsKQuantPackedTripletsFromNvmeAndHost)
     GgufTensorType type;
     std::array<float, 3> routed;
   };
-  const std::array<Packing, 2> packings{{
+  const std::array<Packing, 10> packings{{
+    {GgufTensorType::Q8_0, {1.0f, 2.0f, 3.0f}},
     {GgufTensorType::Q4_K, {1.0f, 2.0f, 3.0f}},
+    {GgufTensorType::Q5_K, {1.0f, 2.0f, 3.0f}},
     {GgufTensorType::Q6_K, {2.0f, 3.0f, 1.0f}},
+    {GgufTensorType::IQ1_S, {1.0f, 2.0f, 1.0f}},
+    {GgufTensorType::IQ1_M, {1.0f, 2.0f, 1.0f}},
+    {GgufTensorType::IQ2_XXS, {2.0f, 1.0f, 2.0f}},
+    {GgufTensorType::IQ2_XS, {1.0f, 2.0f, 1.0f}},
+    {GgufTensorType::IQ2_S, {2.0f, 1.0f, 2.0f}},
+    // Not mapped by the CPU expert; must be rejected before compute.
+    {GgufTensorType::IQ4_NL, {1.0f, 1.0f, 1.0f}},
   }};
   std::optional<std::vector<float>> previous;
   for (const auto& pack : packings) {
@@ -1946,7 +1998,10 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsKQuantPackedTripletsFromNvmeAndHost)
     writeFile(metadata, metadataBytes);
 
     const auto blockBytes = nativeGgufTypeBlockBytes(pack.type);
-    const auto sharedBytes = blockBytes * WIDTH;
+    const auto blockElements = nativeGgufTypeBlockElements(pack.type);
+    const auto blocksPerRow = WIDTH / blockElements;
+    const auto rowBytes = blockBytes * blocksPerRow;
+    const auto sharedBytes = rowBytes * WIDTH;
     const auto routedBytes = sharedBytes * EXPERTS;
     const auto routerBytes = WIDTH * EXPERTS * sizeof(std::uint16_t);
     const auto biasBytes = EXPERTS * sizeof(float);
@@ -1972,13 +2027,21 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsKQuantPackedTripletsFromNvmeAndHost)
        static_cast<std::uint32_t>(GgufTensorType::F32), bias}};
     auto bytes = makeShard(tensors, false, 3, dataBytes);
     const auto base = bytes.size() - dataBytes;
-    // The constant scale selects one exact representable weight per row.  Q4_K
-    // stores it as the super-block scale of unit sub-scales and nibbles; Q6_K
-    // uses unit int8 scales and the signed code 33 (decoded value 1).
-    const auto writeBlock = [&](std::uint64_t offset, float scale) {
+    const std::vector<float> imatrix(WIDTH, 1.0f);
+    // The constant value fills one block; K and IQ types use one block per row,
+    // Q8_0 uses eight blocks per row.  Q8_0 stores an exact FP16 scale and int8
+    // codes; IQ1_S/IQ2_S are produced by the maintained ggml quantizer.
+    const auto writeBlock = [&](std::uint64_t offset, float value) {
       const auto at = base + offset;
-      const auto half = ggml_fp32_to_fp16(scale);
-      if (pack.type == GgufTensorType::Q4_K) {
+      if (pack.type == GgufTensorType::Q8_0) {
+        const auto half = ggml_fp32_to_fp16(1.0f);
+        std::memcpy(bytes.data() + at, &half, sizeof(half));
+        const auto code = static_cast<std::int8_t>(value);
+        for (std::size_t index = 0; index < 32; ++index)
+          bytes[at + 2 + index] = static_cast<std::uint8_t>(code);
+      }
+      else if (pack.type == GgufTensorType::Q4_K) {
+        const auto half = ggml_fp32_to_fp16(value);
         const auto zero = ggml_fp32_to_fp16(0.0f);
         std::memcpy(bytes.data() + at, &half, sizeof(half));
         std::memcpy(bytes.data() + at + 2, &zero, sizeof(zero));
@@ -1988,7 +2051,8 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsKQuantPackedTripletsFromNvmeAndHost)
         for (std::size_t index = 0; index < 128; ++index)
           bytes[at + 16 + index] = 0x11;
       }
-      else {
+      else if (pack.type == GgufTensorType::Q6_K) {
+        const auto half = ggml_fp32_to_fp16(value);
         for (std::size_t index = 0; index < 128; ++index)
           bytes[at + index] = 0x11;
         for (std::size_t index = 0; index < 64; ++index)
@@ -1997,10 +2061,18 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsKQuantPackedTripletsFromNvmeAndHost)
           bytes[at + 192 + index] = 0x01;
         std::memcpy(bytes.data() + at + 208, &half, sizeof(half));
       }
+      else {
+        std::vector<float> source(blockElements, value);
+        const auto written = ggml_quantize_chunk(static_cast<ggml_type>(pack.type),
+                                                 source.data(), bytes.data() + at,
+                                                 0, 1, blockElements, imatrix.data());
+        BOOST_REQUIRE_EQUAL(written, blockBytes);
+      }
     };
     const auto writeRows = [&](std::uint64_t offset, std::size_t rows, float value) {
       for (std::size_t row = 0; row < rows; ++row)
-        writeBlock(offset + row * blockBytes, value);
+        for (std::size_t block = 0; block < blocksPerRow; ++block)
+          writeBlock(offset + row * rowBytes + block * blockBytes, value);
     };
     writeRows(0, EXPERTS * WIDTH, pack.routed[0]);
     writeRows(routedBytes, EXPERTS * WIDTH, pack.routed[1]);
@@ -2008,6 +2080,47 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsKQuantPackedTripletsFromNvmeAndHost)
     writeRows(sharedGate, WIDTH, 1.0f);
     writeRows(sharedUp, WIDTH, 1.0f);
     writeRows(sharedDown, WIDTH, 1.0f);
+    if (pack.type == GgufTensorType::IQ4_NL) {
+      writeFile(weights, bytes);
+      const auto index = directory.path("index.json");
+      const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
+      std::ofstream(index) << inventory;
+      const auto pin = nativePlanningDigest(inventory);
+      auto role = std::make_shared<NativeSelectionRoleV3>();
+      role->layerEnd = 1;
+      role->adapterId = "deepseek-v41";
+      role->ggufMaterialIndexDigest = pin;
+      auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+        role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+      const std::vector<float> input(WIDTH, 0.005f);
+      bool rejected = false;
+      try {
+        GgufCpuExpert runner(material, 12 * sharedBytes, 8 << 20, 2);
+        (void) runner.run(0, 0, input, GgufExpertTier::NVME);
+      }
+      catch (const std::invalid_argument& error) {
+        rejected = std::string(error.what()).rfind("GGUF_CPU_EXPERT_TYPE", 0) == 0;
+      }
+      BOOST_CHECK(rejected);
+      continue;
+    }
+    std::array<float, 3> expectedRouted = pack.routed;
+    const bool exactManualBlock = pack.type == GgufTensorType::Q8_0 ||
+      pack.type == GgufTensorType::Q4_K || pack.type == GgufTensorType::Q6_K;
+    if (!exactManualBlock) {
+      const auto traits = ggml_get_type_traits(static_cast<ggml_type>(pack.type));
+      std::vector<float> dequantized(WIDTH);
+      for (std::size_t matrix = 0; matrix < expectedRouted.size(); ++matrix) {
+        traits->to_float(bytes.data() + base + matrix * routedBytes,
+                         dequantized.data(), WIDTH);
+        // IQ2_XXS rows are not constant: the constant activation contracts
+        // against the row mean.  The other types are constant by construction.
+        double mean = 0.0;
+        for (const auto value : dequantized)
+          mean += value;
+        expectedRouted[matrix] = static_cast<float>(mean / WIDTH);
+      }
+    }
     writeFile(weights, bytes);
 
     const auto index = directory.path("index.json");
@@ -2030,26 +2143,31 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsKQuantPackedTripletsFromNvmeAndHost)
     // Constant operands make the Q8_K activation rounding exact, so the
     // analytical silu(scale * sum) result can be compared tightly.
     const auto sum = static_cast<double>(input.front()) * WIDTH;
-    const auto gate = static_cast<double>(pack.routed[0]) * sum;
-    const auto up = static_cast<double>(pack.routed[1]) * sum;
+    const auto gate = static_cast<double>(expectedRouted[0]) * sum;
+    const auto up = static_cast<double>(expectedRouted[1]) * sum;
     BOOST_REQUIRE(std::abs(gate) < 10.0);
     BOOST_REQUIRE(std::abs(up) < 10.0);
-    const auto expected = static_cast<double>(pack.routed[2]) * WIDTH *
+    const auto expected = static_cast<double>(expectedRouted[2]) * WIDTH *
       gate / (1.0 + std::exp(-gate)) * up;
-    const auto tolerance = 1e-5 * (1.0 + std::abs(expected));
+    const auto tolerance = (pack.type == GgufTensorType::Q4_K ||
+                            pack.type == GgufTensorType::Q6_K ? 1e-5 : 5e-3) *
+                           (1.0 + std::abs(expected));
     for (const auto value : cold)
       BOOST_CHECK_SMALL(static_cast<double>(value) - expected, tolerance);
 
-    // The same packed rows through the host backend exercise the production
-    // Q8_K activation ABI check without claiming CUDA hardware coverage.
-    GgufCpuExpert accelerated(material, 12 * sharedBytes, 8 << 20, 2,
-      GgufExpertBackend{
-        std::shared_ptr<ggml_backend>(ggml_backend_cpu_init(), ggml_backend_free),
-        12 * sharedBytes, 8 << 20});
-    const auto device = accelerated.run(0, 0, input, GgufExpertTier::NVME);
-    BOOST_REQUIRE_EQUAL(device.size(), cold.size());
-    for (std::size_t index = 0; index < device.size(); ++index)
-      BOOST_CHECK_SMALL(static_cast<double>(device[index]) - cold[index], tolerance);
+    // K-quant rows use the Q8_K activation ABI on the optional host backend;
+    // Q8_0/IQ rows use their own vec_dot activation type and cover the default
+    // NVMe/Host expert path above.
+    if (pack.type == GgufTensorType::Q4_K || pack.type == GgufTensorType::Q6_K) {
+      GgufCpuExpert accelerated(material, 12 * sharedBytes, 8 << 20, 2,
+        GgufExpertBackend{
+          std::shared_ptr<ggml_backend>(ggml_backend_cpu_init(), ggml_backend_free),
+          12 * sharedBytes, 8 << 20});
+      const auto device = accelerated.run(0, 0, input, GgufExpertTier::NVME);
+      BOOST_REQUIRE_EQUAL(device.size(), cold.size());
+      for (std::size_t index = 0; index < device.size(); ++index)
+        BOOST_CHECK_SMALL(static_cast<double>(device[index]) - cold[index], tolerance);
+    }
 
     if (previous) {
       BOOST_REQUIRE_EQUAL(previous->size(), cold.size());

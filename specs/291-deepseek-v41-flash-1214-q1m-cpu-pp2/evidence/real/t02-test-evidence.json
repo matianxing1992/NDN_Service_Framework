@@ -1,0 +1,20 @@
+{
+  "changes": [
+    "deepseek-v41-gguf.cpp: metadata-only shard accepts aligned dataOffset up to alignment-1 bytes past EOF when zero tensors; non-empty still fails GGUF_DATA_OFFSET",
+    "tests: IndexReadsAdditionalPackedTensorTypes now covers all Q1_M parser types (Q8_0/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ1_S/IQ4_NL/IQ2_S/IQ1_M plus existing non-Q1_M types) with exact block bytes/names",
+    "tests: CpuExpertRunsPackedTripletsFromNvmeAndHost covers Q8_0/Q4_K/Q5_K/Q6_K/IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S on NVMe/Host; rejects unsupported IQ4_NL with GGUF_CPU_EXPERT_TYPE",
+    "tests: unknown GGUF type 999 rejected by index with GGUF_TENSOR_TYPE_UNSUPPORTED (existing); Q8_0 edge fixture and F32 expert fixture retained"
+  ],
+  "focusedTests": {
+    "cases": 12,
+    "command": "./build/spec273-deepseek-gguf --run_test='Spec273DeepSeekGguf/Index*:Spec273DeepSeekGguf/Cpu*' --log_level=test_suite",
+    "log": "evidence/real/spec291-t02-final-tests.log",
+    "result": "No errors detected"
+  },
+  "recordedAt": 1797546765,
+  "residualNotes": [
+    "full spec273-deepseek-gguf suite (all non-Index/Cpu cases) not rerun in this round",
+    "actual-model execution of all Q1_M attention/edge/engram types is covered by the real T06 run and census; per-type unit fixtures cover parser/expert mappings and existing Q8_0 edge/F32 expert tests"
+  ],
+  "schema": "ndnsf-spec291-t02-test-evidence-v2"
+}

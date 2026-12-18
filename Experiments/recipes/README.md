@@ -675,6 +675,29 @@ this isolated layout, set `LD_LIBRARY_PATH` to its `usr/lib/x86_64-linux-gnu` on
 for the FFmpeg/ffprobe children. A successful tiny packaging check does not
 qualify a real checkpoint run.
 
+## DeepSeek V4.1 Flash 1214 Q1_M GGUF (Spec 291)
+
+The explicit text-only 1214 source is
+`deepseek-v41-flash-1214-q1m-gguf.md` with the resumable downloader
+`download-deepseek-v41-flash-1214-q1m-gguf.sh`. It records the frozen Unsloth
+revision, five `UD-IQ1_M` shards, the official tokenizer/config identities and
+the local prepared-cache procedure. `prepare-deepseek-gguf-cache.py` stages both
+roles from a requester catalog, verifies them from a fresh process, records a
+receipt and only then optionally retires the source shards.
+`render-deepseek-v41-flash-1214-q1m-profile.py` renders the local MiniNDN
+profile either from that cache requester or directly from material index,
+role index and metadata paths, plus source manifest, tokenizer and frozen input
+bundle; the profile is consumed by `prepare-gguf-pipeline.py`.
+`run-deepseek-v41-flash-1214-q1m-reference.sh` invokes the pinned llama.cpp
+b11870 CPU runner for the independent prompt-token oracle.
+`verify-deepseek-v41-flash-1214-q1m.py` compares the first/repeat MiniNDN
+outputs with that reference and records the token-comparison receipt.
+`report-deepseek-v41-flash-1214-q1m-retention.py` records retained cache
+files, source retirement and filesystem free bytes for cleanup evidence. Q1_M is a mixed dynamic quantization; the
+native CPU tensor-type census and mappings are part of Spec 291. It is not a
+default install input; model acquisition and stage/qualification must select
+this recipe explicitly.
+
 ## DeepSeek V4.1 Flash 1017 GGUF (Spec 273)
 
 The explicit text-only source is

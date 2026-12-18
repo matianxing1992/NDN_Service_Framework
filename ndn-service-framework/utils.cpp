@@ -908,12 +908,24 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
     }
     }
 
+    namespace {
+    ndn::Name contextualRequestId(const ndn::Name& name, size_t start)
+    {
+        auto result = name.getSubName(start);
+        if (result.size() == 1) {
+            if (const auto decoded = parseProtocolNameComponent(name, start); decoded)
+                result = *decoded;
+        }
+        return result;
+    }
+    }
+
     std::optional<RequestNameV2> parseRequestNameV2(
         const ndn::Name& name, const ndn::Name& actor, const ndn::Name& service)
     {
         const auto start = contextualRequestStart(name, actor, service, "REQUEST", false);
         if (!start) return std::nullopt;
-        return RequestNameV2{actor, service, name.getSubName(*start)};
+        return RequestNameV2{actor, service, contextualRequestId(name, *start)};
     }
 
     std::optional<ResponseNameV2> parseResponseNameV2(
@@ -923,7 +935,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         if (!start) return std::nullopt;
         const auto recipient = parseNameUriComponent(name, actor.size() + 2);
         if (!recipient) return std::nullopt;
-        return ResponseNameV2{actor, *recipient, service, name.getSubName(*start)};
+        return ResponseNameV2{actor, *recipient, service, contextualRequestId(name, *start)};
     }
 
     std::optional<RequestAckNameV2> parseRequestAckNameV2(
@@ -933,7 +945,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         if (!start) return std::nullopt;
         const auto recipient = parseNameUriComponent(name, actor.size() + 2);
         if (!recipient) return std::nullopt;
-        return RequestAckNameV2{actor, *recipient, service, name.getSubName(*start)};
+        return RequestAckNameV2{actor, *recipient, service, contextualRequestId(name, *start)};
     }
 
     std::optional<ServiceSelectionNameV2> parseServiceSelectionNameV2(
@@ -943,7 +955,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         if (!start) return std::nullopt;
         const auto recipient = parseNameUriComponent(name, actor.size() + 2);
         if (!recipient) return std::nullopt;
-        return ServiceSelectionNameV2{actor, *recipient, service, name.getSubName(*start)};
+        return ServiceSelectionNameV2{actor, *recipient, service, contextualRequestId(name, *start)};
     }
 
     std::optional<ServiceSelectionDecisionNameV2> parseServiceSelectionDecisionNameV2(

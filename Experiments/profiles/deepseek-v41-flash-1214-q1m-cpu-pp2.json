@@ -1,0 +1,159 @@
+{
+  "cut": 20,
+  "id": "deepseek-v41-flash-1214-q1m-cpu-pp2",
+  "layer_count": 40,
+  "material": {
+    "index": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/material-index.json",
+    "inventory": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/role-materials.json",
+    "manifest": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/source-manifest.json",
+    "manifest_digest": "sha256:b3e46a7924efeb0fc8232d13c66cf98a2ce6bdf59ebb8ee208208ad3fd354e9b",
+    "metadata": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/metadata",
+    "metadata_budget_bytes": 274877906944,
+    "pin": "sha256:1f8fe563f6fdafc27b006ba4abdbe6ce3f17486c1ac133b9245ede5d9aedd730"
+  },
+  "model_name": "/Model/DeepSeekV41Flash1214",
+  "no_progress_ms": 900000,
+  "nodes": [
+    {
+      "cpus": 4,
+      "host": "requester",
+      "id": "requester",
+      "nfd": {
+        "address": "127.0.0.1",
+        "mode": "managed",
+        "port": 6363
+      }
+    },
+    {
+      "cpus": 7,
+      "host": "provider0",
+      "id": "provider0",
+      "nfd": {
+        "address": "127.0.0.1",
+        "mode": "managed",
+        "port": 6364
+      }
+    },
+    {
+      "cpus": 7,
+      "host": "provider1",
+      "id": "provider1",
+      "nfd": {
+        "address": "127.0.0.1",
+        "mode": "managed",
+        "port": 6365
+      }
+    },
+    {
+      "cpus": 1,
+      "host": "router",
+      "id": "router",
+      "nfd": {
+        "address": "127.0.0.1",
+        "mode": "managed",
+        "port": 6366
+      }
+    }
+  ],
+  "oracle": {
+    "hiddenSize": 5120,
+    "layerOracle": {
+      "engramHeadWidth": 256,
+      "engramHeads": 24,
+      "engramLayers": [
+        1,
+        14
+      ],
+      "engramOutputAbsoluteTolerance": 0.0001,
+      "engramRowCount": 768022850,
+      "engramRowsAbsoluteTolerance": 0.0001,
+      "expertCount": 384,
+      "routeWeightAbsoluteTolerance": 0.0001,
+      "sharedExpertAbsoluteTolerance": 0.0001,
+      "topK": 6
+    },
+    "logitsAbsoluteTolerance": 0.001,
+    "stateAbsoluteTolerance": 0.001,
+    "vocabularySize": 129280
+  },
+  "platform": {
+    "kind": "minindn",
+    "topology": "/home/tma1/NDN/NDNSF/tests/minindn/fixtures/spec291-deepseek-q1m.conf",
+    "topology_sha256": "sha256:415f80786fb237cb9be8f38693359dc7127e6188278e926ce278e28c426c461c"
+  },
+  "quantization": "iq1-m-iq4-nl",
+  "release": {
+    "manifest": "/usr/local/share/ndnsf/stack-install-manifest.json",
+    "prefix": "/usr/local"
+  },
+  "request_timeout_ms": 3600000,
+  "schema": "ndnsf-experiment-gguf-profile-v1",
+  "source_revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+  "stageDirectories": {
+    "Stage0": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage0",
+    "Stage1": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/Stage1"
+  },
+  "stages": [
+    {
+      "budget": {
+        "activation_bytes": 0,
+        "kv_bytes": 0,
+        "safety_margin": 1.0,
+        "transient_bytes": 0,
+        "weight_bytes": 209601186301,
+        "workspace_bytes": 0
+      },
+      "cpu_limits": {
+        "attention_workspace_bytes": 1073741824,
+        "compressor_workspace_bytes": 1073741824,
+        "context_tokens": 64,
+        "edge_workspace_bytes": 1073741824,
+        "expert_tier": "nvme",
+        "expert_workspace_bytes": 2147483648,
+        "host_expert_cache_bytes": 4294967296,
+        "index_workspace_bytes": 1073741824,
+        "layer_workspace_bytes": 2147483648,
+        "state_bytes": 4294967296,
+        "threads": 6
+      },
+      "node": "provider0",
+      "role": "Stage0"
+    },
+    {
+      "budget": {
+        "activation_bytes": 0,
+        "kv_bytes": 0,
+        "safety_margin": 1.0,
+        "transient_bytes": 0,
+        "weight_bytes": 139809064829,
+        "workspace_bytes": 0
+      },
+      "cpu_limits": {
+        "attention_workspace_bytes": 1073741824,
+        "compressor_workspace_bytes": 1073741824,
+        "context_tokens": 64,
+        "edge_workspace_bytes": 1073741824,
+        "expert_tier": "nvme",
+        "expert_workspace_bytes": 2147483648,
+        "host_expert_cache_bytes": 4294967296,
+        "index_workspace_bytes": 1073741824,
+        "layer_workspace_bytes": 2147483648,
+        "state_bytes": 4294967296,
+        "threads": 6
+      },
+      "node": "provider1",
+      "role": "Stage1"
+    }
+  ],
+  "storage_budget_bytes": 51539607552,
+  "workload": {
+    "input": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/input.bundle",
+    "input_digest": "sha256:ca5defd803e0068dcfbf6c19fb3c9e85b56fc5ea687d389cda9acd5935bf3707",
+    "prompt_token_ids": [
+      19923
+    ],
+    "prompt_tokens": 1,
+    "tokenizer": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/deploy-real/cache/prepared/tokenizer.json",
+    "tokenizer_digest": "sha256:c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
+  }
+}

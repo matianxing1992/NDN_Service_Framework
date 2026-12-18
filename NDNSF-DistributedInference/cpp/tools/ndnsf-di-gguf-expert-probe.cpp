@@ -138,7 +138,8 @@ void
 runCpuSwa(int argc, char* argv[])
 {
   const auto layer = std::stoull(argv[4]);
-  GgufCpuSwa evaluator(openMaterial(argv, layer), 256U << 20, 2);
+  const int threads = getenv("NDNSF_PROBE_THREADS") ? std::atoi(getenv("NDNSF_PROBE_THREADS")) : 2;
+  GgufCpuSwa evaluator(openMaterial(argv, layer), 256U << 20, threads);
   GgufSwaState state;
   std::vector<float> output;
   for (int index = 6; index < argc; ++index) {
@@ -159,9 +160,10 @@ void
 runCpuCompressedAttention(int argc, char* argv[])
 {
   const auto layer = std::stoull(argv[4]);
+  const int threads = getenv("NDNSF_PROBE_THREADS") ? std::atoi(getenv("NDNSF_PROBE_THREADS")) : 2;
   const auto material = openMaterial(argv, layer);
-  GgufCpuSwa attention(material, 256U << 20, 2, 64U << 20);
-  GgufCpuKvCompressor compressor(material, 64U << 20, 2);
+  GgufCpuSwa attention(material, 256U << 20, threads, 64U << 20);
+  GgufCpuKvCompressor compressor(material, 64U << 20, threads);
   GgufKvCompressorState compressedState;
   GgufSwaState window;
   std::vector<std::uint16_t> rows;

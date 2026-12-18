@@ -23,6 +23,7 @@ cpuType(GgufTensorType type)
     case GgufTensorType::F32: return GGML_TYPE_F32;
     case GgufTensorType::Q8_0: return GGML_TYPE_Q8_0;
     case GgufTensorType::Q5_K: return GGML_TYPE_Q5_K;
+    case GgufTensorType::Q6_K: return GGML_TYPE_Q6_K;
     default: throw std::invalid_argument("GGUF_CPU_SWA_WEIGHT_TYPE");
   }
 }
@@ -282,37 +283,61 @@ public:
         selection = &*result.indexSelection;
       }
       const auto& rows = m_indexer->resolve(layer, beginPosition, tokens, *selection);
-      std::size_t maxSelected = 0;
-      for (const auto& tokenRows : rows)
-        maxSelected = std::max(maxSelected, tokenRows.size());
-      const auto stride = std::min<std::uint64_t>(f.window, keys) + maxSelected;
-      chargeRows(stride * (f.keyWidth + 1) * sizeof(ggml_fp16_t));
+      // Reproduce the reference graph layout: the raw window cache is padded to
+      // n_kv = align_up(max(256, used), 256) (mask zeros on the visible rows), and
+      // the compressed cache adds another aligned n_kv block.  For context 64 this
+      // is 256 raw + 256 compressed = 512 keys, which triggers the split-KV flash
+      // attention path with the same chunking as the reference.
+      const auto alignUp = [](std::uint64_t value, std::uint64_t alignment) {
+        return (value + alignment - 1) / alignment * alignment;
+      };
+      std::uint64_t maxVisibleComp = 0;
+      std::vector<std::uint64_t> visibleRaw(tokens, 0);
+      std::vector<std::uint64_t> visibleComp(tokens, 0);
+      for (std::size_t token = 0; token < tokens; ++token) {
+        const auto windowEnd = history + token + 1;
+        visibleRaw[token] = std::min<std::uint64_t>(f.window, windowEnd);
+        visibleComp[token] = (beginPosition + token + 1) / geometry.compressRatio;
+        maxVisibleComp = std::max(maxVisibleComp, visibleComp[token]);
+      }
+      const auto rawNkv = alignUp(std::max<std::uint64_t>(256, beginPosition + tokens), 256);
+      const auto compNkv = alignUp(std::max<std::uint64_t>(256, maxVisibleComp), 256);
+      const auto stride = rawNkv + compNkv;
+      chargeRows(stride * headWidth * sizeof(ggml_fp16_t));
       // First-pass graph storage is still live while its raw KV rows are gathered.
       charge(ggml_gallocr_get_buffer_size(projected.get(), 0));
-      gathered.resize(tokens * stride * headWidth);
+      gathered.assign(tokens * stride * headWidth, ggml_fp16_t{0});
       mask.assign(tokens * stride, masked);
       const auto* window = static_cast<const ggml_fp16_t*>(kv->data);
       for (std::size_t token = 0; token < tokens; ++token) {
         active();
         const auto windowEnd = history + token + 1;
-        const auto visible = std::min<std::uint64_t>(f.window, windowEnd);
+        const auto visible = visibleRaw[token];
         auto* destination = gathered.data() + token * stride * headWidth;
         std::copy_n(window + (windowEnd - visible) * headWidth, visible * headWidth,
                     destination);
-        destination += visible * headWidth;
+        // The reference top-k selection is sorted ascending, and the visible
+        // compressed rows are exactly the leading selection rows with index <
+        // visibleComp.  Keep that order and zero-pad the masked selection tail.
+        std::size_t compCount = 0;
         for (const auto row : rows[token]) {
-          if (row >= (beginPosition + token + 1) / geometry.compressRatio)
-            throw std::invalid_argument("GGUF_CPU_SWA_INDEX_VISIBILITY");
+          if (row >= visibleComp[token])
+            continue;
           const auto* source = compressed->completedRows.data() +
                                std::uint64_t{row} * compressedWidth;
           if (!std::all_of(source, source + headWidth,
                            [](auto x) { return std::isfinite(ggml_fp16_to_fp32(x)); })) {
             throw std::runtime_error("GGUF_CPU_SWA_NUMERICS");
           }
-          std::copy_n(source, headWidth, destination);
-          destination += headWidth;
+          std::copy_n(source, headWidth,
+                      destination + (rawNkv + compCount) * headWidth);
+          ++compCount;
         }
-        std::fill_n(mask.begin() + token * stride, visible + rows[token].size(),
+        if (compCount > visibleComp[token])
+          throw std::runtime_error("GGUF_CPU_SWA_INDEX_COUNT");
+        std::fill_n(mask.begin() + token * stride, visible,
+                    ggml_fp32_to_fp16(0.0f));
+        std::fill_n(mask.begin() + token * stride + rawNkv, compCount,
                     ggml_fp32_to_fp16(0.0f));
       }
       keepWindow();
@@ -331,11 +356,10 @@ public:
     q = rotary(ggml_reshape_3d(ctx, q, headWidth, f.heads, tokens), false);
     if (compressed)
       q = ggml_reshape_4d(ctx, q, headWidth, f.heads, 1, tokens);
-    // K and V use the same cached rows. Float32 V accumulation keeps both prompt and
-    // decode on the same GGML reduction path without rounding each partial sum to FP16.
-    auto* values = ggml_cast(ctx, attnKeys, GGML_TYPE_F32);
+    // The reference raw path passes the F16 cache as both K and V, and its padded
+    // compressed path uses F16 per-chunk accumulation before F32 split-KV merge.
     auto* attended = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3),
-                                        attnKeys, values, kqMask,
+                                        attnKeys, attnKeys, kqMask,
                                         1.0f / std::sqrt(float(headWidth)), 0.0f, 0.0f);
     ggml_flash_attn_ext_add_sinks(attended, w[SINKS]);
     if (compressed)

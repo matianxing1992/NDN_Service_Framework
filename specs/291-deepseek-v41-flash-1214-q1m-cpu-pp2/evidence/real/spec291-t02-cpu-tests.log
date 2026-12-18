@@ -1,0 +1,24 @@
+Running 8 test cases...
+[1;34;49mEntering test module "ndn_rpc_framework"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(121): Entering test suite "Spec273DeepSeekGguf"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(1691): Entering test case "CpuExpertRunsThePinnedTripletFromColdAndCachedWeights"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(1691): Leaving test case "CpuExpertRunsThePinnedTripletFromColdAndCachedWeights"; testing time: 37370us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(1952): Entering test case "CpuExpertRunsKQuantPackedTripletsFromNvmeAndHost"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(1952): Leaving test case "CpuExpertRunsKQuantPackedTripletsFromNvmeAndHost"; testing time: 40349us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2100): Entering test case "CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorState"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2100): Leaving test case "CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorState"; testing time: 4205us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2192): Entering test case "CpuKvCompressorPairsRowsAcrossChunksAndRejectsWrongState"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2192): Leaving test case "CpuKvCompressorPairsRowsAcrossChunksAndRejectsWrongState"; testing time: 4185us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2284): Entering test case "CpuIndexerPinsNewestBlockAndRefinesOnlyVisibleCandidates"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2284): Leaving test case "CpuIndexerPinsNewestBlockAndRefinesOnlyVisibleCandidates"; testing time: 1998us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2357): Entering test case "CpuAttentionCombinesWindowAndCompressedRowsUsingOneSoftmax"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2357): Leaving test case "CpuAttentionCombinesWindowAndCompressedRowsUsingOneSoftmax"; testing time: 6500us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2463): Entering test case "CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2463): Leaving test case "CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure"; testing time: 842936us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2818): Entering test case "CpuStageRunsQ8_0EdgesAgainstF32Fixture"
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(2818): Leaving test case "CpuStageRunsQ8_0EdgesAgainstF32Fixture"; testing time: 139418us
+[0;39;49m[1;34;49m../tests/unit-tests/deepseek-v41-gguf.t.cpp(121): Leaving test suite "Spec273DeepSeekGguf"; testing time: 1077244us
+[0;39;49m[1;34;49mLeaving test module "ndn_rpc_framework"; testing time: 1077262us
+[0;39;49m
+[1;32;49m*** No errors detected
+[0;39;49m

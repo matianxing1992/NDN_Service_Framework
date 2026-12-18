@@ -1,0 +1,605 @@
+{
+  "comparatorLayerBoundaryDiagnostic": {
+    "note": "historical diagnostic from before SWA rewrite: with oracle tokens substituted to reach layer compare it failed at ffn_moe_topk-22 at 3; retained as prior failure, not current status"
+  },
+  "comparatorReal": {
+    "bootId": "e70ba673ccfb4b58a483b6c4557e173f",
+    "command": "sudo -n env LD_LIBRARY_PATH=/home/tma1/NDN/NDNSF/build /home/tma1/NDN/NDNSF/build/ndnsf-di-gguf-compare /var/lib/ndnsf-di/spec291-real-deploy/oracle-policy.json /home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-first /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/e70ba673ccfb4b58a483b6c4557e173f/stage0-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/e70ba673ccfb4b58a483b6c4557e173f/stage1-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/output/first.json /NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1",
+    "exitCode": 0,
+    "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1",
+    "stderr": "",
+    "stdout": {
+      "matched": true,
+      "matchedEpochs": 3,
+      "policyDigest": "sha256:e9eb45f22488677b848aa53b3a1029b8947c9578af6db5cefc68781b3472aa51",
+      "reason": "",
+      "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1"
+    }
+  },
+  "comparatorRunB": {
+    "bootId": "a45d4f57bad347b4890c9b4bd627a587",
+    "command": "sudo -n env LD_LIBRARY_PATH=/home/tma1/NDN/NDNSF/build /home/tma1/NDN/NDNSF/build/ndnsf-di-gguf-compare /var/lib/ndnsf-di/spec291-real-deploy/oracle-policy.json /home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-first /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/a45d4f57bad347b4890c9b4bd627a587/stage0-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/a45d4f57bad347b4890c9b4bd627a587/stage1-statistics.jsonl.kv-complete /var/lib/ndnsf-di/spec291-real-deploy/output/first.json /NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
+    "exitCode": 0,
+    "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
+    "stderr": "",
+    "stdout": {
+      "matched": true,
+      "matchedEpochs": 3,
+      "policyDigest": "sha256:e9eb45f22488677b848aa53b3a1029b8947c9578af6db5cefc68781b3472aa51",
+      "reason": "",
+      "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1"
+    }
+  },
+  "history": {
+    "deploy2Runs": "T05 debug runs on fresh-certificate root deploy-2: 7c4665 (148.99s) and e558 (182.82s, strace); both [223,19,223], comparator matched=true.",
+    "failedRuns": [
+      "1fb0b7aa74f3489694a13e790569aa52",
+      "94e468807d044ec192c023b8703f0e89",
+      "12b5253417d54a79ae4d498e3970e9e3",
+      "bf723379556d4687b8f074e75bd3992f",
+      "281708d464b34126bf229b5c021d66f2"
+    ],
+    "note": "previously failed runs retained: 1fb0b7aa [271,271,271], 94e46880 [223,19,201], 12b52534/bf723379 [223,643,27], 281708d4 [223,19,201]; T06 now passes on clean build with [223,19,223].",
+    "oldFirstFailureBoundary": "before SWA rewrite: epoch0 Stage0 layers0-19 mandatory weights/shexp/engram already differed at layer0 because raw/compressed attention reduction order differed; first major hidden divergence at layer0 raw attention; layer20 HCA residual 1.43e-6."
+  },
+  "layerComparisonFinalBoot": {
+    "epoch0": {
+      "diagMaxAbs": 5.000000136146099e-10,
+      "engramMaxAbs": 4.999999969612645e-09,
+      "logitsMaxAbs": 5.000000058430487e-08,
+      "nativeArgmax": 223,
+      "oracleArgmax": 223,
+      "shexpMaxAbs": 4.999999703159119e-08,
+      "topkDiffCount": 0,
+      "weightsMaxAbs": 4.997405822493306e-10
+    },
+    "epoch1": {
+      "diagMaxAbs": 4.99816882326698e-10,
+      "engramMaxAbs": 4.999999969612645e-09,
+      "logitsMaxAbs": 4.9975586335904154e-08,
+      "nativeArgmax": 19,
+      "oracleArgmax": 19,
+      "shexpMaxAbs": 1.669921800839802e-07,
+      "topkDiffCount": 0,
+      "weightsMaxAbs": 4.987182888882558e-10
+    },
+    "epoch2": {
+      "diagMaxAbs": 4.999542446704197e-10,
+      "engramMaxAbs": 4.999999969612645e-09,
+      "logitsMaxAbs": 4.969482425565275e-08,
+      "nativeArgmax": 223,
+      "oracleArgmax": 223,
+      "shexpMaxAbs": 4.5312501129046723e-07,
+      "topkDiffCount": 0,
+      "weightsMaxAbs": 4.987945612100475e-10
+    }
+  },
+  "monitorAlignedRun": {
+    "maxProviderRss": 1195077632,
+    "maxTotalRss": 1512808448,
+    "memTotal": 468968001536,
+    "minDiskAvail": 320011698176,
+    "minMemAvailable": 457581707264,
+    "note": "monitor samples ps over matching processes; peak provider RSS is an upper bound because command lines containing provider/stage are included",
+    "samples": 79,
+    "swapTotal": 0
+  },
+  "monitorOriginalRun": {
+    "maxProviderRss": 1175392256,
+    "maxTotalRss": 1499422720,
+    "memTotal": 468968001536,
+    "minDiskAvailable": 69941288960,
+    "minMemAvailable": 457119424512,
+    "providerWindow": {
+      "maxProviderRss": 1175392256,
+      "maxTotalRss": 1499422720,
+      "minMemAvailable": 457119424512,
+      "tEnd": 169.048,
+      "tStart": 20.357
+    },
+    "samples": 2652,
+    "swapTotal": 0,
+    "tEnd": 5398.171,
+    "tStart": 0.0,
+    "unixEnd": 1797464687.468,
+    "unixStart": 1797459289.298
+  },
+  "notes": [
+    "SWA rewrite now builds reference-layout padded K/V (256 raw + 256 compressed = 512 keys) with visible rows at raw 0..visibleRaw-1 and compressed rawNkv..rawNkv+visibleComp-1, zeroing masked rows, and passes F16 K/V so flash attention selects the reference split-KV path (6 threads, per-chunk F16 partials, F32 merge, sink in chunk0).",
+    "Clean build run A boot e70ba673 and run B boot a45d4f57 both output [223,19,223] for first and repeat requests, comparator matched=true matchedEpochs=3.",
+    "Layer raw diffs are at JSON 9-digit capture precision (topk exact; weights ~5e-10; shexp up to 4.5e-7; engram ~5e-9; logits maxabs ~5e-8, argmax identical).",
+    "Aligned-run monitor: minMemAvailable 457,581,707,264 B of memTotal 468,968,001,536 B, swap 0, minDisk 320,011,698,176 B; max provider RSS 1,195,077,632 B (upper bound), max total RSS 1,512,808,448 B."
+  ],
+  "oracle": {
+    "complete": {
+      "context": 64,
+      "cut": 20,
+      "eosToken": 1,
+      "generatedTokens": [
+        223,
+        19,
+        223
+      ],
+      "llamaContext": 256,
+      "maxNewTokens": 3,
+      "promptTokens": [
+        19923
+      ]
+    },
+    "postDeleteComplete": {
+      "context": 64,
+      "cut": 20,
+      "eosToken": 1,
+      "generatedTokens": [
+        223,
+        19,
+        223
+      ],
+      "llamaContext": 256,
+      "maxNewTokens": 3,
+      "promptTokens": [
+        19923
+      ]
+    },
+    "referenceDir": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/work/oracle-first",
+    "runner": "/home/tma1/NDN/models/deepseek-v41-flash-1214-q1m/reference/llama-b11870/ndnsf-di-gguf-runner",
+    "runnerSha256": "sha256:dc8bc62391a47329cf698ca2f90ab7d7d8990104ec7fc00298afccb313d964fe"
+  },
+  "probeBoundaries": {
+    "note": "default 6-significant-digit JSON reference inputs caused an apparent 0.019 probe artifact; 9-digit capture and final clean build are exact",
+    "probeResult": "layer0 raw, layer2 CSA, layer20 HCA: max=0 nd=0 across steps0-2 with 9-digit reference inputs (see t06-swa-probe.json)",
+    "referenceLayout": {
+      "compNkv": 256,
+      "kvType": "F16",
+      "maskZeros": {
+        "step0": [
+          0,
+          256
+        ],
+        "step1": [
+          0,
+          1,
+          256,
+          257
+        ],
+        "step2": [
+          0,
+          1,
+          2,
+          256,
+          257,
+          258
+        ]
+      },
+      "rawNkv": 256,
+      "splitKvPath": true,
+      "threads": 6,
+      "totalNkv": 512,
+      "vType": "F16"
+    }
+  },
+  "recordedAt": 1797479441,
+  "runs": [
+    {
+      "bootId": "1fb0b7aa74f3489694a13e790569aa52",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "/tmp/spec291-t06-cluster-up.log",
+      "diagnosticLogging": false,
+      "epochs": [
+        {
+          "epoch": 0,
+          "logitsDiff": {
+            "cosine": 0.7859221527417705,
+            "maxabs": 11.809352163393555,
+            "meanabs": 1.8293400867755387
+          },
+          "nativeArgmax": 271,
+          "oracleArgmax": 223
+        },
+        {
+          "epoch": 1,
+          "logitsDiff": {
+            "cosine": 0.28033330046162447,
+            "maxabs": 17.682949545932615,
+            "meanabs": 2.7808426101311463
+          },
+          "nativeArgmax": 271,
+          "oracleArgmax": 19
+        },
+        {
+          "epoch": 2,
+          "logitsDiff": {
+            "cosine": 0.5449143220836012,
+            "maxabs": 13.783143515699463,
+            "meanabs": 2.00294158102039
+          },
+          "nativeArgmax": 271,
+          "oracleArgmax": 223
+        }
+      ],
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/1fb0b7aa74f3489694a13e790569aa52",
+      "execution": "COMPLETE",
+      "requesterExitCode": 0,
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        271,
+        271,
+        271
+      ],
+      "tokensMatchOracle": false,
+      "wallSeconds": 150.1652870110047
+    },
+    {
+      "bootId": "94e468807d044ec192c023b8703f0e89",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "/tmp/spec291-t06-align-cluster-up.log",
+      "diagnosticLogging": false,
+      "epochs": [
+        {
+          "epoch": 0,
+          "logitsDiff": {
+            "cosine": 0.9839656649807578,
+            "maxabs": 3.2323851613342285,
+            "meanabs": 0.5162985597645201
+          },
+          "nativeArgmax": 223,
+          "oracleArgmax": 223
+        },
+        {
+          "epoch": 1,
+          "logitsDiff": {
+            "cosine": 0.9649720619850387,
+            "maxabs": 5.499994275498047,
+            "meanabs": 0.7895124141239249
+          },
+          "nativeArgmax": 19,
+          "oracleArgmax": 19
+        },
+        {
+          "epoch": 2,
+          "logitsDiff": {
+            "cosine": 0.9322675595289737,
+            "maxabs": 5.2028850316833495,
+            "meanabs": 0.7866615147981276
+          },
+          "nativeArgmax": 201,
+          "oracleArgmax": 223
+        }
+      ],
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/94e468807d044ec192c023b8703f0e89",
+      "execution": "COMPLETE",
+      "requesterExitCode": 0,
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        223,
+        19,
+        201
+      ],
+      "tokensMatchOracle": false,
+      "wallSeconds": 149.02222175600764
+    },
+    {
+      "bootId": "12b5253417d54a79ae4d498e3970e9e3",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "/tmp/spec291-t06-align2-cluster-up.log",
+      "diagnosticLogging": false,
+      "epochs": [
+        {
+          "epoch": 0,
+          "logitsDiff": {
+            "cosine": 0.9839656649807578,
+            "maxabs": 3.2323851613342285,
+            "meanabs": 0.5162985597645201
+          },
+          "nativeArgmax": 223,
+          "oracleArgmax": 223
+        },
+        {
+          "epoch": 1,
+          "logitsDiff": {
+            "cosine": 0.9506287423271382,
+            "maxabs": 5.578352332512695,
+            "meanabs": 0.8977852041077757
+          },
+          "nativeArgmax": 643,
+          "oracleArgmax": 19
+        },
+        {
+          "epoch": 2,
+          "logitsDiff": {
+            "cosine": 0.47866323654799725,
+            "maxabs": 16.000697131269533,
+            "meanabs": 2.161248932546051
+          },
+          "nativeArgmax": 27,
+          "oracleArgmax": 223
+        }
+      ],
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/12b5253417d54a79ae4d498e3970e9e3",
+      "execution": "COMPLETE",
+      "requesterExitCode": 0,
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        223,
+        643,
+        27
+      ],
+      "tokensMatchOracle": false,
+      "wallSeconds": 153.03829893600778
+    },
+    {
+      "bootId": "bf723379556d4687b8f074e75bd3992f",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "/tmp/spec291-t07-repeat-cluster-up.log",
+      "diagnosticLogging": false,
+      "epochs": [
+        {
+          "epoch": 0,
+          "logitsDiff": {
+            "cosine": 0.9839656649807578,
+            "maxabs": 3.2323851613342285,
+            "meanabs": 0.5162985597645201
+          },
+          "nativeArgmax": 223,
+          "oracleArgmax": 223
+        },
+        {
+          "epoch": 1,
+          "logitsDiff": {
+            "cosine": 0.9506287423271382,
+            "maxabs": 5.578352332512695,
+            "meanabs": 0.8977852041077757
+          },
+          "nativeArgmax": 643,
+          "oracleArgmax": 19
+        },
+        {
+          "epoch": 2,
+          "logitsDiff": {
+            "cosine": 0.47866323654799725,
+            "maxabs": 16.000697131269533,
+            "meanabs": 2.161248932546051
+          },
+          "nativeArgmax": 27,
+          "oracleArgmax": 223
+        }
+      ],
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/bf723379556d4687b8f074e75bd3992f",
+      "execution": "COMPLETE",
+      "requesterExitCode": 0,
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        223,
+        643,
+        27
+      ],
+      "tokensMatchOracle": false,
+      "wallSeconds": 147.68945768199046
+    },
+    {
+      "bootId": "281708d464b34126bf229b5c021d66f2",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "/tmp/spec291-t07-repeat-final.log",
+      "diagnosticLogging": false,
+      "epochs": [
+        {
+          "epoch": 0,
+          "logitsDiff": {
+            "cosine": 0.9839656649807578,
+            "maxabs": 3.2323851613342285,
+            "meanabs": 0.5162985597645201
+          },
+          "nativeArgmax": 223,
+          "oracleArgmax": 223
+        },
+        {
+          "epoch": 1,
+          "logitsDiff": {
+            "cosine": 0.9649720619850387,
+            "maxabs": 5.499994275498047,
+            "meanabs": 0.7895124141239249
+          },
+          "nativeArgmax": 19,
+          "oracleArgmax": 19
+        },
+        {
+          "epoch": 2,
+          "logitsDiff": {
+            "cosine": 0.9322675595289737,
+            "maxabs": 5.2028850316833495,
+            "meanabs": 0.7866615147981276
+          },
+          "nativeArgmax": 201,
+          "oracleArgmax": 223
+        }
+      ],
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/281708d464b34126bf229b5c021d66f2",
+      "execution": "COMPLETE",
+      "requesterExitCode": 0,
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        223,
+        19,
+        201
+      ],
+      "tokensMatchOracle": false,
+      "wallSeconds": 147.93086332199164
+    },
+    {
+      "bootId": "e70ba673ccfb4b58a483b6c4557e173f",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "/tmp/spec291-opta-runA.log",
+      "comparator": {
+        "matched": true,
+        "matchedEpochs": 3,
+        "policyDigest": "sha256:e9eb45f22488677b848aa53b3a1029b8947c9578af6db5cefc68781b3472aa51",
+        "reason": "",
+        "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1"
+      },
+      "comparatorMatched": true,
+      "diagnosticLogging": false,
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/e70ba673ccfb4b58a483b6c4557e173f",
+      "execution": "COMPLETE",
+      "layerRawDiff": {
+        "epoch0": {
+          "diagMaxAbs": 5.000000136146099e-10,
+          "engramMaxAbs": 4.999999969612645e-09,
+          "logitsMaxAbs": 5.000000058430487e-08,
+          "nativeArgmax": 223,
+          "oracleArgmax": 223,
+          "shexpMaxAbs": 4.999999703159119e-08,
+          "topkDiffCount": 0,
+          "weightsMaxAbs": 4.997405822493306e-10
+        },
+        "epoch1": {
+          "diagMaxAbs": 4.99816882326698e-10,
+          "engramMaxAbs": 4.999999969612645e-09,
+          "logitsMaxAbs": 4.9975586335904154e-08,
+          "nativeArgmax": 19,
+          "oracleArgmax": 19,
+          "shexpMaxAbs": 1.669921800839802e-07,
+          "topkDiffCount": 0,
+          "weightsMaxAbs": 4.987182888882558e-10
+        },
+        "epoch2": {
+          "diagMaxAbs": 4.999542446704197e-10,
+          "engramMaxAbs": 4.999999969612645e-09,
+          "logitsMaxAbs": 4.969482425565275e-08,
+          "nativeArgmax": 223,
+          "oracleArgmax": 223,
+          "shexpMaxAbs": 4.5312501129046723e-07,
+          "topkDiffCount": 0,
+          "weightsMaxAbs": 4.987945612100475e-10
+        }
+      },
+      "requestId": "/NDNSF/DI/REQUEST/68b139c8c97309a187cb795e66bb7c1b-1",
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        223,
+        19,
+        223
+      ],
+      "tokensMatchOracle": true,
+      "wallSeconds": 150.18187163901166
+    },
+    {
+      "bootId": "a45d4f57bad347b4890c9b4bd627a587",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "/tmp/spec291-opta-runB.log",
+      "comparator": {
+        "matched": true,
+        "matchedEpochs": 3,
+        "policyDigest": "sha256:e9eb45f22488677b848aa53b3a1029b8947c9578af6db5cefc68781b3472aa51",
+        "reason": "",
+        "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1"
+      },
+      "comparatorMatched": true,
+      "diagnosticLogging": false,
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/a45d4f57bad347b4890c9b4bd627a587",
+      "execution": "COMPLETE",
+      "layerRawDiff": {
+        "epoch0": {
+          "diagMaxAbs": 5.000000136146099e-10,
+          "engramMaxAbs": 4.999999969612645e-09,
+          "logitsMaxAbs": 5.000000058430487e-08,
+          "nativeArgmax": 223,
+          "oracleArgmax": 223,
+          "shexpMaxAbs": 4.999999703159119e-08,
+          "topkDiffCount": 0,
+          "weightsMaxAbs": 4.997405822493306e-10
+        },
+        "epoch1": {
+          "diagMaxAbs": 4.99816882326698e-10,
+          "engramMaxAbs": 4.999999969612645e-09,
+          "logitsMaxAbs": 4.9975586335904154e-08,
+          "nativeArgmax": 19,
+          "oracleArgmax": 19,
+          "shexpMaxAbs": 1.669921800839802e-07,
+          "topkDiffCount": 0,
+          "weightsMaxAbs": 4.987182888882558e-10
+        },
+        "epoch2": {
+          "diagMaxAbs": 4.999542446704197e-10,
+          "engramMaxAbs": 4.999999969612645e-09,
+          "logitsMaxAbs": 4.969482425565275e-08,
+          "nativeArgmax": 223,
+          "oracleArgmax": 223,
+          "shexpMaxAbs": 4.5312501129046723e-07,
+          "topkDiffCount": 0,
+          "weightsMaxAbs": 4.987945612100475e-10
+        }
+      },
+      "requestId": "/NDNSF/DI/REQUEST/0068455ba9bec339818d6d5dab398529-1",
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        223,
+        19,
+        223
+      ],
+      "tokensMatchOracle": true,
+      "wallSeconds": 150.5586711109936
+    },
+    {
+      "bootId": "e5583957667c469ea16d584cdddb8f37",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "evidence/real/spec291-t05-e558-cluster-up.log",
+      "comparator": {
+        "matched": true,
+        "matchedEpochs": 3,
+        "policyDigest": "sha256:f96aeccfe2e2d625da0060c81854c4371940289deca75e50cf57fab300a712f3",
+        "reason": "",
+        "requestId": "/NDNSF/DI/REQUEST/619b61236e093b0b38ddee566423e789-1"
+      },
+      "comparatorMatched": true,
+      "diagnosticLogging": true,
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy-2/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/e5583957667c469ea16d584cdddb8f37",
+      "execution": "COMPLETE",
+      "note": "deploy-2 debug run (e558 also strace-sampled)",
+      "requestId": "/NDNSF/DI/REQUEST/619b61236e093b0b38ddee566423e789-1",
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        223,
+        19,
+        223
+      ],
+      "tokensMatchOracle": true,
+      "wallSeconds": 182.81540194098488
+    },
+    {
+      "bootId": "7c466514b9c44a1b9b9b8985967a47ac",
+      "cleanupAllZeroAndUnforced": true,
+      "cleanupForced": false,
+      "clusterUpLog": "evidence/real/spec291-t05-7c46-cluster-up.log",
+      "comparator": {
+        "matched": true,
+        "matchedEpochs": 3,
+        "policyDigest": "sha256:f96aeccfe2e2d625da0060c81854c4371940289deca75e50cf57fab300a712f3",
+        "reason": "",
+        "requestId": "/NDNSF/DI/REQUEST/ecaeaa559971d7531e990daf7f894a83-1"
+      },
+      "comparatorMatched": true,
+      "diagnosticLogging": true,
+      "evidenceRoot": "/var/lib/ndnsf-di/spec291-real-deploy-2/evidence/deepseek-v41-flash-1214-q1m-cpu-pp2/7c466514b9c44a1b9b9b8985967a47ac",
+      "execution": "COMPLETE",
+      "note": "deploy-2 debug run (e558 also strace-sampled)",
+      "requestId": "/NDNSF/DI/REQUEST/ecaeaa559971d7531e990daf7f894a83-1",
+      "status": "COMPLETE",
+      "tokensArgmax": [
+        223,
+        19,
+        223
+      ],
+      "tokensMatchOracle": true,
+      "wallSeconds": 148.99168906200794
+    }
+  ],
+  "schema": "ndnsf-spec291-t06-run-comparison-v1"
+}

@@ -121,6 +121,17 @@ compareLayerTensors(const NativeJson& profile, const NativeJson& reference,
   const auto engramError = tolerance("engramOutputAbsoluteTolerance");
   require(reference.is_object() && ingress.is_object() && terminal.is_object(),
           "missing epoch layer tensor set");
+  const auto diagnostic = [](const std::string& name) {
+    return name.rfind("ffn_norm-", 0) == 0 || name.rfind("hc_attn_pre-", 0) == 0 ||
+           name.rfind("hc_ffn_pre-", 0) == 0;
+  };
+  const auto countTensors = [&](const NativeJson& set) {
+    std::size_t count = 0;
+    for (const auto& item : set.items())
+      if (!diagnostic(item.key()))
+        ++count;
+    return count;
+  };
   std::size_t left = 0;
   std::size_t right = 0;
   const auto compareTensor = [&](std::size_t layer, std::string name,
@@ -170,8 +181,8 @@ compareLayerTensors(const NativeJson& profile, const NativeJson& reference,
       compareTensor(layer, "engram_out" + suffix, {rows, 4, width}, engramError);
     }
   }
-  require(reference.size() == left + right && ingress.size() == left && terminal.size() == right,
-          "unexpected layer tensor in capture");
+  require(countTensors(reference) == left + right && countTensors(ingress) == left &&
+          countTensors(terminal) == right, "unexpected layer tensor in capture");
 }
 
 std::map<std::size_t, NativeJson>
