@@ -8,6 +8,7 @@
 #include "detail/exact-data-window.hpp"
 #include "detail/exact-packet-index.hpp"
 #include "detail/finite-packet-layout.hpp"
+#include "detail/member-signing.hpp"
 #include "detail/member-validation-handoff.hpp"
 #include "detail/nac-consumer-transport.hpp"
 #include "detail/OriginalPacketFile.hpp"
@@ -14939,6 +14940,25 @@ namespace ndn_service_framework
             if (!original.second && original.first->second->wireEncode() != existing.wireEncode())
                 throw std::invalid_argument("immutable exact Data original wire conflict");
         }
+        const auto fitsPacket = [&] (const ndn::Data& data, std::size_t size) {
+            if (size > ndn::MAX_NDN_PACKET_SIZE) {
+                NDN_LOG_ERROR("Exact collaboration Data exceeds NDN wire limit"
+                              << " requestId=" << requestId.toUri()
+                              << " keyScope=" << keyScope
+                              << " dataName=" << data.getName().toUri()
+                              << " contentBytes=" << data.getContent().value_size()
+                              << " wireBytes=" << size
+                              << " limit=" << ndn::MAX_NDN_PACKET_SIZE);
+                return false;
+            }
+            return true;
+        };
+        // Keep observers synchronous on the publisher. Only fresh packets can be
+        // shared with the Face, and each is private until the entire batch passes.
+        const bool shareSigning = canDefer && objects.size() > 1 && !workObserver.observe;
+        std::vector<ndn::Data*> unsignedPackets;
+        if (shareSigning)
+            unsignedPackets.reserve(objects.size());
         for (const auto& object : objects) {
             std::shared_ptr<const ndn::Data> existing =
                 requestedContent.empty() ? nullptr : ims.find(object.first);
@@ -14973,6 +14993,13 @@ namespace ndn_service_framework
                 data->setContent(object.second);
             });
             const bool sessionMac = metrics && metrics->usesMac();
+            if (shareSigning && sessionMac) {
+                if (object.second.size() > ndn::MAX_NDN_PACKET_SIZE)
+                    return false;
+                unsignedPackets.push_back(data.get());
+                prepared.push_back({std::move(data), 0});
+                continue;
+            }
             if (sessionMac) {
                 // Opted-in reduction (Spec 285 exception): the member is
                 // authenticated by its selected MAC instead of the Producer
@@ -14998,20 +15025,24 @@ namespace ndn_service_framework
             runWithLocalWorkObserver(workObserver, "core-tensor-data-wire-encode", [&] {
                 wireSize = data->wireEncode().size();
             });
-            if (wireSize > ndn::MAX_NDN_PACKET_SIZE) {
-                NDN_LOG_ERROR("Exact collaboration Data exceeds NDN wire limit"
-                              << " requestId=" << requestId.toUri()
-                              << " keyScope=" << keyScope
-                              << " dataName=" << object.first.toUri()
-                              << " contentBytes=" << object.second.size()
-                              << " wireBytes=" << wireSize
-                              << " limit=" << ndn::MAX_NDN_PACKET_SIZE);
+            if (!fitsPacket(*data, wireSize))
                 return false;
-            }
             prepared.push_back({std::move(data), wireSize});
         }
+        if (!unsignedPackets.empty()) {
+            auto& signing = boost::asio::use_service<detail::MemberSigning>(m_face.getIoContext());
+            signing.run(unsignedPackets.size(), [&] (std::size_t i) {
+                signCollaborationDataWithMac(*unsignedPackets[i], *metrics->sessionMacKey,
+                                             CollaborationMemberAuthMode::DirectionMac);
+            });
+        }
         std::size_t totalWireBytes = 0;
-        for (const auto& item : prepared) {
+        for (auto& item : prepared) {
+            if (item.wireSize == 0) {
+                item.wireSize = item.data->wireEncode().size();
+                if (!fitsPacket(*item.data, item.wireSize))
+                    return false;
+            }
             if (item.wireSize > maxWireBytes - totalWireBytes)
                 throw std::length_error("exact signed tensor original cache capacity");
             totalWireBytes += item.wireSize;

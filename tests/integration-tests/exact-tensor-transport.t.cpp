@@ -3289,6 +3289,14 @@ BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)
   BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 2U);
   BOOST_CHECK(Oracle::pendingExactContains(producer, first, true));
   BOOST_CHECK(Oracle::pendingExactContains(producer, second, true));
+  // Failure on a later member must not expose a signed earlier member.
+  BOOST_CHECK(!Oracle::publishBatch(producer,
+    {batch.front(), {second, ndn::Buffer(ndn::MAX_NDN_PACKET_SIZE)}}, originals, &metrics));
+  BOOST_CHECK(originals.empty());
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 2U);
+  environment.providerFace(0).processEvents(ndn::time::milliseconds(-1));
+  BOOST_CHECK(sent.empty());
   BOOST_CHECK_THROW(Oracle::publishBatch(producer, batch, originals, &metrics, 1024),
                     std::length_error);
   BOOST_CHECK(originals.empty());
@@ -3299,6 +3307,14 @@ BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)
   BOOST_REQUIRE_EQUAL(originals.size(), 2U);
   BOOST_REQUIRE_EQUAL(Oracle::unindexedCount(producer), 2U);
   BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 0U);
+  for (std::size_t i = 0; i < batch.size(); ++i) {
+    ndn::Data expected(batch[i].first);
+    expected.setFreshnessPeriod(ndn::time::milliseconds(60000));
+    expected.setContent(batch[i].second);
+    ServiceProvider::signCollaborationDataWithMac(expected, *metrics.sessionMacKey,
+                                                   metrics.memberAuthMode);
+    BOOST_CHECK(originals[i]->wireEncode() == expected.wireEncode());
+  }
   // Acknowledge before the Face runs. Both queued replies must survive.
   ContextOracle::retireMembers(context, originals);
   BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
