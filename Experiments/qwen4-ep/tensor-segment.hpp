@@ -8,9 +8,10 @@
 
 namespace ndnsf::di::ep {
 
-/** Fast socket routing hint only. The Face and Core still admit the original packet. */
+/** Fast socket routing hint only. On success nameValue borrows the packet until return to the Face. */
 inline bool
-isBareTensorSegment(const ndn::Block& packet, const ndn::Name& prefix)
+isBareTensorSegment(const ndn::Block& packet, const ndn::Name& prefix,
+                    ndn::span<const std::uint8_t>* nameValue = nullptr)
 {
   if ((packet.type() != ndn::tlv::Data && packet.type() != ndn::tlv::Interest) ||
       packet.value_size() == 0 || prefix.empty())
@@ -29,6 +30,7 @@ isBareTensorSegment(const ndn::Block& packet, const ndn::Name& prefix)
   const auto components = prefix.wireEncode().value_bytes();
   if (length <= components.size() || !std::equal(components.begin(), components.end(), pos))
     return false;
+  const auto* name = pos;
   end = pos + length;
   pos += components.size();
   // Walk the suffix at TLV boundaries. A MANIFEST or a component containing
@@ -40,8 +42,12 @@ isBareTensorSegment(const ndn::Block& packet, const ndn::Name& prefix)
       return false;
     pos += length;
   }
-  return type == ndn::tlv::SegmentNameComponent &&
-         (length == 1 || length == 2 || length == 4 || length == 8);
+  if (type != ndn::tlv::SegmentNameComponent ||
+      (length != 1 && length != 2 && length != 4 && length != 8))
+    return false;
+  if (nameValue)
+    *nameValue = {name, static_cast<std::size_t>(end - name)};
+  return true;
 }
 
 } // namespace ndnsf::di::ep

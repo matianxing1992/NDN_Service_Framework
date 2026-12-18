@@ -1,4 +1,5 @@
 #include "selected-expert.hpp"
+#include "tensor-exchange.hpp"
 #include "tensor-segment.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/runtime-logging.hpp"
@@ -52,6 +53,7 @@ public:
     , m_edgeMac(edgeMac)
     , m_rootLimit(25601 * rounds)
     , m_timing(std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr)
+    , m_exchanges(2 * m_rootLimit, m_timing)
   {
   }
 
@@ -66,14 +68,12 @@ public:
       });
     }
     auto control = [this, receive = std::move(callback)](const ndn::Block& wire) {
-      if (m_timing || m_fast) {
-        try {
-          if (observe(wire, false) && m_fast)
-            throw std::runtime_error("unexpected tensor on NFD control socket");
-        }
-        catch (const ndn::tlv::Error&) {
-          // The Face owns packet admission. The observer only counts complete wire packets.
-        }
+      try {
+        if (observe(wire, false) && m_fast)
+          throw std::runtime_error("unexpected tensor on NFD control socket");
+      }
+      catch (const ndn::tlv::Error&) {
+        // The Face owns packet admission. The observer only counts complete wire packets.
       }
       receive(wire);
     };
@@ -116,28 +116,7 @@ public:
   void
   report(bool gather) const
   {
-    for (const auto& [name, exchange] : m_exchangeWire) {
-      std::cout << "EP_EXCHANGE_WIRE name=" << name.toUri(ndn::name::UriFormat::CANONICAL)
-                << " interests=" << exchange.sentInterests.count
-                << " interestBytes=" << exchange.sentInterests.bytes
-                << " data=" << exchange.sentData.count
-                << " dataBytes=" << exchange.sentData.bytes
-                << " receivedInterests=" << exchange.receivedInterests.count
-                << " receivedInterestBytes=" << exchange.receivedInterests.bytes
-                << " receivedData=" << exchange.receivedData.count
-                << " receivedDataBytes=" << exchange.receivedData.bytes
-                << " firstInterestUs=" << exchange.firstInterestUs
-                << " lastDataUs=" << exchange.lastDataUs
-                << " segmentInterestUs=";
-      for (std::size_t i = 0; i < exchange.segmentInterestUs.size(); ++i)
-        std::cout << (i ? "," : "") << exchange.segmentInterestUs[i];
-      std::cout << " segmentDataUs=";
-      for (std::size_t i = 0; i < exchange.segmentDataUs.size(); ++i)
-        std::cout << (i ? "," : "") << exchange.segmentDataUs[i];
-      std::cout << '\n';
-    }
-    if (m_exchangeWireTruncated)
-      std::cout << "EP_EXCHANGE_WIRE_LIMIT reached\n";
+    m_exchanges.report(std::cout);
     if (m_fast && m_fastFrames != m_packets + m_interests)
       throw std::runtime_error("incomplete Fast tensor forwarding");
     std::cout << "EP_TRAFFIC roots=" << m_roots.size() << " data=" << m_packets
@@ -151,87 +130,12 @@ public:
   }
 
 private:
-  struct PacketTotals
-  {
-    std::uint64_t count = 0;
-    std::uint64_t bytes = 0;
-  };
-
-  struct ExchangeWire
-  {
-    // One full top-k decode reply fits in ten segments in this fixture.
-    // Prefill and retries still contribute to the complete totals below.
-    static constexpr std::size_t SAMPLED_SEGMENTS = 10;
-
-    PacketTotals sentInterests;
-    PacketTotals receivedInterests;
-    PacketTotals sentData;
-    PacketTotals receivedData;
-    std::int64_t firstInterestUs = 0;
-    std::int64_t lastDataUs = 0;
-    std::array<std::int64_t, SAMPLED_SEGMENTS> segmentInterestUs{};
-    std::array<std::int64_t, SAMPLED_SEGMENTS> segmentDataUs{};
-  };
-
-  static void
-  recordSegment(ExchangeWire& exchange, const ndn::Name& name, bool data, std::int64_t us)
-  {
-    const auto& component = name.get(-1);
-    if (!component.isSegment())
-      return;
-    std::uint64_t segment;
-    try {
-      segment = component.toSegment();
-    }
-    catch (const ndn::tlv::Error&) {
-      return;
-    }
-    if (segment >= exchange.segmentInterestUs.size())
-      return;
-    auto& stamp = data ? exchange.segmentDataUs[segment]
-                       : exchange.segmentInterestUs[segment];
-    if (!stamp)
-      stamp = us;
-  }
-
-  void
-  recordExchange(const ndn::Name& name, std::size_t prefixSize, std::size_t wireBytes,
-                 bool data, bool outgoing, std::chrono::steady_clock::time_point at)
-  {
-    static const ndn::name::Component operation("OP");
-    static const ndn::name::Component index("INDEX");
-    for (std::size_t i = prefixSize; i + 3 < name.size(); ++i) {
-      if (name.get(i) != operation || name.get(i + 2) != index)
-        continue;
-      auto key = name.getPrefix(i + 4);
-      auto pos = m_exchangeWire.lower_bound(key);
-      if (pos == m_exchangeWire.end() || pos->first != key) {
-        if (m_exchangeWire.size() >= 2 * m_rootLimit) {
-          m_exchangeWireTruncated = true;
-          return;
-        }
-        pos = m_exchangeWire.emplace_hint(pos, std::move(key), ExchangeWire{});
-      }
-      auto& exchange = pos->second;
-      auto& totals = data ? (outgoing ? exchange.sentData : exchange.receivedData)
-                          : (outgoing ? exchange.sentInterests : exchange.receivedInterests);
-      ++totals.count;
-      totals.bytes += wireBytes;
-      const auto us = std::chrono::duration_cast<std::chrono::microseconds>(at.time_since_epoch());
-      if (!data && outgoing && !exchange.firstInterestUs)
-        exchange.firstInterestUs = us.count();
-      if (data && !outgoing)
-        exchange.lastDataUs = us.count();
-      recordSegment(exchange, name, data, us.count());
-      return;
-    }
-  }
-
   bool
   observe(const ndn::Block& wire, bool outgoing)
   {
-    const auto at = m_timing ? std::chrono::steady_clock::now()
-                             : std::chrono::steady_clock::time_point{};
+    const auto at = std::chrono::steady_clock::now();
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+      at.time_since_epoch()).count();
     ndn::Block fragment;
     if (wire.type() == ndn::lp::tlv::LpPacket) {
       const ndn::lp::Packet lp(wire);
@@ -245,9 +149,13 @@ private:
     const auto& packet = fragment.isValid() ? fragment : wire;
     const bool data = packet.type() == ndn::tlv::Data;
     const auto& prefix = (data == outgoing) ? m_local : m_peer;
-    const bool segment = m_fast && !m_timing && isBareTensorSegment(wire, prefix);
-    if (!segment && !observeDetails(packet, prefix, outgoing, wire.size(), at))
+    ndn::span<const std::uint8_t> nameValue;
+    if (m_fast && !m_timing && isBareTensorSegment(wire, prefix, &nameValue)) {
+      m_exchanges.recordSegment(nameValue, prefix.size(), wire.size(), data, outgoing, us);
+    }
+    else if (!observeDetails(packet, prefix, outgoing, wire.size(), us)) {
       return false;
+    }
     if (outgoing) {
       if (data) {
         ++m_packets;
@@ -263,17 +171,16 @@ private:
 
   bool
   observeDetails(const ndn::Block& packet, const ndn::Name& prefix, bool outgoing,
-                 std::size_t wireBytes, std::chrono::steady_clock::time_point at)
+                 std::size_t wireBytes, std::int64_t us)
   {
     if (packet.type() == ndn::tlv::Data) {
       const ndn::Data data(packet);
       const auto& name = data.getName();
       if (!prefix.isPrefixOf(name))
         return false;
-      if (m_timing) {
-        reportRoot(at, name, outgoing ? "dataSent" : "dataReceived");
-        recordExchange(name, prefix.size(), wireBytes, true, outgoing, at);
-      }
+      if (m_timing)
+        reportRoot(us, name, outgoing ? "dataSent" : "dataReceived");
+      m_exchanges.record(name, prefix.size(), wireBytes, true, outgoing, us);
       if (outgoing && name.get(-1) == ndn::name::Component("MANIFEST") &&
           m_roots.size() <= m_rootLimit) {
         m_roots.insert(name);
@@ -289,10 +196,9 @@ private:
       const auto& name = interest.getName();
       if (!prefix.isPrefixOf(name))
         return false;
-      if (m_timing) {
-        reportRoot(at, name, outgoing ? "interestSent" : "interestReceived");
-        recordExchange(name, prefix.size(), wireBytes, false, outgoing, at);
-      }
+      if (m_timing)
+        reportRoot(us, name, outgoing ? "interestSent" : "interestReceived");
+      m_exchanges.record(name, prefix.size(), wireBytes, false, outgoing, us);
     }
     else {
       return false;
@@ -301,7 +207,7 @@ private:
   }
 
   void
-  reportRoot(std::chrono::steady_clock::time_point at, const ndn::Name& name, const char* kind)
+  reportRoot(std::int64_t us, const ndn::Name& name, const char* kind)
   {
     if (name.get(-1) != ndn::name::Component("MANIFEST"))
       return;
@@ -312,8 +218,7 @@ private:
       return;
     }
     ++m_rootTraceCount;
-    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(at.time_since_epoch());
-    std::clog << "EP_ROOT_WIRE kind=" << kind << " steady_us=" << us.count()
+    std::clog << "EP_ROOT_WIRE kind=" << kind << " steady_us=" << us
               << " name=" << name.toUri() << '\n';
   }
 
@@ -325,9 +230,8 @@ private:
   const std::size_t m_rootLimit;
   const bool m_timing;
   bool m_wrongRootSignature = false;
-  bool m_exchangeWireTruncated = false;
+  TensorExchangeLog m_exchanges;
   std::set<ndn::Name> m_roots;
-  std::map<ndn::Name, ExchangeWire> m_exchangeWire;
   std::size_t m_packets = 0;
   std::size_t m_dataBytes = 0;
   std::size_t m_interests = 0;

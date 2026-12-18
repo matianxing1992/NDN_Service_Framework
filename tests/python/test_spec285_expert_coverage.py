@@ -1,8 +1,12 @@
 """Host-side reconciliation of the Strata routing and EP exchange logs."""
 
+import csv
 from pathlib import Path
 import runpy
+import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -267,6 +271,74 @@ class GatherTimingTest(unittest.TestCase):
                        'missing_chunk', 'duplicate_clock', 'late_clock', 'late_core'):
             with self.subTest(defect=defect), self.assertRaises((ValueError, KeyError)):
                 self.sample(defect=defect)
+
+
+class FaceAccountingTest(unittest.TestCase):
+    def exercise(self, defect=None):
+        runner = ROOT / 'Experiments/qwen4-ep/run-expert-stream.py'
+        with patch.object(sys, 'path', [str(runner.parent), *sys.path]):
+            reconcile = runpy.run_path(str(runner))['exchange_wire_receipt']
+        requests = []
+        logs = dict(main=[], remote=[])
+        for seq, phase in enumerate(['cold', 'warm']):
+            rid = f'/ep/{seq}'
+            requests.append(dict(requestId=rid, phase=phase, promptBlocks=0, decodeBlocks=1,
+                                 timesUs=[seq * 1000 + 190]))
+            for op in range(4):  # Dispatch, return and the terminal pair.
+                start = seq * 1000 + op * 100 + 1
+                producer, consumer = ('main', 'remote') if not op % 2 else ('remote', 'main')
+                kind = 'EXPERT_DISPATCH' if not op % 2 else 'EXPERT_RETURN'
+                key = f'/8={producer}/8={seq}/8=OP/8={kind}/8=INDEX/8={op}'
+                for stage, stamp in [('begin', start), ('complete', start + 50)]:
+                    logs[consumer].append(f'stage=DEPENDENCY_FETCH status={stage} requestId={rid} '
+                                          f'steady_us={stamp} plannedName={key}/8=RANK/8=0 '
+                                          f'operationIndex={op}')
+                for role in (producer, consumer):
+                    sent = int(role == producer)
+                    received = 1 - sent
+                    fault = defect if seq and op == 3 and received else None
+                    if fault == 'missing':
+                        continue
+                    if fault == 'wrong_request':
+                        key = key.replace('/8=1/', '/8=0/')
+                    if fault == 'wrong_direction':
+                        sent, received = received, sent
+                    first = start + (-1 if fault == 'clock' else 3)
+                    logs[role].append(
+                        f'EP_EXCHANGE_WIRE name={key} interests={2 * received} '
+                        f'interestBytes={120 * received} data={sent} dataBytes={450 * sent} '
+                        f'receivedInterests={2 * sent} receivedInterestBytes={120 * sent} '
+                        f'receivedData={received} receivedDataBytes={450 * received} '
+                        f'firstInterestUs={first * received} lastDataUs={(start + 37) * received}')
+        if defect == 'limit':
+            logs['remote'].append('EP_EXCHANGE_WIRE_LIMIT reached')
+        traffic = dict(interests=8, interestBytes=480, data=4, dataBytes=1800)
+        if defect == 'totals':
+            traffic['dataBytes'] += 1
+        receipt = dict(requests=requests, timing=False, traffic=dict.fromkeys(logs, traffic))
+        with tempfile.TemporaryDirectory() as work:
+            output = Path(work)
+            for name, lines in logs.items():
+                (output / (name + '.log')).write_text('\n'.join(lines))
+            totals = reconcile(output, receipt)
+            with (output / 'decode-exchanges.csv').open() as stream:
+                rows = list(csv.DictReader(stream))
+        return totals, rows, receipt['terminalWire']
+
+    def test_count_retries_and_keep_requests_separate_without_detailed_timing(self):
+        totals, rows, terminal = self.exercise()
+        self.assertEqual(totals['remote']['exchangeRecords'], 8)
+        self.assertEqual([row['phase'] for row in rows], ['cold', 'warm'])
+        self.assertEqual([row['requestId'] for row in terminal], ['/ep/0', '/ep/1'])
+        self.assertEqual(terminal[1]['reply']['dataBytes'], 450)
+        self.assertEqual(rows[1]['return_interests'], '2')
+        self.assertEqual(rows[0]['dispatch_faceUs'], '34')
+        self.assertEqual(rows[0]['dispatch_waitUs'], '50')
+
+    def test_incomplete_observation_rejected(self):
+        for fault in ('missing', 'totals', 'limit', 'wrong_request', 'wrong_direction', 'clock'):
+            with self.subTest(fault=fault), self.assertRaises((KeyError, ValueError)):
+                self.exercise(fault)
 
 
 class MemberWindowTest(unittest.TestCase):

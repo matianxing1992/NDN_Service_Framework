@@ -112,9 +112,11 @@ class ExchangeTiming:
     contributions, and either side may finish reading first.
     """
 
-    def __init__(self, requests, *, gather=False):
+    def __init__(self, requests, *, gather=False, detailed=True):
         self.requests = requests
         self.gather = gather
+        self.detailed = detailed
+        self.terminal = []
         self.fetch = {}
         self.publish = defaultdict(deque)
         self.backend = {}
@@ -246,22 +248,28 @@ class ExchangeTiming:
         if role in pair:
             raise ValueError('duplicate EP exchange wire record')
         # Keep only the counters and samples needed after the other role's log.
-        pair[role] = {k: record[k] for k in (
-            'interests', 'interestBytes', 'data', 'dataBytes', 'receivedInterests',
-            'receivedData', 'firstInterestUs', 'lastDataUs', 'segmentInterestUs', 'segmentDataUs')}
+        fields = ('interests', 'interestBytes', 'data', 'dataBytes', 'receivedInterests',
+                  'receivedData', 'firstInterestUs', 'lastDataUs')
+        if self.detailed:
+            fields += ('segmentInterestUs', 'segmentDataUs')
+        else:
+            fields += ('receivedInterestBytes', 'receivedDataBytes')
+        pair[role] = {k: record[k] for k in fields}
 
     def _direction(self, request_id, op, exact, prefill):
         name, marks = self.fetch.pop((request_id, op))
         # Each stream is serial. Consume both in plan order, including prefill
         # and the terminal echo, and verify the full planned name.
         role = 'remote' if op % 2 else 'main'
-        if not self.publish[role] or (not self.gather and not self._seal[role]):
-            raise ValueError('missing EP publication or sealing measurement')
-        session, published = self.publish[role].popleft()
+        if self.detailed:
+            if not self.publish[role] or (not self.gather and not self._seal[role]):
+                raise ValueError('missing EP publication or sealing measurement')
+            session, published = self.publish[role].popleft()
+            if session != request_id or name != published:
+                raise ValueError('EP publication differs from fetch')
         wire_name, sep, _ = name.rpartition('/8=RANK/')
         kind = 'EXPERT_RETURN' if op % 2 else 'EXPERT_DISPATCH'
-        if (not sep or session != request_id or name != published or
-                not wire_name.endswith(f'/8=OP/8={kind}/8=INDEX/8={op}')):
+        if not sep or not wire_name.endswith(f'/8=OP/8={kind}/8=INDEX/8={op}'):
             raise ValueError('EP wire operation mismatch')
         pair = self.packets.pop(wire_name)
         producer, consumer = pair['main'], pair['remote']
@@ -273,6 +281,25 @@ class ExchangeTiming:
         result = dict(interests=int(consumer['interests']),
                       interestBytes=int(consumer['interestBytes']),
                       data=int(producer['data']), dataBytes=int(producer['dataBytes']))
+        result.update(faceUs=last - first, beginUs=marks['begin'], firstInterestUs=first,
+                      lastDataUs=last, completeUs=marks['complete'])
+        if not self.detailed:
+            # Both Faces observe a serial direction. A retry can increase packet
+            # counts without adding a logical exchange or a new start time.
+            result.update(receivedInterests=int(producer['receivedInterests']),
+                          receivedInterestBytes=int(producer['receivedInterestBytes']),
+                          receivedData=int(consumer['receivedData']),
+                          receivedDataBytes=int(consumer['receivedDataBytes']),
+                          waitUs=marks['complete'] - marks['begin'])
+            if (any(int(producer[k]) or int(consumer[v]) for k, v in (
+                    ('interests', 'data'), ('interestBytes', 'dataBytes'),
+                    ('receivedData', 'receivedInterests'),
+                    ('receivedDataBytes', 'receivedInterestBytes'))) or
+                    any(result[k] <= 0 for k in (
+                        'interests', 'interestBytes', 'data', 'dataBytes', 'receivedInterests',
+                        'receivedInterestBytes', 'receivedData', 'receivedDataBytes'))):
+                raise ValueError('invalid EP operation traffic')
+            return result
         if self.gather:
             opened = marks['tensor_members_decode_open']
             # The stage and Face timestamps are independently truncated to microseconds.
@@ -292,8 +319,6 @@ class ExchangeTiming:
             if segments <= 0 or not all(isfinite(x) and x >= 0 for x in (seal, encode)):
                 raise ValueError('invalid EP sealing sample')
             result.update(sealMs=seal, encodeMs=encode)
-        result.update(faceUs=last - first, beginUs=marks['begin'], firstInterestUs=first,
-                      lastDataUs=last, completeUs=marks['complete'])
         if prefill and not self.gather:
             # Counts include the manifest, pages and any retries. A manifest
             # transfer cannot be timed from the first ten member samples.
@@ -337,6 +362,8 @@ class ExchangeTiming:
                     raise ValueError('out-of-order serial EP fetch')
                 previous_dispatch, previous_reply = dispatch['completeUs'], reply['completeUs']
                 if i == end:
+                    self.terminal.append(dict(requestId=rid, exchange=i, dispatch=dispatch,
+                                              reply=reply))
                     continue
                 if self.gather:
                     row = dict(requestId=rid, phase=request['phase'], exchange=i)
@@ -356,14 +383,17 @@ class ExchangeTiming:
                                start=start, rows=rows, hot=hot, cold=cold)
                 else:
                     token = bisect_left(times, reply['completeUs'])
-                    backend, backend_end = self.backend.pop((rid, 2 * i))
-                    earliest = dispatch['completeUs'] + backend
-                    latest = reply['firstSendUs'] or reply['lastDataUs']
-                    if (token == len(times) or backend < 0 or earliest > latest or
-                            (backend_end is not None and not earliest <= backend_end <= latest)):
-                        raise ValueError('EP decode markers outside the exchange')
-                    row = dict(requestId=rid, phase=request['phase'], token=token + 1,
-                               exchange=i, backendAndIpcUs=backend, backendEndUs=backend_end)
+                    if token == len(times) or dispatch['completeUs'] > reply['lastDataUs']:
+                        raise ValueError('EP decode outside token or return interval')
+                    row = dict(requestId=rid, phase=request['phase'], token=token + 1, exchange=i)
+                    if self.detailed:
+                        backend, backend_end = self.backend.pop((rid, 2 * i))
+                        earliest = dispatch['completeUs'] + backend
+                        latest = reply['firstSendUs'] or reply['lastDataUs']
+                        if (backend < 0 or earliest > latest or
+                                (backend_end is not None and not earliest <= backend_end <= latest)):
+                            raise ValueError('EP decode markers outside the exchange')
+                        row.update(backendAndIpcUs=backend, backendEndUs=backend_end)
                 for direction, data in [('dispatch', dispatch), ('return', reply)]:
                     row.update((direction + '_' + k, v) for k, v in data.items())
                 yield row

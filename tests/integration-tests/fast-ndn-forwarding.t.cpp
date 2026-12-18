@@ -1,4 +1,5 @@
 // Exercise the production forwarder with real NDN packets over Unix streams.
+#include "Experiments/qwen4-ep/tensor-exchange.hpp"
 #include "Experiments/qwen4-ep/tensor-segment.hpp"
 #include "tests/boost-test.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
@@ -23,6 +24,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -379,4 +381,45 @@ BOOST_AUTO_TEST_CASE(FastNdnForwardingBareTensorSegmentHint)
   const std::uint8_t overrun[] = {5, 9, 7, 6, 8, 1, 'a', 50, 2, 7, 0};
   BOOST_CHECK(!isBareTensorSegment(ndn::Block(truncated), ndn::Name("/a")));
   BOOST_CHECK(!isBareTensorSegment(ndn::Block(overrun), ndn::Name("/a")));
+}
+
+BOOST_AUTO_TEST_CASE(FastTensorExchangeRecordsFollowRetriesAcrossRequests)
+{
+  using namespace ndnsf::di::ep;
+  const ndn::Name prefix("/ep/a");
+  TensorExchangeLog log(3, false);
+  const auto record = [&](const char* request, const char* op, int segment,
+                          bool data, std::size_t bytes, std::int64_t us) {
+    auto name = ndn::Name(prefix).append("REQUEST").append(request).append("OP")
+                                .append("EXPERT_RETURN").append("INDEX").append(op)
+                                .append("RANK").append("1").appendSegment(segment);
+    const auto packet = interest(name);
+    ndn::span<const std::uint8_t> value;
+    BOOST_REQUIRE(isBareTensorSegment(packet, prefix, &value));
+    const auto encoded = name.wireEncode().value_bytes();
+    BOOST_REQUIRE_EQUAL_COLLECTIONS(value.begin(), value.end(), encoded.begin(), encoded.end());
+    log.recordSegment(value, prefix.size(), bytes, data, !data, us);
+  };
+  record("cold", "1", 0, false, 80, 10);
+  record("cold", "1", 1, false, 81, 11);
+  record("cold", "1", 0, true, 300, 20);
+  record("cold", "10", 0, false, 82, 21);
+  record("warm", "1", 0, false, 83, 22);
+  record("warm", "2", 1, false, 84, 23); // Capacity reached.
+  record("cold", "1", 1, false, 85, 24);
+  record("cold", "1", 1, true, 301, 30);
+
+  std::ostringstream output;
+  log.report(output);
+  const auto text = output.str();
+  const std::string cold = "/8=ep/8=a/8=REQUEST/8=cold/8=OP/8=EXPERT_RETURN/8=INDEX/8=";
+  BOOST_CHECK_NE(text.find(cold + "1 interests=3 interestBytes=246 data=0 "
+                           "dataBytes=0 receivedInterests=0 receivedInterestBytes=0 "
+                           "receivedData=2 receivedDataBytes=601 firstInterestUs=10 lastDataUs=30"),
+                 std::string::npos);
+  BOOST_CHECK_NE(text.find(cold + "10 interests=1 interestBytes=82"), std::string::npos);
+  BOOST_CHECK_NE(text.find("8=warm/8=OP/8=EXPERT_RETURN/8=INDEX/8=1 interests=1 interestBytes=83"),
+                 std::string::npos);
+  BOOST_CHECK_NE(text.find("EP_EXCHANGE_WIRE_LIMIT reached"), std::string::npos);
+  BOOST_CHECK_EQUAL(std::count(text.begin(), text.end(), '\n'), 4);
 }

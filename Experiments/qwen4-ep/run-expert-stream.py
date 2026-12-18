@@ -248,8 +248,10 @@ def paired_transfer_timing(output, receipt):
 def exchange_wire_receipt(output, receipt):
     fields = ('interests', 'interestBytes', 'data', 'dataBytes')
     wire = {}
-    timing = (ExchangeTiming(receipt['requests'], gather=receipt.get('dualTrunk', False))
-              if receipt.get('exactDecodeDispatches') else None)
+    detailed = receipt['timing']
+    timing = (ExchangeTiming(receipt['requests'], gather=receipt.get('dualTrunk', False),
+                             detailed=detailed)
+              if not detailed or receipt.get('exactDecodeDispatches') else None)
     for role in ('main', 'remote'):
         totals = dict.fromkeys(fields, 0)
         names = set()
@@ -303,8 +305,10 @@ def exchange_wire_receipt(output, receipt):
                     writer.writeheader()
                 writer.writerow(row)
                 counts['rows'] += 1
-                counts['pairedDispatches'] += row['dispatch_firstSendUs'] is not None
-                counts['pairedReturns'] += row['return_firstSendUs'] is not None
+                if detailed:
+                    counts['pairedDispatches'] += row['dispatch_firstSendUs'] is not None
+                    counts['pairedReturns'] += row['return_firstSendUs'] is not None
+        receipt['terminalWire'] = timing.terminal
         receipt['decodeTiming'] = dict(file=decode_path.name, **counts)
         receipt['prefillTiming'] = dict(file=prefill_path.name, rows=blocks)
     return wire
@@ -662,9 +666,10 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                                    any(receipt['exits'].values()))
         if receipt['success']:
             receipt['success'] = check_roles(output, receipt)
-        if receipt['success'] and timing:
+        if receipt['success']:
             try:
-                receipt['transferTiming'] = paired_transfer_timing(output, receipt)
+                if timing:
+                    receipt['transferTiming'] = paired_transfer_timing(output, receipt)
                 receipt['exchangeWire'] = exchange_wire_receipt(output, receipt)
             except (KeyError, ValueError, OSError) as error:
                 receipt.update(success=False, timingError=str(error))
