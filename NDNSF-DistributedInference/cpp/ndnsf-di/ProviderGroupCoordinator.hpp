@@ -3,6 +3,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NdnsfCollectiveControl.hpp"
 
+#include <ndn-cxx/encoding/buffer.hpp>
 #include <ndn-cxx/name.hpp>
 #include <ndn-cxx/util/span.hpp>
 
@@ -483,7 +484,7 @@ private:
     DirectionBatch& operator=(const DirectionBatch&) = delete;
 
     ProviderGroupBytes info;
-    ProviderGroupBytes key;
+    ndn::Buffer key;
     std::uint64_t generation = 0;
   };
   struct OpenedSegment

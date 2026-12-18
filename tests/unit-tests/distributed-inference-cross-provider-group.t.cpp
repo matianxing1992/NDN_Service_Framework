@@ -894,9 +894,17 @@ BOOST_AUTO_TEST_CASE(BatchedExactNamesMatchIndependentCanonicalUris)
   BOOST_REQUIRE_EQUAL(sealed.segments.size(), names.size());
   ProviderGroupCoordinator consumer(makeCoordinatorOptions());
   consumer.installCapability(capability, std::vector<uint8_t>(32, 0x5a), true);
+  const auto operationKey = ProviderGroupCoordinator::deriveOperationKey(
+    ProviderGroupBytes(32, 0x5a), capability, sealed.manifest);
   const ExactName initial(names.front());
   for (std::size_t i = 0; i < names.size(); ++i) {
     const auto uri = names[i].toUri(format);
+    const auto expectedNonce =
+      ProviderGroupCoordinator::deriveNonce(capability, sealed.manifest, uri, i);
+    const auto reference = NdnsfCollectiveControl::sealWithNonce(
+      sealed.segments[i].descriptor, uri, operationKey, expectedNonce, plaintext[i]);
+    BOOST_CHECK(reference.wireEncode() == sealed.segments[i].wireEncode());
+    BOOST_CHECK_EQUAL(sealed.segments[i].descriptor.segmentNo, i);
     BOOST_CHECK_EQUAL(sealed.segments[i].dataName, uri);
     BOOST_CHECK_EQUAL(ExactName(names[i], &initial).uri(), uri);
     BOOST_CHECK(consumer.openSegment(sealed.manifest, sealed.segments[i], uri) == plaintext[i]);

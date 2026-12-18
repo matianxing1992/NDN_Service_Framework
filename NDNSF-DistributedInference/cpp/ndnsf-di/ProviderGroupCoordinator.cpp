@@ -287,7 +287,7 @@ defaultRandom(std::size_t size)
   return output;
 }
 
-Bytes
+ndn::Buffer
 hkdf32(const Bytes& key, const Bytes& info)
 {
   const Bytes salt{'N', 'D', 'N', 'S', 'F', '_', 'D', 'A', 'T', 'A',
@@ -295,7 +295,10 @@ hkdf32(const Bytes& key, const Bytes& info)
   const auto pseudorandomKey = hmac(salt, key);
   Bytes expandInput = info;
   expandInput.push_back(1); // one SHA-256 block is sufficient for 32 bytes
-  return hmac(pseudorandomKey, expandInput);
+  auto derived = hmac(pseudorandomKey, expandInput);
+  ndn::Buffer keyBuffer;
+  keyBuffer.swap(derived);
+  return keyBuffer;
 }
 
 void
@@ -1768,7 +1771,7 @@ operationKeyInfo(
   return info;
 }
 
-ProviderGroupBytes
+ndn::Buffer
 deriveOperationKeyWithDigest(
   const ProviderGroupBytes& epochKey,
   const GroupCapabilityV1& capability,
@@ -1884,16 +1887,17 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
   const auto& producer = member->name;
   std::vector<std::string> names;
   names.reserve(exactDataNames.size());
-  // Canonical URIs keep the wire field stable and make equivalent spellings
-  // compare equal; names keeps its storage throughout this call.
-  std::set<std::string_view> uniqueNames;
-  for (const auto& name : exactDataNames) {
-    requireExactMemberDataName(producer, name);
-    names.push_back(names.empty()
-      ? name.toUri(ndn::name::UriFormat::CANONICAL)
-      : canonicalSiblingUri(name, exactDataNames.front(), names.front()));
-    if (!uniqueNames.insert(names.back()).second)
-      throw std::invalid_argument("member tensor Data names repeat a segment");
+  // Retire the borrowed uniqueness keys before moving names into their segments.
+  {
+    std::set<std::string_view> uniqueNames;
+    for (const auto& name : exactDataNames) {
+      requireExactMemberDataName(producer, name);
+      names.push_back(names.empty()
+        ? name.toUri(ndn::name::UriFormat::CANONICAL)
+        : canonicalSiblingUri(name, exactDataNames.front(), names.front()));
+      if (!uniqueNames.insert(names.back()).second)
+        throw std::invalid_argument("member tensor Data names repeat a segment");
+    }
   }
   const auto snapshot = captureRuntimeKey();
   contextWork.finish();
@@ -1920,7 +1924,9 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
   for (std::size_t index = 0; index < plaintextSegments.size(); ++index) {
     const auto segmentStarted = stamp();
     NativeWorkScope descriptorWork(statistics, "tensor-segment-descriptor", NativeWorkKind::LOCAL);
-    CollectiveSegmentDescriptor descriptor;
+    auto& segment = result.segments.emplace_back();
+    segment.dataName = std::move(names[index]);
+    auto& descriptor = segment.descriptor;
     descriptor.requestId = manifest.requestId;
     descriptor.attemptId = manifest.attemptId;
     descriptor.planDigest = manifest.planDigest;
@@ -1939,15 +1945,14 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
     descriptor.hardDeadlineMs = manifest.hardDeadlineMs;
     descriptorWork.finish();
     const auto descriptorDone = stamp();
-    const auto& name = names[index];
     NativeWorkScope nonceWork(statistics, "tensor-nonce-derive", NativeWorkKind::LOCAL);
     const auto nonce = deriveNonceWithDigest(
-      m_capability, manifest, manifestDigest, name, index);
+      m_capability, manifest, manifestDigest, segment.dataName, index);
     nonceWork.finish();
     const auto nonceDone = stamp();
     NativeWorkScope sealWork(statistics, "tensor-segment-aead-seal", NativeWorkKind::LOCAL);
-    result.segments.push_back(NdnsfCollectiveControl::sealWithNonceView(
-      descriptor, name, operationKey, nonce, plaintextSegments[index], directionMac));
+    NdnsfCollectiveControl::sealWithNonceView(
+      segment, operationKey, nonce, plaintextSegments[index], directionMac);
     const auto aeadDone = stamp();
     descriptorTime += descriptorDone - segmentStarted;
     nonceTime += nonceDone - descriptorDone;
@@ -2491,7 +2496,7 @@ ProviderGroupCoordinator::openBoundSegment(
   }
   bindingWork.finish();
   NativeWorkScope keyWork(statistics, "tensor-operation-key-derive", NativeWorkKind::LOCAL);
-  ProviderGroupBytes singleKey;
+  ndn::Buffer singleKey;
   if (!batch) {
     singleKey = deriveOperationKeyWithDigest(snapshot.key, m_capability, manifest, digest);
   }

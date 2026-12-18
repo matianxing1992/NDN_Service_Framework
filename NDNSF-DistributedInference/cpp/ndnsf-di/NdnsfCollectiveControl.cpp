@@ -465,22 +465,26 @@ NdnsfCollectiveControl::sealWithNonce(
   const std::vector<std::uint8_t>& nonce,
   const std::vector<std::uint8_t>& plaintext)
 {
-  return sealWithNonceView(descriptor, dataName, operationKey, nonce, plaintext);
+  if (operationKey.size() != ndn_service_framework::HybridMessageCrypto::MESSAGE_KEY_SIZE)
+    throw std::invalid_argument("NDNSF_DATA_V1 operation key must be 256 bits");
+  NdnsfDataV1Segment segment;
+  segment.descriptor = descriptor;
+  segment.dataName = dataName;
+  sealWithNonceView(segment, toNdnBuffer(operationKey), nonce, plaintext);
+  return segment;
 }
 
-NdnsfDataV1Segment
+void
 NdnsfCollectiveControl::sealWithNonceView(
-  const CollectiveSegmentDescriptor& descriptor,
-  const std::string& dataName,
-  const std::vector<std::uint8_t>& operationKey,
+  NdnsfDataV1Segment& segment,
+  const ndn::Buffer& operationKey,
   const std::vector<std::uint8_t>& nonce,
   ndn::span<const std::uint8_t> plaintext,
   bool directionMac)
 {
+  const auto& descriptor = segment.descriptor;
+  const auto& dataName = segment.dataName;
   descriptor.validate();
-  if (operationKey.size() != ndn_service_framework::HybridMessageCrypto::MESSAGE_KEY_SIZE) {
-    throw std::invalid_argument("NDNSF_DATA_V1 operation key must be 256 bits");
-  }
   if (nonce.size() != GCM_NONCE_BYTES || dataName.empty() || plaintext.empty() ||
       plaintext.size() > descriptor.segmentSize) {
     throw std::invalid_argument("NDNSF_DATA_V1 deterministic nonce/plaintext violates bounds");
@@ -488,14 +492,11 @@ NdnsfCollectiveControl::sealWithNonceView(
 
   auto associatedData = descriptor.associatedData(dataName);
   auto encrypted = ndn_service_framework::hybridAesGcmEncryptWithNonce(
-    toNdnBuffer(operationKey),
+    operationKey,
     ndn::span<const std::uint8_t>(nonce.data(), nonce.size()),
     plaintext,
     ndn::span<const std::uint8_t>(associatedData.data(), associatedData.size()));
 
-  NdnsfDataV1Segment segment;
-  segment.descriptor = descriptor;
-  segment.dataName = dataName;
   segment.nonce = moveNdnBuffer(std::move(encrypted.nonce));
   segment.ciphertext = moveNdnBuffer(std::move(encrypted.ciphertext));
   segment.authTag = moveNdnBuffer(std::move(encrypted.tag));
@@ -506,7 +507,6 @@ NdnsfCollectiveControl::sealWithNonceView(
     segment.hmac = hmacSha256(deriveHmacKey(operationKey), associatedData);
   }
   validateSegmentWithCiphertext(segment, segment.ciphertext, directionMac);
-  return segment;
 }
 
 std::vector<std::uint8_t>
@@ -514,25 +514,24 @@ NdnsfCollectiveControl::open(const NdnsfDataV1Segment& segment,
                              const std::vector<std::uint8_t>& epochKey,
                              const std::string& expectedDataName)
 {
+  if (epochKey.size() != ndn_service_framework::HybridMessageCrypto::MESSAGE_KEY_SIZE)
+    throw std::invalid_argument("NDNSF_DATA_V1 epoch key must be 256 bits");
   return openWithCiphertext(
     segment,
     ndn::span<const std::uint8_t>(segment.ciphertext.data(),
                                   segment.ciphertext.size()),
-    epochKey, expectedDataName);
+    toNdnBuffer(epochKey), expectedDataName);
 }
 
 std::vector<std::uint8_t>
 NdnsfCollectiveControl::openWithCiphertext(
   const NdnsfDataV1Segment& segment,
   ndn::span<const std::uint8_t> ciphertext,
-  const std::vector<std::uint8_t>& epochKey,
+  const ndn::Buffer& epochKey,
   const std::string& expectedDataName,
   bool directionMac)
 {
   validateSegmentWithCiphertext(segment, ciphertext, directionMac);
-  if (epochKey.size() != ndn_service_framework::HybridMessageCrypto::MESSAGE_KEY_SIZE) {
-    throw std::invalid_argument("NDNSF_DATA_V1 epoch key must be 256 bits");
-  }
   if (!expectedDataName.empty() && segment.dataName != expectedDataName) {
     throw std::runtime_error("NDNSF_DATA_V1 Data name mismatch");
   }
@@ -549,7 +548,7 @@ NdnsfCollectiveControl::openWithCiphertext(
 
   ndn::Buffer plaintext;
   if (!ndn_service_framework::hybridAesGcmDecrypt(
-        toNdnBuffer(epochKey),
+        epochKey,
         ndn::span<const std::uint8_t>(segment.nonce.data(), segment.nonce.size()),
         ciphertext,
         ndn::span<const std::uint8_t>(segment.authTag.data(), segment.authTag.size()),

@@ -1,6 +1,7 @@
 #ifndef NDNSF_DISTRIBUTED_INFERENCE_NDNSF_COLLECTIVE_CONTROL_HPP
 #define NDNSF_DISTRIBUTED_INFERENCE_NDNSF_COLLECTIVE_CONTROL_HPP
 
+#include <ndn-cxx/encoding/buffer.hpp>
 #include <ndn-cxx/util/span.hpp>
 
 #include <cstddef>
@@ -93,12 +94,12 @@ private:
   friend class ProviderGroupCoordinator;
 
   /**
-   * Seal a read-only plaintext span synchronously and return owned ciphertext.
+   * Seal a fresh segment with its final descriptor and canonical Data name.
+   * The operation key and plaintext are borrowed only for this call.
    */
-  static NdnsfDataV1Segment
-  sealWithNonceView(const CollectiveSegmentDescriptor& descriptor,
-                    const std::string& dataName,
-                    const std::vector<std::uint8_t>& operationKey,
+  static void
+  sealWithNonceView(NdnsfDataV1Segment& segment,
+                    const ndn::Buffer& operationKey,
                     const std::vector<std::uint8_t>& nonce,
                     ndn::span<const std::uint8_t> plaintext,
                     bool directionMac = false);
@@ -112,7 +113,7 @@ private:
   static std::vector<std::uint8_t>
   openWithCiphertext(const NdnsfDataV1Segment& segment,
                      ndn::span<const std::uint8_t> ciphertext,
-                     const std::vector<std::uint8_t>& epochKey,
+                     const ndn::Buffer& epochKey,
                      const std::string& expectedDataName,
                      bool directionMac = false);
 };
