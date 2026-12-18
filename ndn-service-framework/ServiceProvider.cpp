@@ -15625,6 +15625,8 @@ namespace ndn_service_framework
             // Face-thread only. Readiness renewal and the final repair RTO
             // are mutually exclusive for a given attempt.
             ndn::scheduler::EventId attemptEvent;
+            // Under state->mutex, zero means no handle is owned by this slot.
+            std::size_t pendingAttempt = 0;
             ndn::ScopedPendingInterestHandle pendingInterest;
             bool inFlight = false;
             ExactClock::time_point sentAt, retryAt;
@@ -15925,6 +15927,12 @@ namespace ndn_service_framework
                     std::runtime_error(error));
             }
             std::vector<ndn::ScopedPendingInterestHandle> pending;
+            const auto collectPending = [&pending] (auto& member) {
+                if (member.pendingAttempt != 0) {
+                    pending.push_back(std::move(member.pendingInterest));
+                    member.pendingAttempt = 0;
+                }
+            };
             std::optional<ExactDataBatchResult> result;
             bool completed = false;
             bool rootReadable = false;
@@ -16209,14 +16217,13 @@ namespace ndn_service_framework
                             state->manifest->root.set_value(std::nullopt);
                         }
                     }
-                    pending.reserve(state->slots.size());
                     state->retryQueue.reset();
                     for (auto& member : state->slots) {
-                        pending.push_back(std::move(member.pendingInterest));
+                        collectPending(member);
                     }
                 }
                 else {
-                    pending.push_back(std::move(state->slots[index].pendingInterest));
+                    collectPending(state->slots[index]);
                 }
                 // Fence every callback before releasing/moving owned results.
                 if (completed) {
@@ -16364,6 +16371,7 @@ namespace ndn_service_framework
                         slot.networkExhausted = true;
                         slot.recoveryTrigger = "in-band-ready";
                         pending = std::move(slot.pendingInterest);
+                        slot.pendingAttempt = 0;
                         break;
                     }
                     if (index == state->slots.size()) {
@@ -16977,7 +16985,7 @@ namespace ndn_service_framework
                 // The Face owns the callback until the Interest settles. The slot
                 // belongs to state and must never retain a callback owning state.
                 auto dataHandler =
-                    [this, state, slot, finish, ownedRequest, index,
+                    [this, state, slot, finish, ownedRequest, index, attempt,
                      localWorkObserver, retainOriginalWire, signatureRejected,
                      hybridKeyBootstrap, inBandRecovery]
                     (const ndn::Interest& interest, const ndn::Data& data) {
@@ -17012,6 +17020,12 @@ namespace ndn_service_framework
                             if (state->completed.load() || slot->completed.load() || slot->receivedAt)
                                 return;
                             slot->receivedAt = receivedAt;
+                            // Face erases this Interest after the Data callback. A late
+                            // reply must never disarm the handle of a newer attempt.
+                            if (slot->pendingAttempt == attempt) {
+                                slot->pendingInterest.release();
+                                slot->pendingAttempt = 0;
+                            }
                             slot->congestionMark = data.getCongestionMark();
                         }
                         state->wireBytes.fetch_add(data.wireEncode().size(),
@@ -17506,6 +17520,7 @@ namespace ndn_service_framework
                     else {
                         previous = std::move(slot->pendingInterest);
                         slot->pendingInterest = std::move(pending);
+                        slot->pendingAttempt = attempt;
                         shouldCancelPrevious = attempt > 1;
                     }
                 }

@@ -3187,6 +3187,25 @@ BOOST_AUTO_TEST_CASE(ExactBatchNamesRemainOwnedAndOrdered)
   BOOST_REQUIRE_EQUAL(result->contents.size(), 2U);
   BOOST_CHECK(result->contents[0] == ndn::Buffer{7});
   BOOST_CHECK(result->contents[1] == ndn::Buffer{9});
+
+  // Cancel a partially satisfied batch after the second Interest is renewed.
+  // Synchronous late replies must find neither the original nor its replacement.
+  issued.clear();
+  auto partial = Oracle::fetchContent(consumer, {high, low}, producer.getName(), auth, 4096);
+  environment.pumpUntil([&] { return !issued.empty(); });
+  BOOST_REQUIRE(issued.front() == high);
+  face.receive(*originals.front());
+  environment.pumpUntil([&] { return std::count(issued.begin(), issued.end(), low) >= 2; });
+  BOOST_REQUIRE_GE(std::count(issued.begin(), issued.end(), low), 2);
+  partial.cancel();
+  face.processEvents(ndn::time::milliseconds(-1));
+  BOOST_REQUIRE(partial.wait_for(0ms) == std::future_status::ready);
+  BOOST_CHECK(!partial.get());
+  const auto before = face.getNPendingInterests();
+  for (const auto& original : originals) {
+    face.receive(*original);
+    BOOST_CHECK_EQUAL(face.getNPendingInterests(), before);
+  }
 }
 
 BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)
