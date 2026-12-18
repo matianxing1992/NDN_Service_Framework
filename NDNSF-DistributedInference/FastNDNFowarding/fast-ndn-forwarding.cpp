@@ -356,6 +356,7 @@ struct Listener
 struct Forwarder
 {
   bool timing = false;
+  bool pollAfterRead = false;
   std::atomic<bool> stop{false};
   std::mutex clientsMutex;
   std::vector<std::shared_ptr<Client>> clients;
@@ -462,6 +463,7 @@ struct Forwarder
   run(Worker& worker)
   {
     std::vector<pollfd> fds;
+    Clock::time_point pollUntil{};
     while (!stop) {
       std::uint64_t value;
       while (read(worker.wakeFd, &value, sizeof(value)) > 0) {
@@ -481,7 +483,20 @@ struct Forwarder
         const short events = client->backlog.empty() ? POLLIN : POLLIN | POLLOUT;
         fds.push_back({client->fd, events, 0});
       }
-      if (poll(fds.data(), fds.size(), 50) < 0 && errno != EINTR) {
+      // Already active clients often have more segments in flight. Keep the
+      // wake fd and backpressure events in the same poll set during the burst.
+      int ready;
+      if (pollAfterRead && Clock::now() < pollUntil) {
+        do {
+          ready = poll(fds.data(), fds.size(), 0);
+        } while (ready == 0 && Clock::now() < pollUntil && !stop);
+      }
+      else {
+        ready = poll(fds.data(), fds.size(), 50);
+      }
+      if (ready < 0) {
+        if (errno == EINTR)
+          continue;
         stop = true;
         break;
       }
@@ -490,8 +505,11 @@ struct Forwarder
         const auto events = fds[i + 1].revents;
         if (client->dead)
           continue;
-        if (events & POLLIN)
+        if (events & POLLIN) {
+          if (pollAfterRead)
+            pollUntil = Clock::now() + 1ms;
           receive(client);
+        }
         else if (events & (POLLERR | POLLHUP | POLLNVAL))
           client->dead = true;
         if (events & POLLOUT)
@@ -595,6 +613,9 @@ main(int argc, char** argv)
     else if (arg == "--timing") {
       server.timing = true;
     }
+    else if (arg == "--poll-after-read") {
+      server.pollAfterRead = true;
+    }
     else if (arg == "--duration") {
       if (++i >= argc) {
         std::fprintf(stderr, "missing duration\n");
@@ -611,7 +632,7 @@ main(int argc, char** argv)
     else if (arg == "--help" || arg == "-h") {
       std::fprintf(stderr,
                    "usage: fast-ndn-forwarding [--socket PATH | --route PREFIX PATH ...]\n"
-                   "       [--workers N] [--timing] [--duration SECONDS]\n");
+                   "       [--workers N] [--poll-after-read] [--timing] [--duration SECONDS]\n");
       return 0;
     }
     else if (arg.size() > 0 && arg[0] != '-') {

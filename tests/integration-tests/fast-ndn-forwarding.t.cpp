@@ -40,9 +40,23 @@ check(bool ok, const char* message)
 class Forwarder
 {
 public:
-  explicit
-  Forwarder(const char* binary)
+  Forwarder(const char* binary, bool pollsAfterRead)
   {
+    std::vector<std::string> args{
+      binary, "--route", "/ep", "a", "--route", "/ep/b", "b",
+      "--route", "/ep/c", "c", "--route", "/ep/d", "d", "--timing",
+    };
+    if (pollsAfterRead) {
+      args.push_back("--workers");
+      args.push_back("1");
+      args.push_back("--poll-after-read");
+    }
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (auto& arg : args)
+      argv.push_back(arg.data());
+    argv.push_back(nullptr);
+
     auto path = (std::filesystem::temp_directory_path() / "ndnsf-forward-XXXXXX").string();
     check(mkdtemp(path.data()) != nullptr, "mkdtemp");
     m_path = path;
@@ -50,9 +64,7 @@ public:
     if (m_child == 0) {
       alarm(30);
       if (chdir(path.c_str()) == 0)
-        execl(binary, binary, "--route", "/ep", "a", "--route", "/ep/b", "b",
-              "--route", "/ep/c", "c", "--route", "/ep/d", "d", "--timing",
-              static_cast<char*>(nullptr));
+        execv(binary, argv.data());
       _exit(126);
     }
     if (m_child < 0) {
@@ -129,9 +141,9 @@ interest(const ndn::Name& name)
 }
 
 void
-test(const char* binary)
+test(const char* binary, bool pollsAfterRead)
 {
-  Forwarder server(binary);
+  Forwarder server(binary, pollsAfterRead);
   auto a = server.connect("a");
   auto b = server.connect("b");
   auto c = server.connect("c");
@@ -310,5 +322,11 @@ test(const char* binary)
 BOOST_AUTO_TEST_CASE(FastNdnForwardingRoutesExactPackets)
 {
   const auto binary = ndnsf::test::testBinaryPath("fast-ndn-forwarding");
-  test(binary.c_str());
+  test(binary.c_str(), false);
+}
+
+BOOST_AUTO_TEST_CASE(FastNdnForwardingPollsAfterRead)
+{
+  const auto binary = ndnsf::test::testBinaryPath("fast-ndn-forwarding");
+  test(binary.c_str(), true);
 }

@@ -45,8 +45,11 @@ Choose five distinct allowed Linux CPU IDs. After both GPU backends start, the
 launcher pins the two Provider main threads, their other threads and Fast to
 the corresponding CPUs. It verifies the assignments after each request.
 The two Providers poll briefly for Face events, exact results and local relay
-frames before blocking. This can consume extra CPU during inference. The
-existing `--tensor-cpus` mode keeps blocking waits and needs only three CPUs.
+frames before blocking. The launcher starts Fast with `--workers 1 --poll-after-read`
+on its dedicated CPU. After client read readiness, the worker checks all its
+descriptors without blocking for up to 1 ms, then resumes blocking waits.
+This can consume extra CPU during inference. The existing `--tensor-cpus`
+mode keeps blocking waits and needs only three CPUs.
 
 ## Shared socket
 

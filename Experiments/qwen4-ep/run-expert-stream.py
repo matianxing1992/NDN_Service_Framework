@@ -481,6 +481,7 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                   'remote': '/example/uav/source-adapter/UAV1/NDNSF-DI/tensor'}
         receipt['fastForwarder'] = routes
     sockets = {role: work / (role + '.sock') for role in routes}
+    poll_tensors = isinstance(tensor_cpu, dict) and 'mainWorkers' in tensor_cpu
     env = dict(PATH='/usr/local/bin:/usr/bin:/bin', LD_LIBRARY_PATH='/usr/local/lib',
                NDN_CLIENT_TRANSPORT='unix://' + str(socket), NDN_LOG='*=WARN')
     with (output / 'trust.log').open('w') as log:
@@ -512,7 +513,7 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                      NDN_CLIENT_PIB='pib-sqlite3:' + str(store / 'pib'),
                      NDN_CLIENT_TPM='tpm-file:' + str(store / 'tpm'))
         if name in sockets:
-            if isinstance(tensor_cpu, dict) and 'mainWorkers' in tensor_cpu:
+            if poll_tensors:
                 local['NDNSF_EP_POLL'] = '1'
             local['NDNSF_EP_TENSOR_SOCKET'] = str(sockets[name])
         if name == 'controller':
@@ -554,6 +555,8 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
         if fast_forwarder:
             flags = [arg for role, prefix in routes.items()
                      for arg in ('--route', prefix, sockets[role])]
+            if poll_tensors:
+                flags.extend(('--workers', '1', '--poll-after-read'))
             launch('fast', None, fast, *flags)
             wait_for('fast', 'sockets', 10)
         launch('controller', 'controller', CONTROLLER, '--controller-prefix',
