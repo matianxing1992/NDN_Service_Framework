@@ -1168,7 +1168,12 @@ approval again or hide an exception in a special-case branch.
 - This manuscript is distinct from the dissertation proposal in
   `docs/PAPER/proposal-defense/`. Do not import claims from another document or
   newer implementation without checking their applicability and evidence.
-  Compilation-only requests do not authorize manuscript revisions.
+  Compilation-only requests do not authorize manuscript revisions. For a
+  design-only revision, limit edits to the design section and its included
+  design material. Check the complete diff against the agreed baseline.
+  Keep implementation checks and measurements in project evidence. Updating
+  paper results, tables, plots or conclusions and running publication
+  benchmarks require a separate request.
 - Use `latexmk` with pdfLaTeX (IEEEtran and BibTeX), running from the source directory. From the repository root:
 
   ```bash
