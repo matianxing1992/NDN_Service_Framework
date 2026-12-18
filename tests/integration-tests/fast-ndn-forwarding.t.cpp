@@ -423,3 +423,36 @@ BOOST_AUTO_TEST_CASE(FastTensorExchangeRecordsFollowRetriesAcrossRequests)
   BOOST_CHECK_NE(text.find("EP_EXCHANGE_WIRE_LIMIT reached"), std::string::npos);
   BOOST_CHECK_EQUAL(std::count(text.begin(), text.end(), '\n'), 4);
 }
+
+BOOST_AUTO_TEST_CASE(FastTensorExchangeBinaryKeysOwnDetailedSamples)
+{
+  using namespace ndnsf::di::ep;
+  TensorExchangeLog log(2, true);
+  const auto record = [&] (const char* request, std::int64_t us) {
+    auto name = ndn::Name(request).append("OP").append("EXPERT_RETURN").append("INDEX")
+                                  .append("1").appendSegment(2);
+    log.record(name, 2, 100, false, true, us);
+    log.record(name, 2, 200, true, false, us + 1);
+  };
+  record("/ep/a/REQUEST/x%00a", 11);
+  record("/ep/a/REQUEST/x%00b", 21);
+
+  std::ostringstream output;
+  log.report(output);
+  std::istringstream input(output.str());
+  std::string line;
+  bool seenA = false;
+  bool seenB = false;
+  while (std::getline(input, line)) {
+    const bool a = line.find("/8=REQUEST/8=x%00a/") != std::string::npos;
+    const bool b = line.find("/8=REQUEST/8=x%00b/") != std::string::npos;
+    BOOST_REQUIRE(a != b);
+    BOOST_CHECK(!(a ? seenA : seenB));
+    (a ? seenA : seenB) = true;
+    BOOST_CHECK_NE(line.find(a ? "segmentInterestUs=0,0,11," : "segmentInterestUs=0,0,21,"),
+                   std::string::npos);
+    BOOST_CHECK_NE(line.find(a ? "segmentDataUs=0,0,12," : "segmentDataUs=0,0,22,"),
+                   std::string::npos);
+  }
+  BOOST_CHECK(seenA && seenB);
+}

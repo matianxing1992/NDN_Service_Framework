@@ -4,11 +4,14 @@
 #include <ndn-cxx/encoding/block-helpers.hpp>
 #include <ndn-cxx/name.hpp>
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
-#include <map>
+#include <cstring>
+#include <memory>
 #include <ostream>
+#include <string>
+#include <unordered_map>
+#include <utility>
 
 namespace ndnsf::di::ep {
 
@@ -24,24 +27,28 @@ private:
     std::uint64_t bytes = 0;
   };
 
-  struct ExchangeWire
+  struct SegmentSamples
   {
     // One full top-k decode reply fits in ten segments in this fixture.
     // Prefill and retries still contribute to the complete totals below.
     static constexpr std::size_t SAMPLED_SEGMENTS = 10;
+    std::array<std::int64_t, SAMPLED_SEGMENTS> segmentInterestUs{};
+    std::array<std::int64_t, SAMPLED_SEGMENTS> segmentDataUs{};
+  };
 
+  struct ExchangeWire
+  {
     PacketTotals sentInterests;
     PacketTotals receivedInterests;
     PacketTotals sentData;
     PacketTotals receivedData;
     std::int64_t firstInterestUs = 0;
     std::int64_t lastDataUs = 0;
-    std::array<std::int64_t, SAMPLED_SEGMENTS> segmentInterestUs{};
-    std::array<std::int64_t, SAMPLED_SEGMENTS> segmentDataUs{};
+    std::unique_ptr<SegmentSamples> samples;
   };
 
   static void
-  sampleSegment(ExchangeWire& exchange, const ndn::Name& name, bool data, std::int64_t us)
+  sampleSegment(SegmentSamples& exchange, const ndn::Name& name, bool data, std::int64_t us)
   {
     const auto& component = name.get(-1);
     if (!component.isSegment())
@@ -61,7 +68,8 @@ private:
       stamp = us;
   }
 
-  using Records = std::map<ndn::Name, ExchangeWire>;
+  // Own just the Name TLV-VALUE through INDEX/<operation>, including component types.
+  using Records = std::unordered_map<std::string, ExchangeWire>;
 
 public:
   explicit
@@ -81,8 +89,9 @@ public:
   {
     auto* recent = m_recent[data == outgoing];
     if (recent && !m_detailed) {
-      const auto key = recent->first.wireEncode().value_bytes();
-      if (nameValue.size() >= key.size() && std::equal(key.begin(), key.end(), nameValue.begin())) {
+      const auto& key = recent->first;
+      if (nameValue.size() >= key.size() &&
+          std::memcmp(key.data(), nameValue.data(), key.size()) == 0) {
         count(recent->second, wireBytes, data, outgoing, us);
         return;
       }
@@ -101,19 +110,18 @@ public:
     for (std::size_t i = prefixSize; i + 3 < name.size(); ++i) {
       if (name.get(i) != operation || name.get(i + 2) != index)
         continue;
-      auto key = name.getPrefix(i + 4);
-      auto pos = m_exchangeWire.lower_bound(key);
-      if (pos == m_exchangeWire.end() || pos->first != key) {
-        if (m_exchangeWire.size() >= m_capacity) {
-          m_exchangeWireTruncated = true;
-          return;
-        }
-        pos = m_exchangeWire.emplace_hint(pos, key.deepCopy(), ExchangeWire{});
+      auto key = ndn::readString(name.getPrefix(i + 4).wireEncode());
+      if (m_exchangeWire.size() >= m_capacity && m_exchangeWire.find(key) == m_exchangeWire.end()) {
+        m_exchangeWireTruncated = true;
+        return;
       }
+      auto [pos, inserted] = m_exchangeWire.try_emplace(std::move(key));
+      if (inserted && m_detailed)
+        pos->second.samples = std::make_unique<SegmentSamples>();
       m_recent[data == outgoing] = &*pos;
       count(pos->second, wireBytes, data, outgoing, us);
       if (m_detailed)
-        sampleSegment(pos->second, name, data, us);
+        sampleSegment(*pos->second.samples, name, data, us);
       return;
     }
   }
@@ -121,7 +129,8 @@ public:
   void
   report(std::ostream& out) const
   {
-    for (const auto& [name, exchange] : m_exchangeWire) {
+    for (const auto& [key, exchange] : m_exchangeWire) {
+      const ndn::Name name(ndn::makeStringBlock(ndn::tlv::Name, key));
       out << "EP_EXCHANGE_WIRE name=" << name.toUri(ndn::name::UriFormat::CANONICAL)
           << " interests=" << exchange.sentInterests.count
           << " interestBytes=" << exchange.sentInterests.bytes
@@ -133,13 +142,13 @@ public:
           << " receivedDataBytes=" << exchange.receivedData.bytes
           << " firstInterestUs=" << exchange.firstInterestUs
           << " lastDataUs=" << exchange.lastDataUs;
-      if (m_detailed) {
+      if (const auto& samples = exchange.samples) {
         out << " segmentInterestUs=";
-        for (std::size_t i = 0; i < exchange.segmentInterestUs.size(); ++i)
-          out << (i ? "," : "") << exchange.segmentInterestUs[i];
+        for (std::size_t i = 0; i < samples->segmentInterestUs.size(); ++i)
+          out << (i ? "," : "") << samples->segmentInterestUs[i];
         out << " segmentDataUs=";
-        for (std::size_t i = 0; i < exchange.segmentDataUs.size(); ++i)
-          out << (i ? "," : "") << exchange.segmentDataUs[i];
+        for (std::size_t i = 0; i < samples->segmentDataUs.size(); ++i)
+          out << (i ? "," : "") << samples->segmentDataUs[i];
       }
       out << '\n';
     }
@@ -165,7 +174,7 @@ private:
   const bool m_detailed;
   bool m_exchangeWireTruncated = false;
   Records m_exchangeWire;
-  // Stable map nodes, no erasure until both directions have been reported.
+  // Rehash preserves pointers to elements. Records live until both directions are reported.
   std::array<Records::value_type*, 2> m_recent{};
 };
 
