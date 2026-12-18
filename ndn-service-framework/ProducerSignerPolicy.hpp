@@ -1,15 +1,12 @@
 #pragma once
 
 #include <ndn-cxx/data.hpp>
-#include <map>
 #include <optional>
-#include <set>
 #include <string>
 
 namespace ndn_service_framework {
 
-/** Trusted local namespace signing permissions, independent of service grants.
- * Missing optional file permits only the Producer's own identity. */
+/** Only the Producer's own signing identity can authenticate its namespace. */
 class ProducerSignerPolicy
 {
 public:
@@ -22,9 +19,6 @@ public:
   /** Resolve invocation ownership only at an authorized actor's exact boundary.
    * Call after cryptographic validation. Reserved words within actors are data. */
   std::optional<ndn::Name> findValidatedInvocationProducer(const ndn::Data& data) const;
-
-private:
-  std::map<ndn::Name, std::set<ndn::Name>> m_delegates;
 };
 
 } // namespace ndn_service_framework

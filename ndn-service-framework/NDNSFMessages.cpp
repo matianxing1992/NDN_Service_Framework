@@ -486,10 +486,11 @@ RequestMessage&
 RequestMessage::operator=(const RequestMessage& other)
 {
     if (this != &other) {
+        m_external = other.m_external;
         tokens_ = other.tokens_;
         userToken_ = other.userToken_;
         providerToken_ = other.providerToken_;
-        payloadBlock_ = clonePayloadBlock(other.getPayloadBlock());
+        payloadBlock_ = other.payloadBlock_;
         payloadSize_ = other.payloadSize_;
         m_discoveryPayload = other.m_discoveryPayload;
         strategy_ = other.strategy_;
@@ -767,6 +768,7 @@ const ControllerVersion& RequestMessage::getControllerVersion() const {
 }
 
 void RequestMessage::Clear() {
+    m_external = {};
     tokens_.clear();
     userToken_.clear();
     providerToken_.clear();
@@ -952,6 +954,11 @@ ResponseMessage&
 ResponseMessage::operator=(const ResponseMessage& other)
 {
     if (this != &other) {
+        m_external = other.m_external;
+        m_attempt = other.m_attempt;
+        m_boot = other.m_boot;
+        m_generation = other.m_generation;
+        m_batch = other.m_batch;
         status_ = other.status_;
         errorInfo_ = other.errorInfo_;
         tokens_ = other.tokens_;
@@ -1185,6 +1192,11 @@ const StreamCompletion& ResponseMessage::getStreamCompletion() const {
 }
 
 void ResponseMessage::Clear() {
+    m_external = {};
+    m_attempt = 1;
+    m_boot = 0;
+    m_generation = 0;
+    m_batch = {};
     status_ = false;
     errorInfo_.clear();
     tokens_.clear();
@@ -1321,7 +1333,7 @@ RequestAckMessage::operator=(const RequestAckMessage& other)
         message_ = other.message_;
         userToken_ = other.userToken_;
         providerToken_ = other.providerToken_;
-        payloadBlock_ = clonePayloadBlock(other.getPayloadBlock());
+        payloadBlock_ = other.payloadBlock_;
         payloadSize_ = other.payloadSize_;
         policyEpoch_ = other.policyEpoch_;
         controllerVersion_ = other.controllerVersion_;
@@ -1948,6 +1960,8 @@ ServiceSelectionMessage&
 ServiceSelectionMessage::operator=(const ServiceSelectionMessage& other)
 {
     if (this != &other) {
+        m_external = other.m_external;
+        m_input = other.m_input;
         requestIDs_ = other.requestIDs_;
         providerToken_ = other.providerToken_;
         assignmentPayload_ = other.assignmentPayload_;
@@ -2147,6 +2161,8 @@ const std::vector<SelectionProviderEntry>& ServiceSelectionMessage::getProviderE
 }
 
 void ServiceSelectionMessage::Clear() {
+    m_external = {};
+    m_input = {};
     requestIDs_.clear();
     providerToken_.clear();
     assignmentPayload_.clear();
@@ -2469,6 +2485,20 @@ void HybridMessageEnvelope::Clear() {
 }
 
 ndn::Block HybridMessageEnvelope::WireEncode() const {
+    if (version_ == 3) {
+        ndn::Buffer bytes;
+        const bool compact = decodeFixedHex(keyId_, 8, bytes) &&
+                             hexEncodeBytes(bytes.data(), 8) == keyId_;
+        const bool full = keyId_.size() > 1 && keyId_.front() == '/' &&
+                          ndn::Name(keyId_).toUri(ndn::name::UriFormat::CANONICAL) == keyId_;
+        if (hybridAlgorithmCode(algorithm_) != 1 || hybridMessageTypeCode(messageType_) == 0 ||
+            (!compact && !full) ||
+            !decodeFixedHex(epochId_, 8, bytes) || hexEncodeBytes(bytes.data(), 8) != epochId_ ||
+            nonce_.size() != HybridMessageCrypto::NONCE_SIZE ||
+            authTag_.size() != HybridMessageCrypto::TAG_SIZE || cipherText_.empty()) {
+            throw std::invalid_argument("invalid v3 envelope");
+        }
+    }
     if (m_wire.hasWire()) {
         m_wire.reset();
     }
@@ -2530,14 +2560,42 @@ ndn::Block HybridMessageEnvelope::WireEncode() const {
     return m_wire;
 }
 
-bool HybridMessageEnvelope::WireDecode(const ndn::Block& block) {
+bool
+HybridMessageEnvelope::WireDecode(const ndn::Block& block)
+{
+  return decodeEnvelope(block, false);
+}
+
+bool
+HybridMessageEnvelope::wireDecodeV3(const ndn::Block& block)
+{
+  Clear();
+  try {
+    HybridMessageEnvelope candidate;
+    if (!candidate.decodeEnvelope(block, true) || candidate.WireEncode() != block) {
+      return false;
+    }
+    *this = std::move(candidate);
+    return true;
+  }
+  catch (const std::exception&) {
+    return false;
+  }
+}
+
+bool
+HybridMessageEnvelope::decodeEnvelope(const ndn::Block& block, bool requireV3)
+{
     Clear();
     if (block.type() != tlv::HybridMessageEnvelopeType) {
         return false;
     }
     block.parse();
+    bool seenVersion = false;
     for (auto b : block.elements()) {
         if (b.type() == tlv::VersionType) {
+            if (seenVersion) return false;
+            seenVersion = true;
             version_ = ndn::readNonNegativeInteger(b);
         }
         else if (b.type() == tlv::AlgorithmType) {
@@ -2588,7 +2646,7 @@ bool HybridMessageEnvelope::WireDecode(const ndn::Block& block) {
         }
     }
     const bool isStreamGrant = messageType_ == "STREAM-GRANT";
-    const bool common = (version_ == 1 || version_ == 2) &&
+    const bool common = (requireV3 ? version_ == 3 : (version_ == 1 || version_ == 2)) &&
                         !algorithm_.empty() && !keyId_.empty() &&
                         !epochId_.empty();
     if (isStreamGrant) {

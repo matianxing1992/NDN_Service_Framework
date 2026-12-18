@@ -182,6 +182,19 @@ namespace ndn_service_framework
     // helpers below decode historical records and are not publication paths.
     std::optional<ndn::Name> parseSvsProducerActor(const ndn::Name& node,
                                                    const std::string& role);
+    /** One canonical component for a service or request identifier. */
+    ndn::name::Component makeInvocationComponent(const ndn::Name& value);
+    // Check fixed tails against the authenticated Producer, without legacy expanded names.
+    std::optional<RequestNameV2> parseRequestNameV3(
+        const ndn::Name& name, const ndn::Name& actor);
+    std::optional<ServiceSelectionNameV2> parseServiceSelectionNameV3(
+        const ndn::Name& name, const ndn::Name& actor);
+    std::optional<ResponseNameV2> parseResponseNameV3(
+        const ndn::Name& name, const ndn::Name& actor);
+    /** Allocate once per ACK, before preparing any wire candidates. */
+    ndn::Name makeAckPublicationName(const ndn::Name& logical);
+    std::optional<RequestAckNameV2> parseAckPublicationName(
+        const ndn::Name& name, const ndn::Name& actor);
     ndn::Name makeRequestNameV2(const ndn::Name& requesterName,
                                 const ndn::Name& serviceName,
                                 const ndn::Name& requestId);

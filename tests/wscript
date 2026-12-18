@@ -559,10 +559,12 @@ def build(bld):
         flags = ['-fPIC']
         links = []
         if suffix:
-            sources += [bld.path.find_node('unit-tests/producer-data-naming.t.cpp')]
+            sources += [bld.path.find_node('unit-tests/producer-data-naming.t.cpp'),
+                        bld.path.find_node('unit-tests/invocation-wire.t.cpp')]
             sources += [bld.srcnode.find_node('ndn-service-framework/' + name) for name in (
                 'ProducerDataNaming.cpp', 'PublishedContentName.cpp', 'ProtectedBlobManifest.cpp',
-                'HybridMessageCrypto.cpp')]
+                'HybridMessageCrypto.cpp', 'NDNSFMessages.cpp', 'invocation-wire.cpp',
+                'ProducerSignerPolicy.cpp', 'utils.cpp')]
             flags += ['-O0', '-g0', '-fno-omit-frame-pointer', '-fsanitize=address,undefined']
             links += ['-fsanitize=address,undefined']
         bld.program(target='../naming-static-publication' + suffix,

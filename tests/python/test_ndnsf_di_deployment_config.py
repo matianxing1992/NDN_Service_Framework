@@ -2302,13 +2302,13 @@ def test_prepare_cli_failure_is_not_successful_cleanup(ops, deployment, monkeypa
 
 
 def trust_resource_bytes(schema, extra=()):
-    rows = [(b'R', str(schema)), *extra, (b'O', str(schema) + '.producer-signers')]
+    rows = [(b'R', str(schema)), *extra]
     return b'NDNSF_TRUST_RESOURCES_V1\0' + b''.join(
         flag + b'\0' + path.encode() + b'\0' for flag, path in rows)
 
 
 @pytest.mark.parametrize('change', ['valid', 'version', 'truncated', 'flag', 'duplicate',
-                                  'missing-sidecar', 'extra-optional', 'trailing',
+                                  'retired-sidecar', 'extra-optional', 'trailing',
                                   'bytes', 'records', 'relative'])
 def test_native_trust_resource_record_boundary(ops, tmp_path, change):
     module = importlib.import_module('_spec217_ops.trust_resources')
@@ -2322,8 +2322,8 @@ def test_native_trust_resource_record_boundary(ops, tmp_path, change):
         raw = raw.replace(b'\0R\0', b'\0X\0')
     elif change == 'duplicate':
         raw = trust_resource_bytes(schema, [(b'R', str(schema))])
-    elif change == 'missing-sidecar':
-        raw = b'NDNSF_TRUST_RESOURCES_V1\0R\0' + str(schema).encode() + b'\0'
+    elif change == 'retired-sidecar':
+        raw = trust_resource_bytes(schema, [(b'O', str(schema) + '.producer-signers')])
     elif change == 'extra-optional':
         raw = trust_resource_bytes(schema, [(b'O', str(tmp_path / 'other'))])
     elif change == 'trailing':
@@ -2337,7 +2337,7 @@ def test_native_trust_resource_record_boundary(ops, tmp_path, change):
         raw = trust_resource_bytes(schema, [(b'R', 'relative.cert')])
     if change == 'valid':
         assert module.decode_resources(raw, schema) == {
-            str(schema): True, str(schema) + '.producer-signers': False}
+            str(schema): True}
     else:
         with pytest.raises(module.TrustResourceError):
             module.decode_resources(raw, schema)
@@ -2372,7 +2372,7 @@ def test_trust_probe_separates_streams_and_reaps_actual_child(ops, tmp_path, cha
         os.kill(child['pid'], 0)
 
 
-@pytest.mark.parametrize('change', ['valid', 'missing', 'optional-output', 'other-provider-output',
+@pytest.mark.parametrize('change', ['valid', 'missing', 'anchor-output', 'other-provider-output',
                                   'storage', 'credential', 'unreadable', 'symlink'])
 def test_trust_resources_protect_all_outputs_and_absent_candidates(ops, deployment, change):
     parser, _ = ops
@@ -2382,14 +2382,13 @@ def test_trust_resources_protect_all_outputs_and_absent_candidates(ops, deployme
     schema = Path(config['security']['trust_schema'])
     anchor = root / 'public-anchor.cert'
     anchor.write_bytes(b'path-admission fixture; native certificate validation is separate')
-    sidecar = str(schema) + '.producer-signers'
-    records = {str(schema): True, str(anchor): True, sidecar: False}
+    records = {str(schema): True, str(anchor): True}
     if change == 'missing':
         anchor.unlink()
-    elif change == 'optional-output':
-        config['requester']['turns'][0]['output_file'] = sidecar
+    elif change == 'anchor-output':
+        config['requester']['turns'][0]['output_file'] = str(anchor)
     elif change == 'other-provider-output':
-        next(a for a in config['actors'] if a['id'] == 'p1')['parameters']['statistics-file'] = sidecar
+        next(a for a in config['actors'] if a['id'] == 'p1')['parameters']['statistics-file'] = str(anchor)
     elif change == 'storage':
         config['storage']['cache_root'] = str(root)
     elif change == 'credential':
@@ -2397,7 +2396,7 @@ def test_trust_resources_protect_all_outputs_and_absent_candidates(ops, deployme
     elif change == 'unreadable':
         if os.geteuid() == 0:
             pytest.skip('root bypasses ordinary read permissions')
-        Path(sidecar).touch(mode=0)
+        anchor.chmod(0)
     elif change == 'symlink':
         anchor.unlink()
         anchor.symlink_to(schema)
@@ -2409,10 +2408,10 @@ def test_trust_resources_protect_all_outputs_and_absent_candidates(ops, deployme
             with pytest.raises(RuntimeError):
                 module.admit_resources(config, records)
         assert config == before
-        assert not Path(sidecar).exists() or change == 'unreadable'
+        assert anchor.exists() == (change != 'missing')
     finally:
         if change == 'unreadable':
-            Path(sidecar).chmod(0o600)
+            anchor.chmod(0o600)
 
 
 @pytest.mark.parametrize('change', ['valid', 'requester-output', 'provider-output', 'missing'])
@@ -2420,13 +2419,12 @@ def test_host_trust_admission_precedes_generated_files(ops, deployment, monkeypa
     parser, _ = ops
     root, raw = deployment
     schema = root / 'trust.conf'
-    sidecar = str(schema) + '.producer-signers'
     anchor = root / 'anchor.cert'
     anchor.write_bytes(b'input preserved')
     if change == 'requester-output':
-        raw['requester']['turns'][0]['output_file'] = sidecar
+        raw['requester']['turns'][0]['output_file'] = str(anchor)
     elif change == 'provider-output':
-        raw['actors'][-1]['parameters'] = {'statistics-file': sidecar}
+        raw['actors'][-1]['parameters'] = {'statistics-file': str(anchor)}
     elif change == 'missing':
         anchor.unlink()
     source = write_config(root, raw)
@@ -2440,7 +2438,7 @@ def test_host_trust_admission_precedes_generated_files(ops, deployment, monkeypa
         assert selected_schema == str(schema) and timeout == 2
         assert not (operation / 'state.json').exists()
         inspected.append(command)
-        return {str(schema): True, str(anchor): True, sidecar: False}, {}
+        return {str(schema): True, str(anchor): True}, {}
 
     def stop_before_roles(_):
         assert change == 'valid'
@@ -2455,7 +2453,7 @@ def test_host_trust_admission_precedes_generated_files(ops, deployment, monkeypa
     with pytest.raises(RuntimeError, match='CONTROLLED_HOST_PREFLIGHT_STOP' if change == 'valid'
                        else 'TRUST_RESOURCE_'):
         cluster._up(source, operation, 2)
-    assert len(inspected) == 1 and not Path(sidecar).exists()
+    assert len(inspected) == 1 and anchor.exists() == (change != 'missing')
     assert schema.read_bytes() == b'configuration path fixture\n'
 
 
@@ -2464,10 +2462,11 @@ def test_host_cli_preserves_failed_native_probe_evidence(ops, deployment, capsys
     _, cli = ops
     root, config = deployment
     schema = root / 'trust.conf'
-    sidecar = str(schema) + '.producer-signers'
+    anchor = root / 'trusted.crt'
+    anchor.write_bytes(b'anchor')
     if change == 'admission':
-        config['requester']['turns'][0]['output_file'] = sidecar
-    payload = b'broken' if change == 'framing' else trust_resource_bytes(schema)
+        config['requester']['turns'][0]['output_file'] = str(anchor)
+    payload = b'broken' if change == 'framing' else trust_resource_bytes(schema, [(b'R', str(anchor))])
     program = '#!' + sys.executable + '\nimport sys,time\n'
     program += ('time.sleep(30)\n' if change in ('timeout', 'cancel') else
                 'sys.stdout.buffer.write(bytes.fromhex(' + repr(payload.hex()) + '))\n')
@@ -2508,7 +2507,7 @@ def test_host_cli_preserves_failed_native_probe_evidence(ops, deployment, capsys
     assert proof['wall_seconds'] > 0 and len(proof['cleanup']) == 1
     assert proof['cleanup'][0]['reaped'] and not proof['cleanup'][0]['forced']
     assert 'stdout_base64' in proof and 'stderr_base64' in proof
-    assert not Path(sidecar).exists()
+    assert anchor.read_bytes() == b'anchor'
     assert schema.read_bytes() == b'configuration path fixture\n'
 
 

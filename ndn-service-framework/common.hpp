@@ -1065,10 +1065,23 @@ namespace ndn_service_framework{
                 existing->second.second = now;
                 return true;
             }
-            try {
-                if (!m_producerSigners.findValidatedInvocationProducer(data)) return true;
+            // A signer covering an ancestor with a reserved word in its identity
+            // cannot claim a packet belonging to the exact invocation suffix.
+            const auto at = [&name] (size_t tail, const char* category) {
+                return name.size() >= tail &&
+                       name[name.size() - tail] == ndn::name::Component("NDNSF") &&
+                       name[name.size() - tail + 1] == ndn::name::Component(category);
+            };
+            const auto producer = m_producerSigners.findValidatedInvocationProducer(data);
+            const size_t tail = at(6, "REQUEST") ? 6 :
+                (at(7, "RESPONSE") || at(7, "SELECTION") || at(7, "ACK")) ? 7 :
+                (at(8, "ACK") && name[-3].isVersion()) ? 8 : 0;
+            if (tail != 0) {
+                if (!producer || producer->size() + tail != name.size()) return false;
             }
-            catch (const std::exception&) { return false; }
+            else if (!producer) {
+                return true;
+            }
             if (m_invocationSegmentSigners.size() >= 4096) return false;
             m_invocationSegmentSigners.emplace(base, std::make_pair(signer, now));
             return true;

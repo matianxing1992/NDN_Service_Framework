@@ -59,7 +59,7 @@ BOOST_FIXTURE_TEST_CASE(OwnerDelegateAndForeignSigner, PermissionFixture)
     producer.toUri(ndn::name::UriFormat::CANONICAL) + "\"\n signer \"/org/delegate\"\n}\n");
   ProducerSignerPolicy delegated(path);
   BOOST_CHECK(delegated.allowsValidatedSigner(ownerPacket, producer));
-  BOOST_CHECK(delegated.allowsValidatedSigner(delegatePacket, producer));
+  BOOST_CHECK(!delegated.allowsValidatedSigner(delegatePacket, producer));
   BOOST_CHECK(!delegated.allowsValidatedSigner(foreignPacket, producer));
   BOOST_CHECK(!delegated.allowsValidatedSigner(delegatePacket, ndn::Name("/org")));
   auto differentNamespace = delegatePacket;
@@ -71,7 +71,7 @@ BOOST_FIXTURE_TEST_CASE(OwnerDelegateAndForeignSigner, PermissionFixture)
   BOOST_CHECK(!delegated.allowsValidatedSigner(delegatePacket, ndn::Name{}));
 }
 
-BOOST_FIXTURE_TEST_CASE(InvalidPermissionFilesFailClosed, PermissionFixture)
+BOOST_FIXTURE_TEST_CASE(RetiredPermissionFilesAreIgnored, PermissionFixture)
 {
   for (const auto& text : {
       "unknown {}", "producer-signer { producer /p }",
@@ -81,13 +81,16 @@ BOOST_FIXTURE_TEST_CASE(InvalidPermissionFilesFailClosed, PermissionFixture)
       "producer-signer { producer /p producer /p signer /d }",
       "producer-signer { producer /p signer /d } producer-signer { producer /p signer /d }"}) {
     const auto path = write(text);
-    BOOST_CHECK_THROW(ProducerSignerPolicy{path}, std::exception);
+    BOOST_CHECK_NO_THROW(ProducerSignerPolicy{path});
   }
-  BOOST_CHECK_THROW(ProducerSignerPolicy{write(std::string(65537, 'x'))}, std::exception);
-  BOOST_CHECK_THROW(ProducerSignerPolicy{directory.string()}, std::exception);
+  BOOST_CHECK_NO_THROW(ProducerSignerPolicy{write(std::string(65537, 'x'))});
+  BOOST_CHECK_NO_THROW(ProducerSignerPolicy{directory.string()});
+  const auto loop = directory / "loop";
+  std::filesystem::create_symlink(loop, loop);
+  BOOST_CHECK_NO_THROW(ProducerSignerPolicy{loop.string()});
   const auto dangling = directory / "dangling";
   std::filesystem::create_symlink(directory / "absent", dangling);
-  BOOST_CHECK_THROW(ProducerSignerPolicy{dangling.string()}, std::exception);
+  BOOST_CHECK_NO_THROW(ProducerSignerPolicy{dangling.string()});
   BOOST_CHECK_NO_THROW(ProducerSignerPolicy{(directory / "absent").string()});
 }
 

@@ -1913,7 +1913,7 @@ BOOST_AUTO_TEST_CASE(SemanticManifestCategoriesKeepOriginalBlobPackets)
    }
   }
 }
-BOOST_AUTO_TEST_CASE(DelegatedProducerSignaturesAreCheckedForRootAndEverySegment)
+BOOST_AUTO_TEST_CASE(OnlyProducerSignaturesPassForRootAndEverySegment)
 {
   ScopedEnvironmentValue timeout("NDNSF_REQUEST_LARGE_FETCH_TIMEOUT_MS", "2000");
   const auto root = fs::temp_directory_path() / ("spec201-delegated-" + std::to_string(::getpid()));
@@ -1926,8 +1926,8 @@ BOOST_AUTO_TEST_CASE(DelegatedProducerSignaturesAreCheckedForRootAndEverySegment
   const auto schema = (root / "trust.conf").string();
   {
     std::ofstream out(schema);
-    // Both identities are cryptographically trusted using explicit certificate
-    // anchors below; only the delegate has permission for the Producer namespace.
+    // All identities are cryptographically trusted using explicit certificate
+    // anchors below; only the owner has permission for the Producer namespace.
     out << "rule { id delegated-fixture for data checker { type customized "
            "sig-type rsa-sha256 key-locator { type name regex \"^<>*$\" } } }\n";
     out.close();
@@ -1946,12 +1946,15 @@ BOOST_AUTO_TEST_CASE(DelegatedProducerSignaturesAreCheckedForRootAndEverySegment
   const auto receiver = makeRsaIdentity(keys, ndn::Name("/spec201/delegated-receiver"));
   const auto authority = makeRsaIdentity(keys, ndn::Name("/spec201/delegated-authority"));
   {
+    const auto ownerAnchor = (root / "owner.cert").string();
+    ndn::io::save(owner, ownerAnchor);
     const auto delegateAnchor = (root / "delegate.cert").string();
     const auto foreignAnchor = (root / "foreign.cert").string();
     ndn::io::save(delegate, delegateAnchor);
     ndn::io::save(foreign, foreignAnchor);
     std::ofstream out(schema, std::ios::app);
-    out << "trust-anchor { type file file-name \"" << delegateAnchor << "\" }\n"
+    out << "trust-anchor { type file file-name \"" << ownerAnchor << "\" }\n"
+        << "trust-anchor { type file file-name \"" << delegateAnchor << "\" }\n"
         << "trust-anchor { type file file-name \"" << foreignAnchor << "\" }\n";
     out.close();
     BOOST_REQUIRE(out.good());
@@ -1985,7 +1988,7 @@ BOOST_AUTO_TEST_CASE(DelegatedProducerSignaturesAreCheckedForRootAndEverySegment
                                 authority, schema);
   provider.useSigningKeyChainForTest(keys);
   provider.cacheHybridReceiveKeyForTest(sendKey.keyId, sendKey.epochId, sendKey.key);
-  enum class SigningCase { Delegate, ForeignRoot, ForeignSegment, InvalidRootSignature };
+  enum class SigningCase { Owner, Delegate, ForeignRoot, ForeignSegment, InvalidRootSignature };
   SigningCase signingCase = SigningCase::Delegate;
   std::size_t servedRoots = 0, servedSegments = 0;
   ndn::signal::ScopedConnection connection = receivingFace.onSendInterest.connect(
@@ -1998,7 +2001,8 @@ BOOST_AUTO_TEST_CASE(DelegatedProducerSignaturesAreCheckedForRootAndEverySegment
         ndn::Data packet(ndn::Block(ndn::span<const std::uint8_t>(wire.data(), wire.size())));
         BOOST_REQUIRE(interest.matchesData(packet));
         const auto& signer = (isRoot && signingCase == SigningCase::ForeignRoot) ||
-                             (!isRoot && signingCase == SigningCase::ForeignSegment) ? foreign : delegate;
+                             (!isRoot && signingCase == SigningCase::ForeignSegment) ? foreign :
+                             signingCase == SigningCase::Delegate ? delegate : owner;
         keys.sign(packet, ndn::security::signingByIdentity(signer.getIdentity()));
         BOOST_REQUIRE(ndn::security::verifySignature(packet,
           keys.getPib().getIdentity(signer.getIdentity()).getDefaultKey()));
@@ -2011,12 +2015,12 @@ BOOST_AUTO_TEST_CASE(DelegatedProducerSignaturesAreCheckedForRootAndEverySegment
         receivingFace.receive(packet);
       }
       else {
-        for (const auto& certificate : {delegate, foreign}) {
+        for (const auto& certificate : {owner, delegate, foreign}) {
           if (interest.matchesData(certificate)) receivingFace.receive(certificate);
         }
       }
     });
-  for (const auto candidate : {SigningCase::Delegate, SigningCase::ForeignRoot,
+  for (const auto candidate : {SigningCase::Owner, SigningCase::Delegate, SigningCase::ForeignRoot,
                                SigningCase::ForeignSegment, SigningCase::InvalidRootSignature}) {
     signingCase = candidate;
     servedRoots = servedSegments = 0;
@@ -2027,13 +2031,13 @@ BOOST_AUTO_TEST_CASE(DelegatedProducerSignaturesAreCheckedForRootAndEverySegment
       receivingFace.processEvents(ndn::time::milliseconds(1));
     const auto result = pending.get();
     BOOST_CHECK_EQUAL(servedRoots, 1);
-    if (candidate == SigningCase::Delegate) {
+    if (candidate == SigningCase::Owner) {
       BOOST_REQUIRE_MESSAGE(result.success, result.errorMessage);
       BOOST_CHECK_EQUAL_COLLECTIONS(result.plaintext.begin(), result.plaintext.end(),
                                     plaintext.begin(), plaintext.end());
       BOOST_CHECK_GT(servedSegments, 1);
     }
-    else if (candidate == SigningCase::ForeignRoot) {
+    else if (candidate == SigningCase::ForeignRoot || candidate == SigningCase::Delegate) {
       BOOST_CHECK(!result.success);
       BOOST_CHECK_EQUAL(result.errorMessage, "manifest signer is not authorized for its Producer");
       BOOST_CHECK_EQUAL(servedSegments, 0);

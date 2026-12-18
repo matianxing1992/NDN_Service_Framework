@@ -281,7 +281,7 @@ struct Fixture
 
 BOOST_AUTO_TEST_SUITE(MessageValidatorFixedRoot)
 
-BOOST_AUTO_TEST_CASE(ResourceInspectionSharesFixedAnchorPathsAndOptionalSignerPolicy)
+BOOST_AUTO_TEST_CASE(ResourceInspectionSharesFixedAnchorPathsWithoutSignerPolicy)
 {
   Fixture fixture;
   const auto chain = makeChain(fixture.keys);
@@ -289,24 +289,16 @@ BOOST_AUTO_TEST_CASE(ResourceInspectionSharesFixedAnchorPathsAndOptionalSignerPo
   std::ofstream(schema, std::ios::app) <<
     "trust-anchor { type file file-name root.cert }\n";
   const auto resources = enumerateTrustSchemaResources(schema.string());
-  BOOST_REQUIRE_EQUAL(resources.size(), 3U);
+  BOOST_REQUIRE_EQUAL(resources.size(), 2U);
   BOOST_CHECK_EQUAL(resources[0].path, schema.string());
   BOOST_CHECK(resources[0].required);
   BOOST_CHECK_EQUAL(resources[1].path, (schema.parent_path() / "root.cert").string());
   BOOST_CHECK(resources[1].required);
-  BOOST_CHECK_EQUAL(resources[2].path, schema.string() + ".producer-signers");
-  BOOST_CHECK(!resources[2].required);
-  BOOST_CHECK(!std::filesystem::exists(resources[2].path));
-  BOOST_CHECK_NO_THROW(MessageValidator(schema.string(), std::nullopt, &fixture.face));
-  std::ofstream(resources[2].path) <<
-    "producer-signer { producer /delegated signer /trust-fixture/ca/actor }\n";
-  const auto withPolicy = enumerateTrustSchemaResources(schema.string());
-  BOOST_REQUIRE_EQUAL(withPolicy.size(), resources.size());
-  BOOST_CHECK_EQUAL(withPolicy[2].path, resources[2].path);
-  BOOST_CHECK(!withPolicy[2].required);
+  std::ofstream(schema.string() + ".producer-signers") << "retired";
+  BOOST_CHECK_EQUAL(enumerateTrustSchemaResources(schema.string()).size(), 2U);
   BOOST_CHECK_NO_THROW(MessageValidator(schema.string(), std::nullopt, &fixture.face));
   std::filesystem::remove(resources[1].path);
-  BOOST_CHECK_EQUAL(enumerateTrustSchemaResources(schema.string()).size(), 3U);
+  BOOST_CHECK_EQUAL(enumerateTrustSchemaResources(schema.string()).size(), 2U);
   BOOST_CHECK_THROW(MessageValidator(schema.string(), std::nullopt, &fixture.face),
                     std::exception);
 }
@@ -325,7 +317,7 @@ BOOST_AUTO_TEST_CASE(ResourceInspectionRejectsUnsupportedMalformedAndOversizedSc
     BOOST_CHECK_THROW(enumerateTrustSchemaResources(schema.string()), std::exception);
   }
   std::ofstream(schema, std::ios::trunc) << "trust-anchor { type base64 base64-string AA== }";
-  BOOST_CHECK_EQUAL(enumerateTrustSchemaResources(schema.string()).size(), 2U);
+  BOOST_CHECK_EQUAL(enumerateTrustSchemaResources(schema.string()).size(), 1U);
   std::ofstream(schema, std::ios::trunc) <<
     std::string(MAX_TRUST_SCHEMA_INSPECTION_BYTES + 1, ' ');
   BOOST_CHECK_THROW(enumerateTrustSchemaResources(schema.string()), std::exception);

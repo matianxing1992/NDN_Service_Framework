@@ -20525,7 +20525,7 @@ namespace ndn_service_framework
             // the intended recipient still checks the decrypted target and
             // all current Controller and permission constraints below.
             const auto routedProvider = detail::targetedRequestProvider(requestV2->requestId);
-            if (routedProvider && *routedProvider != identity) {
+            if (detail::hasTargetedPrefix(requestV2->requestId) && routedProvider != identity) {
                 return;
             }
             logValidatedPublicationAudit(
@@ -20758,6 +20758,11 @@ void ServiceProvider::finishDecodedRequestOnEventLoop(
         return;
     }
 
+    if (detail::hasTargetedPrefix(requestId) &&
+        (requestMessage.getRequestMode() == tlv::NormalRequest ||
+         detail::targetedRequestProvider(requestId) != requestMessage.getTargetProvider())) {
+        return;
+    }
     if (m_useTokens && requestMessage.getUserToken().empty()) {
         NDN_LOG_ERROR("OnRequestDecryptionSuccessCallbackV2: Missing UserToken");
         return;
@@ -26896,8 +26901,7 @@ opaque_selection_committed:
             return;
         }
         ndn::Name regexServiceName;
-        if (serviceName.size() <= 1) regexServiceName = serviceName;
-        else regexServiceName.append(makeReversibleNameComponent(serviceName));
+        regexServiceName.append(makeInvocationComponent(serviceName));
         const std::string regex =
             "^(<>*)" + NameToRegexString(ndn::Name("/NDNSF/REQUEST")) +
             ndn_service_framework::NameToRegexString(regexServiceName) +

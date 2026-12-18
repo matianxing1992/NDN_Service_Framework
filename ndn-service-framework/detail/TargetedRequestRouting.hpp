@@ -19,24 +19,33 @@ inline ndn::Name makeTargetedRequestId(const ndn::Name& provider,
   if (provider.empty() || freshId.size() != 1)
     return freshId;
   const auto value = std::string(TARGETED_REQUEST_ID_PREFIX) +
-                     provider.toUri() + "|" + freshId.toUri();
+                     provider.toUri(ndn::name::UriFormat::CANONICAL) + "|" +
+                     freshId.toUri(ndn::name::UriFormat::CANONICAL);
   // Large or unusual legacy IDs keep their original processing path.
   if (value.size() > MAX_TARGETED_REQUEST_ID_BYTES)
     return freshId;
   return ndn::Name().append(value.begin(), value.end());
 }
 
+inline bool
+hasTargetedPrefix(const ndn::Name& requestId)
+{
+  if (requestId.empty() || !requestId[0].isGeneric() ||
+      requestId[0].value_size() < TARGETED_REQUEST_ID_PREFIX.size()) {
+    return false;
+  }
+  return std::string_view(reinterpret_cast<const char*>(requestId[0].value()),
+                          TARGETED_REQUEST_ID_PREFIX.size()) == TARGETED_REQUEST_ID_PREFIX;
+}
+
 inline std::optional<ndn::Name> targetedRequestProvider(const ndn::Name& requestId)
 {
-  if (requestId.size() != 1 ||
-      requestId[0].type() != ndn::tlv::GenericNameComponent ||
+  if (requestId.size() != 1 || !hasTargetedPrefix(requestId) ||
       requestId[0].value_size() > MAX_TARGETED_REQUEST_ID_BYTES)
     return std::nullopt;
   const auto& component = requestId[0];
   const std::string_view value(reinterpret_cast<const char*>(component.value()),
                                component.value_size());
-  if (value.substr(0, TARGETED_REQUEST_ID_PREFIX.size()) != TARGETED_REQUEST_ID_PREFIX)
-    return std::nullopt;
   const auto separator = value.find('|', TARGETED_REQUEST_ID_PREFIX.size());
   if (separator == std::string_view::npos)
     return std::nullopt;
@@ -47,7 +56,8 @@ inline std::optional<ndn::Name> targetedRequestProvider(const ndn::Name& request
     const ndn::Name provider(target);
     const ndn::Name originalId(nonce);
     if (provider.empty() || originalId.size() != 1 ||
-        provider.toUri() != target || originalId.toUri() != nonce)
+        provider.toUri(ndn::name::UriFormat::CANONICAL) != target ||
+        originalId.toUri(ndn::name::UriFormat::CANONICAL) != nonce)
       return std::nullopt;
     return provider;
   }

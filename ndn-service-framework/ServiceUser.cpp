@@ -11171,6 +11171,10 @@ namespace ndn_service_framework
         }
 
         const ndn::Name requestId = detail::makeTargetedRequestId(provider, makeRequestId());
+        if (detail::targetedRequestProvider(requestId) != provider) {
+            NDN_LOG_ERROR("Cannot encode the targeted request identity");
+            return {};
+        }
         // The provider compares the request's ControllerVersion against its
         // installed PolicyStatus and rejects a versionless request as stale
         // (fail-closed authority snapshot).  Attach or verify the version
@@ -12844,86 +12848,33 @@ namespace ndn_service_framework
                                            const ndn::Name& expectedProducer,
                                            bool allowTransport) const
     {
-      if (category != "ACK" && category != "RESPONSE") {
+      const bool transport = allowTransport && name.size() > 2 &&
+                             name[-2].isVersion() && name[-1].isSegment();
+      const auto logical = transport ? name.getPrefix(-2) : name;
+      if (logical.size() <= 5) {
+        return std::nullopt;
+      }
+      const auto actor = logical.getPrefix(-5);
+      if (!expectedProducer.empty() && actor != expectedProducer) {
         return std::nullopt;
       }
       std::optional<ResponseNameV2> result;
-      bool ambiguous = false;
-      const auto inspect = [&](const ndn::Name& candidateName) {
-        // The V2 parser first handles the canonical single-component service
-        // and request-ID shape (including multi-component Names encoded as one
-        // reversible component).  The legacy pending-name scan below remains
-        // for historical multi-component wire names.
-        {
-          std::optional<ResponseNameV2> direct;
-          if (category == "ACK") {
-            const auto ack = parseRequestAckNameV2(candidateName);
-            if (ack) {
-              direct = ResponseNameV2{ack->providerName, ack->requesterName,
-                                      ack->serviceName, ack->requestId};
-            }
-          }
-          else {
-            direct = parseResponseNameV2(candidateName);
-          }
-          const auto pending = direct ? m_pendingCalls.find(direct->requestId)
-                                      : m_pendingCalls.end();
-          if (direct && pending != m_pendingCalls.end() &&
-              pending->second.serviceName == direct->serviceName &&
-              direct->requesterName == identity &&
-              (expectedProducer.empty() || direct->providerName == expectedProducer)) {
-            result = std::move(direct);
-            return;
-          }
+      if (category == "ACK") {
+        if (auto ack = parseRequestAckNameV2(logical)) {
+          result = ResponseNameV2{actor, ack->requesterName, ack->serviceName, ack->requestId};
         }
-        // Producer, NDNSF, category, recipient and service are all nonempty.
-        // Pending hits fix the service length and hence the Producer boundary.
-        for (size_t start = 5; start < candidateName.size(); ++start) {
-          const auto requestId = candidateName.getSubName(start);
-          const auto pending = m_pendingCalls.find(requestId);
-          if (pending == m_pendingCalls.end()) {
-            continue;
-          }
-          const auto& service = pending->second.serviceName;
-          if (start <= service.size() + 3) {
-            continue;
-          }
-          const auto producer = candidateName.getPrefix(start - service.size() - 3);
-          if (!expectedProducer.empty() && producer != expectedProducer) {
-            continue;
-          }
-          std::optional<ResponseNameV2> candidate;
-          if (category == "ACK") {
-            const auto ack = parseRequestAckNameV2(candidateName, producer, service);
-            if (ack) {
-              candidate = ResponseNameV2{ack->providerName, ack->requesterName,
-                                         ack->serviceName, ack->requestId};
-            }
-          }
-          else {
-            candidate = parseResponseNameV2(candidateName, producer, service);
-          }
-          if (!candidate || candidate->requestId != requestId ||
-              candidate->requesterName != identity) {
-            continue;
-          }
-          if (result && (result->providerName != candidate->providerName ||
-                         result->serviceName != candidate->serviceName ||
-                         result->requestId != candidate->requestId)) {
-            ambiguous = true;
-            return;
-          }
-          result = std::move(candidate);
-        }
-      };
-      inspect(name);
-      if (!ambiguous && allowTransport && name.size() >= 2 &&
-          name[-2].isVersion() && name[-1].isSegment()) {
-        // Keep both interpretations: typed suffixes may also belong to a
-        // caller-supplied request ID. Never prefer one ambiguous invocation.
-        inspect(name.getPrefix(-2));
       }
-      return ambiguous ? std::nullopt : result;
+      else if (category == "RESPONSE") {
+        result = parseResponseNameV3(logical, actor);
+      }
+      if (!result || result->requesterName != identity) {
+        return std::nullopt;
+      }
+      const auto pending = m_pendingCalls.find(result->requestId);
+      if (pending == m_pendingCalls.end() || pending->second.serviceName != result->serviceName) {
+        return std::nullopt;
+      }
+      return result;
     }
 
     std::optional<RequestAckNameV2> ServiceUser::parsePendingAckName(const ndn::Name& name) const
@@ -18405,83 +18356,20 @@ void ServiceUser::finishRequestAckOnEventLoop(
     std::optional<RequestNameV2>
     ServiceUser::resolvePendingPublicationContext(const ndn::Name& messageName) const
     {
-      const auto type = hybridMessageTypeForName(messageName, identity);
-      if (type != "REQUEST" && type != "SELECTION") {
+      auto result = parseRequestNameV3(messageName, identity);
+      if (!result) {
+        const bool decision = messageName.size() == identity.size() + 6;
+        const auto selection = parseServiceSelectionNameV3(
+          decision ? messageName.getPrefix(-1) : messageName, identity);
+        if (!selection || (decision && !parseServiceSelectionDecisionNameV2(
+              messageName, identity, selection->serviceName))) {
+          return std::nullopt;
+        }
+        result = RequestNameV2{identity, selection->serviceName, selection->requestId};
+      }
+      const auto pending = m_pendingCalls.find(result->requestId);
+      if (pending == m_pendingCalls.end() || pending->second.serviceName != result->serviceName) {
         return std::nullopt;
-      }
-
-      // Canonical V2 publication names encode multi-component service and
-      // request IDs as single reversible components.  Resolve that shape
-      // directly; the component-boundary scan below remains for legacy names.
-      if (type == "REQUEST") {
-        if (const auto parsed = parseRequestNameV2(messageName);
-            parsed && parsed->requesterName == identity) {
-          const auto pending = m_pendingCalls.find(parsed->requestId);
-          if (pending != m_pendingCalls.end() &&
-              pending->second.serviceName == parsed->serviceName) {
-            return parsed;
-          }
-        }
-      }
-      else {
-        if (const auto selection = parseServiceSelectionNameV2(messageName);
-            selection && selection->requesterName == identity) {
-          const auto pending = m_pendingCalls.find(selection->requestId);
-          if (pending != m_pendingCalls.end() &&
-              pending->second.serviceName == selection->serviceName) {
-            return RequestNameV2{identity, selection->serviceName, selection->requestId};
-          }
-        }
-        if (const auto decision = parseServiceSelectionDecisionNameV2(messageName);
-            decision && decision->requesterName == identity) {
-          const auto pending = m_pendingCalls.find(decision->requestId);
-          if (pending != m_pendingCalls.end() &&
-              pending->second.serviceName == decision->serviceName) {
-            return RequestNameV2{identity, decision->serviceName, decision->requestId};
-          }
-        }
-      }
-
-      std::optional<RequestNameV2> result;
-      const auto checkCandidate = [&](const ndn::Name& requestId) {
-        const auto pending = m_pendingCalls.find(requestId);
-        if (pending == m_pendingCalls.end() || (result && result->requestId == requestId)) {
-          return;
-        }
-        const auto& service = pending->second.serviceName;
-        bool matches = false;
-        if (type == "REQUEST") {
-          const auto parsed = parseRequestNameV2(messageName, identity, service);
-          matches = parsed && parsed->requestId == requestId;
-        }
-        else {
-          const auto selection = parseServiceSelectionNameV2(messageName, identity, service);
-          matches = selection && selection->requestId == requestId;
-          if (!matches) {
-            const auto decision = parseServiceSelectionDecisionNameV2(messageName, identity, service);
-            matches = decision && decision->requestId == requestId;
-          }
-        }
-        if (!matches) {
-          return;
-        }
-        if (result) {
-          throw std::runtime_error("ambiguous hybrid publication context");
-        }
-        result = RequestNameV2{identity, service, requestId};
-      };
-
-      // Every valid context has a nonempty service and request ID. Consider
-      // component boundaries only, then validate each pending hit with the
-      // contextual parser. This preserves ambiguity checks without scanning
-      // unrelated outstanding calls, including arbitrary multi-component IDs.
-      const size_t firstRequestComponent = identity.size() + (type == "REQUEST" ? 3 : 4);
-      for (size_t start = firstRequestComponent; start < messageName.size(); ++start) {
-        checkCandidate(messageName.getSubName(start));
-        if (type == "SELECTION" && start + 1 < messageName.size()) {
-          // Only the existing decision parser may recognize the attempt suffix.
-          checkCandidate(messageName.getSubName(start, messageName.size() - start - 1));
-        }
       }
       return result;
     }

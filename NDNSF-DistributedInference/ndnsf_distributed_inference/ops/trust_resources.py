@@ -41,7 +41,7 @@ def decode_resources(raw, schema):
         raise TrustResourceError('TRUST_RESOURCE_OUTPUT_LIMIT')
     fields = raw.split(b'\0')
     if (fields[0] != b'NDNSF_TRUST_RESOURCES_V1' or fields[-1] != b'' or
-            len(fields) < 6 or len(fields) % 2 or (len(fields) - 2) // 2 > MAX_RECORDS):
+            len(fields) < 4 or len(fields) % 2 or (len(fields) - 2) // 2 > MAX_RECORDS):
         raise TrustResourceError('TRUST_RESOURCE_FRAMING')
     records = {}
     for index in range(1, len(fields) - 1, 2):
@@ -58,10 +58,9 @@ def decode_resources(raw, schema):
             raise TrustResourceError('TRUST_RESOURCE_DUPLICATE')
         records[text] = flag == b'R'
     schema = str(schema)
-    if records.get(schema) is not True or schema + '.producer-signers' not in records:
+    if records.get(schema) is not True:
         raise TrustResourceError('TRUST_RESOURCE_SCHEMA_BINDING')
-    if any(not required and path != schema + '.producer-signers'
-           for path, required in records.items()):
+    if not all(records.values()):
         raise TrustResourceError('TRUST_RESOURCE_OPTIONAL_BINDING')
     return records
 

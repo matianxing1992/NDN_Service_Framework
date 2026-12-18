@@ -65,7 +65,7 @@ enumerateTrustSchemaResources(const std::string& filename)
     hasAnchor = true;
     if (const auto file = trust_schema_detail::fixedAnchorFile(entry.second, schema)) {
       if (seen.insert(file->string()).second) {
-        if (resources.size() >= MAX_TRUST_SCHEMA_RESOURCES - 1)
+        if (resources.size() >= MAX_TRUST_SCHEMA_RESOURCES)
           throw std::runtime_error("trust schema exceeds inspection resource limit");
         resources.push_back({file->string(), true});
       }
@@ -73,8 +73,6 @@ enumerateTrustSchemaResources(const std::string& filename)
   }
   if (!hasAnchor)
     throw std::runtime_error("NDNSF trust schema must contain a fixed trust anchor");
-  if (seen.insert(schema + ".producer-signers").second)
-    resources.push_back({schema + ".producer-signers", false});
   return resources;
 }
 

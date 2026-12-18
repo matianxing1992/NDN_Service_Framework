@@ -22,7 +22,6 @@ constexpr size_t MAX_TRUST_SCHEMA_INSPECTION_BYTES = 1024 * 1024;
 constexpr size_t MAX_TRUST_SCHEMA_RESOURCES = 1024;
 
 /** Enumerate fixed-schema inputs without opening referenced certificates.
- *  The optional Producer signer policy is returned even when absent.
  *  Inspection is bounded by MAX_TRUST_SCHEMA_INSPECTION_BYTES and
  *  MAX_TRUST_SCHEMA_RESOURCES; it does not replace runtime validation.
  */

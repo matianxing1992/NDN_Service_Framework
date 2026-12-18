@@ -1,4 +1,5 @@
 #include "utils.hpp"
+#include "detail/TargetedRequestRouting.hpp"
 #include "ProducerDataNaming.hpp"
 #include "RequestConfidentiality.hpp"
 
@@ -11,6 +12,7 @@
 #include <iomanip>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <openssl/rand.h>
 
 namespace ndn_service_framework
@@ -320,14 +322,10 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
             dst.append(ndn::name::Component(value.toUri(ndn::name::UriFormat::CANONICAL)));
         }
 
-        // Protocol message names keep one component per logical service/request
-        // identifier.  A single-component identifier stays raw; a multi-component
-        // application Name is carried as one reversible URI component.
         void
         appendProtocolNameComponent(ndn::Name& dst, const ndn::Name& value)
         {
-            if (value.size() <= 1) dst.append(value);
-            else dst.append(makeReversibleNameComponent(value));
+            dst.append(makeInvocationComponent(value));
         }
 
         std::optional<ndn::Name>
@@ -527,6 +525,102 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         return node.getPrefix(-2);
     }
 
+    ndn::name::Component
+    makeInvocationComponent(const ndn::Name& value)
+    {
+        if (value.empty()) {
+            throw std::invalid_argument("empty invocation field");
+        }
+        if (value.size() == 1 && value[0].isGeneric() &&
+            !parseReversibleNameComponent(value[0])) {
+            return value[0];
+        }
+        return makeReversibleNameComponent(value);
+    }
+
+    namespace {
+
+    template<typename Parsed>
+    std::optional<Parsed>
+    parseInvocation(const ndn::Name& name, const ndn::Name& actor, const char* category)
+    {
+        constexpr bool hasPeer = !std::is_same_v<Parsed, RequestNameV2>;
+        if (actor.empty() || name.size() != actor.size() + (hasPeer ? 5 : 4) ||
+            !actor.isPrefixOf(name) || name[actor.size()] != ndn::name::Component("NDNSF") ||
+            name[actor.size() + 1] != ndn::name::Component(category)) {
+            return std::nullopt;
+        }
+        const auto service = parseProtocolNameComponent(name, name.size() - 2);
+        const auto id = parseProtocolNameComponent(name, name.size() - 1);
+        if (!service || service->empty() || !id || id->empty() ||
+            makeInvocationComponent(*service) != name[-2] || makeInvocationComponent(*id) != name[-1] ||
+            (detail::hasTargetedPrefix(*id) && !detail::targetedRequestProvider(*id))) {
+            return std::nullopt;
+        }
+        if constexpr (hasPeer) {
+            if (!name[actor.size() + 2].isGeneric()) return std::nullopt;
+            const auto peer = parseNameUriComponent(name, actor.size() + 2);
+            if (!peer) return std::nullopt;
+            return Parsed{actor, *peer, *service, *id};
+        }
+        else {
+            return Parsed{actor, *service, *id};
+        }
+    }
+
+    } // namespace
+
+    std::optional<RequestNameV2>
+    parseRequestNameV3(const ndn::Name& name, const ndn::Name& actor)
+    {
+        return parseInvocation<RequestNameV2>(name, actor, "REQUEST");
+    }
+
+    std::optional<ServiceSelectionNameV2>
+    parseServiceSelectionNameV3(const ndn::Name& name, const ndn::Name& actor)
+    {
+        return parseInvocation<ServiceSelectionNameV2>(name, actor, "SELECTION");
+    }
+
+    std::optional<ResponseNameV2>
+    parseResponseNameV3(const ndn::Name& name, const ndn::Name& actor)
+    {
+        return parseInvocation<ResponseNameV2>(name, actor, "RESPONSE");
+    }
+
+    ndn::Name
+    makeAckPublicationName(const ndn::Name& logical)
+    {
+        uint64_t version = 0;
+        if (RAND_bytes(reinterpret_cast<unsigned char*>(&version), sizeof(version)) != 1 ||
+            version == 0) {
+            throw std::runtime_error("cannot allocate ACK publication version");
+        }
+        return ndn::Name(logical).append(
+            ndn::name::Component::fromNumber(version, ndn::tlv::VersionNameComponent));
+    }
+
+    std::optional<RequestAckNameV2>
+    parseAckPublicationName(const ndn::Name& name, const ndn::Name& actor)
+    {
+        if (actor.empty() || name.size() != actor.size() + 6 || !actor.isPrefixOf(name) ||
+            name[-1].type() != ndn::tlv::VersionNameComponent) {
+            return std::nullopt;
+        }
+        try {
+            const auto version = name[-1].toNumber();
+            if (version == 0 || name[-1] != ndn::name::Component::fromNumber(
+                    version, ndn::tlv::VersionNameComponent)) {
+                return std::nullopt;
+            }
+            return parseInvocation<RequestAckNameV2>(name.getPrefix(-1), actor, "ACK");
+        }
+        catch (const std::exception&) {
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+
     ndn::Name makeRequestNameV2(const ndn::Name& requesterName,
                                 const ndn::Name& serviceName,
                                 const ndn::Name& requestId)
@@ -686,43 +780,8 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
 
     std::optional<RequestAckNameV2> parseRequestAckNameV2(const ndn::Name& requestAckName)
     {
-        auto marker = findNdnsfMessageMarker(requestAckName, "ACK");
-        if (!marker) {
-            return std::nullopt;
-        }
-
-        const size_t index = *marker + 2;
-        if (index + 3 > requestAckName.size()) {
-            return std::nullopt;
-        }
-        auto requesterName = parseNameUriComponent(requestAckName, index);
-        if (!requesterName) {
-            return std::nullopt;
-        }
-        const size_t serviceIndex = index + 1;
-        if (serviceIndex + 2 == requestAckName.size()) {
-            const auto service = parseProtocolNameComponent(requestAckName, serviceIndex);
-            const auto requestId = parseProtocolNameComponent(requestAckName, serviceIndex + 1);
-            if (service && requestId) {
-                return RequestAckNameV2{
-                    getSubNameByComponentCount(requestAckName, 0, *marker),
-                    *requesterName,
-                    *service,
-                    *requestId};
-            }
-        }
-        const size_t requestIdStart = requestIdStartOrFinal(requestAckName, serviceIndex);
-        if (requestIdStart <= serviceIndex) {
-            return std::nullopt;
-        }
-
-        return RequestAckNameV2{
-            getSubNameByComponentCount(requestAckName, 0, *marker),
-            *requesterName,
-            getSubNameByComponentCount(requestAckName, serviceIndex,
-                                        requestIdStart - serviceIndex),
-            getSubNameByComponentCount(requestAckName, requestIdStart,
-                                        requestAckName.size() - requestIdStart)};
+        if (requestAckName.size() <= 5) return std::nullopt;
+        return parseInvocation<RequestAckNameV2>(requestAckName, requestAckName.getPrefix(-5), "ACK");
     }
 
     ndn::Name makeServiceSelectionNameV2(const ndn::Name& requesterName,

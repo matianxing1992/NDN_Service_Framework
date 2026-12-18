@@ -2,6 +2,7 @@
 #include "ndnsf-integration-fixture.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
 #include "ndn-service-framework/utils.hpp"
+#include "ndn-service-framework/detail/TargetedRequestRouting.hpp"
 
 #include <boost/test/unit_test.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
@@ -9,6 +10,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <cstdlib>
 
 namespace {
@@ -231,7 +233,7 @@ BOOST_AUTO_TEST_CASE(SelectionWaitsForEarlierAsyncPublicationAndRechecksOwner)
   for (int invalidation = 0; invalidation != 7; ++invalidation) {
     auto config = profile();
     bool released = false, completed = false, accepted = false;
-    size_t retries = 0, callbacks = 0;
+    size_t callbacks = 0;
     test::NdnsfIntegrationEnvironment environment(config);
     environment.bootstrap();
     environment.enableProductionIngressForTest();
@@ -239,19 +241,33 @@ BOOST_AUTO_TEST_CASE(SelectionWaitsForEarlierAsyncPublicationAndRechecksOwner)
     user.setUseTokens(false);
     const auto publisher = InvocationNamesOracle::publisher(user);
     BOOST_REQUIRE(publisher);
-    publisher->setPreparedPublicationCommitHookForTest([&](ndn::svs::SeqNo) {
-      if (!released) {
-        ++retries;
-        throw std::runtime_error("injected earlier async commit retry");
-      }
-    });
     const ndn::Name id("/selection/awaiting/async");
     RequestMessage request;
     request.setPolicyEpoch(user.getCurrentPolicyEpoch(config.serviceName));
     InvocationNamesOracle::seed(user, id, config.serviceName, {config.providerIdentity}, request);
     const auto earlier = ndn::Name(config.userIdentity).append("NDNSF").append("status");
     const ndn::Buffer bytes{1, 2, 3};
-    publisher->publishAsync(earlier, ndn::span<const uint8_t>(bytes.data(), bytes.size()));
+    // Block the actual worker just before commit. A rejected predicate would
+    // cancel the predecessor, not exercise waiting for its successful commit.
+    auto ready = std::make_shared<std::promise<void>>();
+    auto prepared = ready->get_future();
+    std::promise<void> release;
+    auto committed = std::make_shared<std::promise<bool>>();
+    auto result = committed->get_future();
+    publisher->publishAsync(earlier, bytes,
+      [committed](ndn::svs::SeqNo seq, std::exception_ptr error) {
+        committed->set_value(seq != 0 && !error);
+      }, ndn::Name(), ndn::time::seconds(10), {},
+      [ready, gate = release.get_future().share()] {
+        ready->set_value();
+        if (gate.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+          return false;
+        }
+        gate.get();
+        return true;
+      });
+    BOOST_REQUIRE(prepared.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    prepared.get();
     BOOST_REQUIRE_GT(publisher->getPublicationPreparationStats().outstanding, 0U);
     const auto encryptions = user.getHybridCryptoCounters().symmetric_encrypt_count.load();
     InvocationNamesOracle::select(user, id, config.providerIdentity, [&](bool ok) {
@@ -267,6 +283,7 @@ BOOST_AUTO_TEST_CASE(SelectionWaitsForEarlierAsyncPublicationAndRechecksOwner)
       // publication continuation, after the real Selection preparation call.
       InvocationNamesOracle::changeAttempt(user, id);
       released = true;
+      release.set_value();
     }
     else {
       invalidateAfterFence = [&] {
@@ -280,13 +297,16 @@ BOOST_AUTO_TEST_CASE(SelectionWaitsForEarlierAsyncPublicationAndRechecksOwner)
         BOOST_CHECK(!completed);
         InvocationNamesOracle::invalidate(user, id, invalidation);
         released = true;
+        release.set_value();
       };
       scheduler.schedule(ndn::time::milliseconds(1), invalidateAfterFence);
     }
     environment.pumpUntilWithAttributeAuthority([&] {
-      return completed && publisher->getPublicationPreparationStats().outstanding == 0;
+      return completed && result.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
+             publisher->getPublicationPreparationStats().outstanding == 0;
     });
-    if (invalidation != 4) BOOST_CHECK_GT(retries, 0U);
+    BOOST_REQUIRE(result.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+    BOOST_CHECK(result.get());
     BOOST_REQUIRE(completed);
     BOOST_CHECK_EQUAL(callbacks, 1U);
     BOOST_CHECK_EQUAL(accepted, invalidation == 0);
@@ -295,7 +315,6 @@ BOOST_AUTO_TEST_CASE(SelectionWaitsForEarlierAsyncPublicationAndRechecksOwner)
       const auto& originals = InvocationNamesOracle::packets(user, id, config.providerIdentity);
       BOOST_CHECK(!originals.empty());
     }
-    publisher->setPreparedPublicationCommitHookForTest({});
   }
 }
 
@@ -311,10 +330,16 @@ BOOST_AUTO_TEST_CASE(ContextKeepsFullActorServiceAndTypedRequestIdentity)
   const auto response = makeResponseNameV2(provider, user, service, typedId);
   const auto encodedUser = ndn::name::Component(user.toUri(ndn::name::UriFormat::CANONICAL));
   const auto encodedProvider = ndn::name::Component(provider.toUri(ndn::name::UriFormat::CANONICAL));
-  const auto paperRequest = ndn::Name(user).append("NDNSF").append("REQUEST").append(service).append(typedId);
-  const auto paperAck = ndn::Name(provider).append("NDNSF").append("ACK").append(encodedUser).append(service).append(typedId);
-  const auto paperSelection = ndn::Name(user).append("NDNSF").append("SELECTION").append(encodedProvider).append(service).append(typedId);
-  const auto paperResponse = ndn::Name(provider).append("NDNSF").append("RESPONSE").append(encodedUser).append(service).append(typedId);
+  const ndn::name::Component serviceField(service.toUri(ndn::name::UriFormat::CANONICAL));
+  const ndn::name::Component idField(typedId.toUri(ndn::name::UriFormat::CANONICAL));
+  const auto paperRequest = ndn::Name(user).append("NDNSF").append("REQUEST")
+    .append(serviceField).append(idField);
+  const auto paperAck = ndn::Name(provider).append("NDNSF").append("ACK")
+    .append(encodedUser).append(serviceField).append(idField);
+  const auto paperSelection = ndn::Name(user).append("NDNSF").append("SELECTION")
+    .append(encodedProvider).append(serviceField).append(idField);
+  const auto paperResponse = ndn::Name(provider).append("NDNSF").append("RESPONSE")
+    .append(encodedUser).append(serviceField).append(idField);
   BOOST_CHECK(request.wireEncode() == paperRequest.wireEncode());
   BOOST_CHECK(ack.wireEncode() == paperAck.wireEncode());
   BOOST_CHECK(selection.wireEncode() == paperSelection.wireEncode());
@@ -351,6 +376,70 @@ BOOST_AUTO_TEST_CASE(ContextKeepsFullActorServiceAndTypedRequestIdentity)
   BOOST_CHECK(!parseSvsProducerActor(ndn::Name(user).append("provider").append("3"), "user"));
   BOOST_REQUIRE(parseSvsProducerActor(ndn::Name(user).append("user").append("3"), "user"));
   BOOST_CHECK(*parseSvsProducerActor(ndn::Name(user).append("user").append("3"), "user") == user);
+}
+
+BOOST_AUTO_TEST_CASE(InvocationComponentAndAckVersion)
+{
+  const ndn::Name user("/org/U"), actor("/org/NDNSF/ACK/P"), service("/a/b");
+  const auto literal = ndn::Name().append(ndn::name::Component("/8=A/8=B"));
+  const auto typed = ndn::Name().append(ndn::name::Component::fromNumber(9, 54));
+  BOOST_CHECK_THROW(makeInvocationComponent(ndn::Name()), std::invalid_argument);
+  BOOST_CHECK(makeInvocationComponent(ndn::Name("/plain")) == ndn::name::Component("plain"));
+  for (const auto& id : {literal, typed, ndn::Name("/NDNSF/DI/REQUEST/7")}) {
+    const auto logical = makeRequestAckNameV2(actor, user, service, id);
+    const auto physical = makeAckPublicationName(logical);
+    BOOST_CHECK_EQUAL(physical[-1].type(), 54U);
+    BOOST_CHECK_GT(physical[-1].toNumber(), 0);
+    BOOST_CHECK(physical[-2] == ndn::name::Component(id.toUri(ndn::name::UriFormat::CANONICAL)));
+    const auto parsed = parseAckPublicationName(physical, actor);
+    BOOST_REQUIRE(parsed);
+    BOOST_CHECK(parsed->requestId == id && parsed->serviceName == service);
+    BOOST_CHECK(!parseAckPublicationName(physical, ndn::Name("/other/P")));
+    BOOST_CHECK(!parseAckPublicationName(logical, actor));
+    BOOST_CHECK(!parseAckPublicationName(ndn::Name(physical).appendVersion(2), actor));
+    BOOST_CHECK(!parseAckPublicationName(ndn::Name(logical).appendVersion(0), actor));
+    BOOST_CHECK(!parseAckPublicationName(ndn::Name(physical).appendSegment(0), actor));
+  }
+  const auto check = [&](ndn::Name name, const ndn::Name& signer, auto parse) {
+    BOOST_REQUIRE(parse(name, signer));
+    BOOST_CHECK(!parse(ndn::Name(name).append("tail"), signer));
+    for (const auto& component : {ndn::name::Component("/8=id"), ndn::name::Component("/"),
+                                  ndn::name::Component::fromNumber(3, 54),
+                                  ndn::name::Component("NDNSF-TARGETED-V1:bad")}) {
+      name.set(name.size() - 1, component);
+      BOOST_CHECK(!parse(name, signer));
+    }
+  };
+  const ndn::Name id("/id");
+  check(makeRequestNameV2(user, service, id), user, parseRequestNameV3);
+  check(makeResponseNameV2(actor, user, service, id), actor, parseResponseNameV3);
+  check(makeServiceSelectionNameV2(user, actor, service, id), user, parseServiceSelectionNameV3);
+  const auto routed = detail::makeTargetedRequestId(actor, typed);
+  BOOST_CHECK(detail::targetedRequestProvider(routed) == actor);
+  BOOST_CHECK(!detail::targetedRequestProvider(
+    detail::makeTargetedRequestId(ndn::Name("/" + std::string(4096, 'x')), id)));
+  const auto plain = makeRequestAckNameV2(actor, user, service, ndn::Name("/id"));
+  auto alias = plain;
+  alias.set(alias.size() - 1, ndn::name::Component("/8=id"));
+  BOOST_CHECK(!parseAckPublicationName(makeAckPublicationName(alias), actor));
+  const auto physical = makeAckPublicationName(plain);
+  const auto aadFor = [&](const ndn::Name& publication) {
+    return hybridAssociatedData(publication, "ACK", ndn::Name("/id"), service, actor, "k", "e");
+  };
+  const auto key = makeFilledBuffer(32, 7);
+  const auto sealed = hybridAesGcmEncrypt(key, makeFilledBuffer(64, 1), aadFor(physical));
+  HybridMessageEnvelope envelope;
+  envelope.setNonce(sealed.nonce);
+  envelope.setCipherText(sealed.ciphertext);
+  envelope.setAuthTag(sealed.tag);
+  ndn::Buffer clear;
+  BOOST_CHECK(hybridAesGcmDecrypt(key, envelope, aadFor(physical), clear));
+  BOOST_CHECK(!hybridAesGcmDecrypt(key, envelope, aadFor(plain), clear));
+  const auto replaced = ndn::Name(plain).append(ndn::name::Component::fromNumber(
+    physical[-1].toNumber() == 1 ? 2 : 1, 54));
+  BOOST_CHECK(!hybridAesGcmDecrypt(key, envelope, aadFor(replaced), clear));
+  BOOST_CHECK(makeRequestNameV2(user, service, ndn::Name("/c")) !=
+              makeRequestNameV2(user, ndn::Name("/a"), ndn::Name("/b/c")));
 }
 
 BOOST_AUTO_TEST_CASE(AeadUsesExactContextAndExplicitUriProfile)
@@ -401,6 +490,8 @@ BOOST_AUTO_TEST_CASE(ValidatedAssemblyBindsEverySignerAndExpiresWithoutEviction)
     BOOST_REQUIRE(ndn::security::verifySignature(data, keys.getPib().getIdentity(signer).getDefaultKey()));
     return data;
   };
+  BOOST_CHECK(!InvocationNamesOracle::admitVerified(validator, packet(foreign, 0)));
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::bindings(validator), 0);
   const auto first = packet(actor, 1); // The first validated packet need not be segment zero.
   bool accepted = false;
   validator.validate(first, [&](const ndn::Data&) { accepted = true; },
@@ -465,10 +556,11 @@ BOOST_AUTO_TEST_CASE(InvalidSignatureNeverRefreshesAssemblyBinding)
   BOOST_CHECK(InvocationNamesOracle::timestamp(*validator, base) == before);
 }
 
-BOOST_AUTO_TEST_CASE(NestedAuthorizedMarkersAreAmbiguousAndFailClosed)
+BOOST_AUTO_TEST_CASE(NestedMarkersKeepTheActualSignerBoundary)
 {
   const ndn::Name ancestor("/spec201/nested"), actor("/spec201/nested/NDNSF/REQUEST/actor");
   ndn::KeyChain keys;
+  keys.createIdentity(ancestor);
   keys.createIdentity(actor);
   ndn::Data original(makeRequestNameV2(actor, ndn::Name("/service"), ndn::Name("/request"))
                        .appendVersion(0).appendSegment(0));
@@ -485,14 +577,17 @@ BOOST_AUTO_TEST_CASE(NestedAuthorizedMarkersAreAmbiguousAndFailClosed)
   }
   const auto validatorOwner = std::make_shared<MessageValidator>(trust.string());
   auto& validator = *validatorOwner;
-  bool rejected = false;
-  validator.validate(original, [](const ndn::Data&) { BOOST_FAIL("ambiguous namespace accepted"); },
-    [&](const ndn::Data&, const auto& error) {
-      BOOST_CHECK_EQUAL(error.getCode(), ndn::security::ValidationError::POLICY_ERROR);
-      rejected = true;
-    });
-  BOOST_CHECK(rejected);
+  auto forged = original;
+  keys.sign(forged, ndn::security::signingByIdentity(ancestor));
+  BOOST_REQUIRE(ndn::security::verifySignature(forged,
+    keys.getPib().getIdentity(ancestor).getDefaultKey()));
+  BOOST_CHECK(!InvocationNamesOracle::admitVerified(validator, forged));
   BOOST_CHECK_EQUAL(InvocationNamesOracle::bindings(validator), 0);
+  bool accepted = false;
+  validator.validate(original, [&](const ndn::Data&) { accepted = true; },
+    [](const ndn::Data&, const auto&) { BOOST_FAIL("actual owner was rejected"); });
+  BOOST_CHECK(accepted);
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::bindings(validator), 1);
 }
 
 BOOST_AUTO_TEST_CASE(ProviderSpecificFanoutPreservesAcceptedStatusOnLaterFailure)

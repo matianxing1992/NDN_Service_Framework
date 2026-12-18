@@ -685,11 +685,14 @@ BOOST_FIXTURE_TEST_CASE(PublicationContextRejectsAmbiguousServiceAndDecisionBoun
          makeRequestNameV2(producer, longerService, id),
          makeServiceSelectionNameV2(producer, provider, longerService, id),
          makeServiceSelectionDecisionNameV2(producer, provider, longerService, id, 1)}) {
-    BOOST_CHECK_EXCEPTION(InvocationNamesOracle::publicationContext(user, name), std::runtime_error,
-      [](const std::runtime_error& error) {
-        return std::string(error.what()) == "ambiguous hybrid publication context";
-      });
+    const auto exact = InvocationNamesOracle::publicationContext(user, name);
+    BOOST_REQUIRE(exact);
+    BOOST_CHECK_EQUAL(exact->serviceName, longerService);
+    BOOST_CHECK_EQUAL(exact->requestId, id);
   }
+  const auto expanded = ndn::Name(producer).append("NDNSF").append("REQUEST")
+    .append(longerService).append(id);
+  BOOST_CHECK(!InvocationNamesOracle::publicationContext(user, expanded));
   const ndn::Name decisionId("/numeric/17");
   InvocationNamesOracle::seedPublication(user, decisionId, service);
   const auto decision = makeServiceSelectionDecisionNameV2(producer, provider, service, decisionId, 1);
@@ -697,10 +700,12 @@ BOOST_FIXTURE_TEST_CASE(PublicationContextRejectsAmbiguousServiceAndDecisionBoun
   BOOST_REQUIRE(context.has_value());
   BOOST_CHECK_EQUAL(context->requestId, decisionId);
   InvocationNamesOracle::seedPublication(user, ndn::Name(decisionId).append("1"), service);
-  BOOST_CHECK_EXCEPTION(InvocationNamesOracle::publicationContext(user, decision), std::runtime_error,
-    [](const std::runtime_error& error) {
-      return std::string(error.what()) == "ambiguous hybrid publication context";
-    });
+  const auto exact = InvocationNamesOracle::publicationContext(user, decision);
+  BOOST_REQUIRE(exact);
+  BOOST_CHECK_EQUAL(exact->requestId, decisionId);
+  const auto expandedDecision = makeServiceSelectionNameV2(producer, provider, service, id)
+    .getPrefix(-1).append(decisionId).append("1");
+  BOOST_CHECK(!InvocationNamesOracle::publicationContext(user, expandedDecision));
 }
 
 BOOST_FIXTURE_TEST_CASE(ReplyContextResolvesOnlyExactRecipientServiceAndProducer, ProfileFixture)
@@ -756,10 +761,15 @@ BOOST_FIXTURE_TEST_CASE(ReplyContextRejectsAmbiguousServiceAndTransportBoundarie
   InvocationNamesOracle::seedPublication(user, ndn::Name("/long/tail"), service);
   const auto ack = makeRequestAckNameV2(provider, producer, longerService, id);
   const auto response = makeResponseNameV2(provider, producer, longerService, id);
-  BOOST_CHECK(!user.parsePendingAckName(ack));
-  BOOST_CHECK(!user.parsePendingResponseName(response));
-  BOOST_CHECK(!InvocationNamesOracle::replyContext(user, ack, "ACK", provider));
-  BOOST_CHECK(!InvocationNamesOracle::replyContext(user, response, "RESPONSE", provider));
+  for (const auto& name : {ack, response}) {
+    const auto category = name == ack ? "ACK" : "RESPONSE";
+    const auto result = InvocationNamesOracle::replyContext(user, name, category, provider);
+    BOOST_REQUIRE(result);
+    BOOST_CHECK_EQUAL(result->serviceName, longerService);
+    BOOST_CHECK_EQUAL(result->requestId, id);
+    const auto expanded = name.getPrefix(-2).append(longerService).append(id);
+    BOOST_CHECK(!InvocationNamesOracle::replyContext(user, expanded, category, provider));
+  }
 
   const ndn::Name transportId("/transport/request");
   InvocationNamesOracle::seedPublication(user, transportId, service);
@@ -772,10 +782,15 @@ BOOST_FIXTURE_TEST_CASE(ReplyContextRejectsAmbiguousServiceAndTransportBoundarie
   BOOST_CHECK(!InvocationNamesOracle::replyContext(user, transported, "RESPONSE", ndn::Name("/wrong"), true));
   const auto typedId = ndn::Name(transportId).appendVersion(7).appendSegment(0);
   InvocationNamesOracle::seedPublication(user, typedId, service);
-  const auto exact = user.parsePendingResponseName(transported);
+  BOOST_CHECK(!user.parsePendingResponseName(transported));
+  const auto typedName = makeResponseNameV2(provider, producer, service, typedId);
+  BOOST_CHECK_NE(typedName, transported);
+  const auto exact = user.parsePendingResponseName(typedName);
   BOOST_REQUIRE(exact.has_value());
   BOOST_CHECK_EQUAL(exact->requestId, typedId);
-  BOOST_CHECK(!InvocationNamesOracle::replyContext(user, transported, "RESPONSE", provider, true));
+  const auto decoded = InvocationNamesOracle::replyContext(user, transported, "RESPONSE", provider, true);
+  BOOST_REQUIRE(decoded);
+  BOOST_CHECK_EQUAL(decoded->requestId, transportId);
 }
 
 BOOST_FIXTURE_TEST_CASE(WrappedKeyReplayChecksAllVariantsAmongUnrelatedCachedPackets, ProfileFixture)

@@ -123,6 +123,15 @@ namespace tlv {
         PeerNetworkProbeResponseType = 0xF847,
         PeerNetworkGoodputProbeType = 0xF848,
         PeerNetworkGoodputProbeResponseType = 0xF849,
+        InputDataType = 0xF900,
+        InputDataNameType = 0xF901,
+        InputEncryptionKeyType = 0xF902,
+        ResultNameType = 0xF903,
+        ResultEncryptionKeyType = 0xF904,
+        ProviderTokenBatchType = 0xF905,
+        ExpiresAtMsType = 0xF906,
+        ProviderBootEpochType = 0xF907,
+        RegistrationGenerationType = 0xF908,
     };
 
     // Selection strategies.
@@ -289,6 +298,19 @@ struct SecurityProfileReference
     static SecurityProfileReference wireDecode(const ndn::Block& wire);
 };
 
+/** Encrypted object named by its Producer. The key travels inside a protected message. */
+struct ExternalPayload
+{
+  ndn::Name name;
+  ndn::Buffer key;
+};
+
+struct ProviderTokenBatch
+{
+  uint64_t expiresAtMs = 0;
+  std::vector<std::string> providerTokens;
+};
+
 class RequestMessage : public AbstractMessage {
 public:
     RequestMessage();
@@ -364,7 +386,16 @@ public:
     ndn::Block WireEncode() const override;
     bool WireDecode(const ndn::Block& block) override;
 
+
+    /** Explicit v3 boundary. Legacy WireDecode never selects a format from inner fields. */
+    ndn::Block wireEncodeV3() const;
+    bool wireDecodeV3(const ndn::Block& block);
+    bool hasPayload() const { return payloadBlock_ != nullptr; }
+    void setExternalPayload(const ExternalPayload& value) { m_external = value; }
+    const std::optional<ExternalPayload>& getExternalPayload() const { return m_external; }
+
 private:
+    std::optional<ExternalPayload> m_external;
     std::map<std::string, std::string> tokens_;
     std::string userToken_;
     std::string providerToken_;
@@ -439,7 +470,32 @@ public:
     ndn::Block WireEncode() const override;
     bool WireDecode(const ndn::Block& block) override;
 
+
+    /** Explicit v3 boundary. Legacy WireDecode never selects a format from inner fields. */
+    ndn::Block wireEncodeV3() const;
+    bool wireDecodeV3(const ndn::Block& block);
+    bool hasPayload() const { return payloadBlock_ != nullptr; }
+    void setExternalPayload(const ExternalPayload& value) { m_external = value; }
+    const std::optional<ExternalPayload>& getExternalPayload() const { return m_external; }
+    void setAttempt(uint64_t attempt) { m_attempt = attempt; }
+    uint64_t getAttempt() const { return m_attempt; }
+    void setIssuer(uint64_t boot, uint64_t generation)
+    {
+      m_boot = boot;
+      m_generation = generation;
+    }
+    uint64_t getProviderBootEpoch() const { return m_boot; }
+    uint64_t getRegistrationGeneration() const { return m_generation; }
+    void setProviderTokenBatch(const ProviderTokenBatch& batch) { m_batch = batch; }
+    const std::optional<ProviderTokenBatch>& getProviderTokenBatch() const { return m_batch; }
+    void clearProviderTokenBatch() { m_batch.reset(); }
+
 private:
+    std::optional<ExternalPayload> m_external;
+    uint64_t m_attempt = 1;
+    uint64_t m_boot = 0;
+    uint64_t m_generation = 0;
+    std::optional<ProviderTokenBatch> m_batch;
     bool status_ = false;
     std::string errorInfo_;
     std::map<std::string, std::string> tokens_;
@@ -509,6 +565,14 @@ public:
     void Clear() override;
     ndn::Block WireEncode() const override;
     bool WireDecode(const ndn::Block& block) override;
+
+
+    /** Explicit v3 boundary. Legacy WireDecode never selects a format from inner fields. */
+    ndn::Block wireEncodeV3() const;
+    bool wireDecodeV3(const ndn::Block& block);
+    bool hasPayload() const { return payloadBlock_ != nullptr; }
+    void setAckMetaData(const ndn::Buffer& data);
+    ndn::Buffer getAckMetaData() const { return getPayload(); }
 
 private:
     bool status_ = false;
@@ -637,7 +701,18 @@ public:
     ndn::Block WireEncode() const override;
     bool WireDecode(const ndn::Block& block) override;
 
+
+    /** Explicit v3 boundary. Legacy WireDecode never selects a format from inner fields. */
+    ndn::Block wireEncodeV3() const;
+    bool wireDecodeV3(const ndn::Block& block);
+    void setExternalPayload(const ExternalPayload& value) { m_external = value; }
+    const std::optional<ExternalPayload>& getExternalPayload() const { return m_external; }
+    void setInput(const ndn::Buffer& input) { m_input = input; }
+    const std::optional<ndn::Buffer>& getInput() const { return m_input; }
+
 private:
+    std::optional<ExternalPayload> m_external;
+    std::optional<ndn::Buffer> m_input;
     std::vector<std::string> requestIDs_;
     std::string providerToken_;
     ndn::Buffer assignmentPayload_;
@@ -717,7 +792,10 @@ public:
     ndn::Block WireEncode() const override;
     bool WireDecode(const ndn::Block& block) override;
 
+    bool wireDecodeV3(const ndn::Block& block);
+
 private:
+    bool decodeEnvelope(const ndn::Block& block, bool requireV3);
     // Version 2 keeps the public semantic fields but uses compact numeric and
     // binary encodings on the wire. Version 1 remains decodable for old
     // applications and is still available through setVersion(1).
