@@ -39,12 +39,14 @@
 #include <ctime>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
 #include <new>
 #include <optional>
 #include <random>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <type_traits>
@@ -72,6 +74,9 @@
 #include <unistd.h>
 
 namespace {
+
+// Only for synchronous checks over a batch that outlives the set.
+using ExactNameRefs = std::set<std::reference_wrapper<const ndn::Name>, std::less<ndn::Name>>;
 
 // HKDF-SHA256 (RFC 5869) with a fixed domain label; one 32-byte output block.
 std::vector<std::uint8_t>
@@ -14845,11 +14850,11 @@ namespace ndn_service_framework
             freshnessMs <= 0 ? 60000 : freshnessMs);
         const auto workObserver = metrics != nullptr ? metrics->localWorkObserver :
             CollaborationLocalWorkObserver{};
-        std::set<ndn::Name> names;
+        ExactNameRefs names;
         for (const auto& object : objects) {
             if (object.first.empty() || object.second.empty() ||
                 !identity.isPrefixOf(object.first) ||
-                (objects.size() > 1 && !names.insert(object.first).second)) {
+                (objects.size() > 1 && !names.insert(std::cref(object.first)).second)) {
                 NDN_LOG_ERROR("Exact collaboration publication contains an"
                               " empty or duplicated object"
                               << " requestId=" << requestId.toUri()
@@ -14881,7 +14886,7 @@ namespace ndn_service_framework
           const auto overlaps = [&] (const auto& packet) {
             const auto& name = packet->getName();
             return name.size() != first.size() ||
-                   (objects.size() == 1 ? name == first : names.count(name) != 0);
+                   (objects.size() == 1 ? name == first : names.count(std::cref(name)) != 0);
           };
           if (!canDefer ||
               std::any_of(objects.begin(), objects.end(), [&] (const auto& object) {
@@ -15469,10 +15474,10 @@ namespace ndn_service_framework
             invalidNames = dataNames.front().empty();
         }
         else if (!invalidNames) {
-            std::set<ndn::Name> uniqueNames;
+            ExactNameRefs uniqueNames;
             invalidNames = std::any_of(
                 dataNames.begin(), dataNames.end(), [&uniqueNames](const ndn::Name& name) {
-                    return name.empty() || !uniqueNames.insert(name).second;
+                    return name.empty() || !uniqueNames.insert(std::cref(name)).second;
                 });
         }
         const bool invalidBootstrap = hybridKeyBootstrap &&
@@ -16872,13 +16877,13 @@ namespace ndn_service_framework
                     if (record != state->metrics.recovery.end())
                         record->terminalState = "arq-fallback";
                 }
-                ndn::Name requestedName = dataName;
+                std::optional<ndn::Name> manifestName;
                 if (state->manifest && index != 0) {
                     try {
                         std::lock_guard<std::mutex> lock(state->mutex);
                         if (state->completed.load()) return;
                         const auto& manifest = *state->manifest;
-                        requestedName = index < manifest.firstSource()
+                        manifestName = index < manifest.firstSource()
                             ? manifest.verifier->pageFullName(static_cast<uint32_t>(index - 1))
                             : manifest.verifier->sourceFullName(
                                 static_cast<uint32_t>(index - manifest.firstSource()));
@@ -16888,7 +16893,7 @@ namespace ndn_service_framework
                         return;
                     }
                 }
-                ndn::Interest interest(requestedName);
+                ndn::Interest interest(manifestName ? *manifestName : dataName);
                 interest.setCanBePrefix(hybridKeyBootstrap);
                 interest.setMustBeFresh(true);
                 if (!state->authorizedLocations.empty())

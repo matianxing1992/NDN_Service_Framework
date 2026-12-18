@@ -308,11 +308,12 @@ struct TensorOriginalOracle
   }
 
   static auto
-  fetchContent(ServiceProvider& consumer, const ndn::Name& name, const ndn::Name& producer,
+  fetchContent(ServiceProvider& consumer, const std::vector<ndn::Name>& names,
+               const ndn::Name& producer,
                const CollaborationTransferMetrics& metrics, std::size_t limit)
   {
     return consumer.startCollaborationSignedExactDataBatch(
-      ndn::Name("/spec216/publication-probe"), "publication-probe", {name}, producer,
+      ndn::Name("/spec216/publication-probe"), "publication-probe", names, producer,
       2000, {}, {}, ServiceProvider::ExactDataFetchPhase::AwaitPublication, {}, {},
       1, false, limit, {}, {}, {}, {}, false, {}, {}, std::nullopt, &metrics);
   }
@@ -3101,7 +3102,7 @@ BOOST_AUTO_TEST_CASE(AuthenticatedMemberContentChargesFullWire)
       auth.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(*metrics.sessionMacKey);
       readKey = auth.sessionMacKey;
       issued = false;
-      auto fetch = Oracle::fetchContent(consumer, name, producer.getName(), auth, limit);
+      auto fetch = Oracle::fetchContent(consumer, {name}, producer.getName(), auth, limit);
       auth.sessionMacKey.reset();
       environment.pumpUntil([&] { return issued; });
       BOOST_REQUIRE(issued);
@@ -3126,6 +3127,62 @@ BOOST_AUTO_TEST_CASE(AuthenticatedMemberContentChargesFullWire)
   checkRead(bytes - 1, false);
   checkRead(bytes, false);
   checkRead(bytes, true);
+}
+
+BOOST_AUTO_TEST_CASE(ExactBatchNamesRemainOwnedAndOrdered)
+{
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 2;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  environment.disconnectProviderPeerTransportForTest();
+  auto& producer = environment.provider(0);
+  auto& consumer = environment.provider(1);
+  auto& face = environment.providerFace(1);
+  const auto base = ndn::Name(producer.getName()).append("exact-order");
+  const auto high = ndn::Name(base).appendSegment(256);
+  const auto low = ndn::Name(base).appendSegment(1);
+  CollaborationTransferMetrics auth;
+  auth.memberAuthMode = CollaborationMemberAuthMode::DirectionMac;
+  auth.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5a);
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  BOOST_REQUIRE(Oracle::publishBatch(producer, {{high, ndn::Buffer{7}}, {low, ndn::Buffer{9}}},
+                                     originals, &auth));
+  BOOST_REQUIRE_EQUAL(originals.size(), 2U);
+  BOOST_CHECK(originals[0]->getName() == high);
+  BOOST_CHECK(originals[1]->getName() == low);
+
+  std::vector<ndn::Name> issued;
+  ndn::signal::ScopedConnection connection =
+    face.onSendInterest.connect([&] (const ndn::Interest& interest) {
+      if (base.isPrefixOf(interest.getName()))
+        issued.push_back(interest.getName());
+    });
+  auto duplicate = Oracle::fetchContent(consumer, {high, low, high}, producer.getName(),
+                                        auth, 4096);
+  BOOST_REQUIRE(duplicate.wait_for(0ms) == std::future_status::ready);
+  BOOST_CHECK(!duplicate.get());
+  face.processEvents(ndn::time::milliseconds(-1));
+  BOOST_CHECK(issued.empty());
+
+  // The temporary name vector dies before the first reply unlocks the second Interest.
+  auto fetch = Oracle::fetchContent(consumer, {high, low}, producer.getName(), auth, 4096);
+  environment.pumpUntil([&] { return !issued.empty(); });
+  BOOST_REQUIRE_EQUAL(issued.size(), 1U);
+  BOOST_CHECK(issued.front() == high);
+  face.receive(*originals.front());
+  environment.pumpUntil([&] { return issued.size() >= 2; });
+  BOOST_REQUIRE_EQUAL(issued.size(), 2U);
+  BOOST_CHECK(issued.back() == low);
+  face.receive(*originals.back());
+  environment.pumpUntil([&] { return fetch.wait_for(0ms) == std::future_status::ready; });
+  const auto result = fetch.get();
+  BOOST_REQUIRE(result.has_value());
+  BOOST_REQUIRE_EQUAL(result->contents.size(), 2U);
+  BOOST_CHECK(result->contents[0] == ndn::Buffer{7});
+  BOOST_CHECK(result->contents[1] == ndn::Buffer{9});
 }
 
 BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)
@@ -3162,6 +3219,13 @@ BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)
     });
   Oracle::remember(producer, Oracle::pendingInterest(first));
   Oracle::remember(producer, Oracle::pendingInterest(second));
+  BOOST_CHECK(!Oracle::publishBatch(producer, {batch[0], batch[1], batch[0]},
+                                    originals, &metrics));
+  BOOST_CHECK(originals.empty());
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 2U);
+  BOOST_CHECK(Oracle::pendingExactContains(producer, first, true));
+  BOOST_CHECK(Oracle::pendingExactContains(producer, second, true));
   BOOST_CHECK_THROW(Oracle::publishBatch(producer, batch, originals, &metrics, 1024),
                     std::length_error);
   BOOST_CHECK(originals.empty());
