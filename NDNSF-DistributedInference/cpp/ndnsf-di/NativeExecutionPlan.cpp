@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
 
+#include <ndn-cxx/encoding/encoding-buffer.hpp>
 #include <ndn-cxx/name.hpp>
 #include <ndn-cxx/util/string-helper.hpp>
 
@@ -260,18 +261,23 @@ tensorDataComponent()
   return component;
 }
 
+std::size_t
+checkedSegmentNameSize(std::size_t length)
+{
+  // The Name length field can grow when the two suffix components are appended.
+  const auto size = ndn::tlv::sizeOfVarNumber(ndn::tlv::Name) +
+                    ndn::tlv::sizeOfVarNumber(length) + length;
+  ndn_service_framework::checkNamingWireSize(size);
+  return size;
+}
+
 } // namespace
 
 std::size_t
 ProjectedTensorName::segmentWireSize(std::uint64_t segmentNo) const
 {
-  // The Name length field can grow when the two suffix components are appended.
-  const auto length = m_wire.value_size() + tensorDataComponent().size() +
-                      ndn::name::Component::fromSegment(segmentNo).size();
-  const auto size = ndn::tlv::sizeOfVarNumber(m_wire.type()) +
-                    ndn::tlv::sizeOfVarNumber(length) + length;
-  ndn_service_framework::checkNamingWireSize(size);
-  return size;
+  return checkedSegmentNameSize(m_wire.value_size() + tensorDataComponent().size() +
+                                ndn::name::Component::fromSegment(segmentNo).size());
 }
 
 std::string
@@ -519,10 +525,34 @@ tensorObjectManifestName(const NativeTensorEndpointV3& endpoint)
 ndn::Name
 makeTensorSegmentDataName(const ndn::Name& objectPrefix, std::uint64_t segmentNo)
 {
-  ndn::Name name(objectPrefix);
-  name.append(tensorDataComponent()).appendSegment(segmentNo);
-  ndn_service_framework::checkNamingNameSize(name);
-  return name;
+  // Typed append re-encodes component headers using the shortest VAR-NUMBERs.
+  // A decoded Name can still contain a longer encoding of a type or length.
+  const auto isCanonical = [] (const ndn::name::Component& component) {
+    const auto length = component.value_size();
+    return component.size() == ndn::tlv::sizeOfVarNumber(component.type()) +
+                               ndn::tlv::sizeOfVarNumber(length) + length;
+  };
+  if (!objectPrefix.hasWire() ||
+      !std::all_of(objectPrefix.begin(), objectPrefix.end(), isCanonical)) {
+    ndn::Name name(objectPrefix);
+    name.append(tensorDataComponent()).appendSegment(segmentNo);
+    ndn_service_framework::checkNamingNameSize(name);
+    return name;
+  }
+
+  // A batch shares one encoded prefix. Copy its component TLVs directly into
+  // the final Name instead of cloning and growing a component vector per segment.
+  const auto prefix = objectPrefix.wireEncode().value_bytes();
+  const auto& data = tensorDataComponent();
+  const auto segment = ndn::name::Component::fromSegment(segmentNo);
+  const auto length = prefix.size() + data.size() + segment.size();
+  ndn::EncodingBuffer buffer(checkedSegmentNameSize(length), 0);
+  segment.wireEncode(buffer);
+  data.wireEncode(buffer);
+  buffer.prependBytes(prefix);
+  buffer.prependVarNumber(length);
+  buffer.prependVarNumber(ndn::tlv::Name);
+  return ndn::Name(buffer.block());
 }
 
 std::string

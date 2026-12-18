@@ -1,13 +1,16 @@
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NdnsfCollectiveControl.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderGroupCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
+#include "ndn-service-framework/ProducerDataNaming.hpp"
 
 #include <boost/test/unit_test.hpp>
 
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/key-params.hpp>
+#include <ndn-cxx/util/span.hpp>
 
 #include <cstdint>
 #include <algorithm>
@@ -857,6 +860,68 @@ BOOST_AUTO_TEST_CASE(SerialExpertInputsRetainOnlyTheCurrentOperation)
   BOOST_CHECK(accept(next, 0) == Result::Accepted);
   BOOST_CHECK(accept(first, 0) == Result::Accepted);
   BOOST_CHECK(accept(next, 0) == Result::Duplicate);
+}
+
+BOOST_AUTO_TEST_CASE(TensorSegmentWireMatchesTypedAppend)
+{
+  std::vector<ndn::Name> prefixes{
+    ndn::Name(),
+    ndn::Name("/provider/P0/%2F%25%00/8=%00%FF/50=%01%02/DATA")};
+  for (const std::size_t length : {240U, 241U, 242U, 243U})
+    prefixes.push_back(ndn::Name().append(std::string(length, 'x')));
+  const std::vector<std::uint64_t> indices{
+    0, 255, 256, 65535, 65536, UINT64_MAX};
+
+  for (const auto& original : prefixes) {
+    for (const bool encodeFirst : {false, true}) {
+      auto prefix = original;
+      if (encodeFirst)
+        prefix.wireEncode();
+      const bool encoded = prefix.hasWire();
+      const ProjectedTensorName projection{ndn::Name(prefix)};
+      for (const auto index : indices) {
+        const auto expected = ndn::Name(prefix).append("DATA").appendSegment(index);
+        const auto actual = makeTensorSegmentDataName(prefix, index);
+        BOOST_CHECK(actual == expected);
+        const auto& a = actual.wireEncode();
+        const auto& b = expected.wireEncode();
+        BOOST_CHECK_EQUAL_COLLECTIONS(a.begin(), a.end(), b.begin(), b.end());
+        BOOST_CHECK_EQUAL(projection.segmentWireSize(index), b.size());
+      }
+      BOOST_CHECK_EQUAL(prefix.hasWire(), encoded);
+      BOOST_CHECK(prefix == original);
+    }
+  }
+
+  // A long-form type or length decodes successfully. Appending a component
+  // must still produce the same canonical wire as a typed append.
+  const std::uint8_t longType[] = {7, 5, 253, 0, 8, 1, 'a'};
+  const std::uint8_t longLength[] = {7, 5, 8, 253, 0, 1, 'a'};
+  for (const auto& wire : {ndn::span<const std::uint8_t>(longType, sizeof(longType)),
+                           ndn::span<const std::uint8_t>(longLength, sizeof(longLength))}) {
+    const ndn::Name prefix{ndn::Block(wire)};
+    const auto expected = ndn::Name("/a/DATA").appendSegment(0);
+    const auto actual = makeTensorSegmentDataName(prefix, 0);
+    const auto& a = actual.wireEncode();
+    const auto& b = expected.wireEncode();
+    BOOST_CHECK_EQUAL_COLLECTIONS(a.begin(), a.end(), b.begin(), b.end());
+  }
+
+  // Subtract the two TLV headers (4 each), DATA (6) and segment zero (3).
+  constexpr auto limit = ndn_service_framework::MAX_NAMING_WIRE_BYTES;
+  ndn::Name exactPrefix;
+  ndn::Name overPrefix;
+  exactPrefix.append(std::string(limit - 17, 'x'));
+  overPrefix.append(std::string(limit - 16, 'x'));
+  exactPrefix.wireEncode();
+  overPrefix.wireEncode();
+  const auto expectedExact = ndn::Name(exactPrefix).append("DATA").appendSegment(0);
+  const auto exactName = makeTensorSegmentDataName(exactPrefix, 0);
+  BOOST_CHECK(exactName == expectedExact);
+  BOOST_CHECK(exactName.wireEncode() == expectedExact.wireEncode());
+  BOOST_CHECK_EQUAL(exactName.wireEncode().size(), limit);
+  BOOST_CHECK_THROW(makeTensorSegmentDataName(overPrefix, 0), std::length_error);
+  BOOST_CHECK_THROW(ProjectedTensorName(overPrefix).segmentWireSize(0), std::length_error);
 }
 
 BOOST_AUTO_TEST_CASE(BatchedExactNamesMatchIndependentCanonicalUris)
