@@ -47,16 +47,31 @@ def _actor():
 
 class TensorCpuTest(unittest.TestCase):
     def test_cli_batch_workers_requires_tensor_cpu(self):
+        self._cli_error('--tensor-batch-workers', message='needs --tensor-cpu')
+
+    def _cli_error(self, *args, message):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             output = root / 'output'
             result = subprocess.run(
-                [sys.executable, str(SCRIPT), str(root / 'missing.json'), str(output),
-                 '--tensor-batch-workers'],
+                [sys.executable, str(SCRIPT), str(root / 'missing.json'), str(output), *args],
                 cwd=ROOT, capture_output=True, text=True, timeout=TIMEOUT)
             self.assertEqual(result.returncode, 2, result.stderr)
-            self.assertIn('needs --tensor-cpu', result.stderr)
+            self.assertIn(message, result.stderr)
             self.assertFalse(output.exists())
+
+    @unittest.skipUnless(hasattr(os, 'sched_getaffinity'),
+                         'requires Linux CPU affinity APIs')
+    def test_cli_tensor_cpus_validation(self):
+        self._cli_error('--tensor-cpus', '0', '1', '2',
+                        message='--tensor-cpus needs --fast-forwarder')
+        self._cli_error('--tensor-cpu', '0', '--tensor-cpus', '0', '1', '2',
+                        message='not allowed with argument')
+        cpu = str(max(os.sched_getaffinity(0)) + 1)
+        self._cli_error('--fast-forwarder', '--tensor-cpu', cpu,
+                        message='--tensor-cpu outside allowed CPUs')
+        self._cli_error('--fast-forwarder', '--tensor-cpus', '0', '1', cpu,
+                        message='--tensor-cpus outside allowed CPUs')
 
     @unittest.skipUnless(
         sys.platform.startswith('linux') and all(hasattr(os, name) for name in (
@@ -64,36 +79,55 @@ class TensorCpuTest(unittest.TestCase):
             'sched_setscheduler', 'SCHED_BATCH', 'SCHED_OTHER')),
         'requires Linux scheduler and affinity APIs')
     def test_worker_policy_and_drift(self):
+        self._check_workers(min(os.sched_getaffinity(0)))
+
+    @unittest.skipUnless(
+        sys.platform.startswith('linux') and all(hasattr(os, name) for name in (
+            'sched_getaffinity', 'sched_setaffinity', 'sched_getscheduler',
+            'sched_setscheduler', 'SCHED_BATCH', 'SCHED_OTHER')),
+        'requires Linux scheduler and affinity APIs')
+    def test_per_role_cpu_and_drift(self):
+        parent = os.sched_getaffinity(0)
+        if len(parent) < len(ROLES):
+            self.skipTest('requires one CPU per role')
+        self._check_workers(dict(zip(ROLES, sorted(parent))))
+
+    def _check_workers(self, cpus):
+        parent = os.sched_getaffinity(0)
         if not Path('/proc/self/task').is_dir() or os.sched_getscheduler(0) != os.SCHED_OTHER:
             self.skipTest('requires procfs and normal scheduling')
         with patch.object(sys, 'path', [str(SCRIPT.parent), *sys.path]):
             check = runpy.run_path(str(SCRIPT))['check_tensor_cpu']
-        parent = os.sched_getaffinity(0)
-        cpu = min(parent)
         counts = {role: 2 for role in ROLES}
         with ExitStack() as stack:
             actors = {role: stack.enter_context(_actor()) for role in ROLES}
             for batch in (False, True):
-                self.assertEqual(check(actors, cpu, bind=True, batch_workers=batch), counts)
-                self.assertEqual(check(actors, cpu, batch_workers=batch), counts)
+                self.assertEqual(check(actors, cpus, bind=True, batch_workers=batch), counts)
+                self.assertEqual(check(actors, cpus, batch_workers=batch), counts)
                 for role, proc in actors.items():
                     for task in Path(f'/proc/{proc.pid}/task').iterdir():
                         tid = int(task.name)
                         worker = role != 'fast' and tid != proc.pid
                         expected = os.SCHED_BATCH if batch and worker else os.SCHED_OTHER
-                        self.assertEqual(os.sched_getaffinity(tid), {cpu})
+                        self.assertEqual(os.sched_getaffinity(tid), {cpus[role] if isinstance(cpus, dict) else cpus})
                         self.assertEqual(os.sched_getscheduler(tid), expected)
             pid = actors['main'].pid
             worker, = [int(p.name) for p in Path(f'/proc/{pid}/task').iterdir()
                        if int(p.name) != pid]
+            if isinstance(cpus, dict):
+                os.sched_setaffinity(worker, {cpus['remote']})
+                with self.assertRaisesRegex(RuntimeError, 'main threads not confined'):
+                    check(actors, cpus, batch_workers=True)
+                os.sched_setaffinity(worker, {cpus['main']})
+                self.assertEqual(check(actors, cpus, batch_workers=True), counts)
             os.sched_setscheduler(worker, os.SCHED_OTHER, os.sched_param(0))
             with self.assertRaisesRegex(RuntimeError, 'unexpected scheduling policy'):
-                check(actors, cpu, batch_workers=True)
+                check(actors, cpus, batch_workers=True)
             self.assertEqual(os.sched_getaffinity(0), parent)
             self.assertEqual(os.sched_getscheduler(0), os.SCHED_OTHER)
         self.assertTrue(all(proc.returncode == 0 for proc in actors.values()))
         with self.assertRaisesRegex(RuntimeError, 'main exited'):
-            check(actors, cpu, batch_workers=True)
+            check(actors, cpus, batch_workers=True)
 
 
 if __name__ == '__main__':

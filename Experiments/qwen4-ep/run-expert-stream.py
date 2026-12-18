@@ -388,6 +388,7 @@ def sample_gpus(receipt):
 def check_tensor_cpu(processes, cpu, *, bind=False, batch_workers=False):
     counts = {}
     for role in ('main', 'remote', 'fast'):
+        role_cpu = cpu[role] if isinstance(cpu, dict) else cpu
         child = processes[role]
         if child.poll() is not None:
             raise RuntimeError(f'{role} exited before CPU affinity check')
@@ -395,10 +396,10 @@ def check_tensor_cpu(processes, cpu, *, bind=False, batch_workers=False):
         tasks = Path(f'/proc/{child.pid}/task')
         if bind:
             for task in tasks.iterdir():
-                os.sched_setaffinity(int(task.name), {cpu})
+                os.sched_setaffinity(int(task.name), {role_cpu})
         tids = [int(task.name) for task in tasks.iterdir()]
-        if not tids or any(os.sched_getaffinity(tid) != {cpu} for tid in tids):
-            raise RuntimeError(f'{role} threads not confined to tensor CPU {cpu}')
+        if not tids or any(os.sched_getaffinity(tid) != {role_cpu} for tid in tids):
+            raise RuntimeError(f'{role} threads not confined to tensor CPU {role_cpu}')
         if batch_workers:
             # The actor's main thread pumps its Face. Keep it and Fast on SCHED_OTHER.
             for tid in tids:
@@ -645,8 +646,11 @@ if __name__ == '__main__':
                            help='pin main and remote EP providers to nonoverlapping CPU lists')
     placement.add_argument('--tensor-cpu', type=int, metavar='CPU',
                            help='pin both Provider processes and Fast to one CPU after GPU startup')
+    placement.add_argument('--tensor-cpus', nargs=3, type=int,
+                           metavar=('MAIN', 'REMOTE', 'FAST'),
+                           help='pin each Provider process and Fast to one CPU after GPU startup')
     parser.add_argument('--tensor-batch-workers', action='store_true',
-                        help='with --tensor-cpu, use Linux SCHED_BATCH for non-main Provider threads')
+                        help='use Linux SCHED_BATCH for non-main Provider threads on tensor CPUs')
     args = parser.parse_args()
     if args.exact_decode_returns and not args.edge_mac:
         parser.error('--exact-decode-returns needs --edge-mac')
@@ -654,13 +658,17 @@ if __name__ == '__main__':
         parser.error('--exact-decode-dispatches needs --exact-decode-returns')
     if args.direction_mac and not args.exact_decode_dispatches:
         parser.error('--direction-mac needs --exact-decode-dispatches')
-    if args.tensor_batch_workers and args.tensor_cpu is None:
-        parser.error('--tensor-batch-workers needs --tensor-cpu')
-    if args.tensor_cpu is not None:
+    tensor_cpu = args.tensor_cpu
+    if args.tensor_cpus is not None:
+        tensor_cpu = dict(zip(('main', 'remote', 'fast'), args.tensor_cpus))
+    if tensor_cpu is not None:
+        option = '--tensor-cpus' if args.tensor_cpus else '--tensor-cpu'
         if not args.fast_forwarder:
-            parser.error('--tensor-cpu needs --fast-forwarder')
-        if args.tensor_cpu not in os.sched_getaffinity(0):
-            parser.error('--tensor-cpu outside allowed CPUs')
+            parser.error(f'{option} needs --fast-forwarder')
+        if not set(args.tensor_cpus or [args.tensor_cpu]) <= os.sched_getaffinity(0):
+            parser.error(f'{option} outside allowed CPUs')
+    elif args.tensor_batch_workers:
+        parser.error('--tensor-batch-workers needs --tensor-cpu or --tensor-cpus')
     provider_cpus = {}
     if args.provider_cpus is not None:
         allowed = os.sched_getaffinity(0)
@@ -679,4 +687,4 @@ if __name__ == '__main__':
         run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
             args.timing, args.edge_mac, args.exact_decode_returns, args.rounds,
             provider_cpus, args.exact_decode_dispatches, args.direction_mac, args.fast_forwarder,
-            args.tensor_cpu, args.tensor_batch_workers, args.dual_trunk)
+            tensor_cpu, args.tensor_batch_workers, args.dual_trunk)
