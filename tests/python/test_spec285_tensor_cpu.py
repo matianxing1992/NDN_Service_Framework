@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'Experiments/qwen4-ep/run-expert-stream.py'
@@ -28,8 +28,9 @@ done.set()
 
 
 @contextmanager
-def _actor():
-    with subprocess.Popen([sys.executable, '-c', _CHILD], stdin=subprocess.PIPE,
+def _actor(*, host=False):
+    label = "with open('/proc/self/comm', 'w') as f: f.write('strata-host')\n" if host else ""
+    with subprocess.Popen([sys.executable, '-c', label + _CHILD], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as proc:
         try:
             ready, _, _ = select.select([proc.stdout], [], [], TIMEOUT)
@@ -99,6 +100,69 @@ class TensorCpuTest(unittest.TestCase):
                         message='outside allowed CPUs')
         self._cli_error('--tensor-cpu', '0', '--tensor-poll-cpus', *distinct,
                         message='not allowed with argument')
+
+    @unittest.skipUnless(hasattr(os, 'sched_getaffinity'),
+                         'requires Linux CPU affinity APIs')
+    def test_cli_strata_host_cpus_requires_tensor_poll_cpus(self):
+        allowed = [str(cpu) for cpu in sorted(os.sched_getaffinity(0))]
+        host = allowed[:2] if len(allowed) >= 2 else allowed * 2
+        self._cli_error('--strata-host-cpus', *host,
+                        message='--strata-host-cpus needs --tensor-poll-cpus')
+
+    @unittest.skipUnless(hasattr(os, 'sched_getaffinity'),
+                         'requires Linux CPU affinity APIs')
+    def test_cli_strata_host_cpus_validation(self):
+        allowed = sorted(os.sched_getaffinity(0))
+        if len(allowed) < 6:
+            self.skipTest('requires six allowed CPUs')
+        cpus = [str(cpu) for cpu in allowed]
+        tensor = cpus[:5]
+        self._cli_error('--dual-trunk', '--fast-forwarder',
+                        '--tensor-poll-cpus', *tensor,
+                        '--strata-host-cpus', cpus[5], cpus[5],
+                        message='needs seven distinct CPUs')
+        self._cli_error('--dual-trunk', '--fast-forwarder',
+                        '--tensor-poll-cpus', *tensor,
+                        '--strata-host-cpus', cpus[0], cpus[5],
+                        message='needs seven distinct CPUs')
+        self._cli_error('--dual-trunk', '--fast-forwarder',
+                        '--tensor-poll-cpus', *tensor,
+                        '--strata-host-cpus', cpus[5], str(max(allowed) + 1),
+                        message='--strata-host-cpus outside allowed CPUs')
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and hasattr(os, 'sched_getaffinity'),
+                         'requires Linux CPU affinity APIs')
+    def test_strata_host_readiness_ownership_and_drift(self):
+        allowed = os.sched_getaffinity(0)
+        if len(allowed) < 2 or not Path('/proc/self/task').is_dir():
+            self.skipTest('requires two CPUs and procfs')
+        cpus = dict(zip(('main', 'remote'), sorted(allowed)))
+        with patch.object(sys, 'path', [str(SCRIPT.parent), *sys.path]):
+            check = runpy.run_path(str(SCRIPT))['check_strata_hosts']
+        actor = Mock(pid=os.getpid())
+        actor.poll.return_value = None
+        actors = dict(main=actor, remote=actor)
+        with _actor(host=True) as main, _actor(host=True) as remote, _actor() as starting:
+            backends = dict(main=dict(pid=main.pid), remote=dict(pid=starting.pid))
+            with patch.object(os, 'getpgid', return_value=actor.pid) as group:
+                self.assertFalse(check(actors, backends, cpus, bind=True))
+                self.assertEqual(os.sched_getaffinity(main.pid), allowed)
+                backends['remote']['pid'] = remote.pid
+                group.return_value = remote.pid
+                with self.assertRaisesRegex(RuntimeError, 'no longer owns'):
+                    check(actors, backends, cpus, bind=True)
+                group.return_value = actor.pid
+                self.assertTrue(check(actors, backends, cpus, bind=True))
+                self.assertTrue(check(actors, backends, cpus))
+                for role, backend in backends.items():
+                    pid = backend['pid']
+                    self.assertEqual(os.sched_getaffinity(pid), {cpus[role]})
+                    worker, = [int(t.name) for t in Path(f'/proc/{pid}/task').iterdir()
+                               if int(t.name) != pid]
+                    self.assertEqual(os.sched_getaffinity(worker), allowed)
+                os.sched_setaffinity(remote.pid, {cpus['main']})
+                with self.assertRaisesRegex(RuntimeError, 'remote Strata host CPU affinity changed'):
+                    check(actors, backends, cpus)
 
     @unittest.skipUnless(
         sys.platform.startswith('linux') and

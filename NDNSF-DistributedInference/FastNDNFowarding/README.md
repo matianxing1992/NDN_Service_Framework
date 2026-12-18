@@ -51,6 +51,16 @@ descriptors without blocking for up to 1 ms, then resumes blocking waits.
 This can consume extra CPU during inference. The existing `--tensor-cpus`
 mode keeps blocking waits and needs only three CPUs.
 
+If both local Strata processes select the same CPU for their host threads,
+add `--strata-host-cpus MAIN REMOTE` to `--tensor-poll-cpus`. For example,
+`--tensor-poll-cpus 3 4 5 6 7 --strata-host-cpus 0 8` uses seven distinct
+allowed CPUs. The launcher waits for both GPU processes to name their host
+threads, verifies each belongs to its Provider, and pins only those two
+threads. Strata retains control of its expert pools. The `strataHostCpu`
+entry in `result.json` records the CPUs, the monotonic binding time in
+microseconds and the number of verified rounds. Binding can occur during
+the first prefill. A missing host or a changed affinity fails the run.
+
 ## Shared socket
 
 ```sh

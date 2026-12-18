@@ -422,6 +422,34 @@ def check_tensor_cpu(processes, cpu, *, bind=False, batch_workers=False):
     return counts
 
 
+def check_strata_hosts(processes, gpu_processes, cpus, *, bind=False):
+    """Bind only the GPU leaders, after Strata has applied its own host affinity."""
+    targets = {}
+    for role in ('main', 'remote'):
+        actor = processes[role]
+        pid = gpu_processes[role]['pid']
+        proc = Path(f'/proc/{pid}')
+        if actor.poll() is not None or os.getpgid(pid) != actor.pid:
+            raise RuntimeError(f'{role} no longer owns the GPU backend')
+        status = (proc / 'status').read_text()
+        if not re.search(rf'^PPid:\s+{actor.pid}$', status, re.M):
+            raise RuntimeError(f'{role} GPU backend is not a direct child')
+        # SessionLoopScratch names the thread only after pinning it. GPU memory
+        # can already be visible during startup. Retry on the next sample.
+        if (proc / 'comm').read_text().strip() != 'strata-host':
+            if bind:
+                return False
+            raise RuntimeError(f'{role} Strata host no longer ready')
+        targets[role] = pid
+    for role, pid in targets.items():
+        expected = {cpus[role]}
+        if bind:
+            os.sched_setaffinity(pid, expected)
+        if os.sched_getaffinity(pid) != expected:
+            raise RuntimeError(f'{role} Strata host CPU affinity changed')
+    return True
+
+
 def sha256(path):
     checksum = hashlib.sha256()
     with path.open('rb') as stream:
@@ -459,7 +487,8 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_d
 
 def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False,
         rounds=1, provider_cpus=None, exact_decode_dispatches=False, direction_mac=False,
-        fast_forwarder=False, tensor_cpu=None, tensor_batch_workers=False, dual_trunk=False):
+        fast_forwarder=False, tensor_cpu=None, tensor_batch_workers=False, dual_trunk=False,
+        strata_host_cpus=None):
     provider_cpus = provider_cpus or {}
     receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches,
                       direction_mac, dual_trunk)
@@ -601,6 +630,13 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                                                 threads=counts, rounds=[])
                     if tensor_batch_workers:
                         receipt['tensorCpu']['batchWorkers'] = True
+                if (strata_host_cpus and 'strataHostCpu' not in receipt and
+                        'gpuProcesses' in receipt and
+                        check_strata_hosts(processes, receipt['gpuProcesses'],
+                                           strata_host_cpus, bind=True)):
+                    receipt['strataHostCpu'] = dict(cpu=strata_host_cpus,
+                                                    boundUs=time.monotonic_ns() // 1000,
+                                                    checkedRounds=0)
                 sample_memory(receipt, processes)
                 time.sleep(1)
             if user.returncode != 0 or 'EP_MATCH ' not in (output / (requester + '.log')).read_text():
@@ -612,6 +648,11 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                     raise RuntimeError('both GPU backends required before tensor CPU binding')
                 counts = check_tensor_cpu(processes, tensor_cpu, batch_workers=tensor_batch_workers)
                 receipt['tensorCpu']['rounds'].append(counts)
+            if strata_host_cpus:
+                if 'strataHostCpu' not in receipt:
+                    raise RuntimeError('both Strata hosts required before CPU binding')
+                check_strata_hosts(processes, receipt['gpuProcesses'], strata_host_cpus)
+                receipt['strataHostCpu']['checkedRounds'] += 1
         receipt['success'] = True
     finally:
         stop.touch()
@@ -664,6 +705,8 @@ if __name__ == '__main__':
     placement.add_argument('--tensor-poll-cpus', nargs=5, type=int,
                            metavar=('MAIN_FACE', 'MAIN_WORKER', 'REMOTE_FACE', 'REMOTE_WORKER', 'FAST'),
                            help='use dedicated CPUs and bounded Provider polling for dual trunks')
+    parser.add_argument('--strata-host-cpus', nargs=2, type=int, metavar=('MAIN', 'REMOTE'),
+                        help='pin the two Strata host threads separately with --tensor-poll-cpus')
     parser.add_argument('--tensor-batch-workers', action='store_true',
                         help='use Linux SCHED_BATCH for non-main Provider threads on tensor CPUs')
     args = parser.parse_args()
@@ -696,6 +739,15 @@ if __name__ == '__main__':
             parser.error(f'{option} outside allowed CPUs')
     elif args.tensor_batch_workers:
         parser.error('--tensor-batch-workers needs --tensor-cpu or --tensor-cpus')
+    strata_host_cpus = None
+    if args.strata_host_cpus:
+        if not args.tensor_poll_cpus:
+            parser.error('--strata-host-cpus needs --tensor-poll-cpus')
+        if len(set(args.tensor_poll_cpus + args.strata_host_cpus)) != 7:
+            parser.error('--strata-host-cpus with --tensor-poll-cpus needs seven distinct CPUs')
+        if not set(args.strata_host_cpus) <= os.sched_getaffinity(0):
+            parser.error('--strata-host-cpus outside allowed CPUs')
+        strata_host_cpus = dict(zip(('main', 'remote'), args.strata_host_cpus))
     provider_cpus = {}
     if args.provider_cpus is not None:
         allowed = os.sched_getaffinity(0)
@@ -714,4 +766,4 @@ if __name__ == '__main__':
         run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
             args.timing, args.edge_mac, args.exact_decode_returns, args.rounds,
             provider_cpus, args.exact_decode_dispatches, args.direction_mac, args.fast_forwarder,
-            tensor_cpu, args.tensor_batch_workers, args.dual_trunk)
+            tensor_cpu, args.tensor_batch_workers, args.dual_trunk, strata_host_cpus)
