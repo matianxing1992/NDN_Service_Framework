@@ -84,11 +84,25 @@ class TensorCpuTest(unittest.TestCase):
         else:
             distinct = [str(outside + offset) for offset in range(5)]
         duplicate = [distinct[0], distinct[0], *distinct[2:]]
+        single_trunk = ('--edge-mac', '--exact-decode-returns',
+                        '--exact-decode-dispatches', '--direction-mac',
+                        '--fast-forwarder')
         self._cli_error('--tensor-poll-cpus', *duplicate,
                         message='--tensor-poll-cpus needs --fast-forwarder')
         self._cli_error('--fast-forwarder', '--tensor-batch-workers',
                         '--tensor-poll-cpus', *duplicate,
-                        message='needs --dual-trunk')
+                        message='needs --dual-trunk or --direction-mac')
+        self._cli_error('--fast-forwarder', '--edge-mac',
+                        '--exact-decode-returns', '--exact-decode-dispatches',
+                        '--tensor-poll-cpus', *distinct,
+                        message='needs --dual-trunk or --direction-mac')
+        self._cli_error(*single_trunk, '--tensor-batch-workers',
+                        '--tensor-poll-cpus', *distinct,
+                        message='incompatible with --tensor-batch-workers')
+        self._cli_error(*single_trunk, '--tensor-poll-cpus', *duplicate,
+                        message='five distinct CPUs')
+        self._cli_error(*single_trunk, '--tensor-poll-cpus', *distinct,
+                        message='outside allowed CPUs')
         self._cli_error('--fast-forwarder', '--dual-trunk',
                         '--tensor-batch-workers', '--tensor-poll-cpus', *duplicate,
                         message='incompatible with --tensor-batch-workers')

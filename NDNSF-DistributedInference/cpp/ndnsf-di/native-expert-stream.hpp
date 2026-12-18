@@ -71,9 +71,9 @@ public:
 
   ~NativeExpertStream();
 
-  /** Opt into short receive waits on a dedicated worker before running a dual trunk. */
+  /** Opt into bounded waits for serial direction-MAC reads on a dedicated worker. */
   void
-  enableGatherPolling();
+  enableSerialPolling();
 
   /** One Provider-owned backend with immutable launch material. Calls are
    * serialized by the owner and a failed request releases the child.

@@ -7832,7 +7832,7 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
       if (native) {
         NativeExpertStream stream(context, coordinator, placement, backend.blocks);
         if (poll)
-          stream.enableGatherPolling();
+          stream.enableSerialPolling();
         const auto input = [&] {
           std::lock_guard<std::mutex> lock(state->keyChainMutex);
           return openExpertPrompt(request.getPayload(), mainCertificate, *keyChain, inputAad);
@@ -7985,7 +7985,7 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
       if (native) {
         NativeExpertStream stream(context, coordinator, placement, backend.blocks);
         if (poll)
-          stream.enableGatherPolling();
+          stream.enableSerialPolling();
         std::vector<std::int64_t> prompt;
         if (gather) {
           std::lock_guard<std::mutex> lock(state->keyChainMutex);
@@ -8467,6 +8467,18 @@ BOOST_AUTO_TEST_CASE(SerialFixedDecodeFailsOnMissingSecondReturnSegment)
 {
   runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC,
                              true);
+}
+
+BOOST_AUTO_TEST_CASE(SerialFixedDecodePollsForOrderedRows)
+{
+  runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC,
+                             false, {}, true);
+}
+
+BOOST_AUTO_TEST_CASE(SerialFixedDecodePollingFailsOnMissingSecondReturnSegment)
+{
+  runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC,
+                             true, {}, true);
 }
 
 BOOST_AUTO_TEST_CASE(SerialEndpointMatchesCertifiedProjectionAtEveryIndex)

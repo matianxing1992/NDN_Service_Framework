@@ -303,6 +303,8 @@ NativeExpertStream::peer(std::size_t rank)
     if (channel.decodeTransfer == DecodeTransfer::EXACT_BOTH_DIRECTION_MAC ||
         channel.decodeTransfer == DecodeTransfer::GATHER)
       io->enableExpertDirectionMac(channel.decodeTransfer == DecodeTransfer::GATHER);
+    if (m_poll)
+      io->enableSerialPolling();
     channel.group->enableSerialExpertInputs(m_rank == 0);
     channel.io = std::move(io);
   }
@@ -468,11 +470,14 @@ NativeExpertStream::runStrata(const deepseek::GgufPipelineMaterials::StrataExecu
 }
 
 void
-NativeExpertStream::enableGatherPolling()
+NativeExpertStream::enableSerialPolling()
 {
-  if (m_peers[1].decodeTransfer != DecodeTransfer::GATHER)
-    throw std::invalid_argument("DI_EP_POLL_REQUIRES_GATHER");
-  peer(1).io->enableSerialPolling();
+  requireActive();
+  for (const auto& channel : m_peers) {
+    if (channel.group && channel.decodeTransfer != DecodeTransfer::GATHER &&
+        channel.decodeTransfer != DecodeTransfer::EXACT_BOTH_DIRECTION_MAC)
+      throw std::invalid_argument("DI_EP_POLL_REQUIRES_DIRECTION_MAC");
+  }
   m_poll = true;
 }
 
@@ -499,7 +504,7 @@ NativeExpertStream::runStrata(StrataBackend& backend, const std::vector<std::int
     }
     requireActive();
     std::vector<std::int64_t> tokens;
-    if (m_poll)
+    if (dual && m_poll)
       session->enableGatherPolling();
     if (m_rank && !dual) {
       serve(*session);

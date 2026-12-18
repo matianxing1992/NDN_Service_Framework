@@ -490,8 +490,8 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
   const bool router = role == "main";
   const auto* polling = std::getenv("NDNSF_EP_POLL");
   const bool poll = polling && std::string_view(polling) == "1";
-  if (poll && (!job.gather || !std::getenv("NDNSF_EP_TENSOR_SOCKET")))
-    throw std::invalid_argument("EP polling requires dual trunks and Fast");
+  if (poll && (!job.directionMac || !std::getenv("NDNSF_EP_TENSOR_SOCKET")))
+    throw std::invalid_argument("EP polling requires direction MAC and Fast");
   const auto& local = router ? MAIN : REMOTE;
   const auto cert = certificate(keys, local);
   const auto& settings = config.at("backend");
@@ -557,7 +557,7 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
         group->installCapability(std::move(cap), ProviderGroupBytes{}, true);
         NativeExpertStream stream(ctx, group, job.placement, job.blocks);
         if (poll)
-          stream.enableGatherPolling();
+          stream.enableSerialPolling();
         std::vector<std::int64_t> prompt;
         if (router || job.gather) {
           const auto aad = job.promptContext(ndn::Name(ctx.sessionId()), digest);

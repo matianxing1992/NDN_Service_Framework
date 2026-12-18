@@ -709,7 +709,7 @@ if __name__ == '__main__':
                            help='pin each Provider process and Fast to one CPU after GPU startup')
     placement.add_argument('--tensor-poll-cpus', nargs=5, type=int,
                            metavar=('MAIN_FACE', 'MAIN_WORKER', 'REMOTE_FACE', 'REMOTE_WORKER', 'FAST'),
-                           help='use dedicated CPUs and bounded Provider polling for dual trunks')
+                           help='use dedicated CPUs and bounded Provider polling with direction MAC')
     parser.add_argument('--strata-host-cpus', nargs=2, type=int, metavar=('MAIN', 'REMOTE'),
                         help='pin the two Strata host threads separately with --tensor-poll-cpus')
     parser.add_argument('--tensor-batch-workers', action='store_true',
@@ -733,8 +733,8 @@ if __name__ == '__main__':
         if not args.fast_forwarder:
             parser.error(f'{option} needs --fast-forwarder')
         if args.tensor_poll_cpus:
-            if not args.dual_trunk:
-                parser.error(f'{option} needs --dual-trunk')
+            if not (args.dual_trunk or args.direction_mac):
+                parser.error(f'{option} needs --dual-trunk or --direction-mac')
             if args.tensor_batch_workers:
                 parser.error(f'{option} incompatible with --tensor-batch-workers')
             if len(set(args.tensor_poll_cpus)) != 5:
