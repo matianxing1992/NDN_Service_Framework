@@ -7975,8 +7975,9 @@ namespace ndn_service_framework
         // All old exact waiters were drained at publication. A later matching
         // Interest must hit these originals or force indexing before it can
         // become pending. Other operations may already have live waiters.
-        if (std::equal(batch.begin(), batch.end(), originals.begin(), originals.end())) {
-          batch.clear();
+        if (originals.size() <= batch.size() &&
+            std::equal(originals.begin(), originals.end(), batch.begin())) {
+          batch.erase(batch.begin(), batch.begin() + originals.size());
           return;
         }
         for (const auto& packet : originals) {
@@ -14865,7 +14866,31 @@ namespace ndn_service_framework
         std::vector<PreparedData> prepared;
         prepared.reserve(objects.size());
         std::unique_lock<std::mutex> immutableLock(_cache_mutex);
-        auto& ims = indexedImsLocked();
+        // Gather publishes the next contribution before acknowledging the previous one.
+        // Leave both in FIFO order while their names are disjoint and no eviction is due.
+        auto& ims = m_indexedIms;
+        const auto combined = m_unindexedMembers.size() + objects.size();
+        const bool canDefer = originals && !retain && metrics &&
+            metrics->memberAuthMode == CollaborationMemberAuthMode::DirectionMac &&
+            combined <= MAX_IN_MEMORY_RESPONSE_SEGMENTS &&
+            combined <= ims.getLimit() - ims.size();
+        if (!m_unindexedMembers.empty()) {
+          // IMS find(Name) also matches prefixes of full names. Equal component
+          // counts reduce that check to explicit name equality without hashing Data.
+          const auto& first = objects.front().first;
+          const auto overlaps = [&] (const auto& packet) {
+            const auto& name = packet->getName();
+            return name.size() != first.size() ||
+                   (objects.size() == 1 ? name == first : names.count(name) != 0);
+          };
+          if (!canDefer ||
+              std::any_of(objects.begin(), objects.end(), [&] (const auto& object) {
+                return object.first.size() != first.size();
+              }) ||
+              std::any_of(m_unindexedMembers.begin(), m_unindexedMembers.end(), overlaps)) {
+            indexedImsLocked();
+          }
+        }
         bool reusedOriginal = false;
         std::map<ndn::Name, const ndn::Buffer*> requestedContent;
         // Name lookup ignores freshness and also sees same-name wire variants.
@@ -14975,16 +15000,16 @@ namespace ndn_service_framework
         if (m_fetchStopping->load() || (current && !current())) return false;
         // A serial consumer normally acknowledges these immutable originals
         // before any lookup. Never postpone an eviction or a same-name decision.
-        const bool deferIndex = originals && !retain && !reusedOriginal && metrics &&
-            metrics->memberAuthMode == CollaborationMemberAuthMode::DirectionMac &&
-            prepared.size() <= MAX_IN_MEMORY_RESPONSE_SEGMENTS &&
-            prepared.size() <= ims.getLimit() - ims.size();
+        const bool deferIndex = canDefer && !reusedOriginal;
+        if (reusedOriginal)
+          indexedImsLocked();
         if (originals != nullptr || retain) {
             std::vector<std::shared_ptr<const ndn::Data>> admitted;
             admitted.reserve(prepared.size());
             for (const auto& item : prepared) admitted.push_back(item.data);
             if (retain) retain(admitted);
-            if (deferIndex) m_unindexedMembers = admitted;
+            if (deferIndex)
+              m_unindexedMembers.insert(m_unindexedMembers.end(), admitted.begin(), admitted.end());
             if (originals) originals->swap(admitted);
         }
         if (!deferIndex) {
@@ -22591,7 +22616,14 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
     {
         // The serial consumer acknowledged this immutable packet. Drop both
         // forms of exact waiter, never a shared prefix or another operation.
-        indexedImsLocked().erase(fullName, false);
+        // An indexed predecessor can coexist with a new deferred batch after
+        // overflow or a full-name lookup. Erasing it must not index its successor.
+        // A matching explicit name still needs the complete digest comparison.
+        if (std::any_of(m_unindexedMembers.begin(), m_unindexedMembers.end(),
+                        [&] (const auto& packet) { return packet->getName() == name; })) {
+          indexedImsLocked();
+        }
+        m_indexedIms.erase(fullName, false);
         const auto forget = [this](const ndn::Name& name) {
             const auto bucket = m_pendingImsInterestsByName.find(name);
             if (bucket == m_pendingImsInterestsByName.end())

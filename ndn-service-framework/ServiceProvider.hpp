@@ -3734,8 +3734,8 @@ namespace ndn_service_framework{
             ndn::random::RandomNumberEngine random;
 
         private:
-            // One admitted batch may occupy unused FIFO slots without computing
-            // implicit digests. Only an explicit exact lookup can skip indexing.
+            // Disjoint admitted batches may occupy unused FIFO slots in publication
+            // order. Only an explicit exact lookup can skip implicit digest indexing.
             ndn::InMemoryStorageFifo m_indexedIms;
             std::vector<std::shared_ptr<const ndn::Data>> m_unindexedMembers;
 

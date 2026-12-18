@@ -3230,6 +3230,86 @@ BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)
   ContextOracle::retireMembers(context, originals);
   BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 0U);
   BOOST_CHECK(!Oracle::contains(producer, full));
+
+  // A prefix of a deferred packet must hit the same conflict path as in IMS.
+  BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &metrics));
+  BOOST_CHECK_THROW(Oracle::publish(producer, base, ndn::Buffer{3}, rejected, &metrics),
+                    std::invalid_argument);
+  BOOST_CHECK(rejected.empty());
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  ContextOracle::retireMembers(context, originals);
+
+  // Adjacent publications overlap until the peer confirms the preceding layer.
+  for (bool inOrder : {true, false}) {
+    originals.clear();
+    std::vector<std::shared_ptr<const ndn::Data>> later;
+    BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &metrics));
+    BOOST_REQUIRE_EQUAL(originals.size(), 2U);
+    const std::vector<std::pair<ndn::Name, ndn::Buffer>> following{{next, ndn::Buffer(512)}};
+    BOOST_CHECK_THROW(Oracle::publishBatch(producer, following, later, &metrics, 1),
+                      std::length_error);
+    BOOST_CHECK(later.empty());
+    BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 2U);
+    BOOST_REQUIRE(Oracle::publishBatch(producer, following, later, &metrics));
+    BOOST_REQUIRE_EQUAL(later.size(), 1U);
+    BOOST_REQUIRE_EQUAL(Oracle::unindexedCount(producer), 3U);
+    if (inOrder) {
+      const auto previous = sent.size();
+      BOOST_REQUIRE(Oracle::replyFromIms(producer, Oracle::pendingInterest(next)));
+      BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 3U);
+      ContextOracle::retireMembers(context, originals);
+      BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 1U);
+      BOOST_CHECK(!Oracle::replyFromIms(producer, Oracle::pendingInterest(first)));
+      Oracle::remember(producer, Oracle::pendingInterest(next));
+      environment.pumpUntil([&] { return sent.size() >= previous + 2; });
+      BOOST_REQUIRE_EQUAL(sent.size(), previous + 2);
+      BOOST_CHECK(sent[previous] == later.front()->wireEncode());
+      BOOST_CHECK(sent.back() == later.front()->wireEncode());
+      BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 1U);
+      ContextOracle::retireMembers(context, later);
+    }
+    else {
+      ContextOracle::retireMembers(context, later);
+      BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+      BOOST_CHECK(Oracle::contains(producer, first));
+      BOOST_CHECK(Oracle::contains(producer, second));
+      BOOST_CHECK(!Oracle::contains(producer, next));
+      ContextOracle::retireMembers(context, originals);
+    }
+    BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  }
+
+  // The bound applies to all deferred packets together. Crossing it must
+  // preserve both the previous packets and the newly admitted one.
+  std::vector<std::pair<ndn::Name, ndn::Buffer>> many;
+  for (std::size_t i = 10; i < 264; ++i)
+    many.emplace_back(ndn::Name(base).appendSegment(i), ndn::Buffer(1));
+  std::vector<std::shared_ptr<const ndn::Data>> large, overflow;
+  BOOST_REQUIRE(Oracle::publishBatch(producer, many, large, &metrics));
+  BOOST_REQUIRE_EQUAL(large.size(), 254U);
+  originals.clear();
+  BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &metrics));
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 256U);
+  BOOST_REQUIRE(Oracle::publishBatch(producer, {{next, ndn::Buffer(1)}}, overflow, &metrics));
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  BOOST_CHECK(Oracle::contains(producer, large.front()->getFullName()));
+  BOOST_CHECK(Oracle::contains(producer, full));
+  BOOST_CHECK(Oracle::contains(producer, next));
+
+  // Returning to small batches after overflow must restore deferred retirement.
+  const auto last = ndn::Name(base).appendSegment(3);
+  std::vector<std::shared_ptr<const ndn::Data>> successor;
+  BOOST_REQUIRE(Oracle::publish(producer, last, ndn::Buffer{4}, successor, &metrics));
+  BOOST_REQUIRE_EQUAL(Oracle::unindexedCount(producer), 1U);
+  ContextOracle::retireMembers(context, large);
+  ContextOracle::retireMembers(context, originals);
+  ContextOracle::retireMembers(context, overflow);
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 1U);
+  BOOST_CHECK(!Oracle::replyFromIms(producer, Oracle::pendingInterest(next)));
+  BOOST_CHECK(Oracle::replyFromIms(producer, Oracle::pendingInterest(last)));
+  ContextOracle::retireMembers(context, successor);
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  BOOST_CHECK(!Oracle::contains(producer, last));
 }
 
 BOOST_AUTO_TEST_CASE(RetireMemberDropsOnlyAcknowledgedPacketAndExactWaiters)
