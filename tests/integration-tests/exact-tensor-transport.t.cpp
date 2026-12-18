@@ -3374,6 +3374,65 @@ BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)
   ContextOracle::retireMembers(context, successor);
   BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
   BOOST_CHECK(!Oracle::contains(producer, last));
+
+  // A queued reply from the preceding retirement can still reach the Face.
+  const auto expectOriginal =
+    [&] (const ndn::Name& name, const std::shared_ptr<const ndn::Data>& expected) {
+      const auto before = sent.size();
+      BOOST_REQUIRE(Oracle::replyFromIms(producer, Oracle::pendingInterest(name)));
+      const auto& wire = expected->wireEncode();
+      const auto delivered = [&] {
+        const auto start = sent.begin() + static_cast<std::ptrdiff_t>(before);
+        return std::find(start, sent.end(), wire) != sent.end();
+      };
+      environment.pumpUntil(delivered);
+      BOOST_CHECK(delivered());
+    };
+
+  // The same segment number under another prefix must never satisfy a lookup.
+  const auto older = ndn::Name(base).append("old").appendSegment(7);
+  const auto newer = ndn::Name(base).append("new").appendSegment(7);
+  const auto wrongPrefix = ndn::Name(base).append("bad").appendSegment(7);
+  std::vector<std::shared_ptr<const ndn::Data>> olderBatch, newerBatch;
+  BOOST_REQUIRE(Oracle::publish(producer, older, ndn::Buffer{1}, olderBatch, &metrics));
+  BOOST_REQUIRE(Oracle::publish(producer, newer, ndn::Buffer{2}, newerBatch, &metrics));
+  BOOST_REQUIRE_EQUAL(olderBatch.size(), 1U);
+  BOOST_REQUIRE_EQUAL(newerBatch.size(), 1U);
+  BOOST_REQUIRE_EQUAL(Oracle::unindexedCount(producer), 2U);
+  expectOriginal(older, olderBatch.front());
+  BOOST_CHECK(!Oracle::replyFromIms(producer, Oracle::pendingInterest(wrongPrefix)));
+  expectOriginal(newer, newerBatch.front());
+  ContextOracle::retireMembers(context, olderBatch);
+  BOOST_REQUIRE_EQUAL(Oracle::unindexedCount(producer), 1U);
+  BOOST_CHECK(!Oracle::replyFromIms(producer, Oracle::pendingInterest(older)));
+  expectOriginal(newer, newerBatch.front());
+  ContextOracle::retireMembers(context, newerBatch);
+  BOOST_REQUIRE_EQUAL(Oracle::unindexedCount(producer), 0U);
+
+  const auto sparse301 = ndn::Name(base).appendSegment(301);
+  const auto sparse303 = ndn::Name(base).appendSegment(303);
+  const auto sparse304 = ndn::Name(base).appendSegment(304);
+  const auto sparse305 = ndn::Name(base).appendSegment(305);
+  const auto sparse307 = ndn::Name(base).appendSegment(307);
+  const auto explicitName = ndn::Name(base).append("explicit");
+  std::vector<std::shared_ptr<const ndn::Data>> outOfOrder;
+  BOOST_REQUIRE(Oracle::publishBatch(producer,
+    {{sparse305, ndn::Buffer{5}}, {sparse301, ndn::Buffer{1}},
+     {explicitName, ndn::Buffer{9}}, {sparse303, ndn::Buffer{3}},
+     {sparse307, ndn::Buffer{7}}}, outOfOrder, &metrics));
+  BOOST_REQUIRE_EQUAL(outOfOrder.size(), 5U);
+  BOOST_REQUIRE_EQUAL(Oracle::unindexedCount(producer), 5U);
+  // The tail-relative hint indexes the wrong segment for 303 and 304.
+  expectOriginal(sparse303, outOfOrder[3]);
+  expectOriginal(sparse301, outOfOrder[1]);
+  BOOST_CHECK(!Oracle::replyFromIms(producer, Oracle::pendingInterest(sparse304)));
+  expectOriginal(explicitName, outOfOrder[2]);
+  ContextOracle::retireMembers(context, {outOfOrder.back()});
+  outOfOrder.pop_back();
+  BOOST_REQUIRE_EQUAL(Oracle::unindexedCount(producer), 0U);
+  expectOriginal(sparse303, outOfOrder[3]);
+  ContextOracle::retireMembers(context, outOfOrder);
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
 }
 
 BOOST_AUTO_TEST_CASE(RetireMemberDropsOnlyAcknowledgedPacketAndExactWaiters)

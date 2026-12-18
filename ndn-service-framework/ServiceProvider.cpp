@@ -4732,10 +4732,27 @@ namespace ndn_service_framework
       if (interest.getCanBePrefix() || (!name.empty() && name.get(-1).isImplicitSha256Digest()))
         return indexedImsLocked().find(interest);
 
+      // Contiguous segments of the newest batch can be located from the
+      // FIFO tail. A segment number is only a hint: earlier batches can
+      // reuse it, and exact publications need not be in segment order.
+      const auto& packets = m_unindexedMembers;
+      if (!packets.empty() && !name.empty() && name.get(-1).isSegment()) {
+        const auto& tail = packets.back()->getName().get(-1);
+        if (tail.isSegment()) {
+          const auto last = tail.toSegment();
+          const auto wanted = name.get(-1).toSegment();
+          if (wanted <= last && last - wanted < packets.size()) {
+            const auto& candidate = packets[packets.size() - 1 - (last - wanted)];
+            if (interest.matchesData(*candidate))
+              return std::make_shared<const ndn::Data>(*candidate);
+          }
+        }
+      }
+
       // The next operation can arrive before the previous acknowledgement.
       // Exact members have an infinite Producer freshness window and no other
       // same-name variant. Keep unrelated lookups off their full-name index.
-      for (const auto& packet : m_unindexedMembers) {
+      for (const auto& packet : packets) {
         if (interest.matchesData(*packet))
           return std::make_shared<const ndn::Data>(*packet);
       }
