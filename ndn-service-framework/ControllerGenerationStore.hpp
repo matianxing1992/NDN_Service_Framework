@@ -20,6 +20,8 @@ namespace ndn_service_framework {
 class ControllerGenerationStore
 {
 public:
+  enum class Scheme { LEGACY_KP, CP };
+
   class CommitUncertain : public std::runtime_error
   {
   public:
@@ -64,6 +66,8 @@ public:
     std::string publicParametersName;
     std::string publicParametersWireDigest;
     std::string publicParametersPacket;
+    // Pinned by the authenticated CP archive, including after a signer handoff.
+    std::string signerCertificate;
     std::string digest;
     std::string reason;
 
@@ -73,7 +77,8 @@ public:
     ~AbeHistoryEntry();
   };
 
-  explicit ControllerGenerationStore(std::filesystem::path statePath);
+  explicit ControllerGenerationStore(std::filesystem::path statePath,
+                                     Scheme scheme = Scheme::LEGACY_KP);
   ~ControllerGenerationStore();
 
   ControllerGenerationStore(const ControllerGenerationStore&) = delete;
@@ -87,7 +92,7 @@ public:
   static std::unique_ptr<ControllerGenerationStore>
   openDefault(const std::string& identity, const std::filesystem::path& legacyStatePath,
               std::vector<uint8_t> sealKey, std::string sealKeyId,
-              bool requireAuthentication = false);
+              bool requireAuthentication = false, Scheme scheme = Scheme::LEGACY_KP);
 
   const std::filesystem::path&
   statePath() const noexcept
@@ -259,6 +264,7 @@ private:
                const std::vector<AbeHistoryEntry>& abeHistory,
                const std::optional<GrantWitnessRef>& grantWitness) const;
 
+  const Scheme m_scheme;
   std::filesystem::path m_statePath;
   std::filesystem::path m_checkpointPath;
   std::string m_importDigest;

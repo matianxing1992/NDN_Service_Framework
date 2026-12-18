@@ -13,6 +13,7 @@
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/util/io.hpp>
 #include <ndn-cxx/util/sha256.hpp>
+#include <ndn-cxx/util/string-helper.hpp>
 
 #include <boost/asio/executor_work_guard.hpp>
 
@@ -48,7 +49,9 @@ makeSecurityOptions(ndn::KeyChain& keyChain, const ndn::security::Certificate& c
                     const BootstrapProfile& profile, ndn::Face& face)
 {
   ndn::svs::SecurityOptions options(keyChain);
-  options.interestSigner = std::make_shared<ndn::svs::BaseSigner>();
+  options.interestSigner = std::make_shared<CommandInterestSigner>(keyChain);
+  options.interestSigner->signingInfo = ndn::security::signingByCertificate(cert);
+  options.interestSigner->signingInfo.setSignedInterestFormat(ndn::security::SignedInterestFormat::V03);
   // Sign publications with the role certificate (production shape) so the
   // request-scoped response transport-owner check can read the KeyLocator.
   options.dataSigner->signingInfo = ndn::security::signingByCertificate(cert);
@@ -56,9 +59,6 @@ makeSecurityOptions(ndn::KeyChain& keyChain, const ndn::security::Certificate& c
   options.validator = std::make_shared<ndn::svs::BaseValidator>();
   options.encapsulatedDataValidator = std::make_shared<ndn::svs::BaseValidator>();
   if (profile.validateSvsPackets) {
-    options.interestSigner = std::make_shared<CommandInterestSigner>(keyChain);
-    options.interestSigner->signingInfo = ndn::security::signingByCertificate(cert);
-    options.interestSigner->signingInfo.setSignedInterestFormat(ndn::security::SignedInterestFormat::V03);
     const auto validator = std::make_shared<MessageValidator>(profile.trustSchemaPath, profile.syncPrefix, &face);
     options.validator = validator;
     options.encapsulatedDataValidator = validator;
@@ -276,29 +276,35 @@ NdnsfIntegrationEnvironment::NdnsfIntegrationEnvironment(BootstrapProfile profil
       [] (const std::vector<ndn::svs::MissingDataInfo>&) {},
       m_svsOptions, *m_providerSecurityOptions);
   m_attributeAuthorityValidator = std::make_unique<ndn::security::ValidatorNull>();
-  m_attributeAuthority = std::make_unique<ndn::nacabe::KpAttributeAuthority>(
+  m_attributeAuthority = std::make_unique<ndn::nacabe::CpAttributeAuthority>(
       aaCert, *m_attributeAuthorityFace, *m_attributeAuthorityValidator, *m_keyChain);
 
-  // Match ServiceController's production KP-ABE policy projection. Providers
-  // decrypt REQUEST/SELECTION under /SERVICE/<service>; the User decrypts
-  // ACK/RESPONSE under /PERMISSION/<service>.  Public-parameter traffic alone
-  // is not sufficient: without these policies the Authority receives DKEY
-  // Interests but has no private key to issue for either identity.
-  // Fixture authority DSL uses the explicit readable attribute profile;
-  // actual Controller projection migration remains the Spec201 T009 gate.
-  const auto serviceUri = m_profile.serviceName.toUri(ndn::name::UriFormat::ALTERNATE);
-  std::string userAbePolicy = "/PERMISSION" + serviceUri;
-  for (const auto& service : configuredServices(m_profile, m_profile.userAdditionalServices))
-    userAbePolicy += " OR /PERMISSION" + service.toUri(ndn::name::UriFormat::ALTERNATE);
-  std::string providerAbePolicy = "/SERVICE" + serviceUri;
-  for (const auto& service : configuredServices(m_profile, m_profile.providerAdditionalServices))
-    providerAbePolicy += " OR /SERVICE" + service.toUri(ndn::name::UriFormat::ALTERNATE);
-  if (m_profile.providerCanActAsUser)
-    providerAbePolicy += " OR " + userAbePolicy;
-  m_attributeAuthority->addNewPolicy(
-      userCert, userAbePolicy);
-  m_attributeAuthority->addNewPolicy(
-      providerCert, providerAbePolicy);
+  // Independent CP fixture. Each extra Provider must use its own identity leaf.
+  const auto attributes = [this] (const ndn::security::Certificate& cert, bool provider) {
+    const auto identity = cert.getIdentity();
+    const auto& wire = identity.wireEncode();
+    const auto hex = ndn::toHex({wire.data(), wire.size()}, false);
+    std::list<std::string> result;
+    const auto add = [&] (const std::string& prefix, const auto& services) {
+      result.push_back(prefix + m_profile.serviceName.toUri(ndn::name::UriFormat::ALTERNATE));
+      for (const auto& service : configuredServices(m_profile, services)) {
+        const auto leaf = prefix + service.toUri(ndn::name::UriFormat::ALTERNATE);
+        if (std::find(result.begin(), result.end(), leaf) == result.end())
+          result.push_back(leaf);
+      }
+    };
+    if (provider) {
+      result.push_back("/PROVIDER/" + hex);
+      add("/SERVICE", m_profile.providerAdditionalServices);
+    }
+    if (!provider || m_profile.providerCanActAsUser) {
+      result.push_back("/USER/" + hex);
+      add("/PERMISSION", m_profile.userAdditionalServices);
+    }
+    return result;
+  };
+  m_attributeAuthority->addNewPolicy(userCert, attributes(userCert, false));
+  m_attributeAuthority->addNewPolicy(providerCert, attributes(providerCert, true));
   // AttributeAuthority installs the PUBLIC-PARAMS Interest filter from the
   // asynchronous registerPrefix success callback. Complete that registration
   // before constructing any User/Provider NAC-ABE Producer; otherwise their
@@ -390,7 +396,7 @@ NdnsfIntegrationEnvironment::NdnsfIntegrationEnvironment(BootstrapProfile profil
               }
             }));
     m_attributeAuthority->addNewPolicy(
-        certificate, providerAbePolicy);
+        certificate, attributes(certificate, true));
     m_extraProviders.push_back(std::make_unique<ServiceProvider>(
         ServiceProvider::LocalMockTag{}, *face, m_profile.groupPrefix,
         certificate, aaCert, m_profile.trustSchemaPath));
@@ -541,7 +547,7 @@ NdnsfIntegrationEnvironment::attributeAuthorityPublicParametersName() const
 {
   ndn::Name name(m_profile.attributeAuthority);
   name.append(ndn::nacabe::PUBLIC_PARAMS);
-  name.append(ndn::nacabe::ABE_TYPE_KP_ABE);
+  name.append(ndn::nacabe::ABE_TYPE_CP_ABE);
   name.appendVersion(m_attributeAuthority->getPublicParametersVersion());
   return name;
 }

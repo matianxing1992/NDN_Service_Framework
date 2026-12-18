@@ -4683,6 +4683,7 @@ namespace ndn_service_framework
 
     ServiceProvider::~ServiceProvider()
     {
+        m_hybridMessageCrypto.stop();
         stopProducerPacketValidation();
         {
             std::lock_guard<std::mutex> lock(m_controllerVersionMutex);
@@ -9647,6 +9648,24 @@ namespace ndn_service_framework
             decision.status = false;
             decision.message = "Service registration closed before ACK committed";
         }
+        constexpr uint64_t MAX_PENDING_STATE_TTL_MS =
+            60ULL * 60ULL * 1000ULL;
+        uint64_t ttlMs = decision.pendingStateTtlMs == 0 ? 30000 :
+            std::min(decision.pendingStateTtlMs, MAX_PENDING_STATE_TTL_MS);
+        if (decision.status && decision.reservationLease && decision.reservationLease->hasField("expiresAtMs")) {
+            const auto text = decision.reservationLease->getField("expiresAtMs");
+            uint64_t expiry = 0;
+            const auto end = text.data() + text.size();
+            const auto parsed = std::from_chars(text.data(), end, expiry);
+            const auto now = nowMilliseconds();
+            if (parsed.ec != std::errc{} || parsed.ptr != end || expiry <= now) {
+                decision.status = false;
+                decision.message = "Invalid or expired reservation lease";
+            }
+            else {
+                ttlMs = std::min<uint64_t>(ttlMs, expiry - now);
+            }
+        }
         if (traceSpec192Status) {
             traceSpec192StatusAcknowledgement(
                 decision.status ? "ack-decision-accepted" : "ack-decision-denied");
@@ -9670,16 +9689,7 @@ namespace ndn_service_framework
                       << " requestId=" << requestId.toUri()
                       << " serviceName=" << serviceName.toUri()
                       << " pendingKey=" << pendingKey.toUri());
-            constexpr uint64_t MAX_PENDING_STATE_TTL_MS =
-                60ULL * 60ULL * 1000ULL;
-            const auto requestedTtlMs = std::min(
-                decision.pendingStateTtlMs, MAX_PENDING_STATE_TTL_MS);
-            schedulePendingRequestCleanup(
-                pendingKey,
-                requestedTtlMs > 0
-                    ? ndn::time::milliseconds(requestedTtlMs)
-                    : ndn::time::seconds(30),
-                requestedTtlMs > 0);
+            schedulePendingRequestCleanup(pendingKey, ndn::time::milliseconds(ttlMs), true);
             if (m_useTokens) {
                 auto tokenIt = pendingProviderTokens.find(pendingKey);
                 if (tokenIt != pendingProviderTokens.end()) {
@@ -13512,9 +13522,10 @@ namespace ndn_service_framework
                 m_hybridMessageCrypto.getWrappedSendKey(key.keyId, wrappedKey);
             if (!haveOriginals) {
                 ndn::nacabe::SPtrVector<ndn::Data> nacPackets;
+                m_hybridMessageCrypto.beforeWrap(activeNacProducer());
                 std::tie(nacPackets, ckPackets) =
                     (m_testNacProducer ? *m_testNacProducer : nacProducer).produce(
-                        key.keyName, std::vector<std::string>{attribute},
+                        key.keyName, attribute,
                         ndn::span<const uint8_t>(key.key.data(), key.key.size()), m_signingInfo);
                 if (nacPackets.empty() || !nacPackets.front()) {
                     throw std::runtime_error("NAC-ABE produced no immutable MessageKey");
@@ -13583,6 +13594,10 @@ namespace ndn_service_framework
             }
             else retain(contentPackets);
             retain(wrappedPackets);
+            for (const auto& packet : ckPackets) {
+                if (!packet || !matchesInvocationCk(packet->getName(), identity, attribute))
+                    throw std::runtime_error("invalid CP material CK policy");
+            }
             retain(ckPackets);
             if (wrappedPackets.empty() || ckPackets.empty() || !current() || m_fetchStopping->load()) {
                 throw std::runtime_error("IMMUTABLE_PUBLICATION_AUTHORITY_OR_KEY_UNAVAILABLE");
@@ -19795,7 +19810,7 @@ namespace ndn_service_framework
     }
 
     void ServiceProvider::publishHybridEncodedMessageCandidates(
-        const ndn::Name& messageName,
+        const ndn::Name& logicalName,
         std::vector<ndn::Buffer> plaintextCandidates,
         std::optional<ResponseNameV2> responseContext)
     {
@@ -19810,38 +19825,33 @@ namespace ndn_service_framework
             if (context.providerName != identity || context.requesterName.empty() ||
                 context.serviceName.empty() || context.requestId.empty() ||
                 makeResponseNameV2(context.providerName, context.requesterName,
-                                   context.serviceName, context.requestId) != messageName)
+                                   context.serviceName, context.requestId) != logicalName)
                 throw std::invalid_argument("invalid captured Response publication context");
             serviceName = context.serviceName;
             requestId = context.requestId;
             matched = true;
         }
+        const auto ack = parseRequestAckNameV2(logicalName);
         if (!responseContext) {
-            std::set<ndn::Name> registeredServices;
-            for (const auto& entry : m_services) registeredServices.insert(entry.first);
-            for (const auto& entry : m_collaborationServices) registeredServices.insert(entry.first);
-            for (const auto& service : registeredServices) {
-                const auto ack = parseRequestAckNameV2(messageName, identity, service);
-                const auto response = parseResponseNameV2(messageName, identity, service);
-                if (ack || response) {
-                    if (matched) throw std::runtime_error("ambiguous hybrid publication service");
-                    matched = true;
-                    serviceName = service;
-                    requestId = ack ? ack->requestId : response->requestId;
-                }
+            const auto response = parseResponseNameV3(logicalName, identity);
+            if ((ack && ack->providerName == identity) || response) {
+                serviceName = ack ? ack->serviceName : response->serviceName;
+                requestId = ack ? ack->requestId : response->requestId;
+                matched = m_services.count(serviceName) || m_collaborationServices.count(serviceName);
             }
         }
         if (!matched) {
-            if (auto event = parseOwnedStreamEventName(messageName)) {
+            if (auto event = parseOwnedStreamEventName(logicalName)) {
                 if (event->producer != identity) throw std::runtime_error("foreign hybrid event Producer");
                 serviceName = event->serviceName;
                 requestId = event->requestId;
             }
             else {
-                NDN_LOG_ERROR("Hybrid publish lacks registered service context: " << messageName);
+                NDN_LOG_ERROR("Hybrid publish lacks registered service context: " << logicalName);
                 return;
             }
         }
+        const auto messageName = ack ? makeAckPublicationName(logicalName) : logicalName;
         const bool traceSpec192Status = isSpec192StatusResponseName(messageName);
         const bool traceSpec192StatusAck = isSpec192StatusAckName(messageName);
         if (traceSpec192Status) {
@@ -19852,11 +19862,21 @@ namespace ndn_service_framework
         }
 
         const auto messageType = hybridMessageTypeForName(messageName, identity);
-        const auto accessAttribute = hybridAccessAttributeForName(messageName, serviceName, identity);
         if (!authorizeControllerTransition(serviceName, ProtectedTransition::PROVIDER_EXECUTION,
                                            true))
             return;
         const auto wrappingVersion = getControllerVersion(serviceName);
+        auto& producer = activeNacProducer();
+        InvocationProtection protection;
+        if (messageType == "EVENT") {
+            protection.policy = makeAbeServiceAttribute(serviceName, "PERMISSION");
+            protection.scope = protection.policy;
+        }
+        else {
+            protection = makeInvocationProtection(messageName, serviceName, identity,
+                producer.getPublicParamsDataName(), producer.getPublicParamsDigest());
+        }
+        const auto& accessAttribute = protection.scope;
         auto key = m_hybridMessageCrypto.getOrCreateSendKey(
             serviceName, senderPrefix, accessAttribute, messageType, m_hybridCryptoCounters);
         if (traceSpec192Status) {
@@ -19868,8 +19888,9 @@ namespace ndn_service_framework
 
         const auto ad = hybridAssociatedData(messageName, messageType, requestId,
                                             serviceName, senderPrefix,
-                                            key.keyId, key.epochId);
+                                            key.keyId, key.epochId, messageType != "EVENT");
         HybridMessageEnvelope envelope;
+        if (messageType != "EVENT") envelope.setVersion(3);
         envelope.setKeyId(key.keyId);
         envelope.setEpochId(key.epochId);
         envelope.setMessageType(messageType);
@@ -19909,11 +19930,20 @@ namespace ndn_service_framework
             }
             const auto wrapStartUs = timelineSteadyMicroseconds();
             ndn::nacabe::SPtrVector<ndn::Data> contentData, ckData;
+            m_hybridMessageCrypto.beforeWrap(producer);
             std::tie(contentData, ckData) =
-                (m_testNacProducer ? *m_testNacProducer : nacProducer).produce(key.keyName,
-                                    std::vector<std::string>{accessAttribute},
+                producer.produce(key.keyName, protection.policy,
                                     ndn::span<const uint8_t>(key.key.data(), key.key.size()),
                                     m_signingInfo);
+            if (contentData.empty() || ckData.empty())
+                throw std::runtime_error("empty CP key publication");
+            for (size_t segment = 0; segment < contentData.size(); ++segment) {
+                const auto& packet = contentData[segment];
+                if (!packet || packet->getName() != ndn::Name(identity).append(key.keyName)
+                        .appendSegment(segment) || !validator->isProducerSignerAuthorized(*packet, identity) ||
+                    packet->wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
+                    throw std::invalid_argument("invalid original CP wrapper segment");
+            }
             auto wrapped = mergeDataContents(contentData);
             if (wrapped.empty()) {
                 NDN_LOG_ERROR("Hybrid MessageKey wrap produced empty content for "
@@ -19930,7 +19960,7 @@ namespace ndn_service_framework
                 if (!validator->isProducerSignerAuthorized(*packet, senderPrefix))
                     throw std::invalid_argument("wrapped key original signer is not authorized for Producer");
             for (const auto& packet : ckData)
-                if (!packet || !identity.isPrefixOf(packet->getName()) ||
+                if (!packet || !matchesInvocationCk(packet->getName(), identity, protection.policy) ||
                     !validator->isProducerSignerAuthorized(*packet, identity) ||
                     packet->wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
                     throw std::invalid_argument("original NAC CK signer/namespace/budget rejected");
@@ -19983,6 +20013,7 @@ namespace ndn_service_framework
         const auto selectedPlaintextBytes = plaintextCandidates.front().size();
 
         auto encryptAndPost = [this, messageName, requestId, serviceName, messageType,
+                               pin = m_hybridMessageCrypto.pinPublication(key.keyId),
                                traceSpec192Status, traceSpec192StatusAck, wrappingVersion,
                                keyId = key.keyId, epochId = key.epochId,
                                keyBytes = key.key, ad = std::move(ad),
@@ -20018,7 +20049,7 @@ namespace ndn_service_framework
             boost::asio::post(m_face.getIoContext(),
                 [this, messageName, requestId, serviceName, messageType,
                  traceSpec192Status, traceSpec192StatusAck, wrappingVersion,
-                 keyId, epochId, aesStartUs, aesEndUs, wrappedKeyAttached,
+                 pin, keyId, epochId, aesStartUs, aesEndUs, wrappedKeyAttached,
                  ciphertextBytes, error = std::move(error),
                  buffer = std::move(buffer)]() mutable {
                 if (getControllerVersion(serviceName) != wrappingVersion ||
@@ -20155,158 +20186,52 @@ namespace ndn_service_framework
                                                std::function<void(const ndn::Buffer&)> onSuccess,
                                                std::function<void(const std::string&)> onError)
     {
-        const auto decryptEntryUs = timelineSteadyMicroseconds();
-        HybridMessageEnvelope envelope;
-        if (!envelope.WireDecode(envelopeBlock)) {
-            return false;
+        const auto transition = ProtectedTransition::PROVIDER_EXECUTION;
+        auto& consumer = activeNacConsumer();
+        const auto parameters = consumer.getPublicParamsDataName();
+        const auto digest = consumer.getPublicParamsDigest();
+        const auto version = getControllerVersion(expectedService);
+        ndn::Name selection;
+        std::shared_ptr<RequestMessage> accepted;
+        if (parseServiceSelectionNameV3(messageName, expectedActor)) {
+            selection = ndn::Name(expectedActor).append(expectedService).append(expectedRequestId);
+            std::lock_guard lock(m_pendingRequestMutex);
+            const auto pending = pendingRequests.find(selection);
+            if (pending != pendingRequests.end())
+                accepted = pending->second;
         }
-
-        const auto messageType = hybridMessageTypeForName(messageName, expectedActor);
-        if (messageType == "UNKNOWN" || envelope.getMessageType() != messageType) {
-            if (onError) onError("hybrid message category differs from invocation context");
-            return true;
-        }
-        const ndn::Name serviceName = expectedService;
-        const ndn::Name requestId = expectedRequestId;
-        const ndn::Name senderPrefix = expectedActor;
-        const auto accessAttribute = hybridAccessAttributeForName(messageName, serviceName, senderPrefix);
-        const auto keyDataName = makeHybridMessageKeyDataName(
-            serviceName, senderPrefix, accessAttribute, envelope.getEpochId());
-
-        auto finish = [this, envelope, messageName, serviceName, requestId,
-                       senderPrefix, decryptEntryUs, onSuccess = std::move(onSuccess),
-                       onError](const ndn::Buffer& key) mutable {
-            const auto keyReadyUs = timelineSteadyMicroseconds();
-            const auto ad = hybridAssociatedData(messageName, envelope.getMessageType(),
-                                                requestId, serviceName, senderPrefix,
-                                                envelope.getKeyId(), envelope.getEpochId());
-            auto decryptAndPost = [this, key, envelope, ad, requestId, keyReadyUs, decryptEntryUs,
-                                   onSuccess = std::move(onSuccess),
-                                   onError = std::move(onError)]() mutable {
-                const auto aesStartUs = timelineSteadyMicroseconds();
-                ndn::Buffer plaintext;
-                const bool ok = hybridAesGcmDecrypt(
-                    key, envelope, ndn::span<const uint8_t>(ad.data(), ad.size()), plaintext);
-                const auto aesDoneUs = timelineSteadyMicroseconds();
-                logHybridCryptoTiming("provider", "hybrid_decrypt_aes_done", requestId,
-                                      {{"messageType", envelope.getMessageType()},
-                                       {"aesUs", std::to_string(aesDoneUs - aesStartUs)},
-                                       {"entryToKeyReadyUs", std::to_string(keyReadyUs - decryptEntryUs)},
-                                       {"keyReadyToAesStartUs", std::to_string(aesStartUs - keyReadyUs)},
-                                       {"cipherBytes", std::to_string(envelope.getCipherText().size())},
-                                       {"ok", ok ? "true" : "false"}});
-                boost::asio::post(m_face.getIoContext(),
-                    [this, ok, envelope, plaintext = std::move(plaintext), requestId,
-                     aesDoneUs,
-                     onSuccess = std::move(onSuccess),
-                     onError = std::move(onError)]() mutable {
-                    const auto callbackUs = timelineSteadyMicroseconds();
-                    logHybridCryptoTiming("provider", "hybrid_decrypt_callback_dispatch", requestId,
-                                          {{"messageType", envelope.getMessageType()},
-                                           {"aesDoneToCallbackUs", std::to_string(callbackUs - aesDoneUs)},
-                                           {"ok", ok ? "true" : "false"}});
-                    if (!ok) {
-                        ++m_hybridCryptoCounters.auth_decrypt_failure_count;
-                        if (onError) {
-                            onError("hybrid AES-GCM authentication failed");
-                        }
-                        return;
-                    }
-                    ++m_hybridCryptoCounters.symmetric_decrypt_count;
-                    if (m_useTokens) {
-                        if (envelope.getMessageType() == "REQUEST") {
-                            ++m_hybridCryptoCounters.user_token_symmetric_decrypt_count;
-                        }
-                        if (envelope.getMessageType() == "SELECTION") {
-                            ++m_hybridCryptoCounters.provider_token_symmetric_decrypt_count;
-                        }
-                    }
-                    if (onSuccess) {
-                        onSuccess(plaintext);
-                    }
-                });
-            };
-            if (envelope.getCipherText().size() <= HybridMessageCrypto::INLINE_CRYPTO_MAX_BYTES ||
-                m_handlerPool.getThreadCount() == 0 ||
-                !m_handlerPool.post(decryptAndPost)) {
-                decryptAndPost();
+        const auto current = [this, expectedService, transition, parameters, digest, version,
+                              selection, accepted] {
+            if (!selection.empty()) {
+                std::scoped_lock lock(m_pendingRequestMutex, m_pendingCleanupDeadlineMutex);
+                const auto deadline = m_pendingCleanupDeadlines.find(selection);
+                const auto pending = pendingRequests.find(selection);
+                if (!accepted || pending == pendingRequests.end() || pending->second != accepted ||
+                    deadline == m_pendingCleanupDeadlines.end() ||
+                    std::chrono::steady_clock::now() >= deadline->second ||
+                    !m_selectionDecryptsInFlight.count(selection) ||
+                    (m_useTokens && !pendingProviderTokens.count(selection)))
+                    return false;
             }
+            if (!authorizeControllerTransition(expectedService, transition) ||
+                getControllerVersion(expectedService) != version ||
+                activeNacConsumer().getPublicParamsDataName() != parameters ||
+                activeNacConsumer().getPublicParamsDigest() != digest)
+                return false;
+            std::lock_guard<std::mutex> lock(m_controllerVersionMutex);
+            const auto it = m_revocationStates.find(expectedService.toUri());
+            if (it == m_revocationStates.end())
+                return m_isLocalMock && m_controllerPrefix.empty();
+            const auto& status = it->second.currentStatus();
+            return status.getAbePublicParametersName() == parameters &&
+                   status.getAbePublicParametersDigest() == digest;
         };
-
-        ndn::Buffer key;
-        if (m_hybridMessageCrypto.findReceiveKey(envelope.getKeyId(), key,
-                                                 m_hybridCryptoCounters)) {
-            logHybridCryptoTiming("provider", "hybrid_decrypt_key_cache", requestId,
-                                  {{"messageType", envelope.getMessageType()},
-                                   {"hit", "true"},
-                                   {"entryToCacheLookupUs",
-                                    std::to_string(timelineSteadyMicroseconds() - decryptEntryUs)}});
-            finish(key);
-            return true;
-        }
-        logHybridCryptoTiming("provider", "hybrid_decrypt_key_cache", requestId,
-                              {{"messageType", envelope.getMessageType()},
-                               {"hit", "false"},
-                               {"wrappedKeyAttached",
-                                envelope.hasWrappedMessageKey() ? "true" : "false"},
-                               {"entryToCacheLookupUs",
-                                std::to_string(timelineSteadyMicroseconds() - decryptEntryUs)}});
-        ++m_hybridCryptoCounters.nac_abe_key_unwrap_count;
-        const auto unwrapStartUs = timelineSteadyMicroseconds();
-        logHybridCryptoTiming("provider", "hybrid_decrypt_key_unwrap_start", requestId,
-                              {{"messageType", envelope.getMessageType()},
-                               {"source", envelope.hasWrappedMessageKey() ?
-                                          "inline" : "named-fetch"},
-                               {"keyName", keyDataName.toUri()}});
-        try {
-            auto onKey = [this, serviceName, envelope, finish = std::move(finish), requestId,
-                          unwrapStartUs, keyDataName](const ndn::Buffer& unwrappedKey) mutable {
-                                    logHybridCryptoTiming("provider", "hybrid_decrypt_key_unwrap_done", requestId,
-                                                          {{"messageType", envelope.getMessageType()},
-                                                           {"source", envelope.hasWrappedMessageKey() ?
-                                                                      "inline" : "named-fetch"},
-                                                           {"keyName", keyDataName.toUri()},
-                                                           {"unwrapUs", std::to_string(timelineSteadyMicroseconds() - unwrapStartUs)},
-                                                           {"keyBytes", std::to_string(unwrappedKey.size())}});
-                                    m_hybridMessageCrypto.cacheReceiveKey(serviceName,
-                                                                          envelope.getKeyId(),
-                                                                          envelope.getEpochId(),
-                                                                          unwrappedKey);
-                                    finish(unwrappedKey);
-                                };
-            // Keep unwrap and synchronous-exception reporting independent of
-            // the success closure's ownership of its callback copy.
-            auto onKeyError = [onError, keyDataName](const std::string& error) {
-                                    if (onError) {
-                                        onError("hybrid MessageKey " +
-                                                std::string(keyDataName.empty() ? "unwrap" :
-                                                            "fetch/unwrap") +
-                                                " failed: " + error);
-                                    }
-                                };
-            if (envelope.hasWrappedMessageKey()) {
-                activeNacConsumer().consume(keyDataName,
-                                    makeNacInlineContentBlock(envelope.getWrappedMessageKey()),
-                                    std::move(onKey), std::move(onKeyError));
-            }
-            else {
-                fetchHybridMessageKeyWrapper(m_face, nac_validator, keyDataName,
-                    [dataValidator = validator, producer = senderPrefix](const ndn::Data& packet) {
-                        return dataValidator->isProducerSignerAuthorized(packet, producer);
-                    },
-                    [this, onKey = std::move(onKey), onKeyError](const ndn::Name& object,
-                                                             const ndn::Block& cipher) mutable {
-                        try { activeNacConsumer().consume(object, cipher, std::move(onKey), onKeyError); }
-                        catch (const std::exception& e) { onKeyError(e.what()); }
-                    }, onKeyError);
-            }
-        }
-        catch (const std::exception& e) {
-            if (onError) {
-                onError("hybrid MessageKey unwrap failed: " + std::string(e.what()));
-            }
-        }
-        return true;
+        return m_hybridMessageCrypto.decryptInvocation(
+            {m_face, consumer, validator,
+             m_handlerPool, m_hybridCryptoCounters, false,
+             m_useTokens, identity, parameters, digest, current},
+            messageName, envelopeBlock, expectedActor, expectedService, expectedRequestId,
+            std::move(onSuccess), std::move(onError));
     }
 
     void ServiceProvider::schedulePendingRequestCleanup(
@@ -20330,10 +20255,11 @@ namespace ndn_service_framework
                 // Provider-authorized horizon.
                 return;
             }
+            // Grace postpones cleanup only. It cannot authorize a late Selection.
             const auto deadline = std::chrono::steady_clock::now() +
-                std::chrono::milliseconds(total.count());
+                std::chrono::milliseconds(ttl.count());
             const auto expiry = nowMilliseconds() +
-                static_cast<uint64_t>(std::max<int64_t>(1, total.count()));
+                static_cast<uint64_t>(std::max<int64_t>(1, ttl.count()));
             m_pendingCleanupDeadlines[pendingKey] = deadline;
             m_pendingCleanupExpiryUnixMs[pendingKey] = expiry;
             if (authoritative) {
@@ -20356,11 +20282,11 @@ namespace ndn_service_framework
                         return;
                     }
                     const auto now = std::chrono::steady_clock::now();
-                    if (found->second > now) {
+                    const auto cleanupAt = found->second +
+                        std::chrono::milliseconds(m_pendingRequestTimeoutGrace.count());
+                    if (cleanupAt > now) {
                         const auto remainingStd =
-                            std::chrono::duration_cast<
-                                std::chrono::milliseconds>(
-                                    found->second - now);
+                            std::chrono::ceil<std::chrono::milliseconds>(cleanupAt - now);
                         remaining =
                             ndn::time::milliseconds(remainingStd.count());
                     }
@@ -20568,8 +20494,10 @@ namespace ndn_service_framework
                                      requestV2->requestId,
                                      {{"serviceName", requestV2->serviceName.toUri()}});
                 }
-                if (decryptHybridMessage(subscription.name,
-                                         ndn::Block(subscription.data),
+                const auto [valid, envelope] = ndn::Block::fromBuffer(subscription.data);
+                if (valid && envelope.size() == subscription.data.size() &&
+                    decryptHybridMessage(subscription.name,
+                                         envelope,
                                          requestV2->requesterName, requestV2->serviceName, requestV2->requestId,
                                          std::bind(&ServiceProvider::OnRequestDecryptionSuccessCallbackV2,
                                                    this,
@@ -20591,22 +20519,8 @@ namespace ndn_service_framework
                                                  "invalid hybrid request envelope");
                 return;
             }
-            else{
-                activeNacConsumer().consume(subscription.name,
-                                    std::bind(&ServiceProvider::OnRequestDecryptionSuccessCallbackV2,
-                                              this,
-                                              requestV2->requesterName,
-                                              requestV2->serviceName,
-                                              requestV2->requestId,
-                                              _1),
-                                    std::bind(&ServiceProvider::OnRequestDecryptionErrorCallback,
-                                              this,
-                                              requestV2->requesterName,
-                                              requestV2->serviceName,
-                                              requestV2->requestId,
-                                              _1));
-
-            }
+            OnRequestDecryptionErrorCallback(requestV2->requesterName, requestV2->serviceName,
+                                             requestV2->requestId, "empty SVS Request");
             return;
         }
 
@@ -21943,6 +21857,8 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             std::lock_guard<std::mutex> lock(_cache_mutex);
             dataToSend = m_IMS.find(interest);
         }
+        if (!dataToSend)
+            dataToSend = m_hybridMessageCrypto.findOriginal(interest);
         if (dataToSend)
         {
             // A discovery Interest (CanBePrefix) for a segmented object must
@@ -22861,6 +22777,10 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                 const auto authorize = [validator, producer](const ndn::Data& data) {
                     return validator->isProducerSignerAuthorized(data, producer);
                 };
+                const auto authorizeCk = [authorize, producer, policy =
+                    makeAbeServiceAttribute(ndn::Name(serviceName), "SERVICE")](const ndn::Data& data) {
+                    return matchesInvocationCk(data.getName(), producer, policy) && authorize(data);
+                };
                 auto acceptKey = [control, current, serviceName, envelope, onKey](
                     const ndn::Buffer& unwrappedKey) {
                     if (!current()) return;
@@ -22875,11 +22795,15 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                     onError("hybrid MessageKey fetch failed " + keyDataName.toUri() + ": " + reason);
                 };
                 try {
+                    auto ticket = owner->m_hybridMessageCrypto.beginUnwrap();
+                    const auto checkCk = [ticket, authorizeCk](const ndn::Data& packet) {
+                        return authorizeCk(packet);
+                    };
                     if (envelope->hasWrappedMessageKey() && !explicitProducerBound) {
                         if (onUnwrap) onUnwrap();
-                        owner->activeNacConsumer().consume(
+                        owner->activeNacConsumer().consumeWithCkAuthorization(
                             keyDataName, makeNacInlineContentBlock(envelope->getWrappedMessageKey()),
-                            acceptKey, [onError](const std::string& error) {
+                            producer, checkCk, current, acceptKey, [onError](const std::string& error) {
                                 onError("hybrid MessageKey unwrap failed: " + error);
                             });
                         return;
@@ -22901,7 +22825,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                         auto inputLease = owner->m_nacConsumerTransport->provide(keys, current);
                         if (onUnwrap) onUnwrap();
                         owner->activeNacConsumer().consumeWithCkAuthorization(
-                            decoded.first, decoded.second, producer, authorize, current,
+                            decoded.first, decoded.second, producer, checkCk, current,
                             [acceptKey, inputLease, authenticatedKeys](const ndn::Buffer& key) {
                                 acceptKey(key);
                             },
@@ -22914,8 +22838,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                     fetchHybridMessageKeyWrapper(owner->m_face,
                         validator->getConfiguredValidatorForSegmentFetcher(),
                         keyDataName, authorize,
-                        [control, current, producer, authorize, acceptKey, reject, onUnwrap,
-                         explicitProducerBound](
+                        [control, current, producer, checkCk, acceptKey, reject, onUnwrap](
                             const ndn::Name& object, const ndn::Block& cipher) {
                             if (!current()) {
                                 reject("hybrid MessageKey read canceled");
@@ -22929,13 +22852,8 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                             const auto lease = ndn::make_scope_exit([&] { control->releaseOwner(); });
                             try {
                                 if (onUnwrap) onUnwrap();
-                                if (explicitProducerBound) {
-                                    owner->activeNacConsumer().consumeWithCkAuthorization(
-                                        object, cipher, producer, authorize, current, acceptKey, reject);
-                                }
-                                else {
-                                    owner->activeNacConsumer().consume(object, cipher, acceptKey, reject);
-                                }
+                                owner->activeNacConsumer().consumeWithCkAuthorization(
+                                    object, cipher, producer, checkCk, current, acceptKey, reject);
                             }
                             catch (const std::exception& error) { reject(error.what()); }
                         }, reject, current);
@@ -23357,9 +23275,10 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                     ndn::time::milliseconds(interestLifetimeMs));
 
                 try {
+                    auto ticket = m_hybridMessageCrypto.beginUnwrap();
                     activeNacConsumer().consume(
                         interest,
-                        [completed, mutex, cv, plaintext](const ndn::Buffer& buffer) {
+                        [ticket, completed, mutex, cv, plaintext](const ndn::Buffer& buffer) {
                             {
                                 std::lock_guard<std::mutex> lock(*mutex);
                                 *plaintext = buffer;
@@ -23367,7 +23286,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                             }
                             cv->notify_one();
                         },
-                        [completed, mutex, cv, error](const std::string& reason) {
+                        [ticket, completed, mutex, cv, error](const std::string& reason) {
                             {
                                 std::lock_guard<std::mutex> lock(*mutex);
                                 *error = reason;
@@ -24155,9 +24074,11 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                           << " providerName=" << selectionV2->providerName.toUri()
                           << " serviceName=" << selectionV2->serviceName.toUri()
                           << " selectionName=" << subscription.name.toUri());
-                if (decryptHybridMessage(
+                const auto [valid, envelope] = ndn::Block::fromBuffer(subscription.data);
+                if (valid && envelope.size() == subscription.data.size() &&
+                    decryptHybridMessage(
                         subscription.name,
-                        ndn::Block(subscription.data),
+                        envelope,
                         selectionV2->requesterName, selectionV2->serviceName, selectionV2->requestId,
                         [this, requesterName = selectionV2->requesterName,
                          providerName = selectionV2->providerName,
@@ -24227,127 +24148,10 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                     selectionV2->requestId,
                     "invalid hybrid selection envelope");
                 return;
-                activeNacConsumer().consume(subscription.name,
-                                    makeNacInlineContentBlock(subscription.data),
-                                    [this, requesterName = selectionV2->requesterName,
-                                     providerName = selectionV2->providerName,
-                                     serviceName = selectionV2->serviceName,
-                                     requestId = selectionV2->requestId,
-                                     subscriptionName = ndn::Name(subscription.name),
-                                     decryptStartUs](const ndn::Buffer& buffer) {
-                                        const auto decryptEndUs = nowMicroseconds();
-                                        if (m_timelineTrace) {
-                                            logTimelineTrace("provider", "selection_decrypt_done", requestId,
-                                                             {{"serviceName", serviceName.toUri()},
-                                                              {"duration_us",
-                                                               std::to_string(decryptEndUs >= decryptStartUs ?
-                                                                              decryptEndUs - decryptStartUs : 0)}});
-                                        }
-                                        logCryptoDiag("provider", "selection",
-                                                      "decrypt", "normal", "success",
-                                                      decryptStartUs, decryptEndUs,
-                                                      subscriptionName, buffer.size());
-                                        NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=SELECTION_DECRYPT_DONE timestamp_us="
-                                                  << decryptEndUs
-                                                  << " requestId=" << requestId.toUri()
-                                                  << " requesterName=" << requesterName.toUri()
-                                                  << " providerName=" << providerName.toUri()
-                                                  << " serviceName=" << serviceName.toUri()
-                                                  << " selectionName=" << subscriptionName.toUri()
-                                                  << " payloadBytes=" << buffer.size()
-                                                  << " durationUs=" << (decryptEndUs >= decryptStartUs ?
-                                                                        decryptEndUs - decryptStartUs : 0));
-                                        OnServiceSelectionMessageDecryptionSuccessCallbackV2(
-                                            requesterName, providerName, serviceName,
-                                            requestId, buffer);
-                                    },
-                                    [this, requesterName = selectionV2->requesterName,
-                                     providerName = selectionV2->providerName,
-                                     serviceName = selectionV2->serviceName,
-                                     requestId = selectionV2->requestId,
-                                     subscriptionName = ndn::Name(subscription.name),
-                                     decryptStartUs](const std::string& error) {
-                                        const auto decryptEndUs = nowMicroseconds();
-                                        logCryptoDiag("provider", "selection",
-                                                      "decrypt", "normal", "failure",
-                                                      decryptStartUs, decryptEndUs,
-                                                      subscriptionName, 0, error);
-                                        NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=SELECTION_DECRYPT_FAILED timestamp_us="
-                                                  << decryptEndUs
-                                                  << " requestId=" << requestId.toUri()
-                                                  << " requesterName=" << requesterName.toUri()
-                                                  << " providerName=" << providerName.toUri()
-                                                  << " serviceName=" << serviceName.toUri()
-                                                  << " selectionName=" << subscriptionName.toUri()
-                                                  << " durationUs=" << (decryptEndUs >= decryptStartUs ?
-                                                                        decryptEndUs - decryptStartUs : 0)
-                                                  << " error=" << error);
-                                        OnServiceSelectionMessageDecryptionErrorCallback(
-                                            requesterName, providerName, serviceName,
-                                            requestId, error);
-                                    });
-
-            }else{
-                const auto decryptStartUs = nowMicroseconds();
-                NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=SELECTION_DECRYPT_START timestamp_us="
-                          << decryptStartUs
-                          << " requestId=" << selectionV2->requestId.toUri()
-                          << " requesterName=" << selectionV2->requesterName.toUri()
-                          << " providerName=" << selectionV2->providerName.toUri()
-                          << " serviceName=" << selectionV2->serviceName.toUri()
-                          << " selectionName=" << subscription.name.toUri());
-                activeNacConsumer().consume(subscription.name,
-                                    [this, requesterName = selectionV2->requesterName,
-                                     providerName = selectionV2->providerName,
-                                     serviceName = selectionV2->serviceName,
-                                     requestId = selectionV2->requestId,
-                                     subscriptionName = ndn::Name(subscription.name),
-                                     decryptStartUs](const ndn::Buffer& buffer) {
-                                        const auto decryptEndUs = nowMicroseconds();
-                                        logCryptoDiag("provider", "selection",
-                                                      "decrypt", "normal", "success",
-                                                      decryptStartUs, decryptEndUs,
-                                                      subscriptionName, buffer.size());
-                                        NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=SELECTION_DECRYPT_DONE timestamp_us="
-                                                  << decryptEndUs
-                                                  << " requestId=" << requestId.toUri()
-                                                  << " requesterName=" << requesterName.toUri()
-                                                  << " providerName=" << providerName.toUri()
-                                                  << " serviceName=" << serviceName.toUri()
-                                                  << " selectionName=" << subscriptionName.toUri()
-                                                  << " payloadBytes=" << buffer.size()
-                                                  << " durationUs=" << (decryptEndUs >= decryptStartUs ?
-                                                                        decryptEndUs - decryptStartUs : 0));
-                                        OnServiceSelectionMessageDecryptionSuccessCallbackV2(
-                                            requesterName, providerName, serviceName,
-                                            requestId, buffer);
-                                    },
-                                    [this, requesterName = selectionV2->requesterName,
-                                     providerName = selectionV2->providerName,
-                                     serviceName = selectionV2->serviceName,
-                                     requestId = selectionV2->requestId,
-                                     subscriptionName = ndn::Name(subscription.name),
-                                     decryptStartUs](const std::string& error) {
-                                        const auto decryptEndUs = nowMicroseconds();
-                                        logCryptoDiag("provider", "selection",
-                                                      "decrypt", "normal", "failure",
-                                                      decryptStartUs, decryptEndUs,
-                                                      subscriptionName, 0, error);
-                                        NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=SELECTION_DECRYPT_FAILED timestamp_us="
-                                                  << decryptEndUs
-                                                  << " requestId=" << requestId.toUri()
-                                                  << " requesterName=" << requesterName.toUri()
-                                                  << " providerName=" << providerName.toUri()
-                                                  << " serviceName=" << serviceName.toUri()
-                                                  << " selectionName=" << subscriptionName.toUri()
-                                                  << " durationUs=" << (decryptEndUs >= decryptStartUs ?
-                                                                        decryptEndUs - decryptStartUs : 0)
-                                                  << " error=" << error);
-                                        OnServiceSelectionMessageDecryptionErrorCallback(
-                                            requesterName, providerName, serviceName,
-                                            requestId, error);
-                                    });
             }
+            OnServiceSelectionMessageDecryptionErrorCallback(
+                selectionV2->requesterName, selectionV2->providerName, selectionV2->serviceName,
+                selectionV2->requestId, "empty SVS Selection");
             return;
         }
 
@@ -25011,6 +24815,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         }
 
         const auto serviceUri = serviceName.toUri();
+        m_hybridMessageCrypto.resetUnwrapCache();
         const auto hybridKeys = m_hybridMessageCrypto.invalidateService(serviceName);
         if (m_securityProfiles) m_securityProfiles->invalidate();
         // NAC-ABE's DKEY and encrypted-CK caches are scoped to the local

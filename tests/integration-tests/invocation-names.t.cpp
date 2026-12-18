@@ -42,6 +42,52 @@ struct InvocationNamesOracle
   { return validator.acceptValidatedInvocationSegmentSigner(packet); }
   static uint64_t ambiguousRequests(const ServiceProvider& provider)
   { return provider.m_ambiguousRequestContextRejections; }
+  static void publish(ServiceUser& user, ServiceProvider& provider, const ndn::Name& name,
+                      const ndn::Name& id, const ndn::Buffer& input, const std::string& category,
+                      std::function<void(bool, const std::string&)> done)
+  {
+    if (category == "ACK" || category == "RESPONSE") {
+      provider.publishHybridEncodedMessageCandidates(name, {input});
+      return;
+    }
+    const auto& service = user.m_pendingCalls.at(id).serviceName;
+    if (category == "SELECTION") {
+      const auto pending = ndn::Name(user.identity).append(service).append(id);
+      provider.m_selectionDecryptsInFlight.insert(pending);
+      provider.pendingRequests[pending] = std::make_shared<RequestMessage>();
+      provider.pendingProviderTokens[pending] = "pending";
+      provider.m_pendingCleanupDeadlines[pending] =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    }
+    user.publishHybridEncodedMessage(name, input, std::move(done),
+      category == "SELECTION" ? user.selectionRetryContext(id, provider.identity) : "",
+      user.getControllerVersion(service));
+  }
+
+  static void expireSelection(ServiceProvider& provider, const ndn::Name& requester,
+                              const ndn::Name& service, const ndn::Name& id)
+  {
+    const auto pending = ndn::Name(requester).append(service).append(id);
+    provider.m_pendingCleanupDeadlines.erase(pending);
+    provider.schedulePendingRequestCleanup(pending, ndn::time::milliseconds(0), true);
+  }
+
+  template<typename Actor>
+  static void clearKeys(Actor& actor, const ndn::Name& service)
+  {
+    actor.m_hybridMessageCrypto.invalidateService(service);
+    actor.m_hybridMessageCrypto.resetUnwrapCache();
+  }
+
+  template<typename Actor>
+  static bool receive(Actor& actor, const ndn::Name& name,
+                      const ndn::Block& block, const ndn::Name& sender, const ndn::Name& service,
+                      const ndn::Name& id, std::function<void(const ndn::Buffer&)> ok,
+                      std::function<void(const std::string&)> error)
+  {
+    return actor.decryptHybridMessage(name, block, sender, service, id, std::move(ok), std::move(error));
+  }
+
   static bool verifyRequestEnvelope(ServiceUser& user, const ndn::Name& id, const ndn::Name& name,
                                     const ndn::span<const uint8_t>& wire)
   {
@@ -226,6 +272,112 @@ test::BootstrapProfile profile()
 }
 
 BOOST_AUTO_TEST_SUITE(NamingInvocationNames)
+
+BOOST_AUTO_TEST_CASE(CpRequestInlineWarmAndNamedRetrieval)
+{
+  const auto config = profile();
+  std::map<ndn::Name, ndn::Buffer> observed;
+  test::NdnsfIntegrationEnvironment environment(config);
+  environment.bootstrap();
+  auto& user = environment.user();
+  auto& provider = environment.provider();
+  const auto& u = config.userIdentity;
+  const auto& p = config.providerIdentity;
+  const auto& service = config.serviceName;
+  provider.addService(service, ServiceProvider::RequestHandler(
+    [](const auto&, const auto&, const auto&, const auto&, const auto&) {
+      BOOST_FAIL("crypto-only subscription must not execute");
+      return ResponseMessage{};
+    }));
+  // Install the actual content filters. Subscribe only at the encrypted boundary.
+  user.attachLocalMockPubSubForTest(std::shared_ptr<ndn::svs::SVSPubSub>(
+    &environment.userPubSub(), [] (auto*) {}));
+  provider.attachLocalMockPubSubForTest(std::shared_ptr<ndn::svs::SVSPubSub>(
+    &environment.providerPubSub(), [] (auto*) {}));
+  user.refreshNacProducerForTest();
+  provider.refreshNacProducerForTest();
+  environment.pumpUntilWithAttributeAuthority([&] {
+    return user.isNacProducerReadyForTest() && provider.isRequestDecryptionReady() &&
+           provider.isNacProducerReadyForTest() && user.isNacConsumerReadyForTest();
+  });
+  const auto observe = [&](const ndn::svs::SVSPubSub::SubscriptionData& publication) {
+    observed.emplace(publication.name, ndn::Buffer(publication.data.begin(), publication.data.end()));
+  };
+  environment.providerPubSub().subscribeToProducer(config.userNode, observe, true, false);
+  environment.userPubSub().subscribeToProducer(config.providerNode, observe, true, false);
+  const auto exercise = [&](const std::string& category, auto& sender, auto& receiver,
+                            const ndn::Name& producer) {
+    const auto wraps = sender.getHybridCryptoCounters().nac_abe_key_wrap_count.load();
+    for (int round = 0; round < 3; ++round) {
+      BOOST_TEST_CONTEXT(category << " round " << round) {
+        const auto id = ndn::Name("/cp").append(category.c_str()).appendNumber(round);
+        const auto logical = category == "REQUEST" ? makeRequestNameV2(u, service, id) :
+          category == "SELECTION" ? makeServiceSelectionNameV2(u, p, service, id) :
+          category == "ACK" ? makeRequestAckNameV2(p, u, service, id) :
+          makeResponseNameV2(p, u, service, id);
+        const ndn::Buffer input{9, 8, 7, static_cast<uint8_t>(round)};
+        InvocationNamesOracle::seed(user, id, service, {p}, {});
+        std::string failure;
+        InvocationNamesOracle::publish(user, provider, logical, id, input, category,
+          [&](bool ok, const auto& error) { if (!ok) failure = error; });
+        auto found = observed.end();
+        environment.pumpUntilWithAttributeAuthority([&] {
+          found = observed.lower_bound(logical);
+          return (found != observed.end() && logical.isPrefixOf(found->first)) || !failure.empty();
+        });
+        BOOST_REQUIRE_MESSAGE(failure.empty(), failure);
+        BOOST_REQUIRE(found != observed.end());
+        const auto& [name, wire] = *found;
+        if (category == "ACK") BOOST_REQUIRE(parseAckPublicationName(name, p));
+        else BOOST_CHECK_EQUAL(name, logical);
+        const ndn::Block block(ndn::span<const uint8_t>(wire.data(), wire.size()));
+        HybridMessageEnvelope envelope;
+        BOOST_REQUIRE(envelope.wireDecodeV3(block));
+        BOOST_CHECK_EQUAL(envelope.hasWrappedMessageKey(), round == 0);
+        if (round == 2)
+          InvocationNamesOracle::clearKeys(receiver, service);
+        auto& counts = receiver.getHybridCryptoCounters();
+        ndn::Buffer clear;
+        const auto receive = [&](const ndn::Block& candidate) {
+          BOOST_REQUIRE(InvocationNamesOracle::receive(receiver, name, candidate, producer,
+            service, id, [&](const auto& data) { clear = data; },
+            [&](const auto& error) { failure = error; }));
+          environment.pumpUntilWithAttributeAuthority([&] { return !clear.empty() || !failure.empty(); });
+        };
+        if (round == 0) {
+          auto tag = envelope.getAuthTag();
+          tag.front() ^= 1;
+          envelope.setAuthTag(tag);
+          receive(envelope.WireEncode());
+          BOOST_REQUIRE_EQUAL(failure, "hybrid AES-GCM authentication failed");
+          BOOST_REQUIRE(clear.empty());
+          failure.clear();
+        }
+        const auto before = counts.nac_abe_key_unwrap_count.load();
+        receive(block);
+        BOOST_REQUIRE_MESSAGE(failure.empty(), failure);
+        BOOST_CHECK(clear == input);
+        BOOST_CHECK_EQUAL(counts.nac_abe_key_unwrap_count.load(), before + (round != 1));
+        BOOST_CHECK_EQUAL(sender.getHybridCryptoCounters().nac_abe_key_wrap_count.load(), wraps + 1);
+        if (category == "SELECTION" && round == 2) {
+          InvocationNamesOracle::clearKeys(receiver, service);
+          clear.clear();
+          BOOST_REQUIRE(InvocationNamesOracle::receive(receiver, name, block, producer, service, id,
+            [&](const auto& data) { clear = data; },
+            [&](const auto& error) { failure = error; }));
+          InvocationNamesOracle::expireSelection(provider, u, service, id);
+          environment.pumpUntilWithAttributeAuthority([&] { return !clear.empty() || !failure.empty(); });
+          BOOST_CHECK(clear.empty());
+          BOOST_CHECK(!failure.empty());
+        }
+      }
+    }
+  };
+  exercise("REQUEST", user, provider, u);
+  exercise("SELECTION", user, provider, u);
+  exercise("ACK", provider, user, p);
+  exercise("RESPONSE", provider, user, p);
+}
 
 BOOST_AUTO_TEST_CASE(SelectionWaitsForEarlierAsyncPublicationAndRechecksOwner)
 {

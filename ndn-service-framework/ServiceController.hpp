@@ -41,12 +41,15 @@ namespace ndn_service_framework {
 // assert revocation filtering without bypassing the real policy tables.
 struct ServiceControllerTestAccess;
 
-/** Restore a Controller-owned KP-ABE generation before it serves requests. */
-class PersistentKpAttributeAuthority : public ndn::nacabe::KpAttributeAuthority
+/** Restore a Controller-owned CP-ABE generation before it serves requests. */
+class PersistentCpAttributeAuthority : public ndn::nacabe::CpAttributeAuthority
 {
 public:
-  using KpAttributeAuthority::KpAttributeAuthority;
+  using CpAttributeAuthority::CpAttributeAuthority;
 
+  ~PersistentCpAttributeAuthority();
+  void rotateKeyGeneration(uint64_t version);
+  void rememberRecipient(const ndn::security::Certificate& certificate);
   std::string getMasterSecret() const;
   void restoreKeyGeneration(const std::string& publicParameters, const std::string& masterSecret);
   std::optional<ndn::security::Certificate> findRecipient(const ndn::Name& keyName) const;
@@ -109,7 +112,8 @@ public:
 
   /** Serve the public parameters of every archived generation under the name they were
    * published with, so a historical fetch resolves without touching the live authority. */
-  void registerArchivedPublicParameters();
+  using PublicPacketMap = std::map<ndn::Name, std::shared_ptr<const ndn::Data>>;
+  PublicPacketMap loadArchivedPublicParameters() const;
   void onArchivedPublicParametersInterest(const ndn::Name& indexName,
                                           const ndn::Interest& interest);
   bool serveHistoricalTerminal(const ndn::Name& name, const ControllerVersion& version,
@@ -182,7 +186,7 @@ private:
   void rotateAbeGenerationAndReissuePolicies(bool commitNextEpoch = false);
   /** Complete the durable pending revocation and atomically commit its ABE epoch. */
   bool reconcilePendingAbeRotation();
-  void reissueAbePolicies();
+  void rememberRecipients(const ndn::Name& identity);
   std::set<std::string> effectiveAttributesFor(const std::string& identity) const;
   bool isAbeAttributeRevoked(const std::string& identity,
                              const std::string& attribute) const;
@@ -274,7 +278,7 @@ private:
   // registration on a private, unrun executor; only m_face serves authority.
   boost::asio::io_context m_abeSdkContext;
   ndn::Face m_abeSdkFace;
-  PersistentKpAttributeAuthority m_aa;
+  PersistentCpAttributeAuthority m_aa;
   ndn::Name m_abePublicParametersName;
   std::string m_abePublicParametersDigest;
 
@@ -355,7 +359,7 @@ private:
   };
   std::map<ndn::Name, CurrentAbeKey> m_currentAbeKeys;
   std::shared_ptr<const ndn::Data> m_currentAbeParameters;
-  std::map<ndn::Name, std::shared_ptr<const ndn::Data>> m_archivedAbeParameters;
+  PublicPacketMap m_archivedAbeParameters;
   std::map<ndn::Name, std::shared_ptr<const ndn::Data>> m_archivedAbeProofs;
   std::shared_ptr<const ndn::Data> m_archivedAbeIndex;
   std::map<ndn::Name, ndn::ScopedPendingInterestHandle> m_currentAbeCertificateFetches;

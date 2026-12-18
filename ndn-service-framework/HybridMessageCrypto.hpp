@@ -4,6 +4,9 @@
 #include "NDNSFMessages.hpp"
 #include "common.hpp"
 
+#include <nac-abe/common.hpp>
+#include <nac-abe/cache-producer.hpp>
+
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -32,6 +35,22 @@ struct HybridMessageKey
     ndn::Buffer key;
     std::chrono::steady_clock::time_point createdAt;
     size_t uses = 0;
+};
+
+/** Face-owned dependencies for one inbound invocation. */
+struct InvocationReceiver
+{
+  ndn::Face& face;
+  ndn::nacabe::Consumer& consumer;
+  std::shared_ptr<MessageValidator> signer;
+  BoundedWorkerPool& pool;
+  HybridCryptoCounters& counters;
+  bool user;
+  bool tokens;
+  ndn::Name identity;
+  ndn::Name parameters;
+  std::string digest;
+  std::function<bool()> current;
 };
 
 class HybridMessageCrypto
@@ -67,15 +86,30 @@ public:
                          const std::string& epochId,
                          const ndn::Buffer& key);
 
-    /** Cache a received MessageKey with its service scope for revocation. */
-    void cacheReceiveKey(const ndn::Name& serviceName,
-                         const std::string& keyId,
-                         const std::string& epochId,
-                         const ndn::Buffer& key);
+    // A nonempty invocation scope uses the full key identity. Other object
+    // classes retain the compact identifier used by their existing wire format.
+    void cacheReceiveKey(const ndn::Name& serviceName, const std::string& keyId,
+                         const std::string& epochId, const ndn::Buffer& key,
+                         const std::string& invocationScope = {});
 
-    bool findReceiveKey(const std::string& keyId,
-                        ndn::Buffer& key,
-                        HybridCryptoCounters& counters);
+    bool findReceiveKey(const std::string& keyId, ndn::Buffer& key,
+                        HybridCryptoCounters& counters, const std::string& invocationScope = {});
+
+    void beforeWrap(ndn::nacabe::CacheProducer& producer);
+    /** Count one SDK attempt. Keep the ticket through both completion paths. */
+    std::shared_ptr<void> beginUnwrap();
+    void resetUnwrapCache();
+
+    /** Pin a publication through encryption and the subsequent retrieval window. */
+    std::shared_ptr<void> pinPublication(const std::string& keyId);
+    std::shared_ptr<const ndn::Data> findOriginal(const ndn::Interest& interest);
+    void stop();
+
+    bool decryptInvocation(const InvocationReceiver& owner,
+      const ndn::Name& name, const ndn::Block& block, const ndn::Name& producer,
+      const ndn::Name& service, const ndn::Name& requestId,
+      std::function<void(const ndn::Buffer&)> success, std::function<void(const std::string&)> error);
+
 
     void markSendKeyWrapped(const std::string& keyId);
     void cacheWrappedSendKey(const std::string& keyId,
@@ -108,6 +142,16 @@ public:
     size_t invalidateService(const ndn::Name& serviceName);
 
 private:
+    /** Fetch or reuse the authenticated wrapper and check every original CK segment. */
+    void unwrapInvocation(ndn::Face& face, ndn::security::Validator& validator,
+                          ndn::nacabe::Consumer& consumer, const ndn::Name& producer,
+                          const ndn::Name& locator, const std::string& policy,
+                          const HybridMessageEnvelope& envelope,
+                          std::function<bool(const ndn::Data&)> authorize,
+                          std::function<bool()> current,
+                          std::function<void(const ndn::Buffer&)> success,
+                          std::function<void(const std::string&)> failure);
+
     struct CachedKey
     {
         ndn::Name serviceName;
@@ -125,7 +169,14 @@ private:
     mutable std::mutex m_mutex;
     std::map<std::string, HybridMessageKey> m_sendKeys;
     std::map<std::string, ndn::Name> m_sendKeyServices;
-    std::map<std::string, CachedKey> m_receiveKeys;
+    using ReceiveId = std::pair<std::string, std::string>;
+    std::map<ReceiveId, CachedKey> m_receiveKeys;
+    bool releaseWrappedKeyLocked(const ndn::Name& service, const std::string& id);
+    static constexpr size_t MAX_SCOPES = 4096;
+    size_t m_wrapCount = 0;
+    struct UnwrapBatch;
+    std::shared_ptr<UnwrapBatch> m_batch;
+    std::shared_ptr<std::atomic_bool> m_live = std::make_shared<std::atomic_bool>(true);
     std::map<std::string, ndn::Buffer> m_wrappedSendKeysById;
     std::map<std::string, ndn::Name> m_wrappedSendKeyServices;
     std::map<std::string, std::size_t> m_wrappedSendKeyReferences;
@@ -134,10 +185,13 @@ private:
         std::vector<std::shared_ptr<const ndn::Data>> content;
         std::vector<std::shared_ptr<const ndn::Data>> contentKeys;
         std::size_t wireBytes = 0;
+        std::shared_ptr<std::chrono::steady_clock::time_point> publication;
     };
     std::map<std::string, OriginalWrappedPackets> m_wrappedSendPackets;
     std::size_t m_wrappedPacketBytes = 0;
     std::size_t m_wrappedPacketCount = 0;
+    void expirePublicationsLocked(std::chrono::steady_clock::time_point now);
+    std::chrono::steady_clock::time_point m_nextExpiry{};
     void eraseWrappedPacketsLocked(const std::string& keyId);
     std::set<std::string> m_wrappedSendKeys;
 };
@@ -255,6 +309,24 @@ std::string hybridMessageTypeForName(const ndn::Name& name,
                                     const ndn::Name& expectedActor);
 /** OpenABE attribute spelling is independent of process URI display mode.
  * Only installed DSL-safe service spellings are admitted. */
+/** Only the Authority derives role attributes from effective service grants. */
+void addAbeRoleAttributes(std::set<std::string>& attributes, const ndn::Name& identity);
+
+struct InvocationProtection
+{
+  std::string category;
+  ndn::Name recipient;
+  ndn::Name requestId;
+  ndn::nacabe::Policy policy;
+  std::string scope;
+};
+
+ndn::nacabe::Policy makeInvocationPolicy(const ndn::Name& name, const ndn::Name& service,
+                                         const ndn::Name& producer);
+InvocationProtection makeInvocationProtection(const ndn::Name& name, const ndn::Name& service,
+                                               const ndn::Name& producer, const ndn::Name& parameters,
+                                               const std::string& digest);
+
 std::string makeAbeServiceAttribute(const ndn::Name& service,
                                     const std::string& kind);
 
@@ -263,13 +335,15 @@ std::string hybridAccessAttributeForName(const ndn::Name& name,
 std::string hybridAccessAttributeForName(const ndn::Name& name,
                                          const ndn::Name& serviceName,
                                          const ndn::Name& expectedActor);
+bool matchesInvocationCk(const ndn::Name& name, const ndn::Name& producer,
+                         const std::string& policy);
 ndn::Buffer hybridAssociatedData(const ndn::Name& messageName,
                                  const std::string& messageType,
                                  const ndn::Name& requestId,
                                  const ndn::Name& serviceName,
                                  const ndn::Name& senderPrefix,
                                  const std::string& keyId,
-                                 const std::string& epochId);
+                                 const std::string& epochId, bool invocationV3 = false);
 
 ndn::Buffer secureStatusAssociatedData(const ndn::Name& dataName,
                                        uint64_t version,

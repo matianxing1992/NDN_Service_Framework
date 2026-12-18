@@ -1,5 +1,6 @@
 #include "tests/unit-tests/generic-dynamic-api-fixture.hpp"
 
+#include "ndn-service-framework/detail/TargetedRequestRouting.hpp"
 #include <ndn-cxx/security/signing-helpers.hpp>
 
 namespace ndn_service_framework::test {
@@ -326,6 +327,131 @@ BOOST_AUTO_TEST_CASE(HybridV2EnvelopeAndStandardMessagesStayWithinPiggybackLimit
   checkMessage("EVENT", makeInvocationEventName(streamBinding, event.cursor),
                provider, "/PERMISSION/HELLO",
                ndn::Buffer(eventWire.value(), eventWire.value_size()));
+}
+
+BOOST_AUTO_TEST_CASE(InvocationPoliciesAndIndependentScopeVectors)
+{
+  const ndn::Name service("/s"), provider("/p"), user("/u"), id("/1");
+  const auto pp = ndn::Name("/aa/PUBPARAMS/CP-ABE").appendVersion(1);
+  const auto digest = "sha256:" + std::string(64, 'a');
+  const auto ordinary = makeRequestNameV2(user, service, id);
+  const auto targeted = makeRequestNameV2(user, service, detail::makeTargetedRequestId(provider, id));
+  const auto ack = makeAckPublicationName(makeRequestAckNameV2(provider, user, service, id));
+  const auto response = makeResponseNameV2(provider, user, service, id);
+  const auto selection = makeServiceSelectionNameV2(user, provider, service, id);
+  const std::string toProvider = "(/SERVICE/s AND /PROVIDER/0703080170)";
+  const std::string toUser = "(/PERMISSION/s AND /USER/0703080175)";
+  BOOST_CHECK_EQUAL(makeInvocationPolicy(ordinary, service, user), "/SERVICE/s");
+  BOOST_CHECK_EQUAL(makeInvocationPolicy(targeted, service, user), toProvider);
+  BOOST_CHECK_EQUAL(makeInvocationPolicy(selection, service, user), toProvider);
+  BOOST_CHECK_EQUAL(makeInvocationPolicy(ack, service, provider), toUser);
+  BOOST_CHECK_EQUAL(makeInvocationPolicy(response, service, provider), toUser);
+  BOOST_CHECK_THROW(makeInvocationPolicy(ack.getPrefix(-1), service, provider), std::invalid_argument);
+  BOOST_CHECK_THROW(makeInvocationPolicy(ordinary, service, provider), std::invalid_argument);
+  BOOST_CHECK_THROW(makeInvocationPolicy(selection, ndn::Name("/wrong"), user), std::invalid_argument);
+  BOOST_CHECK_THROW(makeAbeServiceAttribute(ndn::Name("/preexpint"), "SERVICE"), std::invalid_argument);
+  BOOST_CHECK_THROW(makeInvocationProtection(ordinary, service, user, ndn::Name(), digest),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(makeInvocationProtection(ordinary, service, user,
+    ndn::Name("/aa/PUBPARAMS/KP-ABE").appendVersion(1), digest), std::invalid_argument);
+  const auto scope = [&] (const auto& name, const auto& actor) {
+    return makeInvocationProtection(name, service, actor, pp, digest).scope;
+  };
+  // SHA-256 of an independent transcript with Name wire 07 00 or 07 03 08 01 70.
+  BOOST_CHECK_EQUAL(scope(ordinary, user),
+    "/NDNSF/InvocationKey/v3/510f0d092c6dcf68b018e9cd2119fca57c701369bb89caa742e4088bb2c03d22");
+  BOOST_CHECK_EQUAL(scope(targeted, user),
+    "/NDNSF/InvocationKey/v3/2235616f0453a5b9c4559a03aa1a55bbd66e9645f2a6ab8968500629430ec378");
+  BOOST_CHECK_NE(scope(ack, provider), scope(response, provider));
+  BOOST_CHECK_NE(scope(selection, user), scope(targeted, user));
+  BOOST_CHECK_NE(scope(ordinary, user), makeInvocationProtection(ordinary, service, user,
+    pp, "sha256:" + std::string(64, 'b')).scope);
+  const auto ck = ndn::Name(provider).append("CK").append("4294967295").append("ENC-BY")
+                    .append(ndn::name::Component(toUser)).appendSegment(0);
+  BOOST_CHECK(matchesInvocationCk(ck, provider, toUser));
+  BOOST_CHECK(!matchesInvocationCk(ck, user, toUser));
+  BOOST_CHECK(!matchesInvocationCk(ck, provider, toProvider));
+  BOOST_CHECK(!matchesInvocationCk(ck.getPrefix(-1), provider, toUser));
+  for (const auto& bad : {"02", "-1", "4294967296", "o"})
+    BOOST_CHECK(!matchesInvocationCk(ndn::Name(provider).append("CK").append(bad)
+      .append("ENC-BY").append(ndn::name::Component(toUser)).appendSegment(0), provider, toUser));
+}
+
+BOOST_AUTO_TEST_CASE(InvocationCacheIsolatesObjectsAndRetiresWrappedEpochs)
+{
+  HybridMessageCrypto crypto;
+  HybridCryptoCounters counters;
+  const ndn::Name service("/s"), producer("/p");
+  const std::string scope = "/NDNSF/InvocationKey/v3/" + std::string(64, 'a');
+  const auto first = crypto.getOrCreateSendKey(service, producer, scope, "ACK", counters);
+  const auto compact = hybridCompactKeyId(first.keyId);
+  const ndn::Buffer object(32, 0x33);
+  for (bool objectFirst : {false, true}) {
+    if (objectFirst)
+      crypto.cacheReceiveKey(service, compact, first.epochId, object);
+    crypto.cacheReceiveKey(service, first.keyId, first.epochId, first.key, scope);
+    if (!objectFirst)
+      crypto.cacheReceiveKey(service, compact, first.epochId, object);
+    ndn::Buffer actual;
+    BOOST_REQUIRE(crypto.findReceiveKey(first.keyId, actual, counters, scope));
+    BOOST_CHECK(actual == first.key);
+    BOOST_CHECK(!crypto.findReceiveKey(compact, actual, counters, scope));
+    BOOST_CHECK(!crypto.findReceiveKey(first.keyId, actual, counters, scope + "b"));
+    BOOST_REQUIRE(crypto.findReceiveKey(compact, actual, counters));
+    BOOST_CHECK(actual == object);
+  }
+  crypto.cacheWrappedSendKey(service, first.keyId, object);
+  BOOST_REQUIRE(crypto.retainWrappedSendKey(service, first.keyId));
+  for (size_t i = 1; i < HybridMessageCrypto::MAX_EPOCH_USES; ++i)
+    crypto.getOrCreateSendKey(service, producer, scope, "ACK", counters);
+  const auto next = crypto.getOrCreateSendKey(service, producer, scope, "ACK", counters);
+  BOOST_CHECK_NE(first.keyId, next.keyId);
+  ndn::Buffer retained;
+  BOOST_CHECK(crypto.getWrappedSendKey(first.keyId, retained));
+  BOOST_CHECK(crypto.eraseWrappedSendKey(service, first.keyId));
+  BOOST_CHECK(!crypto.getWrappedSendKey(first.keyId, retained));
+  crypto.invalidateService(service);
+  BOOST_CHECK(!crypto.findReceiveKey(first.keyId, retained, counters, scope));
+  BOOST_CHECK(!crypto.findReceiveKey(compact, retained, counters));
+}
+
+BOOST_AUTO_TEST_CASE(InvocationPublicationAndSdkPressure)
+{
+  ndn::KeyChain keys("pib-memory:cp-pressure", "tpm-memory:cp-pressure");
+  const ndn::Name producer("/publisher"), service("/test");
+  keys.createIdentity(producer);
+  HybridMessageCrypto crypto;
+  HybridCryptoCounters counters;
+  const auto first = crypto.getOrCreateSendKey(service, producer, "/scope", "ACK", counters);
+  const auto packet = std::make_shared<ndn::Data>(ndn::Name(producer).append("CK").appendSegment(0));
+  packet->setContent(ndn::Buffer{1, 2});
+  keys.sign(*packet);
+  const ndn::Buffer bytes{2, 3};
+  crypto.cacheWrappedSendPackets(service, first.keyId, bytes, {packet}, {packet});
+  auto pin = crypto.pinPublication(first.keyId);
+  for (size_t i = 0; i < HybridMessageCrypto::MAX_EPOCH_USES; ++i)
+    crypto.getOrCreateSendKey(service, producer, "/scope", "ACK", counters);
+  const ndn::Interest query(packet->getName());
+  const auto original = crypto.findOriginal(query);
+  BOOST_REQUIRE(original);
+  BOOST_CHECK(original->wireEncode() == packet->wireEncode());
+  pin.reset();
+  BOOST_CHECK(crypto.findOriginal(query));
+  const std::vector<std::shared_ptr<ndn::Data>> batch(4095, packet);
+  crypto.cacheWrappedSendPackets(service, "full", bytes, batch, batch);
+  BOOST_CHECK_THROW(crypto.cacheWrappedSendPackets(service, "over", bytes, {packet}, {packet}),
+                    std::runtime_error);
+  crypto.invalidateService(service);
+  BOOST_CHECK(!crypto.findOriginal(query));
+  BOOST_CHECK_NO_THROW(crypto.cacheWrappedSendPackets(service, "after", bytes, batch, batch));
+  auto held = crypto.beginUnwrap();
+  for (size_t i = 1; i < 4096; ++i)
+    crypto.beginUnwrap();
+  BOOST_CHECK_THROW(crypto.beginUnwrap(), std::runtime_error);
+  held.reset();
+  BOOST_CHECK_NO_THROW(crypto.beginUnwrap());
+  crypto.stop();
+  BOOST_CHECK_THROW(crypto.beginUnwrap(), std::runtime_error);
 }
 
 BOOST_AUTO_TEST_CASE(HybridKeyEpochRotatesByUsesAndNonceIsUnique)

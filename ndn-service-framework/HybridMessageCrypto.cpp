@@ -1,5 +1,8 @@
 #include "HybridMessageCrypto.hpp"
 #include "utils.hpp"
+#include "TimelineTrace.hpp"
+#include "detail/TargetedRequestRouting.hpp"
+#include <ndn-cxx/util/string-helper.hpp>
 #include "ProducerDataNaming.hpp"
 #include "ProtectedBlobManifest.hpp"
 #include <ndn-cxx/util/segmenter.hpp>
@@ -11,6 +14,8 @@
 #include <boost/asio/post.hpp>
 #include <boost/scope_exit.hpp>
 #include <nac-abe/consumer.hpp>
+#include <nac-abe/algo/abe-support.hpp>
+#include <charconv>
 
 #include <iomanip>
 #include <algorithm>
@@ -121,26 +126,34 @@ HybridMessageCrypto::getOrCreateSendKey(const ndn::Name& serviceName,
     const auto scope = makeScope(serviceName, senderPrefix, accessAttribute, direction);
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_sendKeys.find(scope);
-    bool rotate = it == m_sendKeys.end();
-    if (!rotate) {
-        if (now - it->second.createdAt >= MAX_EPOCH_AGE) {
-            ++counters.hybrid_key_rotation_age;
-            rotate = true;
-        }
-        else if (it->second.uses >= MAX_EPOCH_USES) {
-            ++counters.hybrid_key_rotation_uses;
-            rotate = true;
-        }
+    const bool sweep = now >= m_nextExpiry || m_sendKeys.size() >= MAX_SCOPES;
+    if (sweep) {
+        expirePublicationsLocked(now);
+        m_nextExpiry = now + std::chrono::seconds(1);
     }
-
-    if (rotate) {
-        auto key = createMessageKey(serviceName, senderPrefix, accessAttribute);
-        it = m_sendKeys.insert_or_assign(scope, key).first;
+    for (auto it = sweep ? m_sendKeys.begin() : m_sendKeys.find(scope);
+         it != m_sendKeys.end();) {
+        const bool aged = now - it->second.createdAt >= MAX_EPOCH_AGE;
+        if (!aged && it->second.uses < MAX_EPOCH_USES) {
+            if (!sweep) break;
+            ++it;
+            continue;
+        }
+        if (aged) ++counters.hybrid_key_rotation_age;
+        else ++counters.hybrid_key_rotation_uses;
+        const auto& service = m_sendKeyServices.at(it->first);
+        releaseWrappedKeyLocked(service, it->second.keyId);
+        OPENSSL_cleanse(it->second.key.data(), it->second.key.size());
+        m_sendKeyServices.erase(it->first);
+        it = m_sendKeys.erase(it);
+        if (!sweep) break;
+    }
+    auto it = m_sendKeys.find(scope);
+    if (it == m_sendKeys.end()) {
+        if (m_sendKeys.size() >= MAX_SCOPES)
+            throw std::runtime_error("hybrid send key capacity exhausted");
+        it = m_sendKeys.emplace(scope, createMessageKey(serviceName, senderPrefix, accessAttribute)).first;
         m_sendKeyServices[scope] = serviceName;
-        m_wrappedSendKeys.erase(key.keyId);
-        m_wrappedSendKeysById.erase(key.keyId);
-        m_wrappedSendKeyServices.erase(key.keyId);
         ++counters.hybrid_key_epoch_created;
     }
 
@@ -187,20 +200,37 @@ void
 HybridMessageCrypto::cacheReceiveKey(const ndn::Name& serviceName,
                                      const std::string& keyId,
                                      const std::string& epochId,
-                                     const ndn::Buffer& key)
+                                     const ndn::Buffer& key,
+                                     const std::string& invocationScope)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_receiveKeys[hybridCompactKeyId(keyId)] =
-        CachedKey{serviceName, epochId, key, std::chrono::steady_clock::now(), 0};
+    const auto now = std::chrono::steady_clock::now();
+    const ReceiveId id{invocationScope, invocationScope.empty() ? hybridCompactKeyId(keyId) : keyId};
+    if (m_receiveKeys.size() >= MAX_SCOPES) {
+        for (auto it = m_receiveKeys.begin(); it != m_receiveKeys.end();) {
+            if (now - it->second.createdAt >= MAX_EPOCH_AGE || it->second.uses >= MAX_EPOCH_USES) {
+                OPENSSL_cleanse(it->second.key.data(), it->second.key.size());
+                it = m_receiveKeys.erase(it);
+            }
+            else ++it;
+        }
+        if (m_receiveKeys.size() >= MAX_SCOPES && !m_receiveKeys.count(id))
+            return; // A cache miss remains safe. Never evict a live key to admit a new peer.
+    }
+    auto& slot = m_receiveKeys[id];
+    OPENSSL_cleanse(slot.key.data(), slot.key.size());
+    slot = CachedKey{serviceName, epochId, key, now, 0};
 }
 
 bool
 HybridMessageCrypto::findReceiveKey(const std::string& keyId,
                                     ndn::Buffer& key,
-                                    HybridCryptoCounters& counters)
+                                    HybridCryptoCounters& counters,
+                                    const std::string& invocationScope)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_receiveKeys.find(hybridCompactKeyId(keyId));
+    auto it = m_receiveKeys.find({invocationScope,
+                                 invocationScope.empty() ? hybridCompactKeyId(keyId) : keyId});
     if (it == m_receiveKeys.end()) {
         ++counters.key_cache_miss_count;
         return false;
@@ -208,6 +238,7 @@ HybridMessageCrypto::findReceiveKey(const std::string& keyId,
     const auto now = std::chrono::steady_clock::now();
     if (now - it->second.createdAt >= MAX_EPOCH_AGE ||
         it->second.uses >= MAX_EPOCH_USES) {
+        OPENSSL_cleanse(it->second.key.data(), it->second.key.size());
         m_receiveKeys.erase(it);
         ++counters.key_cache_miss_count;
         return false;
@@ -290,6 +321,9 @@ HybridMessageCrypto::cacheWrappedSendPackets(const ndn::Name& service, const std
     const auto count = prepared.content.size() + prepared.contentKeys.size();
     if (prepared.wireBytes > 64ULL * 1024 * 1024 - m_wrappedPacketBytes ||
         count > 8192 - m_wrappedPacketCount)
+        expirePublicationsLocked(std::chrono::steady_clock::now());
+    if (prepared.wireBytes > 64ULL * 1024 * 1024 - m_wrappedPacketBytes ||
+        count > 8192 - m_wrappedPacketCount)
         throw std::runtime_error("original wrapped key publication capacity exhausted");
     const auto oldCipher = m_wrappedSendKeysById.find(keyId);
     const auto oldService = m_wrappedSendKeyServices.find(keyId);
@@ -316,6 +350,52 @@ HybridMessageCrypto::cacheWrappedSendPackets(const ndn::Name& service, const std
     m_wrappedPacketBytes += m_wrappedSendPackets.at(keyId).wireBytes;
     m_wrappedPacketCount += count;
     ++m_wrappedSendKeyReferences.at(keyId);
+}
+
+std::shared_ptr<void>
+HybridMessageCrypto::pinPublication(const std::string& keyId)
+{
+  std::lock_guard lock(m_mutex);
+  auto& pin = m_wrappedSendPackets.at(keyId).publication;
+  if (!pin) {
+    pin = std::make_shared<std::chrono::steady_clock::time_point>();
+    ++m_wrappedSendKeyReferences.at(keyId);
+  }
+  *pin = std::chrono::steady_clock::now() + MAX_EPOCH_AGE;
+  return pin;
+}
+
+void
+HybridMessageCrypto::expirePublicationsLocked(std::chrono::steady_clock::time_point now)
+{
+  for (auto it = m_wrappedSendPackets.begin(); it != m_wrappedSendPackets.end();) {
+    const auto entry = it++;
+    auto& pin = entry->second.publication;
+    if (pin && pin.use_count() == 1 && now >= *pin) {
+      pin.reset();
+      const auto id = entry->first;
+      releaseWrappedKeyLocked(entry->second.service, id);
+    }
+  }
+}
+
+std::shared_ptr<const ndn::Data>
+HybridMessageCrypto::findOriginal(const ndn::Interest& interest)
+{
+  std::lock_guard lock(m_mutex);
+  const auto now = std::chrono::steady_clock::now();
+  expirePublicationsLocked(now);
+  for (const auto& [id, packets] : m_wrappedSendPackets) {
+    if (!packets.publication)
+      continue;
+    for (const auto* group : {&packets.content, &packets.contentKeys}) {
+      for (const auto& packet : *group) {
+        if (interest.matchesData(*packet))
+          return packet;
+      }
+    }
+  }
+  return nullptr;
 }
 
 bool
@@ -389,6 +469,13 @@ HybridMessageCrypto::eraseWrappedSendKey(const ndn::Name& serviceName,
         return false;
     }
     std::lock_guard<std::mutex> lock(m_mutex);
+    return releaseWrappedKeyLocked(serviceName, keyId);
+}
+
+bool
+HybridMessageCrypto::releaseWrappedKeyLocked(const ndn::Name& serviceName,
+                                             const std::string& keyId)
+{
     const auto scope = m_wrappedSendKeyServices.find(keyId);
     if (scope == m_wrappedSendKeyServices.end() || scope->second != serviceName) {
         return false;
@@ -768,6 +855,267 @@ consumeHybridMessageKeyWrapper(ndn::Face& face, ndn::security::Validator& valida
       }, failure);
 }
 
+bool
+HybridMessageCrypto::decryptInvocation(const InvocationReceiver& owner,
+  const ndn::Name& name, const ndn::Block& block, const ndn::Name& producer,
+  const ndn::Name& service, const ndn::Name& requestId,
+  std::function<void(const ndn::Buffer&)> success, std::function<void(const std::string&)> error)
+{
+  const auto start = timelineSteadyMicroseconds();
+  HybridMessageEnvelope envelope;
+  if (!envelope.wireDecodeV3(block))
+    return false;
+
+  auto& io = owner.face.getIoContext();
+  const auto live = m_live;
+  auto current = [live, valid = owner.current] { return *live && valid(); };
+  auto reject = [live, &io, error = std::move(error)] (std::string reason) {
+    boost::asio::post(io, [live, reason = std::move(reason), error] {
+      if (*live && error)
+        error(reason);
+    });
+  };
+  try {
+    const auto ctx = makeInvocationProtection(name, service, producer, owner.parameters, owner.digest);
+    const bool reply = ctx.category == "ACK" || ctx.category == "RESPONSE";
+    const auto role = reply ? "user" : "provider";
+    if (reply != owner.user || ctx.requestId != requestId ||
+        (!ctx.recipient.empty() && ctx.recipient != owner.identity) ||
+        ctx.category != envelope.getMessageType() || !current()) {
+      reject("invocation context or generation mismatch");
+      return true;
+    }
+    const auto& epoch = envelope.getEpochId();
+    const auto fullId = makeHybridMessageKeyName(service, producer, ctx.scope, epoch)
+                          .toUri(ndn::name::UriFormat::CANONICAL);
+    if (hybridCompactKeyId(fullId) != envelope.getKeyId()) {
+      reject("invocation key scope mismatch");
+      return true;
+    }
+    auto& counters = owner.counters;
+    const auto aad = hybridAssociatedData(name, ctx.category, requestId, service, producer,
+                                          fullId, epoch, true);
+    auto finish = [this, live, current, ctx, fullId, envelope, requestId, service, role, start,
+                   &io, &pool = owner.pool, &counters, tokens = owner.tokens,
+                   aad, success = std::move(success), reject]
+                  (const ndn::Buffer& key, bool cold) {
+      const auto ready = timelineSteadyMicroseconds();
+      if (!current()) {
+        reject("stale invocation key");
+        return;
+      }
+      auto work = [this, live, current, ctx, fullId, envelope, requestId, service, role, start,
+                   &io, &counters, tokens, aad, key, cold, ready, success, reject] {
+        const auto aes = timelineSteadyMicroseconds();
+        ndn::Buffer plaintext;
+        const bool ok = hybridAesGcmDecrypt(key, envelope, {aad.data(), aad.size()}, plaintext);
+        const auto end = timelineSteadyMicroseconds();
+        logHybridCryptoTiming(role, "hybrid_decrypt_aes_done", requestId,
+          {{"messageType", ctx.category}, {"aesUs", std::to_string(end - aes)},
+           {"entryToKeyReadyUs", std::to_string(ready - start)},
+           {"keyReadyToAesStartUs", std::to_string(aes - ready)},
+           {"cipherBytes", std::to_string(envelope.getCipherText().size())},
+           {"ok", ok ? "true" : "false"}});
+        boost::asio::post(io, [this, live, current, ctx, fullId, epoch = envelope.getEpochId(),
+                               service, requestId, role, end, &counters, tokens, key, cold, ok,
+                               plaintext = std::move(plaintext), success, reject] {
+          if (!*live)
+            return;
+          logHybridCryptoTiming(role, "hybrid_decrypt_callback_dispatch", requestId,
+            {{"messageType", ctx.category}, {"ok", ok ? "true" : "false"},
+             {"aesDoneToCallbackUs", std::to_string(timelineSteadyMicroseconds() - end)}});
+          if (!ok || !current()) {
+            ++counters.auth_decrypt_failure_count;
+            reject(ok ? "invocation expired during decryption" : "hybrid AES-GCM authentication failed");
+            return;
+          }
+          if (cold)
+            cacheReceiveKey(service, fullId, epoch, key, ctx.scope);
+          ++counters.symmetric_decrypt_count;
+          if (tokens && ctx.category != "SELECTION")
+            ++counters.user_token_symmetric_decrypt_count;
+          if (tokens && (ctx.category == "ACK" || ctx.category == "SELECTION"))
+            ++counters.provider_token_symmetric_decrypt_count;
+          if (success)
+            success(plaintext);
+        });
+      };
+      if (envelope.getCipherText().size() <= INLINE_CRYPTO_MAX_BYTES || pool.getThreadCount() == 0)
+        work();
+      else if (!pool.post(std::move(work)))
+        reject("invocation decrypt queue full");
+    };
+
+    ndn::Buffer key;
+    const bool hit = findReceiveKey(fullId, key, counters, ctx.scope);
+    logHybridCryptoTiming(role, "hybrid_decrypt_key_cache", requestId,
+      {{"messageType", ctx.category}, {"hit", hit ? "true" : "false"},
+       {"wrappedKeyAttached", envelope.hasWrappedMessageKey() ? "true" : "false"},
+       {"entryToCacheLookupUs", std::to_string(timelineSteadyMicroseconds() - start)}});
+    if (hit) {
+      finish(key, false);
+      return true;
+    }
+    const auto locator = makeHybridMessageKeyDataName(service, producer, ctx.scope, epoch);
+    ++counters.nac_abe_key_unwrap_count;
+    const auto unwrap = timelineSteadyMicroseconds();
+    const auto source = envelope.hasWrappedMessageKey() ? "inline" : "named-fetch";
+    logHybridCryptoTiming(role, "hybrid_decrypt_key_unwrap_start", requestId,
+      {{"messageType", ctx.category}, {"source", source}, {"keyName", locator.toUri()}});
+    if (!owner.signer)
+      throw std::runtime_error("missing invocation validator");
+    unwrapInvocation(owner.face, owner.signer->getConfiguredValidatorForSegmentFetcher(),
+      owner.consumer, producer, locator,
+      ctx.policy, envelope, [validator = owner.signer, producer] (const ndn::Data& packet) {
+        return validator && validator->isProducerSignerAuthorized(packet, producer);
+      }, current, [role, requestId, type = ctx.category, source, locator, unwrap, finish]
+                  (const ndn::Buffer& key) {
+        logHybridCryptoTiming(role, "hybrid_decrypt_key_unwrap_done", requestId,
+          {{"messageType", type}, {"source", source}, {"keyName", locator.toUri()},
+           {"unwrapUs", std::to_string(timelineSteadyMicroseconds() - unwrap)},
+           {"keyBytes", std::to_string(key.size())}});
+        finish(key, true);
+      }, reject);
+  }
+  catch (const std::exception& ex) {
+    reject(ex.what());
+  }
+  return true;
+}
+
+bool
+matchesInvocationCk(const ndn::Name& name, const ndn::Name& producer, const std::string& policy)
+{
+  if (producer.empty() || policy.empty() || name.size() != producer.size() + 5 ||
+      !producer.isPrefixOf(name) || name[-5] != ndn::name::Component("CK") ||
+      !name[-4].isGeneric() || name[-4].value_size() == 0 || name[-4].value_size() > 10 ||
+      name[-3] != ndn::name::Component("ENC-BY") || name[-2] != ndn::name::Component(policy) ||
+      !name[-1].isSegment())
+    return false;
+  const auto* begin = reinterpret_cast<const char*>(name[-4].value());
+  const auto* end = begin + name[-4].value_size();
+  uint32_t number = 0;
+  const auto parsed = std::from_chars(begin, end, number);
+  return parsed.ec == std::errc{} && parsed.ptr == end && (end - begin == 1 || *begin != '0');
+}
+
+void
+HybridMessageCrypto::beforeWrap(ndn::nacabe::CacheProducer& producer)
+{
+  // The SDK caches a CK per policy. The caller serializes wraps on its Face.
+  if (m_wrapCount == MAX_SCOPES) {
+    producer.clearCache();
+    m_wrapCount = 0;
+  }
+  ++m_wrapCount;
+}
+
+struct HybridMessageCrypto::UnwrapBatch
+{
+  std::mutex mutex;
+  size_t attempts = 0;
+  size_t outstanding = 0;
+  bool draining = false;
+
+  void drain()
+  {
+    draining = true;
+    if (outstanding == 0) {
+      ndn::nacabe::algo::ABESupport::getInstance().clearCachedContentKeys();
+      attempts = 0;
+      draining = false;
+    }
+  }
+};
+
+void
+HybridMessageCrypto::resetUnwrapCache()
+{
+  std::lock_guard owner(m_mutex);
+  if (m_batch) {
+    std::lock_guard lock(m_batch->mutex);
+    m_batch->drain();
+  }
+}
+
+void
+HybridMessageCrypto::stop()
+{
+  *m_live = false;
+  resetUnwrapCache();
+}
+
+std::shared_ptr<void>
+HybridMessageCrypto::beginUnwrap()
+{
+  std::unique_lock owner(m_mutex);
+  if (!m_batch)
+    m_batch = std::make_shared<UnwrapBatch>();
+  const auto batch = m_batch;
+  owner.unlock();
+  std::unique_lock lock(batch->mutex);
+  if (!*m_live || batch->draining)
+    throw std::runtime_error("key generation unavailable");
+  ++batch->outstanding;
+  if (++batch->attempts == MAX_SCOPES)
+    batch->draining = true;
+  lock.unlock();
+  return std::shared_ptr<void>(nullptr, [batch] (void*) {
+    std::lock_guard lock(batch->mutex);
+    if (--batch->outstanding == 0 && batch->draining)
+      batch->drain();
+  });
+}
+
+void
+HybridMessageCrypto::unwrapInvocation(ndn::Face& face, ndn::security::Validator& validator,
+  ndn::nacabe::Consumer& consumer, const ndn::Name& producer, const ndn::Name& locator,
+  const std::string& policy, const HybridMessageEnvelope& envelope,
+  std::function<bool(const ndn::Data&)> authorize, std::function<bool()> current,
+  std::function<void(const ndn::Buffer&)> success, std::function<void(const std::string&)> failure)
+{
+  auto ticket = beginUnwrap();
+  auto reject = [ticket, live = m_live, failure = std::move(failure)] (const std::string& reason) {
+    if (*live && failure)
+      failure(reason);
+  };
+  auto admit = [producer, policy, authorize] (const ndn::Data& packet) {
+    return matchesInvocationCk(packet.getName(), producer, policy) && authorize(packet);
+  };
+  auto consume = [&consumer, producer, current, admit, success = std::move(success), reject]
+                 (const ndn::Name& object, const ndn::Block& cipher) {
+    if (!current()) {
+      reject("stale invocation key retrieval");
+      return;
+    }
+    try {
+      consumer.consumeWithCkAuthorization(object, cipher, producer, admit, current,
+        [success, reject, current] (const ndn::Buffer& key) {
+          if (!current() || key.size() != MESSAGE_KEY_SIZE)
+            reject("stale or invalid invocation key");
+          else
+            success(key);
+        }, reject);
+    }
+    catch (const std::exception& error) {
+      reject(error.what());
+    }
+  };
+  if (envelope.hasWrappedMessageKey()) {
+    const auto& bytes = envelope.getWrappedMessageKey();
+    ndn::Block content(bytes);
+    if (content.type() != ndn::tlv::Content || content.size() != bytes.size()) {
+      reject("malformed inline key wrapper");
+      return;
+    }
+    consume(locator, content);
+  }
+  else {
+    fetchHybridMessageKeyWrapper(face, validator, locator, std::move(authorize),
+                                 std::move(consume), reject, current);
+  }
+}
+
 HybridAeadResult
 hybridAesGcmEncrypt(const ndn::Buffer& key,
                     ndn::span<const uint8_t> plaintext,
@@ -932,11 +1280,122 @@ makeAbeServiceAttribute(const ndn::Name& service, const std::string& kind)
     if (service.empty() || (kind != "SERVICE" && kind != "PERMISSION"))
         throw std::invalid_argument("invalid ABE service attribute context");
     const auto spelling = service.toUri(ndn::name::UriFormat::ALTERNATE);
-    if (!std::all_of(spelling.begin(), spelling.end(), [](unsigned char c) {
+    if (spelling.find("expint") != std::string::npos ||
+        !std::all_of(spelling.begin(), spelling.end(), [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.';
     })) throw std::invalid_argument("service Name is not supported by the OpenABE attribute DSL");
     return "/" + kind + spelling;
+}
+
+namespace {
+
+std::string
+roleAttribute(const ndn::Name& identity, bool provider)
+{
+  const auto& wire = identity.wireEncode();
+  if (identity.empty() || wire.size() > ndn::MAX_NDN_PACKET_SIZE / 2)
+    throw std::invalid_argument("invalid invocation identity");
+  return std::string(provider ? "/PROVIDER/" : "/USER/") +
+         hexEncode({wire.data(), wire.size()});
+}
+
+} // namespace
+
+void
+addAbeRoleAttributes(std::set<std::string>& attributes, const ndn::Name& identity)
+{
+  const auto hasRole = [&] (const char* prefix) {
+    auto it = attributes.lower_bound(prefix);
+    return it != attributes.end() && it->find(prefix) == 0;
+  };
+  if (hasRole("/PERMISSION/"))
+    attributes.insert(roleAttribute(identity, false));
+  if (hasRole("/SERVICE/"))
+    attributes.insert(roleAttribute(identity, true));
+}
+
+namespace {
+
+InvocationProtection
+invocationReaders(const ndn::Name& name, const ndn::Name& service, const ndn::Name& producer)
+{
+  InvocationProtection result;
+  result.category = hybridMessageTypeForName(name, producer);
+  if (result.category == "REQUEST") {
+    const auto request = parseRequestNameV3(name, producer);
+    if (!request || request->serviceName != service)
+      throw std::invalid_argument("invalid Request policy context");
+    result.requestId = request->requestId;
+    if (const auto target = detail::targetedRequestProvider(request->requestId))
+      result.recipient = *target;
+  }
+  else if (result.category == "SELECTION") {
+    const auto selection = parseServiceSelectionNameV3(name, producer);
+    if (!selection || selection->serviceName != service)
+      throw std::invalid_argument("invalid Selection policy context");
+    result.requestId = selection->requestId;
+    result.recipient = selection->providerName;
+  }
+  else if (result.category == "ACK") {
+    const auto ack = parseAckPublicationName(name, producer);
+    if (!ack || ack->serviceName != service)
+      throw std::invalid_argument("invalid ACK policy context");
+    result.requestId = ack->requestId;
+    result.recipient = ack->requesterName;
+  }
+  else if (result.category == "RESPONSE") {
+    const auto response = parseResponseNameV3(name, producer);
+    if (!response || response->serviceName != service)
+      throw std::invalid_argument("invalid Response policy context");
+    result.requestId = response->requestId;
+    result.recipient = response->requesterName;
+  }
+  else {
+    throw std::invalid_argument("unknown invocation policy context");
+  }
+  const bool provider = result.category == "REQUEST" || result.category == "SELECTION";
+  result.policy = makeAbeServiceAttribute(service, provider ? "SERVICE" : "PERMISSION");
+  if (!result.recipient.empty()) {
+    result.policy = "(" + result.policy + " AND " +
+                    roleAttribute(result.recipient, provider) + ")";
+  }
+  if (result.policy.size() + producer.wireEncode().size() >= ndn::MAX_NDN_PACKET_SIZE)
+    throw std::length_error("invocation policy exceeds CK name budget");
+  return result;
+}
+
+} // namespace
+
+ndn::nacabe::Policy
+makeInvocationPolicy(const ndn::Name& name, const ndn::Name& service, const ndn::Name& producer)
+{
+  return invocationReaders(name, service, producer).policy;
+}
+
+InvocationProtection
+makeInvocationProtection(const ndn::Name& name, const ndn::Name& service,
+                         const ndn::Name& producer, const ndn::Name& parameters,
+                         const std::string& digest)
+{
+  if (parameters.size() < 4 || parameters[-3] != ndn::name::Component("PUBPARAMS") ||
+      parameters[-2] != ndn::name::Component("CP-ABE") || !parameters[-1].isVersion() ||
+      parameters[-1].toVersion() == 0 || digest.size() != 71 || digest.compare(0, 7, "sha256:"))
+    throw std::invalid_argument("missing CP public parameter binding");
+  auto readers = invocationReaders(name, service, producer);
+  const auto wire = [] (const ndn::Name& field) {
+    const auto& block = field.wireEncode();
+    return std::vector<uint8_t>(block.data(), block.data() + block.size());
+  };
+  const auto bytes = ndn::fromHex(std::string_view(digest).substr(7));
+  readers.scope = "/NDNSF/InvocationKey/v3/" + computeNamingDigest("NDNSF.InvocationKey.v3", {
+    {1, 3, {0, 0, 0, 0, 0, 0, 0, 3}},
+    {2, 2, {readers.category.begin(), readers.category.end()}},
+    {3, 1, wire(service)}, {4, 1, wire(producer)}, {5, 1, wire(readers.recipient)},
+    {6, 2, {readers.policy.begin(), readers.policy.end()}},
+    {7, 1, wire(parameters)}, {8, 4, {bytes->begin(), bytes->end()}}
+  });
+  return readers;
 }
 
 std::string
@@ -968,11 +1427,13 @@ hybridAssociatedData(const ndn::Name& messageName,
                      const ndn::Name& serviceName,
                      const ndn::Name& senderPrefix,
                      const std::string& keyId,
-                     const std::string& epochId)
+                     const std::string& epochId, bool invocationV3)
 {
-    const std::string text = messageName.toUri(ndn::name::UriFormat::CANONICAL) + "|" + messageType + "|" +
+    const auto prefix = invocationV3 ? "NDNSF.Invocation.v3|" : "";
+    const std::string text = prefix + messageName.toUri(ndn::name::UriFormat::CANONICAL) + "|" + messageType + "|" +
                              requestId.toUri(ndn::name::UriFormat::CANONICAL) + "|" + serviceName.toUri(ndn::name::UriFormat::CANONICAL) + "|" +
-                             senderPrefix.toUri(ndn::name::UriFormat::CANONICAL) + "|" + hybridCompactKeyId(keyId) + "|" + epochId;
+                             senderPrefix.toUri(ndn::name::UriFormat::CANONICAL) + "|" +
+                             (invocationV3 ? keyId : hybridCompactKeyId(keyId)) + "|" + epochId;
     return ndn::Buffer(reinterpret_cast<const uint8_t*>(text.data()), text.size());
 }
 

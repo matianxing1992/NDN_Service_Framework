@@ -35,6 +35,7 @@
 #include <ndn-cxx/security/validator-config.hpp>
 #include <ndn-cxx/security/validator-null.hpp>
 #include <ndn-cxx/util/io.hpp>
+#include <ndn-cxx/util/string-helper.hpp>
 #include <ndn-cxx/util/dummy-client-face.hpp>
 #include <ndn-cxx/util/signal/scoped-connection.hpp>
 #include <ndn-cxx/util/scope.hpp>
@@ -389,32 +390,22 @@ struct ServiceControllerTestAccess
   static ndn::nacabe::algo::PrivateKey
   abePrivateKey(const ServiceController& controller, const ndn::Name& identity)
   {
-    const auto policy = abePolicy(controller, identity);
-    if (policy.empty())
-      throw std::runtime_error("missing ABE policy for test identity");
+    auto attributes = controller.effectiveAttributesFor(identity.toUri(ndn::name::UriFormat::CANONICAL));
+    if (attributes.empty())
+      throw std::runtime_error("missing ABE attributes for test identity");
+    addAbeRoleAttributes(attributes, identity);
     auto params = controller.m_aa.m_pubParams;
     auto master = controller.m_aa.m_masterKey;
-    return ndn::nacabe::algo::ABESupport::getInstance().kpPrvKeyGen(
-        params, master, policy);
-  }
-
-  static ndn::nacabe::algo::PrivateKey
-  abePrivateKey(const ndn::nacabe::algo::PublicParams& publicParams,
-                const ndn::nacabe::algo::MasterKey& masterKey,
-                const std::string& policy)
-  {
-    auto params = publicParams;
-    auto master = masterKey;
-    return ndn::nacabe::algo::ABESupport::getInstance().kpPrvKeyGen(
-        params, master, policy);
+    return ndn::nacabe::algo::ABESupport::getInstance().cpPrvKeyGen(
+        params, master, std::vector<std::string>(attributes.begin(), attributes.end()));
   }
 
   static ndn::nacabe::algo::CipherText
   abeEncrypt(const ServiceController& controller, const ndn::Name& attribute,
              const std::string& plaintext)
   {
-    return ndn::nacabe::algo::ABESupport::getInstance().kpEncrypt(
-        controller.m_aa.m_pubParams, {makeAbeServiceAttribute(attribute.getSubName(1), std::string(reinterpret_cast<const char*>(attribute[0].value()), attribute[0].value_size()))},
+    return ndn::nacabe::algo::ABESupport::getInstance().cpEncrypt(
+        controller.m_aa.m_pubParams, makeAbeServiceAttribute(attribute.getSubName(1), std::string(reinterpret_cast<const char*>(attribute[0].value()), attribute[0].value_size())),
         ndn::Buffer(reinterpret_cast<const uint8_t*>(plaintext.data()), plaintext.size()));
   }
 
@@ -423,8 +414,8 @@ struct ServiceControllerTestAccess
              const ndn::Name& attribute,
              const std::string& plaintext)
   {
-    return ndn::nacabe::algo::ABESupport::getInstance().kpEncrypt(
-        publicParams, {makeAbeServiceAttribute(attribute.getSubName(1), std::string(reinterpret_cast<const char*>(attribute[0].value()), attribute[0].value_size()))},
+    return ndn::nacabe::algo::ABESupport::getInstance().cpEncrypt(
+        publicParams, makeAbeServiceAttribute(attribute.getSubName(1), std::string(reinterpret_cast<const char*>(attribute[0].value()), attribute[0].value_size())),
         ndn::Buffer(reinterpret_cast<const uint8_t*>(plaintext.data()), plaintext.size()));
   }
 
@@ -433,7 +424,7 @@ struct ServiceControllerTestAccess
              const ndn::nacabe::algo::PrivateKey& key,
              ndn::nacabe::algo::CipherText cipher)
   {
-    return ndn::nacabe::algo::ABESupport::getInstance().kpDecrypt(
+    return ndn::nacabe::algo::ABESupport::getInstance().cpDecrypt(
         controller.m_aa.m_pubParams, key, std::move(cipher));
   }
 
@@ -442,7 +433,7 @@ struct ServiceControllerTestAccess
              const ndn::nacabe::algo::PrivateKey& key,
              ndn::nacabe::algo::CipherText cipher)
   {
-    return ndn::nacabe::algo::ABESupport::getInstance().kpDecrypt(
+    return ndn::nacabe::algo::ABESupport::getInstance().cpDecrypt(
         publicParams, key, std::move(cipher));
   }
 
@@ -457,7 +448,7 @@ struct ServiceControllerTestAccess
                      const std::string& expectedPlaintext)
   {
     try {
-      const auto recovered = ndn::nacabe::algo::ABESupport::getInstance().kpDecrypt(
+      const auto recovered = ndn::nacabe::algo::ABESupport::getInstance().cpDecrypt(
           publicParams, key, std::move(cipher));
       if (recovered.size() != expectedPlaintext.size())
         return true;
@@ -845,7 +836,7 @@ BOOST_FIXTURE_TEST_CASE(PortableRecipientPublicAnchorSupportsPermissionAndDkey,
       .getEntries().empty());
 }
 
-BOOST_AUTO_TEST_CASE(CurrentApplicationReadUsesIdentityDkeyAndRejectsReplacedOriginalCk)
+BOOST_AUTO_TEST_CASE(CpRejectsHistoricalPublisherBeforeCkOrDkey)
 {
   // ServiceController owns its default KeyChain. Scope that on-disk PIB/TPM before
   // constructing the fixture; the application has only its independent in-memory keys.
@@ -920,52 +911,16 @@ BOOST_AUTO_TEST_CASE(CurrentApplicationReadUsesIdentityDkeyAndRejectsReplacedOri
 
   const ndn::Name service("/HELLO");
   const ndn::Buffer input(8000, 0x57);
-  HistoricalReadRequest read;
-  publishHistoricalObject(actor, fixture.remoteKeys, producer, issuer, service,
-    ndn::Name(producer.getIdentity()).append("objects"), input, [&] (const auto& publication) {
-      const auto decoded = decodeHistoricalPublication(publication.mapping);
-      BOOST_REQUIRE(decoded);
-      BOOST_REQUIRE_GT(publication.segments.size(), 1U);
-      read.controllerPrefix = issuer.getIdentity();
-      read.controllerCertificate = issuer;
-      read.recipientCertificate = reader;
-      read.producerCertificate = producer;
-      read.producerName = producer.getIdentity();
-      read.serviceName = service;
-      read.publicationName = publication.mapping.getName();
-      read.ckName = ckName = publication.ck.getName();
-      read.objectName = read.payloadName = decoded->objectName;
-      read.generation = decoded->generation;
-      read.epoch = decoded->epoch;
-      read.policy = decoded->policy;
-      originals.emplace(read.publicationName, publication.mapping);
-      originals.emplace(ckName, publication.ck);
-      for (const auto& segment : publication.segments)
-        originals.emplace(segment->getName(), *segment);
+  BOOST_CHECK_EXCEPTION(publishHistoricalObject(
+      actor, fixture.remoteKeys, producer, issuer, service,
+      ndn::Name(producer.getIdentity()).append("objects"), input,
+      [] (const auto&) { BOOST_FAIL("CP authority admitted a KP publication"); }),
+    std::runtime_error, [] (const auto& error) {
+      return std::string(error.what()) == "invalid historical publication public parameters name";
     });
-  const auto recovered = detail::readCurrentNacObject(actor, fixture.remoteKeys, read, trust.schemaPath());
-  BOOST_REQUIRE(recovered);
-  BOOST_CHECK_EQUAL(*recovered, std::string(input.begin(), input.end()));
-  BOOST_REQUIRE_GT(dkeyRequests, 0U);
-  BOOST_REQUIRE_EQUAL(ckReads, 1U);
-
-  auto& replacement = originals.at(ckName);
-  const auto originalFullName = replacement.getFullName();
-  replacement.setFreshnessPeriod(ndn::time::milliseconds(17));
-  fixture.remoteKeys.sign(replacement, ndn::security::signingByCertificate(producer));
-  BOOST_REQUIRE(replacement.getFullName() != originalFullName);
-  BOOST_REQUIRE(ndn::security::verifySignature(replacement, producer));
-  const auto priorDkeyRequests = dkeyRequests;
-  BOOST_CHECK(!detail::readCurrentNacObject(actor, fixture.remoteKeys, read, trust.schemaPath()));
-  BOOST_CHECK_EQUAL(ckReads, 2U);
-  BOOST_CHECK_EQUAL(dkeyRequests, priorDkeyRequests);
-
-  const auto priorStatusRequests = statusRequests;
-  read.totalTimeoutMs = 0;
-  BOOST_CHECK(!detail::readCurrentNacObject(actor, fixture.remoteKeys, read, trust.schemaPath()));
-  if (io.stopped()) io.restart();
-  io.poll();
-  BOOST_CHECK_EQUAL(statusRequests, priorStatusRequests);
+  BOOST_CHECK_GT(statusRequests, 0U);
+  BOOST_CHECK_EQUAL(ckReads, 0U);
+  BOOST_CHECK_EQUAL(dkeyRequests, 0U);
 }
 
 /** Accept Interests, reject every Data packet.
@@ -1144,7 +1099,7 @@ BOOST_AUTO_TEST_CASE(ControllerRecordsHistoricalGrantForAuthorisedUser)
   face.sentData.clear();
 }
 
-BOOST_AUTO_TEST_CASE(ControllerStoresPublicationReceiptForOrdinaryPublication)
+BOOST_AUTO_TEST_CASE(CpControllerRejectsLegacyPublicationReceipt)
 {
   const auto root = test::trust_detail::makeTestTrustDirectory();
   std::map<std::string, std::optional<std::string>> previous;
@@ -1226,15 +1181,11 @@ BOOST_AUTO_TEST_CASE(ControllerStoresPublicationReceiptForOrdinaryPublication)
   for (int i = 0; i < 100 && face.sentData.empty(); ++i)
     face.processEvents(ndn::time::milliseconds(5));
   const auto receiptDir = stateFile.string() + ".historical-publications";
-  BOOST_CHECK_MESSAGE(std::filesystem::exists(receiptDir) &&
-                      !std::filesystem::is_empty(receiptDir),
-                      "no publication receipt was persisted");
-  for (int i = 0; i < 50; ++i)
-    face.processEvents(ndn::time::milliseconds(2));
-  face.sentData.clear();
+  BOOST_CHECK(!std::filesystem::exists(receiptDir) || std::filesystem::is_empty(receiptDir));
+  BOOST_CHECK(face.sentData.empty());
 }
 
-BOOST_AUTO_TEST_CASE(ControllerServesHistoricalKeyAfterRotation)
+BOOST_AUTO_TEST_CASE(CpControllerRejectsHistoricalKeyAfterRotation)
 {
   // Restored case: a grant, a committed publication receipt, then a revocation that advances the
   // controller epoch, then a historical DKEY request for the pre-rotation publication. The controller
@@ -1332,7 +1283,7 @@ BOOST_AUTO_TEST_CASE(ControllerServesHistoricalKeyAfterRotation)
   ServiceControllerTestAccess::publicationReceiptInterest(controller, receiptInterest);
   for (int i = 0; i < 100 && face.sentData.empty(); ++i)
     face.processEvents(ndn::time::milliseconds(5));
-  BOOST_REQUIRE_MESSAGE(!face.sentData.empty(), "the controller stored no receipt");
+  BOOST_REQUIRE(face.sentData.empty());
 
   // A revocation of an unrelated identity advances the epoch without withdrawing the user's grant.
   const auto revoked = controller.revoke(makeServiceRevocation("/spec243/unrelated"));
@@ -1369,21 +1320,10 @@ BOOST_AUTO_TEST_CASE(ControllerServesHistoricalKeyAfterRotation)
   ServiceControllerTestAccess::historicalKeyInterest(controller, requestInterest);
   for (int i = 0; i < 100 && face.sentData.empty(); ++i)
     face.processEvents(ndn::time::milliseconds(5));
-  BOOST_REQUIRE_MESSAGE(!face.sentData.empty(), "the controller answered nothing");
-
-  const auto& reply = face.sentData.back();
-  const auto content = reply.getContent();
-  const std::string body(reinterpret_cast<const char*>(content.value()), content.value_size());
-  BOOST_CHECK_MESSAGE(body.find("NDNSF-HISTORICAL-DKEY-DENIED-v1") == std::string::npos,
-                      "the controller denied: " + body.substr(0, 120));
-  BOOST_CHECK_EQUAL(reply.getName(), requestInterest.getName());
-  BOOST_CHECK(ndn::security::verifySignature(reply, controllerCert.getPublicKey()));
-  for (int i = 0; i < 50; ++i)
-    face.processEvents(ndn::time::milliseconds(2));
-  face.sentData.clear();
+  BOOST_CHECK(face.sentData.empty());
 }
 
-BOOST_AUTO_TEST_CASE(ControllerIssuesGrantReceiptForGrantProtectedPublication)
+BOOST_AUTO_TEST_CASE(CpControllerRejectsLegacyGrantReceipt)
 {
   const auto root = test::trust_detail::makeTestTrustDirectory();
   std::map<std::string, std::optional<std::string>> previous;
@@ -1447,32 +1387,11 @@ BOOST_AUTO_TEST_CASE(ControllerIssuesGrantReceiptForGrantProtectedPublication)
   ServiceControllerTestAccess::publicationReceiptInterest(controller, interest);
   for (int i = 0; i < 100 && face.sentData.empty(); ++i)
     face.processEvents(ndn::time::milliseconds(5));
-  BOOST_REQUIRE_MESSAGE(!face.sentData.empty(), "the controller issued no grant receipt");
-  const auto& ack = face.sentData.back();
-  BOOST_CHECK_EQUAL(ack.getName(), interest.getName());
-  BOOST_CHECK(ndn::security::verifySignature(ack, controllerCert.getPublicKey()));
-  // The acknowledgement names the receipt; a reader must be able to fetch that exact object back.
-  const auto receiptName = ndn::Name(ndn::readString(ack.getContent()));
-  face.sentData.clear();
-  ServiceControllerTestAccess::receiptFetchInterest(controller, ndn::Interest(receiptName));
-  for (int i = 0; i < 50 && face.sentData.empty(); ++i)
-    face.processEvents(ndn::time::milliseconds(5));
-  BOOST_REQUIRE_MESSAGE(face.sentData.size() == 1,
-                        "the acknowledged receipt was not retrievable: replies="
-                          << face.sentData.size() << " expected=" << receiptName);
-  const auto fetched = face.sentData.back();
-  // The request named the FullName, so the reply must match it including the implicit digest.
-  BOOST_CHECK_EQUAL(fetched.getFullName(), receiptName);
-  const auto decodedReceipt = decodeHistoricalGrantReceipt(fetched, authority);
-  BOOST_REQUIRE(decodedReceipt);
-  BOOST_CHECK_EQUAL(decodedReceipt->service, "/spec243/service");
-  BOOST_CHECK(ndn::security::verifySignature(fetched, controllerCert.getPublicKey()));
-  for (int i = 0; i < 50; ++i)
-    face.processEvents(ndn::time::milliseconds(2));
-  face.sentData.clear();
-
-  // Admission is part of the receipt, not of the transport: a Producer may not be receipted for a
-  // namespace it does not own, nor for a service its permissions do not cover.
+  BOOST_REQUIRE(face.sentData.empty());
+  const auto receipt = ndn::Name(authority).append("NDNSF").append("HISTORY").append("GRANT-RECEIPT");
+  ServiceControllerTestAccess::receiptFetchInterest(controller, ndn::Interest(receipt));
+  face.processEvents(ndn::time::milliseconds(-1));
+  BOOST_CHECK(face.sentData.empty());
   const auto askFor = [&](const ndn::Data& subject, const std::string& service) {
     HistoricalGrantReceiptRequest attempt;
     attempt.controllerPrefix = authority;
@@ -1669,13 +1588,7 @@ BOOST_AUTO_TEST_CASE(HistoricalDkeyRefusesEvidenceSignedByAnotherProducer)
   ServiceControllerTestAccess::historicalKeyInterest(controller, interest);
   for (int i = 0; i < 100 && face.sentData.empty(); ++i)
     face.processEvents(ndn::time::milliseconds(5));
-  BOOST_REQUIRE(!face.sentData.empty());
-  const auto content = face.sentData.back().getContent();
-  const std::string denial(reinterpret_cast<const char*>(content.value()), content.value_size());
-  BOOST_CHECK(denial.find("ck-evidence-producer") != std::string::npos);
-  for (int i = 0; i < 50; ++i)
-    face.processEvents(ndn::time::milliseconds(2));
-  face.sentData.clear();
+  BOOST_CHECK(face.sentData.empty());
 }
 
 BOOST_AUTO_TEST_CASE(HistoricalDkeyRefusesAbsentAndMismatchedCkEvidence)
@@ -1756,7 +1669,7 @@ BOOST_AUTO_TEST_CASE(HistoricalDkeyRefusesAbsentAndMismatchedCkEvidence)
     request.expiresAtMs = nowMs + 5000;
     return request;
   };
-  const auto denialFor = [&] (const HistoricalKeyRequest& request) {
+  const auto expectIsolated = [&] (const HistoricalKeyRequest& request) {
     ndn::Interest interest(makeHistoricalKeyRequestName(authority, request));
     const auto parameters = encodeHistoricalKeyRequest(request);
     interest.setApplicationParameters(
@@ -1767,30 +1680,17 @@ BOOST_AUTO_TEST_CASE(HistoricalDkeyRefusesAbsentAndMismatchedCkEvidence)
     ServiceControllerTestAccess::historicalKeyInterest(controller, interest);
     for (int i = 0; i < 100 && face.sentData.empty(); ++i)
       face.processEvents(ndn::time::milliseconds(5));
-    if (face.sentData.empty())
-      return std::string();
-    const auto content = face.sentData.back().getContent();
-    return std::string(reinterpret_cast<const char*>(content.value()), content.value_size());
+    BOOST_CHECK(face.sentData.empty());
   };
 
   const auto absentRequest = makeRequest();
-  const auto absent = denialFor(absentRequest);
-  BOOST_REQUIRE(!absent.empty());
-  BOOST_CHECK(absent.find("NDNSF-HISTORICAL-DKEY-DENIED-v1\nck-evidence-required") == 0);
-
-  // A replay of the same request re-publishes the *stored* denial rather than minting a new one
-  // (serveHistoricalTerminal replays the persisted reply), so the bytes must be identical.
-  const auto replayed = denialFor(absentRequest);
-  BOOST_REQUIRE(!replayed.empty());
-  BOOST_CHECK_EQUAL(replayed, absent);
-
+  expectIsolated(absentRequest);
+  expectIsolated(absentRequest);
 
   auto malformed = makeRequest();
   malformed.ckEvidence = {0x05, 0x01};
   malformed.publicationEvidence = {0x05, 0x02};
-  const auto malformedDenial = denialFor(malformed);
-  BOOST_REQUIRE(!malformedDenial.empty());
-  BOOST_CHECK(malformedDenial.find("ck-evidence-malformed") != std::string::npos);
+  expectIsolated(malformed);
 
   // Evidence that decodes but names a different CK than the request claims. The name check runs
   // before any signature validation, so an unsigned packet is enough to reach it.
@@ -1803,9 +1703,7 @@ BOOST_AUTO_TEST_CASE(HistoricalDkeyRefusesAbsentAndMismatchedCkEvidence)
   keys.sign(otherPublication, ndn::security::signingByCertificate(requesterCert));
   const auto otherPublicationWire = otherPublication.wireEncode();
   mismatched.publicationEvidence.assign(otherPublicationWire.begin(), otherPublicationWire.end());
-  const auto mismatchedDenial = denialFor(mismatched);
-  BOOST_REQUIRE(!mismatchedDenial.empty());
-  BOOST_CHECK(mismatchedDenial.find("ck-evidence-name") != std::string::npos);
+  expectIsolated(mismatched);
 
   // A well-formed CK and a publication mapping that names it: this passes the naming and binding
   // checks and fails only when the evidence signature is validated, which the test policy rejects.
@@ -1834,9 +1732,7 @@ BOOST_AUTO_TEST_CASE(HistoricalDkeyRefusesAbsentAndMismatchedCkEvidence)
     publication, keys, ndn::security::signingByCertificate(requesterCert));
   const auto publicationWire = publicationData.wireEncode();
   signedCase.publicationEvidence.assign(publicationWire.begin(), publicationWire.end());
-  const auto signedDenial = denialFor(signedCase);
-  BOOST_REQUIRE(!signedDenial.empty());
-  BOOST_CHECK(signedDenial.find("ck-evidence-signature") != std::string::npos);
+  expectIsolated(signedCase);
 
   // The handler validates the request through the face's IO context. Drain it before this case's
   // controller and face are destroyed, otherwise a late callback can outlive them and abort an
@@ -2003,7 +1899,7 @@ BOOST_FIXTURE_TEST_CASE(PolicyStatusRenewsOnlyForAUniqueQuery, PortableRecipient
   BOOST_CHECK(!after.canReplaceSameVersion(before, false));
 }
 
-BOOST_FIXTURE_TEST_CASE(ControllerRequiresDedicatedSealAndPinnedLegacyImport,
+BOOST_FIXTURE_TEST_CASE(ControllerRequiresDedicatedSealAndRejectsPinnedLegacyImport,
                        PortableRecipientFixture)
 {
   const auto authority = ndn::Name(subject).append("controller");
@@ -2069,18 +1965,13 @@ BOOST_FIXTURE_TEST_CASE(ControllerRequiresDedicatedSealAndPinnedLegacyImport,
   ::setenv("NDNSF_CONTROLLER_RECOVERY_CHECKPOINT", checkpoint.c_str(), 1);
   ::setenv("NDNSF_CONTROLLER_RECOVERY_IMPORT_SHA256", importDigest.c_str(), 1);
   {
-    ServiceController migrated(face, certificate, validator, (root / "policy").string());
-    BOOST_CHECK(migrated.getControllerVersion().isValid());
-    BOOST_CHECK_EQUAL(readState().substr(0, 8), "NDNSFCS9");
-    BOOST_CHECK(std::filesystem::exists(checkpoint));
+    ServiceController incompatible(face, certificate, validator, (root / "policy").string());
+    BOOST_CHECK(!incompatible.getControllerVersion().isValid());
+    BOOST_CHECK_EQUAL(readState(), previous);
+    BOOST_CHECK(!std::filesystem::exists(checkpoint));
   }
   ::unsetenv("NDNSF_CONTROLLER_RECOVERY_IMPORT_SHA256");
-  {
-    ServiceController reopened(face, certificate, validator, (root / "policy").string());
-    BOOST_CHECK(reopened.getControllerVersion().isValid());
-  }
   std::filesystem::rename(state, stateDirectory / "saved-generation");
-  std::filesystem::rename(checkpoint, checkpointDirectory / "saved-current");
   {
     ServiceController missing(face, certificate, validator, (root / "policy").string());
     BOOST_CHECK(!missing.getControllerVersion().isValid());
@@ -2158,6 +2049,148 @@ BOOST_FIXTURE_TEST_CASE(ControllerRequiresDedicatedSealAndPinnedLegacyImport,
   std::filesystem::remove(oldWitness);
   ServiceController restored(face, certificate, validator, (root / "policy").string());
   BOOST_CHECK(restored.getControllerVersion().isValid());
+}
+
+BOOST_FIXTURE_TEST_CASE(CpRejectsAuthenticatedMismatchedPairBeforeGenerationAdvance,
+                        PortableRecipientFixture)
+{
+  controller.reset();
+  const auto authority = ndn::Name(subject).append("controller");
+  const auto certificate = localKeys.getPib().getIdentity(authority).getDefaultKey()
+                            .getDefaultCertificate();
+  const auto path = root / "cp-mismatch";
+  ::setenv("NDNSF_CONTROLLER_GENERATION_STATE", path.c_str(), 1);
+  {
+    ServiceController fresh(face, certificate, validator, (root / "policy").string());
+    BOOST_REQUIRE(fresh.getControllerVersion().isValid());
+  }
+  {
+    ControllerGenerationStore store(path, ControllerGenerationStore::Scheme::CP);
+    auto seal = loadFileKeyRingEntry("controller-abe");
+    BOOST_REQUIRE(seal);
+    store.setSecretSeal(std::move(seal->key), seal->keyId);
+    BOOST_REQUIRE(store.acquireWriter(authority.toUri(ndn::name::UriFormat::CANONICAL)));
+    auto material = store.loadAbeMaterial();
+    BOOST_REQUIRE(material);
+    ndn::nacabe::algo::PublicParams otherParams;
+    ndn::nacabe::algo::MasterKey otherMaster;
+    ndn::nacabe::algo::ABESupport::getInstance().cpInit(otherParams, otherMaster);
+    BOOST_REQUIRE(otherMaster.m_msk != material->masterSecret);
+    material->masterSecret.swap(otherMaster.m_msk);
+    store.storeAbeMaterial(*material);
+  }
+  const auto read = [&] {
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), {});
+  };
+  const auto before = read();
+  BOOST_REQUIRE(!before.empty());
+  ServiceController reopened(face, certificate, validator, (root / "policy").string());
+  BOOST_CHECK(!reopened.getControllerVersion().isValid());
+  BOOST_CHECK(read() == before);
+}
+
+BOOST_FIXTURE_TEST_CASE(CpCurrentKeysEnforceServiceAndRecipient, PortableRecipientFixture)
+{
+  const auto authority = ndn::Name(subject).append("controller");
+  const auto issuer = localKeys.getPib().getIdentity(authority).getDefaultKey().getDefaultCertificate();
+  const auto provider = ndn::Name(subject).append("provider");
+  const auto dual = ndn::Name(subject).append("dual");
+  const auto userCert = localKeys.createIdentity(subject, ndn::RsaKeyParams(2048))
+                         .getDefaultKey().getDefaultCertificate();
+  const auto providerCert = localKeys.createIdentity(provider, ndn::RsaKeyParams(2048))
+                             .getDefaultKey().getDefaultCertificate();
+  const auto dualCert = localKeys.createIdentity(dual, ndn::RsaKeyParams(2048))
+                         .getDefaultKey().getDefaultCertificate();
+  const ndn::Name service("/HELLO");
+  BOOST_REQUIRE(controller->grant(dual, service, ndn::Name("/PERMISSION/HELLO")));
+  BOOST_REQUIRE(controller->grant(dual, service, ndn::Name("/SERVICE/HELLO")));
+  const auto name = controller->getPolicyStatus(service).getAbePublicParametersName();
+  BOOST_REQUIRE_EQUAL(name.getPrefix(-1), ndn::Name(authority).append("PUBPARAMS").append("CP-ABE"));
+  face.sentData.clear();
+  ServiceControllerTestAccess::requestAbeParameters(*controller, ndn::Interest(name));
+  face.processEvents(ndn::time::milliseconds(1));
+  BOOST_REQUIRE_EQUAL(face.sentData.size(), 1U);
+  const auto packet = face.sentData.front();
+  BOOST_CHECK(ndn::security::verifySignature(packet, issuer.getPublicKey()));
+  ndn::nacabe::algo::PublicParams params;
+  params.fromBuffer(ndn::Buffer(packet.getContent().value_begin(), packet.getContent().value_end()));
+  const auto fetch = [&] (const auto& certificate) {
+    const auto prefix = ServiceControllerTestAccess::dkeyInterestPrefix(authority, certificate);
+    auto query = ndn::Interest(prefix).setCanBePrefix(true);
+    ndn::Buffer sealed;
+    ndn::Name bundle;
+    for (size_t i = 0; i < 16; ++i) {
+      face.sentData.clear();
+      ServiceControllerTestAccess::requestDkey(*controller, query);
+      face.processEvents(ndn::time::milliseconds(1));
+      BOOST_REQUIRE_EQUAL(face.sentData.size(), 1U);
+      const auto& data = face.sentData.front();
+      if (i == 0)
+        bundle = data.getName().getPrefix(-1);
+      BOOST_REQUIRE(prefix.isPrefixOf(bundle));
+      BOOST_REQUIRE_EQUAL(data.getName(), ndn::Name(bundle).appendSegment(i));
+      BOOST_REQUIRE(ndn::security::verifySignature(data, issuer.getPublicKey()));
+      sealed.insert(sealed.end(), data.getContent().value_begin(), data.getContent().value_end());
+      BOOST_REQUIRE(data.getFinalBlock());
+      if (i == data.getFinalBlock()->toSegment())
+        break;
+      query = ndn::Interest(ndn::Name(bundle).appendSegment(i + 1));
+    }
+    const auto plain = ndn::nacabe::decryptDataContent(
+      ndn::Block(ndn::span<const uint8_t>(sealed.data(), sealed.size())),
+      localKeys.getTpm(), certificate.getName());
+    ndn::nacabe::algo::PrivateKey key;
+    key.fromBuffer(plain);
+    return key;
+  };
+  const auto userKey = fetch(userCert);
+  const auto providerKey = fetch(providerCert);
+  const auto dualKey = fetch(dualCert);
+  const auto hex = [] (const ndn::Name& identity) {
+    const auto& wire = identity.wireEncode();
+    return ndn::toHex({wire.data(), wire.size()}, false);
+  };
+  auto& abe = ndn::nacabe::algo::ABESupport::getInstance();
+  const ndn::Buffer value{'o', 'k'};
+  const auto check = [&] (const std::string& policy, bool userOk, bool providerOk, bool dualOk) {
+    const auto cipher = abe.cpEncrypt(params, policy, value);
+    const auto decrypt = [&] (const auto& key, bool expected) {
+      if (expected)
+        BOOST_CHECK(abe.cpDecrypt(params, key, cipher) == value);
+      else
+        BOOST_CHECK(ServiceControllerTestAccess::decryptFailsClosed(params, key, cipher, "ok"));
+    };
+    decrypt(userKey, userOk);
+    decrypt(providerKey, providerOk);
+    decrypt(dualKey, dualOk);
+  };
+  check("/SERVICE/HELLO", false, true, true);
+  check("(/SERVICE/HELLO AND /PROVIDER/" + hex(provider) + ")", false, true, false);
+  check("(/PERMISSION/HELLO AND /USER/" + hex(subject) + ")", true, false, false);
+  check("(/SERVICE/HELLO AND /PROVIDER/" + hex(dual) + ")", false, false, true);
+  check("(/PERMISSION/HELLO AND /USER/" + hex(dual) + ")", false, false, true);
+  check("/SERVICE/OTHER", false, false, false);
+  check("/PERMISSION/OTHER", false, false, false);
+
+  const auto visible = [&](const ndn::Name& candidate) {
+    const auto permissions = ServiceControllerTestAccess::userPermissions(*controller, subject);
+    return std::any_of(permissions.getEntries().begin(), permissions.getEntries().end(),
+      [&](const PermissionEntry& entry) {
+        return ndn::Name(entry.getServiceName()) == service &&
+               ndn::Name(entry.getProviderName()) == candidate;
+      });
+  };
+  BOOST_REQUIRE(visible(provider));
+  BOOST_REQUIRE(visible(dual));
+  RevocationTarget revoked;
+  revoked.kind = RevocationKind::SERVICE_AUTHORIZATION;
+  revoked.targetIdentity = provider;
+  revoked.serviceName = service;
+  revoked.authorizationAttribute = ndn::Name("/SERVICE/HELLO");
+  BOOST_REQUIRE(controller->revoke(revoked));
+  BOOST_CHECK(!visible(provider));
+  BOOST_CHECK(visible(dual));
 }
 
 BOOST_FIXTURE_TEST_CASE(DkeyRevocationChecksActualRecipientAndCommittedAttributes,
@@ -3123,7 +3156,7 @@ BOOST_AUTO_TEST_CASE(ServiceControllerGrantOnlyKeepsAbeGenerationAndReplacesTarg
   BOOST_CHECK_EQUAL(ServiceControllerTestAccess::abePolicy(serviceController, unaffected),
                     unaffectedPolicy);
 
-  // Grant-only updates replace the target's complete KP-ABE policy but retain
+  // Grant-only updates replace the target's complete CP-ABE attribute set but retain
   // the same ABE pair.  The old same-generation DKEY remains valid for its
   // original attribute and must not satisfy ciphertext requiring the grant.
   const auto newAttributeCipher = ServiceControllerTestAccess::abeEncrypt(
@@ -4255,7 +4288,7 @@ BOOST_AUTO_TEST_CASE(ServiceControllerReusesAbePairAcrossRestartAndAfterRevocati
     BOOST_REQUIRE(!originalDigest.empty());
   }
   {
-    ControllerGenerationStore store(statePath);
+    ControllerGenerationStore store(statePath, ControllerGenerationStore::Scheme::CP);
     auto seal = loadFileKeyRingEntry("controller-abe");
     BOOST_REQUIRE(seal);
     store.setSecretSeal(std::move(seal->key), seal->keyId);
@@ -6013,7 +6046,7 @@ BOOST_AUTO_TEST_CASE(ControllerSignerHandoffRequiresCurrentPredecessorAndExactSu
   ControllerVersion originalMaterial;
   ndn::Name originalParameters;
   std::string originalGrant;
-  std::optional<ndn::Data> archivedProofBeforeRestart;
+  std::optional<ndn::Data> originalPacket;
   ndn::Data witnessedPublication, unwitnessedPublication, unwitnessedReceipt;
   const ndn::Name reader("/example/hello/user");
   keys.setDefaultKey(identity, predecessorKey);
@@ -6025,6 +6058,11 @@ BOOST_AUTO_TEST_CASE(ControllerSignerHandoffRequiresCurrentPredecessorAndExactSu
     original = controller.getControllerVersion();
     originalMaterial = ServiceControllerTestAccess::abeMaterialVersion(controller);
     originalParameters = controller.getPolicyStatus(ndn::Name(SERVICE)).getAbePublicParametersName();
+    ServiceControllerTestAccess::requestAbeParameters(controller, ndn::Interest(originalParameters));
+    face.processEvents(ndn::time::milliseconds(-1));
+    BOOST_REQUIRE_EQUAL(face.sentData.size(), 1U);
+    originalPacket = face.sentData.front();
+    face.sentData.clear();
     ServiceControllerTestAccess::ensureInternalIdentity(controller, reader);
     ServiceControllerTestAccess::registerHandlersForDummyFace(controller);
     const auto parameters = encodeControlQueryParameters({reader, ndn::Name(), 0, 0});
@@ -6074,7 +6112,10 @@ BOOST_AUTO_TEST_CASE(ControllerSignerHandoffRequiresCurrentPredecessorAndExactSu
   std::string legacyGrant;
   std::vector<std::string> rejectedGrants;
   {
-    ControllerGenerationStore store(state);
+    ControllerGenerationStore store(state, ControllerGenerationStore::Scheme::CP);
+    auto seal = loadFileKeyRingEntry("controller-abe");
+    BOOST_REQUIRE(seal);
+    store.setSecretSeal(std::move(seal->key), seal->keyId, true);
     BOOST_REQUIRE(store.acquireWriter(identity.getName().toUri(ndn::name::UriFormat::CANONICAL)));
     const auto add = [&] (const ndn::Name& subject, ControllerVersion version,
                           const ndn::Name& name, const ndn::Name& slot,
@@ -6220,38 +6261,15 @@ BOOST_AUTO_TEST_CASE(ControllerSignerHandoffRequiresCurrentPredecessorAndExactSu
 
     const auto indexName = ndn::Name(identity.getName()).append("NDNSF").append("HISTORY")
                            .append("PUBPARAMS");
-    const auto readPublic = [&] (const ndn::Name& name) {
-      face.sentData.clear();
-      ServiceControllerTestAccess::archivedPublicParametersInterest(
-        controller, indexName, ndn::Interest(name));
-      face.processEvents(ndn::time::milliseconds(-1));
-      BOOST_REQUIRE_EQUAL(face.sentData.size(), 1U);
-      const auto packet = face.sentData.front();
-      BOOST_CHECK_EQUAL(packet.getName(), name);
-      BOOST_CHECK(ndn::security::verifySignature(packet, successor.getPublicKey()));
-      return packet;
-    };
-    const auto versionedIndex = historicalPublicParametersIndexName(identity.getName(),
-      version.controllerGenerationTimestamp,
-      ServiceControllerTestAccess::abeMaterialVersion(controller));
-    const auto indexPacket = readPublic(versionedIndex);
-    const auto& content = indexPacket.getContent();
-    std::vector<std::tuple<uint64_t, uint64_t, std::string, std::string>> entries;
-    BOOST_REQUIRE(parseHistoricalPublicParametersIndex(
-      std::string(content.value_begin(), content.value_end()), entries));
-    BOOST_REQUIRE(!entries.empty());
-    const auto& [generation, epoch, digest, originalName] = entries.front();
-    const auto proofName = historicalPublicParametersName(identity.getName(), generation,
-      epoch, digest, version.controllerGenerationTimestamp);
-    const auto proofPacket = readPublic(proofName);
-    archivedProofBeforeRestart = proofPacket;
-    {
-      const auto hidden = state.string() + ".unavailable";
-      std::filesystem::rename(state, hidden);
-      auto restore = ndn::make_scope_exit([&] { std::filesystem::rename(hidden, state); });
-      BOOST_CHECK(readPublic(versionedIndex).wireEncode() == indexPacket.wireEncode());
-      BOOST_CHECK(readPublic(proofName).wireEncode() == proofPacket.wireEncode());
-    }
+    face.sentData.clear();
+    ServiceControllerTestAccess::archivedPublicParametersInterest(
+      controller, indexName, ndn::Interest(indexName));
+    face.processEvents(ndn::time::milliseconds(-1));
+    BOOST_CHECK(face.sentData.empty());
+    ServiceControllerTestAccess::requestAbeParameters(controller, ndn::Interest(originalParameters));
+    face.processEvents(ndn::time::milliseconds(-1));
+    BOOST_REQUIRE_EQUAL(face.sentData.size(), 1U);
+    BOOST_CHECK(face.sentData.front().wireEncode() == originalPacket->wireEncode());
   }
   BOOST_CHECK(stateBytes().find(originalParameters.toUri(ndn::name::UriFormat::CANONICAL)) !=
               std::string::npos);
@@ -6261,23 +6279,12 @@ BOOST_AUTO_TEST_CASE(ControllerSignerHandoffRequiresCurrentPredecessorAndExactSu
     ndn::ValidatorConfig validator(face);
     ServiceController restarted(face, successor, validator, policy);
     BOOST_REQUIRE(restarted.getControllerVersion().isValid());
-    BOOST_REQUIRE(archivedProofBeforeRestart);
-    const auto previousName = archivedProofBeforeRestart->getName();
-    const auto changedName = ndn::Name(previousName.getPrefix(-1)).appendVersion(
-      restarted.getControllerVersion().controllerGenerationTimestamp);
-    BOOST_CHECK(changedName != previousName);
-    const auto archivePrefix = ndn::Name(identity.getName()).append("NDNSF").append("HISTORY")
-      .append("PUBPARAMS");
-    ServiceControllerTestAccess::archivedPublicParametersInterest(
-      restarted, archivePrefix, ndn::Interest(previousName));
-    face.processEvents(ndn::time::milliseconds(-1));
-    BOOST_CHECK(face.sentData.empty());
-    ServiceControllerTestAccess::archivedPublicParametersInterest(
-      restarted, archivePrefix, ndn::Interest(changedName));
+    BOOST_REQUIRE(originalPacket);
+    ServiceControllerTestAccess::requestAbeParameters(restarted, ndn::Interest(originalParameters));
     face.processEvents(ndn::time::milliseconds(-1));
     BOOST_REQUIRE_EQUAL(face.sentData.size(), 1U);
-    BOOST_CHECK(face.sentData.front().getContent() == archivedProofBeforeRestart->getContent());
-    BOOST_CHECK(ndn::security::verifySignature(face.sentData.front(), successor.getPublicKey()));
+    BOOST_CHECK(face.sentData.front().wireEncode() == originalPacket->wireEncode());
+    BOOST_CHECK(ndn::security::verifySignature(face.sentData.front(), predecessor.getPublicKey()));
     BOOST_CHECK(ServiceControllerTestAccess::acceptsHistoricalGrantWire(restarted, originalGrant));
     BOOST_CHECK(ServiceControllerTestAccess::acceptsHistoricalGrantWire(restarted, legacyGrant));
     for (const auto& wire : rejectedGrants)
@@ -6378,7 +6385,7 @@ BOOST_AUTO_TEST_CASE(PersistedRotationFailureRecoversInANewController)
                 std::string::npos);
     // The material's version survives the restart. Without it a reloaded Controller cannot tell which version its keys
     // were generated for, and the check that refuses a version without material is skipped exactly when it matters.
-    BOOST_CHECK(bytes.find("NDNSFCSA") != std::string::npos);
+    BOOST_CHECK(bytes.find("NDNSFCSB") != std::string::npos);
     const auto materialVersion = ServiceControllerTestAccess::abeMaterialVersion(recovered);
     BOOST_REQUIRE(materialVersion.isValid());
     BOOST_CHECK_EQUAL(materialVersion.controllerGenerationTimestamp,
@@ -7574,17 +7581,23 @@ BOOST_AUTO_TEST_CASE(OnlineGrantWaitsForInitialDkeyAndReportsUnwrapFailure,
   BOOST_CHECK(id.empty());
   BOOST_CHECK_EQUAL(published, 0U);
 
-  // Deliver the dedicated named wrapper before testing the missing-DKEY consume boundary.
-  // Preserve the error callback across construction of the success closure.
+  // The user has no admitted request and must reject before key retrieval.
+  // Exercise the missing-DKEY boundary separately with a valid outer scope.
+  const auto ackName = makeAckPublicationName(
+    makeRequestAckNameV2(providerName, userName, ndn::Name(SERVICE), ndn::Name("no-dkey")));
+  const auto pp = ndn::Name(aa.getIdentity()).append("PUBPARAMS").append("CP-ABE").appendVersion(1);
+  const auto digest = "sha256:" + std::string(64, 'e');
+  const auto attribute = makeInvocationProtection(ackName, ndn::Name(SERVICE), providerName,
+                                                   pp, digest).scope;
   HybridMessageEnvelope envelope;
-  envelope.setKeyId("0000000000000001");
+  envelope.setVersion(3);
   envelope.setEpochId("0000000000000001");
+  envelope.setKeyId(makeHybridMessageKeyName(ndn::Name(SERVICE), providerName, attribute,
+    envelope.getEpochId()).toUri(ndn::name::UriFormat::CANONICAL));
   envelope.setMessageType("ACK");
   envelope.setNonce(ndn::Buffer(12, 0));
   envelope.setCipherText(ndn::Buffer(1, 0));
   envelope.setAuthTag(ndn::Buffer(16, 0));
-  const auto ackName = makeRequestAckNameV2(providerName, userName, ndn::Name(SERVICE), ndn::Name("no-dkey"));
-  const auto attribute = hybridAccessAttributeForName(ackName, ndn::Name(SERVICE), providerName);
   const auto locator = makeHybridMessageKeyDataName(ndn::Name(SERVICE), providerName, attribute, envelope.getEpochId());
   // A canonical Block is sufficient: NAC must reject the missing DKEY before
   // decoding encrypted content, as its existing consume overload requires.
@@ -7609,6 +7622,23 @@ BOOST_AUTO_TEST_CASE(OnlineGrantWaitsForInitialDkeyAndReportsUnwrapFailure,
       envelope.WireEncode(), providerName, ndn::Name(SERVICE), ndn::Name("no-dkey"),
       [&] (const ndn::Buffer&) { ++successes; },
       [&] (const std::string& reason) { ++errors; error = reason; }));
+  face.processEvents(ndn::time::milliseconds(10));
+  BOOST_REQUIRE_EQUAL(successes, 0U);
+  BOOST_REQUIRE_EQUAL(errors, 1U);
+  BOOST_REQUIRE_EQUAL(wrapperInterests, 0U);
+  errors = 0;
+  error.clear();
+  auto validator = std::make_shared<MessageValidator>(fixedTrust23.schemaPath(), std::nullopt, &face);
+  ndn::nacabe::Consumer consumer(face, keys, validator->getConfiguredValidatorForSegmentFetcher(),
+                                 userCertificate, aa);
+  BoundedWorkerPool pool("missing-dkey");
+  HybridMessageCrypto crypto;
+  HybridCryptoCounters counters;
+  BOOST_REQUIRE(crypto.decryptInvocation(
+    {face, consumer, validator, pool, counters, true, true, userName, pp, digest, [] { return true; }},
+    ackName, envelope.WireEncode(), providerName, ndn::Name(SERVICE), ndn::Name("no-dkey"),
+    [&] (const ndn::Buffer&) { ++successes; },
+    [&] (const std::string& reason) { ++errors; error = reason; }));
   const auto deadline = ndn::time::steady_clock::now() + ndn::time::seconds(1);
   while (errors == 0 && ndn::time::steady_clock::now() < deadline) {
     face.processEvents(ndn::time::milliseconds(-1));
@@ -7617,7 +7647,7 @@ BOOST_AUTO_TEST_CASE(OnlineGrantWaitsForInitialDkeyAndReportsUnwrapFailure,
   BOOST_CHECK_EQUAL(wrapperInterests, 1U);
   BOOST_CHECK_EQUAL(successes, 0U);
   BOOST_CHECK_EQUAL(errors, 1U);
-  BOOST_CHECK(error.find("decryption key") != std::string::npos);
+  BOOST_CHECK_EQUAL(error, "Missing CK authorization, producer, public params or DKEY");
 }
 
 BOOST_AUTO_TEST_CASE(PersistedRuntimeStatusSurvivesRuntimeRestart)

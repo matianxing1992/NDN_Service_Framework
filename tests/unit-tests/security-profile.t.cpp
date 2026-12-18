@@ -1,3 +1,4 @@
+#include <nac-abe/algo/abe-support.hpp>
 #include "tests/boost-test.hpp"
 #include "ndn-service-framework/SecurityProfile.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
@@ -58,8 +59,24 @@ struct InvocationNamesOracle
                       const ndn::Name& id, std::function<void(const ndn::Buffer&)> success,
                       std::function<void(const std::string&)> failure)
   {
-    return actor.decryptHybridMessage(name, envelope, sender, service, id,
-                                      std::move(success), std::move(failure));
+    constexpr bool user = std::is_same_v<Actor, ServiceUser>;
+    auto& pool = [&]() -> BoundedWorkerPool& {
+      if constexpr (user)
+        if (name[-5] == ndn::name::Component("ACK")) return actor.m_ackProcessingPool;
+      return actor.m_handlerPool;
+    }();
+    return actor.m_hybridMessageCrypto.decryptInvocation(
+      {actor.m_face, actor.activeNacConsumer(), actor.validator, pool,
+       actor.m_hybridCryptoCounters, user, true, actor.identity,
+       ndn::Name("/aa/PUBPARAMS/CP-ABE").appendVersion(1), "sha256:" + std::string(64, 'a'),
+       [] { return true; }},
+      name, envelope, sender, service, id, std::move(success), std::move(failure));
+  }
+  template<typename Actor>
+  static void seedInvocation(Actor& actor, const ndn::Name& service, const std::string& keyId,
+                             const std::string& epoch, const ndn::Buffer& key, const std::string& scope)
+  {
+    actor.m_hybridMessageCrypto.cacheReceiveKey(service, keyId, epoch, key, scope);
   }
   static void seedPublication(ServiceUser& user, const ndn::Name& id, const ndn::Name& service)
   {
@@ -264,6 +281,31 @@ struct InvocationNamesOracle
       pending.providers.clear(); // Exercise the selected guard independently.
     }
   }
+  static ndn::Buffer protectAck(ServiceUser& user, const ndn::Name& name, const ndn::Name& id,
+                                 const ndn::Name& service, const ndn::Buffer& plaintext)
+  {
+    const auto& consumer = user.activeNacConsumer();
+    const auto context = makeInvocationProtection(name, service, user.identity,
+      consumer.getPublicParamsDataName(), consumer.getPublicParamsDigest());
+    const std::string epoch = "ab1234567890cdef";
+    const auto keyId = makeHybridMessageKeyName(service, user.identity, context.scope, epoch)
+                         .toUri(ndn::name::UriFormat::CANONICAL);
+    const ndn::Buffer key(32, 0x52);
+    seedInvocation(user, service, keyId, epoch, key, context.scope);
+    const auto aad = hybridAssociatedData(name, "ACK", id, service, user.identity, keyId, epoch, true);
+    const auto encrypted = hybridAesGcmEncrypt(key, plaintext, aad);
+    HybridMessageEnvelope result;
+    result.setVersion(3);
+    result.setKeyId(keyId);
+    result.setEpochId(epoch);
+    result.setMessageType("ACK");
+    result.setNonce(encrypted.nonce);
+    result.setAuthTag(encrypted.tag);
+    result.setCipherText(encrypted.ciphertext);
+    const auto wire = result.WireEncode();
+    return ndn::Buffer(wire.data(), wire.size());
+  }
+
   static void ingress(ServiceUser& user, const ndn::svs::SVSPubSub::SubscriptionData& publication)
   { user.OnRequestAck(publication); }
   static size_t readerTickets(const ServiceUser& user, const ndn::Name& id)
@@ -373,6 +415,20 @@ struct ProfileFixture
     validator = std::make_shared<MessageValidator>(schema->path(), std::nullopt, &face);
   }
 
+  void deliverParameters()
+  {
+    pump();
+    ndn::nacabe::algo::PublicParams params;
+    ndn::nacabe::algo::MasterKey master;
+    ndn::nacabe::algo::ABESupport::getInstance().cpInit(params, master);
+    ndn::Data data(ndn::Name(producer).append("PUBPARAMS").append("CP-ABE").appendVersion(1));
+    const auto bytes = params.toBuffer();
+    data.setContent(bytes);
+    keys.sign(data, ndn::security::signingByIdentity(producer));
+    face.receive(data);
+    pump();
+  }
+
   auto packet() { return profile.makeData(keys, ndn::security::signingByIdentity(producer), ndn::time::seconds(60)); }
   // Keep the bounded processEvents timer alive across an empty-PIT callback;
   // invalidation can empty the PIT before the replacement Interest is posted.
@@ -443,9 +499,13 @@ BOOST_FIXTURE_TEST_CASE(BoundedHybridDecryptDoesNotWaitForApplicationWorker, Pro
 {
   const ndn::Name sender("/spec205/sender"), service("/service"), id("/request");
   const ndn::Buffer key(32, 0x5a);
-  const std::string keyId = "bounded-key", epoch = "bounded-epoch";
+  const std::string epoch = "0011223344556677";
   auto check = [&](auto& actor, const std::string& type, const ndn::Name& name) {
-    actor.cacheHybridReceiveKeyForTest(keyId, epoch, key);
+    const auto scope = makeInvocationProtection(name, service, sender,
+      ndn::Name("/aa/PUBPARAMS/CP-ABE").appendVersion(1), "sha256:" + std::string(64, 'a')).scope;
+    const auto keyId = makeHybridMessageKeyName(service, sender, scope, epoch)
+                         .toUri(ndn::name::UriFormat::CANONICAL);
+    InvocationNamesOracle::seedInvocation(actor, service, keyId, epoch, key, scope);
     struct Release
     {
       std::function<void()> function;
@@ -455,9 +515,10 @@ BOOST_FIXTURE_TEST_CASE(BoundedHybridDecryptDoesNotWaitForApplicationWorker, Pro
     auto envelope = [&](size_t size, bool damaged = false) {
       ndn::Buffer plaintext(size);
       std::fill(plaintext.begin(), plaintext.end(), 0x42);
-      const auto ad = hybridAssociatedData(name, type, id, service, sender, keyId, epoch);
+      const auto ad = hybridAssociatedData(name, type, id, service, sender, keyId, epoch, true);
       const auto encrypted = hybridAesGcmEncrypt(key, plaintext, ad);
       HybridMessageEnvelope result;
+      result.setVersion(3);
       result.setKeyId(keyId); result.setEpochId(epoch); result.setMessageType(type);
       result.setNonce(encrypted.nonce); result.setAuthTag(encrypted.tag);
       auto ciphertext = encrypted.ciphertext;
@@ -499,7 +560,7 @@ BOOST_FIXTURE_TEST_CASE(BoundedHybridDecryptDoesNotWaitForApplicationWorker, Pro
   {
     ServiceUser user(ServiceUser::LocalMockTag{}, face, ndn::Name("/spec205/group"),
       profile.certificate, profile.certificate, profile.certificate, schema->path());
-    check(user, "ACK", makeRequestAckNameV2(sender, producer, service, id));
+    check(user, "ACK", makeAckPublicationName(makeRequestAckNameV2(sender, producer, service, id)));
     check(user, "RESPONSE", makeResponseNameV2(sender, producer, service, id));
   }
   {
@@ -1729,8 +1790,10 @@ BOOST_AUTO_TEST_CASE(PublicAckIngressObservesExcludedReaderWithoutSelectionLease
     ack.setUserToken("pending-user-token"); ack.setProviderToken("reader-provider-token");
     ack.setProviderSecurityProfile(f.profile.getName());
     const auto block = ack.WireEncode();
-    const ndn::Buffer bytes(block.data(), block.size());
-    ndn::Data data(makeRequestAckNameV2(f.producer, f.producer, service, id));
+    f.deliverParameters();
+    ndn::Data data(makeAckPublicationName(makeRequestAckNameV2(f.producer, f.producer, service, id)));
+    const auto bytes = InvocationNamesOracle::protectAck(user, data.getName(), id, service,
+      ndn::Buffer(block.data(), block.size()));
     data.setContent(bytes);
     f.keys.sign(data, ndn::security::signingByIdentity(f.producer));
     bool validated = false;
@@ -1771,13 +1834,12 @@ BOOST_AUTO_TEST_CASE(PublicAckIngressObservesExcludedReaderWithoutSelectionLease
     BOOST_CHECK_EQUAL(InvocationNamesOracle::readerTickets(user, id), 0);
     BOOST_CHECK_EQUAL(InvocationNamesOracle::leases(user, id), 1);
   }
-  // The original signed ingress and profile validation are real; encryption is
-  // bypassed only by the existing explicit diagnostic seam. MiniNDN covers it.
+  // This exercises signed ingress and AEAD with an already admitted receive key.
 }
 
 BOOST_AUTO_TEST_CASE(PublicReaderAckRejectsFailuresAndLateCompletionWithoutMainLease)
 {
-  for (const std::string mode : {"malformed", "bad-inner", "wrong-token", "retired", "stale-version", "missing-capability"}) {
+  for (const std::string mode : {"plaintext", "malformed", "bad-inner", "wrong-token", "retired", "stale-version", "missing-capability"}) {
     ProfileFixture f;
     ServiceUser user(ServiceUser::LocalMockTag{}, f.face, ndn::Name("/spec205/group"),
                      f.profile.certificate, f.profile.certificate, f.profile.certificate,
@@ -1809,7 +1871,11 @@ BOOST_AUTO_TEST_CASE(PublicReaderAckRejectsFailuresAndLateCompletionWithoutMainL
       bad.encode();
       bytes.assign(bad.data(), bad.data() + bad.size());
     }
-    ndn::Data data(makeRequestAckNameV2(f.producer, f.producer, service, id));
+    ndn::Data data(makeAckPublicationName(makeRequestAckNameV2(f.producer, f.producer, service, id)));
+    if (mode != "malformed" && mode != "bad-inner" && mode != "plaintext") {
+      f.deliverParameters();
+      bytes = InvocationNamesOracle::protectAck(user, data.getName(), id, service, bytes);
+    }
     data.setContent(bytes);
     f.keys.sign(data, ndn::security::signingByIdentity(f.producer));
     bool validated = false;

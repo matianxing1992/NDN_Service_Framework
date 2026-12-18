@@ -55,6 +55,9 @@ constexpr char ABE_HISTORY_MAGIC[] = "NDNSFCS6";
 // version keeps writing CS6, so an older binary still reads it and a newer one reads both.
 constexpr char ABE_HISTORY_VERSIONED_MAGIC[] = "NDNSFCS8";
 constexpr char ABE_PUBLIC_PACKET_MAGIC[] = "NDNSFCSA";
+// CSB uses the published-packet layout even before the first CP pair is committed.
+// This inner discriminator, the version and the material share the state MAC.
+constexpr char CP_STATE_MAGIC[] = "NDNSFCSB";
 // CS9 authenticates the complete inner state. The inner format still seals the master secrets.
 constexpr char AUTHENTICATED_STATE_MAGIC[] = "NDNSFCS9";
 constexpr char WITNESS_STATE_MAGIC[] = "NDNSFCSA";
@@ -347,6 +350,8 @@ abeHistoryDigest(const ControllerGenerationStore::AbeHistoryEntry& entry, bool b
     append(entry.publicParametersWireDigest);
     if (!entry.publicParametersPacket.empty())
       append(entry.publicParametersPacket);
+    if (!entry.signerCertificate.empty())
+      append(entry.signerCertificate);
   }
   append(entry.publicParameters);
   append(entry.masterSecret);
@@ -419,6 +424,7 @@ ControllerGenerationStore::AbeHistoryEntry::operator=(const AbeHistoryEntry& oth
     generationTimestamp = other.generationTimestamp;
     epoch = other.epoch;
     publicParameters = other.publicParameters;
+    signerCertificate = other.signerCertificate;
     publicParametersPacket = other.publicParametersPacket;
     masterSecret = other.masterSecret;
     publicParametersName = other.publicParametersName;
@@ -435,8 +441,9 @@ ControllerGenerationStore::AbeHistoryEntry::~AbeHistoryEntry()
     OPENSSL_cleanse(&masterSecret[0], masterSecret.size());
 }
 
-ControllerGenerationStore::ControllerGenerationStore(std::filesystem::path statePath)
-  : m_statePath(std::move(statePath))
+ControllerGenerationStore::ControllerGenerationStore(std::filesystem::path statePath, Scheme scheme)
+  : m_scheme(scheme)
+  , m_statePath(std::move(statePath))
   , m_lockPath(m_statePath.string() + ".lock")
 {
 }
@@ -456,7 +463,8 @@ ControllerGenerationStore::openDefault(
 std::unique_ptr<ControllerGenerationStore>
 ControllerGenerationStore::openDefault(
   const std::string& identity, const std::filesystem::path& legacyStatePath,
-  std::vector<uint8_t> sealKey, std::string sealKeyId, bool requireAuthentication)
+  std::vector<uint8_t> sealKey, std::string sealKeyId, bool requireAuthentication,
+  Scheme scheme)
 {
   const ndn::Name name(identity);
   if (name.empty() || !legacyStatePath.is_absolute())
@@ -483,6 +491,8 @@ ControllerGenerationStore::openDefault(
       ((legacyState || legacyLock) && (currentState || currentLock))) {
     throw std::runtime_error("ambiguous or incomplete Controller generation state");
   }
+  if (scheme == Scheme::CP && legacyState)
+    throw std::runtime_error("CP Controller requires a separate generation store");
   const auto path = legacyState ? legacyStatePath : currentPath;
   if (legacyState || currentState) {
     struct stat info{};
@@ -491,7 +501,7 @@ ControllerGenerationStore::openDefault(
       throw std::runtime_error("unsafe Controller generation state: " + path.string());
     }
   }
-  auto store = std::make_unique<ControllerGenerationStore>(path);
+  auto store = std::make_unique<ControllerGenerationStore>(path, scheme);
   store->setSecretSeal(std::move(sealKey), std::move(sealKeyId), requireAuthentication);
   if (!store->acquireWriterImpl(owner, true))
     throw std::runtime_error("Controller generation writer unavailable or identity differs: " +
@@ -502,7 +512,7 @@ ControllerGenerationStore::openDefault(
 bool
 ControllerGenerationStore::acquireWriter(const std::string& owner)
 {
-  return acquireWriterImpl(owner, false);
+  return acquireWriterImpl(owner, m_scheme == Scheme::CP);
 }
 
 bool
@@ -510,6 +520,11 @@ ControllerGenerationStore::acquireWriterImpl(const std::string& owner, bool requ
 {
   if (owner.empty() || owner.size() > MAX_LEASE_BYTES - 64 || m_lockFd >= 0 ||
       owner.find_first_of("\r\n\t ") != std::string::npos)
+    return false;
+  if (m_scheme == Scheme::CP &&
+      (m_secretKey.empty() || (!std::filesystem::exists(m_lockPath) &&
+       (std::filesystem::exists(m_statePath) ||
+        (!m_checkpointPath.empty() && std::filesystem::exists(m_checkpointPath))))))
     return false;
   int checkpointFd = -1;
   auto closeCheckpoint = ndn::make_scope_exit([&] {
@@ -548,13 +563,20 @@ ControllerGenerationStore::acquireWriterImpl(const std::string& owner, bool requ
     ::close(fd);
     return false;
   }
-  if (requireSameOwner) {
+  if (requireSameOwner && previous) {
+    // A checkpoint read requires the existing lease. Do not rewrite its fence on
+    // an incompatible root or a failed recovery.
+    m_owner = owner;
+    m_fence = previous->fence;
+    m_lockFd = fd;
+    m_checkpointFd = checkpointFd;
     try {
       // Validate under the old lease before replacing its owner/fence record.
       loadState(owner);
     }
     catch (...) {
-      ::close(fd);
+      checkpointFd = -1;
+      releaseWriter();
       return false;
     }
   }
@@ -748,7 +770,7 @@ ControllerGenerationStore::readState(const std::filesystem::path& path,
     verified.read(magic, STATE_MAGIC_SIZE);
     inner = &verified;
   }
-  else if (scope != StateReadScope::ALL || !expectedMac.empty() ||
+  else if (m_scheme == Scheme::CP || scope != StateReadScope::ALL || !expectedMac.empty() ||
            (m_requireAuthentication && importedBytes.empty())) {
     throw std::runtime_error("Controller requires authenticated state or a pinned legacy import");
   }
@@ -767,7 +789,10 @@ ControllerGenerationStore::decodeState(std::istream& state, std::string_view mag
 {
   PersistedState result;
   const bool openAll = scope == StateReadScope::ALL;
-  const bool hasPublishedPackets = magic == ABE_PUBLIC_PACKET_MAGIC;
+  const bool cp = magic == CP_STATE_MAGIC;
+  if (cp != (m_scheme == Scheme::CP))
+    throw std::runtime_error("Controller generation store scheme mismatch");
+  const bool hasPublishedPackets = cp || magic == ABE_PUBLIC_PACKET_MAGIC;
   const bool hasMaterialVersion = hasPublishedPackets || magic == ABE_HISTORY_VERSIONED_MAGIC;
   const bool hasHistory = hasMaterialVersion || magic == ABE_HISTORY_MAGIC;
   const bool legacyHistoryOnly = magic == LEGACY_HISTORY_ONLY_MAGIC;
@@ -780,7 +805,7 @@ ControllerGenerationStore::decodeState(std::istream& state, std::string_view mag
                           magic == ABE_STATE_MAGIC);
   if (hasAbeMaterial > 1)
     throw std::runtime_error("invalid Controller ABE material marker");
-  const bool hasHistoryOnly = magic == HISTORY_ONLY_MAGIC;
+  const bool hasHistoryOnly = magic == HISTORY_ONLY_MAGIC || (cp && !hasAbeMaterial);
   if (hasAbeMaterial && (mode & 0077) != 0)
     throw std::runtime_error("Controller ABE state must be private");
   if (hasAbeMaterial || hasHistoryOnly || hasLegacyHistory || magic == STATE_MAGIC) {
@@ -837,6 +862,9 @@ ControllerGenerationStore::decodeState(std::istream& state, std::string_view mag
       }
       if (hasPublishedPackets) {
         material.publicParametersVersion = readU64(state);
+        if (cp && (material.publicParametersVersion == 0 ||
+                   material.version.compare(result.version) > 0))
+          throw std::runtime_error("invalid CP generation binding");
         readStringInto(state, material.publicParametersPacket, ndn::MAX_NDN_PACKET_SIZE, true);
       }
       std::string checksum;
@@ -930,6 +958,8 @@ ControllerGenerationStore::decodeState(std::istream& state, std::string_view mag
           readStringInto(state, entry.publicParametersWireDigest, 71);
           if (hasPublishedPackets)
             readStringInto(state, entry.publicParametersPacket, ndn::MAX_NDN_PACKET_SIZE, true);
+          if (cp)
+            readStringInto(state, entry.signerCertificate, ndn::MAX_NDN_PACKET_SIZE, true);
           readStringInto(state, entry.digest, 71);
           readStringInto(state, entry.reason, MAX_LEASE_BYTES - 64);
           if (entry.generationTimestamp == 0 || !isDigest(entry.digest) ||
@@ -1596,7 +1626,10 @@ ControllerGenerationStore::recordAbeHistory(const AbeHistoryEntry& entry, size_t
   if (entry.generationTimestamp == 0 || entry.publicParameters.empty() ||
       entry.masterSecret.empty() || entry.publicParametersName.empty() ||
       !isDigest(entry.publicParametersWireDigest) ||
-      entry.publicParametersPacket.size() > ndn::MAX_NDN_PACKET_SIZE)
+      entry.publicParametersPacket.size() > ndn::MAX_NDN_PACKET_SIZE ||
+      entry.signerCertificate.size() > ndn::MAX_NDN_PACKET_SIZE ||
+      (m_scheme == Scheme::CP ? entry.publicParametersPacket.empty() != entry.signerCertificate.empty() :
+                               !entry.signerCertificate.empty()))
     throw std::invalid_argument("invalid archived Controller ABE generation");
   AbeHistoryEntry archived = entry;
   archived.digest = abeHistoryDigest(archived);
@@ -1674,7 +1707,10 @@ ControllerGenerationStore::persist(
       ? (abeHistory.empty() ? ABE_STATE_MAGIC : ABE_HISTORY_MAGIC)
       : (abeHistory.empty() ? STATE_MAGIC : HISTORY_ONLY_MAGIC);
     const bool versionedMaterial = abeMaterial.has_value() && abeMaterial->version.isValid();
-    const bool hasPublishedPackets = (abeMaterial && abeMaterial->publicParametersVersion != 0) ||
+    const bool cp = m_scheme == Scheme::CP;
+    if (cp && (m_secretKey.empty() || (abeMaterial && !abeMaterial->publicParametersVersion)))
+      throw std::runtime_error("missing authenticated CP generation or parameters version");
+    const bool hasPublishedPackets = cp || (abeMaterial && abeMaterial->publicParametersVersion != 0) ||
       std::any_of(abeHistory.begin(), abeHistory.end(),
                   [] (const auto& entry) { return !entry.publicParametersPacket.empty(); });
     if (hasPublishedPackets && abeMaterial && !versionedMaterial)
@@ -1691,7 +1727,7 @@ ControllerGenerationStore::persist(
     else if (!m_secretKey.empty()) {
       writeAll(fd, AUTHENTICATED_STATE_MAGIC, STATE_MAGIC_SIZE);
     }
-    writeAll(fd, hasPublishedPackets ? ABE_PUBLIC_PACKET_MAGIC :
+    writeAll(fd, cp ? CP_STATE_MAGIC : hasPublishedPackets ? ABE_PUBLIC_PACKET_MAGIC :
                 (versionedMaterial ? ABE_HISTORY_VERSIONED_MAGIC : magic), STATE_MAGIC_SIZE);
     if (hasPublishedPackets)
       writeU64(fd, abeMaterial.has_value() ? 1 : 0);
@@ -1726,7 +1762,7 @@ ControllerGenerationStore::persist(
     }
     // A CS8 record always carries the history block, so the reader has one layout to follow: the versioned material
     // and the (possibly empty) archive are read together.
-    if (!abeHistory.empty() || versionedMaterial) {
+    if (cp || !abeHistory.empty() || versionedMaterial) {
       writeU64(fd, abeHistory.size());
       for (const auto& entry : abeHistory) {
         if (entry.generationTimestamp == 0 || entry.digest != abeHistoryDigest(entry))
@@ -1742,6 +1778,8 @@ ControllerGenerationStore::persist(
         writeString(fd, entry.publicParametersWireDigest);
         if (hasPublishedPackets)
           writeString(fd, entry.publicParametersPacket);
+        if (cp)
+          writeString(fd, entry.signerCertificate);
         writeString(fd, entry.digest);
         writeString(fd, entry.reason);
       }

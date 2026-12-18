@@ -65,9 +65,9 @@ struct BootstrapProfile
   // synchronous DummyFace receive() re-entry. The default preserves the
   // historical inline bridge used by existing experiment selectors.
   bool deferBridgeDelivery = false;
-  // Opt into the actual Core cryptographic and per-inner validator for
-  // invocation protocol qualification, rather than the fixture transport bypass.
-  bool validateSvsPackets = false;
+  // Use the Core cryptographic and per-inner validator for
+  // invocation protocol qualification. BaseValidator rejects all packets.
+  bool validateSvsPackets = true;
   // Apply the maintained Core resource-budget defaults before SVS construction.
   // Existing fixtures retain their library-default transport conditions.
   bool useProductionSvsTransportOptions = false;
@@ -233,7 +233,7 @@ public:
   /** SHA-256 digest of the fixture Attribute Authority's public parameters. */
   std::string attributeAuthorityPublicParametersDigest() const;
   /** Answer one Attribute Authority Interest from the fixture's in-process
-   * KpAttributeAuthority so direct-Face test providers can bootstrap NAC-ABE
+   * CpAttributeAuthority so direct-Face test providers can bootstrap NAC-ABE
    * without routing Attribute Authority traffic over NFD. */
   std::optional<ndn::Data>
   answerAttributeAuthorityInterestForTest(const ndn::Interest& interest);
@@ -281,7 +281,7 @@ private:
   std::unique_ptr<ndn::DummyClientFace> m_providerFace;
   std::unique_ptr<ndn::DummyClientFace> m_attributeAuthorityFace;
   std::unique_ptr<ndn::security::ValidatorNull> m_attributeAuthorityValidator;
-  std::unique_ptr<ndn::nacabe::KpAttributeAuthority> m_attributeAuthority;
+  std::unique_ptr<ndn::nacabe::CpAttributeAuthority> m_attributeAuthority;
   std::unique_ptr<ndn::svs::SecurityOptions> m_userSecurityOptions;
   std::unique_ptr<ndn::svs::SecurityOptions> m_providerSecurityOptions;
   std::vector<std::unique_ptr<ndn::svs::SecurityOptions>>

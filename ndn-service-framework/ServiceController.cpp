@@ -60,7 +60,8 @@ namespace ndn_service_framework {
  * object was published at a version for which no grant record existed yet; that sequencing is fixed in the
  * acceptance tooling, not in this decision.
  */
-constexpr bool kHistoricalKeyIssuanceEnabled = true;
+// Archived KP keys, publications and receipts belong to the legacy authority only.
+constexpr bool kHistoricalKeyIssuanceEnabled = false;
 
 NDN_LOG_INIT(ndn_service_framework.ServiceController);
 
@@ -148,7 +149,7 @@ nowMilliseconds()
 ndn::Name
 abeParametersPrefix(const ndn::Name& authority)
 {
-  return ndn::Name(authority).append(ndn::nacabe::PUBLIC_PARAMS).append(ndn::nacabe::ABE_TYPE_KP_ABE);
+  return ndn::Name(authority).append(ndn::nacabe::PUBLIC_PARAMS).append(ndn::nacabe::ABE_TYPE_CP_ABE);
 }
 
 uint64_t
@@ -490,29 +491,57 @@ makeControllerSignerHandoff(const ndn::security::Certificate& predecessor,
   return handoff;
 }
 
+PersistentCpAttributeAuthority::~PersistentCpAttributeAuthority()
+{
+  OPENSSL_cleanse(m_masterKey.m_msk.data(), m_masterKey.m_msk.size());
+}
+
+void
+PersistentCpAttributeAuthority::rememberRecipient(const ndn::security::Certificate& certificate)
+{
+  m_trustConfig.addOrUpdateCertificate(certificate);
+}
+
+void
+PersistentCpAttributeAuthority::rotateKeyGeneration(uint64_t version)
+{
+  if (version == 0)
+    throw std::invalid_argument("invalid CP parameter version");
+  ndn::nacabe::algo::PublicParams params;
+  ndn::nacabe::algo::MasterKey master;
+  auto erase = ndn::make_scope_exit([&] {
+    OPENSSL_cleanse(master.m_msk.data(), master.m_msk.size());
+  });
+  ndn::nacabe::algo::ABESupport::getInstance().cpInit(params, master);
+  m_pubParams = std::move(params);
+  m_masterKey.m_msk.swap(master.m_msk);
+  m_segmentMap.clear();
+  setPublicParametersVersion(version);
+}
+
 std::string
-PersistentKpAttributeAuthority::getMasterSecret() const
+PersistentCpAttributeAuthority::getMasterSecret() const
 {
   return m_masterKey.m_msk;
 }
 
 std::optional<ndn::security::Certificate>
-PersistentKpAttributeAuthority::findRecipient(const ndn::Name& keyName) const
+PersistentCpAttributeAuthority::findRecipient(const ndn::Name& keyName) const
 {
   return m_trustConfig.findCertificateFromLocal(keyName);
 }
 
 ndn::nacabe::algo::PrivateKey
-PersistentKpAttributeAuthority::issuePrivateKey(const std::set<std::string>& attributes)
+PersistentCpAttributeAuthority::issuePrivateKey(const std::set<std::string>& attributes)
 {
   if (attributes.empty())
     throw std::invalid_argument("cannot issue a DKEY without authorized attributes");
-  return ndn::nacabe::algo::ABESupport::getInstance().kpPrvKeyGen(
-    m_pubParams, m_masterKey, boost::algorithm::join(attributes, " OR "));
+  return ndn::nacabe::algo::ABESupport::getInstance().cpPrvKeyGen(
+    m_pubParams, m_masterKey, std::vector<std::string>(attributes.begin(), attributes.end()));
 }
 
 void
-PersistentKpAttributeAuthority::restoreKeyGeneration(const std::string& publicParameters,
+PersistentCpAttributeAuthority::restoreKeyGeneration(const std::string& publicParameters,
                                                        const std::string& masterSecret)
 {
   ndn::nacabe::algo::PublicParams params;
@@ -524,19 +553,21 @@ PersistentKpAttributeAuthority::restoreKeyGeneration(const std::string& publicPa
   master.m_msk = masterSecret;
   try {
     auto& abe = ndn::nacabe::algo::ABESupport::getInstance();
-    auto key = abe.kpPrvKeyGen(params, master, "ndnsfPersistenceCheck");
+    auto key = abe.cpPrvKeyGen(params, master, {"ndnsfPersistenceCheck"});
+    auto erase = ndn::make_scope_exit([&] {
+      OPENSSL_cleanse(key.m_prv.data(), key.m_prv.size());
+      abe.clearCachedContentKeys();
+    });
     const ndn::Buffer challenge{1, 2, 3, 4};
-    auto cipher = abe.kpEncrypt(params, {"ndnsfPersistenceCheck"}, challenge);
-    auto plain = abe.kpDecrypt(params, key, cipher);
-    if (!key.m_prv.empty())
-      OPENSSL_cleanse(&key.m_prv[0], key.m_prv.size());
+    auto cipher = abe.cpEncrypt(params, "ndnsfPersistenceCheck", challenge);
+    auto plain = abe.cpDecrypt(params, key, cipher);
     if (plain != challenge)
       throw std::runtime_error("Controller ABE material does not match");
   }
   catch (...) {
     if (!master.m_msk.empty())
       OPENSSL_cleanse(&master.m_msk[0], master.m_msk.size());
-    throw;
+    throw std::runtime_error("invalid CP parameter pair");
   }
   if (!m_masterKey.m_msk.empty())
     OPENSSL_cleanse(&m_masterKey.m_msk[0], m_masterKey.m_msk.size());
@@ -564,6 +595,7 @@ ServiceController::ServiceController(ndn::Face& face,
   m_policyEpoch = computePolicyEpoch(m_configFilePath);
   m_requiredKeyEpoch = m_policyEpoch;
 
+  addAttributesForUsersAccordingToServicePolicy();
   // Establish a durable Controller generation before any protected material
   // can be issued.  A failed lease or corrupt state leaves the Controller
   // unable to publish permission/status Data rather than reusing a version.
@@ -581,11 +613,6 @@ ServiceController::ServiceController(ndn::Face& face,
   }
 
   NDN_LOG_WARN("NDNSF_CONTROLLER_CTOR abeInit-done=1");
-  // Convert policies into ABE attribute policies and register them in AA
-  addAttributesForUsersAccordingToServicePolicy();
-  NDN_LOG_WARN("NDNSF_CONTROLLER_CTOR attributes-done=1");
-  registerArchivedPublicParameters();
-  NDN_LOG_WARN("NDNSF_CONTROLLER_CTOR registration-returned=1");
 
   // Build fast lookup tables for Interest answering
   buildLookupTables();
@@ -606,10 +633,18 @@ ServiceController::persistAbeMaterial(bool commitNextEpoch)
   // The material names the version it was generated for, so a version can never be published without material
   // behind it and material can never be served under a version it was not made for.
   material.version = m_controllerVersion;
+  // Capture this generation before a future restart can load a different policy file.
+  std::map<std::string, std::set<std::string>> grants;
+  for (const auto& item : m_attributesMap)
+    grants.emplace(item.first, effectiveAttributesFor(item.first));
+  m_generationStore->recordAttributeSnapshot(material.version.controllerGenerationTimestamp,
+                                              material.version.controllerEpoch, grants, 65);
+  auto publishedName = currentAbePublicParametersName();
+  auto digest = abePublicParametersDigest(publicParams);
   m_generationStore->storeAbeMaterial(material, commitNextEpoch);
   m_abeMaterialVersion = m_controllerVersion;
-  m_abePublicParametersName = currentAbePublicParametersName();
-  m_abePublicParametersDigest = abePublicParametersDigest(publicParams);
+  m_abePublicParametersName = std::move(publishedName);
+  m_abePublicParametersDigest = std::move(digest);
   m_currentAbeParameters.reset();
 }
 
@@ -663,9 +698,7 @@ ServiceController::restoreOrPersistAbeMaterial()
       NDN_LOG_WARN("NDNSF_CONTROLLER_SIGNING_KEY_ROTATED stored=" << material->signingKeyDigest
                    << " current=" << currentSigner);
     }
-    m_aa.restoreKeyGeneration(material->publicParameters, material->masterSecret);
-    m_abeMaterialVersion = material->version;
-    initializeAbeGenerationIdentity(*material);
+    // The existing pair was verified under the writer lease before startGeneration().
     if (!signingKeyRotated && material->publicParametersVersion != 0 && !material->rotationRequired &&
         material->policyDigest == sha256FileDigest(m_configFilePath)) {
       return;
@@ -722,10 +755,11 @@ ServiceController::initializeControllerGeneration()
         ("ndnsf-controller-generation-" + std::to_string(key) + ".state");
       m_generationStore = ControllerGenerationStore::openDefault(
         identity.toUri(ndn::name::UriFormat::CANONICAL), legacy,
-        std::move(seal->key), seal->keyId, true);
+        std::move(seal->key), seal->keyId, true, ControllerGenerationStore::Scheme::CP);
     }
     else {
-      m_generationStore = std::make_unique<ControllerGenerationStore>(statePath);
+      m_generationStore = std::make_unique<ControllerGenerationStore>(
+        statePath, ControllerGenerationStore::Scheme::CP);
       m_generationStore->setSecretSeal(std::move(seal->key), seal->keyId, true);
       if (checkpoint != nullptr)
         m_generationStore->setRecoveryCheckpoint(checkpoint, importDigest ? importDigest : "",
@@ -764,6 +798,18 @@ ServiceController::initializeControllerGeneration()
       // Receipts committed before the handoff carry the predecessor's signature; keep its certificate so
       // they can still be verified after the change.
       m_predecessorCertificate = *predecessor;
+    }
+    if (material) {
+      if (!restored || !material->publicParametersVersion)
+        throw std::runtime_error("missing CP generation binding");
+      m_controllerVersion = *restored;
+      m_abeMaterialVersion = material->version;
+      m_aa.restoreKeyGeneration(material->publicParameters, material->masterSecret);
+      initializeAbeGenerationIdentity(*material);
+    }
+    m_archivedAbeParameters = loadArchivedPublicParameters();
+    if (m_predecessorCertificate) {
+      const auto& predecessor = m_predecessorCertificate;
       if (witnessSigner && *witnessSigner == signer) {
         // The handoff committed before startup could replace the live ABE material.
         m_retiredGrantDigests = loadGrantWitness(*m_generationStore, m_aaCert, *restored);
@@ -800,6 +846,7 @@ ServiceController::initializeControllerGeneration()
     return true;
   }
   catch (const std::exception& error) {
+    m_controllerVersion = {};
     NDN_LOG_ERROR("Controller generation initialization failed state="
                   << statePath << " error=" << error.what());
     if (m_generationStore)
@@ -868,28 +915,19 @@ ServiceController::initializeAbeGenerationIdentity(const ControllerGenerationSto
       m_abeMaterialVersion.compare(m_controllerVersion) > 0)
     throw std::runtime_error("cannot initialize ABE generation without ControllerVersion");
 
-  if (material.publicParametersVersion != 0) {
-    m_aa.setPublicParametersVersion(material.publicParametersVersion);
-  }
-  else {
-    // Recover a legacy reference for archival. Re-signing that name cannot reproduce its wire.
-    const auto generation = material.version.controllerGenerationTimestamp;
-    const auto epoch = material.version.controllerEpoch;
-    if (generation > (std::numeric_limits<uint64_t>::max() - epoch) / 1000ULL)
-      throw std::overflow_error("legacy ABE public-parameter generation version overflow");
-    m_aa.setPublicParametersVersion(generation * 1000ULL + epoch);
-  }
+  m_aa.setPublicParametersVersion(material.publicParametersVersion);
   if (!material.publicParametersPacket.empty()) {
     auto data = decodeAbeParameters(material.publicParametersPacket,
                                     abeParametersPrefix(m_aaCert.getIdentity()),
                                     material.publicParameters);
     if (data->getName() != currentAbePublicParametersName())
       throw std::runtime_error("stored Controller ABE public parameter name differs");
-    if (material.signingKeyDigest == signingKeyDigest(m_aaCert)) {
-      if (!ndn::security::verifySignature(*data, m_aaCert.getPublicKey()))
-        throw std::runtime_error("invalid stored Controller ABE public parameter signature");
+    const auto& signer = m_predecessorCertificate ? *m_predecessorCertificate : m_aaCert;
+    if (material.signingKeyDigest != signingKeyDigest(signer) ||
+        !ndn::security::verifySignature(*data, signer.getPublicKey()))
+      throw std::runtime_error("invalid stored Controller ABE public parameter signature");
+    if (!m_predecessorCertificate)
       m_currentAbeParameters = data;
-    }
   }
   m_abePublicParametersName = currentAbePublicParametersName();
   m_abePublicParametersDigest = abePublicParametersDigest(
@@ -945,23 +983,6 @@ ServiceController::effectiveAttributesFor(const std::string& identity) const
 }
 
 void
-ServiceController::reissueAbePolicies()
-{
-  // DKEYs are monolithic per identity in the current KP-ABE implementation.
-  // Reissue the complete remaining attribute set, never an individual
-  // attribute fragment, and remove identities with no remaining authority.
-  for (const auto& item : m_attributesMap) {
-    const auto effective = effectiveAttributesFor(item.first);
-    const ndn::Name identity(item.first);
-    m_aa.removePolicy(identity);
-    if (effective.empty())
-      continue;
-    std::list<std::string> attributes(effective.begin(), effective.end());
-    m_aa.replacePolicy(identity, boost::algorithm::join(attributes, " OR "));
-  }
-}
-
-void
 ServiceController::rotateAbeGenerationAndReissuePolicies(bool commitNextEpoch)
 {
   // Test-only fault injection: NDNSF_CONTROLLER_FAULT_INJECT_ABE_ROTATE=1
@@ -990,15 +1011,22 @@ ServiceController::rotateAbeGenerationAndReissuePolicies(bool commitNextEpoch)
     archived.masterSecret = current->masterSecret;
     archived.publicParametersName = m_abePublicParametersName.toUri(ndn::name::UriFormat::CANONICAL);
     archived.publicParametersPacket = current->publicParametersPacket;
+    if (!archived.publicParametersPacket.empty()) {
+      const auto& signer = current->signingKeyDigest == signingKeyDigest(m_aaCert) ?
+                           m_aaCert : m_predecessorCertificate.value();
+      if (signingKeyDigest(signer) != current->signingKeyDigest)
+        throw std::runtime_error("unverified archived CP signer");
+      const auto& wire = signer.wireEncode();
+      archived.signerCertificate.assign(reinterpret_cast<const char*>(wire.data()), wire.size());
+    }
     archived.publicParametersWireDigest = m_abePublicParametersDigest;
     archived.reason = "revocation-rotation";
     m_generationStore->recordAbeHistory(archived);
-    m_generationStore->recordAttributeSnapshot(archived.generationTimestamp, archived.epoch,
-                                               m_attributesMap);
   }
+  auto archivedPackets = loadArchivedPublicParameters();
   m_aa.rotateKeyGeneration(nextVersion);
-  reissueAbePolicies();
   persistAbeMaterial(commitNextEpoch);
+  m_archivedAbeParameters.swap(archivedPackets);
 }
 
 bool
@@ -1029,7 +1057,6 @@ ServiceController::reconcilePendingAbeRotation()
   m_policyValidFromMs = nowMilliseconds();
   m_policyValidUntilMs = m_policyValidFromMs + m_policyStatusLeaseMs;
   m_abeRotationPending = false;
-  registerArchivedPublicParameters();
   NDN_LOG_WARN("NDNSF_CONTROLLER_ABE_REKEY_RECONCILED generation="
                << m_controllerVersion.controllerGenerationTimestamp
                << " epoch=" << m_controllerVersion.controllerEpoch);
@@ -1117,113 +1144,40 @@ ServiceController::registerServedPrefix(const ndn::Name& prefix,
     });
 }
 
-void
-ServiceController::registerArchivedPublicParameters()
+ServiceController::PublicPacketMap
+ServiceController::loadArchivedPublicParameters() const
 {
-  if (!hasGenerationWriter())
-    return;
-  const auto& identity = m_aaCert.getIdentity();
-  ndn::Name indexName(identity);
-  indexName.append("NDNSF").append("HISTORY").append("PUBPARAMS");
-  const auto sign = [this] (ndn::Data& data) {
-    m_keyChain.sign(data, ndn::security::signingByCertificate(m_aaCert));
-  };
-  try {
-    const auto archived = m_generationStore->loadAbePublicHistory();
-    std::map<ndn::Name, std::shared_ptr<const ndn::Data>> packets;
-    std::map<ndn::Name, std::shared_ptr<const ndn::Data>> proofs;
-    for (const auto& entry : archived) {
-      if (!entry.publicParametersPacket.empty()) {
-        auto packet = decodeAbeParameters(entry.publicParametersPacket, abeParametersPrefix(identity),
-                                          entry.publicParameters);
-        if (packet->getName() != ndn::Name(entry.publicParametersName) ||
-            !packets.emplace(packet->getName(), packet).second)
-          throw std::runtime_error("invalid Controller ABE archived packet name");
-      }
-
-      auto proof = std::make_shared<ndn::Data>();
-      if (!buildHistoricalPublicParametersData(entry, identity, {}, *proof,
-                                                 m_controllerVersion.controllerGenerationTimestamp))
-        continue;
-      const auto previous = m_archivedAbeProofs.find(proof->getName());
-      if (previous != m_archivedAbeProofs.end()) {
-        if (previous->second->getContent() != proof->getContent())
-          throw std::runtime_error("Controller ABE archived proof changed");
-        proofs.emplace(previous->first, previous->second);
-      }
-      else {
-        sign(*proof);
-        if (proof->wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
-          throw std::runtime_error("Controller ABE archived proof exceeds packet size");
-        proofs.emplace(proof->getName(), proof);
-      }
-    }
-
-    auto index = std::make_shared<ndn::Data>();
-    std::shared_ptr<const ndn::Data> indexPacket;
-    if (buildHistoricalPublicParametersIndex(archived, identity, {}, *index)) {
-      index->setName(historicalPublicParametersIndexName(identity,
-        m_controllerVersion.controllerGenerationTimestamp, m_abeMaterialVersion));
-      if (m_archivedAbeIndex && m_archivedAbeIndex->getName() == index->getName()) {
-        if (m_archivedAbeIndex->getContent() != index->getContent())
-          throw std::runtime_error("Controller ABE archived index changed");
-        indexPacket = m_archivedAbeIndex;
-      }
-      else {
-        sign(*index);
-        if (index->wireEncode().size() <= ndn::MAX_NDN_PACKET_SIZE)
-          indexPacket = index;
-        else
-          NDN_LOG_ERROR("Controller ABE archived index exceeds packet size");
-      }
-    }
-
-    m_archivedAbeParameters = std::move(packets);
-    m_archivedAbeProofs = std::move(proofs);
-    m_archivedAbeIndex = std::move(indexPacket);
-    NDN_LOG_INFO("Historical public parameters: archived=" << archived.size()
-                 << " published=" << m_archivedAbeProofs.size());
+  // Preserve exact public packets across rotation without exposing KP history APIs.
+  const auto prefix = abeParametersPrefix(m_aaCert.getIdentity());
+  decltype(m_archivedAbeParameters) packets;
+  for (const auto& entry : m_generationStore->loadAbePublicHistory()) {
+    abeParametersVersion(ndn::Name(entry.publicParametersName), prefix);
+    if (entry.publicParametersWireDigest != abePublicParametersDigest(
+          ndn::Buffer(entry.publicParameters.begin(), entry.publicParameters.end())))
+      throw std::runtime_error("invalid archived CP parameters digest");
+    if (entry.publicParametersPacket.empty())
+      continue;
+    auto packet = decodeAbeParameters(entry.publicParametersPacket, prefix, entry.publicParameters);
+    const auto& locator = packet->getSignatureInfo().getKeyLocator().getName();
+    const auto keyName = ndn::security::isValidKeyName(locator) ? locator :
+                         ndn::security::extractKeyNameFromCertName(locator);
+    const ndn::security::Certificate signer(ndn::Block(ndn::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(entry.signerCertificate.data()), entry.signerCertificate.size())));
+    if (signer.getIdentity() != m_aaCert.getIdentity() || signer.getKeyName() != keyName ||
+        !ndn::security::verifySignature(*packet, signer.getPublicKey()) ||
+        packet->getName() != ndn::Name(entry.publicParametersName) ||
+        !packets.emplace(packet->getName(), packet).second)
+      throw std::runtime_error("invalid Controller CP archived packet");
   }
-  catch (const std::exception& error) {
-    // Keep previously published wire for this writer if an archive rebuild
-    // fails. Discarding it could cause a second signature at the same name.
-    NDN_LOG_ERROR("Controller archived public parameters unavailable: " << error.what());
-  }
-
-  registerServedPrefix(indexName,
-    [this, indexName] (const ndn::InterestFilter&, const ndn::Interest& interest) {
-      onArchivedPublicParametersInterest(indexName, interest);
-    });
-
-  if (kHistoricalKeyIssuanceEnabled) {
-    const auto owner = m_controllerPrefix.empty() ? identity : m_controllerPrefix;
-    auto prefix = owner;
-    prefix.append("NDNSF").append("HISTORY").append("DKEY");
-    registerServedPrefix(prefix,
-      [this] (const ndn::InterestFilter&, const ndn::Interest& interest) {
-        serveHistoricalKeyRequest(interest);
-      });
-    auto publication = ndn::Name(owner).append("NDNSF").append("RPC").append("PUBLISH-HISTORY");
-    registerServedPrefix(publication,
-      [this] (const ndn::InterestFilter&, const ndn::Interest& interest) {
-        onHistoricalPublicationInterest(interest);
-      });
-    // The receipt acknowledgement carries the receipt's FullName; a reader must be able to fetch that
-    // exact object back, whatever protection scheme issued it.
-    for (const auto* kind : {"PUBLICATION-RECEIPT", "GRANT-RECEIPT"}) {
-      auto receipts = ndn::Name(owner).append("NDNSF").append("HISTORY").append(kind);
-      registerServedPrefix(receipts,
-        [this] (const ndn::InterestFilter&, const ndn::Interest& interest) {
-          serveHistoricalReceipt(interest);
-        });
-    }
-  }
+  return packets;
 }
 
 void
 ServiceController::onArchivedPublicParametersInterest(const ndn::Name& indexName,
                                                        const ndn::Interest& interest)
 {
+  if (!kHistoricalKeyIssuanceEnabled)
+    return;
   const auto& name = interest.getName();
   if (!hasGenerationWriter() || !indexName.isPrefixOf(name))
     return;
@@ -1241,6 +1195,8 @@ ServiceController::onArchivedPublicParametersInterest(const ndn::Name& indexName
 void
 ServiceController::onHistoricalPublicationInterest(const ndn::Interest& interest)
 {
+  if (!kHistoricalKeyIssuanceEnabled)
+    return;
   if (!hasGenerationWriter() || !admitControlQuery(interest, "PUBLISH-HISTORY")) {
     NDN_LOG_WARN("NDNSF_HISTORICAL_RECEIPT_REJECTED reason=not-admitted");
     return;
@@ -1451,6 +1407,8 @@ ServiceController::serveHistoricalTerminal(const ndn::Name& name, const Controll
 void
 ServiceController::serveHistoricalReceipt(const ndn::Interest& interest)
 {
+  if (!kHistoricalKeyIssuanceEnabled)
+    return;
   // Receipts are public admission evidence: they are signed by this Controller and bind a
   // publication to the policy state that authorised it. Serving one by name therefore needs no
   // additional authorisation, but the reply must be the stored wire rather than a re-signature.
@@ -1576,6 +1534,8 @@ ServiceController::issueHistoricalGrantReceipt(const ndn::Interest& validated,
 void
 ServiceController::serveHistoricalKeyRequest(const ndn::Interest& interest)
 {
+  if (!kHistoricalKeyIssuanceEnabled)
+    return;
   NDN_LOG_WARN("NDNSF_HISTORICAL_KEY_REQUEST name=" << interest.getName().toUri());
   if (!hasGenerationWriter())
     return;
@@ -1961,14 +1921,6 @@ ServiceController::grant(const ndn::Name& identity,
   const auto oldRequiredKeyEpoch = m_requiredKeyEpoch;
   const auto oldValidFrom = m_policyValidFromMs;
   const auto oldValidUntil = m_policyValidUntilMs;
-  const auto restoreTargetPolicy = [&] {
-    m_aa.removePolicy(identity);
-    const auto effective = effectiveAttributesFor(identity.toUri(ndn::name::UriFormat::CANONICAL));
-    if (!effective.empty()) {
-      std::list<std::string> attributes(effective.begin(), effective.end());
-      m_aa.replacePolicy(identity, boost::algorithm::join(attributes, " OR "));
-    }
-  };
   bool foundIdentity = false;
   if (isUser) {
     for (auto& policy : m_userPolicies) {
@@ -2008,27 +1960,8 @@ ServiceController::grant(const ndn::Name& identity,
             target.targetIdentity == existing.targetIdentity);
   }), m_revocations.end());
   try {
-    // Grant-only: retain the exact ABE pair and replace only this identity's
-    // complete policy.  NAC-ABE generates its replacement DKEY lazily on the
-    // target identity's next fetch; no global rotation or unaffected-identity
-    // fan-out is performed.  Register the granted identity's certificate with
-    // the Attribute Authority when the Controller keychain or public anchors know it,
-    // so the AA can serve the identity's lazy DKEY fetch without a network
-    // certificate lookup; fall back to the name-only policy when no local
-    // certificate exists yet.
-    const auto effective = effectiveAttributesFor(identity.toUri(ndn::name::UriFormat::CANONICAL));
-    m_aa.removePolicy(identity);
-    if (!effective.empty()) {
-      std::list<std::string> attributes(effective.begin(), effective.end());
-      const auto policy = boost::algorithm::join(attributes, " OR ");
-      try {
-        const auto cert = getTargetIdentityCertificate(identity);
-        m_aa.addNewPolicy(cert, policy);
-      }
-      catch (const std::exception&) {
-        m_aa.replacePolicy(identity, policy);
-      }
-    }
+    // A grant changes the next issued attribute set without rotating the pair.
+    rememberRecipients(identity);
     buildLookupTables();
     advanceAuthorizationEpoch(true);
   }
@@ -2043,13 +1976,6 @@ ServiceController::grant(const ndn::Name& identity,
     m_policyValidFromMs = oldValidFrom;
     m_policyValidUntilMs = oldValidUntil;
     buildLookupTables();
-    try {
-      restoreTargetPolicy();
-    }
-    catch (const std::exception& restoreError) {
-      NDN_LOG_ERROR("NDNSF_CONTROLLER_GRANT_ROLLBACK_FAILED error="
-                    << restoreError.what());
-    }
     NDN_LOG_ERROR("NDNSF_CONTROLLER_GRANT_FAILED error=" << error.what());
     return false;
   }
@@ -2357,51 +2283,28 @@ void ServiceController::addAttributesForUsersAccordingToServicePolicy()
     }
   }
 
-  // Register each identity's OR-policy into the Attribute Authority.
-  for (const auto& item : m_attributesMap) {
-    const std::string& identity = item.first;
-    const std::set<std::string>& attrs = item.second;
+  for (const auto& item : m_attributesMap)
+    rememberRecipients(ndn::Name(item.first));
+}
 
-    std::list<std::string> attributeList(attrs.begin(), attrs.end());
-    std::string abePolicy = boost::algorithm::join(attributeList, " OR ");
-
-    try {
-      const auto pibIdentity = m_keyChain.getPib().getIdentity(identity);
-      size_t registeredCertificates = 0;
-      // NAC-ABE DKEYs are encrypted to the Provider's RSA encryption key.
-      // Register every certificate for this identity so split signing and
-      // encryption keys are both resolvable by the Attribute Authority.
-      for (const auto& key : pibIdentity.getKeys()) {
-        for (const auto& cert : key.getCertificates()) {
-          m_aa.addNewPolicy(cert, abePolicy);
-          ++registeredCertificates;
-        }
-      }
-      if (registeredCertificates != 0) {
-        NDN_LOG_INFO("Add ABE policy: " << abePolicy
-                  << " for identity (certificates=" << registeredCertificates
-                  << "): " << identity);
-        continue;
-      }
-    }
-    catch (const std::exception&) {
-      // Preserve the identity-only policy fallback below.
-    }
-    try {
-      // Explicit public anchors also let NAC-ABE encrypt DKEYs when the
-      // recipient's private identity belongs exclusively to another process.
-      m_aa.addNewPolicy(getTargetIdentityCertificate(ndn::Name(identity)), abePolicy);
-      // This branch registers from a public anchor instead of the local keychain and used to be
-      // silent, which made "did this identity get a usable policy?" unanswerable from a log.
-      NDN_LOG_INFO("Add ABE policy (anchor) for identity: " << identity);
-      continue;
-    }
-    catch (const std::exception&) {
-      // A name-only policy still permits the existing validated network lookup.
-    }
-    m_aa.addNewPolicy(ndn::Name(identity), abePolicy);
-    NDN_LOG_INFO("Add ABE policy (fallback): " << abePolicy
-              << " for identity: " << identity);
+void
+ServiceController::rememberRecipients(const ndn::Name& identity)
+{
+  // The signing and DKEY recipient certificates may use different keys.
+  try {
+    const auto recipient = m_keyChain.getPib().getIdentity(identity);
+    for (const auto& key : recipient.getKeys())
+      for (const auto& certificate : key.getCertificates())
+        m_aa.rememberRecipient(certificate);
+  }
+  catch (const std::exception&) {
+    // A remote participant may only have a public anchor here.
+  }
+  try {
+    m_aa.rememberRecipient(getTargetIdentityCertificate(identity));
+  }
+  catch (const std::exception&) {
+    // Uncached keys still go through the validated certificate fetch.
   }
 }
 
@@ -2650,7 +2553,9 @@ ServiceController::onCurrentAbeKeyInterest(const ndn::Interest& interest)
         if (!canServeCurrentAbe() || m_controllerVersion != version ||
             !authorized(recipient) || m_currentAbeKeys.size() >= MAX_BUNDLES)
           return;
-        auto key = m_aa.issuePrivateKey(effectiveAttributesFor(identityUri));
+        auto attributes = effectiveAttributesFor(identityUri);
+        addAbeRoleAttributes(attributes, ndn::Name(identityUri));
+        auto key = m_aa.issuePrivateKey(attributes);
         auto cleanse = ndn::make_scope_exit([&] {
           if (!key.m_prv.empty())
             OPENSSL_cleanse(key.m_prv.data(), key.m_prv.size());
@@ -2898,6 +2803,9 @@ ServiceController::buildUserPermissionResponse(const ndn::Name& targetIdentity) 
         continue;
       }
 
+      if (isRevoked(ndn::Name(providerName), ndn::Name(service), {},
+                    makeAuthorizationAttribute("/SERVICE", service)))
+        continue;
       PermissionEntry entry;
       entry.setProviderName(providerName);
       entry.setServiceName(service);
