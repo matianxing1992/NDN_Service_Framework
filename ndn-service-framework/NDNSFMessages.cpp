@@ -486,6 +486,9 @@ RequestMessage&
 RequestMessage::operator=(const RequestMessage& other)
 {
     if (this != &other) {
+        m_executionAttempt = other.m_executionAttempt;
+        m_invocationV3 = other.m_invocationV3;
+        m_inlineInputLimit = other.m_inlineInputLimit;
         m_external = other.m_external;
         tokens_ = other.tokens_;
         userToken_ = other.userToken_;
@@ -527,6 +530,21 @@ void RequestMessage::setUserToken(const std::string& userToken) {
 
 void RequestMessage::setProviderToken(const std::string& providerToken) {
     providerToken_ = providerToken;
+}
+
+RequestMessage
+RequestMessage::forParticipation() const
+{
+  RequestMessage view(*this);
+  if (m_invocationV3) {
+    view.clearPayload();
+    view.m_external.reset();
+    if (hasDiscoveryPayload()) {
+      auto data = getDiscoveryPayload();
+      view.setPayload(data, data.size());
+    }
+  }
+  return view;
 }
 
 void RequestMessage::setPayload(ndn::Buffer& payload, size_t size) {
@@ -768,6 +786,9 @@ const ControllerVersion& RequestMessage::getControllerVersion() const {
 }
 
 void RequestMessage::Clear() {
+    m_executionAttempt = 1;
+    m_invocationV3 = false;
+    m_inlineInputLimit.reset();
     m_external = {};
     tokens_.clear();
     userToken_.clear();
@@ -959,6 +980,8 @@ ResponseMessage::operator=(const ResponseMessage& other)
         m_boot = other.m_boot;
         m_generation = other.m_generation;
         m_batch = other.m_batch;
+        m_validatedBatchCount = other.m_validatedBatchCount;
+        m_validatedBatchExpiry = other.m_validatedBatchExpiry;
         status_ = other.status_;
         errorInfo_ = other.errorInfo_;
         tokens_ = other.tokens_;
@@ -1632,6 +1655,8 @@ encodeOpaqueAssignmentSet(const std::vector<ndn::Buffer>& assignments)
         return {};
     }
     if (assignments.size() == 1) {
+        if (assignments.front().size() > 1024 * 1024)
+            throw std::length_error("opaque assignment exceeds byte bound");
         return assignments.front();
     }
     if (assignments.size() > 256) {
@@ -1660,18 +1685,26 @@ decodeOpaqueAssignmentSet(const ndn::Buffer& payload)
         return {};
     }
     try {
-        ndn::Block block(payload);
-        if (block.type() != tlv::OpaqueAssignmentSetType) {
+        const auto [ok, wire] = ndn::Block::fromBuffer(payload);
+        if (!ok || wire.type() != tlv::OpaqueAssignmentSetType) {
+            if (payload.size() > 1024 * 1024)
+                throw std::length_error("opaque assignment exceeds byte bound");
             return {payload};
         }
+        auto block = wire;
+        if (block.size() != payload.size())
+            throw std::runtime_error("trailing bytes after opaque assignment set");
         block.parse();
+        size_t total = 0;
         std::vector<ndn::Buffer> assignments;
         for (const auto& element : block.elements()) {
             if (element.type() != tlv::OpaqueAssignmentItemType ||
                 assignments.size() >= 256 ||
-                element.value_size() > 1024 * 1024) {
+                element.value_size() > 1024 * 1024 ||
+                total > 4 * 1024 * 1024 - element.value_size()) {
                 throw std::runtime_error("invalid opaque assignment set");
             }
+            total += element.value_size();
             assignments.emplace_back(element.value_begin(), element.value_end());
         }
         if (assignments.size() < 2) {
@@ -1680,7 +1713,7 @@ decodeOpaqueAssignmentSet(const ndn::Buffer& payload)
         return assignments;
     }
     catch (const ndn::tlv::Error&) {
-        return {payload};
+        throw std::runtime_error("malformed opaque assignment set");
     }
 }
 

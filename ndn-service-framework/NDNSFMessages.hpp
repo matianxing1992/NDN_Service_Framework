@@ -393,8 +393,17 @@ public:
     bool hasPayload() const { return payloadBlock_ != nullptr; }
     void setExternalPayload(const ExternalPayload& value) { m_external = value; }
     const std::optional<ExternalPayload>& getExternalPayload() const { return m_external; }
+    bool isInvocationV3() const { return m_invocationV3; }
+    void clearPayload() { payloadBlock_.reset(); payloadSize_ = 0; }
 
 private:
+    friend class ServiceUser;
+    friend class ServiceProvider;
+    RequestMessage forParticipation() const;
+    uint64_t m_executionAttempt = 1;
+    bool m_invocationV3 = false;
+    // Preparation hint local to this request. Never copied to the wire.
+    std::optional<size_t> m_inlineInputLimit;
     std::optional<ExternalPayload> m_external;
     std::map<std::string, std::string> tokens_;
     std::string userToken_;
@@ -475,6 +484,8 @@ public:
     ndn::Block wireEncodeV3() const;
     bool wireDecodeV3(const ndn::Block& block);
     bool hasPayload() const { return payloadBlock_ != nullptr; }
+    void clearPayload() { payloadBlock_.reset(); payloadSize_ = 0; }
+    void clearExternalPayload() { m_external.reset(); }
     void setExternalPayload(const ExternalPayload& value) { m_external = value; }
     const std::optional<ExternalPayload>& getExternalPayload() const { return m_external; }
     void setAttempt(uint64_t attempt) { m_attempt = attempt; }
@@ -489,8 +500,14 @@ public:
     void setProviderTokenBatch(const ProviderTokenBatch& batch) { m_batch = batch; }
     const std::optional<ProviderTokenBatch>& getProviderTokenBatch() const { return m_batch; }
     void clearProviderTokenBatch() { m_batch.reset(); }
+    // Local evidence only. Never encode it or deliver the credentials to the application.
+    size_t getValidatedBatchCount() const { return m_validatedBatchCount; }
+    std::optional<uint64_t> getValidatedBatchExpiryMs() const { return m_validatedBatchExpiry; }
 
 private:
+    friend class ServiceUser;
+    size_t m_validatedBatchCount = 0;
+    std::optional<uint64_t> m_validatedBatchExpiry;
     std::optional<ExternalPayload> m_external;
     uint64_t m_attempt = 1;
     uint64_t m_boot = 0;

@@ -277,16 +277,94 @@ renewRequestResponseFetchDeadline(std::int64_t nowMs, std::int64_t deadlineMs,
   return std::max(deadlineMs, next);
 }
 
+ndn::Buffer
+generateInvocationObjectKey()
+{
+  return randomBytes(HybridMessageCrypto::MESSAGE_KEY_SIZE);
+}
+
+RequestSecurityBinding
+bindInvocationObject(const ndn::Name& user, const ndn::Name& provider,
+                     const ndn::Name& service, const ndn::Name& requestId,
+                     const ControllerVersion& version, const std::string& userToken,
+                     uint64_t attempt, const ndn::Buffer& key)
+{
+  if (user.empty() || service.empty() || requestId.empty() || !version.isValid() ||
+      provider.empty() != (attempt == 0) || key.size() != HybridMessageCrypto::MESSAGE_KEY_SIZE ||
+      userToken.size() != 32 || userToken.find_first_not_of("0123456789abcdef") != std::string::npos)
+    throw std::invalid_argument("invalid invocation object context");
+  RequestSecurityBinding binding;
+  binding.serviceName = service;
+  binding.requestId = requestId;
+  binding.controllerVersion = version;
+  binding.attempt = attempt;
+  binding.object = RequestSecurityBinding::InvocationObject{user, provider,
+    hexEncode(sha256({reinterpret_cast<const uint8_t*>(userToken.data()), userToken.size()})),
+    hexEncode(sha256(key))};
+  return binding;
+}
+
+ndn::Name
+makeInvocationResultName(const RequestSecurityBinding& binding, bool manifest, uint64_t version)
+{
+  if (!binding.object || binding.object->provider.empty() || !binding.attempt || !version)
+    throw std::invalid_argument("missing invocation result owner or version");
+  ndn::Name name(binding.object->provider);
+  name.append("NDNSF").append("LARGE-RESPONSE")
+    .append(ndn::name::Component(binding.object->user.toUri(ndn::name::UriFormat::CANONICAL)))
+    .append(makeInvocationComponent(binding.serviceName))
+    .append(makeInvocationComponent(binding.requestId))
+    .appendNumber(binding.attempt).append(manifest ? "manifest" : "object").appendVersion(version);
+  checkNamingNameSize(name);
+  return name;
+}
+
+namespace {
+
+std::string
+invocationObjectDigest(const RequestSecurityBinding& binding, bool representation,
+                       const std::string& publicId = {})
+{
+  const auto& context = binding.object.value();
+  const auto name = [](uint16_t tag, const ndn::Name& value) {
+    const auto& wire = value.wireEncode();
+    return NamingDigestField{tag, 1, {wire.begin(), wire.end()}};
+  };
+  const auto text = [](uint16_t tag, const std::string& value) {
+    return NamingDigestField{tag, 2, {value.begin(), value.end()}};
+  };
+  std::vector<NamingDigestField> fields{
+    text(1, context.provider.empty() ? "input" : "result"), name(2, context.user),
+    name(3, binding.serviceName), name(4, binding.requestId), text(5, context.tokenDigest),
+    text(6, std::to_string(binding.controllerVersion.controllerGenerationTimestamp)),
+    text(7, std::to_string(binding.controllerVersion.controllerEpoch)),
+    text(8, context.keyDigest)};
+  if (!context.provider.empty()) {
+    fields.push_back(name(9, context.provider));
+    fields.push_back(text(10, std::to_string(binding.attempt)));
+  }
+  if (representation) {
+    fields.push_back(text(11, publicId));
+    fields.push_back(text(12, std::to_string(REQUEST_INPUT_CHUNK_BYTES)));
+    return computeNamingDigest("NDNSF.InputRepresentation.v3", fields);
+  }
+  fields.push_back(name(11, binding.inputDataName));
+  fields.push_back(text(12, binding.segmentOrEventId));
+  return computeNamingDigest("NDNSF.InvocationObject.v3", fields);
+}
+
+} // namespace
+
 std::optional<RequestResponseManifestGroup>
 getRequestResponseManifestGroup(const LargeDataReference& reference,
                                 const RequestSecurityBinding& binding, uint32_t group)
 {
-  if (!reference.manifestSourceSegments || !binding.isValid()) {
+  if (!reference.manifestSourceSegments || !binding.isValidContentBinding()) {
     throw std::invalid_argument("request response manifest requires response geometry and binding");
   }
   const auto referenceWire = encodeLargeDataReferencePayload(reference);
-  const auto producer = ndn::security::extractIdentityFromCertName(
-    binding.providerEncryptionCertName);
+  const auto producer = binding.object ? binding.object->provider :
+    ndn::security::extractIdentityFromCertName(binding.providerEncryptionCertName);
   if (!producer.isPrefixOf(reference.dataName) || producer.size() >= reference.dataName.size()) {
     throw std::invalid_argument("request response manifest Producer name mismatch");
   }
@@ -315,6 +393,12 @@ computeRequestInputRepresentationId(const RequestSecurityBinding& binding,
                                     const RequestInputOwner& owner,
                                     const std::string& publicRequestId)
 {
+  if (binding.object) {
+    if (binding.object->user != owner.user || !owner.provider.empty() ||
+        !binding.object->provider.empty() || binding.attempt != 0)
+      throw std::invalid_argument("shared input cannot identify a single recipient");
+    return invocationObjectDigest(binding, true, publicRequestId);
+  }
   // Ordered tagged transcript. Names and digests are strings; the request/attempt pair is bound as decimal text so
   // both sides derive identical bytes without depending on integer width.
   const auto field = [](std::uint16_t tag, const std::string& value) {
@@ -348,8 +432,8 @@ makeRequestScopedInputName(const RequestInputOwner& owner,
                            const RequestSecurityBinding& binding,
                            const std::string& publicRequestId, bool manifestRequired)
 {
-  if (owner.user.empty() || owner.provider.empty() || binding.serviceName.empty() ||
-      binding.requestId.empty() || binding.attempt == 0)
+  if (owner.user.empty() || binding.serviceName.empty() || binding.requestId.empty() ||
+      (!binding.object && (owner.provider.empty() || binding.attempt == 0)))
     throw std::invalid_argument("request-scoped input name facts are incomplete");
   const auto representation = computeRequestInputRepresentationId(binding, owner, publicRequestId);
   ndn::Name name(owner.user);
@@ -358,10 +442,12 @@ makeRequestScopedInputName(const RequestInputOwner& owner,
   name.append("NDNSF-DI").append("input").append("request")
     .append(publicRequestId.empty()
       ? makeNamingLabelComponent(binding.requestId.toUri(ndn::name::UriFormat::CANONICAL))
-      : makePublicNamingLabelComponent(publicRequestId))
-    .append("attempt").append(makeNamingDecimalComponent(binding.attempt))
-    .append("recipient").append(makeReversibleNameComponent(owner.provider))
-    .append("rep").append(makeNamingDigestComponent(representation))
+      : makePublicNamingLabelComponent(publicRequestId));
+  if (!binding.object) {
+    name.append("attempt").append(makeNamingDecimalComponent(binding.attempt))
+      .append("recipient").append(makeReversibleNameComponent(owner.provider));
+  }
+  name.append("rep").append(makeNamingDigestComponent(representation))
     .appendVersion(manifestRequired ? 1 : 0);
   checkNamingNameSize(ndn::Name(name).appendSegment(
     std::numeric_limits<std::uint64_t>::max()));
@@ -371,10 +457,11 @@ makeRequestScopedInputName(const RequestInputOwner& owner,
 SegmentManifestScope
 getRequestInputManifestScope(const RequestSecurityBinding& binding, const ndn::Name& requester)
 {
-  if (!binding.isValid() || requester.empty() || !requester.isPrefixOf(binding.inputDataName) ||
+  if (!binding.isValidContentBinding() || requester.empty() || !requester.isPrefixOf(binding.inputDataName) ||
       binding.inputDataName.size() <= requester.size() ||
       binding.inputDataName[-1] != ndn::name::Component::fromVersion(1) ||
-      ndn::security::extractIdentityFromCertName(binding.userEncryptionCertName) != requester)
+      (binding.object ? binding.object->user :
+       ndn::security::extractIdentityFromCertName(binding.userEncryptionCertName)) != requester)
     throw std::invalid_argument("request input manifest Producer or binding mismatch");
   auto inputBinding = binding;
   inputBinding.segmentOrEventId = "request-input";
@@ -389,8 +476,22 @@ getRequestInputManifestScope(const RequestSecurityBinding& binding, const ndn::N
 }
 
 bool
+RequestSecurityBinding::isValidContentBinding() const
+{
+  if (!object)
+    return isValid();
+  return !serviceName.empty() && !requestId.empty() && controllerVersion.isValid() &&
+         !object->user.empty() && (object->provider.empty() == (attempt == 0)) &&
+         object->tokenDigest.size() == 64 && object->keyDigest.size() == 64 &&
+         !inputDataName.empty() && !segmentOrEventId.empty() &&
+         (object->provider.empty() ? object->user : object->provider).isPrefixOf(inputDataName);
+}
+
+bool
 RequestSecurityBinding::isValid() const
 {
+  if (object)
+    return false;
   const bool providerPair = providerEncryptionCertName.empty() &&
                              providerEncryptionCertDigest.empty();
   const bool providerComplete = !providerEncryptionCertName.empty() &&
@@ -528,6 +629,12 @@ RequestSecurityBinding::wireDecode(const ndn::Block& block)
 ndn::Buffer
 RequestSecurityBinding::canonicalAad() const
 {
+  if (object) {
+    if (!isValidContentBinding())
+      throw std::invalid_argument("invalid invocation object binding");
+    const auto digest = invocationObjectDigest(*this, false);
+    return ndn::Buffer(digest.begin(), digest.end());
+  }
   const auto wire = wireEncode();
   return ndn::Buffer(wire.data(), wire.size());
 }
@@ -543,8 +650,21 @@ RequestSecurityBinding::digestHex() const
 bool
 RequestKeyBundle::isValid(uint64_t nowMs) const
 {
+  return hasActiveInput(nowMs) && hasActiveResponse(nowMs);
+}
+
+bool
+RequestKeyBundle::hasActiveInput(uint64_t nowMs) const
+{
   return inputKey.size() == HybridMessageCrypto::MESSAGE_KEY_SIZE &&
-         responseKey.size() == HybridMessageCrypto::MESSAGE_KEY_SIZE &&
+         !keyId.empty() && createdAtMs > 0 && expiresAtMs > createdAtMs &&
+         nowMs < expiresAtMs && !consumed;
+}
+
+bool
+RequestKeyBundle::hasActiveResponse(uint64_t nowMs) const
+{
+  return responseKey.size() == HybridMessageCrypto::MESSAGE_KEY_SIZE &&
          !keyId.empty() && createdAtMs > 0 && expiresAtMs > createdAtMs &&
          nowMs < expiresAtMs && !consumed;
 }
@@ -845,7 +965,7 @@ encryptRequestContent(const ndn::Buffer& key,
                       ndn::span<const uint8_t> plaintext)
 {
   if (key.size() != HybridMessageCrypto::MESSAGE_KEY_SIZE || keyId.empty() ||
-      !binding.isValid() || binding.segmentOrEventId.empty()) {
+      !binding.isValidContentBinding() || binding.segmentOrEventId.empty()) {
     throw std::invalid_argument("invalid request content encryption input");
   }
   const auto aad = binding.canonicalAad();
@@ -871,7 +991,7 @@ decryptRequestContent(const ndn::Buffer& key,
 {
   setFailure(failure, RequestCryptoFailure::NONE);
   plaintext.clear();
-  if (!binding.isValid()) {
+  if (!binding.isValidContentBinding()) {
     setFailure(failure, RequestCryptoFailure::INVALID_BINDING);
     return false;
   }

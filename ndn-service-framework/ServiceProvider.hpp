@@ -676,6 +676,7 @@ namespace ndn_service_framework{
                 // This runtime evidence does not grant any role permission.
                 std::shared_ptr<const std::vector<CollaborationRole>> localDispatchRoles;
                 std::size_t localDispatchHandlerThreads = 0;
+                uint64_t invocationAttempt = 0;
             };
 
             struct CollaborationData
@@ -1329,6 +1330,10 @@ namespace ndn_service_framework{
                 RequestMessage m_requestMessage;
                 CollaborationAssignment m_assignment;
                 const ndn::Name m_pendingKey;
+                const ndn::Name& collaborationKey() const
+                {
+                    return m_requestMessage.isInvocationV3() ? m_pendingKey : m_requestId;
+                }
                 std::shared_ptr<ScopedProtectedObjectKeys> m_objectKeys;
                 std::shared_ptr<std::atomic<bool>> m_workAuthorityRevoked =
                     std::make_shared<std::atomic<bool>>(false);
@@ -2275,17 +2280,23 @@ namespace ndn_service_framework{
                                       const ndn::Name& messageNameWithoutPrefix,
                                       AbstractMessage& message,
                                       std::optional<ResponseNameV2> responseContext = std::nullopt);
+        protected:
+            struct TokenPublication;
+
+        public:
             void publishHybridMessageCandidates(
                 const ndn::Name& messageName,
                 std::vector<ndn::Buffer> plaintextCandidates,
                 bool deferLocalPublication = false,
-                std::optional<ResponseNameV2> responseContext = std::nullopt);
+                std::optional<ResponseNameV2> responseContext = std::nullopt,
+                std::shared_ptr<TokenPublication> publication = {});
             void publishHybridEncodedMessage(const ndn::Name& messageName,
                                              ndn::Buffer plaintext);
             void publishHybridEncodedMessageCandidates(
                 const ndn::Name& messageName,
                 std::vector<ndn::Buffer> plaintextCandidates,
-                std::optional<ResponseNameV2> responseContext = std::nullopt);
+                std::optional<ResponseNameV2> responseContext = std::nullopt,
+                std::shared_ptr<TokenPublication> publication = {});
             bool isHybridAckPacketWithinLimit(
                 const ndn::Name& messageName,
                 const HybridMessageEnvelope& envelope,
@@ -2386,6 +2397,7 @@ namespace ndn_service_framework{
 
                 ndn::Name serviceName;
                 uint64_t generation = 0;
+                bool scoped = true;
                 std::atomic<bool> closed{false};
                 std::mutex targetedHandlerMutex;
                 std::condition_variable targetedHandlersDrained;
@@ -2536,6 +2548,7 @@ namespace ndn_service_framework{
             struct RegisteredService
             {
                 AckStrategyHandler ackHandler;
+                AckStrategyHandler targetedAckHandler;
                 RequestHandler requestHandler;
                 RequestHandler targetedRequestHandler;
                 AsyncTargetedRequestHandler asyncTargetedRequestHandler;
@@ -2544,10 +2557,7 @@ namespace ndn_service_framework{
                 bool selectionStatusQueryable = false;
                 bool genericAdmissionLeaseRequired = false;
                 GenericAdmissionLeaseValidator genericAdmissionLeaseValidator;
-                // Non-null exactly for entries owned by an active or closed
-                // scoped registration.  A closed state kept in the map means
-                // cleanup has not been drained yet; legacy registration may
-                // take the entry over by clearing the pointer.
+                // Both permanent and scoped registrations own one generation.
                 std::shared_ptr<RegistrationState> registrationState;
             };
 
@@ -2651,14 +2661,36 @@ namespace ndn_service_framework{
             {
                 ndn::Name requesterIdentity;
                 ndn::Name serviceName;
-                std::string userToken;
-                // Ineligible until the protected mint/replenishment path
-                // explicitly binds authority, expiry and scoped registration.
-                bool protectedCarrierAllowed = false;
                 uint64_t expiresAtMs = 0;
                 ControllerVersion controllerVersion{};
                 std::weak_ptr<RegistrationState> registrationState{};
             };
+
+            struct TokenPublication
+            {
+                std::shared_ptr<RegistrationState> registration;
+                ControllerVersion version{};
+                uint64_t deadline = 0;
+                std::shared_ptr<RequestMessage> ackOwner;
+                std::map<ndn::Name, std::string> ack;
+                std::map<std::string, TargetedProviderTokenState> batch;
+                struct Reservation
+                {
+                    ndn::Name requester;
+                    ndn::Name service;
+                    size_t count;
+                };
+                std::shared_ptr<const Reservation> reserved;
+                std::function<void()> rollback;
+
+                ~TokenPublication()
+                {
+                    if (rollback)
+                        rollback();
+                }
+            };
+
+            enum class HandlerOutcome { NotEntered, Threw, Returned };
 
             static ResponseMessage makeErrorResponse(const std::string& errorInfo);
 
@@ -2682,7 +2714,8 @@ namespace ndn_service_framework{
             bool startCollaborationPreparationRead(
                 ndn::Name dataName, std::string serviceName, CollaborationWorkFence fence,
                 DataNameReadMode readMode, PreparationReadCompletion complete,
-                std::function<void()> started = {});
+                std::function<void()> started = {},
+                std::optional<InvocationProtection> assignment = {});
             BoundedWorkerPool& collaborationCompletionPool() noexcept;
             void startQueuedCollaborationPreparationReads();
             std::function<bool()> retainPreparationReadAuthority(std::function<bool()> current);
@@ -2716,7 +2749,8 @@ namespace ndn_service_framework{
                 std::shared_ptr<const HybridMessageKeyOriginals> authenticatedKeys,
                 const ProtectedRequestInputReference* requestInput,
                 ndn::ConstBufferPtr verifiedPreparationBody,
-                PreparationReadCompletion onPreparationReady);
+                PreparationReadCompletion onPreparationReady,
+                std::optional<InvocationProtection> assignment = {});
             void startLargeDataMessageKeyRead(
                 const ndn::Name& producer, const std::string& serviceName,
                 std::shared_ptr<const HybridMessageEnvelope> envelope, bool explicitProducerBound,
@@ -2724,7 +2758,8 @@ namespace ndn_service_framework{
                 std::function<bool()> current,
                 std::function<void(const ndn::Buffer&)> onKey,
                 std::function<void(std::string)> onError,
-                std::function<void()> onUnwrap = {});
+                std::function<void()> onUnwrap = {},
+                std::optional<InvocationProtection> assignment = {});
             struct ImmutablePublicationOperation
             {
                 std::shared_ptr<std::mutex> authorityMutex;
@@ -2877,10 +2912,9 @@ namespace ndn_service_framework{
                                               const RequestMessage& requestMessage,
                                               std::string& error,
                                               std::shared_ptr<RegistrationState> acceptedRegistration = nullptr) const;
-            void attachTargetedTokenBatch(const ndn::Name& requesterIdentity,
-                                          const ndn::Name& serviceName,
-                                          const RequestMessage& requestMessage,
-                                          ResponseMessage& response) const;
+            void attachTargetedTokenBatch(const ndn::Name& requester, const ndn::Name& service,
+                                          size_t hint, ResponseMessage& response,
+                                          TokenPublication& publication);
             // registrationStateOut (spec182): when non-null and the dispatch
             // resolved a scoped registration entry, receives the entry's
             // registration state (legacy entries leave it null).  Inline
@@ -2940,7 +2974,8 @@ namespace ndn_service_framework{
                 const RequestMessage& requestMessage,
                 ResponseMessage response,
                 std::string selectionDigest = "",
-                std::shared_ptr<RegistrationState> registrationState = nullptr);
+                std::shared_ptr<RegistrationState> registrationState = nullptr,
+                HandlerOutcome outcome = HandlerOutcome::NotEntered);
             struct RequestScopedInvocationState;
             void commitExecutedRequestResponse(
                 const ndn::Name& requesterName, const ndn::Name& providerName,
@@ -3232,7 +3267,7 @@ namespace ndn_service_framework{
                 const std::string& errorInfo);
             void onCollaborationDataMessage(
                 const ndn::svs::SVSPubSub::SubscriptionData& subscription);
-            void deliverCollaborationData(const CollaborationData& data);
+            void deliverCollaborationData(const ndn::Name& key, const CollaborationData& data);
             void failCollaborationInput(const ndn::Name& requestId, const std::string& reason);
             void retireCollaborationInput(const ndn::Name& requestId);
             void enqueueCollaborationCallback(const ndn::Name& requestId, std::function<void()> callback);
@@ -3305,7 +3340,6 @@ namespace ndn_service_framework{
             std::shared_ptr<const SecurityProfileStore::Record> m_localSecurityProfile;
             std::shared_ptr<const SecurityProfileStore::Record> ensurePublishedSecurityProfile();
             // Face-owned diagnostic for explicit ambiguous request rejection.
-            uint64_t m_ambiguousRequestContextRejections = 0;
             std::vector<std::string> m_serviceNames;
 
             //ndn::security::Validator nac_validator;
@@ -3497,9 +3531,7 @@ namespace ndn_service_framework{
             std::map<ndn::Name,std::shared_ptr<RequestMessage>> pendingRequests;
             // spec182: registration-generation binding per pending request.
             // Mirrors pendingRequests (same key space, same lock
-            // m_pendingRequestMutex, same lifetime); non-null only when the
-            // request was accepted against a scoped registration (legacy
-            // acceptances leave no binding).
+            // m_pendingRequestMutex, same lifetime).
             std::map<ndn::Name, std::shared_ptr<RegistrationState>>
                 m_pendingRegistrationStates;
             std::map<ndn::Name,std::string> pendingProviderTokens;
@@ -3546,6 +3578,8 @@ namespace ndn_service_framework{
                 bool inputNestedInSelection = false;
                 bool inputNestedInRequest = false;
                 std::shared_ptr<detail::SegmentManifestFetch> inputManifestFetch{};
+                std::shared_ptr<RegistrationState> issuer{};
+                size_t batchHint = 0;
             };
             // One state entry is created only after a Selection envelope is
             // authenticated and consumed.  It is retained until the
@@ -3581,7 +3615,7 @@ namespace ndn_service_framework{
             std::map<std::string, PreparedDeploymentExecution> m_preparedDeployments;
             mutable std::map<std::string, TargetedProviderTokenState>
                 m_targetedProviderTokens;
-            mutable std::set<std::string> m_consumedTargetedProviderTokenHashes;
+            std::vector<std::weak_ptr<const TokenPublication::Reservation>> m_stagedTargetedTokens;
             mutable std::mutex m_pendingRequestMutex;
             std::map<ndn::Name, RegisteredCollaborationService> m_collaborationServices;
             std::map<ndn::Name, std::vector<std::shared_ptr<const CollaborationInputNotification>>> m_collaborationDataByRequest;
@@ -3670,17 +3704,7 @@ namespace ndn_service_framework{
 
             ConfigManager m_configManager;
 
-            // SVS may replay an older publication when a later sequence is
-            // synchronized. Freshness binds producer session and each
-            // publication name's highest accepted sequence.  The sequence
-            // frontier is per name because independent valid publications can
-            // arrive out of order on separate face/event-loop paths; a global
-            // frontier would discard an unseen lower-sequence publication.
-            std::map<ndn::Name, std::pair<int, ndn::svs::SeqNo>> m_sessionIDMap;
-            std::map<ndn::Name, std::map<ndn::Name, ndn::svs::SeqNo>>
-                m_publicationSeqMap;
-
-            std::mutex svs_mutex;
+            PublicationHistory m_publications;
 
             // spec182 scoped registration bookkeeping.  All registration-path
             // code runs on the Face event thread, so m_registrationGeneration

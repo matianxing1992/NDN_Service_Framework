@@ -1829,6 +1829,15 @@ BOOST_AUTO_TEST_CASE(PublicAckIngressObservesExcludedReaderWithoutSelectionLease
     InvocationNamesOracle::expireReaders(user);
     InvocationNamesOracle::ingress(user, publication);
     f.pump();
+    BOOST_CHECK(!InvocationNamesOracle::knownAudience(user, service));
+    ndn::Data renewed(makeAckPublicationName(makeRequestAckNameV2(f.producer, f.producer, service, id)));
+    const auto refreshed = InvocationNamesOracle::protectAck(user, renewed.getName(), id, service,
+      ndn::Buffer(block.data(), block.size()));
+    renewed.setContent(refreshed);
+    f.keys.sign(renewed, ndn::security::signingByIdentity(f.producer));
+    const std::optional<ndn::Data> newPacket{renewed};
+    InvocationNamesOracle::ingress(user, {renewed.getName(), refreshed, producerNode, 2, newPacket});
+    f.pump();
     BOOST_CHECK(InvocationNamesOracle::knownAudience(user, service));
     BOOST_CHECK_EQUAL(InvocationNamesOracle::fetches(user), 1);
     BOOST_CHECK_EQUAL(InvocationNamesOracle::readerTickets(user, id), 0);

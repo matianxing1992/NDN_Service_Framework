@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <thread>
 #include <cstdlib>
 
 namespace {
@@ -40,8 +41,6 @@ struct InvocationNamesOracle
   }
   static bool admitVerified(MessageValidator& validator, const ndn::Data& packet)
   { return validator.acceptValidatedInvocationSegmentSigner(packet); }
-  static uint64_t ambiguousRequests(const ServiceProvider& provider)
-  { return provider.m_ambiguousRequestContextRejections; }
   static void publish(ServiceUser& user, ServiceProvider& provider, const ndn::Name& name,
                       const ndn::Name& id, const ndn::Buffer& input, const std::string& category,
                       std::function<void(bool, const std::string&)> done)
@@ -52,7 +51,7 @@ struct InvocationNamesOracle
     }
     const auto& service = user.m_pendingCalls.at(id).serviceName;
     if (category == "SELECTION") {
-      const auto pending = ndn::Name(user.identity).append(service).append(id);
+      const auto pending = makeRequestNameV2(user.identity, service, id);
       provider.m_selectionDecryptsInFlight.insert(pending);
       provider.pendingRequests[pending] = std::make_shared<RequestMessage>();
       provider.pendingProviderTokens[pending] = "pending";
@@ -67,7 +66,7 @@ struct InvocationNamesOracle
   static void expireSelection(ServiceProvider& provider, const ndn::Name& requester,
                               const ndn::Name& service, const ndn::Name& id)
   {
-    const auto pending = ndn::Name(requester).append(service).append(id);
+    const auto pending = makeRequestNameV2(requester, service, id);
     provider.m_pendingCleanupDeadlines.erase(pending);
     provider.schedulePendingRequestCleanup(pending, ndn::time::milliseconds(0), true);
   }
@@ -93,16 +92,20 @@ struct InvocationNamesOracle
   {
     const auto& pending = user.m_pendingCalls.at(id);
     HybridMessageEnvelope envelope;
-    if (!envelope.WireDecode(ndn::Block(wire)) || envelope.getMessageType() != "REQUEST") return false;
+    if (!envelope.wireDecodeV3(ndn::Block(wire)) || envelope.getMessageType() != "REQUEST") return false;
+    auto& producer = user.activeNacProducer();
+    const auto protection = makeInvocationProtection(name, pending.serviceName, user.identity,
+        producer.getPublicParamsDataName(), producer.getPublicParamsDigest());
     const auto key = user.m_hybridMessageCrypto.getOrCreateSendKey(pending.serviceName, user.identity,
-      hybridAccessAttributeForName(name, pending.serviceName, user.identity), "REQUEST", user.m_hybridCryptoCounters);
+      protection.scope, "REQUEST", user.m_hybridCryptoCounters);
     const auto aad = hybridAssociatedData(name, "REQUEST", id, pending.serviceName, user.identity,
-                                         envelope.getKeyId(), envelope.getEpochId());
+                                         key.keyId, envelope.getEpochId(), true);
     ndn::Buffer plaintext;
     RequestMessage decoded;
     return hybridAesGcmDecrypt(key.key, envelope, aad, plaintext) &&
-           decoded.WireDecode(ndn::Block(ndn::span<const uint8_t>(plaintext.data(), plaintext.size()))) &&
-           decoded.getPayload() == pending.requestMessage.getPayload();
+           decoded.wireDecodeV3(ndn::Block(ndn::span<const uint8_t>(plaintext.data(), plaintext.size()))) &&
+           !decoded.hasPayload() && !decoded.getExternalPayload() &&
+           decoded.getUserToken() == pending.requestMessage.getUserToken();
   }
   static void seed(ServiceUser& user, const ndn::Name& requestId, const ndn::Name& service,
                    const std::vector<ndn::Name>& providers, const RequestMessage& request,
@@ -119,9 +122,110 @@ struct InvocationNamesOracle
     pending.responseHandler = std::move(response);
     user.m_pendingCalls.emplace(requestId, std::move(pending));
   }
+  static auto input(ServiceProvider& provider, const ndn::Name& user,
+                    const ndn::Name& service, const ndn::Name& id)
+  {
+    std::lock_guard lock(provider.m_pendingRequestMutex);
+    const auto& state = provider.m_requestScopedInvocations.at(makeRequestNameV2(user, service, id));
+    return ExternalPayload{state.binding.inputDataName, state.keys.inputKey};
+  }
+  static std::string resultKey(ServiceUser& user, const ndn::Name& id, const ndn::Name& provider)
+  {
+    const auto& state = user.m_pendingCalls.at(id).requestScopedProviderStates.at(provider.toUri());
+    return state.keys.keyId;
+  }
+  static bool externalize(ServiceUser& user, const ndn::Name& provider, const ndn::Name& service,
+                          const ndn::Name& id, CollaborationAssignmentEnvelope& envelope)
+  {
+    return user.externalizeCollaborationEnvelope(provider, service, id, envelope);
+  }
+  static void prepare(ServiceProvider& provider, const ndn::Name& requester, const ndn::Name& id,
+                      ServiceProvider::CollaborationAssignment assignment,
+                      std::function<void(bool, std::string, ServiceProvider::CollaborationAssignment)> done)
+  {
+    provider.prepareCollaborationAssignmentAsync(requester, id, std::move(assignment), std::move(done));
+  }
+  static RequestMessage request(ServiceUser& user, const ndn::Name& id)
+  {
+    return user.m_pendingCalls.at(id).requestMessage;
+  }
+
+  static size_t available(ServiceUser& user, const ndn::Name& provider, const ndn::Name& service)
+  {
+    const auto it = user.m_targetedTokenPools.find(user.makeTargetedTokenPoolKey(provider, service));
+    return it == user.m_targetedTokenPools.end() ? 0 : it->second.size();
+  }
+
+  static void setOfferDeadline(ServiceProvider& provider, const ndn::Name& key, int offset)
+  {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(offset);
+    provider.m_pendingCleanupDeadlines.at(key) = deadline;
+    provider.schedulePendingRequestCleanup(key, ndn::time::seconds(60), true);
+    BOOST_CHECK(provider.m_pendingCleanupDeadlines.at(key) == deadline);
+  }
+
+  static bool expireOffer(ServiceProvider& provider, const ndn::Name& key)
+  { return provider.expirePendingRequestState(key); }
+
+  static bool dispatch(ServiceProvider& provider, const ndn::Name& requester, const ndn::Name& id,
+                       RequestMessage request, ServiceProvider::CollaborationAssignment assignment)
+  {
+    const auto service = assignment.service;
+    return provider.dispatchCollaborationExecutionAsync(requester, provider.identity, service, id,
+      std::move(request), std::move(assignment), requester.toUri());
+  }
+
+  static ndn::Buffer inputScope(ServiceProvider& provider, const ndn::Name& key)
+  {
+    std::lock_guard lock(provider.m_collaborationMutex);
+    const auto entry = provider.m_collaborationScopeKeysByRequest.find(key);
+    return entry == provider.m_collaborationScopeKeysByRequest.end() ?
+      ndn::Buffer{} : entry->second.at("input");
+  }
+
+  static void retire(ServiceProvider& provider, const ndn::Name& key)
+  { provider.retireCollaborationInput(key); }
+
+  static void complete(ServiceProvider& provider, const ndn::Name& requester,
+                       const ndn::Name& service, const ndn::Name& id)
+  {
+    provider.completeCollaborationRoleOnEventLoop(requester, provider.identity, service, id,
+                                                  requester.toUri());
+  }
+
+  static void loseIssuedTokens(ServiceProvider& provider)
+  {
+    std::lock_guard lock(provider.m_pendingRequestMutex);
+    provider.m_targetedProviderTokens.clear();
+  }
+
+  static size_t issued(ServiceProvider& provider)
+  {
+    std::lock_guard lock(provider.m_pendingRequestMutex);
+    return provider.m_targetedProviderTokens.size();
+  }
+
+  static void authorize(ServiceUser& user, ServiceProvider& provider)
+  {
+    const ControllerVersion version{100, 1};
+    user.adoptControllerVersion(version);
+    provider.adoptControllerVersion(version);
+  }
+  // Isolate the outbound Selection commit fence from the inbound ACK path.
+  static void seedSelection(ServiceUser& user, const ndn::Name& id)
+  {
+    auto& pending = user.m_pendingCalls.at(id);
+    pending.requestScopedConfidentiality = user.prepareRequestScopedRequest(
+      pending.requestMessage, pending.serviceName, id, pending.requestScopedPlaintext);
+    for (const auto& provider : pending.providers)
+      pending.providerTokens.emplace(provider.toUri(), makeOneTimeToken());
+  }
   static void launch(ServiceUser& user, const ndn::Name& id)
   {
     auto& pending = user.m_pendingCalls.at(id);
+    pending.requestScopedConfidentiality = user.prepareRequestScopedRequest(
+      pending.requestMessage, pending.serviceName, id, pending.requestScopedPlaintext);
+    pending.strategy = pending.requestMessage.getStrategy();
     user.publishHybridMessage(pending.requestName, pending.requestNameWithoutPrefix, pending.requestMessage);
   }
   static void retry(ServiceUser& user, const ndn::Name& id, const ndn::Name& provider)
@@ -130,6 +234,10 @@ struct InvocationNamesOracle
   { return user.m_pendingCalls.at(id).selectionOriginalPacketsByProvider.at(provider.toUri()); }
   static const auto& prepared(ServiceUser& user, const ndn::Name& id, const ndn::Name& provider)
   { return user.m_pendingCalls.at(id).preparedSelectionsByProvider.at(provider.toUri()); }
+  static bool hasOffer(ServiceUser& user, const ndn::Name& id)
+  { return !user.m_pendingCalls.at(id).requestAcks.empty(); }
+  static bool closeWindow(ServiceUser& user, const ndn::Name& id)
+  { return user.handleAckCollectionTimeout(id, false); }
   static RequestAckMessage offer(ServiceUser& user, const ndn::Name& id)
   { return user.m_pendingCalls.at(id).requestAcks.front().message; }
   static void restoreOffer(ServiceUser& user, const ndn::Name& id, const RequestAckMessage& offer)
@@ -137,10 +245,7 @@ struct InvocationNamesOracle
   static void changeOffer(ServiceUser& user, const ndn::Name& id)
   {
     auto& ack = user.m_pendingCalls.at(id).requestAcks.front().message;
-    SelectionInputKeyOffer changed = ack.hasSelectionInputKeyOffer() ? ack.getSelectionInputKeyOffer() : SelectionInputKeyOffer();
-    changed.setField("providerBootId", "different-boot");
-    changed.setField("recipientCertName", "/different/KEY/cert");
-    ack.setSelectionInputKeyOffer(changed);
+    ack.setAckMetaData(ndn::Buffer{7, 8, 9});
   }
   static void changeAttempt(ServiceUser& user, const ndn::Name& id)
   {
@@ -390,13 +495,14 @@ BOOST_AUTO_TEST_CASE(SelectionWaitsForEarlierAsyncPublicationAndRechecksOwner)
     environment.bootstrap();
     environment.enableProductionIngressForTest();
     auto& user = environment.user();
-    user.setUseTokens(false);
+    InvocationNamesOracle::authorize(user, environment.provider());
     const auto publisher = InvocationNamesOracle::publisher(user);
     BOOST_REQUIRE(publisher);
     const ndn::Name id("/selection/awaiting/async");
     RequestMessage request;
     request.setPolicyEpoch(user.getCurrentPolicyEpoch(config.serviceName));
     InvocationNamesOracle::seed(user, id, config.serviceName, {config.providerIdentity}, request);
+    InvocationNamesOracle::seedSelection(user, id);
     const auto earlier = ndn::Name(config.userIdentity).append("NDNSF").append("status");
     const ndn::Buffer bytes{1, 2, 3};
     // Block the actual worker just before commit. A rejected predicate would
@@ -851,7 +957,10 @@ BOOST_AUTO_TEST_CASE(ProviderSpecificFanoutPreservesAcceptedStatusOnLaterFailure
   InvocationNamesOracle::seed(user, queuedId, config.serviceName, providers, request);
   InvocationNamesOracle::setInvalidLargeAssignment(user, queuedId, providers[1]);
   user.setLocalPublicationHandler({});
+  user.setUseTokens(true);
   environment.enableProductionIngressForTest();
+  InvocationNamesOracle::authorize(user, environment.provider());
+  InvocationNamesOracle::seedSelection(user, queuedId);
   terminal.clear();
   queuedName = makeServiceSelectionNameV2(config.userIdentity, providers[0], config.serviceName, queuedId);
   ndn::signal::ScopedConnection queuedObserver(environment.userFace().onSendData.connect([&](const ndn::Data& data) {
@@ -878,7 +987,7 @@ BOOST_AUTO_TEST_CASE(ProviderSpecificFanoutPreservesAcceptedStatusOnLaterFailure
   BOOST_CHECK(failedPreparation);
 }
 
-BOOST_AUTO_TEST_CASE(AmbiguousRegisteredRequestServiceRejectsBeforeCryptoAndState)
+BOOST_AUTO_TEST_CASE(FixedTailRoutesOnlyTheExactRegisteredService)
 {
   const ndn::Name id("/arbitrary/tail");
   for (const bool ambiguous : {true, false}) {
@@ -893,8 +1002,7 @@ BOOST_AUTO_TEST_CASE(AmbiguousRegisteredRequestServiceRejectsBeforeCryptoAndStat
     environment.bootstrap();
     auto& user = environment.user();
     auto& provider = environment.provider();
-    user.setUseTokens(false);
-    provider.setUseTokens(false);
+    InvocationNamesOracle::authorize(user, provider);
     const auto handler = ServiceProvider::RequestHandler([&](const auto&, const auto&, const auto&, const auto&, const auto&) {
       ++executions;
       ResponseMessage response;
@@ -902,7 +1010,11 @@ BOOST_AUTO_TEST_CASE(AmbiguousRegisteredRequestServiceRejectsBeforeCryptoAndStat
       return response;
     });
     provider.addService(config.serviceName, handler);
-    if (ambiguous) provider.addService(ndn::Name("/service"), handler);
+    if (ambiguous) provider.addService(ndn::Name("/service"), ServiceProvider::RequestHandler(
+      [](const auto&, const auto&, const auto&, const auto&, const auto&) {
+        BOOST_ERROR("short service received the long service request");
+        return ResponseMessage{};
+      }));
     environment.enableProductionIngressForTest();
     RequestMessage request;
     request.setStrategy(tlv::FirstResponding);
@@ -920,26 +1032,11 @@ BOOST_AUTO_TEST_CASE(AmbiguousRegisteredRequestServiceRejectsBeforeCryptoAndStat
         observed = true;
       }, true, false);
     InvocationNamesOracle::launch(user, id);
-    if (ambiguous) {
-      // The exact admission diagnostic is a deterministic Face boundary;
-      // malformed ciphertext and unfinished decryption cannot satisfy it.
-      environment.pumpUntilWithAttributeAuthority([&] {
-        return observed && InvocationNamesOracle::ambiguousRequests(provider) != 0;
-      });
-      BOOST_REQUIRE(observed);
-      BOOST_CHECK_GT(InvocationNamesOracle::ambiguousRequests(provider), 0);
-      BOOST_CHECK_EQUAL(provider.getPendingRequestCountForTesting(), 0);
-      BOOST_CHECK_EQUAL(provider.getHybridCryptoCounters().symmetric_decrypt_count.load(), before);
-      BOOST_CHECK_EQUAL(executions.load(), 0);
-    }
-    else {
-      environment.pumpUntilWithAttributeAuthority([&] { return observed && completed.load(); });
-      BOOST_REQUIRE(observed);
-      BOOST_CHECK(completed.load());
-      BOOST_CHECK_EQUAL(executions.load(), 1);
-      BOOST_CHECK_EQUAL(InvocationNamesOracle::ambiguousRequests(provider), 0);
-      BOOST_CHECK_GT(provider.getHybridCryptoCounters().symmetric_decrypt_count.load(), before);
-    }
+    environment.pumpUntilWithAttributeAuthority([&] { return observed && completed.load(); });
+    BOOST_REQUIRE(observed);
+    BOOST_CHECK(completed.load());
+    BOOST_CHECK_EQUAL(executions.load(), 1);
+    BOOST_CHECK_GT(provider.getHybridCryptoCounters().symmetric_decrypt_count.load(), before);
   }
 }
 
@@ -963,8 +1060,7 @@ void runActualMessageChain(bool large, bool failDirectDelivery)
   environment.bootstrap();
   auto& user = environment.user();
   auto& provider = environment.provider();
-  user.setUseTokens(false);
-  provider.setUseTokens(false);
+  InvocationNamesOracle::authorize(user, provider);
   provider.addService(config.serviceName,
     ServiceProvider::RequestHandler([&](const ndn::Name& requester, const ndn::Name& producer,
         const ndn::Name& service, const ndn::Name& requestId, const RequestMessage& request) {
@@ -1029,7 +1125,7 @@ void runActualMessageChain(bool large, bool failDirectDelivery)
   }
   auto& sync = environment.userPubSub().getSVSync();
   const auto sequence = sync.getCore().getSeqNo();
-  const auto digest = computeSelectionDigest(InvocationNamesOracle::prepared(user, id, config.providerIdentity));
+  const auto digest = computeSelectionDigest(InvocationNamesOracle::prepared(user, id, config.providerIdentity), true);
   if (failDirectDelivery) {
     BOOST_CHECK_GT(directFailures, 0);
     BOOST_CHECK(observedAsyncDeliveryFailure);
@@ -1037,7 +1133,7 @@ void runActualMessageChain(bool large, bool failDirectDelivery)
   }
   InvocationNamesOracle::retry(user, id, config.providerIdentity);
   BOOST_CHECK_EQUAL(sync.getCore().getSeqNo(), sequence);
-  BOOST_CHECK_EQUAL(computeSelectionDigest(InvocationNamesOracle::prepared(user, id, config.providerIdentity)), digest);
+  BOOST_CHECK_EQUAL(computeSelectionDigest(InvocationNamesOracle::prepared(user, id, config.providerIdentity), true), digest);
   const auto& retried = InvocationNamesOracle::packets(user, id, config.providerIdentity);
   BOOST_REQUIRE_EQUAL(retried.size(), originalWires.size());
   for (size_t index = 0; index < retried.size(); ++index) BOOST_CHECK(retried[index].wireEncode() == originalWires[index]);
@@ -1058,6 +1154,726 @@ void runActualMessageChain(bool large, bool failDirectDelivery)
   if (!failDirectDelivery) {
     environment.pumpUntilWithAttributeAuthority([&] { return completed.load(); });
     BOOST_CHECK(completed.load());
+  }
+}
+
+BOOST_AUTO_TEST_CASE(ExternalAssignmentBindsTargetRoleAndAttempt)
+{
+  auto config = profile();
+  config.providerCount = 2;
+  config.deferBridgeDelivery = true;
+  test::NdnsfIntegrationEnvironment environment(config);
+  environment.bootstrap();
+  auto& user = environment.user();
+  auto& target = environment.provider();
+  auto& other = environment.provider(1);
+  InvocationNamesOracle::authorize(user, target);
+  InvocationNamesOracle::authorize(user, other);
+  environment.enableProductionIngressForTest();
+  const ndn::Name id("/external/assignment");
+  InvocationNamesOracle::seed(user, id, config.serviceName, {target.getName()}, RequestMessage{});
+  InvocationNamesOracle::seedSelection(user, id);
+  CollaborationAssignmentEnvelope envelope;
+  envelope.role = "stage-a";
+  envelope.opaquePayload = makeFilledBuffer(9729, 0x84);
+  envelope.opaquePayload[4] = 0;
+  envelope.opaquePayload[5] = ';';
+  const auto plaintext = envelope.opaquePayload;
+  BOOST_REQUIRE(InvocationNamesOracle::externalize(user, target.getName(), config.serviceName, id,
+                                                  envelope));
+  BOOST_REQUIRE_LT(envelope.opaquePayload.size(), 4096);
+  BOOST_CHECK(!InvocationNamesOracle::externalize(user, target.getName(), config.serviceName, id,
+                                                  envelope));
+  BOOST_CHECK_THROW(InvocationNamesOracle::externalize(user, other.getName(), config.serviceName, id,
+                                                       envelope), std::invalid_argument);
+  for (unsigned variant = 0; variant < 4; ++variant) {
+    ServiceProvider::CollaborationAssignment assignment;
+    assignment.role = variant == 2 ? "stage-b" : envelope.role;
+    assignment.invocationAttempt = variant == 3 ? 2 : 1;
+    assignment.service = config.serviceName;
+    assignment.assignmentPayload = envelope.opaquePayload;
+    bool done = false;
+    InvocationNamesOracle::prepare(variant == 1 ? other : target, user.getName(), id,
+      std::move(assignment), [&](bool ok, std::string error, auto received) {
+        BOOST_CHECK_MESSAGE(ok == (variant == 0), "assignment variant " << variant << " " << error);
+        BOOST_CHECK_EQUAL(received.assignmentPayload == plaintext, variant == 0);
+        if (ok) {
+          BOOST_REQUIRE(received.preparationFetchReceipt);
+          BOOST_CHECK_EQUAL(received.preparationFetchReceipt->assignmentObjects, 1);
+          BOOST_CHECK_EQUAL(received.preparationFetchReceipt->assignmentBytes, plaintext.size());
+        }
+        else {
+          BOOST_CHECK(!error.empty());
+        }
+        done = true;
+      });
+    environment.pumpUntilWithAttributeAuthority([&] { return done; });
+    BOOST_REQUIRE(done);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(TargetedInvocationRefillsOnlyAfterCommittedBusinessResults)
+{
+  EnvValue async("NDNSF_SVS_ASYNC_PUBLISH", "1");
+  auto config = profile();
+  config.deferBridgeDelivery = true;
+  std::map<uint8_t, ServiceProvider::AsyncTargetedCompletion> completions;
+  std::map<uint8_t, ResponseMessage> results;
+  std::vector<uint8_t> executed;
+  std::set<std::string> userTokens;
+  std::set<std::string> spent;
+  size_t timeouts = 0;
+  test::NdnsfIntegrationEnvironment environment(config);
+  environment.bootstrap();
+  auto& user = environment.user();
+  auto& provider = environment.provider();
+  const auto target = provider.getName();
+  InvocationNamesOracle::authorize(user, provider);
+  user.setHandlerThreads(0);
+  provider.setHandlerThreads(0);
+  provider.setAckThreads(0);
+  auto registration = provider.addScopedTargetedService(config.serviceName,
+    [&](const auto&, const auto&, const auto&, const auto&, const RequestMessage& request,
+        ServiceProvider::AsyncTargetedCompletion complete) {
+      const auto input = request.getPayload();
+      BOOST_REQUIRE(!input.empty());
+      const uint8_t index = input[0];
+      BOOST_CHECK(input == makeFilledBuffer(index == 2 ? 9100 : 8, index));
+      executed.push_back(index);
+      if (index == 4 || index == 5)
+        throw std::runtime_error("application exception");
+      completions.emplace(index, std::move(complete));
+    });
+  environment.enableProductionIngressForTest();
+  auto& u = environment.userPubSub().getSVSync().getCore();
+  auto& p = environment.providerPubSub().getSVSync().getCore();
+  const auto u0 = u.getSeqNo();
+  const auto p0 = p.getSeqNo();
+  const auto submit = [&](uint8_t index, bool bootstrap) {
+    RequestMessage request;
+    auto input = makeFilledBuffer(index == 2 ? 9100 : 8, index);
+    request.setPayload(input, input.size());
+    request.setTokens({{"targeted.batch_hint", bootstrap ? "2" : "1"}});
+    const auto id = user.RequestServiceTargeted(target, config.serviceName, request, 9000,
+      [&](const ndn::Name&) { ++timeouts; },
+      [&, index](const ResponseMessage& result) {
+        BOOST_CHECK(!result.getProviderTokenBatch());
+        BOOST_CHECK(result.getTokens().empty());
+        BOOST_CHECK_EQUAL(result.getAttempt(), 1);
+        BOOST_CHECK_NE(result.getRegistrationGeneration(), 0);
+        BOOST_CHECK_EQUAL(std::to_string(result.getProviderBootEpoch()), provider.getProviderBootEpoch());
+        BOOST_CHECK(results.emplace(index, result).second);
+      });
+    BOOST_REQUIRE(!id.empty());
+    const auto sent = InvocationNamesOracle::request(user, id);
+    BOOST_CHECK_EQUAL(sent.getTargetProvider(), target);
+    BOOST_CHECK_EQUAL(sent.getRequestMode(), bootstrap ? tlv::TargetedBootstrapRequest :
+                                                       tlv::TargetedRequest);
+    BOOST_CHECK_EQUAL(sent.getProviderToken().empty(), bootstrap);
+    if (!bootstrap) BOOST_CHECK(spent.insert(sent.getProviderToken()).second);
+    BOOST_CHECK(userTokens.insert(sent.getUserToken()).second);
+  };
+  const auto waitFor = [&](const std::function<bool()>& done) {
+    environment.pumpUntilWithAttributeAuthority([&] { return timeouts || done(); });
+    BOOST_REQUIRE_EQUAL(timeouts, 0);
+    BOOST_REQUIRE(done());
+  };
+  const auto finish = [&](uint8_t index, bool status) {
+    ResponseMessage result;
+    result.setStatus(status);
+    if (!status) result.setErrorInfo("business decision");
+    completions.at(index)(result);
+    completions.at(index)(result);
+    waitFor([&] { return results.count(index); });
+    BOOST_CHECK_EQUAL(results.at(index).getStatus(), status);
+    BOOST_CHECK_EQUAL(results.at(index).getValidatedBatchCount(), index == 1 || index == 6 ? 2 : 1);
+    BOOST_CHECK(results.at(index).getValidatedBatchExpiryMs());
+  };
+  submit(1, true);
+  waitFor([&] { return completions.count(1); });
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::issued(provider), 0);
+  finish(1, false);
+  BOOST_CHECK_EQUAL(u.getSeqNo() - u0, 2);
+  BOOST_CHECK_EQUAL(p.getSeqNo() - p0, 2);
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::issued(provider), 2);
+  submit(2, false);
+  submit(3, false);
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::available(user, target, config.serviceName), 0);
+  waitFor([&] { return completions.count(2) && completions.count(3); });
+  finish(3, false);
+  finish(2, true);
+  BOOST_CHECK_EQUAL(u.getSeqNo() - u0, 4);
+  BOOST_CHECK_EQUAL(p.getSeqNo() - p0, 4);
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::available(user, target, config.serviceName), 2);
+  submit(4, false);
+  submit(5, false);
+  waitFor([&] { return results.count(4) && results.count(5); });
+  for (const auto index : {4, 5}) {
+    BOOST_CHECK(!results.at(index).getStatus());
+    BOOST_CHECK_EQUAL(results.at(index).getValidatedBatchCount(), 0);
+    BOOST_CHECK(!results.at(index).getValidatedBatchExpiryMs());
+  }
+  BOOST_CHECK_EQUAL(InvocationNamesOracle::issued(provider), 0);
+  submit(6, true);
+  waitFor([&] { return completions.count(6); });
+  finish(6, true);
+  BOOST_CHECK_EQUAL(executed.size(), 6);
+  BOOST_CHECK_EQUAL(u.getSeqNo() - u0, 8);
+  BOOST_CHECK_EQUAL(p.getSeqNo() - p0, 8);
+  BOOST_CHECK_EQUAL(user.getPendingCallCount(), 0);
+  BOOST_CHECK_EQUAL(provider.getPendingProviderTokenCountForTesting(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(TargetedPoolRecoversAfterRegistrationChangeAndIssuerStateLoss)
+{
+  auto config = profile();
+  config.deferBridgeDelivery = true;
+  size_t executed = 0, delivered = 0, expired = 0;
+  test::NdnsfIntegrationEnvironment environment(config);
+  environment.bootstrap();
+  auto& user = environment.user();
+  auto& provider = environment.provider();
+  const auto target = provider.getName();
+  InvocationNamesOracle::authorize(user, provider);
+  user.setHandlerThreads(0);
+  provider.setHandlerThreads(0);
+  provider.setAckThreads(0);
+  const auto handler = [&](const auto&, const auto&, const auto&, const auto&, const RequestMessage&,
+                           ServiceProvider::AsyncTargetedCompletion complete) {
+    ++executed;
+    ResponseMessage response;
+    response.setStatus(true);
+    complete(response);
+  };
+  auto registration = provider.addScopedTargetedService(config.serviceName, handler);
+  environment.enableProductionIngressForTest();
+  BOOST_CHECK_THROW(user.setUseTokens(false), std::invalid_argument);
+  BOOST_CHECK_THROW(provider.setUseTokens(false), std::invalid_argument);
+  auto& u = environment.userPubSub().getSVSync().getCore();
+  auto& p = environment.providerPubSub().getSVSync().getCore();
+  const auto exercise = [&](bool bootstrap, bool stale) {
+    const auto u0 = u.getSeqNo(), p0 = p.getSeqNo();
+    const auto old = executed, oldExpired = expired;
+    RequestMessage request;
+    request.setTokens({{"targeted.batch_hint", bootstrap ? "3" : "1"}});
+    const auto id = user.RequestServiceTargeted(target, config.serviceName, request, stale ? 600 : 5000,
+      [&](const auto&) { ++expired; },
+      [&](const ResponseMessage& result) {
+        BOOST_CHECK(result.getStatus());
+        BOOST_CHECK_EQUAL(result.getRegistrationGeneration(), registration.generation());
+        BOOST_CHECK_EQUAL(result.getValidatedBatchCount(), bootstrap ? 3U : 1U);
+        ++delivered;
+      });
+    BOOST_REQUIRE(!id.empty());
+    BOOST_CHECK_EQUAL(InvocationNamesOracle::request(user, id).getRequestMode(),
+                      bootstrap ? tlv::TargetedBootstrapRequest : tlv::TargetedRequest);
+    environment.pumpUntilWithAttributeAuthority([&] {
+      return delivered > old || expired > oldExpired;
+    });
+    BOOST_CHECK_EQUAL(u.getSeqNo() - u0, bootstrap ? 2U : 1U);
+    BOOST_CHECK_EQUAL(p.getSeqNo() - p0, stale ? 0U : bootstrap ? 2U : 1U);
+    BOOST_CHECK_EQUAL(expired, oldExpired + stale);
+    BOOST_CHECK_EQUAL(executed, old + !stale);
+    BOOST_CHECK_EQUAL(delivered, executed);
+    BOOST_CHECK_EQUAL(InvocationNamesOracle::available(user, target, config.serviceName),
+                      stale ? 0U : 3U);
+    BOOST_REQUIRE_EQUAL(user.getPendingCallCount(), 0U);
+  };
+  exercise(true, false);
+  exercise(false, false);
+  const auto generation = registration.generation();
+  registration.close();
+  registration = provider.addScopedTargetedService(config.serviceName, handler);
+  BOOST_REQUIRE_NE(registration.generation(), generation);
+  exercise(false, true);
+  exercise(true, false);
+  exercise(false, false);
+  InvocationNamesOracle::loseIssuedTokens(provider);
+  exercise(false, true);
+  exercise(true, false);
+  exercise(false, false);
+}
+
+BOOST_AUTO_TEST_CASE(CleanupGraceCannotAuthorizeLateSelection)
+{
+  for (int offset : {0, -1, 30000}) {
+    auto config = profile();
+    config.deferBridgeDelivery = true;
+    size_t executions = 0, delivered = 0, expired = 0, fetched = 0;
+    test::NdnsfIntegrationEnvironment environment(config);
+    environment.bootstrap();
+    auto& user = environment.user();
+    auto& provider = environment.provider();
+    InvocationNamesOracle::authorize(user, provider);
+    user.setHandlerThreads(0);
+    provider.setHandlerThreads(0);
+    provider.setAckThreads(0);
+    provider.setPendingRequestTimeoutGrace(ndn::time::seconds(10));
+    provider.addService(config.serviceName, ServiceProvider::RequestHandler(
+      [&](const auto&, const auto&, const auto&, const auto&, const auto& request) {
+        ++executions;
+        BOOST_CHECK_EQUAL(request.getPayload().size(), 9111U);
+        ResponseMessage response;
+        response.setStatus(true);
+        return response;
+      }));
+    environment.enableProductionIngressForTest();
+    ndn::signal::ScopedConnection watcher(environment.providerFace().onSendInterest.connect(
+      [&](const ndn::Interest& interest) {
+        if (interest.getName().toUri().find("/NDNSF-DI/input/request/") != std::string::npos)
+          ++fetched;
+      }));
+    const auto ok = offset > 0;
+    RequestMessage request;
+    auto bytes = makeFilledBuffer(9111, 'w');
+    request.setPayload(bytes, bytes.size());
+    auto id = user.RequestService({provider.getName()}, config.serviceName, request, 700,
+      ServiceUser::AckSelectionStrategy::RandomSelection, ok ? 4000 : 1200,
+      [&](const auto&) { ++expired; },
+      [&](const ResponseMessage& response) {
+        BOOST_CHECK(response.getStatus());
+        ++delivered;
+      }, ndn::Name("/bounded/offer").appendNumber(expired));
+    BOOST_REQUIRE(!id.empty());
+    environment.pumpUntilWithAttributeAuthority([&] {
+      return !user.getPendingCallCount() || InvocationNamesOracle::hasOffer(user, id);
+    });
+    BOOST_REQUIRE_EQUAL(user.getPendingCallCount(), 1U);
+    const auto key = makeRequestNameV2(user.getName(), config.serviceName, id);
+    InvocationNamesOracle::setOfferDeadline(provider, key, offset);
+    const auto before = expired;
+    BOOST_REQUIRE(InvocationNamesOracle::closeWindow(user, id));
+    environment.pumpUntilWithAttributeAuthority([&] { return delivered || expired > before; });
+    BOOST_CHECK_EQUAL(delivered, ok ? 1U : 0U);
+    BOOST_CHECK_EQUAL(expired, before + !ok);
+    BOOST_CHECK_EQUAL(executions, delivered);
+    BOOST_CHECK_EQUAL(provider.getTokenConsumeCountForTesting(), delivered);
+    BOOST_CHECK_EQUAL(fetched > 0, ok);
+    if (!ok) {
+      BOOST_CHECK_EQUAL(provider.getPendingProviderTokenCountForTesting(), 1U);
+      BOOST_REQUIRE(InvocationNamesOracle::expireOffer(provider, key));
+      const auto status = provider.getProviderRequestStatus(id);
+      BOOST_REQUIRE(status);
+      BOOST_CHECK(status->state == ServiceProvider::ProviderRequestLifecycleState::PROVIDER_REQUEST_EXPIRED);
+      BOOST_CHECK_EQUAL(status->serviceName, config.serviceName);
+      BOOST_CHECK_EQUAL(status->requestId, id);
+    }
+    BOOST_CHECK_EQUAL(provider.getPendingProviderTokenCountForTesting(), 0U);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(CollaborationRetirementIsScopedToRequesterServiceAndId)
+{
+  auto config = profile();
+  config.deferBridgeDelivery = true;
+  const ndn::Name id("/session/repeated");
+  const std::array<ndn::Name, 2> requesters{config.userIdentity, ndn::Name("/other/user")};
+  std::map<ndn::Name, std::function<bool()>> current;
+  test::NdnsfIntegrationEnvironment environment(config);
+  environment.bootstrap();
+  auto& provider = environment.provider();
+  InvocationNamesOracle::authorize(environment.user(), provider);
+  provider.setHandlerThreads(0);
+  provider.addCollaborationHandler(config.serviceName,
+    [&](ServiceProvider::CollaborationContext& context, const RequestMessage& request) {
+      BOOST_CHECK_EQUAL(context.sessionId(), id.toUri());
+      BOOST_CHECK(request.isInvocationV3());
+      current[context.requesterName()] = context.assignment().workCurrent;
+    });
+  environment.enableProductionIngressForTest();
+  // Begin at the selected dispatch boundary. Each User owns an independent
+  // scope under the same service, session and role.
+  for (size_t i = 0; i < requesters.size(); ++i) {
+    RequestMessage request, admitted;
+    request.setUserToken(makeOneTimeToken());
+    request.setControllerVersion({100, 1});
+    request.setStrategy(tlv::FirstResponding);
+    BOOST_REQUIRE(admitted.wireDecodeV3(request.wireEncodeV3()));
+    ServiceProvider::CollaborationAssignment assignment;
+    assignment.service = config.serviceName;
+    assignment.role = "worker";
+    assignment.scopeKeys["input"] = makeFilledBuffer(32, i + 1);
+    BOOST_REQUIRE(InvocationNamesOracle::dispatch(provider, requesters[i], id, admitted, assignment));
+  }
+  environment.pumpUntil([&] { return current.size() == 2; });
+  BOOST_REQUIRE_EQUAL(current.size(), 2U);
+  const auto a = makeRequestNameV2(requesters[0], config.serviceName, id);
+  const auto b = makeRequestNameV2(requesters[1], config.serviceName, id);
+  BOOST_REQUIRE(current.at(requesters[0])() && current.at(requesters[1])());
+  BOOST_CHECK(InvocationNamesOracle::inputScope(provider, a) == makeFilledBuffer(32, 1));
+  BOOST_CHECK(InvocationNamesOracle::inputScope(provider, b) == makeFilledBuffer(32, 2));
+  InvocationNamesOracle::retire(provider, a);
+  BOOST_CHECK(!current.at(requesters[0])());
+  BOOST_CHECK(current.at(requesters[1])());
+  BOOST_CHECK(InvocationNamesOracle::inputScope(provider, a).empty());
+  BOOST_CHECK(InvocationNamesOracle::inputScope(provider, b) == makeFilledBuffer(32, 2));
+  InvocationNamesOracle::complete(provider, requesters[1], config.serviceName, id);
+  BOOST_CHECK(!current.at(requesters[1])());
+  BOOST_CHECK(InvocationNamesOracle::inputScope(provider, b).empty());
+}
+
+BOOST_AUTO_TEST_CASE(SharedInputAndIndependentResults)
+{
+  auto config = profile();
+  config.providerCount = 3;
+  config.deferBridgeDelivery = true;
+  EnvValue threshold("NDNSF_RESPONSE_LARGE_DATA_THRESHOLD", "1024");
+  const auto input = makeFilledBuffer(9201, 0x42);
+  const ndn::Buffer discovery{1, 3, 5};
+  const std::array<ndn::Buffer, 2> results{makeFilledBuffer(1300, 'a'), makeFilledBuffer(12345, 'b')};
+  std::array<int, 3> executions{};
+  std::array<int, 3> decisions{};
+  std::array<ExternalPayload, 2> inputs;
+  std::array<std::string, 2> resultKeys;
+  std::vector<ndn::Name> selected;
+  size_t delivered = 0;
+  bool timedOut = false;
+  test::NdnsfIntegrationEnvironment environment(config);
+  environment.bootstrap();
+  auto& user = environment.user();
+  user.setHandlerThreads(0);
+  for (size_t i = 0; i < 3; ++i) {
+    auto& provider = environment.provider(i);
+    InvocationNamesOracle::authorize(user, provider);
+    provider.setHandlerThreads(0);
+    provider.setAckThreads(0);
+    if (i < 2) selected.push_back(provider.getName());
+    provider.addService(config.serviceName, ServiceProvider::AckStrategyHandler(
+      [&, i](const RequestMessage& request) {
+        ++decisions.at(i);
+        BOOST_CHECK(!request.getExternalPayload());
+        BOOST_CHECK(request.getPayload() == discovery);
+        ServiceProvider::AckDecision decision;
+        decision.status = i < 2;
+        if (i == 1) decision.payload = makeFilledBuffer(12000, 'm');
+        return decision;
+      }), ServiceProvider::RequestHandler(
+      [&, i](const auto& requester, const auto&, const auto& service, const auto& id,
+             const RequestMessage& request) {
+        ++executions.at(i);
+        BOOST_REQUIRE_LT(i, 2);
+        BOOST_CHECK(request.hasPayload());
+        BOOST_CHECK(request.getPayload() == input);
+        BOOST_CHECK(!request.getExternalPayload());
+        inputs.at(i) = InvocationNamesOracle::input(environment.provider(i), requester, service, id);
+        ResponseMessage response;
+        response.setStatus(i == 0);
+        if (i == 1) response.setErrorInfo("application rejected");
+        auto bytes = results.at(i);
+        response.setPayload(bytes, bytes.size());
+        return response;
+      }), ServiceProvider::ServiceMode::Normal);
+  }
+  environment.enableProductionIngressForTest();
+  const auto ctx = user.prepareServiceRequest(config.serviceName.toUri());
+  const auto copy = ctx;
+  auto prepared = user.makeRequestWithLargeDataOptimization(ctx,
+    std::vector<uint8_t>(input.begin(), input.end()), "image", "application/octet-stream", 1024);
+  BOOST_REQUIRE(prepared.success);
+  BOOST_CHECK(!prepared.usedLargeDataReference);
+  BOOST_CHECK(prepared.largeData.encryptedDataName.empty());
+  prepared.requestMessage.setDiscoveryPayload(discovery);
+  auto observer = environment.userFace().onSendInterest.connect([&](const ndn::Interest& interest) {
+    for (size_t i = 0; i < selected.size(); ++i) {
+      const auto prefix = ndn::Name(selected[i]).append("NDNSF").append("LARGE-RESPONSE");
+      if (prefix.isPrefixOf(interest.getName()) && resultKeys[i].empty()) {
+        BOOST_CHECK(!interest.getCanBePrefix());
+        resultKeys[i] = InvocationNamesOracle::resultKey(user, ctx.requestId, selected[i]);
+      }
+    }
+  });
+  const auto onTimeout = [&](const ndn::Name&) { timedOut = true; };
+  const auto onResult = [&](const ResponseMessage& response) {
+    BOOST_CHECK(!response.getExternalPayload());
+    BOOST_CHECK(!response.hasAeadEnvelope());
+    BOOST_CHECK_EQUAL(response.getAttempt(), 1U);
+    BOOST_CHECK(response.getPayload() == results[response.getStatus() ? 0 : 1]);
+    if (!response.getStatus()) BOOST_CHECK_EQUAL(response.getErrorInfo(), "application rejected");
+    ++delivered;
+  };
+  auto candidates = selected;
+  candidates.push_back(environment.provider(2).getName());
+  auto& declining = environment.providerPubSub(2).getSVSync().getCore();
+  const auto before = declining.getSeqNo();
+  const auto id = user.RequestService(ctx, candidates, prepared.requestMessage, 10000,
+                                      onTimeout, onResult, tlv::AllSelected);
+  BOOST_REQUIRE_EQUAL(id, ctx.requestId);
+  BOOST_CHECK(user.RequestService(copy, prepared.requestMessage, 10000, onTimeout, onResult).empty());
+  environment.pumpUntilWithAttributeAuthority([&] { return timedOut || delivered == 2; });
+  BOOST_CHECK(!timedOut);
+  BOOST_CHECK_EQUAL(delivered, 2);
+  BOOST_CHECK_EQUAL(executions[0], 1);
+  BOOST_CHECK_EQUAL(executions[1], 1);
+  BOOST_CHECK_EQUAL(executions[2], 0);
+  BOOST_CHECK_EQUAL(decisions[0], 1);
+  BOOST_CHECK_EQUAL(decisions[1], 1);
+  BOOST_CHECK_EQUAL(decisions[2], 1);
+  BOOST_CHECK_EQUAL(declining.getSeqNo(), before);
+  BOOST_CHECK_EQUAL(environment.provider(2).getPendingProviderTokenCountForTesting(), 0U);
+  BOOST_CHECK_EQUAL(environment.provider(2).getPendingRequestCountForTesting(), 0U);
+  BOOST_REQUIRE(!inputs[0].name.empty());
+  BOOST_CHECK(inputs[0].name == inputs[1].name);
+  BOOST_CHECK_EQUAL(inputs[0].key.size(), 32);
+  BOOST_CHECK(inputs[0].key == inputs[1].key);
+  BOOST_CHECK(!resultKeys[0].empty() && !resultKeys[1].empty());
+  BOOST_CHECK(resultKeys[0] != resultKeys[1]);
+  BOOST_CHECK_EQUAL(user.getPendingCallCount(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(SegmentedAckOnlyCompleteAuthenticatedPublicationSelects)
+{
+  enum class Fault { First, Middle, Missing, OtherSigner };
+  for (const auto fault : {Fault::First, Fault::Middle, Fault::Missing, Fault::OtherSigner}) {
+    BOOST_TEST_CONTEXT("ACK fault " << static_cast<int>(fault)) {
+      auto config = profile();
+      config.deferBridgeDelivery = true;
+      size_t offers = 0, executions = 0, successes = 0, timeouts = 0;
+      std::vector<ndn::Data> attempts;
+      std::optional<ndn::Name> publication;
+      test::NdnsfIntegrationEnvironment environment(config);
+      environment.bootstrap();
+      auto& user = environment.user();
+      auto& provider = environment.provider();
+      InvocationNamesOracle::authorize(user, provider);
+      user.setHandlerThreads(0);
+      provider.setAckThreads(0);
+      provider.setHandlerThreads(0);
+      provider.addService(config.serviceName, ServiceProvider::AckStrategyHandler(
+        [&](const RequestMessage&) {
+          ++offers;
+          ServiceProvider::AckDecision decision;
+          decision.status = true;
+          decision.payload = makeFilledBuffer(21800, 'a');
+          return decision;
+        }), ServiceProvider::RequestHandler(
+        [&](const auto&, const auto&, const auto&, const auto&, const RequestMessage& request) {
+          ++executions;
+          BOOST_CHECK(!request.hasPayload());
+          ResponseMessage result;
+          result.setStatus(true);
+          return result;
+        }), ServiceProvider::ServiceMode::Normal);
+      environment.enableProductionIngressForTest();
+      const auto before = user.getHybridCryptoCounters().symmetric_decrypt_count.load();
+      auto& core = environment.userPubSub().getSVSync().getCore();
+      const auto start = core.getSeqNo();
+      test::FaultProfile faults;
+      faults.dropDataPredicate = [&](const ndn::Data& data) {
+        if (data.getContentType() != ndn::tlv::Data) return false;
+        ndn::Data inner(data.getContent().blockFromValue());
+        const auto& name = inner.getName();
+        if (name.size() < 3 || !name[-1].isSegment() || !name[-2].isVersion()) return false;
+        const auto base = name.getPrefix(-2);
+        if (!parseAckPublicationName(base, config.providerIdentity)) return false;
+        if (!publication) publication = base;
+        BOOST_CHECK_EQUAL(*publication, base);
+        BOOST_REQUIRE(inner.getFinalBlock());
+        BOOST_CHECK_GE(inner.getFinalBlock()->toSegment(), 2);
+        if (name[-1].toSegment() != (fault == Fault::First ? 0 : 1)) return false;
+        attempts.push_back(data);
+        if (fault == Fault::OtherSigner) {
+          auto changed = data;
+          environment.keyChain().sign(inner, ndn::security::signingByIdentity(config.userIdentity));
+          changed.setContent(inner.wireEncode());
+          environment.keyChain().sign(changed, ndn::security::signingByIdentity(config.providerIdentity));
+          environment.userFace().getIoContext().post([&environment, changed] {
+            environment.userFace().receive(changed);
+          });
+          return true;
+        }
+        return fault == Fault::Missing || attempts.size() == 1;
+      };
+      auto scope = environment.beginRequest("segmented-ack", faults);
+      const bool recover = fault == Fault::First || fault == Fault::Middle;
+      const auto id = user.RequestService({config.providerIdentity}, config.serviceName,
+        RequestMessage(), recover ? 4500 : 950, [&](const auto&) { ++timeouts; },
+        [&](const ResponseMessage& result) { BOOST_CHECK(result.getStatus()); ++successes; },
+        tlv::FirstResponding);
+      BOOST_REQUIRE(!id.empty());
+      environment.markRequestPublished(scope);
+      environment.pumpUntilWithAttributeAuthority([&] { return successes || timeouts; });
+      BOOST_REQUIRE(!attempts.empty());
+      BOOST_REQUIRE(publication);
+      const auto parsed = parseAckPublicationName(*publication, config.providerIdentity);
+      BOOST_REQUIRE(parsed);
+      BOOST_CHECK_EQUAL(parsed->requestId, id);
+      BOOST_CHECK_EQUAL(offers, 1U);
+      BOOST_CHECK_EQUAL(executions, recover ? 1U : 0U);
+      BOOST_CHECK_EQUAL(successes, recover ? 1U : 0U);
+      BOOST_CHECK_EQUAL(timeouts, recover ? 0U : 1U);
+      BOOST_CHECK_EQUAL(core.getSeqNo(), start + (recover ? 2 : 1));
+      BOOST_CHECK_EQUAL(user.getHybridCryptoCounters().symmetric_decrypt_count.load() - before,
+                        recover ? 2U : 0U);
+      if (recover) BOOST_CHECK_GE(attempts.size(), 2U);
+      for (const auto& packet : attempts) {
+        BOOST_CHECK_EQUAL(packet.getName(), attempts.front().getName());
+        BOOST_CHECK(packet.getContent().blockFromValue() ==
+                    attempts.front().getContent().blockFromValue());
+      }
+      environment.userFace().receive(attempts.front());
+      const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(30);
+      environment.pumpUntil([&] { return std::chrono::steady_clock::now() >= until; });
+      BOOST_CHECK_EQUAL(executions, recover ? 1U : 0U);
+      BOOST_CHECK_EQUAL(user.getPendingCallCount(), 0U);
+      environment.resetRequest(scope);
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(ReselectionReusesInputAndIgnoresFirstAttemptAfterTimeout)
+{
+  auto config = profile();
+  config.providerCount = 2;
+  config.deferBridgeDelivery = true;
+  const auto input = makeFilledBuffer(9100, 'i');
+  std::vector<ndn::Name> candidates;
+  std::array<ExternalPayload, 2> seen;
+  std::atomic_size_t started{0}, finished{0};
+  std::atomic_bool release{false};
+  size_t delivered = 0, timeouts = 0;
+  test::NdnsfIntegrationEnvironment environment(config);
+  environment.bootstrap();
+  auto& user = environment.user();
+  user.setHandlerThreads(0);
+  user.setResponseRetryOptions({true, 400, 2});
+  for (size_t i = 0; i < 2; ++i) {
+    auto& provider = environment.provider(i);
+    candidates.push_back(provider.getName());
+    InvocationNamesOracle::authorize(user, provider);
+    provider.setAckThreads(0);
+    provider.setHandlerThreads(1);
+    provider.addService(config.serviceName, ServiceProvider::RequestHandler(
+      [&, i](const auto& requester, const auto&, const auto& service, const auto& id,
+             const RequestMessage& request) {
+        const auto slot = started.fetch_add(1);
+        if (slot >= seen.size()) throw std::runtime_error("extra attempt");
+        seen[slot] = InvocationNamesOracle::input(environment.provider(i), requester, service, id);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (!slot && !release && std::chrono::steady_clock::now() < until)
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        ResponseMessage response;
+        response.setStatus(request.getPayload() == input);
+        auto bytes = makeFilledBuffer(slot ? 3 : 9200, slot ? 'b' : 'a');
+        response.setPayload(bytes, bytes.size());
+        ++finished;
+        return response;
+      }));
+  }
+  environment.enableProductionIngressForTest();
+  size_t resultFetches = 0;
+  auto watcher = environment.userFace().onSendInterest.connect([&](const ndn::Interest& interest) {
+    if (interest.getName().toUri().find("/LARGE-RESPONSE/") != std::string::npos)
+      ++resultFetches;
+  });
+  RequestMessage request;
+  auto bytes = input;
+  request.setPayload(bytes, bytes.size());
+  const auto id = user.RequestService(candidates, config.serviceName, request, 5000,
+    [&](const auto&) { ++timeouts; }, [&](const ResponseMessage& result) {
+      BOOST_CHECK(result.getStatus());
+      BOOST_CHECK_EQUAL(result.getAttempt(), 2U);
+      BOOST_CHECK(result.getPayload() == makeFilledBuffer(3, 'b'));
+      ++delivered;
+    }, tlv::FirstResponding);
+  BOOST_REQUIRE(!id.empty());
+  environment.pumpUntilWithAttributeAuthority([&] { return delivered || timeouts; });
+  release = true;
+  environment.pumpUntilWithAttributeAuthority([&] { return finished == 2; });
+  BOOST_REQUIRE_EQUAL(finished.load(), 2U);
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+  environment.pumpUntil([&] { return std::chrono::steady_clock::now() >= until; });
+  BOOST_CHECK_EQUAL(started.load(), 2U);
+  BOOST_CHECK_EQUAL(delivered, 1U);
+  BOOST_CHECK_EQUAL(timeouts, 0U);
+  BOOST_CHECK_EQUAL(seen[0].name, seen[1].name);
+  BOOST_CHECK(!seen[0].name.empty() && seen[0].key == seen[1].key);
+  BOOST_CHECK_EQUAL(resultFetches, 0U);
+  BOOST_CHECK_EQUAL(user.getPendingCallCount(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(ConcurrentInvocationsSeparateServiceAndIdAndPreserveEmptyInput)
+{
+  auto config = profile();
+  config.deferBridgeDelivery = true;
+  config.serviceName = ndn::Name("/a/b");
+  const ndn::Name shorter("/a");
+  config.additionalServices = {shorter};
+  const std::array<ndn::Name, 2> ids{ndn::Name("/c"), ndn::Name("/b/c")};
+  const std::array<ndn::Name, 2> services{config.serviceName, shorter};
+  std::vector<ndn::Name> executed, delivered;
+  test::NdnsfIntegrationEnvironment environment(config);
+  environment.bootstrap();
+  auto& user = environment.user();
+  auto& provider = environment.provider();
+  InvocationNamesOracle::authorize(user, provider);
+  provider.setHandlerThreads(0);
+  provider.setAckThreads(0);
+  user.setHandlerThreads(0);
+  for (size_t i = 0; i < services.size(); ++i) {
+    provider.addService(services[i], ServiceProvider::RequestHandler(
+      [&, i](const auto&, const auto&, const auto& service, const auto& id,
+             const RequestMessage& request) {
+        BOOST_CHECK_EQUAL(service, services[i]);
+        BOOST_CHECK_EQUAL(id, ids[i]);
+        BOOST_CHECK_EQUAL(request.hasPayload(), i == 1);
+        BOOST_CHECK(request.getPayload().empty());
+        executed.push_back(id);
+        ResponseMessage result;
+        result.setStatus(true);
+        return result;
+      }));
+  }
+  environment.enableProductionIngressForTest();
+  for (size_t i = 0; i < services.size(); ++i) {
+    RequestMessage request;
+    if (i == 1) {
+      ndn::Buffer empty;
+      request.setPayload(empty, 0);
+    }
+    const auto id = user.RequestService({provider.getName()}, services[i], request, 3000,
+      ServiceUser::AckSelectionStrategy::RandomSelection, 5000,
+      [](const auto&) { BOOST_FAIL("concurrent invocation expired"); },
+      [&, i](const ResponseMessage& response) {
+        BOOST_CHECK(response.getStatus());
+        delivered.push_back(ids[i]);
+      }, ids[i]);
+    BOOST_REQUIRE_EQUAL(id, ids[i]);
+  }
+  environment.pumpUntilWithAttributeAuthority([&] {
+    return InvocationNamesOracle::hasOffer(user, ids[0]) &&
+           InvocationNamesOracle::hasOffer(user, ids[1]);
+  });
+  BOOST_REQUIRE_EQUAL(provider.getPendingProviderTokenCountForTesting(), 2U);
+  BOOST_CHECK(InvocationNamesOracle::offer(user, ids[0]).getProviderToken() !=
+              InvocationNamesOracle::offer(user, ids[1]).getProviderToken());
+  // Swap only the Provider credentials at the authenticated plaintext boundary.
+  // Rejection must preserve both genuine offers for the reverse-order delivery.
+  for (unsigned i : {0U, 1U}) {
+    const auto ack = InvocationNamesOracle::offer(user, ids[i]);
+    ServiceSelectionMessage swapped;
+    swapped.setRequestIDs({ids[i].toUri(ndn::name::UriFormat::CANONICAL)});
+    swapped.setAttempt(1);
+    swapped.setControllerVersion(ack.getControllerVersion());
+    swapped.setPolicyEpoch(ack.getPolicyEpoch());
+    swapped.setProviderToken(InvocationNamesOracle::offer(user, ids[1 - i]).getProviderToken());
+    const auto wire = swapped.wireEncodeV3();
+    provider.OnServiceSelectionMessageDecryptionSuccessCallbackV2(
+      user.getName(), provider.getName(), services[i], ids[i], ndn::Buffer(wire.begin(), wire.end()));
+    const auto status = provider.getSelectionExecutionStatus(computeSelectionDigest(swapped, true));
+    BOOST_REQUIRE(status);
+    BOOST_CHECK(status->state == SelectionExecutionState::Rejected);
+    BOOST_CHECK_EQUAL(status->message, "provider token mismatch");
+    BOOST_CHECK_EQUAL(provider.getPendingProviderTokenCountForTesting(), 2U);
+    BOOST_CHECK(executed.empty());
+  }
+  for (unsigned i : {1U, 0U}) {
+    BOOST_REQUIRE(InvocationNamesOracle::closeWindow(user, ids[i]));
+    environment.pumpUntilWithAttributeAuthority([&] { return delivered.size() == 2 - i; });
+    BOOST_REQUIRE_EQUAL(delivered.size(), 2 - i);
+    BOOST_REQUIRE_EQUAL(executed.size(), 2 - i);
+    BOOST_CHECK_EQUAL(delivered.back(), ids[i]);
+    BOOST_CHECK_EQUAL(executed.back(), ids[i]);
+    BOOST_CHECK_EQUAL(provider.getPendingProviderTokenCountForTesting(), i);
   }
 }
 

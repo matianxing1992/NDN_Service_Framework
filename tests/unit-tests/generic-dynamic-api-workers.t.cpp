@@ -226,6 +226,34 @@ BOOST_AUTO_TEST_CASE(AllSelectedHandlesMultipleSelectedProviderResponses)
     responseB));
   BOOST_CHECK_EQUAL(responseCallbacks, 2);
   BOOST_CHECK(!user.hasPendingCall(requestId));
+
+  for (const bool partial : {true, false}) {
+    int replies = 0;
+    int timeouts = 0;
+    const auto id = user.RequestService(providers, serviceName, request, 1,
+      ServiceUser::AckSelectionStrategy::AllSelected, 70,
+      [&](const ndn::Name&) { ++timeouts; },
+      [&](const ResponseMessage& value) {
+        BOOST_CHECK(!value.getStatus());
+        ++replies;
+      });
+    pumpFace(face, ndn::time::milliseconds(5));
+    BOOST_REQUIRE_EQUAL(user.getExpectedResponseProviders(id).size(), 2U);
+    if (partial) {
+      responseA.setStatus(false);
+      responseA.setUserToken(userToken);
+      const auto name = makeResponseNameV2(providers[0], requesterName, serviceName, id);
+      BOOST_REQUIRE(user.handleDecryptedResponseByName(name, responseA));
+      user.handleDecryptedResponseByName(name, responseA);
+      BOOST_CHECK_EQUAL(replies, 1);
+      BOOST_CHECK(user.hasPendingCall(id));
+    }
+    // The offline fixture has a 500 ms post-Selection grace period.
+    pumpFace(face, ndn::time::milliseconds(650));
+    BOOST_CHECK_EQUAL(replies, partial ? 1 : 0);
+    BOOST_CHECK_EQUAL(timeouts, partial ? 0 : 1);
+    BOOST_CHECK(!user.hasPendingCall(id));
+  }
 }
 
 BOOST_AUTO_TEST_CASE(CollaborationFinalResponseReleasesPendingCall)

@@ -513,6 +513,50 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         }
     }
 
+    bool
+    PublicationHistory::accept(const ndn::Name& producer, const ndn::Name& name, uint64_t sequence)
+    {
+        if (producer.size() < 2 || producer[-1].type() != ndn::tlv::GenericNameComponent ||
+            producer[-1].value_size() == 0 || producer[-1].value_size() > 20 || name.empty())
+            return false;
+        const auto* first = reinterpret_cast<const char*>(producer[-1].value());
+        const auto* last = first + producer[-1].value_size();
+        uint64_t id = 0;
+        const auto parsed = std::from_chars(first, last, id);
+        if (parsed.ec != std::errc{} || parsed.ptr != last)
+            return false;
+
+        const auto actor = producer.getPrefix(-1);
+        const auto now = Clock::now();
+        const auto cutoff = now - std::chrono::minutes(5);
+        std::lock_guard lock(m_mutex);
+        if (m_sessions.size() >= 256 && !m_sessions.count(actor)) {
+            const auto oldest = std::min_element(m_sessions.begin(), m_sessions.end(),
+                [](const auto& a, const auto& b) { return a.second.lastSeen < b.second.lastSeen; });
+            m_sessions.erase(oldest);
+        }
+        auto& session = m_sessions[actor];
+        if (session.lastSeen < cutoff || session.id < id) {
+            session.names.clear();
+            session.id = id;
+        }
+        if (session.id != id)
+            return false;
+        auto& names = session.names;
+        const auto previous = names.find(name);
+        if (previous != names.end() && previous->second.second >= cutoff &&
+            previous->second.first >= sequence)
+            return false;
+        if (previous == names.end() && names.size() >= 512) {
+            const auto oldest = std::min_element(names.begin(), names.end(),
+                [](const auto& a, const auto& b) { return a.second.second < b.second.second; });
+            names.erase(oldest);
+        }
+        names[name] = {sequence, now};
+        session.lastSeen = now;
+        return true;
+    }
+
     std::optional<ndn::Name> parseSvsProducerActor(const ndn::Name& node,
                                                    const std::string& role)
     {
@@ -588,16 +632,22 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         return parseInvocation<ResponseNameV2>(name, actor, "RESPONSE");
     }
 
-    ndn::Name
-    makeAckPublicationName(const ndn::Name& logical)
+    uint64_t
+    makeInvocationVersion()
     {
         uint64_t version = 0;
         if (RAND_bytes(reinterpret_cast<unsigned char*>(&version), sizeof(version)) != 1 ||
             version == 0) {
-            throw std::runtime_error("cannot allocate ACK publication version");
+            throw std::runtime_error("cannot allocate invocation object version");
         }
+        return version;
+    }
+
+    ndn::Name
+    makeAckPublicationName(const ndn::Name& logical)
+    {
         return ndn::Name(logical).append(
-            ndn::name::Component::fromNumber(version, ndn::tlv::VersionNameComponent));
+            ndn::name::Component::fromNumber(makeInvocationVersion(), ndn::tlv::VersionNameComponent));
     }
 
     std::optional<RequestAckNameV2>
@@ -1186,9 +1236,9 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
     }
 
     std::string
-    computeSelectionDigest(const ServiceSelectionMessage& message)
+    computeSelectionDigest(const ServiceSelectionMessage& message, bool invocationV3)
     {
-        const auto block = message.WireEncode();
+        const auto block = invocationV3 ? message.wireEncodeV3() : message.WireEncode();
         ndn::util::Sha256 digest;
         digest << std::string(reinterpret_cast<const char*>(block.data()),
                               block.size());

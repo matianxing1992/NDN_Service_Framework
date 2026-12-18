@@ -1,4 +1,4 @@
-#include "tests/unit-tests/generic-dynamic-api-fixture.hpp"
+#include "tests/unit-tests/encrypted-ack-user.hpp"
 
 namespace ndn_service_framework::test {
 
@@ -102,8 +102,6 @@ BOOST_AUTO_TEST_CASE(FirstRespondingResponseTimeoutReselectsBoundedAlternate)
 
 BOOST_AUTO_TEST_CASE(FirstRespondingResponseRetryDecryptsLateAckPublication)
 {
-  ScopedEnvironmentValue cryptoDiag("NDNSF_CRYPTO_DIAG", "1");
-  ScopedEnvironmentValue plaintextAck("NDNSF_DIAG_PLAINTEXT_ACK", "1");
   ndn::security::KeyChain keyChain("pib-memory:response-retry-late-ack",
                                    "tpm-memory:response-retry-late-ack");
   ndn::DummyClientFace face(keyChain);
@@ -116,7 +114,8 @@ BOOST_AUTO_TEST_CASE(FirstRespondingResponseRetryDecryptsLateAckPublication)
   const auto providerCertA = makeRsaIdentity(keyChain, providerA);
   const auto providerCertB = makeRsaIdentity(keyChain, providerB);
   IsolatedTestTrust trust({cert, aa, providerCertA, providerCertB});
-  LocalServiceUser user(face, ndn::Name("/test/group"), cert, aa, trust.schemaPath());
+  EncryptedAckUser user(face, ndn::Name("/test/group"), cert, aa, trust.schemaPath());
+  user.deliverCpParameters(face, keyChain, aa.getIdentity());
   installUserPermissions(user, requester, service, {providerA, providerB});
   RequestMessage published;
   user.setRequestPublisher(
@@ -133,7 +132,7 @@ BOOST_AUTO_TEST_CASE(FirstRespondingResponseRetryDecryptsLateAckPublication)
     ServiceUser::AckSelectionStrategy::FirstRespondingSelection, 500,
     [](const ndn::Name&) {}, [](const ResponseMessage&) {});
 
-  user.deliverPlaintextAckPublicationForTest(
+  user.deliverEncryptedAckPublicationForTest(
     providerA, service, requestId,
     makeSuccessAckForRequest(published, "token-a"), keyChain, providerCertA);
   pumpFace(face, 20_ms);
@@ -142,7 +141,7 @@ BOOST_AUTO_TEST_CASE(FirstRespondingResponseRetryDecryptsLateAckPublication)
   // This exercises the real SVS subscription callback seam.  Response retry
   // must keep decrypting ACKs from alternate Providers after FirstResponding
   // has already selected its initial Provider.
-  user.deliverPlaintextAckPublicationForTest(
+  user.deliverEncryptedAckPublicationForTest(
     providerB, service, requestId,
     makeSuccessAckForRequest(published, "token-b"), keyChain, providerCertB);
   pumpFace(face, 20_ms);

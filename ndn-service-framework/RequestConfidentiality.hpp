@@ -64,12 +64,36 @@ struct RequestSecurityBinding
   ndn::Name inputDataName;
   std::string segmentOrEventId;
 
+  // V3 derives these facts locally from the authenticated invocation. They
+  // cannot be serialized in a V1 SelectionKeyEnvelope.
+  struct InvocationObject
+  {
+    ndn::Name user;
+    ndn::Name provider; // Empty for input shared by all selected recipients.
+    std::string tokenDigest;
+    std::string keyDigest;
+  };
+  std::optional<InvocationObject> object;
+
   bool isValid() const;
+  bool isValidContentBinding() const;
   ndn::Block wireEncode() const;
   bool wireDecode(const ndn::Block& block);
   ndn::Buffer canonicalAad() const;
   std::string digestHex() const;
 };
+
+/** Fresh independent symmetric key for one immutable input or result. */
+ndn::Buffer generateInvocationObjectKey();
+
+RequestSecurityBinding
+bindInvocationObject(const ndn::Name& user, const ndn::Name& provider,
+                     const ndn::Name& service, const ndn::Name& requestId,
+                     const ControllerVersion& version, const std::string& userToken,
+                     uint64_t attempt, const ndn::Buffer& key);
+
+ndn::Name
+makeInvocationResultName(const RequestSecurityBinding& binding, bool manifest, uint64_t version);
 
 struct LargeDataReference;
 
@@ -96,6 +120,8 @@ struct RequestKeyBundle
   bool consumed = false;
 
   bool isValid(uint64_t nowMs) const;
+  bool hasActiveInput(uint64_t nowMs) const;
+  bool hasActiveResponse(uint64_t nowMs) const;
   void zeroize() noexcept;
 };
 

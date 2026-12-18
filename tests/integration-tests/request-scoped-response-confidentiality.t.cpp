@@ -63,6 +63,29 @@ struct LargeResponseFetchOracle
     return {};
   }
 
+  static void corruptIndex(ServiceUser& user, const ndn::Name& requestId,
+                           const ndn::Name& provider, ndn::Data& data, bool wrongCount)
+  {
+    const auto& state = user.m_pendingCalls.at(requestId)
+      .requestScopedProviderStates.at(provider.toUri());
+    AeadEnvelope envelope;
+    BOOST_REQUIRE(envelope.wireDecode(data.getContent().blockFromValue()));
+    ndn::Buffer wire;
+    BOOST_REQUIRE(decryptRequestContent(state.keys.responseKey, state.keys.keyId,
+                                        state.binding, envelope, wire));
+    auto reference = parseLargeDataReferencePayload(wire);
+    BOOST_REQUIRE(reference && reference->manifestSourceSegments);
+    BOOST_REQUIRE_EQUAL(reference->dataName, data.getName());
+    if (wrongCount)
+      ++*reference->manifestSourceSegments;
+    else
+      reference->dataName.appendVersion(42);
+    const auto changed = encodeLargeDataReferencePayload(*reference);
+    const auto replacement = encryptRequestContent(state.keys.responseKey, state.keys.keyId,
+      state.binding, ndn::span<const uint8_t>(changed.data(), changed.size()));
+    data.setContent(replacement.wireEncode());
+  }
+
   static void cancelThroughSharedTerminalCleanup(ServiceUser& user, const ndn::Name& requestId)
   {
     // CancelCollaboration's shared final step, without fabricating a collaboration
@@ -90,46 +113,6 @@ certificateDigest(const ndn::security::Certificate& certificate)
     os << std::setw(2) << static_cast<unsigned>(byte);
   }
   return os.str();
-}
-
-struct TestHybridPublication
-{
-  HybridMessageKey key;
-  ndn::Buffer wire;
-};
-
-// Wrap a message wire in the same HybridMessageEnvelope the production
-// publisher emits, so the Provider's production ingress decrypt path
-// (decryptHybridMessage) can accept it after the receive key is seeded.
-TestHybridPublication
-makeTestHybridPublication(const ndn::Name& messageName,
-                          const ndn::Name& serviceName,
-                          const ndn::Name& requestId,
-                          const ndn::Name& senderPrefix,
-                          const std::string& messageType,
-                          const ndn::Buffer& plaintext)
-{
-  HybridMessageCrypto crypto;
-  HybridCryptoCounters counters;
-  const auto accessAttribute = hybridAccessAttributeForName(messageName, serviceName);
-  auto key = crypto.getOrCreateSendKey(serviceName, senderPrefix,
-                                       accessAttribute, messageType, counters);
-  const auto associatedData = hybridAssociatedData(
-      messageName, messageType, requestId, serviceName, senderPrefix,
-      key.keyId, key.epochId);
-  const auto encrypted = hybridAesGcmEncrypt(
-      key.key, ndn::span<const uint8_t>(plaintext.data(), plaintext.size()),
-      ndn::span<const uint8_t>(associatedData.data(), associatedData.size()));
-
-  HybridMessageEnvelope envelope;
-  envelope.setKeyId(key.keyId);
-  envelope.setEpochId(key.epochId);
-  envelope.setMessageType(messageType);
-  envelope.setNonce(encrypted.nonce);
-  envelope.setCipherText(encrypted.ciphertext);
-  envelope.setAuthTag(encrypted.tag);
-  const auto wireBlock = envelope.WireEncode();
-  return {std::move(key), ndn::Buffer(wireBlock.data(), wireBlock.size())};
 }
 
 } // namespace
@@ -356,6 +339,9 @@ BOOST_AUTO_TEST_CASE(LargeResponseUsesConfiguredTrustAndRequestBoundAead)
   BOOST_CHECK(std::equal(recovered.begin(), recovered.end(), plaintext.begin()));
   BOOST_CHECK_EQUAL(nonceKeys.size(), segments.size());
   steady->advance(ndn::time::seconds(2 * REQUEST_SCOPED_RESPONSE_FETCH_TIMEOUT.count() + 1));
+  // Let the Face dispatch the due retention timer before the replay Interest.
+  providerFace.getIoContext().restart();
+  providerFace.getIoContext().run_for(std::chrono::milliseconds(10));
   BOOST_CHECK(!fetch(discovery));
 }
 
@@ -374,13 +360,6 @@ currentStatusFor(const ndn::Name& serviceName, uint64_t epoch)
   status.setPolicyDigest("sha256:" + std::string(64, '0'));
   status.setControllerCertificate(ndn::Name("/controller/spec179/response"));
   return status;
-}
-
-void
-publish(ndn::svs::SVSPubSub& pubSub, const ndn::Name& name,
-        const ndn::Buffer& wire)
-{
-  pubSub.publish(name, ndn::span<const uint8_t>(wire.data(), wire.size()));
 }
 
 // Drive one request through the production ingress: the User's attached SVS
@@ -403,6 +382,7 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
   std::atomic<bool> releaseSegment{terminalDuringFetch.empty()};
   std::atomic<size_t> heldSegments{0};
   std::atomic<size_t> segmentInterests{0};
+  std::set<ndn::Name> indexes;
   std::set<ndn::Name> manifestRoots;
   std::set<ndn::Name> manifestPages;
   std::set<ndn::Name> manifestSources;
@@ -414,6 +394,11 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
   bool policyInstalledWhileStaging = false;
   std::optional<ndn::Data> heldSecondSegment;
   std::optional<ndn::Data> heldRoot;
+  std::optional<ndn::Data> heldIndex;
+  std::map<ndn::Name, ndn::Data> heldMembers;
+  bool probingMember = false;
+  const bool invalidIndex = terminalDuringFetch == "wrong-name" ||
+                            terminalDuringFetch == "wrong-count";
   std::string responseError;
   test::LargeResponseFetchOracle::Observation observed;
   const std::string inputText = "full-runtime-secret-input";
@@ -432,7 +417,12 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
   test::FaultProfile faults;
   faults.dropDataPredicate = [&] (const ndn::Data& data) {
     const auto& name = data.getName();
-    if (terminalDuringFetch == "bad-root" && !name.empty() &&
+    if (invalidIndex && !name.empty() && name[-1].isVersion() && isLargeResponse(name)) {
+      heldIndex = data;
+      return true;
+    }
+    if ((terminalDuringFetch == "bad-root" || terminalDuringFetch == "tamper") &&
+        !name.empty() &&
         name.at(-1).toUri() == "MANIFEST" && isLargeResponse(name)) {
       heldRoot = data;
       return true;
@@ -442,6 +432,7 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
       isLargeResponse(name);
     if (hold) {
       ++heldSegments;
+      heldMembers.insert_or_assign(name, data);
       if ((terminalDuringFetch == "tamper" || terminalDuringFetch == "timeout") &&
           name.at(-1).toSegment() == 1)
         heldSecondSegment = data;
@@ -453,12 +444,16 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
   ndn::signal::ScopedConnection segmentInterestObserver =
     environment.userFace().onSendInterest.connect(
     [&] (const ndn::Interest& interest) {
+      if (probingMember && !interest.getName().empty() && interest.getName()[-1].isSegment())
+        return;
       if (isLargeResponse(interest.getName())) {
         ++segmentInterests;
-        if (!signedManifest) return;
         const auto& name = interest.getName();
         BOOST_CHECK(!interest.getCanBePrefix());
-        if (name.at(-1).toUri() == "MANIFEST") {
+        if (name.at(-1).isVersion()) {
+          indexes.insert(name);
+        }
+        else if (name.at(-1).toUri() == "MANIFEST") {
           manifestRoots.insert(name);
         }
         else {
@@ -489,9 +484,9 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
   BOOST_REQUIRE(environment.user().installControllerStatus(status));
   for (size_t index = 0; index < environment.providerCount(); ++index) {
     BOOST_REQUIRE(environment.provider(index).installControllerStatus(status));
-    environment.provider(index).setUseTokens(false);
+    environment.provider(index).setUseTokens(true);
   }
-  environment.user().setUseTokens(false);
+  environment.user().setUseTokens(true);
   // The first status install clears the NAC caches and starts an async
   // public-parameter re-arm.  The normal request pump deliberately skips the
   // Attribute Authority face, so drive the re-arm to completion here before
@@ -556,32 +551,6 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
   // reach the application only through the real OnResponse decrypt path.
   environment.enableProductionIngressForTest();
 
-  environment.user().setRequestPublisher(
-      [&] (const ndn::Name&, const ndn::Name& requestName,
-           const std::vector<ndn::Name>& selectedProviders,
-           const ndn::Name& publishedService,
-           const RequestMessage& request, size_t strategy) {
-        BOOST_CHECK_EQUAL(selectedProviders.size(), providers.size());
-        BOOST_CHECK_EQUAL(publishedService, serviceName);
-        BOOST_CHECK_EQUAL(strategy, tlv::FirstResponding);
-        BOOST_CHECK(request.getPayload().empty());
-        // Emit the same HybridMessageEnvelope the production publisher
-        // emits; the Provider production ingress decrypts it through the
-        // seeded receive key instead of a fixture-side decode.
-        const auto parsed = parseRequestNameV2(requestName);
-        BOOST_REQUIRE(parsed);
-        const auto wire = request.WireEncode();
-        const auto encrypted = makeTestHybridPublication(
-            requestName, serviceName, parsed->requestId, requesterName,
-            "REQUEST", ndn::Buffer(wire.data(), wire.size()));
-        for (size_t index = 0; index < environment.providerCount(); ++index) {
-          environment.provider(index).cacheHybridReceiveKeyForTest(
-              encrypted.key.keyId, encrypted.key.epochId, encrypted.key.key);
-        }
-        publish(environment.userPubSub(), requestName, encrypted.wire);
-        environment.markRequestPublished(scope);
-      });
-
   RequestCapabilities capabilities;
   capabilities.setField("RequestScopedConfidentialityV1", "required");
   if (signedManifest)
@@ -609,6 +578,37 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
       },
       tlv::FirstResponding);
   BOOST_REQUIRE(!requestId.empty());
+  environment.markRequestPublished(scope);
+
+  if (invalidIndex) {
+    environment.pumpUntil([&] { return heldIndex.has_value() || requestTimedOut.load(); });
+    BOOST_REQUIRE(heldIndex);
+    const auto& name = heldIndex->getName();
+    const auto producer = std::find_if(providers.begin(), providers.end(), [&](const auto& id) {
+      return id.isPrefixOf(name) && name.at(id.size()).toUri() == "NDNSF";
+    });
+    BOOST_REQUIRE(producer != providers.end());
+    const bool wrongCount = terminalDuringFetch == "wrong-count";
+    test::LargeResponseFetchOracle::corruptIndex(environment.user(), requestId, *producer,
+                                                 *heldIndex, wrongCount);
+    environment.keyChain().sign(*heldIndex, ndn::security::signingByIdentity(*producer));
+    environment.userFace().receive(*heldIndex);
+    environment.pumpUntil([&] { return responseCallbacks.load() || requestTimedOut.load(); });
+    BOOST_CHECK(!requestTimedOut);
+    BOOST_CHECK(!responseReceived);
+    BOOST_CHECK_EQUAL(responseCallbacks.load(), 1U);
+    BOOST_CHECK_EQUAL(responseError, wrongCount ?
+      "large response reference fetch failed: segment-manifest-binding" :
+      "result fetch failed: invalid result index");
+    BOOST_CHECK_EQUAL(indexes.size(), 1U);
+    BOOST_CHECK_EQUAL(manifestRoots.size(), wrongCount ? 1U : 0U);
+    BOOST_CHECK(manifestPages.empty());
+    BOOST_CHECK(manifestSources.empty());
+    BOOST_CHECK_EQUAL(environment.user().getPendingCallCount(), 0U);
+    environment.updateRequestResidue(scope, {});
+    environment.resetRequest(scope);
+    return;
+  }
 
   if (terminalDuringFetch == "bad-root") {
     environment.pumpUntil([&] { return heldRoot.has_value() || requestTimedOut.load(); });
@@ -634,22 +634,67 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
     return;
   }
 
+  std::optional<ndn::Data> tampered;
+  if (terminalDuringFetch == "tamper") {
+    // Authenticate the altered member in a genuinely signed root. This isolates AEAD
+    // failure from an earlier rejection by the Interest's implicit digest.
+    environment.pumpUntil([&] { return heldRoot.has_value() || requestTimedOut.load(); });
+    BOOST_REQUIRE(heldRoot);
+    const auto member = heldRoot->getName().getPrefix(-1).append("DATA").appendSegment(1);
+    probingMember = true;
+    environment.userFace().expressInterest(ndn::Interest(member), nullptr, nullptr, nullptr);
+    environment.pumpUntil([&] { return heldSecondSegment.has_value() || requestTimedOut.load(); });
+    BOOST_REQUIRE(heldSecondSegment);
+    probingMember = false;
+    auto changed = *heldSecondSegment;
+    const auto [parsed, content] = ndn::Block::fromBuffer(changed.getContent().value_bytes());
+    AeadEnvelope envelope;
+    BOOST_REQUIRE(parsed && envelope.wireDecode(content));
+    BOOST_REQUIRE(!envelope.tag.empty());
+    envelope.tag.front() ^= 1;
+    changed.setContent(envelope.wireEncode());
+    const auto& name = changed.getName();
+    const auto producer = std::find_if(providers.begin(), providers.end(), [&](const auto& id) {
+      return id.isPrefixOf(name) && name.at(id.size()).toUri() == "NDNSF";
+    });
+    BOOST_REQUIRE(producer != providers.end());
+    environment.keyChain().sign(changed, ndn::security::signingWithSha256());
+    tampered = changed;
+    const auto original = heldSecondSegment->getFullName();
+    const auto replacement = changed.getFullName();
+    const auto oldDigest = original[-1].value_bytes();
+    const auto newDigest = replacement[-1].value_bytes();
+    auto bytes = heldRoot->getContent().value_bytes();
+    ndn::Buffer root(bytes.begin(), bytes.end());
+    const auto at = std::search(root.begin(), root.end(), oldDigest.begin(), oldDigest.end());
+    BOOST_REQUIRE(at != root.end());
+    BOOST_REQUIRE_EQUAL(oldDigest.size(), newDigest.size());
+    std::copy(newDigest.begin(), newDigest.end(), at);
+    heldRoot->setContent(root);
+    environment.keyChain().sign(*heldRoot, ndn::security::signingByIdentity(*producer));
+    environment.userFace().receive(*heldRoot);
+  }
+
   if (!terminalDuringFetch.empty()) {
     environment.pumpUntil([&] {
       observed = test::LargeResponseFetchOracle::observe(environment.user());
-      return heldSegments.load() != 0 &&
+      // This 9000-byte fixture has three members. Wait for all three
+      // outgoing Interests to cross the Face so an already queued send
+      // cannot be mistaken for a retry after cancellation.
+      return manifestSources.size() == 3 && heldSegments.load() != 0 &&
              ((terminalDuringFetch != "tamper" && terminalDuringFetch != "timeout") ||
               heldSecondSegment.has_value()) &&
              !observed.fetcher.expired() &&
              observed.authenticatedSegments == 1;
     });
     BOOST_REQUIRE_GT(heldSegments.load(), 0);
+    BOOST_REQUIRE_EQUAL(manifestSources.size(), 3U);
     BOOST_REQUIRE(!observed.owner.expired());
     BOOST_REQUIRE(!observed.fetcher.expired());
     BOOST_CHECK_EQUAL(observed.authenticatedSegments, 1);
     BOOST_CHECK_GT(observed.plaintextBytes, 0);
     BOOST_CHECK_LT(observed.plaintextBytes, responseText.size());
-    BOOST_CHECK_EQUAL(observed.committedNonceKeys, 0);
+    BOOST_CHECK_EQUAL(observed.committedNonceKeys, 1);
     if (terminalDuringFetch == "timeout") {
       environment.pumpUntil([&] { return requestTimedOut.load(); });
       BOOST_CHECK_EQUAL(timeoutCallbacks.load(), 1);
@@ -661,20 +706,7 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
       BOOST_CHECK_EQUAL(environment.user().getPendingCallCount(), 0);
     }
     else if (terminalDuringFetch == "tamper") {
-      auto changed = *heldSecondSegment;
-      const auto [parsed, content] = ndn::Block::fromBuffer(changed.getContent().value_bytes());
-      AeadEnvelope envelope;
-      BOOST_REQUIRE(parsed && envelope.wireDecode(content));
-      BOOST_REQUIRE(!envelope.tag.empty());
-      envelope.tag.front() ^= 1;
-      changed.setContent(envelope.wireEncode());
-      const auto& name = changed.getName();
-      const auto producer = std::find_if(providers.begin(), providers.end(), [&](const auto& id) {
-        return id.isPrefixOf(name) && name.at(id.size()).toUri() == "NDNSF";
-      });
-      BOOST_REQUIRE(producer != providers.end());
-      environment.keyChain().sign(changed, ndn::security::signingByIdentity(*producer));
-      environment.userFace().receive(changed);
+      environment.userFace().receive(*tampered);
       environment.pumpUntil([&] { return responseCallbacks.load() != 0 || requestTimedOut.load(); });
       BOOST_CHECK(!responseReceived);
       BOOST_CHECK_EQUAL(responseError,
@@ -698,6 +730,7 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
       const auto stalePacket = *heldSecondSegment;
       releaseSegment = false;
       heldSecondSegment.reset();
+      heldMembers.clear();
       bool nextTimedOut = false;
       std::size_t nextCallbacks = 0;
       std::string nextPayload;
@@ -730,11 +763,12 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
       BOOST_CHECK(after.owner.lock() == observed.owner.lock());
       BOOST_CHECK_EQUAL(after.authenticatedSegments, 1);
       BOOST_CHECK_EQUAL(after.plaintextBytes, firstChunkBytes);
-      BOOST_CHECK_EQUAL(after.committedNonceKeys, 0);
+      BOOST_CHECK_EQUAL(after.committedNonceKeys, 1);
       BOOST_CHECK_EQUAL(nextCallbacks, 0);
       BOOST_CHECK_EQUAL(responseCallbacks.load(), 0);
       releaseSegment = true;
-      environment.userFace().receive(*heldSecondSegment);
+      for (const auto& [name, data] : heldMembers)
+        environment.userFace().receive(data);
       environment.pumpUntil([&] { return nextCallbacks != 0 || nextTimedOut; });
       BOOST_CHECK(!nextTimedOut);
       BOOST_CHECK_EQUAL(nextCallbacks, 1);
@@ -766,10 +800,16 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
     BOOST_REQUIRE(environment.user().installControllerStatus(revokedStatus));
   }
 
-  environment.pumpUntil([&] {
-    return responseReceived.load() || requestTimedOut.load() ||
-           (!expectedResponseError.empty() && responseCallbacks.load() != 0);
-  });
+  const auto terminal = [&] {
+    return requestTimedOut.load() || responseCallbacks.load() != 0;
+  };
+  // One fixture pump is a scheduling quantum. A 4097-member transfer can
+  // span multiple quanta. Keep the original request deadline authoritative.
+  const auto watchdog = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  do {
+    environment.pumpUntil(terminal);
+  } while (!terminal() && std::chrono::steady_clock::now() < watchdog);
+  BOOST_REQUIRE(terminal());
 
   if (revokeAfterExecution) {
     BOOST_CHECK(requestTimedOut);
@@ -796,6 +836,7 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
   else {
     BOOST_CHECK(!requestTimedOut);
     BOOST_CHECK(responseReceived);
+    BOOST_CHECK_EQUAL(indexes.size(), useLargeResponse ? 1 : 0);
     if (signedManifest) {
       const auto count = largeResponseBytes == 8194 ? 4097 : 3;
       BOOST_CHECK_EQUAL(manifestRoots.size(), count == 4097 ? 2 : 1);
@@ -808,7 +849,8 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
     BOOST_REQUIRE(responseReceived);
     BOOST_REQUIRE_EQUAL(manifestRoots.size(), 1U);
     const auto selected = std::find_if(providers.begin(), providers.end(), [&](const auto& name) {
-      return name.isPrefixOf(*manifestRoots.begin());
+      // Provider 0 is also the namespace ancestor of Provider 1.
+      return ndn::Name(name).append(largeResponseCategory).isPrefixOf(*manifestRoots.begin());
     });
     BOOST_REQUIRE(selected != providers.end());
     auto& provider = environment.provider(std::distance(providers.begin(), selected));
@@ -917,6 +959,16 @@ BOOST_AUTO_TEST_CASE(SignedManifestResponseLeavesCapacityForNextCollaboration)
 BOOST_AUTO_TEST_CASE(SignedManifestResponseCancelsWithPendingOriginals)
 {
   runFullRuntimeResponseCase(true, false, "cancel", 9000, {}, StagingPolicy::NONE, true);
+}
+
+BOOST_AUTO_TEST_CASE(SignedIndexRejectsMismatchedResultNameBeforeGroupFetch)
+{
+  runFullRuntimeResponseCase(true, false, "wrong-name");
+}
+
+BOOST_AUTO_TEST_CASE(SignedIndexRejectsWrongSegmentCountBeforeReadingMembers)
+{
+  runFullRuntimeResponseCase(true, false, "wrong-count");
 }
 
 BOOST_AUTO_TEST_CASE(SignedManifestResponseRejectsChangedRootBeforeReadingMembers)

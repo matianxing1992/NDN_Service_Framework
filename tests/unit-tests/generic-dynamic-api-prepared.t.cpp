@@ -77,6 +77,7 @@ BOOST_AUTO_TEST_CASE(PreparedRequestServicePreservesOpaquePayloadAndRequestId)
                              payloadText.begin()));
     });
 
+  const auto copy = ctx;
   const auto requestId = user.RequestService(
     ctx,
     {providerName},
@@ -88,7 +89,7 @@ BOOST_AUTO_TEST_CASE(PreparedRequestServicePreservesOpaquePayloadAndRequestId)
   BOOST_CHECK_EQUAL(requestId, ctx.requestId);
   BOOST_CHECK(published);
   BOOST_CHECK(user.hasPendingCall(ctx.requestId));
-  BOOST_CHECK(user.RequestService(ctx,
+  BOOST_CHECK(user.RequestService(copy,
                               RequestMessage(),
                               100,
                               ServiceUser::TimeoutHandler([] (const ndn::Name&) {}),
@@ -459,7 +460,7 @@ BOOST_AUTO_TEST_CASE(LargeDataOptimizationKeepsSmallPayloadInline)
   BOOST_CHECK(!isLargeDataReferencePayload(payload));
 }
 
-BOOST_AUTO_TEST_CASE(LargeDataOptimizationPublishesReferenceForLargePayload)
+BOOST_AUTO_TEST_CASE(LargeDataOptimizationDefersPublicationUntilSubmission)
 {
   ndn::security::KeyChain keyChain("pib-memory:large-data-reference",
                                    "tpm-memory:large-data-reference");
@@ -474,22 +475,14 @@ BOOST_AUTO_TEST_CASE(LargeDataOptimizationPublishesReferenceForLargePayload)
   const std::vector<uint8_t> largePayload(2048, static_cast<uint8_t>('x'));
   const auto request = user.makeRequestWithLargeDataOptimization(
     ctx, largePayload, "image", "application/octet-stream", 1024);
-  if (!request.success) {
-    BOOST_TEST_MESSAGE("NAC-ABE large-data production unavailable in local mock: "
-                       << request.errorMessage);
-    BOOST_CHECK(!request.errorMessage.empty());
-    return;
-  }
-
-  BOOST_CHECK(request.usedLargeDataReference);
+  BOOST_REQUIRE_MESSAGE(request.success, request.errorMessage);
+  BOOST_CHECK(!request.usedLargeDataReference);
+  BOOST_CHECK(request.largeData.encryptedDataName.empty());
+  BOOST_CHECK(!request.requestMessage.getExternalPayload());
   const auto payload = request.requestMessage.getPayload();
-  const auto reference = parseLargeDataReferencePayload(payload);
-  BOOST_REQUIRE(reference);
-  BOOST_CHECK_EQUAL(reference->dataName, request.largeData.encryptedDataName);
-  BOOST_CHECK_EQUAL(reference->objectType, "application/octet-stream");
-  BOOST_CHECK_EQUAL(reference->objectId, request.largeData.objectId);
-  BOOST_CHECK_EQUAL(reference->plaintextSize, largePayload.size());
-  BOOST_CHECK(reference->encrypted);
+  BOOST_CHECK_EQUAL_COLLECTIONS(payload.begin(), payload.end(), largePayload.begin(), largePayload.end());
+  BOOST_CHECK(face.sentData.empty());
+  BOOST_CHECK(!user.hasPendingCall(ctx.requestId));
 }
 
 BOOST_AUTO_TEST_CASE(ProviderResolveLargeDataReferenceLeavesInlinePayload)

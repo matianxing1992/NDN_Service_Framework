@@ -739,11 +739,7 @@ NdnsfIntegrationEnvironment::bootstrap()
         false);
     ProducerSubscriptionGuard bootstrapSubscriptionGuard(
       *m_providerPubSub, bootstrapSubscription);
-    const std::string payload = "spec170-bootstrap";
-    m_userPubSub->publish(
-        publicationName,
-        ndn::span<const uint8_t>(reinterpret_cast<const uint8_t*>(payload.data()),
-                                 payload.size()));
+    bool published = false;
     std::vector<ndn::DummyClientFace*> providerFaces;
     providerFaces.reserve(providerCount());
     for (size_t index = 0; index < providerCount(); ++index) {
@@ -751,7 +747,7 @@ NdnsfIntegrationEnvironment::bootstrap()
     }
     pumpFaces(*m_userFace, providerFaces, *m_attributeAuthorityFace, true,
               true, [&] {
-      if (!delivered || m_attributeAuthorityPublicParameterData == 0 ||
+      if (m_attributeAuthorityPublicParameterData == 0 ||
           !m_user->isNacConsumerReadyForTest() ||
           !m_user->isNacProducerReadyForTest()) {
         return false;
@@ -762,14 +758,20 @@ NdnsfIntegrationEnvironment::bootstrap()
           return false;
         }
       }
-      return true;
+      // DummyClientFace installs the Sync Interest filters asynchronously.
+      // Wait until both ends have processed their bootstrap traffic before
+      // announcing sequence 1. Keep the same pump budget and publish once.
+      if (!published) {
+        published = true;
+        const std::string payload = "spec170-bootstrap";
+        m_userPubSub->publish(publicationName, ndn::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+      }
+      return delivered;
     });
     // The callback captures bootstrap-local state; release it before any
     // later validation can throw while the locals are still in scope.
     bootstrapSubscriptionGuard.reset();
-    if (!delivered) {
-      throw std::runtime_error("SVS bootstrap publication was not delivered");
-    }
     if (m_attributeAuthorityPublicParameterInterests == 0 ||
         m_attributeAuthorityPublicParameterData == 0) {
       throw std::runtime_error(
@@ -791,6 +793,9 @@ NdnsfIntegrationEnvironment::bootstrap()
         throw std::runtime_error(
             "Provider NAC-ABE producer public-parameter bootstrap was not completed");
       }
+    }
+    if (!delivered) {
+      throw std::runtime_error("SVS bootstrap publication was not delivered");
     }
     if (m_user->getAllowedServices().empty() ||
         m_provider->getCurrentPolicyEpoch() == 0) {

@@ -60,6 +60,17 @@ fixedTrustSchemaForTest(ndn::security::KeyChain& keyChain)
   return path.data();
 }
 
+ProviderTokenBatch
+makeBatch(size_t count)
+{
+  ProviderTokenBatch batch;
+  batch.expiresAtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count() + 55000;
+  for (size_t i = 0; i < count; ++i)
+    batch.providerTokens.push_back(makeOneTimeToken());
+  return batch;
+}
+
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(GenericDynamicApi)
@@ -123,6 +134,7 @@ BOOST_AUTO_TEST_CASE(RequestServiceTargetedBootstrapsBeforeFastPath)
                            serviceName));
   bool published = false;
   ndn::Name publishedRequestId;
+  std::string initialToken;
 
   user.setRequestPublisher(
     [&](const ndn::Name& requestId,
@@ -133,6 +145,7 @@ BOOST_AUTO_TEST_CASE(RequestServiceTargetedBootstrapsBeforeFastPath)
         size_t strategy) {
       published = true;
       publishedRequestId = requestId;
+      initialToken = requestMessage.getUserToken();
       BOOST_REQUIRE_EQUAL(providers.size(), 1);
       BOOST_CHECK_EQUAL(providers.front(), providerName);
       BOOST_CHECK_EQUAL(publishedServiceName, serviceName);
@@ -152,8 +165,9 @@ BOOST_AUTO_TEST_CASE(RequestServiceTargetedBootstrapsBeforeFastPath)
     [] (const ndn::Name&) {
       BOOST_FAIL("targeted request should not time out during publish test");
     },
-    [] (const ResponseMessage&) {
-      BOOST_FAIL("targeted request publish test should not receive a response");
+    [] (const ResponseMessage& result) {
+      BOOST_CHECK_EQUAL(result.getValidatedBatchCount(), 1);
+      BOOST_CHECK(!result.getProviderTokenBatch());
     });
 
   BOOST_CHECK(!requestId.empty());
@@ -164,19 +178,11 @@ BOOST_AUTO_TEST_CASE(RequestServiceTargetedBootstrapsBeforeFastPath)
 
   ResponseMessage bootstrapResponse;
   bootstrapResponse.setStatus(true);
-  bootstrapResponse.setUserToken("bootstrap-user-token");
-  bootstrapResponse.setTokens({
-    {"targeted.0.provider", "provider-token-0"},
-    {"targeted.0.user", "user-token-0"},
-    {"targeted.count", "1"},
-  });
-  user.addTargetedPendingCallForTokenTest(ndn::Name("/bootstrap-response"),
-                                          serviceName,
-                                          providerName,
-                                          "bootstrap-user-token");
-  BOOST_CHECK(user.handleDecryptedResponse(ndn::Name("/bootstrap-response"),
-                                           providerName,
-                                           bootstrapResponse));
+  bootstrapResponse.setUserToken(initialToken);
+  bootstrapResponse.setIssuer(123, 1);
+  const auto batch = makeBatch(1);
+  bootstrapResponse.setProviderTokenBatch(batch);
+  BOOST_REQUIRE(user.handleDecryptedResponse(requestId, providerName, bootstrapResponse));
   BOOST_CHECK_EQUAL(user.getTargetedTokenPoolSizeForTest(providerName, serviceName), 1);
 
   bool fastPathPublished = false;
@@ -188,20 +194,13 @@ BOOST_AUTO_TEST_CASE(RequestServiceTargetedBootstrapsBeforeFastPath)
         const ndn::Name&,
         const RequestMessage& requestMessage,
         size_t) {
-      if (requestMessage.getRequestMode() == tlv::TargetedRequest) {
-        fastPathPublished = true;
-        fastPathRequestId = requestId;
-        BOOST_CHECK_EQUAL(requestMessage.getTargetProvider(), providerName);
-        BOOST_CHECK_EQUAL(requestMessage.getProviderToken(), "provider-token-0");
-        BOOST_CHECK_EQUAL(requestMessage.getUserToken(), "user-token-0");
-      }
-      else {
-        // Consuming the last cached pair schedules the normal fixed-size
-        // refill.  It is a separate bootstrap publication and must not be
-        // mistaken for the application request under test.
-        BOOST_CHECK_EQUAL(requestMessage.getRequestMode(), tlv::TargetedBootstrapRequest);
-        BOOST_CHECK_EQUAL(requestMessage.getTargetProvider(), providerName);
-      }
+      BOOST_CHECK_EQUAL(requestMessage.getRequestMode(), tlv::TargetedRequest);
+      fastPathPublished = true;
+      fastPathRequestId = requestId;
+      BOOST_CHECK_EQUAL(requestMessage.getTargetProvider(), providerName);
+      BOOST_CHECK_EQUAL(requestMessage.getProviderToken(), batch.providerTokens.front());
+      BOOST_CHECK_NE(requestMessage.getUserToken(), initialToken);
+      BOOST_CHECK_EQUAL(requestMessage.getUserToken().size(), 32);
     });
   RequestMessage secondRequest;
   const auto fastRequestId = user.RequestServiceTargeted(
@@ -399,8 +398,8 @@ BOOST_AUTO_TEST_CASE(RevokedProviderCannotConsumeTargetedTokenOrExecuteHandler)
       response.setStatus(true);
       return response;
     });
-  provider.addTargetedProviderTokenForTest(requesterName, serviceName,
-                                           "provider-token", "user-token");
+  provider.seedProtectedTargetedTokenForTest(requesterName, serviceName, "provider-token",
+                                              {}, UINT64_MAX, current.getControllerVersion());
 
   auto invoke = [&] (const ndn::Name& requestId, const ControllerVersion& version) {
     auto request = makeRequestMessageWithUserToken("payload", "user-token");
@@ -512,7 +511,7 @@ BOOST_AUTO_TEST_CASE(ControllerVersionChangeEvictsOnlyAffectedProviderTargetedTo
     requesterName, unaffectedService, "provider-token-b"));
 }
 
-BOOST_AUTO_TEST_CASE(TargetedPoolProactivelyRefillsOnceAtLowWatermark)
+BOOST_AUTO_TEST_CASE(TargetedPoolRefillsOnlyFromAdmittedCalls)
 {
   // This case explicitly exercises the opt-in adaptive controller.  The
   // production default is fixed-size refill (256); keep the adaptive
@@ -545,111 +544,39 @@ BOOST_AUTO_TEST_CASE(TargetedPoolProactivelyRefillsOnceAtLowWatermark)
                            providerName,
                            serviceName));
 
-  ResponseMessage bootstrapResponse;
-  bootstrapResponse.setStatus(true);
-  bootstrapResponse.setUserToken("bootstrap-user-token");
-  std::map<std::string, std::string> tokens;
-  for (size_t i = 0; i < 16; ++i) {
-    tokens["targeted." + std::to_string(i) + ".provider"] =
-      "provider-token-" + std::to_string(i);
-    tokens["targeted." + std::to_string(i) + ".user"] =
-      "user-token-" + std::to_string(i);
+  std::vector<RequestMessage> sent;
+  user.setRequestPublisher([&] (const ndn::Name&, const ndn::Name&,
+                                const std::vector<ndn::Name>&, const ndn::Name&,
+                                const RequestMessage& message, size_t) { sent.push_back(message); });
+  std::set<std::string> userTokens;
+  std::set<std::string> spent;
+  for (size_t i = 0; i <= 16; ++i) {
+    const auto id = user.RequestServiceTargeted(providerName, serviceName, {}, 5000,
+      [] (const ndn::Name&) {}, [] (const ResponseMessage&) {});
+    BOOST_REQUIRE(!id.empty());
+    BOOST_REQUIRE_EQUAL(sent.size(), i + 1);
+    const auto& request = sent.back();
+    BOOST_CHECK_EQUAL(request.getRequestMode(), i ? tlv::TargetedRequest :
+                                                    tlv::TargetedBootstrapRequest);
+    BOOST_CHECK(userTokens.insert(request.getUserToken()).second);
+    BOOST_CHECK_EQUAL(request.getRequestCapabilities().getField("targeted.batch_hint"),
+                      i ? "1" : "16");
+    if (i) BOOST_CHECK(spent.insert(request.getProviderToken()).second);
+    ResponseMessage response;
+    response.setStatus(i == 0);
+    response.setUserToken(request.getUserToken());
+    response.setIssuer(123, 1);
+    if (i == 0 || i == 16)
+      response.setProviderTokenBatch(makeBatch(i ? 1 : 16));
+    BOOST_REQUIRE(user.handleDecryptedResponse(id, providerName, response));
+    BOOST_CHECK_EQUAL(user.getTargetedTokenPoolSizeForTest(providerName, serviceName),
+                      i == 16 ? 1 : 16 - i);
   }
-  tokens["targeted.count"] = "16";
-  bootstrapResponse.setTokens(tokens);
-  user.addTargetedPendingCallForTokenTest(ndn::Name("/bootstrap-refill"),
-                                          serviceName,
-                                          providerName,
-                                          "bootstrap-user-token");
-  BOOST_REQUIRE(user.handleDecryptedResponse(ndn::Name("/bootstrap-refill"),
-                                             providerName,
-                                             bootstrapResponse));
-  BOOST_CHECK_EQUAL(user.getTargetedTokenPoolSizeForTest(providerName, serviceName), 16);
-
-  struct PublishedCall {
-    ndn::Name requestId;
-    RequestMessage request;
-  };
-  std::vector<PublishedCall> published;
-  user.setRequestPublisher(
-    [&published] (const ndn::Name& requestId,
-                  const ndn::Name&,
-                  const std::vector<ndn::Name>&,
-                  const ndn::Name&,
-                  const RequestMessage& requestMessage,
-                  size_t) {
-      published.push_back(PublishedCall{requestId, requestMessage});
-    });
-
-  // Consuming down to the 25% low-watermark must trigger exactly one
-  // bootstrap refill, while all application calls continue using Targeted.
-  for (size_t i = 0; i < 12; ++i) {
-    BOOST_REQUIRE(!user.RequestServiceTargeted(
-      providerName,
-      serviceName,
-      RequestMessage(),
-      5000,
-      [] (const ndn::Name&) {},
-      [] (const ResponseMessage&) {}).empty());
-  }
-
-  size_t bootstrapCount = 0;
-  ndn::Name refillRequestId;
-  std::string refillUserToken;
-  for (const auto& call : published) {
-    if (call.request.getRequestMode() == tlv::TargetedBootstrapRequest) {
-      ++bootstrapCount;
-      refillRequestId = call.requestId;
-      refillUserToken = call.request.getUserToken();
-      BOOST_CHECK_EQUAL(call.request.getTokens().at("targeted.refill"), "1");
-      BOOST_CHECK_EQUAL(call.request.getTokens().at("targeted.batch_hint"), "16");
-    }
-    else {
-      BOOST_CHECK_EQUAL(call.request.getRequestMode(), tlv::TargetedRequest);
-    }
-  }
-  BOOST_CHECK_EQUAL(bootstrapCount, 1);
-  BOOST_REQUIRE(!refillRequestId.empty());
-
-  // Give the adaptive controller a measurable demand interval.  A fast
-  // refill must use the observed consumption rate rather than staying fixed
-  // at the initial batch size.
-  std::this_thread::sleep_for(std::chrono::milliseconds(120));
-  ResponseMessage refillResponse;
-  refillResponse.setStatus(true);
-  refillResponse.setUserToken(refillUserToken);
-  refillResponse.setTokens(tokens);
-  BOOST_REQUIRE(user.handleDecryptedResponse(refillRequestId,
-                                             providerName,
-                                             refillResponse));
-  BOOST_CHECK_EQUAL(user.getTargetedTokenPoolSizeForTest(providerName, serviceName), 20);
-
-  const auto publishedBeforeSecondRefill = published.size();
-  for (size_t i = 0; i < 16; ++i) {
-    BOOST_REQUIRE(!user.RequestServiceTargeted(
-      providerName,
-      serviceName,
-      RequestMessage(),
-      5000,
-      [] (const ndn::Name&) {},
-      [] (const ResponseMessage&) {}).empty());
-  }
-  size_t secondBootstrapCount = 0;
-  size_t secondBatchHint = 0;
-  for (size_t i = publishedBeforeSecondRefill; i < published.size(); ++i) {
-    const auto& call = published[i];
-    if (call.request.getRequestMode() == tlv::TargetedBootstrapRequest) {
-      ++secondBootstrapCount;
-      secondBatchHint = static_cast<size_t>(std::stoul(
-        call.request.getTokens().at("targeted.batch_hint")));
-    }
-  }
-  BOOST_CHECK_EQUAL(secondBootstrapCount, 1);
-  BOOST_CHECK_GT(secondBatchHint, 16);
-  BOOST_CHECK_LE(secondBatchHint, 256);
+  BOOST_CHECK_EQUAL(sent.size(), 17);
+  BOOST_CHECK_EQUAL(user.getPendingCallCount(), 0);
 }
 
-BOOST_AUTO_TEST_CASE(TargetedEmptyPoolCoalescesBootstrapAndUsesNormalFallback)
+BOOST_AUTO_TEST_CASE(TargetedEmptyPoolAlwaysUsesIndependentBootstrap)
 {
   ndn::security::KeyChain keyChain("pib-memory:targeted-user-coalesce",
                                    "tpm-memory:targeted-user-coalesce");
@@ -691,7 +618,7 @@ BOOST_AUTO_TEST_CASE(TargetedEmptyPoolCoalescesBootstrapAndUsesNormalFallback)
   BOOST_REQUIRE(!second.empty());
   BOOST_REQUIRE_EQUAL(publishedModes.size(), 2);
   BOOST_CHECK_EQUAL(publishedModes[0], tlv::TargetedBootstrapRequest);
-  BOOST_CHECK_EQUAL(publishedModes[1], tlv::NormalRequest);
+  BOOST_CHECK_EQUAL(publishedModes[1], tlv::TargetedBootstrapRequest);
 }
 
 BOOST_AUTO_TEST_CASE(RequestServiceTargetedRequiresUserPermission)
@@ -749,7 +676,7 @@ BOOST_AUTO_TEST_CASE(RequestServiceTargetedRequiresUserPermission)
   BOOST_CHECK(published);
 }
 
-BOOST_AUTO_TEST_CASE(TargetedBootstrapExecutesAndReturnsTokenBatch)
+BOOST_AUTO_TEST_CASE(TargetedBootstrapCannotExecuteOrMintBeforeSelection)
 {
   ndn::security::KeyChain keyChain("pib-memory:targeted-provider",
                                    "tpm-memory:targeted-provider");
@@ -787,12 +714,15 @@ BOOST_AUTO_TEST_CASE(TargetedBootstrapExecutesAndReturnsTokenBatch)
   const ndn::Name requestId("/targeted-bootstrap-1");
   const auto requestName = makeRequestNameV2(requesterName, serviceName, requestId);
   const auto response = provider.handleDecryptedRequestByName(requestName, request);
-  BOOST_CHECK(response.getStatus());
-  BOOST_CHECK_EQUAL(handlerCalls, 1);
-  BOOST_CHECK_EQUAL(response.getUserToken(), "user-token");
-  BOOST_CHECK_EQUAL(response.getTokens().at("targeted.count"), "256");
-  BOOST_CHECK(response.getTokens().find("targeted.0.provider") != response.getTokens().end());
-  BOOST_CHECK(response.getTokens().find("targeted.0.user") != response.getTokens().end());
+  BOOST_CHECK(!response.getStatus());
+  BOOST_CHECK_NE(response.getErrorInfo().find("Selection"), std::string::npos);
+  BOOST_CHECK_EQUAL(handlerCalls, 0);
+  BOOST_CHECK(!response.getProviderTokenBatch());
+  const auto staged = provider.stageBatchForTest(requesterName, serviceName, 256);
+  BOOST_REQUIRE(staged.getProviderTokenBatch());
+  BOOST_REQUIRE_EQUAL(staged.getProviderTokenBatch()->providerTokens.size(), 256);
+  for (const auto& token : staged.getProviderTokenBatch()->providerTokens)
+    BOOST_CHECK(!provider.hasTargetedProviderTokenForTest(requesterName, serviceName, token));
 }
 
 BOOST_AUTO_TEST_CASE(TargetedBootstrapUsesConfiguredBoundedTokenBatch)
@@ -831,17 +761,12 @@ BOOST_AUTO_TEST_CASE(TargetedBootstrapUsesConfiguredBoundedTokenBatch)
       return response;
     });
 
-  auto request = makeRequestMessageWithUserToken("store", "user-token");
-  request.setRequestMode(tlv::TargetedBootstrapRequest);
-  request.setTargetProvider(providerName);
-  const auto response = provider.handleDecryptedRequestByName(
-    makeRequestNameV2(requesterName, serviceName, ndn::Name("/configured-batch")),
-    request);
-
-  BOOST_REQUIRE(response.getStatus());
-  BOOST_CHECK_EQUAL(response.getTokens().at("targeted.count"), "3");
-  BOOST_CHECK(response.getTokens().find("targeted.2.provider") != response.getTokens().end());
-  BOOST_CHECK(response.getTokens().find("targeted.3.provider") == response.getTokens().end());
+  {
+    const auto staged = provider.stageBatchForTest(requesterName, serviceName, 256);
+    BOOST_REQUIRE(staged.getProviderTokenBatch());
+    BOOST_CHECK_EQUAL(staged.getProviderTokenBatch()->providerTokens.size(), 3);
+    BOOST_CHECK(staged.getTokens().empty());
+  }
 }
 
 BOOST_AUTO_TEST_CASE(TargetedBootstrapHonorsAdaptiveBatchHintWithinProviderBound)
@@ -880,29 +805,21 @@ BOOST_AUTO_TEST_CASE(TargetedBootstrapHonorsAdaptiveBatchHintWithinProviderBound
       return response;
     });
 
-  auto request = makeRequestMessageWithUserToken("store", "user-token");
-  request.setRequestMode(tlv::TargetedBootstrapRequest);
-  request.setTargetProvider(providerName);
-  request.setTokens({{"targeted.batch_hint", "12"}});
-  auto response = provider.handleDecryptedRequestByName(
-    makeRequestNameV2(requesterName, serviceName, ndn::Name("/hint-12")),
-    request);
-  BOOST_REQUIRE(response.getStatus());
-  BOOST_CHECK_EQUAL(response.getTokens().at("targeted.count"), "12");
-  BOOST_CHECK(response.getTokens().find("targeted.11.provider") != response.getTokens().end());
-  BOOST_CHECK(response.getTokens().find("targeted.12.provider") == response.getTokens().end());
-
-  request.setTokens({{"targeted.batch_hint", "9999"}});
-  response = provider.handleDecryptedRequestByName(
-    makeRequestNameV2(requesterName, serviceName, ndn::Name("/hint-cap")),
-    request);
-  BOOST_REQUIRE(response.getStatus());
-  BOOST_CHECK_EQUAL(response.getTokens().at("targeted.count"), "256");
-  BOOST_CHECK(response.getTokens().find("targeted.255.provider") != response.getTokens().end());
-  BOOST_CHECK(response.getTokens().find("targeted.256.provider") == response.getTokens().end());
+  {
+    const auto staged = provider.stageBatchForTest(requesterName, serviceName, 12);
+    BOOST_REQUIRE(staged.getProviderTokenBatch());
+    BOOST_CHECK_EQUAL(staged.getProviderTokenBatch()->providerTokens.size(), 12);
+    BOOST_CHECK(staged.getTokens().empty());
+  }
+  {
+    const auto staged = provider.stageBatchForTest(requesterName, serviceName, 9999);
+    BOOST_REQUIRE(staged.getProviderTokenBatch());
+    BOOST_CHECK_EQUAL(staged.getProviderTokenBatch()->providerTokens.size(), 32);
+    BOOST_CHECK(staged.getTokens().empty());
+  }
 }
 
-BOOST_AUTO_TEST_CASE(TargetedUserStoresFullAdvertised256PairBatch)
+BOOST_AUTO_TEST_CASE(TargetedUserStoresFullAdvertised256TokenBatch)
 {
   ndn::security::KeyChain keyChain("pib-memory:targeted-user-256",
                                    "tpm-memory:targeted-user-256");
@@ -926,15 +843,8 @@ BOOST_AUTO_TEST_CASE(TargetedUserStoresFullAdvertised256PairBatch)
   ResponseMessage response;
   response.setStatus(true);
   response.setUserToken("user-token-256");
-  std::map<std::string, std::string> tokens;
-  for (size_t i = 0; i < 256; ++i) {
-    tokens["targeted." + std::to_string(i) + ".provider"] =
-      "provider-token-" + std::to_string(i);
-    tokens["targeted." + std::to_string(i) + ".user"] =
-      "user-token-" + std::to_string(i);
-  }
-  tokens["targeted.count"] = "256";
-  response.setTokens(tokens);
+  response.setIssuer(123, 1);
+  response.setProviderTokenBatch(makeBatch(256));
   user.addTargetedPendingCallForTokenTest(ndn::Name("/bootstrap-256"),
                                           serviceName,
                                           providerName,
@@ -975,14 +885,13 @@ BOOST_AUTO_TEST_CASE(TargetedServiceConsumesCachedTokenForFastPath)
       response.setStatus(true);
       return response;
     });
-  provider.addTargetedProviderTokenForTest(requesterName,
-                                           serviceName,
-                                           "provider-token",
-                                           "user-token");
+  provider.seedProtectedTargetedTokenForTest(requesterName, serviceName, "provider-token",
+                                              {}, UINT64_MAX, ControllerVersion{123456, 1});
 
   auto request = makeRequestMessageWithUserToken("arm", "user-token");
   request.setRequestMode(tlv::TargetedRequest);
   request.setTargetProvider(providerName);
+  request.setControllerVersion(ControllerVersion{123456, 1});
   request.setProviderToken("provider-token");
 
   const ndn::Name requestId("/targeted-1");
@@ -1067,26 +976,22 @@ BOOST_AUTO_TEST_CASE(NormalAndTargetedRegistrationsCoexistForSameService)
   const auto bootstrapResponse = provider.handleDecryptedRequestByName(
     makeRequestNameV2(requesterName, serviceName, ndn::Name("/bootstrap-coexist")),
     bootstrapRequest);
-  BOOST_REQUIRE(bootstrapResponse.getStatus());
-  BOOST_CHECK_EQUAL(normalCalls, 1);
-  BOOST_CHECK_EQUAL(targetedCalls, 1);
-  BOOST_CHECK_EQUAL(responsePayloadToString(bootstrapResponse), "targeted");
-  BOOST_CHECK_EQUAL(bootstrapResponse.getTokens().at("targeted.count"), "256");
+  BOOST_CHECK(!bootstrapResponse.getStatus());
+  BOOST_CHECK(!bootstrapResponse.getProviderTokenBatch());
 
   auto targetedRequest = makeRequestMessageWithUserToken("get", "fast-user-token");
   targetedRequest.setRequestMode(tlv::TargetedRequest);
   targetedRequest.setTargetProvider(providerName);
+  targetedRequest.setControllerVersion(ControllerVersion{123456, 1});
   targetedRequest.setProviderToken("provider-token");
-  provider.addTargetedProviderTokenForTest(requesterName,
-                                           serviceName,
-                                           "provider-token",
-                                           "fast-user-token");
+  provider.seedProtectedTargetedTokenForTest(requesterName, serviceName, "provider-token",
+                                              {}, UINT64_MAX, ControllerVersion{123456, 1});
   const auto targetedResponse = provider.handleDecryptedRequestByName(
     makeRequestNameV2(requesterName, serviceName, ndn::Name("/targeted-coexist")),
     targetedRequest);
   BOOST_REQUIRE(targetedResponse.getStatus());
   BOOST_CHECK_EQUAL(normalCalls, 1);
-  BOOST_CHECK_EQUAL(targetedCalls, 2);
+  BOOST_CHECK_EQUAL(targetedCalls, 1);
   BOOST_CHECK_EQUAL(responsePayloadToString(targetedResponse), "targeted");
 }
 
@@ -1148,25 +1053,22 @@ BOOST_AUTO_TEST_CASE(ExplicitNormalAndTargetedInvocationModeRegistersBothPaths)
   const auto bootstrapResponse = provider.handleDecryptedRequestByName(
     makeRequestNameV2(requesterName, serviceName, ndn::Name("/bootstrap-explicit-mode")),
     bootstrapRequest);
-  BOOST_REQUIRE(bootstrapResponse.getStatus());
-  BOOST_CHECK_EQUAL(responsePayloadToString(bootstrapResponse), "telemetry");
-  BOOST_CHECK_EQUAL(bootstrapResponse.getTokens().at("targeted.count"), "256");
-  BOOST_CHECK_EQUAL(calls, 2);
+  BOOST_CHECK(!bootstrapResponse.getStatus());
+  BOOST_CHECK(!bootstrapResponse.getProviderTokenBatch());
 
   auto targetedRequest = makeRequestMessageWithUserToken("get", "fast-user-token");
   targetedRequest.setRequestMode(tlv::TargetedRequest);
   targetedRequest.setTargetProvider(providerName);
+  targetedRequest.setControllerVersion(ControllerVersion{123456, 1});
   targetedRequest.setProviderToken("provider-token");
-  provider.addTargetedProviderTokenForTest(requesterName,
-                                           serviceName,
-                                           "provider-token",
-                                           "fast-user-token");
+  provider.seedProtectedTargetedTokenForTest(requesterName, serviceName, "provider-token",
+                                              {}, UINT64_MAX, ControllerVersion{123456, 1});
   const auto targetedResponse = provider.handleDecryptedRequestByName(
     makeRequestNameV2(requesterName, serviceName, ndn::Name("/targeted-explicit-mode")),
     targetedRequest);
   BOOST_REQUIRE(targetedResponse.getStatus());
   BOOST_CHECK_EQUAL(responsePayloadToString(targetedResponse), "telemetry");
-  BOOST_CHECK_EQUAL(calls, 3);
+  BOOST_CHECK_EQUAL(calls, 2);
 }
 
 BOOST_AUTO_TEST_CASE(TargetedProviderRequiresPermissionAndUserToken)
@@ -1442,11 +1344,10 @@ BOOST_AUTO_TEST_CASE(ReplayedTargetedRuntimeRequestExecutesOnce)
   auto request = makeRequestMessageWithUserToken("arm", "replay-user-token");
   request.setRequestMode(tlv::TargetedRequest);
   request.setTargetProvider(providerName);
+  request.setControllerVersion(ControllerVersion{123456, 1});
   request.setProviderToken("provider-token");
-  provider.addTargetedProviderTokenForTest(requesterName,
-                                           serviceName,
-                                           "provider-token",
-                                           "replay-user-token");
+  provider.seedProtectedTargetedTokenForTest(requesterName, serviceName, "provider-token",
+                                              {}, UINT64_MAX, ControllerVersion{123456, 1});
   const auto block = request.WireEncode();
   const ndn::Buffer encoded(block.data(), block.size());
   const ndn::Name requestId("/targeted-replay");
@@ -1503,6 +1404,7 @@ BOOST_AUTO_TEST_CASE(TargetedTokenFailuresNeverInvokeRegisteredHandler)
     auto request = makeRequestMessageWithUserToken("payload", userToken);
     request.setRequestMode(tlv::TargetedRequest);
     request.setTargetProvider(providerName);
+    request.setControllerVersion(ControllerVersion{123456, 1});
     request.setProviderToken(providerToken);
     return provider.handleDecryptedRequestByName(
       makeRequestNameV2(requesterName, serviceName, ndn::Name(requestSuffix)), request);
@@ -1513,21 +1415,20 @@ BOOST_AUTO_TEST_CASE(TargetedTokenFailuresNeverInvokeRegisteredHandler)
   BOOST_CHECK(!invoke("/unknown-provider", "user-token", "unknown-token").getStatus());
   BOOST_CHECK_EQUAL(handlerCalls, 0);
 
-  provider.addTargetedProviderTokenForTest(requesterName,
-                                           serviceName,
-                                           "provider-token",
-                                           "expected-user-token");
-  BOOST_CHECK(!invoke("/mismatched-user", "wrong-user-token", "provider-token").getStatus());
+  provider.seedProtectedTargetedTokenForTest(requesterName, serviceName, "provider-token",
+                                              {}, UINT64_MAX, ControllerVersion{123456, 1});
+  BOOST_CHECK(!invoke("/empty-user", "", "provider-token").getStatus());
   BOOST_CHECK_EQUAL(handlerCalls, 0);
 
   // The synchronous compatibility entry must not bypass protected input
-  // handling merely because a valid legacy token pair is present. Rejection
-  // must leave that pair available for the ordinary invocation below.
+  // handling merely because a valid token is present. Rejection
+  // must leave that token available for the ordinary invocation below.
   for (unsigned variant = 0; variant < 3; ++variant) {
     auto protectedRequest = makeRequestMessageWithUserToken("payload", "expected-user-token");
     protectedRequest.setRequestMode(tlv::TargetedRequest);
     protectedRequest.setTargetProvider(providerName);
     protectedRequest.setProviderToken("provider-token");
+    protectedRequest.setControllerVersion({123456, 1});
     RequestCapabilities caps;
     if (variant != 1) caps.setField("RequestScopedConfidentialityV1", "required");
     if (variant != 0) caps.setField(detail::TARGETED_KEY_ENVELOPE_FIELD, "00");
@@ -1585,9 +1486,9 @@ BOOST_AUTO_TEST_CASE(ProtectedTargetedTokenConsumptionChecksLifetimeAndRegistrat
   request.setControllerVersion(ControllerVersion{123456, 2});
   BOOST_CHECK(!consume());
   request.setControllerVersion(version);
-  request.setUserToken("wrong-user-token");
+  request.setUserToken("");
   BOOST_CHECK(!consume());
-  request.setUserToken("user-token");
+  request.setUserToken(makeOneTimeToken());
   BOOST_CHECK(!provider.consumeProtectedTargetedTokenForTest(requester, service, request, false));
   provider.setUseTokens(false);
   BOOST_CHECK(!consume());
@@ -1598,6 +1499,17 @@ BOOST_AUTO_TEST_CASE(ProtectedTargetedTokenConsumptionChecksLifetimeAndRegistrat
   request.setProviderToken("legacy");
   BOOST_CHECK(!consume());
   BOOST_CHECK(provider.hasTargetedProviderTokenForTest(requester, service, "legacy"));
+  seed("concurrent", now + 60000);
+  std::atomic<unsigned> winners{0};
+  std::vector<std::thread> contenders;
+  for (int i = 0; i < 8; ++i) {
+    contenders.emplace_back([&] {
+      if (consume()) ++winners;
+    });
+  }
+  for (auto& thread : contenders)
+    thread.join();
+  BOOST_CHECK_EQUAL(winners.load(), 1U);
   seed("old-registration", now + 60000);
   registration.close();
   auto successor = provider.addScopedTargetedService(service, handler);
@@ -1749,13 +1661,10 @@ BOOST_AUTO_TEST_CASE(TargetedResponseAndTimeoutHaveExactlyOneTerminalCallback)
                            tlv::UserPermission,
                            providerName,
                            serviceName));
+  std::string sentToken;
   user.setRequestPublisher(
-    [] (const ndn::Name&,
-        const ndn::Name&,
-        const std::vector<ndn::Name>&,
-        const ndn::Name&,
-        const RequestMessage&,
-        size_t) {});
+    [&] (const ndn::Name&, const ndn::Name&, const std::vector<ndn::Name>&, const ndn::Name&,
+         const RequestMessage& request, size_t) { sentToken = request.getUserToken(); });
 
   size_t timeoutCallbacks = 0;
   size_t responseCallbacks = 0;
@@ -1774,7 +1683,7 @@ BOOST_AUTO_TEST_CASE(TargetedResponseAndTimeoutHaveExactlyOneTerminalCallback)
 
   ResponseMessage responseFirst;
   responseFirst.setStatus(true);
-  responseFirst.setUserToken("user-token-response-first");
+  responseFirst.setUserToken(sentToken);
   BOOST_CHECK(user.handleDecryptedResponse(responseFirstId,
                                            providerName,
                                            responseFirst));
@@ -1805,7 +1714,7 @@ BOOST_AUTO_TEST_CASE(TargetedResponseAndTimeoutHaveExactlyOneTerminalCallback)
 
   ResponseMessage timeoutFirst;
   timeoutFirst.setStatus(true);
-  timeoutFirst.setUserToken("user-token-timeout-first");
+  timeoutFirst.setUserToken(sentToken);
   BOOST_CHECK(!user.handleDecryptedResponse(timeoutFirstId,
                                             providerName,
                                             timeoutFirst));

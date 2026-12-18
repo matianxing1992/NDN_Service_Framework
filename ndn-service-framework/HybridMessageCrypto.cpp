@@ -92,6 +92,13 @@ isCompactHexKeyId(const std::string& value)
 } // namespace
 
 std::string
+makeOneTimeToken()
+{
+  const auto bytes = randomBuffer(16);
+  return hexEncode({bytes.data(), bytes.size()});
+}
+
+std::string
 hybridCompactKeyId(const std::string& keyId)
 {
     if (isCompactHexKeyId(keyId)) {
@@ -1394,6 +1401,29 @@ makeInvocationProtection(const ndn::Name& name, const ndn::Name& service,
     {3, 1, wire(service)}, {4, 1, wire(producer)}, {5, 1, wire(readers.recipient)},
     {6, 2, {readers.policy.begin(), readers.policy.end()}},
     {7, 1, wire(parameters)}, {8, 4, {bytes->begin(), bytes->end()}}
+  });
+  return readers;
+}
+
+InvocationProtection
+makeAssignmentProtection(const ndn::Name& user, const ndn::Name& provider,
+    const ndn::Name& service, const ndn::Name& id, const std::string& role,
+    uint64_t attempt, const std::string& contentDigest,
+    const ndn::Name& parameters, const std::string& parameterDigest)
+{
+  if (role.empty() || role.size() > 1024 || !attempt || contentDigest.size() != 71 ||
+      contentDigest.compare(0, 7, "sha256:") != 0)
+    throw std::invalid_argument("invalid assignment identity");
+  const auto selection = makeServiceSelectionNameV2(user, provider, service, id);
+  auto readers = makeInvocationProtection(selection, service, user, parameters, parameterDigest);
+  const auto& wire = selection.wireEncode();
+  const auto digest = ndn::fromHex(std::string_view(contentDigest).substr(7));
+  std::vector<uint8_t> ordinal(8);
+  for (auto i = ordinal.rbegin(); i != ordinal.rend(); ++i, attempt >>= 8)
+    *i = static_cast<uint8_t>(attempt);
+  readers.scope = "/NDNSF/Assignment/v3/" + computeNamingDigest("NDNSF.Assignment.v3", {
+    {1, 1, {wire.begin(), wire.end()}}, {2, 2, {readers.scope.begin(), readers.scope.end()}},
+    {3, 2, {role.begin(), role.end()}}, {4, 3, ordinal}, {5, 4, {digest->begin(), digest->end()}}
   });
   return readers;
 }

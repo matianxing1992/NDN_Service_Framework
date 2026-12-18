@@ -71,6 +71,7 @@ namespace ndn_service_framework{
         // True only for an ACK delivered through the validated ServiceUser
         // subscription path. Direct/unit fixtures leave this false.
         bool trustSchemaValidated = false;
+        ndn::Name publicationActor{};
     };
 
     struct AckSelectionCandidate
@@ -233,7 +234,7 @@ namespace ndn_service_framework{
     {
         ndn::Name serviceName;
         ndn::Name requestId;
-        mutable bool used = false;
+        std::shared_ptr<std::atomic_bool> used = std::make_shared<std::atomic_bool>(false);
     };
 
     /** Core-owned policy for immutable large-data publication. */
@@ -255,6 +256,13 @@ namespace ndn_service_framework{
         std::optional<PublishedContentName> contentName;
         // Historical descriptor supplied by the publication owner for exact, read-only lookup.
         std::optional<LegacyName> legacyName;
+        struct Assignment
+        {
+            ndn::Name provider;
+            std::string role;
+            uint64_t attempt;
+        };
+        std::optional<Assignment> assignment;
     };
 
     struct LargeDataPublishResult
@@ -1696,6 +1704,7 @@ namespace ndn_service_framework{
               ~LargeResponseFetch();
               void stop();
               bool terminal = false;
+              ndn::ScopedPendingInterestHandle exact;
               std::shared_ptr<ndn::SegmentFetcher> fetcher;
               std::shared_ptr<detail::SegmentManifestFetch> manifestFetcher;
               ndn::signal::ScopedConnection onValidated;
@@ -1719,7 +1728,13 @@ namespace ndn_service_framework{
             void
             startLargeResponseReferenceFetch(ResponseMessage response,
                 const ndn::Name& responseName, const ndn::Name& serviceName,
-                const ndn::Name& requestId, const ndn::Name& providerName);
+                const ndn::Name& requestId, const ndn::Name& providerName,
+                std::optional<LargeDataReference> index = std::nullopt);
+
+            bool acceptsInvocationResponse(const ndn::Name& id, const ndn::Name& provider,
+                                           const ResponseMessage& response) const;
+            bool fetchInvocationResult(const ndn::Name& id, const ndn::Name& provider,
+                                       ResponseMessage response);
 
             std::optional<RequestNameV2>
             resolvePendingPublicationContext(const ndn::Name& messageName) const;
@@ -1814,8 +1829,20 @@ namespace ndn_service_framework{
                 bool scheduleAckTimeoutAfterPublish = false;
                 bool scheduleImmediateAckTimeoutAfterPublish = false;
                 bool ackWindowExpired = false;
+                bool builtInRandom = false;
+                bool ackDecisionMade = false;
+                struct AckArrival
+                {
+                    ndn::Name publication;
+                    uint64_t receivedAtUs;
+                    bool inWindow;
+                };
+                std::map<ndn::Name, AckArrival> ackArrivals;
+                std::optional<StoredAck> lateRandomAck;
                 bool providerSelected = false;
                 bool targetedMode = false;
+                uint64_t targetedPoolVersion = 0;
+                uint64_t targetedBoot = 0;
                 bool timedOut = false;
                 bool timeoutGraceActive = false;
                 ndn::scheduler::EventId requestTimeoutEvent;
@@ -1853,7 +1880,8 @@ namespace ndn_service_framework{
                     RequestSecurityBinding binding;
                     ndn::Name inputDataName;
                 };
-                ndn::Buffer requestScopedPlaintext;
+                std::optional<ndn::Buffer> requestScopedPlaintext;
+                std::optional<ExternalPayload> sharedInput;
                 std::optional<RequestKeyBundle> requestScopedKeys;
                 std::optional<RequestSecurityBinding> requestScopedBinding;
                 ndn::Name requestScopedInputDataName;
@@ -1879,6 +1907,8 @@ namespace ndn_service_framework{
                 std::string collaborationCommittedPlanDigest;
                 uint64_t collaborationAcksClosedAtUs = 0;
                 std::map<std::string, ndn::Buffer> collaborationAssignments;
+                // Only new objects not yet exposed by a committed Selection.
+                std::map<ndn::Name, std::vector<LargeDataPublishResult>> stagedAssignments;
                 // One generated key per committed collaboration dependency
                 // scope.  The keys are carried only in the framework-owned
                 // assignment envelope and are reused for an idempotent
@@ -1905,39 +1935,21 @@ namespace ndn_service_framework{
                 ndn::Buffer streamEventKey;
             };
 
-            struct TargetedTokenPair
+            struct TargetedToken
             {
-                std::string providerToken;
-                std::string userToken;
-                uint64_t protectedExpiresAtMs = 0;
-                uint64_t registrationGeneration = 0;
+                std::string value;
+                uint64_t expiresAtMs = 0;
             };
 
             struct TargetedTokenPoolControl
             {
+                uint64_t version = 0;
+                ControllerVersion authority{};
+                uint64_t boot = 0;
+                uint64_t generation = 0;
                 size_t nextBatch = 0;
-                size_t capacity = 0;
                 size_t consumedSinceStore = 0;
                 uint64_t lastStoredAtUs = 0;
-                uint64_t refillStartedAtUs = 0;
-                bool observed = false;
-                bool refillInFlight = false;
-            };
-
-            struct TargetedStreamOffer
-            {
-                std::string providerBootEpoch;
-                std::string recipientCertName;
-                std::string recipientCertDigest;
-                std::string recipientPublicKey;
-                bool protectedCarrierAllowed = false;
-                bool inlineSignedInputAllowed = false;
-                bool binaryKeyEnvelopeAllowed = false;
-                bool compactKeyEnvelopeAllowed = false;
-                bool securityProfileReferenceAllowed = false;
-                uint64_t expiresAtMs = 0;
-                uint64_t registrationGeneration = 0;
-                ControllerVersion controllerVersion{};
             };
 
             /**
@@ -2003,7 +2015,12 @@ namespace ndn_service_framework{
                 ndn_service_framework::RequestMessage& requestMessage,
                 const ndn::Name& serviceName,
                 const ndn::Name& requestId,
-                ndn::Buffer& plaintext) const;
+                std::optional<ndn::Buffer>& plaintext) const;
+            void prepareInvocationInput(PendingCall& call, const ndn::Name& id);
+            void publishRequestInput(PendingCall& call, const ndn::Name& id,
+                                     const RequestSecurityBinding& binding,
+                                     const ndn::Buffer& key, const std::string& keyId,
+                                     uint64_t lifetimeMs, bool manifest);
             /** Internal recipient preparation after Controller and authenticated
              * offer admission; retains per-request keys and plaintext lifetime. */
             void prepareRequestScopedRecipient(
@@ -2045,6 +2062,10 @@ namespace ndn_service_framework{
 
             bool evaluateCustomAckSelection(PendingCall& pendingCall);
 
+            bool externalizeCollaborationEnvelope(const ndn::Name& provider,
+                const ndn::Name& service, const ndn::Name& id,
+                CollaborationAssignmentEnvelope& envelope);
+
             ndn::Buffer externalizeLargeCollaborationAssignment(
                 const ndn::Name& providerName,
                 const ndn::Name& serviceName,
@@ -2061,7 +2082,7 @@ namespace ndn_service_framework{
             void recordObservedAckProvider(const ndn::Name& serviceName,
                                            const ndn::Name& providerName,
                                            uint64_t timestampUs);
-            size_t getRecentAckProviderCount(const ndn::Name& serviceName,
+            size_t getRecentAckProviderCount(const PendingCall& call,
                                              uint64_t nowUs);
             bool collaborationAckRoleCoverageSatisfied(const ndn::Name& requestId,
                                                        const PendingCall& pendingCall) const;
@@ -2127,25 +2148,9 @@ namespace ndn_service_framework{
             static std::string makeTargetedTokenPoolKey(
                 const ndn::Name& providerName,
                 const ndn::Name& serviceName);
-            bool popTargetedTokenPair(const ndn::Name& providerName,
-                                      const ndn::Name& serviceName,
-                                      TargetedTokenPair& pair);
-            bool popProtectedTargetedTokenPair(const ndn::Name& providerName,
-                const ndn::Name& serviceName, const ControllerVersion& version,
-                TargetedTokenPair& pair, TargetedStreamOffer& offer,
-                const std::string& expectedProviderBoot = {});
-            void storeTargetedTokenPairs(const ndn::Name& providerName,
-                                         const ndn::Name& serviceName,
-                                         const ndn_service_framework::ResponseMessage& responseMessage);
-            size_t getTargetedTokenBatchHint(const ndn::Name& providerName,
-                                             const ndn::Name& serviceName);
-            bool markTargetedTokenRefillInFlight(const ndn::Name& providerName,
-                                                 const ndn::Name& serviceName,
-                                                 size_t requestedBatch);
-            void clearTargetedTokenRefill(const ndn::Name& providerName,
-                                          const ndn::Name& serviceName);
-            void maybeRefillTargetedTokenPool(const ndn::Name& providerName,
-                                              const ndn::Name& serviceName);
+            std::string takeTargetedToken(const ndn::Name& provider, PendingCall& call,
+                                          const std::string& expectedBoot, size_t& hint);
+            void finishTargetedCall(const PendingCall& call, ResponseMessage* response);
 
             static const StoredAck* findStoredAck(
                 const PendingCall& pendingCall,
@@ -2398,14 +2403,9 @@ namespace ndn_service_framework{
 
             std::map<ndn::Name, size_t> m_strategyMap;
 
-            // a map used for load balancing requestID 
-            std::map<ndn::Name, std::vector<AckInfo>> m_AckInfoMap;
-
             ConfigManager m_configManager;
 
-            std::map<ndn::Name, int> m_sessionIDMap;
-
-            std::mutex svs_mutex;
+            PublicationHistory m_publications;
 
             std::map<ndn::Name, PendingCall> m_pendingCalls;
             std::mutex m_verifiedCollaborationMutex;
@@ -2424,10 +2424,10 @@ namespace ndn_service_framework{
             std::map<ndn::Name, uint64_t> m_streamInactivityEpochs;
             std::map<ndn::Name, ndn::Buffer> m_streamEventKeysPending;
             std::mutex m_targetedTokenPoolsMutex;
-            std::map<std::string, std::deque<TargetedTokenPair>> m_targetedTokenPools;
+            std::map<std::string, std::deque<TargetedToken>> m_targetedTokenPools;
             std::map<std::string, TargetedTokenPoolControl>
                 m_targetedTokenPoolControls;
-            std::map<std::string, TargetedStreamOffer> m_targetedStreamOffers;
+            uint64_t m_nextTargetedPoolVersion = 0;
             std::map<ndn::Name, std::map<std::string, uint64_t>>
                 m_recentAckProvidersByService;
             std::map<ndn::Name, PendingCallTraceRecord> m_pendingCallTraceHistory;

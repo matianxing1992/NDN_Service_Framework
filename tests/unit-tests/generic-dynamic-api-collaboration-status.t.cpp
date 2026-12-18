@@ -335,8 +335,7 @@ BOOST_AUTO_TEST_CASE(LargeThreeRoleCollaborationPublishesBoundedProviderProjecti
     BOOST_CHECK_EQUAL(parsed->nameSpace, "NDNSF");
     BOOST_CHECK_EQUAL(parsed->category, "blob");
     BOOST_REQUIRE_EQUAL(parsed->suffix.size(), 6);
-    const auto label = "selection-assignment-" + provider.toUri() + "-" + envelope.role +
-                       "-" + reference->digest.substr(7, 16);
+    const auto label = "selection-assignment-" + reference->digest.substr(7, 16);
     BOOST_CHECK(matchesNamingLabelComponent(parsed->suffix[0], label));
     BOOST_CHECK_EQUAL(parsed->suffix[1].value_size(), 32);
     BOOST_CHECK(parsed->suffix[2] == makeNamingDigestComponent(reference->digest.substr(7)));

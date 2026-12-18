@@ -273,33 +273,6 @@ public:
     return pending->second.selectionPublishedProviders;
   }
 
-  void
-  deliverPlaintextAckPublicationForTest(
-      const ndn::Name& providerName,
-      const ndn::Name& serviceName,
-      const ndn::Name& requestId,
-      const RequestAckMessage& ackMessage,
-      ndn::KeyChain& signingKeys,
-      const ndn::security::Certificate& signer)
-  {
-    const auto ackName = makeRequestAckNameV2(providerName, identity,
-                                               serviceName, requestId);
-    const auto ackBlock = ackMessage.WireEncode();
-    const ndn::Buffer ackBuffer(ackBlock.data(), ackBlock.size());
-    ndn::Data signedPacket(ackName);
-    signedPacket.setContent(ackBuffer);
-    signingKeys.sign(signedPacket, ndn::security::signingByCertificate(signer));
-    const std::optional<ndn::Data> packet(signedPacket);
-    const ndn::Name producerPrefix = ndn::Name(providerName).append("provider").append("1");
-    const ndn::svs::SVSPubSub::SubscriptionData publication{
-      ackName,
-      ndn::span<const uint8_t>(ackBuffer.data(), ackBuffer.size()),
-      producerPrefix,
-      1,
-      packet};
-    OnRequestAck(publication);
-  }
-
   std::map<std::string, std::string>
   getSelectionDigestsByProvider(const ndn::Name& requestId) const
   {
@@ -500,6 +473,8 @@ public:
     pendingCall.requestMessage.setRequestMode(tlv::TargetedRequest);
     pendingCall.requestMessage.setTargetProvider(providerName);
     pendingCall.targetedMode = true;
+    size_t hint = 0;
+    takeTargetedToken(providerName, pendingCall, {}, hint);
     pendingCall.expectedResponseProviders.push_back(providerName);
     m_pendingCalls[requestId] = pendingCall;
   }
@@ -512,7 +487,7 @@ public:
   {
     m_targetedTokenPools[
       makeTargetedTokenPoolKey(providerName, serviceName)].push_back(
-        TargetedTokenPair{providerToken, userToken});
+        TargetedToken{providerToken, UINT64_MAX});
   }
 
   size_t
@@ -619,8 +594,7 @@ public:
                                 const RequestMessage& requestMessage,
                                 const std::string& providerToken)
   {
-    ndn::Name key(requesterName);
-    key.append(serviceName).append(requestId);
+    const auto key = makeRequestNameV2(requesterName, serviceName, requestId);
     std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
     pendingRequests[key] = std::make_shared<RequestMessage>(requestMessage);
     pendingProviderTokens[key] = providerToken;
@@ -631,8 +605,7 @@ public:
                                const ndn::Name& serviceName,
                                const ndn::Name& requestId)
   {
-    ndn::Name key(requesterName);
-    key.append(serviceName).append(requestId);
+    const auto key = makeRequestNameV2(requesterName, serviceName, requestId);
     return attachStreamLifecycle(key);
   }
 
@@ -641,8 +614,7 @@ public:
                             const ndn::Name& serviceName,
                             const ndn::Name& requestId) const
   {
-    ndn::Name key(requesterName);
-    key.append(serviceName).append(requestId);
+    const auto key = makeRequestNameV2(requesterName, serviceName, requestId);
     return getStreamLifecycle(key);
   }
 
@@ -656,8 +628,7 @@ public:
   {
     addPendingRequestForTokenTest(requesterName, serviceName, requestId,
                                   requestMessage, providerToken);
-    ndn::Name key(requesterName);
-    key.append(serviceName).append(requestId);
+    const auto key = makeRequestNameV2(requesterName, serviceName, requestId);
     std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
     pendingReservationLeases[key] = lease;
   }
@@ -683,8 +654,7 @@ public:
                                     const ndn::Name& serviceName,
                                     const ndn::Name& requestId)
   {
-    ndn::Name key(requesterName);
-    key.append(serviceName).append(requestId);
+    const auto key = makeRequestNameV2(requesterName, serviceName, requestId);
     cleanupPendingRequestState(key);
   }
 
@@ -696,8 +666,7 @@ public:
       ndn::time::milliseconds ttl = ndn::time::seconds(30),
       bool authoritative = false)
   {
-    ndn::Name key(requesterName);
-    key.append(serviceName).append(requestId);
+    const auto key = makeRequestNameV2(requesterName, serviceName, requestId);
     schedulePendingRequestCleanup(key, ttl, authoritative);
   }
 
@@ -707,8 +676,7 @@ public:
       const ndn::Name& serviceName,
       const ndn::Name& requestId) const
   {
-    ndn::Name key(requesterName);
-    key.append(serviceName).append(requestId);
+    const auto key = makeRequestNameV2(requesterName, serviceName, requestId);
     std::lock_guard<std::mutex> lock(m_pendingCleanupDeadlineMutex);
     const auto found = m_pendingCleanupExpiryUnixMs.find(key);
     return found == m_pendingCleanupExpiryUnixMs.end() ? 0 : found->second;
@@ -719,8 +687,7 @@ public:
                                    const ndn::Name& serviceName,
                                    const ndn::Name& requestId)
   {
-    ndn::Name key(requesterName);
-    key.append(serviceName).append(requestId);
+    const auto key = makeRequestNameV2(requesterName, serviceName, requestId);
     return expirePendingRequestState(key);
   }
 
@@ -729,8 +696,7 @@ public:
                                 const ndn::Name& serviceName,
                                 const ndn::Name& requestId) const
   {
-    ndn::Name key(requesterName);
-    key.append(serviceName).append(requestId);
+    const auto key = makeRequestNameV2(requesterName, serviceName, requestId);
     std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
     return pendingRequests.find(key) != pendingRequests.end();
   }
@@ -740,8 +706,7 @@ public:
                                  const ndn::Name& serviceName,
                                  const ndn::Name& requestId) const
   {
-    ndn::Name key(requesterName);
-    key.append(serviceName).append(requestId);
+    const auto key = makeRequestNameV2(requesterName, serviceName, requestId);
     std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
     return pendingProviderTokens.find(key) != pendingProviderTokens.end();
   }
@@ -794,7 +759,7 @@ public:
       makeProviderTokenHashForTest(requesterName, serviceName, providerToken);
     std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
     m_targetedProviderTokens[tokenHash] =
-      TargetedProviderTokenState{requesterName, serviceName, userToken};
+      TargetedProviderTokenState{requesterName, serviceName};
   }
 
   bool
@@ -809,6 +774,18 @@ public:
            m_targetedProviderTokens.end();
   }
 
+  ResponseMessage stageBatchForTest(const ndn::Name& requester, const ndn::Name& service,
+                                    size_t hint)
+  {
+    TokenPublication publication;
+    publication.registration = m_services.at(service).registrationState;
+    publication.version = {123456, 1};
+    publication.deadline = UINT64_MAX;
+    ResponseMessage response;
+    attachTargetedTokenBatch(requester, service, hint, response, publication);
+    return response;
+  }
+
   void seedProtectedTargetedTokenForTest(const ndn::Name& requester,
       const ndn::Name& service, const std::string& token, const std::string& userToken,
       uint64_t expiresAtMs, const ControllerVersion& version)
@@ -818,8 +795,7 @@ public:
       std::lock_guard<std::mutex> lock(m_registrationControl->mutex);
       registration = m_services.at(service).registrationState;
     }
-    TargetedProviderTokenState state{requester, service, userToken};
-    state.protectedCarrierAllowed = true;
+    TargetedProviderTokenState state{requester, service};
     state.expiresAtMs = expiresAtMs;
     state.controllerVersion = version;
     state.registrationState = registration;

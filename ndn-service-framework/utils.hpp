@@ -1,6 +1,9 @@
 #ifndef NDN_SERVICE_FRAMEWORK_UTILS_HPP
 #define NDN_SERVICE_FRAMEWORK_UTILS_HPP
 
+#include <chrono>
+#include <map>
+#include <mutex>
 #include <string>
 #include <regex>
 #include <tuple>
@@ -20,6 +23,24 @@
 
 namespace ndn_service_framework
 {
+    /** Suppress SVS redelivery. Invocation admission remains independent of this cache. */
+    class PublicationHistory
+    {
+    public:
+        bool accept(const ndn::Name& producer, const ndn::Name& name, uint64_t sequence);
+
+    private:
+        using Clock = std::chrono::steady_clock;
+        struct Session
+        {
+            uint64_t id = 0;
+            Clock::time_point lastSeen;
+            std::map<ndn::Name, std::pair<uint64_t, Clock::time_point>> names;
+        };
+        std::mutex m_mutex;
+        std::map<ndn::Name, Session> m_sessions;
+    };
+
     struct ControlQueryParameters {
         ndn::Name subject;
         ndn::Name service;
@@ -192,6 +213,7 @@ namespace ndn_service_framework
     std::optional<ResponseNameV2> parseResponseNameV3(
         const ndn::Name& name, const ndn::Name& actor);
     /** Allocate once per ACK, before preparing any wire candidates. */
+    uint64_t makeInvocationVersion();
     ndn::Name makeAckPublicationName(const ndn::Name& logical);
     std::optional<RequestAckNameV2> parseAckPublicationName(
         const ndn::Name& name, const ndn::Name& actor);
@@ -281,7 +303,7 @@ namespace ndn_service_framework
                                            const std::string& selectionDigest);
     std::optional<SelectionStatusQueryName>
     parseSelectionStatusQueryName(const ndn::Name& statusQueryName);
-    std::string computeSelectionDigest(const ServiceSelectionMessage& message);
+    std::string computeSelectionDigest(const ServiceSelectionMessage& message, bool invocationV3 = false);
 
     /** Compute the pre-envelope Selection digest used by request-scoped key
      * bindings.  The RSA envelope is excluded to avoid a circular digest;

@@ -210,6 +210,7 @@ bool
 RequestMessage::wireDecodeV3(const ndn::Block& block)
 {
   return decode(*this, block, tlv::RequestMessageType, [] (RequestMessage& m, Fields& f) {
+    m.m_invocationV3 = true;
     m.setUserToken(f.token(tlv::UserTokenType));
     m.setStrategy(f.number(tlv::StrategyType));
     if (f.has(tlv::ProviderTokenType)) {

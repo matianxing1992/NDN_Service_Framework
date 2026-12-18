@@ -2809,3 +2809,19 @@ def build(bld):
         bld.objects(name='di-test-fixture-objects', source=di_fixture_sources,
                     includes=framework_includes, use=di_fixture_use, defines=di_fixture_defines,
                     cxxflags=['-fPIC', '-O0', '-g0'])
+
+    if bld.env.sanitize_di:
+        # Instrument the actual Face callbacks and their owners in Core, too.
+        # Linking only the sanitized DI library leaves these paths unchecked.
+        bld.program(target='../invocation-lifecycle-asan', name='invocation-lifecycle-asan',
+                    source=framework_sources + [bld.path.find_node(name) for name in (
+                        'main.cpp', 'integration-tests/ndnsf-integration-fixture.cpp',
+                        'integration-tests/invocation-names.t.cpp',
+                        'integration-tests/request-scoped-selection.t.cpp',
+                        'integration-tests/request-scoped-response-confidentiality.t.cpp')],
+                    includes=framework_includes, use=framework_use,
+                    defines=['HAVE_TESTS', 'NDN_SVS_HAVE_TESTS'],
+                    cxxflags=['-fPIC', '-O0', '-g0', '-fno-omit-frame-pointer',
+                              '-fsanitize=address,undefined'],
+                    linkflags=['-Wl,--no-relax', '-fsanitize=address,undefined'],
+                    install_path=None)

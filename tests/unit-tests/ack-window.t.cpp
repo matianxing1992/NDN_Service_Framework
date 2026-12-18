@@ -1,5 +1,5 @@
 #include "tests/integration-tests/isolated-test-trust.hpp"
-#include "tests/unit-tests/generic-dynamic-api-fixture.hpp"
+#include "tests/unit-tests/encrypted-ack-user.hpp"
 
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/security/verification-helpers.hpp>
@@ -14,10 +14,10 @@ BOOST_AUTO_TEST_SUITE(Spec190AckWindow)
 
 namespace {
 
-class AckWindowUser final : public LocalServiceUser
+class AckWindowUser final : public EncryptedAckUser
 {
 public:
-  using LocalServiceUser::LocalServiceUser;
+  using EncryptedAckUser::EncryptedAckUser;
 
   void
   markAckDecryptInFlight(const ndn::Name& requestId)
@@ -87,6 +87,11 @@ public:
     OnRequestAck(publication);
   }
 
+  size_t learnedCount(const ndn::Name& requestId) const
+  {
+    return m_pendingCalls.at(requestId).learnedAckProviderCountAtPublish;
+  }
+
   size_t ackDecryptsInFlight(const ndn::Name& requestId) const
   {
     const auto pending = m_pendingCalls.find(requestId);
@@ -126,6 +131,7 @@ struct AckWindowFixture
     , trust{userCert, authorityCert, providerACert, providerBCert}
     , user(face, "/spec190/group", userCert, authorityCert, trust.schemaPath())
   {
+    user.deliverCpParameters(face, keyChain, authorityCert.getIdentity());
     installUserPermissions(user, requester, service, {providerA, providerB});
   }
 
@@ -220,36 +226,9 @@ spec231DeliverAck(AckWindowFixture& fixture, const RequestMessage& request,
                   bool corruptAuthenticationTag = false)
 {
   const auto certificate = makeRsaIdentity(fixture.keyChain, provider);
-  const ndn::Buffer key(32, 0x37);
-  fixture.user.cacheHybridReceiveKeyForTest("spec231-ack-key", "spec231-epoch", key);
-  const auto name = makeRequestAckNameV2(provider, fixture.requester, fixture.service, requestId);
   const auto ack = makeSuccessAckForRequest(request, "spec231-token-" + provider.toUri());
-  const auto plaintext = ack.WireEncode();
-  const auto ad = hybridAssociatedData(name, "ACK", requestId, fixture.service, provider,
-                                       "spec231-ack-key", "spec231-epoch");
-  const auto encrypted = hybridAesGcmEncrypt(key,
-    ndn::span<const uint8_t>(plaintext.data(), plaintext.size()), ad);
-  HybridMessageEnvelope envelope;
-  envelope.setVersion(1);
-  envelope.setAlgorithm("AES-256-GCM");
-  envelope.setMessageType("ACK");
-  envelope.setKeyId("spec231-ack-key");
-  envelope.setEpochId("spec231-epoch");
-  envelope.setNonce(encrypted.nonce);
-  envelope.setCipherText(encrypted.ciphertext);
-  auto tag = encrypted.tag;
-  if (corruptAuthenticationTag) tag.front() ^= 1;
-  envelope.setAuthTag(tag);
-  const auto wire = envelope.WireEncode();
-  ndn::Data packet(name);
-  packet.setContent(ndn::span<const uint8_t>(wire.data(), wire.size()));
-  fixture.keyChain.sign(packet, ndn::security::signingByIdentity(provider));
-  BOOST_REQUIRE(ndn::security::verifySignature(packet, certificate));
-  const std::optional<ndn::Data> signedPacket{packet};
-  const auto prefix = ndn::Name(provider).append("provider").append("0");
-  const ndn::svs::SVSPubSub::SubscriptionData publication{
-    name, ndn::span<const uint8_t>(wire.data(), wire.size()), prefix, 1, signedPacket};
-  fixture.user.ingestAckPublication(publication);
+  fixture.user.deliverEncryptedAckPublicationForTest(provider, fixture.service, requestId, ack,
+    fixture.keyChain, certificate, corruptAuthenticationTag);
 }
 
 } // namespace
@@ -431,8 +410,6 @@ BOOST_FIXTURE_TEST_CASE(UnrequestedEncryptedAckDoesNotConsumeCollectionBudget,
 {
   const auto certificateA = makeRsaIdentity(keyChain, providerA);
   const auto certificateB = makeRsaIdentity(keyChain, providerB);
-  const ndn::Buffer key(32, 0x42);
-  user.cacheHybridReceiveKeyForTest("spec202-ack-key", "spec202-epoch", key);
   RequestMessage published;
   user.setRequestPublisher(
     [&] (const ndn::Name&, const ndn::Name&, const std::vector<ndn::Name>&,
@@ -460,33 +437,9 @@ BOOST_FIXTURE_TEST_CASE(UnrequestedEncryptedAckDoesNotConsumeCollectionBudget,
   const auto deliver = [&] (const ndn::Name& provider, const ndn::Name& signer,
                             const ndn::security::Certificate& certificate,
                             const ndn::Name& requestId) {
-    const auto name = makeRequestAckNameV2(provider, requester, service, requestId);
+    BOOST_REQUIRE_EQUAL(signer, certificate.getIdentity());
     const auto ack = makeSuccessAckForRequest(published, "spec202-token-" + provider.toUri());
-    const auto plaintext = ack.WireEncode();
-    const auto ad = hybridAssociatedData(name, "ACK", requestId, service, provider,
-                                         "spec202-ack-key", "spec202-epoch");
-    const auto encrypted = hybridAesGcmEncrypt(key,
-      ndn::span<const uint8_t>(plaintext.data(), plaintext.size()), ad);
-    HybridMessageEnvelope envelope;
-    envelope.setVersion(1);
-    envelope.setAlgorithm("AES-256-GCM");
-    envelope.setMessageType("ACK");
-    envelope.setKeyId("spec202-ack-key");
-    envelope.setEpochId("spec202-epoch");
-    envelope.setNonce(encrypted.nonce);
-    envelope.setCipherText(encrypted.ciphertext);
-    envelope.setAuthTag(encrypted.tag);
-    const auto wire = envelope.WireEncode();
-    ndn::Data packet(name);
-    packet.setContent(ndn::span<const uint8_t>(wire.data(), wire.size()));
-    keyChain.sign(packet, ndn::security::signingByIdentity(signer));
-    BOOST_REQUIRE(ndn::security::verifySignature(packet, certificate));
-    const std::optional<ndn::Data> signedPacket{packet};
-    const ndn::Name producerPrefix = ndn::Name(provider).append("provider").append("0");
-    const ndn::svs::SVSPubSub::SubscriptionData publication{
-      name, ndn::span<const uint8_t>(wire.data(), wire.size()),
-      producerPrefix, 1, signedPacket};
-    user.ingestAckPublication(publication);
+    user.deliverEncryptedAckPublicationForTest(provider, service, requestId, ack, keyChain, certificate);
   };
   const auto requestId = begin({providerA});
   BOOST_REQUIRE(!requestId.empty());
@@ -639,7 +592,7 @@ BOOST_FIXTURE_TEST_CASE(OneSecondWindowFreezesAuthenticatedSnapshot,
   // A valid late ACK may reach the request handler, but the immutable
   // ACK_CLOSED candidate set remains the one-second snapshot.
   const auto lateAck = makeSuccessAckForRequest(published, "token-b");
-  BOOST_CHECK(user.handleRequestAckByName(
+  BOOST_CHECK(!user.handleRequestAckByName(
     makeRequestAckNameV2(providerB, requester, service, requestId), lateAck,
     makeValidatedAckEvidence(providerB)));
   BOOST_CHECK_EQUAL(closureCount, 1U);
@@ -782,9 +735,11 @@ BOOST_FIXTURE_TEST_CASE(DelayedAuthenticationDrainsBeforeAckClosed,
   BOOST_REQUIRE(user.handleRequestAckByName(
     makeRequestAckNameV2(providerA, requester, service, requestId),
     authenticatedAck, makeValidatedAckEvidence(providerA)));
-  BOOST_CHECK(!closure.has_value());
-  pumpFace(face, ndn::time::milliseconds(30));
+  // Completing the last admitted decryption closes the window synchronously.
   BOOST_REQUIRE(closure.has_value());
+  const auto digest = closure->digest;
+  pumpFace(face, ndn::time::milliseconds(30));
+  BOOST_CHECK_EQUAL(closure->digest, digest);
   BOOST_REQUIRE_EQUAL(closure->candidates.size(), 1U);
   BOOST_CHECK(closure->candidates.front().authenticationEvidence.trustSchemaValidated);
   BOOST_CHECK_EQUAL(user.closedAckCount(requestId), 1U);
@@ -974,6 +929,79 @@ BOOST_FIXTURE_TEST_CASE(NegativeAckIsRetainedForClosedSnapshotWithoutSelection,
   BOOST_CHECK(!closure->candidates.front().ack.getStatus());
   BOOST_CHECK(user.getSelectedProvider(requestId).empty());
   BOOST_CHECK(user.CancelCollaboration(requestId));
+}
+
+BOOST_FIXTURE_TEST_CASE(RandomFreezesActualPublicationArrivals, AckWindowFixture)
+{
+  ControlledClock clock(5000000);
+  RequestMessage published;
+  user.setRequestPublisher(
+    [&] (const ndn::Name&, const ndn::Name&, const std::vector<ndn::Name>&,
+         const ndn::Name&, const RequestMessage& value, size_t) { published = value; });
+  const auto begin = [&] {
+    return user.RequestService({providerA, providerB}, service, {}, 500,
+      ServiceUser::AckSelectionStrategy::RandomSelection, 3000, [](const auto&) {}, [](const auto&) {});
+  };
+  const auto first = begin();
+  BOOST_REQUIRE(!first.empty());
+  auto bad = published;
+  bad.setUserToken("wrong");
+  spec231DeliverAck(*this, bad, first, providerB);
+  pumpFace(face, ndn::time::milliseconds(10));
+  BOOST_CHECK_EQUAL(user.getPendingRequestAckCount(first), 0U);
+  const auto second = begin();
+  BOOST_CHECK_EQUAL(user.learnedCount(second), 0U);
+  auto bounds = user.ackWindowBounds(second);
+  BOOST_CHECK_EQUAL(bounds.second - bounds.first, 500000U);
+  clock.nowUs = bounds.second - 1;
+  spec231DeliverAck(*this, published, second, providerA);
+  BOOST_REQUIRE_EQUAL(user.ackDecryptsInFlight(second), 1U);
+  clock.nowUs = bounds.second;
+  spec231DeliverAck(*this, published, second, providerB);
+  BOOST_CHECK(!user.expireAckWindowForTest(second));
+  pumpFace(face, ndn::time::milliseconds(30));
+  BOOST_CHECK_EQUAL(user.getSelectedProvider(second), providerA);
+  BOOST_CHECK_EQUAL(user.getPendingRequestAckCount(second), 1U);
+  BOOST_CHECK(!user.expireAckWindowForTest(second));
+  BOOST_CHECK_EQUAL(user.getSelectionPublishedProviders(second).size(), 1U);
+
+  const auto empty = begin();
+  BOOST_CHECK_EQUAL(user.learnedCount(empty), 1U);
+  clock.nowUs = user.ackWindowBounds(empty).second;
+  user.expireAckWindowForTest(empty);
+  BOOST_CHECK(user.getSelectedProvider(empty).empty());
+  spec231DeliverAck(*this, published, empty, providerB);
+  pumpFace(face, ndn::time::milliseconds(20));
+  BOOST_CHECK_EQUAL(user.getSelectedProvider(empty), providerB);
+  spec231DeliverAck(*this, published, empty, providerA);
+  pumpFace(face, ndn::time::milliseconds(20));
+  BOOST_CHECK_EQUAL(user.getSelectionPublishedProviders(empty).size(), 1U);
+
+  size_t decisions = 0;
+  const auto custom = user.RequestService(service, {}, 300,
+    ServiceUser::AckCandidatesHandler([&] (const auto&) {
+      ++decisions;
+      return std::vector<AckSelectionCandidate>{};
+    }), 2000, [](const auto&) {}, [](const auto&) {});
+  clock.nowUs = user.ackWindowBounds(custom).second;
+  user.expireAckWindowForTest(custom);
+  spec231DeliverAck(*this, published, custom, providerB);
+  pumpFace(face, ndn::time::milliseconds(15));
+  BOOST_CHECK_LE(decisions, 1U);
+  BOOST_CHECK(user.getSelectionPublishedProviders(custom).empty());
+}
+
+BOOST_AUTO_TEST_CASE(PublicationHistoryKeepsIndependentNamesAndSessions)
+{
+  PublicationHistory history;
+  const ndn::Name node("/p/provider/8");
+  BOOST_REQUIRE(history.accept(node, "/a", 8));
+  BOOST_CHECK(history.accept(node, "/b", 6));
+  BOOST_CHECK(!history.accept(node, "/a", 8));
+  BOOST_CHECK(!history.accept(node, "/a", 7));
+  BOOST_CHECK(history.accept("/p/provider/9", "/a", 1));
+  BOOST_CHECK(!history.accept(node, "/b", 9));
+  BOOST_CHECK(!history.accept("/p/provider/bad", "/b", 12));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

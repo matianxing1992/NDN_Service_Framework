@@ -38,6 +38,9 @@ struct HybridMessageKey
 };
 
 /** Face-owned dependencies for one inbound invocation. */
+/** A fresh, uniformly random 128-bit token in canonical wire spelling. */
+std::string makeOneTimeToken();
+
 struct InvocationReceiver
 {
   ndn::Face& face;
@@ -326,6 +329,12 @@ ndn::nacabe::Policy makeInvocationPolicy(const ndn::Name& name, const ndn::Name&
 InvocationProtection makeInvocationProtection(const ndn::Name& name, const ndn::Name& service,
                                                const ndn::Name& producer, const ndn::Name& parameters,
                                                const std::string& digest);
+
+/** Role-specific BLOB scope, using the Selection recipient policy. */
+InvocationProtection makeAssignmentProtection(const ndn::Name& user, const ndn::Name& provider,
+    const ndn::Name& service, const ndn::Name& id, const std::string& role,
+    uint64_t attempt, const std::string& contentDigest,
+    const ndn::Name& parameters, const std::string& parameterDigest);
 
 std::string makeAbeServiceAttribute(const ndn::Name& service,
                                     const std::string& kind);

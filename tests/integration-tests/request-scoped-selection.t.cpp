@@ -28,12 +28,6 @@ namespace {
 
 struct ProviderValidationFixture : ServiceProvider
 {
-  static ProducerSecurityProfile encryptionProfile(ServiceProvider& provider)
-  {
-    const auto member = &ProviderValidationFixture::identityCert;
-    return ProducerSecurityProfile{provider.getName(), provider.*member,
-                                   ProducerSecurityProfile::SUPPORTED_CAPABILITIES};
-  }
   static void useProductionValidation(test::NdnsfIntegrationEnvironment& environment)
   {
     // Bind the production validation entry to the driven Face. The default
@@ -1014,8 +1008,8 @@ runCollaborationInputReceiptCase(bool structured)
       status.setAbePublicParametersDigest(environment.attributeAuthorityPublicParametersDigest());
       BOOST_REQUIRE(environment.user().installControllerStatus(status));
       BOOST_REQUIRE(environment.provider().installControllerStatus(status));
-      environment.user().setUseTokens(false);
-      environment.provider().setUseTokens(false);
+      environment.user().setUseTokens(true);
+      environment.provider().setUseTokens(true);
       environment.provider().setHandlerThreads(0);
       environment.pumpUntilWithAttributeAuthority([] { return false; });
       const std::string text = segmented ? std::string(8193, 'x') :
@@ -1030,7 +1024,7 @@ runCollaborationInputReceiptCase(bool structured)
           BOOST_CHECK(request.getPayload() == input);
           BOOST_REQUIRE(context.assignment().preparationFetchReceipt);
           receipts.push_back(*context.assignment().preparationFetchReceipt);
-          if (!structured || context.role() == "/second") {
+          if (context.role() == "/second") {
             if (structured) {
               BOOST_CHECK_EQUAL(receipts.back().assignmentObjects, 1U);
               BOOST_CHECK_EQUAL(receipts.back().assignmentBytes,
@@ -1072,7 +1066,7 @@ runCollaborationInputReceiptCase(bool structured)
       BOOST_REQUIRE(committed);
       BOOST_REQUIRE(completed);
       BOOST_CHECK(!timedOut);
-      BOOST_REQUIRE_EQUAL(receipts.size(), structured ? 2U : 1U);
+      BOOST_REQUIRE_EQUAL(receipts.size(), 2U);
       std::uint64_t bytes = 0, packets = 0, objects = 0, retrieved = 0, shared = 0;
       for (const auto& receipt : receipts) {
         BOOST_CHECK(receipt.complete);
@@ -1085,10 +1079,10 @@ runCollaborationInputReceiptCase(bool structured)
         BOOST_CHECK(!receipt.inputNestedInRequest);
       }
       BOOST_CHECK_EQUAL(retrieved, 1U);
-      BOOST_CHECK_EQUAL(shared, structured ? 1U : 0U);
+      BOOST_CHECK_EQUAL(shared, 1U);
       BOOST_CHECK_EQUAL(objects, 1U);
       BOOST_CHECK_EQUAL(bytes, input.size());
-      BOOST_CHECK_EQUAL(packets, segmented ? 3U : 1U);
+      BOOST_CHECK_EQUAL(packets, segmented ? 3U : 0U);
       const auto measured = inventory->seal();
       BOOST_REQUIRE(measured.complete);
       const auto mode = segmented ? ControlByteKind::REQUEST_INPUT_EMPTY_DISCOVERY_MODE :
@@ -1098,8 +1092,8 @@ runCollaborationInputReceiptCase(bool structured)
       BOOST_CHECK_EQUAL(entry.bytes, 0U);
       const auto& published = measured.entries[
         static_cast<std::size_t>(ControlByteKind::REQUEST_INPUT_PUBLISHED)];
-      BOOST_CHECK_EQUAL(published.calls, 1U);
-      BOOST_CHECK_EQUAL(published.bytes, input.size());
+      BOOST_CHECK_EQUAL(published.calls, segmented ? 1U : 0U);
+      BOOST_CHECK_EQUAL(published.bytes, segmented ? input.size() : 0U);
       BOOST_CHECK_EQUAL(environment.user().getPendingCallCount(), 0U);
     }
   }
@@ -1110,7 +1104,7 @@ BOOST_AUTO_TEST_CASE(CollaborationInputReceiptIsClaimedOnceAcrossRoles)
   runCollaborationInputReceiptCase(true);
 }
 
-BOOST_AUTO_TEST_CASE(LegacyCollaborationInputKeepsOneExecutionContext)
+BOOST_AUTO_TEST_CASE(BinaryCollaborationRolesClaimOneSharedInput)
 {
   runCollaborationInputReceiptCase(false);
 }
@@ -1190,8 +1184,9 @@ BOOST_AUTO_TEST_CASE(ProtectedTargetedExpectedBootRefreshesWithoutWeakeningCarri
     BOOST_REQUIRE_EQUAL(modes.size(), round + 1);
     BOOST_CHECK_EQUAL(modes.back(), round == 0 || round == 2
       ? tlv::TargetedBootstrapRequest : tlv::TargetedRequest);
-    BOOST_REQUIRE(received.getTokens().count("targeted.providerBootEpoch"));
-    currentBoot = received.getTokens().at("targeted.providerBootEpoch");
+    BOOST_CHECK(received.getTokens().empty());
+    BOOST_REQUIRE_NE(received.getProviderBootEpoch(), 0);
+    currentBoot = std::to_string(received.getProviderBootEpoch());
     BOOST_CHECK_EQUAL(environment.user().getPendingCallCount(), 0U);
   }
 }
@@ -1254,6 +1249,7 @@ runProtectedTargetedTerminalCase(bool expireBeforeResponse)
     caps.setField("RequestScopedConfidentialityV1", "required");
     RequestMessage request;
     request.setRequestCapabilities(caps);
+    request.setTokens({{"targeted.batch_hint", "1"}});
     request.setPayload(input, input.size());
     return environment.user().RequestServiceTargeted(providerName, service, request, 5000,
       [&] (const ndn::Name&) {
@@ -1281,30 +1277,24 @@ runProtectedTargetedTerminalCase(bool expireBeforeResponse)
     BOOST_CHECK_EQUAL(checkStoredRequestPackets(environment, id), 1U);
     BOOST_REQUIRE_EQUAL(modes.size(), round + 1);
     BOOST_CHECK_EQUAL(modes.back(), round == 0 ? tlv::TargetedBootstrapRequest : tlv::TargetedRequest);
-    if (round == 0) BOOST_CHECK_GT(inputInterests, inputInterestsBefore);
-    else BOOST_CHECK_EQUAL(inputInterests, inputInterestsBefore);
-    const auto& tokens = received.getTokens();
-    BOOST_REQUIRE(tokens.count("targeted.count") != 0);
-    BOOST_CHECK_EQUAL(tokens.at("targeted.count"), "1");
-    BOOST_REQUIRE(tokens.count("targeted.scopedKeyV1") != 0);
-    BOOST_CHECK_EQUAL(tokens.at("targeted.scopedKeyV1"), "1");
-    BOOST_REQUIRE(tokens.count("targeted.inlineSignedInputV1") != 0);
-    BOOST_CHECK_EQUAL(tokens.at("targeted.inlineSignedInputV1"), "1");
+    BOOST_CHECK_EQUAL(inputInterests, inputInterestsBefore);
+    BOOST_CHECK(received.getTokens().empty());
+    BOOST_CHECK_EQUAL(received.getValidatedBatchCount(), 1);
+    BOOST_REQUIRE(received.getValidatedBatchExpiryMs());
+    BOOST_CHECK_GT(*received.getValidatedBatchExpiryMs(), nowMilliseconds());
     BOOST_CHECK_EQUAL(environment.user().getPendingCallCount(), 0U);
     BOOST_CHECK_EQUAL(terminalCallbacks, round + 1);
   }
 
-  // Restore the original sanitized wire payload from the handler's decoded
-  // request. Replay both its ID and its spent token under a fresh targeted ID;
-  // neither may trigger a second input fetch or handler execution.
+  // Replay the ID and present the spent Provider token with a fresh User token.
   BOOST_REQUIRE(lastExecutedRequest.has_value());
   auto replayRequest = *lastExecutedRequest;
-  ndn::Buffer emptyPayload;
-  replayRequest.setPayload(emptyPayload, 0);
-  const auto replayBlock = replayRequest.WireEncode();
-  const ndn::Buffer replayWire(replayBlock.data(), replayBlock.size());
   for (const auto& replayId : {lastExecutedId,
        detail::makeTargetedRequestId(providerName, ndn::Name("/spent-protected-token"))}) {
+    if (replayId != lastExecutedId)
+      replayRequest.setUserToken(makeOneTimeToken());
+    const auto replayBlock = replayRequest.wireEncodeV3();
+    const ndn::Buffer replayWire(replayBlock.data(), replayBlock.size());
     environment.provider().OnRequestDecryptionSuccessCallbackV2(
       environment.user().getName(), service, replayId, replayWire);
     BOOST_CHECK_EQUAL(modes.size(), 3U);
@@ -1400,12 +1390,11 @@ BOOST_AUTO_TEST_CASE(ProtectedTargetedMissingInputFailsBeforeExecution)
   const auto submit = [&] {
     terminal = false;
     timedOut = false;
-    RequestMessage request;
-    RequestCapabilities caps;
-    caps.setField("RequestScopedConfidentialityV1", "required");
-    request.setRequestCapabilities(caps);
-    ndn::Buffer input{'p', 'r', 'i', 'v', 'a', 't', 'e'};
-    request.setPayload(input, input.size());
+    const auto ctx = environment.user().prepareServiceRequest(service.toUri());
+    auto prepared = environment.user().makeRequestWithLargeDataOptimization(
+      ctx, {'p', 'r', 'i', 'v', 'a', 't', 'e'}, "input", "binary", 1);
+    BOOST_REQUIRE(prepared.success);
+    auto& request = prepared.requestMessage;
     return environment.user().RequestServiceTargeted(provider, service, request, 5000,
       [&] (const ndn::Name&) {
         ++terminalCallbacks;
@@ -1444,185 +1433,10 @@ BOOST_AUTO_TEST_CASE(ProtectedTargetedMissingInputFailsBeforeExecution)
   registration.close();
 }
 
-BOOST_AUTO_TEST_CASE(ProtectedTargetedInlineLegacyOfferAndRequestBudgetFallback)
+BOOST_AUTO_TEST_CASE(ProtectedTargetedRejectsUntrustedExternalInput)
 {
-  for (bool legacyOffer : {true, false}) {
-    test::BootstrapProfile profile;
-    profile.providerCount = 1;
-    test::NdnsfIntegrationEnvironment environment(profile);
-    environment.bootstrap();
-    const auto service = environment.profile().serviceName;
-    const auto provider = environment.provider().getName();
-    auto status = makeCurrentStatus(service, 1);
-    status.setAbePublicParametersName(environment.attributeAuthorityPublicParametersName());
-    status.setAbePublicParametersDigest(environment.attributeAuthorityPublicParametersDigest());
-    BOOST_REQUIRE(environment.user().installControllerStatus(status));
-    BOOST_REQUIRE(environment.provider().installControllerStatus(status));
-    environment.user().setUseTokens(true);
-    environment.provider().setUseTokens(true);
-    environment.provider().setHandlerThreads(0);
-    std::size_t executions = 0, inputInterests = 0;
-    std::optional<ndn::Data> publishedInput;
-    auto inputObserver = environment.providerFace().onSendInterest.connect(
-      [&] (const ndn::Interest& interest) {
-        if (interest.getName().toUri().find("/NDNSF-DI/input/request/") != std::string::npos) {
-          ++inputInterests;
-          // DummyFace does not cache unsolicited Data. Replay only the
-          // original exact packet when the production fetch expresses it.
-          if (publishedInput && interest.getName() == publishedInput->getName())
-            environment.providerFace().receive(*publishedInput);
-        }
-      });
-    auto wireObserver = environment.userFace().onSendData.connect(
-      [&] (const ndn::Data& data) {
-        // Observe actual signed packets transferred by the SVS fixture,
-        // rather than treating the inner Request size as a wire budget.
-        BOOST_CHECK_LE(data.wireEncode().size(), 8192U);
-        if (data.getName().toUri().find("/NDNSF-DI/input/request/") != std::string::npos)
-          publishedInput = data;
-      });
-    auto registration = environment.provider().addScopedTargetedService(service,
-      [&] (const ndn::Name&, const ndn::Name&, const ndn::Name&, const ndn::Name&,
-           const RequestMessage& request, ServiceProvider::AsyncTargetedCompletion complete) {
-        ++executions;
-        BOOST_CHECK(request.getPayload() == ndn::Buffer({'s', 'm', 'a', 'l', 'l'}));
-        ResponseMessage response;
-        response.setStatus(true);
-        ndn::Buffer result{'o', 'k'};
-        response.setPayload(result, result.size());
-        complete(response);
-      });
-    // Existing explicit decrypted publication cut points allow a real minted
-    // response to model an older peer before the User caches its offer.
-    std::size_t requestDeliveries = 0;
-    ndn::Name lastDeliveredName;
-    environment.providerPubSub().subscribeToProducer(profile.userNode,
-      [&] (const ndn::svs::SVSPubSub::SubscriptionData& publication) {
-        ++requestDeliveries;
-        lastDeliveredName = publication.name;
-        ndn::Buffer wire(publication.data.begin(), publication.data.end());
-        if (const auto parsed = parseRequestNameV2(publication.name))
-          environment.provider().OnRequestDecryptionSuccessCallbackV2(
-            parsed->requesterName, parsed->serviceName, parsed->requestId, wire);
-        else if (const auto parsed = parseServiceSelectionNameV2(publication.name))
-          environment.provider().OnServiceSelectionMessageDecryptionSuccessCallbackV2(
-            parsed->requesterName, parsed->providerName, parsed->serviceName,
-            parsed->requestId, wire);
-      }, true);
-    environment.provider().setLocalPublicationHandler(
-      [&] (const ndn::Name& name, const ndn::Buffer& wire) {
-        publish(environment.providerPubSub(), name, wire);
-      });
-    environment.userPubSub().subscribeToProducer(profile.providerNode,
-      [&] (const ndn::svs::SVSPubSub::SubscriptionData& publication) {
-        if (const auto parsed = parseRequestAckNameV2(publication.name)) {
-          // Use the production post-decryption entry so exact profile
-          // references resolve before the key offer enters selection.
-          environment.user().OnRequestAckDecryptionSuccessCallback(
-            parsed->providerName, parsed->serviceName, parsed->requestId,
-            ndn::Buffer(publication.data.begin(), publication.data.end()));
-        }
-        else if (const auto parsed = parseResponseNameV2(publication.name)) {
-          ResponseMessage response;
-          BOOST_REQUIRE(response.WireDecode(ndn::Block(publication.data)));
-          if (legacyOffer) {
-            auto tokens = response.getTokens();
-            const auto metadata = ProviderValidationFixture::encryptionProfile(environment.provider());
-            tokens["targeted.recipientPublicKey"] = selectionGatedHex(metadata.certificate.getPublicKey());
-            tokens["targeted.recipientCertName"] = metadata.certificate.getName().toUri();
-            tokens["targeted.recipientCertDigest"] = metadata.publicKeyDigest();
-            tokens["targeted.binaryKeyEnvelopeV1"] = "1";
-            tokens["targeted.compactKeyEnvelopeV1"] = "1";
-            tokens["targeted.inlineSignedInputV1"] = "1";
-            tokens["targeted.securityProfileReferenceV1"] = "0";
-            BOOST_REQUIRE(tokens.erase("targeted.inlineSignedInputV1") == 1);
-            // Model an older peer at the existing decrypted fixture cut
-            // point; this is not a signature oracle for modified wire.
-            ResponseMessage legacy;
-            legacy.setStatus(response.getStatus());
-            legacy.setErrorInfo(response.getErrorInfo());
-            legacy.setTokens(tokens);
-            legacy.setUserToken(response.getUserToken());
-            legacy.setPayloadBlock(response.getPayloadBlock());
-            legacy.setPolicyEpoch(response.getPolicyEpoch());
-            if (response.hasControllerVersion()) legacy.setControllerVersion(response.getControllerVersion());
-            if (response.hasAeadEnvelope()) legacy.setAeadEnvelope(response.getAeadEnvelope());
-            if (response.hasStreamCompletion()) legacy.setStreamCompletion(response.getStreamCompletion());
-            response = std::move(legacy);
-          }
-          const auto block = response.WireEncode();
-          environment.user().dispatchDecryptedResponseByName(publication.name,
-            parsed->requestId, ndn::Buffer(block.begin(), block.end()));
-        }
-      }, true);
-    environment.provider().installLocalMockDataIngressForTest();
-    // This fixture installs custom decrypted subscriptions rather than
-    // User::init(). Serve immutable User profiles through its real ingress.
-    ndn::ScopedInterestFilterHandle userProfileIngress = environment.userFace().setInterestFilter(
-      ndn::Name(environment.user().getName()).append("NDNSF").append("SECURITY"),
-      [&] (const ndn::InterestFilter& filter, const ndn::Interest& interest) {
-        environment.user().onInterest(filter, interest);
-      });
-    environment.user().setLocalPublicationHandler(
-      [&] (const ndn::Name& name, const ndn::Buffer& wire) {
-        publish(environment.userPubSub(), name, wire);
-      });
-    std::optional<RequestMessage> lastPublished;
-    environment.user().setRequestPublisher(
-      [&] (const ndn::Name&, const ndn::Name& name, const std::vector<ndn::Name>&,
-           const ndn::Name&, const RequestMessage& request, size_t) {
-        lastPublished = request;
-        const auto block = request.WireEncode();
-        publish(environment.userPubSub(), name, ndn::Buffer(block.begin(), block.end()));
-      });
-    environment.pumpUntilWithAttributeAuthority([] { return false; });
-    for (unsigned round = 0; round < 2; ++round) {
-      bool terminal = false, timedOut = false;
-      ResponseMessage received;
-      RequestMessage request;
-      RequestCapabilities caps;
-      caps.setField("RequestScopedConfidentialityV1", "required");
-      if (!legacyOffer && round == 1) {
-        // The input remains a tiny single signed Data; only the complete
-        // Request exceeds its budget and must drop the optional payload.
-        caps.setField("largeContextA", std::string(4096, 'a'));
-        caps.setField("largeContextB", std::string(4096, 'b'));
-      }
-      request.setRequestCapabilities(caps);
-      ndn::Buffer input{'s', 'm', 'a', 'l', 'l'};
-      request.setPayload(input, input.size());
-      const auto before = inputInterests;
-      const auto id = environment.user().RequestServiceTargeted(provider, service, request, 5000,
-        [&] (const ndn::Name&) { terminal = true; timedOut = true; },
-        [&] (const ResponseMessage& response) { terminal = true; received = response; });
-      BOOST_REQUIRE(!id.empty());
-      environment.pumpUntilWithAttributeAuthority([&] { return terminal; });
-      BOOST_TEST_CONTEXT("legacyOffer=" << legacyOffer << " round=" << round
-                         << " deliveries=" << requestDeliveries
-                         << " last=" << lastDeliveredName) {
-        BOOST_REQUIRE(terminal && !timedOut && received.getStatus());
-      }
-      BOOST_REQUIRE(lastPublished.has_value());
-      const auto packets = checkStoredRequestPackets(environment, id);
-      if (!legacyOffer && round == 1) BOOST_CHECK_GT(packets, 1U);
-      BOOST_CHECK_GT(inputInterests, before);
-      if (round == 1) {
-        BOOST_CHECK_EQUAL(lastPublished->getRequestMode(), tlv::TargetedRequest);
-        BOOST_CHECK(detail::hasProtectedTargetedCarrier(*lastPublished));
-        BOOST_CHECK_EQUAL(detail::hasOptionalInlineTargetedInput(*lastPublished), !legacyOffer);
-        BOOST_CHECK(lastPublished->getPayload().empty());
-        if (!legacyOffer)
-          BOOST_CHECK_GT(lastPublished->WireEncode().size(), detail::TARGETED_INLINE_REQUEST_MAX_BYTES);
-      }
-    }
-    BOOST_CHECK_EQUAL(executions, 2U);
-  }
-}
-
-BOOST_AUTO_TEST_CASE(ProtectedTargetedInlineRejectsUntrustedSignedInput)
-{
-  for (unsigned variant = 0; variant < 7; ++variant) {
-    BOOST_TEST_CONTEXT("inline negative variant " << variant) {
+  for (unsigned variant = 0; variant < 4; ++variant) {
+    BOOST_TEST_CONTEXT("input negative variant " << variant) {
     test::BootstrapProfile profile;
     profile.providerCount = 1;
     test::NdnsfIntegrationEnvironment environment(profile);
@@ -1658,82 +1472,69 @@ BOOST_AUTO_TEST_CASE(ProtectedTargetedInlineRejectsUntrustedSignedInput)
     environment.enableProductionIngressForTest();
     bool terminal = false, timedOut = false;
     ResponseMessage received;
-    const auto submit = [&] {
+    const auto submit = [&] (size_t limit) {
       terminal = false;
       timedOut = false;
-      RequestMessage request;
-      RequestCapabilities caps;
-      caps.setField("RequestScopedConfidentialityV1", "required");
-      request.setRequestCapabilities(caps);
-      ndn::Buffer input{'t', 'e', 's', 't'};
-      request.setPayload(input, input.size());
+      const auto ctx = environment.user().prepareServiceRequest(service.toUri());
+      auto prepared = environment.user().makeRequestWithLargeDataOptimization(
+        ctx, {'t', 'e', 's', 't'}, "input", "binary", limit);
+      BOOST_REQUIRE(prepared.success);
+      auto& request = prepared.requestMessage;
       return environment.user().RequestServiceTargeted(provider, service, request, 5000,
         [&] (const ndn::Name&) { terminal = true; timedOut = true; },
         [&] (const ResponseMessage& response) { terminal = true; received = response; });
     };
-    BOOST_REQUIRE(!submit().empty());
+    BOOST_REQUIRE(!submit(4).empty());
     environment.pumpUntil([&] { return terminal; });
     BOOST_REQUIRE(terminal && !timedOut && received.getStatus());
     BOOST_REQUIRE_EQUAL(executions, 1U);
-    std::optional<RequestMessage> captured;
-    ndn::Name capturedId;
-    environment.user().setRequestPublisher(
-      [&] (const ndn::Name& id, const ndn::Name&, const std::vector<ndn::Name>&,
-           const ndn::Name&, const RequestMessage& request, size_t) {
-        capturedId = id;
-        captured = request; // Hold the fresh unused token at the ingress cut point.
-      });
-    BOOST_REQUIRE(!submit().empty());
-    environment.pumpUntil([&] { return captured.has_value(); });
-    BOOST_REQUIRE(captured.has_value());
-    BOOST_REQUIRE(detail::hasOptionalInlineTargetedInput(*captured));
-    auto payload = captured->getPayload();
-    BOOST_REQUIRE(!payload.empty());
-    if (variant == 0) payload.push_back(0); // More than one complete packet.
-    else if (variant == 1) payload.assign(detail::TARGETED_INLINE_INPUT_MAX_BYTES + 1, 0);
-    else if (variant < 6) {
-      ndn::Data packet{ndn::Block(ndn::span<const uint8_t>(payload.data(), payload.size()))};
-      if (variant == 2) packet.setName(ndn::Name("/other/input"));
-      if (variant == 4) {
-        AeadEnvelope envelope;
-        BOOST_REQUIRE(envelope.wireDecode(packet.getContent().blockFromValue()));
-        BOOST_REQUIRE(!envelope.ciphertext.empty());
-        envelope.ciphertext.front() ^= 1;
-        packet.setContent(envelope.wireEncode());
-      }
-      environment.keyChain().sign(packet, ndn::security::signingByIdentity(
-        variant == 3 ? provider : requester));
-      const auto& wire = packet.wireEncode();
-      payload.assign(wire.begin(), wire.end());
-      if (variant == 5) payload.back() ^= 1; // Signature fails before AEAD admission.
-    }
-    captured->setPayload(payload, payload.size());
-    if (variant == 6) {
-      // Change an authenticated Request field after wrapping the input key.
-      // A valid User-signed packet cannot repair a different Request AAD.
-      auto capabilities = captured->getRequestCapabilities();
-      capabilities.setField("callerContext", "changed-after-key-wrap");
-      captured->setRequestCapabilities(capabilities);
-    }
-    const auto before = inputInterests;
-    const auto wire = captured->WireEncode();
-    environment.provider().OnRequestDecryptionSuccessCallbackV2(
-      requester, service, capturedId, ndn::Buffer(wire.begin(), wire.end()));
-    for (unsigned pump = 0; pump < 3 && !terminal; ++pump)
-      environment.pumpUntil([&] { return terminal; });
-    BOOST_REQUIRE(terminal);
-    if (variant == 6) {
-      // The changed key AAD prevents recovery of the response key as well.
-      // User rejects the unauthenticated error; its original deadline ends
-      // the pending call. No plaintext or successful execution is admitted.
-      BOOST_CHECK(timedOut);
+    BOOST_CHECK_EQUAL(inputInterests, 0U);
+    std::optional<ndn::Data> held;
+    test::FaultProfile faults;
+    faults.dropDataPredicate = [&] (const ndn::Data& data) {
+      if (data.getName().toUri().find("/NDNSF-DI/input/request/") == std::string::npos)
+        return false;
+      held = data;
+      return true;
+    };
+    auto scope = environment.beginRequest("invalid-external-input", faults);
+    BOOST_REQUIRE(!submit(1).empty());
+    environment.markRequestPublished(scope);
+    environment.pumpUntil([&] { return held && inputInterests; });
+    BOOST_REQUIRE(held);
+    BOOST_REQUIRE_GT(inputInterests, 0U);
+    auto packet = *held;
+    if (variant == 0) {
+      environment.keyChain().sign(packet, ndn::security::signingByIdentity(provider));
     }
     else {
-      BOOST_REQUIRE(!timedOut);
-      BOOST_CHECK(!received.getStatus());
+      AeadEnvelope envelope;
+      BOOST_REQUIRE(envelope.wireDecode(packet.getContent().blockFromValue()));
+      BOOST_REQUIRE(!envelope.tag.empty());
+      envelope.tag.front() ^= 1;
+      packet.setContent(envelope.wireEncode());
+      if (variant == 2)
+        environment.keyChain().sign(packet, ndn::security::signingByIdentity(requester));
+      if (variant == 3) {
+        packet.setContent(ndn::Buffer{0xf0, 0});
+        environment.keyChain().sign(packet, ndn::security::signingByIdentity(requester));
+      }
     }
+    const auto before = inputInterests;
+    environment.providerFace().receive(packet);
+    environment.pumpUntil([&] { return terminal; });
+    BOOST_REQUIRE(terminal && !timedOut);
+    BOOST_CHECK(!received.getStatus());
+    BOOST_CHECK(!received.getErrorInfo().empty());
+    BOOST_CHECK_EQUAL(received.getValidatedBatchCount(), 0U);
+    BOOST_CHECK_EQUAL(inputInterests, before);
     BOOST_CHECK_EQUAL(executions, 1U);
-    BOOST_CHECK_EQUAL(inputInterests, before); // Invalid inline data must not fetch a substitute.
+    environment.resetRequest(scope);
+    BOOST_REQUIRE(!submit(1).empty());
+    environment.pumpUntil([&] { return terminal; });
+    BOOST_REQUIRE(terminal && !timedOut && received.getStatus());
+    BOOST_CHECK_EQUAL(executions, 2U);
+    BOOST_CHECK_GT(inputInterests, before);
     }
   }
 }
