@@ -388,18 +388,25 @@ def sample_gpus(receipt):
 def check_tensor_cpu(processes, cpu, *, bind=False, batch_workers=False):
     counts = {}
     for role in ('main', 'remote', 'fast'):
-        role_cpu = cpu[role] if isinstance(cpu, dict) else cpu
         child = processes[role]
         if child.poll() is not None:
             raise RuntimeError(f'{role} exited before CPU affinity check')
         # Only the actor's threads, never its already running GPU child.
         tasks = Path(f'/proc/{child.pid}/task')
+        face_cpu = cpu[role] if isinstance(cpu, dict) else cpu
+        worker_cpu = cpu.get(role + 'Workers', face_cpu) if isinstance(cpu, dict) else cpu
+
+        def expected_cpu(tid):
+            return face_cpu if tid == child.pid else worker_cpu
+
         if bind:
             for task in tasks.iterdir():
-                os.sched_setaffinity(int(task.name), {role_cpu})
+                tid = int(task.name)
+                os.sched_setaffinity(tid, {expected_cpu(tid)})
         tids = [int(task.name) for task in tasks.iterdir()]
-        if not tids or any(os.sched_getaffinity(tid) != {role_cpu} for tid in tids):
-            raise RuntimeError(f'{role} threads not confined to tensor CPU {role_cpu}')
+        if child.pid not in tids or any(os.sched_getaffinity(tid) != {expected_cpu(tid)}
+                                        for tid in tids):
+            raise RuntimeError(f'{role} threads not confined to requested tensor CPUs')
         if batch_workers:
             # The actor's main thread pumps its Face. Keep it and Fast on SCHED_OTHER.
             for tid in tids:
@@ -505,6 +512,8 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                      NDN_CLIENT_PIB='pib-sqlite3:' + str(store / 'pib'),
                      NDN_CLIENT_TPM='tpm-file:' + str(store / 'tpm'))
         if name in sockets:
+            if isinstance(tensor_cpu, dict) and 'mainWorkers' in tensor_cpu:
+                local['NDNSF_EP_POLL'] = '1'
             local['NDNSF_EP_TENSOR_SOCKET'] = str(sockets[name])
         if name == 'controller':
             local.update(NDNSF_FILE_KEYRING=str(ring),
@@ -649,6 +658,9 @@ if __name__ == '__main__':
     placement.add_argument('--tensor-cpus', nargs=3, type=int,
                            metavar=('MAIN', 'REMOTE', 'FAST'),
                            help='pin each Provider process and Fast to one CPU after GPU startup')
+    placement.add_argument('--tensor-poll-cpus', nargs=5, type=int,
+                           metavar=('MAIN_FACE', 'MAIN_WORKER', 'REMOTE_FACE', 'REMOTE_WORKER', 'FAST'),
+                           help='use dedicated CPUs and bounded Provider polling for dual trunks')
     parser.add_argument('--tensor-batch-workers', action='store_true',
                         help='use Linux SCHED_BATCH for non-main Provider threads on tensor CPUs')
     args = parser.parse_args()
@@ -661,11 +673,23 @@ if __name__ == '__main__':
     tensor_cpu = args.tensor_cpu
     if args.tensor_cpus is not None:
         tensor_cpu = dict(zip(('main', 'remote', 'fast'), args.tensor_cpus))
+    if args.tensor_poll_cpus is not None:
+        tensor_cpu = dict(zip(('main', 'mainWorkers', 'remote', 'remoteWorkers', 'fast'),
+                              args.tensor_poll_cpus))
     if tensor_cpu is not None:
-        option = '--tensor-cpus' if args.tensor_cpus else '--tensor-cpu'
+        option = ('--tensor-poll-cpus' if args.tensor_poll_cpus else
+                  '--tensor-cpus' if args.tensor_cpus else '--tensor-cpu')
         if not args.fast_forwarder:
             parser.error(f'{option} needs --fast-forwarder')
-        if not set(args.tensor_cpus or [args.tensor_cpu]) <= os.sched_getaffinity(0):
+        if args.tensor_poll_cpus:
+            if not args.dual_trunk:
+                parser.error(f'{option} needs --dual-trunk')
+            if args.tensor_batch_workers:
+                parser.error(f'{option} incompatible with --tensor-batch-workers')
+            if len(set(args.tensor_poll_cpus)) != 5:
+                parser.error(f'{option} needs five distinct CPUs')
+        selected = args.tensor_poll_cpus or args.tensor_cpus or [args.tensor_cpu]
+        if not set(selected) <= os.sched_getaffinity(0):
             parser.error(f'{option} outside allowed CPUs')
     elif args.tensor_batch_workers:
         parser.error('--tensor-batch-workers needs --tensor-cpu or --tensor-cpus')

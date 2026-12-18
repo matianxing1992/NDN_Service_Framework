@@ -73,6 +73,73 @@ class TensorCpuTest(unittest.TestCase):
         self._cli_error('--fast-forwarder', '--tensor-cpus', '0', '1', cpu,
                         message='--tensor-cpus outside allowed CPUs')
 
+    @unittest.skipUnless(hasattr(os, 'sched_getaffinity'),
+                         'requires Linux CPU affinity APIs')
+    def test_cli_tensor_poll_cpus_validation(self):
+        allowed = sorted(os.sched_getaffinity(0))
+        outside = max(allowed) + 1
+        if len(allowed) >= 4:
+            distinct = [str(cpu) for cpu in allowed[:4]] + [str(outside)]
+        else:
+            distinct = [str(outside + offset) for offset in range(5)]
+        duplicate = [distinct[0], distinct[0], *distinct[2:]]
+        self._cli_error('--tensor-poll-cpus', *duplicate,
+                        message='--tensor-poll-cpus needs --fast-forwarder')
+        self._cli_error('--fast-forwarder', '--tensor-batch-workers',
+                        '--tensor-poll-cpus', *duplicate,
+                        message='needs --dual-trunk')
+        self._cli_error('--fast-forwarder', '--dual-trunk',
+                        '--tensor-batch-workers', '--tensor-poll-cpus', *duplicate,
+                        message='incompatible with --tensor-batch-workers')
+        self._cli_error('--fast-forwarder', '--dual-trunk',
+                        '--tensor-poll-cpus', *duplicate,
+                        message='five distinct CPUs')
+        self._cli_error('--fast-forwarder', '--dual-trunk',
+                        '--tensor-poll-cpus', *distinct,
+                        message='outside allowed CPUs')
+        self._cli_error('--tensor-cpu', '0', '--tensor-poll-cpus', *distinct,
+                        message='not allowed with argument')
+
+    @unittest.skipUnless(
+        sys.platform.startswith('linux') and
+        all(hasattr(os, name) for name in ('sched_getaffinity', 'sched_setaffinity')),
+        'requires Linux CPU affinity APIs')
+    def test_five_cpu_tensor_poll_binding_and_drift(self):
+        parent = os.sched_getaffinity(0)
+        if len(parent) < 5:
+            self.skipTest('requires five allowed CPUs')
+        if not Path('/proc/self/task').is_dir():
+            self.skipTest('requires procfs')
+        keys = ('main', 'mainWorkers', 'remote', 'remoteWorkers', 'fast')
+        cpus = dict(zip(keys, sorted(parent)))
+        with patch.object(sys, 'path', [str(SCRIPT.parent), *sys.path]):
+            check = runpy.run_path(str(SCRIPT))['check_tensor_cpu']
+        counts = {role: 2 for role in ROLES}
+        with ExitStack() as stack:
+            actors = {role: stack.enter_context(_actor()) for role in ROLES}
+            self.assertEqual(check(actors, cpus, bind=True), counts)
+            self.assertEqual(check(actors, cpus, bind=False), counts)
+            for role, proc in actors.items():
+                for task in Path(f'/proc/{proc.pid}/task').iterdir():
+                    tid = int(task.name)
+                    if role == 'fast':
+                        expected = cpus['fast']
+                    elif tid == proc.pid:
+                        expected = cpus[role]
+                    else:
+                        expected = cpus[role + 'Workers']
+                    self.assertEqual(os.sched_getaffinity(tid), {expected})
+            remote = actors['remote']
+            worker, = [int(p.name) for p in Path(f'/proc/{remote.pid}/task').iterdir()
+                       if int(p.name) != remote.pid]
+            os.sched_setaffinity(worker, {cpus['remote']})
+            with self.assertRaisesRegex(RuntimeError, 'remote threads not confined'):
+                check(actors, cpus, bind=False)
+            os.sched_setaffinity(worker, {cpus['remoteWorkers']})
+            self.assertEqual(check(actors, cpus, bind=False), counts)
+            self.assertEqual(os.sched_getaffinity(0), parent)
+        self.assertTrue(all(proc.returncode == 0 for proc in actors.values()))
+
     @unittest.skipUnless(
         sys.platform.startswith('linux') and all(hasattr(os, name) for name in (
             'sched_getaffinity', 'sched_setaffinity', 'sched_getscheduler',

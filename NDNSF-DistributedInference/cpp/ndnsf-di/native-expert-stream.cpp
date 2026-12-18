@@ -467,6 +467,15 @@ NativeExpertStream::runStrata(const deepseek::GgufPipelineMaterials::StrataExecu
   return runStrata(backend, prompt);
 }
 
+void
+NativeExpertStream::enableGatherPolling()
+{
+  if (m_peers[1].decodeTransfer != DecodeTransfer::GATHER)
+    throw std::invalid_argument("DI_EP_POLL_REQUIRES_GATHER");
+  peer(1).io->enableSerialPolling();
+  m_poll = true;
+}
+
 std::vector<std::int64_t>
 NativeExpertStream::runStrata(StrataBackend& backend, const std::vector<std::int64_t>& prompt,
                               const std::function<void()>& onToken)
@@ -490,6 +499,8 @@ NativeExpertStream::runStrata(StrataBackend& backend, const std::vector<std::int
     }
     requireActive();
     std::vector<std::int64_t> tokens;
+    if (m_poll)
+      session->enableGatherPolling();
     if (m_rank && !dual) {
       serve(*session);
       m_peers[m_rank].io->closeSerialMemberStream(true);

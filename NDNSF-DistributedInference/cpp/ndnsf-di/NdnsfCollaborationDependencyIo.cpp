@@ -1438,6 +1438,16 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       if (serial) {
         if (serial->afterStart)
           serial->afterStart();
+        if (m_pollSerial) {
+          const auto until = std::min(authority.deadline,
+                                      ReadClock::now() + std::chrono::microseconds(800));
+          while (ReadClock::now() < until &&
+                 memberOperation.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+#if defined(__i386__) || defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+          }
+        }
         // Preserve the stream's activity checks and the exact operation's
         // own deadline/abort path in get(). Unwinding cancels the operation.
         while (ReadClock::now() < authority.deadline &&

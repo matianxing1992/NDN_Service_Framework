@@ -11,9 +11,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <string_view>
 
 namespace {
 
@@ -413,13 +415,34 @@ certificate(const ndn::KeyChain& keys, const ndn::Name& name)
 
 template<typename Predicate>
 void
-pump(ndn::Face& face, std::chrono::milliseconds timeout, const Predicate& ready)
+pump(ndn::Face& face, std::chrono::milliseconds timeout, const Predicate& ready,
+     const std::atomic<bool>* pollWhileActive = nullptr)
 {
   const auto end = std::chrono::steady_clock::now() + timeout;
   while (!ready()) {
     if (std::chrono::steady_clock::now() >= end)
       throw std::runtime_error("EP actor deadline");
-    face.processEvents(ndn::time::milliseconds(20));
+    if (!pollWhileActive || !pollWhileActive->load()) {
+      face.processEvents(ndn::time::milliseconds(20));
+      continue;
+    }
+
+    // Keep the stop-file check at the normal cadence. Poll only after work
+    // arrives, then sleep until another event or the end of this slice.
+    auto& io = face.getIoContext();
+    if (io.stopped())
+      io.restart();
+    const auto slice = std::chrono::steady_clock::now() + 20ms;
+    auto until = std::chrono::steady_clock::time_point{};
+    while (pollWhileActive->load()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= slice)
+        break;
+      if (now < until ? io.poll_one() : io.run_one_until(slice))
+        until = std::chrono::steady_clock::now() + 2ms;
+      else if (io.stopped())
+        throw std::runtime_error("EP Face stopped during active request");
+    }
   }
 }
 
@@ -545,6 +568,10 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
         const NativeJson& config, const std::string& role, const std::string& shutdown)
 {
   const bool router = role == "main";
+  const auto* polling = std::getenv("NDNSF_EP_POLL");
+  const bool poll = polling && std::string_view(polling) == "1";
+  if (poll && (!job.gather || !std::getenv("NDNSF_EP_TENSOR_SOCKET")))
+    throw std::invalid_argument("EP polling requires dual trunks and Fast");
   const auto& local = router ? MAIN : REMOTE;
   const auto cert = certificate(keys, local);
   const auto& settings = config.at("backend");
@@ -609,6 +636,8 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
         auto group = std::make_shared<ProviderGroupCoordinator>(std::move(options));
         group->installCapability(std::move(cap), ProviderGroupBytes{}, true);
         NativeExpertStream stream(ctx, group, job.placement, job.blocks);
+        if (poll)
+          stream.enableGatherPolling();
         std::vector<std::int64_t> prompt;
         if (router || job.gather) {
           const auto aad = job.promptContext(ndn::Name(ctx.sessionId()), digest);
@@ -659,7 +688,7 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
   std::cout << "EP_PROVIDER_READY role=" << role << std::endl;
   pump(face, std::chrono::milliseconds(TIMEOUT_MS * job.rounds) + 120s, [&] {
     return std::filesystem::exists(shutdown);
-  });
+  }, poll ? &active : nullptr);
   if (active.load() || completed.load() != job.rounds || failed.load())
     throw std::runtime_error("EP role incomplete");
   if (!backend.close())

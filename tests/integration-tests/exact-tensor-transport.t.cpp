@@ -809,6 +809,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool cancelManifestMembers = mode == "manifest-authenticated-cancel";
   const bool failPreparation = mode == "serial-member-prepare-failure";
   const bool serialMember = failPreparation || mode == "serial-member-cancel" ||
+                            mode == "serial-member-poll-cancel" ||
                             mode == "serial-member-publish";
   const bool manifestMac = mode == "manifest-authenticated-mac";
   const bool manifestAuthenticated =
@@ -1591,6 +1592,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       BOOST_CHECK_THROW(publish(changed), std::logic_error);
       return;
     }
+    if (mode == "serial-member-poll-cancel")
+      consumerIo.enableSerialPolling();
     // Leave the Data unpublished and interrupt the actual read after the
     // Face has expressed an Interest. Both callbacks belong to the consumer.
     std::promise<void> issued;
@@ -3059,6 +3062,7 @@ BOOST_AUTO_TEST_CASE(SerialExpertPublicationRejectsResubmitAndServesOriginalWire
 BOOST_AUTO_TEST_CASE(SerialMemberGuardCancelsOutstandingInterestsOnReader)
 {
   runTransfer("serial-member-cancel", true, 0, 1);
+  runTransfer("serial-member-poll-cancel", true, 0, 1);
 }
 
 BOOST_AUTO_TEST_CASE(SerialReplyPreparationFailureCancelsOutstandingInterests)
@@ -7445,7 +7449,8 @@ installSparseExpertPolicy(ndn_service_framework::test::NdnsfIntegrationEnvironme
 static void
 runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer transfer =
                              NativeExpertStream::DecodeTransfer::MANIFESTS,
-                           bool dropDecodeReturn = false, const std::string& fault = {})
+                           bool dropDecodeReturn = false, const std::string& fault = {},
+                           bool poll = false)
 {
   const bool exactDecodeReturns = transfer != NativeExpertStream::DecodeTransfer::MANIFESTS;
   const bool gather = transfer == NativeExpertStream::DecodeTransfer::GATHER;
@@ -7737,7 +7742,7 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
     inputAad.insert(inputAad.end(), peer.begin(), peer.end());
   }
   auto mainHandler =
-    [state, recordError, installProjection, native, placement, backend,
+    [state, recordError, installProjection, native, placement, backend, poll,
      keyChain, mainCertificate, inputAad, selectedExpertIds, activation,
      expectedMain = mainProviderName, expectedRemote = remoteProviderName,
      sessionId, requester, requestId, planDigest, groupId, epoch,
@@ -7751,6 +7756,8 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
         installProjection(context, "main", expectedMain, 0);
       if (native) {
         NativeExpertStream stream(context, coordinator, placement, backend.blocks);
+        if (poll)
+          stream.enableGatherPolling();
         const auto input = [&] {
           std::lock_guard<std::mutex> lock(state->keyChainMutex);
           return openExpertPrompt(request.getPayload(), mainCertificate, *keyChain, inputAad);
@@ -7880,7 +7887,7 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
   };
 
   auto remoteHandler =
-    [state, recordError, installProjection, native, placement, backend,
+    [state, recordError, installProjection, native, placement, backend, poll,
      gather, remoteCertificate, keyChain, inputAad, selectedExpertIds, activation,
      expectedMain = mainProviderName, expectedRemote = remoteProviderName,
      sessionId, requester, requestId, planDigest, groupId, epoch,
@@ -7902,6 +7909,8 @@ runSelectedExpertProviders(bool native, NativeExpertStream::DecodeTransfer trans
         installProjection(context, "remote", expectedRemote, 1);
       if (native) {
         NativeExpertStream stream(context, coordinator, placement, backend.blocks);
+        if (poll)
+          stream.enableGatherPolling();
         std::vector<std::int64_t> prompt;
         if (gather) {
           std::lock_guard<std::mutex> lock(state->keyChainMutex);
@@ -8357,6 +8366,11 @@ BOOST_AUTO_TEST_CASE(SelectedProvidersEndExactDecodeReadOnMissingProgress)
 BOOST_AUTO_TEST_CASE(DualTrunksExchangeOrderedRowsAndRetirePreviousRound)
 {
   runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::GATHER);
+}
+
+BOOST_AUTO_TEST_CASE(DualTrunksPollForOrderedRows)
+{
+  runSelectedExpertProviders(true, NativeExpertStream::DecodeTransfer::GATHER, false, {}, true);
 }
 
 BOOST_AUTO_TEST_CASE(DualTrunksRejectDifferentSlotOrder)

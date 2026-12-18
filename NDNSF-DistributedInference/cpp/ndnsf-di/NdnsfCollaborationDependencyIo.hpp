@@ -99,6 +99,13 @@ public:
     m_memberOnly = enabled;
   }
 
+  /** Use a bounded initial poll for serial reads on a dedicated worker. */
+  void
+  enableSerialPolling()
+  {
+    m_pollSerial = true;
+  }
+
   ~NdnsfCollaborationDependencyIo() override;
 
   std::future<TensorBundle>
@@ -239,6 +246,7 @@ private:
   std::size_t m_tensorPublicationBytes = 0;
   std::optional<std::uint64_t> m_retiredThrough;
   bool m_gather = false;
+  bool m_pollSerial = false;
   // One invocation-owned advisory, learned only from a fully admitted decode
   // object. It never authorizes input or replaces the next signed manifest.
   struct DecodedTensorSizing {

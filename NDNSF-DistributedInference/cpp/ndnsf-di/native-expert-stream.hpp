@@ -71,6 +71,10 @@ public:
 
   ~NativeExpertStream();
 
+  /** Opt into short receive waits on a dedicated worker before running a dual trunk. */
+  void
+  enableGatherPolling();
+
   /** One Provider-owned backend with immutable launch material. Calls are
    * serialized by the owner and a failed request releases the child.
    */
@@ -179,6 +183,7 @@ private:
   std::size_t m_rank = 0;
   ExchangeCounts m_counts;
   bool m_done = false;
+  bool m_poll = false;
 };
 
 } // namespace ndnsf::di

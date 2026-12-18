@@ -39,6 +39,15 @@ request bindings. Keep NFD for registration, discovery and control. The
 two-Provider launcher `Experiments/qwen4-ep/run-expert-stream.py` accepts
 `--fast-forwarder` to run both processes and use Fast for tensor packets.
 
+For the local dual-trunk experiment, combine `--dual-trunk --fast-forwarder` with
+`--tensor-poll-cpus MAIN_FACE MAIN_WORKER REMOTE_FACE REMOTE_WORKER FAST`.
+Choose five distinct allowed Linux CPU IDs. After both GPU backends start, the
+launcher pins the two Provider main threads, their other threads and Fast to
+the corresponding CPUs. It verifies the assignments after each request.
+The two Providers poll briefly for Face events, exact results and local relay
+frames before blocking. This can consume extra CPU during inference. The
+existing `--tensor-cpus` mode keeps blocking waits and needs only three CPUs.
+
 ## Shared socket
 
 ```sh

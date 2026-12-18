@@ -114,6 +114,10 @@ public:
   void
   bindExpertExecution(GgufStrataExpertRole role, std::chrono::milliseconds timeout);
 
+  /** Poll briefly for the next local dual-trunk relay frame until this role is released. */
+  void
+  enableGatherPolling();
+
   /** Release request callbacks once generation and relay work have drained. */
   void
   releaseExpertExecution();

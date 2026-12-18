@@ -201,6 +201,7 @@ struct GgufStrataSession::Process
   std::chrono::milliseconds m_timeout{0};
   bool m_poisoned = false;
   bool m_expertExecutionReleased = false;
+  bool m_pollGather = false;
   bool m_active = false;
   bool m_stopSent = false;
   bool m_exitedCleanly = false;
@@ -322,6 +323,9 @@ GgufStrataSession::Process::pollUntil(int descriptor, short events,
                                       TimePoint deadline,
                                       const std::function<void()>& requireActive)
 {
+  // Only a completed local exchange can arm a short wait for the next
+  // frame. Startup, partial frames and idle intervals stay blocking.
+  bool pollNext = false;
   while (true) {
     if (requireActive)
       requireActive();
@@ -333,7 +337,19 @@ GgufStrataSession::Process::pollUntil(int descriptor, short events,
     pollfd entries[] = {{descriptor, events, 0}, {m_relay, POLLIN, 0}};
     const auto wait = requireActive ? std::min(milliseconds, kExecutionGuardPollMs) :
                                       milliseconds;
-    const auto result = ::poll(entries, dispatch ? 2 : 1, wait);
+    int result;
+    if (pollNext) {
+      pollNext = false;
+      const auto until = std::min(deadline, Clock::now() + std::chrono::milliseconds(1));
+      do {
+        result = ::poll(entries, 2, 0);
+      } while (result == 0 && Clock::now() < until);
+      if (result == 0)
+        continue; // Recheck authority and the remaining time before blocking.
+    }
+    else {
+      result = ::poll(entries, dispatch ? 2 : 1, wait);
+    }
     if (result > 0) {
       if (entries[0].revents)
         return entries[0].revents;
@@ -341,6 +357,7 @@ GgufStrataSession::Process::pollUntil(int descriptor, short events,
         fail("GGUF_STRATA_EP_EOF");
       try {
         exchangeBlock(deadline, requireActive);
+        pollNext = m_pollGather;
       }
       catch (...) {
         m_poisoned = true;
@@ -1060,6 +1077,14 @@ GgufStrataSession::bindExpertExecution(GgufStrataExpertRole role, std::chrono::m
 }
 
 void
+GgufStrataSession::enableGatherPolling()
+{
+  if (!m_process->m_role || !m_process->m_role->gather || m_process->m_active)
+    throw std::logic_error("GGUF_STRATA_EP_POLL_REQUIRES_GATHER");
+  m_process->m_pollGather = true;
+}
+
+void
 GgufStrataSession::releaseExpertExecution()
 {
   if (!m_process->m_role || m_process->m_active || m_process->m_expertExecutionReleased)
@@ -1067,6 +1092,7 @@ GgufStrataSession::releaseExpertExecution()
   m_process->m_role->dispatch = {};
   m_process->m_role->gather = {};
   m_process->m_role->requireActive = {};
+  m_process->m_pollGather = false;
   m_process->m_expertExecutionReleased = true;
 }
 
