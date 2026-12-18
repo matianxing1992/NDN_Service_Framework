@@ -209,7 +209,7 @@ BOOST_AUTO_TEST_CASE(ApprovedWorkHorizonIsIndependentOfSingleFetchBudget)
   const ndn::Name provisional("/spec220/fence/provisional");
   const ndn::Name approved("/spec220/fence/approved");
   const auto pendingKey = [&](const ndn::Name& request) {
-    return ndn::Name(requester).append(service).append(request);
+    return makeRequestNameV2(requester, service, request);
   };
   const auto twoSecondsFromNow = [] {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(

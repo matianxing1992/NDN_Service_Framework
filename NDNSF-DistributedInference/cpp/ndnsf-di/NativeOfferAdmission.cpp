@@ -248,7 +248,7 @@ NativeAdmittedOfferV3 NativeOfferAdmission::verify(
   require(auth.trustSchemaValidated && !auth.signerIdentity.empty() &&
     !auth.signerKeyLocator.empty() && digest(auth.wireDigest),
     "DI_NATIVE_OFFER_REJECTED_UNAUTHENTICATED");
-  const auto bytes = ack.ack.getPayload();
+  const auto bytes = ack.ack.getAckMetaData();
   const auto offer = decodeNativeProviderOfferV3(std::string(bytes.begin(), bytes.end()));
   const auto entry = m_entries.find({offer.provider, offer.service});
   require(entry != m_entries.end());

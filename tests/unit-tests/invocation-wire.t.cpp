@@ -84,6 +84,15 @@ BOOST_AUTO_TEST_CASE(V3InvocationWire)
   BOOST_CHECK_THROW(ack.wireEncodeV3(), std::invalid_argument);
   ack.setStatus(true);
   BOOST_CHECK(RequestAckMessage(ack).wireEncodeV3() == packet(130, {u, p, version}));
+  const ndn::Buffer metaData{0x41, 0x00, 0x42};
+  ack.setAckMetaData(metaData);
+  const auto withMetaData = packet(130, {u, p, item(151, std::string("A\0B", 3)), version});
+  BOOST_CHECK(ack.wireEncodeV3() == withMetaData);
+  BOOST_REQUIRE(ack.wireDecodeV3(withMetaData));
+  BOOST_CHECK(ack.getAckMetaData() == metaData);
+  BOOST_CHECK(ack.getPayload() == metaData);
+  BOOST_REQUIRE(ack.wireDecodeV3(packet(130, {u, p, version})));
+  BOOST_CHECK(!ack.hasPayload());
   ack.setAckMetaData({});
   BOOST_CHECK(ack.wireEncodeV3() == packet(130, {u, p, empty, version}));
   BOOST_CHECK(!ack.wireDecodeV3(packet(130, {byte(152, 0), u, p, version})));

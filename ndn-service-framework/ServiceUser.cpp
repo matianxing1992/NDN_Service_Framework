@@ -382,7 +382,7 @@ namespace ndn_service_framework
         ndn::Buffer
         genericAdmissionLeaseSelectionPayloadFromAck(const RequestAckMessage& ack)
         {
-            const auto fields = parseSemicolonFields(ack.getPayload());
+            const auto fields = parseSemicolonFields(ack.getAckMetaData());
             const auto leaseIt = fields.find("leaseId");
             if (leaseIt == fields.end() || leaseIt->second.empty()) {
                 return ndn::Buffer();
@@ -1910,24 +1910,14 @@ namespace ndn_service_framework
         }
 
         bool
-        payloadEquals(const RequestAckMessage& lhs, const RequestAckMessage& rhs)
-        {
-            const auto lhsPayload = lhs.getPayload();
-            const auto rhsPayload = rhs.getPayload();
-            return lhsPayload.size() == rhsPayload.size() &&
-                   std::equal(lhsPayload.begin(),
-                              lhsPayload.end(),
-                              rhsPayload.begin());
-        }
-
-        bool
         ackEquals(const RequestAckMessage& lhs, const RequestAckMessage& rhs)
         {
             return lhs.getStatus() == rhs.getStatus() &&
                    lhs.getMessage() == rhs.getMessage() &&
                    lhs.getUserToken() == rhs.getUserToken() &&
                    lhs.getProviderToken() == rhs.getProviderToken() &&
-                   payloadEquals(lhs, rhs);
+                   lhs.hasPayload() == rhs.hasPayload() &&
+                   lhs.getPayloadBlock() == rhs.getPayloadBlock();
         }
 
         uint64_t
@@ -14159,9 +14149,7 @@ namespace ndn_service_framework
         entry.providerName = ack.providerName;
         const auto token = pending->second.providerTokens.find(ack.providerName.toUri());
         if (m_useTokens && token != pending->second.providerTokens.end()) {
-            // Selection returns the original Provider challenge token (AckNonce);
-            // the request-ID only correlates messages and cannot prove that the
-            // selected Provider returned this challenge.
+            // The legacy entry carries the original ProviderToken despite its field name.
             entry.providerTokenHash = token->second;
         }
         if (selected) {
@@ -15056,7 +15044,7 @@ namespace ndn_service_framework
                                  << " assignmentPayloadBytes="
                                  << providerAssignments.back().size()
                                  << " ackPayloadBytes="
-                                 << storedAck.message.getPayload().size());
+                                 << storedAck.message.getPayloadSize());
                     break;
                 }
             }
@@ -16824,6 +16812,8 @@ void ServiceUser::finishRequestAckOnEventLoop(
         if (const auto version = getControllerVersion(serviceName))
             selectionMessage.setControllerVersion(*version);
         auto pendingIt = m_pendingCalls.find(requestId);
+        const bool v3 = pendingIt != m_pendingCalls.end() &&
+                        pendingIt->second.requestMessage.isInvocationV3();
         bool providerTokenPresent = false;
         SelectionProviderEntry providerEntry;
         providerEntry.providerName = providerName;
@@ -16831,9 +16821,10 @@ void ServiceUser::finishRequestAckOnEventLoop(
             auto tokenIt =
                 pendingIt->second.providerTokens.find(providerName.toUri());
             if (m_useTokens && tokenIt != pendingIt->second.providerTokens.end()) {
-                // Keep the Provider's original challenge in Selection; the
-                // legacy derived-hash form is still accepted by providers.
-                providerEntry.providerTokenHash = tokenIt->second;
+                if (v3)
+                    selectionMessage.setProviderToken(tokenIt->second);
+                else
+                    providerEntry.providerTokenHash = tokenIt->second;
                 providerTokenPresent = true;
             }
         }
@@ -17036,8 +17027,6 @@ void ServiceUser::finishRequestAckOnEventLoop(
             grant.setWrappedMessageKey(wrapped);
             selectionMessage.setStreamEventKeyGrant(grant.WireEncode());
         }
-        const bool v3 = pendingIt != m_pendingCalls.end() &&
-                        pendingIt->second.requestMessage.isInvocationV3();
         if (pendingIt != m_pendingCalls.end() &&
             pendingIt->second.isCollaboration) {
             const auto& plan = pendingIt->second.collaborationPlan;
@@ -17095,10 +17084,9 @@ void ServiceUser::finishRequestAckOnEventLoop(
         }
         if (v3) {
             auto& call = pendingIt->second;
-            if (providerEntry.providerTokenHash.empty() || !selectionMessage.hasControllerVersion() ||
+            if (selectionMessage.getProviderToken().empty() || !selectionMessage.hasControllerVersion() ||
                 call.requestMessage.getControllerVersion() != selectionMessage.getControllerVersion())
                 throw std::invalid_argument("Selection lacks a current positive ACK");
-            selectionMessage.setProviderToken(providerEntry.providerTokenHash);
             selectionMessage.setAssignmentPayload(providerEntry.assignmentPayload);
             selectionMessage.setAttempt(call.responseRetryEnabled ?
                 call.responseAttemptProviders.size() + 1 : 1);

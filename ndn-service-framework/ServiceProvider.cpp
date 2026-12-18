@@ -23840,7 +23840,8 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
 
         RequestAckMessage requestAckMessage;
         requestAckMessage.setStatus(status);
-        requestAckMessage.setMessage(msg);
+        if (!v3)
+            requestAckMessage.setMessage(msg);
         requestAckMessage.setUserToken(userToken);
         requestAckMessage.setProviderToken(providerToken);
         requestAckMessage.setPolicyEpoch(getCurrentPolicyEpoch(serviceName));
@@ -24000,10 +24001,8 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                            identity.toUri() + ":" + std::to_string(m_processStartedAtUs));
             requestAckMessage.setSelectionInputKeyOffer(offer);
         }
-        if (!payload.empty()) {
-            ndn::Buffer ackPayload(payload);
-            requestAckMessage.setPayload(ackPayload, ackPayload.size());
-        }
+        if (!payload.empty())
+            requestAckMessage.setAckMetaData(payload);
         if (profileReader && requestAckMessage.hasProviderSecurityProfile() &&
             requestAckMessage.hasSelectionInputKeyOffer()) {
             const auto& original = requestAckMessage.getSelectionInputKeyOffer();

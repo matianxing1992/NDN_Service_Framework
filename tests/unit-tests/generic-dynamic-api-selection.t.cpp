@@ -47,6 +47,53 @@ BOOST_AUTO_TEST_CASE(ExplicitProviderRequestRejectsOtherAuthorizedProviderAcks)
   }
 }
 
+BOOST_AUTO_TEST_CASE(SelectorMustPreserveAckMetaDataPresence)
+{
+  ndn::security::KeyChain keys("pib-memory:ack-metadata", "tpm-memory:ack-metadata");
+  ndn::DummyClientFace face(keys);
+  const ndn::Name requester("/test/user");
+  const ndn::Name provider("/test/provider");
+  const ndn::Name service("/HELLO");
+  auto cert = makeRsaIdentity(keys, requester);
+  auto aa = makeRsaIdentity(keys, ndn::Name("/test/aa"));
+  LocalServiceUser user(face, ndn::Name("/test/group"), cert, aa);
+  installUserPermissions(user, requester, service, {provider});
+  RequestMessage published;
+  user.setRequestPublisher([&] (const auto&, const auto&, const auto&, const auto&,
+                                const RequestMessage& request, size_t) {
+    published = request;
+  });
+
+  for (bool hasMetaData : {false, true}) {
+    bool invoked = false;
+    auto select = [&] (std::vector<AckSelectionCandidate> candidates) {
+      invoked = true;
+      BOOST_REQUIRE_EQUAL(candidates.size(), 1);
+      auto& ack = candidates.front().ack;
+      BOOST_CHECK_EQUAL(ack.hasPayload(), hasMetaData);
+      BOOST_CHECK(ack.getAckMetaData().empty());
+      ack.setAckMetaData({});
+      return candidates;
+    };
+    const auto id = user.RequestService(service, RequestMessage(), 10, select, 500,
+                                        [] (const ndn::Name&) {}, [] (const ResponseMessage&) {});
+    BOOST_REQUIRE(!id.empty());
+    auto ack = makeSuccessAckForRequest(published);
+    if (hasMetaData) {
+      ack.setAckMetaData({});
+    }
+    BOOST_REQUIRE(user.handleRequestAckByName(
+      makeRequestAckNameV2(provider, requester, service, id), ack));
+    pumpFace(face, ndn::time::milliseconds(30));
+    BOOST_REQUIRE(invoked);
+    const auto selected = user.getSelectionPublishedProviders(id);
+    BOOST_REQUIRE_EQUAL(selected.size(), hasMetaData ? 1 : 0);
+    if (hasMetaData) {
+      BOOST_CHECK_EQUAL(selected.front(), provider);
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(FirstRespondingResponseTimeoutReselectsBoundedAlternate)
 {
   ndn::security::KeyChain keyChain("pib-memory:response-reselection",

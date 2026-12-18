@@ -140,7 +140,7 @@ public:
                                       const ndn::Name& service,
                                       const ndn::Name& request)
   {
-    const auto key = ndn::Name(requester).append(service).append(request);
+    const auto key = makeRequestNameV2(requester, service, request);
     std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
     const auto found = m_pendingRegistrationStates.find(key);
     return found != m_pendingRegistrationStates.end() && found->second != nullptr;
@@ -172,7 +172,7 @@ public:
                                 const ndn::Name& requestId)
   {
     setPendingRequestTimeoutGrace(ndn::time::milliseconds::zero());
-    schedulePendingRequestCleanup(ndn::Name(requesterName).append(serviceName).append(requestId),
+    schedulePendingRequestCleanup(makeRequestNameV2(requesterName, serviceName, requestId),
                                   ndn::time::milliseconds(500), true);
   }
 
