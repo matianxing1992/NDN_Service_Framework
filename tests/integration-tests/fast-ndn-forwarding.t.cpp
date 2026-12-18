@@ -1,4 +1,5 @@
 // Exercise the production forwarder with real NDN packets over Unix streams.
+#include "Experiments/qwen4-ep/tensor-segment.hpp"
 #include "tests/boost-test.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
 
@@ -329,4 +330,53 @@ BOOST_AUTO_TEST_CASE(FastNdnForwardingPollsAfterRead)
 {
   const auto binary = ndnsf::test::testBinaryPath("fast-ndn-forwarding");
   test(binary.c_str(), true);
+}
+
+BOOST_AUTO_TEST_CASE(FastNdnForwardingBareTensorSegmentHint)
+{
+  using ndnsf::di::ep::isBareTensorSegment;
+  const ndn::Name prefix("/ep/a");
+  const auto name = ndn::Name(prefix).append(std::string(250, 'p')).appendSegment(7);
+  BOOST_REQUIRE_GT(name.wireEncode().value_size(), 252);
+
+  const auto request = interest(name);
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  ndn::Data packet(name);
+  packet.setContent(std::vector<std::uint8_t>(16, 0x52));
+  keys.sign(packet, ndn::signingWithSha256());
+  const auto response = packet.wireEncode();
+  const std::vector<std::uint8_t> requestWire(request.begin(), request.end());
+  const std::vector<std::uint8_t> responseWire(response.begin(), response.end());
+
+  BOOST_CHECK(isBareTensorSegment(request, prefix));
+  BOOST_CHECK(isBareTensorSegment(response, prefix));
+  BOOST_CHECK_EQUAL_COLLECTIONS(request.begin(), request.end(), requestWire.begin(),
+                                requestWire.end());
+  BOOST_CHECK_EQUAL_COLLECTIONS(response.begin(), response.end(), responseWire.begin(),
+                                responseWire.end());
+
+  BOOST_CHECK(!isBareTensorSegment(response, ndn::Name("/ep/b")));
+
+  const auto similar = ndn::Name("/ep/ab").appendSegment(7);
+  BOOST_CHECK(!isBareTensorSegment(interest(similar), prefix));
+
+  const auto manifest = ndn::Name(prefix).append("MANIFEST");
+  BOOST_CHECK(!isBareTensorSegment(interest(manifest), prefix));
+
+  const auto middle = ndn::Name(prefix).appendSegment(7).append("tail");
+  BOOST_CHECK(!isBareTensorSegment(interest(middle), prefix));
+
+  const auto wrongOuter = ndn::Block(ndn::tlv::Content, name.wireEncode());
+  BOOST_CHECK(!isBareTensorSegment(wrongOuter, prefix));
+
+  BOOST_CHECK(!isBareTensorSegment(request, ndn::Name()));
+
+  const auto embedded = ndn::Name(prefix).append(std::string("\x32\x01\x07", 3));
+  BOOST_CHECK(!isBareTensorSegment(interest(embedded), prefix));
+
+  // A Name length outside the packet, then a segment length outside the Name.
+  const std::uint8_t truncated[] = {5, 8, 7, 7, 8, 1, 'a', 50, 1, 7};
+  const std::uint8_t overrun[] = {5, 9, 7, 6, 8, 1, 'a', 50, 2, 7, 0};
+  BOOST_CHECK(!isBareTensorSegment(ndn::Block(truncated), ndn::Name("/a")));
+  BOOST_CHECK(!isBareTensorSegment(ndn::Block(overrun), ndn::Name("/a")));
 }

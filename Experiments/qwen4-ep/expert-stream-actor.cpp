@@ -1,4 +1,5 @@
 #include "selected-expert.hpp"
+#include "tensor-segment.hpp"
 
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
@@ -230,52 +231,66 @@ private:
   {
     const auto at = m_timing ? std::chrono::steady_clock::now()
                              : std::chrono::steady_clock::time_point{};
-    ndn::Block packet = wire;
+    ndn::Block fragment;
     if (wire.type() == ndn::lp::tlv::LpPacket) {
       const ndn::lp::Packet lp(wire);
-      if (lp.has<ndn::lp::FragCountField>() && lp.get<ndn::lp::FragCountField>() > 1)
+      if (!lp.has<ndn::lp::FragmentField>() ||
+          (lp.has<ndn::lp::FragCountField>() && lp.get<ndn::lp::FragCountField>() > 1))
         return false;
-      if (lp.has<ndn::lp::FragmentField>()) {
-        const auto bytes = lp.get<ndn::lp::FragmentField>();
-        packet = ndn::Block(ndn::span<const uint8_t>(bytes.first, bytes.second));
+      const auto bytes = lp.get<ndn::lp::FragmentField>();
+      fragment = ndn::Block(ndn::span<const uint8_t>(bytes.first, bytes.second));
+    }
+
+    const auto& packet = fragment.isValid() ? fragment : wire;
+    const bool data = packet.type() == ndn::tlv::Data;
+    const auto& prefix = (data == outgoing) ? m_local : m_peer;
+    const bool segment = m_fast && !m_timing && isBareTensorSegment(wire, prefix);
+    if (!segment && !observeDetails(packet, prefix, outgoing, wire.size(), at))
+      return false;
+    if (outgoing) {
+      if (data) {
+        ++m_packets;
+        m_dataBytes += wire.size();
+      }
+      else {
+        ++m_interests;
+        m_interestBytes += wire.size();
       }
     }
+    return true;
+  }
+
+  bool
+  observeDetails(const ndn::Block& packet, const ndn::Name& prefix, bool outgoing,
+                 std::size_t wireBytes, std::chrono::steady_clock::time_point at)
+  {
     if (packet.type() == ndn::tlv::Data) {
       const ndn::Data data(packet);
       const auto& name = data.getName();
-      if (!(outgoing ? m_local : m_peer).isPrefixOf(name))
+      if (!prefix.isPrefixOf(name))
         return false;
       if (m_timing) {
         reportRoot(at, name, outgoing ? "dataSent" : "dataReceived");
-        recordExchange(name, (outgoing ? m_local : m_peer).size(), wire.size(),
-                       true, outgoing, at);
+        recordExchange(name, prefix.size(), wireBytes, true, outgoing, at);
       }
-      if (outgoing) {
-        ++m_packets;
-        m_dataBytes += wire.size();
-        if (name.get(-1) == ndn::name::Component("MANIFEST") && m_roots.size() <= m_rootLimit) {
-          m_roots.insert(name);
-          const auto signature = data.getSignatureType();
-          const bool expected = m_edgeMac ? signature == ndn::tlv::SignatureHmacWithSha256
-            : signature == ndn::tlv::SignatureSha256WithRsa ||
-              signature == ndn::tlv::SignatureSha256WithEcdsa;
-          m_wrongRootSignature |= !expected;
-        }
+      if (outgoing && name.get(-1) == ndn::name::Component("MANIFEST") &&
+          m_roots.size() <= m_rootLimit) {
+        m_roots.insert(name);
+        const auto signature = data.getSignatureType();
+        const bool expected = m_edgeMac ? signature == ndn::tlv::SignatureHmacWithSha256
+          : signature == ndn::tlv::SignatureSha256WithRsa ||
+            signature == ndn::tlv::SignatureSha256WithEcdsa;
+        m_wrongRootSignature |= !expected;
       }
     }
     else if (packet.type() == ndn::tlv::Interest) {
       const ndn::Interest interest(packet);
       const auto& name = interest.getName();
-      if (!(outgoing ? m_peer : m_local).isPrefixOf(name))
+      if (!prefix.isPrefixOf(name))
         return false;
       if (m_timing) {
         reportRoot(at, name, outgoing ? "interestSent" : "interestReceived");
-        recordExchange(name, (outgoing ? m_peer : m_local).size(), wire.size(),
-                       false, outgoing, at);
-      }
-      if (outgoing) {
-        ++m_interests;
-        m_interestBytes += wire.size();
+        recordExchange(name, prefix.size(), wireBytes, false, outgoing, at);
       }
     }
     else {
