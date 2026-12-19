@@ -81,7 +81,8 @@ public:
                 std::chrono::steady_clock::time_point deadline =
                   std::chrono::steady_clock::time_point::max(),
                 std::function<bool()> cancelled = {},
-                std::vector<NativeProviderResidencyIdentityV4> residencyIdentities = {});
+                std::vector<NativeProviderResidencyIdentityV4> residencyIdentities = {},
+                std::string protectedIdentity = {});
 
   NativeProviderResidencyOwnerResultV4 queryPlacementResidencyV4(
     const std::vector<NativeJson>& candidateArtifacts,

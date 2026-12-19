@@ -578,6 +578,7 @@ BOOST_AUTO_TEST_CASE(SelectionPreparedRolesRequireAnAdmittedProvisioningCapabili
   config.bootEpoch = original.bootEpoch;
   config.signerKeyId = original.signerKeyId;
   config.backends = {"onnxruntime-cpu"};
+  config.onnxCpuThreads = 4;
   config.capabilities = {NATIVE_SELECTION_ROLE_PREPARATION_V1};
   config.signDigest = [] (const std::string&) { return "fixture-signature-pending"; };
   const auto request = nativeCanonicalJson(NativeJson{
@@ -589,6 +590,7 @@ BOOST_AUTO_TEST_CASE(SelectionPreparedRolesRequireAnAdmittedProvisioningCapabili
   const auto issued = issueNativeProviderOfferV3(payload, config, 200);
   BOOST_REQUIRE(issued && issued->status);
   auto offer = nativeParseJson(issued->payload);
+  BOOST_CHECK_EQUAL(decodeNativeProviderOfferV3(issued->payload).onnxCpuThreads, 4U);
   BOOST_CHECK(offer.at("accepted_roles").empty());
   NativeOfferAdmission admission(fixture.at("policy").dump(),
     {{fixture.at("key_id").get<std::string>(), fixture.at("public_pem").get<std::string>()}},
@@ -8088,6 +8090,38 @@ BOOST_AUTO_TEST_CASE(StrictResourceEvidenceRejectsPartialAndStaleOffers)
     BOOST_CHECK_THROW(validateNativeRolePlacement(stale, input.roles, input.offers, 200),
                       std::invalid_argument);
   }
+
+  auto threaded = *cpu;
+  for (auto& wire : threaded.at("offers")) {
+    auto offer = nativeParseJson(wire.get<std::string>());
+    offer["onnx_cpu_threads"] = 4U;
+    wire = signOffer(offer);
+  }
+  Input multi(f, threaded);
+  multi.roles = input.roles;
+  multi.context.requireResourceEvidence = true;
+  const auto select = [&] {
+    return policy.proposeRoles(multi.context, multi.ackDigest, multi.roles, multi.offers, 200);
+  };
+  for (unsigned budget : {3999U, 4000U}) {
+    auto snapshot = makeV4PlacementSnapshot(multi, multi.roles, nullptr, false);
+    for (auto& offer : snapshot["provider_offers"]) {
+      auto& resources = offer["values"]["resources"];
+      resources = complete;
+      resources["limits"]["cpu_millicores"] = budget;
+    }
+    multi.context.placementObservationSnapshotDigest =
+      nativePlanningDigest(nativeCanonicalJson(snapshot));
+    multi.context.placementObservationSnapshot = std::move(snapshot);
+    if (budget < 4000U) {
+      BOOST_CHECK_THROW(select(), NativeNoFeasiblePlacement);
+      continue;
+    }
+    const auto accepted = select();
+    validateNativeRolePlacement(accepted, multi.roles, multi.offers, 200);
+    for (const auto& selected : accepted.roles)
+      BOOST_CHECK_EQUAL(nativeLeaseResourceCharge(selected, 4).cpuMillicores, 4000U);
+  }
 }
 
 BOOST_AUTO_TEST_CASE(CpuPlacementAndLeaseUseTheSelectedBackendMemoryBudget)
@@ -8139,6 +8173,7 @@ BOOST_AUTO_TEST_CASE(CpuPlacementAndLeaseUseTheSelectedBackendMemoryBudget)
   const auto cudaCharge = nativeLeaseResourceCharge(cuda);
   BOOST_CHECK_EQUAL(cudaCharge.hostBytes, 12288U);
   BOOST_CHECK_EQUAL(cudaCharge.cpuMillicores, 1000U);
+  BOOST_CHECK_EQUAL(nativeLeaseResourceCharge(cuda, 4).cpuMillicores, 1000U);
   const auto binding = nativePlanningDigest("lease");
   const NativeLeaseResourceProof proof{binding, {{"role", cudaCharge}}};
   const auto total = NativeLeaseResourceProof::decode(proof.encode()).total();

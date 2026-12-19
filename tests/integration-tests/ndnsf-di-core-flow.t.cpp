@@ -8110,6 +8110,7 @@ struct Spec231DiAdmissionControl
   bool singleRole = false;
   bool earlyEos = false;
   bool useExecutionLeases = false;
+  unsigned onnxCpuThreads = 1;
   static constexpr unsigned SEGMENT_BYTES = 1400;
   std::uint64_t retentionBudget = 0;
   size_t directionalPackets = 0;
@@ -9053,6 +9054,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   if (spec231) {
     offerConfig.capabilities.emplace_back(detail::NATIVE_EXACT_RETENTION_SCOPE);
     offerConfig.tensorRetentionBytes = NATIVE_EXACT_MEMORY_BYTES;
+    offerConfig.onnxCpuThreads = spec231->onnxCpuThreads;
     if (spec231->retentionBudget) {
       offerConfig.capabilities.emplace_back(NATIVE_DIRECTIONAL_TENSOR_V1);
       offerConfig.tensorRetentionBytes = spec231->retentionBudget;
@@ -9319,6 +9321,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
       }
       config.localProviderName = provider.getName().toUri();
       config.providerBootId = localOfferConfig.bootEpoch;
+      config.onnxCpuThreads = spec231->onnxCpuThreads;
       config.exactPacketDiskBudget = spec231->retentionBudget;
       if (spec231->fault == Spec231DiFault::STALE_EXECUTION_LEASE_BOOT && roleIndex == 1)
         config.providerBootId += "-replacement";
@@ -9357,7 +9360,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
           hostLimit = 1024U * 1024U;
         }
         definition.executionLeaseLimits = {hostLimit, 8192};
-        if (holdExecutingMemory)
+        if (holdExecutingMemory || spec231->onnxCpuThreads == 4)
           definition.executionLeaseLimits.cpuMillicores = 4000;
       }
       if (selectionProvisionedRoles) {
@@ -9381,7 +9384,8 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
         const bool testsCpuRuntimeLimit =
           spec231->fault == Spec231DiFault::HOST_MEMORY_LEASE_LIMIT;
         auto probe = std::make_shared<LinuxProviderResourceProbe>(probeConfig,
-          [reject, testsCpuRuntimeLimit, holdExecutingMemory](
+          [reject, testsCpuRuntimeLimit, holdExecutingMemory,
+           threads = spec231->onnxCpuThreads](
               const std::string& path, std::chrono::milliseconds)
               -> ResourceTextRead {
             std::string value;
@@ -9398,7 +9402,8 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
             else if (path == "/sys/fs/cgroup/job/memory.current")
               value = reject ? "16384\n" : "1024\n";
             else if (path == "/sys/fs/cgroup/job/cpu.max")
-              value = holdExecutingMemory ? "300000 100000\n" : "200000 100000\n";
+              value = threads == 4 ? "400000 100000\n" :
+                (holdExecutingMemory ? "300000 100000\n" : "200000 100000\n");
             else
               return {};
             return {ResourceProbeStatus::Measured, std::move(value), ""};
@@ -9412,7 +9417,9 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
           BOOST_REQUIRE(snapshot.isMeasured());
         }
         if (!nicUnavailable)
-          BOOST_CHECK_EQUAL(snapshot.effectiveCpuMillicores(), holdExecutingMemory ? 3000U : 2000U);
+          BOOST_CHECK_EQUAL(snapshot.effectiveCpuMillicores(),
+                            spec231->onnxCpuThreads == 4 ? 4000U :
+                            (holdExecutingMemory ? 3000U : 2000U));
         definition.executionResourceProbe = std::move(probe);
         if (roleIndex == 1 && spec231->fault == Spec231DiFault::STAGING_FILESYSTEM_LIMIT) {
           struct FixedResourceProbe final : ProviderResourceProbe
@@ -10788,10 +10795,12 @@ emitSpec231DiBackendTimings(const Spec231DiAdmissionControl& control)
 }
 
 void
-runSpec231DiAdmissionCase(Spec231DiFault fault, bool useExecutionLeases = false)
+runSpec231DiAdmissionCase(Spec231DiFault fault, bool useExecutionLeases = false,
+                          unsigned onnxCpuThreads = 1)
 {
   Spec231DiAdmissionControl control(fault);
   control.useExecutionLeases = useExecutionLeases;
+  control.onnxCpuThreads = onnxCpuThreads;
   Spec231DiScopeExit emitTimings{[&control] { emitSpec231DiBackendTimings(control); }};
   runR4B6RealProviderConversationCase(false, true, false, false, false, false, false,
     false, false, false, false, Spec196ProbeResponseFault::None,
@@ -11373,6 +11382,11 @@ BOOST_AUTO_TEST_CASE(Spec231DiTerminalDrainedRequestCannotPolluteNewRequest)
 BOOST_AUTO_TEST_CASE(Spec231DiAdmissionTwoRolesCompleteTwoEpochs)
 {
   runSpec231DiAdmissionCase(Spec231DiFault::NONE);
+}
+
+BOOST_AUTO_TEST_CASE(Spec293FourThreadCpuLeaseMatchesTheSignedOffer)
+{
+  runSpec231DiAdmissionCase(Spec231DiFault::NONE, true, 4);
 }
 
 BOOST_AUTO_TEST_CASE(Spec236NativeRequesterCommitsExecutionLeasesBeforeSelection)

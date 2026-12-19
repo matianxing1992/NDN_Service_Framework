@@ -146,7 +146,7 @@ NativeObservedProviderOfferV3 decodeNativeProviderOfferV3(const std::string& wir
       "topology", "resources", "residency", "accepted_roles", "backends", "queue_depth",
       "estimated_wait_ms", "rtt_ms", "bandwidth_mbps", "boot_epoch", "captured_at_ms",
       "expires_at_ms", "signer_key_id", "signature", "ack_reservation", "can_provision", "has_model",
-      "capabilities", "tensor_recipient_v1", "tensor_retention_bytes"});
+      "capabilities", "tensor_recipient_v1", "tensor_retention_bytes", "onnx_cpu_threads"});
     require(field<std::string>(value, "schema") == "DI_PLACEMENT_V3" &&
             field<std::uint64_t>(value, "schema_version") == 3, "Provider offer schema mismatch");
     NativeObservedProviderOfferV3 result;
@@ -178,6 +178,11 @@ NativeObservedProviderOfferV3 decodeNativeProviderOfferV3(const std::string& wir
       require(!wire.empty() && wire.size() <= 8192 && wire.size() % 2 == 0 &&
               wire.find_first_not_of("0123456789abcdef") == std::string::npos,
               "invalid tensor recipient certificate encoding");
+    }
+    if (value.contains("onnx_cpu_threads")) {
+      const auto count = field<std::uint64_t>(value, "onnx_cpu_threads", 1);
+      require(count <= 4096, "invalid ONNX CPU thread budget");
+      result.onnxCpuThreads = static_cast<std::uint32_t>(count);
     }
     if (value.contains("tensor_retention_bytes")) {
       result.tensorRetentionBytes = field<std::uint64_t>(value, "tensor_retention_bytes", 1);

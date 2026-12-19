@@ -117,14 +117,15 @@ NativeLeaseResourceCharge::deductFrom(NativeDeviceResourceObservationV3& device)
 }
 
 NativeLeaseResourceCharge
-nativeLeaseResourceCharge(const NativeSelectionRoleV3& role)
+nativeLeaseResourceCharge(const NativeSelectionRoleV3& role, std::uint32_t onnxCpuThreads)
 {
   const auto memory = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
                                                   role.backend, role.requiredDeviceMemoryMb);
   if (!memory || *memory == 0)
     throw std::invalid_argument("leased role requires a bounded host memory charge");
   NativeLeaseResourceCharge result{*memory, role.maxAssembledBytes, {},
-                                   detail::roleCpuMillicores(role.backend), role.nicBytesPerSecond};
+                                   detail::roleCpuMillicores(role.backend, onnxCpuThreads),
+                                   role.nicBytesPerSecond};
   for (const auto& device : role.deviceSet) {
     if (device.rfind("cuda:", 0) != 0 || role.requiredDeviceMemoryMb == 0 ||
         !result.deviceMemoryMiB.emplace(device, role.requiredDeviceMemoryMb).second)

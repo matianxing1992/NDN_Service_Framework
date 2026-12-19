@@ -793,8 +793,14 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
                       "limit-nic-mbps": 250, "disk-media": "nvme"}
             profile.update(
                 placementMode="dynamic",
-                providers=[dict(resources=dict(limits, cpus=cpus)) for cpus in (1, 2, 3)],
+                providers=[dict(resources=dict(limits, cpus=cpus)) for cpus in (1, 2, 4)],
                 nodes=[dict(id="local", cpus=12)])
+            resources = profile["providers"][-1]["resources"]
+            resources.update({"onnx-cpu-threads": 4, "limit-cpu-millicores": 3999})
+            target.write_text(json.dumps(profile))
+            with self.assertRaisesRegex(ValueError, "PROVIDER_RESOURCE_INVALID: provider-2"):
+                prepare.load_local_profile(target)
+            resources["limit-cpu-millicores"] = 4000
             target.write_text(json.dumps(profile))
             *_, roles, projection = prepare.load_local_profile(target)
             self.assertGreater(len(projection["provider_nodes"]), len(roles))
@@ -815,9 +821,10 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
             plan = json.loads(output.getvalue())
             self.assertEqual(plan["placement_strategy"], "native-observation-aware-v4")
             self.assertEqual(plan["model_cache_dir"], str(cache))
-            self.assertEqual([p["resources"]["cpus"] for p in plan["providers"]], [1, 2, 3])
+            self.assertEqual([p["resources"]["cpus"] for p in plan["providers"]], [1, 2, 4])
+            self.assertEqual(plan["providers"][-1]["resources"]["onnx-cpu-threads"], 4)
             self.assertEqual([p["resources"]["limit-cpu-millicores"] for p in plan["providers"]],
-                             [1000, 2000, 3000])
+                             [1000, 2000, 4000])
             self.assertTrue(all("roles" not in p for p in plan["providers"]))
             self.assertFalse(work.exists())
             self.assertEqual(list(cache.iterdir()), [])

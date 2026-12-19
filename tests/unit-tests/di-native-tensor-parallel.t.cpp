@@ -39,6 +39,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeSessionCache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-runner.hpp"
 #include "tests/fixtures/spec182/native-model-fixture.hpp"
 #include "tests/fixtures/frozen-binary-fixture.hpp"
@@ -6545,6 +6546,27 @@ BOOST_AUTO_TEST_CASE(TinyRankArtifactRunsAStepThroughTheRealFactory)
 
   const auto initOutputs = parent->run(initContext);
   BOOST_CHECK(!initOutputs.empty());
+
+  // Each TP parent prepares every child eagerly. Keep both thread variants resident.
+  auto cache = std::make_shared<OnnxRuntimeSessionCache>(
+    OnnxRuntimeSessionCache::Config{std::chrono::milliseconds{120000}, 2 * table.size()});
+  RegistryNativeModelRunnerFactory cached;
+  registerOnnxRuntimeBackend(cached, cache);
+  qwen::registerQwenTensorBackend(cached);
+  auto threaded = spec;
+  for (const auto* key : {"artifactDigest", "graphDigest", "initializerDigest",
+                          "recipeDigest", "backendAbi"})
+    threaded.metadata[key] = nativePlanningDigest(key);
+  unsigned count = 0;
+  for (unsigned threads : {1U, 4U, 4U, 1U}) {
+    threaded.onnxCpuThreads = threads;
+    const auto outputs = cached.create(threaded)->run(initContext);
+    BOOST_REQUIRE_EQUAL(outputs.size(), initOutputs.size());
+    BOOST_CHECK(outputs.begin()->second.payload == initOutputs.begin()->second.payload);
+    ++count;
+    BOOST_CHECK_EQUAL(cache->counters().loads, std::min(count, 2U) * table.size());
+    BOOST_CHECK_EQUAL(cache->counters().hits, (count - std::min(count, 2U)) * table.size());
+  }
 
   // Now the attention step, fed from the INIT output, which proves the two
   // entries really are separate sessions with a real boundary between them.

@@ -259,6 +259,7 @@ childSpec(const NativeModelRunnerSpec& parent, const QwenTpEntryContract& entry)
   NativeModelRunnerSpec child;
   child.role = entry.entryId;
   child.kind = parent.kind;
+  child.onnxCpuThreads = parent.onnxCpuThreads;
   // Keep the admitted compute backend separate from this dispatch wrapper. Legacy direct
   // entry tables retain their generic default; production admission requires the binding.
   const auto backend = parent.metadata.find("tensorParallelChildBackend");

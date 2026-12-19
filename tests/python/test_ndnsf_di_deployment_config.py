@@ -216,6 +216,42 @@ def test_repo_benchmark_placement_checks_available_cpu_and_owned_process(ops, mo
             cluster._benchmark_cpu_placement(config, placement)
 
 
+def test_cluster_isolated_provider_cores(ops, monkeypatch):
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    monkeypatch.setattr(cluster.os, 'sched_getaffinity', lambda pid: set(range(10)))
+    monkeypatch.setattr(cluster, '_cpu_siblings', lambda cpu: {cpu, cpu ^ 1})
+    providers = [{'id': name, 'kind': 'provider', 'external': False, 'resources': {'cpus': 4}}
+                 for name in ('p0', 'p1')]
+    config = {'actors': providers + [{'id': 'u', 'kind': 'requester', 'external': False}],
+              'nodes': [{'id': 'r', 'nfd': {'mode': 'managed'}}]}
+    mapping = {'p0': [0, 1, 2, 3], 'p1': [4, 5, 6, 7], 'u': [8], 'nfd.r': [8, 9]}
+
+    def check(actors):
+        return cluster._benchmark_cpu_placement(config, {'isolated_provider_cores': actors})
+
+    assert check(mapping) == mapping
+    affinity = set(range(10))
+    monkeypatch.setattr(cluster.os, 'sched_getaffinity', lambda pid: affinity.copy())
+
+    def set_affinity(pid, cpus):
+        affinity.clear()
+        affinity.update(cpus)
+
+    monkeypatch.setattr(cluster.os, 'sched_setaffinity', set_affinity)
+    with pytest.raises(RuntimeError, match='cancel'):
+        with cluster._support_affinity(config, mapping):
+            assert affinity == {8, 9}
+            raise RuntimeError('cancel')
+    assert affinity == set(range(10))
+    with pytest.raises(cluster.ClusterError, match='full physical core'):
+        check({**mapping, 'p0': [0, 1, 2, 4], 'p1': [3, 5, 6, 7]})
+    for actor in ('u', 'nfd.r'):
+        with pytest.raises(cluster.ClusterError, match='overlaps a Provider'):
+            check({**mapping, actor: [7]})
+        with pytest.raises(cluster.ClusterError, match='missing actors'):
+            check({k: v for k, v in mapping.items() if k != actor})
+
+
 def test_cluster_cpu_placement_requires_provider_budget_to_match_affinity(ops, monkeypatch):
     cluster = importlib.import_module('_spec217_ops.cluster')
     monkeypatch.setattr(cluster.os, 'sched_getaffinity', lambda pid: set(range(6)))
@@ -3738,8 +3774,13 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
     (base / 'trust-root-registry-v1.json').write_text('{}')
     (base / 'recipients.json').write_text(json.dumps({
         '/test/p0': 'key.pem', '/test/p1': 'key.pem'}))
+    provider = config['actors'][-1]
+    node = next(node for node in config['nodes'] if node['id'] == provider['node'])
+    node['cpus'] += 4 - provider['resources']['cpus']
+    provider['resources']['cpus'] = 4
     limits = {
-        'limit-cpu-millicores': 750,
+        'onnx-cpu-threads': 4,
+        'limit-cpu-millicores': 4000,
         'limit-memory-mib': 512,
         'limit-disk-mib': 1024,
         'limit-nic-mbps': 250,
@@ -3752,11 +3793,19 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
     config['actors'][-1]['parameters'] = {
         'ack-threads': 0,
         'artifact-cache-entries': 2,
+        'tensor-on-demand': True,
+        'selection-provisioned': True,
+        'selection-offer-key-file': 'key.pem',
         'runner-cache-entries': runner_entries,
         'exact-packet-disk-mib': 1024,
         'tensor-segment-bytes': 7600,
         **limits,
         'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json'}
+    static = copy.deepcopy(config)
+    static['actors'][-1]['parameters'].update(
+        {'selection-provisioned': False, 'require-execution-lease': True})
+    with pytest.raises(parser.DeploymentConfigError, match='selection-provisioned execution'):
+        parser.load_deployment(write_config(base, static))
     native = parser.load_deployment(write_config(base, config))
     cluster = importlib.import_module('_spec217_ops.cluster')
     directory = base / 'native-inputs'
@@ -3765,6 +3814,9 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
     argv, _ = cluster._native_launch(native, native['actors'][-1], directory, state)
     assert argv[argv.index('--ack-threads') + 1] == '0'
     assert argv[argv.index('--artifact-cache-entries') + 1] == '2'
+    assert '--tensor-on-demand' in argv
+    assert '--selection-provisioned' in argv
+    assert '--require-execution-lease' not in argv
     assert argv[argv.index('--runner-cache-entries') + 1] == str(runner_entries)
     assert argv[argv.index('--exact-packet-disk-mib') + 1] == '1024'
     assert argv[argv.index('--tensor-segment-bytes') + 1] == '7600'
@@ -3779,6 +3831,10 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
 
 
 @pytest.mark.parametrize(('parameters', 'message'), [
+    ({'onnx-cpu-threads': 0}, 'onnx-cpu-threads.*expected integer'),
+    ({'onnx-cpu-threads': 2}, 'onnx-cpu-threads.*exceeds Provider'),
+    ({'onnx-cpu-threads': 1, 'limit-cpu-millicores': 999}, 'onnx-cpu-threads.*exceeds Provider'),
+    ({'onnx-cpu-threads': 4, 'offer-backend': 'onnxruntime-cuda'}, 'requires an ONNX CPU'),
     ({'limit-cpu-millicores': 1001}, r'limit-cpu-millicores.*exceeds limit 1000'),
     ({'limit-memory-mib': True}, r'limit-memory-mib.*expected integer'),
     ({'limit-disk-mib': 0}, r'limit-disk-mib.*expected integer'),

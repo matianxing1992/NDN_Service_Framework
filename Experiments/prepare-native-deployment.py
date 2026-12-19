@@ -655,7 +655,8 @@ def load_local_profile(path):
             resource_limits = _local_object(
                 row["resources"], "providers.resources",
                 ("cpus", "limit-memory-mib", "limit-disk-mib", "limit-nic-mbps", "disk-media"),
-                ("limit-cpu-millicores", "nic-interface", "admission-lease-ttl-ms"))
+                ("limit-cpu-millicores", "nic-interface", "admission-lease-ttl-ms",
+                 "onnx-cpu-threads"))
             # The native Provider clamps execution leases to at least one second.
             # A requester timeout must never silently extend Provider authority.
             if "admission-lease-ttl-ms" in resource_limits:
@@ -670,6 +671,10 @@ def load_local_profile(path):
                     resource_limits["disk-media"] not in ("ssd", "nvme", "hdd", "network", "memory") or
                     resource_limits.get("limit-cpu-millicores", cpus * 1000) > cpus * 1000):
                 raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_RESOURCE_INVALID: " + actor)
+            if "onnx-cpu-threads" in resource_limits:
+                budget = resource_limits.get("limit-cpu-millicores", cpus * 1000)
+                if resource_limits["onnx-cpu-threads"] > min(4096, budget // 1000):
+                    raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_RESOURCE_INVALID: " + actor)
             if "nic-interface" in resource_limits:
                 interface = resource_limits["nic-interface"]
                 if (not isinstance(interface, str) or interface in (".", "..") or

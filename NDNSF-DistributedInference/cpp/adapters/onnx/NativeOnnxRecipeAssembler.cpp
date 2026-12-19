@@ -58,6 +58,9 @@
 #include <vector>
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <unistd.h>
 
 namespace ndnsf::di {
@@ -3194,6 +3197,17 @@ readNativeCanonicalInitializerRange(const NativeCanonicalSource& source,
 }
 
 
+std::size_t
+digestWorkerCount(std::size_t tasks)
+{
+  std::size_t available = std::thread::hardware_concurrency();
+#ifdef __linux__
+  cpu_set_t cpus;
+  available = sched_getaffinity(0, sizeof(cpus), &cpus) == 0 ? CPU_COUNT(&cpus) : 1;
+#endif
+  return std::max<std::size_t>(1, std::min<std::size_t>({tasks, available, 8}));
+}
+
 /** Digest independent initializer chunks on a bounded pool.
  * Chunk digests are position-preserving and the caller assembles the manifest
  * in order; source readers use positional reads and are safe to share.
@@ -3206,10 +3220,7 @@ digestInitializerChunks(const NativeCanonicalSource& source,
   std::vector<std::string> digests(ranges.size());
   if (ranges.empty())
     return digests;
-  const auto hardware = std::thread::hardware_concurrency();
-  const auto workers = std::max<std::size_t>(1, std::min<std::size_t>({
-    ranges.size(), static_cast<std::size_t>(hardware == 0 ? 1 : hardware),
-    static_cast<std::size_t>(8)}));
+  const auto workers = digestWorkerCount(ranges.size());
   std::atomic<std::size_t> next{0};
   std::mutex errorMutex;
   std::exception_ptr failure;
@@ -3268,10 +3279,7 @@ digestSourceRangesParallel(
 {
   if (tasks.empty())
     return;
-  const auto hardware = std::thread::hardware_concurrency();
-  const auto workers = std::max<std::size_t>(1, std::min<std::size_t>({
-    tasks.size(), static_cast<std::size_t>(hardware == 0 ? 1 : hardware),
-    static_cast<std::size_t>(8)}));
+  const auto workers = digestWorkerCount(tasks.size());
   std::atomic<std::size_t> next{0};
   std::mutex errorMutex;
   std::exception_ptr failure;

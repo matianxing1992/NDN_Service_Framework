@@ -71,6 +71,8 @@ struct NativeModelRunnerSpec
   std::vector<std::string> onnxExchangeSteps{};
   // Provider-owned terminal sampling output. Only the last sequence row is consumed.
   std::string onnxLastSequenceRowOutput{};
+  /** CPU intra-op budget including the calling thread. */
+  std::uint32_t onnxCpuThreads = 1;
 };
 
 /** Resolve the custom-op library for one runner and fail closed when a required

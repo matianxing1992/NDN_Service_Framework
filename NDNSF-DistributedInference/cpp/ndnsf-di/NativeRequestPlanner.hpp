@@ -106,6 +106,7 @@ struct NativePlannedRequest
   ndn_service_framework::CollaborationPlan corePlan;
   std::string terminalProvider;
   std::map<std::string, std::string> executionLeaseBootByProvider;
+  std::map<std::string, std::uint32_t> onnxCpuThreadsByProvider;
   std::optional<NativeGrantLease> grantLease;
   /** Set on the first pass to suspend planning before artifact publication. */
   std::optional<NativePlacementProbeIntentV1> placementProbeIntent;

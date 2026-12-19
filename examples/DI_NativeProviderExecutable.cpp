@@ -289,6 +289,7 @@ struct Options
   bool allowSelectionGenerationOptions = false;
   bool segmentManifestEnabled = true;
   bool tensorOnDemand = false;
+  std::uint32_t onnxCpuThreads = 1;
   bool requireExecutionLease = false;
   std::string conflictLeasePolicyPath;
   std::string executionPolicy;
@@ -1066,6 +1067,11 @@ parseArgs(int argc, char** argv)
     else if (arg == "--declared-cpu-ops") {
       options.declaredCpuOps = readValue();
     }
+    else if (arg == "--onnx-cpu-threads") {
+      options.onnxCpuThreads = parsePositiveInt(readValue(), arg);
+      if (options.onnxCpuThreads > 4096)
+        throw std::invalid_argument("--onnx-cpu-threads exceeds the CPU budget ceiling");
+    }
     else if (arg == "--limit-cpu-millicores") {
       options.limitCpuMillicores =
         parsePositiveInt(readValue(), "--limit-cpu-millicores");
@@ -1323,6 +1329,7 @@ withExecutionEvidenceContext(std::map<std::string, NativeModelRunnerSpec> specs,
   const auto* profileRoot = std::getenv("NDNSF_DI_ORT_PROFILE_PREFIX");
   for (auto& item : specs) {
     auto& spec = item.second;
+    spec.onnxCpuThreads = options.onnxCpuThreads;
     spec.metadata["evidence.providerName"] = options.providerName;
     spec.metadata["evidence.providerBootId"] = providerBootId;
     spec.metadata["evidence.epoch"] = "1";
@@ -1557,6 +1564,7 @@ printUsage(const char* program)
     << "[--selection-offer-key-file <ed25519.pem>] "
     << "[--offer-backend <name>] [--offer-device <device>] "
     << "[--offer-can-provision] [--offer-has-model]\n"
+    << "[--onnx-cpu-threads <1..4096>] [--tensor-on-demand] [--compile-tp-onnx] "
     << "[--limit-cpu-millicores <positive>] [--limit-memory-mib <positive-MiB>] "
     << "[--limit-device-memory-mib <positive-MiB>] "
     << "[--limit-disk-mib <positive-MiB>] [--limit-nic-mbps <positive>] "
@@ -1736,6 +1744,20 @@ main(int argc, char** argv)
     }
     const auto providerStartedAtMs = static_cast<std::uint64_t>(std::max<long long>(0, epochMs()));
     auto providerBootId = options.providerName + "@" + std::to_string(providerStartedAtMs);
+    if (options.onnxCpuThreads > 1) {
+      if (options.offerBackend != "onnxruntime" && options.offerBackend != "onnxruntime-cpu")
+        throw std::invalid_argument("--onnx-cpu-threads requires an ONNX CPU backend");
+      if (options.serve && !options.selectionProvisioned)
+        throw std::invalid_argument("--onnx-cpu-threads requires --selection-provisioned");
+      ProviderResourceProbeConfig probe;
+      probe.providerName = options.providerName.empty() ? "/check" : options.providerName;
+      probe.providerBootId = providerBootId;
+      probe.limits.cpuMillicores = options.limitCpuMillicores;
+      const auto available = LinuxProviderResourceProbe(probe).sample(std::chrono::milliseconds(1000));
+      if (!available.isMeasured() ||
+          available.effectiveCpuMillicores() < 1000ULL * options.onnxCpuThreads)
+        throw std::invalid_argument("--onnx-cpu-threads exceeds effective CPU allocation");
+    }
     std::map<std::string, NativeModelRunnerSpec> specs;
     if (!options.selectionProvisioned) {
       specs = withExecutionEvidenceContext(loadManifestSpecs(options), options,
@@ -1760,6 +1782,7 @@ main(int argc, char** argv)
       config.signerKeyId = std::move(signer.keyId);
       config.acceptedRoles = allowedRoles;
       config.backends = {options.offerBackend};
+      config.onnxCpuThreads = options.onnxCpuThreads;
       config.devices = options.offerDevices;
       config.canProvision = options.offerCanProvision;
       config.hasModel = options.offerHasModel;
@@ -1858,7 +1881,7 @@ main(int argc, char** argv)
                    static_cast<std::size_t>(std::max(1, options.runnerCacheEntries)))});
       runnerReuseCache = std::make_shared<NativeProviderRunnerReuseCache>(
         static_cast<std::size_t>(options.runnerCacheEntries),
-        NativeProviderRunnerReuseCache::OutputBinding::RoleContract);
+        NativeProviderRunnerReuseCache::OutputBinding::RoleContract, options.onnxCpuThreads);
     }
     auto protectedResidentAuthority = makeProtectedResidentAuthority(
       sessionCache, runnerReuseCache);
@@ -2901,6 +2924,7 @@ main(int argc, char** argv)
             config.maxSegmentSize = tensorSegmentBytes;
             config.segmentManifestEnabled = options.segmentManifestEnabled;
             config.tensorOnDemand = options.tensorOnDemand;
+            config.onnxCpuThreads = options.onnxCpuThreads;
             config.exactPacketDiskBudget =
               static_cast<std::uint64_t>(options.exactPacketDiskMiB) << 20;
             config.allowSelectionGenerationOptions = options.allowSelectionGenerationOptions;

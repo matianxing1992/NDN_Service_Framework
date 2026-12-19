@@ -175,7 +175,7 @@ struct ProviderResourceUsage
 
   bool
   fits(const NativeSelectionRoleV3& role, std::string_view backend, const NativeJson* offer,
-       bool requireEvidence, std::uint64_t residentBytes,
+       bool requireEvidence, std::uint64_t residentBytes, std::uint32_t threads,
        std::string* firstShortfall = nullptr) const
   {
     const auto host = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
@@ -202,7 +202,7 @@ struct ProviderResourceUsage
       }
       return false;
     };
-    const auto cpu = detail::roleCpuMillicores(backend);
+    const auto cpu = detail::roleCpuMillicores(backend, threads);
     if (requireEvidence && (!offer || *host == 0 || cpu == 0))
       return false;
     return fitsLimit("host_bytes", hostBytes, *host,
@@ -215,12 +215,12 @@ struct ProviderResourceUsage
   }
 
   void
-  add(const NativeSelectionRoleV3& role, std::string_view backend)
+  add(const NativeSelectionRoleV3& role, std::string_view backend, std::uint32_t threads)
   {
     hostBytes += detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
                                               backend, role.requiredDeviceMemoryMb).value();
     stagingBytes += role.maxAssembledBytes;
-    cpuMillicores += detail::roleCpuMillicores(backend);
+    cpuMillicores += detail::roleCpuMillicores(backend, threads);
     nicBytesPerSecond += role.nicBytesPerSecond;
   }
 };
@@ -462,7 +462,8 @@ Reuse v4FallbackReuseCost(const NativeSelectionRoleV3& role,
   return best;
 }
   using Cost = std::tuple<int, std::uint64_t, double, double, std::uint64_t,
-                          double, double, double, std::string, std::string, std::string>;
+                          double, double, double, std::string, std::string, std::string,
+                          std::uint32_t>;
 
 std::uint64_t
 chargedDeviceMemoryMb(const NativeSelectionRoleV3& role, const NativeObservedProviderOfferV3& offer,
@@ -563,7 +564,7 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
         const auto negativeBandwidth = v4FallbackOffer == nullptr ? -offer.bandwidthMbps :
           std::numeric_limits<double>::infinity();
         choices.emplace_back(std::tuple_cat(reuse, std::make_tuple(queueDepth, waitMs,
-          rttMs, negativeBandwidth, offer.provider, device, backend)));
+          rttMs, negativeBandwidth, offer.provider, device, backend, offer.onnxCpuThreads)));
       }
   return choices;
 }
@@ -813,7 +814,7 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
         const auto resident = residentSourceBytes(role, offer, std::get<9>(choice),
                                                   std::get<10>(choice), nowMs, roles.size());
         if (!usage.fits(role, std::get<10>(choice), facts, context.requireResourceEvidence,
-                        resident, &firstShortfall) ||
+                        resident, offer.onnxCpuThreads, &firstShortfall) ||
             !fitsReservation(choice))
           continue;
         const auto device = std::get<9>(choice);
@@ -839,7 +840,7 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
     if (!result.providerByRole.emplace(key, provider).second)
       throw std::invalid_argument("ambiguous V3 role assignment key");
     used.insert(provider);
-    resourceUsageByProvider[provider].add(role, std::get<10>(choice));
+    resourceUsageByProvider[provider].add(role, std::get<10>(choice), std::get<11>(choice));
     role.selectedRole = key;
     role.backend = std::get<10>(choice);
     role.deviceSet = device == "cpu" ? std::vector<std::string>{} : std::vector<std::string>{device};
@@ -955,7 +956,7 @@ void validateRolePlacementReferences(
     const auto resident = residentSourceBytes(**original, admitted->observation(), device,
                                               role.backend, nowMs, preparedRoles.size());
     if (!usage.fits(**original, role.backend, facts, proposal.context.requireResourceEvidence,
-                    resident)) {
+                    resident, admitted->observation().onnxCpuThreads)) {
       if (!usage.fitsNic(**original, facts))
         throw std::invalid_argument("placement exceeds Provider NIC capacity or lacks its offer");
       const auto requestedHost = detail::roleHostMemoryBytes(
@@ -976,7 +977,8 @@ void validateRolePlacementReferences(
         " usedStaging=" + std::to_string(usage.stagingBytes) +
         " requestedStaging=" + std::to_string((*original)->maxAssembledBytes) +
         " usedCpu=" + std::to_string(usage.cpuMillicores) +
-        " requestedCpu=" + std::to_string(detail::roleCpuMillicores(role.backend)) +
+        " requestedCpu=" + std::to_string(detail::roleCpuMillicores(
+          role.backend, admitted->observation().onnxCpuThreads)) +
         " advertisedHost=" + std::to_string(advertisedHost.value_or(0)) +
         " advertisedDisk=" + std::to_string(advertisedDisk.value_or(0)) +
         " advertisedCpu=" + std::to_string(advertisedCpu.value_or(0)) +
@@ -985,7 +987,7 @@ void validateRolePlacementReferences(
         " fallback=" + proposal.context.placementObservationFallbackReason);
       throw std::invalid_argument("placement exceeds Provider host, staging or CPU capacity");
     }
-    usage.add(**original, role.backend);
+    usage.add(**original, role.backend, admitted->observation().onnxCpuThreads);
     if (device != "cpu" && role.requiredDeviceMemoryMb != 0) {
       const auto resource = std::find_if(admitted->observation().resources.begin(),
         admitted->observation().resources.end(), [&](const auto& item) { return item.device == device; });
@@ -2644,7 +2646,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
                                                     std::get<10>(choice), nowMs,
                                                     orderedRoleKeys.size());
           if (!usage.fits(role, std::get<10>(choice), facts, context.requireResourceEvidence,
-                          resident))
+                          resident, offer.onnxCpuThreads))
             continue;
           const auto& device = std::get<9>(choice);
           if (device != "cpu" && state.usedDevices.count(
@@ -2678,7 +2680,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         child.assignments.emplace(roleKey,
           V4RoleChoice{choice, provider, device, backend});
         child.usedProviders.insert(provider);
-        child.resourceUsageByProvider[provider].add(role, backend);
+        child.resourceUsageByProvider[provider].add(role, backend, std::get<11>(choice));
         if (device != "cpu") child.usedDevices.insert({provider, device});
         next.push_back(std::move(child));
       }

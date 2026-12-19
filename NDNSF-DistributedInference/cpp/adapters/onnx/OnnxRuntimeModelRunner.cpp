@@ -224,6 +224,7 @@ logOnnxSessionLoad(const NativeModelRunnerSpec& spec,
   record << "NDNSF_DI_ONNX_SESSION_LOAD"
          << " role=" << spec.role
          << " provider=" << selection.selectedProvider
+         << " intraOpThreads=" << (selection.selectedProvider == "cpu" ? spec.onnxCpuThreads : 1)
          << " resident=" << (resident ? "true" : "false")
          << " cacheHit=" << (cacheHit ? "true" : "false")
          << " loads=" << loads
@@ -538,7 +539,12 @@ std::string
 nativeSessionIdentity(const NativeModelRunnerSpec& spec,
                       const OnnxRuntimeProviderSelection& selection)
 {
-  return sessionIdentity(spec, selection);
+  auto identity = sessionIdentity(spec, selection);
+  if (!identity.empty() && selection.selectedProvider == "cpu" && spec.onnxCpuThreads != 1) {
+    identity += ":cpu-threads:" + std::to_string(spec.onnxCpuThreads);
+    return sha256TensorBytes(std::vector<std::uint8_t>(identity.begin(), identity.end()));
+  }
+  return identity;
 }
 
 namespace {
@@ -1135,7 +1141,16 @@ makeSessionOptions(
     sharedInitializers)
 {
   Ort::SessionOptions options;
-  options.SetIntraOpNumThreads(detail::ONNX_RUNTIME_ROLE_THREADS);
+  const bool cpu = selection.selectedProvider == "cpu";
+  const auto threads = cpu ? spec.onnxCpuThreads : detail::ONNX_RUNTIME_ROLE_THREADS;
+  if (!threads || threads > 4096)
+    throw std::invalid_argument("invalid ONNX CPU thread budget");
+  options.SetIntraOpNumThreads(static_cast<int>(threads));
+  if (cpu) {
+    options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+    options.SetInterOpNumThreads(1);
+    if (threads > 1) options.AddConfigEntry("session.intra_op.allow_spinning", "0");
+  }
   // CPU kernels prepare constant weights once instead of converting them on
   // every token. Keep the bounded CUDA session policy separate from CPU tuning.
   if (selection.selectedProvider == "cpu") {
@@ -2612,7 +2627,7 @@ OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
   // hint. The identity includes the model, graph, backend, ORT, IO/KV and
   // protection contract; residentSession remains reserved for the separate
   // protected-residency authority path in Provider.
-  const auto identity = sessionEligible ? sessionIdentity(m_spec, selection) : std::string{};
+  const auto identity = sessionEligible ? nativeSessionIdentity(m_spec, selection) : std::string{};
   if (!sessionCache || identity.empty()) {
     m_impl = std::make_unique<Impl>(m_spec);
     const auto* stageIo = m_impl->statefulIo ? m_impl->statefulIo.get() :
@@ -2630,7 +2645,9 @@ OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
   auto lease = sessionCache->acquire(identity, [spec = m_spec] {
     return loadSharedSession(spec);
   }, std::chrono::steady_clock::time_point::max(), {},
-     std::move(residencyIdentities));
+     std::move(residencyIdentities),
+     protectedResidentAdmitted ? runnerMetadataValue(m_spec, {"protectedResidentIdentity"}) :
+                                 std::string{});
   // Only the creating call loaded a session; a waiter or a hit loaded nothing.
   const double loadMs = lease.cacheHit() ? 0.0 : loadElapsedMs();
   const auto sharedValue = lease.value();

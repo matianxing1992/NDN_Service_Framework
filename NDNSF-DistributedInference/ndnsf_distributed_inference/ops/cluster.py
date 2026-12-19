@@ -1195,7 +1195,28 @@ def _sample_repo_benchmark(directory, children, boundary):
         output.write(json.dumps(sample, sort_keys=True) + '\n')
 
 
+def _cpu_siblings(cpu):
+    path = Path(f'/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list')
+    try:
+        siblings = set()
+        for group in path.read_text().strip().split(','):
+            ends = group.split('-')
+            first, last = int(ends[0]), int(ends[-1])
+            if len(ends) > 2 or first < 0 or last < first:
+                raise ValueError(group)
+            siblings.update(range(first, last + 1))
+        if cpu not in siblings:
+            raise ValueError(cpu)
+        return siblings
+    except (OSError, ValueError) as error:
+        raise ClusterError(f'cannot determine SMT siblings of CPU {cpu}') from error
+
+
 def _benchmark_cpu_placement(config, placement):
+    isolated = (isinstance(placement, dict) and set(placement) == {'isolated_provider_cores'}
+                and isinstance(placement['isolated_provider_cores'], dict))
+    if isolated:
+        placement = placement['isolated_provider_cores']
     if not isinstance(placement, dict) or not placement:
         raise ClusterError('benchmark CPU placement requires an actor-to-CPU mapping')
     actors = {a['id']: a for a in config['actors'] if not a['external']}
@@ -1223,7 +1244,33 @@ def _benchmark_cpu_placement(config, placement):
                 owner = provider_by_cpu.setdefault(cpu, actor)
                 if owner != actor:
                     raise ClusterError(f'Providers {owner} and {actor} share CPU {cpu}')
+    if isolated:
+        if known - placement.keys():
+            raise ClusterError('isolated placement missing actors: ' +
+                               ', '.join(sorted(known - placement.keys())))
+        for cpu, owner in provider_by_cpu.items():
+            if not _cpu_siblings(cpu).issubset(placement[owner]):
+                raise ClusterError(f'Provider {owner} lacks the full physical core of CPU {cpu}')
+        for actor, cpus in placement.items():
+            if actors.get(actor, {}).get('kind') != 'provider' and provider_by_cpu.keys() & set(cpus):
+                raise ClusterError(f'{actor} overlaps a Provider CPU')
     return {actor: sorted(cpus) for actor, cpus in placement.items()}
+
+
+@contextlib.contextmanager
+def _support_affinity(config, placement):
+    providers = {actor['id'] for actor in config['actors'] if actor['kind'] == 'provider'}
+    support = {cpu for name, cpus in placement.items() if name not in providers for cpu in cpus}
+    if not support:
+        raise ClusterError('isolated placement needs CPUs for orchestration')
+    original = os.sched_getaffinity(0)
+    try:
+        os.sched_setaffinity(0, support)
+        if os.sched_getaffinity(0) != support:
+            raise ClusterError('orchestrator CPU affinity mismatch')
+        yield
+    finally:
+        os.sched_setaffinity(0, original)
 
 
 def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, repo_benchmark=None,
@@ -1282,6 +1329,8 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
         config['warmup_first_turn'] = True
     if repo_benchmark is not None:
         cpu_placement = repo_benchmark.get('cpu_placement')
+    isolate = isinstance(cpu_placement, dict) and isinstance(
+        cpu_placement.get('isolated_provider_cores'), dict)
     if cpu_placement is not None or (repo_benchmark is not None and 'cpu_placement' in repo_benchmark):
         if config['platform']['kind'] != 'minindn':
             raise ClusterError('benchmark CPU placement requires local MiniNDN')
@@ -1327,7 +1376,7 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
         raise ClusterError('timeout above 3600 seconds requires MiniNDN or slurm-apptainer '
                            'or a split Wan workstation inference run')
     _private_directory(root)
-    with _lock(root):
+    with _lock(root), contextlib.ExitStack() as scope:
         old = _read_state(root)
         identity = config if repo_benchmark is None else dict(config, repo_benchmark=repo_benchmark)
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
@@ -1343,6 +1392,8 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
         except (RuntimeError, ValueError, OSError) as error:
             error.trust_resource_proof = trust_proof
             raise
+        if isolate:
+            scope.enter_context(_support_affinity(config, cpu_placement))
         lease = _acquire_cache_lease(config, root)
         state = {'schema': 'ndnsf-di-host-operation-v1', 'deployment_id': config['deployment_id'],
                  'boot_id': uuid.uuid4().hex, 'configuration_sha256': digest,

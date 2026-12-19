@@ -557,7 +557,7 @@ BOOST_AUTO_TEST_CASE(ResidentOnnxSessionBypassesProtectedAndProfiling)
   const auto modelDigest = sha256TensorBytes(bytes);
   const auto spec = makeResidentSpec(path, modelDigest);
   auto cache = std::make_shared<OnnxRuntimeSessionCache>(
-    OnnxRuntimeSessionCache::Config{120s, 2});
+    OnnxRuntimeSessionCache::Config{120s, 3});
   RegistryNativeModelRunnerFactory factory;
   registerOnnxRuntimeBackend(factory, cache);
   factory.freeze();
@@ -597,6 +597,14 @@ BOOST_AUTO_TEST_CASE(ResidentOnnxSessionBypassesProtectedAndProfiling)
   BOOST_CHECK_EQUAL(counters.loads, 2);
   BOOST_CHECK_EQUAL(counters.hits, 1);
   BOOST_CHECK_EQUAL(counters.residentEntries, 2);
+  admittedSpec.onnxCpuThreads = 4;
+  auto threaded = factory.create(admittedSpec);
+  BOOST_REQUIRE(threaded);
+  BOOST_CHECK_EQUAL(cache->counters().residentEntries, 3U);
+  BOOST_CHECK(cache->evict(admittedSpec.metadata.at("protectedResidentIdentity")));
+  BOOST_CHECK_EQUAL(cache->counters().residentEntries, 2U);
+  threaded.reset();
+  BOOST_CHECK_EQUAL(cache->counters().residentEntries, 1U);
   cache->close();
   BOOST_CHECK(cache->drain(100ms));
 }

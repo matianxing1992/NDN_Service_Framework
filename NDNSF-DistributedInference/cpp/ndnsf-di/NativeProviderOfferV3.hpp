@@ -41,6 +41,7 @@ struct NativeProviderOfferV3Config
   /** Local observations only; never changes the signed offer or admission. */
   std::function<void(const std::string&, const NativeWorkStatisticsSnapshot&)> workObserver;
   std::uint64_t tensorRetentionBytes = 0;
+  std::uint32_t onnxCpuThreads = 1;
 };
 
 struct NativeProviderOfferV3Decision

@@ -244,8 +244,10 @@ canonicalOffer(const NativeProviderOfferV3Config& config,
          << ",\"expires_at_ms\":" << expiresAtMs
          << ",\"graph_digest\":" << quote(graphDigest)
          << ",\"has_model\":" << (config.hasModel ? "true" : "false")
-         << ",\"model_digest\":" << quote(modelDigest)
-         << ",\"preparation_accepted\":true"
+         << ",\"model_digest\":" << quote(modelDigest);
+  if (config.onnxCpuThreads != 1)
+    output << ",\"onnx_cpu_threads\":" << config.onnxCpuThreads;
+  output << ",\"preparation_accepted\":true"
          << ",\"provider\":" << quote(config.provider)
          << ",\"queue_depth\":0"
          << ",\"request_id\":" << quote(requestId)

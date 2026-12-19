@@ -50,7 +50,7 @@ struct NativeLeaseResourceProof
 };
 
 NativeLeaseResourceCharge
-nativeLeaseResourceCharge(const NativeSelectionRoleV3& role);
+nativeLeaseResourceCharge(const NativeSelectionRoleV3& role, std::uint32_t onnxCpuThreads = 1);
 
 // The role list is the sorted set of roles owned by this Provider in Selection.
 std::string

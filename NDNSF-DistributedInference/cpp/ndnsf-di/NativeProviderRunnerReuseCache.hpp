@@ -32,7 +32,8 @@ public:
   explicit NativeProviderRunnerReuseCache(std::size_t maxEntries = 8);
   // RoleContract requires runners with generic tensor outputs. The current
   // authenticated role worker owns transport scopes; model/IO/lease checks stay.
-  NativeProviderRunnerReuseCache(std::size_t maxEntries, OutputBinding outputBinding);
+  NativeProviderRunnerReuseCache(std::size_t maxEntries, OutputBinding outputBinding,
+                                 std::uint32_t onnxCpuThreads = 1);
 
   static void prepareRoleContractOutputs(NativeModelRunnerSpec& spec);
 

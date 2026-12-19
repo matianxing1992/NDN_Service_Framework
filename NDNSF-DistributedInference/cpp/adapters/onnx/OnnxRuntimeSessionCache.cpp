@@ -61,6 +61,7 @@ struct OnnxRuntimeSessionCache::Shared
 {
   struct Entry
   {
+    std::string protectedIdentity;
     std::shared_ptr<void> value;
     std::size_t activeLeases = 0;
     bool retiring = false;
@@ -71,6 +72,7 @@ struct OnnxRuntimeSessionCache::Shared
 
   struct Job
   {
+    std::string protectedIdentity;
     std::condition_variable condition;
     std::size_t waiters = 0;
     bool done = false;
@@ -177,7 +179,8 @@ OnnxRuntimeSessionCache::acquire(const std::string& identity,
                                  Loader loader,
                                  Clock::time_point deadline,
                                  std::function<bool()> cancelled,
-                                 std::vector<NativeProviderResidencyIdentityV4> residencyIdentities)
+                                 std::vector<NativeProviderResidencyIdentityV4> residencyIdentities,
+                                 std::string protectedIdentity)
 {
   if (identity.empty() || !loader) {
     throw std::invalid_argument(
@@ -237,6 +240,7 @@ OnnxRuntimeSessionCache::acquire(const std::string& identity,
         shared->entries.erase(victim);
       }
       job = std::make_shared<Shared::Job>();
+      job->protectedIdentity = std::move(protectedIdentity);
       job->waiters = 1;
       shared->jobs.emplace(identity, job);
       creator = true;
@@ -317,6 +321,7 @@ OnnxRuntimeSessionCache::acquire(const std::string& identity,
     job->done = true;
     if (publish) {
       Shared::Entry entry;
+      entry.protectedIdentity = std::move(job->protectedIdentity);
       entry.value = value;
       entry.activeLeases = creatorCancelled ? 0 : 1;
       appendPlacementIdentities(entry.residencyIdentities,
@@ -435,16 +440,29 @@ OnnxRuntimeSessionCache::evict(const std::string& identity) noexcept
 {
   const auto shared = m_shared;
   std::lock_guard<std::mutex> lock(shared->mutex);
-  const auto found = shared->entries.find(identity);
-  if (found == shared->entries.end()) {
-    return false;
+  if (identity.empty()) return false;
+  // A protected resident can have multiple session keys (e.g. different CPU budgets).
+  bool matched = false;
+  for (auto& [key, job] : shared->jobs) {
+    if (key == identity || job->protectedIdentity == identity) {
+      job->cancelled = true;
+      matched = true;
+    }
   }
-  found->second.retiring = true;
-  if (found->second.activeLeases == 0) {
-    shared->entries.erase(found);
+  for (auto it = shared->entries.begin(); it != shared->entries.end();) {
+    auto& entry = it->second;
+    if (it->first == identity || entry.protectedIdentity == identity) {
+      matched = true;
+      entry.retiring = true;
+      if (entry.activeLeases == 0) {
+        it = shared->entries.erase(it);
+        continue;
+      }
+    }
+    ++it;
   }
-  shared->condition.notify_all();
-  return true;
+  if (matched) shared->condition.notify_all();
+  return matched;
 }
 
 void

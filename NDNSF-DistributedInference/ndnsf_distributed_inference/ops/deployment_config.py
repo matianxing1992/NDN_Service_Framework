@@ -1069,7 +1069,7 @@ def _translate_native(config, by_kind, resolve):
                 "limit-cpu-millicores", "limit-memory-mib", "limit-device-memory-mib", "limit-disk-mib",
                 "limit-nic-mbps", "nic-interface", "disk-media",
                 "cuda-compact-cublas-workspace",
-                "compile-tp-onnx",
+                "compile-tp-onnx", "onnx-cpu-threads", "tensor-on-demand",
                 "enable-segment-manifest",
                 "capture-complete-kv-state", "capture-logits-output",
                 "capture-max-request-bytes",
@@ -1128,7 +1128,7 @@ def _translate_native(config, by_kind, resolve):
                 resolve(selected[actor["identity"]], "provider.recipient-private-key", exists=True)
             for key in ("selection-provisioned", "offer-can-provision", "offer-has-model",
                         "allow-selection-generation-options",
-                        "enable-segment-manifest", "capture-ort-profiles", "compile-tp-onnx",
+                        "enable-segment-manifest", "capture-ort-profiles", "compile-tp-onnx", "tensor-on-demand",
                         "enable-admission-lease", "require-execution-lease", "sample-kv-state-values",
                         "capture-complete-kv-state"):
                 if key in parameters:
@@ -1208,6 +1208,17 @@ def _translate_native(config, by_kind, resolve):
                     field = "provider.parameters." + key
                     if _integer(parameters[key], field) > maximum:
                         _fail(field, f"exceeds limit {maximum}")
+            if "onnx-cpu-threads" in parameters:
+                field = "provider.parameters.onnx-cpu-threads"
+                threads = _integer(parameters["onnx-cpu-threads"], field)
+                if threads > 1 and parameters.get("offer-backend", "onnxruntime-cpu") not in (
+                        "onnxruntime", "onnxruntime-cpu"):
+                    _fail(field, "requires an ONNX CPU backend")
+                budget = parameters.get("limit-cpu-millicores", actor["resources"]["cpus"] * 1000)
+                if threads > min(4096, budget // 1000):
+                    _fail(field, "exceeds Provider CPU budget")
+                if threads > 1 and not parameters.get("selection-provisioned"):
+                    _fail(field, "requires selection-provisioned execution leases")
             if "nic-interface" in parameters:
                 field = "provider.parameters.nic-interface"
                 name = _string(parameters["nic-interface"], field)

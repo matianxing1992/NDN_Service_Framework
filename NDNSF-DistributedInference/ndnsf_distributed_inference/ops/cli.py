@@ -41,7 +41,8 @@ def build_parser():
         if name in ('up', 'benchmark-repo'):
             command.add_argument('--cpu-placement', type=Path,
                                  help='MiniNDN actor-to-CPU JSON (include all managed Providers '
-                                      'for inference)')
+                                      'for inference). Wrap the mapping in isolated_provider_cores '
+                                      'to pin all actors and reserve full Provider cores.')
         if name == 'benchmark-repo':
             command.add_argument('--source', help='publication file or frozen Slurm source recipe path')
             command.add_argument('--file-bytes', type=int, choices=REPO_BENCHMARK_FILE_SIZES,

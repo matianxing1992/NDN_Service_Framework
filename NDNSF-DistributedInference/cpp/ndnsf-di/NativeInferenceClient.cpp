@@ -446,7 +446,8 @@ public:
       for (const auto& [role, owner] : core.assignment.providerByRole) {
         if (owner == provider) {
           request.roles.push_back(role);
-          proof.charges.emplace(role, nativeLeaseResourceCharge(core.roleContracts().at(role)));
+          proof.charges.emplace(role, nativeLeaseResourceCharge(core.roleContracts().at(role),
+            planned.onnxCpuThreadsByProvider.at(provider)));
         }
       }
       proof.binding = nativeExecutionLeaseProof(core.requesterIdentity, provider,

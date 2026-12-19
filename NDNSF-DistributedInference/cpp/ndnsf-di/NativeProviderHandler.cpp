@@ -1162,7 +1162,8 @@ public:
       runtime.bindConversationStateProvider(config.localProviderName, config.providerBootId, 1);
     }
     if (!config.runnerPreparationFactory) {
-      for (const auto& spec : runnerSpecs) {
+      for (auto& spec : runnerSpecs) {
+        spec.onnxCpuThreads = config.onnxCpuThreads;
         logFragmentInventoryEvent("DISK_RESIDENT", spec, localProviderName);
         auto runner = runnerFactory->create(spec);
         if (auto evidence = runner->executionEvidenceSnapshot()) {
@@ -4241,6 +4242,10 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           }
           const auto budget = config.exactPacketDiskBudget
             ? config.exactPacketDiskBudget : NATIVE_EXACT_MEMORY_BYTES;
+          if (offer.onnxCpuThreads != config.onnxCpuThreads) {
+            failInvocation("DI_SELECTION_CPU_BUDGET_MISMATCH");
+            return;
+          }
           if (offer.tensorRetentionBytes > budget) {
             failInvocation("DI_SELECTION_RETENTION_CAPACITY");
             return;
@@ -4645,7 +4650,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           const auto resources = NativeLeaseResourceProof::decode(bindingProofText);
           const auto selectedCharge = resources.charges.find(role);
           const auto admittedCharge = nativeLeaseResourceCharge(
-            selectionProjection->selectedRoleContract());
+            selectionProjection->selectedRoleContract(), config.onnxCpuThreads);
           if (transactionId != selectionProjection->requestId || planDigest != requestPlanDigest ||
               expectedProviderRoles == 0 || resources.binding != proof ||
               selectedCharge == resources.charges.end() ||
@@ -5048,7 +5053,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           const auto runnerReuseLookup = config.runnerReuseLookup;
           prepareRunner = [&ctx, projection, preparationFactory, runnerFactory,
                            protectedRuntime = protectedRuntime, executionGuard,
-                           runnerReuseLookup, compileTpOnnx,
+                           runnerReuseLookup, compileTpOnnx, onnxCpuThreads = config.onnxCpuThreads,
                            expectedBackend, expectedDevice, expectedArtifact,
                            role, reportStatus, readinessOperationId,
                            preparationStatusSequence, runnerPreparationSequence,
@@ -5121,6 +5126,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
                                       projection.requestId,
                                       ctx.localProvider().toUri(), role);
             auto spec = preparationFactory(ctx, projection, protectedRuntime);
+            spec.onnxCpuThreads = onnxCpuThreads;
             logProviderBoundaryStdout("RUNNER_PREPARATION_FACTORY_DONE",
                                       projection.requestId,
                                       ctx.localProvider().toUri(), role);

@@ -59,7 +59,8 @@ runnerReuseKey(const NativeSelectionProjectionV3& projection,
                const std::string& providerIdentity,
                const std::string& providerBootId,
                const std::shared_ptr<ProtectedRuntime>& protectedRuntime,
-               NativeProviderRunnerReuseCache::OutputBinding outputBinding)
+               NativeProviderRunnerReuseCache::OutputBinding outputBinding,
+               std::uint32_t onnxCpuThreads)
 {
   std::ostringstream canonical;
   const auto frame = [&canonical] (const std::string& value) {
@@ -100,6 +101,7 @@ runnerReuseKey(const NativeSelectionProjectionV3& projection,
                               "ndnsf-di-live-runner-v2");
   frame(projection.provider.empty() ? providerIdentity : projection.provider);
   frame(providerBootId);
+  if (onnxCpuThreads != 1) frame("cpu-threads:" + std::to_string(onnxCpuThreads));
   frame(projection.canonicalArtifactName);
   // These fields identify the immutable runner contract.  Request/attempt
   // admission material is deliberately absent; it is revalidated before
@@ -421,14 +423,16 @@ struct NativeProviderRunnerReuseCache::State
     std::uint64_t lastUse = 0;
   };
 
-  explicit State(std::size_t maxEntries, OutputBinding outputBinding)
+  State(std::size_t maxEntries, OutputBinding outputBinding, std::uint32_t threads)
     : maxEntries(std::max<std::size_t>(1, maxEntries))
     , outputBinding(outputBinding)
+    , onnxCpuThreads(threads)
   {
   }
 
   const std::size_t maxEntries;
   const OutputBinding outputBinding;
+  const std::uint32_t onnxCpuThreads;
   std::mutex mutex;
   std::uint64_t sequence = 0;
   std::map<std::string, Entry> entries;
@@ -441,8 +445,8 @@ NativeProviderRunnerReuseCache::NativeProviderRunnerReuseCache(std::size_t maxEn
 }
 
 NativeProviderRunnerReuseCache::NativeProviderRunnerReuseCache(
-  std::size_t maxEntries, OutputBinding outputBinding)
-  : m_state(std::make_shared<State>(maxEntries, outputBinding))
+  std::size_t maxEntries, OutputBinding outputBinding, std::uint32_t onnxCpuThreads)
+  : m_state(std::make_shared<State>(maxEntries, outputBinding, onnxCpuThreads))
 {
 }
 
@@ -478,7 +482,7 @@ NativeProviderRunnerReuseCache::lookup(
   if (!projection.assemblyContract().ggufMaterialIndexDigest.empty())
     return {};
   const auto key = runnerReuseKey(projection, providerIdentity, providerBootId, runtime,
-                                 m_state->outputBinding);
+                                 m_state->outputBinding, m_state->onnxCpuThreads);
   // Observation only: bounded volume, reuse behavior unchanged. The digest is
   // computed only while the record is still open, so a saturated record adds
   // no cost to the lookup path.
@@ -550,7 +554,7 @@ NativeProviderRunnerReuseCache::bindPublisher(
   if (!projection.assemblyContract().ggufMaterialIndexDigest.empty())
     return [](const std::shared_ptr<NativeModelRunner>&) {};
   const auto key = runnerReuseKey(projection, providerIdentity, providerBootId, runtime,
-                                 m_state->outputBinding);
+                                 m_state->outputBinding, m_state->onnxCpuThreads);
   const auto keyDigest = sha256TensorBytes(
     std::vector<std::uint8_t>(key.begin(), key.end()));
   // Observation only: bounded volume, publication behavior unchanged.

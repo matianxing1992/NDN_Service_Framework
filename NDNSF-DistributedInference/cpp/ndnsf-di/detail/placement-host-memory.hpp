@@ -7,19 +7,22 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
 
 namespace ndnsf::di::detail {
 
 inline constexpr int ONNX_RUNTIME_ROLE_THREADS = 1;
 
-/** Reserved host scheduling capacity of the maintained single-thread executors. */
+/** CPU sessions run sequentially within a role. Charge concurrent roles separately. */
 inline std::uint64_t
-roleCpuMillicores(std::string_view backend)
+roleCpuMillicores(std::string_view backend, std::uint32_t threads = ONNX_RUNTIME_ROLE_THREADS)
 {
-  if (backend == "llama-server-cpu") return 1000U;
-  return backend == "onnxruntime" || backend == "onnxruntime-cpu" ||
-         backend == "onnxruntime-cuda" ? 1000U * ONNX_RUNTIME_ROLE_THREADS : 0U;
+  if (backend == "llama-server-cpu" || backend == "onnxruntime-cuda") return 1000U;
+  if (backend != "onnxruntime" && backend != "onnxruntime-cpu") return 0U;
+  if (!threads || threads > 4096)
+    throw std::invalid_argument("invalid ONNX CPU thread budget");
+  return 1000ULL * threads;
 }
 
 /** Effective CPU allocation reported in a signed V4 offer. */

@@ -3245,9 +3245,11 @@ NativePlannedRequest planNativeRequestImpl(
     for (const auto& offer : offers) {
       const auto& row = offer.observation();
       if (core.offerDigestByProvider.count(row.provider) &&
+          core.offerDigestByProvider.at(row.provider) == row.offerDigest &&
           std::find(row.capabilities.begin(), row.capabilities.end(),
                     NATIVE_EXECUTION_LEASE_CAPABILITY) != row.capabilities.end()) {
         result.executionLeaseBootByProvider.emplace(row.provider, row.bootEpoch);
+        result.onnxCpuThreadsByProvider.emplace(row.provider, row.onnxCpuThreads);
       }
     }
     plan.participantSelector = nativeFrozenParticipantSelection(std::move(selected));
