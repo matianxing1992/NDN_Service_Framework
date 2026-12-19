@@ -3602,6 +3602,35 @@ BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)
     ContextOracle::retireMembers(context, originals);
   }
 
+  // A late Face handler must not borrow the input after the publisher returns.
+  // Use distinct, out-of-order members to catch a slot or payload mix-up.
+  originals.clear();
+  std::vector<ndn::Block> expectedWire;
+  {
+    std::vector<std::pair<ndn::Name, ndn::Buffer>> members;
+    for (auto index : {7, 0, 6, 1, 5, 2, 4, 3}) {
+      auto name = ndn::Name(base).append("owned").appendSegment(index);
+      ndn::Buffer content(8192 - index);
+      content.front() = static_cast<std::uint8_t>(index);
+      ndn::Data expected(name);
+      expected.setFreshnessPeriod(ndn::time::milliseconds(60000));
+      expected.setContent(content);
+      ServiceProvider::signCollaborationDataWithMac(expected, *metrics.sessionMacKey,
+                                                     metrics.memberAuthMode);
+      expectedWire.push_back(expected.wireEncode());
+      members.emplace_back(std::move(name), std::move(content));
+    }
+    BOOST_REQUIRE(Oracle::publishBatch(producer, members, originals, &metrics));
+  }
+  environment.providerFace(0).processEvents(ndn::time::milliseconds(-1));
+  BOOST_REQUIRE_EQUAL(originals.size(), expectedWire.size());
+  for (std::size_t i = 0; i < originals.size(); ++i) {
+    BOOST_REQUIRE(originals[i]);
+    BOOST_CHECK(originals[i]->wireEncode() == expectedWire[i]);
+  }
+  ContextOracle::retireMembers(context, originals);
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+
   // Adjacent publications overlap until the peer confirms the preceding layer.
   for (bool inOrder : {true, false}) {
     originals.clear();
