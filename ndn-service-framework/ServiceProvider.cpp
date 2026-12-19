@@ -10019,8 +10019,11 @@ namespace ndn_service_framework
         std::string providerToken;
         if (decision.status) {
             std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
-            pendingRequests[pendingKey] =
-                std::make_shared<RequestMessage>(requestMessage);
+            auto pending = std::make_shared<RequestMessage>(requestMessage);
+            if (requestMessage.isInvocationV3() && !decision.payload.empty()) {
+                pending->m_localAckMetaData = std::make_shared<const ndn::Buffer>(decision.payload);
+            }
+            pendingRequests[pendingKey] = std::move(pending);
             // The Selection may only activate this registration generation.
             if (registrationState)
                 m_pendingRegistrationStates[pendingKey] = registrationState;

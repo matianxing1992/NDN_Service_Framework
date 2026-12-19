@@ -60,6 +60,7 @@ struct NativeProviderOfferV3Decision
 std::optional<NativeProviderOfferV3Decision>
 issueNativeProviderOfferV3(const std::vector<std::uint8_t>& requestPayload,
                            const NativeProviderOfferV3Config& config,
-                           std::uint64_t nowMs);
+                           std::uint64_t nowMs,
+                           const std::string& tensorRecipientV1 = {});
 
 } // namespace ndnsf::di

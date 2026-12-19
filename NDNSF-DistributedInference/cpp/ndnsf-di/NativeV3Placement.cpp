@@ -495,6 +495,8 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
 {
   std::vector<Cost> choices;
   if (control) control->requireActive();
+  if (context.requireTensorRecipient && offer.tensorRecipientV1.empty())
+    return choices;
   if (!role.tensorShardV1.empty() && !contains(offer.capabilities, NATIVE_TENSOR_SHARD_CAPABILITY_V1))
     return choices;
   const auto& requiredCapabilities = context.requiredExecutionCapabilities;

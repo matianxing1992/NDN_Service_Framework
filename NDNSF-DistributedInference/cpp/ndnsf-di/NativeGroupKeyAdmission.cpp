@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
+#include "ndn-service-framework/common.hpp"
 #include <ndn-cxx/security/transform/public-key.hpp>
 #include <algorithm>
 
@@ -12,6 +13,33 @@ void require(bool value, const char* detail = "unknown")
   if (!value) throw std::invalid_argument(std::string("DI_NATIVE_GROUP_KEY_OFFER_REJECTED: ") + detail);
 }
 }
+
+std::optional<NativeRecipientKeyMaterialV1>
+NativeGroupKeyAdmission::tensorRecipient(const NativeAdmittedOfferV3& offer)
+{
+  // The authenticated ACK and policy-pinned offer nominate this encryption key.
+  // The certificate itself grants no service permission.
+  const auto& observed = offer.observation();
+  if (observed.tensorRecipientV1.empty())
+    return std::nullopt;
+  try {
+    const auto wire = ndn_service_framework::selectionGatedUnhex(observed.tensorRecipientV1);
+    const ndn::security::Certificate cert{ndn::Block(ndn::span<const uint8_t>(wire))};
+    if (cert.wireEncode().size() != wire.size() ||
+        cert.getIdentity() != ndn::Name(observed.provider) || !cert.isValid() ||
+        ndn_service_framework::getCertificateKeyType(cert) != ndn::KeyType::RSA)
+      return std::nullopt;
+    const auto bytes = cert.getPublicKey();
+    auto digest = nativePlanningDigest(
+      std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    return NativeRecipientKeyMaterialV1{cert.getName(), std::move(digest),
+      ProviderGroupBytes(bytes.begin(), bytes.end())};
+  }
+  catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
 NativeGroupKeyAdmission::NativeGroupKeyAdmission(const NativeOfferAdmission& admission,
   const std::vector<ndn_service_framework::AckSelectionCandidate>& acks,
   const NativeOfferBindingContext& context, std::uint64_t nowMs)
@@ -20,6 +48,15 @@ NativeGroupKeyAdmission::NativeGroupKeyAdmission(const NativeOfferAdmission& adm
   for (const auto& ack : acks) {
     auto admitted = admission.verify(ack, context, nowMs);
     const auto& observed = admitted.observation();
+    if (context.requireTensorRecipient) {
+      auto recipient = tensorRecipient(admitted);
+      require(!ack.ack.hasSelectionInputKeyOffer() && recipient.has_value(), "v3-recipient");
+      const auto provider = observed.provider;
+      require(entries->emplace(provider, Entry{std::move(admitted), provider,
+        std::move(*recipient)}).second);
+      continue;
+    }
+    require(observed.tensorRecipientV1.empty(), "unexpected-v3-recipient");
     require(ack.ack.hasSelectionInputKeyOffer() && ack.ack.getSelectionInputKeyOffer().getVersion() == 1,
       "missing-or-wrong-version");
     const auto& fields = ack.ack.getSelectionInputKeyOffer().getFields();

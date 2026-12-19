@@ -317,6 +317,9 @@ public:
     RequestMessage(const RequestMessage& other);
     RequestMessage& operator=(const RequestMessage& other);
 
+    /** Provider's own v3 participation metadata. Never supplied by a wire decoder. */
+    const ndn::Buffer* getLocalAckMetaData() const { return m_localAckMetaData.get(); }
+
     void setTokens(const std::map<std::string, std::string>& tokens);
     void setUserToken(const std::string& userToken);
     void setProviderToken(const std::string& providerToken);
@@ -400,6 +403,7 @@ private:
     friend class ServiceUser;
     friend class ServiceProvider;
     RequestMessage forParticipation() const;
+    std::shared_ptr<const ndn::Buffer> m_localAckMetaData;
     uint64_t m_executionAttempt = 1;
     bool m_invocationV3 = false;
     // Preparation hint local to this request. Never copied to the wire.

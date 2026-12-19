@@ -7,6 +7,8 @@
 
 namespace ndnsf::di {
 
+inline constexpr const char* NATIVE_TENSOR_RECIPIENT_V1 = "ndnsf.di.tensor-recipient-v1";
+
 /** Signed capability to prepare compatible roles from an admitted Selection. */
 inline constexpr const char* NATIVE_SELECTION_ROLE_PREPARATION_V1 =
   "selection-role-preparation-v1";
@@ -119,6 +121,8 @@ struct NativeObservedProviderOfferV3
   // to a Provider that did not declare the matching capability.
   std::vector<std::string> capabilities;
   std::string offerDigest;
+  /** Canonical hex wire of the encryption certificate nominated by the signed offer. */
+  std::string tensorRecipientV1;
 };
 
 NativeObservedProviderOfferV3 decodeNativeProviderOfferV3(const std::string& wire);

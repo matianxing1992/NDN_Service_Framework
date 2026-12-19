@@ -1,4 +1,6 @@
 #include "tests/boost-test.hpp"
+#include "ndn-service-framework/HybridMessageCrypto.hpp"
+#include "ndn-service-framework/common.hpp"
 #include "tests/fixtures/spec182/native-qwen-config.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
 
@@ -1208,13 +1210,13 @@ bool waitForInProcessDrainNotification(
 }
 
 ProviderConfig
-preparedProviderConfig(const std::string& serviceName,
+preparedProviderConfig(const std::string& providerName, const std::string& serviceName,
                        const std::vector<std::string>& roles,
                        const std::filesystem::path& artifactCacheDir = {},
                        std::size_t workerCount = 1)
 {
   std::vector<std::string> values{
-    "provider", "--provider", "/provider", "--group", "/group",
+    "provider", "--provider", providerName, "--group", "/group",
     "--controller", "/controller", "--trust-schema",
     ndnsf::test::testFixturePath("config-trust.conf").string(),
     "--service", serviceName, "--workers", std::to_string(workerCount)};
@@ -2785,7 +2787,7 @@ makeLocalRepoOwner(const RuntimeFixture& fixture,
 #endif
 
 static void
-runServedProvider(bool full)
+runServedProvider(bool full, bool split = false, bool stored = false, bool staleBoot = false)
 {
   // This is the production-chain counterpart to the Core collaboration
   // fixture above. Use the maintained compact ONNX oracle so the selector does
@@ -2808,8 +2810,10 @@ runServedProvider(bool full)
                                  std::vector<std::string>{"/Front", "/Merge"};
   if (full)
     profile.additionalServices.emplace_back(EXECUTION_LEASE_SERVICE_NAME);
+  profile.providerCount = split ? 2 : 1;
   profile.deferBridgeDelivery = true;
   profile.providerFacesHaveDedicatedIoWorkers = true;
+  profile.providerFacesUseIndependentIoContexts = true;
   auto environment = std::make_shared<
     ndn_service_framework::test::NdnsfIntegrationEnvironment>(profile);
   environment->bootstrap();
@@ -2817,19 +2821,29 @@ runServedProvider(bool full)
   if (full)
     installSignedFixtureStatus(*environment, std::nullopt, profile.additionalServices.front(), version);
 
-  // This selector places both dependent roles on one Provider. Give each
+  // When both roles are co-located, give each
   // role a ServiceProvider handler thread and a NativeProviderHandler worker,
   // so a consumer readiness wait cannot queue its local producer behind itself.
-  const auto providerRoleWorkerCount = profile.providerRoles.size();
+  const auto providerRoleWorkerCount = split ? 1U : profile.providerRoles.size();
   environment->provider().setHandlerThreads(providerRoleWorkerCount);
   BOOST_REQUIRE_EQUAL(environment->provider().getHandlerThreads(),
                       providerRoleWorkerCount);
 
   const auto serviceName = environment->profile().serviceName.toUri();
   const auto requesterName = environment->user().getName().toUri();
-  const auto providerName = environment->provider().getName().toUri();
-  const auto offerKey = deterministicEd25519Key(0x31);
-  const auto offerKeyId = nativePlanningDigest(rawPublicKey(offerKey));
+  NativeJson trusted = NativeJson::array();
+  std::map<std::string, std::string> signingKeys;
+  std::vector<std::string> providers;
+  for (std::size_t i = 0; i < profile.providerCount; ++i) {
+    auto& actor = environment->provider(i);
+    providers.push_back(actor.getName().toUri());
+    const auto key = deterministicEd25519Key(0x31 + i);
+    const auto id = nativePlanningDigest(rawPublicKey(key));
+    signingKeys.emplace(id, publicKeyPem(key));
+    trusted.push_back({{"provider", providers.back()}, {"service", serviceName},
+      {"keyLocatorPrefix", actor.getSigningKeyName().toUri()}, {"signerKeyId", id},
+      {"certificateName", actor.getSigningCertificateName().toUri()}});
+  }
   const auto candidatePolicyDigest = nativePlanningDigest(
     "di-served-provider-policy");
   const auto policy = nativeCanonicalJson(NativeJson{
@@ -2837,13 +2851,8 @@ runServedProvider(bool full)
     {"candidateId", "di-served-provider"},
     {"candidateDigest", candidatePolicyDigest},
     {"trustSchema", "/group/trust"},
-    {"entries", NativeJson::array({NativeJson{
-      {"provider", providerName}, {"service", serviceName},
-      {"keyLocatorPrefix", environment->provider().getSigningKeyName().toUri()},
-      {"signerKeyId", offerKeyId},
-      {"certificateName", environment->provider().getSigningCertificateName().toUri()}}})}});
-  auto admission = std::make_shared<NativeOfferAdmission>(
-    policy, std::map<std::string, std::string>{{offerKeyId, publicKeyPem(offerKey)}},
+    {"entries", trusted}});
+  auto admission = std::make_shared<NativeOfferAdmission>(policy, signingKeys,
     candidatePolicyDigest);
 
   // Bind the prepared model to the same LocalMock ServiceUser that has a
@@ -2879,7 +2888,7 @@ runServedProvider(bool full)
   runtimeConfiguration.repositorySourceProvider = repoOwner.sourceProvider;
   // Durable owner recovery needs a recipient key table. The stateless case
   // uses the normal transient Core model publication with the same source.
-  if (!full)
+  if (stored)
     runtimeConfiguration.encryptedRangeStore = encryptedRangeStore;
   runtimeConfiguration.fixedPlacementStrategy =
     std::make_shared<Spec194RecordingV4Placement>(placementCapture);
@@ -2890,7 +2899,7 @@ runServedProvider(bool full)
   ndnsf::di::detail::RuntimeTestAccess::bindProviderFixture(
     runtime, environmentUser, earlyGrants, admission);
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-  if (!full)
+  if (stored)
     environmentUser->setEncryptedLargeDataRangeStore(encryptedRangeStore);
 #endif
   auto prepared = prepareWithInProcessPump(runtime, *environment);
@@ -2898,7 +2907,7 @@ runServedProvider(bool full)
   const auto repoStats = repoOwner.concreteProvider->stats();
   BOOST_CHECK_GT(repoStats.lookups, 0U);
   BOOST_CHECK_GT(repoStats.missIngests, 0U);
-  if (!full) {
+  if (stored) {
     const auto encryptedRepoObjects = repoOwner.repo->list();
     BOOST_CHECK(std::any_of(encryptedRepoObjects.begin(), encryptedRepoObjects.end(),
       [] (const auto& manifest) {
@@ -2922,36 +2931,8 @@ runServedProvider(bool full)
     BOOST_REQUIRE_EQUAL(providerRoleNames[i], expectedProviderRole.toUri());
   }
 
-  const auto providerBootId = environment->provider().getProviderBootEpoch();
-  NativeProviderOfferV3Config offerConfig;
-  offerConfig.provider = providerName;
-  offerConfig.service = serviceName;
-  offerConfig.bootEpoch = providerBootId;
-  offerConfig.signerKeyId = offerKeyId;
-  offerConfig.acceptedRoles = roles;
-  offerConfig.backends = {"onnxruntime-cpu"};
-  offerConfig.capabilities = {NATIVE_STEP_PLAN_CAPABILITY_V2};
-  if (full) {
-    offerConfig.acceptedRoles.clear();
-    offerConfig.canProvision = true;
-    offerConfig.capabilities.emplace_back(NATIVE_SELECTION_ROLE_PREPARATION_V1);
-    offerConfig.capabilities.emplace_back(NATIVE_EXECUTION_LEASE_CAPABILITY);
-  }
-  offerConfig.hasModel = true;
-  offerConfig.signDigest = [offerKey] (const std::string& value) {
-    return signDigest(offerKey, value);
-  };
-#if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-  NativeProviderOfferV4Config offerV4Config;
-  offerV4Config.provider = providerName;
-  offerV4Config.service = serviceName;
-  offerV4Config.bootEpoch = offerConfig.bootEpoch;
-  offerV4Config.signerKeyId = offerKeyId;
-  offerV4Config.signDigest = offerConfig.signDigest;
-#endif
   const auto requesterKey = deterministicEd25519Key(0x41);
   const auto authorityKey = deterministicEd25519Key(0x51);
-  const auto recipientKey = deterministicEd25519Key(0x61);
   const auto registration = nativeParseJson(package->registration->configurationJson);
   const auto protectionEpoch = registration.at("grant").at(
     "protection_epoch").get<std::string>();
@@ -2972,7 +2953,8 @@ runServedProvider(bool full)
       package->catalog.model.canonicalSourceDigest,
       package->catalog.model.canonicalInitializerObjectDigest,
       nativePlanningDigest("fixture-profile")});
-  issuerConfig.recipientPublicKeys = {{providerName, recipientKey}};
+  for (std::size_t i = 0; i < providers.size(); ++i)
+    issuerConfig.recipientPublicKeys.emplace(providers[i], deterministicEd25519Key(0x61 + i));
   issuerConfig.contentKey = [] (const auto&, const auto&) {
     return std::vector<std::uint8_t>(32, 0x77);
   };
@@ -3005,23 +2987,14 @@ runServedProvider(bool full)
     requesterName, requesterKey, authorityName, rawPublicKey(authorityKey),
     protectionEpoch, std::move(issue), std::move(publish));
 
-  const auto providerIdentity = environment->keyChain().getPib().getIdentity(
-    environment->provider().getName());
-  const auto providerCertificate = providerIdentity.getDefaultKey().getDefaultCertificate();
   const auto authorityIdentity = environment->keyChain().getPib().getIdentity(
     environment->profile().attributeAuthority);
   const auto authorityCertificate = authorityIdentity.getDefaultKey().getDefaultCertificate();
-#if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-  const auto providerConfig = preparedProviderConfig(
-    serviceName, providerRoleNames,
-    std::filesystem::absolute(fixture.root / "served-provider-artifacts"),
-    providerRoleWorkerCount);
-#else
-  const auto providerConfig = preparedProviderConfig(serviceName, providerRoleNames);
-#endif
   auto runs = std::make_shared<std::atomic<unsigned>>(0);
   OnnxRuntimeSessionCache::Config sessionConfig;
-  sessionConfig.maxEntries = providerRoleWorkerCount;
+  // Each non-terminal runner retains its session across both requests,
+  // but the next output group requires a separately bound runner.
+  sessionConfig.maxEntries = providerRoleWorkerCount + (full ? 0U : 1U);
   auto sessionCache = std::make_shared<OnnxRuntimeSessionCache>(sessionConfig);
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
   NativeProviderHandlerConfig::RunnerPreparationFactory preparation;
@@ -3035,7 +3008,6 @@ runServedProvider(bool full)
     std::ofstream output(credentialsRoot / "authority.pub");
     output << authorityPem;
   }
-  writeEd25519PrivateKey(credentialsRoot / "recipient.pem", recipientKey);
   boost::property_tree::ptree registry;
   registry.put("schemaVersion", 1);
   registry.put("status", "CONFIGURED");
@@ -3061,8 +3033,12 @@ runServedProvider(bool full)
   boost::property_tree::write_json(
     (credentialsRoot / "trust/trust-root-registry-v1.json").string(), registry);
   boost::property_tree::ptree recipientMap, recipientPath;
-  recipientPath.put_value((credentialsRoot / "recipient.pem").string());
-  recipientMap.push_back({providerName, recipientPath});
+  for (std::size_t i = 0; i < providers.size(); ++i) {
+    const auto path = credentialsRoot / ("recipient-" + std::to_string(i) + ".pem");
+    writeEd25519PrivateKey(path, deterministicEd25519Key(0x61 + i));
+    recipientPath.put_value(path.string());
+    recipientMap.push_back({providers[i], recipientPath});
+  }
   boost::property_tree::write_json(
     (credentialsRoot / "recipients.json").string(), recipientMap);
   ScopedEnvironmentValue authoritySetting(
@@ -3075,187 +3051,251 @@ runServedProvider(bool full)
   auto grantDataFetches = std::make_shared<std::atomic<unsigned>>(0);
   auto grantInterestSignals = std::make_shared<std::atomic<unsigned>>(0);
   auto grantFetchDispatches = std::make_shared<std::atomic<unsigned>>(0);
-  // Publish the grant through the Provider's actual borrowed Face and make
-  // the factory fetch it with an exact Interest.  Provider::startIo owns this
-  // Face's io_context, so both the producer relay and expressInterest are
-  // dispatched onto that owner instead of racing the handler worker.
-  auto grantInterestRelay = environment->providerFace().onSendInterest.connect(
-    [environment, publishedGrantWires, publishedGrantWiresMutex, grantDataFetches,
-     grantInterestSignals]
-    (const ndn::Interest& interest) {
-      std::string wire;
-      {
-        std::lock_guard<std::mutex> lock(*publishedGrantWiresMutex);
-        const auto found = publishedGrantWires->find(interest.getName());
-        if (found == publishedGrantWires->end())
-          return;
-        wire = found->second;
-      }
-      grantInterestSignals->fetch_add(1, std::memory_order_relaxed);
-      ndn::Data data(interest.getName());
-      data.setFreshnessPeriod(ndn::time::milliseconds(60'000));
-      data.setContent(ndn::Buffer(wire.begin(), wire.end()));
-      environment->keyChain().sign(data, ndn::security::signingByCertificate(
-        environment->provider().getSigningCertificateName()));
-      grantDataFetches->fetch_add(1, std::memory_order_relaxed);
-      environment->providerFace().getIoContext().post(
-        [environment, data = std::move(data)] {
-          environment->providerFace().receive(data);
-        });
-    });
-  auto protectedGrantFetcher = [environment, exactGrantFetches, grantFetchDispatches,
-                                grantPublications, grantInterestSignals, grantDataFetches] (
-    const std::string& name, int timeoutMs, const std::function<bool()>& cancelled) {
-    struct FetchState
-    {
-      std::mutex mutex;
-      std::condition_variable condition;
-      bool done = false;
-      bool received = false;
-      std::string payload;
-      ndn::PendingInterestHandle pending;
-    };
-    auto state = std::make_shared<FetchState>();
-    auto* face = &environment->providerFace();
-    const auto deadline = std::chrono::steady_clock::now() +
-      std::chrono::milliseconds(std::max(1, timeoutMs));
-    grantFetchDispatches->fetch_add(1, std::memory_order_relaxed);
-    face->getIoContext().post([state, face, name] {
-      ndn::Interest interest{ndn::Name(name)};
-      interest.setCanBePrefix(false);
-      interest.setMustBeFresh(false);
-      interest.setInterestLifetime(ndn::time::milliseconds(500));
-      state->pending = face->expressInterest(interest,
-        [state, name] (const ndn::Interest&, const ndn::Data& data) {
-          std::lock_guard<std::mutex> lock(state->mutex);
-          if (data.getName() == ndn::Name(name) && data.getContent().value_size() <= 65536) {
-            state->payload.assign(reinterpret_cast<const char*>(data.getContent().value()),
-                                  data.getContent().value_size());
-            state->received = true;
-          }
-          state->done = true;
-          state->condition.notify_all();
-        },
-        [state] (const ndn::Interest&, const ndn::lp::Nack&) {
-          std::lock_guard<std::mutex> lock(state->mutex);
-          state->done = true;
-          state->condition.notify_all();
-        },
-        [state] (const ndn::Interest&) {
-          std::lock_guard<std::mutex> lock(state->mutex);
-          state->done = true;
-          state->condition.notify_all();
-        });
-    });
-    std::unique_lock<std::mutex> lock(state->mutex);
-    while (!state->done) {
-      if (cancelled && cancelled()) {
-        face->getIoContext().post([state] { state->pending.cancel(); });
-        throw std::runtime_error("Di served Provider grant fetch cancelled");
-      }
-      if (state->condition.wait_until(lock, deadline) == std::cv_status::timeout)
-        break;
-    }
-    if (!state->done || !state->received) {
-      face->getIoContext().post([state] { state->pending.cancel(); });
-      throw std::runtime_error(
-        "Di served Provider exact grant Data fetch failed" +
-        std::string(" publications=") + std::to_string(
-          grantPublications->load(std::memory_order_relaxed)) +
-        " dispatches=" + std::to_string(
-          grantFetchDispatches->load(std::memory_order_relaxed)) +
-        " exactInterests=" + std::to_string(
-          grantInterestSignals->load(std::memory_order_relaxed)) +
-        " data=" + std::to_string(
-          grantDataFetches->load(std::memory_order_relaxed)));
-    }
-    exactGrantFetches->fetch_add(1, std::memory_order_relaxed);
-    return state->payload;
-  };
-  // Provider::fromServiceProviderForTest takes ownership of the production
-  // callback below. Keep a copy for the explicit missing-object probe so the
-  // probe exercises the same Face-backed fetcher rather than a moved-from
-  // lambda with empty captures.
-  auto protectedGrantFetcherProbe = protectedGrantFetcher;
-#if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
   auto ackHandlerInvocations = std::make_shared<std::atomic<unsigned>>(0);
-#endif
-  auto ackHandler =
+  std::vector<ndn::signal::ScopedConnection> grantRelays;
+  NativeProviderHandlerConfig::ProtectedGrantFetcher protectedGrantFetcherProbe;
+  std::vector<Provider> actors;
+  std::vector<ServiceDefinition> services;
+  std::vector<ProviderRegistration> registrations;
+  auto peerRuns = std::make_shared<std::atomic<unsigned>>(0);
+  for (std::size_t i = 0; i < providers.size(); ++i) {
+    const auto& providerName = providers[i];
+    const auto offerKey = deterministicEd25519Key(0x31 + i);
+    const auto offerKeyId = nativePlanningDigest(rawPublicKey(offerKey));
+    const auto localRoles = split ? std::vector<std::string>{providerRoleNames[i]} :
+                                    providerRoleNames;
+    const auto localRuns = i == 0 ? runs : peerRuns;
+    auto localCache = i == 0 ? sessionCache : std::make_shared<OnnxRuntimeSessionCache>(sessionConfig);
+    const auto providerBootId = environment->provider(i).getProviderBootEpoch();
+    NativeProviderOfferV3Config offerConfig;
+    offerConfig.provider = providerName;
+    offerConfig.service = serviceName;
+    offerConfig.bootEpoch = staleBoot ? "previous-boot" : providerBootId;
+    offerConfig.signerKeyId = offerKeyId;
+    offerConfig.acceptedRoles = split ? std::vector<std::string>{roles[i]} : roles;
+    offerConfig.backends = {"onnxruntime-cpu"};
+    offerConfig.capabilities = {NATIVE_STEP_PLAN_CAPABILITY_V2};
+    if (full) {
+      offerConfig.acceptedRoles.clear();
+      offerConfig.canProvision = true;
+      offerConfig.capabilities.emplace_back(NATIVE_SELECTION_ROLE_PREPARATION_V1);
+      offerConfig.capabilities.emplace_back(NATIVE_EXECUTION_LEASE_CAPABILITY);
+    }
+    offerConfig.hasModel = true;
+    offerConfig.signDigest = [offerKey] (const std::string& value) {
+      return signDigest(offerKey, value);
+    };
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-    [offerConfig, offerV4Config, ackHandlerInvocations]
+    NativeProviderOfferV4Config offerV4Config;
+    offerV4Config.provider = providerName;
+    offerV4Config.service = serviceName;
+    offerV4Config.bootEpoch = offerConfig.bootEpoch;
+    offerV4Config.signerKeyId = offerKeyId;
+    offerV4Config.signDigest = offerConfig.signDigest;
+#endif
+    const auto providerIdentity = environment->keyChain().getPib().getIdentity(
+      environment->provider(i).getName());
+    const auto providerCertificate = providerIdentity.getDefaultKey().getDefaultCertificate();
+#if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
+    const auto providerConfig = preparedProviderConfig(
+      providerName, serviceName, localRoles,
+      std::filesystem::absolute(fixture.root / ("served-provider-" + std::to_string(i))),
+      providerRoleWorkerCount);
 #else
-    [offerConfig]
+    const auto providerConfig = preparedProviderConfig(providerName, serviceName, localRoles);
 #endif
-    (const ndn_service_framework::RequestMessage& request) {
+    // Publish the grant through the Provider's actual borrowed Face and make
+    // the factory fetch it with an exact Interest.  Provider::startIo owns this
+    // Face's io_context, so both the producer relay and expressInterest are
+    // dispatched onto that owner instead of racing the handler worker.
+    grantRelays.emplace_back(environment->providerFace(i).onSendInterest.connect(
+      [environment, i, authorityCertificate, publishedGrantWires, publishedGrantWiresMutex, grantDataFetches,
+       grantInterestSignals]
+      (const ndn::Interest& interest) {
+        std::string wire;
+        {
+          std::lock_guard<std::mutex> lock(*publishedGrantWiresMutex);
+          const auto found = publishedGrantWires->find(interest.getName());
+          if (found == publishedGrantWires->end())
+            return;
+          wire = found->second;
+        }
+        grantInterestSignals->fetch_add(1, std::memory_order_relaxed);
+        ndn::Data data(interest.getName());
+        data.setFreshnessPeriod(ndn::time::milliseconds(60'000));
+        data.setContent(ndn::Buffer(wire.begin(), wire.end()));
+        environment->keyChain().sign(data, ndn::security::signingByCertificate(
+          authorityCertificate.getName()));
+        grantDataFetches->fetch_add(1, std::memory_order_relaxed);
+        environment->providerFace(i).getIoContext().post(
+          [environment, i, data = std::move(data)] {
+            environment->providerFace(i).receive(data);
+          });
+      }));
+    auto protectedGrantFetcher = [environment, i, exactGrantFetches, grantFetchDispatches,
+                                  grantPublications, grantInterestSignals, grantDataFetches] (
+      const std::string& name, int timeoutMs, const std::function<bool()>& cancelled) {
+      struct FetchState
+      {
+        std::mutex mutex;
+        std::condition_variable condition;
+        bool done = false;
+        bool received = false;
+        std::string payload;
+        ndn::PendingInterestHandle pending;
+      };
+      auto state = std::make_shared<FetchState>();
+      auto* face = &environment->providerFace(i);
+      const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(std::max(1, timeoutMs));
+      grantFetchDispatches->fetch_add(1, std::memory_order_relaxed);
+      face->getIoContext().post([state, face, name] {
+        ndn::Interest interest{ndn::Name(name)};
+        interest.setCanBePrefix(false);
+        interest.setMustBeFresh(false);
+        interest.setInterestLifetime(ndn::time::milliseconds(500));
+        state->pending = face->expressInterest(interest,
+          [state, name] (const ndn::Interest&, const ndn::Data& data) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (data.getName() == ndn::Name(name) && data.getContent().value_size() <= 65536) {
+              state->payload.assign(reinterpret_cast<const char*>(data.getContent().value()),
+                                    data.getContent().value_size());
+              state->received = true;
+            }
+            state->done = true;
+            state->condition.notify_all();
+          },
+          [state] (const ndn::Interest&, const ndn::lp::Nack&) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->done = true;
+            state->condition.notify_all();
+          },
+          [state] (const ndn::Interest&) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->done = true;
+            state->condition.notify_all();
+          });
+      });
+      std::unique_lock<std::mutex> lock(state->mutex);
+      while (!state->done) {
+        if (cancelled && cancelled()) {
+          face->getIoContext().post([state] { state->pending.cancel(); });
+          throw std::runtime_error("Di served Provider grant fetch cancelled");
+        }
+        if (state->condition.wait_until(lock, deadline) == std::cv_status::timeout)
+          break;
+      }
+      if (!state->done || !state->received) {
+        face->getIoContext().post([state] { state->pending.cancel(); });
+        throw std::runtime_error(
+          "Di served Provider exact grant Data fetch failed" +
+          std::string(" publications=") + std::to_string(
+            grantPublications->load(std::memory_order_relaxed)) +
+          " dispatches=" + std::to_string(
+            grantFetchDispatches->load(std::memory_order_relaxed)) +
+          " exactInterests=" + std::to_string(
+            grantInterestSignals->load(std::memory_order_relaxed)) +
+          " data=" + std::to_string(
+            grantDataFetches->load(std::memory_order_relaxed)));
+      }
+      exactGrantFetches->fetch_add(1, std::memory_order_relaxed);
+      return state->payload;
+    };
+    // Provider::fromServiceProviderForTest takes ownership of the production
+    // callback below. Keep a copy for the explicit missing-object probe so the
+    // probe exercises the same Face-backed fetcher rather than a moved-from
+    // lambda with empty captures.
+    if (i == 0) protectedGrantFetcherProbe = protectedGrantFetcher;
+    const auto recipientCert = ndn_service_framework::getRsaEncryptionCertificateOrThrow(
+      environment->keyChain(), providerCertificate);
+    const auto& certWire = recipientCert.wireEncode();
+    const auto recipientWire = ndn_service_framework::selectionGatedHex(
+      ndn::span<const uint8_t>(certWire.data(), certWire.size()));
+    auto ackHandler =
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-    ackHandlerInvocations->fetch_add(1, std::memory_order_relaxed);
-#endif
-    const auto payload = request.getPayload();
-    if (request.isInvocationV3()) {
-      const auto summary = parseNativeRequestOffer(std::string(payload.begin(), payload.end()));
-      if (!summary || summary->contains("input_payload_b64") || summary->contains("input_reference") ||
-          summary->contains("options_payload_b64") || !summary->contains("request_contract_digest"))
-        throw std::runtime_error("unsafe participation descriptor");
-    }
-    const auto nowMs = static_cast<std::uint64_t>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count());
-    const auto issued = issueNativeProviderOfferV3(
-      std::vector<std::uint8_t>(payload.begin(), payload.end()), offerConfig,
-      nowMs);
-    ndn_service_framework::ServiceProvider::AckDecision decision;
-    if (!issued || !issued->status) {
-      decision.message = issued ? issued->message : "DI_NATIVE_REQUEST_NOT_V3";
-      return decision;
-    }
-#if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-    NativeProviderTelemetrySnapshot telemetry;
-    telemetry.sampledAtMs = static_cast<std::int64_t>(nowMs);
-    telemetry.sequence = 1;
-    telemetry.capacity.workerCount = 1;
-    telemetry.capacity.readyQueueCapacity = 1;
-    const auto observation = issueNativeProviderOfferV4(
-      std::vector<std::uint8_t>(payload.begin(), payload.end()), offerV4Config,
-      telemetry, nowMs);
-    if (!observation) {
-      decision.message = "SPEC194_V4_OFFER_UNAVAILABLE";
-      return decision;
-    }
-    decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_FIELD] =
-      observation->capabilityFieldValue;
-    for (const auto& fallback : observation->fallbackCapabilityFieldValues) {
-      decision.providerCapabilityFieldFallbacks.push_back({
-        {NATIVE_PROVIDER_OFFER_V4_FIELD, fallback}});
-    }
-    decision.providerCapabilityFieldFallbacks.emplace_back();
-#endif
-    decision.status = true;
-    decision.message = issued->message;
-    decision.payload = ndn::Buffer(issued->payload.begin(), issued->payload.end());
-    decision.pendingStateTtlMs = issued->pendingStateTtlMs;
-#if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-    if (observation->pendingStateTtlMs != 0) {
-      decision.pendingStateTtlMs = decision.pendingStateTtlMs == 0
-        ? observation->pendingStateTtlMs
-        : std::min(decision.pendingStateTtlMs,
-                   observation->pendingStateTtlMs);
-    }
-#endif
-    return decision;
-  };
-  auto facade = Provider::fromServiceProviderForTest(
-    environment->providerFace(), environment->provider(), environment->keyChain(),
-    providerCertificate, authorityCertificate, providerConfig,
-    makeResidentServedProviderRunnerFactory(sessionCache, runs),
-#if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-    {},
+      [offerConfig, offerV4Config, ackHandlerInvocations, recipientWire]
 #else
-    std::move(preparation),
+      [offerConfig, ackHandlerInvocations, recipientWire]
 #endif
-    {}, std::move(ackHandler), std::move(protectedGrantFetcher));
+      (const ndn_service_framework::RequestMessage& request) {
+      ackHandlerInvocations->fetch_add(1, std::memory_order_relaxed);
+      const auto payload = request.getPayload();
+      if (request.isInvocationV3()) {
+        const auto summary = parseNativeRequestOffer(std::string(payload.begin(), payload.end()));
+        if (!summary || summary->contains("input_payload_b64") || summary->contains("input_reference") ||
+            summary->contains("options_payload_b64") || !summary->contains("request_contract_digest"))
+          throw std::runtime_error("unsafe participation descriptor");
+      }
+      const auto nowMs = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count());
+      const auto issued = issueNativeProviderOfferV3(
+        std::vector<std::uint8_t>(payload.begin(), payload.end()), offerConfig,
+        nowMs, request.isInvocationV3() && request.hasRequestCapabilities() &&
+          request.getRequestCapabilities().hasField(NATIVE_TENSOR_RECIPIENT_V1)
+          ? recipientWire : std::string{});
+      ndn_service_framework::ServiceProvider::AckDecision decision;
+      if (!issued || !issued->status) {
+        decision.message = issued ? issued->message : "DI_NATIVE_REQUEST_NOT_V3";
+        return decision;
+      }
+#if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
+      NativeProviderTelemetrySnapshot telemetry;
+      telemetry.sampledAtMs = static_cast<std::int64_t>(nowMs);
+      telemetry.sequence = 1;
+      telemetry.capacity.workerCount = 1;
+      telemetry.capacity.readyQueueCapacity = 1;
+      const auto observation = issueNativeProviderOfferV4(
+        std::vector<std::uint8_t>(payload.begin(), payload.end()), offerV4Config,
+        telemetry, nowMs);
+      if (!observation) {
+        decision.message = "SPEC194_V4_OFFER_UNAVAILABLE";
+        return decision;
+      }
+      decision.providerCapabilityFields[NATIVE_PROVIDER_OFFER_V4_FIELD] =
+        observation->capabilityFieldValue;
+      for (const auto& fallback : observation->fallbackCapabilityFieldValues) {
+        decision.providerCapabilityFieldFallbacks.push_back({
+          {NATIVE_PROVIDER_OFFER_V4_FIELD, fallback}});
+      }
+      decision.providerCapabilityFieldFallbacks.emplace_back();
+#endif
+      decision.status = true;
+      decision.message = issued->message;
+      decision.payload = ndn::Buffer(issued->payload.begin(), issued->payload.end());
+      decision.pendingStateTtlMs = issued->pendingStateTtlMs;
+#if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
+      if (observation->pendingStateTtlMs != 0) {
+        decision.pendingStateTtlMs = decision.pendingStateTtlMs == 0
+          ? observation->pendingStateTtlMs
+          : std::min(decision.pendingStateTtlMs,
+                     observation->pendingStateTtlMs);
+      }
+#endif
+      return decision;
+    };
+    auto facade = Provider::fromServiceProviderForTest(
+      environment->providerFace(i), environment->provider(i), environment->keyChain(),
+      providerCertificate, authorityCertificate, providerConfig,
+      makeResidentServedProviderRunnerFactory(localCache, localRuns),
+#if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
+      {},
+#else
+      std::move(preparation),
+#endif
+      {}, std::move(ackHandler), std::move(protectedGrantFetcher));
+    actors.push_back(std::move(facade));
+    services.push_back({serviceName, full ? std::vector<std::string>{} : localRoles});
+  }
+  // Ingress installs filters and refreshes NAC on all borrowed Faces.
+  // Finish that work before serve() hands each Face to its IO thread.
   environment->enableProductionIngressForTest();
-  auto served = facade.serve({serviceName, full ? std::vector<std::string>{} : providerRoleNames});
-  BOOST_REQUIRE(served.valid());
+  for (std::size_t i = 0; i < actors.size(); ++i) {
+    registrations.push_back(actors[i].serve(services[i]));
+    BOOST_REQUIRE(registrations.back().valid());
+  }
+  auto& facade = actors.front();
+  auto& served = registrations.front();
   InProcessRuntimeBinding binding;
   binding.environment = environment;
   binding.user = environmentUser;
@@ -3269,7 +3309,7 @@ runServedProvider(bool full)
   const auto requestResultTimeout = std::chrono::seconds(10);
   options.ackTimeout = std::chrono::seconds(5);
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-  options.providerNames = {providerName};
+  options.providerNames = providers;
   options.placement = runtime->placementStrategy(
     "spec194-recording-observation-aware-v4");
 #endif
@@ -3282,6 +3322,22 @@ runServedProvider(bool full)
     Input::inlineBytes(fixtureTensor("images", 1, 2, 3).payload), options);
   auto observation = startConversationResultObservation(handle, requestResultTimeout);
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
+  if (stored || staleBoot) {
+    pumpUntilConversationResultReady(*environment, observation, requestResultTimeout);
+    BOOST_CHECK_EXCEPTION(observation->get(), DiError, [staleBoot] (const DiError& error) {
+      if (staleBoot)
+        return std::string(error.what()).find("DI_PROVIDER_BOOT_MISMATCH") != std::string::npos;
+      return error.code() == "UNSUPPORTED_FEATURE" &&
+             std::string(error.what()).find("model key distribution") != std::string::npos;
+    });
+    BOOST_CHECK_EQUAL(runs->load(), 0U);
+    runtime->close();
+    BOOST_REQUIRE(drainWithInProcessPump(binding, runtime, testDrainTimeout()));
+    registrations.front().close();
+    facade.stop();
+    BOOST_CHECK(facade.drain(std::chrono::seconds(2)));
+    return;
+  }
   const auto result = [&] {
     try {
       pumpUntilConversationResultReady(*environment, observation, requestResultTimeout);
@@ -3324,7 +3380,8 @@ runServedProvider(bool full)
                                 expected.payload.begin(), expected.payload.end());
   BOOST_CHECK_EQUAL(result.modelDigest, model.intentDigest());
   BOOST_CHECK(!result.planDigest.empty());
-  BOOST_CHECK_EQUAL(runs->load(std::memory_order_relaxed), roles.size());
+  BOOST_CHECK_EQUAL(runs->load(), providerRoleWorkerCount);
+  BOOST_CHECK_EQUAL(peerRuns->load(), split ? 1U : 0U);
   BOOST_CHECK(exactGrantFetches->load(std::memory_order_relaxed) > 0U);
   BOOST_CHECK(grantDataFetches->load(std::memory_order_relaxed) > 0U);
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
@@ -3360,7 +3417,8 @@ runServedProvider(bool full)
   BOOST_CHECK_EQUAL(secondResult.modelDigest, model.intentDigest());
   BOOST_CHECK(!secondResult.planDigest.empty());
   BOOST_CHECK_EQUAL(runs->load(std::memory_order_relaxed),
-                    firstRequestRunnerCalls + roles.size());
+                    firstRequestRunnerCalls + providerRoleWorkerCount);
+  BOOST_CHECK_EQUAL(peerRuns->load(), split ? 2U : 0U);
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
   // T011 covers Provider's live-runner cache. The independent ONNX session
   // cache may be ineligible for this protected or profiled runner spec.
@@ -3492,20 +3550,42 @@ runServedProvider(bool full)
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
   // The two intermediate output groups are request-scoped and must rebuild;
   // the terminal runner's fixed final-response binding remains reusable.
-  BOOST_CHECK_EQUAL(counters.runnersCreated, 2U * roles.size() - 1U);
+  const auto peerCounters = actors.back().counters();
+  if (split) {
+    BOOST_CHECK_GT(peerCounters.assemblies, 0U);
+    BOOST_CHECK_GT(peerCounters.sourceFetches, 0U);
+    BOOST_CHECK_EQUAL(peerRuns->load(), 2U);
+  }
+  BOOST_CHECK_EQUAL(counters.runnersCreated + (split ? peerCounters.runnersCreated : 0U),
+                    2U * roles.size() - 1U);
 #endif
 
   runtime->close();
   BOOST_REQUIRE(drainWithInProcessPump(binding, runtime, testDrainTimeout()));
-  served.close();
-  facade.stop();
-  BOOST_CHECK(facade.drain(std::chrono::seconds(2)));
+  for (auto& registration : registrations) registration.close();
+  for (auto& actor : actors) actor.stop();
+  for (auto& actor : actors) BOOST_CHECK(actor.drain(std::chrono::seconds(2)));
 }
 
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
 BOOST_AUTO_TEST_CASE(SingleRoleCpInvocationThroughServedProvider)
 {
   runServedProvider(true);
+}
+
+BOOST_AUTO_TEST_CASE(InvocationV3RejectsStaleProviderBootBeforeExecution)
+{
+  runServedProvider(false, false, false, true);
+}
+
+BOOST_AUTO_TEST_CASE(InvocationV3RejectsStoredModelKeyDistribution)
+{
+  runServedProvider(false, false, true);
+}
+
+BOOST_AUTO_TEST_CASE(InvocationV3DeliversActivationAcrossServedProviders)
+{
+  runServedProvider(false, true);
 }
 
 BOOST_AUTO_TEST_CASE(FullPathV4PlacementCompletesThroughServedProvider)

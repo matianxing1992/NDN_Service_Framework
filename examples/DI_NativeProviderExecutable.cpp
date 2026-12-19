@@ -2005,6 +2005,9 @@ main(int argc, char** argv)
           std::move(specs), options, providerBootId, providerStartedAtMs);
       }
       const auto tensorSegmentBytes = options.tensorSegmentBytes;
+      const auto tensorRecipient =
+        ndn_service_framework::getRsaEncryptionCertificateOrThrow(keyChain, providerCert);
+      const auto& recipientBlock = tensorRecipient.wireEncode();
       if (nativeOfferConfig) {
         if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
               return item.second.reportResidentDeviceMemory;
@@ -2322,7 +2325,7 @@ main(int argc, char** argv)
           .getKey(ndn::security::extractKeyNameFromCertName(signer)).getCertificate(signer);
         handoffWriter = std::make_shared<ndn_service_framework::ServiceUser>(face,
           ndn::Name(options.groupName),
-          ndn_service_framework::getRsaEncryptionCertificateOrThrow(keyChain, providerCert),
+          tensorRecipient,
           signingCert, controllerCert, options.trustSchema, keyChain);
         contextTemplate.publication.storageWriter = handoffWriter;
         contextTemplate.publication.signingCertificate = signingCert;
@@ -2377,6 +2380,8 @@ main(int argc, char** argv)
          serviceName = ndn::Name(options.serviceName),
          providerName = ndn::Name(options.providerName),
          nativeOfferConfig,
+         recipientWire = ndn_service_framework::selectionGatedHex(
+           ndn::span<const uint8_t>(recipientBlock.data(), recipientBlock.size())),
          enableAdmissionLease = options.enableAdmissionLease,
          allowSelectionGenerationOptions = options.allowSelectionGenerationOptions,
          admissionLeaseTtlMs = options.admissionLeaseTtlMs](
@@ -2402,15 +2407,19 @@ main(int argc, char** argv)
           bool issuedV3Offer = false;
           NativeProviderReadinessState::AcceptedPayloadFactory acceptedPayload;
           if (nativeOfferConfig) {
-            acceptedPayload = [&request, &nativeOfferConfig, &issuedV3Offer](
+            acceptedPayload = [&request, &nativeOfferConfig, &issuedV3Offer, &recipientWire](
                 const ndn_service_framework::ServiceProvider::AckDecision& admitted)
                 -> std::optional<ndn_service_framework::ServiceProvider::AckDecision> {
               const auto requestPayload = request.getPayload();
               const auto nowMs = static_cast<std::uint64_t>(
                 std::max<long long>(0, epochMs()));
+              const bool includeRecipient = request.isInvocationV3() &&
+                request.hasRequestCapabilities() &&
+                request.getRequestCapabilities().hasField(NATIVE_TENSOR_RECIPIENT_V1) &&
+                request.getRequestCapabilities().getField(NATIVE_TENSOR_RECIPIENT_V1) == "optional";
               const auto offer = issueNativeProviderOfferV3(
                 std::vector<std::uint8_t>(requestPayload.begin(), requestPayload.end()),
-                *nativeOfferConfig, nowMs);
+                *nativeOfferConfig, nowMs, includeRecipient ? recipientWire : std::string{});
               if (!offer) return std::nullopt;
               issuedV3Offer = true;
               auto decision = admitted;
@@ -2814,6 +2823,7 @@ main(int argc, char** argv)
          runnerReuseCache,
          protectedResidentAuthority,
          providerCert,
+         tensorRecipientName = tensorRecipient.getName().toUri(),
          controllerCert,
          controllerIdentity,
          provisioningState,
@@ -3317,7 +3327,7 @@ main(int argc, char** argv)
                   });
             }
             installNativeProviderGroupCoordinatorFactory(
-              config, options.providerName, providerCert.getName().toUri(),
+              config, options.providerName, tensorRecipientName,
               &keyChain);
             // spec182 CD-014: the host injects its shared lease table; the
             // executable only declares that the service wants one.

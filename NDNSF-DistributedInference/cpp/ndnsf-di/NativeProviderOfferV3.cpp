@@ -225,6 +225,7 @@ canonicalOffer(const NativeProviderOfferV3Config& config,
                const std::string& graphDigest,
                std::uint64_t capturedAtMs,
                std::uint64_t expiresAtMs,
+               const std::string& tensorRecipientV1,
                const std::optional<std::string>& signature)
 {
   std::ostringstream output;
@@ -270,8 +271,11 @@ canonicalOffer(const NativeProviderOfferV3Config& config,
     output << ",\"signature\":" << quote(*signature);
   }
   output << ",\"signer_key_id\":" << quote(config.signerKeyId)
-         << ",\"status\":true"
-         << ",\"topology\":" << topology << '}';
+         << ",\"status\":true";
+  if (!tensorRecipientV1.empty()) {
+    output << ",\"tensor_recipient_v1\":" << quote(tensorRecipientV1);
+  }
+  output << ",\"topology\":" << topology << '}';
   return output.str();
 }
 
@@ -280,7 +284,8 @@ canonicalOffer(const NativeProviderOfferV3Config& config,
 std::optional<NativeProviderOfferV3Decision>
 issueNativeProviderOfferV3(const std::vector<std::uint8_t>& requestPayload,
                            const NativeProviderOfferV3Config& config,
-                           std::uint64_t nowMs)
+                           std::uint64_t nowMs,
+                           const std::string& tensorRecipientV1)
 {
   const auto work = config.workObserver ? makeNativeWorkStatistics() : nullptr;
   std::string observedRequestId;
@@ -385,8 +390,7 @@ issueNativeProviderOfferV3(const std::vector<std::uint8_t>& requestPayload,
     config, resources, graphDigest, modelContentDigest, topology, nowMs, deadlineMs);
   const auto unsignedOffer = canonicalOffer(
     config, resources, topology, residency, requestId, attempt, modelDigest, graphDigest,
-    nowMs, deadlineMs,
-    std::nullopt);
+    nowMs, deadlineMs, tensorRecipientV1, std::nullopt);
   NativeWorkScope signingWork(work, "ack-offer-sign", NativeWorkKind::UNCLASSIFIED);
   const auto signature = config.signDigest(sha256Digest(unsignedOffer));
   signingWork.finish();
@@ -398,7 +402,7 @@ issueNativeProviderOfferV3(const std::vector<std::uint8_t>& requestPayload,
   result.message = "DI_PLACEMENT_V3_OFFER";
   result.payload = canonicalOffer(
     config, resources, topology, residency, requestId, attempt, modelDigest, graphDigest,
-    nowMs, deadlineMs, signature);
+    nowMs, deadlineMs, tensorRecipientV1, signature);
   result.pendingStateTtlMs = deadlineMs - nowMs;
   if (work) {
     work->addCount("ack.v3OfferRepresentationBytes", result.payload.size());

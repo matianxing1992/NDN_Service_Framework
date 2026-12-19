@@ -7277,11 +7277,8 @@ runSpec175NativeTinyMultiProviderCase(std::size_t providerCount,
       result.error = error.what();
     }
   };
-  std::thread conversationController;
-  const auto conversationControllerFinished =
-    std::make_shared<std::atomic<bool>>(!conversationRequest);
-  if (conversationRequest) {
-    conversationController = std::thread([&, conversationControllerFinished] {
+  const auto controlConversation =
+    [&] {
       try {
         const auto receipts = environment.user().waitForVerifiedCollaborationData(
           requestId, "ndnsf-di-conversation-state-v1",
@@ -7290,12 +7287,10 @@ runSpec175NativeTinyMultiProviderCase(std::size_t providerCount,
         result.conversationReceipts = receipts.size();
         if (receipts.size() != providerCount) {
           result.conversationControlError = "conversation receipt set incomplete";
-          conversationControllerFinished->store(true, std::memory_order_release);
           return;
         }
         if (caseOptions.conversationFault ==
               Spec190NativeConversationFault::NoControl) {
-          conversationControllerFinished->store(true, std::memory_order_release);
           return;
         }
         const auto checkpointDigest = spec175Digest('7');
@@ -7349,7 +7344,6 @@ runSpec175NativeTinyMultiProviderCase(std::size_t providerCount,
               Spec190NativeConversationFault::WrongRole ||
             caseOptions.conversationFault ==
               Spec190NativeConversationFault::Malformed) {
-          conversationControllerFinished->store(true, std::memory_order_release);
           return;
         }
         const auto commitAcks = environment.user().waitForVerifiedCollaborationData(
@@ -7373,12 +7367,10 @@ runSpec175NativeTinyMultiProviderCase(std::size_t providerCount,
               5000, true);
             result.conversationRollbackAcks = rollbackAcks.size();
           }
-          conversationControllerFinished->store(true, std::memory_order_release);
           return;
         }
         if (caseOptions.conversationFault ==
               Spec190NativeConversationFault::LostFinalize) {
-          conversationControllerFinished->store(true, std::memory_order_release);
           return;
         }
         for (const auto& record : receipts) {
@@ -7394,9 +7386,7 @@ runSpec175NativeTinyMultiProviderCase(std::size_t providerCount,
       catch (...) {
         result.conversationControlError = "unknown conversation controller error";
       }
-      conversationControllerFinished->store(true, std::memory_order_release);
-    });
-  }
+    };
   const auto returnedRequestId = environment.user().BeginCollaboration(
     serviceName, requestPayload, 1000, 8000,
     [&] (const CollaborationAckClosure& closure) { commitPlan(closure); },
@@ -7535,6 +7525,11 @@ runSpec175NativeTinyMultiProviderCase(std::size_t providerCount,
       result.errorExpectedCursor = error.expectedCursor;
     });
   BOOST_REQUIRE_EQUAL(returnedRequestId, requestId);
+  // A rejected request must leave no worker waiting on the borrowed Face.
+  // The future also joins on exception before the fixture leaves scope.
+  std::future<void> conversationController;
+  if (conversationRequest)
+    conversationController = std::async(std::launch::async, controlConversation);
   const auto terminal = [&] {
     if (caseOptions.fault == Spec175NativeTinyFault::None && result.failed) return true;
     // An already-expired request is rejected by Core before Selection is
@@ -7556,8 +7551,8 @@ runSpec175NativeTinyMultiProviderCase(std::size_t providerCount,
       providerFailures->load(std::memory_order_relaxed) +
       providerCoordinatorCompletions->load(std::memory_order_relaxed) +
       result.coreDeadlineFailures.size() >= providerCount;
-    if (conversationRequest &&
-        !conversationControllerFinished->load(std::memory_order_acquire)) {
+    if (conversationController.valid() &&
+        conversationController.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
       return false;
     }
     if (caseOptions.fault == Spec175NativeTinyFault::ExpiredDeadline) {
@@ -7576,8 +7571,8 @@ runSpec175NativeTinyMultiProviderCase(std::size_t providerCount,
           " providerCompletions=" + std::to_string(
             providerCoordinatorCompletions->load(std::memory_order_relaxed)));
   }
-  if (conversationController.joinable()) {
-    conversationController.join();
+  if (conversationController.valid()) {
+    conversationController.get();
   }
   result.providerCoordinatorCompletions =
     providerCoordinatorCompletions->load(std::memory_order_relaxed);

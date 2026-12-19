@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeObservedOfferV3.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-admission.hpp"
@@ -2694,6 +2695,16 @@ std::optional<std::string> validateFixedProviderOwnership(
   const NativeSelectionProjectionV3& projection,
   const std::shared_ptr<ProviderGroupCoordinator>& coordinator)
 {
+  if (coordinator && coordinator->hasCapability()) {
+    const auto& members = coordinator->capability().orderedMembers;
+    const auto localMember = std::find_if(members.begin(), members.end(),
+      [&](const auto& member) { return member.provider == projection.provider; });
+    if (localMember == members.end() || localMember->offerDigest != projection.offerDigest ||
+        std::any_of(members.begin(), members.end(), [](const auto& member) {
+          return ndn::Name(member.provider) != ndn::Name(member.endpointPrefix);
+        }))
+      return "DI_PROVIDER_GROUP_MEMBER_MISMATCH";
+  }
   if (projection.providerOwnership().empty()) {
     if (std::any_of(projection.plan.dependencies.begin(), projection.plan.dependencies.end(),
                     isSharedTensorPartial)) return "DI_FIXED_PROVIDER_OWNERSHIP_MISMATCH";
@@ -4169,6 +4180,28 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           return;
         }
         validateNativeAutomaticSelectionRequestBinding(requestPayloadText, *selectionProjection);
+        if (request.isInvocationV3() && !selectionProjection->plan.dependencies.empty()) {
+          const auto* metadata = request.getLocalAckMetaData();
+          if (!metadata) {
+            failInvocation("DI_SELECTION_OFFER_MISSING");
+            return;
+          }
+          const auto offer = decodeNativeProviderOfferV3(
+            std::string(metadata->begin(), metadata->end()));
+          if (offer.provider != ctx.localProvider().toUri() ||
+              offer.service != ctx.assignment().service.toUri() ||
+              offer.requestId != selectionProjection->requestId ||
+              offer.attempt != selectionProjection->attempt ||
+              offer.offerDigest != selectionProjection->offerDigest ||
+              offer.tensorRecipientV1.empty()) {
+            failInvocation("DI_SELECTION_OFFER_MISMATCH");
+            return;
+          }
+          if (offer.bootEpoch != config.providerBootId) {
+            failInvocation("DI_PROVIDER_BOOT_MISMATCH");
+            return;
+          }
+        }
         if (selectionProjection->provider != ctx.localProvider().toUri()) {
           failInvocation("DI_SELECTION_PROVIDER_MISMATCH");
           return;

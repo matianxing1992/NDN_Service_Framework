@@ -3751,6 +3751,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           ndn_service_framework::RequestCapabilities::RESPONSE_MANIFEST_V1_FIELD, "required");
       }
       const bool generation = operation->options.generation && operation->options.generation->enabled;
+      if (operation->user->usesInvocationV3())
+        capabilities.setField(NATIVE_TENSOR_RECIPIENT_V1, "optional");
       capabilities.setField(NATIVE_PROVIDER_TENSOR_TRANSPORT_V1_FIELD, "optional");
       capabilities.setField(NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD,
                             generation ? NATIVE_GENERATION_SEGMENT_MANIFEST_REQUEST : "optional");

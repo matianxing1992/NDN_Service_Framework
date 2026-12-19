@@ -276,11 +276,9 @@ void makeInterRoleProbeInput(Input& input)
   candidate.candidateDigest = candidate.computedDigest();
 }
 
-std::string signOffer(NativeJson offer)
+std::string
+signOfferDigest(const std::string& digest)
 {
-  offer["signature"] = "pending";
-  const auto digest = decodeNativeProviderOfferV3(nativeCanonicalJson(offer)).offerDigest;
-
   std::array<unsigned char, 32> seed{};
   for (std::size_t i = 0; i < seed.size(); ++i)
     seed[i] = static_cast<unsigned char>(i);
@@ -299,7 +297,14 @@ std::string signOffer(NativeJson offer)
       signatureLength != signature.size() ||
       EVP_EncodeBlock(encoded.data(), signature.data(), static_cast<int>(signatureLength)) != 88)
     throw std::runtime_error("could not sign modified V3 placement fixture");
-  offer["signature"] = std::string(reinterpret_cast<const char*>(encoded.data()), 88);
+  return std::string(reinterpret_cast<const char*>(encoded.data()), 88);
+}
+
+std::string signOffer(NativeJson offer)
+{
+  offer["signature"] = "pending";
+  const auto digest = decodeNativeProviderOfferV3(nativeCanonicalJson(offer)).offerDigest;
+  offer["signature"] = signOfferDigest(digest);
   return nativeCanonicalJson(offer);
 }
 
@@ -599,6 +604,10 @@ BOOST_AUTO_TEST_CASE(SelectionPreparedRolesRequireAnAdmittedProvisioningCapabili
     input.context, input.ackDigest, input.roles, offers, 200);
   BOOST_CHECK_EQUAL(proposal.providerByRole.at(input.roles.front().role), config.provider);
   BOOST_CHECK_NO_THROW(validateNativeRolePlacement(proposal, input.roles, offers, 200));
+  auto recipientContext = input.context;
+  recipientContext.requireTensorRecipient = true;
+  BOOST_CHECK_THROW(NativePreSplitFirstPlacement().proposeRoles(
+    recipientContext, input.ackDigest, input.roles, offers, 200), NativeNoFeasiblePlacement);
   auto incompatibleRoles = input.roles;
   incompatibleRoles.front().backend = "onnxruntime-cuda";
   BOOST_CHECK_THROW(NativePreSplitFirstPlacement().proposeRoles(
@@ -1309,6 +1318,99 @@ BOOST_AUTO_TEST_CASE(PlacementRejectsPeersSharingOneAdmittedProvider)
   BOOST_CHECK_THROW(NativePreSplitFirstPlacement().proposeRoles(
     input.context, input.ackDigest, input.roles, input.offers, 200),
     NativeNoFeasiblePlacement);
+}
+
+BOOST_AUTO_TEST_CASE(SignedTensorRecipientsSurviveInvocationV3)
+{
+  using namespace ndn_service_framework;
+  const auto f = oracle();
+  Input input(f, f.at("cases")[0]);
+  NativeOfferAdmission admission(f.at("policy").dump(),
+    {{f.at("key_id").get<std::string>(), f.at("public_pem").get<std::string>()}}, f.at("candidate"));
+  ndn::security::KeyChain keys("pib-memory:tensor-recipient", "tpm-memory:tensor-recipient");
+  auto context = input.context;
+  context.requireTensorRecipient = true;
+  BOOST_REQUIRE_GE(input.acks.size(), 2);
+  BOOST_CHECK_THROW(NativeGroupKeyAdmission(admission, input.acks, context, 200),
+                    std::invalid_argument);
+  const auto request = nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-request-discovery-v2"}, {"schema_version", 2},
+    {"task", {{"adapter", "onnx"}, {"placement_profile", "DI_PLACEMENT_V3"}}},
+    {"request_contract_digest", nativePlanningDigest("request-wire")},
+    {"request_id", context.requestId}, {"service", context.serviceName},
+    {"attempt", context.attempt}, {"plan_deadline_ms", context.deadlineMs},
+    {"model_identity_hash", context.modelDigest}});
+  const auto setRecipient = [&] (AckSelectionCandidate& ack, const std::string& wire) {
+    const auto original = ack.ack.getAckMetaData();
+    const auto previous = decodeNativeProviderOfferV3(std::string(original.begin(), original.end()));
+    NativeProviderOfferV3Config config;
+    config.provider = previous.provider;
+    config.service = previous.service;
+    config.bootEpoch = previous.bootEpoch;
+    config.signerKeyId = previous.signerKeyId;
+    config.backends = {"onnxruntime-cpu"};
+    config.acceptedRoles = {"unit"};
+    config.signDigest = signOfferDigest;
+    const auto issued = issueNativeProviderOfferV3(
+      std::vector<uint8_t>(request.begin(), request.end()), config, 200, wire);
+    BOOST_REQUIRE(issued && issued->status);
+    const auto& signedOffer = issued->payload;
+    RequestAckMessage message;
+    message.setStatus(true);
+    message.setUserToken(std::string(32, 'a'));
+    message.setProviderToken(std::string(32, 'b'));
+    message.setControllerVersion({5, 9});
+    message.setAckMetaData(ndn::Buffer(signedOffer.begin(), signedOffer.end()));
+    BOOST_REQUIRE(ack.ack.wireDecodeV3(message.wireEncodeV3()));
+    BOOST_CHECK(!ack.ack.hasSelectionInputKeyOffer());
+  };
+  std::vector<std::string> recipients;
+  for (auto& ack : input.acks) {
+    const auto cert = keys.createIdentity(ack.providerName, ndn::RsaKeyParams(2048))
+                        .getDefaultKey().getDefaultCertificate();
+    const auto& block = cert.wireEncode();
+    recipients.push_back(selectionGatedHex(ndn::span<const uint8_t>(block.data(), block.size())));
+    setRecipient(ack, recipients.back());
+  }
+  NativeGroupKeyAdmission group(admission, input.acks, context, 200);
+  for (const auto& ack : input.acks) {
+    const auto id = ack.providerName.toUri();
+    BOOST_CHECK_EQUAL(group.endpoint(id), id);
+    const auto wrapped = group.options().wrapEpochKey(id, ProviderGroupBytes(32, 17));
+    const auto plain = unwrapSelectionGatedInputKey(ndn::Buffer(wrapped.begin(), wrapped.end()),
+      group.recipient(id).certificateName, keys);
+    BOOST_CHECK(plain == ndn::Buffer(32, 17));
+  }
+  BOOST_CHECK_THROW(NativeGroupKeyAdmission(admission, input.acks, input.context, 200),
+                    std::invalid_argument);
+  auto changed = input.acks;
+  std::reverse(changed.begin(), changed.end());
+  NativeGroupKeyAdmission reversed(admission, changed, context, 200);
+  for (const auto& ack : input.acks) {
+    const auto name = ack.providerName.toUri();
+    BOOST_CHECK_EQUAL(reversed.recipient(name).publicKeyDigest,
+                      group.recipient(name).publicKeyDigest);
+  }
+  changed = input.acks;
+  SelectionInputKeyOffer legacy;
+  legacy.setField("recipient", changed.front().providerName.toUri());
+  changed.front().ack.setSelectionInputKeyOffer(legacy);
+  BOOST_CHECK_THROW(NativeGroupKeyAdmission(admission, changed, context, 200),
+                    std::invalid_argument);
+  changed = input.acks;
+  setRecipient(changed.front(), "0000");
+  BOOST_CHECK_THROW(NativeGroupKeyAdmission(admission, changed, context, 200),
+                    std::invalid_argument);
+  changed = input.acks;
+  setRecipient(changed.front(), recipients.back());
+  BOOST_CHECK_THROW(NativeGroupKeyAdmission(admission, changed, context, 200),
+                    std::invalid_argument);
+  const auto bytes = input.acks.front().ack.getAckMetaData();
+  auto altered = nativeParseJson(std::string(bytes.begin(), bytes.end()));
+  altered["tensor_recipient_v1"] = recipients.back();
+  const auto wire = nativeCanonicalJson(altered);
+  changed.front().ack.setAckMetaData(ndn::Buffer(wire.begin(), wire.end()));
+  BOOST_CHECK_THROW(admission.verify(changed.front(), context, 200), std::runtime_error);
 }
 
 BOOST_AUTO_TEST_CASE(AdmittedGroupKeysReachCoreRsaCapabilityUnwrap)

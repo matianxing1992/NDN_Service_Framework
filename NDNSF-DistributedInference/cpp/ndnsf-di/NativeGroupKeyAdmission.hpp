@@ -18,6 +18,10 @@ struct NativeRecipientKeyMaterialV1
 class NativeGroupKeyAdmission
 {
 public:
+  /** Read only the recipient bound by the authenticated v3 offer. */
+  static std::optional<NativeRecipientKeyMaterialV1>
+  tensorRecipient(const NativeAdmittedOfferV3& offer);
+
   NativeGroupKeyAdmission(const NativeOfferAdmission& admission,
     const std::vector<ndn_service_framework::AckSelectionCandidate>& acks,
     const NativeOfferBindingContext& context, std::uint64_t nowMs);

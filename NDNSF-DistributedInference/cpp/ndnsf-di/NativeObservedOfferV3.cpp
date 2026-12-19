@@ -146,7 +146,7 @@ NativeObservedProviderOfferV3 decodeNativeProviderOfferV3(const std::string& wir
       "topology", "resources", "residency", "accepted_roles", "backends", "queue_depth",
       "estimated_wait_ms", "rtt_ms", "bandwidth_mbps", "boot_epoch", "captured_at_ms",
       "expires_at_ms", "signer_key_id", "signature", "ack_reservation", "can_provision", "has_model",
-      "capabilities"});
+      "capabilities", "tensor_recipient_v1"});
     require(field<std::string>(value, "schema") == "DI_PLACEMENT_V3" &&
             field<std::uint64_t>(value, "schema_version") == 3, "Provider offer schema mismatch");
     NativeObservedProviderOfferV3 result;
@@ -172,6 +172,13 @@ NativeObservedProviderOfferV3 decodeNativeProviderOfferV3(const std::string& wir
     result.expiresAtMs = field<std::uint64_t>(value, "expires_at_ms", 2);
     result.signerKeyId = field<std::string>(value, "signer_key_id");
     result.signature = field<std::string>(value, "signature");
+    if (value.contains("tensor_recipient_v1")) {
+      result.tensorRecipientV1 = field<std::string>(value, "tensor_recipient_v1");
+      const auto& wire = result.tensorRecipientV1;
+      require(!wire.empty() && wire.size() <= 8192 && wire.size() % 2 == 0 &&
+              wire.find_first_not_of("0123456789abcdef") == std::string::npos,
+              "invalid tensor recipient certificate encoding");
+    }
     result.canProvision = field<bool>(value, "can_provision");
     result.hasModel = field<bool>(value, "has_model");
     // A capability list is optional on the wire so every existing offer stays

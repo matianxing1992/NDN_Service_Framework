@@ -486,6 +486,7 @@ RequestMessage&
 RequestMessage::operator=(const RequestMessage& other)
 {
     if (this != &other) {
+        m_localAckMetaData = other.m_localAckMetaData;
         m_executionAttempt = other.m_executionAttempt;
         m_invocationV3 = other.m_invocationV3;
         m_inlineInputLimit = other.m_inlineInputLimit;
@@ -786,6 +787,7 @@ const ControllerVersion& RequestMessage::getControllerVersion() const {
 }
 
 void RequestMessage::Clear() {
+    m_localAckMetaData.reset();
     m_executionAttempt = 1;
     m_invocationV3 = false;
     m_inlineInputLimit.reset();

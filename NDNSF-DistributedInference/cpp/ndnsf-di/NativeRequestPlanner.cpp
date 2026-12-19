@@ -492,6 +492,7 @@ bool sameOfferBindingContext(const NativeOfferBindingContext& left,
     left.requiredExecutionCapabilities == right.requiredExecutionCapabilities &&
     left.distinctProviderPairs == right.distinctProviderPairs &&
     left.requireResourceEvidence == right.requireResourceEvidence &&
+    left.requireTensorRecipient == right.requireTensorRecipient &&
     left.placementCandidateDigest == right.placementCandidateDigest;
 }
 
@@ -1929,6 +1930,10 @@ NativePlannedRequest planNativeRequestImpl(
         (encoded.recovery && ack.providerName.toUri() == encoded.recovery->failedProvider))
       continue;
     auto admitted = admission.verify(ack, context, epochMs());
+    if (closure.invocationV3 && (ack.ack.hasSelectionInputKeyOffer() ||
+        (!admitted.observation().tensorRecipientV1.empty() &&
+         !NativeGroupKeyAdmission::tensorRecipient(admitted))))
+      continue;
     const auto& capabilities = admitted.observation().capabilities;
     const bool conflictPermitRequired = std::find(capabilities.begin(), capabilities.end(),
       detail::NATIVE_CONFLICT_LEASE_CAPABILITY) != capabilities.end();
@@ -2214,6 +2219,8 @@ NativePlannedRequest planNativeRequestImpl(
       break;
     logPlanPhase(control.requestId, "candidate_role_copy", candidateCopyTiming);
     context.requiredExecutionCapabilities = nativePlanRequiredCapabilities(candidate);
+    context.requireTensorRecipient = closure.invocationV3 &&
+      (!candidate.executionPlan.dependencies.empty() || !stateless);
     context.distinctProviderPairs = nativeDistinctProviderPairs(candidate);
     context.placementCandidateDigest = candidate.candidateDigest;
     if (runtime.queryChatCacheHint && candidateCount == 1 && !conversationTurn &&
@@ -2598,10 +2605,9 @@ NativePlannedRequest planNativeRequestImpl(
     }();
     NativeExecutionPlan execution = matchesPreparedExecution
       ? preparedTemplate->execution(candidateIndex) : candidate.executionPlan;
-    if (closure.invocationV3 && (!execution.dependencies.empty() ||
-        (conversationTurn && conversationTurn->protectedKvReferences)))
+    if (closure.invocationV3 && conversationTurn && conversationTurn->protectedKvReferences)
       throw NativeDiError("UNSUPPORTED_FEATURE", "planning", "dependencies",
-                          "recipient group keys are unavailable for this invocation",
+                          "protected KV recovery is unavailable for this invocation",
                           control.requestId, control.attempt);
     execution.serviceName = runtime.contract.serviceName;
     execution.modelName = model.descriptor.modelName;
@@ -2732,6 +2738,20 @@ NativePlannedRequest planNativeRequestImpl(
         stepFeedback = {*terminals.begin(), {*sources.begin()}};
       bindNativeGenerationFeedback(execution, stepFeedback,
         generation.tokenInputName, control.requestId, control.attempt, proposal.providerByRole);
+    }
+    if (closure.invocationV3 && !execution.dependencies.empty()) {
+      for (auto& edge : execution.dependencies) {
+        // Source and pipeline adapters declare the cut before invocation
+        // negotiation. Seal their transport with the projected endpoints.
+        if (edge.operationKind == "ACTIVATION" || edge.operationKind == "PIPELINE")
+          edge.useNdnsfDataV1 = true;
+        if (!edge.useNdnsfDataV1)
+          throw NativeDiError("UNSUPPORTED_FEATURE", "planning", "dependencies",
+                              "v3 requires named tensor dependencies", control.requestId,
+                              control.attempt);
+      }
+      if (!context.requireTensorRecipient)
+        throw std::invalid_argument("v3 dependency lacks recipient admission");
     }
     if (sealWithinRequestBudget) control.requireActive();
     else extensionControl.requireActive();

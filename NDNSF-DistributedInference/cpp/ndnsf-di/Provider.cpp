@@ -23,6 +23,7 @@
 
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
+#include "ndn-service-framework/common.hpp"
 #include "ndn-service-framework/ServiceProvider.hpp"
 #include "ndn-service-framework/configured-actor-name.hpp"
 
@@ -1740,8 +1741,10 @@ ProviderRegistration Provider::serve(const ServiceDefinition& service)
   const auto protectedResidentAuthority = m_state->protectedResidentAuthority;
   auto* keyChain = m_state->keyChain != nullptr
     ? m_state->keyChain.get() : m_state->borrowedKeyChain;
+  const auto recipient =
+    ndn_service_framework::getRsaEncryptionCertificateOrThrow(*keyChain, providerCert);
   installNativeProviderGroupCoordinatorFactory(
-    nativeConfig, providerIdentity, providerCert.getName().toUri(), keyChain);
+    nativeConfig, providerIdentity, recipient.getName().toUri(), keyChain);
   nativeConfig.runnerReuseLookup =
     [runnerReuseCache, providerIdentity, providerBootId] (
       const NativeSelectionProjectionV3& projection,
