@@ -485,11 +485,9 @@ request(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema,
 
 void
 provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const Workload& job,
-        const NativeJson& config, const std::string& role, const std::string& shutdown)
+        const NativeJson& config, const std::string& role, const std::string& shutdown, bool poll)
 {
   const bool router = role == "main";
-  const auto* polling = std::getenv("NDNSF_EP_POLL");
-  const bool poll = polling && std::string_view(polling) == "1";
   if (poll && (!job.directionMac || !std::getenv("NDNSF_EP_TENSOR_SOCKET")))
     throw std::invalid_argument("EP polling requires direction MAC and Fast");
   const auto& local = router ? MAIN : REMOTE;
@@ -626,8 +624,10 @@ main(int argc, char** argv)
     const std::string role = argv[1];
     const auto config = nativeParseJson(readExpertFile(argv[3]), 8);
     const Workload job(config);
-    // Keep the logging thread off the workers used for dual-trunk exchange.
-    if (job.gather)
+    const auto* polling = std::getenv("NDNSF_EP_POLL");
+    const bool poll = role != "user" && polling && std::string_view(polling) == "1";
+    // Avoid scheduling a log worker on the same CPU as the tensor reader.
+    if (job.gather || poll)
       ndnsf::di::detail::configureSynchronousLogging(std::clog);
     ndn::KeyChain keys;
     if (role == "user") {
@@ -646,7 +646,7 @@ main(int argc, char** argv)
         job.edgeMac, job.rounds, std::getenv("NDNSF_EP_TENSOR_SOCKET"));
       ndn::Face face(transport, io, keys);
       pump(face, 5s, [&] { return transport->startTensorReads(); });
-      provide(face, keys, argv[2], job, config, role, argv[4]);
+      provide(face, keys, argv[2], job, config, role, argv[4], poll);
       transport->report(job.gather);
     }
     else
