@@ -3190,6 +3190,12 @@ BOOST_AUTO_TEST_CASE(ExactBatchNamesRemainOwnedAndOrdered)
                                         auth, 4096);
   BOOST_REQUIRE(duplicate.wait_for(0ms) == std::future_status::ready);
   BOOST_CHECK(!duplicate.get());
+  for (const auto& names : std::vector<std::vector<ndn::Name>>{
+         {low, high, high}, {low, high, low}, {low, ndn::Name(), high}}) {
+    auto rejected = Oracle::fetchContent(consumer, names, producer.getName(), auth, 4096);
+    BOOST_REQUIRE(rejected.wait_for(0ms) == std::future_status::ready);
+    BOOST_CHECK(!rejected.get());
+  }
   face.processEvents(ndn::time::milliseconds(-1));
   BOOST_CHECK(issued.empty());
 
@@ -3443,6 +3449,8 @@ BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)
   Oracle::remember(producer, Oracle::pendingInterest(second));
   BOOST_CHECK(!Oracle::publishBatch(producer, {batch[0], batch[1], batch[0]},
                                     originals, &metrics));
+  BOOST_CHECK(!Oracle::publishBatch(producer, {batch[0], batch[1], batch[1]},
+                                    originals, &metrics));
   BOOST_CHECK(originals.empty());
   BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
   BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 2U);
@@ -3540,6 +3548,23 @@ BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)
   BOOST_CHECK(rejected.empty());
   BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
   ContextOracle::retireMembers(context, originals);
+
+  // The conflict is not at the front of the ordered batch. Reversing an
+  // otherwise identical batch must enforce the same immutable-name check.
+  for (bool reverse : {false, true}) {
+    originals.clear();
+    BOOST_REQUIRE(Oracle::publishBatch(producer, {batch[1]}, originals, &metrics));
+    auto conflict = batch;
+    conflict.back().second.front() ^= 1;
+    if (reverse)
+      std::reverse(conflict.begin(), conflict.end());
+    BOOST_CHECK_THROW(Oracle::publishBatch(producer, conflict, rejected, &metrics),
+                      std::invalid_argument);
+    BOOST_CHECK(rejected.empty());
+    BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+    BOOST_CHECK(!Oracle::contains(producer, first));
+    ContextOracle::retireMembers(context, originals);
+  }
 
   // Adjacent publications overlap until the peer confirms the preceding layer.
   for (bool inOrder : {true, false}) {

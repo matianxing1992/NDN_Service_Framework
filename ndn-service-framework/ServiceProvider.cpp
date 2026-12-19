@@ -80,6 +80,17 @@ namespace {
 // Only for synchronous checks over a batch that outlives the set.
 using ExactNameRefs = std::set<std::reference_wrapper<const ndn::Name>, std::less<ndn::Name>>;
 
+// A strictly increasing batch is its own unique index. Test whole typed names,
+// not segment numbers. Never reorder the caller's publication or result slots.
+template<typename Batch, typename Less>
+bool
+hasIncreasingNames(const Batch& batch, Less less)
+{
+  return std::adjacent_find(batch.begin(), batch.end(), [&] (const auto& a, const auto& b) {
+    return !less(a, b);
+  }) == batch.end();
+}
+
 // HKDF-SHA256 (RFC 5869) with a fixed domain label; one 32-byte output block.
 std::vector<std::uint8_t>
 collaborationMacKey(const std::vector<std::uint8_t>& sessionKey,
@@ -14922,11 +14933,14 @@ namespace ndn_service_framework
             freshnessMs <= 0 ? 60000 : freshnessMs);
         const auto workObserver = metrics != nullptr ? metrics->localWorkObserver :
             CollaborationLocalWorkObserver{};
+        const bool ordered = hasIncreasingNames(objects, [] (const auto& a, const auto& b) {
+          return a.first < b.first;
+        });
         ExactNameRefs names;
         for (const auto& object : objects) {
             if (object.first.empty() || object.second.empty() ||
                 !identity.isPrefixOf(object.first) ||
-                (objects.size() > 1 && !names.insert(std::cref(object.first)).second)) {
+                (!ordered && !names.insert(std::cref(object.first)).second)) {
                 NDN_LOG_ERROR("Exact collaboration publication contains an"
                               " empty or duplicated object"
                               << " requestId=" << requestId.toUri()
@@ -14957,8 +14971,15 @@ namespace ndn_service_framework
           const auto& first = objects.front().first;
           const auto overlaps = [&] (const auto& packet) {
             const auto& name = packet->getName();
-            return name.size() != first.size() ||
-                   (objects.size() == 1 ? name == first : names.count(std::cref(name)) != 0);
+            if (name.size() != first.size())
+              return true;
+            if (objects.size() == 1)
+              return name == first;
+            if (!ordered)
+              return names.count(std::cref(name)) != 0;
+            const auto pos = std::lower_bound(objects.begin(), objects.end(), name,
+              [] (const auto& object, const ndn::Name& key) { return object.first < key; });
+            return pos != objects.end() && !(name < pos->first);
           };
           if (!canDefer ||
               std::any_of(objects.begin(), objects.end(), [&] (const auto& object) {
@@ -15582,17 +15603,14 @@ namespace ndn_service_framework
             }
             return rejected();
         }
-        bool invalidNames = dataNames.empty();
-        if (!invalidNames && dataNames.size() == 1) {
-            invalidNames = dataNames.front().empty();
-        }
-        else if (!invalidNames) {
-            ExactNameRefs uniqueNames;
-            invalidNames = std::any_of(
-                dataNames.begin(), dataNames.end(), [&uniqueNames](const ndn::Name& name) {
-                    return name.empty() || !uniqueNames.insert(std::cref(name)).second;
-                });
-        }
+        const bool invalidNames = [&] {
+          const bool ordered = hasIncreasingNames(dataNames, std::less<ndn::Name>{});
+          ExactNameRefs uniqueNames;
+          return dataNames.empty() ||
+            std::any_of(dataNames.begin(), dataNames.end(), [&] (const ndn::Name& name) {
+              return name.empty() || (!ordered && !uniqueNames.insert(std::cref(name)).second);
+            });
+        }();
         const bool invalidBootstrap = hybridKeyBootstrap &&
             (dataNames.size() != 1 || !retainOriginalWire || recoverMissing ||
              phase != ExactDataFetchPhase::Published ||
