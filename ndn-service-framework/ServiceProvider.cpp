@@ -7834,11 +7834,18 @@ namespace ndn_service_framework
         const bool publishTiming = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
         const auto prepareStarted = std::chrono::steady_clock::now();
         auto original = [&] {
+            detail::MemberSigning* signing = nullptr;
+            if (packetAuthenticator &&
+                metrics->memberAuthMode == CollaborationMemberAuthMode::DirectionMac &&
+                !metrics->localWorkObserver.observe) {
+                signing = &boost::asio::use_service<detail::MemberSigning>(
+                    m_provider.m_face.getIoContext());
+            }
             std::lock_guard<std::mutex> lock(m_provider._cache_mutex);
-            return ManifestPublication::prepare(keyChain, m_provider.m_signingInfo, scope,
+            return ManifestPublication::prepareImpl(keyChain, m_provider.m_signingInfo, scope,
                 limits, contents, applicationManifest,
                 ndn::time::milliseconds(freshnessMs <= 0 ? 60000 : freshnessMs),
-                packetAuthenticator);
+                packetAuthenticator, signing);
         }();
         const auto prepareDone = std::chrono::steady_clock::now();
         std::vector<std::shared_ptr<const ndn::Data>> packets;

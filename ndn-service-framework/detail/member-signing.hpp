@@ -20,6 +20,7 @@ class MemberSigning final : public boost::asio::io_context::service
 {
 public:
   inline static boost::asio::execution_context::id id;
+  static constexpr std::size_t MAX_ASSIST = 4;
 
   explicit
   MemberSigning(boost::asio::io_context& io)
@@ -47,7 +48,6 @@ public:
 
     batch->assist = [&] {
       // Bound the time away from network events even for large prefill batches.
-      constexpr std::size_t MAX_ASSIST = 4;
       for (std::size_t n = 0; n < MAX_ASSIST; ++n) {
         const auto i = batch->next.fetch_add(1, std::memory_order_relaxed);
         if (i >= count)

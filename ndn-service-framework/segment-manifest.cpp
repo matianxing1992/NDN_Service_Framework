@@ -1,5 +1,7 @@
 #include "segment-manifest.hpp"
 
+#include "detail/member-signing.hpp"
+
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -316,6 +318,21 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
                              ndn::time::milliseconds freshness,
                              const std::function<void(ndn::Data&)>& packetAuthenticator)
 {
+  return prepareImpl(keyChain, signer, scope, limits, sources, applicationManifest, freshness,
+                     packetAuthenticator, nullptr);
+}
+
+ManifestPublication
+ManifestPublication::prepareImpl(ndn::security::KeyChain& keyChain,
+                                 const ndn::security::SigningInfo& signer,
+                                 const SegmentManifestScope& scope,
+                                 const SegmentManifestLimits& limits,
+                                 ndn::span<const ndn::ConstBufferPtr> sources,
+                                 ndn::span<const uint8_t> applicationManifest,
+                                 ndn::time::milliseconds freshness,
+                                 const std::function<void(ndn::Data&)>& packetAuthenticator,
+                                 detail::MemberSigning* signing)
+{
   // When a packet authenticator is supplied every packet -- root, pages and
   // sources -- is authenticated by it instead of the Producer key chain.
   const auto authenticate = [&] (ndn::Data& data, bool isRoot) {
@@ -353,15 +370,47 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
 
   uint64_t sourceWireBytes = 0;
   const auto sourcesStarted = std::chrono::steady_clock::now();
-  for (uint32_t i = 0; i < count; ++i) {
-    const auto& payload = sources[i];
-    require(payload && payload->size() <= ndn::MAX_NDN_PACKET_SIZE,
-            "segment-manifest-source-content-size");
-    auto& data = result.m_packets.emplace_back(scope.sourceName(i));
-    data.setFinalBlock(ndn::name::Component::fromSegment(count - 1));
-    data.setFreshnessPeriod(freshness).setContent(payload);
-    authenticate(data, false);
-    addBytes(sourceWireBytes, compactSignedWire(data), limits.maxWireBytes);
+  // Keep custom callbacks and KeyChain operations serial. With a direction MAC,
+  // construct names on the publisher before letting the Face touch distinct packets.
+  constexpr uint32_t BATCH_SIZE = 2 * detail::MemberSigning::MAX_ASSIST;
+  constexpr uint32_t MIN_SHARED_PACKETS = 4;
+  constexpr size_t MIN_SHARED_BYTES = 24 * 1024;
+  const uint32_t batchSize = signing ? BATCH_SIZE : 1;
+  for (uint32_t first = 0; first < count; first += batchSize) {
+    const auto size = std::min(batchSize, count - first);
+    const auto offset = result.m_packets.size();
+    size_t bytes = 0;
+    for (uint32_t i = first; i < first + size; ++i) {
+      const auto& payload = sources[i];
+      require(payload && payload->size() <= ndn::MAX_NDN_PACKET_SIZE,
+              "segment-manifest-source-content-size");
+      bytes += payload->size();
+      auto& data = result.m_packets.emplace_back(scope.sourceName(i));
+      data.setFinalBlock(ndn::name::Component::fromSegment(count - 1));
+      data.setFreshnessPeriod(freshness).setContent(payload);
+    }
+
+    // A Face wakeup costs more than it saves on small batches. Join before
+    // summing the wire budget, appending more packets or building the index.
+    if (signing && size >= MIN_SHARED_PACKETS && bytes >= MIN_SHARED_BYTES) {
+      signing->run(size, [&] (size_t i) {
+        auto& data = result.m_packets[offset + i];
+        packetAuthenticator(data);
+        compactSignedWire(data);
+        // Cache the implicit digest for appendRecord only after fixing the wire.
+        data.getFullName();
+      });
+      for (uint32_t i = 0; i < size; ++i)
+        addBytes(sourceWireBytes, result.m_packets[offset + i].wireEncode().size(),
+                 limits.maxWireBytes);
+    }
+    else {
+      for (uint32_t i = 0; i < size; ++i) {
+        auto& data = result.m_packets[offset + i];
+        authenticate(data, false);
+        addBytes(sourceWireBytes, compactSignedWire(data), limits.maxWireBytes);
+      }
+    }
   }
 
   sourcesTime = std::chrono::steady_clock::now() - sourcesStarted;

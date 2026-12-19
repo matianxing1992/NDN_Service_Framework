@@ -33,6 +33,17 @@ struct ExactPublicationOracle
       {maxSourceSegments, 65536, count}, contents, app, 60000, metrics, diskLimit);
   }
 
+  static auto
+  publishManifestSources(ServiceProvider::CollaborationContext& context,
+                         const SegmentManifestScope& scope,
+                         ndn::span<const ndn::ConstBufferPtr> contents, uint64_t budget,
+                         CollaborationTransferMetrics& metrics)
+  {
+    const auto count = static_cast<uint32_t>(contents.size());
+    return context.publishManifestAuthenticatedExactData("manifest-authority", scope,
+      {count, budget, count}, contents, {}, 60000, &metrics, 0);
+  }
+
   static void
   retireManifest(ServiceProvider::CollaborationContext& context,
                  const ServiceProvider::CollaborationContext::ExactManifestPublication& original)

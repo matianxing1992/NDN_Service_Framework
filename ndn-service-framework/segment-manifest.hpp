@@ -18,6 +18,10 @@ namespace ndn_service_framework {
 
 class MessageValidator;
 
+namespace detail {
+class MemberSigning;
+}
+
 struct SegmentManifestScope
 {
   ndn::Name producer;
@@ -71,6 +75,17 @@ public:
   bool preservesOriginalPackets() const { return m_preservesSources; }
 
 private:
+  friend class ServiceProvider;
+
+  /** Only the Provider's immutable direction MAC can run on the Face executor. */
+  static ManifestPublication
+  prepareImpl(ndn::security::KeyChain& keyChain, const ndn::security::SigningInfo& signer,
+              const SegmentManifestScope& scope, const SegmentManifestLimits& limits,
+              ndn::span<const ndn::ConstBufferPtr> sources,
+              ndn::span<const uint8_t> applicationManifest, ndn::time::milliseconds freshness,
+              const std::function<void(ndn::Data&)>& packetAuthenticator,
+              detail::MemberSigning* signing);
+
   explicit ManifestPublication(SegmentManifestScope scope);
 
   SegmentManifestScope m_scope;

@@ -3285,6 +3285,50 @@ BOOST_AUTO_TEST_CASE(DirectionManifestFifoPreservesImplicitDigests)
     return Oracle::lookup(producer, Oracle::pendingInterest(name));
   };
   constexpr uint32_t count = SegmentManifestVerifier::SOURCE_PACKETS_PER_PAGE + 1;
+  // Compare a paged, direction-authenticated batch against the serial public API.
+  // The last partial batch also exercises the short-tail path.
+  const SegmentManifestScope large{producer.getName(),
+                                   ndn::Name(producer.getName()).append("large-pages")};
+  std::vector<ndn::ConstBufferPtr> sources;
+  for (uint32_t i = 0; i < count; ++i) {
+    auto payload = std::make_shared<ndn::Buffer>(i + 1 == count ? 10 : 7100);
+    payload->front() = static_cast<uint8_t>(i);
+    sources.push_back(std::move(payload));
+  }
+  const auto serial = ManifestPublication::prepare(
+    environment.keyChain(), ndn::security::SigningInfo(), large, {count, 1U << 20, count},
+    sources, {}, ndn::time::milliseconds(60000), [&] (ndn::Data& packet) {
+      ServiceProvider::signCollaborationDataWithMac(packet, *metrics.sessionMacKey,
+                                                    metrics.memberAuthMode);
+    });
+  uint64_t budget = 0;
+  for (const auto& packet : serial.packets())
+    budget += packet.wireEncode().size();
+  Oracle::remember(producer, Oracle::pendingInterest(large.rootName()));
+  BOOST_CHECK_EXCEPTION(Context::publishManifestSources(context, large, sources, budget - 1,
+                                                         metrics),
+                        std::invalid_argument, [] (const auto& e) {
+    return std::string(e.what()) == "segment-manifest-wire-budget";
+  });
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 1U);
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  BOOST_CHECK(!lookup(large.rootName()));
+  BOOST_CHECK(!lookup(large.sourceName(0)));
+  auto result = std::async(std::launch::async, [&] {
+    return Context::publishManifestSources(context, large, sources, budget, metrics);
+  });
+  environment.pumpUntil([&] { return result.wait_for(0ms) == std::future_status::ready; });
+  auto pages = result.get();
+  BOOST_REQUIRE(pages);
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(producer), 0U);
+  for (const auto& expected : serial.packets()) {
+    const auto original = lookup(expected.getName());
+    BOOST_REQUIRE(original);
+    BOOST_CHECK(original->wireEncode() == expected.wireEncode());
+  }
+  Context::retireManifest(context, *pages);
+  BOOST_CHECK(!lookup(large.rootName()));
+
   ndn::Data first(scope.sourceName(0));
   first.setFinalBlock(ndn::name::Component::fromSegment(count - 1));
   first.setFreshnessPeriod(ndn::time::milliseconds(60000)).setContent(ndn::Buffer{1, 2});
