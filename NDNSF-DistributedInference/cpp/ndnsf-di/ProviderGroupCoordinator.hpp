@@ -519,12 +519,9 @@ private:
                    std::string* digest,
                    bool memberOnly = false) const;
 
-  /**
-   * Shared typed seal implementation. Returns the sealed operation and the
-   * manifest digest derived from the same canonical bytes that were signed.
-   */
-  template <typename SegmentContainer>
-  std::pair<SealedCollectiveOperationV1, std::string>
+  /** Return either the complete operation or its privately staged compact packets. */
+  template <bool Compact, typename SegmentContainer>
+  auto
   sealOperationWithNamesImpl(
     const GroupOperationV1& operation,
     const std::string& producerRank,
@@ -534,16 +531,8 @@ private:
     const SegmentContainer& plaintextSegments,
     std::uint64_t createdAtMs,
     const std::vector<ndn::Name>& exactDataNames,
-    bool memberOnly = false, bool directionMac = false);
-
-  /**
-   * knownManifestDigest must be the digest of the operation's signed canonical
-   * bytes produced by makeManifestImpl. Null requests a fresh digest.
-   */
-  static std::vector<ProviderGroupBytes>
-  encodeSegmentsCompactImpl(const SealedCollectiveOperationV1& operation,
-                            const std::string* knownManifestDigest,
-                            bool memberOnly = false, bool directionMac = false);
+    bool memberOnly = false, bool directionMac = false,
+    const std::shared_ptr<NativeWorkStatistics>& encodeStatistics = {});
 
   /**
    * Seal and compact-encode with the digest derived once from the signed bytes.

@@ -1842,24 +1842,17 @@ ProviderGroupCoordinator::sealOperation(
                                 plaintextSegments, createdAtMs, names);
 }
 
-SealedCollectiveOperationV1
-ProviderGroupCoordinator::sealOperationWithNames(
-  const GroupOperationV1& operation,
-  const std::string& producerRank,
-  const std::string& sourceLayoutDigest,
-  const std::string& targetLayoutDigest,
-  const std::string& tensorDigest,
-  const std::vector<ProviderGroupBytes>& plaintextSegments,
-  std::uint64_t createdAtMs,
-  const std::vector<ndn::Name>& exactDataNames)
-{
-  return sealOperationWithNamesImpl(
-    operation, producerRank, sourceLayoutDigest, targetLayoutDigest,
-    tensorDigest, plaintextSegments, createdAtMs, exactDataNames).first;
-}
+namespace {
 
-template <typename SegmentContainer>
-std::pair<SealedCollectiveOperationV1, std::string>
+ProviderGroupBytes
+encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
+                     const NdnsfDataV1Segment& segment, const std::string& digest,
+                     const Bytes& digestBytes, bool directionMac);
+
+} // namespace
+
+template <bool Compact, typename SegmentContainer>
+auto
 ProviderGroupCoordinator::sealOperationWithNamesImpl(
   const GroupOperationV1& operation,
   const std::string& producerRank,
@@ -1869,8 +1862,14 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
   const SegmentContainer& plaintextSegments,
   std::uint64_t createdAtMs,
   const std::vector<ndn::Name>& exactDataNames,
-  bool memberOnly, bool directionMac)
+  bool memberOnly, bool directionMac,
+  const std::shared_ptr<NativeWorkStatistics>& encodeStatistics)
 {
+  const bool sealDiag = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
+  const auto stamp = [sealDiag] {
+    return sealDiag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  };
+  const auto sealStarted = stamp();
   const auto statistics = m_options.workStatistics.lock();
   NativeWorkScope operationWork(statistics, "tensor-operation-seal", NativeWorkKind::LOCAL);
   NativeWorkScope contextWork(statistics, "tensor-seal-context", NativeWorkKind::LOCAL);
@@ -1913,36 +1912,46 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
   const auto operationKey = deriveOperationKeyWithDigest(
     snapshot.key, m_capability, manifest, manifestDigest);
   keyWork.finish();
-  const bool sealDiag = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
-  const auto stamp = [sealDiag] {
-    return sealDiag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  };
+  std::vector<Bytes> encoded;
+  Bytes digestBytes;
+  if constexpr (Compact) {
+    encoded.reserve(plaintextSegments.size());
+    digestBytes = decodeHexDigest(manifestDigest);
+  }
+  else {
+    result.segments.reserve(plaintextSegments.size());
+  }
+  NdnsfDataV1Segment scratch;
+  std::chrono::steady_clock::duration encodeTime{};
   std::chrono::steady_clock::duration descriptorTime{};
   std::chrono::steady_clock::duration nonceTime{};
   std::chrono::steady_clock::duration aeadTime{};
-  result.segments.reserve(plaintextSegments.size());
   for (std::size_t index = 0; index < plaintextSegments.size(); ++index) {
     const auto segmentStarted = stamp();
     NativeWorkScope descriptorWork(statistics, "tensor-segment-descriptor", NativeWorkKind::LOCAL);
-    auto& segment = result.segments.emplace_back();
+    // A compact packet owns its wire bytes. Only the public operation needs
+    // to keep the full descriptor and intermediate ciphertext for every segment.
+    auto& segment = Compact ? scratch : result.segments.emplace_back();
     segment.dataName = std::move(names[index]);
     auto& descriptor = segment.descriptor;
-    descriptor.requestId = manifest.requestId;
-    descriptor.attemptId = manifest.attemptId;
-    descriptor.planDigest = manifest.planDigest;
-    descriptor.groupId = manifest.groupId;
-    descriptor.epoch = manifest.epoch;
-    descriptor.operationIndex = manifest.operationIndex;
-    descriptor.operationKind = manifest.operationKind;
-    descriptor.producerRank = manifest.producerRank;
-    descriptor.tensorDigest = manifest.tensorDigest;
-    descriptor.manifestDigest = manifestDigest;
+    if (!Compact || index == 0) {
+      descriptor.requestId = manifest.requestId;
+      descriptor.attemptId = manifest.attemptId;
+      descriptor.planDigest = manifest.planDigest;
+      descriptor.groupId = manifest.groupId;
+      descriptor.epoch = manifest.epoch;
+      descriptor.operationIndex = manifest.operationIndex;
+      descriptor.operationKind = manifest.operationKind;
+      descriptor.producerRank = manifest.producerRank;
+      descriptor.tensorDigest = manifest.tensorDigest;
+      descriptor.manifestDigest = manifestDigest;
+      descriptor.segmentCount = manifest.segmentCount;
+      descriptor.totalBytes = manifest.totalBytes;
+      descriptor.segmentSize = manifest.segmentSize;
+      descriptor.noProgressMs = manifest.noProgressMs;
+      descriptor.hardDeadlineMs = manifest.hardDeadlineMs;
+    }
     descriptor.segmentNo = index;
-    descriptor.segmentCount = manifest.segmentCount;
-    descriptor.totalBytes = manifest.totalBytes;
-    descriptor.segmentSize = manifest.segmentSize;
-    descriptor.noProgressMs = manifest.noProgressMs;
-    descriptor.hardDeadlineMs = manifest.hardDeadlineMs;
     descriptorWork.finish();
     const auto descriptorDone = stamp();
     NativeWorkScope nonceWork(statistics, "tensor-nonce-derive", NativeWorkKind::LOCAL);
@@ -1953,12 +1962,22 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
     NativeWorkScope sealWork(statistics, "tensor-segment-aead-seal", NativeWorkKind::LOCAL);
     NdnsfCollectiveControl::sealWithNonceView(
       segment, operationKey, nonce, plaintextSegments[index], directionMac);
+    sealWork.finish();
     const auto aeadDone = stamp();
+    if constexpr (Compact) {
+      NativeWorkScope encodeWork(encodeStatistics, "tensor-segment-encode", NativeWorkKind::LOCAL);
+      encoded.push_back(encodeCompactSegment(manifest, segment, manifestDigest, digestBytes,
+                                             directionMac));
+      encodeTime += stamp() - aeadDone;
+    }
     descriptorTime += descriptorDone - segmentStarted;
     nonceTime += nonceDone - descriptorDone;
     aeadTime += aeadDone - nonceDone;
   }
+  if (!runtimeKeyActive(snapshot))
+    throw std::runtime_error("NDNSF_DATA_V1 group key changed during sealing");
   if (sealDiag) {
+    const auto elapsed = stamp() - sealStarted;
     const auto ms = [] (auto d) {
       return std::chrono::duration<double, std::milli>(d).count();
     };
@@ -1966,10 +1985,34 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
               << " descriptor=" << ms(descriptorTime)
               << " nonce=" << ms(nonceTime)
               << " aead=" << ms(aeadTime) << std::endl;
+    if constexpr (Compact) {
+      std::cout << "NDNSF_DI_SEAL_SPLIT_MS segments=" << plaintextSegments.size()
+                << " seal=" << ms(elapsed - encodeTime)
+                << " encode=" << ms(encodeTime) << std::endl;
+    }
   }
-  if (!runtimeKeyActive(snapshot))
-    throw std::runtime_error("NDNSF_DATA_V1 group key changed during sealing");
-  return {std::move(result), std::move(manifestDigest)};
+  if constexpr (Compact) {
+    return encoded;
+  }
+  else {
+    return result;
+  }
+}
+
+SealedCollectiveOperationV1
+ProviderGroupCoordinator::sealOperationWithNames(
+  const GroupOperationV1& operation,
+  const std::string& producerRank,
+  const std::string& sourceLayoutDigest,
+  const std::string& targetLayoutDigest,
+  const std::string& tensorDigest,
+  const std::vector<ProviderGroupBytes>& plaintextSegments,
+  std::uint64_t createdAtMs,
+  const std::vector<ndn::Name>& exactDataNames)
+{
+  return sealOperationWithNamesImpl<false>(
+    operation, producerRank, sourceLayoutDigest, targetLayoutDigest,
+    tensorDigest, plaintextSegments, createdAtMs, exactDataNames);
 }
 
 std::vector<ProviderGroupBytes>
@@ -1985,28 +2028,9 @@ ProviderGroupCoordinator::sealAndEncodeSegmentsCompact(
   const std::shared_ptr<NativeWorkStatistics>& encodeStatistics,
   bool memberOnly, bool directionMac)
 {
-  const bool sealTiming = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
-  const auto stamp = [sealTiming] {
-    return sealTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  };
-  const auto sealStarted = stamp();
-  auto sealed = sealOperationWithNamesImpl(
-    operation, producerRank, sourceLayoutDigest, targetLayoutDigest,
-    tensorDigest, plaintextSegments, createdAtMs, exactDataNames, memberOnly, directionMac);
-  const auto sealDone = stamp();
-  NativeWorkScope encodeWork(encodeStatistics, "tensor-segment-encode",
-                             NativeWorkKind::LOCAL);
-  auto encoded = encodeSegmentsCompactImpl(sealed.first, &sealed.second, memberOnly, directionMac);
-  if (sealTiming) {
-    const auto encodeDone = std::chrono::steady_clock::now();
-    const auto ms = [] (auto from, auto to) {
-      return std::chrono::duration<double, std::milli>(to - from).count();
-    };
-    std::cout << "NDNSF_DI_SEAL_SPLIT_MS segments=" << plaintextSegments.size()
-              << " seal=" << ms(sealStarted, sealDone)
-              << " encode=" << ms(sealDone, encodeDone) << std::endl;
-  }
-  return encoded;
+  return sealOperationWithNamesImpl<true>(
+    operation, producerRank, sourceLayoutDigest, targetLayoutDigest, tensorDigest,
+    plaintextSegments, createdAtMs, exactDataNames, memberOnly, directionMac, encodeStatistics);
 }
 
 ProviderGroupBytes
@@ -2268,26 +2292,16 @@ ProviderGroupCoordinator::encodeSegmentCompact(
 std::vector<ProviderGroupBytes>
 ProviderGroupCoordinator::encodeSegmentsCompact(const SealedCollectiveOperationV1& operation)
 {
-  return encodeSegmentsCompactImpl(operation, nullptr);
-}
-
-std::vector<ProviderGroupBytes>
-ProviderGroupCoordinator::encodeSegmentsCompactImpl(
-  const SealedCollectiveOperationV1& operation,
-  const std::string* knownManifestDigest,
-  bool memberOnly, bool directionMac)
-{
   const auto& manifest = operation.manifest;
   manifest.validate();
-  if (manifest.externalSegmentDigests && !memberOnly) {
+  if (manifest.externalSegmentDigests) {
     throw std::invalid_argument(
       "cannot compact-encode an external segment manifest");
   }
   if (operation.segments.size() != manifest.segmentCount) {
     throw std::invalid_argument("NDNSF_DATA_V1 compact batch segment count differs from manifest");
   }
-  const auto computedDigest = knownManifestDigest == nullptr ? manifest.digest() : std::string{};
-  const auto& digest = knownManifestDigest == nullptr ? computedDigest : *knownManifestDigest;
+  const auto digest = manifest.digest();
   const auto digestBytes = decodeHexDigest(digest);
   std::vector<ProviderGroupBytes> encoded;
   encoded.reserve(operation.segments.size());
@@ -2296,7 +2310,7 @@ ProviderGroupCoordinator::encodeSegmentsCompactImpl(
     if (segment.descriptor.segmentNo != index) {
       throw std::invalid_argument("NDNSF_DATA_V1 compact batch has unordered segments");
     }
-    encoded.push_back(encodeCompactSegment(manifest, segment, digest, digestBytes, directionMac));
+    encoded.push_back(encodeCompactSegment(manifest, segment, digest, digestBytes));
   }
   return encoded;
 }
