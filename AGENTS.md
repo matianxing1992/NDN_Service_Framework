@@ -548,10 +548,13 @@ approval again or hide an exception in a special-case branch.
   profile. Validate required inputs and conflicting options before starting
   actors or changing system state. Report the affected profile, the missing or
   invalid prerequisite and how to supply it.
-- On the development host, run real model-backed tests only with the Qwen
-  0.6B or 4B checkpoints. Use TigerCluster for larger-model runs and keep
-  their original and prepared weights there. Local unit tests can use
-  generated tiny fixtures and metadata-only cluster contract checks.
+- Development hosts may retain and run Qwen 0.6B and 4B checkpoints.
+  Hosts with more than 100 GB of effective RAM may also retain the original
+  Qwen 27B checkpoint and prepared weights and run 27B experiments locally.
+  Count host RAM subject to job and container memory limits. Check available
+  memory and disk against the workload before launch. Use TigerCluster for
+  other large-model runs and weights. Keep unit and integration tests small
+  with generated fixtures.
 - Large models and datasets may use an external, explicitly selected cache.
   Their versioned download/preparation recipe, source/revision, integrity checks,
   license, tool versions and expected outputs belong in `Experiments/` (or
@@ -885,10 +888,9 @@ approval again or hide an exception in a special-case branch.
   installed environment or duplicate source/build input.
 - Keep model sources, shared content-identity caches and bulky model/runtime
   copies or raw traces in stable artifact storage outside both the source
-  checkout and scratch. Keep only the Qwen 0.6B and 4B original checkpoints on
-  this development host. Keep the 27B checkpoint and prepared weights on
-  TigerCluster, and record their revision, integrity information and preparation
-  recipe in the owning experiment. Small generated fixtures follow the test
+  checkout and scratch. Apply the development-host memory rule above to
+  checkpoint and prepared-weight placement. Record the revision, integrity
+  information and preparation recipe in the owning experiment. Small generated fixtures follow the test
   portability rules above. Keep compact reports, statistics and manifests in
   `specs/` and `results/`; reference required bulk artifacts by stable location
   and content identity. Git-ignored paths still consume disk space: do not put
