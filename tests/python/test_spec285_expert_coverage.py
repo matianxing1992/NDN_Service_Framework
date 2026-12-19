@@ -103,6 +103,18 @@ class ExpertCoverageTest(unittest.TestCase):
         self.assertFalse(check(main, peer)['promptMatch'])
 
 
+def wire_sample(key, t, sent, packets, retry):
+    # One Interest is lost before reaching the Producer in the retry case.
+    interests = 0 if sent else packets + int(retry)
+    return dict(name=key, data=packets * sent, dataBytes=80 * packets * sent,
+                receivedData=packets * (not sent), receivedDataBytes=80 * packets * (not sent),
+                interests=interests, interestBytes=10 * interests,
+                receivedInterests=packets * sent, receivedInterestBytes=10 * packets * sent,
+                firstInterestUs=t + 5, lastDataUs=t + 30,
+                segmentInterestUs=str(t + (8 if sent else 5)),
+                segmentDataUs=str(t + (20 if sent else 30)))
+
+
 class ExchangeTimingTest(unittest.TestCase):
     def sample(self, *, wrong_name=False, wrong_count=False, extra_seal=False, retry=False,
                overlap=False, prefill=False, defect=None):
@@ -160,12 +172,10 @@ class ExchangeTimingTest(unittest.TestCase):
             for role in (producer, consumer):
                 sent = role == producer
                 packets = segments + int(defect != 'no_root') if block else 1
-                timing.record_wire(role, dict(
-                    name=key, data=packets * sent, receivedData=packets * (not sent), dataBytes=80,
-                    interests=2 if retry and op == 3 else packets * (not sent), interestBytes=10,
-                    receivedInterests=packets * sent, firstInterestUs=t + 5, lastDataUs=t + 30,
-                    segmentInterestUs=str(t + (8 if sent else 5)),
-                    segmentDataUs=str(t + (20 if sent else 30))))
+                record = wire_sample(key, t, sent, packets, retry and op == 3)
+                if defect == 'wrong_direction' and sent and op == 1:
+                    record['receivedDataBytes'] = 80
+                timing.record_wire(role, record)
         if extra_seal:
             timing.observe('main', seal)
         return list(timing.rows())
@@ -178,7 +188,16 @@ class ExchangeTimingTest(unittest.TestCase):
         self.assertEqual(second['backendEndUs'], 152)
         self.assertEqual(second['return_faceUs'], 25)
         self.assertEqual(second['return_firstSendUs'], 170)
-        self.assertIsNone(self.sample(retry=True)[1]['return_firstSendUs'])
+        retry = self.sample(retry=True)[1]
+        self.assertIsNone(retry['return_firstSendUs'])
+        self.assertEqual((retry['return_interestBytes'], retry['return_receivedInterestBytes']),
+                         (20, 10))
+        self.assertEqual((retry['return_receivedInterests'], retry['return_receivedData']), (1, 1))
+        self.assertEqual((retry['return_waitUs'], retry['return_receivedDataBytes']), (39, 80))
+
+    def test_detailed_rejects_wrong_direction_bytes(self):
+        with self.assertRaisesRegex(ValueError, 'invalid EP operation traffic'):
+            self.sample(defect='wrong_direction')
 
     def test_bad_joins(self):
         for defect in ('wrong_name', 'wrong_count', 'extra_seal', 'overlap'):
@@ -191,6 +210,8 @@ class ExchangeTimingTest(unittest.TestCase):
                           block['cold']), (3, 64, 2, 5, 1))
         self.assertEqual((block['dispatch_segments'], block['return_segments']), (2, 3))
         self.assertEqual((block['dispatch_data'], block['return_data']), (3, 4))
+        self.assertEqual((block['dispatch_receivedDataBytes'], block['return_receivedDataBytes']),
+                         (240, 320))
         self.assertEqual((block['dispatch_corePrepareMs'], block['return_corePrepareMs']), (1, 2))
         self.assertEqual((block['dispatch_openUs'], block['return_reconstructUs']), (2, 3))
         self.assertEqual((block['dispatch_beginUs'], block['dispatch_completeUs']), (1, 40))
@@ -246,12 +267,7 @@ class GatherTimingTest(unittest.TestCase):
                                f'session=r planned_name={name}')
                 for role in (producer, consumer):
                     sent = role == producer
-                    timing.record_wire(role, dict(
-                        name=key, data=int(sent), receivedData=int(not sent), dataBytes=80,
-                        interests=2 if retry and op == 3 else int(not sent), interestBytes=10,
-                        receivedInterests=int(sent), firstInterestUs=t + 5, lastDataUs=t + 30,
-                        segmentInterestUs=str(t + (8 if sent else 5)),
-                        segmentDataUs=str(t + (20 if sent else 30))))
+                    timing.record_wire(role, wire_sample(key, t, sent, 1, retry and op == 3))
         return list(timing.rows())
 
     def test_gather_rows_and_windows(self):
@@ -264,6 +280,8 @@ class GatherTimingTest(unittest.TestCase):
                          [(1, layer) for layer in range(40)])
         self.assertEqual(block['dispatch_firstSendUs'], 30)
         self.assertEqual(block['return_openUs'], 2)
+        self.assertEqual((block['dispatch_waitUs'], block['dispatch_receivedDataBytes']), (39, 80))
+        self.assertEqual(rows[-1]['return_receivedInterestBytes'], 10)
         self.assertIsNone(self.sample(retry=True)[1]['return_firstSendUs'])
 
     def test_invalid_gather_timings(self):

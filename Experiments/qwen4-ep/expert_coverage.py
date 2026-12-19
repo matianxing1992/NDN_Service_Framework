@@ -249,11 +249,10 @@ class ExchangeTiming:
             raise ValueError('duplicate EP exchange wire record')
         # Keep only the counters and samples needed after the other role's log.
         fields = ('interests', 'interestBytes', 'data', 'dataBytes', 'receivedInterests',
-                  'receivedData', 'firstInterestUs', 'lastDataUs')
+                  'receivedInterestBytes', 'receivedData', 'receivedDataBytes',
+                  'firstInterestUs', 'lastDataUs')
         if self.detailed:
             fields += ('segmentInterestUs', 'segmentDataUs')
-        else:
-            fields += ('receivedInterestBytes', 'receivedDataBytes')
         pair[role] = {k: record[k] for k in fields}
 
     def _direction(self, request_id, op, exact, prefill):
@@ -283,31 +282,28 @@ class ExchangeTiming:
                       data=int(producer['data']), dataBytes=int(producer['dataBytes']))
         result.update(faceUs=last - first, beginUs=marks['begin'], firstInterestUs=first,
                       lastDataUs=last, completeUs=marks['complete'])
+        # Retries and losses can leave different counts on the two Faces.
+        # Preserve both observations even when collecting per-segment timings.
+        result.update(receivedInterests=int(producer['receivedInterests']),
+                      receivedInterestBytes=int(producer['receivedInterestBytes']),
+                      receivedData=int(consumer['receivedData']),
+                      receivedDataBytes=int(consumer['receivedDataBytes']),
+                      waitUs=marks['complete'] - marks['begin'])
+        if (any(int(producer[k]) or int(consumer[v]) for k, v in (
+                ('interests', 'data'), ('interestBytes', 'dataBytes'),
+                ('receivedData', 'receivedInterests'),
+                ('receivedDataBytes', 'receivedInterestBytes'))) or
+                any(result[k] <= 0 for k in (
+                    'interests', 'interestBytes', 'data', 'dataBytes', 'receivedInterests',
+                    'receivedInterestBytes', 'receivedData', 'receivedDataBytes'))):
+            raise ValueError('invalid EP operation traffic')
         if not self.detailed:
-            # Both Faces observe a serial direction. A retry can increase packet
-            # counts without adding a logical exchange or a new start time.
-            result.update(receivedInterests=int(producer['receivedInterests']),
-                          receivedInterestBytes=int(producer['receivedInterestBytes']),
-                          receivedData=int(consumer['receivedData']),
-                          receivedDataBytes=int(consumer['receivedDataBytes']),
-                          waitUs=marks['complete'] - marks['begin'])
-            if (any(int(producer[k]) or int(consumer[v]) for k, v in (
-                    ('interests', 'data'), ('interestBytes', 'dataBytes'),
-                    ('receivedData', 'receivedInterests'),
-                    ('receivedDataBytes', 'receivedInterestBytes'))) or
-                    any(result[k] <= 0 for k in (
-                        'interests', 'interestBytes', 'data', 'dataBytes', 'receivedInterests',
-                        'receivedInterestBytes', 'receivedData', 'receivedDataBytes'))):
-                raise ValueError('invalid EP operation traffic')
             return result
         if self.gather:
             opened = marks['tensor_members_decode_open']
             # The stage and Face timestamps are independently truncated to microseconds.
-            if (min(result['data'], result['interests'], result['dataBytes'],
-                    result['interestBytes'], int(consumer['receivedData']),
-                    int(producer['receivedInterests'])) <= 0 or
-                    opened > marks['complete'] - last + 1):
-                raise ValueError('invalid EP gather wire or open window')
+            if opened > marks['complete'] - last + 1:
+                raise ValueError('invalid EP gather open window')
             begin, _, _, _, _, seal, encoded, core, published, finish = self._member.pop(
                 (request_id, op))
             result.update(publishBeginUs=begin, sealBeginUs=seal, encodedUs=encoded,
@@ -322,10 +318,10 @@ class ExchangeTiming:
         if prefill and not self.gather:
             # Counts include the manifest, pages and any retries. A manifest
             # transfer cannot be timed from the first ten member samples.
-            if min(result['data'], result['interests'], int(consumer['receivedData'])) <= segments:
+            if min(result['data'], result['interests'], result['receivedData']) <= segments:
                 raise ValueError('incomplete EP prefill wire counts')
             if (marks['tensor_segments_decode_decrypt'] + marks['tensor_reconstruct_validate'] >
-                    marks['complete'] - marks['begin']):
+                    result['waitUs']):
                 raise ValueError('EP prefill input phases exceed fetch window')
             result.update(segments=segments, manifestBuildMs=split['manifest_build'],
                           manifestSignMs=split['manifest_sign'],
