@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -68,6 +69,14 @@ inline constexpr const char* QWEN_TP_ACTIVATION_LAYOUT_DIGEST =
 inline constexpr const char* QWEN_TP_INDEX_LAYOUT_DIGEST =
   "sha256:2b8e4d1f7c3a5960a4d2e8b1c6f7093a5e7d2b4c8f1a3e6d9b0c2f5a7e1d3b6c";
 
+struct QwenLinearAttention
+{
+  std::set<std::uint64_t> layers;
+  std::uint64_t keyHeads = 0;
+  std::uint64_t valueHeads = 0;
+  std::uint64_t headDim = 0;
+};
+
 struct QwenTpShape
 {
   std::uint64_t hidden = 0;
@@ -91,6 +100,9 @@ struct QwenTpShape
    * name (`...weight_Q4`). An empty map means "legacy fallback only".
    */
   std::map<std::string, std::uint64_t> blockSizeByWeightInitializer;
+
+  /** The linear layers and their distinct key/value grouping. */
+  QwenLinearAttention linear;
 
   /** Block width of one actual packed initializer, or the legacy fallback. A
    * non-empty graph fact map must contain the initializer; a missing fact is an
@@ -132,6 +144,8 @@ struct QwenInitializerSlice
   std::uint64_t slicedN = 0;
   /** `MatMulNBits` block width of this initializer's own packed weight fact. */
   std::uint64_t blockSize = QWEN_INT4_BLOCK_SIZE;
+  /** Original width of the sliced axis. */
+  std::uint64_t extent = 0;
 
   void validate() const;
 };
@@ -141,6 +155,7 @@ struct QwenRankLayerSlices
 {
   std::uint64_t layer = 0;
   std::vector<QwenInitializerSlice> initializers;
+  bool linear = false;
 };
 
 /** Half-open intervals in global KV heads and logical FFN channels. */
@@ -150,6 +165,8 @@ struct QwenTpRankRange
   std::uint64_t kvEnd = 0;
   std::uint64_t ffnBegin = 0;
   std::uint64_t ffnEnd = 0;
+  std::uint64_t linearBegin = 0;
+  std::uint64_t linearEnd = 0;
 };
 
 /** Check the sealed shard axes against the same shape for budgeting and assembly. */

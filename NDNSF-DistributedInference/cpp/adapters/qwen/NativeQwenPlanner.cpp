@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-state-role-mapping.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -147,6 +148,8 @@ NativeQwenLayerSplit::lowerSourceHybrid(const NativeModelDescriptor& model,
   if (m_modelFamily != "qwen" || m_roles.empty() || !region)
     throw std::invalid_argument("Qwen SOURCE tensor plan requires stages and a source region");
   const bool fullK = projection != QwenTpProjection::PARTIAL_SUM;
+  if (fullK && !shape.linear.layers.empty())
+    throw std::invalid_argument("full-K projection requires uniform attention groups");
   if (fullK && (m_roles.size() != 1 || m_tensorDegrees.front() < 2))
     throw std::invalid_argument("full-K Qwen projection requires one multi-rank stage");
   std::vector<QwenTpStageWindow> windows;
@@ -160,6 +163,14 @@ NativeQwenLayerSplit::lowerSourceHybrid(const NativeModelDescriptor& model,
     const auto& role = m_roles[stage];
     const auto [begin, end] = m_layerRanges[stage];
     const auto degree = m_tensorDegrees[stage];
+    if (degree > 1 && !shape.linear.layers.empty()) {
+      // The Provider derives both attention axes from its own stage graph.
+      const auto& linear = shape.linear.layers;
+      const auto count = static_cast<std::uint64_t>(
+        std::distance(linear.lower_bound(begin), linear.lower_bound(end)));
+      if (!count || count == end - begin)
+        throw std::invalid_argument("mixed Qwen TP stage cannot derive both attention axes");
+    }
     const auto profile = resources.find(role);
     if (profile == resources.end())
       throw std::invalid_argument("hybrid Qwen catalog has no resource profile for its stage");
@@ -182,18 +193,20 @@ NativeQwenLayerSplit::lowerSourceHybrid(const NativeModelDescriptor& model,
     if (const auto weights = rankWeights.find(role); weights != rankWeights.end()) {
       if (degree < 2 || weights->second.size() != degree)
         throw std::invalid_argument("tensor rank weights disagree with stage degree");
-      auto ranges = resolveQwenTpRankRanges(shape, weights->second, m_tensorEqualAlignment);
+      auto ranges = resolveQwenTpRankRanges(shape, weights->second,
+        m_tensorEqualAlignment || !shape.linear.layers.empty());
       const bool equal = std::all_of(ranges.begin(), ranges.end(), [&](const auto& range) {
         return range.kvEnd - range.kvBegin == ranges.front().kvEnd &&
                range.ffnEnd - range.ffnBegin == ranges.front().ffnEnd;
       });
-      if (fullK || !equal)
+      if (fullK || !equal || !shape.linear.layers.empty())
         window.rankRanges = std::move(ranges);
       ++resolvedStages;
     }
-    else if (fullK || m_tensorEqualAlignment) {
+    else if (fullK || (degree > 1 && (m_tensorEqualAlignment || !shape.linear.layers.empty()))) {
       window.rankRanges = resolveQwenTpRankRanges(
-        shape, std::vector<std::uint64_t>(degree, 1), m_tensorEqualAlignment);
+        shape, std::vector<std::uint64_t>(degree, 1),
+        m_tensorEqualAlignment || !shape.linear.layers.empty());
     }
     if (stage > 0) {
       window.upstreamUnit = stageUnits[stage - 1].front().roleId;

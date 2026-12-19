@@ -21863,6 +21863,99 @@ findSlice(const qwen::QwenRankLayerSlices& layer, const std::string& suffix)
 
 BOOST_AUTO_TEST_SUITE(ShardMath)
 
+BOOST_AUTO_TEST_CASE(HybridAttentionPartitionsPreserveEveryHeadAndQuantizationBlock)
+{
+  // Only shape facts. No weight allocation or checkpoint access.
+  qwen::QwenTpShape shape;
+  shape.hidden = 5120;
+  shape.layers = 64;
+  shape.queryHeads = 24;
+  shape.kvHeads = 4;
+  shape.headDim = 256;
+  shape.ffn = 17408;
+  shape.blockSize = 128;
+  shape.linear = {{}, 16, 48, 128};
+  for (unsigned i = 0; i < shape.layers; ++i)
+    if (i % 4 != 3) shape.linear.layers.insert(i);
+
+  for (unsigned degree : {2U, 3U, 4U}) {
+    const auto ranges = qwen::resolveQwenTpRankRanges(
+      shape, std::vector<std::uint64_t>(degree, 1), true);
+    BOOST_REQUIRE_EQUAL(ranges.size(), degree);
+    std::uint64_t kv = 0, linear = 0, ffn = 0;
+    for (unsigned rank = 0; rank < degree; ++rank) {
+      const auto& range = ranges[rank];
+      BOOST_CHECK_EQUAL(range.kvBegin, kv);
+      BOOST_CHECK_EQUAL(range.linearBegin, linear);
+      BOOST_CHECK_EQUAL(range.ffnBegin, ffn);
+      kv += 4 / degree + (rank < 4 % degree);
+      linear += 16 / degree + (rank < 16 % degree);
+      ffn += 128 * (136 / degree + (rank < 136 % degree));
+      BOOST_CHECK_EQUAL(range.kvEnd, kv);
+      BOOST_CHECK_EQUAL(range.linearEnd, linear);
+      BOOST_CHECK_EQUAL(range.ffnEnd, ffn);
+      auto axis = [](const char* id, std::uint64_t first, std::uint64_t last,
+                     std::uint64_t extent) {
+        return NativeJson{{"axis", id}, {"begin", first}, {"end", last}, {"extent", extent}};
+      };
+      NativeJson wire{
+        {"stage_layout_digest", nativePlanningDigest("hybrid")},
+        {"axes", NativeJson::array({axis("ffn-channel", range.ffnBegin, ffn, shape.ffn),
+                                    axis("kv-group", range.kvBegin, kv, 4),
+                                    axis("linear-group-v1", range.linearBegin, linear, 16)})}};
+      const auto admitted = qwen::parseQwenTpRankRange(nativeCanonicalJson(wire), shape);
+      wire["axes"].erase(2);
+      BOOST_CHECK_THROW(qwen::parseQwenTpRankRange(nativeCanonicalJson(wire), shape),
+                        std::invalid_argument);
+      const auto slices = qwen::planQwenTensorSlices(shape, admitted, 0, shape.layers);
+      BOOST_REQUIRE_EQUAL(slices.size(), 64U);
+      for (const auto& layer : slices) {
+        const bool recurrent = layer.layer % 4 != 3;
+        BOOST_CHECK_EQUAL(layer.linear, recurrent);
+        BOOST_REQUIRE_EQUAL(layer.initializers.size(), recurrent ? 10U : 8U);
+        for (const auto& slice : layer.initializers) {
+          const auto& name = slice.name;
+          const bool mlp = name.find(".mlp.") != std::string::npos;
+          const bool headGate = name.find(".a_proj.") != std::string::npos ||
+                                name.find(".b_proj.") != std::string::npos;
+          const bool key = name.find(".k_proj.") != std::string::npos;
+          const bool query = name.find(".q_proj.") != std::string::npos;
+          const bool value = name.find(".v_proj.") != std::string::npos;
+          const auto width = recurrent ? (headGate ? 3U : (key || query ? 128U : 384U)) :
+                                         (key || value ? 256U : 1536U);
+          const auto first = recurrent ? range.linearBegin : range.kvBegin;
+          BOOST_CHECK_EQUAL(slice.begin, mlp ? range.ffnBegin : first * width);
+          BOOST_CHECK_EQUAL(slice.end, mlp ? ffn : (recurrent ? linear : kv) * width);
+          BOOST_CHECK_EQUAL(slice.slicedK % 128, 0U);
+        }
+      }
+    }
+    NativeExecutionPlan plan;
+    qwen::projectQwenTpPlan(plan, shape, degree, "entry", "S0R0");
+    std::size_t states = 0;
+    for (const auto& step : plan.steps) {
+      if (step.localStateSlots.empty()) continue;
+      BOOST_REQUIRE_EQUAL(step.localStateSlots.size(), 2U);
+      const auto& slot = step.localStateSlots.front();
+      const auto index = std::stoul(slot.substr(3));
+      const auto prefix = "kv." + std::to_string(index);
+      BOOST_CHECK_EQUAL(slot, prefix + (index % 4 == 3 ? ".key" : ".conv_state"));
+      BOOST_CHECK_EQUAL(step.localStateSlots.back(),
+                        prefix + (index % 4 == 3 ? ".value" : ".recurrent_state"));
+      ++states;
+    }
+    BOOST_CHECK_EQUAL(states, degree * shape.layers);
+  }
+  auto bad = qwen::QwenTpRankRange{0, 1, 0, 127, 0, 4};
+  BOOST_CHECK_THROW(qwen::planQwenTensorSlices(shape, bad, 0, 1), std::invalid_argument);
+  bad.ffnEnd = 128;
+  bad.linearEnd = 17;
+  BOOST_CHECK_THROW(qwen::planQwenTensorSlices(shape, bad, 0, 1), std::invalid_argument);
+  shape.linear.valueHeads = 47;
+  BOOST_CHECK_THROW(shape.validate(), std::invalid_argument);
+}
+
+
 BOOST_AUTO_TEST_CASE(WeightedShardsKeepWholeGroupsAndAlignedColumns)
 {
   const auto shape = frozenShape();
@@ -22237,7 +22330,15 @@ BOOST_AUTO_TEST_CASE(ExternalMaterialOffsetsFollowTheDeclaredBlockSize)
         slice.validate();
         layer.initializers.push_back(slice);
         std::size_t reads = 0;
-        const auto read = [&reads] (std::uint64_t, std::uint64_t length) {
+        std::uint64_t transferred = 0;
+        const auto scaleOffset = externalField(
+          *find(model, slice.name + "_scales"), "offset");
+        const auto read = [&](std::uint64_t offset, std::uint64_t length) {
+          const auto element = reads < n ? blobBytes : sizeof(float);
+          const auto base = reads < n ? 4096U : scaleOffset;
+          BOOST_CHECK_EQUAL(length, element);
+          BOOST_CHECK_EQUAL(offset, base + (2 * (reads % n) + 1) * element);
+          transferred += length;
           ++reads;
           return std::vector<std::uint8_t>(length, 0x5A);
         };
@@ -22253,7 +22354,8 @@ BOOST_AUTO_TEST_CASE(ExternalMaterialOffsetsFollowTheDeclaredBlockSize)
         BOOST_CHECK_EQUAL(scales->dims(0), static_cast<std::int64_t>(n));
         BOOST_CHECK_EQUAL(static_cast<std::uint64_t>(scales->raw_data().size()),
                           n * sizeof(float));
-        BOOST_CHECK_EQUAL(reads, 2U);  // weight + scales
+        BOOST_CHECK_EQUAL(reads, n * 2);
+        BOOST_CHECK_EQUAL(transferred, n * (blobBytes + sizeof(float)));
       }
     }
   }

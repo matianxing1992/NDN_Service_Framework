@@ -132,6 +132,8 @@ assembledArtifactCoordinate(const NativeSplitCandidate& candidate,
   auto profile = slice ? "kv-" + decimal(slice->kvBegin) + "-" + decimal(slice->kvEnd) +
     "-ffn-" + decimal(slice->ffnBegin) + "-" + decimal(slice->ffnEnd) :
     role.tensorParallelDegree > 1 ? "uniform" : "whole";
+  if (slice && slice->linearEnd != 0)
+    profile += "-linear-v1-" + decimal(slice->linearBegin) + "-" + decimal(slice->linearEnd);
   if (role.adapterId == "qwen" && qwen::usesQwenFullKProjection(plan.steps, role.role)) {
     if (role.tensorShardV1.empty())
       throw std::invalid_argument("full-K artifact requires a sealed tensor layout");
@@ -811,8 +813,10 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
             if (localOutput && inputAxis) continue;
             const bool byKvGroup = (fullK && inputAxis) ||
               slice.name.find(".attn.") != std::string::npos;
-            const auto extent = byKvGroup ? shape.kvHeads : shape.ffn;
-            const auto width = byKvGroup ? kvWidth : ffnWidth;
+            const bool linear = byKvGroup && shape.linear.layers.count(layer.layer);
+            const auto extent = linear ? shape.linear.keyHeads : byKvGroup ? shape.kvHeads : shape.ffn;
+            const auto width = linear ? range.linearEnd - range.linearBegin :
+                                        byKvGroup ? kvWidth : ffnWidth;
             for (const auto suffix : {"_Q4", "_scales"}) {
               if (!slices.emplace(slice.name + suffix, std::make_pair(extent, width)).second)
                 throw std::invalid_argument("Qwen tensor rank recipe repeats an initializer");

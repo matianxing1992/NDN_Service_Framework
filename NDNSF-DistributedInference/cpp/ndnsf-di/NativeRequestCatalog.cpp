@@ -1606,19 +1606,13 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   if (split.contains("tensor_local_mlp_layers"))
     throw std::invalid_argument("tensor_local_mlp_layers is not supported");
   const bool legacyQwen = route == CatalogRoute::QWEN && !groupedTransformer;
-  const bool sourceBoundTensorPlan = legacyQwen &&
-    (split.at("roles").size() > 1 || split.contains("tensor_rank_weights_by_role") || fullK) &&
-    hasTensorRanks(split);
-  if (fullK && !sourceBoundTensorPlan)
-    throw std::invalid_argument("full-K projection requires a source-bound tensor plan");
-  const auto rankWeights = tensorRankWeights(split, sourceBoundTensorPlan);
   std::optional<qwen::QwenTpShape> tensorShape;
   const bool groupedTensorPlan = groupedTransformer &&
     std::any_of(alternativeLayouts->begin(), alternativeLayouts->end(), hasTensorRanks);
   if ((legacyQwen && hasTensorRanks(split)) || groupedTensorPlan) {
     const auto& ranges = groupedTensorPlan ? alternativeLayouts->front().at("layer_ranges")
                                           : split.at("layer_ranges");
-    const auto& last = (sourceBoundTensorPlan || groupedTensorPlan) ? ranges.back() : ranges.front();
+    const auto& last = ranges.back();
     const auto layers = last.at(1).get<std::uint64_t>();
     if (!source.modelBytes.empty()) {
       tensorShape = qwen::deriveQwenTpShape(source.modelBytes, layers);
@@ -1631,6 +1625,14 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
         facts.graphMetadataJson, layers, facts.initializerConsumers);
     }
   }
+  // Mixed attention needs both state families and explicit head ranges, including
+  // a single equal-weight tensor stage. The V1 projection carries neither.
+  const bool sourceBoundTensorPlan = legacyQwen && tensorShape &&
+    (split.at("roles").size() > 1 || split.contains("tensor_rank_weights_by_role") || fullK ||
+     !tensorShape->linear.layers.empty());
+  if (fullK && !sourceBoundTensorPlan)
+    throw std::invalid_argument("full-K projection requires a source-bound tensor plan");
+  const auto rankWeights = tensorRankWeights(split, sourceBoundTensorPlan);
   const auto planningGraphInspection = sourceBoundTensorPlan || groupedTensorPlan
     ? entry.sourceGraphInspection : std::optional<NativeOnnxGraphInspection>{};
   const bool shareLegacyQwenEmbedding = legacyQwen && !sourceBoundTensorPlan &&
@@ -1693,8 +1695,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   // units with their own plan, so the candidate is built from the projection instead of
   // from the splitter's per-stage enumeration.
   if (tensorShape && !groupedTransformer) {
-    // Existing single-stage catalogs retain the V1 projection. Explicit rank weights
-    // use the source-bound V2 plan, even when the catalog declares one stage.
+    // Keep V1 for ordinary single-stage catalogs without explicit shard axes.
     const auto& degrees = split.at("tensor_degrees");
     const auto& stageRoles = split.at("roles");
     if (sourceBoundTensorPlan) {

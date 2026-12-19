@@ -406,6 +406,14 @@ QwenTpShape::validate() const
       headDim == 0 || ffn == 0) {
     throw std::invalid_argument("tensor-parallel shape facts are incomplete");
   }
+  if (!linear.layers.empty()) {
+    constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
+    if (*linear.layers.rbegin() >= layers || !linear.keyHeads || !linear.valueHeads ||
+        !linear.headDim || linear.valueHeads % linear.keyHeads ||
+        linear.valueHeads > limit / linear.headDim ||
+        linear.keyHeads > (limit / linear.headDim - linear.valueHeads) / 2)
+      throw std::invalid_argument("invalid linear attention grouping");
+  }
   if (queryHeads % kvHeads != 0) {
     throw std::invalid_argument("tensor-parallel GQA grouping is not integral");
   }
@@ -486,6 +494,9 @@ planQwenTensorSlices(const QwenTpShape& shape, std::uint64_t degree,
   if (rank >= degree) {
     throw std::invalid_argument("tensor-parallel rank is outside its degree");
   }
+  if (!shape.linear.layers.empty())
+    return planQwenTensorSlices(shape, resolveQwenTpRankRanges(
+      shape, std::vector<std::uint64_t>(degree, 1), true).at(rank), layerBegin, layerEnd);
   const auto kvHeadsPerRank = checkedPart(shape.kvHeads, degree, "kv heads");
   const auto ffnPerRank = checkedPart(shape.ffn, degree, "ffn width");
   return planQwenTensorSlices(shape,
@@ -498,14 +509,20 @@ parseQwenTpRankRange(const std::string& wire, const QwenTpShape& shape)
 {
   const auto shard = parseNativeTensorShardV1(wire);
   const auto& axes = shard.at("axes");
-  if (axes.size() != 2 || axes[0].at("axis") != "ffn-channel" ||
+  const bool hybrid = !shape.linear.layers.empty();
+  if (axes.size() != (hybrid ? 3U : 2U) ||
+      (hybrid && (axes[2].at("axis") != "linear-group-v1" ||
+                  axes[2].at("extent") != shape.linear.keyHeads)) ||
+      axes[0].at("axis") != "ffn-channel" ||
       axes[1].at("axis") != "kv-group" || axes[0].at("extent") != shape.ffn ||
       axes[1].at("extent") != shape.kvHeads)
     throw std::invalid_argument("tensor shard axes disagree with the assembled Qwen region");
   return {axes[1].at("begin").get<std::uint64_t>(),
           axes[1].at("end").get<std::uint64_t>(),
           axes[0].at("begin").get<std::uint64_t>(),
-          axes[0].at("end").get<std::uint64_t>()};
+          axes[0].at("end").get<std::uint64_t>(),
+          hybrid ? axes[2].at("begin").get<std::uint64_t>() : 0,
+          hybrid ? axes[2].at("end").get<std::uint64_t>() : 0};
 }
 
 std::vector<QwenTpRankRange>
@@ -575,11 +592,19 @@ resolveQwenTpRankRanges(const QwenTpShape& shape, const std::vector<std::uint64_
   const auto groupQuantum = queryAlignment / std::gcd(queryAlignment, groupWidth);
   const auto heads = allocate(shape.kvHeads, groupQuantum);
   const auto channels = allocate(shape.ffn, ffnAlignment);
+  std::vector<std::uint64_t> linear(weights.size());
+  if (!shape.linear.layers.empty()) {
+    const auto valueGroup = shape.linear.valueHeads / shape.linear.keyHeads * shape.linear.headDim;
+    linear = allocate(shape.linear.keyHeads, queryAlignment / std::gcd(queryAlignment, valueGroup));
+  }
+  std::uint64_t linearBegin = 0;
   std::vector<QwenTpRankRange> result;
   std::uint64_t kvBegin = 0;
   std::uint64_t ffnBegin = 0;
   for (std::size_t rank = 0; rank < weights.size(); ++rank) {
-    result.push_back({kvBegin, kvBegin + heads[rank], ffnBegin, ffnBegin + channels[rank]});
+    result.push_back({kvBegin, kvBegin + heads[rank], ffnBegin, ffnBegin + channels[rank],
+                      linearBegin, linearBegin + linear[rank]});
+    linearBegin += linear[rank];
     kvBegin += heads[rank];
     ffnBegin += channels[rank];
   }
@@ -597,6 +622,9 @@ planQwenTensorSlices(const QwenTpShape& shape, const QwenTpRankRange& range,
     throw std::invalid_argument("tensor-parallel slice is outside the source");
   }
   const auto groupWidth = shape.queryWidth() / shape.kvHeads;
+  if (!shape.linear.layers.empty() &&
+      (range.linearBegin >= range.linearEnd || range.linearEnd > shape.linear.keyHeads))
+    throw std::invalid_argument("incomplete Qwen linear attention range");
   const auto queryBegin = range.kvBegin * groupWidth;
   const auto queryEnd = range.kvEnd * groupWidth;
   const auto kvBegin = range.kvBegin * shape.headDim;
@@ -609,9 +637,8 @@ planQwenTensorSlices(const QwenTpShape& shape, const QwenTpRankRange& range,
   result.reserve(layerEnd - layerBegin);
   for (std::uint64_t layer = layerBegin; layer < layerEnd; ++layer) {
     const auto prefix = "model.layers." + std::to_string(layer) + ".";
-    const auto queryBlock = shape.blockSizeForSlice(prefix + "attn.q_proj.MatMul.weight");
-    const auto keyBlock = shape.blockSizeForSlice(prefix + "attn.k_proj.MatMul.weight");
-    const auto valueBlock = shape.blockSizeForSlice(prefix + "attn.v_proj.MatMul.weight");
+    const auto& linear = shape.linear;
+    const bool recurrent = linear.layers.count(layer) > 0;
     const auto outBlock = shape.blockSizeForSlice(prefix + "attn.o_proj.MatMul.weight");
     const auto gateBlock = shape.blockSizeForSlice(prefix + "mlp.gate_proj.MatMul.weight");
     const auto upBlock = shape.blockSizeForSlice(prefix + "mlp.up_proj.MatMul.weight");
@@ -619,26 +646,46 @@ planQwenTensorSlices(const QwenTpShape& shape, const QwenTpRankRange& range,
     // O and down own the input-sliced axes, so those intervals must be cut on
     // their own block boundaries. Their occurrence inside a range is checked per
     // layer because a mixed export could admit a different width in another layer.
-    if (queryBegin % outBlock != 0 || queryEnd % outBlock != 0)
+    if (!recurrent && (queryBegin % outBlock != 0 || queryEnd % outBlock != 0))
       throw std::invalid_argument("tensor-parallel O range is not block aligned");
     if (ffnBegin % downBlock != 0 || ffnEnd % downBlock != 0)
       throw std::invalid_argument("tensor-parallel down range is not block aligned");
 
     QwenRankLayerSlices slices;
     slices.layer = layer;
+    slices.linear = recurrent;
 
-    // Q/K/V: whole heads, output-channel slices. Their own blocks describe the
-    // full packed K stride; their output cuts need no block alignment.
-    addSlice(slices, prefix + "attn.q_proj.MatMul.weight", QwenSliceAxis::OutputChannels,
-             queryBegin, queryEnd, shape.hidden, queryEnd - queryBegin, queryBlock);
-    addSlice(slices, prefix + "attn.k_proj.MatMul.weight", QwenSliceAxis::OutputChannels,
-             kvBegin, kvEnd, shape.hidden, kvEnd - kvBegin, keyBlock);
-    addSlice(slices, prefix + "attn.v_proj.MatMul.weight", QwenSliceAxis::OutputChannels,
-             kvBegin, kvEnd, shape.hidden, kvEnd - kvBegin, valueBlock);
-
-    // O: reduction over the same attention channels, producing a full-D partial.
-    addSlice(slices, prefix + "attn.o_proj.MatMul.weight", QwenSliceAxis::InputChannels,
-             queryBegin, queryEnd, queryEnd - queryBegin, shape.hidden, outBlock);
+    // The export separates the full-attention gate and splits the fused linear
+    // QKV matrix before packing. Each group then owns contiguous output rows.
+    const auto projection = [&](const std::string& name, std::uint64_t begin,
+                                std::uint64_t end, std::uint64_t extent, bool input = false) {
+      const auto base = prefix + "attn." + name + ".MatMul.weight";
+      addSlice(slices, base, input ? QwenSliceAxis::InputChannels : QwenSliceAxis::OutputChannels,
+               begin, end, input ? end - begin : shape.hidden, input ? shape.hidden : end - begin,
+               shape.blockSizeForSlice(base));
+      slices.initializers.back().extent = extent;
+    };
+    if (recurrent) {
+      const auto values = linear.valueHeads / linear.keyHeads;
+      const auto first = range.linearBegin;
+      const auto last = range.linearEnd;
+      const auto key = linear.headDim;
+      const auto value = key * values;
+      for (const auto* name : {"q_proj", "k_proj"})
+        projection(name, first * key, last * key, linear.keyHeads * key);
+      for (const auto* name : {"v_proj", "z_proj"})
+        projection(name, first * value, last * value, linear.keyHeads * value);
+      for (const auto* name : {"a_proj", "b_proj"})
+        projection(name, first * values, last * values, linear.valueHeads);
+      projection("o_proj", first * value, last * value, linear.keyHeads * value, true);
+    }
+    else {
+      projection("q_proj", queryBegin, queryEnd, shape.queryWidth());
+      projection("k_proj", kvBegin, kvEnd, shape.kvWidth());
+      projection("v_proj", kvBegin, kvEnd, shape.kvWidth());
+      if (!linear.layers.empty()) projection("z_proj", queryBegin, queryEnd, shape.queryWidth());
+      projection("o_proj", queryBegin, queryEnd, shape.queryWidth(), true);
+    }
 
     // gate/up share one FFN interval; down reduces over it.
     addSlice(slices, prefix + "mlp.gate_proj.MatMul.weight", QwenSliceAxis::OutputChannels,
@@ -962,6 +1009,39 @@ qwenTpShapeFromNodes(const std::vector<QwenNBitsNode>& nodes,
 }
 
 namespace {
+
+std::array<std::string, 2>
+stateSuffixes(const QwenTpShape& shape, std::uint64_t layer)
+{
+  const auto prefix = std::to_string(layer) + ".";
+  if (shape.linear.layers.count(layer))
+    return {prefix + "conv_state", prefix + "recurrent_state"};
+  return {prefix + "key", prefix + "value"};
+}
+
+void
+bindStateContracts(NativeSplitCandidate& candidate, const QwenTpShape& shape,
+                   const QwenTpUnit& unit)
+{
+  auto& inputs = candidate.roleStateInputsByRole[unit.roleId];
+  auto& outputs = candidate.roleStateOutputsByRole[unit.roleId];
+  for (auto layer = unit.layerBegin; layer < unit.layerEnd; ++layer) {
+    for (const auto& suffix : stateSuffixes(shape, layer)) {
+      NativeTensorContract state{"past_key_values." + suffix, "uint8",
+        {"batch", "heads", "sequence", "head-dimension"}, std::nullopt};
+      if (!shape.linear.layers.empty()) state.dtype = "float32";
+      if (shape.linear.layers.count(layer)) {
+        if (suffix.find(".conv_state") != std::string::npos)
+          state.shape = {"batch", "channels", "history"};
+        else
+          state.shape = {"batch", "value-heads", "key-dimension", "value-dimension"};
+      }
+      inputs.push_back(state);
+      state.name = "present." + suffix;
+      outputs.push_back(std::move(state));
+    }
+  }
+}
 
 QwenTpUnit
 unitFor(std::uint64_t rank, const QwenTpShape& shape)
@@ -1463,8 +1543,8 @@ projectTemplate(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape,
       // does not produce.
       attn.outputSlots = {makeSlot("partial", "LOCAL_STEP", {}, shape.hidden),
                           makeSlot("residual", "LOCAL_STEP", {}, shape.hidden)};
-      attn.localStateSlots = {"kv." + std::to_string(layer) + ".key",
-                              "kv." + std::to_string(layer) + ".value"};
+      for (const auto& suffix : stateSuffixes(shape, layer))
+        attn.localStateSlots.push_back("kv." + suffix);
       plan.steps.push_back(std::move(attn));
 
       // SUM over this rank's partial and every peer's partial. The contributor
@@ -2450,6 +2530,50 @@ deriveQwenTpShape(const std::vector<std::uint8_t>& modelBytes, std::uint64_t lay
 
 namespace {
 
+// LinearAttention groups one Q/K head with one or more value heads.
+// Read the same integer attributes from ONNX and from the sealed metadata.
+struct LinearFacts
+{
+  QwenLinearAttention linear;
+  std::uint64_t keyWidth = 0;
+
+  void
+  observe(const std::string& name, const std::string& op, std::int64_t qHeads,
+          std::int64_t vHeads, std::int64_t n)
+  {
+    if (op == "MatMulNBits" && name.find("/linear_attn/q_proj/") != std::string::npos) {
+      if (n <= 0 || (keyWidth && keyWidth != static_cast<std::uint64_t>(n)))
+        throw std::invalid_argument("linear attention has inconsistent query widths");
+      keyWidth = n;
+    }
+    if (op != "LinearAttention") return;
+    const auto marker = name.find("layers.");
+    if (marker == std::string::npos || qHeads <= 0 || vHeads <= 0 ||
+        (linear.keyHeads && (linear.keyHeads != static_cast<std::uint64_t>(qHeads) ||
+                             linear.valueHeads != static_cast<std::uint64_t>(vHeads))))
+      throw std::invalid_argument("inconsistent linear attention heads");
+    std::uint64_t layer = 0;
+    const auto end = name.data() + name.size();
+    const auto parsed = std::from_chars(name.data() + marker + 7, end, layer);
+    if (parsed.ec != std::errc{} || parsed.ptr == end || *parsed.ptr != '/' ||
+        !linear.layers.insert(layer).second)
+      throw std::invalid_argument("invalid or duplicate linear attention layer");
+    linear.keyHeads = qHeads;
+    linear.valueHeads = vHeads;
+  }
+
+  QwenLinearAttention
+  finish() const
+  {
+    if (linear.layers.empty() && keyWidth == 0) return {};
+    if (!linear.keyHeads || !keyWidth || keyWidth % linear.keyHeads)
+      throw std::invalid_argument("linear attention query does not cover the declared heads");
+    auto result = linear;
+    result.headDim = keyWidth / linear.keyHeads;
+    return result;
+  }
+};
+
 QwenTpShape
 deriveQwenTpRegionShape(const std::vector<std::uint8_t>& modelBytes,
                         std::uint64_t layerBegin, std::uint64_t layerEnd)
@@ -2473,7 +2597,12 @@ deriveQwenTpRegionShape(const std::vector<std::uint8_t>& modelBytes,
 
   std::uint64_t queryHeads = 0;
   std::uint64_t kvHeads = 0;
+  LinearFacts linearFacts;
   for (const auto& node : graph.node()) {
+    if (node.op_type() == "LinearAttention" || node.op_type() == "MatMulNBits")
+      linearFacts.observe(node.name(), node.op_type(), attribute(node, "q_num_heads").value_or(0),
+                          attribute(node, "kv_num_heads").value_or(0),
+                          attribute(node, "N").value_or(0));
     if (node.op_type() != "GroupQueryAttention") continue;
     const auto heads = attribute(node, "num_heads");
     const auto kv = attribute(node, "kv_num_heads");
@@ -2505,6 +2634,7 @@ deriveQwenTpRegionShape(const std::vector<std::uint8_t>& modelBytes,
   std::uint64_t gateWidth = 0;
   for (const auto& node : nodes) {
     const auto& name = node.nodeName;
+    if (name.find("/linear_attn/") != std::string::npos) continue;
     if (name.find("q_proj") != std::string::npos) queryWidth = node.n;
     else if (name.find("o_proj") != std::string::npos) outputWidth = node.n;
     else if (name.find("gate_proj") != std::string::npos) gateWidth = node.n;
@@ -2532,8 +2662,40 @@ deriveQwenTpRegionShape(const std::vector<std::uint8_t>& modelBytes,
       "tensor-parallel shape derivation found no embedding table");
   }
 
-  auto shape = qwenTpShapeFromNodes(nodes, outputWidth, localLayers, queryHeads,
-                                    kvHeads, headDim, gateWidth, vocab);
+  auto linear = linearFacts.finish();
+  QwenTpShape shape;
+  if (linear.layers.empty()) {
+    shape = qwenTpShapeFromNodes(nodes, outputWidth, localLayers, queryHeads,
+                                 kvHeads, headDim, gateWidth, vocab);
+  }
+  else {
+    shape.hidden = outputWidth;
+    shape.layers = layerEnd;
+    shape.queryHeads = queryHeads;
+    shape.kvHeads = kvHeads;
+    shape.headDim = headDim;
+    shape.ffn = gateWidth;
+    shape.vocab = vocab;
+    shape.linear = std::move(linear);
+    shape.blockSize = nodes.front().blockSize;
+    std::map<std::string, const QwenNBitsNode*> byWeight;
+    for (const auto& node : nodes) {
+      if (node.blockSize != shape.blockSize) shape.blockSize = 0;
+      if (!byWeight.emplace(node.weightInitializer, &node).second)
+        throw std::invalid_argument("hybrid attention reuses a packed projection");
+      shape.blockSizeByWeightInitializer.emplace(node.weightInitializer, node.blockSize);
+    }
+    const QwenTpRankRange all{0, kvHeads, 0, gateWidth, 0, shape.linear.keyHeads};
+    for (const auto& layer : planQwenTensorSlices(shape, all, layerBegin, layerEnd)) {
+      for (const auto& slice : layer.initializers) {
+        const auto found = byWeight.find(slice.name + "_Q4");
+        if (found == byWeight.end() || found->second->k != slice.slicedK ||
+            found->second->n != slice.slicedN || found->second->hasBias ||
+            found->second->scalesInitializer != slice.name + "_scales")
+          throw std::invalid_argument("hybrid attention projection mismatch: " + slice.name);
+      }
+    }
+  }
   // Geometry is checked against the local projection count. Slicing still uses
   // original global layer IDs, whose upper bound is the region end. A later
   // region need not contain an embedding: its vocabulary is unused for slicing.
@@ -2567,8 +2729,17 @@ deriveQwenTpShapeFromGraphMetadata(
   // attributes are the export's own values, so this reads them rather than inferring.
   std::uint64_t queryHeads = 0;
   std::uint64_t kvHeads = 0;
+  LinearFacts linearFacts;
   for (const auto& node : nodesJson) {
-    if (node.value("opType", std::string{}) != "GroupQueryAttention") continue;
+    const auto op = node.value("opType", std::string{});
+    if (op == "LinearAttention" || op == "MatMulNBits") {
+      const auto& attrs = node.at("integerAttributes");
+      linearFacts.observe(node.at("name").get<std::string>(), op,
+                          attrs.value("q_num_heads", std::int64_t{}),
+                          attrs.value("kv_num_heads", std::int64_t{}),
+                          attrs.value("N", std::int64_t{}));
+    }
+    if (op != "GroupQueryAttention") continue;
     const auto& attributes = node.at("integerAttributes");
     const auto heads = attributes.find("num_heads");
     const auto kv = attributes.find("kv_num_heads");
@@ -2657,6 +2828,7 @@ deriveQwenTpShapeFromGraphMetadata(
     std::uint64_t result = 0;
     for (const auto& node : nodesJson) {
       if (node.value("opType", std::string{}) != "MatMulNBits" ||
+          node.at("name").get<std::string>().find("/linear_attn/") != std::string::npos ||
           node.at("name").get<std::string>().find(marker) == std::string::npos) continue;
       const auto width = node.at("integerAttributes").at("N").get<std::int64_t>();
       if (width <= 0 || (result != 0 && result != static_cast<std::uint64_t>(width)))
@@ -2701,6 +2873,7 @@ deriveQwenTpShapeFromGraphMetadata(
   shape.vocab = vocab;
   shape.blockSize = metadataUniformBlock ? metadataCommonBlock : 0;
   shape.blockSizeByWeightInitializer = std::move(metadataBlockFacts);
+  shape.linear = linearFacts.finish();
   shape.validate();
   return shape;
 }
@@ -2775,7 +2948,7 @@ buildQwenTpCandidate(const NativeGraphSnapshot& graph, const QwenTpShape& shape,
     // its recipe must still know it is rank r of a degree-N split. Without this both ranks
     // derive the same recipe digest and assemble identical weights.
     candidate.tensorIdentityByRole[unit.roleId] = {
-      static_cast<std::uint64_t>(units.size()), unit.rank};
+      static_cast<std::uint64_t>(units.size()), unit.rank, {}};
     candidate.rankArtifactDigestsByRole[unit.roleId] = {artifactByUnit.at(unit.roleId)};
     candidate.artifactsByRole[unit.roleId] = {artifactByUnit.at(unit.roleId)};
     candidate.requirementsByRole[unit.roleId] = requirementByUnit.at(unit.roleId);
@@ -2805,21 +2978,7 @@ buildQwenTpCandidate(const NativeGraphSnapshot& graph, const QwenTpShape& shape,
   // State contracts are per unit; the projected steps already carry their own state
   // slots, so these declare the same tensors for every unit.
   for (const auto& unit : units) {
-    std::vector<NativeTensorContract> stateInputs;
-    std::vector<NativeTensorContract> stateOutputs;
-    for (std::uint64_t layer = unit.layerBegin; layer < unit.layerEnd; ++layer) {
-      const auto suffix = std::to_string(layer);
-      for (const auto& kind : {"key", "value"}) {
-        stateInputs.push_back({"past_key_values." + suffix + "." + kind, "uint8",
-                               {"batch", "heads", "sequence", "head-dimension"},
-                               std::nullopt});
-        stateOutputs.push_back({"present." + suffix + "." + kind, "uint8",
-                                {"batch", "heads", "sequence", "head-dimension"},
-                                std::nullopt});
-      }
-    }
-    candidate.roleStateInputsByRole[unit.roleId] = std::move(stateInputs);
-    candidate.roleStateOutputsByRole[unit.roleId] = std::move(stateOutputs);
+    bindStateContracts(candidate, shape, unit);
   }
 
   // No hybrid plan. The hybrid rule exists for a role whose execution is split across
@@ -3064,7 +3223,8 @@ validateWeightedQwenRegion(const NativeOnnxGraphInspection& source, const Native
   }
   const auto entries = classifyQwenRegionNodes(nodeNames, shape.layers,
                                                window.layerBegin, window.layerEnd);
-  const auto layers = planQwenTensorSlices(shape, {0, shape.kvHeads, 0, shape.ffn},
+  const auto layers = planQwenTensorSlices(shape,
+    {0, shape.kvHeads, 0, shape.ffn, 0, shape.linear.keyHeads},
                                            window.layerBegin, window.layerEnd);
   const auto& tensors = metadata.at("tensors");
   for (const auto& layer : layers) {
@@ -3087,7 +3247,8 @@ validateWeightedQwenRegion(const NativeOnnxGraphInspection& source, const Native
             throw std::invalid_argument("weighted Qwen source has inconsistent per-layer heads");
         }
       }
-      if (gqaCount != (attention ? 1U : 0U) || projections.size() != (attention ? 4U : 3U))
+      const auto expected = attention ? layer.initializers.size() - 3 : 3;
+      if (gqaCount != (attention && !layer.linear ? 1U : 0U) || projections.size() != expected)
         throw std::invalid_argument("weighted Qwen source has incomplete per-layer projections");
       for (const auto& slice : layer.initializers) {
         if ((slice.name.find(".attn.") != std::string::npos) != attention) continue;
@@ -3348,8 +3509,8 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
         const auto& range = window.rankRanges[rank];
         // Validate the physical geometry before sealing; derive entry slices at assembly.
         QwenTpRankGeometry geometry{list.size(), rank, shape.headDim, shape.queryWidth(),
-          shape.kvWidth(), shape.hidden, shape.ffn, range, shape.blockSize};
-        geometry.blockSizeByWeightInitializer = shape.blockSizeByWeightInitializer;
+          shape.kvWidth(), shape.hidden, shape.ffn, range, shape.blockSize,
+          shape.blockSizeByWeightInitializer};
         geometry.validate();
         rankedAxes.push_back({{"role", list[rank].roleId}, {"axes", NativeJson::array({
           {{"axis", "ffn-channel"}, {"begin", range.ffnBegin}, {"end", range.ffnEnd},
@@ -3357,6 +3518,10 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
           {{"axis", "kv-group"}, {"begin", range.kvBegin}, {"end", range.kvEnd},
            {"extent", shape.kvHeads}}
         })}});
+        if (!shape.linear.layers.empty())
+          rankedAxes.back()["axes"].push_back({{"axis", "linear-group-v1"},
+            {"begin", range.linearBegin}, {"end", range.linearEnd},
+            {"extent", shape.linear.keyHeads}});
       }
       const auto digest = nativeTensorStageLayoutDigest(model.adapter.descriptorDigest(),
         graph.graphDigest, window.stageId, window.sourceRegionDigest, rankedAxes);
@@ -3395,8 +3560,8 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
         if (std::find(stateOutputs.begin(), stateOutputs.end(), port.first) == stateOutputs.end())
           step.outputSlots.push_back(slotFor(port.second));
       for (std::uint64_t layer = window.layerBegin; layer < window.layerEnd; ++layer) {
-        step.localStateSlots.push_back("kv." + std::to_string(layer) + ".key");
-        step.localStateSlots.push_back("kv." + std::to_string(layer) + ".value");
+        for (const auto& suffix : stateSuffixes(shape, layer))
+          step.localStateSlots.push_back("kv." + suffix);
       }
       plan.steps.push_back(std::move(step));
     }
@@ -3513,21 +3678,7 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
     candidate.roleNodeIdsByRole[unit.roleId];
 
   for (const auto& unit : units) {
-    std::vector<NativeTensorContract> stateInputs;
-    std::vector<NativeTensorContract> stateOutputs;
-    for (std::uint64_t layer = unit.layerBegin; layer < unit.layerEnd; ++layer) {
-      const auto suffix = std::to_string(layer);
-      for (const auto& kind : {"key", "value"}) {
-        stateInputs.push_back({"past_key_values." + suffix + "." + kind, "uint8",
-                               {"batch", "heads", "sequence", "head-dimension"},
-                               std::nullopt});
-        stateOutputs.push_back({"present." + suffix + "." + kind, "uint8",
-                                {"batch", "heads", "sequence", "head-dimension"},
-                                std::nullopt});
-      }
-    }
-    candidate.roleStateInputsByRole[unit.roleId] = std::move(stateInputs);
-    candidate.roleStateOutputsByRole[unit.roleId] = std::move(stateOutputs);
+    bindStateContracts(candidate, shape, unit);
   }
 
   candidate.estimatedCosts = {
@@ -3843,6 +3994,7 @@ adaptQwenTpEntryParameters(onnx::ModelProto& entry, const QwenTpRankGeometry& ge
     auto* node = graph->mutable_node(i);
     if (node->op_type() == "MatMulNBits") {
       const bool outputSharded = node->name().find("q_proj") != std::string::npos ||
+        node->name().find("z_proj") != std::string::npos ||
         node->name().find("k_proj") != std::string::npos ||
         node->name().find("v_proj") != std::string::npos ||
         node->name().find("gate_proj") != std::string::npos ||
@@ -3883,7 +4035,8 @@ adaptQwenTpEntryParameters(onnx::ModelProto& entry, const QwenTpRankGeometry& ge
         if (attr->name() == "N" && outputSharded) {
           if (range) {
             const auto& name = node->name();
-            const bool query = name.find("q_proj") != std::string::npos;
+            const bool query = name.find("q_proj") != std::string::npos ||
+                               name.find("z_proj") != std::string::npos;
             const bool kv = name.find("k_proj") != std::string::npos ||
                             name.find("v_proj") != std::string::npos;
             const auto width = query ? geometry.queryWidth : kv ? geometry.kvWidth : geometry.ffn;
@@ -3921,6 +4074,20 @@ adaptQwenTpEntryParameters(onnx::ModelProto& entry, const QwenTpRankGeometry& ge
              static_cast<std::uint64_t>(attr.i()) % blockSize != 0))
           throw std::invalid_argument(
             "tensor-parallel projection K is not block aligned: " + node->name());
+    }
+    else if (node->op_type() == "RotaryEmbedding" && range &&
+             node->domain() == "com.microsoft") {
+      const bool query = node->name().find("/q_rope") != std::string::npos;
+      if (query || node->name().find("/k_rope") != std::string::npos) {
+        for (auto& attr : *node->mutable_attribute()) {
+          if (attr.name() != "num_heads") continue;
+          const auto source = (query ? geometry.queryWidth : geometry.kvWidth) / geometry.headDim;
+          if (attr.i() != static_cast<std::int64_t>(source))
+            throw std::invalid_argument("rotary head count disagrees with projection");
+          attr.set_i((query ? queryShard : kvShard) / geometry.headDim);
+          ++changes;
+        }
+      }
     }
     else if (node->op_type() == "GroupQueryAttention") {
       for (int a = 0; a < node->attribute_size(); ++a) {
@@ -4369,8 +4536,10 @@ verifyExplicitShardEntry(const std::filesystem::path& root, const onnx::GraphPro
                     [] (const std::string& input) { return !input.empty(); }))
       throw std::invalid_argument("unsupported tensor shard projection: " + node.name());
   }
-  const auto expectedProjections = (attention ? 4U : 3U) - (fullKPrefix ? 1U : 0U);
-  if (gqaCount != (attention ? 1U : 0U) || projections.size() != expectedProjections)
+  const auto expectedProjections = (attention ? owned.initializers.size() - 3 : 3) -
+                                   (fullKPrefix ? 1U : 0U);
+  if (gqaCount != (attention && !owned.linear ? 1U : 0U) ||
+      projections.size() != expectedProjections)
     throw std::invalid_argument("tensor shard entry has the wrong operators");
   for (const auto& slice : owned.initializers) {
     if ((slice.name.find(".attn.") != std::string::npos) != attention) continue;
@@ -4383,11 +4552,10 @@ verifyExplicitShardEntry(const std::filesystem::path& root, const onnx::GraphPro
       throw std::invalid_argument("missing, shared or mispaired tensor shard: " + slice.name);
     const auto k = narrowed ? slice.slicedK :
       slice.axis == QwenSliceAxis::OutputChannels ? geometry.hidden :
-      attention ? geometry.queryWidth : geometry.ffn;
+      attention ? slice.extent : geometry.ffn;
     const auto n = narrowed ? slice.slicedN :
       slice.axis == QwenSliceAxis::InputChannels ? geometry.hidden :
-      !attention ? geometry.ffn :
-      slice.name.find(".q_proj.") != std::string::npos ? geometry.queryWidth : geometry.kvWidth;
+      attention ? slice.extent : geometry.ffn;
     const auto blockSize = geometry.blockSizeForWeight(weightName);
     if (slice.blockSize != blockSize)
       throw std::invalid_argument(
@@ -4413,6 +4581,168 @@ verifyExplicitShardEntry(const std::filesystem::path& root, const onnx::GraphPro
     const auto width = tensorElementByteSize(onnxTensorWireType(scales.data_type()).value());
     validateShardTensorStorage(root, scales, scalesCount * width);
   }
+}
+
+} // namespace
+
+namespace {
+
+void
+adaptLinearAttention(onnx::GraphProto& graph, const QwenRankLayerSlices& layer,
+                     const std::function<std::vector<std::uint8_t>(
+                       std::uint64_t, std::uint64_t)>& readExternal)
+{
+  const auto prefix = "model.layers." + std::to_string(layer.layer) + ".attn.";
+  std::map<std::string, const QwenInitializerSlice*> slices;
+  for (const auto& slice : layer.initializers)
+    slices.emplace(slice.name + "_Q4", &slice);
+  const auto& query = *slices.at(prefix + "q_proj.MatMul.weight_Q4");
+  const auto& value = *slices.at(prefix + "v_proj.MatMul.weight_Q4");
+  const auto& gate = *slices.at(prefix + "a_proj.MatMul.weight_Q4");
+  if (!gate.extent || value.extent % gate.extent || value.extent < gate.extent)
+    throw std::invalid_argument("invalid linear attention value head width");
+  const auto dim = value.extent / gate.extent;
+  if (query.extent % dim || query.begin % dim || query.end % dim ||
+      gate.begin * dim != value.begin || gate.end * dim != value.end)
+    throw std::invalid_argument("linear attention cuts through a head");
+  const auto channels = 2 * query.extent + value.extent;
+  const auto local = 2 * query.slicedN + value.slicedN;
+  const auto suffix = std::to_string(layer.layer) + ".";
+  std::map<std::string, onnx::TensorProto*> tensors;
+  for (auto& tensor : *graph.mutable_initializer())
+    tensors.emplace(tensor.name(), &tensor);
+
+  const auto narrow = [&](const std::string& name, bool conv, std::uint64_t stride) {
+    auto& tensor = *tensors.at(name);
+    const auto count = conv ? channels : gate.extent;
+    if (tensor.data_type() != onnx::TensorProto::FLOAT || !tensor.dims_size() ||
+        tensor.dims(0) != static_cast<std::int64_t>(count) || !stride ||
+        count > std::numeric_limits<std::uint64_t>::max() / stride / sizeof(float))
+      throw std::invalid_argument("invalid linear attention parameter: " + name);
+    const auto rowBytes = stride * sizeof(float);
+    const auto bytes = count * rowBytes;
+    std::string data;
+    std::uint64_t offset = 0;
+    const bool external = tensor.data_location() == onnx::TensorProto::EXTERNAL;
+    if (external) {
+      std::uint64_t length = 0;
+      for (const auto& kv : tensor.external_data()) {
+        if (kv.key() == "offset") offset = std::stoull(kv.value());
+        if (kv.key() == "length") length = std::stoull(kv.value());
+      }
+      if (!readExternal || length != bytes || offset > UINT64_MAX - bytes)
+        throw std::invalid_argument("invalid external linear parameter: " + name);
+    }
+    else if (tensor.raw_data().size() != bytes)
+      throw std::invalid_argument("invalid inline linear parameter: " + name);
+    const auto append = [&](std::uint64_t base, const QwenInitializerSlice& slice) {
+      const auto begin = (base + slice.begin) * rowBytes;
+      const auto size = slice.slicedN * rowBytes;
+      if (begin > bytes || size > bytes - begin)
+        throw std::invalid_argument("invalid linear channel interval");
+      if (external) {
+        const auto rows = readExternal(offset + begin, size);
+        if (rows.size() != size) throw std::runtime_error("short linear parameter read");
+        data.append(reinterpret_cast<const char*>(rows.data()), rows.size());
+      }
+      else {
+        data.append(tensor.raw_data(), begin, size);
+      }
+    };
+    if (conv) {
+      append(0, query);
+      append(query.extent, query);
+      append(2 * query.extent, value);
+    }
+    else {
+      append(0, gate);
+    }
+    tensor.clear_external_data();
+    tensor.set_data_location(onnx::TensorProto::DEFAULT);
+    tensor.set_raw_data(std::move(data));
+    tensor.set_dims(0, conv ? local : gate.slicedN);
+  };
+
+  const auto state = [&](auto& ports, const std::string& name, std::uint64_t count,
+                         std::uint64_t width, std::uint64_t history) {
+    for (auto& port : ports) {
+      if (port.name() != name) continue;
+      auto& type = *port.mutable_type()->mutable_tensor_type();
+      auto& shape = *type.mutable_shape();
+      if (type.elem_type() != onnx::TensorProto::FLOAT ||
+          shape.dim_size() != (history ? 3 : 4) ||
+          shape.dim(1).dim_value() != static_cast<std::int64_t>(count) ||
+          shape.dim(2).dim_value() != static_cast<std::int64_t>(history ? history : dim) ||
+          (!history && shape.dim(3).dim_value() != static_cast<std::int64_t>(dim)))
+        throw std::invalid_argument("linear attention port shape mismatch: " + name);
+      shape.mutable_dim(1)->set_dim_value(width);
+      return;
+    }
+    throw std::invalid_argument("missing linear state port: " + name);
+  };
+  unsigned convolutions = 0, recurrences = 0, splits = 0;
+  for (auto& node : *graph.mutable_node()) {
+    const auto op = node.op_type();
+    if (op == "MatMulNBits") {
+      if (node.input_size() != 3) throw std::invalid_argument("unsupported linear projection");
+      const auto& slice = *slices.at(node.input(1));
+      const bool input = slice.axis == QwenSliceAxis::InputChannels;
+      requireShardOpAttribute(node, input ? "K" : "N", slice.extent);
+      for (auto& attr : *node.mutable_attribute())
+        if (attr.name() == (input ? "K" : "N"))
+          attr.set_i(input ? slice.slicedK : slice.slicedN);
+    }
+    if (op == "Split" && node.name().find("/split_qkv/") != std::string::npos) {
+      if (++splits != 1 || node.input_size() != 2 || node.output_size() != 3)
+        throw std::invalid_argument("invalid linear attention QKV split");
+      auto& tensor = *tensors.at(node.input(1));
+      if (tensor.data_type() != onnx::TensorProto::INT64 ||
+          tensor.dims_size() != 1 || tensor.dims(0) != 3)
+        throw std::invalid_argument("invalid linear QKV split type");
+      // The maintained export declares this shape initializer inline.
+      const std::uint64_t original[] = {query.extent, query.extent, value.extent};
+      const std::uint64_t sizes[] = {query.slicedN, query.slicedN, value.slicedN};
+      if (tensor.raw_data().size() != sizeof(original) ||
+          std::memcmp(tensor.raw_data().data(), original, sizeof(original)) != 0)
+        throw std::invalid_argument("invalid linear QKV order");
+      tensor.set_raw_data(sizes, sizeof(sizes));
+    }
+    if (op != "LinearAttention" && op != "CausalConvWithState") continue;
+    const bool conv = op == "CausalConvWithState";
+    const auto suffixName = suffix + (conv ? "conv_state" : "recurrent_state");
+    if (node.domain() != "com.microsoft" || node.input_size() != (conv ? 4 : 6) ||
+        node.output_size() != 2 || node.input(3) != "past_key_values." + suffixName ||
+        node.output(1) != "present." + suffixName)
+      throw std::invalid_argument("linear attention state binding mismatch");
+    if (conv) {
+      const auto& weight = *tensors.at(node.input(1));
+      if (++convolutions != 1 || weight.dims_size() != 3 || weight.dims(1) != 1 ||
+          weight.dims(2) <= 1 || weight.dims(2) > 256)
+        throw std::invalid_argument("invalid depthwise causal convolution");
+      const auto kernel = weight.dims(2);
+      narrow(node.input(1), true, kernel);
+      if (!node.input(2).empty()) narrow(node.input(2), true, 1);
+      state(*graph.mutable_input(), node.input(3), channels, local, kernel - 1);
+      state(*graph.mutable_output(), node.output(1), channels, local, kernel - 1);
+    }
+    else {
+      if (++recurrences != 1) throw std::invalid_argument("duplicate linear attention state");
+      requireShardOpAttribute(node, "q_num_heads", query.extent / dim);
+      requireShardOpAttribute(node, "kv_num_heads", gate.extent);
+      for (auto& attr : *node.mutable_attribute()) {
+        if (attr.name() == "q_num_heads") attr.set_i(query.slicedN / dim);
+        if (attr.name() == "kv_num_heads") attr.set_i(gate.slicedN);
+      }
+      for (const auto* name : {"dt_bias", "neg_exp_A"}) narrow(prefix + name, false, 1);
+      state(*graph.mutable_input(), node.input(3), gate.extent, gate.slicedN, 0);
+      state(*graph.mutable_output(), node.output(1), gate.extent, gate.slicedN, 0);
+    }
+  }
+  if (!convolutions || !recurrences || !splits)
+    throw std::invalid_argument("incomplete linear attention entry");
+  // The original intermediate metadata describes the unsharded graph. ORT
+  // derives these non-interface shapes again from the narrowed operands.
+  graph.clear_value_info();
 }
 
 } // namespace
@@ -4472,9 +4802,8 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
         "tensor-parallel weight blob stride disagrees with its block size: " + weightName);
     }
     const auto k = blocks * blockSize;
-    if (k == 0 || packedInt4Bytes(n, k, blockSize) !=
-        static_cast<std::uint64_t>(weight->raw_data().size()) &&
-        weight->data_location() == onnx::TensorProto::DEFAULT) {
+    if (k == 0 || (weight->data_location() == onnx::TensorProto::DEFAULT &&
+                   packedInt4Bytes(n, k, blockSize) != weight->raw_data().size())) {
       // Inline weights are validated by size; external ones by dims alone.
       throw std::runtime_error(
         "tensor-parallel weight dimensions disagree with its packed size: " +
@@ -4487,6 +4816,33 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
       throw std::runtime_error(
         "tensor-parallel slice range is outside the weight: " + weightName);
     }
+
+    const auto readBlocks = [&](const onnx::TensorProto& tensor, std::uint64_t width) {
+      if (!readExternal) throw std::invalid_argument("tensor-parallel slicing needs a reader");
+      std::uint64_t offset = 0, length = 0;
+      for (const auto& item : tensor.external_data()) {
+        if (item.key() == "offset") offset = std::stoull(item.value());
+        if (item.key() == "length") length = std::stoull(item.value());
+      }
+      if (!width || !n || blocks > UINT64_MAX / n / width ||
+          length != n * blocks * width || offset > UINT64_MAX - length)
+        throw std::invalid_argument("tensor shard external extent mismatch: " + tensor.name());
+      const auto columns = slice.axis == QwenSliceAxis::InputChannels;
+      const auto stride = blocks * width;
+      const auto rowCount = columns ? n : 1;
+      const auto step = columns ? width : stride;
+      const auto first = (columns ? slice.begin / blockSize : slice.begin) * step;
+      const auto count = slice.end - slice.begin;
+      const auto bytes = (columns ? count / blockSize : count) * step;
+      std::vector<std::uint8_t> result;
+      result.reserve(rowCount * bytes);
+      for (std::uint64_t row = 0; row < rowCount; ++row) {
+        const auto part = readExternal(offset + row * stride + first, bytes);
+        if (part.size() != bytes) throw std::runtime_error("short tensor shard read");
+        result.insert(result.end(), part.begin(), part.end());
+      }
+      return result;
+    };
 
     if (slice.axis == QwenSliceAxis::OutputChannels) {
       // Contiguous rows: keep the sidecar, narrow the window. This is the case
@@ -4529,34 +4885,12 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
       }
     }
     else {
-      // Non-contiguous: read the weight, select block columns per row, inline the
-      // result. Only this entry's own weight is materialized.
-      std::vector<std::uint8_t> source;
-      if (weight->data_location() == onnx::TensorProto::EXTERNAL) {
-        if (!readExternal)
-          throw std::invalid_argument("tensor-parallel slicing needs a sidecar reader");
-        std::uint64_t baseOffset = 0;
-        std::uint64_t length = 0;
-        for (const auto& kv : weight->external_data()) {
-          if (kv.key() == "offset") baseOffset = std::stoull(kv.value());
-          if (kv.key() == "length") length = std::stoull(kv.value());
-        }
-        if (length != packedInt4Bytes(n, k, blockSize)) {
-          throw std::runtime_error(
-            "tensor-parallel external weight length disagrees with its dims: " +
-            weightName);
-        }
-        source = readExternal(baseOffset, length);
-      }
-      else {
-        source.assign(weight->raw_data().begin(), weight->raw_data().end());
-      }
-      if (slice.begin % blockSize != 0 || slice.end % blockSize != 0) {
-        throw std::runtime_error(
-          "tensor-parallel K slice is not block aligned: " + weightName);
-      }
-      const auto sliced = slicePackedInt4(source, n, k, slice.axis,
-                                          slice.begin, slice.end, blockSize);
+      if (slice.begin % blockSize != 0 || slice.end % blockSize != 0)
+        throw std::runtime_error("tensor-parallel K slice is not block aligned: " + weightName);
+      const auto sliced = weight->data_location() == onnx::TensorProto::EXTERNAL
+        ? readBlocks(*weight, blobBytes)
+        : slicePackedInt4({weight->raw_data().begin(), weight->raw_data().end()}, n, k,
+                          slice.axis, slice.begin, slice.end, blockSize);
       weight->set_data_location(onnx::TensorProto::DEFAULT);
       weight->clear_external_data();
       weight->set_raw_data(sliced.data(), sliced.size());
@@ -4571,23 +4905,10 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
       if (!isQwenFloatingType(scales->data_type()))
         throw std::invalid_argument("unsupported INT4 scale dtype: " + scaleName);
       const auto width = tensorElementByteSize(onnxTensorWireType(scales->data_type()).value());
-      std::vector<std::uint8_t> scaleBytes;
-      if (scales->data_location() == onnx::TensorProto::EXTERNAL) {
-        if (!readExternal)
-          throw std::invalid_argument("tensor-parallel slicing needs a sidecar reader");
-        std::uint64_t baseOffset = 0;
-        std::uint64_t length = 0;
-        for (const auto& kv : scales->external_data()) {
-          if (kv.key() == "offset") baseOffset = std::stoull(kv.value());
-          if (kv.key() == "length") length = std::stoull(kv.value());
-        }
-        scaleBytes = readExternal(baseOffset, length);
-      }
-      else {
-        scaleBytes.assign(scales->raw_data().begin(), scales->raw_data().end());
-      }
-      const auto slicedScales = sliceInt4Scales(scaleBytes, n, k, slice.axis,
-                                                slice.begin, slice.end, width, blockSize);
+      const auto slicedScales = scales->data_location() == onnx::TensorProto::EXTERNAL
+        ? readBlocks(*scales, width)
+        : sliceInt4Scales({scales->raw_data().begin(), scales->raw_data().end()}, n, k,
+                          slice.axis, slice.begin, slice.end, width, blockSize);
       scales->set_data_location(onnx::TensorProto::DEFAULT);
       scales->clear_external_data();
       scales->set_raw_data(slicedScales.data(), slicedScales.size());
@@ -4857,8 +5178,11 @@ configureQwenTpRankSpec(NativeModelRunnerSpec& spec, std::uint64_t layers,
     const auto sidecar = modelPath.parent_path() / "model.onnx.data";
     const auto sidecarFrozen = modelPath.parent_path() / "model.onnx_data";
     const auto reader = std::filesystem::exists(sidecar) ? sidecar : sidecarFrozen;
-    shards.readExternal = [reader] (std::uint64_t offset, std::uint64_t length) {
-      std::ifstream in(reader, std::ios::binary);
+    // Entry assembly is sequential. Keep the descriptor across strided block reads.
+    auto stream = std::make_shared<std::ifstream>();
+    shards.readExternal = [reader, stream] (std::uint64_t offset, std::uint64_t length) {
+      auto& in = *stream;
+      if (!in.is_open()) in.open(reader, std::ios::binary);
       if (!in) {
         throw std::runtime_error(
           "tensor-parallel sidecar is unreadable: " + reader.string());
@@ -5134,7 +5458,8 @@ bindQwenTpEntrySlots(const onnx::ModelProto& model, QwenTpEntryContract& contrac
   std::vector<std::string> hiddenInputs;
   for (const auto& input : graph.input()) {
     const auto& type = input.type().tensor_type();
-    if (isQwenFloatingType(type.elem_type()) && type.shape().dim_size() == 3)
+    if (!isPastTensorName(input.name()) && isQwenFloatingType(type.elem_type()) &&
+        type.shape().dim_size() == 3)
       hiddenInputs.push_back(input.name());
   }
 
@@ -5368,9 +5693,11 @@ bindQwenTpEntrySlots(const onnx::ModelProto& model, QwenTpEntryContract& contrac
     // An attention entry also returns its post-attention normalization; that value is the
     // residual slot, and the MLP entry returns its own post-MLP residual. Both are the
     // float output that is not the projection.
-    else
+    else {
+      if (contract.kind == "ATTN") contract.passthroughSlotByInputGraphName.clear();
       contract.outputSlotByGraphName[name] =
         contract.kind == "ATTN" ? "residual" : "post_residual";
+    }
   }
 }
 
@@ -5851,7 +6178,10 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
       // only when the caller supplied geometry keeps the slice-only path honest:
       // it produces a model whose weights and declarations disagree, which is a
       // tool for a byte-level test rather than something a Provider may load.
-      if (shards->geometry.degree > 1) {
+      if (attention && owned->linear) {
+        adaptLinearAttention(*model.mutable_graph(), *owned, shards->readExternal);
+      }
+      else if (shards->geometry.degree > 1) {
         (void)adaptQwenTpEntryParameters(model, shards->geometry);
       }
       if (explicitShard)
