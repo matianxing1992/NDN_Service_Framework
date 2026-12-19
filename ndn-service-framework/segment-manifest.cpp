@@ -1,5 +1,11 @@
 #include "segment-manifest.hpp"
 
+#include "detail/member-signing.hpp"
+
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 
@@ -309,11 +315,43 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
                              const SegmentManifestScope& scope, const SegmentManifestLimits& limits,
                              ndn::span<const ndn::ConstBufferPtr> sources,
                              ndn::span<const uint8_t> applicationManifest,
-                             ndn::time::milliseconds freshness)
+                             ndn::time::milliseconds freshness,
+                             const std::function<void(ndn::Data&)>& packetAuthenticator)
 {
+  return prepareImpl(keyChain, signer, scope, limits, sources, applicationManifest, freshness,
+                     packetAuthenticator, nullptr);
+}
+
+ManifestPublication
+ManifestPublication::prepareImpl(ndn::security::KeyChain& keyChain,
+                                 const ndn::security::SigningInfo& signer,
+                                 const SegmentManifestScope& scope,
+                                 const SegmentManifestLimits& limits,
+                                 ndn::span<const ndn::ConstBufferPtr> sources,
+                                 ndn::span<const uint8_t> applicationManifest,
+                                 ndn::time::milliseconds freshness,
+                                 const std::function<void(ndn::Data&)>& packetAuthenticator,
+                                 detail::MemberSigning* signing)
+{
+  // When a packet authenticator is supplied every packet -- root, pages and
+  // sources -- is authenticated by it instead of the Producer key chain.
+  const auto authenticate = [&] (ndn::Data& data, bool isRoot) {
+    if (packetAuthenticator) {
+      packetAuthenticator(data);
+      return;
+    }
+    keyChain.sign(data, isRoot ? signer : ndn::security::signingWithSha256());
+  };
   checkScope(scope);
   checkCount(sources.size(), limits);
   require(applicationManifest.size() <= ndn::MAX_NDN_PACKET_SIZE, "segment-manifest-app-size");
+  // Diagnostic only (NDNSF_MANIFEST_PREPARE_TIMING): split prepare into
+  // sources / pages / root so one run shows where publication time goes.
+  const bool timePrepare = std::getenv("NDNSF_MANIFEST_PREPARE_TIMING") != nullptr;
+  const auto prepareStarted = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::duration sourcesTime{};
+  std::chrono::steady_clock::duration pagesTime{};
+  std::chrono::steady_clock::duration rootTime{};
   const auto count = static_cast<uint32_t>(sources.size());
   const uint32_t pageCount = SegmentManifestVerifier::pageCountFor(count);
   ManifestPublication result(scope);
@@ -331,17 +369,52 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
   };
 
   uint64_t sourceWireBytes = 0;
-  for (uint32_t i = 0; i < count; ++i) {
-    const auto& payload = sources[i];
-    require(payload && payload->size() <= ndn::MAX_NDN_PACKET_SIZE,
-            "segment-manifest-source-content-size");
-    auto& data = result.m_packets.emplace_back(scope.sourceName(i));
-    data.setFinalBlock(ndn::name::Component::fromSegment(count - 1));
-    data.setFreshnessPeriod(freshness).setContent(payload);
-    keyChain.sign(data, ndn::security::signingWithSha256());
-    addBytes(sourceWireBytes, compactSignedWire(data), limits.maxWireBytes);
+  const auto sourcesStarted = std::chrono::steady_clock::now();
+  // Keep custom callbacks and KeyChain operations serial. With a direction MAC,
+  // construct names on the publisher before letting the Face touch distinct packets.
+  constexpr uint32_t BATCH_SIZE = 2 * detail::MemberSigning::MAX_ASSIST;
+  constexpr uint32_t MIN_SHARED_PACKETS = 4;
+  constexpr size_t MIN_SHARED_BYTES = 24 * 1024;
+  const uint32_t batchSize = signing ? BATCH_SIZE : 1;
+  for (uint32_t first = 0; first < count; first += batchSize) {
+    const auto size = std::min(batchSize, count - first);
+    const auto offset = result.m_packets.size();
+    size_t bytes = 0;
+    for (uint32_t i = first; i < first + size; ++i) {
+      const auto& payload = sources[i];
+      require(payload && payload->size() <= ndn::MAX_NDN_PACKET_SIZE,
+              "segment-manifest-source-content-size");
+      bytes += payload->size();
+      auto& data = result.m_packets.emplace_back(scope.sourceName(i));
+      data.setFinalBlock(ndn::name::Component::fromSegment(count - 1));
+      data.setFreshnessPeriod(freshness).setContent(payload);
+    }
+
+    // A Face wakeup costs more than it saves on small batches. Join before
+    // summing the wire budget, appending more packets or building the index.
+    if (signing && size >= MIN_SHARED_PACKETS && bytes >= MIN_SHARED_BYTES) {
+      signing->run(size, [&] (size_t i) {
+        auto& data = result.m_packets[offset + i];
+        packetAuthenticator(data);
+        compactSignedWire(data);
+        // Cache the implicit digest for appendRecord only after fixing the wire.
+        data.getFullName();
+      });
+      for (uint32_t i = 0; i < size; ++i)
+        addBytes(sourceWireBytes, result.m_packets[offset + i].wireEncode().size(),
+                 limits.maxWireBytes);
+    }
+    else {
+      for (uint32_t i = 0; i < size; ++i) {
+        auto& data = result.m_packets[offset + i];
+        authenticate(data, false);
+        addBytes(sourceWireBytes, compactSignedWire(data), limits.maxWireBytes);
+      }
+    }
   }
 
+  sourcesTime = std::chrono::steady_clock::now() - sourcesStarted;
+  const auto pagesStarted = std::chrono::steady_clock::now();
   auto totalWireBytes = sourceWireBytes;
   for (uint32_t page = 0; page < pageCount; ++page) {
     const auto start = page * PAGE_SIZE;
@@ -355,7 +428,7 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
     }
     auto& data = result.m_packets[1 + page];
     data.setFreshnessPeriod(freshness).setContent(content);
-    keyChain.sign(data, ndn::security::signingWithSha256());
+    authenticate(data, false);
     addBytes(totalWireBytes, compactSignedWire(data), limits.maxWireBytes);
   }
 
@@ -374,10 +447,24 @@ ManifestPublication::prepare(ndn::security::KeyChain& keyChain, const ndn::secur
     appendRecord(content, i, result.m_packets[i + 1]);
   }
 
+  pagesTime = std::chrono::steady_clock::now() - pagesStarted;
+  const auto rootStarted = std::chrono::steady_clock::now();
   auto& root = result.m_packets.front();
   root.setFreshnessPeriod(freshness).setContent(content);
-  keyChain.sign(root, signer);
-  require(hasCertificateSignature(root), "segment-manifest-root-signature");
+  authenticate(root, true);
+  rootTime = std::chrono::steady_clock::now() - rootStarted;
+  if (timePrepare) {
+    const auto ms = [] (auto d) {
+      return std::chrono::duration<double, std::milli>(d).count();
+    };
+    std::cout << "NDNSF_MANIFEST_PREPARE_MS sources=" << ms(sourcesTime)
+              << " pages=" << ms(pagesTime) << " root=" << ms(rootTime)
+              << " total=" << ms(std::chrono::steady_clock::now() - prepareStarted)
+              << " sources_count=" << count << " pages_count=" << pageCount
+              << std::endl;
+  }
+  require(packetAuthenticator || hasCertificateSignature(root),
+          "segment-manifest-root-signature");
   addBytes(totalWireBytes, compactSignedWire(root), limits.maxWireBytes);
   return result;
 }
@@ -401,7 +488,9 @@ SegmentManifestVerifier::SegmentManifestVerifier(ValidatedManifestRoot root,
   requireCurrent();
   const auto& data = m_root.data();
   require(m_root.producer() == scope.producer && data.getName() == scope.rootName() &&
-          !data.getFinalBlock() && hasCertificateSignature(data), "segment-manifest-root");
+          !data.getFinalBlock() &&
+          (m_root.isMacAuthenticated() || hasCertificateSignature(data)),
+          "segment-manifest-root");
   const auto rootSize = data.wireEncode().size();
   checkWireSize(static_cast<uint32_t>(rootSize));
   Reader reader(data.getContent());
@@ -480,8 +569,7 @@ SegmentManifestVerifier::fullName(ndn::Name name, const Record& entry)
 bool
 SegmentManifestVerifier::matches(const ndn::Data& data, const ndn::Name& name, const Record& entry)
 {
-  return data.getSignatureType() == ndn::tlv::DigestSha256 &&
-         data.wireEncode().size() == entry.wireSize && data.getFullName() == name;
+  return data.wireEncode().size() == entry.wireSize && data.getFullName() == name;
 }
 
 void
@@ -527,7 +615,10 @@ void
 SegmentManifestVerifier::acceptPage(uint32_t page, const ndn::Data& data)
 {
   const auto name = pageFullName(page);
-  require(!data.getFinalBlock() && matches(data, name, m_pages.at(page)),
+  const auto expectedType = m_root.isMacAuthenticated()
+    ? ndn::tlv::SignatureHmacWithSha256 : ndn::tlv::DigestSha256;
+  require(!data.getFinalBlock() && data.getSignatureType() == expectedType &&
+          matches(data, name, m_pages.at(page)),
           "segment-manifest-page-mismatch");
   const auto pageSize = m_preservesSources ? PRESERVED_SOURCE_PACKETS_PER_PAGE : PAGE_SIZE;
   const auto start = page * pageSize;
@@ -583,13 +674,17 @@ SegmentManifestVerifier::matchesSource(uint32_t segment, const ndn::Data& data) 
   }
   static const ndn::name::Component sourceComponent("DATA");
   const auto& name = data.getName();
+  // The admitted root commits the original wire through the authenticated
+  // digest chain, including the source's signature type.
+  const auto expectedType = m_root.isMacAuthenticated()
+    ? ndn::tlv::SignatureHmacWithSha256 : ndn::tlv::DigestSha256;
   // Match the exact typed name and then compare the same full-wire digest.
   // The already-encoded Data caches its implicit digest after Interest matching.
   if (name.size() != m_scope.objectPrefix.size() + 2 ||
       !m_scope.objectPrefix.isPrefixOf(name) || name[-2] != sourceComponent ||
       name[-1] != ndn::name::Component::fromSegment(segment) ||
       data.getFinalBlock() != ndn::name::Component::fromSegment(sourceCount() - 1) ||
-      data.getSignatureType() != ndn::tlv::DigestSha256 ||
+      data.getSignatureType() != expectedType ||
       data.wireEncode().size() != entry.wireSize) {
     return false;
   }

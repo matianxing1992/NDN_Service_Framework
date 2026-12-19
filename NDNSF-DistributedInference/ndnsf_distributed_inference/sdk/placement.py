@@ -49,7 +49,8 @@ def _plain(value: Any) -> Any:
             if not value.inline_first_segment:
                 result.pop("inline_first_segment", None)
         if isinstance(value, ResidencyProofV3):
-            for name in ("resident_device_memory_mb", "resident_warm_device_memory_mb"):
+            for name in ("resident_device_memory_mb", "resident_warm_device_memory_mb",
+                         "resident_host_private_bytes"):
                 if getattr(value, name) is None:
                     result.pop(name, None)
         if isinstance(value, ProviderOfferV3) and value.capabilities is None:
@@ -623,6 +624,7 @@ class ResidencyProofV3:
     estimated_load_ms: float = 0.0
     resident_device_memory_mb: Optional[int] = None
     resident_warm_device_memory_mb: Optional[int] = None
+    resident_host_private_bytes: Optional[int] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tier", ResidencyTierV3(self.tier))
@@ -655,6 +657,10 @@ class ResidencyProofV3:
                 self.residency_class is not ResidencyClassV3.LOADED_RUNTIME or
                 self.tier is not ResidencyTierV3.GPU or self.backend != "gguf-strata-folder-cuda"):
             raise ValueError("invalid V3 resident warm device memory")
+        host = self.resident_host_private_bytes
+        if host is not None and (
+                type(host) is not int or not 0 < host < 1 << 64 or headroom is None):
+            raise ValueError("invalid V3 resident private host memory")
 
     def is_exact_reuse_proof(self) -> bool:
         """Return whether this proof can authorize no-preparation selection."""
@@ -817,7 +823,8 @@ class ProviderOfferV3:
                                      for item in payload.get("resources", ()))
         residency = payload.get("residency", ())
         if any(name in item and item[name] is None for item in residency
-               for name in ("resident_device_memory_mb", "resident_warm_device_memory_mb")):
+               for name in ("resident_device_memory_mb", "resident_warm_device_memory_mb",
+                            "resident_host_private_bytes")):
             raise ValueError("invalid V3 resident device memory")
         payload["residency"] = tuple(ResidencyProofV3(**item) for item in residency)
         if "capabilities" in payload and not isinstance(payload["capabilities"], list):

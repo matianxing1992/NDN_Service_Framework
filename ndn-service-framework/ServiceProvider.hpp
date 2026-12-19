@@ -43,6 +43,7 @@
 #include <deque>
 #include <list>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -166,6 +167,30 @@ namespace ndn_service_framework{
 
     struct CollaborationTransferMetrics
     {
+        /** SessionMac derives a key per name. DirectionMac takes a 32-byte
+         * key already scoped by an admitted two-party plan and direction.
+         * Both authenticate each packet's entire signed portion. */
+        using MemberAuthMode = CollaborationMemberAuthMode;
+        MemberAuthMode memberAuthMode = MemberAuthMode::AsymmetricSignature;
+        std::shared_ptr<const std::vector<std::uint8_t>> sessionMacKey;
+        /** Authenticate the manifest root with the selected MAC too. The
+         *  approved Spec 285 edge-salt exception uses this; the default keeps
+         *  the root on its Producer signature. */
+        bool rootUsesMemberMac = false;
+
+        bool
+        usesMac() const
+        {
+          if (memberAuthMode == MemberAuthMode::AsymmetricSignature)
+            return false;
+          if ((memberAuthMode != MemberAuthMode::SessionMac &&
+               memberAuthMode != MemberAuthMode::DirectionMac) ||
+              !sessionMacKey || sessionMacKey->empty() ||
+              (memberAuthMode == MemberAuthMode::DirectionMac && sessionMacKey->size() != 32))
+            throw std::invalid_argument("missing or invalid collaboration MAC key");
+          return true;
+        }
+
         std::string actualDataName;
         std::optional<std::size_t> transportPayloadBytes;
         std::optional<std::size_t> metadataBytes;
@@ -262,6 +287,10 @@ namespace ndn_service_framework{
                 ExactDataFetchOperation& operator=(ExactDataFetchOperation&&) noexcept;
                 ~ExactDataFetchOperation();
                 std::future_status wait_for(std::chrono::milliseconds duration) const;
+                /** Poll on the sole waiting worker, assisting direction MAC checks.
+                 *  Stop accepting checks at until and finish the last accepted check.
+                 *  Face retains admission, progress and completion. */
+                void pollMemberDataUntil(std::chrono::steady_clock::time_point until);
                 std::optional<ExactDataBatchResult> get();
                 CollaborationTransferMetrics metricsSnapshot() const;
                 /** Notify once when a batch settles, or when a manifest read
@@ -442,6 +471,29 @@ namespace ndn_service_framework{
                 mutable std::mutex m_mutex;
                 std::map<std::string, GenericAdmissionLease> m_leases;
             };
+
+            /** Per-object MAC key: HKDF-SHA256(sessionKey, objectName). */
+            static std::vector<std::uint8_t>
+            deriveCollaborationMacKey(const std::vector<std::uint8_t>& sessionKey,
+                                      const ndn::Name& objectName);
+
+            /** Sign one exact Data with its per-object HMAC-SHA256 tag. */
+            static void
+            signCollaborationDataWithSessionMac(ndn::Data& data,
+                                                const std::vector<std::uint8_t>& sessionKey);
+
+            /** Verify one exact Data's per-object HMAC-SHA256 tag. */
+            static bool
+            verifyCollaborationDataSessionMac(const ndn::Data& data,
+                                              const std::vector<std::uint8_t>& sessionKey);
+
+            static void
+            signCollaborationDataWithMac(ndn::Data& data, const std::vector<std::uint8_t>& key,
+                                         CollaborationMemberAuthMode mode);
+
+            static bool
+            verifyCollaborationDataMac(const ndn::Data& data, const std::vector<std::uint8_t>& key,
+                                       CollaborationMemberAuthMode mode);
 
             static ndn::Buffer makeGenericAdmissionLeaseAckPayload(
                 const GenericAdmissionLease& lease,
@@ -1246,6 +1298,7 @@ namespace ndn_service_framework{
                 std::optional<ndn::Buffer> fetchProtectedDataCurrent(
                     const ndn::Name& dataName, const ndn::Name& expectedProducer,
                     std::chrono::steady_clock::time_point deadline);
+                auto makeCurrentWorkCheck(std::chrono::steady_clock::time_point deadline) const;
                 std::function<bool()> currentWorkPredicate(
                     std::chrono::steady_clock::time_point deadline) const;
                 std::function<bool()> currentExactPublicationPredicate() const;
@@ -1264,6 +1317,14 @@ namespace ndn_service_framework{
                 bool replayOwnedExactData(KeyScope keyScope,
                     const std::vector<std::shared_ptr<const ndn::Data>>& originals,
                     CollaborationTransferMetrics* metrics);
+                /** Release the acknowledged MAC-authenticated originals from
+                 * this invocation's in-memory serial publication.
+                 */
+                void retireMemberAuthenticatedExactData(
+                    ndn::span<const std::shared_ptr<const ndn::Data>> originals,
+                    bool retainFinalReply = false);
+                void scheduleFinalReplyRetirement(
+                    ndn::span<const std::shared_ptr<const ndn::Data>> originals);
 
                 class ExactManifestPublication
                 {
@@ -1291,6 +1352,8 @@ namespace ndn_service_framework{
                     KeyScope m_scope;
                     std::vector<std::shared_ptr<const ndn::Data>> m_packets;
                     ndn::Name m_retainedRoot;
+                    // Serialized with commit and replay under the Provider cache lock.
+                    mutable bool m_retired = false;
                 };
 
                 std::shared_ptr<const ExactManifestPublication>
@@ -1301,6 +1364,25 @@ namespace ndn_service_framework{
                     ndn::span<const uint8_t> applicationManifest, int freshnessMs,
                     CollaborationTransferMetrics* metrics, std::uint64_t maxRetainedDiskBytes = 0);
 
+                /** Read a planned member set without a manifest root.
+                 *
+                 *  The approved Spec 285 edge-salt exception lets the plan carry
+                 *  the geometry, so the object is fetched as its members only.
+                 *  The selected MAC verifies each slot. With memberAuth and a
+                 *  nonzero maxRetainedWireBytes, strict deadline and wire limits
+                 *  apply even when returning only authenticated Content. */
+                ExactDataFetchOperation
+                startMemberAuthenticatedExactData(
+                    const KeyScope& keyScope, const std::vector<ndn::Name>& memberNames,
+                    const ndn::Name& expectedProducer,
+                    std::chrono::steady_clock::time_point deadline,
+                    std::function<bool()> shouldCancel,
+                    std::function<void(std::exception_ptr)> onFirstReadStarted,
+                    std::function<bool()> onValidatedData, std::size_t maxOutstanding,
+                    CollaborationLocalWorkObserver observer, std::function<void()> onComplete,
+                    const CollaborationTransferMetrics* memberAuth = nullptr,
+                    bool retainOriginalWire = false, std::size_t maxRetainedWireBytes = 0);
+
                 ExactDataFetchOperation
                 startVerifiedManifestAuthenticatedExactData(
                     const KeyScope& keyScope, const SegmentManifestScope& scope,
@@ -1310,12 +1392,22 @@ namespace ndn_service_framework{
                     std::function<void(std::exception_ptr)> onFirstReadStarted,
                     std::function<bool()> onValidatedData, std::size_t maxOutstanding,
                     CollaborationLocalWorkObserver observer = {},
-                    std::function<void()> onComplete = {});
+                    std::function<void()> onComplete = {},
+                    const CollaborationTransferMetrics* memberAuth = nullptr);
 
                 bool
                 replayManifestAuthenticatedExactData(
                     const KeyScope& keyScope, const ExactManifestPublication& publication,
                     CollaborationTransferMetrics* metrics);
+
+                /** Release one in-memory publication. The receipt cannot be replayed.
+                 * Keep the final reply available to exact Interests through its
+                 * freshness interval, bounded by the work deadline.
+                 */
+                void
+                retireManifestAuthenticatedExactData(
+                    const KeyScope& keyScope, const ExactManifestPublication& publication,
+                    bool retainFinalReply = false);
 
                 bool commitManifestAuthenticatedExactData(
                     const KeyScope& keyScope, const ExactManifestPublication& publication,
@@ -2346,6 +2438,17 @@ namespace ndn_service_framework{
         private:
             friend struct PythonStreamFaultTestAccess;
 
+            // All three helpers require m_controllerVersionMutex. Never retain
+            // a status pointer after releasing it.
+            const RevocationState* findRevocationStateLocked(const std::string& serviceUri) const;
+            bool acceptsControllerVersionLocked(
+                const RevocationState* state,
+                const std::optional<ControllerVersion>& messageVersion) const;
+            bool authorizeControllerTransitionLocked(
+                const RevocationState* state, const ndn::Name& serviceName,
+                const ndn::Name& attribute, ProtectedTransition transition,
+                bool requireNacProducerBinding) const;
+
             using StreamPublicationInterceptorForTest =
                 std::function<bool(const ndn::Data& data)>;
             using StreamRetentionInterceptorForTest =
@@ -3139,6 +3242,8 @@ namespace ndn_service_framework{
                 const std::vector<std::pair<ndn::Name, ndn::Buffer>>& objects,
                 int freshnessMs,
                 CollaborationTransferMetrics* metrics);
+            bool matchesOriginalAuth(const ndn::Data& packet,
+                                     const CollaborationTransferMetrics* mac) const;
             bool publishCollaborationOwnedExactData(
                 const ndn::Name& requestId, const std::string& keyScope,
                 const std::vector<std::pair<ndn::Name, ndn::Buffer>>& objects,
@@ -3255,7 +3360,8 @@ namespace ndn_service_framework{
                 bool hybridKeyBootstrap = false,
                 std::vector<std::size_t> optionalSlots = {},
                 ExactDataRecoveryReady recoveryReady = {},
-                std::optional<ExactManifestRead> manifestRead = std::nullopt);
+                std::optional<ExactManifestRead> manifestRead = std::nullopt,
+                const CollaborationTransferMetrics* memberAuth = nullptr);
             void publishCollaborationFinalResponse(
                 const ndn::Name& requesterName,
                 const ndn::Name& serviceName,
@@ -3674,7 +3780,15 @@ namespace ndn_service_framework{
 
             ndn::random::RandomNumberEngine random;
 
-            ndn::InMemoryStorageFifo m_IMS;
+        private:
+            // Disjoint admitted batches may occupy unused FIFO slots in publication
+            // order. Manifest sources already carry their full-wire digests.
+            ndn::InMemoryStorageFifo m_indexedIms;
+            std::vector<std::shared_ptr<const ndn::Data>> m_unindexedMembers;
+
+        protected:
+            ndn::InMemoryStorageFifo& indexedImsLocked();
+            std::shared_ptr<const ndn::Data> findImsLocked(const ndn::Interest& interest);
             std::mutex _cache_mutex;
             struct PendingImsInterest
             {
@@ -3686,10 +3800,15 @@ namespace ndn_service_framework{
             using PendingImsInterestIterator = PendingImsInterestList::iterator;
             PendingImsInterestIterator erasePendingImsExactLocked(
                 PendingImsInterestIterator it);
+            void retireSerialPacketLocked(const ndn::Name& fullName, const ndn::Name& name);
+            // Renewal only extends a deadline. A stale lower bound after removal
+            // may trigger one early scan, but never misses an expired waiter.
+            ndn::time::steady_clock::time_point m_pendingExpiryLowerBound =
+                ndn::time::steady_clock::time_point::max();
             // One owner for live exact waiters in insertion order. Each map
             // bucket holds iterators into this list; removal updates both.
             PendingImsInterestList m_pendingExactImsInterests;
-            std::map<ndn::Name, std::vector<PendingImsInterestIterator>>
+            std::unordered_map<ndn::Name, std::vector<PendingImsInterestIterator>>
                 m_pendingImsInterestsByName;
             std::vector<PendingImsInterest> m_pendingPrefixImsInterests;
 

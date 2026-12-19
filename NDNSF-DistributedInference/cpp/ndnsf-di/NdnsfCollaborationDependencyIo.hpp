@@ -63,10 +63,45 @@ public:
     bool collectTransferObservations = true,
     bool deferInlineRootSetup = false);
 
+  /** Called once before use by the stream after verifying both signed EP layouts. */
+  void
+  enableExpertDirectionMac(bool gather = false);
+
+  /** Keep the Producer-signature path for this IO's data transfer.
+   *
+   *  The shared edge salt is the default for collaboration data transfer: when
+   *  a key is provisioned, members and the manifest root are authenticated by
+   *  their per-object MAC. Setting this to true restores the Producer
+   *  signature path (the mechanism that remains available for edges that need
+   *  third-party verifiability, non-repudiation or several participants). */
+  void
+  setSignaturePathOnly(bool enabled)
+  {
+    m_signaturePathOnly = enabled;
+  }
+
+  /** Use a bounded initial poll for serial reads on a dedicated worker. */
+  void
+  enableSerialPolling()
+  {
+    m_pollSerial = true;
+  }
+
   ~NdnsfCollaborationDependencyIo() override;
 
   std::future<TensorBundle>
   prefetchInput(const std::string& sessionId, const DependencyEdge& edge) override;
+
+  /**
+   * Read one exact member batch on its serial consumer's worker. The caller
+   * owns the stream until return and must not run on the Face thread.
+   * afterStart may prepare local work while the Face fetches the members.
+   * checkActive may throw to cancel an outstanding read.
+   */
+  TensorBundle
+  readSerialMemberInput(const std::string& sessionId, const DependencyEdge& edge,
+                        const std::function<void()>& checkActive,
+                        const std::function<void()>& afterStart = {});
 
   PromptCancellableDependencyIo::PrefetchOperation
   prefetchInputWithFirstReadBarrier(
@@ -96,11 +131,52 @@ public:
                 const DependencyEdge& edge,
                 const TensorBundle& bundle) override;
 
+  /**
+   * Publish once on a serial expert stream. The peer may re-fetch the
+   * immutable Data until acknowledgement, but the local role must never
+   * resubmit an operation. One output may be outstanding, plus the immediately
+   * preceding one during a simultaneous gather.
+   */
+  void
+  publishSerialExpertOutput(const std::string& sessionId, const DependencyEdge& edge,
+                            const TensorBundle& bundle);
+
+  /**
+   * Retire the oldest outstanding publication of a serial single-consumer stream
+   * after the consumer admitted it. Match the index against the locally
+   * admitted publication and release its manifest or exact expert packets.
+   * No operation through this index may be published again on this IO.
+   */
+  void
+  retireSerialMemberOutput(std::uint64_t operationIndex);
+
+  /** Withdraw outstanding serial manifest packets on failure. Only the
+   * final acknowledgement is allowed to outlive a completed stream.
+   */
+  void
+  closeSerialMemberStream(bool retainFinalReply);
+
 private:
   friend struct PrefetchWorkerOracle;
 
+  void
+  publishOutputImpl(const std::string& sessionId, const DependencyEdge& edge,
+                    const TensorBundle& bundle, bool serialExpert);
+
+  std::shared_ptr<const std::vector<std::uint8_t>>
+  memberKey(const DependencyEdge& edge) const;
+
+  void
+  configureMac(ndn_service_framework::CollaborationTransferMetrics& metrics,
+               std::shared_ptr<const std::vector<std::uint8_t>> key) const;
+
+  enum class Notify { NONE, RESULT, FIRST_READ };
+
+  struct SerialRead;
+
   PrefetchOperation
-  startPrefetch(const std::string& sessionId, const DependencyEdge& edge, bool observeFirstRead);
+  startPrefetch(const std::string& sessionId, const DependencyEdge& edge, Notify notify,
+                SerialRead* serial = nullptr);
 
   ndn_service_framework::ServiceProvider::CollaborationContext& m_ctx;
   // CollaborationContext fixes the requester Name at construction. Keep its
@@ -112,6 +188,12 @@ private:
   std::shared_ptr<ProviderGroupCoordinator> m_groupCoordinator;
   std::shared_ptr<ProtectedRuntime> m_protectedRuntime;
   std::shared_ptr<NativeWorkStatistics> m_workStatistics;
+  // Explicit session-key injection is confined to the transport test fixture.
+  std::shared_ptr<const std::vector<std::uint8_t>> m_sessionMacKey;
+  std::shared_ptr<const std::vector<std::uint8_t>> m_dispatchMacKey;
+  std::shared_ptr<const std::vector<std::uint8_t>> m_returnMacKey;
+  bool m_signaturePathOnly = false;
+  bool m_memberOnly = false;
   const bool m_collectTransferObservations;
   // Narrow construction mode for compiled interval TENSOR_PARTIAL reads. The
   // inline signed root may be armed on the independent ready executor instead
@@ -119,20 +201,32 @@ private:
   const bool m_deferInlineRootSetup;
   const std::uint64_t m_exactPacketDiskBudget;
   const std::size_t m_prefetchReadLimit;
+  struct SerialOutput
+  {
+    std::uint64_t operationIndex;
+    bool exactMembers;
+    std::string manifestScope;
+  };
   // Invocation-owned immutable originals. A live entry is never evicted or
   // re-encrypted; changed plaintext or protection bindings fail explicitly.
-  struct CachedTensorPublication {
+  struct CachedTensorPublication
+  {
+    // Empty only for a single-use publication that forbids local retries.
     std::string fingerprint;
     std::vector<std::shared_ptr<const ndn::Data>> originals;
     std::size_t wireBytes = 0;
     std::shared_ptr<const ndn_service_framework::ServiceProvider::CollaborationContext::
       ExactManifestPublication> manifest;
     std::optional<ndn_service_framework::CollaborationTransferMetrics> retainedMetrics;
+    std::optional<SerialOutput> serial;
   };
   std::mutex m_tensorPublicationMutex;
   // Exact lookup by the complete component sequence of the validated Name.
   std::unordered_map<std::string, CachedTensorPublication> m_tensorPublications;
   std::size_t m_tensorPublicationBytes = 0;
+  std::optional<std::uint64_t> m_retiredThrough;
+  bool m_gather = false;
+  bool m_pollSerial = false;
   // One invocation-owned advisory, learned only from a fully admitted decode
   // object. It never authorizes input or replaces the next signed manifest.
   struct DecodedTensorSizing {

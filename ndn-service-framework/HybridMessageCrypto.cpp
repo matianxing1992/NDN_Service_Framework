@@ -33,6 +33,25 @@
 namespace ndn_service_framework {
 namespace {
 
+struct ThreadLocalAesGcmContext
+{
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+
+    ~ThreadLocalAesGcmContext()
+    {
+        if (ctx != nullptr) {
+            EVP_CIPHER_CTX_free(ctx);
+        }
+    }
+};
+
+EVP_CIPHER_CTX*
+aesGcmContext()
+{
+    static thread_local ThreadLocalAesGcmContext holder;
+    return holder.ctx;
+}
+
 ndn::Buffer
 randomBuffer(size_t size)
 {
@@ -1152,7 +1171,7 @@ hybridAesGcmEncryptWithNonce(const ndn::Buffer& key,
     result.ciphertext = ndn::Buffer(plaintext.size());
     result.tag = ndn::Buffer(HybridMessageCrypto::TAG_SIZE);
 
-    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX* ctx = aesGcmContext();
     if (ctx == nullptr) {
         throw std::runtime_error("EVP_CIPHER_CTX_new failed");
     }
@@ -1182,7 +1201,6 @@ hybridAesGcmEncryptWithNonce(const ndn::Buffer& key,
                                  static_cast<int>(result.tag.size()),
                                  result.tag.data()) == 1;
     }
-    EVP_CIPHER_CTX_free(ctx);
     if (!ok) {
         throw std::runtime_error("AES-GCM encrypt failed");
     }
@@ -1203,7 +1221,7 @@ hybridAesGcmDecrypt(const ndn::Buffer& key,
     }
 
     plaintext = ndn::Buffer(ciphertext.size());
-    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX* ctx = aesGcmContext();
     if (ctx == nullptr) {
         return false;
     }
@@ -1231,7 +1249,6 @@ hybridAesGcmDecrypt(const ndn::Buffer& key,
              EVP_DecryptFinal_ex(ctx, plaintext.data() + plaintextLen, &len) == 1;
         plaintextLen += len;
     }
-    EVP_CIPHER_CTX_free(ctx);
     if (!ok) {
         if (!plaintext.empty()) OPENSSL_cleanse(plaintext.data(), plaintext.size());
         plaintext.clear();

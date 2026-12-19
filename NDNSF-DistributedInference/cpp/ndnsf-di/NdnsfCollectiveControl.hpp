@@ -1,6 +1,7 @@
 #ifndef NDNSF_DISTRIBUTED_INFERENCE_NDNSF_COLLECTIVE_CONTROL_HPP
 #define NDNSF_DISTRIBUTED_INFERENCE_NDNSF_COLLECTIVE_CONTROL_HPP
 
+#include <ndn-cxx/encoding/buffer.hpp>
 #include <ndn-cxx/util/span.hpp>
 
 #include <cstddef>
@@ -93,32 +94,28 @@ private:
   friend class ProviderGroupCoordinator;
 
   /**
-   * Seal a read-only plaintext span synchronously and return owned ciphertext.
-   */
-  static NdnsfDataV1Segment
-  sealWithNonceView(const CollectiveSegmentDescriptor& descriptor,
-                    const std::string& dataName,
-                    const std::vector<std::uint8_t>& operationKey,
-                    const std::vector<std::uint8_t>& nonce,
-                    ndn::span<const std::uint8_t> plaintext);
-
-  /**
-   * Validate the segment envelope against the effective ciphertext bytes that
-   * will actually be authenticated. The view is borrowed only for this call.
+   * Seal a fresh segment with its final descriptor and canonical Data name.
+   * The operation key and plaintext are borrowed only for this call.
    */
   static void
-  validateSegment(const NdnsfDataV1Segment& segment,
-                  ndn::span<const std::uint8_t> ciphertext);
+  sealWithNonceView(NdnsfDataV1Segment& segment,
+                    const ndn::Buffer& operationKey,
+                    const std::vector<std::uint8_t>& nonce,
+                    ndn::span<const std::uint8_t> plaintext,
+                    bool directionMac = false);
 
   /**
    * Open a segment whose effective ciphertext may live outside the owning
    * segment object. The span is consumed synchronously and never retained.
+   * Only the coordinator's admitted EP direction format uses the Data MAC
+   * plus GCM. Public callers always require the legacy inner HMAC as well.
    */
   static std::vector<std::uint8_t>
   openWithCiphertext(const NdnsfDataV1Segment& segment,
                      ndn::span<const std::uint8_t> ciphertext,
-                     const std::vector<std::uint8_t>& epochKey,
-                     const std::string& expectedDataName);
+                     const ndn::Buffer& epochKey,
+                     const std::string& expectedDataName,
+                     bool directionMac = false);
 };
 
 /**
@@ -160,7 +157,9 @@ private:
   std::uint64_t m_segmentCount = 0;
   std::uint64_t m_totalBytes = 0;
   std::size_t m_acceptedBytes = 0;
-  std::map<std::uint64_t, std::string> m_seenDigests;
+  // A serial EP receiver owns only one window and can compare exact sealed bytes.
+  bool m_storeSealedBytes = false;
+  std::map<std::uint64_t, std::string> m_seen;
 };
 
 } // namespace ndnsf::di

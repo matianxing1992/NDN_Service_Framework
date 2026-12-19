@@ -20,7 +20,8 @@ struct ExactPublicationOracle
   static auto
   publishManifest(ServiceProvider::CollaborationContext& context, const SegmentManifestScope& scope,
                   uint32_t count = 2, ndn::span<const uint8_t> app = {}, uint64_t diskLimit = 0,
-                  uint32_t maxSourceSegments = 4096)
+                  uint32_t maxSourceSegments = 4096,
+                  CollaborationTransferMetrics* metrics = nullptr)
   {
     std::vector<ndn::ConstBufferPtr> contents;
     contents.reserve(count);
@@ -29,7 +30,25 @@ struct ExactPublicationOracle
         static_cast<uint8_t>(2 * i + 1), static_cast<uint8_t>(2 * i + 2)}));
     }
     return context.publishManifestAuthenticatedExactData("manifest-authority", scope,
-      {maxSourceSegments, 65536, count}, contents, app, 60000, nullptr, diskLimit);
+      {maxSourceSegments, 65536, count}, contents, app, 60000, metrics, diskLimit);
+  }
+
+  static auto
+  publishManifestSources(ServiceProvider::CollaborationContext& context,
+                         const SegmentManifestScope& scope,
+                         ndn::span<const ndn::ConstBufferPtr> contents, uint64_t budget,
+                         CollaborationTransferMetrics& metrics)
+  {
+    const auto count = static_cast<uint32_t>(contents.size());
+    return context.publishManifestAuthenticatedExactData("manifest-authority", scope,
+      {count, budget, count}, contents, {}, 60000, &metrics, 0);
+  }
+
+  static void
+  retireManifest(ServiceProvider::CollaborationContext& context,
+                 const ServiceProvider::CollaborationContext::ExactManifestPublication& original)
+  {
+    context.retireManifestAuthenticatedExactData("manifest-authority", original);
   }
 
   static ServiceProvider::ExactDataFetchOperation
@@ -72,6 +91,14 @@ struct ExactPublicationOracle
   {
     return context.publishOwnedExactData(
       "exact-authority", {{name, payload}}, freshnessMs, metrics, originals, 65536, diskLimit);
+  }
+
+  static void
+  retireMembers(ServiceProvider::CollaborationContext& context,
+                const std::vector<std::shared_ptr<const ndn::Data>>& originals,
+                bool retainFinalReply = false)
+  {
+    context.retireMemberAuthenticatedExactData(originals, retainFinalReply);
   }
 
   static bool

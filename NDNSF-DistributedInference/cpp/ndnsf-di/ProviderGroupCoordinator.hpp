@@ -3,6 +3,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NdnsfCollectiveControl.hpp"
 
+#include <ndn-cxx/encoding/buffer.hpp>
 #include <ndn-cxx/name.hpp>
 #include <ndn-cxx/util/span.hpp>
 
@@ -33,6 +34,10 @@ struct GroupMemberV1
   std::uint64_t rank = 0;
   std::string offerDigest;
   std::string endpointPrefix;
+  /** The Provider advertised that it can unwrap a capability edge salt
+   *  (approved Spec 285 edge-salt exception). The sealer issues a salt only for
+   *  operations whose participants all support it. */
+  bool supportsEdgeSalt = false;
 };
 
 struct GroupOperationV1
@@ -74,6 +79,11 @@ struct GroupCapabilityV1
   std::map<std::string, std::string> wrappedEpochKeyDigestByProvider;
   /** Delivery projection: all envelopes at the sealer, one at a Provider. */
   std::map<std::string, ProviderGroupBytes> wrappedEpochKeyByProvider;
+  /** Edge salt (approved Spec 285 edge-salt exception): one random salt per
+   *  capability edge, wrapped to that edge's endpoints and kept once per
+   *  Provider (an object key is derived from it and the object name). */
+  std::map<std::string, ProviderGroupBytes> wrappedEdgeSaltByProvider;
+  std::map<std::string, std::string> wrappedEdgeSaltDigestByProvider;
   std::string capabilityDigest;
   ProviderGroupBytes sealerSignature;
 
@@ -240,6 +250,13 @@ public:
   std::optional<MemberBinding>
   findMemberBinding(std::string_view rank) const;
 
+  /** Unwrap this Provider's copy of an operation's edge salt, if the capability
+   *  carries one (approved Spec 285 edge-salt exception). The unwrapped salt
+   *  is cached for this capability generation: unwrapping costs a private-key operation, and
+   *  every transfer of the same edge would otherwise repeat it. */
+  std::optional<ProviderGroupBytes>
+  unwrapEdgeSalt(std::uint64_t operationIndex) const;
+
   /**
    * Bounded lookup in the installed authenticated capability.  The index is
    * built once after create/install validation and never expands compact runs.
@@ -313,6 +330,9 @@ public:
   verifyTensorObjectManifest(const ProviderGroupBytes& signingBytes,
                              const ProviderGroupBytes& signature) const;
 
+  /** EP3 compact envelope bytes excluding ciphertext. Verified by the codec. */
+  static constexpr std::size_t EP_SEGMENT_OVERHEAD = 95;
+
   /** Bounded transport framing for the signed manifest followed by segments. */
   static ProviderGroupBytes
   encodeOperation(const SealedCollectiveOperationV1& operation);
@@ -351,6 +371,9 @@ public:
   {
   public:
     explicit ExactSegmentName(ndn::Name name);
+
+    /** Borrow the first member only during construction to reuse a matching URI prefix. */
+    ExactSegmentName(ndn::Name name, const ExactSegmentName* first);
 
     const ndn::Name&
     name() const noexcept;
@@ -394,6 +417,15 @@ public:
   acceptAndOpenSegmentWithName(const CollectiveOperationManifestV1& manifest,
                                const NdnsfDataV1Segment& segment,
                                const ExactSegmentName& expectedDataName);
+
+  /** Restrict a fresh two-Provider expert group to one ordered input at a time.
+   * Dispatches use even indices and returns use odd indices. */
+  void
+  enableSerialExpertInputs(bool receiveReturns);
+
+  /** Release a complete input after consumer validation. Reject late packets. */
+  void
+  retireSerialExpertInput(std::uint64_t operationIndex);
 
   /**
    * Start a new transport operation without extending the group hard
@@ -442,6 +474,24 @@ private:
     ProviderGroupBytes key;
     std::uint64_t generation;
   };
+  // One EP fetch owns its immutable operation context. No key survives the fetch.
+  struct DirectionBatch
+  {
+    DirectionBatch(const ProviderGroupCoordinator& group, CollectiveOperationManifestV1&& first)
+      : owner(group)
+      , manifest(std::move(first))
+    {
+    }
+
+    ~DirectionBatch();
+    DirectionBatch(const DirectionBatch&) = delete;
+    DirectionBatch& operator=(const DirectionBatch&) = delete;
+
+    const ProviderGroupCoordinator& owner;
+    const CollectiveOperationManifestV1 manifest;
+    ndn::Buffer key;
+    std::uint64_t generation = 0;
+  };
   struct OpenedSegment
   {
     ProviderGroupBytes plaintext;
@@ -466,14 +516,12 @@ private:
                    const std::string& tensorDigest,
                    const SegmentContainer& plaintextSegments,
                    std::uint64_t createdAtMs,
-                   std::string* digest) const;
+                   std::string* digest,
+                   bool memberOnly = false) const;
 
-  /**
-   * Shared typed seal implementation. Returns the sealed operation and the
-   * manifest digest derived from the same canonical bytes that were signed.
-   */
-  template <typename SegmentContainer>
-  std::pair<SealedCollectiveOperationV1, std::string>
+  /** Return either the complete operation or its privately staged compact packets. */
+  template <bool Compact, typename SegmentContainer>
+  auto
   sealOperationWithNamesImpl(
     const GroupOperationV1& operation,
     const std::string& producerRank,
@@ -482,15 +530,9 @@ private:
     const std::string& tensorDigest,
     const SegmentContainer& plaintextSegments,
     std::uint64_t createdAtMs,
-    const std::vector<ndn::Name>& exactDataNames);
-
-  /**
-   * knownManifestDigest must be the digest of the operation's signed canonical
-   * bytes produced by makeManifestImpl. Null requests a fresh digest.
-   */
-  static std::vector<ProviderGroupBytes>
-  encodeSegmentsCompactImpl(const SealedCollectiveOperationV1& operation,
-                            const std::string* knownManifestDigest);
+    const std::vector<ndn::Name>& exactDataNames,
+    bool memberOnly = false, bool directionMac = false,
+    const std::shared_ptr<NativeWorkStatistics>& encodeStatistics = {});
 
   /**
    * Seal and compact-encode with the digest derived once from the signed bytes.
@@ -508,7 +550,8 @@ private:
     const std::vector<ndn::span<const std::uint8_t>>& plaintextSegments,
     std::uint64_t createdAtMs,
     const std::vector<ndn::Name>& exactDataNames,
-    const std::shared_ptr<NativeWorkStatistics>& encodeStatistics);
+    const std::shared_ptr<NativeWorkStatistics>& encodeStatistics,
+    bool memberOnly = false, bool directionMac = false);
 
   /**
    * With a non-null output, a secure compact segment may borrow its ciphertext
@@ -518,7 +561,8 @@ private:
   static SealedCollectiveOperationV1
   decodeSegmentImpl(ndn::span<const std::uint8_t> wire,
                     const std::string& expectedDataName,
-                    ndn::span<const std::uint8_t>* borrowedCiphertext);
+                    ndn::span<const std::uint8_t>* borrowedCiphertext,
+                    bool directionMac = false);
 
   RuntimeKeySnapshot captureRuntimeKey() const;
   bool runtimeKeyActive(const RuntimeKeySnapshot& snapshot) const;
@@ -547,18 +591,18 @@ private:
                    const NdnsfDataV1Segment& segment,
                    ndn::span<const std::uint8_t> ciphertext,
                    const std::string& canonicalName,
-                   const RuntimeKeySnapshot& snapshot);
+                   const RuntimeKeySnapshot& snapshot, DirectionBatch* batch = nullptr);
   std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
   acceptAndOpenBoundSegment(const CollectiveOperationManifestV1& manifest,
                             const NdnsfDataV1Segment& segment,
                             ndn::span<const std::uint8_t> ciphertext,
-                            const std::string& canonicalName);
+                            const std::string& canonicalName, DirectionBatch* batch = nullptr);
   std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
   acceptAndOpenSegmentWithNameBorrowed(
     const CollectiveOperationManifestV1& manifest,
     const NdnsfDataV1Segment& segment,
     ndn::span<const std::uint8_t> ciphertext,
-    const ExactSegmentName& expectedDataName);
+    const ExactSegmentName& expectedDataName, DirectionBatch* batch = nullptr);
   DataSegmentReplayWindow&
   replayWindow(std::uint64_t operationIndex, const std::string& manifestDigest);
 
@@ -568,11 +612,13 @@ private:
   std::unique_ptr<OperationLookupIndex> m_operationIndex;
   ProviderGroupBytes m_epochKey;
   bool m_hasCapability = false;
+  mutable ProviderGroupBytes m_edgeSaltCache;
   std::atomic<bool> m_cancelled{false};
   std::atomic<bool> m_failed{false};
   std::string m_terminalReason;
   std::uint64_t m_groupStartedAtMs = 0;
   std::uint64_t m_lastProgressMs = 0;
+  std::optional<std::uint64_t> m_serialExpertInput;
   std::map<std::string, std::unique_ptr<DataSegmentReplayWindow>> m_replayWindows;
   mutable std::mutex m_stateMutex;
   std::uint64_t m_keyGeneration = 0;

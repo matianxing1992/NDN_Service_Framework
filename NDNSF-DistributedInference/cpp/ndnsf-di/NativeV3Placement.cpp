@@ -1,5 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-backend-variant.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
@@ -174,7 +175,8 @@ struct ProviderResourceUsage
 
   bool
   fits(const NativeSelectionRoleV3& role, std::string_view backend, const NativeJson* offer,
-       bool requireEvidence) const
+       bool requireEvidence, std::uint64_t residentBytes,
+       std::string* firstShortfall = nullptr) const
   {
     const auto host = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
                                                   backend, role.requiredDeviceMemoryMb);
@@ -182,23 +184,33 @@ struct ProviderResourceUsage
       return false;
 
     // A legacy offer may omit a dimension. Even there, reject addition overflow.
-    const auto fitsLimit = [requireEvidence](std::uint64_t used, std::uint64_t requested,
-                                             std::optional<std::uint64_t> capacity) {
+    const auto fitsLimit = [&](const char* dimension, std::uint64_t used, std::uint64_t requested,
+                               std::optional<std::uint64_t> capacity) {
       if (requested == 0)
         return true;
       if (!capacity && requireEvidence)
         return false;
       const auto limit = capacity.value_or(std::numeric_limits<std::uint64_t>::max());
-      return used <= limit && requested <= limit - used;
+      if (used <= limit && requested <= limit - used)
+        return true;
+      // Report one measured constraint only. A missing observation is not a zero budget.
+      if (capacity && firstShortfall && firstShortfall->empty()) {
+        *firstShortfall = " firstShortfall=" + std::string(dimension) +
+          " provider=" + offer->at("provider").get<std::string>() +
+          " capacity=" + std::to_string(limit) + " assigned=" + std::to_string(used) +
+          " requested=" + std::to_string(requested);
+      }
+      return false;
     };
     const auto cpu = detail::roleCpuMillicores(backend);
     if (requireEvidence && (!offer || *host == 0 || cpu == 0))
       return false;
-    return fitsLimit(hostBytes, *host,
-                     offer ? detail::advertisedHostMemoryBytes(*offer) : std::nullopt) &&
-           fitsLimit(stagingBytes, role.maxAssembledBytes,
+    return fitsLimit("host_bytes", hostBytes, *host,
+                     offer ? detail::advertisedHostMemoryBytes(*offer, residentBytes)
+                           : std::nullopt) &&
+           fitsLimit("staging_bytes", stagingBytes, role.maxAssembledBytes,
                      offer ? detail::advertisedDiskBytes(*offer) : std::nullopt) &&
-           fitsLimit(cpuMillicores, cpu,
+           fitsLimit("cpu_millicores", cpuMillicores, cpu,
                      offer ? detail::advertisedCpuMillicores(*offer) : std::nullopt);
   }
 
@@ -314,7 +326,14 @@ std::uint64_t residentDeviceMemoryCreditMb(
   return std::min(creditMb, role.requiredDeviceMemoryMb);
 }
 
-std::uint64_t residentWarmDeviceMemoryChargeMb(
+struct WarmMemory
+{
+  std::uint64_t deviceMb = 0;
+  std::uint64_t privateBytes = 0;
+};
+
+WarmMemory
+residentWarmMemory(
   const NativeSelectionRoleV3& role, const NativeObservedProviderOfferV3& offer,
   const std::string& device, const std::string& backend, std::uint64_t nowMs)
 {
@@ -324,12 +343,12 @@ std::uint64_t residentWarmDeviceMemoryChargeMb(
   if (role.backend != GGUF_STRATA_CUDA_BACKEND || backend != GGUF_STRATA_CUDA_BACKEND ||
       device.rfind("cuda:", 0) != 0 ||
       !contains(offer.capabilities, NATIVE_GGUF_RESIDENT_WARM_DEVICE_MEMORY_V1))
-    return 0;
+    return {};
   const auto resource = std::find_if(offer.resources.begin(), offer.resources.end(),
     [&device] (const auto& item) { return item.device == device; });
   if (resource == offer.resources.end() || resource->freeMemoryMb > resource->totalMemoryMb)
-    return 0;
-  std::uint64_t chargeMb = 0;
+    return {};
+  WarmMemory memory;
   for (const auto& p : offer.residency) {
     if (!residentBaseMatches(role, offer, p, nowMs) ||
         p.residencyClass != "LOADED_RUNTIME" || p.tier != "GPU" ||
@@ -340,9 +359,24 @@ std::uint64_t residentWarmDeviceMemoryChargeMb(
         p.residentWarmDeviceMemoryMb > role.requiredDeviceMemoryMb ||
         p.residentWarmDeviceMemoryMb > resource->freeMemoryMb)
       continue;
-    chargeMb = std::max(chargeMb, p.residentWarmDeviceMemoryMb);
+    // Ambiguous generations cannot establish which private pages are reusable.
+    memory.privateBytes = memory.deviceMb == 0 ? p.residentHostPrivateBytes : 0;
+    memory.deviceMb = std::max(memory.deviceMb, p.residentWarmDeviceMemoryMb);
   }
-  return chargeMb;
+  return memory;
+}
+
+std::uint64_t
+residentSourceBytes(const NativeSelectionRoleV3& role, const NativeObservedProviderOfferV3& offer,
+                    const std::string& device, const std::string& backend,
+                    std::uint64_t nowMs, std::size_t roleCount)
+{
+  // No cross-role credits. Transactional leases still require full cold capacity.
+  if (roleCount != 1 || role.backendAbi != GGUF_STRATA_WHOLE_ABI ||
+      role.maxAssembledBytes != 0 || contains(offer.capabilities, NATIVE_EXECUTION_LEASE_CAPABILITY))
+    return 0;
+  const auto bytes = residentWarmMemory(role, offer, device, backend, nowMs).privateBytes;
+  return bytes < role.maxSourceBytes ? bytes : 0;
 }
 
 Reuse v4FallbackReuseCost(const NativeSelectionRoleV3& role,
@@ -435,7 +469,7 @@ chargedDeviceMemoryMb(const NativeSelectionRoleV3& role, const NativeObservedPro
                       const std::string& device, const std::string& backend, std::uint64_t nowMs,
                       const NativeOfferBindingContext* context)
 {
-  const auto warm = residentWarmDeviceMemoryChargeMb(role, offer, device, backend, nowMs);
+  const auto warm = residentWarmMemory(role, offer, device, backend, nowMs).deviceMb;
   if (warm != 0)
     return warm;
   if (context != nullptr && device.rfind("cuda:", 0) == 0 &&
@@ -732,6 +766,7 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
     std::vector<Cost> choices;
     std::vector<Cost> distinctChoices;
     std::vector<Cost> preferredChoices;
+    std::string firstShortfall;
     const auto fitsReservation = [&](const Cost& choice) {
       const auto& provider = std::get<8>(choice);
       const auto& device = std::get<9>(choice);
@@ -773,7 +808,10 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
         nowMs, control, v4ProviderOffers ? facts : nullptr);
       for (const auto& choice : eligible) {
         if (control) control->requireActive();
-        if (!usage.fits(role, std::get<10>(choice), facts, context.requireResourceEvidence) ||
+        const auto resident = residentSourceBytes(role, offer, std::get<9>(choice),
+                                                  std::get<10>(choice), nowMs, roles.size());
+        if (!usage.fits(role, std::get<10>(choice), facts, context.requireResourceEvidence,
+                        resident, &firstShortfall) ||
             !fitsReservation(choice))
           continue;
         const auto device = std::get<9>(choice);
@@ -791,7 +829,9 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
     // but only after current admission and device/resource feasibility checks.
     if (!preferredChoices.empty()) choices.swap(preferredChoices);
     else if (!distinctChoices.empty()) choices.swap(distinctChoices);
-    if (choices.empty()) throw NativeNoFeasiblePlacement("no feasible Provider for V3 role " + role.role);
+    if (choices.empty())
+      throw NativeNoFeasiblePlacement("no feasible Provider for V3 role " + role.role +
+                                      firstShortfall);
     const auto choice = *std::min_element(choices.begin(), choices.end());
     const auto provider = std::get<8>(choice), device = std::get<9>(choice);
     if (!result.providerByRole.emplace(key, provider).second)
@@ -910,7 +950,10 @@ void validateRolePlacementReferences(
       if (found != providerFacts->end()) facts = &*found;
     }
     auto& usage = usageByProvider[assignment->second];
-    if (!usage.fits(**original, role.backend, facts, proposal.context.requireResourceEvidence)) {
+    const auto resident = residentSourceBytes(**original, admitted->observation(), device,
+                                              role.backend, nowMs, preparedRoles.size());
+    if (!usage.fits(**original, role.backend, facts, proposal.context.requireResourceEvidence,
+                    resident)) {
       if (!usage.fitsNic(**original, facts))
         throw std::invalid_argument("placement exceeds Provider NIC capacity or lacks its offer");
       const auto requestedHost = detail::roleHostMemoryBytes(
@@ -2595,7 +2638,11 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         const auto feasible = feasibleChoices(role, offer,
           context, nowMs, nullptr);
         for (const auto& choice : feasible) {
-          if (!usage.fits(role, std::get<10>(choice), facts, context.requireResourceEvidence))
+          const auto resident = residentSourceBytes(role, offer, std::get<9>(choice),
+                                                    std::get<10>(choice), nowMs,
+                                                    orderedRoleKeys.size());
+          if (!usage.fits(role, std::get<10>(choice), facts, context.requireResourceEvidence,
+                          resident))
             continue;
           const auto& device = std::get<9>(choice);
           if (device != "cpu" && state.usedDevices.count(

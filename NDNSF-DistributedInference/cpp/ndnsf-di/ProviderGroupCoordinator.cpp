@@ -46,8 +46,28 @@ canonicalExactMemberDataName(const ndn::Name& producer, const ndn::Name& name)
   return name.toUri(ndn::name::UriFormat::CANONICAL);
 }
 
-const char* const COMPACT_SEGMENT_BUNDLE_MARKER =
+std::string
+canonicalSiblingUri(const ndn::Name& name, const ndn::Name& first, const std::string& firstUri)
+{
+  constexpr auto format = ndn::name::UriFormat::CANONICAL;
+  if (name.empty() || name.size() != first.size() ||
+      name.compare(0, name.size() - 1, first, 0, name.size() - 1) != 0) {
+    return name.toUri(format);
+  }
+  // Canonical component URIs escape embedded slashes. Compare typed components
+  // above and replace only the last component of the internally generated URI.
+  auto uri = firstUri;
+  uri.resize(uri.rfind('/') + 1);
+  uri += name.get(-1).toUri(format);
+  return uri;
+}
+
+constexpr std::string_view COMPACT_SEGMENT_BUNDLE_MARKER =
   "NDNSF_DATA_V1_SEGMENT_BUNDLE_COMPACT";
+constexpr std::string_view EP_DIRECTION_MARKER = "EP3";
+static_assert(ProviderGroupCoordinator::EP_SEGMENT_OVERHEAD ==
+              4 * sizeof(std::uint64_t) + EP_DIRECTION_MARKER.size() +
+              DIGEST_BYTES + NONCE_BYTES + TAG_BYTES);
 
 void
 appendU64(Bytes& out, std::uint64_t value)
@@ -267,7 +287,7 @@ defaultRandom(std::size_t size)
   return output;
 }
 
-Bytes
+ndn::Buffer
 hkdf32(const Bytes& key, const Bytes& info)
 {
   const Bytes salt{'N', 'D', 'N', 'S', 'F', '_', 'D', 'A', 'T', 'A',
@@ -275,7 +295,10 @@ hkdf32(const Bytes& key, const Bytes& info)
   const auto pseudorandomKey = hmac(salt, key);
   Bytes expandInput = info;
   expandInput.push_back(1); // one SHA-256 block is sufficient for 32 bytes
-  return hmac(pseudorandomKey, expandInput);
+  auto derived = hmac(pseudorandomKey, expandInput);
+  ndn::Buffer keyBuffer;
+  keyBuffer.swap(derived);
+  return keyBuffer;
 }
 
 void
@@ -339,6 +362,50 @@ operationEncodedSize(const GroupOperationV1& operation)
   return size;
 }
 
+// V1/V2 remain byte-compatible with the original full and compact layouts.
+// V3/V4 bind support flags and edge envelope commitments explicitly.
+bool
+hasEdgeFields(const GroupCapabilityV1& capability)
+{
+  return std::any_of(capability.orderedMembers.begin(), capability.orderedMembers.end(),
+                     [] (const auto& member) { return member.supportsEdgeSalt; });
+}
+
+// An entire operation run uses the same endpoints. Check each shape once,
+// both at issuance and on receipt of a signed projection.
+std::set<std::string>
+edgeProviders(const GroupCapabilityV1& capability)
+{
+  if (!hasEdgeFields(capability))
+    return {};
+  std::set<std::string> ranks;
+  const auto matches = [&] (const GroupOperationV1& op) {
+    if (op.producerRanks.size() != 1 || op.consumerRanks.size() != 1)
+      return false;
+    const auto& from = op.producerRanks.front();
+    const auto& to = op.consumerRanks.front();
+    if (ranks.empty())
+      ranks = {from, to};
+    return from != to && ranks.count(from) && ranks.count(to);
+  };
+  for (const auto& op : capability.permittedOperations) {
+    if (!matches(op))
+      return {};
+  }
+  for (const auto& run : capability.operationRuns) {
+    if (!matches(run.first))
+      return {};
+  }
+  std::set<std::string> providers;
+  for (const auto& member : capability.orderedMembers) {
+    if (member.supportsEdgeSalt && ranks.count(std::to_string(member.rank)))
+      providers.insert(member.provider);
+  }
+  if (providers.size() != 2)
+    return {};
+  return providers;
+}
+
 std::size_t
 canonicalCapabilitySize(const GroupCapabilityV1& capability, bool includeDigest)
 {
@@ -355,7 +422,8 @@ canonicalCapabilitySize(const GroupCapabilityV1& capability, bool includeDigest)
     add(sizeof(std::uint64_t));
     add(value.size());
   };
-  string("GroupCapabilityV1");
+  const bool extended = hasEdgeFields(capability);
+  string(extended ? "GroupCapabilityV3" : "GroupCapabilityV1");
   string(capability.requestId);
   string(capability.attemptId);
   string(capability.planDigest);
@@ -366,6 +434,7 @@ canonicalCapabilitySize(const GroupCapabilityV1& capability, bool includeDigest)
     add(sizeof(std::uint64_t));
     string(member.offerDigest);
     string(member.endpointPrefix);
+    if (extended) add(sizeof(std::uint64_t));
   }
   capability.operationCount();
   add(sizeof(std::uint64_t));
@@ -381,6 +450,11 @@ canonicalCapabilitySize(const GroupCapabilityV1& capability, bool includeDigest)
   string(capability.epochKeyId);
   add(sizeof(std::uint64_t));
   for (const auto& commitment : capability.wrappedEpochKeyDigestByProvider) {
+    string(commitment.first);
+    string(commitment.second);
+  }
+  if (extended) add(sizeof(std::uint64_t));
+  for (const auto& commitment : capability.wrappedEdgeSaltDigestByProvider) {
     string(commitment.first);
     string(commitment.second);
   }
@@ -448,8 +522,15 @@ appendCapabilityOperations(Bytes& output, const std::vector<GroupOperationV1>& o
 } // namespace
 
 ProviderGroupCoordinator::ExactSegmentName::ExactSegmentName(ndn::Name name)
+  : ExactSegmentName(std::move(name), nullptr)
+{
+}
+
+ProviderGroupCoordinator::ExactSegmentName::ExactSegmentName(
+  ndn::Name name, const ExactSegmentName* first)
   : m_name(std::move(name))
-  , m_uri(m_name.toUri(ndn::name::UriFormat::CANONICAL))
+  , m_uri(first ? canonicalSiblingUri(m_name, first->name(), first->uri())
+                : m_name.toUri(ndn::name::UriFormat::CANONICAL))
 {
 }
 
@@ -793,6 +874,28 @@ GroupCapabilityV1::validate() const
       throw std::invalid_argument("GroupCapabilityV1 key commitment mismatch");
     }
   }
+  if (!wrappedEdgeSaltDigestByProvider.empty()) {
+    const auto endpoints = edgeProviders(*this);
+    if (endpoints.size() != wrappedEdgeSaltDigestByProvider.size())
+      throw std::invalid_argument("edge salt requires one supported Provider pair");
+    for (const auto& [provider, digest] : wrappedEdgeSaltDigestByProvider) {
+      if (!endpoints.count(provider) || digest.empty() ||
+          wrappedEpochKeyByProvider.count(provider) != wrappedEdgeSaltByProvider.count(provider)) {
+        throw std::invalid_argument("invalid GroupCapabilityV1 edge salt commitment");
+      }
+    }
+    for (const auto& [provider, wrapped] : wrappedEdgeSaltByProvider) {
+      const auto digest = wrappedEdgeSaltDigestByProvider.find(provider);
+      if (providers.count(provider) == 0 || wrapped.empty() ||
+          digest == wrappedEdgeSaltDigestByProvider.end() ||
+          digest->second != hex(wrapped)) {
+        throw std::invalid_argument("GroupCapabilityV1 edge salt commitment mismatch");
+      }
+    }
+  }
+  else if (!wrappedEdgeSaltByProvider.empty()) {
+    throw std::invalid_argument("GroupCapabilityV1 edge salt projection without commitment");
+  }
 }
 
 ProviderGroupBytes
@@ -807,7 +910,11 @@ GroupCapabilityV1::encodeFields(bool includeDigest, bool compactOperations) cons
   const auto canonicalSize = canonicalCapabilitySize(*this, includeDigest);
   Bytes output;
   if (!compactOperations) output.reserve(canonicalSize);
-  appendString(output, compactOperations ? "GroupCapabilityV2" : "GroupCapabilityV1");
+  const bool extended = hasEdgeFields(*this);
+  if (extended)
+    appendString(output, compactOperations ? "GroupCapabilityV4" : "GroupCapabilityV3");
+  else
+    appendString(output, compactOperations ? "GroupCapabilityV2" : "GroupCapabilityV1");
   appendString(output, requestId);
   appendString(output, attemptId);
   appendString(output, planDigest);
@@ -819,6 +926,7 @@ GroupCapabilityV1::encodeFields(bool includeDigest, bool compactOperations) cons
     appendU64(output, member.rank);
     appendString(output, member.offerDigest);
     appendString(output, member.endpointPrefix);
+    if (extended) appendU64(output, member.supportsEdgeSalt ? 1 : 0);
   }
   const auto count = operationCount();
   if (operationRuns.empty()) {
@@ -849,6 +957,11 @@ GroupCapabilityV1::encodeFields(bool includeDigest, bool compactOperations) cons
     appendString(output, entry.first);
     appendString(output, entry.second);
   }
+  if (extended) appendU64(output, wrappedEdgeSaltDigestByProvider.size());
+  for (const auto& entry : wrappedEdgeSaltDigestByProvider) {
+    appendString(output, entry.first);
+    appendString(output, entry.second);
+  }
   // The sealer signs these bytes; the signature itself is intentionally never
   // included in the signed representation.
   if (includeDigest) {
@@ -870,6 +983,11 @@ GroupCapabilityV1::projectForProvider(const std::string& provider) const
   }
   auto projected = *this;
   projected.wrappedEpochKeyByProvider = {{provider, wrapped->second}};
+  const auto edgeSalt = wrappedEdgeSaltByProvider.find(provider);
+  projected.wrappedEdgeSaltByProvider.clear();
+  if (edgeSalt != wrappedEdgeSaltByProvider.end()) {
+    projected.wrappedEdgeSaltByProvider.emplace(provider, edgeSalt->second);
+  }
   projected.validate();
   return projected;
 }
@@ -960,6 +1078,11 @@ ProviderGroupCoordinator::RuntimeKeySnapshot::RuntimeKeySnapshot(
   const ProviderGroupBytes& bytes, std::uint64_t value)
   : key(bytes), generation(value)
 {
+}
+
+ProviderGroupCoordinator::DirectionBatch::~DirectionBatch()
+{
+  cleanse(key);
 }
 
 ProviderGroupCoordinator::RuntimeKeySnapshot::~RuntimeKeySnapshot()
@@ -1070,6 +1193,27 @@ ProviderGroupCoordinator::createCapabilityImpl(
       member.provider, hex(wrapped));
     m_capability.wrappedEpochKeyByProvider.emplace(member.provider, std::move(wrapped));
   }
+  const auto endpoints = edgeProviders(m_capability);
+  if (!endpoints.empty()) {
+    const auto salt = [&] {
+      NativeWorkScope callback(statistics, "edge-salt-random", NativeWorkKind::UNCLASSIFIED);
+      return m_options.randomBytes(KEY_BYTES);
+    }();
+    if (salt.size() != KEY_BYTES) {
+      throw std::runtime_error("edge salt generator returned the wrong size");
+    }
+    for (const auto& provider : endpoints) {
+      auto wrapped = [&] {
+        NativeWorkScope callback(statistics, "edge-salt-wrap", NativeWorkKind::UNCLASSIFIED);
+        return m_options.wrapEpochKey(provider, salt);
+      }();
+      if (wrapped.empty()) {
+        throw std::runtime_error("edge salt wrapping returned an empty envelope");
+      }
+      m_capability.wrappedEdgeSaltDigestByProvider.emplace(provider, hex(wrapped));
+      m_capability.wrappedEdgeSaltByProvider.emplace(provider, std::move(wrapped));
+    }
+  }
   m_capability.capabilityDigest = hex(m_capability.canonicalBytes(false));
   const auto capabilityBytes = m_capability.canonicalBytes(true);
   m_capability.sealerSignature = m_options.signCapability
@@ -1155,7 +1299,8 @@ ProviderGroupCoordinator::installCapability(GroupCapabilityV1 capability,
   }
   auto operationIndex = std::make_unique<OperationLookupIndex>();
   operationIndex->build(capability);
-  clearEpochKey();
+  std::lock_guard<std::mutex> lock(m_stateMutex);
+  clearEpochKeyLocked();
   m_capability = std::move(capability);
   m_operationIndex = std::move(operationIndex);
   m_epochKey = std::move(epochKey);
@@ -1250,6 +1395,11 @@ ProviderGroupCoordinator::encodeCapability(const GroupCapabilityV1& capability)
     appendString(wire, entry.first);
     appendBytes(wire, entry.second);
   }
+  if (hasEdgeFields(capability)) appendU64(wire, capability.wrappedEdgeSaltByProvider.size());
+  for (const auto& entry : capability.wrappedEdgeSaltByProvider) {
+    appendString(wire, entry.first);
+    appendBytes(wire, entry.second);
+  }
   appendBytes(wire, capability.sealerSignature);
   if (wire.size() > (16U << 20) || expandedFieldsSize + wire.size() - fieldsSize > (16U << 20)) {
     throw std::invalid_argument("GroupCapabilityV1 wire exceeds bound");
@@ -1265,8 +1415,9 @@ ProviderGroupCoordinator::decodeCapability(const ProviderGroupBytes& wire)
   }
   WireCursor cursor(wire);
   const auto marker = cursor.readString();
-  const bool compact = marker == "GroupCapabilityV2";
-  if (!compact && marker != "GroupCapabilityV1") {
+  const bool extended = marker == "GroupCapabilityV3" || marker == "GroupCapabilityV4";
+  const bool compact = marker == "GroupCapabilityV2" || marker == "GroupCapabilityV4";
+  if (!compact && !extended && marker != "GroupCapabilityV1") {
     throw std::invalid_argument("invalid GroupCapabilityV1 marker");
   }
 
@@ -1288,9 +1439,17 @@ ProviderGroupCoordinator::decodeCapability(const ProviderGroupBytes& wire)
     member.rank = cursor.readU64();
     member.offerDigest = cursor.readString();
     member.endpointPrefix = cursor.readString();
+    if (extended) {
+      const auto flag = cursor.readU64();
+      if (flag > 1)
+        throw std::invalid_argument("invalid edge salt support flag");
+      member.supportsEdgeSalt = flag != 0;
+    }
     capability.orderedMembers.push_back(std::move(member));
   }
 
+  if (extended && !hasEdgeFields(capability))
+    throw std::invalid_argument("empty group capability extension");
   const auto operationCount = cursor.readU64();
   if (operationCount == 0 || operationCount > (1U << 20)) {
     throw std::invalid_argument("GroupCapabilityV1 operation count exceeds bound");
@@ -1361,6 +1520,19 @@ ProviderGroupCoordinator::decodeCapability(const ProviderGroupBytes& wire)
       throw std::invalid_argument("duplicate GroupCapabilityV1 key commitment");
     }
   }
+  const auto saltDigestCount = extended ? cursor.readU64() : 0;
+  if (saltDigestCount > 2) {
+    throw std::invalid_argument(
+      "GroupCapabilityV1 edge salt commitment count exceeds bound");
+  }
+  for (std::uint64_t index = 0; index < saltDigestCount; ++index) {
+    auto provider = cursor.readString();
+    auto digest = cursor.readString();
+    if (!capability.wrappedEdgeSaltDigestByProvider.emplace(
+          std::move(provider), std::move(digest)).second) {
+      throw std::invalid_argument("duplicate GroupCapabilityV1 edge salt commitment");
+    }
+  }
   capability.capabilityDigest = cursor.readString();
   const auto wrappedCount = cursor.readU64();
   if (wrappedCount == 0 || wrappedCount > (1U << 20)) {
@@ -1373,6 +1545,19 @@ ProviderGroupCoordinator::decodeCapability(const ProviderGroupBytes& wire)
     if (!capability.wrappedEpochKeyByProvider.emplace(
           std::move(provider), std::move(wrapped)).second) {
       throw std::invalid_argument("duplicate GroupCapabilityV1 wrapped key");
+    }
+  }
+  const auto saltProjectionCount = extended ? cursor.readU64() : 0;
+  if (saltProjectionCount > 2) {
+    throw std::invalid_argument(
+      "GroupCapabilityV1 edge salt projection count exceeds bound");
+  }
+  for (std::uint64_t index = 0; index < saltProjectionCount; ++index) {
+    auto provider = cursor.readString();
+    auto wrapped = cursor.readBytes(1U << 20);
+    if (!capability.wrappedEdgeSaltByProvider.emplace(
+          std::move(provider), std::move(wrapped)).second) {
+      throw std::invalid_argument("duplicate GroupCapabilityV1 edge salt envelope");
     }
   }
   capability.sealerSignature = cursor.readBytes(1U << 20);
@@ -1430,6 +1615,36 @@ ProviderGroupCoordinator::findMemberBindingByProviderUri(std::string_view provid
   return m_operationIndex->findMemberByProviderUri(m_capability, provider);
 }
 
+std::optional<ProviderGroupBytes>
+ProviderGroupCoordinator::unwrapEdgeSalt(std::uint64_t operationIndex) const
+{
+  std::unique_lock<std::mutex> lock(m_stateMutex);
+  if (!m_hasCapability)
+    return std::nullopt;
+  if (terminal() || m_epochKey.empty())
+    throw std::runtime_error("inactive capability during edge salt lookup");
+  const auto envelope = m_capability.wrappedEdgeSaltByProvider.find(m_options.localProvider);
+  if (envelope == m_capability.wrappedEdgeSaltByProvider.end())
+    return std::nullopt;
+  lookupOperation(operationIndex);
+  if (!m_edgeSaltCache.empty())
+    return m_edgeSaltCache;
+  if (!m_options.unwrapEpochKey)
+    throw std::runtime_error("missing local edge salt unwrap callback");
+  const auto generation = m_keyGeneration;
+  const auto wrapped = envelope->second;
+  lock.unlock();
+  auto salt = m_options.unwrapEpochKey(m_options.localProvider, wrapped);
+  lock.lock();
+  if (salt.size() != KEY_BYTES || terminal() || generation != m_keyGeneration) {
+    cleanse(salt);
+    throw std::runtime_error("invalid or expired edge salt");
+  }
+  if (m_edgeSaltCache.empty())
+    m_edgeSaltCache = salt;
+  return salt;
+}
+
 std::optional<ProviderGroupCoordinator::MemberBinding>
 ProviderGroupCoordinator::findMemberBinding(std::string_view rank) const
 {
@@ -1465,7 +1680,8 @@ ProviderGroupCoordinator::makeManifestImpl(
   const std::string& tensorDigest,
   const SegmentContainer& plaintextSegments,
   std::uint64_t createdAtMs,
-  std::string* digest) const
+  std::string* digest,
+  bool memberOnly) const
 {
   if (!m_hasCapability || m_cancelled || m_failed) {
     throw std::logic_error("cannot make a manifest for a terminal group");
@@ -1498,7 +1714,11 @@ ProviderGroupCoordinator::makeManifestImpl(
     manifest.tensorDigest = tensorDigest;
     manifest.segmentCount = plaintextSegments.size();
     manifest.segmentSize = 0;
-    manifest.createdAtMs = createdAtMs;
+    manifest.createdAtMs = memberOnly ? 0 : createdAtMs;
+    if (memberOnly) {
+      manifest.externalSegmentDigests = true;
+      manifest.transportManifestDigest = "member-only";
+    }
     manifest.noProgressMs = m_capability.noProgressMs;
     manifest.hardDeadlineMs = m_capability.hardDeadlineMs;
     for (const auto& plaintext : plaintextSegments) {
@@ -1515,7 +1735,8 @@ ProviderGroupCoordinator::makeManifestImpl(
       }
       manifest.totalBytes += bytes;
       manifest.segmentSize = std::max<std::uint64_t>(manifest.segmentSize, plaintext.size());
-      manifest.orderedSegmentDigests.push_back(hex(plaintext));
+      if (!memberOnly)
+        manifest.orderedSegmentDigests.push_back(hex(plaintext));
     }
     if (manifest.totalBytes == 0 || manifest.totalBytes > permitted.maxBytes ||
         manifest.totalBytes > m_capability.maxInflightBytes) {
@@ -1523,9 +1744,11 @@ ProviderGroupCoordinator::makeManifestImpl(
     }
   }
   const auto manifestBytes = manifest.canonicalBytes(false);
-  manifest.producerSignature = signTensorObjectManifest(manifestBytes);
-  if (manifest.producerSignature.empty()) {
-    throw std::runtime_error("manifest signer returned an empty signature");
+  if (!memberOnly) {
+    manifest.producerSignature = signTensorObjectManifest(manifestBytes);
+    if (manifest.producerSignature.empty()) {
+      throw std::runtime_error("manifest signer returned an empty signature");
+    }
   }
   manifest.validate();
   if (digest != nullptr) {
@@ -1536,16 +1759,13 @@ ProviderGroupCoordinator::makeManifestImpl(
 namespace {
 
 ProviderGroupBytes
-deriveOperationKeyWithDigest(
-  const ProviderGroupBytes& epochKey,
+operationKeyInfo(
   const GroupCapabilityV1& capability,
   const CollectiveOperationManifestV1& manifest,
   const std::string& digest)
 {
-  if (epochKey.size() != KEY_BYTES) {
-    throw std::invalid_argument("NDNSF_DATA_V1 epoch key must be 256 bits");
-  }
   Bytes info;
+  info.reserve(512);
   appendString(info, "NDNSF_DATA_V1/OPERATION");
   appendString(info, capability.capabilityDigest);
   appendU64(info, capability.epoch);
@@ -1556,7 +1776,20 @@ deriveOperationKeyWithDigest(
   appendString(info, manifest.targetLayoutDigest);
   appendString(info, manifest.tensorDigest);
   appendString(info, digest);
-  return hkdf32(epochKey, info);
+  return info;
+}
+
+ndn::Buffer
+deriveOperationKeyWithDigest(
+  const ProviderGroupBytes& epochKey,
+  const GroupCapabilityV1& capability,
+  const CollectiveOperationManifestV1& manifest,
+  const std::string& digest)
+{
+  if (epochKey.size() != KEY_BYTES) {
+    throw std::invalid_argument("NDNSF_DATA_V1 epoch key must be 256 bits");
+  }
+  return hkdf32(epochKey, operationKeyInfo(capability, manifest, digest));
 }
 
 ProviderGroupBytes
@@ -1568,8 +1801,13 @@ deriveNonceWithDigest(
   std::uint64_t segmentNo)
 {
   requireNonEmpty(exactDataName, "exactDataName");
+  constexpr std::string_view DOMAIN = "NDNSF_DATA_V1/NONCE";
   Bytes input;
-  appendString(input, "NDNSF_DATA_V1/NONCE");
+  // The transcript includes six length prefixes and three fixed-width integers.
+  input.reserve(9 * sizeof(std::uint64_t) + DOMAIN.size() + capability.capabilityDigest.size() +
+                manifest.producerRank.size() + manifest.tensorDigest.size() +
+                manifestDigest.size() + exactDataName.size());
+  appendString(input, DOMAIN);
   appendString(input, capability.capabilityDigest);
   appendU64(input, capability.epoch);
   appendU64(input, manifest.operationIndex);
@@ -1578,8 +1816,9 @@ deriveNonceWithDigest(
   appendString(input, manifestDigest);
   appendString(input, exactDataName);
   appendU64(input, segmentNo);
-  const auto digest = sha256(input);
-  return Bytes(digest.begin(), digest.begin() + NONCE_BYTES);
+  auto digest = sha256(input);
+  digest.resize(NONCE_BYTES);
+  return digest;
 }
 
 } // namespace
@@ -1611,24 +1850,17 @@ ProviderGroupCoordinator::sealOperation(
                                 plaintextSegments, createdAtMs, names);
 }
 
-SealedCollectiveOperationV1
-ProviderGroupCoordinator::sealOperationWithNames(
-  const GroupOperationV1& operation,
-  const std::string& producerRank,
-  const std::string& sourceLayoutDigest,
-  const std::string& targetLayoutDigest,
-  const std::string& tensorDigest,
-  const std::vector<ProviderGroupBytes>& plaintextSegments,
-  std::uint64_t createdAtMs,
-  const std::vector<ndn::Name>& exactDataNames)
-{
-  return sealOperationWithNamesImpl(
-    operation, producerRank, sourceLayoutDigest, targetLayoutDigest,
-    tensorDigest, plaintextSegments, createdAtMs, exactDataNames).first;
-}
+namespace {
 
-template <typename SegmentContainer>
-std::pair<SealedCollectiveOperationV1, std::string>
+ProviderGroupBytes
+encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
+                     const NdnsfDataV1Segment& segment, const std::string& digest,
+                     const Bytes& digestBytes, bool directionMac);
+
+} // namespace
+
+template <bool Compact, typename SegmentContainer>
+auto
 ProviderGroupCoordinator::sealOperationWithNamesImpl(
   const GroupOperationV1& operation,
   const std::string& producerRank,
@@ -1637,8 +1869,15 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
   const std::string& tensorDigest,
   const SegmentContainer& plaintextSegments,
   std::uint64_t createdAtMs,
-  const std::vector<ndn::Name>& exactDataNames)
+  const std::vector<ndn::Name>& exactDataNames,
+  bool memberOnly, bool directionMac,
+  const std::shared_ptr<NativeWorkStatistics>& encodeStatistics)
 {
+  const bool sealDiag = std::getenv("NDNSF_DI_PUBLISH_TIMING") != nullptr;
+  const auto stamp = [sealDiag] {
+    return sealDiag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  };
+  const auto sealStarted = stamp();
   const auto statistics = m_options.workStatistics.lock();
   NativeWorkScope operationWork(statistics, "tensor-operation-seal", NativeWorkKind::LOCAL);
   NativeWorkScope contextWork(statistics, "tensor-seal-context", NativeWorkKind::LOCAL);
@@ -1655,13 +1894,17 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
   const auto& producer = member->name;
   std::vector<std::string> names;
   names.reserve(exactDataNames.size());
-  // Canonical URIs keep the wire field stable and make equivalent spellings
-  // compare equal; names keeps its storage throughout this call.
-  std::set<std::string_view> uniqueNames;
-  for (const auto& name : exactDataNames) {
-    names.push_back(canonicalExactMemberDataName(producer, name));
-    if (!uniqueNames.insert(names.back()).second)
-      throw std::invalid_argument("member tensor Data names repeat a segment");
+  // Retire the borrowed uniqueness keys before moving names into their segments.
+  {
+    std::set<std::string_view> uniqueNames;
+    for (const auto& name : exactDataNames) {
+      requireExactMemberDataName(producer, name);
+      names.push_back(names.empty()
+        ? name.toUri(ndn::name::UriFormat::CANONICAL)
+        : canonicalSiblingUri(name, exactDataNames.front(), names.front()));
+      if (!uniqueNames.insert(names.back()).second)
+        throw std::invalid_argument("member tensor Data names repeat a segment");
+    }
   }
   const auto snapshot = captureRuntimeKey();
   contextWork.finish();
@@ -1670,46 +1913,114 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
   std::string manifestDigest;
   makeManifestImpl(result.manifest, operation, producerRank, sourceLayoutDigest,
                    targetLayoutDigest, tensorDigest, plaintextSegments, createdAtMs,
-                   &manifestDigest);
+                   &manifestDigest, memberOnly);
   manifestWork.finish();
   auto& manifest = result.manifest;
   NativeWorkScope keyWork(statistics, "tensor-operation-key-derive", NativeWorkKind::LOCAL);
   const auto operationKey = deriveOperationKeyWithDigest(
     snapshot.key, m_capability, manifest, manifestDigest);
   keyWork.finish();
-  result.segments.reserve(plaintextSegments.size());
+  std::vector<Bytes> encoded;
+  Bytes digestBytes;
+  if constexpr (Compact) {
+    encoded.reserve(plaintextSegments.size());
+    digestBytes = decodeHexDigest(manifestDigest);
+  }
+  else {
+    result.segments.reserve(plaintextSegments.size());
+  }
+  NdnsfDataV1Segment scratch;
+  std::chrono::steady_clock::duration encodeTime{};
+  std::chrono::steady_clock::duration descriptorTime{};
+  std::chrono::steady_clock::duration nonceTime{};
+  std::chrono::steady_clock::duration aeadTime{};
   for (std::size_t index = 0; index < plaintextSegments.size(); ++index) {
+    const auto segmentStarted = stamp();
     NativeWorkScope descriptorWork(statistics, "tensor-segment-descriptor", NativeWorkKind::LOCAL);
-    CollectiveSegmentDescriptor descriptor;
-    descriptor.requestId = manifest.requestId;
-    descriptor.attemptId = manifest.attemptId;
-    descriptor.planDigest = manifest.planDigest;
-    descriptor.groupId = manifest.groupId;
-    descriptor.epoch = manifest.epoch;
-    descriptor.operationIndex = manifest.operationIndex;
-    descriptor.operationKind = manifest.operationKind;
-    descriptor.producerRank = manifest.producerRank;
-    descriptor.tensorDigest = manifest.tensorDigest;
-    descriptor.manifestDigest = manifestDigest;
+    // A compact packet owns its wire bytes. Only the public operation needs
+    // to keep the full descriptor and intermediate ciphertext for every segment.
+    auto& segment = Compact ? scratch : result.segments.emplace_back();
+    segment.dataName = std::move(names[index]);
+    auto& descriptor = segment.descriptor;
+    if (!Compact || index == 0) {
+      descriptor.requestId = manifest.requestId;
+      descriptor.attemptId = manifest.attemptId;
+      descriptor.planDigest = manifest.planDigest;
+      descriptor.groupId = manifest.groupId;
+      descriptor.epoch = manifest.epoch;
+      descriptor.operationIndex = manifest.operationIndex;
+      descriptor.operationKind = manifest.operationKind;
+      descriptor.producerRank = manifest.producerRank;
+      descriptor.tensorDigest = manifest.tensorDigest;
+      descriptor.manifestDigest = manifestDigest;
+      descriptor.segmentCount = manifest.segmentCount;
+      descriptor.totalBytes = manifest.totalBytes;
+      descriptor.segmentSize = manifest.segmentSize;
+      descriptor.noProgressMs = manifest.noProgressMs;
+      descriptor.hardDeadlineMs = manifest.hardDeadlineMs;
+    }
     descriptor.segmentNo = index;
-    descriptor.segmentCount = manifest.segmentCount;
-    descriptor.totalBytes = manifest.totalBytes;
-    descriptor.segmentSize = manifest.segmentSize;
-    descriptor.noProgressMs = manifest.noProgressMs;
-    descriptor.hardDeadlineMs = manifest.hardDeadlineMs;
     descriptorWork.finish();
-    const auto& name = names[index];
+    const auto descriptorDone = stamp();
     NativeWorkScope nonceWork(statistics, "tensor-nonce-derive", NativeWorkKind::LOCAL);
     const auto nonce = deriveNonceWithDigest(
-      m_capability, manifest, manifestDigest, name, index);
+      m_capability, manifest, manifestDigest, segment.dataName, index);
     nonceWork.finish();
+    const auto nonceDone = stamp();
     NativeWorkScope sealWork(statistics, "tensor-segment-aead-seal", NativeWorkKind::LOCAL);
-    result.segments.push_back(NdnsfCollectiveControl::sealWithNonceView(
-      descriptor, name, operationKey, nonce, plaintextSegments[index]));
+    NdnsfCollectiveControl::sealWithNonceView(
+      segment, operationKey, nonce, plaintextSegments[index], directionMac);
+    sealWork.finish();
+    const auto aeadDone = stamp();
+    if constexpr (Compact) {
+      NativeWorkScope encodeWork(encodeStatistics, "tensor-segment-encode", NativeWorkKind::LOCAL);
+      encoded.push_back(encodeCompactSegment(manifest, segment, manifestDigest, digestBytes,
+                                             directionMac));
+      encodeTime += stamp() - aeadDone;
+    }
+    descriptorTime += descriptorDone - segmentStarted;
+    nonceTime += nonceDone - descriptorDone;
+    aeadTime += aeadDone - nonceDone;
   }
   if (!runtimeKeyActive(snapshot))
     throw std::runtime_error("NDNSF_DATA_V1 group key changed during sealing");
-  return {std::move(result), std::move(manifestDigest)};
+  if (sealDiag) {
+    const auto elapsed = stamp() - sealStarted;
+    const auto ms = [] (auto d) {
+      return std::chrono::duration<double, std::milli>(d).count();
+    };
+    std::cout << "NDNSF_DI_SEAL_LOOP_MS segments=" << plaintextSegments.size()
+              << " descriptor=" << ms(descriptorTime)
+              << " nonce=" << ms(nonceTime)
+              << " aead=" << ms(aeadTime) << std::endl;
+    if constexpr (Compact) {
+      std::cout << "NDNSF_DI_SEAL_SPLIT_MS segments=" << plaintextSegments.size()
+                << " seal=" << ms(elapsed - encodeTime)
+                << " encode=" << ms(encodeTime) << std::endl;
+    }
+  }
+  if constexpr (Compact) {
+    return encoded;
+  }
+  else {
+    return result;
+  }
+}
+
+SealedCollectiveOperationV1
+ProviderGroupCoordinator::sealOperationWithNames(
+  const GroupOperationV1& operation,
+  const std::string& producerRank,
+  const std::string& sourceLayoutDigest,
+  const std::string& targetLayoutDigest,
+  const std::string& tensorDigest,
+  const std::vector<ProviderGroupBytes>& plaintextSegments,
+  std::uint64_t createdAtMs,
+  const std::vector<ndn::Name>& exactDataNames)
+{
+  return sealOperationWithNamesImpl<false>(
+    operation, producerRank, sourceLayoutDigest, targetLayoutDigest,
+    tensorDigest, plaintextSegments, createdAtMs, exactDataNames);
 }
 
 std::vector<ProviderGroupBytes>
@@ -1722,14 +2033,12 @@ ProviderGroupCoordinator::sealAndEncodeSegmentsCompact(
   const std::vector<ndn::span<const std::uint8_t>>& plaintextSegments,
   std::uint64_t createdAtMs,
   const std::vector<ndn::Name>& exactDataNames,
-  const std::shared_ptr<NativeWorkStatistics>& encodeStatistics)
+  const std::shared_ptr<NativeWorkStatistics>& encodeStatistics,
+  bool memberOnly, bool directionMac)
 {
-  auto sealed = sealOperationWithNamesImpl(
-    operation, producerRank, sourceLayoutDigest, targetLayoutDigest,
-    tensorDigest, plaintextSegments, createdAtMs, exactDataNames);
-  NativeWorkScope encodeWork(encodeStatistics, "tensor-segment-encode",
-                             NativeWorkKind::LOCAL);
-  return encodeSegmentsCompactImpl(sealed.first, &sealed.second);
+  return sealOperationWithNamesImpl<true>(
+    operation, producerRank, sourceLayoutDigest, targetLayoutDigest, tensorDigest,
+    plaintextSegments, createdAtMs, exactDataNames, memberOnly, directionMac, encodeStatistics);
 }
 
 ProviderGroupBytes
@@ -1917,9 +2226,14 @@ namespace {
 ProviderGroupBytes
 encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
                      const NdnsfDataV1Segment& segment, const std::string& digest,
-                     const Bytes& digestBytes)
+                     const Bytes& digestBytes, bool directionMac = false)
 {
-  segment.validate();
+  // The private EP encoder only receives envelopes validated at sealing.
+  // Public encoders and decoders always require the legacy inner HMAC.
+  if (!directionMac)
+    segment.validate();
+  else if (!segment.hmac.empty())
+    throw std::invalid_argument("unexpected inner MAC on EP direction segment");
   if (segment.descriptor.manifestDigest != digest ||
       segment.descriptor.segmentCount != manifest.segmentCount ||
       segment.descriptor.totalBytes != manifest.totalBytes ||
@@ -1937,11 +2251,12 @@ encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
   if (std::to_string(producerRank) != segment.descriptor.producerRank) {
     throw std::invalid_argument("NDNSF_DATA_V1 compact rank is not canonical");
   }
-  const std::string_view marker = COMPACT_SEGMENT_BUNDLE_MARKER;
-  // Marker length, rank, segment number and four crypto field lengths.
-  constexpr std::size_t FIXED_HEADER_BYTES = 7 * sizeof(std::uint64_t);
+  const auto marker = directionMac ? EP_DIRECTION_MARKER : COMPACT_SEGMENT_BUNDLE_MARKER;
+  // EP3 fixes the GCM nonce and tag widths. Only the marker and ciphertext
+  // have length fields, alongside the rank and segment number.
+  const auto fixedHeaderBytes = (directionMac ? 4 : 7) * sizeof(std::uint64_t);
   constexpr std::size_t MAX_WIRE_BYTES = 64U << 20;
-  const auto fixedBytes = FIXED_HEADER_BYTES + marker.size() + digestBytes.size() +
+  const auto fixedBytes = fixedHeaderBytes + marker.size() + digestBytes.size() +
                           segment.nonce.size() + segment.authTag.size() + segment.hmac.size();
   if (segment.ciphertext.size() > MAX_WIRE_BYTES - fixedBytes) {
     throw std::invalid_argument("NDNSF_DATA_V1 compact segment bundle exceeds bound");
@@ -1952,10 +2267,17 @@ encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
   wire.insert(wire.end(), digestBytes.begin(), digestBytes.end());
   appendU64(wire, producerRank);
   appendU64(wire, segment.descriptor.segmentNo);
-  appendBytes(wire, segment.nonce);
-  appendBytes(wire, segment.ciphertext);
-  appendBytes(wire, segment.authTag);
-  appendBytes(wire, segment.hmac);
+  if (directionMac) {
+    wire.insert(wire.end(), segment.nonce.begin(), segment.nonce.end());
+    appendBytes(wire, segment.ciphertext);
+    wire.insert(wire.end(), segment.authTag.begin(), segment.authTag.end());
+  }
+  else {
+    appendBytes(wire, segment.nonce);
+    appendBytes(wire, segment.ciphertext);
+    appendBytes(wire, segment.authTag);
+    appendBytes(wire, segment.hmac);
+  }
   return wire;
 }
 
@@ -1978,14 +2300,6 @@ ProviderGroupCoordinator::encodeSegmentCompact(
 std::vector<ProviderGroupBytes>
 ProviderGroupCoordinator::encodeSegmentsCompact(const SealedCollectiveOperationV1& operation)
 {
-  return encodeSegmentsCompactImpl(operation, nullptr);
-}
-
-std::vector<ProviderGroupBytes>
-ProviderGroupCoordinator::encodeSegmentsCompactImpl(
-  const SealedCollectiveOperationV1& operation,
-  const std::string* knownManifestDigest)
-{
   const auto& manifest = operation.manifest;
   manifest.validate();
   if (manifest.externalSegmentDigests) {
@@ -1995,8 +2309,7 @@ ProviderGroupCoordinator::encodeSegmentsCompactImpl(
   if (operation.segments.size() != manifest.segmentCount) {
     throw std::invalid_argument("NDNSF_DATA_V1 compact batch segment count differs from manifest");
   }
-  const auto computedDigest = knownManifestDigest == nullptr ? manifest.digest() : std::string{};
-  const auto& digest = knownManifestDigest == nullptr ? computedDigest : *knownManifestDigest;
+  const auto digest = manifest.digest();
   const auto digestBytes = decodeHexDigest(digest);
   std::vector<ProviderGroupBytes> encoded;
   encoded.reserve(operation.segments.size());
@@ -2021,14 +2334,17 @@ SealedCollectiveOperationV1
 ProviderGroupCoordinator::decodeSegmentImpl(
   ndn::span<const std::uint8_t> wire,
   const std::string& expectedDataName,
-  ndn::span<const std::uint8_t>* borrowedCiphertext)
+  ndn::span<const std::uint8_t>* borrowedCiphertext,
+  bool directionMac)
 {
   if (wire.size() > (64U << 20)) {
     throw std::invalid_argument("NDNSF_DATA_V1 segment bundle exceeds bound");
   }
   WireCursor cursor(wire);
   const auto marker = cursor.readString();
-  const bool compact = marker == COMPACT_SEGMENT_BUNDLE_MARKER;
+  if ((marker == EP_DIRECTION_MARKER) != directionMac)
+    throw std::invalid_argument("EP segment differs from admitted protection mode");
+  const bool compact = directionMac || marker == COMPACT_SEGMENT_BUNDLE_MARKER;
   if (marker != "NDNSF_DATA_V1_SEGMENT_BUNDLE" && !compact) {
     throw std::invalid_argument("invalid NDNSF_DATA_V1 segment bundle marker");
   }
@@ -2050,10 +2366,13 @@ ProviderGroupCoordinator::decodeSegmentImpl(
     segment.descriptor.operationIndex = 0;
     segment.descriptor.producerRank = manifest.producerRank;
     segment.descriptor.segmentNo = segmentNo;
-    segment.nonce = cursor.readBytes(NONCE_BYTES);
+    segment.nonce = directionMac ? cursor.readFixedBytes(NONCE_BYTES) :
+                                   cursor.readBytes(NONCE_BYTES);
     const auto wireCiphertext = cursor.readSpan(16U << 20);
-    segment.authTag = cursor.readBytes(16);
-    segment.hmac = cursor.readBytes(DIGEST_BYTES);
+    segment.authTag = directionMac ? cursor.readFixedBytes(TAG_BYTES) :
+                                     cursor.readBytes(TAG_BYTES);
+    if (!directionMac)
+      segment.hmac = cursor.readBytes(DIGEST_BYTES);
     if (borrowedCiphertext == nullptr) {
       segment.ciphertext.assign(wireCiphertext.begin(), wireCiphertext.end());
     }
@@ -2173,12 +2492,19 @@ ProviderGroupCoordinator::openBoundSegment(
   const NdnsfDataV1Segment& segment,
   ndn::span<const std::uint8_t> ciphertext,
   const std::string& canonicalName,
-  const RuntimeKeySnapshot& snapshot)
+  const RuntimeKeySnapshot& snapshot, DirectionBatch* batch)
 {
   const auto statistics = m_options.workStatistics.lock();
   NativeWorkScope openWork(statistics, "tensor-segment-open", NativeWorkKind::LOCAL);
   NativeWorkScope bindingWork(statistics, "tensor-segment-binding", NativeWorkKind::LOCAL);
-  validateManifestAgainstCapability(manifest);
+  // Only the frozen EP3 manifest on this group may reuse validation and
+  // derivation. The key generation also changes on cancellation/replacement.
+  if (batch && (&batch->owner != this || &batch->manifest != &manifest ||
+                !manifest.externalSegmentDigests ||
+                (!batch->key.empty() && batch->generation != snapshot.generation)))
+    throw std::runtime_error("EP segment changed operation key context");
+  if (!batch || batch->key.empty())
+    validateManifestAgainstCapability(manifest);
   auto digest = manifestDigestForTransport(manifest);
   if (segment.descriptor.manifestDigest != digest ||
       segment.descriptor.segmentCount != manifest.segmentCount ||
@@ -2199,12 +2525,18 @@ ProviderGroupCoordinator::openBoundSegment(
   }
   bindingWork.finish();
   NativeWorkScope keyWork(statistics, "tensor-operation-key-derive", NativeWorkKind::LOCAL);
-  const auto operationKey = deriveOperationKeyWithDigest(snapshot.key, m_capability, manifest,
-                                                         digest);
+  ndn::Buffer singleKey;
+  if (!batch) {
+    singleKey = deriveOperationKeyWithDigest(snapshot.key, m_capability, manifest, digest);
+  }
+  else if (batch->key.empty()) {
+    batch->generation = snapshot.generation;
+    batch->key = deriveOperationKeyWithDigest(snapshot.key, m_capability, manifest, digest);
+  }
   keyWork.finish();
   NativeWorkScope decryptWork(statistics, "tensor-segment-aead-open", NativeWorkKind::LOCAL);
   auto plaintext = NdnsfCollectiveControl::openWithCiphertext(
-    segment, ciphertext, operationKey, canonicalName);
+    segment, ciphertext, batch ? batch->key : singleKey, canonicalName, batch != nullptr);
   decryptWork.finish();
   if (!manifest.externalSegmentDigests &&
       hex(plaintext) != manifest.orderedSegmentDigests[segment.descriptor.segmentNo]) {
@@ -2217,20 +2549,50 @@ ProviderGroupCoordinator::openBoundSegment(
   return {std::move(plaintext), std::move(digest)};
 }
 
+void
+ProviderGroupCoordinator::enableSerialExpertInputs(bool receiveReturns)
+{
+  std::lock_guard<std::mutex> lock(m_stateMutex);
+  if (!m_hasCapability || terminal() || m_epochKey.empty() || m_serialExpertInput ||
+      !m_replayWindows.empty() || m_capability.orderedMembers.size() != 2 ||
+      findOperationBorrowed(0).kind != "EXPERT_DISPATCH" ||
+      findOperationBorrowed(1).kind != "EXPERT_RETURN")
+    throw std::logic_error("invalid serial expert input group");
+  m_serialExpertInput = receiveReturns ? 1 : 0;
+}
+
+void
+ProviderGroupCoordinator::retireSerialExpertInput(std::uint64_t operationIndex)
+{
+  std::lock_guard<std::mutex> lock(m_stateMutex);
+  if (!m_serialExpertInput || *m_serialExpertInput != operationIndex ||
+      m_replayWindows.size() != 1 || !m_replayWindows.begin()->second->complete() ||
+      operationIndex > std::numeric_limits<std::uint64_t>::max() - 2)
+    throw std::logic_error("serial expert input is not complete");
+  m_replayWindows.clear();
+  *m_serialExpertInput += 2;
+}
+
 DataSegmentReplayWindow&
 ProviderGroupCoordinator::replayWindow(std::uint64_t operationIndex,
                                        const std::string& manifestDigest)
 {
-  // The caller holds m_stateMutex through replay admission.
+  // The caller holds m_stateMutex through replay admission. A late open
+  // cannot recreate an old window after the consumer advances its cursor.
+  if (m_serialExpertInput && *m_serialExpertInput != operationIndex)
+    throw std::runtime_error("out-of-order serial expert input");
   auto found = m_replayWindows.find(manifestDigest);
   if (found != m_replayWindows.end()) {
     return *found->second;
   }
+  if (m_serialExpertInput && !m_replayWindows.empty())
+    throw std::runtime_error("conflicting serial expert manifest");
   const auto& operation = findOperationBorrowed(operationIndex);
   auto window = std::make_unique<DataSegmentReplayWindow>(
     operation.maxSegments,
     static_cast<std::size_t>(std::min<std::uint64_t>(
       operation.maxBytes, std::numeric_limits<std::size_t>::max())));
+  window->m_storeSealedBytes = m_serialExpertInput.has_value();
   auto* result = window.get();
   m_replayWindows.emplace(manifestDigest, std::move(window));
   return *result;
@@ -2283,7 +2645,7 @@ ProviderGroupCoordinator::acceptAndOpenSegmentWithNameBorrowed(
   const CollectiveOperationManifestV1& manifest,
   const NdnsfDataV1Segment& segment,
   ndn::span<const std::uint8_t> ciphertext,
-  const ExactSegmentName& expectedDataName)
+  const ExactSegmentName& expectedDataName, DirectionBatch* batch)
 {
   // Resolve the signed rank to one complete admitted Producer and validate the
   // owned name before touching runtime key, progress or replay state.
@@ -2294,7 +2656,7 @@ ProviderGroupCoordinator::acceptAndOpenSegmentWithNameBorrowed(
     throw std::invalid_argument("explicit member tensor Data name is required");
   requireExactMemberDataName(member->name, expectedDataName.name());
   return acceptAndOpenBoundSegment(
-    manifest, segment, ciphertext, expectedDataName.uri());
+    manifest, segment, ciphertext, expectedDataName.uri(), batch);
 }
 
 std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
@@ -2302,17 +2664,21 @@ ProviderGroupCoordinator::acceptAndOpenBoundSegment(
   const CollectiveOperationManifestV1& manifest,
   const NdnsfDataV1Segment& segment,
   ndn::span<const std::uint8_t> ciphertext,
-  const std::string& canonicalName)
+  const std::string& canonicalName, DirectionBatch* batch)
 {
   const auto snapshot = captureRuntimeKey();
   {
     std::lock_guard<std::mutex> lock(m_stateMutex);
     if (!runtimeKeyActiveLocked(snapshot))
       throw std::runtime_error("NDNSF_DATA_V1 group is terminal");
-    if (m_groupStartedAtMs == 0)
-      m_groupStartedAtMs = manifest.createdAtMs;
+    if (m_groupStartedAtMs == 0) {
+      m_groupStartedAtMs = manifest.createdAtMs != 0
+        ? manifest.createdAtMs
+        : std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
   }
-  auto opened = openBoundSegment(manifest, segment, ciphertext, canonicalName, snapshot);
+  auto opened = openBoundSegment(manifest, segment, ciphertext, canonicalName, snapshot, batch);
   std::lock_guard<std::mutex> lock(m_stateMutex);
   if (!runtimeKeyActiveLocked(snapshot)) {
     cleanse(opened.plaintext);
@@ -2451,6 +2817,8 @@ ProviderGroupCoordinator::clearEpochKeyLocked() noexcept
 {
   ++m_keyGeneration;
   cleanse(m_epochKey);
+  cleanse(m_edgeSaltCache);
+  m_serialExpertInput.reset();
   m_replayWindows.clear();
 }
 

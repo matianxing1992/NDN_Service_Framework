@@ -279,12 +279,13 @@ hexDigest(ndn::span<const std::uint8_t> input,
 /** Shared structural validation for owning and borrowed ciphertext views. */
 void
 validateSegmentWithCiphertext(const NdnsfDataV1Segment& segment,
-                              ndn::span<const std::uint8_t> ciphertext)
+                              ndn::span<const std::uint8_t> ciphertext,
+                              bool directionMac = false)
 {
   segment.descriptor.validate();
   if (segment.magic != NDNSF_DATA_V1 || segment.dataName.empty() ||
       segment.nonce.size() != GCM_NONCE_BYTES || segment.authTag.size() != GCM_TAG_BYTES ||
-      segment.hmac.size() != SHA256_BYTES || ciphertext.empty() ||
+      segment.hmac.size() != (directionMac ? 0 : SHA256_BYTES) || ciphertext.empty() ||
       ciphertext.size() > segment.descriptor.segmentSize) {
     throw std::invalid_argument("NDNSF_DATA_V1 segment structure is invalid");
   }
@@ -464,21 +465,26 @@ NdnsfCollectiveControl::sealWithNonce(
   const std::vector<std::uint8_t>& nonce,
   const std::vector<std::uint8_t>& plaintext)
 {
-  return sealWithNonceView(descriptor, dataName, operationKey, nonce, plaintext);
+  if (operationKey.size() != ndn_service_framework::HybridMessageCrypto::MESSAGE_KEY_SIZE)
+    throw std::invalid_argument("NDNSF_DATA_V1 operation key must be 256 bits");
+  NdnsfDataV1Segment segment;
+  segment.descriptor = descriptor;
+  segment.dataName = dataName;
+  sealWithNonceView(segment, toNdnBuffer(operationKey), nonce, plaintext);
+  return segment;
 }
 
-NdnsfDataV1Segment
+void
 NdnsfCollectiveControl::sealWithNonceView(
-  const CollectiveSegmentDescriptor& descriptor,
-  const std::string& dataName,
-  const std::vector<std::uint8_t>& operationKey,
+  NdnsfDataV1Segment& segment,
+  const ndn::Buffer& operationKey,
   const std::vector<std::uint8_t>& nonce,
-  ndn::span<const std::uint8_t> plaintext)
+  ndn::span<const std::uint8_t> plaintext,
+  bool directionMac)
 {
+  const auto& descriptor = segment.descriptor;
+  const auto& dataName = segment.dataName;
   descriptor.validate();
-  if (operationKey.size() != ndn_service_framework::HybridMessageCrypto::MESSAGE_KEY_SIZE) {
-    throw std::invalid_argument("NDNSF_DATA_V1 operation key must be 256 bits");
-  }
   if (nonce.size() != GCM_NONCE_BYTES || dataName.empty() || plaintext.empty() ||
       plaintext.size() > descriptor.segmentSize) {
     throw std::invalid_argument("NDNSF_DATA_V1 deterministic nonce/plaintext violates bounds");
@@ -486,23 +492,21 @@ NdnsfCollectiveControl::sealWithNonceView(
 
   auto associatedData = descriptor.associatedData(dataName);
   auto encrypted = ndn_service_framework::hybridAesGcmEncryptWithNonce(
-    toNdnBuffer(operationKey),
+    operationKey,
     ndn::span<const std::uint8_t>(nonce.data(), nonce.size()),
     plaintext,
     ndn::span<const std::uint8_t>(associatedData.data(), associatedData.size()));
 
-  NdnsfDataV1Segment segment;
-  segment.descriptor = descriptor;
-  segment.dataName = dataName;
   segment.nonce = moveNdnBuffer(std::move(encrypted.nonce));
   segment.ciphertext = moveNdnBuffer(std::move(encrypted.ciphertext));
   segment.authTag = moveNdnBuffer(std::move(encrypted.tag));
-  authInput(associatedData, segment,
-            ndn::span<const std::uint8_t>(segment.ciphertext.data(),
-                                         segment.ciphertext.size()));
-  segment.hmac = hmacSha256(deriveHmacKey(operationKey), associatedData);
-  segment.validate();
-  return segment;
+  // Only the admitted EP direction format authenticates the entire Data
+  // with the direction key. Both formats bind the descriptor via GCM AAD.
+  if (!directionMac) {
+    authInput(associatedData, segment, segment.ciphertext);
+    segment.hmac = hmacSha256(deriveHmacKey(operationKey), associatedData);
+  }
+  validateSegmentWithCiphertext(segment, segment.ciphertext, directionMac);
 }
 
 std::vector<std::uint8_t>
@@ -510,48 +514,41 @@ NdnsfCollectiveControl::open(const NdnsfDataV1Segment& segment,
                              const std::vector<std::uint8_t>& epochKey,
                              const std::string& expectedDataName)
 {
+  if (epochKey.size() != ndn_service_framework::HybridMessageCrypto::MESSAGE_KEY_SIZE)
+    throw std::invalid_argument("NDNSF_DATA_V1 epoch key must be 256 bits");
   return openWithCiphertext(
     segment,
     ndn::span<const std::uint8_t>(segment.ciphertext.data(),
                                   segment.ciphertext.size()),
-    epochKey, expectedDataName);
-}
-
-void
-NdnsfCollectiveControl::validateSegment(const NdnsfDataV1Segment& segment,
-                                        ndn::span<const std::uint8_t> ciphertext)
-{
-  validateSegmentWithCiphertext(segment, ciphertext);
+    toNdnBuffer(epochKey), expectedDataName);
 }
 
 std::vector<std::uint8_t>
 NdnsfCollectiveControl::openWithCiphertext(
   const NdnsfDataV1Segment& segment,
   ndn::span<const std::uint8_t> ciphertext,
-  const std::vector<std::uint8_t>& epochKey,
-  const std::string& expectedDataName)
+  const ndn::Buffer& epochKey,
+  const std::string& expectedDataName,
+  bool directionMac)
 {
-  validateSegment(segment, ciphertext);
-  if (epochKey.size() != ndn_service_framework::HybridMessageCrypto::MESSAGE_KEY_SIZE) {
-    throw std::invalid_argument("NDNSF_DATA_V1 epoch key must be 256 bits");
-  }
+  validateSegmentWithCiphertext(segment, ciphertext, directionMac);
   if (!expectedDataName.empty() && segment.dataName != expectedDataName) {
     throw std::runtime_error("NDNSF_DATA_V1 Data name mismatch");
   }
   auto associatedData = segment.descriptor.associatedData(segment.dataName);
   const std::size_t aadPrefixBytes = associatedData.size();
-  authInput(associatedData, segment, ciphertext);
-  const auto expectedHmac = hmacSha256(
-    deriveHmacKey(epochKey),
-    associatedData);
-  if (expectedHmac.size() != segment.hmac.size() ||
-      CRYPTO_memcmp(expectedHmac.data(), segment.hmac.data(), expectedHmac.size()) != 0) {
-    throw std::runtime_error("NDNSF_DATA_V1 HMAC verification failed");
+  if (!directionMac) {
+    authInput(associatedData, segment, ciphertext);
+    const auto expectedHmac = hmacSha256(deriveHmacKey(epochKey), associatedData);
+    if (expectedHmac.size() != segment.hmac.size() ||
+        CRYPTO_memcmp(expectedHmac.data(), segment.hmac.data(), expectedHmac.size()) != 0) {
+      throw std::runtime_error("NDNSF_DATA_V1 HMAC verification failed");
+    }
   }
 
   ndn::Buffer plaintext;
   if (!ndn_service_framework::hybridAesGcmDecrypt(
-        toNdnBuffer(epochKey),
+        epochKey,
         ndn::span<const std::uint8_t>(segment.nonce.data(), segment.nonce.size()),
         ciphertext,
         ndn::span<const std::uint8_t>(segment.authTag.data(), segment.authTag.size()),
@@ -606,21 +603,32 @@ DataSegmentReplayWindow::acceptAuthenticated(const NdnsfDataV1Segment& segment,
     throw std::runtime_error("NDNSF_DATA_V1 replay epoch/operation mismatch");
   }
 
-  const auto digest = hexDigest(
-    ciphertext,
-    ndn::span<const std::uint8_t>(segment.authTag.data(), segment.authTag.size()));
-  const auto found = m_seenDigests.find(segment.descriptor.segmentNo);
-  if (found != m_seenDigests.end()) {
-    if (found->second == digest) {
-      return Result::Duplicate;
-    }
-    throw std::runtime_error("NDNSF_DATA_V1 conflicting duplicate segment");
-  }
-  if (m_seenDigests.size() >= m_maxSegments ||
-      plaintextBytes > m_maxBytes - m_acceptedBytes) {
+  const auto number = segment.descriptor.segmentNo;
+  const auto found = m_seen.find(number);
+  if (found == m_seen.end() && (m_seen.size() >= m_maxSegments ||
+      plaintextBytes > m_maxBytes - m_acceptedBytes)) {
     throw std::invalid_argument("NDNSF_DATA_V1 replay window byte bound exceeded");
   }
-  m_seenDigests.emplace(segment.descriptor.segmentNo, digest);
+
+  // Only an authenticated segment reaches this point. GCM preserves length
+  // and uses a fixed-size tag, so this is an unambiguous, byte-bounded key.
+  std::string fingerprint;
+  if (m_storeSealedBytes) {
+    fingerprint.reserve(ciphertext.size() + segment.authTag.size());
+    fingerprint.append(reinterpret_cast<const char*>(ciphertext.data()), ciphertext.size());
+    fingerprint.append(reinterpret_cast<const char*>(segment.authTag.data()),
+                       segment.authTag.size());
+  }
+  else {
+    fingerprint = hexDigest(ciphertext,
+      ndn::span<const std::uint8_t>(segment.authTag.data(), segment.authTag.size()));
+  }
+  if (found != m_seen.end()) {
+    if (found->second == fingerprint)
+      return Result::Duplicate;
+    throw std::runtime_error("NDNSF_DATA_V1 conflicting duplicate segment");
+  }
+  m_seen.emplace(number, std::move(fingerprint));
   m_acceptedBytes += plaintextBytes;
   return Result::Accepted;
 }
@@ -628,14 +636,14 @@ DataSegmentReplayWindow::acceptAuthenticated(const NdnsfDataV1Segment& segment,
 bool
 DataSegmentReplayWindow::complete() const
 {
-  return m_bound && m_seenDigests.size() == m_segmentCount &&
+  return m_bound && m_seen.size() == m_segmentCount &&
          m_acceptedBytes == m_totalBytes;
 }
 
 std::size_t
 DataSegmentReplayWindow::acceptedSegments() const noexcept
 {
-  return m_seenDigests.size();
+  return m_seen.size();
 }
 
 std::size_t

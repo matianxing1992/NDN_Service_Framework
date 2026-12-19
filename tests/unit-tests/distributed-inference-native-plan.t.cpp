@@ -2071,6 +2071,39 @@ BOOST_AUTO_TEST_CASE(NativeTensorEndpointUsesOneExactManifestAndSegmentGrammar)
   BOOST_CHECK(ndn::Name(tensorObjectSegmentName(value, 0)) == ndn::Name(prefix).append("DATA").appendSegment(0));
   BOOST_CHECK(ndn::Name(tensorObjectSegmentName(value, 1)) == ndn::Name(prefix).append("DATA").appendSegment(1));
   BOOST_CHECK_THROW(tensorObjectSegmentName(value, 2), std::out_of_range);
+
+  const auto verifySize = [] (const ndn::Name& base) {
+    const ProjectedTensorName projected(base);
+    for (const auto index : {0ULL, 255ULL, 256ULL, 65535ULL, 65536ULL, 4294967296ULL}) {
+      ndn::Name expected(base);
+      expected.append("DATA").appendSegment(index);
+      BOOST_CHECK_EQUAL(projected.segmentWireSize(index), expected.wireEncode().size());
+      BOOST_CHECK(makeTensorSegmentDataName(base, index) == expected);
+    }
+  };
+  verifySize(parsed);
+  // With a one-byte segment, the Name value straddles the 252/253 TLV boundary.
+  for (const auto length : {241U, 242U}) {
+    ndn::Name base;
+    base.append(ndn::name::Component(std::string(length, 'x')));
+    verifySize(base);
+  }
+  ndn::Name full;
+  full.append(ndn::name::Component(std::string(1016, 'x')));
+  BOOST_REQUIRE_EQUAL(full.wireEncode().size(), 1024U);
+  const ProjectedTensorName projected(full);
+  BOOST_CHECK_THROW(projected.segmentWireSize(0), std::length_error);
+  BOOST_CHECK_THROW(makeTensorSegmentDataName(full, 0), std::length_error);
+}
+
+BOOST_AUTO_TEST_CASE(NativePlanningDigestPreservesBinaryInput)
+{
+  const std::uint8_t binary[] = {0, 128, 255, 0};
+  BOOST_CHECK_EQUAL(nativePlanningDigest(binary, sizeof(binary)),
+    "sha256:8233fa52c030218cf2dfaeba9adb96645f22cc83766d412166335a2d49fc73bb");
+  BOOST_CHECK_EQUAL(nativePlanningDigest(nullptr, 0),
+    "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  BOOST_CHECK_THROW(nativePlanningDigest(nullptr, 1), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(NativeTensorC04WireGoldensBindCompleteEndpointAndSignedStride)

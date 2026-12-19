@@ -19,6 +19,22 @@
 
 configure.sh是兼容包装，保留configure-only语义。--plan/--dry-run不等于已安装或configure通过。
 
+## 固定全局安装位置
+
+宿主依赖与 NDNSF 栈使用固定的全局位置，不按 Spec 或实验创建临时前缀：
+
+| 内容 | 位置 |
+| --- | --- |
+| NDNSF 栈（原生应用、SDK、Python 包、MiniNDN 运行文件） | `/usr/local` |
+| ndn-cxx、ndnsd、ndn-svs、NAC-ABE 等全局 NDN 库与 pkg-config | `/usr/local/lib`、`/usr/local/lib/pkgconfig` |
+| ONNX | `/opt/onnx-1.17.0` |
+| ONNX Runtime | `/opt/onnxruntime-1.26.0` |
+| CMake 3.31.6（构建 Strata 后端所需，≥3.24） | `/usr/local/bin/cmake`（`/usr/local/cmake-3.31.6`） |
+
+安装与验收默认使用这些位置（`install_ndnsf_stack.sh` 的默认 `--prefix` 就是 `/usr/local`）。
+`--prefix` 只用于需要隔离的显式场景；日常构建、已安装验收和 `Experiments/prepare-native-deployment.py`
+都应指向 `/usr/local`，不要在 `/opt/onnxruntime/` 下创建 `ndnsf-*` 之类的前缀。
+
 ## 宿主 SDK 版本与迁移
 
 以准备安装的 NDNSF 提交及其[宿主源码锁](../../packaging/host-dependencies.lock.json)

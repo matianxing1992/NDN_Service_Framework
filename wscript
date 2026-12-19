@@ -1390,6 +1390,21 @@ def build(bld):
             'Experiments/prepare-model-assets.py',
             'Experiments/prepare-deepseek-gguf-material.py',
             'Experiments/prepare-native-deployment.py',
+            'Experiments/run-spec283-qwen-4b-partitions.py',
+            'Experiments/prepare-qwen4-35b-a3b-gguf.py',
+            'Experiments/prepare-cuda-toolkit.py',
+            'Experiments/qwen4-ep/build-strata-ep.sh',
+            'Experiments/qwen4-ep/benchmark.py',
+            'Experiments/qwen4-ep/make-ep-config.py',
+            'Experiments/qwen4-ep/reference-4096-512.json',
+            'Experiments/qwen4-ep/reference-4096-512-sm86-main-e21146d34.json',
+            'Experiments/qwen4-ep/run-paired-boots.sh',
+            'Experiments/qwen4-ep/run-expert-stream.py',
+            'Experiments/qwen4-ep/expert_coverage.py',
+            'Experiments/qwen4-ep/expert-stream.policies',
+            'tests/minindn/prepare_spec226_keychain.sh',
+            'tests/minindn/trust-schema.conf',
+            'Experiments/qwen4-ep/prepare-strata-source.sh',
             'Experiments/qwen_catalog_layout.py',
             'Experiments/NDNSF_DI_Qwen06B_2080Ti_Preflight.py',
             'Experiments/NDNSF_DI_2080Ti_LayoutReport.py',
@@ -1491,6 +1506,12 @@ def build(bld):
                         'NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD OPENSSL DL',
                     cxxflags=['-std=c++17'], rpath=[bld.env.LIBDIR],
                     linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
+
+        bld.program(name='fast-ndn-forwarding', target='fast-ndn-forwarding',
+                    source=['NDNSF-DistributedInference/FastNDNFowarding/fast-ndn-forwarding.cpp'],
+                    includes=['.'], use='NDN_CXX', cxxflags=['-std=c++17', '-pthread'],
+                    rpath=[bld.env.LIBDIR],
+                    linkflags=['-pthread', '-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
 
     if bld._ndnsf_default_scope:
         # Select installable products and metadata, retaining every test target

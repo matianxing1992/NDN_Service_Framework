@@ -383,7 +383,7 @@ def build(bld):
                 install_path='${LIBEXECDIR}/ndnsf-tests')
     if 'di' in bld.env.NDNSF_COMPONENTS:
         offer_test_sources = ['main.cpp', 'unit-tests/native-provider-offer-gpu.t.cpp']
-        offer_use = 'ndnsf-distributed-inference NAC-ABE BOOST OPENSSL DL'
+        offer_use = 'ndnsf-distributed-inference expert-backend-child NAC-ABE BOOST OPENSSL DL'
         bld.program(target='../provider-offer-tests', name='provider-offer-tests',
                     source=offer_test_sources, includes=['..'], use=offer_use,
                     cxxflags=['-std=c++17', '-O0', '-g0', '-pthread'],
@@ -2041,14 +2041,19 @@ def build(bld):
                 linkflags=['-Wl,--no-relax'],
                 rpath=[bld.bldnode.abspath()], install_path=None)
 
+    # Both EP suites exec /proc/self/exe. Every owner must link the same
+    # child fixture, including the umbrella binaries and focused transports.
+    expert_child = 'expert-backend-child ' if 'di' in bld.env.NDNSF_COMPONENTS else ''
+
     # Exercise the shared native projection and model-specific merge contract
     bld.program(target='../exact-tensor-transport',
                 name='exact-tensor-transport',
                 source=[bld.path.parent.find_node('tests/main.cpp'),
+                        bld.path.find_node('unit-tests/expert-parallel.t.cpp'),
                         bld.path.find_node('integration-tests/exact-tensor-transport.t.cpp'),
                         bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp')],
                 includes=framework_includes,
-                use=di_integration_use + 'ndnsf-distributed-inference ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
+                use=expert_child + di_integration_use + 'ndnsf-distributed-inference ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
                 cxxflags=['-fPIC'], linkflags=['-Wl,--no-relax'],
                 rpath=[bld.bldnode.abspath()], install_path=None)
 
@@ -2071,7 +2076,7 @@ def build(bld):
                         bld.path.find_node('integration-tests/exact-tensor-transport.t.cpp'),
                         bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp')],
                 includes=framework_includes,
-                use='ndnsf-distributed-inference ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
+                use=expert_child + 'ndnsf-distributed-inference ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
                 defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0', '-g0'],
                 linkflags=['-Wl,--no-relax'], rpath=[bld.bldnode.abspath()], install_path=None)
 
@@ -2084,7 +2089,7 @@ def build(bld):
                         bld.path.find_node('integration-tests/exact-tensor-transport.t.cpp'),
                         bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp')],
                 includes=framework_includes,
-                use='ndnsf-distributed-inference ndnsf-distributed-repo ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
+                use=expert_child + 'ndnsf-distributed-inference ndnsf-distributed-repo ndn-service-framework ' + framework_use + ' ONNXRUNTIME',
                 defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0', '-g0'],
                 linkflags=['-Wl,--no-relax'], rpath=[bld.bldnode.abspath()], install_path=None)
 
@@ -2373,7 +2378,7 @@ def build(bld):
                           '../NDNSF-DistributedRepo/include',
                           '../NDNSF-DistributedInference/cpp/adapters/onnx',
                           '../NDNSF-UAV-APP/shared'],
-                use=('NDN_CXX NDN_SVS PROTOBUF ONNX NAC-ABE NDNSD BOOST OPENSSL ZLIB ONNXRUNTIME '
+                use=expert_child + ('NDN_CXX NDN_SVS PROTOBUF ONNX NAC-ABE NDNSD BOOST OPENSSL ZLIB ONNXRUNTIME '
                      'GSTREAMER GMODULE FFI PCRE DL TOKENIZER_BRIDGE sqlite3'
                      + (' gtkmm' if 'uav' in bld.env.NDNSF_COMPONENTS else '')
                      + (' UAV_OPENCV' if bld.env.HAVE_UAV_OPENCV else '')),
@@ -2422,6 +2427,7 @@ def build(bld):
                 source=[bld.path.parent.find_node('tests/main.cpp'),
                         bld.path.find_node('unit-tests/ndn-svs-smoke.t.cpp')] +
                        bld.path.ant_glob('integration-tests/*.t.cpp', excl=[
+                           'integration-tests/fast-ndn-forwarding.t.cpp',
                            # These owners need their registered DI seam or UAV object groups.
                            'integration-tests/di-prepared-provider.t.cpp',
                            'integration-tests/di-prepared-request.t.cpp',
@@ -2461,7 +2467,7 @@ def build(bld):
                         bld.path.find_node('integration-tests/ndnsf-integration-fixture.cpp')] +
                        framework_sources + di_integration_sources,
                 includes=framework_includes,
-                use=di_integration_use + framework_use + ' ONNXRUNTIME',
+                use=expert_child + di_integration_use + framework_use + ' ONNXRUNTIME',
                 # Keep NAC-ABE's test visibility contract enabled for the
                 # integration target as well as the unit-test target.
                 defines=['HAVE_TESTS',
@@ -2793,6 +2799,11 @@ def build(bld):
         bld.install_as(tests_share + '/fixtures/' +
                        str(fixture.path_from(fixtures_root)), fixture)
 
+    bld.program(target='../fast-ndn-forwarding-tests', name='fast-ndn-forwarding-tests',
+                source=['main.cpp', 'integration-tests/fast-ndn-forwarding.t.cpp'],
+                includes=['..'], use='NDN_CXX BOOST', cxxflags=['-std=c++17', '-O0', '-g0'],
+                install_path='${PREFIX}/libexec/ndnsf-tests')
+
     component_tools = runpy.run_path(bld.path.find_node('build-components.py').abspath())
     roster = json.loads(bld.path.find_node('check-profiles.json').read())
     component_tools['apply_component_scope'](bld, roster)
@@ -2812,6 +2823,19 @@ def build(bld):
         bld.objects(name='di-test-fixture-objects', source=di_fixture_sources,
                     includes=framework_includes, use=di_fixture_use, defines=di_fixture_defines,
                     cxxflags=['-fPIC', '-O0', '-g0'])
+
+    if expert_child:
+        bld.objects(name='expert-backend-child', source=['fixtures/expert-backend-child.cpp'],
+                    includes=['..'], use='BOOST', cxxflags=['-fPIC'])
+
+    # Exercise the production single-reader handoff under ThreadSanitizer.
+    if 'core' in bld.env.NDNSF_COMPONENTS and not bld.env.sanitize_di:
+        bld.program(target='../member-validation-handoff-tsan',
+                    name='member-validation-handoff-tsan',
+                    source=['standalone/member-validation-handoff.cpp'],
+                    includes=['..'], cxxflags=['-std=c++17', '-O1', '-g1', '-pthread',
+                                              '-fsanitize=thread', '-fno-omit-frame-pointer'],
+                    linkflags=['-no-pie', '-fsanitize=thread', '-pthread'], install_path=None)
 
     if bld.env.sanitize_di:
         # Instrument the actual Face callbacks and their owners in Core, too.

@@ -1,18 +1,25 @@
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NdnsfCollectiveControl.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderGroupCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/member-poll-wakeup.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
+#include "ndn-service-framework/ProducerDataNaming.hpp"
 
 #include <boost/test/unit_test.hpp>
 
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/key-params.hpp>
+#include <ndn-cxx/util/span.hpp>
 
-#include <cstdint>
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -168,6 +175,45 @@ sealCryptoFixture(ProviderGroupCoordinator& owner, const GroupOperationV1& opera
 }
 
 BOOST_AUTO_TEST_SUITE(DistributedInferenceCrossProviderGroup)
+
+BOOST_AUTO_TEST_CASE(MemberPollWakeupHandlesProgressAndTerminalRaces)
+{
+  using Clock = std::chrono::steady_clock;
+  using Wakeup = detail::MemberPollWakeup;
+  using namespace std::chrono_literals;
+
+  Wakeup early;
+  early.notify();
+  early.notify();
+  BOOST_CHECK(early.waitUntil(Clock::now()));
+
+  // The Face may still own a progress callback after the reader falls back.
+  auto late = std::make_shared<Wakeup>();
+  std::weak_ptr<Wakeup> owner = late;
+  std::function<void()> callback = [late] { late->notify(); };
+  BOOST_CHECK(!late->waitUntil(Clock::now()));
+  late.reset();
+  callback();
+  callback = {};
+  BOOST_CHECK(owner.expired());
+
+  Wakeup concurrent;
+  std::promise<void> start;
+  auto gate = start.get_future().share();
+  auto progress = std::async(std::launch::async, [&] {
+    if (gate.wait_for(5s) != std::future_status::ready)
+      throw std::runtime_error("member notification start timeout");
+    for (int i = 0; i < 8; ++i)
+      concurrent.notify();
+  });
+  auto terminal = std::async(std::launch::async, [&] {
+    start.set_value();
+    concurrent.notify();
+  });
+  BOOST_CHECK(concurrent.waitUntil(Clock::now() + 5s));
+  BOOST_CHECK_NO_THROW(progress.get());
+  BOOST_CHECK_NO_THROW(terminal.get());
+}
 
 BOOST_AUTO_TEST_CASE(CapabilityWorkObserversExcludeCallbacksAndReleaseOwner)
 {
@@ -647,6 +693,73 @@ BOOST_AUTO_TEST_CASE(CapabilityLookupIndexTracksCreatedInstalledAndReplacedRoute
   BOOST_CHECK_THROW(createdExplicit.findOperation(21), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(EdgeSaltFollowsTheInstalledCapability)
+{
+  const std::string local = "/provider/P0";
+  const auto issue = [&] (std::uint8_t value) {
+    auto options = makeCoordinatorOptions();
+    options.randomBytes = [value] (std::size_t size) { return ProviderGroupBytes(size, value); };
+    ProviderGroupCoordinator issuer(options);
+    return issuer.createCapability("/request/salt", "attempt-" + std::to_string(value),
+      "sha256:plan", "pair", value,
+      {{local, 0, "offer-0", "/provider/P0/NDNSF-DI", true},
+       {"/provider/P1", 1, "offer-1", "/provider/P1/NDNSF-DI", true}},
+      {makeGroupOperation()}, 32, 100, 500);
+  };
+  const auto full = issue(1);
+  const auto first = full.projectForProvider(local);
+  const auto second = issue(2).projectForProvider(local);
+  auto wire = ProviderGroupCoordinator::encodeCapability(first);
+  const std::string marker = "GroupCapabilityV3";
+  BOOST_REQUIRE_GT(wire.size(), 8 + marker.size());
+  BOOST_CHECK_EQUAL(std::string(wire.begin() + 8, wire.begin() + 8 + marker.size()), marker);
+  const auto decoded = ProviderGroupCoordinator::decodeCapability(wire);
+  BOOST_CHECK(decoded.canonicalBytes(true) == first.canonicalBytes(true));
+  wire.at(8 + marker.size() - 1) = '1';
+  BOOST_CHECK_THROW(ProviderGroupCoordinator::decodeCapability(wire), std::exception);
+  auto bad = first;
+  bad.wrappedEdgeSaltByProvider.clear();
+  BOOST_CHECK_THROW(bad.validate(), std::invalid_argument);
+  bad = first;
+  bad.wrappedEdgeSaltByProvider = full.wrappedEdgeSaltByProvider;
+  BOOST_CHECK_THROW(bad.validate(), std::invalid_argument);
+  bad = first;
+  bad.orderedMembers.back().supportsEdgeSalt = false;
+  BOOST_CHECK_THROW(bad.validate(), std::invalid_argument);
+  bad = first;
+  bad.permittedOperations.front().consumerRanks = {"0"};
+  BOOST_CHECK_THROW(bad.validate(), std::invalid_argument);
+
+  auto options = makeCoordinatorOptions();
+  options.localProvider = local;
+  int unwraps = 0;
+  bool truncate = false;
+  ProviderGroupCoordinator* cancelOnUnwrap = nullptr;
+  options.unwrapEpochKey = [&] (const auto& provider, const auto& wrapped) {
+    ++unwraps;
+    if (cancelOnUnwrap)
+      cancelOnUnwrap->cancel("cancel during unwrap");
+    return ProviderGroupBytes(wrapped.begin() + provider.size() + 1, wrapped.end() - truncate);
+  };
+  ProviderGroupCoordinator receiver(options);
+  receiver.installCapability(decoded, ProviderGroupBytes(32, 1), true);
+  BOOST_REQUIRE(receiver.unwrapEdgeSalt(4) == ProviderGroupBytes(32, 1));
+  BOOST_CHECK(receiver.unwrapEdgeSalt(4) == ProviderGroupBytes(32, 1));
+  BOOST_CHECK_EQUAL(unwraps, 1);
+  BOOST_CHECK_THROW(receiver.unwrapEdgeSalt(5), std::invalid_argument);
+  receiver.installCapability(second, ProviderGroupBytes(32, 2), true);
+  truncate = true;
+  BOOST_CHECK_THROW(receiver.unwrapEdgeSalt(4), std::runtime_error);
+  truncate = false;
+  BOOST_CHECK(receiver.unwrapEdgeSalt(4) == ProviderGroupBytes(32, 2));
+  receiver.cancel("cancel cached");
+  BOOST_CHECK_THROW(receiver.unwrapEdgeSalt(4), std::runtime_error);
+  receiver.installCapability(first, ProviderGroupBytes(32, 1), true);
+  cancelOnUnwrap = &receiver;
+  BOOST_CHECK_THROW(receiver.unwrapEdgeSalt(4), std::runtime_error);
+  BOOST_CHECK(receiver.terminal());
+}
+
 BOOST_AUTO_TEST_CASE(CoordinatorSealsAndVerifiesBoundedOperation)
 {
   auto options = makeCoordinatorOptions();
@@ -676,7 +789,7 @@ BOOST_AUTO_TEST_CASE(CoordinatorSealsAndVerifiesBoundedOperation)
   BOOST_CHECK(!sealed.manifest.producerSignature.empty());
   BOOST_CHECK_EQUAL(sealed.segments[0].nonce.size(), 12);
   BOOST_CHECK(sealed.segments[0].nonce != sealed.segments[1].nonce);
-  // Frozen compact wires from the installed pre-batch implementation.
+  // Frozen pre-extension V1 fixture.
   const auto compact = ProviderGroupCoordinator::encodeSegmentsCompact(sealed);
   BOOST_REQUIRE_EQUAL(compact.size(), 2U);
   BOOST_CHECK_EQUAL(sha256TensorBytes(compact[0]),
@@ -790,6 +903,184 @@ BOOST_AUTO_TEST_CASE(ExplicitMemberReferencesRejectMissingForeignAndRankAliasesB
               DataSegmentReplayWindow::Result::Accepted);
   BOOST_CHECK(consumer.acceptSegment(sealed.manifest, sealed.segments.front(), alias) ==
               DataSegmentReplayWindow::Result::Duplicate);
+}
+
+BOOST_AUTO_TEST_CASE(SerialExpertInputsRetainOnlyTheCurrentOperation)
+{
+  ProviderGroupCoordinator producer(makeCoordinatorOptions());
+  auto dispatch = makeGroupOperation();
+  dispatch.operationIndex = 0;
+  dispatch.kind = "EXPERT_DISPATCH";
+  auto response = dispatch;
+  response.operationIndex = 1;
+  response.kind = "EXPERT_RETURN";
+  response.producerRanks = {"1"};
+  response.consumerRanks = {"0"};
+  const auto capability = producer.createCapabilityFromRuns(
+    "/request/serial", "attempt-1", "sha256:plan", "group-1", 9,
+    {{"/provider/P0", 0, "offer-0", "/provider/P0/NDNSF-DI"},
+     {"/provider/P1", 1, "offer-1", "/provider/P1/NDNSF-DI"}},
+    {{dispatch, 2, 2}, {response, 2, 2}}, 32, 100, 500);
+  ProviderGroupCoordinator consumer(makeCoordinatorOptions());
+  const ProviderGroupBytes key(32, 0x5a);
+  consumer.installCapability(capability, key, true);
+  consumer.enableSerialExpertInputs(false);
+  const auto seal = [&](std::uint64_t index, const std::string& tensor) {
+    return sealCryptoFixture(producer, capability.operation(index), "0", "src", "dst",
+                             tensor, {{0, 1, 0}, {3, 0}}, 1000 + index);
+  };
+  const auto first = seal(0, "first");
+  const auto conflict = seal(0, "conflict");
+  const auto next = seal(2, "next");
+  const auto accept = [&](const auto& sealed, std::size_t index) {
+    const auto& segment = sealed.segments.at(index);
+    return consumer.acceptSegment(sealed.manifest, segment, segment.dataName);
+  };
+  using Result = DataSegmentReplayWindow::Result;
+  BOOST_CHECK_THROW(consumer.enableSerialExpertInputs(false), std::logic_error);
+  BOOST_CHECK_THROW(accept(next, 0), std::runtime_error);
+  BOOST_CHECK(accept(first, 1) == Result::Accepted);
+  BOOST_CHECK(accept(first, 1) == Result::Duplicate);
+  BOOST_CHECK_THROW(consumer.retireSerialExpertInput(0), std::logic_error);
+  BOOST_CHECK_THROW(accept(conflict, 0), std::runtime_error);
+  auto damaged = first;
+  damaged.segments[0].ciphertext.front() ^= 1;
+  BOOST_CHECK_THROW(accept(damaged, 0), std::runtime_error);
+  BOOST_CHECK(accept(first, 0) == Result::Accepted);
+  BOOST_CHECK_THROW(consumer.retireSerialExpertInput(2), std::logic_error);
+  consumer.retireSerialExpertInput(0);
+  BOOST_CHECK_THROW(accept(first, 0), std::runtime_error);
+  BOOST_CHECK_THROW(consumer.retireSerialExpertInput(0), std::logic_error);
+  BOOST_CHECK(accept(next, 0) == Result::Accepted);
+  BOOST_CHECK_THROW(accept(first, 1), std::runtime_error);
+  BOOST_CHECK(accept(next, 1) == Result::Accepted);
+  consumer.retireSerialExpertInput(2);
+  consumer.cancel("complete");
+  BOOST_CHECK_THROW(accept(next, 1), std::runtime_error);
+
+  // A new installation has independent replay state and no serial restriction.
+  consumer.installCapability(capability, key, true);
+  BOOST_CHECK(accept(next, 0) == Result::Accepted);
+  BOOST_CHECK(accept(first, 0) == Result::Accepted);
+  BOOST_CHECK(accept(next, 0) == Result::Duplicate);
+}
+
+BOOST_AUTO_TEST_CASE(TensorSegmentWireMatchesTypedAppend)
+{
+  std::vector<ndn::Name> prefixes{
+    ndn::Name(),
+    ndn::Name("/provider/P0/%2F%25%00/8=%00%FF/50=%01%02/DATA")};
+  for (const std::size_t length : {240U, 241U, 242U, 243U})
+    prefixes.push_back(ndn::Name().append(std::string(length, 'x')));
+  const std::vector<std::uint64_t> indices{
+    0, 255, 256, 65535, 65536, UINT64_MAX};
+
+  for (const auto& original : prefixes) {
+    for (const bool encodeFirst : {false, true}) {
+      auto prefix = original;
+      if (encodeFirst)
+        prefix.wireEncode();
+      const bool encoded = prefix.hasWire();
+      const ProjectedTensorName projection{ndn::Name(prefix)};
+      for (const auto index : indices) {
+        const auto expected = ndn::Name(prefix).append("DATA").appendSegment(index);
+        const auto actual = makeTensorSegmentDataName(prefix, index);
+        BOOST_CHECK(actual == expected);
+        const auto& a = actual.wireEncode();
+        const auto& b = expected.wireEncode();
+        BOOST_CHECK_EQUAL_COLLECTIONS(a.begin(), a.end(), b.begin(), b.end());
+        BOOST_CHECK_EQUAL(projection.segmentWireSize(index), b.size());
+      }
+      BOOST_CHECK_EQUAL(prefix.hasWire(), encoded);
+      BOOST_CHECK(prefix == original);
+    }
+  }
+
+  // A long-form type or length decodes successfully. Appending a component
+  // must still produce the same canonical wire as a typed append.
+  const std::uint8_t longType[] = {7, 5, 253, 0, 8, 1, 'a'};
+  const std::uint8_t longLength[] = {7, 5, 8, 253, 0, 1, 'a'};
+  for (const auto& wire : {ndn::span<const std::uint8_t>(longType, sizeof(longType)),
+                           ndn::span<const std::uint8_t>(longLength, sizeof(longLength))}) {
+    const ndn::Name prefix{ndn::Block(wire)};
+    const auto expected = ndn::Name("/a/DATA").appendSegment(0);
+    const auto actual = makeTensorSegmentDataName(prefix, 0);
+    const auto& a = actual.wireEncode();
+    const auto& b = expected.wireEncode();
+    BOOST_CHECK_EQUAL_COLLECTIONS(a.begin(), a.end(), b.begin(), b.end());
+  }
+
+  // Subtract the two TLV headers (4 each), DATA (6) and segment zero (3).
+  constexpr auto limit = ndn_service_framework::MAX_NAMING_WIRE_BYTES;
+  ndn::Name exactPrefix;
+  ndn::Name overPrefix;
+  exactPrefix.append(std::string(limit - 17, 'x'));
+  overPrefix.append(std::string(limit - 16, 'x'));
+  exactPrefix.wireEncode();
+  overPrefix.wireEncode();
+  const auto expectedExact = ndn::Name(exactPrefix).append("DATA").appendSegment(0);
+  const auto exactName = makeTensorSegmentDataName(exactPrefix, 0);
+  BOOST_CHECK(exactName == expectedExact);
+  BOOST_CHECK(exactName.wireEncode() == expectedExact.wireEncode());
+  BOOST_CHECK_EQUAL(exactName.wireEncode().size(), limit);
+  BOOST_CHECK_THROW(makeTensorSegmentDataName(overPrefix, 0), std::length_error);
+  BOOST_CHECK_THROW(ProjectedTensorName(overPrefix).segmentWireSize(0), std::length_error);
+}
+
+BOOST_AUTO_TEST_CASE(BatchedExactNamesMatchIndependentCanonicalUris)
+{
+  using ExactName = ProviderGroupCoordinator::ExactSegmentName;
+  constexpr auto format = ndn::name::UriFormat::CANONICAL;
+  const ndn::Name prefix("/provider/P0/%2F%25%00/..../DATA");
+  const ExactName first(ndn::Name(prefix).append("%/"));
+  for (const auto& name : std::vector<ndn::Name>{
+         ndn::Name(prefix).appendSegment(0), ndn::Name(prefix).appendSegment(255),
+         ndn::Name(prefix).appendSegment(256), ndn::Name(prefix).append("..."),
+         ndn::Name(prefix).append("/%"), prefix, ndn::Name(), ndn::Name("/single")}) {
+    const ExactName member(name, &first);
+    BOOST_CHECK_EQUAL(member.name(), name);
+    BOOST_CHECK_EQUAL(member.uri(), name.toUri(format));
+  }
+
+  ProviderGroupCoordinator producer(makeCoordinatorOptions());
+  const auto operation = makeGroupOperation();
+  const auto capability = producer.createCapability(
+    "/request/batch-names", "attempt-1", "sha256:plan", "group-1", 9,
+    {{"/provider/P0", 0, "offer-0", "/provider/P0/NDNSF-DI"},
+     {"/provider/P1", 1, "offer-1", "/provider/P1/NDNSF-DI"}},
+    {operation}, 32, 100, 500);
+  // The third name differs from the first only in one component's type.
+  std::vector<ndn::Name> names{
+    ndn::Name("/provider/P0/8=%00/DATA/seg=0"), ndn::Name("/provider/P0/8=%00/DATA/seg=1"),
+    ndn::Name("/provider/P0/50=%00/DATA/seg=0")};
+  const std::vector<ProviderGroupBytes> plaintext{{'a'}, {'b'}, {'c'}};
+  const auto seal = [&] {
+    return producer.sealOperationWithNames(operation, "0", "src", "dst", "tensor",
+                                            plaintext, 1000, names);
+  };
+  const auto sealed = seal();
+  BOOST_REQUIRE_EQUAL(sealed.segments.size(), names.size());
+  ProviderGroupCoordinator consumer(makeCoordinatorOptions());
+  consumer.installCapability(capability, std::vector<uint8_t>(32, 0x5a), true);
+  const auto operationKey = ProviderGroupCoordinator::deriveOperationKey(
+    ProviderGroupBytes(32, 0x5a), capability, sealed.manifest);
+  const ExactName initial(names.front());
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    const auto uri = names[i].toUri(format);
+    const auto expectedNonce =
+      ProviderGroupCoordinator::deriveNonce(capability, sealed.manifest, uri, i);
+    const auto reference = NdnsfCollectiveControl::sealWithNonce(
+      sealed.segments[i].descriptor, uri, operationKey, expectedNonce, plaintext[i]);
+    BOOST_CHECK(reference.wireEncode() == sealed.segments[i].wireEncode());
+    BOOST_CHECK_EQUAL(sealed.segments[i].descriptor.segmentNo, i);
+    BOOST_CHECK_EQUAL(sealed.segments[i].dataName, uri);
+    BOOST_CHECK_EQUAL(ExactName(names[i], &initial).uri(), uri);
+    BOOST_CHECK(consumer.openSegment(sealed.manifest, sealed.segments[i], uri) == plaintext[i]);
+  }
+  names.back() = names.front();
+  BOOST_CHECK_THROW(seal(), std::invalid_argument);
+  names.back() = ndn::Name("/provider/P1/8=%00/DATA/seg=2");
+  BOOST_CHECK_THROW(seal(), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(TypedExactNameAdmissionSharesReplayAndRejectsForeignMember)
@@ -986,6 +1277,36 @@ BOOST_AUTO_TEST_CASE(CapabilityProjectionDisclosesOnlyLocalWrappedKey)
   BOOST_CHECK(decoded.wrappedEpochKeyByProvider.count("/provider/P1") == 0U);
   BOOST_CHECK(decoded.wrappedEpochKeyDigestByProvider ==
               capability.wrappedEpochKeyDigestByProvider);
+}
+
+BOOST_AUTO_TEST_CASE(CompactExpertReturnPreservesOperationKeyTranscript)
+{
+  GroupCapabilityV1 capability;
+  capability.capabilityDigest.assign(64, 'a');
+  capability.epoch = 0x0102030405060708ULL;
+  CollectiveOperationManifestV1 manifest;
+  manifest.externalSegmentDigests = true;
+  manifest.transportManifestDigest.assign(64, 'b');
+  manifest.operationIndex = 513;
+  manifest.operationKind = "EXPERT_RETURN";
+  manifest.producerRank = "2";
+  manifest.sourceLayoutDigest = "src";
+  manifest.targetLayoutDigest = "dst";
+  manifest.tensorDigest = "tensor";
+  // Independent HKDF-SHA256 vector with big-endian 64-bit lengths and integers.
+  const ProviderGroupBytes expected{
+    0xcf, 0x40, 0x56, 0x44, 0x04, 0xe8, 0xa6, 0x8d, 0xfa, 0x28, 0x9e, 0x2d, 0x5e, 0x2c, 0x26, 0x3e,
+    0x22, 0xf6, 0x50, 0x83, 0x2e, 0x91, 0xea, 0x22, 0xb9, 0x3c, 0x85, 0x67, 0xf3, 0xfd, 0x1d, 0x3d
+  };
+  const auto actual = ProviderGroupCoordinator::deriveOperationKey(
+    ProviderGroupBytes(32, 0x5a), capability, manifest);
+  BOOST_CHECK(actual == expected);
+  // Independent SHA-256 vector: the first 12 bytes of the nonce digest.
+  const ProviderGroupBytes expectedNonce{
+    0x2d, 0xd5, 0x84, 0x18, 0x80, 0xe3, 0x73, 0xf6, 0x10, 0xe0, 0x2f, 0x5e
+  };
+  BOOST_CHECK(ProviderGroupCoordinator::deriveNonce(
+    capability, manifest, "/provider/P2/return/seg=257", 257) == expectedNonce);
 }
 
 BOOST_AUTO_TEST_CASE(OperationKeyAndNonceBindExactTensorAndDataName)

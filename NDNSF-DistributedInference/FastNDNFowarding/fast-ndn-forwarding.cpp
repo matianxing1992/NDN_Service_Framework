@@ -1,0 +1,782 @@
+// Local NDN-TLV forwarding over Unix streams. The legacy shared socket is
+// a hub. In routed mode each private socket identifies one Producer prefix.
+// The endpoints still own object validation, trust, and service permission.
+
+#include <ndn-cxx/interest.hpp>
+#include <ndn-cxx/util/sha256.hpp>
+
+#include <poll.h>
+#include <signal.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+constexpr std::size_t READ_CHUNK = 64U * 1024U;
+constexpr std::size_t MAX_FRAME = 64U * 1024U * 1024U;
+constexpr std::size_t MAX_CLIENTS = 64;
+constexpr std::size_t MAX_PENDING = 1024;
+constexpr std::size_t MAX_BACKLOG = 4U * 1024U * 1024U;
+constexpr unsigned DEFAULT_WORKERS = 2;
+
+volatile sig_atomic_t gSignalStop = 0;
+
+void
+onSignal(int)
+{
+  gSignalStop = 1;
+}
+
+enum class ParseResult { COMPLETE, NEED_MORE, INVALID };
+
+struct Frame
+{
+  std::uint32_t type = 0;
+  std::string_view wire;
+  std::string_view value;
+};
+
+ParseResult
+parseTlv(std::string_view input, Frame& frame, std::size_t limit)
+{
+  const auto* pos = reinterpret_cast<const std::uint8_t*>(input.data());
+  const auto* end = pos + input.size();
+  std::uint64_t type = 0;
+  std::uint64_t length = 0;
+  if (!ndn::tlv::readVarNumber(pos, end, type) || !ndn::tlv::readVarNumber(pos, end, length))
+    return ParseResult::NEED_MORE;
+  const auto header = input.size() - static_cast<std::size_t>(end - pos);
+  if (type == 0 || type > UINT32_MAX ||
+      header != ndn::tlv::sizeOfVarNumber(type) + ndn::tlv::sizeOfVarNumber(length) ||
+      header > limit || length > limit - header)
+    return ParseResult::INVALID;
+  if (length > static_cast<std::size_t>(end - pos))
+    return ParseResult::NEED_MORE;
+  frame = {static_cast<std::uint32_t>(type), input.substr(0, header + length),
+           input.substr(header, length)};
+  return ParseResult::COMPLETE;
+}
+
+// Only exact, unfragmented Interests are routed on the tensor sockets.
+std::chrono::milliseconds
+getLifetime(std::string_view fields)
+{
+  auto result = std::chrono::milliseconds(ndn::DEFAULT_INTEREST_LIFETIME.count());
+  bool seen = false;
+  while (!fields.empty()) {
+    Frame field;
+    if (parseTlv(fields, field, ndn::MAX_NDN_PACKET_SIZE) != ParseResult::COMPLETE)
+      return 0ms;
+    if (field.type == ndn::tlv::InterestLifetime) {
+      const auto n = field.value.size();
+      if (seen || (n != 1 && n != 2 && n != 4 && n != 8))
+        return 0ms;
+      seen = true;
+      const auto* pos = reinterpret_cast<const std::uint8_t*>(field.value.data());
+      const auto ms = ndn::tlv::readNonNegativeInteger(n, pos, pos + n);
+      if (ms > 3600000)
+        return 0ms;
+      result = std::chrono::milliseconds(ms);
+    }
+    else if (!(field.type == ndn::tlv::MustBeFresh && field.value.empty()) &&
+             !(field.type == ndn::tlv::Nonce && field.value.size() == 4)) {
+      return 0ms;
+    }
+    fields.remove_prefix(field.wire.size());
+  }
+  return result;
+}
+
+struct Timing
+{
+  std::uint64_t count = 0;
+  std::uint64_t minNs = ~std::uint64_t{0};
+  std::uint64_t maxNs = 0;
+  long double sumNs = 0;
+
+  void
+  add(std::uint64_t value)
+  {
+    ++count;
+    minNs = std::min(minNs, value);
+    maxNs = std::max(maxNs, value);
+    sumNs += static_cast<long double>(value);
+  }
+};
+
+struct Client;
+
+using Digest = std::array<std::uint8_t, ndn::util::Sha256::DIGEST_SIZE>;
+
+struct Waiter
+{
+  std::weak_ptr<Client> face;
+  Clock::time_point expires;
+  std::optional<Digest> digest;
+};
+
+struct Worker
+{
+  int wakeFd = -1;
+  std::mutex pendingMutex;
+  std::vector<std::shared_ptr<Client>> pending;
+  std::vector<std::shared_ptr<Client>> owned;
+  std::thread thread;
+
+  void
+  wake()
+  {
+    const std::uint64_t one = 1;
+    while (write(wakeFd, &one, sizeof(one)) < 0 && errno == EINTR) {
+    }
+  }
+};
+
+struct Client
+{
+  Client(int socket, Worker& owner, std::size_t queueLimit)
+    : fd(socket)
+    , worker(owner)
+    , limit(queueLimit)
+  {
+  }
+
+  ~Client()
+  {
+    close(fd);
+  }
+
+  // Only the destination lock is held across send. On backpressure the
+  // owner polls for POLLOUT and drains the unsent suffix before new frames.
+  void
+  writeLocked(std::string_view& wire)
+  {
+    while (!wire.empty() && !dead) {
+      const auto n = send(fd, wire.data(), wire.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (n > 0)
+        wire.remove_prefix(static_cast<std::size_t>(n));
+      else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        return;
+      else if (n == 0 || errno != EINTR)
+        dead = true;
+    }
+  }
+
+  void
+  flush()
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    std::string_view remaining(backlog);
+    remaining.remove_prefix(consumed);
+    writeLocked(remaining);
+    if (remaining.empty()) {
+      backlog.clear();
+      consumed = 0;
+    }
+    else {
+      consumed = backlog.size() - remaining.size();
+    }
+  }
+
+  bool
+  forwardLocked(std::string_view wire)
+  {
+    if (dead)
+      return false;
+    const bool direct = backlog.empty();
+    if (direct)
+      writeLocked(wire);
+    if (dead || wire.empty())
+      return !dead;
+    if (backlog.size() + wire.size() > limit && consumed != 0) {
+      backlog.erase(0, consumed);
+      consumed = 0;
+    }
+    if (backlog.size() + wire.size() > limit)
+      dead = true;
+    else
+      backlog.append(wire);
+    if (direct || dead)
+      worker.wake();
+    return !dead;
+  }
+
+  bool
+  forward(std::string_view wire)
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    return forwardLocked(wire);
+  }
+
+  void
+  sweepLocked(Clock::time_point now)
+  {
+    for (auto it = pending.begin(); it != pending.end();) {
+      if (it->second.expires <= now || it->second.face.expired())
+        it = pending.erase(it);
+      else
+        ++it;
+    }
+    nextSweep = now + 50ms;
+  }
+
+  bool
+  request(const std::shared_ptr<Client>& from, std::string_view components, std::string_view wire,
+          std::chrono::milliseconds lifetime)
+  {
+    // The implicit digest is present in the Interest full name only. Check
+    // component boundaries so that a suffix inside a binary label is opaque.
+    std::optional<Digest> digest;
+    auto remaining = components;
+    while (!remaining.empty()) {
+      Frame component;
+      if (parseTlv(remaining, component, ndn::MAX_NDN_PACKET_SIZE) != ParseResult::COMPLETE)
+        return false;
+      remaining.remove_prefix(component.wire.size());
+      if (component.type == ndn::tlv::ImplicitSha256DigestComponent) {
+        if (!remaining.empty() || component.value.size() != ndn::util::Sha256::DIGEST_SIZE)
+          return false;
+        std::memcpy(digest.emplace().data(), component.value.data(), component.value.size());
+        components.remove_suffix(component.wire.size());
+      }
+    }
+    std::string name(components);
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto now = Clock::now();
+    if (pending.size() >= MAX_PENDING && now >= nextSweep)
+      sweepLocked(now);
+    auto range = pending.equal_range(name);
+    for (auto it = range.first; it != range.second; ++it) {
+      if (it->second.face.lock() == from && it->second.digest == digest) {
+        it->second.expires = now + lifetime;
+        return forwardLocked(wire);
+      }
+    }
+    if (pending.size() >= MAX_PENDING || !forwardLocked(wire))
+      return false;
+    pending.emplace(std::move(name), Waiter{from, now + lifetime, digest});
+    return true;
+  }
+
+  bool
+  reply(const std::string& name, std::string_view wire)
+  {
+    // Consume the exact match once. Never hold two Client locks at once.
+    std::shared_ptr<Client> first;
+    std::vector<std::shared_ptr<Client>> others;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      auto range = pending.equal_range(name);
+      if (range.first == range.second)
+        return false;
+      ndn::ConstBufferPtr digest;
+      const auto now = Clock::now();
+      for (auto it = range.first; it != range.second;) {
+        const auto& waiter = it->second;
+        auto face = waiter.face.lock();
+        if (face && waiter.expires > now) {
+          if (waiter.digest) {
+            if (!digest) {
+              digest = ndn::util::Sha256::computeDigest(
+                {reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size()});
+            }
+            if (!std::equal(digest->begin(), digest->end(), waiter.digest->begin())) {
+              ++it;
+              continue;
+            }
+          }
+          if (!first)
+            first = std::move(face);
+          else if (first != face && std::find(others.begin(), others.end(), face) == others.end())
+            others.push_back(std::move(face));
+        }
+        it = pending.erase(it);
+      }
+    }
+    bool sent = first && first->forward(wire);
+    for (const auto& face : others)
+      sent |= face->forward(wire);
+    return sent;
+  }
+
+  int fd;
+  Worker& worker;
+  const std::size_t limit;
+  std::atomic<bool> dead{false};
+  std::vector<char> rx;
+  std::size_t used = 0;
+  std::mutex mutex;
+  std::string backlog;
+  std::size_t consumed = 0;
+  std::unordered_multimap<std::string, Waiter> pending;
+  Clock::time_point nextSweep{};
+};
+
+struct Listener
+{
+  std::string path;
+  std::string prefix;
+  std::mutex mutex;
+  std::weak_ptr<Client> active;
+  int fd = -1;
+
+  ~Listener()
+  {
+    if (fd >= 0) {
+      close(fd);
+      unlink(path.c_str());
+    }
+  }
+};
+
+struct Forwarder
+{
+  bool timing = false;
+  bool pollAfterRead = false;
+  std::atomic<bool> stop{false};
+  std::mutex clientsMutex;
+  std::vector<std::shared_ptr<Client>> clients;
+  std::vector<std::unique_ptr<Listener>> listeners;
+  std::mutex timingMutex;
+  Timing dataTiming;
+  Timing interestTiming;
+  Timing otherTiming;
+
+  bool
+  routed() const
+  {
+    return !listeners.front()->prefix.empty();
+  }
+
+  bool
+  route(const std::shared_ptr<Client>& source, const Frame& packet)
+  {
+    if (!routed()) {
+      std::vector<std::shared_ptr<Client>> destinations;
+      {
+        std::lock_guard<std::mutex> lock(clientsMutex);
+        destinations = clients;
+      }
+      bool sent = false;
+      for (const auto& client : destinations) {
+        if (client != source)
+          sent |= client->forward(packet.wire);
+      }
+      return sent;
+    }
+
+    Frame name;
+    if (parseTlv(packet.value, name, ndn::MAX_NDN_PACKET_SIZE) != ParseResult::COMPLETE ||
+        name.type != ndn::tlv::Name || name.value.empty())
+      return false;
+    if (packet.type == ndn::tlv::Data)
+      return source->reply(std::string(name.value), packet.wire);
+    if (packet.type != ndn::tlv::Interest)
+      return false;
+    const auto lifetime = getLifetime(packet.value.substr(name.wire.size()));
+    if (lifetime == 0ms)
+      return false;
+
+    // Prefixes are complete wire components, sorted longest first. A missing
+    // Producer cannot fall through to a shorter prefix.
+    for (const auto& listener : listeners) {
+      if (name.value.compare(0, listener->prefix.size(), listener->prefix) != 0)
+        continue;
+      std::shared_ptr<Client> to;
+      {
+        std::lock_guard<std::mutex> lock(listener->mutex);
+        to = listener->active.lock();
+      }
+      return to && to != source &&
+             to->request(source, name.value, packet.wire, lifetime);
+    }
+    return false;
+  }
+
+  void
+  receive(const std::shared_ptr<Client>& client)
+  {
+    auto& source = *client;
+    if (source.rx.size() == source.used)
+      source.rx.resize(source.used + READ_CHUNK);
+    const auto received = recv(source.fd, source.rx.data() + source.used,
+                               source.rx.size() - source.used, MSG_DONTWAIT);
+    if (received <= 0) {
+      if (received == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+        source.dead = true;
+      return;
+    }
+    source.used += static_cast<std::size_t>(received);
+    std::string_view input(source.rx.data(), source.used);
+    while (!input.empty()) {
+      Frame packet;
+      const auto limit = routed() ? ndn::MAX_NDN_PACKET_SIZE : MAX_FRAME + 18;
+      const auto result = parseTlv(input, packet, limit);
+      if (result == ParseResult::NEED_MORE)
+        break;
+      if (result == ParseResult::INVALID) {
+        source.dead = true;
+        break;
+      }
+
+      const auto start = timing ? Clock::now() : Clock::time_point{};
+      if (route(client, packet) && timing) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          Clock::now() - start);
+        std::lock_guard<std::mutex> lock(timingMutex);
+        auto& stats = packet.type == ndn::tlv::Data ? dataTiming :
+                      packet.type == ndn::tlv::Interest ? interestTiming : otherTiming;
+        stats.add(elapsed.count());
+      }
+      input.remove_prefix(packet.wire.size());
+    }
+    if (input.size() != source.used && !input.empty())
+      std::memmove(source.rx.data(), input.data(), input.size());
+    source.used = input.size();
+  }
+
+  void
+  run(Worker& worker)
+  {
+    std::vector<pollfd> fds;
+    Clock::time_point pollUntil{};
+    while (!stop) {
+      std::uint64_t value;
+      while (read(worker.wakeFd, &value, sizeof(value)) > 0) {
+      }
+      {
+        std::lock_guard<std::mutex> lock(worker.pendingMutex);
+        for (auto& client : worker.pending)
+          worker.owned.push_back(std::move(client));
+        worker.pending.clear();
+      }
+      fds.clear();
+      fds.push_back({worker.wakeFd, POLLIN, 0});
+      for (const auto& client : worker.owned) {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (!client->pending.empty() && Clock::now() >= client->nextSweep)
+          client->sweepLocked(Clock::now());
+        const short events = client->backlog.empty() ? POLLIN : POLLIN | POLLOUT;
+        fds.push_back({client->fd, events, 0});
+      }
+      // Already active clients often have more segments in flight. Keep the
+      // wake fd and backpressure events in the same poll set during the burst.
+      int ready;
+      if (pollAfterRead && Clock::now() < pollUntil) {
+        do {
+          ready = poll(fds.data(), fds.size(), 0);
+        } while (ready == 0 && Clock::now() < pollUntil && !stop);
+      }
+      else {
+        ready = poll(fds.data(), fds.size(), 50);
+      }
+      if (ready < 0) {
+        if (errno == EINTR)
+          continue;
+        stop = true;
+        break;
+      }
+      for (std::size_t i = 0; i < worker.owned.size(); ++i) {
+        const auto& client = worker.owned[i];
+        const auto events = fds[i + 1].revents;
+        if (client->dead)
+          continue;
+        if (events & POLLIN) {
+          if (pollAfterRead)
+            pollUntil = Clock::now() + 1ms;
+          receive(client);
+        }
+        else if (events & (POLLERR | POLLHUP | POLLNVAL))
+          client->dead = true;
+        if (events & POLLOUT)
+          client->flush();
+      }
+      for (auto it = worker.owned.begin(); it != worker.owned.end();) {
+        if (!(*it)->dead) {
+          ++it;
+          continue;
+        }
+        std::lock_guard<std::mutex> lock(clientsMutex);
+        clients.erase(std::remove(clients.begin(), clients.end(), *it), clients.end());
+        it = worker.owned.erase(it);
+      }
+    }
+  }
+};
+
+void
+printTiming(const char* label, const Timing& timing)
+{
+  if (timing.count == 0)
+    return;
+  std::fprintf(stderr,
+               "FASTNDNFORWARDING_TIMING %s count=%llu min_us=%.3f mean_us=%.3f max_us=%.3f\n",
+               label, static_cast<unsigned long long>(timing.count),
+               static_cast<double>(timing.minNs) / 1000.0,
+               static_cast<double>(timing.sumNs / timing.count) / 1000.0,
+               static_cast<double>(timing.maxNs) / 1000.0);
+}
+
+std::string
+stripUnixUri(std::string path)
+{
+  static const std::string prefix = "unix://";
+  if (path.compare(0, prefix.size(), prefix) == 0)
+    path.erase(0, prefix.size());
+  return path;
+}
+
+} // namespace
+
+int
+main(int argc, char** argv)
+{
+  std::string socketPath = "/tmp/fast-ndn-forwarding.sock";
+  unsigned workersCount = DEFAULT_WORKERS;
+  Forwarder server;
+  bool hub = false;
+  std::uint64_t durationMs = 0;
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--socket" || arg == "-s") {
+      if (++i >= argc) {
+        std::fprintf(stderr, "missing socket path\n");
+        return 2;
+      }
+      hub = true;
+      socketPath = argv[i];
+    }
+    else if (arg == "--route") {
+      if (i + 2 >= argc || server.listeners.size() >= MAX_CLIENTS) {
+        std::fprintf(stderr, "expected --route PREFIX PATH, up to 64 routes\n");
+        return 2;
+      }
+      auto listener = std::make_unique<Listener>();
+      try {
+        ndn::Name prefix(argv[++i]);
+        const auto& block = prefix.wireEncode();
+        if (prefix.empty() || block.size() > ndn::MAX_NDN_PACKET_SIZE)
+          return 2;
+        listener->prefix.assign(reinterpret_cast<const char*>(block.value()), block.value_size());
+      }
+      catch (const std::exception& e) {
+        std::fprintf(stderr, "invalid route: %s\n", e.what());
+        return 2;
+      }
+      listener->path = stripUnixUri(argv[++i]);
+      for (const auto& existing : server.listeners) {
+        if (listener->path == existing->path || listener->prefix == existing->prefix) {
+          std::fprintf(stderr, "duplicate route or socket\n");
+          return 2;
+        }
+      }
+      server.listeners.push_back(std::move(listener));
+    }
+    else if (arg == "--workers" || arg == "-w") {
+      if (++i >= argc) {
+        std::fprintf(stderr, "missing worker count\n");
+        return 2;
+      }
+      char* end = nullptr;
+      const unsigned long parsed = std::strtoul(argv[i], &end, 10);
+      if (end == argv[i] || *end != '\0' || parsed == 0 || parsed > 32) {
+        std::fprintf(stderr, "invalid worker count\n");
+        return 2;
+      }
+      workersCount = static_cast<unsigned>(parsed);
+    }
+    else if (arg == "--timing") {
+      server.timing = true;
+    }
+    else if (arg == "--poll-after-read") {
+      server.pollAfterRead = true;
+    }
+    else if (arg == "--duration") {
+      if (++i >= argc) {
+        std::fprintf(stderr, "missing duration\n");
+        return 2;
+      }
+      char* end = nullptr;
+      const unsigned long seconds = std::strtoul(argv[i], &end, 10);
+      if (end == argv[i] || *end != '\0' || seconds == 0 || seconds > UINT32_MAX) {
+        std::fprintf(stderr, "invalid duration\n");
+        return 2;
+      }
+      durationMs = static_cast<std::uint64_t>(seconds) * 1000U;
+    }
+    else if (arg == "--help" || arg == "-h") {
+      std::fprintf(stderr,
+                   "usage: fast-ndn-forwarding [--socket PATH | --route PREFIX PATH ...]\n"
+                   "       [--workers N] [--poll-after-read] [--timing] [--duration SECONDS]\n");
+      return 0;
+    }
+    else if (arg.size() > 0 && arg[0] != '-') {
+      hub = true;
+      socketPath = arg;
+    }
+    else {
+      std::fprintf(stderr, "unknown option: %s\n", arg.c_str());
+      return 2;
+    }
+  }
+  if (hub && !server.listeners.empty()) {
+    std::fprintf(stderr, "use either --socket or repeated --route PREFIX PATH\n");
+    return 2;
+  }
+  if (server.listeners.empty()) {
+    auto listener = std::make_unique<Listener>();
+    listener->path = stripUnixUri(socketPath);
+    server.listeners.push_back(std::move(listener));
+  }
+  else if (server.listeners.size() < 2) {
+    std::fprintf(stderr, "at least two Provider routes are required\n");
+    return 2;
+  }
+  std::sort(server.listeners.begin(), server.listeners.end(), [](const auto& a, const auto& b) {
+    return a->prefix.size() > b->prefix.size();
+  });
+
+  struct sigaction action{};
+  action.sa_handler = onSignal;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGINT, &action, nullptr);
+  sigaction(SIGTERM, &action, nullptr);
+
+  std::vector<pollfd> inputs;
+  for (auto& listener : server.listeners) {
+    sockaddr_un address{};
+    const auto& path = listener->path;
+    if (path.empty() || path.size() >= sizeof(address.sun_path)) {
+      std::fprintf(stderr, "invalid socket path\n");
+      return 2;
+    }
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0 || bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+      std::fprintf(stderr, "bind %s: %s\n", path.c_str(), std::strerror(errno));
+      if (fd >= 0)
+        close(fd);
+      return 1;
+    }
+    listener->fd = fd;
+    if (listen(fd, MAX_CLIENTS) != 0) {
+      std::fprintf(stderr, "listen %s: %s\n", path.c_str(), std::strerror(errno));
+      return 1;
+    }
+    inputs.push_back({fd, POLLIN, 0});
+  }
+
+  std::vector<std::unique_ptr<Worker>> workers;
+  int status = 0;
+  try {
+    for (unsigned i = 0; i < workersCount; ++i) {
+      workers.push_back(std::make_unique<Worker>());
+      auto& worker = *workers.back();
+      worker.wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+      if (worker.wakeFd < 0)
+        throw std::system_error(errno, std::generic_category(), "eventfd");
+      worker.thread = std::thread([&server, &worker] { server.run(worker); });
+    }
+  }
+  catch (const std::system_error& e) {
+    std::fprintf(stderr, "worker: %s\n", e.what());
+    status = 1;
+  }
+
+  const auto started = Clock::now();
+  unsigned nextWorker = 0;
+  while (!status && !server.stop && !gSignalStop &&
+         (!durationMs || Clock::now() - started < std::chrono::milliseconds(durationMs))) {
+    const int ready = poll(inputs.data(), inputs.size(), 100);
+    if (ready < 0 && errno != EINTR) {
+      status = 1;
+      break;
+    }
+    if (ready <= 0)
+      continue;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      if (!(inputs[i].revents & POLLIN))
+        continue;
+      const int fd = accept4(inputs[i].fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+      if (fd < 0) {
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
+          status = 1;
+        continue;
+      }
+      int buffer = 1 << 20;
+      setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
+      setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
+      auto& target = *workers[nextWorker];
+      auto client = std::make_shared<Client>(fd, target,
+                                             server.routed() ? MAX_BACKLOG : MAX_FRAME + 18);
+      {
+        std::lock_guard<std::mutex> lock(server.clientsMutex);
+        auto& listener = *server.listeners[i];
+        if (server.clients.size() >= MAX_CLIENTS)
+          continue;
+        if (server.routed()) {
+          std::lock_guard<std::mutex> routeLock(listener.mutex);
+          auto previous = listener.active.lock();
+          if (previous && !previous->dead)
+            continue;
+          listener.active = client;
+        }
+        server.clients.push_back(client);
+      }
+      nextWorker = (nextWorker + 1) % workersCount;
+      {
+        std::lock_guard<std::mutex> lock(target.pendingMutex);
+        target.pending.push_back(std::move(client));
+      }
+      target.wake();
+    }
+  }
+
+  if (server.stop)
+    status = 1;
+  server.stop = true;
+  for (const auto& worker : workers) {
+    if (worker->wakeFd >= 0)
+      worker->wake();
+  }
+  for (const auto& worker : workers) {
+    if (worker->thread.joinable())
+      worker->thread.join();
+  }
+  for (const auto& worker : workers) {
+    if (worker->wakeFd >= 0)
+      close(worker->wakeFd);
+  }
+  if (server.timing) {
+    printTiming("DATA", server.dataTiming);
+    printTiming("INTEREST", server.interestTiming);
+    printTiming("OTHER", server.otherTiming);
+  }
+  return status;
+}

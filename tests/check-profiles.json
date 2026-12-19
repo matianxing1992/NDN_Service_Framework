@@ -47,6 +47,20 @@
           "target": "integration-tests"
         },
         {
+          "facilities": [
+            "fast-ndn-forwarding"
+          ],
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "*"
+            ]
+          },
+          "target": "fast-ndn-forwarding-tests"
+        },
+        {
           "requiresComponents": [
             "di"
           ],
@@ -600,6 +614,7 @@
               "TensorParallel/GenerationReuse/ASecondTurnReusesThePreparedUnitAndItsChildSessions",
               "TensorParallel/GenerationReuse/ASecondTurnFindsThePublishedRunnerAndReusesEveryChildSession",
               "TensorParallel/GenerationReuse/AUnitWithoutKvChildrenStillReportsItsOwnState",
+              "Spec217ProviderOfferGpu/StrataExpertReserveChecksReadyAndWarmRebind",
               "Spec217ProviderOfferGpu/CudaMemoryUsesRuntimeUuidInsteadOfNvmlIndex",
               "Spec217ProviderOfferGpu/CudaMemoryRejectsVendorFailuresAndInvalidSizes",
               "Spec217ProviderOfferGpu/OwnedCudaQueryReadsFreshValuesAndDrainsItsSession",
@@ -623,6 +638,7 @@
           ],
           "selector": {
             "include": [
+              "Spec217ProviderOfferGpu/StrataExpertReserveChecksReadyAndWarmRebind",
               "Spec217ProviderOfferGpu/CudaMemoryUsesRuntimeUuidInsteadOfNvmlIndex",
               "Spec217ProviderOfferGpu/CudaMemoryRejectsVendorFailuresAndInvalidSizes",
               "Spec217ProviderOfferGpu/OwnedCudaQueryReadsFreshValuesAndDrainsItsSession",
@@ -683,6 +699,7 @@
   },
   "schema": "ndnsf-check-profiles-v1",
   "sourceComponents": {
+    "tests/fixtures/expert-backend-child.cpp": "di",
     "tests/fixtures/gpu-query.cpp": "di",
     "tests/fixtures/naming-installed-consumer.cpp": "core",
     "tests/fixtures/spec180/fake-cuda-identity.cpp": "core",
@@ -742,6 +759,7 @@
     "tests/integration-tests/encrypted-repo-publication.t.cpp": "repo",
     "tests/integration-tests/exact-data-wire.t.cpp": "core",
     "tests/integration-tests/exact-tensor-transport.t.cpp": "di",
+    "tests/integration-tests/fast-ndn-forwarding.t.cpp": "di",
     "tests/integration-tests/invocation-names.t.cpp": "core",
     "tests/integration-tests/invocation-stream-flow.t.cpp": "di",
     "tests/integration-tests/large-fetch-lifetime.t.cpp": "core",
@@ -781,6 +799,7 @@
     "tests/standalone/cached-signer-fixture.cpp": "core",
     "tests/standalone/calibration-provider.cpp": "core",
     "tests/standalone/installed-consumer.cpp": "di",
+    "tests/standalone/member-validation-handoff.cpp": "core",
     "tests/standalone/native-counterexample.cpp": "core",
     "tests/standalone/native-grant-requester-process.cpp": "di",
     "tests/standalone/native-source-inspect.cpp": "di",
@@ -817,6 +836,7 @@
     "tests/unit-tests/deepseek-v41-catalog.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-execution.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-gguf.t.cpp": "di",
+    "tests/unit-tests/expert-parallel.t.cpp": "di",
     "tests/unit-tests/llama-server-runner.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-split.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-stored-model.t.cpp": "di",

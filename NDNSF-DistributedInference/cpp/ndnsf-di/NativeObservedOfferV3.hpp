@@ -75,6 +75,8 @@ struct NativeResidencyObservationV3
    * Strata session; it is not a claimed device allocation. Zero is absent and
    * never appears together with residentDeviceMemoryMb. */
   std::uint64_t residentWarmDeviceMemoryMb = 0;
+  /** Lower bound on the idle Strata child's private anonymous RSS. Zero is absent. */
+  std::uint64_t residentHostPrivateBytes = 0;
 };
 
 /** Data-only decoded observation: no authentication, admission or lease authority.

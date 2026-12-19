@@ -1,6 +1,7 @@
 #include "tests/fixtures/test-resource-paths.hpp"
 #include "isolated-test-trust.hpp"
 #include "tests/boost-test.hpp"
+#include "tests/unit-tests/generic-dynamic-api-fixture.hpp"
 
 #include "ndn-service-framework/AbeHistoricalAuthorization.hpp"
 #include "ndn-service-framework/AbeHistoricalKeyRequest.hpp"
@@ -2793,6 +2794,83 @@ BOOST_AUTO_TEST_CASE(IdentityRevocationDeniesEveryCutPointForBothRoles)
     BOOST_CHECK(providerDecision.reason.find("revoked_before_") == 0);
     BOOST_CHECK(state.authorize(unaffectedUser, transition, 1000).allowed);
     BOOST_CHECK(state.authorize(unaffectedProvider, transition, 1000).allowed);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(LocalCertificateTargetsCheckBothCurrentWires)
+{
+  ndn::KeyChain keys("pib-memory:local-credential-pair", "tpm-memory:local-credential-pair");
+  const auto actor = keys.createIdentity(ndn::Name("/provider/p1"), ndn::EcKeyParams());
+  const auto recipient = actor.getDefaultKey().getDefaultCertificate();
+  const auto signer = keys.createKey(actor, ndn::EcKeyParams()).getDefaultCertificate();
+  const auto replacement = keys.createKey(actor, ndn::EcKeyParams()).getDefaultCertificate();
+  const auto other = keys.createIdentity(ndn::Name("/provider/p2"), ndn::EcKeyParams())
+                       .getDefaultKey().getDefaultCertificate();
+  const ndn::Name service(SERVICE);
+  const auto attribute = ndn::Name("/SERVICE").append(service);
+  const auto transition = ProtectedTransition::PROVIDER_EXECUTION;
+  RevocationState state(service);
+  const auto allowed = [&](const auto& encryption, const auto& signing) {
+    return state.authorizeLocalCredentials(encryption, signing, service, attribute,
+                                           transition, 1000).allowed;
+  };
+  BOOST_CHECK(!allowed(recipient, signer));
+  BOOST_REQUIRE(state.acceptStatus(statusFor({6200, 1}), 1000));
+  BOOST_CHECK(allowed(recipient, signer));
+  BOOST_CHECK(!allowed(recipient, other));
+  const auto child = keys.createIdentity(ndn::Name("/provider/p1/child"), ndn::EcKeyParams())
+                       .getDefaultKey().getDefaultCertificate();
+  BOOST_CHECK(!allowed(recipient, child));
+  BOOST_CHECK(!allowed(child, recipient));
+  BOOST_CHECK(!allowed(ndn::security::Certificate(), ndn::security::Certificate()));
+  BOOST_CHECK(!state.authorize({recipient.getIdentity(), {}, service, attribute},
+                               transition, 1000).allowed);
+
+  const auto recipientDigest = ServiceControllerTestAccess::certificateDigest(recipient);
+  const auto signerDigest = ServiceControllerTestAccess::certificateDigest(signer);
+  BOOST_REQUIRE(recipientDigest != signerDigest);
+  const auto unrelated = makeCertificateRevocation("/provider/p2", signerDigest.c_str());
+  const auto withdrawn = makeCertificateRevocation("/provider/p1", signerDigest.c_str());
+  const auto global = makeCertificateRevocation("", recipientDigest.c_str());
+  BOOST_REQUIRE(state.acceptStatus(statusFor({6200, 2}, {unrelated}), 1000));
+  BOOST_CHECK(allowed(recipient, signer));
+  BOOST_REQUIRE(state.acceptStatus(statusFor({6200, 3}, {unrelated, withdrawn}), 1000));
+  BOOST_CHECK(!allowed(recipient, signer));
+  BOOST_CHECK(!allowed(signer, recipient));
+  BOOST_CHECK(allowed(recipient, replacement));
+  BOOST_REQUIRE(state.acceptStatus(statusFor({6200, 4}, {unrelated, withdrawn, global}), 1000));
+  BOOST_CHECK(!allowed(recipient, replacement));
+  BOOST_CHECK(!allowed(recipient, recipient));
+  BOOST_CHECK(allowed(replacement, replacement));
+  BOOST_CHECK(state.expireStatus({6200, 4}, 5000));
+  BOOST_CHECK(!allowed(replacement, replacement));
+}
+
+BOOST_AUTO_TEST_CASE(LocalCredentialIdentityMatchesOnlyCompleteTypedComponents)
+{
+  ndn::KeyChain keys("pib-memory:local-identity", "tpm-memory:local-identity");
+  const auto cert = [&](const ndn::Name& name) {
+    return keys.createIdentity(name, ndn::EcKeyParams()).getDefaultKey().getDefaultCertificate();
+  };
+  const auto parent = cert(ndn::Name("/provider"));
+  const auto actor = cert(ndn::Name("/provider/A"));
+  const auto child = cert(ndn::Name("/provider/A/child"));
+  const auto typed = cert(ndn::Name("/provider").appendSegment(65));
+  const ndn::Name service(SERVICE);
+  const auto attribute = ndn::Name("/SERVICE").append(service);
+  for (const auto& target : {makeIdentityRevocation("/provider/A"),
+                             makeServiceRevocation("/provider/A")}) {
+    RevocationState state(service);
+    BOOST_REQUIRE(state.acceptStatus(statusFor({6200, 1}, {target}), 1000));
+    const auto allowed = [&](const auto& recipient, const auto& signer) {
+      return state.authorizeLocalCredentials(recipient, signer, service, attribute,
+                                              ProtectedTransition::PROVIDER_EXECUTION, 1000).allowed;
+    };
+    BOOST_CHECK(!allowed(actor, actor));
+    BOOST_CHECK(allowed(parent, parent));
+    BOOST_CHECK(allowed(child, child));
+    BOOST_CHECK(allowed(typed, typed));
+    BOOST_CHECK(!allowed(typed, actor));
   }
 }
 
@@ -7307,10 +7385,8 @@ BOOST_AUTO_TEST_CASE(RealRuntimeEnforcesCertificateAndServiceRevocation)
 
 BOOST_AUTO_TEST_CASE(RealTargetedProviderRejectsRevokedExecution)
 {
-  // Targeted requests skip ACK/Selection only after a token bootstrap, but
-  // Provider execution remains a Controller-protected transition.  Disable
-  // token checking here to isolate that revocation boundary from token-pool
-  // bookkeeping; the token lifecycle has its own focused unit coverage.
+  // Seed a current, registration-bound token so only Controller revocation
+  // distinguishes the denied request from the two allowed requests.
   ndn::Face face;
   ndn::security::KeyChain keyChain(
       "pib-memory:spec179-targeted-provider",
@@ -7329,10 +7405,9 @@ BOOST_AUTO_TEST_CASE(RealTargetedProviderRejectsRevokedExecution)
 
   ndn_service_framework::test::IsolatedTestTrust fixedTrust18{
     userCert, providerCert, aaCert};
-  ServiceProvider provider(ServiceProvider::LocalMockTag{}, face,
-                           ndn::Name("/spec179/targeted"), providerCert,
-                           aaCert, fixedTrust18.schemaPath());
-  provider.setUseTokens(false);
+  test::LocalServiceProvider provider(face, ndn::Name("/spec179/targeted"),
+                                      providerCert, aaCert, fixedTrust18.schemaPath());
+  provider.setUseTokens(true);
   size_t providerExecutions = 0;
   provider.addTargetedService(
       serviceName,
@@ -7343,45 +7418,37 @@ BOOST_AUTO_TEST_CASE(RealTargetedProviderRejectsRevokedExecution)
         return response;
       });
 
-  const auto invoke = [&] (const ControllerVersion& version) {
+  const auto invoke = [&] (const ControllerVersion& version,
+                           const std::vector<RevocationTarget>& revocations = {}) {
     provider.applyPermissionResponse(runtimePermission(
         providerName, tlv::ProviderPermission, providerName, serviceName, version));
-    BOOST_REQUIRE(provider.installControllerStatus(liveStatusFor(version)));
+    const auto status = liveStatusFor(version, revocations);
+    BOOST_REQUIRE(provider.installControllerStatus(status));
+    const auto suffix = std::to_string(version.controllerEpoch);
     RequestMessage request;
     request.setRequestMode(tlv::TargetedRequest);
     request.setTargetProvider(providerName);
     request.setPolicyEpoch(version.controllerEpoch);
     request.setControllerVersion(version);
+    request.setUserToken("user-" + suffix);
+    request.setProviderToken("provider-" + suffix);
+    provider.seedProtectedTargetedTokenForTest(userName, serviceName, request.getProviderToken(),
+                                                request.getUserToken(), status.getValidUntilMs(),
+                                                version);
     ndn::Buffer payload(reinterpret_cast<const uint8_t*>("targeted"), 8);
     request.setPayload(payload, payload.size());
     return provider.handleDecryptedRequestByName(
-        makeRequestNameV2(userName, serviceName,
-                          ndn::Name("/targeted-" +
-                                    std::to_string(version.controllerEpoch))),
-        request);
+        makeRequestNameV2(userName, serviceName, ndn::Name("/targeted-" + suffix)), request);
   };
 
-  const ControllerVersion v1{9400, 1};
-  const auto before = invoke(v1);
-  BOOST_CHECK(before.getStatus());
+  const auto before = invoke({9400, 1});
+  BOOST_CHECK_MESSAGE(before.getStatus(), before.getErrorInfo());
   BOOST_CHECK_EQUAL(providerExecutions, 1U);
 
-  const ControllerVersion v2{9400, 2};
-  provider.applyPermissionResponse(runtimePermission(
-      providerName, tlv::ProviderPermission, providerName, serviceName, v2));
-  BOOST_REQUIRE(provider.installControllerStatus(
-      liveStatusFor(v2, {makeIdentityRevocation(providerName.toUri().c_str())})));
-  RequestMessage revokedRequest;
-  revokedRequest.setRequestMode(tlv::TargetedRequest);
-  revokedRequest.setTargetProvider(providerName);
-  revokedRequest.setPolicyEpoch(v2.controllerEpoch);
-  revokedRequest.setControllerVersion(v2);
-  ndn::Buffer revokedPayload(reinterpret_cast<const uint8_t*>("targeted"), 8);
-  revokedRequest.setPayload(revokedPayload, revokedPayload.size());
-  const auto denied = provider.handleDecryptedRequestByName(
-      makeRequestNameV2(userName, serviceName, ndn::Name("/targeted-revoked")),
-      revokedRequest);
+  const auto denied = invoke({9400, 2}, {makeIdentityRevocation(providerName.toUri().c_str())});
   BOOST_CHECK(!denied.getStatus());
+  BOOST_CHECK_EQUAL(denied.getErrorInfo(),
+                    "Controller revoked provider authorization for " + serviceName.toUri());
   BOOST_CHECK_EQUAL(providerExecutions, 1U);
 
   const ControllerVersion v3{9400, 3};

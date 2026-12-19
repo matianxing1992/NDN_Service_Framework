@@ -930,6 +930,70 @@ BOOST_AUTO_TEST_CASE(GgufResidentCreditUsesExactSignedLoadedProof)
     BOOST_CHECK_THROW(ordinary(offers), NativeNoFeasiblePlacement);
     BOOST_CHECK_THROW(fixed(offers), NativeNoFeasiblePlacement);
   }
+  // The same signed resident is already part of physical host usage. Keep
+  // the sealed source budget and configured cap intact across placement.
+  constexpr std::uint64_t gib = 1ULL << 30;
+  roles.front().maxSourceBytes = 30 * gib;
+  const auto bindHost = [&](const NativeJson& row, std::uint64_t available,
+                            std::uint64_t limit, std::uint64_t total = 48ULL << 30,
+                            bool transactional = false) {
+    auto capabilities = warmCapability;
+    if (transactional)
+      capabilities.emplace_back(NATIVE_EXECUTION_LEASE_CAPABILITY);
+    input.offers.clear();
+    // Even cold GPU capacity suffices so each rejection isolates host admission.
+    input.offers.push_back(admit(10000, &row, capabilities));
+    auto snapshot = makeV4PlacementSnapshot(input, roles, nullptr, false);
+    snapshot["provider_offers"][0]["values"]["resources"] = NativeJson{
+      {"host_total_memory_bytes", total}, {"host_available_memory_bytes", available},
+      {"limits", {{"host_memory_bytes", limit}}}};
+    input.context.placementObservationSnapshotDigest =
+      nativePlanningDigest(nativeCanonicalJson(snapshot));
+    input.context.placementObservationSnapshot = std::move(snapshot);
+  };
+  bindHost(warm, 25 * gib, 30 * gib);
+  BOOST_CHECK_THROW(ordinary(input.offers), NativeNoFeasiblePlacement);
+  auto measured = warm;
+  measured["resident_host_private_bytes"] = 5 * gib;
+  bindHost(measured, 25 * gib, 30 * gib);
+  const auto exact = ordinary(input.offers);
+  BOOST_CHECK_EQUAL(exact.roles.front().maxSourceBytes, 30 * gib);
+  BOOST_CHECK_NO_THROW(validateNativeRolePlacement(exact, roles, input.offers, 200));
+  BOOST_CHECK_NO_THROW(validateNativeRolePlacement(fixed(input.offers), roles, input.offers, 200));
+  const NativeObservationAwarePlacementV4 aware(32, 4096, "network-only");
+  const auto choose = [&] {
+    return aware.proposeRoles(input.context, input.ackDigest, roles, input.offers, 200);
+  };
+  BOOST_CHECK_NO_THROW(choose());
+  for (int bad = 0; bad < 7; ++bad) {
+    auto row = measured;
+    if (bad == 3)
+      row["process_epoch"] = "old-boot";
+    if (bad == 4) {
+      row["captured_at_ms"] = std::uint64_t{100};
+      row["expires_at_ms"] = std::uint64_t{200};
+    }
+    if (bad == 5)
+      row["resident_host_private_bytes"] = 5 * gib - 1;
+    bindHost(row, 25 * gib - (bad == 0), 30 * gib - (bad == 1),
+             bad == 2 ? 30 * gib - 1 : 48 * gib, bad == 6);
+    BOOST_CHECK_THROW(ordinary(input.offers), NativeNoFeasiblePlacement);
+    BOOST_CHECK_THROW(choose(), NativeNoFeasiblePlacement);
+    auto stale = exact;
+    stale.context = input.context;
+    BOOST_CHECK_THROW(validateNativeRolePlacement(stale, roles, input.offers, 200),
+                      std::invalid_argument);
+  }
+  for (const NativeJson& bad : NativeJson::array({0, -1, true, nullptr, 4.5})) {
+    auto row = warm;
+    row["resident_host_private_bytes"] = bad;
+    BOOST_CHECK_THROW(admit(1481, &row, warmCapability), std::exception);
+  }
+  auto cold = proof;
+  cold["resident_host_private_bytes"] = 5 * gib;
+  BOOST_CHECK_THROW(admit(1481, &cold, capability), std::exception);
+  input.context.placementObservationSnapshot = nullptr;
+  input.context.placementObservationSnapshotDigest.clear();
   warm["artifact_profile_digest"] = nativePlanningDigest("another-strata-profile");
   refusesDiscount(warm, warmCapability);
 }
@@ -7883,7 +7947,7 @@ BOOST_AUTO_TEST_CASE(StrictResourceEvidenceRejectsPartialAndStaleOffers)
     bind(complete, fallback);
     const auto accepted = choose();
     BOOST_CHECK_NO_THROW(validateNativeRolePlacement(accepted, input.roles, input.offers, 200));
-    for (unsigned bad = 0; bad < 6; ++bad) {
+    for (unsigned bad = 0; bad < 7; ++bad) {
       auto resources = complete;
       switch (bad) {
         case 0: resources.erase("host_available_memory_bytes"); break;
@@ -7895,9 +7959,21 @@ BOOST_AUTO_TEST_CASE(StrictResourceEvidenceRejectsPartialAndStaleOffers)
           break;
         case 4: resources["host_available_memory_bytes"] = 2 * mib - 1; break;
         case 5: resources["staging_available_bytes"] = 4095U; break;
+        case 6: resources["limits"]["cpu_millicores"] = 999U; break;
       }
       bind(resources, fallback);
-      BOOST_CHECK_THROW(choose(), NativeNoFeasiblePlacement);
+      BOOST_CHECK_EXCEPTION(choose(), NativeNoFeasiblePlacement, [bad](const auto& error) {
+        const std::string reason = error.what();
+        if (bad < 4)
+          return reason.find("firstShortfall=") == std::string::npos;
+        const auto dimension = bad == 4 ? "host_bytes" :
+                               bad == 5 ? "staging_bytes" : "cpu_millicores";
+        const auto required = bad == 4 ? 2097152 : bad == 5 ? 4096 : 1000;
+        return reason.find(std::string("firstShortfall=") + dimension +
+                           " provider=/provider/") != std::string::npos &&
+               reason.find(" capacity=" + std::to_string(required - 1) +
+                           " assigned=0 requested=" + std::to_string(required)) != std::string::npos;
+      });
       auto forged = accepted;
       forged.context = input.context;
       BOOST_CHECK_EXCEPTION(validateNativeRolePlacement(forged, input.roles, input.offers, 200),

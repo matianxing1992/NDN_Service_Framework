@@ -345,25 +345,35 @@ bool cpu(std::string value)
   std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return std::tolower(c); });
   return value == "cpu" || (value.size() >= 4 && value.substr(value.size() - 4) == "-cpu");
 }
-void certifyEndpointImpl(NativeTensorEndpointV3& endpoint)
+
+NativeJson
+manifestIdentity(const NativeTensorEndpointV3& endpoint)
 {
-  if (endpoint.sourceKind == "ROLE")
-    endpoint.manifestDigest = hash(NativeJson{{"requestId", endpoint.requestId}, {"attempt", endpoint.attempt},
+  return NativeJson{{"requestId", endpoint.requestId}, {"attempt", endpoint.attempt},
       {"planDigest", endpoint.planDigest}, {"group", endpoint.groupId}, {"epoch", endpoint.groupEpoch},
       {"operation", endpoint.operation}, {"round", endpoint.round}, {"producer", endpoint.producerRole},
       {"consumers", endpoint.consumerRoles}, {"tensor", endpoint.tensorId},
       {"bundleTensorNames", endpoint.bundleTensorNames},
-      {"tensorDigest", endpoint.tensorDigest}});
-  auto value = nativeEndpointJson(endpoint);
-  value.erase("endpoint_digest"); value.erase("consumer_role");
-  // The dependency identity says which sealed dependency this endpoint carries, which is how
-  // the runtime edge is bound back to its step slots. It is not part of the wire contract the
-  // digest certifies, and a compact transport that reconstructs an endpoint without it would
-  // otherwise produce a different digest for the same object. The remaining fields already
-  // distinguish every endpoint: an operation index is unique within its group.
-  value.erase("dependency_id");
-  endpoint.endpointDigest = hash(value);
+      {"tensorDigest", endpoint.tensorDigest}};
 }
+
+void
+certifyEndpointImpl(NativeTensorEndpointV3& endpoint)
+{
+  if (endpoint.sourceKind == "ROLE")
+    endpoint.manifestDigest = hash(manifestIdentity(endpoint));
+  endpoint.endpointDigest = hash(detail::tensorEndpointIdentity(endpoint));
+}
+} // namespace
+
+detail::TensorEndpointSeries::TensorEndpointSeries(NativeTensorEndpointV3 endpoint)
+  : m_endpoint(std::move(endpoint))
+  , m_manifest(manifestIdentity(m_endpoint))
+  , m_identity(tensorEndpointIdentity(m_endpoint))
+{
+  if (m_endpoint.sourceKind != "ROLE" || m_endpoint.namingOperationStride != 0 ||
+      !m_endpoint.manifestDigest.empty() || !m_endpoint.endpointDigest.empty())
+    throw std::invalid_argument("endpoint series requires a fresh unstrided role");
 }
 
 void

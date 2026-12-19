@@ -1,0 +1,35 @@
+name /example/uav/controller/NDNSF/ControllerPolicy/v1
+
+provider-policies
+{
+    provider-policy
+    {
+        for /example/uav/compute
+        allow
+        {
+            /Inference/ExpertStream
+            /Inference/ExpertStream/ROLE/main
+        }
+    }
+    provider-policy
+    {
+        for /example/uav/source-adapter/UAV1
+        allow
+        {
+            /Inference/ExpertStream
+            /Inference/ExpertStream/ROLE/remote
+        }
+    }
+}
+
+user-policies
+{
+    user-policy
+    {
+        for /example/uav/gs
+        allow
+        {
+            /Inference/ExpertStream
+        }
+    }
+}

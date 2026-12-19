@@ -1,21 +1,65 @@
 #ifndef NDNSF_DI_ADAPTERS_DEEPSEEK_GGUF_STRATA_SESSION_HPP
 #define NDNSF_DI_ADAPTERS_DEEPSEEK_GGUF_STRATA_SESSION_HPP
 
+#include "expert-parallel.hpp"
+
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ndnsf::di::deepseek {
+
+/** Read a required single-valued option from the bound backend arguments. */
+const std::string&
+requireStrataOption(const std::vector<std::string>& args, std::string_view name);
+
+/** Fixed CUDA reserve checked after READY and before each resident reuse. */
+struct GgufStrataDeviceBudget
+{
+  explicit GgufStrataDeviceBudget(const std::vector<std::string>& args);
+
+  void
+  requireHeadroom() const;
+
+  int device = 0;
+  std::uint64_t reserveMiB = 0;
+};
+
+/** One local role of a selected EP group. The exchange callback must carry
+ * remote requests and results through admitted DI tensor dependencies.
+ */
+struct GgufStrataExpertRole
+{
+  ExpertParallelPlan plan;
+  std::size_t rank;
+  std::size_t hotSlots;
+  ExpertParallelPlan::Dispatch dispatch;
+  std::function<void()> requireActive = {};
+  // All ordered IDs accompany just this rank's compact rows. The callback
+  // verifies the peer's identical route sequence before returning its rows.
+  using Gather = std::function<std::vector<float>(const ExpertContributions&)>;
+  Gather gather = {};
+
+  bool
+  validCallbacks() const
+  {
+    if (gather)
+      return !dispatch && plan.degree() == 2 && plan.topK() == 8 && plan.layers() <= 65536;
+    return (rank == 0) == static_cast<bool>(dispatch);
+  }
+};
 
 /** One owned local Strata 0.1.77 `--serve` child process.
  *
  * The caller supplies the complete, already-bound argv.  argv[0] must be an
  * absolute executable path; this class never uses a shell, searches PATH, or
- * appends model, device or runtime settings.  stdout carries protocol bytes
+ * appends model or device settings. A selected expert role adds its own
+ * partition and private relay descriptors.  stdout carries protocol bytes
  * only; stderr is inherited/borrowed from the caller and is never merged into
  * the protocol stream.
  *
@@ -61,7 +105,27 @@ public:
                     std::uint32_t vocabularySize,
                     std::chrono::milliseconds timeout,
                     const std::vector<std::string>& environment = {});
+  GgufStrataSession(std::vector<std::string> argv, std::uint32_t contextTokens,
+                    std::uint32_t vocabularySize, std::chrono::milliseconds timeout,
+                    std::vector<std::string> environment, GgufStrataExpertRole role);
   ~GgufStrataSession();
+
+  /** Bind a new admitted request to the same idle expert shard. */
+  void
+  bindExpertExecution(GgufStrataExpertRole role, std::chrono::milliseconds timeout);
+
+  /** Poll briefly for the next local dual-trunk relay frame until this role is released. */
+  void
+  enableGatherPolling();
+
+  /** Release request callbacks once generation and relay work have drained. */
+  void
+  releaseExpertExecution();
+
+  /** Run only this expert role's admitted assignments on its own backend. */
+  ExpertContributions
+  computeExperts(const ExpertBatch& batch, const std::function<void()>& requireActive);
+
 
   GgufStrataSession(const GgufStrataSession&) = delete;
   GgufStrataSession& operator=(const GgufStrataSession&) = delete;
@@ -100,6 +164,10 @@ public:
    */
   void stopAndDrain();
 
+  /** Reap the backend and report whether it exited zero without escalation. */
+  bool
+  close() noexcept;
+
   /** True while the owned child has not been reaped and no poison is recorded.
    *
    * This probe performs no I/O. An unexpected child exit is observed by the
@@ -110,10 +178,18 @@ public:
   /** Probe a child outside the token path without reaping it. */
   bool isAlive() const noexcept;
 
+  /** Sample the idle child's private anonymous footprint outside the token path. */
+  std::uint64_t privateHostBytes() const;
+
   /** Provider-local identity of the live process instance. */
   std::uint64_t instanceIdentity() const noexcept;
 
 private:
+  void
+  launch(std::vector<std::string> argv, std::uint32_t contextTokens,
+         std::uint32_t vocabularySize, std::chrono::milliseconds timeout,
+         const std::vector<std::string>& environment);
+
   struct Process;
   std::unique_ptr<Process> m_process;
 };

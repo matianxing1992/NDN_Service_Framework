@@ -419,6 +419,24 @@ parseKbField(const std::string& text, const std::string& field,
 
 } // namespace
 
+std::uint64_t
+LinuxProviderResourceProbe::privateAnonymousBytes(int pid)
+{
+  if (pid <= 0)
+    return 0;
+  const auto row = readProcText("/proc/" + std::to_string(pid) + "/smaps_rollup",
+                                std::chrono::milliseconds(250));
+  std::uint64_t rss = 0, dirty = 0, anon = 0;
+  if (row.status != ResourceProbeStatus::Measured ||
+      !parseKbField(row.content, "Rss", rss) ||
+      !parseKbField(row.content, "Private_Dirty", dirty) ||
+      !parseKbField(row.content, "Anonymous", anon) || dirty > rss || anon > rss)
+    return 0;
+  // Count only the guaranteed intersection, excluding file cache and shared pages.
+  const auto fileOrOther = rss - anon;
+  return dirty > fileOrOther ? dirty - fileOrOther : 0;
+}
+
 class LinuxProviderResourceProbe::Impl
 {
 public:

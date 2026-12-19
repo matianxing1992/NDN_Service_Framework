@@ -157,7 +157,8 @@ QwenTpRankRange
 parseQwenTpRankRange(const std::string& wire, const QwenTpShape& shape);
 
 std::vector<QwenTpRankRange>
-resolveQwenTpRankRanges(const QwenTpShape& shape, const std::vector<std::uint64_t>& weights);
+resolveQwenTpRankRanges(const QwenTpShape& shape, const std::vector<std::uint64_t>& weights,
+                        bool allowUnevenEqual = false);
 
 std::vector<QwenRankLayerSlices>
 planQwenTensorSlices(const QwenTpShape& shape, const QwenTpRankRange& range,

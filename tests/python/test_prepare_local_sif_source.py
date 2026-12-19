@@ -45,6 +45,23 @@ def test_source_archive_excludes_host_binaries_and_build_output(tmp_path):
                if isinstance(node, ast.Assign) and any(
                    isinstance(target, ast.Name) and target.id == "asset_tools" for target in node.targets)]
     assert assets and set(assets) <= set(names)
+    ep_sources = {
+        "NDNSF-DistributedInference/FastNDNFowarding/fast-ndn-forwarding.cpp",
+        "Experiments/qwen4-ep/expert-stream-actor.cpp",
+        "Experiments/qwen4-ep/selected-expert.hpp",
+        "Experiments/qwen4-ep/tensor-exchange.hpp",
+        "Experiments/qwen4-ep/tensor-segment.hpp",
+    }
+    ep_assets = {
+        "Experiments/qwen4-ep/run-expert-stream.py",
+        "Experiments/qwen4-ep/expert_coverage.py",
+        "Experiments/qwen4-ep/expert-stream.policies",
+        "Experiments/qwen4-ep/reference-4096-512-sm86-main-e21146d34.json",
+        "tests/minindn/prepare_spec226_keychain.sh",
+        "tests/minindn/trust-schema.conf",
+    }
+    assert ep_sources <= set(names)
+    assert ep_assets <= set(assets)
     assert "pythonWrapper/src/ndnsf/_ndnsf.cpp" in names
     assert "examples/App_ServiceController.cpp" in names
     assert "examples/DI_NativeArtifactAuthority.cpp" in names

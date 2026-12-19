@@ -122,6 +122,32 @@ class Spec170PlacementV3Test(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "resident.*device memory"):
                 ProviderOfferV3.from_bytes(canonical_bytes(wire))
 
+    def test_resident_host_private_bytes_round_trip_and_validation(self):
+        base = offer(devices=("cuda:0",))
+        self.assertNotIn(b"resident_host_private_bytes", base.to_bytes())
+        proof = replace(base.residency[0], backend="gguf-strata-folder-cuda",
+                        tier=ResidencyTierV3.GPU, device_set=("cuda:0",),
+                        residency_class="LOADED_RUNTIME", resident_warm_device_memory_mb=1024)
+        warm_without_host = replace(base, residency=(proof,))
+        self.assertNotIn(b"resident_host_private_bytes", warm_without_host.to_bytes())
+        observed = replace(
+            base, residency=(replace(
+                proof, resident_host_private_bytes=(1 << 32) + 1),),
+            backends=("gguf-strata-folder-cuda",),
+            capabilities=("gguf-resident-warm-device-memory-v1",))
+        decoded = ProviderOfferV3.from_bytes(observed.to_bytes())
+        self.assertEqual(decoded.to_bytes(), observed.to_bytes())
+        self.assertEqual(decoded.digest(), observed.digest())
+        for invalid in (None, True, 0, -1, 1 << 64, 3.5):
+            wire = json.loads(observed.to_bytes())
+            wire["residency"][0]["resident_host_private_bytes"] = invalid
+            with self.assertRaises(ValueError):
+                ProviderOfferV3.from_bytes(canonical_bytes(wire))
+        wire = json.loads(observed.to_bytes())
+        del wire["residency"][0]["resident_warm_device_memory_mb"]
+        with self.assertRaises(ValueError):
+            ProviderOfferV3.from_bytes(canonical_bytes(wire))
+
 
 if __name__ == "__main__":
     unittest.main()

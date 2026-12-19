@@ -32,22 +32,6 @@ processCpuTimeUs() noexcept
     return std::nullopt;
 }
 
-std::optional<std::uint64_t>
-threadCpuTimeUs() noexcept
-{
-#ifdef CLOCK_THREAD_CPUTIME_ID
-    timespec value{};
-    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) == 0 &&
-        value.tv_sec >= 0 && value.tv_nsec >= 0 && value.tv_nsec < 1000000000L) {
-        const auto seconds = static_cast<std::uint64_t>(value.tv_sec);
-        const auto micros = static_cast<std::uint64_t>(value.tv_nsec) / 1000;
-        if (seconds <= (std::numeric_limits<std::uint64_t>::max() - micros) / 1000000)
-            return seconds * 1000000 + micros;
-    }
-#endif
-    return std::nullopt;
-}
-
 bool
 envFlagEnabled(const char* name)
 {
@@ -111,6 +95,22 @@ wallMicroseconds()
 }
 
 } // namespace
+
+std::optional<std::uint64_t>
+timelineThreadCpuMicroseconds() noexcept
+{
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    timespec value{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) == 0 &&
+        value.tv_sec >= 0 && value.tv_nsec >= 0 && value.tv_nsec < 1000000000L) {
+        const auto seconds = static_cast<std::uint64_t>(value.tv_sec);
+        const auto micros = static_cast<std::uint64_t>(value.tv_nsec) / 1000;
+        if (seconds <= (std::numeric_limits<std::uint64_t>::max() - micros) / 1000000)
+            return seconds * 1000000 + micros;
+    }
+#endif
+    return std::nullopt;
+}
 
 uint64_t
 timelineSteadyMicroseconds()
@@ -220,7 +220,7 @@ logTimelineTrace(const std::string& role,
        << " thread_id=" << std::this_thread::get_id();
     if (const auto cpu = processCpuTimeUs())
         os << " process_cpu_us=" << *cpu;
-    if (const auto cpu = threadCpuTimeUs())
+    if (const auto cpu = timelineThreadCpuMicroseconds())
         os << " thread_cpu_us=" << *cpu;
     for (const auto& field : fields) {
         os << " " << field.first << "=" << field.second;

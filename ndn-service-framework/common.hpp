@@ -69,6 +69,7 @@
 
 
 namespace ndn_service_framework{
+    enum class CollaborationMemberAuthMode { AsymmetricSignature, SessionMac, DirectionMac };
     namespace test {
       struct InvocationNamesOracle;
       struct ProducerPacketValidationOracle;
@@ -713,6 +714,21 @@ namespace ndn_service_framework{
         /** Validate a manifest root against the normal scheme and capture its live trust fence. */
         void
         validateManifestRoot(const ndn::Data& data, const SegmentManifestScope& scope,
+          std::function<void(std::optional<ValidatedManifestRoot>)> completed);
+
+        /** Validate a manifest root authenticated with the per-object MAC.
+         *
+         *  The approved Spec 285 edge-salt exception authenticates the root
+         *  with the edge MAC instead of the Producer signature. The scope and
+         *  name checks stay identical; only the authenticator changes. */
+        void
+        validateManifestRootWithSessionMac(const ndn::Data& data, const SegmentManifestScope& scope,
+                                           const std::vector<std::uint8_t>& sessionKey,
+                                           std::function<void(std::optional<ValidatedManifestRoot>)> completed);
+
+        void
+        validateManifestRootWithMac(const ndn::Data& data, const SegmentManifestScope& scope,
+          const std::vector<std::uint8_t>& key, CollaborationMemberAuthMode mode,
           std::function<void(std::optional<ValidatedManifestRoot>)> completed);
 
         /** Await root validation on a handler worker with the shared Producer admission budget. */

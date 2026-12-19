@@ -216,7 +216,7 @@ NdnsfIntegrationEnvironment::NdnsfIntegrationEnvironment(BootstrapProfile profil
     }
   } trustFileGuard;
   ndn::DummyClientFace::Options faceOptions;
-  faceOptions.enablePacketLogging = true;
+  faceOptions.enablePacketLogging = m_profile.enablePacketLogging;
   faceOptions.enableRegistrationReply = true;
 
   if (m_profile.trustSchemaPath.empty()) {

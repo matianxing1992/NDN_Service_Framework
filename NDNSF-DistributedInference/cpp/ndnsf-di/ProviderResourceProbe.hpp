@@ -243,6 +243,10 @@ public:
   using TextReader = std::function<ResourceTextRead(
     const std::string&, std::chrono::milliseconds)>;
 
+  /** Conservative private anonymous residency of a live owned process, or zero. */
+  static std::uint64_t
+  privateAnonymousBytes(int pid);
+
   explicit LinuxProviderResourceProbe(ProviderResourceProbeConfig config,
                                       TextReader reader = {});
   ~LinuxProviderResourceProbe() override;

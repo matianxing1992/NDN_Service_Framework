@@ -1924,6 +1924,14 @@ main(int argc, char** argv)
             }, std::move(evidence));
         });
     }
+    if (options.serve && nativeOfferConfig) {
+      for (const auto& backend : nativeOfferConfig->backends) {
+        if (!factory->hasBackend(backend)) {
+          throw std::invalid_argument(
+            "signed native offer requests unsupported backend: " + backend);
+        }
+      }
+    }
     {
       std::ostringstream record;
       record << "NDNSF_DI_NATIVE_PROVIDER_BACKENDS_READY onnxruntime=1"
@@ -2036,6 +2044,7 @@ main(int argc, char** argv)
               row.runtimeGeneration = observed->runtimeGeneration;
               row.residentDeviceMemoryMb = observed->memoryMb;
               row.residentWarmDeviceMemoryMb = observed->warmDeviceMemoryMb;
+              row.residentHostPrivateBytes = observed->privateHostBytes;
               observations.push_back(std::move(row));
             }
             return observations;

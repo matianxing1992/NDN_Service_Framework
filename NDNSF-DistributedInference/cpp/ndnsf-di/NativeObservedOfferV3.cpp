@@ -79,7 +79,7 @@ NativeResidencyObservationV3 residency(NativeJson& value)
     "residency_class", "identity_digest", "assembly_spec_digest", "model_manifest_digest",
     "artifact_profile_digest", "graph_digest", "backend", "protection_epoch", "runtime_generation",
     "fencing_token", "missing_verified_bytes", "estimated_assembly_ms", "estimated_load_ms",
-    "resident_device_memory_mb", "resident_warm_device_memory_mb"});
+    "resident_device_memory_mb", "resident_warm_device_memory_mb", "resident_host_private_bytes"});
   NativeResidencyObservationV3 result;
   required(value, {"artifact_digest", "role", "rank", "tier"});
 #define TEXT(member, key) result.member = field<std::string>(value, key)
@@ -112,6 +112,11 @@ NativeResidencyObservationV3 residency(NativeJson& value)
             result.residencyClass == "LOADED_RUNTIME" && result.tier == "GPU" &&
             result.backend == GGUF_STRATA_CUDA_BACKEND,
             "invalid warm resident device memory observation");
+  }
+  if (value.contains("resident_host_private_bytes")) {
+    result.residentHostPrivateBytes = field<std::uint64_t>(value, "resident_host_private_bytes");
+    require(result.residentWarmDeviceMemoryMb != 0 && result.residentHostPrivateBytes != 0,
+            "invalid resident private host memory observation");
   }
 #undef TEXT
 #undef UINT
