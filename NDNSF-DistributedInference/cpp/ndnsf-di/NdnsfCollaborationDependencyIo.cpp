@@ -1417,14 +1417,39 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                   << " count=" << count << " first=" << memberNames.front().toUri()
                   << std::endl;
       }
+      struct DecodedMember
+      {
+        using ExactName = ProviderGroupCoordinator::ExactSegmentName;
+
+        DecodedMember(ndn::Name&& name, const ExactName* first)
+          : exactName(std::move(name), first)
+        {
+        }
+
+        ExactName exactName;
+        SealedCollectiveOperationV1 decoded;
+        ndn::span<const std::uint8_t> ciphertext;
+      };
+      std::vector<DecodedMember> decodedMembers;
+      // Core owns a copy of the requested names. Prepare their canonical forms
+      // while the read is in flight, without inspecting any unverified content.
+      const auto prepareMembers = [&] {
+        decodedMembers.reserve(count);
+        for (auto& name : memberNames) {
+          const auto* first = decodedMembers.empty() ? nullptr : &decodedMembers.front().exactName;
+          decodedMembers.emplace_back(std::move(name), first);
+        }
+      };
       if (serial) {
         if (serial->afterStart)
           serial->afterStart();
-        if (m_pollSerial) {
-          const auto until = std::min(authority.deadline,
-                                      ReadClock::now() + std::chrono::microseconds(800));
+        const auto until = m_pollSerial
+          ? std::min(authority.deadline, ReadClock::now() + std::chrono::microseconds(800))
+          : authority.deadline;
+        if (count <= memberWindow)
+          prepareMembers();
+        if (m_pollSerial)
           memberOperation.pollMemberDataUntil(until);
-        }
         // Preserve the stream's activity checks and the exact operation's
         // own deadline/abort path in get(). Unwinding cancels the operation.
         while (ReadClock::now() < authority.deadline &&
@@ -1449,21 +1474,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       // totals, so they must be known exactly before any segment is accepted;
       // this AEAD does not expand, so each segment's ciphertext size is its
       // plaintext size.
-      struct DecodedMember
-      {
-        using ExactName = ProviderGroupCoordinator::ExactSegmentName;
-
-        DecodedMember(ndn::Name&& name, const ExactName* first)
-          : exactName(std::move(name), first)
-        {
-        }
-
-        ExactName exactName;
-        SealedCollectiveOperationV1 decoded;
-        ndn::span<const std::uint8_t> ciphertext;
-      };
-      std::vector<DecodedMember> decodedMembers;
-      decodedMembers.reserve(memberBatch->contents.size());
+      if (decodedMembers.empty())
+        prepareMembers();
       std::uint64_t sealedTotalBytes = 0;
       std::uint64_t sealedSegmentSize = 0;
       for (std::size_t index = 0; index < memberBatch->contents.size(); ++index) {
@@ -1474,10 +1486,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         }
         // Core charged the full authenticated wire against memberWireLimit.
         // memberBatch owns the Content bytes through both passes.
-        // The exact fetch is complete. Keep its names in their final slots
-        // through both passes, without copying the immutable Name and URI.
-        auto& member = decodedMembers.emplace_back(
-          std::move(memberNames[index]), index == 0 ? nullptr : &decodedMembers.front().exactName);
+        auto& member = decodedMembers[index];
         ndn::span<const std::uint8_t> borrowedCiphertext;
         auto& decoded = member.decoded;
         decoded = ProviderGroupCoordinator::decodeSegmentImpl(
@@ -1506,7 +1515,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       // members in the same exact-name order as the read.
       TensorBundle memberBundle;
       memberBundle.name = edge.tensors.size() == 1 ? edge.tensors.front() : edge.plannedDataName;
-      memberBundle.payload.reserve(static_cast<std::size_t>(sealedTotalBytes));
+      if (count > 1)
+        memberBundle.payload.reserve(static_cast<std::size_t>(sealedTotalBytes));
       ProviderGroupCoordinator::DirectionBatch batch;
       for (std::size_t index = 0; index < decodedMembers.size(); ++index) {
         auto& member = decodedMembers[index];
@@ -1578,8 +1588,13 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         if (memberDiag) {
           std::cout << "NDNSF_MEMBER_ONLY_ACCEPT_OK index=" << index << std::endl;
         }
-        memberBundle.payload.insert(memberBundle.payload.end(),
-                                    accepted.second.begin(), accepted.second.end());
+        if (count == 1) {
+          memberBundle.payload = std::move(accepted.second);
+        }
+        else {
+          memberBundle.payload.insert(memberBundle.payload.end(),
+                                      accepted.second.begin(), accepted.second.end());
+        }
       }
       if (memberBundle.payload.size() != sealedTotalBytes) {
         throw std::runtime_error("member-only reconstructed content mismatch");
