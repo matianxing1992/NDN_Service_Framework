@@ -3739,7 +3739,7 @@ namespace ndn_service_framework{
 
         private:
             // Disjoint admitted batches may occupy unused FIFO slots in publication
-            // order. Only an explicit exact lookup can skip implicit digest indexing.
+            // order. Manifest sources already carry their full-wire digests.
             ndn::InMemoryStorageFifo m_indexedIms;
             std::vector<std::shared_ptr<const ndn::Data>> m_unindexedMembers;
 

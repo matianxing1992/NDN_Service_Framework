@@ -20,7 +20,8 @@ struct ExactPublicationOracle
   static auto
   publishManifest(ServiceProvider::CollaborationContext& context, const SegmentManifestScope& scope,
                   uint32_t count = 2, ndn::span<const uint8_t> app = {}, uint64_t diskLimit = 0,
-                  uint32_t maxSourceSegments = 4096)
+                  uint32_t maxSourceSegments = 4096,
+                  CollaborationTransferMetrics* metrics = nullptr)
   {
     std::vector<ndn::ConstBufferPtr> contents;
     contents.reserve(count);
@@ -29,7 +30,14 @@ struct ExactPublicationOracle
         static_cast<uint8_t>(2 * i + 1), static_cast<uint8_t>(2 * i + 2)}));
     }
     return context.publishManifestAuthenticatedExactData("manifest-authority", scope,
-      {maxSourceSegments, 65536, count}, contents, app, 60000, nullptr, diskLimit);
+      {maxSourceSegments, 65536, count}, contents, app, 60000, metrics, diskLimit);
+  }
+
+  static void
+  retireManifest(ServiceProvider::CollaborationContext& context,
+                 const ServiceProvider::CollaborationContext::ExactManifestPublication& original)
+  {
+    context.retireManifestAuthenticatedExactData("manifest-authority", original);
   }
 
   static ServiceProvider::ExactDataFetchOperation

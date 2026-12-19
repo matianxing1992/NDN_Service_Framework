@@ -4716,7 +4716,7 @@ namespace ndn_service_framework
     ServiceProvider::indexedImsLocked()
     {
       // Preserve insertion order for retries, competing publications and
-      // prefix/implicit-digest lookups. The caller owns _cache_mutex.
+      // general lookups. The caller owns _cache_mutex.
       if (!m_unindexedMembers.empty()) {
         // IMS populates Data's mutable full name. Decode from the same signed
         // wire so a reader of the original never races that lazy write.
@@ -4731,13 +4731,41 @@ namespace ndn_service_framework
     ServiceProvider::findImsLocked(const ndn::Interest& interest)
     {
       const auto& name = interest.getName();
-      if (interest.getCanBePrefix() || (!name.empty() && name.get(-1).isImplicitSha256Digest()))
+      if (interest.getCanBePrefix())
+        return indexedImsLocked().find(interest);
+
+      const auto& packets = m_unindexedMembers;
+      const bool full = !name.empty() && name.get(-1).isImplicitSha256Digest();
+      // Only manifest sources carry FinalBlock. They occupy the FIFO in
+      // descending order, followed by the pages and root. Their full names
+      // are already computed. A position hint never replaces digest matching.
+      if (!packets.empty() && packets.front()->getFinalBlock()) {
+        const auto end = name.size() - full;
+        if (end && name.get(end - 1).isSegment()) {
+          const auto last = packets.front()->getFinalBlock()->toSegment();
+          const auto segment = name.get(end - 1).toSegment();
+          if (segment <= last && last - segment < packets.size()) {
+            const auto& packet = packets[last - segment];
+            if (interest.matchesData(*packet))
+              return packet;
+          }
+        }
+        // A root at the object prefix can itself end in a segment component.
+        for (auto i = packets.rbegin(); i != packets.rend() && !(*i)->getFinalBlock(); ++i) {
+          if (interest.matchesData(**i))
+            return *i;
+        }
+        // The next root can be requested before this batch is acknowledged.
+        // All sources are contiguous and all control names were checked above.
+        // An exact miss can only hit an older, already indexed publication.
+        return m_indexedIms.find(interest);
+      }
+      if (full)
         return indexedImsLocked().find(interest);
 
       // Contiguous segments of the newest batch can be located from the
       // FIFO tail. A segment number is only a hint: earlier batches can
       // reuse it, and exact publications need not be in segment order.
-      const auto& packets = m_unindexedMembers;
       if (!packets.empty() && !name.empty() && name.get(-1).isSegment()) {
         const auto& tail = packets.back()->getName().get(-1);
         if (tail.isSegment()) {
@@ -7945,9 +7973,15 @@ namespace ndn_service_framework
             return;
         }
         if (!retainFinalReply) {
-            for (const auto& packet : publication.m_packets) {
-                m_provider.retireSerialPacketLocked(packet->getFullName(), packet->getName());
-            }
+          auto& batch = m_provider.m_unindexedMembers;
+          if (std::equal(batch.rbegin(), batch.rend(), publication.m_packets.begin(),
+                         publication.m_packets.end())) {
+            batch.clear();
+          }
+          else {
+            for (const auto& packet : publication.m_packets)
+              m_provider.retireSerialPacketLocked(packet->getFullName(), packet->getName());
+          }
         }
         else {
             std::vector<ndn::Name> names;
@@ -8096,6 +8130,16 @@ namespace ndn_service_framework
             m_provider.retainExactPackets(m_retainedExactPacketSet, m_assignment.workDeadline,
                 maxRetainedDiskBytes, publication.m_packets, current);
         }
+        else if (macRoot && metrics->memberAuthMode == CollaborationMemberAuthMode::DirectionMac &&
+                 present.empty() && missing.size() <= MAX_IN_MEMORY_RESPONSE_SEGMENTS) {
+          // indexedImsLocked drained the previous batch. Reserve only unused
+          // FIFO slots, in the same order as insert below. Finish lazy digest
+          // computation before sharing these immutable originals with the Face.
+          for (const auto& packet : publication.m_packets)
+            packet->getFullName();
+          m_provider.m_unindexedMembers.assign(publication.m_packets.rbegin(),
+                                              publication.m_packets.rend());
+        }
         else {
             try {
                 // Cache readers share the lock. Insert members before the root.
@@ -8118,6 +8162,8 @@ namespace ndn_service_framework
         for (const auto& packet : publication.m_packets) {
             m_provider.collectPendingImsInterestsLocked(*packet, false, true, toSend, packet);
         }
+        // Both explicit and full names were drained above. Registration rechecks
+        // the same cache under this lock, so unrelated waiters can stay pending.
         cacheLock.unlock();
         enqueueDataOnFace(m_provider.m_face, std::move(toSend));
         if (metrics) {

@@ -352,6 +352,13 @@ struct TensorOriginalOracle
     return provider.m_unindexedMembers.size();
   }
 
+  static std::shared_ptr<const ndn::Data>
+  lookup(ServiceProvider& provider, const ndn::Interest& interest)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    return provider.findImsLocked(interest);
+  }
+
   static bool publishBatch(ServiceProvider& provider,
                            const std::vector<std::pair<ndn::Name, ndn::Buffer>>& objects,
                            std::vector<std::shared_ptr<const ndn::Data>>& originals,
@@ -3246,6 +3253,114 @@ BOOST_AUTO_TEST_CASE(ExactBatchNamesRemainOwnedAndOrdered)
     face.receive(*original);
     BOOST_CHECK_EQUAL(face.getNPendingInterests(), before);
   }
+}
+
+BOOST_AUTO_TEST_CASE(DirectionManifestFifoPreservesImplicitDigests)
+{
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  using Context = ndn_service_framework::test::ExactPublicationOracle;
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 1;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  auto& producer = environment.provider(0);
+  ServiceProvider::CollaborationAssignment assignment;
+  assignment.role = "manifest-authority";
+  assignment.service = profile.serviceName;
+  assignment.workDeadline = std::chrono::steady_clock::now() + 60s;
+  assignment.workCurrent = [] { return true; };
+  ServiceProvider::CollaborationContext context(
+    producer, profile.userIdentity, ndn::Name("/request/pages"), RequestMessage(), assignment);
+  CollaborationTransferMetrics metrics;
+  metrics.memberAuthMode = CollaborationMemberAuthMode::DirectionMac;
+  metrics.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x59);
+  metrics.rootUsesMemberMac = true;
+  const SegmentManifestScope scope{producer.getName(),
+                                   ndn::Name(producer.getName()).append("pages")};
+  const auto publish = [&] (uint32_t count) {
+    return Context::publishManifest(context, scope, count, {}, 0, count, &metrics);
+  };
+  const auto lookup = [&] (const ndn::Name& name) {
+    return Oracle::lookup(producer, Oracle::pendingInterest(name));
+  };
+  constexpr uint32_t count = SegmentManifestVerifier::SOURCE_PACKETS_PER_PAGE + 1;
+  ndn::Data first(scope.sourceName(0));
+  first.setFinalBlock(ndn::name::Component::fromSegment(count - 1));
+  first.setFreshnessPeriod(ndn::time::milliseconds(60000)).setContent(ndn::Buffer{1, 2});
+  ServiceProvider::signCollaborationDataWithMac(first, *metrics.sessionMacKey,
+                                                metrics.memberAuthMode);
+  std::vector<ndn::Block> sent;
+  ndn::signal::ScopedConnection connection =
+    environment.providerFace(0).onSendData.connect([&] (const ndn::Data& data) {
+      if (data.getName() == first.getName())
+        sent.push_back(data.wireEncode());
+    });
+  Oracle::remember(producer, Oracle::pendingInterest(first.getFullName()));
+  auto receipt = publish(count);
+  BOOST_REQUIRE(receipt);
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(producer), 0U);
+  BOOST_REQUIRE_EQUAL(Oracle::unindexedCount(producer), count + 3);
+  for (const auto& name : {scope.rootName(), scope.pageName(1), scope.pageName(0),
+                           scope.sourceName(count - 1), scope.sourceName(1), first.getName()}) {
+    const auto packet = lookup(name);
+    BOOST_REQUIRE(packet);
+    BOOST_CHECK(packet->getName() == name);
+    const auto retried = lookup(packet->getFullName());
+    BOOST_REQUIRE(retried);
+    BOOST_CHECK(retried->wireEncode() == packet->wireEncode());
+  }
+  // A pipelined consumer can ask for the next root before acknowledging this one.
+  const SegmentManifestScope next{producer.getName(),
+                                  ndn::Name(producer.getName()).appendSegment(1), {}, true};
+  BOOST_CHECK(!lookup(next.rootName()));
+  Oracle::remember(producer, Oracle::pendingInterest(next.rootName()));
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(producer), 1U);
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), count + 3);
+  Context::retireManifest(context, *receipt);
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 1U);
+  BOOST_CHECK(!lookup(first.getFullName()));
+  environment.pumpUntil([&] { return !sent.empty(); });
+  BOOST_REQUIRE_EQUAL(sent.size(), 1U);
+  BOOST_CHECK(sent.front() == first.wireEncode());
+
+  receipt = publish(count);
+  BOOST_REQUIRE(receipt);
+  const auto other = lookup(scope.sourceName(1));
+  BOOST_REQUIRE(other);
+  auto wrong = first.getName();
+  wrong.append(other->getFullName().get(-1));
+  BOOST_CHECK(!lookup(wrong));
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), count + 3);
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 1U);
+  BOOST_REQUIRE(lookup(first.getFullName()));
+  BOOST_CHECK_THROW(publish(2), std::invalid_argument);
+  Context::retireManifest(context, *receipt);
+  BOOST_CHECK(!lookup(first.getName()));
+
+  receipt = Context::publishManifest(context, next, 2, {}, 0, 2, &metrics);
+  BOOST_REQUIRE(receipt);
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 0U);
+  BOOST_REQUIRE(lookup(next.rootName()));
+  Context::retireManifest(context, *receipt);
+  BOOST_CHECK(!lookup(next.rootName()));
+
+  receipt = publish(2);
+  BOOST_REQUIRE(receipt);
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 3U);
+  BOOST_REQUIRE(Oracle::lookup(producer, Oracle::pendingInterest(scope.objectPrefix, true)));
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  Context::retireManifest(context, *receipt);
+  BOOST_CHECK(!lookup(scope.rootName()));
+
+  // The pages and root also consume slots. 254 sources need 257 entries.
+  receipt = publish(254);
+  BOOST_REQUIRE(receipt);
+  BOOST_CHECK_EQUAL(Oracle::unindexedCount(producer), 0U);
+  BOOST_REQUIRE(lookup(scope.sourceName(253)));
+  Context::retireManifest(context, *receipt);
+  BOOST_CHECK(!lookup(scope.sourceName(253)));
 }
 
 BOOST_AUTO_TEST_CASE(DirectionMembersDeferOnlyUnusedFullNames)
