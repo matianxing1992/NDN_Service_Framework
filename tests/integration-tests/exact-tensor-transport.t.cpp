@@ -3170,6 +3170,8 @@ BOOST_AUTO_TEST_CASE(ExactBatchNamesRemainOwnedAndOrdered)
   const auto base = ndn::Name(producer.getName()).append("exact-order");
   const auto high = ndn::Name(base).appendSegment(256);
   const auto low = ndn::Name(base).appendSegment(1);
+  const auto middle = ndn::Name(base).appendSegment(2);
+  const auto last = ndn::Name(base).appendSegment(257);
   CollaborationTransferMetrics auth;
   auth.memberAuthMode = CollaborationMemberAuthMode::DirectionMac;
   auth.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5a);
@@ -3190,8 +3192,13 @@ BOOST_AUTO_TEST_CASE(ExactBatchNamesRemainOwnedAndOrdered)
                                         auth, 4096);
   BOOST_REQUIRE(duplicate.wait_for(0ms) == std::future_status::ready);
   BOOST_CHECK(!duplicate.get());
+  // Check both endpoints of overlapping runs, and repeats after the split
+  // even when the last name is strictly below the first.
   for (const auto& names : std::vector<std::vector<ndn::Name>>{
-         {low, high, high}, {low, high, low}, {low, ndn::Name(), high}}) {
+         {low, high, high}, {low, high, low}, {low, ndn::Name(), high},
+         {middle, high, low, middle}, {middle, high, low, high},
+         {high, last, low, low}, {high, last, middle, low, middle},
+         {high, last, ndn::Name(), low}}) {
     auto rejected = Oracle::fetchContent(consumer, names, producer.getName(), auth, 4096);
     BOOST_REQUIRE(rejected.wait_for(0ms) == std::future_status::ready);
     BOOST_CHECK(!rejected.get());
@@ -3215,6 +3222,35 @@ BOOST_AUTO_TEST_CASE(ExactBatchNamesRemainOwnedAndOrdered)
   BOOST_REQUIRE_EQUAL(result->contents.size(), 2U);
   BOOST_CHECK(result->contents[0] == ndn::Buffer{7});
   BOOST_CHECK(result->contents[1] == ndn::Buffer{9});
+
+  // Disjoint and interleaved runs must both preserve the requested order.
+  std::vector<std::shared_ptr<const ndn::Data>> extra;
+  BOOST_REQUIRE(Oracle::publishBatch(producer, {{middle, ndn::Buffer{3}}, {last, ndn::Buffer{5}}},
+                                     extra, &auth));
+  BOOST_REQUIRE_EQUAL(extra.size(), 2U);
+  const std::array names{low, middle, high, last};
+  const std::array packets{originals[1], extra[0], originals[0], extra[1]};
+  const std::array<std::uint8_t, 4> values{9, 3, 7, 5};
+  for (const auto& order : {std::array{2, 3, 0, 1}, std::array{1, 3, 0, 2}}) {
+    issued.clear();
+    std::vector<ndn::Name> requested;
+    std::vector<ndn::Buffer> expected;
+    for (auto index : order) {
+      requested.push_back(names[index]);
+      expected.push_back(ndn::Buffer{values[index]});
+    }
+    auto read = Oracle::fetchContent(consumer, requested, producer.getName(), auth, 4096);
+    for (std::size_t i = 0; i < order.size(); ++i) {
+      environment.pumpUntil([&] { return issued.size() > i; });
+      BOOST_REQUIRE_EQUAL(issued.size(), i + 1);
+      BOOST_REQUIRE(issued.back() == requested[i]);
+      face.receive(*packets[order[i]]);
+    }
+    environment.pumpUntil([&] { return read.wait_for(0ms) == std::future_status::ready; });
+    const auto ordered = read.get();
+    BOOST_REQUIRE(ordered.has_value());
+    BOOST_CHECK(ordered->contents == expected);
+  }
 
   // Drive the same Face from its owner while the reader assists verification.
   // A rejected packet cannot satisfy a later read with the correct key.

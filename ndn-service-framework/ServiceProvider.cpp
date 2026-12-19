@@ -80,15 +80,21 @@ namespace {
 // Only for synchronous checks over a batch that outlives the set.
 using ExactNameRefs = std::set<std::reference_wrapper<const ndn::Name>, std::less<ndn::Name>>;
 
-// A strictly increasing batch is its own unique index. Test whole typed names,
-// not segment numbers. Never reorder the caller's publication or result slots.
-template<typename Batch, typename Less>
+// Manifest reads put the root and pages before DATA. Each run is strictly
+// increasing, but DATA sorts before MANIFEST. Compare entire typed names
+// without rearranging the result slots.
 bool
-hasIncreasingNames(const Batch& batch, Less less)
+hasDisjointOrderedNames(const std::vector<ndn::Name>& names)
 {
-  return std::adjacent_find(batch.begin(), batch.end(), [&] (const auto& a, const auto& b) {
-    return !less(a, b);
-  }) == batch.end();
+  const auto nonIncreasing = [] (const ndn::Name& a, const ndn::Name& b) {
+    return !(a < b);
+  };
+  const auto split = std::adjacent_find(names.begin(), names.end(), nonIncreasing);
+  if (split == names.end())
+    return true;
+  // The second run must lie wholly below the first, including both endpoints.
+  return names.back() < names.front() &&
+         std::adjacent_find(std::next(split), names.end(), nonIncreasing) == names.end();
 }
 
 // HKDF-SHA256 (RFC 5869) with a fixed domain label; one 32-byte output block.
@@ -14933,9 +14939,9 @@ namespace ndn_service_framework
             freshnessMs <= 0 ? 60000 : freshnessMs);
         const auto workObserver = metrics != nullptr ? metrics->localWorkObserver :
             CollaborationLocalWorkObserver{};
-        const bool ordered = hasIncreasingNames(objects, [] (const auto& a, const auto& b) {
-          return a.first < b.first;
-        });
+        // The overlap lookup below needs one increasing range for lower_bound.
+        const bool ordered = std::adjacent_find(objects.begin(), objects.end(),
+          [] (const auto& a, const auto& b) { return !(a.first < b.first); }) == objects.end();
         ExactNameRefs names;
         for (const auto& object : objects) {
             if (object.first.empty() || object.second.empty() ||
@@ -15604,7 +15610,7 @@ namespace ndn_service_framework
             return rejected();
         }
         const bool invalidNames = [&] {
-          const bool ordered = hasIncreasingNames(dataNames, std::less<ndn::Name>{});
+          const bool ordered = hasDisjointOrderedNames(dataNames);
           ExactNameRefs uniqueNames;
           return dataNames.empty() ||
             std::any_of(dataNames.begin(), dataNames.end(), [&] (const ndn::Name& name) {
