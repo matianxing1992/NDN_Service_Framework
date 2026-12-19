@@ -131,6 +131,7 @@ BOOST_AUTO_TEST_CASE(ManifestOriginalsAnswerOrdinaryAndPendingDigestInterests)
   const SegmentManifestScope scope{provider.getName(),
     ndn::Name(provider.getName()).append("NDNSF").append("TP").appendVersion(1)};
 
+  context.trackExactPacketRetention();
   const auto handle = ExactPublicationOracle::publishManifest(context, scope);
   BOOST_REQUIRE(handle);
   std::vector<ndn::Data> received;
@@ -182,7 +183,22 @@ BOOST_AUTO_TEST_CASE(ManifestOriginalsAnswerOrdinaryAndPendingDigestInterests)
   allowTraffic();
   BOOST_CHECK_EQUAL(received.size(), 3U);
 
+  const auto single = ndn::Name(provider.getName()).append("NDNSF").append("single");
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  BOOST_REQUIRE(ExactPublicationOracle::publish(context, single, {9}, nullptr, originals));
+  const SegmentManifestScope other{provider.getName(),
+    ndn::Name(provider.getName()).append("NDNSF").append("TP").appendVersion(2)};
+  wrongRequest.trackExactPacketRetention();
+  BOOST_REQUIRE(ExactPublicationOracle::publishManifest(wrongRequest, other));
   BOOST_REQUIRE(context.tryReleaseExactPacketRetention());
+  BOOST_CHECK_EQUAL(provider.evictImsPrefixForTest(scope.objectPrefix), 0U);
+  BOOST_CHECK_EQUAL(provider.evictImsPrefixForTest(single), 0U);
+  BOOST_CHECK_EQUAL(provider.evictImsPrefixForTest(other.objectPrefix), 3U);
+  const auto failed = ndn::Name(provider.getName()).append("NDNSF").append("failed");
+  BOOST_REQUIRE(ExactPublicationOracle::publish(wrongRequest, failed, {7}, nullptr, originals));
+  wrongRequest.fail("injected computation failure");
+  BOOST_CHECK_EQUAL(provider.evictImsPrefixForTest(failed), 0U);
+  BOOST_CHECK(!ExactPublicationOracle::publish(wrongRequest, failed, {7}, nullptr, originals));
   BOOST_CHECK(!ExactPublicationOracle::publishManifest(context, scope));
   BOOST_CHECK(!ExactPublicationOracle::replayManifest(context, *handle));
 }

@@ -4717,6 +4717,182 @@ BOOST_AUTO_TEST_CASE(GenerationBoundPeerAdmissionIsStrictOnEveryDeliveryPath)
   }
 }
 
+BOOST_AUTO_TEST_CASE(GenerationReusesTheWindowAfterCreditPressure)
+{
+  class WindowIo final : public DependencyIo, public PromptCancellableDependencyIo
+  {
+  public:
+    std::map<std::string, TensorBundle> replies;
+    std::set<std::string> started, deferred;
+    std::set<std::string> producers;
+    bool computing = false;
+
+    std::future<TensorBundle>
+    prefetchInput(const std::string&, const DependencyEdge& edge) override
+    {
+      if (!computing && !producers.insert(edge.producerProvider).second) {
+        deferred.insert(edge.scope);
+        throw ReadCreditExhausted();
+      }
+      if (!started.insert(edge.scope).second)
+        throw std::logic_error("duplicate accepted read");
+      std::promise<TensorBundle> reply;
+      reply.set_value(replies.at(edge.scope));
+      return reply.get_future();
+    }
+
+    bool
+    supportsPromptPrefetchCancellation(const DependencyEdge&) const noexcept override
+    {
+      return true;
+    }
+
+    PrefetchOperation
+    prefetchInputWithFirstReadBarrier(const std::string& session, const DependencyEdge& edge) override
+    {
+      return {prefetchInput(session, edge), {}};
+    }
+
+    void cancelPendingPrefetches() noexcept override {}
+    void publishOutput(const std::string&, const DependencyEdge&, const TensorBundle&) override {}
+  };
+
+  for (unsigned degree : {2U, 3U, 4U}) {
+    qwen::QwenTpShape shape;
+    shape.hidden = 2048; shape.layers = 1; shape.queryHeads = 48;
+    shape.kvHeads = 12; shape.headDim = 128; shape.ffn = 3072; shape.vocab = 151936;
+    NativeExecutionPlan plan;
+    qwen::projectQwenTpPlan(plan, shape, degree, "entry", "S0R0");
+    auto shared = plan;
+    ndnsf::di::detail::coalesceSharedTensorPartials(shared);
+    BOOST_REQUIRE_NO_THROW(shared.validateSteps());
+    BOOST_CHECK_EQUAL(shared.dependencies.size(), 2 * degree);
+    BOOST_CHECK_EQUAL(nativeStepCommunicationCost(shared).remoteEdges, 2 * degree * (degree - 1));
+    NativeProviderAssignment assignment;
+    for (unsigned i = 0; i < degree; ++i)
+      assignment.providerByRole["S0R" + std::to_string(i)] = "/provider/" + std::to_string(i);
+    ProviderRoleWorker worker(1, 1, 16, std::chrono::seconds(5), 1);
+    for (unsigned epoch = 0; epoch < 3; ++epoch) {
+      ExecutionAttemptKey key;
+      key.requestId = "/request/window";
+      key.attemptEpoch = 1;
+      auto role = roleSpecFor(plan, "S0R0", key, assignment, "/provider/0");
+      GenerationEpochLineageV1 lineage;
+      lineage.requestId = key.requestId;
+      lineage.generationId = "0123456789abcdef0123456789abcdef";
+      lineage.streamEpoch = 1;
+      lineage.inferenceEpoch = epoch;
+      lineage.transitionKind = epoch ? GenerationEpochLineageV1::DECODE
+                                     : GenerationEpochLineageV1::PREFILL;
+      lineage.positionDigest = nativePlanningDigest("position");
+      lineage.planDigest = nativePlanningDigest("plan");
+      lineage.attemptEpoch = 1;
+      lineage.logicalPrefixTokenCount = epoch + 1;
+      lineage.logicalPrefixDigest = nativePlanningDigest("prefix");
+      lineage.producerRole = "S0R0";
+      lineage.consumerRole = "S0R1";
+      role.generationLineage = lineage;
+      role.inferenceEpoch = epoch;
+      role.workStatistics = makeNativeWorkStatistics();
+      auto io = std::make_shared<WindowIo>();
+      const auto values = [](const std::string& name) {
+        return makeEncodedTensorBundle(name, {NamedTensor{
+          name, TensorElementType::Float32, {2}, float32Payload({1.0f, 2.0f})}});
+      };
+      for (auto& edge : role.inputs) {
+        edge.declaredByV3 = edge.useNdnsfDataV1 = true;
+        edge.maxSegments = 1;
+        edge.producerProvider = assignment.providerByRole.at(edge.producerRole);
+        edge.manifestDataName = edge.producerProvider + "/MANIFEST/" + edge.scope;
+        auto stamp = lineage;
+        stamp.producerRole = edge.producerRole;
+        stamp.consumerRole = edge.consumerRole;
+        stamp.operationIndex = edge.collectiveOperationIndex;
+        auto reply = attachGenerationEpochLineage(values("partial"), stamp);
+        reply.expectedSegments = 1;
+        io->replies.emplace(edge.scope, std::move(reply));
+      }
+      std::map<std::string, TensorBundle> initial;
+      for (const auto& step : *role.steps)
+        for (const auto& slot : step.inputSlots)
+          if (slot.source == "EPOCH_INPUT")
+            initial.emplace(slot.slotId, values(slot.slotId));
+      const auto runner = [&](const RoleExecutionContext& context) {
+        io->computing = true;
+        std::map<std::string, TensorBundle> outputs;
+        for (const auto& slot : context.activeStep->outputSlots)
+          outputs.emplace(slot.slotId, values(slot.slotId));
+        return outputs;
+      };
+      auto result = worker.executeAsync(key.requestId, role, io, runner, initial);
+      result.get();
+      BOOST_CHECK_EQUAL(io->producers.size(), degree - 1);
+      BOOST_CHECK_EQUAL(io->deferred.size(), degree - 1);
+      BOOST_CHECK_EQUAL(io->started.size(), 2 * (degree - 1));
+      BOOST_CHECK_EQUAL(role.workStatistics->snapshot().counts.at("sum.accumulators"), 2U);
+    }
+  }
+
+  // PP holds the first slice during compute. A refused lookahead must
+  // resume at that same slice, including the shorter last block.
+  RoleSpec role;
+  role.role = "stage1";
+  role.requestId = "/request/prefill";
+  role.attemptEpoch = 1;
+  role.candidateDecodeStateIdentity.emplace();
+  role.candidateDecodeStateIdentity->prefixTokenCount = 1027;
+  auto& stamp = role.generationLineage.emplace();
+  stamp.requestId = role.requestId;
+  stamp.generationId = "0123456789abcdef0123456789abcdef";
+  stamp.streamEpoch = stamp.attemptEpoch = 1;
+  stamp.transitionKind = GenerationEpochLineageV1::PREFILL;
+  stamp.positionDigest = nativePlanningDigest("position");
+  stamp.planDigest = nativePlanningDigest("plan");
+  stamp.logicalPrefixTokenCount = 1027;
+  stamp.logicalPrefixDigest = nativePlanningDigest("prefix");
+  stamp.producerRole = "stage0";
+  stamp.consumerRole = "stage1";
+  auto io = std::make_shared<WindowIo>();
+  io->producers.insert("/provider/0");
+  std::map<std::string, TensorBundle> initial;
+  for (unsigned i = 0; i < 3; ++i) {
+    DependencyEdge edge;
+    edge.scope = "slice-" + std::to_string(i);
+    edge.producerProvider = "/provider/0";
+    edge.producerRole = "stage0";
+    edge.consumerRole = "stage1";
+    edge.operationKind = "PIPELINE";
+    edge.prefillTokenCount = 1027;
+    edge.prefillChunk = PrefillChunkContext{i * 512, i == 2 ? 3U : 512U};
+    auto bundle = makeEncodedTensorBundle(edge.scope, {NamedTensor{
+      "activation", TensorElementType::Float32, {1}, float32Payload({float(i)})}});
+    if (i == 0) {
+      role.inputs.push_back(edge);
+      initial.emplace(edge.scope, std::move(bundle));
+    }
+    else {
+      role.prefillInputs.push_back(edge);
+      io->replies.emplace(edge.scope, attachGenerationEpochLineage(bundle, stamp));
+    }
+  }
+  std::vector<std::uint32_t> offsets, lengths;
+  const auto runner = [&](const RoleExecutionContext& context) {
+    io->computing = true;
+    offsets.push_back(context.prefillChunk->position);
+    lengths.push_back(context.prefillChunk->count);
+    const auto& bundle = context.inputsByScope.at("slice-" + std::to_string(offsets.size() - 1));
+    if (decodeTensorBundleViews(bundle).size() != 1)
+      throw std::logic_error("prefill exposed lineage to runner");
+    return std::map<std::string, TensorBundle>{};
+  };
+  ProviderRoleWorker worker(1, 1, 16, std::chrono::seconds(5), 1);
+  worker.executeAsync(role.requestId, role, io, runner, std::move(initial)).get();
+  BOOST_CHECK(offsets == (std::vector<std::uint32_t>{0, 512, 1024}));
+  BOOST_CHECK(lengths == (std::vector<std::uint32_t>{512, 512, 3}));
+  BOOST_CHECK_EQUAL(io->deferred.count("slice-1"), 1U);
+  BOOST_CHECK_EQUAL(io->started.size(), 2U);
+}
+
 BOOST_AUTO_TEST_CASE(SealedSumRequiresEveryDeclaredContribution)
 {
   // A SUM over a subset would produce a different tensor while still looking
@@ -22861,56 +23037,44 @@ BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(GenerationReuse)
 
+NativeModelRunnerSpec
+makeReuseSpec(const std::filesystem::path& root, bool initOnly = false)
+{
+  const auto model = PlanAndPlacement::makeTinyRankGraph();
+  std::string wire;
+  BOOST_REQUIRE(model.SerializeToString(&wire));
+  const std::vector<std::uint8_t> bytes(wire.begin(), wire.end());
+  std::filesystem::create_directories(root);
+  NativeModelRunnerSpec spec;
+  spec.role = "S0R0";
+  spec.kind = "onnx";
+  spec.backend = qwen::QWEN_TENSOR_RUNNER_BACKEND;
+  spec.path = (root / "model.onnx").string();
+  {
+    std::ofstream out(spec.path, std::ios::binary);
+    BOOST_REQUIRE(out.write(wire.data(), wire.size()));
+  }
+  auto table = qwen::assembleQwenTpEntryTable(root, spec.role, bytes, 2);
+  BOOST_REQUIRE_EQUAL(table.size(), 6U);
+  if (initOnly) {
+    table.erase(std::remove_if(table.begin(), table.end(),
+      [](const auto& entry) { return entry.kind != "INIT"; }), table.end());
+  }
+  spec.metadata["tensorParallelEntries"] = qwen::qwenTpEntryTableJson(table);
+  spec.metadata["tensorParallelEntryRoot"] = root.string();
+  return spec;
+}
+
 BOOST_AUTO_TEST_CASE(ASecondTurnReusesThePreparedUnitAndItsChildSessions)
 {
   // Two prepared runs over the same assembled unit. The second is given the runner the first
   // produced, which is what the Provider's reuse cache does; the check is that the second run
   // executes steps without loading a session again.
-  const std::string modelDir = frozenModelDirectory();
-  const std::string source = modelDir + "/canonical-source.onnx";
-  const std::string sidecar = modelDir + "/model.onnx_data";
-  BOOST_REQUIRE_MESSAGE(!(!std::filesystem::is_regular_file(source)),
-    "required fixture unavailable: frozen export is absent");
-  std::ifstream graphIn(source, std::ios::binary);
-  const std::vector<std::uint8_t> graphBytes((std::istreambuf_iterator<char>(graphIn)),
-                                              std::istreambuf_iterator<char>());
-  const auto shape = qwen::deriveQwenTpShape(graphBytes, 28);
-
   const auto root = std::filesystem::temp_directory_path() /
-    ("spec224-reuse-" + std::to_string(getpid()));
+    ("tp-reuse-unit-" + std::to_string(getpid()));
   std::error_code cleanupError;
   std::filesystem::remove_all(root, cleanupError);
-  std::filesystem::create_directories(root / "S0R0", cleanupError);
-  std::filesystem::copy_file(source, root / "S0R0" / "model.onnx",
-                             std::filesystem::copy_options::overwrite_existing,
-                             cleanupError);
-  std::filesystem::create_hard_link(sidecar, root / "S0R0" / "model.onnx_data",
-                                    cleanupError);
-  if (cleanupError) {
-    cleanupError.clear();
-    std::filesystem::copy_file(sidecar, root / "S0R0" / "model.onnx_data",
-                               std::filesystem::copy_options::overwrite_existing,
-                               cleanupError);
-  }
-
-  ndnsf::di::NativeExecutionPlan plan;
-  qwen::projectQwenTpPlan(plan, shape, 2, "S0R0", "S0R0");
-  // One layer only: the reuse question is about the runner's lifetime, not the layer count.
-  std::vector<NativeExecutionStepSpec> steps;
-  for (const auto& step : plan.steps) {
-    if (step.unitId != "S0R0") continue;
-    if (step.stepId.find("/ATTN/0") != std::string::npos ||
-        step.stepId.find("/INIT") != std::string::npos)
-      steps.push_back(step);
-  }
-  BOOST_REQUIRE_GE(steps.size(), 2U);
-
-  NativeModelRunnerSpec spec;
-  spec.role = "S0R0";
-  spec.kind = "onnx";
-  spec.backend = "onnxruntime";
-  spec.path = (root / "S0R0" / "model.onnx").string();
-  qwen::configureQwenTpRankSpec(spec, 28, steps, 3392676128ULL, 2, 0, std::string{});
+  auto spec = makeReuseSpec(root);
   // The evidence a Provider reads is built from these fields, and a child without them reports
   // nothing -- which reads downstream as "this adapter proved nothing". Production sets them
   // from the assembled artifact; this fixture sets the same facts by hand.
@@ -22957,45 +23121,11 @@ BOOST_AUTO_TEST_CASE(ASecondTurnFindsThePublishedRunnerAndReusesEveryChildSessio
   //
   // The runner is the real tensor-parallel parent over one assembled unit, not a stub: a stub
   // would prove the cache stores pointers, not that a reusable unit exists.
-  const std::string modelDir = frozenModelDirectory();
-  const std::string source = modelDir + "/canonical-source.onnx";
-  const std::string sidecar = modelDir + "/model.onnx_data";
-  BOOST_REQUIRE_MESSAGE(!(!std::filesystem::is_regular_file(source)),
-    "required fixture unavailable: frozen export is absent");
-  std::ifstream graphIn(source, std::ios::binary);
-  const std::vector<std::uint8_t> graphBytes((std::istreambuf_iterator<char>(graphIn)),
-                                              std::istreambuf_iterator<char>());
-  const auto shape = qwen::deriveQwenTpShape(graphBytes, 28);
-
   const auto root = std::filesystem::temp_directory_path() /
-    ("spec224-reuse-cache-" + std::to_string(getpid()));
+    ("tp-reuse-cache-" + std::to_string(getpid()));
   std::error_code cleanupError;
   std::filesystem::remove_all(root, cleanupError);
-  std::filesystem::create_directories(root / "S0R0", cleanupError);
-  std::filesystem::copy_file(source, root / "S0R0" / "model.onnx",
-                             std::filesystem::copy_options::overwrite_existing,
-                             cleanupError);
-  std::filesystem::create_hard_link(sidecar, root / "S0R0" / "model.onnx_data", cleanupError);
-  if (cleanupError) {
-    cleanupError.clear();
-    std::filesystem::copy_file(sidecar, root / "S0R0" / "model.onnx_data",
-                               std::filesystem::copy_options::overwrite_existing,
-                               cleanupError);
-  }
-
-  ndnsf::di::NativeExecutionPlan plan;
-  qwen::projectQwenTpPlan(plan, shape, 2, "S0R0", "S0R0");
-  std::vector<NativeExecutionStepSpec> steps;
-  for (const auto& step : plan.steps)
-    if (step.unitId == "S0R0") steps.push_back(step);
-  BOOST_REQUIRE(!steps.empty());
-
-  NativeModelRunnerSpec spec;
-  spec.role = "S0R0";
-  spec.kind = "onnx";
-  spec.backend = "onnxruntime";
-  spec.path = (root / "S0R0" / "model.onnx").string();
-  qwen::configureQwenTpRankSpec(spec, 28, steps, 3392676128ULL, 2, 0, std::string{});
+  auto spec = makeReuseSpec(root);
   RegistryNativeModelRunnerFactory factory;
   ndnsf::di::registerOnnxRuntimeBackend(factory);
   ndnsf::di::qwen::registerQwenTensorBackend(factory);
@@ -23015,7 +23145,7 @@ BOOST_AUTO_TEST_CASE(ASecondTurnFindsThePublishedRunnerAndReusesEveryChildSessio
     role.role = role.selectedRole = "S0R0";
     role.rank = 0;
     role.layerBegin = 0;
-    role.layerEnd = 28;
+    role.layerEnd = 2;
     role.backend = "onnxruntime-cpu";
     role.artifactDigest = std::string("sha256:") + std::string(64, 'a');
     role.recipeDigest = std::string("sha256:") + std::string(64, 'b');
@@ -23053,48 +23183,11 @@ BOOST_AUTO_TEST_CASE(AUnitWithoutKvChildrenStillReportsItsOwnState)
   // The parent aggregates state over its KV-holding children. A unit whose only entries are
   // stateless must say so rather than claim a handle: a caller that restored one would get an
   // empty checkpoint that looks complete.
-  const std::string modelDir = frozenModelDirectory();
-  const std::string source = modelDir + "/canonical-source.onnx";
-  BOOST_REQUIRE_MESSAGE(!(!std::filesystem::is_regular_file(source)),
-    "required fixture unavailable: frozen export is absent");
-  std::ifstream graphIn(source, std::ios::binary);
-  const std::vector<std::uint8_t> graphBytes((std::istreambuf_iterator<char>(graphIn)),
-                                              std::istreambuf_iterator<char>());
-  const auto shape = qwen::deriveQwenTpShape(graphBytes, 28);
-
   const auto root = std::filesystem::temp_directory_path() /
-    ("spec224-reuse-stateless-" + std::to_string(getpid()));
+    ("tp-reuse-stateless-" + std::to_string(getpid()));
   std::error_code cleanupError;
   std::filesystem::remove_all(root, cleanupError);
-  std::filesystem::create_directories(root / "S0R0", cleanupError);
-  std::filesystem::copy_file(source, root / "S0R0" / "model.onnx",
-                             std::filesystem::copy_options::overwrite_existing,
-                             cleanupError);
-  std::filesystem::create_hard_link(modelDir + "/model.onnx_data",
-                                    root / "S0R0" / "model.onnx_data", cleanupError);
-  if (cleanupError) {
-    cleanupError.clear();
-    std::filesystem::copy_file(modelDir + "/model.onnx_data",
-                               root / "S0R0" / "model.onnx_data",
-                               std::filesystem::copy_options::overwrite_existing,
-                               cleanupError);
-  }
-
-  // INIT is the stateless entry: it reads tokens and produces the mask, positions and X0.
-  ndnsf::di::NativeExecutionPlan plan;
-  qwen::projectQwenTpPlan(plan, shape, 2, "S0R0", "S0R0");
-  std::vector<NativeExecutionStepSpec> steps;
-  for (const auto& step : plan.steps)
-    if (step.unitId == "S0R0" && step.stepId.find("/INIT") != std::string::npos)
-      steps.push_back(step);
-  BOOST_REQUIRE_EQUAL(steps.size(), 1U);
-
-  NativeModelRunnerSpec spec;
-  spec.role = "S0R0";
-  spec.kind = "onnx";
-  spec.backend = "onnxruntime";
-  spec.path = (root / "S0R0" / "model.onnx").string();
-  qwen::configureQwenTpRankSpec(spec, 28, steps, 3392676128ULL, 2, 0, std::string{});
+  auto spec = makeReuseSpec(root, true);
   BOOST_REQUIRE_EQUAL(qwen::parseQwenTpEntryTable(
     spec.metadata.at("tensorParallelEntries")).size(), 1U);
 

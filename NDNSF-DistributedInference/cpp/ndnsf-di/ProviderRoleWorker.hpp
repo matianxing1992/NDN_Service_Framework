@@ -20,6 +20,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -189,6 +190,15 @@ public:
 
   virtual bool
   supportsPromptPrefetchCancellation(const DependencyEdge& edge) const noexcept = 0;
+
+  /** A speculative read can be retried once the preceding input is consumed. */
+  struct ReadCreditExhausted : std::length_error
+  {
+    ReadCreditExhausted()
+      : std::length_error("DI_TENSOR_READ_CREDIT")
+    {
+    }
+  };
 
   struct PrefetchOperation
   {

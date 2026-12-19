@@ -4227,6 +4227,24 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             failInvocation("DI_SELECTION_OFFER_MISMATCH");
             return;
           }
+          const auto directional = [](const auto& endpoint) {
+            return (endpoint.segmentManifest && endpoint.segmentManifest->memberBytes) ||
+              (endpoint.continuationSegmentManifest && endpoint.continuationSegmentManifest->memberBytes) ||
+              (endpoint.prefillTailSegmentManifest && endpoint.prefillTailSegmentManifest->memberBytes);
+          };
+          if ((std::any_of(flow.mayPublish.begin(), flow.mayPublish.end(), directional) ||
+               std::any_of(flow.mustFetch.begin(), flow.mustFetch.end(), directional)) &&
+              std::find(offer.capabilities.begin(), offer.capabilities.end(),
+                        NATIVE_DIRECTIONAL_TENSOR_V1) == offer.capabilities.end()) {
+            failInvocation("DI_SELECTION_DIRECTION_UNSUPPORTED");
+            return;
+          }
+          const auto budget = config.exactPacketDiskBudget
+            ? config.exactPacketDiskBudget : NATIVE_EXACT_MEMORY_BYTES;
+          if (offer.tensorRetentionBytes > budget) {
+            failInvocation("DI_SELECTION_RETENTION_CAPACITY");
+            return;
+          }
           if (offer.bootEpoch != config.providerBootId) {
             failInvocation("DI_PROVIDER_BOOT_MISMATCH");
             return;
@@ -4355,6 +4373,14 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         if (degree < 2 || assignment.providerByRole.size() != degree ||
             executionPlan.stageLayout.size() > 1)
           return false;
+        // One compiled exchange accepts one publication per local slot.
+        // A peer without shared-partial support can require pairwise outputs.
+        std::set<std::pair<std::string, std::string>> publications;
+        for (const auto& edge : executionPlan.dependencies) {
+          if (edge.operationKind == "TENSOR_PARTIAL" &&
+              !publications.emplace(edge.producerStepId, edge.producerSlotId).second)
+            return false;
+        }
         std::set<std::string> providers;
         for (const auto& [unit, provider] : assignment.providerByRole) {
           if (provider.empty() || !providers.insert(provider).second ||
@@ -4492,6 +4518,9 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
                                 ctx.localProvider().toUri(), role);
       const bool collectWorkerDiagnostics =
         workStatistics || runtimeTimingEnabled() || diTimelineEnvEnabled();
+      if (!config.exactPacketDiskBudget &&
+          ctx.assignment().scopeKeys.count(detail::NATIVE_EXACT_RETENTION_SCOPE))
+        ctx.trackExactPacketRetention();
       const auto makeNetworkIo = [&] (std::size_t prefetchWorkerCount,
                                       bool useCoreFetchWorker = false,
                                       bool deferInlineRootSetup = false) {
@@ -4502,13 +4531,18 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             return submit(std::move(task.run));
           };
         }
-        return std::make_shared<NdnsfCollaborationDependencyIo>(
+        auto network = std::make_shared<NdnsfCollaborationDependencyIo>(
           ctx, timeoutBudget.dependencyFetchMs, config.maxSegmentSize,
           config.freshnessMs, groupCoordinator, protectedRuntime, prefetchWorkerCount,
           workStatistics, config.exactPacketDiskBudget,
           prefetchWorkerCount != 0 && !useCoreFetchWorker
             ? state->getDependencyReadyWorkers(config.workerQueueCapacity) : nullptr,
           std::move(submitReady), collectWorkerDiagnostics, deferInlineRootSetup);
+        if (config.tensorOnDemand) {
+          network->setManifestMemberPrefetch(false);
+          network->setSignaturePathOnly(true);
+        }
+        return network;
       };
       std::shared_ptr<DependencyIo> io;
       BOOST_SCOPE_EXIT_ALL(&) {
@@ -5929,11 +5963,13 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           coordinatorConfig.roleSpecFactory =
             [controlPlan = std::move(controlPlan), assignmentForCoordinator, roleFactory,
              workStatistics, observeReduction = config.observeReduction, compileTpOnnx,
+             onDemand = config.tensorOnDemand,
              roleId = projection.executionRole.roleId,
              request = projection.requestId, generation = projection.generationContract.enabled]
             (std::size_t sequence) {
               auto projected = (*roleFactory)(sequence, workStatistics);
               projected.observeReduction = observeReduction;
+              if (onDemand) projected.stepScopedDependencyReads = true;
               projected.independentStepCompletions = compileTpOnnx;
               // Cross-role feedback is a signed C04 endpoint in the role factory; only an
               // exact same-role loop remains local control served by LocalDependencyIo. The

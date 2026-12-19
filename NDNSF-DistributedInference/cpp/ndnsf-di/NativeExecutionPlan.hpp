@@ -156,6 +156,10 @@ inline constexpr const char* NATIVE_SUM_CAPABILITY_V1 = "sum-v1";
 inline constexpr std::uint32_t NATIVE_PREFILL_CHUNK_TOKENS_V1 = 512;
 /** Bound on the number of derived prefill slices of one admitted prompt. */
 inline constexpr std::uint32_t NATIVE_MAX_PREFILL_CHUNKS_V1 = 1024;
+/** Per-role publication limits, also used for pre-Selection admission. */
+inline constexpr std::uint64_t NATIVE_EXACT_MEMORY_BYTES = 64ULL << 20;
+inline constexpr std::uint64_t NATIVE_EXACT_OBJECTS = 8192;
+inline constexpr const char* NATIVE_DIRECTIONAL_TENSOR_V1 = "tensor-direction-members-v1";
 inline constexpr const char* NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1 = "tp-shared-partial-v1";
 /** Provider can materialize an ONNX Conv input-channel partial and suffix bias. */
 inline constexpr const char* NATIVE_SOURCE_TRANSFORM_CAPABILITY_V1 = "onnx-source-transform-v1";

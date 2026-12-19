@@ -8110,6 +8110,10 @@ struct Spec231DiAdmissionControl
   bool singleRole = false;
   bool earlyEos = false;
   bool useExecutionLeases = false;
+  static constexpr unsigned SEGMENT_BYTES = 1400;
+  std::uint64_t retentionBudget = 0;
+  size_t directionalPackets = 0;
+  std::array<bool, 2> retentionScope{};
   bool observeDependencyRoute = false;
   std::size_t handlerThreads = 2;
   std::array<std::shared_ptr<const std::vector<CollaborationRole>>, 2> dispatchRoles;
@@ -8398,6 +8402,13 @@ spec231ConnectPeers(ndn_service_framework::test::NdnsfIntegrationEnvironment& en
     bridges.emplace_back(environment.providerFace(source).onSendData.connect(
       [&, source, destination](const ndn::Data& original) {
         ndn::Data packet(original);
+        if (source == 0 && packet.getSignatureType() == ndn::tlv::SignatureHmacWithSha256) {
+          const auto name = ndn_service_framework::parseProducerDataName(
+            packet.getName(), environment.provider(source).getName());
+          if (name && name->nameSpace == "NDNSF-DI" && name->category == "tensor" &&
+              packet.getName().get(-1).isSegment())
+            ++control.directionalPackets;
+        }
         if (source == 0) {
           const auto suffix = spec231TensorSuffix(packet.getName(), environment.provider(0).getName());
           if (suffix && suffix->get(5) == ndn_service_framework::makeNamingDecimalComponent(0)) {
@@ -8513,7 +8524,7 @@ spec231ConfigureNativeProvider(NativeProviderHandlerConfig& config,
   };
   config.fetchTimeoutMs = 6000;
   config.dependencyFetchTimeoutMs = 6000;
-  config.maxSegmentSize = 1400;
+  config.maxSegmentSize = Spec231DiAdmissionControl::SEGMENT_BYTES;
   config.runnerPreparationFactory = [roleModels, boot = config.providerBootId,
                                      singleRole = control.singleRole]
     (Context& context, const NativeSelectionProjectionV3& projection,
@@ -8574,6 +8585,8 @@ spec231ConfigureNativeProvider(NativeProviderHandlerConfig& config,
         std::lock_guard<std::mutex> lock(control.selectionEvidenceMutex);
         control.selectionDigestsByRequest[roleIndex][context.sessionId()] =
           context.assignment().selectionDigest;
+        control.retentionScope[roleIndex] =
+          context.assignment().scopeKeys.count(detail::NATIVE_EXACT_RETENTION_SCOPE) != 0;
         if (control.observeDependencyRoute) {
           control.dispatchRoles[roleIndex] = context.assignment().localDispatchRoles;
           control.dispatchHandlerThreads[roleIndex] =
@@ -9037,6 +9050,14 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   if (spec196TargetedPlacement || (colocated && !singleRole))
     offerConfig.acceptedRoles.push_back(roleB);
   offerConfig.backends = {"onnxruntime-cpu"};
+  if (spec231) {
+    offerConfig.capabilities.emplace_back(detail::NATIVE_EXACT_RETENTION_SCOPE);
+    offerConfig.tensorRetentionBytes = NATIVE_EXACT_MEMORY_BYTES;
+    if (spec231->retentionBudget) {
+      offerConfig.capabilities.emplace_back(NATIVE_DIRECTIONAL_TENSOR_V1);
+      offerConfig.tensorRetentionBytes = spec231->retentionBudget;
+    }
+  }
   const bool selectionProvisionedRoles =
     spec231 && (spec231->fault == Spec231DiFault::MISSING_EXECUTION_LEASE ||
                 spec231->fault == Spec231DiFault::UNAUTHORIZED_SIGNED_MODEL ||
@@ -9246,6 +9267,15 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
       decision.message = issued->message;
       decision.payload = ndn::Buffer(issued->payload.begin(), issued->payload.end());
       decision.pendingStateTtlMs = issued->pendingStateTtlMs;
+      if (localOfferConfig.tensorRetentionBytes &&
+          localOfferConfig.tensorRetentionBytes != NATIVE_EXACT_MEMORY_BYTES) {
+        decision.providerCapabilityFields[NATIVE_PROVIDER_TENSOR_TRANSPORT_V1_FIELD] =
+          nativeCanonicalJson(NativeJson{{"schema", "ndnsf-di-tensor-transport-v1"},
+            {"boot_epoch", localOfferConfig.bootEpoch}, {"segment_payload_bytes",
+              Spec231DiAdmissionControl::SEGMENT_BYTES}});
+        decision.providerCapabilityFields[NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD] =
+          NATIVE_GENERATION_SEGMENT_MANIFEST_CAPABILITY;
+      }
       if (spec196TargetedPlacement) {
         NativeProviderOfferV4Config config;
         config.provider = localOfferConfig.provider;
@@ -9289,6 +9319,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
       }
       config.localProviderName = provider.getName().toUri();
       config.providerBootId = localOfferConfig.bootEpoch;
+      config.exactPacketDiskBudget = spec231->retentionBudget;
       if (spec231->fault == Spec231DiFault::STALE_EXECUTION_LEASE_BOOT && roleIndex == 1)
         config.providerBootId += "-replacement";
       config.planDigest = candidate.candidateDigest;
@@ -10283,6 +10314,13 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     await([&] { return first.status() != NativeRequestStatus::Pending; });
     await([&] { return callbacks->load() != 0; }, "terminal-callback");
     BOOST_CHECK_EQUAL(callbacks->load(), 1U);
+    if (spec231->retentionBudget == 1) {
+      BOOST_CHECK_EXCEPTION(first.result(0ms), NativeDiError, [](const NativeDiError& error) {
+        return std::string(error.what()).find("DI_SELECTION_RETENTION_CAPACITY") != std::string::npos;
+      });
+      BOOST_CHECK_EQUAL(spec231->grantsFetched.load(), 0U);
+      return;
+    }
     const bool lowCapacity = colocated && spec231->handlerThreads < 2;
     const bool successExpected = !lowCapacity &&
       (spec231->fault == Spec231DiFault::NONE ||
@@ -10841,6 +10879,28 @@ runAuthenticatedPipelineRouteCase(Spec231DiAdmissionControl& control)
     false, false, false, false, false, false, Spec196ProbeResponseFault::None,
     false, Spec196ProbeResponseFault::None, &control);
   BOOST_REQUIRE(control.drained);
+}
+
+BOOST_AUTO_TEST_CASE(Spec293FinalGenerationRejectsInsufficientRetentionBeforeSelection)
+{
+  Spec231DiAdmissionControl control(Spec231DiFault::NONE);
+  control.retentionBudget = 1;
+  runAuthenticatedPipelineRouteCase(control);
+  BOOST_CHECK(!control.retentionScope[0] && !control.retentionScope[1]);
+  BOOST_CHECK_EQUAL(control.entered[0][0].load(), 0U);
+  BOOST_CHECK_EQUAL(control.entered[1][0].load(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(Spec293FinalGenerationReleasesPairedPackets)
+{
+  Spec231DiAdmissionControl control(Spec231DiFault::NONE);
+  control.retentionBudget = 1ULL << 20;
+  runAuthenticatedPipelineRouteCase(control);
+  BOOST_CHECK_GT(control.directionalPackets, 0U);
+  BOOST_CHECK(control.retentionScope[0] && control.retentionScope[1]);
+  for (size_t role = 0; role < 2; ++role)
+    for (size_t epoch = 0; epoch < 2; ++epoch)
+      BOOST_CHECK_EQUAL(control.completed[role][epoch].load(), 1U);
 }
 
 BOOST_AUTO_TEST_CASE(AuthenticatedSingleRoleGenerationUsesOnlySelfFeedback)

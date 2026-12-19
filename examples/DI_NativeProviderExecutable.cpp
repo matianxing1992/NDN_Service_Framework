@@ -288,6 +288,7 @@ struct Options
   bool enableAdmissionLease = false;
   bool allowSelectionGenerationOptions = false;
   bool segmentManifestEnabled = true;
+  bool tensorOnDemand = false;
   bool requireExecutionLease = false;
   std::string conflictLeasePolicyPath;
   std::string executionPolicy;
@@ -1032,6 +1033,9 @@ parseArgs(int argc, char** argv)
     else if (arg == "--allow-selection-generation-options") {
       options.allowSelectionGenerationOptions = true;
     }
+    else if (arg == "--tensor-on-demand") {
+      options.tensorOnDemand = true;
+    }
     else if (arg == "--enable-segment-manifest") {
       options.segmentManifestEnabled = true;
     }
@@ -1765,8 +1769,6 @@ main(int argc, char** argv)
       config.capabilities = {NATIVE_STEP_PLAN_CAPABILITY_V1, NATIVE_STEP_PLAN_CAPABILITY_V2,
                              NATIVE_SUM_CAPABILITY_V1, NATIVE_TENSOR_SHARD_CAPABILITY_V1,
                              NATIVE_STORED_MODEL_PARTS_CAPABILITY,
-                             NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1,
-                             NATIVE_RECEIVING_STAGE_SUM_CAPABILITY_V1,
                              // The worker lowers an admitted ONNX source transform
                              // into the derived role graph it executes.
                              NATIVE_SOURCE_TRANSFORM_CAPABILITY_V1,
@@ -1788,8 +1790,15 @@ main(int argc, char** argv)
         config.capabilities.emplace_back(NATIVE_ONNX_ENTRY_CAPABILITY_V1);
         config.capabilities.emplace_back(NATIVE_ONNX_STATEFUL_ENTRY_CAPABILITY_V1);
       }
-      if (options.exactPacketDiskMiB != 0)
-        config.capabilities.emplace_back(ndnsf::di::detail::NATIVE_EXACT_RETENTION_SCOPE);
+      if (!options.tensorOnDemand || options.compileTpOnnx) {
+        config.capabilities.emplace_back(NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1);
+        config.capabilities.emplace_back(NATIVE_RECEIVING_STAGE_SUM_CAPABILITY_V1);
+      }
+      if (!options.tensorOnDemand && options.segmentManifestEnabled)
+        config.capabilities.emplace_back(NATIVE_DIRECTIONAL_TENSOR_V1);
+      config.tensorRetentionBytes = options.exactPacketDiskMiB
+        ? static_cast<std::uint64_t>(options.exactPacketDiskMiB) << 20 : NATIVE_EXACT_MEMORY_BYTES;
+      config.capabilities.emplace_back(ndnsf::di::detail::NATIVE_EXACT_RETENTION_SCOPE);
       if (options.offerBackend == "onnxruntime-cuda" && options.offerDevices.size() == 1)
         config.capabilities.push_back(NATIVE_RESIDENT_CONVERSATION_CUDA_V1);
       config.signDigest = std::move(signer.sign);
@@ -2891,6 +2900,7 @@ main(int argc, char** argv)
             config.compileTpOnnx = options.compileTpOnnx;
             config.maxSegmentSize = tensorSegmentBytes;
             config.segmentManifestEnabled = options.segmentManifestEnabled;
+            config.tensorOnDemand = options.tensorOnDemand;
             config.exactPacketDiskBudget =
               static_cast<std::uint64_t>(options.exactPacketDiskMiB) << 20;
             config.allowSelectionGenerationOptions = options.allowSelectionGenerationOptions;

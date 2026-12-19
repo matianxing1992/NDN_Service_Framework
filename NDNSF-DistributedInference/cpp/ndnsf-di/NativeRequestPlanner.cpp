@@ -2640,16 +2640,14 @@ NativePlannedRequest planNativeRequestImpl(
                         !generationContract->committedPrefixTokenIds.empty() || conversationTurn)
                      : (!options.stream || generationContract->mode != "TOKEN_STREAMING")))
         throw std::invalid_argument("generation mode differs from request delivery");
-      if (runtime.fixedRoleSourcePublisher && runtime.fixedRoleAssignments) {
+      if (selectedProvidersSupportCapability(proposal, offers,
+                                              NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1)) {
         if (selectedProvidersSupportCapability(proposal, offers,
-                                                NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1)) {
-          if (selectedProvidersSupportCapability(proposal, offers,
-                                                NATIVE_RECEIVING_STAGE_SUM_CAPABILITY_V1)) {
-            if (auto receivingSum = makeReceivingStageReduction(execution, candidate.resultEgressRole))
-              execution = std::move(*receivingSum);
-          }
-          detail::coalesceSharedTensorPartials(execution);
+                                               NATIVE_RECEIVING_STAGE_SUM_CAPABILITY_V1)) {
+          if (auto receivingSum = makeReceivingStageReduction(execution, candidate.resultEgressRole))
+            execution = std::move(*receivingSum);
         }
+        detail::coalesceSharedTensorPartials(execution);
       }
       std::set<std::string> sources(execution.roles.begin(), execution.roles.end());
       std::set<std::string> terminals = sources;
@@ -2966,7 +2964,8 @@ NativePlannedRequest planNativeRequestImpl(
     }
     std::map<std::string, NativeRoleProjectionInputs> projections;
     const bool restoring = conversationTurn && conversationTurn->protectedKvReferences;
-    projection.compactGenerationEndpoints = static_cast<bool>(runtime.fixedRoleSourcePublisher);
+    const bool finalGeneration = !stateless && options.generation->mode == "TOKEN_FINAL";
+    projection.compactGenerationEndpoints = finalGeneration || runtime.fixedRoleSourcePublisher;
     if (!stateless && projection.compactGenerationEndpoints && !restoring) {
       projection.prefillTokenCount = prefillTokenCount(encoded, options.generation->tokenInputName);
     }
@@ -2989,6 +2988,20 @@ NativePlannedRequest planNativeRequestImpl(
     else
       projections = NativeGroupProjectionBuilder::build(ownedSealed, candidate, *recipientKeys, projection);
     projectionWork.finish();
+    // Cost each unique remote publication at its actual Producer, including
+    // all roles colocated there. Validate before building any Selection.
+    std::map<std::string, std::uint64_t> retainedByProvider;
+    if (finalGeneration) {
+      for (const auto& [role, inputs] : projections) {
+        if (!inputs.retainedPacketBytes) continue;
+        const auto& provider = core.assignment.providerByRole.at(role);
+        auto& bytes = retainedByProvider[provider];
+        const auto budget = recipientKeys->offer(provider).observation().tensorRetentionBytes;
+        if (bytes > budget || inputs.retainedPacketBytes > budget - bytes)
+          throw std::invalid_argument("DI_SELECTION_RETENTION_CAPACITY");
+        bytes += inputs.retainedPacketBytes;
+      }
+    }
     if (control.workStatistics) {
       for (const auto& item : projections) {
         control.workStatistics->addCount("projection.publishEndpointSlots",
@@ -3199,17 +3212,23 @@ NativePlannedRequest planNativeRequestImpl(
       return std::any_of(offers.begin(), offers.end(), [&](const auto& offer) {
         const auto& observed = offer.observation();
         return observed.provider == provider &&
+          observed.offerDigest == core.offerDigestByProvider.at(provider) &&
+          (!finalGeneration || observed.tensorRetentionBytes != 0) &&
           std::find(observed.capabilities.begin(), observed.capabilities.end(),
                     detail::NATIVE_EXACT_RETENTION_SCOPE) != observed.capabilities.end();
       });
     };
     if (scopes.count(detail::NATIVE_EXACT_RETENTION_SCOPE))
       throw std::invalid_argument("execution dataflow uses reserved exact retention scope");
-    const bool settleExactRetention = !conversationTurn && stateless && !options.stream &&
-      execution.roles.size() >= 2 && execution.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 &&
+    const bool statelessExact = stateless &&
+      execution.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 &&
       std::any_of(execution.dependencies.begin(), execution.dependencies.end(),
-                  [](const auto& edge) { return edge.useNdnsfDataV1; }) &&
+                  [](const auto& edge) { return edge.useNdnsfDataV1; });
+    const bool settleExactRetention = !conversationTurn && !options.stream &&
+      execution.roles.size() >= 2 && (statelessExact || !retainedByProvider.empty()) &&
       std::all_of(execution.roles.begin(), execution.roles.end(), exactRetentionSupported);
+    if (!retainedByProvider.empty() && !settleExactRetention)
+      throw std::invalid_argument("DI_SELECTION_RETENTION_CAPABILITY");
     if (settleExactRetention)
       plan.keyScopes.push_back({detail::NATIVE_EXACT_RETENTION_SCOPE, execution.roles});
     const bool generation = options.generation && options.generation->enabled;

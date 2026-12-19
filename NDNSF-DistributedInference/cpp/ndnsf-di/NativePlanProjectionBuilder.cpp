@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
@@ -252,8 +253,9 @@ std::uint64_t fixedBundleBytes(const NativeSelectionRoleV3& producer,
       std::uint64_t bytes = tensorElementByteSize(tensorElementTypeFromName(found->dtype));
       for (const auto& dimension : found->shape) {
         const auto* fixed = std::get_if<std::int64_t>(&dimension);
-        if (!fixed && (tokenCount == 0 || std::get<std::string>(dimension) != "tokens"))
-          return 0;
+        if (!fixed && (tokenCount == 0 ||
+            (std::get<std::string>(dimension) != "tokens" &&
+             std::get<std::string>(dimension) != "sequence"))) return 0;
         const auto value = fixed ? *fixed : static_cast<std::int64_t>(tokenCount);
         if (value < 0 || (bytes != 0 && static_cast<std::uint64_t>(value) >
             std::numeric_limits<std::uint64_t>::max() / bytes)) return 0;
@@ -729,42 +731,79 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
           return ndn::Name(owner) != ndn::Name(provider) &&
                  context.manifestSegmentBytesByProvider.count(owner) != 0;
         });
+      // Only sealed shapes determine packet identity. Placement estimates
+      // below remain hints. The compact range has one continuation geometry.
+      const auto geometry = [&](std::uint64_t bytes, bool exactLength = true)
+        -> std::optional<TensorSegmentManifestGeometry> {
+        if (!bytes || !allowManifest) return std::nullopt;
+        const auto count = 1 + (bytes - 1) / chunk->second;
+        if (count > e.segmentCount ||
+            count > ndn_service_framework::SegmentManifestVerifier::MAX_SOURCE_PACKETS)
+          return std::nullopt;
+        if (binding.directionalMembers && exactLength && !context.requireTensorSegmentManifests)
+          return TensorSegmentManifestGeometry{static_cast<std::uint32_t>(count),
+            static_cast<std::uint32_t>(chunk->second), false, bytes};
+        return manifestGeometry(count, e.segmentCount, chunk->second);
+      };
+      const auto continuation = [&](std::uint64_t decode, std::uint64_t finalize) {
+        if (decode && finalize && (decode - 1) / chunk->second == (finalize - 1) / chunk->second)
+          e.continuationSegmentManifest = geometry(decode,
+            decode == finalize || core.generationContract.mode == "TOKEN_FINAL");
+      };
+      std::uint64_t firstBytes = 0;
+      std::uint64_t laterBytes = 0;
       bool authenticatedSingleSegment = false;
+      if (feedback && core.generationContract.enabled &&
+          chunk != context.tensorSegmentBytesByProvider.end() && chunk->second != 0) {
+        // The terminal feedback may omit lineage. Int64 covers Int32 tokens too.
+        firstBytes = laterBytes = tensorBundleEncodedSize({
+          {e.tensorId.size(), 2, sizeof(std::int64_t)},
+          {std::char_traits<char>::length(NATIVE_TOKEN_FEEDBACK_TERMINAL), 1, 1},
+          generationLineageMember(e, core.generationContract, 1,
+                                  GenerationEpochLineageV1::CHECKPOINT_FINALIZE)});
+        authenticatedSingleSegment = firstBytes <= chunk->second;
+      }
       if (allowManifest && context.compactGenerationEndpoints && core.generationContract.enabled &&
           dependency.operationKind == "TENSOR_PARTIAL" &&
           dependency.redistributions.empty() && dependency.producers.size() == 1 &&
           !dependency.producerStepId.empty()) {
         const auto* output = exactStepPorts(core.executionPlan, dependency).first;
-        const auto count = [&](std::size_t tokenCount, const char* kind) {
-          const auto bytes = generationPartialBytes(*output, e, core.generationContract, tokenCount, kind);
-          return bytes == 0 ? 0 : 1 + (bytes - 1) / chunk->second;
+        const auto bytes = [&](std::size_t tokens, const char* kind) {
+          return generationPartialBytes(*output, e, core.generationContract, tokens, kind);
         };
-        const auto prefill = count(context.prefillTokenCount, GenerationEpochLineageV1::PREFILL);
-        const auto decode = count(1, GenerationEpochLineageV1::DECODE);
-        const auto finalize = count(1, GenerationEpochLineageV1::CHECKPOINT_FINALIZE);
-        e.segmentManifest = manifestGeometry(prefill, e.segmentCount, chunk->second);
-        if (decode == finalize)
-          e.continuationSegmentManifest = manifestGeometry(decode, e.segmentCount, chunk->second);
+        const auto prefill = bytes(context.prefillTokenCount, GenerationEpochLineageV1::PREFILL);
+        const auto decode = bytes(1, GenerationEpochLineageV1::DECODE);
+        const auto finalize = bytes(1, GenerationEpochLineageV1::CHECKPOINT_FINALIZE);
+        firstBytes = prefill;
+        laterBytes = std::max(decode, finalize);
+        e.segmentManifest = geometry(prefill);
+        continuation(decode, finalize);
+        authenticatedSingleSegment = prefill && prefill <= chunk->second;
+        if (context.requireTensorSegmentManifests &&
+            (!decode || !finalize || (!e.continuationSegmentManifest &&
+                                      std::max(decode, finalize) > chunk->second)))
+          throw std::invalid_argument("missing required TP continuation proof");
         if (e.segmentManifest) e.inlineFirstSegment = false;
       }
       else if (allowManifest && context.compactGenerationEndpoints &&
-               core.generationContract.enabled && dependency.operationKind == "PIPELINE" &&
+               core.generationContract.enabled && e.operation == "PIPELINE" &&
                dependency.redistributions.empty() && dependency.producers.size() == 1 &&
                dependency.consumers.size() == 1 &&
-               isGgufFolderRangeAbi(core.roleContracts().at(e.producerRole).backendAbi) &&
-               core.roleContracts().at(e.producerRole).backendAbi ==
-                 core.roleContracts().at(e.consumerRoles.front()).backendAbi &&
+               ((isGgufFolderRangeAbi(core.roleContracts().at(e.producerRole).backendAbi) &&
+                 core.roleContracts().at(e.producerRole).backendAbi ==
+                   core.roleContracts().at(e.consumerRoles.front()).backendAbi) ||
+                core.roleContracts().at(e.producerRole).backend.find("onnxruntime") == 0) &&
                context.prefillTokenCount > 0 &&
                context.prefillTokenCount <= std::numeric_limits<std::uint32_t>::max()) {
-        // The admitted prompt length fixes the epoch-zero prefill geometry.
-        // Longer prompts are partitioned into bounded, independently
-        // published slices; decode and terminal markers retain their existing
-        // dynamically framed endpoint.
+        const auto& producerRole = core.roleContracts().at(e.producerRole);
         const auto total = static_cast<std::uint32_t>(context.prefillTokenCount);
-        const bool chunked = total > NATIVE_PREFILL_CHUNK_TOKENS_V1;
+        // ONNX state advances per invocation. Only the GGUF adapter implements
+        // incremental state within one epoch, so size ONNX for the whole prompt.
+        const bool gguf = isGgufFolderRangeAbi(producerRole.backendAbi);
+        const bool chunked = gguf && total > NATIVE_PREFILL_CHUNK_TOKENS_V1;
         if (chunked && NativePlanProjectionBuilder::prefillChunkCount(total) == 0)
           throw std::invalid_argument("admitted prefill exceeds the bounded slice count");
-        const auto tokens = std::min<std::uint32_t>(total, NATIVE_PREFILL_CHUNK_TOKENS_V1);
+        const auto tokens = chunked ? NATIVE_PREFILL_CHUNK_TOKENS_V1 : total;
         const auto lineage = generationLineageMember(e, core.generationContract, tokens,
                                                      GenerationEpochLineageV1::PREFILL);
         const auto bytes = fixedBundleBytes(core.roleContracts().at(e.producerRole),
@@ -774,8 +813,18 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
             throw std::invalid_argument("chunked prefill lacks exact tensor geometry");
         }
         else {
-          e.segmentManifest = manifestGeometry(1 + (bytes - 1) / chunk->second,
-                                              e.segmentCount, chunk->second);
+          firstBytes = bytes;
+          e.segmentManifest = geometry(bytes);
+          authenticatedSingleSegment = bytes <= chunk->second;
+          // A PP continuation can be a terminal marker instead of an
+          // activation. Size the reservation from the larger alternative,
+          // but do not predeclare the marker as a fixed-size activation.
+          laterBytes = fixedBundleBytes(producerRole, e.bundleTensorNames, 1,
+            generationLineageMember(e, core.generationContract, 1,
+                                    GenerationEpochLineageV1::CHECKPOINT_FINALIZE));
+          if (context.requireTensorSegmentManifests &&
+              (!laterBytes || laterBytes > chunk->second))
+            throw std::invalid_argument("PP continuation lacks a single-packet proof");
           if (!e.segmentManifest) {
             if (chunked)
               throw std::invalid_argument(
@@ -792,8 +841,7 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
                 if (tailBytes == 0)
                   throw std::invalid_argument(
                     "prefill tail slice lacks exact tensor geometry");
-                e.prefillTailSegmentManifest = manifestGeometry(
-                  1 + (tailBytes - 1) / chunk->second, e.segmentCount, chunk->second);
+                e.prefillTailSegmentManifest = geometry(tailBytes);
                 if (!e.prefillTailSegmentManifest)
                   throw std::invalid_argument(
                     "prefill tail slice lacks a signed segment manifest");
@@ -842,6 +890,40 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
           })) {
         throw std::invalid_argument("signed segment manifest required for remote tensor " +
                                     e.dependencyId);
+      }
+      if (core.generationContract.mode == "TOKEN_FINAL" &&
+          std::any_of(e.consumerRoles.begin(), e.consumerRoles.end(), [&](const auto& role) {
+            return core.assignment.providerByRole.at(role) != provider;
+          })) {
+        auto& reserved = result.at(e.producerRole).retainedPacketBytes;
+        const auto charge = [&](const auto& shape, std::uint64_t bytes, std::uint64_t repeats) {
+          if (!repeats) return;
+          auto& objects = result.at(e.producerRole).retainedObjects;
+          if (repeats > NATIVE_EXACT_OBJECTS - objects)
+            throw std::invalid_argument("DI_SELECTION_RETENTION_CAPACITY");
+          objects += repeats;
+          std::uint64_t packets = 0;
+          if (shape) {
+            packets = shape->sourceSegments;
+            if (!shape->memberBytes)
+              packets += 1 + ndn_service_framework::SegmentManifestVerifier::pageCountFor(
+                shape->sourceSegments);
+          }
+          else {
+            // Dynamic framing may require a separate signed root.
+            packets = 1 + (bytes && chunk != context.tensorSegmentBytesByProvider.end() &&
+              chunk->second ? 1 + (bytes - 1) / chunk->second : e.segmentCount);
+          }
+          if (packets > (std::numeric_limits<std::uint64_t>::max() - reserved) /
+                          ndn::MAX_NDN_PACKET_SIZE / repeats)
+            throw std::invalid_argument("tensor retention estimate overflow");
+          reserved += packets * ndn::MAX_NDN_PACKET_SIZE * repeats;
+        };
+        const auto slices = e.prefillTokenCount ? prefillChunkCount(e.prefillTokenCount) : 1U;
+        charge(e.segmentManifest, firstBytes, slices - (e.prefillTailSegmentManifest ? 1 : 0));
+        if (e.prefillTailSegmentManifest) charge(e.prefillTailSegmentManifest, 0, 1);
+        charge(e.continuationSegmentManifest, laterBytes,
+               core.generationContract.maxGeneratedTokens);
       }
       e.consumerRole = e.consumerRoles.front();
       result.at(e.producerRole).dataflow.mayPublish.push_back(e);

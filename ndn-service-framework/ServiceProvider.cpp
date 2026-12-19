@@ -6953,11 +6953,31 @@ namespace ndn_service_framework
         // requiring a stream fence must also inspect streamCancelled().
         try {
             if (retained) m_provider.retirePacketRetention(retained);
+            if (m_retainedMemoryNames) {
+                std::lock_guard<std::mutex> lock(m_provider._cache_mutex);
+                releaseMemoryPacketsLocked();
+            }
             if (const auto publisher = streamPublisher())
                 publisher->fail("current work authority revoked");
         }
         catch (...) {}
         return revoked;
+    }
+
+    void
+    ServiceProvider::CollaborationContext::trackExactPacketRetention()
+    {
+        if (!m_retainedMemoryNames)
+            m_retainedMemoryNames = std::make_shared<std::set<ndn::Name>>();
+    }
+
+    void
+    ServiceProvider::CollaborationContext::releaseMemoryPacketsLocked()
+    {
+        if (!m_retainedMemoryNames) return;
+        for (const auto& fullName : *m_retainedMemoryNames)
+            m_provider.retireSerialPacketLocked(fullName, fullName.getPrefix(-1));
+        m_retainedMemoryNames->clear();
     }
 
     bool
@@ -6971,6 +6991,7 @@ namespace ndn_service_framework
         if (!current())
             throw std::runtime_error("INPUT_AUTHORITY_EXPIRED");
         m_exactPublicationClosed->store(true, std::memory_order_release);
+        releaseMemoryPacketsLocked();
         const auto retained = m_retainedExactPacketSet.lock();
         return !retained || m_provider.retirePacketRetention(retained);
     }
@@ -7194,6 +7215,12 @@ namespace ndn_service_framework
 
     void ServiceProvider::CollaborationContext::fail(const std::string& reason)
     {
+        if (m_retainedMemoryNames) {
+            std::lock_guard<std::mutex> publicationLock(m_provider._cache_mutex);
+            std::lock_guard<std::mutex> authorityLock(*m_workAuthorityCommitMutex);
+            m_exactPublicationClosed->store(true, std::memory_order_release);
+            releaseMemoryPacketsLocked();
+        }
         NDN_LOG_ERROR("Collaboration role " << m_assignment.role
                       << " failed: " << reason);
         m_provider.updateSelectionExecutionStatus(
@@ -7670,6 +7697,21 @@ namespace ndn_service_framework
     }
     } // namespace
 
+    // Under the IMS publication lock, record only immutable full names admitted
+    // by this Context. Replays cannot extend the per-context entry limit.
+    static void
+    rememberExactNames(std::set<ndn::Name>* names,
+                       const std::vector<std::shared_ptr<const ndn::Data>>& packets,
+                       std::size_t limit)
+    {
+        if (!names) return;
+        for (const auto& packet : packets) {
+            if (names->size() >= limit && !names->count(packet->getFullName()))
+                throw std::length_error("exact memory retention capacity");
+            names->insert(packet->getFullName());
+        }
+    }
+
     bool
     ServiceProvider::CollaborationContext::publishOwnedExactData(
         KeyScope keyScope,
@@ -7713,7 +7755,8 @@ namespace ndn_service_framework
             // The maintained owner checks every immutable-name conflict before
             // inserting anything. Retain originals for exact replay.
             const bool published = m_provider.replayCollaborationOwnedExactData(
-                prepared, metrics, current, m_workAuthorityCommitMutex, retain);
+                prepared, metrics, current, m_workAuthorityCommitMutex, retain,
+                m_retainedMemoryNames.get());
             if (published) {
                 originals = std::move(prepared);
                 if (metrics) recordFinitePublication(originals, objects.size(), *metrics);
@@ -7722,7 +7765,7 @@ namespace ndn_service_framework
         }
         return m_provider.publishCollaborationOwnedExactData(
             m_requestId, keyScope, objects, freshnessMs, metrics, &originals, maxWireBytes,
-            current, m_workAuthorityCommitMutex, retain);
+            current, m_workAuthorityCommitMutex, retain, m_retainedMemoryNames.get());
     }
 
     bool
@@ -7820,7 +7863,7 @@ namespace ndn_service_framework
         std::function<void(std::exception_ptr)> onFirstReadStarted,
         std::function<bool()> onValidatedData, std::size_t maxOutstanding,
         CollaborationLocalWorkObserver observer, std::function<void()> onComplete,
-        const CollaborationTransferMetrics* memberAuth)
+        const CollaborationTransferMetrics* memberAuth, bool prefetchMembers)
     {
         // A dynamic read seals only the upper bound. Reserve the complete
         // bounded geometry so slots, names and expressions stay immutable
@@ -7854,7 +7897,7 @@ namespace ndn_service_framework
             std::move(onFirstReadStarted), ExactDataFetchPhase::AwaitPublication,
             std::move(onValidatedData), std::move(observer), maxOutstanding, false, 0,
             std::move(onComplete), {}, {}, {}, false, {}, {},
-            ExactManifestRead{scope, limits, deadline, pages}, memberAuth);
+            ExactManifestRead{scope, limits, deadline, pages, true, prefetchMembers}, memberAuth);
     }
 
     ServiceProvider::ExactDataFetchOperation
@@ -8073,6 +8116,8 @@ namespace ndn_service_framework
         if (m_provider.m_fetchStopping->load() || !current()) {
             return false;
         }
+        if (!maxRetainedDiskBytes)
+            rememberExactNames(m_retainedMemoryNames.get(), publication.m_packets, ims.getLimit());
         if (maxRetainedDiskBytes) {
             m_provider.retainExactPackets(m_retainedExactPacketSet, m_assignment.workDeadline,
                 maxRetainedDiskBytes, publication.m_packets, current);
@@ -14967,7 +15012,8 @@ namespace ndn_service_framework
         std::vector<std::shared_ptr<const ndn::Data>>* originals,
         std::size_t maxWireBytes, const std::function<bool()>& current,
         const std::shared_ptr<std::mutex>& authorityMutex,
-        const std::function<void(const std::vector<std::shared_ptr<const ndn::Data>>&)>& retain)
+        const std::function<void(const std::vector<std::shared_ptr<const ndn::Data>>&)>& retain,
+        std::set<ndn::Name>* memoryNames)
     {
         if (m_fetchStopping->load() || (current && !current())) return false;
         if (objects.empty()) {
@@ -15177,6 +15223,7 @@ namespace ndn_service_framework
             admitted.reserve(prepared.size());
             for (const auto& item : prepared) admitted.push_back(item.data);
             if (retain) retain(admitted);
+            else rememberExactNames(memoryNames, admitted, ims.getLimit());
             if (deferIndex)
               m_unindexedMembers.insert(m_unindexedMembers.end(), admitted.begin(), admitted.end());
             if (originals) originals->swap(admitted);
@@ -15253,7 +15300,8 @@ namespace ndn_service_framework
         const std::vector<std::shared_ptr<const ndn::Data>>& originals,
         CollaborationTransferMetrics* metrics, const std::function<bool()>& current,
         const std::shared_ptr<std::mutex>& authorityMutex,
-        const std::function<void(const std::vector<std::shared_ptr<const ndn::Data>>&)>& retain)
+        const std::function<void(const std::vector<std::shared_ptr<const ndn::Data>>&)>& retain,
+        std::set<ndn::Name>* memoryNames)
     {
         if (m_fetchStopping->load() || (current && !current())) return false;
         if (originals.empty()) return false;
@@ -15290,6 +15338,7 @@ namespace ndn_service_framework
         if (authorityMutex) authorityLock = std::unique_lock<std::mutex>(*authorityMutex);
         if (m_fetchStopping->load() || (current && !current())) return false;
         if (retain) retain(originals);
+        else rememberExactNames(memoryNames, originals, ims.getLimit());
         for (const auto& packet : originals)
             // Match first publication without changing any original wire byte.
             if (!retain && !findRetainedExactPacket(packet->getName()).first)
@@ -15952,7 +16001,8 @@ namespace ndn_service_framework
         if (auto* manifest = state->manifest.get()) {
             // Only a fixed DI projection admits speculative base names.
             // Dynamic counts and preserved wire reads still require the root.
-            if (strict || !manifest->read.deferSourceAdmission || manifest->dynamicGeometry()) {
+            if (strict || !manifest->read.prefetchMembers || !manifest->read.deferSourceAdmission ||
+                manifest->dynamicGeometry()) {
                 state->initialWindowSize = 1;
             }
             else {

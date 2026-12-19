@@ -252,6 +252,7 @@ struct NativeProviderHandlerConfig
   // beyond the plaintext segment payload.
   std::size_t maxSegmentSize = 7000;
   bool segmentManifestEnabled = true;
+  bool tensorOnDemand = false;
   int freshnessMs = 60000;
   // Optional per-request reservation for exact signed original packet files.
   std::uint64_t exactPacketDiskBudget = 0;

@@ -29,6 +29,8 @@ struct Group {
   std::map<std::string, std::uint64_t> rank;
   std::map<std::string, Operation> operations;
   std::string capabilityDigest;
+  bool directionalMembers = false;
+  bool usesDirectionalMembers = false;
 };
 }
 
@@ -96,9 +98,25 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     const auto id = "group-" + hash(NativeJson{{"plan", sealed.planDigest},
       {"component", component++}, {"members", entry.second}}).substr(7, 32);
     auto& group = groups[id]; group.providers = entry.second;
+    group.directionalMembers = !context.requireTensorSegmentManifests &&
+      core.generationContract.mode == "TOKEN_FINAL" && group.providers.size() == 2 &&
+      std::all_of(group.providers.begin(), group.providers.end(), [&](const auto& provider) {
+        const auto& caps = keys.offer(provider).observation().capabilities;
+        return std::find(caps.begin(), caps.end(), NATIVE_DIRECTIONAL_TENSOR_V1) != caps.end();
+      });
     for (const auto& provider : group.providers) {
       group.rank.emplace(provider, group.rank.size()); groupByProvider.emplace(provider, id);
     }
+  }
+  // The salt belongs to one pair for the whole capability, including all
+  // compact operation runs. A local sampler has no remote feedback Data.
+  for (const auto& edge : core.executionPlan.dependencies) {
+    if (edge.operationKind == "TOKEN_FEEDBACK" && edge.producers == edge.consumers) continue;
+    const auto& from = core.assignment.providerByRole.at(edge.producers.at(0));
+    auto& group = groups.at(groupByProvider.at(from));
+    if (edge.producers.size() != 1 || edge.consumers.size() != 1 ||
+        core.assignment.providerByRole.at(edge.consumers.front()) == from)
+      group.directionalMembers = false;
   }
   // C6 makes the terminal response owner the only sampler, so only that role may feed itself
   // the next-epoch token; every other unit consumes the owner's token as a signed cross-role
@@ -136,6 +154,7 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     auto& binding = context.dependencies[i];
     binding.groupId = groupByProvider.at(core.assignment.providerByRole.at(dependency.producers.at(0)));
     binding.groupEpoch = "1";
+    binding.directionalMembers = groups.at(binding.groupId).directionalMembers;
     binding.operationIndex = feedback ? dependency.collectiveOperationIndex : i;
     for (const auto& role : dependency.producers) {
       const auto& provider = core.assignment.providerByRole.at(role);
@@ -157,6 +176,10 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     // Feedback's existing signed operation index is installed below.
     if (endpoint.operation == "TOKEN_FEEDBACK") continue;
     auto& group = groups.at(endpoint.groupId);
+    for (const auto* geometry : {&endpoint.segmentManifest, &endpoint.continuationSegmentManifest,
+                                 &endpoint.prefillTailSegmentManifest}) {
+      if (*geometry && (*geometry)->memberBytes) group.usesDirectionalMembers = true;
+    }
     auto& operation = group.operations[transferKey(endpoint)];
     operation.kind = endpoint.operation; operation.source = endpoint.layoutDigest; operation.target = endpoint.targetLayoutDigest;
     operation.producers.insert(std::to_string(group.rank.at(core.assignment.providerByRole.at(endpoint.producerRole))));
@@ -255,7 +278,9 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     }
     std::vector<GroupMemberV1> members;
     for (const auto& provider : group.providers)
-      members.push_back({provider, group.rank.at(provider), keys.offer(provider).observation().offerDigest, keys.endpoint(provider)});
+      members.push_back({provider, group.rank.at(provider),
+                         keys.offer(provider).observation().offerDigest, keys.endpoint(provider),
+                         group.usesDirectionalMembers});
     auto options = keys.options(); options.maxSegments = context.maxSegments; options.maxInflightBytes = maxBytes;
     options.workStatistics = context.workStatistics;
     ProviderGroupCoordinator coordinator(options);
@@ -311,6 +336,19 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
       // compact transport reconstruct an endpoint whose digest no longer describes it, and
       // the Requester then rejects the Replay at ACK_CLOSED with a digest mismatch.
       NativePlanProjectionBuilder::certifyEndpoint(endpoint);
+      if (group.usesDirectionalMembers) {
+        for (const auto& shape : {endpoint.segmentManifest, endpoint.continuationSegmentManifest,
+                                  endpoint.prefillTailSegmentManifest}) {
+          if (!shape || !shape->memberBytes) continue;
+          const auto name = makeTensorSegmentDataName(makeTensorObjectName(endpoint),
+                                                      endpoint.segmentCount - 1);
+          // Decimal round, operation and batch indices can grow in the sealed range.
+          const auto limit = ProviderGroupCoordinator::memberCapacity(
+            name.wireEncode().size() + 3 * 19 + 2, false);
+          if (std::min<std::uint64_t>(shape->segmentPayloadBytes, shape->memberBytes) > limit)
+            throw std::invalid_argument("DI_TENSOR_MEMBER_TOO_LARGE");
+        }
+      }
     };
     for (auto& endpoint : projection.second.dataflow.mayPublish) remap(endpoint);
     for (auto& endpoint : projection.second.dataflow.mustFetch) remap(endpoint);

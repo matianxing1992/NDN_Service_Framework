@@ -24,6 +24,10 @@ namespace ndnsf::di {
 
 struct PrefetchWorkerOracle;
 
+/** Resolve a sealed or dispatch-derived member count and its wire payload size. */
+TensorSegmentManifestGeometry
+exactMemberGeometry(const DependencyEdge& edge, std::size_t encodedBytes, bool packedExpert);
+
 std::size_t
 validateLocalPipelineOperation(const DependencyEdge& edge, const std::string& provider,
                                const GroupCapabilityV1& capability);
@@ -81,6 +85,13 @@ public:
     if (enabled && (m_dispatchMacKey || m_sessionMacKey))
       throw std::logic_error("cannot combine a MAC session with mandatory signatures");
     m_signaturePathOnly = enabled;
+  }
+
+  /** Compare root-first and fixed-window retrieval with identical admission. */
+  void
+  setManifestMemberPrefetch(bool enabled)
+  {
+    m_prefetchManifestMembers = enabled;
   }
 
   /** Use a bounded initial poll for serial reads on a dedicated worker. */
@@ -207,6 +218,7 @@ private:
   mutable std::unordered_map<std::string,
     std::shared_ptr<const std::vector<std::uint8_t>>> m_directionKeys;
   bool m_signaturePathOnly = false;
+  bool m_prefetchManifestMembers = true;
   bool m_memberOnly = false;
   const bool m_collectTransferObservations;
   // Narrow construction mode for compiled interval TENSOR_PARTIAL reads. The

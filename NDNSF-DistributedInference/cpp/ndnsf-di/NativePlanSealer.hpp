@@ -116,6 +116,9 @@ struct NativeRoleProjectionInputs
   std::optional<ConversationStateReferenceV1> conversationStateReference;
   std::optional<ConversationTurnBindingV1> conversationTurnBinding;
   std::optional<NativeJson> protectedKvRestore;
+  // Requester-only upper bound before Selection. Count a shared publication once.
+  std::uint64_t retainedPacketBytes = 0;
+  std::uint64_t retainedObjects = 0;
 };
 
 struct NativeProviderGrantView

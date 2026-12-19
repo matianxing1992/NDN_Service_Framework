@@ -356,16 +356,6 @@ struct ValidatedTensorNames
   ndn::Name manifestName;
 };
 
-// The admitted EP3 layout fixes the total size and the minimum packet count.
-// Balance chunks so a short tensor uses one Data and the last is never empty.
-std::size_t
-expertChunkBytes(const DependencyEdge& edge)
-{
-  if (!edge.expectedSegments || edge.expectedSegments > edge.expectedBytes)
-    throw std::invalid_argument("invalid expert segment geometry");
-  return 1 + (edge.expectedBytes - 1) / edge.expectedSegments;
-}
-
 ValidatedTensorNames
 validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
                         const ndn::Name& producerName,
@@ -647,6 +637,43 @@ struct PrefetchReadyNotification
 
 } // namespace
 
+TensorSegmentManifestGeometry
+exactMemberGeometry(const DependencyEdge& edge, std::size_t encodedBytes, bool packedExpert)
+{
+  if (!edge.segmentManifest || !encodedBytes || !edge.maxSegments ||
+      (packedExpert && !edge.segmentManifest->discoverSourceSegments))
+    throw std::invalid_argument("invalid exact member geometry");
+  std::size_t capacity = edge.segmentManifest->segmentPayloadBytes;
+  if (packedExpert || edge.segmentManifest->memberBytes) {
+    const auto& projected = edge.projectedTensorName;
+    const auto last = edge.maxSegments - 1;
+    const auto nameBytes = projected && projected->uri() == edge.plannedDataName
+      ? projected->segmentWireSize(last)
+      : makeTensorSegmentDataName(ndn::Name(edge.plannedDataName), last).wireEncode().size();
+    const auto limit = ProviderGroupCoordinator::memberCapacity(nameBytes, packedExpert);
+    if (packedExpert) {
+      if (!limit) throw std::invalid_argument("DI_EP_NAME_TOO_LONG");
+      capacity = limit;
+    }
+    else if (std::min(capacity, encodedBytes) > limit)
+      throw std::invalid_argument("DI_TENSOR_MEMBER_TOO_LARGE");
+  }
+  if (!capacity || capacity > ndn::MAX_NDN_PACKET_SIZE)
+    throw std::invalid_argument("invalid exact member payload");
+  const auto count = 1 + (encodedBytes - 1) / capacity;
+  const auto& sealed = *edge.segmentManifest;
+  if ((!packedExpert && !sealed.memberBytes && count < 2) ||
+      count > edge.maxSegments || count > sealed.sourceSegments ||
+      (edge.expectedSegments && count != edge.expectedSegments) ||
+      (sealed.memberBytes && (sealed.memberBytes != encodedBytes ||
+                              count != sealed.sourceSegments || sealed.discoverSourceSegments)))
+    throw std::invalid_argument("member geometry exceeds its admitted contract");
+  // Packed expert replies balance the final slice. Ordinary members retain
+  // the exact segment size sealed by the plan.
+  if (packedExpert) capacity = 1 + (encodedBytes - 1) / count;
+  return {static_cast<std::uint32_t>(count), static_cast<std::uint32_t>(capacity)};
+}
+
 struct TensorReadCredit
 {
   std::string producer;
@@ -682,7 +709,7 @@ NdnsfCollaborationDependencyIo::reserveRead(const DependencyEdge& edge)
     }
     else it = m_reads.erase(it);
   }
-  if (bytes > available) throw std::length_error("DI_TENSOR_READ_CREDIT");
+  if (bytes > available) throw ReadCreditExhausted();
   auto credit = std::make_shared<const TensorReadCredit>(
     TensorReadCredit{edge.producerProvider, bytes});
   m_reads.push_back(credit);
@@ -1472,7 +1499,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           return true;
         }, static_cast<std::size_t>(window),
         detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge)),
-        std::move(onComplete), &memberAuthMetrics);
+        std::move(onComplete), &memberAuthMetrics, m_prefetchManifestMembers);
     };
   // Only the synchronous serial read can borrow the caller's inputs. Async
   // arm and fetch callbacks share an immutable snapshot.
@@ -1584,9 +1611,10 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         ? edge.expectedSegments
         : edge.segmentManifest->sourceSegments;
       const bool packedExpert = m_dispatchMacKey && edge.memberOnlyDataPlane;
-      const auto segmentPayloadBytes = packedExpert ? expertChunkBytes(edge) :
-        (edge.segmentManifest ? edge.segmentManifest->segmentPayloadBytes :
-                                edge.prefetchSegmentBytes);
+      const auto segmentPayloadBytes = edge.memberOnlyDataPlane
+        ? exactMemberGeometry(edge, edge.expectedBytes, packedExpert).segmentPayloadBytes
+        : (edge.segmentManifest ? edge.segmentManifest->segmentPayloadBytes :
+                                  edge.prefetchSegmentBytes);
       const auto key = memberKey(edge);
       if (count < ((packedExpert || (edge.segmentManifest && edge.segmentManifest->memberBytes)) ? 1U : 2U) ||
           count > authority.operation.maxSegments || count > edge.maxSegments ||
@@ -2926,12 +2954,15 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
   if (std::getenv("NDNSF_MEMBER_ONLY_DIAG") != nullptr) {
     std::cout << "NDNSF_PREFETCH_DISPATCH queue=" << (m_prefetchQueue ? 1 : 0) << std::endl;
   }
+  // Step reads need a synchronous admission decision before the worker
+  // removes a speculative edge from its deferred set.
+  auto stepCredit = notify == Notify::RESULT ? reserveRead(edge) : nullptr;
   if (!m_prefetchQueue) {
     auto result = std::async(std::launch::async, [this, snapshot, reportFirstRead,
-                                                  fetch = std::move(fetch)] {
-      std::shared_ptr<const TensorReadCredit> credit;
+                                                  credit = std::move(stepCredit), notify,
+                                                  fetch = std::move(fetch)]() mutable {
       try {
-        credit = reserveRead(snapshot->edge);
+        if (notify != Notify::RESULT) credit = reserveRead(snapshot->edge);
       }
       catch (...) {
         if (reportFirstRead) reportFirstRead(std::current_exception());
@@ -3044,7 +3075,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         if (queue->stopped || reservations >= m_prefetchReadLimit) {
           throw std::runtime_error("dependency root prefetch limit reached or stopped");
         }
-        root->subscribers.front().credit = reserveRead(edge);
+        root->subscribers.front().credit = notify == Notify::RESULT
+          ? std::move(stepCredit) : reserveRead(edge);
         if (shared) {
           shared->subscribers.push_back(std::move(root->subscribers.front()));
           lock.unlock();
@@ -3079,7 +3111,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         throw std::runtime_error("dependency prefetch worker queue is stopped");
       }
       if (!queue->postCompatibility([fetch = std::move(fetch), succeed, fail,
-                                     credit = reserveRead(edge)]() mutable {
+                                     credit = notify == Notify::RESULT
+                                       ? std::move(stepCredit) : reserveRead(edge)]() mutable {
             try {
               auto bundle = fetch().value();
               bundle.readCredit = std::move(credit);
@@ -3271,8 +3304,7 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
       throw std::runtime_error(
         "NDNSF_DATA_V1 group cannot begin publication operation");
     }
-    constexpr std::size_t MAX_ORIGINAL_BYTES = 64U * 1024U * 1024U;
-    if (edge.declaredByV3 && bundleForWire.payload.size() > MAX_ORIGINAL_BYTES)
+    if (edge.declaredByV3 && bundleForWire.payload.size() > NATIVE_EXACT_MEMORY_BYTES)
       throw std::length_error("tensor publication exceeds original cache capacity");
     if (bundleForWire.payload.size() > operation.maxBytes ||
         bundleForWire.payload.size() > capability.maxInflightBytes) {
@@ -3285,11 +3317,12 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
     const auto& packedPayload = packed ? *packed : bundleForWire.payload;
     const auto unpackedBytes = packed ? bundleForWire.payload.size() : 0;
     NativeWorkScope chunksWork(m_workStatistics, "tensor-segment-build", NativeWorkKind::LOCAL);
-    const auto chunkSize = m_dispatchMacKey && edge.memberOnlyDataPlane
-      ? expertChunkBytes(edge) : std::max<std::size_t>(1, m_maxSegmentSize);
-    if (edge.memberOnlyDataPlane && edge.segmentManifest->memberBytes &&
-        chunkSize != edge.segmentManifest->segmentPayloadBytes)
-      throw std::invalid_argument("local segment size differs from sealed pair");
+    const bool packedExpert = m_dispatchMacKey && edge.memberOnlyDataPlane;
+    const auto chunkSize = edge.memberOnlyDataPlane
+      ? exactMemberGeometry(edge, packedPayload.size(), packedExpert).segmentPayloadBytes
+      : std::max<std::size_t>(1, m_maxSegmentSize);
+    if (edge.memberOnlyDataPlane && !packedExpert && chunkSize != m_maxSegmentSize)
+      throw std::invalid_argument("local segment size differs from sealed endpoint");
     // Borrow bounded read-only views from the immutable materialized bundle or
     // packed payload. The payload outlives this synchronous seal-and-encode
     // call, so publication never copies the plaintext chunks.
@@ -3332,7 +3365,6 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
         throw std::invalid_argument(
           "V3 mayPublish tensor endpoint is incomplete");
       }
-      constexpr std::size_t MAX_ORIGINAL_OBJECTS = 8192;
       NativeWorkScope fingerprintWork(m_workStatistics, "tensor-publication-fingerprint",
                                       NativeWorkKind::LOCAL);
       const std::string& requesterCanonical = m_requesterCanonicalUri;
@@ -3469,9 +3501,9 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
         }
       }
       else {
-        if (m_tensorPublications.size() >= MAX_ORIGINAL_OBJECTS)
+        if (m_tensorPublications.size() >= NATIVE_EXACT_OBJECTS)
           throw std::length_error("tensor original cache entry capacity");
-        if (m_exactPacketDiskBudget == 0 && m_tensorPublicationBytes >= MAX_ORIGINAL_BYTES)
+        if (m_exactPacketDiskBudget == 0 && m_tensorPublicationBytes >= NATIVE_EXACT_MEMORY_BYTES)
           throw std::length_error("tensor original cache byte capacity");
         // Only a validated local publication can be acknowledged. Keep its
         // retirement facts with the originals, so the caller never supplies
@@ -3490,7 +3522,7 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
       }
       auto& cachedPublication = cached->second;
       const auto batchWireBudget = m_exactPacketDiskBudget == 0
-        ? MAX_ORIGINAL_BYTES - m_tensorPublicationBytes : MAX_ORIGINAL_BYTES;
+        ? NATIVE_EXACT_MEMORY_BYTES - m_tensorPublicationBytes : NATIVE_EXACT_MEMORY_BYTES;
       const auto accountOriginals = [&] {
         if (m_exactPacketDiskBudget == 0 && cachedPublication.wireBytes == 0 &&
             !cachedPublication.originals.empty()) {

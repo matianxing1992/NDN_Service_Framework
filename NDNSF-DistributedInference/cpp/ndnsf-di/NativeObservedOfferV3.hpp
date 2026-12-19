@@ -123,6 +123,7 @@ struct NativeObservedProviderOfferV3
   std::string offerDigest;
   /** Canonical hex wire of the encryption certificate nominated by the signed offer. */
   std::string tensorRecipientV1;
+  std::uint64_t tensorRetentionBytes = 0;
 };
 
 NativeObservedProviderOfferV3 decodeNativeProviderOfferV3(const std::string& wire);

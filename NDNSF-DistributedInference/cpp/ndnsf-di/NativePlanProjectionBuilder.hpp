@@ -11,6 +11,7 @@ struct NativeDependencyProjectionBinding
   std::string groupId, groupEpoch;
   std::map<std::string, std::string> producerNamespaces;
   std::uint64_t operationIndex = 0;
+  bool directionalMembers = false;
 };
 
 struct NativeTensorPrefetchEstimate

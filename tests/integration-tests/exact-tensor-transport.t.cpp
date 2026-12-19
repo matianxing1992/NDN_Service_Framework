@@ -2595,6 +2595,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     BOOST_CHECK_EQUAL(completions->load(), 1U);
     if (joined->valid()) {
       BOOST_CHECK(siblingReady->load());
+      BOOST_CHECK_THROW(consumerIo.prefetchInputWithCompletion("next-session", edge),
+                        PromptCancellableDependencyIo::ReadCreditExhausted);
       auto exhausted = consumerIo.prefetchInput("next-session", edge);
       BOOST_REQUIRE(exhausted.wait_for(0ms) == std::future_status::ready);
       BOOST_CHECK_EXCEPTION(exhausted.get(), std::length_error, [](const auto& error) {

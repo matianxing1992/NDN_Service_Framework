@@ -274,6 +274,8 @@ canonicalOffer(const NativeProviderOfferV3Config& config,
          << ",\"status\":true";
   if (!tensorRecipientV1.empty()) {
     output << ",\"tensor_recipient_v1\":" << quote(tensorRecipientV1);
+    if (config.tensorRetentionBytes)
+      output << ",\"tensor_retention_bytes\":" << config.tensorRetentionBytes;
   }
   output << ",\"topology\":" << topology << '}';
   return output.str();

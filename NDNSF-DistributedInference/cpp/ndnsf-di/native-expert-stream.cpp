@@ -32,28 +32,7 @@ setExactGeometry(DependencyEdge& edge, std::size_t routes, std::size_t rows, std
   edge.expectedBytes = encodedBytes;
   const bool direction = mode == NativeExpertStream::DecodeTransfer::EXACT_BOTH_DIRECTION_MAC ||
                          mode == NativeExpertStream::DecodeTransfer::GATHER;
-  std::size_t capacity = SEGMENT_BYTES;
-  if (direction) {
-    // Budget the longest segment Name, MetaInfo, Content TLV, HMAC signature,
-    // outer TLV and local link framing. Never drop a Producer component to fit.
-    // 4 outer + 4 Content + 6 MetaInfo (60s) + 5 SignatureInfo +
-    // 34 SignatureValue, with 17 bytes reserved for link framing.
-    constexpr std::size_t DATA_FRAMING_BYTES = 70;
-    const auto& projected = edge.projectedTensorName;
-    const auto last = edge.maxSegments - 1;
-    const auto nameBytes = projected && projected->uri() == edge.plannedDataName
-      ? projected->segmentWireSize(last)
-      : makeTensorSegmentDataName(ndn::Name(edge.plannedDataName), last).wireEncode().size();
-    const auto overhead = nameBytes + DATA_FRAMING_BYTES +
-                          ProviderGroupCoordinator::EP_SEGMENT_OVERHEAD;
-    if (overhead >= ndn::MAX_NDN_PACKET_SIZE)
-      throw std::invalid_argument("DI_EP_NAME_TOO_LONG");
-    capacity = ndn::MAX_NDN_PACKET_SIZE - overhead;
-  }
-  edge.expectedSegments = 1 + (encodedBytes - 1) / capacity;
-  if ((!direction && edge.expectedSegments < 2) || edge.expectedSegments > edge.maxSegments ||
-      !edge.segmentManifest || !edge.segmentManifest->discoverSourceSegments)
-    throw std::invalid_argument("DI_EP_EXACT_GEOMETRY");
+  edge.expectedSegments = exactMemberGeometry(edge, encodedBytes, direction).sourceSegments;
   edge.memberOnlyDataPlane = true;
 }
 

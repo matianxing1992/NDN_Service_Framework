@@ -384,6 +384,8 @@ edgeProviders(const GroupCapabilityV1& capability)
       return false;
     const auto& from = op.producerRanks.front();
     const auto& to = op.consumerRanks.front();
+    // The local sampler's self feedback has no network object or remote reader.
+    if (from == to && op.kind == "TOKEN_FEEDBACK") return true;
     if (ranks.empty())
       ranks = {from, to};
     return from != to && ranks.count(from) && ranks.count(to);
@@ -2854,6 +2856,18 @@ ProviderGroupCoordinator::deriveNonce(
 {
   return deriveNonceWithDigest(capability, manifest, manifestDigestForTransport(manifest),
                                exactDataName, segmentNo);
+}
+
+std::size_t
+ProviderGroupCoordinator::memberCapacity(std::size_t segmentNameWireBytes, bool packedExpert)
+{
+  // Data TLV, MetaInfo, Content, HMAC signature and local link framing.
+  constexpr std::size_t DATA_FRAMING_BYTES = 70;
+  constexpr auto compact = 7 * sizeof(std::uint64_t) + COMPACT_SEGMENT_BUNDLE_MARKER.size() +
+                           2 * DIGEST_BYTES + NONCE_BYTES + TAG_BYTES;
+  const auto available = ndn::MAX_NDN_PACKET_SIZE - DATA_FRAMING_BYTES -
+                         (packedExpert ? EP_SEGMENT_OVERHEAD : compact);
+  return segmentNameWireBytes < available ? available - segmentNameWireBytes : 0;
 }
 
 } // namespace ndnsf::di

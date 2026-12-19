@@ -333,6 +333,10 @@ public:
   /** EP3 compact envelope bytes excluding ciphertext. Verified by the codec. */
   static constexpr std::size_t EP_SEGMENT_OVERHEAD = 95;
 
+  /** Maximum plaintext bytes for one compact, MAC-authenticated Data packet. */
+  static std::size_t
+  memberCapacity(std::size_t segmentNameWireBytes, bool packedExpert);
+
   /** Bounded transport framing for the signed manifest followed by segments. */
   static ProviderGroupBytes
   encodeOperation(const SealedCollectiveOperationV1& operation);

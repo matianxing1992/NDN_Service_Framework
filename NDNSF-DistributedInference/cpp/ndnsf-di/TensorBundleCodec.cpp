@@ -1869,6 +1869,7 @@ makeStrippedGenerationLineageBundle(TensorBundle&& bundle, std::vector<NamedTens
   result.name = std::move(bundle.name);
   result.expectedBytes = tensorBundleWireSize(*local);
   result.expectedSegments = bundle.localTensors ? 0 : bundle.expectedSegments;
+  result.readCredit = std::move(bundle.readCredit);
   result.localTensors = std::move(local);
   result.transferObservation = std::move(bundle.transferObservation);
   return result;

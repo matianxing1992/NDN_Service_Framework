@@ -40,6 +40,7 @@ struct NativeProviderOfferV3Config
   std::function<std::string(const std::string&)> signDigest;
   /** Local observations only; never changes the signed offer or admission. */
   std::function<void(const std::string&, const NativeWorkStatisticsSnapshot&)> workObserver;
+  std::uint64_t tensorRetentionBytes = 0;
 };
 
 struct NativeProviderOfferV3Decision

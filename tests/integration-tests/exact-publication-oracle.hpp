@@ -57,9 +57,11 @@ struct ExactPublicationOracle
                std::chrono::milliseconds timeout = std::chrono::seconds(2),
                std::function<void(std::exception_ptr)> onFirstRead = {})
   {
+    // This oracle exercises the root-first control. The DI integration
+    // fixture separately asserts that fixed members precede the root.
     return context.startVerifiedManifestAuthenticatedExactData("manifest-authority", scope,
       {4096, 65536, count}, std::chrono::steady_clock::now() + timeout, {},
-      std::move(onFirstRead), std::move(onValidatedData), 16);
+      std::move(onFirstRead), std::move(onValidatedData), 16, {}, {}, nullptr, false);
   }
 
   /** Start a read whose actual source geometry is admitted from the root. */

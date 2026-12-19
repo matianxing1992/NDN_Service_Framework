@@ -2000,9 +2000,14 @@ ProviderRoleWorker::runPrefillChunks(WorkItem& item, RoleExecutionContext& ctx)
         startInputFetchTiming(item.role, item.sessionId, timing);
         item.inputTimings.push_back(std::move(timing));
       }
-      auto read = startRoleInput(*item.io, item.sessionId, *next, true);
-      pending = {std::move(read.result), std::move(read.notifyWhenReady),
-                 std::move(read.neededByStep)};
+      try {
+        auto read = startRoleInput(*item.io, item.sessionId, *next, true);
+        pending = {std::move(read.result), std::move(read.notifyWhenReady),
+                   std::move(read.neededByStep)};
+      }
+      catch (const PromptCancellableDependencyIo::ReadCreditExhausted&) {
+        // Consume this slice before competing for the same Producer's credit.
+      }
     }
 
     outputs = item.runner->run(ctx);
@@ -2023,6 +2028,12 @@ ProviderRoleWorker::runPrefillChunks(WorkItem& item, RoleExecutionContext& ctx)
     }
     ++item.nextPrefillChunk;
     if (next) {
+      ctx.inputsByScope.clear();
+      if (!pending.result.valid()) {
+        auto read = startRoleInput(*item.io, item.sessionId, *next, true);
+        pending = {std::move(read.result), std::move(read.notifyWhenReady),
+                   std::move(read.neededByStep)};
+      }
       if (pending.neededByStep) pending.neededByStep->store(true, std::memory_order_relaxed);
       if (pending.result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
         borrowAndSuspendOnEdge(item, *next, std::move(pending));
@@ -2046,7 +2057,7 @@ ProviderRoleWorker::runSealedInterval(WorkItem& item, const NativeStepInterval& 
 {
   if (!item.role.independentStepCompletions)
     throw std::invalid_argument("sealed interval requires an independent dependency executor");
-  if (!item.role.generationLineage || item.role.stepScopedDependencyReads || ctx.automaticBinding)
+  if (!item.role.generationLineage || ctx.automaticBinding)
     throw std::invalid_argument("sealed interval requires generation-bound tensor dependencies");
   auto* cancellable = dynamic_cast<PromptCancellableDependencyIo*>(item.io.get());
   if (!cancellable)
@@ -2420,7 +2431,7 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
   const auto* cancellable = !item.role.stepScopedDependencyReads && item.role.generationLineage
     ? dynamic_cast<const PromptCancellableDependencyIo*>(item.io.get()) : nullptr;
   const auto startDeferred = [&](const auto& edge, bool neededByStep = false) {
-    if (item.deferredInputsByScope.erase(edge.scope) != 0) {
+    if (item.deferredInputsByScope.count(edge.scope)) {
       if (collectDiagnostics) {
         const auto timingIdx = inputTimingIndexByScope.find(edge.scope);
         if (timingIdx == inputTimingIndexByScope.end() ||
@@ -2428,7 +2439,15 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
           throw std::logic_error("sealed step remote input has no timing record: " + edge.scope);
         startInputFetchTiming(item.role, item.sessionId, item.inputTimings[timingIdx->second]);
       }
-      auto operation = startRoleInput(*item.io, item.sessionId, edge, true);
+      PromptCancellableDependencyIo::PrefetchOperation operation;
+      try {
+        operation = startRoleInput(*item.io, item.sessionId, edge, true);
+      }
+      catch (const PromptCancellableDependencyIo::ReadCreditExhausted&) {
+        if (neededByStep) throw;
+        return false;
+      }
+      item.deferredInputsByScope.erase(edge.scope);
       const auto inserted = item.pendingInputsByScope.emplace(edge.scope, PendingStepInput{
         std::move(operation.result), std::move(operation.notifyWhenReady),
         std::move(operation.neededByStep)});
@@ -2441,6 +2460,7 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
         pending->second.neededByStep->store(true, std::memory_order_relaxed);
       }
     }
+    return true;
   };
   const auto prefetchPartial = [&](auto first, std::size_t stepLimit,
                                    const DependencyEdge* admitted = nullptr) {
@@ -2470,7 +2490,12 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
         // A started read holds its slot until the step admits its contribution.
         ++reads;
         if (item.deferredInputsByScope.count(edge.scope) == 0) continue;
-        startDeferred(edge);
+        if (!startDeferred(edge)) {
+          // Preserve the Producer's read order even if a later input is smaller.
+          if (admitted) return;
+          reads = GENERATION_PREFETCH_PER_PRODUCER;
+          continue;
+        }
         if (item.role.workStatistics) {
           item.role.workStatistics->addCount(admitted ? "tensor.prefetch.afterAdmission"
                                                      : "tensor.prefetch.bootstrap", 1);

@@ -1099,11 +1099,11 @@ lineageForEdge(GenerationEpochLineageV1 lineage, const DependencyEdge& edge)
 }
 
 std::optional<GenerationEpochLineageV1>
-extractAndVerifyInputLineage(const RoleSpec& role,
+extractAndVerifyInputLineage(RoleSpec& role,
                              std::map<std::string, TensorBundle>& inputs)
 {
   std::optional<GenerationEpochLineageV1> accepted;
-  for (const auto& edge : role.inputs) {
+  for (auto& edge : role.inputs) {
     // The native Qwen planner names an ordinary stage handoff PIPELINE.  It
     // carries the same authenticated generation lineage that the historical
     // Python hidden-state payload carried explicitly; excluding it makes a
@@ -1143,6 +1143,10 @@ extractAndVerifyInputLineage(const RoleSpec& role,
       auto modelInput = stripGenerationEpochLineage(found->second);
       // This is still the admitted input of the same edge, without the runtime stamp.
       modelInput.localDelivery = found->second.localDelivery;
+      modelInput.readCredit = found->second.readCredit;
+      // The wire bytes were admitted before lineage validation. The worker
+      // now checks this epoch's model-facing copy against its stripped size.
+      if (edge.memberOnlyDataPlane) edge.expectedBytes = modelInput.expectedBytes;
       found->second = std::move(modelInput);
     }
   }

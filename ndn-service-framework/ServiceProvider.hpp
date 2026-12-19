@@ -269,6 +269,7 @@ namespace ndn_service_framework{
                 std::chrono::steady_clock::time_point deadline;
                 std::size_t pageCount;
                 bool deferSourceAdmission = true;
+                bool prefetchMembers = true;
             };
         public:
             enum class ExactDataFetchPhase { Published, AwaitPublication };
@@ -838,6 +839,9 @@ namespace ndn_service_framework{
                  * Returns whether authority was newly revoked. A caller requiring
                  * a stream confirmation must also check streamCancelled(). */
                 bool revokeCurrentWorkAuthority() noexcept;
+                /** Track this Context's in-memory originals for explicit settlement.
+                 * Call before handing the Context to a publishing worker. */
+                void trackExactPacketRetention();
                 /**
                  * End exact publication after the caller has verified that all
                  * consumers have finished. Returns true when the file reservation
@@ -1393,7 +1397,8 @@ namespace ndn_service_framework{
                     std::function<bool()> onValidatedData, std::size_t maxOutstanding,
                     CollaborationLocalWorkObserver observer = {},
                     std::function<void()> onComplete = {},
-                    const CollaborationTransferMetrics* memberAuth = nullptr);
+                    const CollaborationTransferMetrics* memberAuth = nullptr,
+                    bool prefetchMembers = true);
 
                 bool
                 replayManifestAuthenticatedExactData(
@@ -1415,6 +1420,8 @@ namespace ndn_service_framework{
 
                 bool hasRetainedExactData(const ndn::Name& name);
                 std::weak_ptr<RetainedPackets> m_retainedExactPacketSet;
+                std::shared_ptr<std::set<ndn::Name>> m_retainedMemoryNames;
+                void releaseMemoryPacketsLocked();
                 std::shared_ptr<StreamEventPublisher> streamPublisher() const;
                 ServiceProvider& m_provider;
                 ndn::Name m_requesterName;
@@ -3258,7 +3265,7 @@ namespace ndn_service_framework{
                 std::size_t maxWireBytes, const std::function<bool()>& current,
                 const std::shared_ptr<std::mutex>& authorityMutex,
                 const std::function<void(const std::vector<std::shared_ptr<const ndn::Data>>&)>&
-                    retain = {});
+                    retain = {}, std::set<ndn::Name>* memoryNames = nullptr);
             bool replayCollaborationOwnedExactData(
                 const std::vector<std::shared_ptr<const ndn::Data>>& originals,
                 CollaborationTransferMetrics* metrics);
@@ -3268,7 +3275,7 @@ namespace ndn_service_framework{
                 const std::function<bool()>& current,
                 const std::shared_ptr<std::mutex>& authorityMutex,
                 const std::function<void(const std::vector<std::shared_ptr<const ndn::Data>>&)>&
-                    retain = {});
+                    retain = {}, std::set<ndn::Name>* memoryNames = nullptr);
             void retainExactPackets(std::weak_ptr<RetainedPackets>& request,
                 std::chrono::steady_clock::time_point deadline, std::uint64_t diskLimit,
                 const std::vector<std::shared_ptr<const ndn::Data>>& originals,
