@@ -739,11 +739,15 @@ approval again or hide an exception in a special-case branch.
   `--profile`/stage arguments retain compatibility experiments; their results
   are not evidence for this shared deployment path.
 
-- Use a one-way MiniNDN wired-link delay of `0.05ms` for new baseline runs.
-  This models approximately 0.1 ms propagation RTT for two directly connected
-  DGX Spark hosts. Record the configured delay, bandwidth and topology digest
-  for each run. Reuse the same links across matched comparisons. Explicit
-  historical, impairment and sensitivity profiles keep their declared delays.
+- Default to a star for new MiniNDN baselines. Run one central NDN router
+  with its own NFD. Give each User (Requester) and each Provider its own node
+  and NFD, with a single network link to that router. Route all inter-node
+  traffic through the router. Verify the actual faces and next hops and
+  exclude direct links or overlay faces between leaves. Use `0.05ms` one-way
+  delay per wired link. A leaf-to-leaf path crosses two links each way, giving
+  about `0.2ms` propagation RTT before processing and queueing. Record delay,
+  bandwidth and topology digest and reuse the same links for matched runs.
+  Explicit alternative, historical and impairment profiles keep their settings.
 
 - Keep diagnostic logging disabled in normal execution; enable it explicitly
   for debugging or a qualification check that requires diagnostic evidence.
