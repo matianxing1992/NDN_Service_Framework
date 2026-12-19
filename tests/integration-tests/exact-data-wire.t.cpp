@@ -1290,13 +1290,26 @@ BOOST_AUTO_TEST_CASE(ExactBatchPreservesOrderAndRejectsDuplicateNamesBeforeIo)
       "order", {{names[0], three}, {names[1], two}, {names[2], one}}, 60000));
     auto rejected = read(names);
     BOOST_REQUIRE(rejected.wait_for(0ms) == std::future_status::ready);
+    std::size_t notifications = 0;
+    rejected.notifyWhenReadable([&] { ++notifications; });
+    BOOST_CHECK_EQUAL(notifications, 1U);
     BOOST_CHECK(!rejected.get());
   }
   BOOST_REQUIRE(publisher.publishSignedExactData("order", {{b, two}, {c, three}, {a, one}},
                                                 60000));
   for (const auto& names : std::vector<std::vector<ndn::Name>>{{a, b, c}, {c, a, b}}) {
+    std::size_t notifications = 0;
     auto batch = read(names);
+    const bool subscribeEarly = names.front() == a;
+    const auto onReadable = [&] { ++notifications; };
+    if (subscribeEarly)
+      batch.notifyWhenReadable(onReadable);
     environment.pumpUntil([&] { return batch.wait_for(0ms) == std::future_status::ready; });
+    if (!subscribeEarly)
+      batch.notifyWhenReadable(onReadable);
+    BOOST_CHECK_EQUAL(notifications, 1U);
+    BOOST_CHECK_THROW(batch.notifyWhenReadable(onReadable), std::logic_error);
+    BOOST_CHECK_EQUAL(notifications, 1U);
     const auto result = batch.get();
     BOOST_REQUIRE(result);
     BOOST_REQUIRE_EQUAL(result->contents.size(), names.size());
