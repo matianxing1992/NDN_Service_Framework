@@ -1062,9 +1062,9 @@ NdnsfCollaborationDependencyIo::closeSerialMemberStream(bool retainFinalReply)
     if (entry.manifest)
       m_ctx.retireManifestAuthenticatedExactData(m_groupCoordinator->capability().groupId,
                                                  *entry.manifest, retainFinalReply);
-    else if (!retainFinalReply && !entry.originals.empty() &&
+    else if (!entry.originals.empty() &&
              entry.originals.front()->getSignatureType() == ndn::tlv::SignatureHmacWithSha256)
-      m_ctx.retireMemberAuthenticatedExactData(entry.originals);
+      m_ctx.retireMemberAuthenticatedExactData(entry.originals, retainFinalReply);
   }
   m_retiredThrough = std::numeric_limits<std::uint64_t>::max();
   m_tensorPublications.clear();

@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
-# Run alternating all-local / EP-2 boots on one candidate and append one row per boot.
-#
-# Each boot runs the frozen 4096/512 workload twice.  The order alternates per pair so a
-# slow first boot cannot bias the comparison.  Rows are appended to the results file as
-# JSON lines: {"pair", "order", "run", "round", "ttft_s", "decode_tok_s", "total_s",
-# "token_match", "tokens_sha256"}.
+# Compare Strata's local process with two installed EP actors using one sealed reference.
+# TTFT ends at the client for local runs and at the main Provider for EP.
 set -euo pipefail
-
-repo=$(cd "$(dirname "$0")/../.." && pwd)
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
 config=""
 results=""
 pairs=1
@@ -27,63 +23,70 @@ if [[ -z "$config" || -z "$results" ]]; then
   echo "usage: run-paired-boots.sh --config CONFIG --results FILE [--pairs N] [--work DIR]" >&2
   exit 2
 fi
+[[ "$pairs" =~ ^[1-9][0-9]*$ ]] || { echo "--pairs must be positive" >&2; exit 2; }
 work="${work:-$(mktemp -d /tmp/spec285-pairs-XXXXXX)}"
 mkdir -p "$work"
-: > "$results"
+config_hash=$(sha256sum -- "$config")
+set -C
+exec 3>"$results"
 
 append_rows() {
-  python3 - "$1" "$2" "$3" "$4" <<'PY'
-import json, pathlib, sys
-pair, order, run, path = sys.argv[1:5]
-summary = pathlib.Path(path)
-if not summary.exists():
-    raise SystemExit(f"missing summary for {run}: {summary}")
-for line in summary.read_text().splitlines():
-    row = json.loads(line)
-    print(json.dumps({
-        "pair": int(pair), "order": order, "run": run, "round": row["round"],
-        "ttft_s": row["ttft_s"], "decode_tok_s": row["decode_tok_s"],
-        "total_s": row["total_s"], "token_match": row["token_match"],
-        "tokens_sha256": row["tokens_sha256"],
-    }))
-PY
+  python3 - "$config" "$pair" "$order" "$run" "$out" >&3 <<'END'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+_, config, pair, order, run, out = sys.argv
+settings = json.loads(Path(config).read_text())
+reference = Path(settings["reference"]).read_bytes()
+digest = hashlib.sha256(reference).hexdigest()
+oracle = json.loads(reference)
+if (digest != settings["referenceSha256"] or len(oracle["promptTokenIds"]) != 4096 or
+        len(oracle["tokenIds"]) != 512 or oracle["maxNewTokens"] != 512):
+    raise SystemExit("wrong sealed reference")
+tokens = hashlib.sha256(json.dumps(oracle["tokenIds"]).encode()).hexdigest()
+out = Path(out)
+if run == "local":
+    rows = [json.loads(line) for line in (out / "summary.jsonl").read_text().splitlines()]
+    if ([row["round"] for row in rows] != [1, 2] or
+            not all(row["token_match"] and row["tokens_sha256"] == tokens for row in rows)):
+        raise SystemExit("local reference mismatch")
+else:
+    result = json.loads((out / "result.json").read_text())
+    if (not result["success"] or result["forced"] or result["remainingGroups"] or
+            any(result["exits"].values()) or not result["coverageMatch"] or
+            not result["promptMatch"] or result["referenceSha256"] != digest or
+            [r["phase"] for r in result["requests"]] != ["cold", "warm"]):
+        raise SystemExit("EP coverage, reference or cleanup failed")
+    # A successful receipt requires native EP_MATCH for both complete token streams.
+    rows = [dict(round=i, ttft_s=r["ttftToProviderMs"] / 1000,
+                 decode_tok_s=r["decodeTokensPerSecond"], total_s=r["requestSeconds"])
+            for i, r in enumerate(result["requests"], 1)]
+for row in rows:
+    metrics = {key: row[key] for key in ("round", "ttft_s", "decode_tok_s", "total_s")}
+    print(json.dumps(dict(metrics, pair=int(pair), order=order, run=run,
+                          ttft_end="client" if run == "local" else "main-provider",
+                          token_match=True, reference_tokens_sha256=tokens,
+                          reference_sha256=digest), allow_nan=False))
+END
 }
 
-run_local() {
-  local out="$1"
-  rm -rf "$out"
-  python3 "$repo/Experiments/qwen4-ep/benchmark.py" "$config" "$out" --rounds 2
-}
-
-run_ep() {
-  local out="$1"
-  rm -rf "$out"
-  sudo -n env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    /usr/bin/python3 "$repo/Experiments/qwen4-ep/run-real-ep.py" "$out" \
-      --mtu 1500 --bounded --rows 1 --rounds 1 \
-      --probe "$repo/build/exact-tensor-transport" \
-      --benchmark "$repo/Experiments/qwen4-ep/benchmark.py" \
-      --config "$config" --expert-layer 18 --remote-slots 64 --benchmark-rounds 2 \
-      --library-dir "$repo/build" \
-      --library-dir /usr/local/lib/ndnsf/llama-v1.1.1-cuda/lib \
-      --library-dir /home/ndn/cuda-12.8/lib \
-      --library-dir /opt/onnxruntime/lib \
-      --library-dir /usr/lib/wsl/lib
-}
-
-for pair in $(seq 1 "$pairs"); do
+for ((pair=1; pair<=pairs; pair++)); do
   if (( pair % 2 == 1 )); then order="local,ep"; else order="ep,local"; fi
   for run in ${order//,/ }; do
-    out="$work/pair${pair}-${run}"
+    out="$work/pair${pair}-$run"
     if [[ "$run" == "local" ]]; then
-      run_local "$out"
-      summary="$out/summary.jsonl"
+      python3 "$here/benchmark.py" "$config" "$out" --rounds 2
     else
-      run_ep "$out"
-      summary="$out/benchmark/summary.jsonl"
+      python3 "$here/run-expert-stream.py" "$config" "$out" --rounds 2 \
+        --edge-mac --exact-decode-returns --exact-decode-dispatches --direction-mac
     fi
-    append_rows "$pair" "$order" "$run" "$summary" >> "$results"
+    if [[ $(sha256sum -- "$config") != "$config_hash" ]]; then
+      echo "configuration changed during comparison" >&2
+      exit 1
+    fi
+    append_rows
   done
 done
-
 echo "results: $results"

@@ -124,7 +124,6 @@ legacyCapabilityBytes(const GroupCapabilityV1& value,
   word(value.epoch); word(value.orderedMembers.size());
   for (const auto& member : value.orderedMembers) {
     text(member.provider); word(member.rank); text(member.offerDigest); text(member.endpointPrefix);
-    word(member.supportsEdgeSalt ? 1 : 0);
   }
   word(operations.size());
   for (const auto& operation : operations) {
@@ -138,10 +137,6 @@ legacyCapabilityBytes(const GroupCapabilityV1& value,
   word(value.maxInflightBytes); word(value.noProgressMs); word(value.hardDeadlineMs);
   text(value.epochKeyId); word(value.wrappedEpochKeyDigestByProvider.size());
   for (const auto& commitment : value.wrappedEpochKeyDigestByProvider) {
-    text(commitment.first); text(commitment.second);
-  }
-  word(value.wrappedEdgeSaltDigestByProvider.size());
-  for (const auto& commitment : value.wrappedEdgeSaltDigestByProvider) {
     text(commitment.first); text(commitment.second);
   }
   text(value.capabilityDigest);
@@ -495,7 +490,6 @@ BOOST_AUTO_TEST_CASE(RepeatedEpochCapabilityRetainsCanonicalAuthorityInCompactWi
       readWord();
       skipString();
       skipString();
-      readWord(); // supportsEdgeSalt
     }
     const auto countOffset = cursor;
     readWord(); // expanded operation count
@@ -699,6 +693,73 @@ BOOST_AUTO_TEST_CASE(CapabilityLookupIndexTracksCreatedInstalledAndReplacedRoute
   BOOST_CHECK_THROW(createdExplicit.findOperation(21), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(EdgeSaltFollowsTheInstalledCapability)
+{
+  const std::string local = "/provider/P0";
+  const auto issue = [&] (std::uint8_t value) {
+    auto options = makeCoordinatorOptions();
+    options.randomBytes = [value] (std::size_t size) { return ProviderGroupBytes(size, value); };
+    ProviderGroupCoordinator issuer(options);
+    return issuer.createCapability("/request/salt", "attempt-" + std::to_string(value),
+      "sha256:plan", "pair", value,
+      {{local, 0, "offer-0", "/provider/P0/NDNSF-DI", true},
+       {"/provider/P1", 1, "offer-1", "/provider/P1/NDNSF-DI", true}},
+      {makeGroupOperation()}, 32, 100, 500);
+  };
+  const auto full = issue(1);
+  const auto first = full.projectForProvider(local);
+  const auto second = issue(2).projectForProvider(local);
+  auto wire = ProviderGroupCoordinator::encodeCapability(first);
+  const std::string marker = "GroupCapabilityV3";
+  BOOST_REQUIRE_GT(wire.size(), 8 + marker.size());
+  BOOST_CHECK_EQUAL(std::string(wire.begin() + 8, wire.begin() + 8 + marker.size()), marker);
+  const auto decoded = ProviderGroupCoordinator::decodeCapability(wire);
+  BOOST_CHECK(decoded.canonicalBytes(true) == first.canonicalBytes(true));
+  wire.at(8 + marker.size() - 1) = '1';
+  BOOST_CHECK_THROW(ProviderGroupCoordinator::decodeCapability(wire), std::exception);
+  auto bad = first;
+  bad.wrappedEdgeSaltByProvider.clear();
+  BOOST_CHECK_THROW(bad.validate(), std::invalid_argument);
+  bad = first;
+  bad.wrappedEdgeSaltByProvider = full.wrappedEdgeSaltByProvider;
+  BOOST_CHECK_THROW(bad.validate(), std::invalid_argument);
+  bad = first;
+  bad.orderedMembers.back().supportsEdgeSalt = false;
+  BOOST_CHECK_THROW(bad.validate(), std::invalid_argument);
+  bad = first;
+  bad.permittedOperations.front().consumerRanks = {"0"};
+  BOOST_CHECK_THROW(bad.validate(), std::invalid_argument);
+
+  auto options = makeCoordinatorOptions();
+  options.localProvider = local;
+  int unwraps = 0;
+  bool truncate = false;
+  ProviderGroupCoordinator* cancelOnUnwrap = nullptr;
+  options.unwrapEpochKey = [&] (const auto& provider, const auto& wrapped) {
+    ++unwraps;
+    if (cancelOnUnwrap)
+      cancelOnUnwrap->cancel("cancel during unwrap");
+    return ProviderGroupBytes(wrapped.begin() + provider.size() + 1, wrapped.end() - truncate);
+  };
+  ProviderGroupCoordinator receiver(options);
+  receiver.installCapability(decoded, ProviderGroupBytes(32, 1), true);
+  BOOST_REQUIRE(receiver.unwrapEdgeSalt(4) == ProviderGroupBytes(32, 1));
+  BOOST_CHECK(receiver.unwrapEdgeSalt(4) == ProviderGroupBytes(32, 1));
+  BOOST_CHECK_EQUAL(unwraps, 1);
+  BOOST_CHECK_THROW(receiver.unwrapEdgeSalt(5), std::invalid_argument);
+  receiver.installCapability(second, ProviderGroupBytes(32, 2), true);
+  truncate = true;
+  BOOST_CHECK_THROW(receiver.unwrapEdgeSalt(4), std::runtime_error);
+  truncate = false;
+  BOOST_CHECK(receiver.unwrapEdgeSalt(4) == ProviderGroupBytes(32, 2));
+  receiver.cancel("cancel cached");
+  BOOST_CHECK_THROW(receiver.unwrapEdgeSalt(4), std::runtime_error);
+  receiver.installCapability(first, ProviderGroupBytes(32, 1), true);
+  cancelOnUnwrap = &receiver;
+  BOOST_CHECK_THROW(receiver.unwrapEdgeSalt(4), std::runtime_error);
+  BOOST_CHECK(receiver.terminal());
+}
+
 BOOST_AUTO_TEST_CASE(CoordinatorSealsAndVerifiesBoundedOperation)
 {
   auto options = makeCoordinatorOptions();
@@ -728,14 +789,13 @@ BOOST_AUTO_TEST_CASE(CoordinatorSealsAndVerifiesBoundedOperation)
   BOOST_CHECK(!sealed.manifest.producerSignature.empty());
   BOOST_CHECK_EQUAL(sealed.segments[0].nonce.size(), 12);
   BOOST_CHECK(sealed.segments[0].nonce != sealed.segments[1].nonce);
-  // Frozen legacy compact wires from 00b3ac92. The capability digest also
-  // commits to edge support flags and an empty salt map for this fixture.
+  // Frozen pre-extension V1 fixture.
   const auto compact = ProviderGroupCoordinator::encodeSegmentsCompact(sealed);
   BOOST_REQUIRE_EQUAL(compact.size(), 2U);
   BOOST_CHECK_EQUAL(sha256TensorBytes(compact[0]),
-    "sha256:637272f9cce564c91ce49b375b703471583ff153af2542e89b86df5c2dc670eb");
+    "sha256:3348108b4c621a33c5e54ae446e19672f8ec04ebfcf9796154f429b5d4042677");
   BOOST_CHECK_EQUAL(sha256TensorBytes(compact[1]),
-    "sha256:16448686fc95f889d8084b143320c56797a4e2a03246a2f65f90ac03a7c55b43");
+    "sha256:c172963ed18975d69f9e3146228b19666d8e7288a6688fc820d402ee93a5530f");
   const auto expectedName = ndn::Name("/provider/P0/NDNSF-DI/crypto-fixture")
     .append(capability.capabilityDigest).append("1000").append("tensor-digest").appendSegment(0);
   BOOST_CHECK(ndn::Name(sealed.segments[0].dataName) == expectedName);

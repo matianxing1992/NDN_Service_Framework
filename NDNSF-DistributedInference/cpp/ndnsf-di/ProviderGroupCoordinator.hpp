@@ -34,7 +34,7 @@ struct GroupMemberV1
   std::uint64_t rank = 0;
   std::string offerDigest;
   std::string endpointPrefix;
-  /** The Provider advertised that it can unwrap a per-operation edge salt
+  /** The Provider advertised that it can unwrap a capability edge salt
    *  (approved Spec 285 edge-salt exception). The sealer issues a salt only for
    *  operations whose participants all support it. */
   bool supportsEdgeSalt = false;
@@ -252,7 +252,7 @@ public:
 
   /** Unwrap this Provider's copy of an operation's edge salt, if the capability
    *  carries one (approved Spec 285 edge-salt exception). The unwrapped salt
-   *  is cached per operation: unwrapping costs a private-key operation, and
+   *  is cached for this capability generation: unwrapping costs a private-key operation, and
    *  every transfer of the same edge would otherwise repeat it. */
   std::optional<ProviderGroupBytes>
   unwrapEdgeSalt(std::uint64_t operationIndex) const;
@@ -612,8 +612,7 @@ private:
   std::unique_ptr<OperationLookupIndex> m_operationIndex;
   ProviderGroupBytes m_epochKey;
   bool m_hasCapability = false;
-  mutable std::mutex m_edgeSaltCacheMutex;
-  mutable std::optional<ProviderGroupBytes> m_edgeSaltCache;
+  mutable ProviderGroupBytes m_edgeSaltCache;
   std::atomic<bool> m_cancelled{false};
   std::atomic<bool> m_failed{false};
   std::string m_terminalReason;

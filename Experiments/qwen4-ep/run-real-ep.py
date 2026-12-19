@@ -198,7 +198,7 @@ with tempfile.TemporaryDirectory(dir='/tmp', prefix='ep-nfd-') as scratch:
             if args.trace:
                 env['NDN_LOG'] = ('ndnsf.di.RuntimeEvidence=WARN:'
                                   'ndn_service_framework.ServiceProvider=WARN')
-                env['NDNSF_CONTROL_TIMING'] = '1' 
+                env['NDNSF_CONTROL_TIMING'] = '1'
                 env['NDNSF_DI_RUNTIME_TIMING'] = '1'
                 env['NDNSF_COLLAB_LARGE_FETCH_TIMING'] = '1'
             if args.library_dir:

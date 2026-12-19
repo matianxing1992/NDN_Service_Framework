@@ -10,11 +10,11 @@ prints nothing.
 import json
 import os
 import socket
-import statistics
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -44,11 +44,17 @@ def recv_exact(sock, size):
     return b"".join(chunks)
 
 
+def expect(sock, packet):
+    if recv_exact(sock, len(packet)) != packet:
+        raise RuntimeError("unexpected forwarded frame")
+
+
 def connect(path, deadline):
     while time.monotonic() < deadline:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             sock.connect(path)
+            sock.settimeout(10)
             return sock
         except OSError:
             sock.close()
@@ -63,7 +69,13 @@ def main():
     frames = int(os.environ.get("NDNSF_FF_FRAMES", "2000"))
     payload_size = int(os.environ.get("NDNSF_FF_PAYLOAD", "7000"))
 
-    temp = tempfile.mkdtemp(prefix="fast-ndn-forwarding-")
+    if frames <= 0 or payload_size <= 0:
+        raise ValueError("frame count and payload size must be positive")
+    with tempfile.TemporaryDirectory(prefix="fast-ndn-forwarding-") as temp, ExitStack() as stack:
+        run(binary, frames, payload_size, temp, stack)
+
+
+def run(binary, frames, payload_size, temp, stack):
     sock_path = os.path.join(temp, "faces.sock")
     stderr_path = os.path.join(temp, "forwarder.err")
     with open(stderr_path, "wb") as err:
@@ -74,51 +86,49 @@ def main():
         )
     try:
         deadline = time.monotonic() + 5
-        a = connect(sock_path, deadline)
-        b = connect(sock_path, deadline)
-        c = connect(sock_path, deadline)
+        a = stack.enter_context(connect(sock_path, deadline))
+        b = stack.enter_context(connect(sock_path, deadline))
+        c = stack.enter_context(connect(sock_path, deadline))
 
         # Fan-out to both other faces, no echo to the source face.
         data = tlv(6, b"\x5d" * 64)
         a.sendall(data)
-        assert recv_exact(b, len(data)) == data
-        assert recv_exact(c, len(data)) == data
+        expect(b, data)
+        expect(c, data)
         a.settimeout(0.05)
         try:
             echoed = a.recv(1)
             raise AssertionError(f"source face received echo: {echoed!r}")
         except socket.timeout:
             pass
-        a.settimeout(None)
+        a.settimeout(10)
 
         interest = tlv(5, b"interest")
         b.sendall(interest)
-        assert recv_exact(a, len(interest)) == interest
-        assert recv_exact(c, len(interest)) == interest
+        expect(a, interest)
+        expect(c, interest)
         b.settimeout(0.05)
         try:
             echoed = b.recv(1)
             raise AssertionError(f"source face received echo: {echoed!r}")
         except socket.timeout:
             pass
-        b.settimeout(None)
+        b.settimeout(10)
 
         c.close()
         data_payload = tlv(6, b"\x7a" * payload_size)
         interest_payload = tlv(5, b"\x6b" * 128)
-        start = time.monotonic_ns()
-
         def receive_all():
             for index in range(frames):
-                size = len(data_payload if index % 2 == 0 else interest_payload)
-                recv_exact(b, size)
+                expect(b, data_payload if index % 2 == 0 else interest_payload)
 
-        receiver = threading.Thread(target=receive_all)
-        receiver.start()
-        for index in range(frames):
-            a.sendall(data_payload if index % 2 == 0 else interest_payload)
-        receiver.join()
-        elapsed_ns = time.monotonic_ns() - start
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            receiver = pool.submit(receive_all)
+            start = time.monotonic_ns()
+            for index in range(frames):
+                a.sendall(data_payload if index % 2 == 0 else interest_payload)
+            receiver.result()
+            elapsed_ns = time.monotonic_ns() - start
         a.close()
         b.close()
         proc.terminate()
@@ -128,14 +138,20 @@ def main():
             proc.kill()
             proc.wait(timeout=5)
 
+    stderr = Path(stderr_path).read_text(errors="replace")
+    if proc.returncode != 0:
+        raise AssertionError(f"forwarder exited {proc.returncode}: {stderr}")
+    data_frames = (frames + 1) // 2
+    interest_frames = frames // 2
+    sent = data_frames * len(data_payload) + interest_frames * len(interest_payload)
     report = {
         "frames": frames,
         "payloadBytes": payload_size,
         "clientTransferMs": elapsed_ns / 1e6,
-        "clientThroughputMBps": (frames // 2 * len(data_payload) + (frames - frames // 2) * len(interest_payload)) / (elapsed_ns / 1e9) / 1e6,
+        "clientThroughputMBps": sent * 1000 / elapsed_ns,
         "forwarderTiming": [],
     }
-    for line in Path(stderr_path).read_text(errors="replace").splitlines():
+    for line in stderr.splitlines():
         if line.startswith("FASTNDNFORWARDING_TIMING "):
             parts = line.split()
             fields = dict(item.split("=", 1) for item in parts[2:] if "=" in item)
@@ -146,12 +162,11 @@ def main():
                 "meanUs": float(fields["mean_us"]),
                 "maxUs": float(fields["max_us"]),
             })
-    if not any(item["kind"] == "DATA" for item in report["forwarderTiming"]):
-        raise AssertionError("missing forwarder DATA timing summary")
+    # The forwarder also counts the two smoke frames before measurement.
+    counts = {item["kind"]: item["count"] for item in report["forwarderTiming"]}
+    if counts != {"DATA": data_frames + 1, "INTEREST": interest_frames + 1}:
+        raise AssertionError(f"unexpected forwarder counts: {counts}")
     print(json.dumps(report, indent=2))
-    # Keep the temp directory only long enough to inspect a failure.
-    if proc.returncode != 0:
-        raise AssertionError(f"forwarder exited {proc.returncode}: {Path(stderr_path).read_text(errors='replace')}")
 
 
 if __name__ == "__main__":

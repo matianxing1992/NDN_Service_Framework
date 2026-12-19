@@ -67,16 +67,6 @@ public:
   void
   enableExpertDirectionMac(bool gather = false);
 
-  /** Enable the per-object member MAC for this IO's exact Data members.
-   *
-   * An empty key restores the default Producer-signature path. The manifest
-   * root always keeps its Producer signature and trust-schema admission. */
-  void
-  setMemberSessionMacKey(std::shared_ptr<const std::vector<std::uint8_t>> key)
-  {
-    m_sessionMacKey = std::move(key);
-  }
-
   /** Keep the Producer-signature path for this IO's data transfer.
    *
    *  The shared edge salt is the default for collaboration data transfer: when
@@ -88,15 +78,6 @@ public:
   setSignaturePathOnly(bool enabled)
   {
     m_signaturePathOnly = enabled;
-  }
-
-  /** Phase 2 of the edge-salt exception: publish only the member objects and
-   *  leave the geometry to the plan. Requires the fetch side to read members
-   *  without a root; both sides must be switched together. */
-  void
-  setMemberOnlyDataPlane(bool enabled)
-  {
-    m_memberOnly = enabled;
   }
 
   /** Use a bounded initial poll for serial reads on a dedicated worker. */
@@ -207,8 +188,7 @@ private:
   std::shared_ptr<ProviderGroupCoordinator> m_groupCoordinator;
   std::shared_ptr<ProtectedRuntime> m_protectedRuntime;
   std::shared_ptr<NativeWorkStatistics> m_workStatistics;
-  // Opted-in member authentication for the model data plane (Spec 285
-  // exception). Empty keeps the Producer-signature path for every object.
+  // Explicit session-key injection is confined to the transport test fixture.
   std::shared_ptr<const std::vector<std::uint8_t>> m_sessionMacKey;
   std::shared_ptr<const std::vector<std::uint8_t>> m_dispatchMacKey;
   std::shared_ptr<const std::vector<std::uint8_t>> m_returnMacKey;

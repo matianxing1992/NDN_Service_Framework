@@ -16,7 +16,6 @@ import hashlib
 import json
 from pathlib import Path
 
-CUDA_LIBRARY_DIRS = ("/home/ndn/cuda-12.8/lib", "/usr/lib/wsl/lib", "/opt/onnxruntime/lib")
 
 
 def main():
@@ -28,7 +27,7 @@ def main():
     parser.add_argument("--vram-reserve-mib", type=int, default=1024)
     parser.add_argument("--cuda-lib-dir", action="append", dest="cuda_lib_dirs",
                         help="runtime library directory for the candidate (repeatable); "
-                        "defaults to the historical host directories")
+                        "otherwise use the system loader search path")
     arguments = parser.parse_args()
 
     reference = arguments.reference.resolve(strict=True)
@@ -60,11 +59,15 @@ def main():
             "STRATA_PREFILL_CPU_SHARE": "0",
             "STRATA_NO_ARENA_THP": "1",
             "STRATA_ARENA_PIN_GIB": "0",
-            "LD_LIBRARY_PATH": ":".join(arguments.cuda_lib_dirs or CUDA_LIBRARY_DIRS),
         },
         "reference": str(reference),
         "referenceSha256": hashlib.sha256(reference.read_bytes()).hexdigest(),
     }
+    if arguments.cuda_lib_dirs:
+        directories = [Path(item).resolve(strict=True) for item in arguments.cuda_lib_dirs]
+        if not all(item.is_dir() for item in directories):
+            parser.error("--cuda-lib-dir requires a directory")
+        configuration["environment"]["LD_LIBRARY_PATH"] = ":".join(map(str, directories))
     arguments.output.write_text(json.dumps(configuration, indent=1, sort_keys=True) + "\n")
     print(f"wrote {arguments.output}")
 

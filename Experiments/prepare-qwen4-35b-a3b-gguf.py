@@ -8,27 +8,18 @@ missing or corrupt shard leaves no ready marker.
 
 Usage:
   prepare-qwen4-35b-a3b-gguf.py --recipe Experiments/recipes/qwen4-35b-a3b-ud-iq4-xs.json \\
-      --destination /home/ndn/models/qwen4-35b-a3b/UD-IQ4_XS
+      --destination $HOME/models/qwen4-35b-a3b/UD-IQ4_XS
 """
-
-# ---------------------------------------------------------------------------
-# Prerequisites this script does NOT provide. Provision them before running it.
-#
-#   * Network access to the upstream host named below (or a pre-populated
-#     offline copy in the directory this script documents).
-#   * Disk space for everything it writes (see the sizes in the docstring).
-#   * The host toolchain listed in Experiments/qwen4-ep/build-strata-ep.sh
-#     (g++-12, CMake >= 3.24, CUDA 12.8 with a `lib64` entry).
-#   * Root privileges for the EP runs (netns + two NFDs); see
-#     Experiments/qwen4-ep/run-real-ep.py.
-# ---------------------------------------------------------------------------
 
 import argparse
 import json
 import os
+import re
+import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -66,7 +57,9 @@ def fetch_range(task):
                     block = response.read(min(1 << 20, stop - position))
                     if not block:
                         raise OSError("early end of range")
-                    position += os.pwrite(fd, block, position)
+                    if os.pwrite(fd, block, position) != len(block):
+                        raise OSError("short range write")
+                    position += len(block)
             return
         except Exception as error:  # noqa: BLE001 - retried, then reported
             last = error
@@ -83,20 +76,18 @@ def prepare_shard(destination, shard):
             return True
         print(f"{name}: existing file does not match the recipe", file=sys.stderr)
         return False
-    partial = final.with_suffix(".gguf.part")
-    fd = os.open(partial, os.O_WRONLY | os.O_CREAT, 0o644)
-    try:
-        url = shard_url(name)
-        tasks = [(fd, url, first, min(first + SEGMENT_BYTES, size), size)
-                 for first in range(0, size, SEGMENT_BYTES)]
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            list(pool.map(fetch_range, tasks))
-    finally:
-        os.close(fd)
-    if partial.stat().st_size != size or digest_of(partial) != expected:
-        print(f"{name}: downloaded bytes do not match the recipe", file=sys.stderr)
-        return False
-    partial.replace(final)
+    with TemporaryDirectory(dir=destination) as temp:
+        partial = Path(temp) / name
+        with partial.open("xb") as output:
+            url = shard_url(name)
+            tasks = [(output.fileno(), url, first, min(first + SEGMENT_BYTES, size), size)
+                     for first in range(0, size, SEGMENT_BYTES)]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(fetch_range, tasks))
+        if partial.stat().st_size != size or digest_of(partial) != expected:
+            print(f"{name}: downloaded bytes do not match the recipe", file=sys.stderr)
+            return False
+        partial.replace(final)
     return True
 
 
@@ -105,23 +96,25 @@ def main():
     parser.add_argument("--recipe", required=True, type=Path)
     parser.add_argument("--destination", required=True, type=Path)
     arguments = parser.parse_args()
-    # The two shards are 20.5 GB + 11.5 GB; refuse early when the destination
-    # filesystem cannot hold them plus the derived profile.
-    try:
-        free = os.statvfs(arguments.destination if arguments.destination.exists()
-                          else arguments.destination.parent).f_bavail * os.statvfs(
-                              arguments.destination if arguments.destination.exists()
-                              else arguments.destination.parent).f_frsize
-    except OSError:
-        free = 0
-    if free and free < 40 * 1024 ** 3:
-        raise SystemExit(f"destination has {free / 1024 ** 3:.1f} GiB free; "
-                         "the shards need about 32 GiB plus the derived profile")
-
     recipe = json.loads(arguments.recipe.read_text())
-    if recipe.get("schema") != "ndnsf-di-gguf-folder-v1":
-        raise SystemExit("unexpected recipe schema")
+    if recipe.get("schema") != "ndnsf-di-gguf-folder-v1" or not recipe.get("shards"):
+        raise SystemExit("expected a nonempty GGUF folder recipe")
+    names = set()
+    missing = 0
+    for shard in recipe["shards"]:
+        name = shard["file"]
+        if (name in names or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.gguf", name)
+                or int(shard["bytes"]) <= 0
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", shard["digest"])):
+            raise SystemExit("invalid GGUF shard")
+        names.add(name)
+        if not (arguments.destination / name).exists():
+            missing += int(shard["bytes"])
     arguments.destination.mkdir(parents=True, exist_ok=True)
+    marker = arguments.destination / READY_MARKER
+    marker.unlink(missing_ok=True)
+    if missing > shutil.disk_usage(arguments.destination).free:
+        raise SystemExit(f"not enough space for {missing} missing GGUF bytes")
 
     ready = []
     for shard in recipe["shards"]:
@@ -131,14 +124,17 @@ def main():
                       "sha256": shard["digest"].split(":", 1)[-1]})
         print(f"{shard['file']}: verified")
 
-    marker = arguments.destination / READY_MARKER
-    marker.write_text(json.dumps({
+    receipt = {
         "repository": REPOSITORY,
         "revision": REVISION,
         "architecture": recipe.get("architecture"),
         "tokenizerDigest": recipe.get("tokenizerDigest"),
         "shards": ready,
-    }, indent=1, sort_keys=True) + "\n")
+    }
+    with TemporaryDirectory(dir=marker.parent) as temp:
+        staged = Path(temp) / READY_MARKER
+        staged.write_text(json.dumps(receipt, indent=1, sort_keys=True) + "\n")
+        staged.replace(marker)
     print(f"ready marker: {marker}")
 
 

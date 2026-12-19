@@ -15,8 +15,7 @@
 #
 # The source tree must be the fork's main commit that already carries the relay
 # work (engine/include/strata/core/ndnsf-ep-relay.hpp, the block framing and the
-# block job); Experiments/qwen4-ep/strata-ep-fast-overlap.patch is the historical
-# patch for that work and must NOT be applied again on top of main.  The CUDA
+# block job). Use the source as checked out. The CUDA
 # prefix must provide nvcc 12.8 with a `lib64` entry, and CMake must be 3.24 or
 # newer.  --arch selects the CUDA architecture (default 75-real; an RTX 3060 host
 # needs 86-real).

@@ -4184,50 +4184,49 @@ validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& re
         accepted.erase(acceptedRole);
       }
       runtimeVersions.insert(evidence.at("runtimeVersion").get<std::string>());
-    if (cudaDevice) {
-      // Parsing already rejects a forward-cache hit for a completed execution.
-      const auto native = ndnsf::di::executionEvidenceFromJson(evidence.dump());
-      const auto devices = actor.at("resources").at("gpu_devices").get<std::vector<std::string>>();
-      std::string visibility;
-      for (const auto& device : devices) {
-        if (!visibility.empty()) visibility += ",";
-        visibility += device;
+      if (cudaDevice) {
+        // Parsing already rejects a forward-cache hit for a completed execution.
+        const auto native = ndnsf::di::executionEvidenceFromJson(evidence.dump());
+        const auto devices = actor.at("resources").at("gpu_devices").get<std::vector<std::string>>();
+        std::string visibility;
+        for (const auto& device : devices) {
+          if (!visibility.empty()) visibility += ",";
+          visibility += device;
+        }
+        const auto ordinal = canonicalDeviceOrdinal(native.deviceId,
+                                                     "independent-onnx-cuda-binding");
+        if (native.runnerKind != ndnsf::di::RunnerKind::OnnxRuntimeCuda ||
+            native.cpuFallbackUsed || !native.loadCompleted || native.gpuUuid.empty() ||
+            native.gpuIdentitySource != "cuda-runtime-pci+driver-uuid" ||
+            native.gpuUuids != std::vector<std::string>{native.gpuUuid} ||
+            native.deviceIds != std::vector<std::string>{native.deviceId} ||
+            native.cudaVisibleDevices != visibility || native.providerName != rows.provider ||
+            native.providerBootId != rows.boot || native.roles != std::vector<std::string>{role} ||
+            native.attemptEpoch != nonnegativeInteger(row.at("attemptEpoch")) ||
+            ordinal >= devices.size() ||
+            (devices[ordinal].compare(0, 4, "GPU-") == 0 && devices[ordinal] != native.gpuUuid) ||
+            !matchesAdmittedMaterial(row, role, native))
+          chainFailure("independent-onnx-cuda-binding");
       }
-      const auto ordinal = canonicalDeviceOrdinal(native.deviceId,
-                                                   "independent-onnx-cuda-binding");
-      if (native.runnerKind != ndnsf::di::RunnerKind::OnnxRuntimeCuda ||
-          native.cpuFallbackUsed || !native.loadCompleted || native.gpuUuid.empty() ||
-          native.gpuIdentitySource != "cuda-runtime-pci+driver-uuid" ||
-          native.gpuUuids != std::vector<std::string>{native.gpuUuid} ||
-          native.deviceIds != std::vector<std::string>{native.deviceId} ||
-          native.cudaVisibleDevices != visibility || native.providerName != rows.provider ||
-          native.providerBootId != rows.boot || native.roles != std::vector<std::string>{role} ||
-          native.attemptEpoch != nonnegativeInteger(row.at("attemptEpoch")) ||
-          ordinal >= devices.size() ||
-          (devices[ordinal].compare(0, 4, "GPU-") == 0 && devices[ordinal] != native.gpuUuid) ||
-          !matchesAdmittedMaterial(row, role, native))
-        chainFailure("independent-onnx-cuda-binding");
-    }
-    runtimeVersions.insert(evidence.at("runtimeVersion").get<std::string>());
-  if (capture) {
-    auto& provider = providers.emplace_back(std::move(rows));
-    if (provider.requests.size() != rounds)
-      chainFailure("independent-onnx-capture-request-count");
-    std::sort(provider.requests.begin(), provider.requests.end(),
-      [&] (const auto& left, const auto& right) {
-        return requestTurns.at(left.at("requestId").template get<std::string>()) <
-               requestTurns.at(right.at("requestId").template get<std::string>());
-      });
-    for (unsigned turn = 0; turn < rounds; ++turn) {
-      if (provider.requests.at(turn).at("requestId") !=
-          requesterRows.requests.at(turn).at("requestId"))
-        chainFailure("independent-onnx-capture-request-order");
-    }
-    captures.push_back({path + ".kv-complete", provider.provider, provider.boot,
-                        provider.requests, false, nullptr});
-  }
     }
     if (!accepted.empty()) chainFailure("independent-onnx-missing-execution");
+    if (capture) {
+      auto& provider = providers.emplace_back(std::move(rows));
+      if (provider.requests.size() != rounds)
+        chainFailure("independent-onnx-capture-request-count");
+      std::sort(provider.requests.begin(), provider.requests.end(),
+        [&] (const auto& left, const auto& right) {
+          return requestTurns.at(left.at("requestId").template get<std::string>()) <
+                 requestTurns.at(right.at("requestId").template get<std::string>());
+        });
+      for (unsigned turn = 0; turn < rounds; ++turn) {
+        if (provider.requests.at(turn).at("requestId") !=
+            requesterRows.requests.at(turn).at("requestId"))
+          chainFailure("independent-onnx-capture-request-order");
+      }
+      captures.push_back({path + ".kv-complete", provider.provider, provider.boot,
+                          provider.requests, false, nullptr});
+    }
   }
   for (unsigned i = 0; qwen && i < rounds; ++i) {
     if (attempts[i].empty() || selected[i].size() != executedRoles[i].size())

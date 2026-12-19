@@ -269,10 +269,6 @@ namespace ndn_service_framework{
                 std::chrono::steady_clock::time_point deadline;
                 std::size_t pageCount;
                 bool deferSourceAdmission = true;
-                /** Issue the members together with the root (fixed geometry
-                 *  only). Members that arrive before the verified root are
-                 *  parked and replayed once it is. Spec 285 E1. */
-                bool parallelMembers = false;
             };
         public:
             enum class ExactDataFetchPhase { Published, AwaitPublication };
@@ -1324,6 +1320,9 @@ namespace ndn_service_framework{
                  * this invocation's in-memory serial publication.
                  */
                 void retireMemberAuthenticatedExactData(
+                    ndn::span<const std::shared_ptr<const ndn::Data>> originals,
+                    bool retainFinalReply = false);
+                void scheduleFinalReplyRetirement(
                     ndn::span<const std::shared_ptr<const ndn::Data>> originals);
 
                 class ExactManifestPublication
@@ -3200,6 +3199,8 @@ namespace ndn_service_framework{
                 const std::vector<std::pair<ndn::Name, ndn::Buffer>>& objects,
                 int freshnessMs,
                 CollaborationTransferMetrics* metrics);
+            bool matchesOriginalAuth(const ndn::Data& packet,
+                                     const CollaborationTransferMetrics* mac) const;
             bool publishCollaborationOwnedExactData(
                 const ndn::Name& requestId, const std::string& keyScope,
                 const std::vector<std::pair<ndn::Name, ndn::Buffer>>& objects,

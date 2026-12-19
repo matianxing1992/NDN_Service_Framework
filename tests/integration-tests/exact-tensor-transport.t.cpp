@@ -70,6 +70,19 @@
 namespace ndnsf::di {
 struct PrefetchWorkerOracle
 {
+  static void
+  setMemberSessionMacKey(NdnsfCollaborationDependencyIo& io,
+                         std::shared_ptr<const std::vector<std::uint8_t>> key)
+  {
+    io.m_sessionMacKey = std::move(key);
+  }
+
+  static void
+  enableMemberOnly(NdnsfCollaborationDependencyIo& io)
+  {
+    io.m_memberOnly = true;
+  }
+
   static bool
   hasDecodedSizing(NdnsfCollaborationDependencyIo& io)
   {
@@ -1379,7 +1392,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       nullptr, {}, collectTransferObservations);
   const auto manifestKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5a);
   if (manifestMac)
-    producerIo.setMemberSessionMacKey(manifestKey);
+    ndnsf::di::PrefetchWorkerOracle::setMemberSessionMacKey(producerIo, manifestKey);
   std::shared_ptr<BoundedWorkerPool> sharedReadyWorkers;
   if (mode == "inline-pool-multi") {
     sharedReadyWorkers = std::make_shared<BoundedWorkerPool>("fixture shared DI readiness", 2);
@@ -1457,7 +1470,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       std::move(submitReady), collectTransferObservations,
       deferredInlineRoot || deferredBarrier);
   if (manifestMac)
-    consumerIo.setMemberSessionMacKey(manifestKey);
+    ndnsf::di::PrefetchWorkerOracle::setMemberSessionMacKey(consumerIo, manifestKey);
   cancelWindowFetch = [&consumerIo] { consumerIo.cancelPendingPrefetches(); };
   if (mode == "inline-packed-publish-bounds" || mode == "inline-packed-publish-inflight") {
     const auto rawBudget = mode == "inline-packed-publish-bounds" ?
@@ -1573,14 +1586,14 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   }
   const auto expectedSegments = 1 + (original.payload.size() - 1) / chunkSize;
   if (serialMember) {
-    consumerIo.setMemberSessionMacKey(manifestKey);
+    ndnsf::di::PrefetchWorkerOracle::setMemberSessionMacKey(consumerIo, manifestKey);
     BOOST_CHECK_THROW(consumerIo.readSerialMemberInput("session-v3", edge, [] {}),
                       std::invalid_argument);
     edge.memberOnlyDataPlane = true;
     edge.expectedSegments = expectedSegments;
     edge.expectedBytes = original.payload.size();
     if (mode == "serial-member-publish") {
-      producerIo.setMemberSessionMacKey(manifestKey);
+      ndnsf::di::PrefetchWorkerOracle::setMemberSessionMacKey(producerIo, manifestKey);
       auto publish = [&](const TensorBundle& value) {
         producerIo.publishSerialExpertOutput("session-v3", edge, value);
       };
@@ -2972,10 +2985,11 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     }
     const auto originals = uniquePackets;
     const auto before = packets;
-    producerIo.setMemberSessionMacKey(manifestMac
+    ndnsf::di::PrefetchWorkerOracle::setMemberSessionMacKey(producerIo, manifestMac
       ? std::make_shared<const std::vector<std::uint8_t>>(32, 0xa5) : manifestKey);
     BOOST_CHECK_THROW(producerIo.publishOutput("session-v3", edge, original), std::invalid_argument);
-    producerIo.setMemberSessionMacKey(manifestMac ? manifestKey : nullptr);
+    ndnsf::di::PrefetchWorkerOracle::setMemberSessionMacKey(
+      producerIo, manifestMac ? manifestKey : nullptr);
     BOOST_REQUIRE_NO_THROW(producerIo.publishOutput("session-v3", edge, original));
     auto reread = consumerIo.prefetchInput("session-v3", edge);
     environment.pumpUntil([&] { return reread.wait_for(0ms) == std::future_status::ready; });
@@ -3821,6 +3835,56 @@ BOOST_AUTO_TEST_CASE(RetireMemberDropsOnlyAcknowledgedPacketAndExactWaiters)
   BOOST_CHECK_EQUAL(Oracle::pendingExactSize(producer), 1U);
   BOOST_CHECK(Oracle::pendingExactContains(producer, other, true));
   BOOST_CHECK(Oracle::pendingExactConsistent(producer));
+}
+
+BOOST_AUTO_TEST_CASE(ExactPublicationKeepsAuthenticationAndExpiresFinalMembers)
+{
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  using Context = ndn_service_framework::test::ExactPublicationOracle;
+  using Mode = CollaborationMemberAuthMode;
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 1;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  auto& producer = environment.provider(0);
+  const auto base = ndn::Name(producer.getName()).append("mode-conflict");
+  const ndn::Buffer bytes{1, 2, 3};
+  const auto key = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5a);
+  CollaborationTransferMetrics auth;
+  auth.sessionMacKey = key;
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  std::vector<std::shared_ptr<const ndn::Data>> retry;
+  BOOST_REQUIRE(Oracle::publish(producer, base, bytes, originals));
+  const auto signedName = originals.at(0)->getFullName();
+  for (const auto mode : {Mode::SessionMac, Mode::DirectionMac}) {
+    auth.memberAuthMode = mode;
+    auth.sessionMacKey = key;
+    BOOST_CHECK_THROW(Oracle::publish(producer, base, bytes, retry, &auth), std::invalid_argument);
+    const auto name = ndn::Name(base).appendSegment(mode == Mode::SessionMac ? 1 : 2);
+    BOOST_REQUIRE(Oracle::publish(producer, name, bytes, originals, &auth));
+    BOOST_CHECK_THROW(Oracle::publish(producer, name, bytes, retry), std::invalid_argument);
+    auth.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0xa5);
+    BOOST_CHECK_THROW(Oracle::publish(producer, name, bytes, retry, &auth), std::invalid_argument);
+    auth.sessionMacKey = key;
+    BOOST_REQUIRE(Oracle::publish(producer, name, bytes, retry, &auth));
+    BOOST_CHECK(retry.at(0)->wireEncode() == originals.at(0)->wireEncode());
+  }
+  ServiceProvider::CollaborationAssignment assignment;
+  assignment.role = "ep-member";
+  assignment.service = profile.serviceName;
+  assignment.workDeadline = std::chrono::steady_clock::now() + 60s;
+  assignment.workCurrent = [] { return true; };
+  ServiceProvider::CollaborationContext context(
+    producer, profile.userIdentity, ndn::Name("/request/final"), RequestMessage(), assignment);
+  const auto last = ndn::Name(base).append("final");
+  BOOST_REQUIRE(Context::publish(context, last, bytes, &auth, originals, 50));
+  const auto finalName = originals.at(0)->getFullName();
+  Context::retireMembers(context, originals, true);
+  BOOST_CHECK(Oracle::contains(producer, finalName));
+  environment.pumpUntil([&] { return !Oracle::contains(producer, finalName); });
+  BOOST_CHECK(!Oracle::contains(producer, finalName));
+  BOOST_CHECK(Oracle::contains(producer, signedName));
 }
 
 BOOST_AUTO_TEST_CASE(MacMemberReplayRequiresOriginalKey)
@@ -6329,8 +6393,8 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
     const bool edgeSalt = std::string(macMode) == "edge";
     const bool memberOnly = std::string(macMode) == "memberonly";
     if (!memberOnly) {
-      mainIo.setMemberSessionMacKey(key);
-      remoteIo.setMemberSessionMacKey(mismatch ? other : key);
+      ndnsf::di::PrefetchWorkerOracle::setMemberSessionMacKey(mainIo, key);
+      ndnsf::di::PrefetchWorkerOracle::setMemberSessionMacKey(remoteIo, mismatch ? other : key);
     }
     if (edgeSalt || memberOnly) {
       // Approved Spec 285 edge-salt exception: the manifest root is
@@ -6338,8 +6402,8 @@ BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
       mainIo.setSignaturePathOnly(false);
       remoteIo.setSignaturePathOnly(false);
       if (memberOnly) {
-        mainIo.setMemberOnlyDataPlane(true);
-        remoteIo.setMemberOnlyDataPlane(true);
+        ndnsf::di::PrefetchWorkerOracle::enableMemberOnly(mainIo);
+        ndnsf::di::PrefetchWorkerOracle::enableMemberOnly(remoteIo);
       }
     }
   }

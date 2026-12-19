@@ -95,9 +95,10 @@ struct ExactPublicationOracle
 
   static void
   retireMembers(ServiceProvider::CollaborationContext& context,
-                const std::vector<std::shared_ptr<const ndn::Data>>& originals)
+                const std::vector<std::shared_ptr<const ndn::Data>>& originals,
+                bool retainFinalReply = false)
   {
-    context.retireMemberAuthenticatedExactData(originals);
+    context.retireMemberAuthenticatedExactData(originals, retainFinalReply);
   }
 
   static bool

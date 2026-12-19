@@ -2,26 +2,13 @@
 """Assemble a CUDA toolkit prefix from the pinned NVIDIA redistributable archives.
 
 The isolated Strata expert-parallel candidate needs a CUDA 12.8 toolchain to
-build, and this host has no `nvcc` and no distribution package that provides
-one.  This fetches the required redistributable components for a pinned
+build. This fetches the required redistributable components for a pinned
 release, verifies every archive against the digest published in the same
 release manifest, and merges them into one prefix with a ready marker.
 
 Usage:
-  prepare-cuda-toolkit.py --prefix /home/ndn/cuda-12.8
+  prepare-cuda-toolkit.py --prefix $HOME/cuda-12.8
 """
-
-# ---------------------------------------------------------------------------
-# Prerequisites this script does NOT provide. Provision them before running it.
-#
-#   * Network access to the upstream host named below (or a pre-populated
-#     offline copy in the directory this script documents).
-#   * Disk space for everything it writes (see the sizes in the docstring).
-#   * The host toolchain listed in Experiments/qwen4-ep/build-strata-ep.sh
-#     (g++-12, CMake >= 3.24, CUDA 12.8 with a `lib64` entry).
-#   * Root privileges for the EP runs (netns + two NFDs); see
-#     Experiments/qwen4-ep/run-real-ep.py.
-# ---------------------------------------------------------------------------
 
 import argparse
 import json
@@ -29,6 +16,7 @@ import shutil
 import tarfile
 import urllib.request
 from hashlib import sha256
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 REDIST = "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json"
@@ -51,7 +39,11 @@ READY_MARKER = "READY.json"
 
 def download(url, destination):
     with urllib.request.urlopen(url, timeout=120) as response:
-        destination.write_bytes(response.read())
+        with TemporaryDirectory(dir=destination.parent) as temp:
+            staged = Path(temp) / destination.name
+            with staged.open("wb") as output:
+                shutil.copyfileobj(response, output)
+            staged.replace(destination)
 
 
 def digest_of(path):
@@ -67,7 +59,7 @@ def merge_tree(source, target):
     target.mkdir(parents=True, exist_ok=True)
     for item in sorted(source.iterdir()):
         destination = target / item.name
-        if item.is_dir():
+        if item.is_dir() and not item.is_symlink():
             merge_tree(item, destination)
             item.rmdir()
         else:
@@ -75,17 +67,14 @@ def merge_tree(source, target):
 
 
 def merge(archive, prefix):
-    staging = prefix.parent / (prefix.name + "-staging")
-    if staging.exists():
-        shutil.rmtree(staging)
-    staging.mkdir(parents=True)
-    with tarfile.open(archive) as handle:
-        handle.extractall(staging)
-    roots = [path for path in staging.iterdir() if path.is_dir()]
-    if len(roots) != 1:
-        raise SystemExit(f"unexpected archive layout in {archive.name}")
-    merge_tree(roots[0], prefix)
-    shutil.rmtree(staging)
+    with TemporaryDirectory(dir=prefix.parent) as temp:
+        staging = Path(temp)
+        with tarfile.open(archive) as handle:
+            handle.extractall(staging, filter="data")
+        roots = list(staging.iterdir())
+        if len(roots) != 1 or not roots[0].is_dir() or roots[0].is_symlink():
+            raise SystemExit(f"unexpected archive layout in {archive.name}")
+        merge_tree(roots[0], prefix)
 
 
 def main():
@@ -93,14 +82,18 @@ def main():
     parser.add_argument("--prefix", required=True, type=Path)
     arguments = parser.parse_args()
 
-    manifest = json.loads(urllib.request.urlopen(REDIST, timeout=60).read())
     prefix = arguments.prefix
     prefix.mkdir(parents=True, exist_ok=True)
-    # Offline use: pre-place the component archives here and the script will
-    # verify their digests and skip the download.
+    marker = prefix / READY_MARKER
+    marker.unlink(missing_ok=True)
+    # For offline preparation, pre-place the release manifest alongside the archives.
     workdir = prefix.parent / (prefix.name + "-archives")
     workdir.mkdir(parents=True, exist_ok=True)
 
+    metadata = workdir / Path(REDIST).name
+    if not metadata.exists():
+        download(REDIST, metadata)
+    manifest = json.loads(metadata.read_bytes())
     installed = []
     for component in COMPONENTS:
         entry = manifest[component]["linux-x86_64"]
@@ -123,11 +116,17 @@ def main():
     lib64 = prefix / "lib64"
     if not lib64.exists():
         lib64.symlink_to("lib")
-    (prefix / READY_MARKER).write_text(json.dumps({
+    if not lib64.is_dir():
+        raise SystemExit("CUDA library directory missing after merge")
+    receipt = {
         "release": manifest.get("release_label"),
         "components": installed,
-    }, indent=1, sort_keys=True) + "\n")
-    print(f"ready marker: {prefix / READY_MARKER}")
+    }
+    with TemporaryDirectory(dir=marker.parent) as temp:
+        staged = Path(temp) / READY_MARKER
+        staged.write_text(json.dumps(receipt, indent=1, sort_keys=True) + "\n")
+        staged.replace(marker)
+    print(f"ready marker: {marker}")
 
 
 if __name__ == "__main__":

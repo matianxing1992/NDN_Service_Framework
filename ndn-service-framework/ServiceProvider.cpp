@@ -8008,42 +8008,49 @@ namespace ndn_service_framework
           }
         }
         else {
-            std::vector<ndn::Name> names;
-            for (const auto& packet : publication.m_packets) {
-                names.push_back(packet->getFullName());
-            }
-            const auto freshness = publication.m_packets.front()->getFreshnessPeriod();
-            const auto deadline = std::min(m_assignment.workDeadline,
-                std::chrono::steady_clock::now() + std::chrono::milliseconds(freshness.count()));
-            const std::weak_ptr<RegistrationControl> registration = m_provider.m_registrationControl;
-            boost::asio::post(m_provider.m_face.getIoContext(),
-                [registration, deadline, names = std::move(names)] () mutable {
-                    const auto control = registration.lock();
-                    auto* owner = control ? control->acquireOwner() : nullptr;
-                    if (!owner) return;
-                    const auto release = ndn::make_scope_exit([&] { control->releaseOwner(); });
-                    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
-                        deadline - std::chrono::steady_clock::now());
-                    owner->m_scheduler.schedule(ndn::time::milliseconds(
-                        std::max<int64_t>(0, remaining.count())),
-                        [registration, names = std::move(names)] {
-                            const auto lease = registration.lock();
-                            auto* provider = lease ? lease->acquireOwner() : nullptr;
-                            if (!provider) return;
-                            const auto done = ndn::make_scope_exit([&] { lease->releaseOwner(); });
-                            std::lock_guard<std::mutex> guard(provider->_cache_mutex);
-                            for (const auto& name : names) {
-                                provider->retireSerialPacketLocked(name, name.getPrefix(-1));
-                            }
-                        });
-                });
+          scheduleFinalReplyRetirement(publication.m_packets);
         }
         publication.m_retired = true;
     }
 
     void
-    ServiceProvider::CollaborationContext::retireMemberAuthenticatedExactData(
+    ServiceProvider::CollaborationContext::scheduleFinalReplyRetirement(
         ndn::span<const std::shared_ptr<const ndn::Data>> originals)
+    {
+        std::vector<ndn::Name> names;
+        for (const auto& packet : originals) {
+            names.push_back(packet->getFullName());
+        }
+        const auto freshness = originals.front()->getFreshnessPeriod();
+        const auto deadline = std::min(m_assignment.workDeadline,
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(freshness.count()));
+        const std::weak_ptr<RegistrationControl> registration = m_provider.m_registrationControl;
+        boost::asio::post(m_provider.m_face.getIoContext(),
+            [registration, deadline, names = std::move(names)] () mutable {
+                const auto control = registration.lock();
+                auto* owner = control ? control->acquireOwner() : nullptr;
+                if (!owner) return;
+                const auto release = ndn::make_scope_exit([&] { control->releaseOwner(); });
+                const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now());
+                owner->m_scheduler.schedule(ndn::time::milliseconds(
+                    std::max<int64_t>(0, remaining.count())),
+                    [registration, names = std::move(names)] {
+                        const auto lease = registration.lock();
+                        auto* provider = lease ? lease->acquireOwner() : nullptr;
+                        if (!provider) return;
+                        const auto done = ndn::make_scope_exit([&] { lease->releaseOwner(); });
+                        std::lock_guard<std::mutex> guard(provider->_cache_mutex);
+                        for (const auto& name : names) {
+                            provider->retireSerialPacketLocked(name, name.getPrefix(-1));
+                        }
+                    });
+            });
+    }
+
+    void
+    ServiceProvider::CollaborationContext::retireMemberAuthenticatedExactData(
+        ndn::span<const std::shared_ptr<const ndn::Data>> originals, bool retainFinalReply)
     {
         for (const auto& packet : originals) {
             if (!packet || !m_provider.identity.isPrefixOf(packet->getName()) ||
@@ -8053,6 +8060,11 @@ namespace ndn_service_framework
             }
         }
         std::lock_guard<std::mutex> lock(m_provider._cache_mutex);
+        if (originals.empty()) return;
+        if (retainFinalReply) {
+          scheduleFinalReplyRetirement(originals);
+          return;
+        }
         auto& batch = m_provider.m_unindexedMembers;
         // All old exact waiters were drained at publication. A later matching
         // Interest must hit these originals or force indexing before it can
@@ -14891,31 +14903,31 @@ namespace ndn_service_framework
     {
       if (data.getSignatureType() != ndn::tlv::SignatureHmacWithSha256)
         return false;
-      std::array<std::uint8_t, 32> expected;
-      if (mode == CollaborationMemberAuthMode::DirectionMac) {
-        if (key.size() != expected.size())
-          return false;
-        // Authenticate the original contiguous signed TLVs from this Data.
-        const auto ranges = data.extractSignedRanges();
-        if (ranges.size() != 1 || ranges.front().empty())
-          return false;
-        expected = collaborationMacTag(ranges.front(), key);
-      }
-      else if (mode == CollaborationMemberAuthMode::SessionMac) {
-        ndn::EncodingBuffer body;
-        data.wireEncode(body, true);
-        expected = collaborationMacTag({body.data(), body.size()},
-                                       collaborationMacKey(key, data.getName()));
-      }
-      else {
+      if ((mode != CollaborationMemberAuthMode::SessionMac &&
+           mode != CollaborationMemberAuthMode::DirectionMac) ||
+          (mode == CollaborationMemberAuthMode::DirectionMac && key.size() != 32))
         return false;
-      }
+      const auto ranges = data.extractSignedRanges();
+      if (ranges.size() != 1 || ranges.front().empty())
+        return false;
+      const auto expected = mode == CollaborationMemberAuthMode::DirectionMac
+        ? collaborationMacTag(ranges.front(), key)
+        : collaborationMacTag(ranges.front(), collaborationMacKey(key, data.getName()));
       // getSignatureValue() is the SignatureValue element; compare its TLV-VALUE.
       const auto& value = data.getSignatureValue();
       if (value.value_size() != expected.size()) {
         return false;
       }
       return CRYPTO_memcmp(value.value(), expected.data(), expected.size()) == 0;
+    }
+
+    bool
+    ServiceProvider::matchesOriginalAuth(const ndn::Data& packet,
+                                         const CollaborationTransferMetrics* mac) const
+    {
+      if (packet.getSignatureType() != ndn::tlv::SignatureHmacWithSha256)
+        return !mac && validator->isProducerSignerAuthorized(packet, identity);
+      return mac && verifyCollaborationDataMac(packet, *mac->sessionMacKey, mac->memberAuthMode);
     }
 
     bool
@@ -14935,6 +14947,7 @@ namespace ndn_service_framework
                           << " keyScope=" << keyScope);
             return false;
         }
+        const auto* mac = metrics && metrics->usesMac() ? metrics : nullptr;
         const auto freshness = ndn::time::milliseconds(
             freshnessMs <= 0 ? 60000 : freshnessMs);
         const auto workObserver = metrics != nullptr ? metrics->localWorkObserver :
@@ -14996,26 +15009,20 @@ namespace ndn_service_framework
           }
         }
         bool reusedOriginal = false;
-        std::map<ndn::Name, const ndn::Buffer*> requestedContent;
+        ExactNameRefs cachedNames;
         // Name lookup ignores freshness and also sees same-name wire variants.
         // A miss proves absence; hits still need the complete conflict scan.
         for (const auto& object : objects) {
           if (ims.find(object.first)) {
-            requestedContent.emplace(object.first, &object.second);
+            cachedNames.insert(std::cref(object.first));
           }
         }
         std::map<ndn::Name, const ndn::Data*> existingOriginals;
         // Installed IMS begin() dereferences its first entry even when empty.
-        if (!requestedContent.empty()) for (const auto& existing : ims) {
-            const auto requested = requestedContent.find(existing.getName());
-            if (requested == requestedContent.end()) continue;
-            const auto& content = existing.getContent();
-            if (!validator->isProducerSignerAuthorized(existing, identity) ||
-                existing.getContentType() != ndn::tlv::ContentType_Blob ||
-                existing.getFinalBlock().has_value() || existing.getFreshnessPeriod() != freshness ||
-                content.value_size() != requested->second->size() ||
-                !std::equal(content.value_begin(), content.value_end(), requested->second->begin()))
-                throw std::invalid_argument("immutable exact Data publication conflict");
+        if (!cachedNames.empty()) for (const auto& existing : ims) {
+            if (!cachedNames.count(std::cref(existing.getName()))) continue;
+            // All variants must be byte-identical. Check the selected original
+            // once below, after reconciling any disk-retained copy.
             const auto original = existingOriginals.emplace(existing.getName(), &existing);
             if (!original.second && original.first->second->wireEncode() != existing.wireEncode())
                 throw std::invalid_argument("immutable exact Data original wire conflict");
@@ -15041,7 +15048,7 @@ namespace ndn_service_framework
             unsignedPackets.reserve(objects.size());
         for (const auto& object : objects) {
             std::shared_ptr<const ndn::Data> existing =
-                requestedContent.empty() ? nullptr : ims.find(object.first);
+                cachedNames.empty() ? nullptr : ims.find(object.first);
             const auto [retained, index] = findRetainedExactPacket(object.first);
             if (retained) {
                 auto original = std::make_shared<ndn::Data>(
@@ -15053,7 +15060,7 @@ namespace ndn_service_framework
             if (existing) {
                 const auto& content = existing->getContent();
                 if (existing->getName() != object.first ||
-                    !validator->isProducerSignerAuthorized(*existing, identity) ||
+                    !matchesOriginalAuth(*existing, mac) ||
                     existing->getContentType() != ndn::tlv::ContentType_Blob ||
                     existing->getFinalBlock().has_value() ||
                     existing->getFreshnessPeriod() != freshness ||
@@ -15072,15 +15079,14 @@ namespace ndn_service_framework
                 data->setFreshnessPeriod(freshness);
                 data->setContent(object.second);
             });
-            const bool sessionMac = metrics && metrics->usesMac();
-            if (shareSigning && sessionMac) {
+            if (shareSigning) {
                 if (object.second.size() > ndn::MAX_NDN_PACKET_SIZE)
                     return false;
                 unsignedPackets.push_back(data.get());
                 prepared.push_back({std::move(data), 0});
                 continue;
             }
-            if (sessionMac) {
+            if (mac) {
                 // Opted-in reduction (Spec 285 exception): the member is
                 // authenticated by its selected MAC instead of the Producer
                 // signature and its trust-schema admission.
@@ -15222,17 +15228,14 @@ namespace ndn_service_framework
     {
         if (m_fetchStopping->load() || (current && !current())) return false;
         if (originals.empty()) return false;
-        const bool sessionMac = metrics && metrics->usesMac();
+        const auto* mac = metrics && metrics->usesMac() ? metrics : nullptr;
         std::size_t payloadBytes = 0, wireBytes = 0;
         std::unique_lock<std::mutex> immutableLock(_cache_mutex);
         std::map<ndn::Name, const ndn::Data*> expected;
         for (const auto& packet : originals) {
             if (!packet || !identity.isPrefixOf(packet->getName()))
                 throw std::invalid_argument("exact original Producer mismatch");
-            const bool mac = packet->getSignatureType() == ndn::tlv::SignatureHmacWithSha256;
-            if (mac != sessionMac || (mac && !verifyCollaborationDataMac(*packet,
-                    *metrics->sessionMacKey, metrics->memberAuthMode)) || (!mac &&
-                    !validator->isProducerSignerAuthorized(*packet, identity)))
+            if (!matchesOriginalAuth(*packet, mac))
                 throw std::invalid_argument("exact original Producer mismatch");
             if (!expected.emplace(packet->getName(), packet.get()).second)
                 throw std::invalid_argument("duplicate exact original replay Name");
@@ -15721,9 +15724,6 @@ namespace ndn_service_framework
             CollaborationMemberAuthMode memberMode =
                 CollaborationMemberAuthMode::AsymmetricSignature;
             std::shared_ptr<const std::vector<std::uint8_t>> memberMacKey;
-            bool parked = false;
-            std::optional<ndn::Interest> parkedInterest;
-            std::optional<ndn::Data> parkedData;
             std::atomic<bool> completed{false};
             std::atomic<std::size_t> attempts{0};
             std::atomic<bool> networkCompleted{false};
@@ -15895,14 +15895,6 @@ namespace ndn_service_framework
                 return state->error.empty() && state->manifest->verifier &&
                        state->manifest->verifier->isCurrent();
             };
-        }
-        if (state->manifest && state->manifest->read.parallelMembers &&
-            state->manifest->read.limits.expectedSourceSegments) {
-            // Fixed geometry: every member may be issued with the root.
-            const auto members = state->manifest->reservedSources();
-            for (std::size_t i = 0; i < members; ++i) {
-                state->manifest->ready.push_back(state->manifest->firstSource() + i);
-            }
         }
         state->initialWindowSize = state->manifest ? 1 : state->congestion.size();
         state->activeSlots = state->initialWindowSize;
@@ -17614,17 +17606,6 @@ namespace ndn_service_framework
                                     std::move(onRejectedExactData));
                             }
                         };
-                        // Spec 285 E1: a member that arrives before the verified
-                        // root is parked; the completion path replays it once the
-                        // root is settled. Nothing is completed or counted here.
-                        if (auto* manifest = state->manifest.get();
-                            manifest && manifest->read.parallelMembers &&
-                            index >= manifest->firstSource() && !manifest->verifier) {
-                            slot->parked = true;
-                            slot->parkedInterest = interest;
-                            slot->parkedData = data;
-                            return;
-                        }
                         try {
                             runWithLocalWorkObserver(validationCallObserver,
                                 "core-exact-data-validator-call", validate);

@@ -25,9 +25,13 @@ if configuration.get("referenceSha256", reference_hash) != reference_hash:
     raise ValueError("sealed token reference digest mismatch")
 reference = json.loads(reference_bytes)
 prompt, tokens = reference["promptTokenIds"], reference["tokenIds"]
-assert len(prompt) == 4096 and len(tokens) == reference["maxNewTokens"] == 512
+if len(prompt) != 4096 or len(tokens) != 512 or reference["maxNewTokens"] != 512:
+    raise ValueError("expected the frozen 4096/512 workload")
+if args.rounds <= 0:
+    parser.error("--rounds must be positive")
 argv = list(configuration["arguments"])
 env = dict(configuration["environment"])
+context = argv[argv.index("--max-context") + 1] if "--max-context" in argv else "8192"
 fd = tuple(args.relay_fds or [])
 if fd:
     env["STRATA_NDNSF_EP_MAIN_FD"], env["STRATA_NDNSF_EP_REMOTE_FD"] = map(str, fd)
@@ -41,6 +45,14 @@ if fd:
         # Create the remote-expert handle without duplicating the peer
         # partition cache; the remote provider owns that cache.
         argv += ["--expert-cache-device1", "1"]
+else:
+    # Match the EP actors' explicit table I/O and routing settings on the local control.
+    if "--ple-io" in argv:
+        if argv[argv.index("--ple-io") + 1] != "direct":
+            parser.error("the EP comparison requires --ple-io direct")
+    else:
+        argv += ["--ple-io", "direct"]
+    env.update(STRATA_WINDOW_WARM="0", STRATA_ROUTE_TAIL_SKIP="0")
 args.output.mkdir()
 (args.output / "config.json").write_text(json.dumps(dict(
     arguments=argv, environment=env, reference=str(reference_path),
@@ -88,7 +100,7 @@ with (args.output / "stderr.log").open("w") as errors, (args.output / "stdout.lo
                 raw.write(line + "\n")
                 raw.flush()
                 if line.startswith("READY "):
-                    if ready or line.split()[1] != "8192": raise RuntimeError(line)
+                    if ready or line.split()[1] != context: raise RuntimeError(line)
                     ready = True
                     started = launch()
                     issued += 1
