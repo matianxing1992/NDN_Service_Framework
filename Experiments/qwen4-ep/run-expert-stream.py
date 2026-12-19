@@ -11,6 +11,7 @@ import re
 import secrets
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -426,25 +427,30 @@ def check_tensor_cpu(processes, cpu, *, bind=False, batch_workers=False):
     return counts
 
 
+def owned_backend(processes, gpu_processes, role):
+    actor = processes[role]
+    pid = gpu_processes[role]['pid']
+    proc = Path(f'/proc/{pid}')
+    if actor.poll() is not None or os.getpgid(pid) != actor.pid:
+        raise RuntimeError(f'{role} no longer owns the GPU backend')
+    status = (proc / 'status').read_text()
+    if not re.search(rf'^PPid:\s+{actor.pid}$', status, re.M):
+        raise RuntimeError(f'{role} GPU backend is not a direct child')
+    return proc
+
+
 def check_strata_hosts(processes, gpu_processes, cpus, *, bind=False):
     """Bind only the GPU leaders, after Strata has applied its own host affinity."""
     targets = {}
     for role in ('main', 'remote'):
-        actor = processes[role]
-        pid = gpu_processes[role]['pid']
-        proc = Path(f'/proc/{pid}')
-        if actor.poll() is not None or os.getpgid(pid) != actor.pid:
-            raise RuntimeError(f'{role} no longer owns the GPU backend')
-        status = (proc / 'status').read_text()
-        if not re.search(rf'^PPid:\s+{actor.pid}$', status, re.M):
-            raise RuntimeError(f'{role} GPU backend is not a direct child')
+        proc = owned_backend(processes, gpu_processes, role)
         # SessionLoopScratch names the thread only after pinning it. GPU memory
         # can already be visible during startup. Retry on the next sample.
         if (proc / 'comm').read_text().strip() != 'strata-host':
             if bind:
                 return False
             raise RuntimeError(f'{role} Strata host no longer ready')
-        targets[role] = pid
+        targets[role] = int(proc.name)
     for role, pid in targets.items():
         expected = {cpus[role]}
         if bind:
@@ -452,6 +458,68 @@ def check_strata_hosts(processes, gpu_processes, cpus, *, bind=False):
         if os.sched_getaffinity(pid) != expected:
             raise RuntimeError(f'{role} Strata host CPU affinity changed')
     return True
+
+
+def worker_start(task):
+    # /proc stat field 22, after the parenthesized command which may contain spaces.
+    return int((task / 'stat').read_text().rsplit(') ', 1)[1].split()[19])
+
+
+def check_remote_worker(processes, receipt, executable, *, bind=False):
+    """Locate the single-trunk relay reader once. Never pin auxiliary GPU threads."""
+    proc = owned_backend(processes, receipt['gpuProcesses'], 'remote')
+    pid = int(proc.name)
+    if not (proc / 'exe').samefile(executable):
+        raise RuntimeError('unexpected remote backend executable')
+    workers = proc / 'task'
+    cpu = receipt['tensorCpu']['cpu']['remoteWorkers']
+    if bind:
+        # __NR_recvfrom=45 is specific to Linux x86-64. Check the child ABI too.
+        with (proc / 'exe').open('rb') as f:
+            elf = f.read(20)
+        if elf[:6] != b'\x7fELF\x02\x01' or elf[18:] != b'\x3e\x00':
+            raise RuntimeError('remote worker binding requires an x86-64 ELF backend')
+        env = (proc / 'environ').read_bytes().split(b'\0')
+        roles = [v for v in env if v.startswith(b'STRATA_NDNSF_EP_ROLE=')]
+        fds = [v.partition(b'=')[2] for v in env if v.startswith(b'STRATA_NDNSF_EP_MAIN_FD=')]
+        if (roles != [b'STRATA_NDNSF_EP_ROLE=remote'] or len(fds) != 1 or
+                not fds[0].isdigit() or not (proc / 'fd' / str(int(fds[0]))).is_socket()):
+            raise RuntimeError('missing remote EP relay socket')
+        matches = []
+        for task in workers.iterdir():
+            if task.name == proc.name:
+                continue
+            try:
+                start = worker_start(task)
+                call = (task / 'syscall').read_text().split()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            # NdnsfEpRelay::readBlock waits in recv(mainFd, header, 16, 0).
+            if (len(call) >= 5 and call[0] == '45' and int(call[1], 0) == int(fds[0])
+                    and int(call[3], 0) == 16 and int(call[4], 0) == 0):
+                matches.append((task, start))
+        if not matches:
+            return  # Retry on the next existing startup sample, never guess a TID.
+        if len(matches) != 1:
+            raise RuntimeError('ambiguous remote relay reader')
+        task, start = matches[0]
+        tid = int(task.name)
+        before = sorted(os.sched_getaffinity(tid))
+        if cpu not in before or worker_start(task) != start:
+            raise RuntimeError('remote worker changed or CPU outside initial affinity')
+        os.sched_setaffinity(tid, {cpu})
+        receipt['strataWorkerCpu'] = dict(pid=pid, tid=tid, cpu=cpu, before=before,
+                                          startTicks=start, boundUs=time.monotonic_ns() // 1000,
+                                          checkedRounds=0)
+    worker = receipt.get('strataWorkerCpu')
+    if not worker:
+        raise RuntimeError('remote relay reader not found before round completion')
+    tid = worker['tid']
+    if (worker['pid'] != pid or worker_start(workers / str(tid)) != worker['startTicks']
+            or os.sched_getaffinity(tid) != {cpu}):
+        raise RuntimeError('remote worker identity or CPU affinity changed')
+    if not bind:
+        worker['checkedRounds'] += 1
 
 
 def sha256(path):
@@ -492,10 +560,15 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_d
 def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False,
         rounds=1, provider_cpus=None, exact_decode_dispatches=False, direction_mac=False,
         fast_forwarder=False, tensor_cpu=None, tensor_batch_workers=False, dual_trunk=False,
-        strata_host_cpus=None):
+        strata_host_cpus=None, share_remote_worker_cpu=False):
     provider_cpus = provider_cpus or {}
     receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches,
                       direction_mac, dual_trunk)
+    if share_remote_worker_cpu:
+        if (dual_trunk or not strata_host_cpus or not isinstance(tensor_cpu, dict)
+                or 'remoteWorkers' not in tensor_cpu):
+            raise ValueError('remote worker binding requires single-trunk host and poll CPUs')
+        executable = json.loads((work / 'providers.json').read_text())['backend']['arguments'][0]
     receipt['providerCpus'] = {
         'hostAllowed': sorted(os.sched_getaffinity(0)),
         'requested': {role: sorted(cpus) for role, cpus in provider_cpus.items()},
@@ -641,6 +714,9 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                     receipt['strataHostCpu'] = dict(cpu=strata_host_cpus,
                                                     boundUs=time.monotonic_ns() // 1000,
                                                     checkedRounds=0)
+                if (share_remote_worker_cpu and 'strataHostCpu' in receipt and
+                        'strataWorkerCpu' not in receipt):
+                    check_remote_worker(processes, receipt, executable, bind=True)
                 sample_memory(receipt, processes)
                 time.sleep(1)
             if user.returncode != 0 or 'EP_MATCH ' not in (output / (requester + '.log')).read_text():
@@ -657,6 +733,8 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                     raise RuntimeError('both Strata hosts required before CPU binding')
                 check_strata_hosts(processes, receipt['gpuProcesses'], strata_host_cpus)
                 receipt['strataHostCpu']['checkedRounds'] += 1
+            if share_remote_worker_cpu:
+                check_remote_worker(processes, receipt, executable)
         receipt['success'] = True
     finally:
         stop.touch()
@@ -712,9 +790,19 @@ if __name__ == '__main__':
                            help='use dedicated CPUs and bounded Provider polling with direction MAC')
     parser.add_argument('--strata-host-cpus', nargs=2, type=int, metavar=('MAIN', 'REMOTE'),
                         help='pin the two Strata host threads separately with --tensor-poll-cpus')
+    parser.add_argument('--share-remote-worker-cpu', action='store_true',
+                        help='pin the single-trunk Strata relay reader to REMOTE_WORKER '
+                             '(Linux x86-64 with readable /proc task syscalls)')
     parser.add_argument('--tensor-batch-workers', action='store_true',
                         help='use Linux SCHED_BATCH for non-main Provider threads on tensor CPUs')
     args = parser.parse_args()
+    if args.share_remote_worker_cpu:
+        if args.dual_trunk:
+            parser.error('--share-remote-worker-cpu is unavailable with --dual-trunk')
+        if not args.strata_host_cpus:
+            parser.error('--share-remote-worker-cpu needs --strata-host-cpus')
+        if sys.platform != 'linux' or os.uname().machine != 'x86_64':
+            parser.error('--share-remote-worker-cpu requires Linux x86-64')
     if args.exact_decode_returns and not args.edge_mac:
         parser.error('--exact-decode-returns needs --edge-mac')
     if args.exact_decode_dispatches and not args.exact_decode_returns:
@@ -771,4 +859,5 @@ if __name__ == '__main__':
         run(args.config.resolve(strict=True), args.output.resolve(), Path(temp),
             args.timing, args.edge_mac, args.exact_decode_returns, args.rounds,
             provider_cpus, args.exact_decode_dispatches, args.direction_mac, args.fast_forwarder,
-            tensor_cpu, args.tensor_batch_workers, args.dual_trunk, strata_host_cpus)
+            tensor_cpu, args.tensor_batch_workers, args.dual_trunk, strata_host_cpus,
+            args.share_remote_worker_cpu)

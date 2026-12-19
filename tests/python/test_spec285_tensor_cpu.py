@@ -5,9 +5,11 @@ import os
 from pathlib import Path
 import runpy
 import select
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -122,6 +124,77 @@ class TensorCpuTest(unittest.TestCase):
         host = allowed[:2] if len(allowed) >= 2 else allowed * 2
         self._cli_error('--strata-host-cpus', *host,
                         message='--strata-host-cpus needs --tensor-poll-cpus')
+
+    @unittest.skipUnless(sys.platform == 'linux' and os.uname().machine == 'x86_64',
+                         'requires Linux x86-64 task syscalls')
+    def test_share_only_owned_relay_reader(self):
+        with patch.object(sys, 'path', [str(SCRIPT.parent), *sys.path]):
+            check = runpy.run_path(str(SCRIPT))['check_remote_worker']
+        actor = Mock(pid=os.getpid())
+        actor.poll.return_value = None
+        cpus = sorted(os.sched_getaffinity(0))
+        child = """
+import os, socket, sys, threading
+sock = socket.socket(fileno=int(os.environ['STRATA_NDNSF_EP_MAIN_FD']))
+for line in sys.stdin:
+    threading.Thread(target=sock.recv, args=(16,)).start()
+"""
+        with ExitStack() as stack:
+            rx, tx = (stack.enter_context(sock) for sock in socket.socketpair())
+            env = dict(os.environ, STRATA_NDNSF_EP_ROLE='remote',
+                       STRATA_NDNSF_EP_MAIN_FD=str(rx.fileno()))
+            proc = stack.enter_context(subprocess.Popen(
+                [sys.executable, '-c', child], stdin=subprocess.PIPE, env=env,
+                pass_fds=(rx.fileno(),)))
+            stack.callback(proc.kill)
+            stack.enter_context(patch.object(os, 'getpgid', return_value=actor.pid))
+            receipt = dict(gpuProcesses=dict(remote=dict(pid=proc.pid)),
+                           tensorCpu=dict(cpu=dict(remoteWorkers=cpus[0])))
+
+            def probe(**options):
+                check(dict(remote=actor), receipt, sys.executable, **options)
+
+            with self.assertRaisesRegex(RuntimeError, 'not found'):
+                probe()
+            probe(bind=True)
+            self.assertNotIn('strataWorkerCpu', receipt)
+            proc.stdin.write(b'1\n')
+            proc.stdin.flush()
+            deadline = time.monotonic() + TIMEOUT
+            while 'strataWorkerCpu' not in receipt and time.monotonic() < deadline:
+                time.sleep(0.01)
+                probe(bind=True)
+            worker = receipt['strataWorkerCpu']
+            self.assertNotEqual(worker['tid'], proc.pid)
+            self.assertEqual(os.sched_getaffinity(proc.pid), set(cpus))
+            self.assertEqual(os.sched_getaffinity(worker['tid']), {cpus[0]})
+            probe()
+            self.assertEqual(worker['checkedRounds'], 1)
+            with patch.dict(worker, startTicks=-1), self.assertRaisesRegex(RuntimeError, 'identity'):
+                probe()
+            if len(cpus) > 1:
+                os.sched_setaffinity(worker['tid'], {cpus[1]})
+                with self.assertRaisesRegex(RuntimeError, 'affinity changed'):
+                    probe()
+            del receipt['strataWorkerCpu']
+            proc.stdin.write(b'2\n')
+            proc.stdin.flush()
+            deadline = time.monotonic() + TIMEOUT
+            with self.assertRaisesRegex(RuntimeError, 'ambiguous'):
+                while time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    probe(bind=True)
+            tx.shutdown(socket.SHUT_WR)
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=TIMEOUT), 0)
+
+    def test_cli_share_remote_worker_cpu_requires_strata_host_cpus(self):
+        self._cli_error('--share-remote-worker-cpu',
+                        message='--share-remote-worker-cpu needs --strata-host-cpus')
+
+    def test_cli_share_remote_worker_cpu_rejects_dual_trunk(self):
+        self._cli_error('--share-remote-worker-cpu', '--dual-trunk',
+                        message='--share-remote-worker-cpu is unavailable with --dual-trunk')
 
     @unittest.skipUnless(hasattr(os, 'sched_getaffinity'),
                          'requires Linux CPU affinity APIs')
