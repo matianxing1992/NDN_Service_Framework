@@ -3,7 +3,9 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -18,6 +20,12 @@ inline constexpr char NATIVE_EXACT_RETENTION_SCOPE[] = "ndnsf-di-exact-retention
 inline constexpr char NATIVE_EXACT_RETENTION_CONTROL[] = "/ndnsf-di/execution/exact-release";
 inline constexpr char NATIVE_EXACT_RETENTION_READY[] = "/ndnsf-di/execution/exact-ready";
 inline constexpr char NATIVE_EXACT_RETENTION_RELEASED[] = "/ndnsf-di/execution/exact-released";
+
+/** Wait for outstanding exact packet readers under the role's original deadline. */
+void
+awaitExactReaders(std::chrono::steady_clock::time_point deadline,
+                  const std::function<bool()>& current,
+                  const std::function<bool()>& release);
 
 /** Immutable binding taken from the selected, sealed assignment. */
 struct NativeCancellationBinding

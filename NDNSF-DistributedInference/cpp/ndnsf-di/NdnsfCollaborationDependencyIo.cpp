@@ -29,6 +29,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -379,15 +380,40 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
       edge.namingOperationStride > (1U << 20) ||
       edge.round != edge.collectiveOperationIndex || edge.plannedDataName.empty())
     throw std::invalid_argument("C04 tensor reference is incomplete");
-  if (edge.memberOnlyDataPlane &&
-      ((edge.operationKind != "EXPERT_RETURN" && edge.operationKind != "EXPERT_DISPATCH") ||
-       edge.consumerRoles.size() != 1 ||
-       !edge.segmentManifest || !edge.segmentManifest->discoverSourceSegments ||
-       edge.inlineFirstSegment || edge.expectedSegments < (directionMac ? 1U : 2U) ||
-       edge.expectedBytes == 0 ||
-       !member.supportsEdgeSalt || capability.orderedMembers.size() != 2 ||
-       capability.wrappedEdgeSaltDigestByProvider.size() != 2))
-    throw std::invalid_argument("exact expert transfer has no admitted geometry or edge authority");
+  const auto* geometry = edge.segmentManifest ? &*edge.segmentManifest : nullptr;
+  const bool sealedPair = geometry && geometry->memberBytes != 0;
+  if (sealedPair && !edge.memberOnlyDataPlane)
+    throw std::invalid_argument("sealed directional transfer lost its authentication mode");
+  if (edge.memberOnlyDataPlane) {
+    const bool expert = edge.operationKind == "EXPERT_RETURN" ||
+                        edge.operationKind == "EXPERT_DISPATCH";
+    if (!geometry || edge.consumerRoles.size() != 1 ||
+        edge.consumerRoles.front() != edge.consumerRole || edge.inlineFirstSegment ||
+        edge.expectedSegments < ((directionMac || sealedPair) ? 1U : 2U) ||
+        edge.expectedBytes == 0 || !member.supportsEdgeSalt ||
+        capability.orderedMembers.size() != 2 ||
+        capability.wrappedEdgeSaltDigestByProvider.size() != 2)
+      throw std::invalid_argument("exact transfer lacks geometry or edge authority");
+    if (sealedPair) {
+      const auto operation = capability.operation(edge.collectiveOperationIndex);
+      if (directionMac || geometry->discoverSourceSegments ||
+          (!detail::isPipelineActivationTransfer(edge.operationKind) &&
+           edge.operationKind != "TENSOR_PARTIAL") ||
+          geometry->segmentPayloadBytes == 0 ||
+          geometry->segmentPayloadBytes > ndn::MAX_NDN_PACKET_SIZE ||
+          edge.expectedBytes != geometry->memberBytes ||
+          edge.expectedBytes > operation.maxBytes ||
+          edge.expectedSegments != geometry->sourceSegments ||
+          edge.expectedSegments != 1 + (edge.expectedBytes - 1) / geometry->segmentPayloadBytes ||
+          operation.producerRanks.size() != 1 || operation.consumerRanks.size() != 1 ||
+          operation.producerRanks.front() != std::to_string(member.rank) ||
+          operation.consumerRanks.front() == operation.producerRanks.front())
+        throw std::invalid_argument("tensor direction or sealed geometry mismatch");
+    }
+    else if (!expert || !geometry->discoverSourceSegments) {
+      throw std::invalid_argument("only an admitted expert dispatch can derive member geometry");
+    }
+  }
   // The sealed projection may carry the exact Name TLV it already built. Reuse
   // it only for the same canonical URI; a stale or aliased public name keeps
   // the ordinary URI parse and undergoes the same checks as before.
@@ -621,8 +647,120 @@ struct PrefetchReadyNotification
 
 } // namespace
 
+struct TensorReadCredit
+{
+  std::string producer;
+  std::uint64_t bytes;
+};
+
+std::shared_ptr<const TensorReadCredit>
+NdnsfCollaborationDependencyIo::reserveRead(const DependencyEdge& edge)
+{
+  if (!edge.segmentManifest || !edge.useNdnsfDataV1 || !m_groupCoordinator ||
+      !m_groupCoordinator->hasCapability()) return {};
+  const auto budget = std::min<std::uint64_t>(m_groupCoordinator->capability().maxInflightBytes,
+                                              64ULL << 20);
+  if (budget < ndn::MAX_NDN_PACKET_SIZE)
+    throw std::length_error("tensor read cannot reserve one packet");
+  const auto& shape = *edge.segmentManifest;
+  const auto sources = edge.memberOnlyDataPlane && edge.expectedSegments
+    ? edge.expectedSegments : shape.sourceSegments;
+  using ndn_service_framework::SegmentManifestVerifier;
+  if (!sources || sources > SegmentManifestVerifier::MAX_SOURCE_PACKETS)
+    throw std::invalid_argument("invalid tensor credit geometry");
+  const auto packets = sources + (edge.memberOnlyDataPlane ? 0 :
+    1 + SegmentManifestVerifier::pageCountFor(static_cast<std::uint32_t>(sources)));
+  // Core also enforces the actual aggregate wire limit. A short tail need
+  // not occupy a full packet when the entire budget belongs to this read.
+  const auto bytes = std::min<std::uint64_t>(budget, packets * ndn::MAX_NDN_PACKET_SIZE);
+  std::lock_guard lock(m_readMutex);
+  auto available = budget;
+  for (auto it = m_reads.begin(); it != m_reads.end();) {
+    if (auto active = it->lock()) {
+      if (active->producer == edge.producerProvider) available -= std::min(available, active->bytes);
+      ++it;
+    }
+    else it = m_reads.erase(it);
+  }
+  if (bytes > available) throw std::length_error("DI_TENSOR_READ_CREDIT");
+  auto credit = std::make_shared<const TensorReadCredit>(
+    TensorReadCredit{edge.producerProvider, bytes});
+  m_reads.push_back(credit);
+  return credit;
+}
+
 struct NdnsfCollaborationDependencyIo::PendingRoot
 {
+  struct ReadSnapshot
+  {
+    ReadSnapshot(const std::string& sessionId, const DependencyEdge& edge)
+      : sessionId(sessionId)
+      , edge(edge)
+    {
+    }
+
+    std::string sessionId;
+    DependencyEdge edge;
+  };
+  // The projection seals the endpoint. Include the concrete read's local
+  // admission limits and tensor selection as well as its immutable name.
+  static bool
+  sameRead(const ReadSnapshot& a, const ReadSnapshot& b)
+  {
+    const auto identity = [](const DependencyEdge& e) {
+      return std::tie(e.requestId, e.attemptEpoch, e.planDigest, e.endpointDigest,
+                      e.executionObjectDigest, e.manifestContractDigest, e.round,
+                      e.plannedDataName, e.manifestDataName, e.scope, e.transportScope,
+                      e.producerProvider, e.producerRole, e.consumerRole, e.consumerRoles,
+                      e.collectiveOperationIndex, e.collectiveProducerRank, e.operationKind,
+                      e.tensors, e.bundleTensorNames, e.tensorDigest, e.layoutDigest,
+                      e.collectiveSourceLayoutDigest, e.collectiveTargetLayoutDigest,
+                      e.collectiveTensorDigest, e.microbatch, e.namingOperationStride,
+                      e.securityProfile, e.namingCapabilityDigest, e.publicRequestId,
+                      e.segmentManifest, e.inlineFirstSegment, e.expectedSegments, e.expectedBytes,
+                      e.maxSegments, e.noProgressDeadlineMs, e.hardDeadlineMs);
+    };
+    return a.sessionId == b.sessionId && identity(a.edge) == identity(b.edge);
+  }
+
+  // All subscribers share one issuance barrier, with one observer each.
+  struct FirstRead
+  {
+    void
+    attach(const std::shared_ptr<detail::WorkReadyNotification>& next)
+    {
+      {
+        std::lock_guard lock(mutex);
+        if (!reported) {
+          listeners.push_back(next);
+          return;
+        }
+      }
+      next->complete();
+    }
+
+    void
+    complete(std::exception_ptr error)
+    {
+      decltype(listeners) notify;
+      {
+        std::lock_guard lock(mutex);
+        if (reported) return;
+        if (error) result.set_exception(error);
+        else result.set_value();
+        reported = true;
+        notify.swap(listeners);
+      }
+      for (const auto& listener : notify) listener->complete();
+    }
+
+    std::mutex mutex;
+    bool reported = false;
+    std::promise<void> result;
+    std::shared_future<void> started = result.get_future().share();
+    std::vector<std::shared_ptr<detail::WorkReadyNotification>> listeners;
+  };
+
   struct ExactMembers
   {
     // An exact segment wire may share its owner with an inline manifest. The
@@ -687,11 +825,46 @@ struct NdnsfCollaborationDependencyIo::PendingRoot
   detail::NativePhaseTiming timing;
   std::shared_ptr<detail::WorkReadyNotification> membersReady;
   std::function<std::optional<TensorBundle>(PendingRoot*)> fetch;
-  std::function<void(TensorBundle)> succeed;
-  std::function<void(std::exception_ptr)> fail;
+  struct Subscriber
+  {
+    std::shared_ptr<std::promise<TensorBundle>> result;
+    std::shared_ptr<PrefetchReadyNotification> readiness;
+    std::shared_ptr<const TensorReadCredit> credit;
+  };
+  std::vector<Subscriber> subscribers;
+  std::shared_ptr<const ReadSnapshot> snapshot;
+  std::shared_ptr<FirstRead> first;
+
+  void
+  succeed(TensorBundle bundle)
+  {
+    for (auto& subscriber : subscribers) {
+      try {
+        bundle.readCredit = std::move(subscriber.credit);
+        if (&subscriber == &subscribers.back()) subscriber.result->set_value(std::move(bundle));
+        else subscriber.result->set_value(bundle);
+      }
+      catch (...) {
+        subscriber.result->set_exception(std::current_exception());
+      }
+    }
+    // An inline completion can inspect the other futures immediately.
+    for (auto& subscriber : subscribers) subscriber.readiness->result.complete();
+  }
+
+  void
+  fail(std::exception_ptr error)
+  {
+    for (auto& subscriber : subscribers) {
+      subscriber.credit.reset();
+      subscriber.result->set_exception(error);
+    }
+    if (first) first->complete(error);
+    for (auto& subscriber : subscribers) subscriber.readiness->result.complete();
+  }
   std::optional<AdmittedManifest> admittedManifest;
   std::shared_ptr<NativeWorkStatistics> statistics;
-  std::shared_ptr<const std::atomic_bool> neededByStep;
+  std::shared_ptr<std::atomic_bool> neededByStep;
   // Protected by the prefetch queue mutex. Queued work does not borrow the
   // invocation and can be retired without scheduling the executor again.
   bool queued = false;
@@ -732,45 +905,46 @@ NdnsfCollaborationDependencyIo::PrefetchQueue::dispatch(std::shared_ptr<PendingR
   const auto statistics = request->statistics;
   // The notification can also be delivered inline when the read is already ready.
   const auto notified = statistics ? ReadClock::now() : ReadClock::time_point{};
-  std::exception_ptr failure;
   {
     std::lock_guard<std::mutex> lock(mutex);
     if (stopped || pendingRoots.count(request) == 0 || request->queued || request->running) return;
     request->queued = true;
-    try {
-      const auto submitted = statistics ? ReadClock::now() : ReadClock::time_point{};
-      auto task = [weakQueue = weak_from_this(), weakRoot = std::weak_ptr<PendingRoot>(request),
-                   notified, submitted] {
-        const auto queue = weakQueue.lock();
-        if (!queue) return;
-        std::shared_ptr<PendingRoot> request;
-        {
-          std::lock_guard<std::mutex> lock(queue->mutex);
-          if (queue->stopped) return;
-          request = weakRoot.lock();
-          if (!request || !request->queued || queue->pendingRoots.count(request) == 0) return;
-          request->queued = false;
-          request->running = true;
-          ++queue->activeReadyTasks;
-        }
-        queue->run(std::move(request), notified, submitted);
-      };
-      bool accepted;
-      if (applicationReady) {
-        accepted = applicationReady({std::move(task), request->neededByStep});
+  }
+  // The application may invoke the continuation inline.
+  try {
+    const auto submitted = statistics ? ReadClock::now() : ReadClock::time_point{};
+    auto task = [weakQueue = weak_from_this(), weakRoot = std::weak_ptr<PendingRoot>(request),
+                 notified, submitted] {
+      const auto queue = weakQueue.lock();
+      if (!queue) return;
+      std::shared_ptr<PendingRoot> request;
+      {
+        std::lock_guard<std::mutex> lock(queue->mutex);
+        if (queue->stopped) return;
+        request = weakRoot.lock();
+        if (!request || !request->queued || queue->pendingRoots.count(request) == 0) return;
+        request->queued = false;
+        request->running = true;
+        ++queue->activeReadyTasks;
       }
-      else accepted = ready->post(std::move(task));
-      if (!accepted) {
-        throw std::runtime_error("dependency ready queue is full or stopped");
-      }
-      request.reset();
+      queue->run(std::move(request), notified, submitted);
+    };
+    bool accepted;
+    if (applicationReady) {
+      accepted = applicationReady({std::move(task), request->neededByStep});
     }
-    catch (...) {
-      failure = std::current_exception();
-      pendingRoots.erase(request);
+    else accepted = ready->post(std::move(task));
+    if (!accepted) {
+      throw std::runtime_error("dependency ready queue is full or stopped");
     }
   }
-  if (failure) request->fail(failure);
+  catch (...) {
+    {
+      std::lock_guard lock(mutex);
+      if (!request->queued || !pendingRoots.erase(request)) return;
+    }
+    request->fail(std::current_exception());
+  }
 }
 
 bool
@@ -983,12 +1157,14 @@ NdnsfCollaborationDependencyIo::enableExpertDirectionMac(bool gather)
 
 void
 NdnsfCollaborationDependencyIo::configureMac(
-  CollaborationTransferMetrics& metrics, std::shared_ptr<const std::vector<std::uint8_t>> key) const
+  const DependencyEdge& edge, CollaborationTransferMetrics& metrics,
+  std::shared_ptr<const std::vector<std::uint8_t>> key) const
 {
   if (!key)
     return;
   using Mode = CollaborationTransferMetrics::MemberAuthMode;
-  metrics.memberAuthMode = m_dispatchMacKey ? Mode::DirectionMac : Mode::SessionMac;
+  const bool direction = m_dispatchMacKey || (edge.segmentManifest && edge.segmentManifest->memberBytes);
+  metrics.memberAuthMode = direction ? Mode::DirectionMac : Mode::SessionMac;
   metrics.sessionMacKey = std::move(key);
   metrics.rootUsesMemberMac = true;
 }
@@ -1004,10 +1180,34 @@ NdnsfCollaborationDependencyIo::memberKey(const DependencyEdge& edge) const
       return m_returnMacKey;
     throw std::invalid_argument("DI_EP_DIRECTION_MAC_OPERATION");
   }
+  const bool pair = edge.segmentManifest && edge.segmentManifest->memberBytes;
+  if (pair) {
+    if (m_signaturePathOnly || m_sessionMacKey)
+      throw std::invalid_argument("directional transfer conflicts with local signature policy");
+    const auto& cap = m_groupCoordinator->capability();
+    const auto rank = producerRankForEdge(cap, edge);
+    std::lock_guard<std::mutex> lock(m_directionMutex);
+    const auto direction = cap.capabilityDigest + "/" + rank;
+    const auto existing = m_directionKeys.find(direction);
+    if (existing != m_directionKeys.end()) return existing->second;
+    const auto salt = m_groupCoordinator->unwrapEdgeSalt(edge.collectiveOperationIndex);
+    if (!salt || salt->size() != 32)
+      throw std::invalid_argument("missing admitted pair key material");
+    ndn::Name context("/ndnsf/di/direction-mac/v1");
+    context.append(cap.capabilityDigest).append(rank);
+    auto key = std::make_shared<const std::vector<std::uint8_t>>(
+      ndn_service_framework::ServiceProvider::deriveCollaborationMacKey(*salt, context));
+    if (m_directionKeys.size() == 2) m_directionKeys.clear();
+    m_directionKeys.emplace(direction, key);
+    return key;
+  }
   if (m_signaturePathOnly)
     return {};
   if (m_sessionMacKey)
     return m_sessionMacKey;
+  if (!m_memberOnly && edge.operationKind != "EXPERT_DISPATCH" &&
+      edge.operationKind != "EXPERT_RETURN")
+    return {};
   auto salt = m_groupCoordinator->unwrapEdgeSalt(edge.collectiveOperationIndex);
   if (!salt || salt->empty())
     return {};
@@ -1136,37 +1336,23 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               << " segment_manifest=" << (edge.segmentManifest ? 1 : 0)
               << " v1=" << (edge.useNdnsfDataV1 ? 1 : 0) << std::endl;
   }
-  struct FirstRead
-  {
-    std::promise<void> result;
-    std::atomic_bool reported{false};
-    detail::WorkReadyNotification notification;
-  };
   std::shared_future<void> firstReadStarted;
   PrefetchOperation::ReadyRegistration notifyFirstRead;
   std::function<void(std::exception_ptr)> reportFirstRead;
-  if (observeFirstRead) {
-    const auto firstRead = std::make_shared<FirstRead>();
-    firstReadStarted = firstRead->result.get_future().share();
-    notifyFirstRead = [firstRead](std::function<void()> observer) {
-      firstRead->notification.subscribe(std::move(observer));
-    };
-    reportFirstRead = [firstRead](std::exception_ptr error) noexcept {
-      if (firstRead->reported.exchange(true, std::memory_order_relaxed)) {
-        return;
-      }
-      try {
-        if (error) {
-          firstRead->result.set_exception(std::move(error));
-        }
-        else {
-          firstRead->result.set_value();
-        }
-      }
-      catch (...) {
-      }
-      firstRead->notification.complete();
-    };
+  std::shared_ptr<PendingRoot::FirstRead> first;
+  std::shared_ptr<detail::WorkReadyNotification> issued;
+  if (observeFirstRead || (m_prefetchQueue && m_prefetchReadLimit > 1 && !serial &&
+      edge.useNdnsfDataV1 && !memberOnly && (edge.segmentManifest || edge.inlineFirstSegment))) {
+    first = std::make_shared<PendingRoot::FirstRead>();
+    reportFirstRead = [first](std::exception_ptr error) { first->complete(error); };
+    if (observeFirstRead) {
+      firstReadStarted = first->started;
+      issued = std::make_shared<detail::WorkReadyNotification>();
+      first->attach(issued);
+      notifyFirstRead = [issued](std::function<void()> observer) {
+        issued->subscribe(std::move(observer));
+      };
+    }
   }
   // deadlineBase is the submission instant of this read, not the instant the
   // arm phase happens to run; a queued start still spends the same budget.
@@ -1197,7 +1383,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         *m_groupCoordinator, edge.collectiveOperationIndex, m_workStatistics);
       if (operation.kind != edge.operationKind)
         throw std::invalid_argument("tensor operation differs from the signed capability");
-      if ((edge.operationKind == "TENSOR_PARTIAL" && edge.consumerRoles.size() > 1) ||
+      if (edge.memberOnlyDataPlane ||
+          (edge.operationKind == "TENSOR_PARTIAL" && edge.consumerRoles.size() > 1) ||
           edge.operationKind == "EXPERT_DISPATCH" || edge.operationKind == "EXPERT_RETURN") {
         const auto receiver = std::find_if(capability.orderedMembers.begin(),
           capability.orderedMembers.end(), [&](const auto& member) {
@@ -1257,7 +1444,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       }
       const auto wireLimit =
         std::min<std::uint64_t>(m_groupCoordinator->capability().maxInflightBytes, 64U << 20);
-      const auto window = std::max<std::uint64_t>(1, wireLimit / ndn::MAX_NDN_PACKET_SIZE);
+      const auto window = wireLimit / ndn::MAX_NDN_PACKET_SIZE;
       // Discovery seals only the upper bound. Core reserves that bound but
       // admits members from the authenticated root's actual source count.
       const std::optional<std::uint32_t> expectedSources =
@@ -1265,7 +1452,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           ? std::optional<std::uint32_t>{}
           : std::optional<std::uint32_t>(geometry.sourceSegments);
       CollaborationTransferMetrics memberAuthMetrics;
-      configureMac(memberAuthMetrics, memberKey(edge));
+      configureMac(edge, memberAuthMetrics, memberKey(edge));
       return m_ctx.startVerifiedManifestAuthenticatedExactData(
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
         tensorManifestScope(edge, authority.producerName, authority.plannedName),
@@ -1289,18 +1476,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
     };
   // Only the synchronous serial read can borrow the caller's inputs. Async
   // arm and fetch callbacks share an immutable snapshot.
-  struct ReadSnapshot
-  {
-    ReadSnapshot(const std::string& sessionId, const DependencyEdge& edge)
-      : sessionId(sessionId)
-      , edge(edge)
-    {
-    }
-
-    std::string sessionId;
-    DependencyEdge edge;
-  };
-  const auto snapshot = serial ? nullptr : std::make_shared<const ReadSnapshot>(sessionId, edge);
+  const auto snapshot = serial ? nullptr : std::make_shared<const PendingRoot::ReadSnapshot>(sessionId, edge);
   auto fetch = [this, snapshot, serial, cancelled, reportFirstRead, authorize,
                 startManifestRead, memberOnly](PendingRoot* ready = nullptr) -> std::optional<TensorBundle> {
    const std::string& sessionId = serial ? serial->sessionId : snapshot->sessionId;
@@ -1412,7 +1588,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         (edge.segmentManifest ? edge.segmentManifest->segmentPayloadBytes :
                                 edge.prefetchSegmentBytes);
       const auto key = memberKey(edge);
-      if (count < (packedExpert ? 1U : 2U) ||
+      if (count < ((packedExpert || (edge.segmentManifest && edge.segmentManifest->memberBytes)) ? 1U : 2U) ||
           count > authority.operation.maxSegments || count > edge.maxSegments ||
           count > ndn_service_framework::SegmentManifestVerifier::MAX_SOURCE_PACKETS ||
           segmentPayloadBytes == 0 ||
@@ -1425,14 +1601,15 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         memberNames.push_back(exactTensorSegmentName(edge, index, memberPlannedName));
       }
       CollaborationTransferMetrics memberAuthMetrics;
-      configureMac(memberAuthMetrics, key);
+      configureMac(edge, memberAuthMetrics, key);
       const auto memberWireLimit =
         std::min<std::uint64_t>(memberCapability.maxInflightBytes, 64U << 20);
       // A large sparse return can have hundreds of members. Bound the
       // outstanding reads to the initial exact-fetch window so queued MAC
       // validation cannot starve the same Face's Interest completions.
       const auto memberWindow =
-        std::clamp<std::uint64_t>(memberWireLimit / ndn::MAX_NDN_PACKET_SIZE, 1, 32);
+        std::min<std::uint64_t>(memberWireLimit / ndn::MAX_NDN_PACKET_SIZE, 32);
+      if (memberWindow == 0) throw std::length_error("member read cannot reserve one packet");
       const auto noProgress = std::chrono::milliseconds(edge.noProgressDeadlineMs);
       // Only a single-trunk router can skip a peer. Its dispatch starts the
       // progress clock when its first member arrives, under the same hard deadline.
@@ -1575,10 +1752,10 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         const auto ciphertext = borrowedCiphertext.data() != nullptr ? borrowedCiphertext
           : ndn::span<const std::uint8_t>(decoded.segments.front().ciphertext.data(),
                                           decoded.segments.front().ciphertext.size());
-        if (packedExpert) {
+        if (edge.memberOnlyDataPlane) {
           const auto remaining = edge.expectedBytes - sealedTotalBytes;
           if (ciphertext.size() != std::min<std::size_t>(segmentPayloadBytes, remaining))
-            throw std::runtime_error("EP segment length differs from the admitted geometry");
+            throw std::runtime_error("segment length differs from the admitted geometry");
         }
         sealedTotalBytes += ciphertext.size();
         sealedSegmentSize = std::max<std::uint64_t>(sealedSegmentSize, ciphertext.size());
@@ -1586,7 +1763,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       }
       if (sealedTotalBytes > authority.operation.maxBytes ||
           (edge.expectedBytes != 0 && edge.expectedBytes != sealedTotalBytes) ||
-          (edge.memberOnlyDataPlane && sealedSegmentSize != segmentPayloadBytes))
+          (edge.memberOnlyDataPlane && sealedSegmentSize !=
+           std::min<std::uint64_t>(segmentPayloadBytes, edge.expectedBytes)))
         throw std::runtime_error("member-only byte count differs from the admitted operation");
       // Pass 2: restore the sealed geometry and assemble the authenticated
       // members in the same exact-name order as the read.
@@ -1690,7 +1868,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           CollaborationTransferMetrics segmentMetrics;
           segmentMetrics.localWorkObserver =
             detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge));
-          configureMac(segmentMetrics, memberKey(edge));
+          configureMac(edge, segmentMetrics, memberKey(edge));
 
           NativeWorkScope fetchWait(m_workStatistics,
                                     initialProducerReadiness ? "tensor-manifest-readiness-wait" :
@@ -1799,7 +1977,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               const auto fetchTiming = detail::nativePhaseStarted();
               result.metrics.localWorkObserver =
                 detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge));
-              configureMac(result.metrics, memberKey(edge));
+              configureMac(edge, result.metrics, memberKey(edge));
 
               NativeWorkScope fetchWait(m_workStatistics,
                                         "dependency-segment-fetch-wait",
@@ -2740,15 +2918,28 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
    }
   };
   if (serial) {
+    auto credit = reserveRead(edge);
     serial->result = fetch().value();
+    serial->result.readCredit = std::move(credit);
     return {};
   }
   if (std::getenv("NDNSF_MEMBER_ONLY_DIAG") != nullptr) {
     std::cout << "NDNSF_PREFETCH_DISPATCH queue=" << (m_prefetchQueue ? 1 : 0) << std::endl;
   }
   if (!m_prefetchQueue) {
-    auto result = std::async(std::launch::async, [fetch = std::move(fetch)] {
-      return fetch().value();
+    auto result = std::async(std::launch::async, [this, snapshot, reportFirstRead,
+                                                  fetch = std::move(fetch)] {
+      std::shared_ptr<const TensorReadCredit> credit;
+      try {
+        credit = reserveRead(snapshot->edge);
+      }
+      catch (...) {
+        if (reportFirstRead) reportFirstRead(std::current_exception());
+        throw;
+      }
+      auto bundle = fetch().value();
+      bundle.readCredit = std::move(credit);
+      return bundle;
     });
     return {std::move(result), std::move(firstReadStarted), {}, {}, std::move(notifyFirstRead)};
   }
@@ -2808,8 +2999,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       root->progressDeadline = std::make_shared<ProgressDeadline>(0);
       root->batchCancelled = std::make_shared<std::atomic<bool>>(false);
       root->fetch = std::move(fetch);
-      root->succeed = succeed;
-      root->fail = fail;
+      root->snapshot = snapshot;
+      root->first = first;
+      root->subscribers.push_back({resultPromise, readiness, {}});
       root->statistics = m_workStatistics;
       root->neededByStep = neededByStep;
       const bool deferArm = m_deferInlineRootSetup && queue->applicationReady &&
@@ -2836,9 +3028,34 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           root->membersReady = std::make_shared<detail::WorkReadyNotification>();
       }
       {
-        std::lock_guard<std::mutex> lock(queue->mutex);
-        if (queue->stopped || queue->pendingRoots.size() >= m_prefetchReadLimit) {
+        std::unique_lock lock(queue->mutex);
+        std::size_t reservations = 0;
+        std::shared_ptr<PendingRoot> shared;
+        for (const auto& active : queue->pendingRoots) {
+          reservations += active->subscribers.size();
+          if (active->snapshot->sessionId == sessionId &&
+              active->snapshot->edge.plannedDataName == edge.plannedDataName &&
+              active->snapshot->edge.consumerRole == edge.consumerRole) {
+            if (!PendingRoot::sameRead(*active->snapshot, *snapshot))
+              throw std::invalid_argument("conflicting in-flight tensor projection");
+            if (first && active->first) shared = active;
+          }
+        }
+        if (queue->stopped || reservations >= m_prefetchReadLimit) {
           throw std::runtime_error("dependency root prefetch limit reached or stopped");
+        }
+        root->subscribers.front().credit = reserveRead(edge);
+        if (shared) {
+          shared->subscribers.push_back(std::move(root->subscribers.front()));
+          lock.unlock();
+          if (issued) {
+            firstReadStarted = shared->first->started;
+            shared->first->attach(issued);
+          }
+          return {std::move(result), std::move(firstReadStarted),
+                  [readiness](std::function<void()> observer) {
+                    readiness->result.subscribe(std::move(observer));
+                  }, shared->neededByStep, std::move(notifyFirstRead)};
         }
         if (!deferArm) {
           root->timing = detail::nativePhaseStarted();
@@ -2861,9 +3078,17 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       if (queue->stopped) {
         throw std::runtime_error("dependency prefetch worker queue is stopped");
       }
-      if (!queue->postCompatibility([fetch = std::move(fetch), succeed, fail] {
-            try { succeed(fetch().value()); }
-            catch (...) { fail(std::current_exception()); }
+      if (!queue->postCompatibility([fetch = std::move(fetch), succeed, fail,
+                                     credit = reserveRead(edge)]() mutable {
+            try {
+              auto bundle = fetch().value();
+              bundle.readCredit = std::move(credit);
+              succeed(std::move(bundle));
+            }
+            catch (...) {
+              credit.reset();
+              fail(std::current_exception());
+            }
           })) {
         throw std::runtime_error("dependency prefetch worker queue is full or stopped");
       }
@@ -2876,7 +3101,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       std::lock_guard<std::mutex> lock(queue->mutex);
       owned = !pending || queue->pendingRoots.erase(pending) != 0;
     }
-    if (owned) fail(failure);
+    if (pending && owned) pending->fail(failure);
+    else if (owned) fail(failure);
   }
   if (!readiness)
     return {std::move(result), {}, {}, {}, {}};
@@ -3061,6 +3287,9 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
     NativeWorkScope chunksWork(m_workStatistics, "tensor-segment-build", NativeWorkKind::LOCAL);
     const auto chunkSize = m_dispatchMacKey && edge.memberOnlyDataPlane
       ? expertChunkBytes(edge) : std::max<std::size_t>(1, m_maxSegmentSize);
+    if (edge.memberOnlyDataPlane && edge.segmentManifest->memberBytes &&
+        chunkSize != edge.segmentManifest->segmentPayloadBytes)
+      throw std::invalid_argument("local segment size differs from sealed pair");
     // Borrow bounded read-only views from the immutable materialized bundle or
     // packed payload. The payload outlives this synchronous seal-and-encode
     // call, so publication never copies the plaintext chunks.
@@ -3222,7 +3451,7 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
         }
         if (cached->second.manifest || !cached->second.originals.empty()) {
           CollaborationTransferMetrics retryMetrics;
-          configureMac(retryMetrics, publishKey);
+          configureMac(edge, retryMetrics, publishKey);
           const auto& keyScope = edge.transportScope.empty() ? edge.scope : edge.transportScope;
           const auto replayed = cached->second.manifest
             ? m_ctx.replayManifestAuthenticatedExactData(
@@ -3370,7 +3599,7 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
       CollaborationTransferMetrics transportMetrics;
       transportMetrics.localWorkObserver = detail::makeCollaborationWorkObserver(
         m_workStatistics, publicationInferenceEpochForEdge(edge));
-      configureMac(transportMetrics, publishKey);
+      configureMac(edge, transportMetrics, publishKey);
       const auto saltDone = stamp();
       std::chrono::steady_clock::time_point coreBegin, coreEnd;
       bool published = false;

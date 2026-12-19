@@ -2012,6 +2012,49 @@ BOOST_AUTO_TEST_CASE(NativeV3ProjectionSeparatesMultiplePipelineTensors)
   BOOST_CHECK_EQUAL(sinkSpec.inputs[1].transportScope, second.groupId);
 }
 
+BOOST_AUTO_TEST_CASE(SegmentManifestGeometrySurvivesFullAndCompactInvocation)
+{
+  auto current = parseProjection(projectionJson());
+  auto pair = endpoint("S1R0", "S0R0", digest('1'));
+  pair.requestId = current.requestId;
+  pair.planDigest = current.planDigest;
+  pair.segmentCount = 2;
+  pair.segmentManifest = TensorSegmentManifestGeometry{2, 7000, false, 7017};
+  certifyNamingEndpoint(pair);
+  current.dataflow.mustFetch = {pair};
+  NativeReadinessPredicateV3 ready;
+  ready.mode = "ALL";
+  ready.endpointDigests = {pair.endpointDigest};
+  current.dataflow.waitFor = {ready};
+  const auto wire = nativeSelectionProjectionV3ToJson(current);
+  current = parseProjection(wire);
+  BOOST_REQUIRE_EQUAL(current.dataflow.mustFetch.size(), 1U);
+  BOOST_CHECK(current.dataflow.mustFetch.front().segmentManifest == pair.segmentManifest);
+  current.fixedProviderByRole = {{"S0R0", current.provider}, {"S1R0", pair.producerNamespace}};
+  const auto fixed = nativeFixedRoleAssignmentV1FromProjection(current);
+  const auto compact = nativeSelectionInvocationV1ToJson(current, *fixed);
+  std::istringstream stream(compact);
+  const auto decoded = nativeSelectionInvocationV1FromJson(stream, "S0R0", *fixed);
+  BOOST_REQUIRE_EQUAL(decoded.dataflow.mustFetch.size(), 1U);
+  BOOST_CHECK(decoded.dataflow.mustFetch.front().segmentManifest == pair.segmentManifest);
+  for (const auto& input : {wire, compact}) {
+    auto invalid = input;
+    const auto key = invalid.find("\"member_bytes\"");
+    BOOST_REQUIRE_NE(key, std::string::npos);
+    const auto at = invalid.find("7017", key);
+    BOOST_REQUIRE_NE(at, std::string::npos);
+    invalid.replace(at, 4, "7000");
+    if (input == wire) {
+      BOOST_CHECK_THROW(parseProjection(invalid), std::invalid_argument);
+    }
+    else {
+      std::istringstream bad(invalid);
+      BOOST_CHECK_THROW(nativeSelectionInvocationV1FromJson(bad, "S0R0", *fixed),
+                        std::invalid_argument);
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(SegmentManifestGeometryBindsTensorNameAndObject)
 {
   auto legacy = endpoint("S0R0", "S1R0", digest('a'));
@@ -2032,6 +2075,24 @@ BOOST_AUTO_TEST_CASE(SegmentManifestGeometryBindsTensorNameAndObject)
   BOOST_CHECK_NE(computeTensorExecutionObjectDigest(manifest),
                  computeTensorExecutionObjectDigest(legacy));
   BOOST_CHECK_NE(manifest.endpointDigest, legacy.endpointDigest);
+
+  auto pair = manifest;
+  pair.segmentManifest->memberBytes = 936 * 7000 + 1;
+  certifyNamingEndpoint(pair);
+  BOOST_CHECK_EQUAL(nativeEndpointJson(pair).at("segment_manifest_v1")
+                      .at("member_bytes").get<uint64_t>(), 936 * 7000 + 1);
+  BOOST_CHECK_NE(tensorObjectNamePrefix(pair), tensorObjectNamePrefix(manifest));
+  BOOST_CHECK_NE(computeTensorExecutionObjectDigest(pair),
+                 computeTensorExecutionObjectDigest(manifest));
+  auto invalidPair = pair;
+  invalidPair.segmentManifest->memberBytes--;
+  BOOST_CHECK_THROW(tensorObjectNamePrefix(invalidPair), std::invalid_argument);
+  invalidPair = pair;
+  invalidPair.segmentManifest->discoverSourceSegments = true;
+  BOOST_CHECK_THROW(tensorObjectNamePrefix(invalidPair), std::invalid_argument);
+  invalidPair = pair;
+  invalidPair.consumerRoles.push_back("S2R0");
+  BOOST_CHECK_THROW(tensorObjectNamePrefix(invalidPair), std::invalid_argument);
 
   auto bounded = manifest;
   bounded.segmentManifest->discoverSourceSegments = true;

@@ -15322,6 +15322,7 @@ namespace ndn_service_framework
         std::future<std::optional<ndn::Buffer>> verifiedManifest;
         std::function<bool()> manifestCurrent;
         std::function<bool(std::optional<std::uint32_t>)> continueManifest;
+        std::function<void(std::size_t, const ndn::Data&)> verifyManifestMember;
         std::function<void()> confirmBatchPublication;
         bool manifestTaken = false;
         CollaborationTransferMetrics metrics;
@@ -15721,10 +15722,32 @@ namespace ndn_service_framework
                              SegmentManifestVerifier::MAX_SOURCE_PACKETS));
             }
 
+            // Early packets keep their initial congestion credit until the
+            // root and, if present, their index page authorize validation.
+            struct EarlySlot
+            {
+                bool admitted = false;
+                std::shared_ptr<const ndn::Data> packet;
+            };
+            std::vector<EarlySlot> early;
+            std::vector<std::pair<std::size_t, std::shared_ptr<const ndn::Data>>> parked;
+
+            void admit(std::size_t index)
+            {
+                if (index >= early.size()) {
+                    ready.push_back(index);
+                    return;
+                }
+                auto& slot = early[index];
+                slot.admitted = true;
+                if (slot.packet)
+                    parked.emplace_back(index, std::move(slot.packet));
+            }
+
             void allowSources(std::size_t start, std::size_t end)
             {
                 for (auto i = start; i < end; ++i) {
-                    ready.push_back(firstSource() + i);
+                    admit(firstSource() + i);
                 }
             }
 
@@ -15740,7 +15763,7 @@ namespace ndn_service_framework
                 }
                 else {
                     for (std::size_t i = 1; i < 1 + verifier->pageCount(); ++i) {
-                        ready.push_back(i);
+                        admit(i);
                     }
                 }
             }
@@ -15925,7 +15948,20 @@ namespace ndn_service_framework
                        state->manifest->verifier->isCurrent();
             };
         }
-        state->initialWindowSize = state->manifest ? 1 : state->congestion.size();
+        state->initialWindowSize = state->congestion.size();
+        if (auto* manifest = state->manifest.get()) {
+            // Only a fixed DI projection admits speculative base names.
+            // Dynamic counts and preserved wire reads still require the root.
+            if (strict || !manifest->read.deferSourceAdmission || manifest->dynamicGeometry()) {
+                state->initialWindowSize = 1;
+            }
+            else {
+                state->initialWindowSize = std::min<std::size_t>(state->initialWindowSize,
+                    manifest->read.limits.maxWireBytes / ndn::MAX_NDN_PACKET_SIZE);
+                if (state->initialWindowSize == 0) return rejected();
+                manifest->early.resize(state->initialWindowSize);
+            }
+        }
         state->activeSlots = state->initialWindowSize;
         for (std::size_t i = 0; i < state->initialWindowSize; ++i)
             state->slots[i].creditHeld = true;
@@ -15975,10 +16011,18 @@ namespace ndn_service_framework
         auto refill = std::make_shared<std::function<void()>>();
         *refill = [this, state, weakOperation] {
             std::vector<std::size_t> ready;
+            decltype(ManifestProgress::parked) parked;
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
                 if (state->completed.load()) return;
-                while (state->activeSlots < state->congestion.size()) {
+                if (state->manifest)
+                    parked.swap(state->manifest->parked);
+                // A reduced window cannot block a root or page retry behind
+                // the packets that depend on it. Reuse its original slot.
+                while (state->activeSlots < state->congestion.size() ||
+                       (state->manifest && state->retryQueue && !state->retryQueue->empty() &&
+                        state->retryQueue->front() < state->manifest->firstSource() &&
+                        state->activeSlots < state->initialWindowSize)) {
                     std::size_t index;
                     if (state->retryQueue && !state->retryQueue->empty()) {
                         index = state->retryQueue->front();
@@ -16002,8 +16046,17 @@ namespace ndn_service_framework
                     ready.push_back(index);
                 }
             }
-            if (ready.empty()) return;
             try {
+                if (!parked.empty()) {
+                    boost::asio::post(m_face.getIoContext(),
+                        [weakOperation, parked = std::move(parked)] {
+                            if (auto owner = weakOperation.lock()) {
+                                for (const auto& [index, data] : parked)
+                                    owner->verifyManifestMember(index, *data);
+                            }
+                        });
+                }
+                if (ready.empty()) return;
                 boost::asio::dispatch(m_face.getIoContext(), [weakOperation, ready] {
                     if (const auto owner = weakOperation.lock()) {
                         for (const auto index : ready) (*owner->expressions[index])();
@@ -16353,6 +16406,8 @@ namespace ndn_service_framework
                     }
                     if (state->manifest) {
                         state->manifest->ready.clear();
+                        state->manifest->early.clear();
+                        state->manifest->parked.clear();
                         if (!state->manifest->rootSettled) {
                             state->manifest->rootSettled = true;
                             state->manifest->root.set_value(std::nullopt);
@@ -16486,6 +16541,59 @@ namespace ndn_service_framework
             (std::size_t index, ndn::Buffer content, std::string error) {
             (*finishSlotOwner)(index, std::move(content), std::move(error));
         };
+        if (state->manifest) {
+            operation->verifyManifestMember =
+                [state, ownedRequest, retainOriginalWire, finishSlot]
+                (std::size_t index, const ndn::Data& data) {
+                ndn::Buffer payload;
+                try {
+                    if (ExactClock::now() >= state->deadline ||
+                        (ownedRequest->shouldCancel && ownedRequest->shouldCancel())) {
+                        throw std::runtime_error("manifest member authority expired");
+                    }
+                    const bool source = index >= state->manifest->firstSource();
+                    {
+                        std::lock_guard<std::mutex> lock(state->mutex);
+                        if (state->completed.load()) return;
+                        auto& manifest = *state->manifest;
+                        if (index < manifest.early.size() && !manifest.early[index].admitted) {
+                            if (data.wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
+                                throw std::length_error("early manifest member exceeds packet bound");
+                            manifest.early[index].packet = std::make_shared<const ndn::Data>(data);
+                            return;
+                        }
+                        constexpr auto error = "manifest member digest or geometry rejected";
+                        if (source) {
+                            const auto ordinal = static_cast<uint32_t>(
+                                index - manifest.firstSource());
+                            if (!manifest.verifier->matchesSource(ordinal, data)) {
+                                throw std::invalid_argument(error);
+                            }
+                            const auto& content = data.getContent();
+                            payload.assign(content.value_begin(), content.value_end());
+                        }
+                        else {
+                            manifest.verifier->acceptPage(
+                                static_cast<uint32_t>(index - 1), data);
+                            state->metrics.manifestControlWireBytes += data.wireEncode().size();
+                        }
+                        ++state->metrics.manifestVerifiedMembers;
+                        state->metrics.validatedOriginalWireBytes += data.wireEncode().size();
+                    }
+                    if (source && ownedRequest->onValidatedData &&
+                        !ownedRequest->onValidatedData()) {
+                        throw std::runtime_error("exact Data progress rejected");
+                    }
+                }
+                catch (const std::exception& error) {
+                    finishSlot(index, {}, error.what());
+                    return;
+                }
+                if (retainOriginalWire)
+                    payload.assign(data.wireEncode().begin(), data.wireEncode().end());
+                finishSlot(index, std::move(payload), {});
+            };
+        }
         if (recoverMissing) {
             *advanceRecovery = [this, state, ownedRequest, recoverMissing,
                                 inBandRecovery = static_cast<bool>(recoveryReady),
@@ -16988,7 +17096,10 @@ namespace ndn_service_framework
                                         if (!state->retryQueue) {
                                             state->retryQueue.emplace();
                                         }
-                                        state->retryQueue->push_back(index);
+                                        if (state->manifest && index < state->manifest->firstSource())
+                                            state->retryQueue->push_front(index);
+                                        else
+                                            state->retryQueue->push_back(index);
                                         if (slot->creditHeld) --state->activeSlots;
                                         slot->creditHeld = false;
                                         slot->retryQueued = true;
@@ -17049,10 +17160,12 @@ namespace ndn_service_framework
                         std::lock_guard<std::mutex> lock(state->mutex);
                         if (state->completed.load()) return;
                         const auto& manifest = *state->manifest;
-                        manifestName = index < manifest.firstSource()
-                            ? manifest.verifier->pageFullName(static_cast<uint32_t>(index - 1))
-                            : manifest.verifier->sourceFullName(
-                                static_cast<uint32_t>(index - manifest.firstSource()));
+                        if (index >= manifest.early.size() || manifest.early[index].admitted) {
+                            manifestName = index < manifest.firstSource()
+                                ? manifest.verifier->pageFullName(static_cast<uint32_t>(index - 1))
+                                : manifest.verifier->sourceFullName(
+                                    static_cast<uint32_t>(index - manifest.firstSource()));
+                        }
                     }
                     catch (const std::exception& error) {
                         finish({}, error.what());
@@ -17273,47 +17386,8 @@ namespace ndn_service_framework
                                 }
                                 return;
                             }
-                            ndn::Buffer payload;
-                            try {
-                                if (ExactClock::now() >= state->deadline ||
-                                    (ownedRequest->shouldCancel && ownedRequest->shouldCancel())) {
-                                    throw std::runtime_error("manifest member authority expired");
-                                }
-                                const bool source = index >= state->manifest->firstSource();
-                                {
-                                    std::lock_guard<std::mutex> lock(state->mutex);
-                                    if (state->completed.load()) return;
-                                    auto& manifest = *state->manifest;
-                                    constexpr auto error = "manifest member digest or geometry rejected";
-                                    if (source) {
-                                        const auto ordinal = static_cast<uint32_t>(
-                                            index - manifest.firstSource());
-                                        if (!manifest.verifier->matchesSource(ordinal, data)) {
-                                            throw std::invalid_argument(error);
-                                        }
-                                        const auto& content = data.getContent();
-                                        payload.assign(content.value_begin(), content.value_end());
-                                    }
-                                    else {
-                                        manifest.verifier->acceptPage(
-                                            static_cast<uint32_t>(index - 1), data);
-                                        state->metrics.manifestControlWireBytes += wireSize;
-                                    }
-                                    ++state->metrics.manifestVerifiedMembers;
-                                    state->metrics.validatedOriginalWireBytes += wireSize;
-                                }
-                                if (source && ownedRequest->onValidatedData &&
-                                    !ownedRequest->onValidatedData()) {
-                                    throw std::runtime_error("exact Data progress rejected");
-                                }
-                            }
-                            catch (const std::exception& error) {
-                                finish({}, error.what());
-                                return;
-                            }
-                            if (retainOriginalWire)
-                                payload.assign(wire.begin(), wire.end());
-                            finish(std::move(payload), {});
+                            if (auto owner = weakOperation.lock())
+                                owner->verifyManifestMember(index, data);
                             return;
                         }
                         struct ValidationCompletion

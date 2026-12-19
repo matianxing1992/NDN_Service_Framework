@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -77,6 +78,8 @@ public:
   void
   setSignaturePathOnly(bool enabled)
   {
+    if (enabled && (m_dispatchMacKey || m_sessionMacKey))
+      throw std::logic_error("cannot combine a MAC session with mandatory signatures");
     m_signaturePathOnly = enabled;
   }
 
@@ -167,12 +170,19 @@ private:
   memberKey(const DependencyEdge& edge) const;
 
   void
-  configureMac(ndn_service_framework::CollaborationTransferMetrics& metrics,
+  configureMac(const DependencyEdge& edge,
+               ndn_service_framework::CollaborationTransferMetrics& metrics,
                std::shared_ptr<const std::vector<std::uint8_t>> key) const;
 
   enum class Notify { NONE, RESULT, FIRST_READ };
 
   struct SerialRead;
+
+  std::shared_ptr<const TensorReadCredit>
+  reserveRead(const DependencyEdge& edge);
+
+  std::mutex m_readMutex;
+  std::vector<std::weak_ptr<const TensorReadCredit>> m_reads;
 
   PrefetchOperation
   startPrefetch(const std::string& sessionId, const DependencyEdge& edge, Notify notify,
@@ -192,6 +202,10 @@ private:
   std::shared_ptr<const std::vector<std::uint8_t>> m_sessionMacKey;
   std::shared_ptr<const std::vector<std::uint8_t>> m_dispatchMacKey;
   std::shared_ptr<const std::vector<std::uint8_t>> m_returnMacKey;
+  // The signed pair admits at most two distinct Producer ranks per invocation.
+  mutable std::mutex m_directionMutex;
+  mutable std::unordered_map<std::string,
+    std::shared_ptr<const std::vector<std::uint8_t>>> m_directionKeys;
   bool m_signaturePathOnly = false;
   bool m_memberOnly = false;
   const bool m_collectTransferObservations;

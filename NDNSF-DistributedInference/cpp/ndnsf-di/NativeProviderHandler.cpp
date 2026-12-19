@@ -85,13 +85,30 @@ waitForRecoveryActivationUntil(std::uint64_t expiresAtMs,
   }
 }
 
+void
+awaitExactReaders(std::chrono::steady_clock::time_point deadline,
+                  const std::function<bool()>& current,
+                  const std::function<bool()>& release)
+{
+  using Clock = std::chrono::steady_clock;
+  while (Clock::now() < deadline && current()) {
+    if (release()) {
+      if (Clock::now() < deadline && current()) return;
+      break;
+    }
+    std::this_thread::sleep_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(5)));
+  }
+  throw std::runtime_error("DI_EXACT_RETENTION_AUTHORITY_EXPIRED");
+}
+
 } // namespace detail
 
 namespace {
 /** Joins before its borrowed Context; control receipt and execution drain are separate. */
 void
 settleExactPacketRetention(ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
-                           const detail::NativeCancellationBinding& binding, bool terminal)
+                           const detail::NativeCancellationBinding& binding, bool terminal,
+                           const std::function<bool()>& current)
 {
   const auto* scope = detail::NATIVE_EXACT_RETENTION_SCOPE;
   const ndn::Name control(detail::NATIVE_EXACT_RETENTION_CONTROL);
@@ -100,11 +117,11 @@ settleExactPacketRetention(ndn_service_framework::ServiceProvider::Collaboration
     ctx.publish(scope, ndn::Name(topic), ndn::Buffer(wire.begin(), wire.end()));
   };
   ctx.allowData(scope, control);
-  if (!ctx.hasCurrentWorkAuthority())
+  if (!current())
     throw std::runtime_error("DI_EXACT_RETENTION_AUTHORITY_EXPIRED");
   publish(detail::NATIVE_EXACT_RETENTION_READY, "ready");
   std::size_t inspected = 0;
-  while (ctx.hasCurrentWorkAuthority()) {
+  while (current()) {
     const auto records = ctx.waitFor(scope, control, inspected + 1, 50);
     if (records.size() > 64)
       throw std::runtime_error("DI_EXACT_RETENTION_CONTROL_BACKLOG");
@@ -114,9 +131,8 @@ settleExactPacketRetention(ndn_service_framework::ServiceProvider::Collaboration
           record.sessionId == ctx.sessionId() && record.keyScope == scope &&
           record.topic == control && detail::nativeCancellationPhase(
             std::string(record.payload.begin(), record.payload.end()), binding, scope) == "release") {
-        while (!ctx.tryReleaseExactPacketRetention()) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
+        detail::awaitExactReaders(ctx.assignment().workDeadline, current,
+          [&] { return ctx.tryReleaseExactPacketRetention(); });
         if (!terminal)
           publish(detail::NATIVE_EXACT_RETENTION_RELEASED, "released");
         logRuntimeEvidence("NDNSF_DI_EXACT_RETENTION_RELEASED requestId=" + ctx.sessionId() +
@@ -3197,7 +3213,7 @@ struct NativeProviderInvocation : std::enable_shared_from_this<NativeProviderInv
         cancellable->drainPendingPrefetches();
       settleExactPacketRetention(ctx,
         {ctx.sessionId(), *selectionAttempt, role, requestPlanDigest},
-        terminalRole);
+        terminalRole, localWorkCurrent);
     }
     if (executionAttempt && (!localAttempt || sealedTerminalOwner.value_or(false)) &&
         !state->attemptAuthority.complete(*executionAttempt)) {

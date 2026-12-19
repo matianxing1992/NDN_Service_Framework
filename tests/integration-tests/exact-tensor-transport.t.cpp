@@ -15,6 +15,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanProjectionBuilder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-cancellation.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
 #include "ndn-service-framework/ProtectedBlobManifest.hpp"
@@ -831,9 +832,14 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool serialMember = failPreparation || mode == "serial-member-cancel" ||
                             mode == "serial-member-poll-cancel" ||
                             mode == "serial-member-publish";
+  const bool pair = mode == "pp-pair" || mode == "tp-pair";
   const bool manifestMac = mode == "manifest-authenticated-mac";
+  const bool overlap = mode == "manifest-overlap" || mode == "manifest-overlap-flat" ||
+                       mode == "manifest-overlap-corrupt";
+  bool holdRoot = overlap;
   const bool manifestAuthenticated =
-    mode == "manifest-authenticated" || cancelManifestMembers || manifestMac;
+    mode == "manifest-authenticated" || cancelManifestMembers || manifestMac || overlap ||
+    mode == "manifest-no-credit";
   const bool cancelInlineOverflow = mode == "inline-oversize-cancel";
   const bool inlineOversize = mode == "inline-oversize" || cancelInlineOverflow;
   const bool cancelRollingMembers = mode == "inline-multi-window-cancel";
@@ -842,7 +848,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   bool holdManifestMember = (manifestAuthenticated || inlineOversize || inlineWithMembers) &&
     prefetchWorkerCount != 0;
   std::optional<ndn::Data> heldManifestMember;
-  constexpr uint32_t manifestSourceSegments = 129;
+  const uint32_t manifestSourceSegments = mode == "manifest-overlap-flat" ? 8 : 129;
   const bool largerDiskSegments = mode == "large-disk-publication-7600";
   const bool largeDiskPublication = mode == "large-disk-publication" || largerDiskSegments;
   const bool sharedCancellation = mode == "shared-tp-cancel";
@@ -941,7 +947,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
           ? interest.getName().getPrefix(-1) : interest.getName();
         if (sourceName.size() >= 2 && sourceName.get(-2) == ndn::name::Component("DATA") &&
             sourceName.get(-1).isSegment()) {
-          if (manifestAuthenticated) {
+          if (manifestAuthenticated && !overlap) {
             BOOST_CHECK(interest.getName().at(-1).isImplicitSha256Digest());
           }
           ++segmentInterests;
@@ -987,6 +993,10 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   ndn::signal::ScopedConnection forwardData = producerFace.onSendData.connect(
     [&] (const ndn::Data& data) {
     const bool root = data.getName().get(-1) == ndn::name::Component("MANIFEST");
+    if (root && holdRoot) {
+      heldManifest = data;
+      return;
+    }
     if (observedSizing && root && holdObservedManifest && requestedSegments.empty()) {
       heldManifest = data;
       return;
@@ -1102,6 +1112,16 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       ndn::Buffer(key.begin(), key.end()), publicKey);
     return ProviderGroupBytes(wrapped.begin(), wrapped.end());
   };
+  if (pair) {
+    options.localProvider = producer.getName().toUri();
+    options.unwrapEpochKey = [&](const std::string& recipient, const ProviderGroupBytes& wrapped) {
+      const auto certificate = recipient == producer.getName().toUri()
+        ? producer.getSigningCertificateName() : consumer.getSigningCertificateName();
+      const auto key = unwrapSelectionGatedInputKey(
+        ndn::Buffer(wrapped.begin(), wrapped.end()), certificate, environment.keyChain());
+      return ProviderGroupBytes(key.begin(), key.end());
+    };
+  }
   std::size_t packets = 0;
   std::map<ndn::Name, ndn::Buffer> uniquePackets;
   std::map<ndn::Name, ndn::Buffer> replayedWires;
@@ -1141,7 +1161,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool feedback = mode == "feedback" || mode == "feedback-next" || semanticFeedback;
   operation.operationIndex = feedback ? (mode == "feedback" ? 2 : 5) : 7;
   if (observedSizing && mode != "inline-observed-prefill") operation.operationIndex = 15;
-  operation.kind = serialMember ? "EXPERT_DISPATCH" : feedback ? "TOKEN_FEEDBACK" :
+  operation.kind = pair ? (mode == "pp-pair" ? "PIPELINE" : "TENSOR_PARTIAL") :
+    serialMember ? "EXPERT_DISPATCH" : feedback ? "TOKEN_FEEDBACK" :
     (sharedFanout || deferredInlineRoot || deferredBarrier) ? "TENSOR_PARTIAL" :
     "PIPELINE_TRANSFER";
   operation.producerRanks = {"0"};
@@ -1154,6 +1175,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   auto producerCoordinator =
       std::make_shared<ProviderGroupCoordinator>(options);
   const auto inflightBudget =
+    mode == "manifest-no-credit" ? ndn::MAX_NDN_PACKET_SIZE - 1 :
+    mode == "manifest-overlap-flat" ? 18 * ndn::MAX_NDN_PACKET_SIZE :
     largeDiskPublication ? operation.maxBytes :
     (mode == "packed-operation-bounds" || mode == "inline-packed-publish-bounds") ?
       4U << 20 : mode == "prefetch-budget" ? 100000 :
@@ -1173,8 +1196,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       });
   }
   std::vector<GroupMemberV1> members{
-    {producer.getName().toUri(), 0, "offer-producer", producer.getName().toUri(), serialMember},
-    {consumer.getName().toUri(), 1, "offer-consumer", consumer.getName().toUri(), serialMember}};
+    {producer.getName().toUri(), 0, "offer-producer", producer.getName().toUri(), serialMember || pair},
+    {consumer.getName().toUri(), 1, "offer-consumer", consumer.getName().toUri(), serialMember || pair}};
   if (sharedFanout) {
     const auto name = environment.provider(2).getName().toUri();
     members.push_back({name, 2, "offer-second-consumer", name});
@@ -1183,12 +1206,16 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       requestId.toUri(), "attempt-1", planDigest, groupId, 3, std::move(members),
       permittedOperations, inflightBudget,
       shortDeadline ? 700 : 5000, shortDeadline ? 1800 : 30000);
-  auto consumerCoordinator =
-      std::make_shared<ProviderGroupCoordinator>(options);
-  consumerCoordinator->installCapability(
-      capability,
-      producerCoordinator->epochKeyForProvider(producer.getName().toUri()),
-      true);
+  if (pair) options.localProvider = consumer.getName().toUri();
+  auto consumerCoordinator = std::make_shared<ProviderGroupCoordinator>(options);
+  if (pair) {
+    consumerCoordinator->installCapability(capability.projectForProvider(options.localProvider),
+                                            {}, true);
+  }
+  else {
+    consumerCoordinator->installCapability(
+      capability, producerCoordinator->epochKeyForProvider(producer.getName().toUri()), true);
+  }
 
   NativeTensorEndpointV3 endpoint;
   endpoint.producerNamespace = producer.getName().toUri();
@@ -1221,7 +1248,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   endpoint.hardDeadlineMs = capability.hardDeadlineMs;
   endpoint.inlineFirstSegment = inlineDelivery;
   if (manifestAuthenticated) {
-    endpoint.segmentManifest = TensorSegmentManifestGeometry{manifestSourceSegments, 7000};
+    endpoint.segmentManifest = TensorSegmentManifestGeometry{manifestSourceSegments, 7000, !overlap};
   }
   if (serialMember) {
     endpoint.segmentManifest = TensorSegmentManifestGeometry{
@@ -1338,7 +1365,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   for (std::size_t index = 0; index < original.payload.size(); ++index) {
     original.payload[index] = static_cast<std::uint8_t>(index * 31 + 7);
   }
-  if (mode == "serial-member-publish") {
+  if (mode == "serial-member-publish" || pair) {
     // Unlike cancellation before delivery, a completed exact transfer
     // admits an encoded tensor bundle after opening all of its members.
     const auto count = static_cast<std::int64_t>(original.payload.size());
@@ -1379,6 +1406,23 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     // The packed header claims 64 MiB + 1, beyond its signed 8192-byte bound.
     original.payload = {'N', 'D', 'I', 'T', 'B', 'Z', '0', '1',
                         1, 0, 0, 4, 0, 0, 0, 0, 0x78};
+  }
+  if (pair) {
+    const auto size = original.payload.size();
+    const auto segments = static_cast<std::uint32_t>(1 + (size - 1) / chunkSize);
+    endpoint.segmentManifest = TensorSegmentManifestGeometry{
+      segments, static_cast<std::uint32_t>(chunkSize), false, size};
+    auto identity = nativeEndpointJson(endpoint);
+    identity.erase("endpoint_digest");
+    identity.erase("consumer_role");
+    endpoint.endpointDigest = nativePlanningDigest(nativeCanonicalJson(identity));
+    auto projected = projectTensorEndpoint(endpoint, groupId, endpoint.producerNamespace);
+    BOOST_CHECK(projected.memberOnlyDataPlane);
+    BOOST_CHECK_EQUAL(projected.expectedBytes, size);
+    BOOST_CHECK_EQUAL(projected.expectedSegments, segments);
+    BOOST_CHECK_NE(projected.plannedDataName, edge.plannedDataName);
+    edge = std::move(projected);
+    expectedManifestUri = edge.manifestDataName;
   }
   const auto producerWork = (mode == "prefetch" || sharedFanout || largeDiskPublication)
     ? makeNativeWorkStatistics() : nullptr;
@@ -1575,6 +1619,15 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       BOOST_CHECK(uniquePackets.empty());
     }
   }
+  if (mode == "manifest-no-credit") {
+    auto rejected = consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge);
+    BOOST_REQUIRE(rejected.result.wait_for(0ms) == std::future_status::ready);
+    BOOST_CHECK_THROW(rejected.result.get(), std::length_error);
+    BOOST_CHECK_THROW(rejected.firstReadStarted.get(), std::length_error);
+    BOOST_CHECK_EQUAL(manifestInterests.load(), 0U);
+    BOOST_CHECK_EQUAL(segmentInterests, 0U);
+    return;
+  }
   if (mode == "quota") {
     TensorBundle oversized;
     oversized.name = original.name;
@@ -1585,6 +1638,32 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     // The failed reservation must leave this same endpoint publishable.
   }
   const auto expectedSegments = 1 + (original.payload.size() - 1) / chunkSize;
+  if (pair) {
+    producerIo.setSignaturePathOnly(true);
+    BOOST_CHECK_THROW(producerIo.publishOutput("session-v3", edge, original), std::invalid_argument);
+    producerIo.setSignaturePathOnly(false);
+    auto altered = edge;
+    ++altered.expectedBytes;
+    BOOST_CHECK_THROW(producerIo.publishOutput("session-v3", altered, original), std::invalid_argument);
+    altered = edge;
+    altered.consumerRoles.push_back("extra");
+    BOOST_CHECK_THROW(producerIo.publishOutput("session-v3", altered, original), std::invalid_argument);
+    altered = edge;
+    altered.collectiveProducerRank = "1";
+    BOOST_CHECK_THROW(producerIo.publishOutput("session-v3", altered, original), std::exception);
+    producerIo.publishOutput("session-v3", edge, original);
+    auto pending = consumerIo.prefetchInput("session-v3", edge);
+    environment.pumpUntil([&] { return pending.wait_for(0ms) == std::future_status::ready; });
+    BOOST_REQUIRE(pending.wait_for(0ms) == std::future_status::ready);
+    BOOST_CHECK(pending.get().payload == original.payload);
+    BOOST_CHECK_EQUAL(manifestInterests.load(), 0U);
+    BOOST_CHECK_EQUAL(uniquePackets.size(), expectedSegments);
+    for (const auto& [name, wire] : uniquePackets) {
+      const ndn::Data packet(ndn::Block(std::make_shared<const ndn::Buffer>(wire)));
+      BOOST_CHECK_EQUAL(packet.getSignatureType(), ndn::tlv::SignatureHmacWithSha256);
+    }
+    return;
+  }
   if (serialMember) {
     ndnsf::di::PrefetchWorkerOracle::setMemberSessionMacKey(consumerIo, manifestKey);
     BOOST_CHECK_THROW(consumerIo.readSerialMemberInput("session-v3", edge, [] {}),
@@ -2395,12 +2474,48 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     auto completions = std::make_shared<std::atomic<unsigned>>(0);
     auto firstReads = std::make_shared<std::atomic<unsigned>>(0);
     BOOST_REQUIRE(fetchOperation.notifyWhenReady);
-    fetchOperation.notifyWhenReady([completions] { ++*completions; });
+    auto joined = std::make_shared<std::future<TensorBundle>>();
+    auto siblingReady = std::make_shared<std::atomic<bool>>(false);
+    fetchOperation.notifyWhenReady([completions, joined, siblingReady] {
+      if (joined->valid()) *siblingReady = joined->wait_for(0ms) == std::future_status::ready;
+      ++*completions;
+    });
     BOOST_REQUIRE(fetchOperation.notifyWhenFirstReadSettles);
     fetchOperation.notifyWhenFirstReadSettles([firstReads] { ++*firstReads; });
     if (manifestAuthenticated) {
       BOOST_REQUIRE(fetchOperation.neededByStep);
       fetchOperation.neededByStep->store(true, std::memory_order_relaxed);
+    }
+    if (overlap) {
+      environment.pumpUntil([&] {
+        return heldManifest && heldManifestMember && requestedSegments.size() >= 2;
+      });
+      BOOST_REQUIRE(heldManifest);
+      BOOST_REQUIRE(heldManifestMember);
+      BOOST_REQUIRE_GE(requestedSegments.size(), 2U);
+      BOOST_CHECK_EQUAL(completions->load(), 0U);
+      BOOST_CHECK(fetched.wait_for(0ms) == std::future_status::timeout);
+      segmentNamesBeforeManifest = requestedSegments.size();
+      holdRoot = false;
+      if (mode == "manifest-overlap-corrupt") {
+        auto altered = *heldManifestMember;
+        altered.setContent(ndn::Buffer{1, 2, 3});
+        altered.setSignatureValue(ndn::Buffer(32, 0));
+        consumerFace.receive(altered);
+      }
+      consumerFace.receive(*heldManifest);
+      heldManifest.reset();
+      environment.pumpUntil([&] {
+        return consumerWork->snapshot().counts.count("tensor.ready.root.tasks") != 0;
+      });
+      if (mode == "manifest-overlap-corrupt") {
+        environment.pumpUntil([&] { return fetched.wait_for(0ms) == std::future_status::ready; });
+        BOOST_REQUIRE(fetched.wait_for(0ms) == std::future_status::ready);
+        BOOST_CHECK_THROW(fetched.get(), std::exception);
+        consumerIo.drainPendingPrefetches();
+        BOOST_CHECK_EQUAL(completions->load(), 1U);
+        return;
+      }
     }
     environment.pumpUntil([&] { return heldManifestMember.has_value(); });
     BOOST_REQUIRE(heldManifestMember);
@@ -2435,6 +2550,21 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     }
     BOOST_CHECK(fetched.wait_for(0ms) != std::future_status::ready);
     BOOST_CHECK_EQUAL(completions->load(), 0U);
+    if (mode == "manifest-overlap-flat") {
+      auto conflict = edge;
+      conflict.collectiveSourceLayoutDigest = sha('9');
+      auto invalid = consumerIo.prefetchInput("session-v3", conflict);
+      BOOST_REQUIRE(invalid.wait_for(0ms) == std::future_status::ready);
+      BOOST_CHECK_THROW(invalid.get(), std::invalid_argument);
+      auto duplicate = consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge);
+      BOOST_REQUIRE(duplicate.neededByStep == fetchOperation.neededByStep);
+      unsigned starts = 0;
+      duplicate.notifyWhenFirstReadSettles([&] { ++starts; });
+      BOOST_REQUIRE_EQUAL(starts, 1U);
+      BOOST_CHECK_NO_THROW(duplicate.firstReadStarted.get());
+      *joined = std::move(duplicate.result);
+      BOOST_CHECK(joined->wait_for(0ms) == std::future_status::timeout);
+    }
     auto overflow = consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge);
     BOOST_REQUIRE(overflow.result.wait_for(0ms) == std::future_status::ready);
     BOOST_CHECK_EXCEPTION(overflow.result.get(), std::runtime_error,
@@ -2463,6 +2593,17 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     consumerFace.receive(*heldManifestMember);
     environment.pumpUntil([&] { return completions->load() != 0; });
     BOOST_CHECK_EQUAL(completions->load(), 1U);
+    if (joined->valid()) {
+      BOOST_CHECK(siblingReady->load());
+      auto exhausted = consumerIo.prefetchInput("next-session", edge);
+      BOOST_REQUIRE(exhausted.wait_for(0ms) == std::future_status::ready);
+      BOOST_CHECK_EXCEPTION(exhausted.get(), std::length_error, [](const auto& error) {
+        return std::string_view(error.what()) == "DI_TENSOR_READ_CREDIT";
+      });
+      BOOST_REQUIRE(joined->wait_for(1s) == std::future_status::ready);
+      BOOST_CHECK(joined->get().payload == original.payload);
+      BOOST_CHECK_EQUAL(manifestInterests.load(), 1U);
+    }
     if (manifestAuthenticated || inlineOversize || inlineWithMembers) {
       BOOST_REQUIRE(consumerWork);
       const auto counts = consumerWork->snapshot().counts;
@@ -2761,6 +2902,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       original.payload.begin(), original.payload.end());
   BOOST_CHECK_EQUAL(reconstructed->expectedSegments, expectedSegments);
   BOOST_CHECK_EQUAL(reconstructed->expectedBytes, original.payload.size());
+  // End this consumer's ownership before requesting the immutable object again.
+  reconstructed.reset();
   if (mode == "disk") {
     const auto firstWires = uniquePackets;
     BOOST_REQUIRE_GT(firstWires.size(), 1U);
@@ -2968,7 +3111,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   BOOST_CHECK_EQUAL(uniquePackets.size(), expectedSegments + indexPages + (expectInline ? 0U : 1U));
   if (manifestAuthenticated) {
     BOOST_CHECK_EQUAL(expectedSegments, manifestSourceSegments);
-    BOOST_CHECK_EQUAL(segmentNamesBeforeManifest, 0U);
+    if (overlap) BOOST_CHECK_GE(segmentNamesBeforeManifest, 2U);
+    else BOOST_CHECK_EQUAL(segmentNamesBeforeManifest, 0U);
     BOOST_CHECK_EQUAL(requestedSegments.size(), manifestSourceSegments);
     for (const auto& [name, wire] : uniquePackets) {
       const ndn::Data packet(ndn::Block(std::make_shared<const ndn::Buffer>(wire)));
@@ -2980,7 +3124,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       }
       else {
         BOOST_CHECK_EQUAL(packet.getSignatureType(), ndn::tlv::DigestSha256);
-        BOOST_CHECK(issuedSourceInterests.count(packet.getFullName()) != 0);
+        BOOST_CHECK(issuedSourceInterests.count(packet.getFullName()) != 0 ||
+                    (overlap && issuedSourceInterests.count(name) != 0));
       }
     }
     const auto originals = uniquePackets;
@@ -3080,6 +3225,42 @@ BOOST_AUTO_TEST_CASE(TransfersVerifiedTensorWithoutDiagnosticReceipts)
 {
   runTransfer("inline-quiet", true, 0, 1);
 }
+BOOST_AUTO_TEST_CASE(ExactRetentionWaitHonorsCancellationAndDeadline)
+{
+  using Clock = std::chrono::steady_clock;
+  unsigned attempts = 0;
+  const auto held = [&] { ++attempts; return false; };
+  using ndnsf::di::detail::awaitExactReaders;
+  BOOST_CHECK_THROW(awaitExactReaders(Clock::now() + 1s, [&] { return attempts == 0; }, held),
+                    std::runtime_error);
+  BOOST_CHECK_EQUAL(attempts, 1U);
+  BOOST_CHECK_THROW(awaitExactReaders(Clock::now(), [] { return true; }, held), std::runtime_error);
+  BOOST_CHECK_EQUAL(attempts, 1U);
+  BOOST_CHECK_THROW(awaitExactReaders(Clock::now() + 2ms, [] { return true; }, held),
+                    std::runtime_error);
+  BOOST_CHECK_GT(attempts, 1U);
+  BOOST_CHECK_NO_THROW(awaitExactReaders(Clock::now() + 1s, [] { return true; },
+                                         [] { return true; }));
+}
+
+BOOST_AUTO_TEST_CASE(PairMemberTransferRequiresExactPpOrTpDirection)
+{
+  runTransfer("pp-pair", true, 0, 1);
+  runTransfer("tp-pair", true, 0, 1);
+}
+
+BOOST_AUTO_TEST_CASE(ExactManifestWindowParksMembersUntilRootAndPagesValidate)
+{
+  runTransfer("manifest-overlap", true, 0, 1);
+  runTransfer("manifest-overlap-flat", true, 0, 2);
+}
+
+BOOST_AUTO_TEST_CASE(ExactManifestWindowRejectsEarlyCorruptMember)
+{
+  runTransfer("manifest-overlap-corrupt", true, 0, 1);
+  runTransfer("manifest-no-credit", true, 0, 1);
+}
+
 BOOST_AUTO_TEST_CASE(ManifestTensorUsesProvenDigestNamesAndReplaysOriginals)
 {
   runTransfer("manifest-authenticated", true, 0, 1);

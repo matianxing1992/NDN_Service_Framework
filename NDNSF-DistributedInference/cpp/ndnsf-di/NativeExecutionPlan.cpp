@@ -52,13 +52,14 @@ digestField(std::uint16_t tag, const std::string& lowerHex)
   return {tag, 4, {component.value_begin(), component.value_end()}};
 }
 
-constexpr std::size_t kTensorRepresentationFieldLimit = 27;
-constexpr std::size_t kTensorRepresentationNumericLimit = 11;
+constexpr std::size_t kTensorRepresentationFieldLimit = 28;
+constexpr std::size_t kTensorRepresentationNumericLimit = 12;
 
 /** Tag the manifest type so exact and discovered geometry cannot alias. */
 const char*
 tensorManifestDigestTag(const TensorSegmentManifestGeometry& geometry)
 {
+  if (geometry.memberBytes) return "direction-members-v1";
   return geometry.discoverSourceSegments
     ? "segment-manifest-v1-bounded" : "segment-manifest-v1";
 }
@@ -127,6 +128,8 @@ computeTensorRepresentationDigest(const NativeTensorSemanticFacts& facts)
     store.appendText(25, tensorManifestDigestTag(*facts.segmentManifest));
     store.appendUInt64(26, facts.segmentManifest->sourceSegments);
     store.appendUInt64(27, facts.segmentManifest->segmentPayloadBytes);
+    if (facts.segmentManifest->memberBytes)
+      store.appendUInt64(28, facts.segmentManifest->memberBytes);
   }
   return ndn_service_framework::computeNamingDigestBytes(
     "ndnsf-naming/tensor-representation",
@@ -231,6 +234,8 @@ executionDigest(const NativeTensorEndpointV3& endpoint, const std::string& encod
                                  tensorManifestDigestTag(*endpoint.segmentManifest)));
     fields.push_back(uint64Field(13, endpoint.segmentManifest->sourceSegments));
     fields.push_back(uint64Field(14, endpoint.segmentManifest->segmentPayloadBytes));
+    if (endpoint.segmentManifest->memberBytes)
+      fields.push_back(uint64Field(15, endpoint.segmentManifest->memberBytes));
   }
   return ndn_service_framework::computeNamingDigest("ndnsf-naming/tensor-object", fields);
 }
@@ -465,8 +470,9 @@ projectValidated(const NativeTensorEndpointV3& endpoint, std::string scope, std:
   auto projectedTensorName = std::make_shared<const ProjectedTensorName>(tensorObjectName, bundle);
   edge.projectedTensorName = projectedTensorName;
   edge.plannedDataName = projectedTensorName->uri();
-  edge.expectedSegments = 0;
-  edge.expectedBytes = 0;
+  edge.memberOnlyDataPlane = endpoint.segmentManifest && endpoint.segmentManifest->memberBytes;
+  edge.expectedSegments = edge.memberOnlyDataPlane ? endpoint.segmentManifest->sourceSegments : 0;
+  edge.expectedBytes = edge.memberOnlyDataPlane ? endpoint.segmentManifest->memberBytes : 0;
   edge.prefetchBundleBytes = endpoint.prefetchBundleBytes;
   edge.prefetchSegmentBytes = endpoint.prefetchSegmentBytes;
   edge.inlineFirstSegment = endpoint.inlineFirstSegment;

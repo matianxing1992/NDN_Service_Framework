@@ -29,6 +29,7 @@ struct NamedTensorView;
 struct RoleExecutionContext;
 class AutomaticOnnxRequestBinding;
 class LocalDependencyDelivery;
+struct TensorReadCredit;
 class LocalPipelineDependencyIo;
 class ProjectedTensorName;
 
@@ -56,6 +57,8 @@ struct TensorBundle
   mutable std::shared_ptr<StageTransferObservation> transferObservation;
   // In-process admission of this value for one sealed consumer edge.
   std::shared_ptr<const LocalDependencyDelivery> localDelivery = {};
+  // Keep a completed network read charged while its consumer retains the value.
+  std::shared_ptr<const TensorReadCredit> readCredit = {};
 };
 
 /** Optional synchronous observation of an actual sealed SUM output. */
@@ -96,12 +99,15 @@ struct TensorSegmentManifestGeometry
   uint32_t sourceSegments = 0;
   uint32_t segmentPayloadBytes = 0;
   bool discoverSourceSegments = false;
+  // A nonzero exact byte count selects two-party direction authentication.
+  uint64_t memberBytes = 0;
 
   bool operator==(const TensorSegmentManifestGeometry& other) const noexcept
   {
     return sourceSegments == other.sourceSegments &&
            segmentPayloadBytes == other.segmentPayloadBytes &&
-           discoverSourceSegments == other.discoverSourceSegments;
+           discoverSourceSegments == other.discoverSourceSegments &&
+           memberBytes == other.memberBytes;
   }
 };
 
@@ -169,17 +175,14 @@ struct DependencyEdge
   std::string transportScope;
   std::string producerProvider;
   std::string topicPrefix;
-  // Exact Placement V3 tensor-object authority. `expectedSegments` is the
-  // concrete count only after the signed manifest is verified; maxSegments is
-  // the plan-time allocation/fetch bound.
+  // A sealed pair or verified manifest supplies exact counts within maxSegments.
   bool declaredByV3 = false;
   // Advisory early transport sizing, separate from expected byte/count checks.
   std::uint64_t prefetchBundleBytes = 0;
   std::uint64_t prefetchSegmentBytes = 0;
   bool inlineFirstSegment = false;
   std::optional<TensorSegmentManifestGeometry> segmentManifest;
-  // A validated expert stream can derive exact return geometry from its
-  // admitted dispatch. Other readers still authenticate a manifest first.
+  // Exact geometry is sealed in the endpoint or derived from an expert dispatch.
   bool memberOnlyDataPlane = false;
   std::string manifestDataName;
   std::size_t maxSegments = 0;
