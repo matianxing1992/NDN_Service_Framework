@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NdnsfCollectiveControl.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderGroupCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/member-poll-wakeup.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
@@ -12,10 +13,13 @@
 #include <ndn-cxx/security/key-params.hpp>
 #include <ndn-cxx/util/span.hpp>
 
-#include <cstdint>
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -176,6 +180,45 @@ sealCryptoFixture(ProviderGroupCoordinator& owner, const GroupOperationV1& opera
 }
 
 BOOST_AUTO_TEST_SUITE(DistributedInferenceCrossProviderGroup)
+
+BOOST_AUTO_TEST_CASE(MemberPollWakeupHandlesProgressAndTerminalRaces)
+{
+  using Clock = std::chrono::steady_clock;
+  using Wakeup = detail::MemberPollWakeup;
+  using namespace std::chrono_literals;
+
+  Wakeup early;
+  early.notify();
+  early.notify();
+  BOOST_CHECK(early.waitUntil(Clock::now()));
+
+  // The Face may still own a progress callback after the reader falls back.
+  auto late = std::make_shared<Wakeup>();
+  std::weak_ptr<Wakeup> owner = late;
+  std::function<void()> callback = [late] { late->notify(); };
+  BOOST_CHECK(!late->waitUntil(Clock::now()));
+  late.reset();
+  callback();
+  callback = {};
+  BOOST_CHECK(owner.expired());
+
+  Wakeup concurrent;
+  std::promise<void> start;
+  auto gate = start.get_future().share();
+  auto progress = std::async(std::launch::async, [&] {
+    if (gate.wait_for(5s) != std::future_status::ready)
+      throw std::runtime_error("member notification start timeout");
+    for (int i = 0; i < 8; ++i)
+      concurrent.notify();
+  });
+  auto terminal = std::async(std::launch::async, [&] {
+    start.set_value();
+    concurrent.notify();
+  });
+  BOOST_CHECK(concurrent.waitUntil(Clock::now() + 5s));
+  BOOST_CHECK_NO_THROW(progress.get());
+  BOOST_CHECK_NO_THROW(terminal.get());
+}
 
 BOOST_AUTO_TEST_CASE(CapabilityWorkObserversExcludeCallbacksAndReleaseOwner)
 {

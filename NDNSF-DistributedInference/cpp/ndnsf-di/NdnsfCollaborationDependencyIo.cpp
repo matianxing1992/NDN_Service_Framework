@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/collaboration-work-observer.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/member-poll-wakeup.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/pipeline-activation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-ready-notification.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
@@ -1444,6 +1445,16 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         const auto ticks = progress ? progress->load(std::memory_order_acquire) : 0;
         return ticks != 0 && now.time_since_epoch().count() >= ticks;
       };
+      // Large single-trunk returns often arrive after the polling window. Let
+      // the Face validate the first member before the reader starts assisting.
+      constexpr std::size_t MIN_DEFERRED_MEMBERS = 5;
+      std::shared_ptr<detail::MemberPollWakeup> wakeup;
+      std::function<void()> onComplete;
+      if (serial && m_pollSerial && packedExpert && !m_gather &&
+          edge.operationKind == "EXPERT_RETURN" && count >= MIN_DEFERRED_MEMBERS) {
+        wakeup = std::make_shared<detail::MemberPollWakeup>();
+        onComplete = [wakeup] { wakeup->notify(); };
+      }
       auto memberOperation = m_ctx.startMemberAuthenticatedExactData(
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
         memberNames, memberProducerName, authority.deadline,
@@ -1451,7 +1462,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           return cancelled->load(std::memory_order_acquire) || coordinator->terminal() ||
             stalled(ReadClock::now());
         },
-        reportFirstRead, [progress, noProgress, deadline = authority.deadline,
+        reportFirstRead, [progress, wakeup, noProgress, deadline = authority.deadline,
                           coordinator = m_groupCoordinator] {
           if (!progress) return true;
           const auto now = ReadClock::now();
@@ -1461,11 +1472,14 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             return false;
           progress->store(std::min(deadline, now + noProgress).time_since_epoch().count(),
                           std::memory_order_release);
+          if (wakeup)
+            wakeup->notify();
           return true;
         },
         static_cast<std::size_t>(memberWindow),
         detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge)),
-        {}, &memberAuthMetrics, false, static_cast<std::size_t>(memberWireLimit));
+        std::move(onComplete), &memberAuthMetrics, false,
+        static_cast<std::size_t>(memberWireLimit));
       const bool memberDiag = std::getenv("NDNSF_MEMBER_ONLY_DIAG") != nullptr;
       if (memberDiag) {
         std::cout << "NDNSF_MEMBER_ONLY_FETCH role=" << edge.consumerRole
@@ -1498,13 +1512,21 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       if (serial) {
         if (serial->afterStart)
           serial->afterStart();
+        constexpr auto POLL_BUDGET = std::chrono::microseconds(800);
+        constexpr auto ARRIVAL_BUDGET = std::chrono::microseconds(2000);
         const auto until = m_pollSerial
-          ? std::min(authority.deadline, ReadClock::now() + std::chrono::microseconds(800))
+          ? std::min(authority.deadline, ReadClock::now() +
+                     (wakeup ? ARRIVAL_BUDGET : POLL_BUDGET))
           : authority.deadline;
         if (count <= memberWindow)
           prepareMembers();
-        if (m_pollSerial)
+        if (wakeup) {
+          if (wakeup->waitUntil(until))
+            memberOperation.pollMemberDataUntil(std::min(until, ReadClock::now() + POLL_BUDGET));
+        }
+        else if (m_pollSerial) {
           memberOperation.pollMemberDataUntil(until);
+        }
         // Preserve the stream's activity checks and the exact operation's
         // own deadline/abort path in get(). Unwinding cancels the operation.
         while (ReadClock::now() < authority.deadline &&
