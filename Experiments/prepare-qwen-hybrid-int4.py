@@ -228,9 +228,7 @@ class Decoder:
         past, present = zip(*(self.state(name, [1, groups, "past_sequence_length", d],
                                          [1, groups, "total_sequence_length", d])
                               for name in ("key", "value")))
-        length = self.op("ReduceSum", self.mask,
-                         self.tensor(prefix + "mask_axis", np.array([1], "<i8")), keepdims=0)
-        last = self.op("Sub", length, self.tensor(prefix + "one", np.int32(1)))
+        last = self.reshape(self.last_position, [1])
         y = self.op("GroupQueryAttention", q, k, v, *past, last, self.total,
                     domain="com.microsoft", num_heads=heads, kv_num_heads=groups,
                     do_rotary=0, rotary_interleaved=0, outputs=[prefix + "attended", *present])
@@ -258,8 +256,15 @@ class Decoder:
                                      axis=0), self.width)
         self.positions = self.info(self.op("Identity", "position_ids", label="pos_ids/Identity"),
                                    [1, "sequence"], T.INT64)
-        self.mask = self.info(self.op("Cast", "attention_mask", label="attn_mask/Cast",
-                                      to=T.INT32), [1, "total_sequence_length"], T.INT32)
+        # Compute the last valid key index once at ingress. A split GQA
+        # entry can then use index zero for its one-token warmup.
+        mask = self.op("Cast", "attention_mask", label="attn_mask/Cast", to=T.INT32)
+        length = self.op("ReduceSum", mask,
+                         self.tensor("model.mask_axis", np.array([1], "<i8")),
+                         label="attn_mask/ReduceSum", keepdims=1)
+        self.last_position = self.info(self.op("Sub", length,
+                                               self.tensor("model.one", np.int32(1)),
+                                               label="attn_mask/last"), [1, 1], T.INT32)
         self.total = self.info(self.op("Cast", self.op("Size", "attention_mask"),
                                        label="attn_mask/length", to=T.INT32), [], T.INT32)
         rope = c["rope_parameters"]
@@ -302,13 +307,182 @@ class Decoder:
             oh.make_opsetid("", 21), oh.make_opsetid("com.microsoft", 1)])
 
 
+
+def freeze_profiles(args):
+    """Bind a verified export to the installed C++ planner and deployment owner."""
+    import os
+    import re
+    import shutil
+    import subprocess
+    from model_assets import read_json, sealed_manifest, verify_file
+    from qwen_catalog_layout import declared_qwen_layout_roles, planning_graph_digest
+
+    def write(path, obj):
+        with path.open("x") as f:
+            json.dump(obj, f, sort_keys=True, separators=(",", ":"))
+
+    def record(path):
+        return dict(path=path.name, bytes=path.stat().st_size, sha256=sha256(path))
+
+    def digest(value):
+        data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        return "sha256:" + hashlib.sha256(data).hexdigest()
+
+    root = args.output.resolve()
+    export = args.profiles.resolve()
+    receipt = read_json(export / "recipe.json")
+    config = receipt["text_config"]
+    toy = receipt["toy"]
+    layers = config["num_hidden_layers"]
+    if not toy and not (args.tokenizer and args.tokens and args.repository and args.revision):
+        raise ValueError("supply the checkpoint tokenizer, prompt IDs, repository and revision")
+    prompt = args.tokens or [5, 6, 7]
+    if (not 0 < args.new_tokens or len(prompt) + args.new_tokens > config["max_position_embeddings"]
+            or any(not 0 <= i < config["vocab_size"] for i in prompt)):
+        raise ValueError("invalid token range or context length")
+    resources = args.prefix / "share/ndnsf/Experiments"
+    inspector = args.prefix / "libexec/ndnsf-tests/native-source-inspect"
+    requester = args.prefix / "bin/DI_NativeRequester"
+    base = read_json(resources / "profiles/qwen06b-tp-cpu.json")
+    fixtures = resources / "fixtures/native-deployment"
+    catalog = read_json(fixtures / "qwen06b-full-catalog.json")
+    options = read_json(fixtures / "qwen06b-generation-options.json")
+    root.mkdir(mode=0o700, parents=True)
+    graph, weights = root / "model.onnx", root / "model.onnx.data"
+    for dest in (graph, weights):
+        row = receipt["files"][dest.name]
+        src = verify_file(export, dict(path=dest.name, **row))
+        os.link(src, dest)
+    tokenizer = root / "tokenizer.json"
+    if toy:
+        # One distinct printable token per ID, including generated IDs.
+        write(tokenizer, dict(version="1.0", model=dict(type="WordLevel", unk_token="t0",
+              vocab={"t%d" % i: i for i in range(config["vocab_size"])})))
+    else:
+        shutil.copyfile(args.tokenizer, tokenizer)
+    repository = args.repository or "Toy/Qwen-Hybrid"
+    revision = args.revision or sha256(export / "recipe.json")
+    recipe = dict(assetId="qwen-hybrid-" + revision[:12], recipeVersion=1,
+                  repository=repository, revision=revision, license="synthetic" if toy else "upstream",
+                  toolVersions={k: receipt[k] for k in ("exporter", "onnx", "numpy")},
+                  transforms=[dict(kind="MatMulNBits", bits=4, blockSize=128, zeroPoint=8)],
+                  modelContract=config, files=dict(canonicalGraph=record(graph),
+                  canonicalWeights=record(weights), tokenizer=record(tokenizer)))
+    write(root / "assets.json", recipe)
+    write(root / "asset-manifest.json", sealed_manifest(recipe))
+    size = graph.stat().st_size + weights.stat().st_size
+    model = catalog["model"]
+    model.update(model_name=repository, source_revision=revision,
+                 content_digest=digest(recipe["files"]), semantics_digest=digest(config),
+                 graph_digest=planning_graph_digest(repository, revision, "float32", [[0, layers]]))
+    mapping = {"embedding": [], "final-norm-head": []}
+    for i, node in enumerate(onnx.load(str(graph), load_external_data=False).graph.node):
+        match = re.match(r"/model/layers\.(\d+)/", node.name)
+        if match and int(match[1]) < layers:
+            group = "layer-%02d" % int(match[1])
+        elif match or node.name.startswith("/lm_head/"):
+            group = "final-norm-head"
+        else:
+            group = "embedding"
+        mapping.setdefault(group, []).append(i)
+    catalog["node_mapping"] = mapping
+    role = catalog["splitter"]["roles"][0]
+    mib = 1 << 20
+    budget = size + 16 * mib
+    catalog["recipe"].update(max_assembled_bytes=2 * budget, max_source_bytes=budget,
+                             artifact_profile_digest=digest([receipt["exporter"], model["content_digest"]]))
+    split = catalog["splitter"]
+    # FP32 state for one sequence, including fixed recurrent and convolution state.
+    linear = config["layer_types"].count("linear_attention")
+    keys = config["linear_num_key_heads"] * config["linear_key_head_dim"]
+    values = config["linear_num_value_heads"] * config["linear_value_head_dim"]
+    history = (2 * keys + values) * (config["linear_conv_kernel_dim"] - 1)
+    recurrent = values * config["linear_key_head_dim"]
+    kv = 2 * config["num_key_value_heads"] * config["head_dim"] * (len(prompt) + args.new_tokens)
+    state_bytes = 4 * (linear * (history + recurrent) + (layers - linear) * kv)
+    split["resources_by_role"][role].update(weight_bytes=budget, kv_bytes=state_bytes)
+    split.update(layer_ranges=[[0, layers]], weight_bytes_by_role={role: budget},
+                 artifact_digests_by_role={role: digest([model["content_digest"], layers])})
+    inputs, outputs = {}, {}
+    for i, kind in enumerate(config["layer_types"]):
+        names = ("conv_state", "recurrent_state") if kind == "linear_attention" else ("key", "value")
+        # The adapter's two semantic slots bind to the concrete ONNX names.
+        for slot, name in zip(("key", "value"), names):
+            inputs["past_%s.%d" % (slot, i)] = ["past_key_values.%d.%s" % (i, name)]
+            outputs["present_%s.%d" % (slot, i)] = ["present.%d.%s" % (i, name)]
+    catalog["state_inputs"], catalog["state_outputs"] = {role: inputs}, {role: outputs}
+    ins, outs = ([v[0] for v in table.values()] for table in (inputs, outputs))
+    options.update(outputMode="FULL", stateInputNames=ins, stateOutputNames=outs,
+                   maxNewTokens=args.new_tokens, eosTokenIds=[255] if toy else [config["eos_token_id"]],
+                   stateSuccessorMap=",".join(x + "=" + y for x, y in zip(ins, outs)))
+    write(root / "generation.json", options)
+    write(root / "base.json", catalog)
+    native = json.loads(subprocess.check_output(
+        [inspector, "--planning", root / "base.json", graph, weights,
+         "sha256:" + recipe["files"]["canonicalWeights"]["sha256"]], timeout=600))
+    if native["initializer_object_digest"] != "sha256:" + recipe["files"]["canonicalWeights"]["sha256"]:
+        raise ValueError("native issuer disagrees with the exported weights")
+    topology = root / "topology.conf"
+    shutil.copyfile(Path(__file__).resolve().parent / "Topology/qwen-cpu-star.conf", topology)
+    budgets = base["budgets"]
+    budgets.update(maxPreparedBytes=3 * budget + 512 * mib, storageBytes=8 * budget + 8192 * mib,
+                   artifactCacheMaxMiB=2 * budget // mib + 512)
+    if toy:
+        budgets.update(requestTimeoutMs=90000, noProgressMs=45000, permissionWaitMs=45000)
+    roles = ["requester"] + ["provider%d" % i for i in range(4)] + ["router"]
+    for label, degrees in [("single", [1]), ("pp2", [1, 1]), ("tp2", [2]), ("tp3", [3]),
+                           ("tp4", [4])]:
+        spec = dict(catalog=catalog, layouts=[dict(tensor_degrees=degrees)], max_candidates=1)
+        write(root / (label + "-layout.json"), spec)
+        derived = json.loads(subprocess.check_output(
+            [requester, "--derive-qwen-layouts", root / (label + "-layout.json")], timeout=30))
+        path = root / (label + "-catalog.json")
+        write(path, derived)
+        units = declared_qwen_layout_roles(derived["splitter"], single=True)
+        providers = []
+        for i, unit in enumerate(units):
+            name = "provider%d" % i
+            resources_row = {"cpus": 4, "onnx-cpu-threads": 4, "limit-memory-mib": args.memory_mib,
+                             "limit-nic-mbps": 1000, "limit-disk-mib": args.disk_mib,
+                             "disk-media": "ssd", "nic-interface": name + "-eth0"}
+            providers.append(dict(node=name, roles=[unit], resources=resources_row))
+        profile = dict(schema="ndnsf-experiment-local-profile-v1", id="qwen-" + label,
+                       assetRecipe=record(root / "assets.json"), catalog=record(path),
+                       generationOptions=record(root / "generation.json"),
+                       model=dict(name="/Model/" + repository, family="qwen", repository=repository,
+                                  revision=revision, precision="float32", quantization="weight_only_int4"),
+                       requestIdentities=base["requestIdentities"], budgets=budgets,
+                       requireResourceEvidence=True,
+                       canonicalGraphIdentity=native["canonical_graph_digest"],
+                       platform=dict(kind="minindn", default_node="requester", topology=record(topology)),
+                       nodes=[dict(id=n, host=n, cpus=4, gpu_devices=[]) for n in roles],
+                       fixture=dict(turns=[dict(input_tokens=prompt)] * 4), providers=providers)
+        write(root / (label + ".json"), profile)
+        if label == "tp2":
+            profile["placementMode"] = "dynamic"
+            for provider in providers:
+                del provider["roles"]
+            write(root / (label + "-dynamic.json"), profile)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--checkpoint", type=Path)
     inputs.add_argument("--toy", action="store_true")
     parser.add_argument("--output", required=True, type=Path)
+    inputs.add_argument("--profiles", type=Path, help="verified export for the MiniNDN matrix")
+    parser.add_argument("--prefix", type=Path, default=Path("/usr/local"))
+    parser.add_argument("--memory-mib", type=int, default=8192)
+    parser.add_argument("--disk-mib", type=int, default=8192)
+    parser.add_argument("--new-tokens", type=int, default=4)
+    parser.add_argument("--tokens", type=int, nargs="+")
+    parser.add_argument("--repository")
+    parser.add_argument("--revision")
+    parser.add_argument("--tokenizer", type=Path)
     args = parser.parse_args()
+    if args.profiles:
+        return freeze_profiles(args)
     root = args.checkpoint.resolve() if args.checkpoint else None
     config = TOY if args.toy else json.loads((root / "config.json").read_text())["text_config"]
     args.output.mkdir(parents=True, exist_ok=False)

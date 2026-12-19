@@ -517,6 +517,27 @@ class LocalProfileProjectionTest(unittest.TestCase):
             self.assertEqual(projection["stage_providers"], [0, 1, 2, 3])
             self.assertEqual(projection["default_node"], hosts[0])
 
+    def test_final_only_local_profile_has_independent_generation_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            turns = [dict(input_tokens=[5, 6], generation=dict(generationId=str(i) * 32))
+                     for i in range(1, 5)]
+            path, profile = self.fixture(Path(tmp), generation={"outputMode": "FULL"}, turns=turns)
+            with self.assertRaisesRegex(ValueError, "REQUIRES_INDEPENDENT_TURNS"):
+                prepare.load_local_profile(path)
+            del profile["fixture"]["expected_committed_prefix"]
+            path.write_text(json.dumps(profile))
+            *_, projection = prepare.load_local_profile(path)
+            self.assertTrue(projection["final_only"])
+            self.assertEqual([turn["generation_id"] for turn in projection["turns"]],
+                             [str(i) * 32 for i in range(1, 5)])
+            for override, error in (({"generationId": "2" * 32}, "NOT_DISTINCT"),
+                                    ({"generationId": "0" * 32}, "generationId"),
+                                    ({"outputMode": "TOKEN_STREAMING"}, "outputMode")):
+                turns[0]["generation"] = override
+                path.write_text(json.dumps(profile))
+                with self.assertRaisesRegex(ValueError, error):
+                    prepare.load_local_profile(path)
+
     def test_local_profile_projects_per_role_devices_and_frozen_turns(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

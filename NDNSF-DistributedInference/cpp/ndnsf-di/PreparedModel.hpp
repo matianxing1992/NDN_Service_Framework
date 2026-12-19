@@ -197,6 +197,8 @@ using StreamEvent = Event;
 struct RequestDiagnostics
 {
   std::uint64_t observationDropped = 0;
+  /** Empty unless this request attempted to confirm Provider lease release. */
+  std::optional<bool> leaseDrainConfirmed;
 };
 
 /** Reliable single-cursor reader over the request's bounded event history. */

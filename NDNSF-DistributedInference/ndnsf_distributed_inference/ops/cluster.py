@@ -1294,16 +1294,21 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                 raise ClusterError(f'Repo benchmark requires a regular {file_bytes}-byte input')
     if performance_only:
         requester = config.get('requester', {})
-        if (config['platform']['kind'] != 'minindn' or not requester.get('fixed_placement') or
-                not requester.get('conversation', {}).get('journal') or requester.get('kv_handoff') or
-                requester.get('model_input', {}).get('mode') not in ('source', 'stored') or
-                requester.get('request', {}).get('generation_mode') != 'TOKEN_STREAMING' or
-                requester.get('request', {}).get('independent_requests') or
-                requester.get('request', {}).get('workload') or
+        request = requester.get('request', {})
+        workload = request.get('workload')
+        streaming = (request.get('generation_mode') == 'TOKEN_STREAMING' and not workload and
+                     requester.get('fixed_placement') and requester.get('conversation', {}).get('journal'))
+        final_only = (request.get('generation_mode') == 'TOKEN_FINAL' and workload and
+                      workload['mode'] == 'closed-loop' and workload['concurrency'] == 1 and
+                      not workload.get('interval_ms', 0))
+        if (config['platform']['kind'] != 'minindn' or not (streaming or final_only) or
+                requester.get('kv_handoff') or request.get('independent_requests') or
+                requester.get('model_input', {}).get('mode') not in
+                (('source', 'source-cache') if final_only else ('source', 'stored')) or
                 any('conversation_id' in t for t in requester.get('turns', [])) or
                 any(a['external'] or a.get('resources', {}).get('gpu_devices')
                     for a in config['actors'])):
-            raise ClusterError('performance-only requires managed MiniNDN CPU conversation inference')
+            raise ClusterError('performance-only requires managed MiniNDN CPU conversation or serial TOKEN_FINAL inference')
         captures = ('sample-kv-state-values', 'capture-complete-kv-state',
                     'capture-logits-output', 'capture-ort-profiles')
         if any(a.get('parameters', {}).get(flag) for a in config['actors'] for flag in captures):
@@ -1508,6 +1513,10 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                         time.sleep(0.1)
             guard()
             state['status'] = 'SERVICES_READY'
+            snapshot = (facility is not None and
+                        config['requester'].get('request', {}).get('workload'))
+            if snapshot:
+                facility.snapshot(directory, guard, 'before')
             if pending == [] and any(a['kind'] in ('provider', 'artifact-authority', 'repo')
                                      for a, _, _ in children):
                 for reference in state['external_references']:
@@ -1570,6 +1579,8 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                 if terminal['status'] != 'ZERO' or terminal['forced']:
                     boundary = 'WARMUP_GROUP_CLEANUP:' if warming else 'REQUESTER_GROUP_CLEANUP:'
                     raise ClusterError(boundary + terminal['status'])
+                if snapshot:
+                    facility.snapshot(directory, guard, 'after')
                 if warming:
                     request_start = None
                     if not Path(config['requester']['model_input']['private_handle_file']).is_file():

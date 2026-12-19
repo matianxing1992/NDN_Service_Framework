@@ -1348,7 +1348,7 @@ RequestHandle PreparedModel::requestInternal(
     };
     state->diagnostics = [native] {
       const auto value = native->diagnostics();
-      return RequestDiagnostics{value.observationDropped};
+      return RequestDiagnostics{value.observationDropped, value.leaseDrainConfirmed};
     };
     state->onCompletion = [native](
       std::function<void(std::exception_ptr, std::optional<Result>)> callback) {

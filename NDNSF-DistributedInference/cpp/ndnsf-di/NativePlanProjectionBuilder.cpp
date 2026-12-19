@@ -231,7 +231,8 @@ NativeTensorEndpointV3 staticEndpoint(const NativeTensorEndpointV3& source)
 std::uint64_t fixedBundleBytes(const NativeSelectionRoleV3& producer,
                               const std::vector<std::string>& names,
                               std::size_t tokenCount = 0,
-                              std::optional<TensorBundleEncodingMember> lineage = {})
+                              std::optional<TensorBundleEncodingMember> lineage = {},
+                              std::uint64_t totalTokens = 0)
 {
   try {
     if (names.empty()) return 0;
@@ -253,13 +254,19 @@ std::uint64_t fixedBundleBytes(const NativeSelectionRoleV3& producer,
       std::uint64_t bytes = tensorElementByteSize(tensorElementTypeFromName(found->dtype));
       for (const auto& dimension : found->shape) {
         const auto* fixed = std::get_if<std::int64_t>(&dimension);
-        if (!fixed && (tokenCount == 0 ||
-            (std::get<std::string>(dimension) != "tokens" &&
-             std::get<std::string>(dimension) != "sequence"))) return 0;
-        const auto value = fixed ? *fixed : static_cast<std::int64_t>(tokenCount);
-        if (value < 0 || (bytes != 0 && static_cast<std::uint64_t>(value) >
-            std::numeric_limits<std::uint64_t>::max() / bytes)) return 0;
-        bytes *= static_cast<std::uint64_t>(value);
+        std::uint64_t value = 0;
+        if (fixed) {
+          if (*fixed < 0) return 0;
+          value = static_cast<std::uint64_t>(*fixed);
+        }
+        else {
+          const auto& symbol = std::get<std::string>(dimension);
+          if (symbol == "tokens" || symbol == "sequence") value = tokenCount;
+          else if (symbol == "total_sequence_length") value = totalTokens;
+          if (!value) return 0;
+        }
+        if (bytes && value > std::numeric_limits<std::uint64_t>::max() / bytes) return 0;
+        bytes *= value;
       }
       members.push_back({name.size(), found->shape.size(), bytes});
     }
@@ -293,7 +300,7 @@ generationLineageMember(const NativeTensorEndpointV3& endpoint,
 }
 
 std::uint64_t
-generationPartialBytes(const NativeStepSlotSpec& output, const NativeTensorEndpointV3& endpoint,
+generationStepBytes(const NativeStepSlotSpec& output, const NativeTensorEndpointV3& endpoint,
                        const NativeGenerationExecutionContractV1& generation,
                        std::size_t newTokens, const char* transition)
 {
@@ -764,12 +771,14 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
         authenticatedSingleSegment = firstBytes <= chunk->second;
       }
       if (allowManifest && context.compactGenerationEndpoints && core.generationContract.enabled &&
-          dependency.operationKind == "TENSOR_PARTIAL" &&
+          (dependency.operationKind == "TENSOR_PARTIAL" ||
+           (e.operation == "PIPELINE" &&
+            core.executionPlan.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2)) &&
           dependency.redistributions.empty() && dependency.producers.size() == 1 &&
           !dependency.producerStepId.empty()) {
         const auto* output = exactStepPorts(core.executionPlan, dependency).first;
         const auto bytes = [&](std::size_t tokens, const char* kind) {
-          return generationPartialBytes(*output, e, core.generationContract, tokens, kind);
+          return generationStepBytes(*output, e, core.generationContract, tokens, kind);
         };
         const auto prefill = bytes(context.prefillTokenCount, GenerationEpochLineageV1::PREFILL);
         const auto decode = bytes(1, GenerationEpochLineageV1::DECODE);
@@ -777,7 +786,9 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
         firstBytes = prefill;
         laterBytes = std::max(decode, finalize);
         e.segmentManifest = geometry(prefill);
-        continuation(decode, finalize);
+        // An internal activation has a sealed step port, but can terminate
+        // with a marker just like a whole-role pipeline.
+        if (dependency.operationKind == "TENSOR_PARTIAL") continuation(decode, finalize);
         authenticatedSingleSegment = prefill && prefill <= chunk->second;
         if (context.requireTensorSegmentManifests &&
             (!decode || !finalize || (!e.continuationSegmentManifest &&
@@ -806,8 +817,12 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
         const auto tokens = chunked ? NATIVE_PREFILL_CHUNK_TOKENS_V1 : total;
         const auto lineage = generationLineageMember(e, core.generationContract, tokens,
                                                      GenerationEpochLineageV1::PREFILL);
-        const auto bytes = fixedBundleBytes(core.roleContracts().at(e.producerRole),
-                                            e.bundleTensorNames, tokens, lineage);
+        // TOKEN_FINAL starts without a restored prefix. The mask grows during
+        // decode, so only prefill has an exact total sequence length.
+        const std::uint64_t prompt =
+          !gguf && core.generationContract.mode == "TOKEN_FINAL" ? total : 0;
+        const auto bytes = fixedBundleBytes(producerRole, e.bundleTensorNames, tokens,
+                                            lineage, prompt);
         if (bytes == 0) {
           if (chunked)
             throw std::invalid_argument("chunked prefill lacks exact tensor geometry");
@@ -821,7 +836,8 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
           // but do not predeclare the marker as a fixed-size activation.
           laterBytes = fixedBundleBytes(producerRole, e.bundleTensorNames, 1,
             generationLineageMember(e, core.generationContract, 1,
-                                    GenerationEpochLineageV1::CHECKPOINT_FINALIZE));
+                                    GenerationEpochLineageV1::CHECKPOINT_FINALIZE),
+            prompt ? prompt + core.generationContract.maxGeneratedTokens : 0);
           if (context.requireTensorSegmentManifests &&
               (!laterBytes || laterBytes > chunk->second))
             throw std::invalid_argument("PP continuation lacks a single-packet proof");
@@ -896,6 +912,7 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
             return core.assignment.providerByRole.at(role) != provider;
           })) {
         auto& reserved = result.at(e.producerRole).retainedPacketBytes;
+        const auto priorReservation = reserved;
         const auto charge = [&](const auto& shape, std::uint64_t bytes, std::uint64_t repeats) {
           if (!repeats) return;
           auto& objects = result.at(e.producerRole).retainedObjects;
@@ -924,6 +941,16 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
         if (e.prefillTailSegmentManifest) charge(e.prefillTailSegmentManifest, 0, 1);
         charge(e.continuationSegmentManifest, laterBytes,
                core.generationContract.maxGeneratedTokens);
+        if (geometryTiming.enabled) {
+          std::ostringstream trace;
+          trace << "NDNSF_DI_RETENTION dependency=" << e.dependencyId
+                << " operation=" << dependency.operationKind << " manifest=" << allowManifest
+                << " segmentBytes=" << (chunk == context.tensorSegmentBytesByProvider.end()
+                                          ? 0 : chunk->second)
+                << " prefill=" << firstBytes << " continuation=" << laterBytes
+                << " reserved=" << reserved - priorReservation;
+          logRuntimeEvidence(trace.str());
+        }
       }
       e.consumerRole = e.consumerRoles.front();
       result.at(e.producerRole).dataflow.mayPublish.push_back(e);

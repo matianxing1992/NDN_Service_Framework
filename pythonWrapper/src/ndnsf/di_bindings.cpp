@@ -616,7 +616,8 @@ bindDistributedInference(py::module_& module)
     .def_readonly("sequence", &di::Event::sequence);
 
   py::class_<di::RequestDiagnostics>(module, "RequestDiagnostics")
-    .def_readonly("observation_dropped", &di::RequestDiagnostics::observationDropped);
+    .def_readonly("observation_dropped", &di::RequestDiagnostics::observationDropped)
+    .def_readonly("lease_drain_confirmed", &di::RequestDiagnostics::leaseDrainConfirmed);
 
   py::class_<di::ConversationCheckpoint>(module, "ConversationCheckpoint")
     .def_static("from_bytes", &di::ConversationCheckpoint::fromBytes,

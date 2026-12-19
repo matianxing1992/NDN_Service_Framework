@@ -502,7 +502,7 @@ public:
     }
   }
 
-  void
+  bool
   confirmDrainAndReleasePermit(const NativeRequestControl& control) noexcept
   {
     // A terminal token can precede the last upstream worker's drain. Strict
@@ -534,13 +534,14 @@ public:
       if (m_permitId.empty()) {
         logRuntimeEvidence("NDNSF_DI_EXECUTION_LEASE_DRAINED requestId=" + control.requestId +
                            " providers=" + std::to_string(m_requests.size()));
-        return;
+        return true;
       }
       const auto result = authorityCall({{"operation", "RELEASE"}, {"permitId", m_permitId}},
                                         deadline, control);
       if (!result.at("released").get<bool>())
         throw std::runtime_error("Authority did not release the permit");
       logRuntimeEvidence("NDNSF_DI_CONFLICT_PERMIT_RELEASED requestId=" + control.requestId);
+      return true;
     }
     catch (...) {
       // If any Provider's drain is unconfirmed, the Authority keeps its original deadline.
@@ -551,6 +552,7 @@ public:
       }
       catch (...) {
       }
+      return false;
     }
   }
 
@@ -1537,8 +1539,12 @@ settleExecutionLeases(
     control = {operation->coreRequestId, attempt, operation->deadline,
                [flag = operation->cancelled] { return flag->load(); }, {}, operation->publicRequestId};
   }
-  if (transaction)
-    transaction->confirmDrainAndReleasePermit(control);
+  if (transaction) {
+    const bool confirmed = transaction->confirmDrainAndReleasePermit(control);
+    std::lock_guard lock(operation->mutex);
+    if (!operation->cancelled->load() && operation->attempt == attempt)
+      operation->cancellationReceipt.leaseDrainConfirmed = confirmed;
+  }
 }
 
 // Bounded observer delivery (M09/CD-007): appends one non-secret event to the

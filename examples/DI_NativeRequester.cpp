@@ -568,9 +568,8 @@ refersToSameTurnFile(const std::filesystem::path& first,
 }
 
 std::string
-declaredGenerationId(const std::filesystem::path& optionsFile)
+declaredGenerationId(const std::vector<std::uint8_t>& bytes)
 {
-  const auto bytes = readBytes(optionsFile, 4 * 1024 * 1024);
   ptree options;
   try {
     std::stringstream stream(std::string(bytes.begin(), bytes.end()));
@@ -702,11 +701,11 @@ readTurnSpecs(const ptree& config, const std::filesystem::path& base,
       }
       outputFiles.push_back(output);
     }
-    // The two independent requests must not share a generation identity; a
+    // Independent requests must not share a generation identity. A
     // missing identity is allocated per request by the native owner.
     std::set<std::string> generationIds;
     for (const auto& turn : result) {
-      const auto generationId = declaredGenerationId(turn.options);
+      const auto generationId = declaredGenerationId(readBytes(turn.options, 4 * 1024 * 1024));
       if (!generationId.empty() && !generationIds.insert(generationId).second)
         throw std::invalid_argument(
           "independent requests require distinct generation identities");
@@ -839,6 +838,7 @@ runRequestWorkload(const RequestWorkload& workload, const std::vector<TurnSpec>&
     std::future<Completion> completion;
     Subscription subscription;
     std::shared_ptr<NativeWorkStatistics> workStatistics;
+    std::string generationId;
   };
   struct Wakeup
   {
@@ -868,6 +868,9 @@ runRequestWorkload(const RequestWorkload& workload, const std::vector<TurnSpec>&
   std::size_t dropped = 0;
   std::size_t peak = 0;
   const auto mode = workload.openLoop ? "open-loop" : "closed-loop";
+  const bool finalOnly = config.get<std::string>("request.generation_mode", "") == "TOKEN_FINAL";
+  const bool requireDrain = finalOnly && config.get<bool>("request.require_resource_evidence", false);
+  std::set<std::string> submittedIds;
   const auto service = config.get<std::string>("request.service");
   const auto emit = [] (const char* marker, const NativeJson& row) {
     // Diagnostics may share the destination with stdout. Frame the compact
@@ -941,6 +944,16 @@ runRequestWorkload(const RequestWorkload& workload, const std::vector<TurnSpec>&
           std::rethrow_exception(end.error);
         if (!end.result)
           throw std::runtime_error("native workload completion did not return a result");
+        if (requireDrain) {
+          const auto confirmed = entry.handle.diagnostics().leaseDrainConfirmed;
+          row["leaseDrainConfirmed"] = confirmed.value_or(false);
+          if (!confirmed.value_or(false)) {
+            // Preserve the API result but stop this measurement block. The next
+            // placement cannot use an offer still charged to this request.
+            next = turns.size();
+            throw std::runtime_error("Provider lease release was not confirmed");
+          }
+        }
         validateNumericalOracle(config, *end.result);
         writeResult(*end.result, turns[it->first].output);
         row.update(NativeJson{{"status", "executed"}, {"responseStatus", true},
@@ -952,6 +965,7 @@ runRequestWorkload(const RequestWorkload& workload, const std::vector<TurnSpec>&
         describeError(row, error);
         ++failed;
       }
+      if (!entry.generationId.empty()) row["generationId"] = entry.generationId;
       report(it->first, std::move(row), entry.workStatistics);
       it = running.erase(it);
     }
@@ -972,6 +986,11 @@ runRequestWorkload(const RequestWorkload& workload, const std::vector<TurnSpec>&
       try {
         auto payload = readBytes(turn.input, MAX_NATIVE_INPUT_BYTES);
         auto applicationOptions = readBytes(turn.options, 4 * 1024 * 1024);
+        // The files may have changed since preflight. Bind the receipt to the bytes
+        // actually submitted, outside the request latency interval.
+        auto generationId = finalOnly ? declaredGenerationId(applicationOptions) : std::string{};
+        if (!generationId.empty() && !submittedIds.insert(generationId).second)
+          throw std::invalid_argument("workload reused a generation identity");
         auto localOptions = options;
         localOptions.enableRemoteCancellation = true;
         if (statistics) {
@@ -1003,7 +1022,8 @@ runRequestWorkload(const RequestWorkload& workload, const std::vector<TurnSpec>&
           });
         const auto requestId = handle.id();
         running.emplace(index, Running{handle, submitted, std::move(completion),
-                                      std::move(subscription), localOptions.workStatistics});
+                                      std::move(subscription), localOptions.workStatistics,
+                                      std::move(generationId)});
         registered = true;
         peak = std::max(peak, running.size());
         emit("NDNSF_DI_NATIVE_TRACER_USER_SUBMIT",

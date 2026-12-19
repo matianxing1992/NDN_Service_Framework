@@ -211,6 +211,48 @@ class MiniNdnFacility:
         # when that child is already a group leader, losing the native PID.
         return partial(node.popen, mncmd=['mnexec', '-a', str(node.pid)], start_new_session=True)
 
+    def management(self, source, argv):
+        node = next(n for n in self.config['nodes'] if n['id'] == source)
+        child = self.launcher(source)(argv, env=cluster._environment(
+            self.root / ('nfdc-' + source), node['nfd']['socket'], 'routes.' + source,
+            self.state), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            output, _ = child.communicate(timeout=min(5, max(
+                0.01, self.deadline - time.monotonic())))
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+        return child, output.decode('utf-8', errors='replace')
+
+    def snapshot(self, directory, guard, phase):
+        """Capture live paths and face counters outside the request timing interval."""
+        snapshot = {}
+        for node in self.config['nodes']:
+            guard()
+            source = node['id']
+            host = self.hosts[node['host']]
+            links = []
+            for interface in host.intfList():
+                link = interface.link
+                if link:
+                    peer = link.intf2 if link.intf1 is interface else link.intf1
+                    link_row = dict(peer=peer.node.name, peer_ip=peer.IP(), ip=interface.IP(),
+                                    delay=interface.params.get('delay'), bw=interface.params.get('bw'))
+                    for kind in ('qdisc', 'class'):
+                        child, link_row[kind] = self.management(
+                            source, ['tc', '-s', kind, 'show', 'dev', interface.name])
+                        if child.returncode:
+                            raise cluster.ClusterError('MININDN_TC_READBACK:' + source)
+                    links.append(link_row)
+            row = dict(host=node['host'], links=links, socket=node['nfd']['socket'])
+            snapshot[source] = row
+            for kind in ('face', 'fib', 'route', 'strategy'):
+                child, row[kind] = self.management(source, ['nfdc', kind, 'list'])
+                if child.returncode:
+                    raise cluster.ClusterError('MININDN_READBACK_FAILED:' + source + ':' + kind)
+        write_json(directory / ('forwarding-' + phase + '.json'), snapshot)
+
     def routes(self, directory, guard):
         # MiniNDN's routing helper launches unchecked shell commands on a thread
         # pool. Keep topology routing here as bounded, checked nfdc commands.
@@ -247,18 +289,7 @@ class MiniNdnFacility:
 
         def apply(source, argv):
             guard()
-            child = self.launcher(source)(argv, env=cluster._environment(
-                self.root / ('nfdc-' + source), nodes[source]['nfd']['socket'],
-                'routes.' + source, self.state), stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            try:
-                output, _ = child.communicate(timeout=min(5, max(
-                    0.01, self.deadline - time.monotonic())))
-            finally:
-                if child.poll() is None:
-                    child.kill()
-                child.wait()
-            text = output.decode('utf-8', errors='replace')
+            child, text = self.management(source, argv)
             commands.append(dict(source=source, arguments=argv, exit_code=child.returncode, output=text))
             write_json(directory / 'routes.json', {'commands': commands})
             if child.returncode:
@@ -296,8 +327,13 @@ class MiniNdnFacility:
                         if not match:
                             raise cluster.ClusterError('MININDN_FACE_ID_MISSING:' + source)
                         faces[hop_node] = match.group(1)
-                    apply(source, ['nfdc', 'route', 'add', prefix, faces[hop_node],
-                                   'cost', str(max(1, int(cost)))])
+                    # A Producer below a multicast group must not inherit the group's
+                    # other next hops at an intermediate router.
+                    route = ['nfdc', 'route', 'add', prefix, faces[hop_node],
+                             'cost', str(max(1, int(cost)))]
+                    if prefix.startswith(self.config['network']['group'].rstrip('/') + '/'):
+                        route.append('capture')
+                    apply(source, route)
         guard()
 
     def shape(self, directory, guard, phase):

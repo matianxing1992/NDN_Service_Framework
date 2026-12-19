@@ -130,6 +130,8 @@ struct NativeInferenceDiagnostics
   std::uint64_t cancellationFencedRoles = 0;
   std::uint64_t cancellationDrainedRoles = 0;
   bool cancellationUnconfirmed = false;
+  /** Empty unless this request attempted to confirm Provider lease release. */
+  std::optional<bool> leaseDrainConfirmed;
 };
 
 using NativeEventReader = ndn_service_framework::OperationReader<NativeInferenceEvent>;

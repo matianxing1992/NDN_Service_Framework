@@ -532,8 +532,12 @@ validateOnnxReference(const NativeJson& requester,
   const auto& turns = requester.at("turns");
   if (!turns.is_array() || turns.empty() || turns.size() > 8) reject("turn-bound");
   const auto request = requester.find("request");
-  const bool independent = request != requester.end() &&
-                           request->value("independent_requests", false);
+  const bool finalOnly = request != requester.end() && request->contains("workload") &&
+                         request->value("generation_mode", "") == "TOKEN_FINAL";
+  const bool independent = finalOnly || (request != requester.end() &&
+                                          request->value("independent_requests", false));
+  std::set<std::string> requestIds;
+  std::set<std::string> generationIds;
   if (independent && requester.contains("conversation"))
     reject("independent-reference-configuration");
   const bool grouped = turns.at(0).contains("conversation_id");
@@ -820,6 +824,14 @@ validateOnnxReference(const NativeJson& requester,
     const auto observed = nativeParseJson(readSmall(turn.at("output_file").get<std::string>()));
     const auto expected = observed.at("tokenIds").get<std::vector<std::int64_t>>();
     if (expected.empty() || expected.size() > maximum) reject("output-count");
+    if (finalOnly) {
+      const auto id = observed.at("requestId").get<std::string>();
+      const auto generation = options.at("generationId").get<std::string>();
+      if (id.empty() || generation.empty() || observed.at("schema") != "NDNSF-DI-FINAL-V1" ||
+          observed.at("generationId") != generation || observed.at("generatedTokens") != expected.size() ||
+          !requestIds.insert(id).second || !generationIds.insert(generation).second)
+        reject("final-output-binding:round=" + std::to_string(round));
+    }
     const auto eos = options.at("eosTokenIds").get<std::vector<std::int64_t>>();
     if (expected.size() < maximum &&
         std::find(eos.begin(), eos.end(), expected.back()) == eos.end())

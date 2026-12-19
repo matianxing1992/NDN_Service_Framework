@@ -921,7 +921,9 @@ int main() {{ return requiredApi == nullptr; }}
                 includes=[os.path.join(ggml_prefix, 'include')],
                 libpath=[ggml_libdir],
                 lib=['ggml', 'ggml-cpu', 'ggml-base'], uselib_store='GGML_CPU_EXPERT', mandatory=True)
-            if not runtime_rpath:
+            # The host installer supplies the core directories, not optional SDKs.
+            if (not conf.options.allow_container_runtime_rpath and
+                    ggml_libdir not in runtime_rpath.split(os.pathsep)) or not runtime_rpath:
                 conf.env.RPATH_GGML_CPU_EXPERT = [ggml_libdir]
             conf.env.HAVE_GGML_CPU_EXPERT = True
         if conf.options.llama_prefix:
@@ -1449,6 +1451,9 @@ def build(bld):
             'tools/ndnsf-di/merge-onnx-external-data.py',
             'Experiments/native_qwen_transfer_profile.py',
             'Experiments/prepare-qwen-placement-profile.py',
+            'Experiments/prepare-qwen-hybrid-int4.py',
+            'Experiments/Topology/qwen-cpu-star.conf',
+            'Experiments/check-minindn-star.py',
         ]
         for relative in asset_tools:
             bld.install_as('${PREFIX}/share/ndnsf/' + relative,

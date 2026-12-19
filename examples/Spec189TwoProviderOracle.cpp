@@ -5,6 +5,7 @@
 // requester and Providers, checks the authenticated post-Selection stage
 // sequence, and rejects a generic requester timeout as a successful result.
 
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionEvidence.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationWire.hpp"
@@ -4253,17 +4254,25 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
   const auto& turns = requesterConfig.at("turns");
   const auto& request = requesterConfig.at("request");
   if (config.value("performance_only", false)) {
+    const bool finalOnly = request.value("generation_mode", "") == "TOKEN_FINAL";
+    if (finalOnly) {
+      const auto& workload = request.at("workload");
+      if (requesterConfig.contains("conversation") || request.value("independent_requests", false) ||
+          request.at("output_mode") != "FULL" || workload.at("mode") != "closed-loop" ||
+          workload.at("concurrency") != 1 || workload.value("interval_ms", 0) != 0)
+        chainFailure("deployment-performance-final-workload");
+    }
     if (!state.value("performance_only", false) || !minindn || !modelReference || exact ||
         requireDistributedGpu || cudaReferenceDevice || !referenceSourcePath.empty() ||
         state.value("diagnostic_logging", false) || state.value("runtime_timing", false) ||
         requesterConfig.contains("statistics_file") || requesterConfig.contains("oracle") ||
-        requesterConfig.at("conversation").contains("checkpoint_output_file"))
+        (!finalOnly && requesterConfig.at("conversation").contains("checkpoint_output_file")))
       chainFailure("deployment-performance-only-configuration");
-    auto expected = config.at("requester");
+    auto expected = projectedRequester(config);
     if (!expected.contains("schema")) expected["schema"] = "ndnsf-di-native-requester-v1";
     expected.erase("statistics_file");
     expected.erase("oracle");
-    expected.at("conversation").erase("checkpoint_output_file");
+    if (!finalOnly) expected.at("conversation").erase("checkpoint_output_file");
     for (auto& turn : expected.at("turns")) turn.erase("checkpoint_output_file");
     if (expected != requesterConfig || (fixed && turns.size() < 2))
       chainFailure("deployment-performance-requester-binding");
@@ -4287,6 +4296,31 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
       if (turn.contains("checkpoint_output_file"))
         chainFailure("deployment-performance-only-capture");
     }
+    if (finalOnly) {
+      ndnsf::di::qwen::NativeTokenizer tokenizer(request.at("tokenizer_file").get<std::string>(),
+                                                request.at("tokenizer_digest").get<std::string>());
+      std::istringstream log(readFile(requesterRoot / (requesterId + ".log")));
+      const std::string marker = "NDNSF_DI_NATIVE_TRACER_USER_REQUEST ";
+      std::size_t completed = 0;
+      for (std::string line; std::getline(log, line);) {
+        if (line.compare(0, marker.size(), marker) != 0)
+          continue;
+        const auto row = ndnsf::di::nativeParseJson(line.substr(marker.size()));
+        if (completed >= turns.size() || row.at("requestIndex") != completed + 1 ||
+            row.at("requestCount") != turns.size() || row.at("status") != "executed" ||
+            row.at("responseStatus") != true || row.at("error") != "" ||
+            (request.value("require_resource_evidence", false) &&
+             !row.value("leaseDrainConfirmed", false)) ||
+            row.at("planDigest").get<std::string>().empty())
+          chainFailure("deployment-final-request-receipt");
+        const auto output = readJson(turns.at(completed++).at("output_file").get<std::string>());
+        if (output.at("requestId") != row.at("requestId") ||
+            output.at("generationId") != row.at("generationId") ||
+            output.at("text") != tokenizer.decode(output.at("tokenIds").get<std::vector<std::int64_t>>()))
+          chainFailure("deployment-final-result-binding");
+      }
+      if (completed != turns.size()) chainFailure("deployment-final-request-count");
+    }
     auto reference = spec220::oracle::validateOnnxReference(requesterConfig, std::nullopt);
     NativeJson results = NativeJson::array();
     for (const auto& round : reference.at("rounds")) {
@@ -4300,7 +4334,8 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
     }
     return {{"scope", "deployment-production-timing-reference"}, {"bootId", boot},
       {"configurationSha256", digest}, {"rounds", std::move(results)},
-      {"modelReference", std::move(reference)}, {"checkpointAuthentication", "VERIFIED"},
+      {"modelReference", std::move(reference)},
+      {"checkpointAuthentication", finalOnly ? "NOT_APPLICABLE" : "VERIFIED"},
       {"providerRuntimeVersionMatch", "NOT_EVALUATED"}, {"cleanup", "ZERO_NONFORCED"}};
   }
   if (request.value("independent_requests", false)) {

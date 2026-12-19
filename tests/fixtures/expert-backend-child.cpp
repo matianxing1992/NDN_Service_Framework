@@ -187,63 +187,72 @@ BOOST_AUTO_TEST_CASE(BackendChild, *boost::unit_test::disabled())
                            ::recv(fd, values.data(), size, MSG_WAITALL);
     BOOST_REQUIRE_EQUAL(n, static_cast<ssize_t>(size));
   };
-  const auto prompt = ExpertBatch::PROMPT;
-  std::array<std::int64_t, 5> header{3, 2, prompt + 5, prompt + 1, prompt + 257};
-  std::array<float, 4096> activation{1, 2};
-  activation[2048] = 3;
-  activation[2049] = 4;
-  std::array<float, 6144> result{5, 10};
-  result[2048] = 1;
-  result[2049] = 2;
-  result[4096] = 3;
-  result[4097] = 4;
-  auto wireHeader = header;
-  auto wireActivation = activation;
-  transfer(mainFd, wireHeader, !remote);
-  transfer(mainFd, wireActivation, !remote);
-  BOOST_REQUIRE(wireHeader == header && wireActivation == activation);
-  if (remote && (std::string_view(mode) == "badRoutes" ||
-                 std::string_view(mode) == "badRows")) {
-    std::array<std::uint64_t, 2> reply{
-      static_cast<std::uint64_t>(wireHeader[0]),
-      static_cast<std::uint64_t>(wireHeader[1])};
-    if (std::string_view(mode) == "badRoutes")
-      ++reply[0];
-    else
-      ++reply[1];
-    transfer(peerFd, reply, true);
-    return;
-  }
-  auto wireResult = result;
-  if (std::string_view(mode) == "truncated") {
-    BOOST_REQUIRE_EQUAL(::send(peerFd, wireHeader.data(), 19, MSG_NOSIGNAL), 19);
-    return;
-  }
-  if (std::string(mode) == "corrupt")
-    ++wireHeader.back();
-  transfer(peerFd, wireHeader, remote);
-  transfer(peerFd, wireResult, remote);
-  if (!remote) {
-    BOOST_REQUIRE(wireHeader == header && wireResult == result);
-  }
-  if (std::string(mode) == "twoPhases") {
-    std::array<std::int64_t, 4> decode{2, 1, 3, 1};
-    std::array<float, 2048> row{4, 7};
-    std::array<float, 4096> rows{12, 21};
-    rows[2048] = 4;
-    rows[2049] = 7;
-    auto ids = decode;
-    auto input = row;
-    auto output = rows;
-    transfer(mainFd, ids, !remote);
-    transfer(mainFd, input, !remote);
-    BOOST_REQUIRE(ids == decode && input == row);
-    transfer(peerFd, ids, remote);
-    transfer(peerFd, output, remote);
-    BOOST_REQUIRE(ids == decode && output == rows);
-  }
-  if (!remote) {
-    std::cout << "T 7\nDONE 1 3 1 1 length 0 0 0\n" << std::flush;
+  const auto* repeat = std::getenv("NDNSF_EP_REPEAT");
+  const int rounds = repeat && std::string_view(repeat) == "2" &&
+                     std::string_view(mode) == "twoPhases" ? 2 : 1;
+  for (int round = 0; round < rounds; ++round) {
+    if (round && !remote) {
+      BOOST_REQUIRE(std::getline(std::cin, line));
+      BOOST_REQUIRE_EQUAL(line, "GEN 1 1,2,3");
+    }
+    const auto prompt = ExpertBatch::PROMPT;
+    std::array<std::int64_t, 5> header{3, 2, prompt + 5, prompt + 1, prompt + 257};
+    std::array<float, 4096> activation{1, 2};
+    activation[2048] = 3;
+    activation[2049] = 4;
+    std::array<float, 6144> result{5, 10};
+    result[2048] = 1;
+    result[2049] = 2;
+    result[4096] = 3;
+    result[4097] = 4;
+    auto wireHeader = header;
+    auto wireActivation = activation;
+    transfer(mainFd, wireHeader, !remote);
+    transfer(mainFd, wireActivation, !remote);
+    BOOST_REQUIRE(wireHeader == header && wireActivation == activation);
+    if (remote && (std::string_view(mode) == "badRoutes" ||
+                   std::string_view(mode) == "badRows")) {
+      std::array<std::uint64_t, 2> reply{
+        static_cast<std::uint64_t>(wireHeader[0]),
+        static_cast<std::uint64_t>(wireHeader[1])};
+      if (std::string_view(mode) == "badRoutes")
+        ++reply[0];
+      else
+        ++reply[1];
+      transfer(peerFd, reply, true);
+      return;
+    }
+    auto wireResult = result;
+    if (std::string_view(mode) == "truncated") {
+      BOOST_REQUIRE_EQUAL(::send(peerFd, wireHeader.data(), 19, MSG_NOSIGNAL), 19);
+      return;
+    }
+    if (std::string(mode) == "corrupt")
+      ++wireHeader.back();
+    transfer(peerFd, wireHeader, remote);
+    transfer(peerFd, wireResult, remote);
+    if (!remote) {
+      BOOST_REQUIRE(wireHeader == header && wireResult == result);
+    }
+    if (std::string(mode) == "twoPhases") {
+      std::array<std::int64_t, 4> decode{2, 1, 3, 1};
+      std::array<float, 2048> row{4, 7};
+      std::array<float, 4096> rows{12, 21};
+      rows[2048] = 4;
+      rows[2049] = 7;
+      auto ids = decode;
+      auto input = row;
+      auto output = rows;
+      transfer(mainFd, ids, !remote);
+      transfer(mainFd, input, !remote);
+      BOOST_REQUIRE(ids == decode && input == row);
+      transfer(peerFd, ids, remote);
+      transfer(peerFd, output, remote);
+      BOOST_REQUIRE(ids == decode && output == rows);
+    }
+    if (!remote) {
+      std::cout << "T 7\nDONE 1 3 1 1 length 0 0 0\n" << std::flush;
+    }
   }
   std::getline(std::cin, line);
 }

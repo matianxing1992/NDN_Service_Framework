@@ -241,7 +241,8 @@ private:
 
 struct Workload
 {
-  NativeExpertStream::Plan placement{40, 256, 8, 2048, {MAIN.toUri(), REMOTE.toUri()}};
+  bool toy;
+  NativeExpertStream::Plan placement;
   std::size_t inputs;
   std::size_t outputs;
   std::size_t blocks;
@@ -254,9 +255,12 @@ struct Workload
   bool gather;
 
   explicit Workload(const NativeJson& config)
-    : inputs(config.at("inputs").get<std::size_t>())
+    : toy(config.value("protocolFixture", false))
+    , placement(toy ? 2 : 40, toy ? 10 : 256, toy ? 4 : 8, 2048,
+                {MAIN.toUri(), REMOTE.toUri()})
+    , inputs(config.at("inputs").get<std::size_t>())
     , outputs(config.at("outputs").get<std::size_t>())
-    , blocks(40 * ((inputs + 30) / 32 + outputs))
+    , blocks(toy ? 2 : 40 * ((inputs + 30) / 32 + outputs))
     , rounds(config.value("rounds", std::size_t{1}))
     , profile(config.at("profile").get<std::string>())
     , edgeMac(config.value("edgeMac", false))
@@ -268,6 +272,8 @@ struct Workload
     if (!inputs || inputs > 4096 || !outputs || outputs > 512 || profile.size() != 71 ||
         !rounds || rounds > 2)
       throw std::invalid_argument("EP workload geometry");
+    if (toy && (inputs != 3 || outputs != 1 || rounds != 2 || gather || directionMac))
+      throw std::invalid_argument("EP protocol fixture requires two prompt/decode rounds");
     if (gather && !directionMac)
       throw std::invalid_argument("dual trunk requires exact direction MAC");
     if (exactDecodeReturns && !edgeMac)
@@ -298,6 +304,7 @@ struct Workload
       {"profile", profile}, {"request", request}, {"promptSize", inputs}, {"maxNew", outputs},
       {"main", MAIN.toUri()}, {"remote", REMOTE.toUri()}, {"service", SERVICE.toUri()},
       {"edgeMac", edgeMac}, {"exactDecodeReturns", exactDecodeReturns}};
+    if (toy) binding["protocolFixture"] = true;
     if (exactDecodeDispatches)
       binding["exactDecodeDispatches"] = true;
     if (directionMac)
@@ -489,8 +496,24 @@ provide(ndn::Face& face, ndn::KeyChain& keys, const std::string& schema, const W
   const auto& settings = config.at("backend");
   if (nativePlanningDigest(nativeCanonicalJson(settings)) != job.profile)
     throw std::invalid_argument("EP local backend profile mismatch");
-  auto backend = prepareSelectedExpertBackend(
-    gpuExpertBackend(settings, job.inputs, job.outputs), router);
+  SelectedExpertBackend localBackend;
+  if (job.toy) {
+    // Reuse the two-phase Strata protocol fixture. Only the User reads the answer.
+    auto& launch = localBackend.launch;
+    launch.arguments = {settings.at("fixture").get<std::string>(),
+                        "--run_test=ExpertParallel/BackendChild", "--log_level=nothing",
+                        "--report_level=no", "--", "--expert-cache", "1"};
+    launch.contextTokens = 16;
+    launch.vocabularySize = 8;
+    launch.maxNewTokens = 1;
+    launch.totalLayers = 2;
+    localBackend.environment = {"NDNSF_EP_CHILD=twoPhases", "NDNSF_EP_REPEAT=2",
+                                "NDN_CLIENT_PIB=pib-memory:", "NDN_CLIENT_TPM=tpm-memory:"};
+  }
+  else {
+    localBackend = gpuExpertBackend(settings, job.inputs, job.outputs);
+  }
+  auto backend = prepareSelectedExpertBackend(std::move(localBackend), router);
   CertificatePublisher publisher(face, keys, cert.getName());
   std::atomic<bool> active{false}, failed{false};
   std::atomic<std::size_t> completed{0};

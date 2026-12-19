@@ -47,7 +47,7 @@ def group_alive(pid):
 
 
 def reap(name, child, receipt):
-    if name in ('controller', 'nfd', 'fast') and child.poll() is None:
+    if (name in ('controller', 'nfd', 'fast') or name.startswith('nfd.')) and child.poll() is None:
         child.terminate()
     try:
         child.wait(timeout=15)
@@ -159,6 +159,14 @@ def check_roles(output, receipt):
     rounds = receipt['rounds']
     if requests['main'] != requests['remote']:
         return False
+    if receipt.get('protocolFixture'):
+        receipt['backendInstances'] = instances
+        rows = requests['main']
+        return (len({row['requestId'] for row in rows}) == 2 and
+                all(row['promptBlocks'] == row['decodeBlocks'] == 1 for row in rows) and
+                all(counts['dataBytes'] and counts['interestBytes'] and counts['roots']
+                    for counts in traffic.values()) and
+                record_tokens(output, receipt, logs['main'], rows))
     completed = sum(item['promptBlocks'] + item['decodeBlocks'] for item in requests['main'])
     gather = receipt.get('dualTrunk', False)
     receipt.update(coverage_receipt(
@@ -533,7 +541,14 @@ def sha256(path):
 def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches=False,
             direction_mac=False, dual_trunk=False):
     settings = json.loads(config.read_text())
-    backend = {key: settings[key] for key in ('arguments', 'environment')}
+    toy = 'fixture' in settings
+    if toy:
+        fixture = BINDIR.parent / 'libexec/ndnsf-tests/unit-tests'
+        if Path(settings['fixture']) != fixture or rounds != 2 or dual_trunk or direction_mac:
+            raise ValueError('protocol fixture requires installed unit-tests and two ordinary rounds')
+        backend = {'fixture': str(fixture)}
+    else:
+        backend = {key: settings[key] for key in ('arguments', 'environment')}
     profile = json.dumps(backend, sort_keys=True, separators=(',', ':')).encode()
     ref = Path(settings['reference']).resolve(strict=True)
     oracle = json.loads(ref.read_text())
@@ -542,6 +557,8 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_d
                   exactDecodeReturns=exact_decode_returns,
                   exactDecodeDispatches=exact_decode_dispatches, directionMac=direction_mac,
                   rounds=rounds)
+    if toy:
+        common['protocolFixture'] = True
     if dual_trunk:
         common.update(dualTrunk=True, edgeMac=True, directionMac=True, exactDecodeReturns=True,
                       exactDecodeDispatches=True)
@@ -554,7 +571,7 @@ def prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_d
                 POLICY, ACTOR, CONTROLLER, BINDIR / 'nfd',
                 Path('/usr/local/lib/libndnsf-distributed-inference.so'),
                 Path('/usr/local/lib/libndn-service-framework.so'),
-                Path(backend['arguments'][0]))}}
+                fixture if toy else Path(backend['arguments'][0]))}}
 
 
 def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns=False,
@@ -564,6 +581,31 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
     provider_cpus = provider_cpus or {}
     receipt = prepare(config, work, edge_mac, exact_decode_returns, rounds, exact_decode_dispatches,
                       direction_mac, dual_trunk)
+    toy = receipt.get('protocolFixture', False)
+    facility = None
+    if toy:
+        if fast_forwarder or timing or share_remote_worker_cpu:
+            raise ValueError('protocol fixture uses standard NFDs and EP counters')
+        from ndnsf_distributed_inference.ops import cluster
+        from ndnsf_distributed_inference.ops.minindn import MiniNdnFacility
+        topology = HERE.parent / 'Topology/qwen-cpu-star.conf'
+        hosts = ('requester', 'provider0', 'provider1', 'provider2', 'provider3', 'router')
+        endpoints = {'controller': 'requester', 'user': 'requester', 'user-warm': 'requester',
+                     'main': 'provider0', 'remote': 'provider1'}
+        nodes = [dict(id=node, host=node, nfd=dict(socket=str(work / (node + '.sock')), port=6363))
+                 for node in hosts]
+        identities = dict(controller='controller', main='compute', remote='source-adapter/UAV1',
+                          user='gs')
+        deployment = dict(
+            nodes=nodes, network=dict(group='/example/uav', routes=[]),
+            platform=dict(topology=str(topology), topology_sha256='sha256:' + sha256(topology)),
+            actors=[dict(node=endpoints[name], identity='/example/uav/' + path, external=False,
+                         kind={'user': 'requester', 'controller': 'controller'}.get(name, 'provider'))
+                    for name, path in identities.items()])
+        state = dict(boot_id=secrets.token_hex(16), configuration_sha256=hashlib.sha256(
+            json.dumps(deployment, sort_keys=True).encode()).hexdigest())
+        receipt['deployment'] = deployment
+        facility = MiniNdnFacility(deployment, output, state, time.monotonic() + 240)
     if share_remote_worker_cpu:
         if (dual_trunk or not strata_host_cpus or not isinstance(tensor_cpu, dict)
                 or 'remoteWorkers' not in tensor_cpu):
@@ -629,8 +671,14 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
             local.update(NDNSF_DI_RUNTIME_TIMING='1', NDNSF_DI_PUBLISH_TIMING='1',
                          NDNSF_DI_DECODE_TIMING='1', NDNSF_EXACT_DATA_VALIDATOR_TIMING='1')
         with (output / (name + '.log')).open('w') as log:
-            child = subprocess.Popen(args, cwd=home, env=local, stdout=log,
-                                     stderr=subprocess.STDOUT, start_new_session=True)
+            if facility:
+                node = name[4:] if name.startswith('nfd.') else endpoints[name]
+                local['NDN_CLIENT_TRANSPORT'] = 'unix://' + str(work / (node + '.sock'))
+                launch_process = facility.launcher(node)
+            else:
+                launch_process = subprocess.Popen
+            child = launch_process(list(map(str, args)), cwd=home, env=local, stdout=log,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
             processes[name] = child
             receipt['pids'][name] = child.pid
         return child
@@ -645,8 +693,8 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
             if name == 'fast':
                 if all(path.is_socket() for path in sockets.values()):
                     return
-            elif name == 'nfd':
-                if socket.is_socket():
+            elif name == 'nfd' or name.startswith('nfd.'):
+                if (socket if name == 'nfd' else work / (name[4:] + '.sock')).is_socket():
                     return
             else:
                 with (output / (name + '.log')).open(errors='replace') as log:
@@ -656,8 +704,24 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
         raise TimeoutError(name + ' ' + message)
 
     try:
-        launch('nfd', None, BINDIR / 'nfd', '--config', work / 'nfd.conf')
-        wait_for('nfd', 'socket', 10)
+        if facility:
+            facility.start(check_interrupted)
+            for node in nodes:
+                name = 'nfd.' + node['id']
+                conf = work / (name + '.conf')
+                conf.write_text(cluster._nfd_config(node['nfd']['socket'], node['nfd']['port']))
+                launch(name, None, BINDIR / 'nfd', '--config', conf)
+            for node in hosts:
+                wait_for('nfd.' + node, 'socket', 10)
+                child, message = facility.management(node, [
+                    'nfdc', 'strategy', 'set', 'prefix', '/example/uav',
+                    'strategy', '/localhost/nfd/strategy/multicast'])
+                if child.returncode:
+                    raise RuntimeError(message)
+            facility.routes(output, check_interrupted)
+        else:
+            launch('nfd', None, BINDIR / 'nfd', '--config', work / 'nfd.conf')
+            wait_for('nfd', 'socket', 10)
         if fast_forwarder:
             flags = [arg for role, prefix in routes.items()
                      for arg in ('--route', prefix, sockets[role])]
@@ -679,14 +743,17 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
             receipt['providerCpus']['effective'][role] = sorted(effective)
             if role in provider_cpus and effective != provider_cpus[role]:
                 raise RuntimeError(f'{role} affinity differs from the requested CPU list')
-        sample_gpus(receipt)
+        if facility:
+            facility.snapshot(output, check_interrupted, 'before')
+        else:
+            sample_gpus(receipt)
         sample_memory(receipt, processes)
-        if any(item['peakMiB'] > 256 for item in receipt['gpu'].values()):
+        if not toy and any(item['peakMiB'] > 256 for item in receipt['gpu'].values()):
             raise RuntimeError('expected idle qualification GPUs')
         for round_id in range(1, rounds + 1):
             requester = 'user' if round_id == 1 else 'user-warm'
             user = launch(requester, 'gs', ACTOR, 'user', schema, work / 'user.json', stop)
-            deadline = time.monotonic() + 3670
+            deadline = time.monotonic() + (60 if toy else 3670)
             while user.poll() is None:
                 check_interrupted()
                 if time.monotonic() >= deadline:
@@ -698,7 +765,8 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                         raise RuntimeError(f'{name} stopped during {requester}')
                 if any(failed_role(output / (role + '.log')) for role in ('main', 'remote')):
                     raise RuntimeError('provider failed, see role logs')
-                sample_gpus(receipt)
+                if not toy:
+                    sample_gpus(receipt)
                 if (tensor_cpu is not None and 'tensorCpu' not in receipt and
                         'gpuProcesses' in receipt):
                     counts = check_tensor_cpu(processes, tensor_cpu, bind=True,
@@ -735,16 +803,21 @@ def run(config, output, work, timing=False, edge_mac=False, exact_decode_returns
                 receipt['strataHostCpu']['checkedRounds'] += 1
             if share_remote_worker_cpu:
                 check_remote_worker(processes, receipt, executable)
+        if facility:
+            facility.snapshot(output, check_interrupted, 'after')
         receipt['success'] = True
     finally:
         stop.touch()
         for name, child in reversed(processes.items()):
             reap(name, child, receipt)
+        if facility:
+            receipt['success'] &= facility.close()
+            receipt['facility'] = facility.record
         receipt['success'] &= not (stop_signal or receipt['forced'] or receipt['remainingGroups'] or
                                    any(receipt['exits'].values()))
         if receipt['success']:
             receipt['success'] = check_roles(output, receipt)
-        if receipt['success']:
+        if receipt['success'] and not toy:
             try:
                 if timing:
                     receipt['transferTiming'] = paired_transfer_timing(output, receipt)
@@ -761,6 +834,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('config', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--support-cpus', help='CPUs for launcher, NFDs, controller and requester')
     parser.add_argument('--timing', action='store_true',
                         help='collect detailed C++ transfer timings for diagnosis')
     parser.add_argument('--edge-mac', action='store_true',
@@ -851,6 +925,21 @@ if __name__ == '__main__':
         if main & remote:
             parser.error('--provider-cpus main and remote masks must not intersect')
         provider_cpus = {'main': main, 'remote': remote}
+    if args.support_cpus:
+        if not provider_cpus:
+            parser.error('--support-cpus requires --provider-cpus')
+        try:
+            support = parse_cpu_mask(args.support_cpus, os.sched_getaffinity(0))
+        except ValueError as error:
+            parser.error(f'--support-cpus: {error}')
+        for cpu in main | remote:
+            siblings = Path(f'/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list')
+            group = parse_cpu_mask(siblings.read_text().strip(), os.sched_getaffinity(0))
+            if not group <= (main if cpu in main else remote) or support & group:
+                parser.error('isolation requires exclusive whole Provider cores')
+        os.sched_setaffinity(0, support)
+        if os.sched_getaffinity(0) != support:
+            parser.error('support CPU affinity mismatch')
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     os.umask(0o077)

@@ -774,7 +774,12 @@ def load_local_profile(path):
     fixture = _local_object(profile.get("fixture"), "fixture", ("turns",),
                             ("tensor_name", "expected_committed_prefix"))
     raw_turns = fixture["turns"]
-    if not isinstance(raw_turns, list) or len(raw_turns) != 2:
+    final_only = options.get("outputMode") == "FULL"
+    if final_only:
+        if (not isinstance(raw_turns, list) or not 1 <= len(raw_turns) <= 1024 or
+                "expected_committed_prefix" in fixture):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_REQUIRES_INDEPENDENT_TURNS")
+    elif not isinstance(raw_turns, list) or len(raw_turns) != 2:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_REQUIRES_TWO_FROZEN_TURNS")
     tensor_name = fixture.get("tensor_name", "input_ids")
     if (not isinstance(tensor_name, str) or not tensor_name or len(tensor_name) > 1024 or
@@ -795,7 +800,7 @@ def load_local_profile(path):
         generation.update(raw_generation)
         if generation.get("useCache") is not True:
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_GENERATION_INVALID: useCache")
-        if generation.get("outputMode") != "TOKEN_STREAMING":
+        if generation.get("outputMode") != ("FULL" if final_only else "TOKEN_STREAMING"):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_GENERATION_INVALID: outputMode")
         max_new = generation.get("maxNewTokens")
         if type(max_new) is not int or max_new <= 0:
@@ -808,7 +813,8 @@ def load_local_profile(path):
         generation_id = camel if camel is not None else snake
         if generation_id is not None:
             if (not isinstance(generation_id, str) or
-                    re.fullmatch(r"[0-9a-f]{32}", generation_id) is None):
+                    re.fullmatch(r"[0-9a-f]{32}", generation_id) is None or
+                    (final_only and generation_id == "0" * 32)):
                 raise ValueError("DEPLOYMENT_LOCAL_PROFILE_GENERATION_INVALID: generationId")
             generation["generationId"] = generation_id
         declared_digest = generation.get("tokenizerDigest")
@@ -883,7 +889,7 @@ def load_local_profile(path):
         provider_devices=provider_devices, allow_sharing=allow_sharing,
         actor_nodes=dict(actor_nodes),
         default_node=default_node, plannerKind=planner_kind,
-        turns=turns, expected_committed_prefix=expected)
+        turns=turns, expected_committed_prefix=expected, final_only=final_only)
     return profile, recipe, catalog, options, roles, projection
 
 
@@ -1632,6 +1638,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             model_cache=None, ack_timeout_ms=1000):
     dynamic = local_projection is not None and local_projection.get("placement_mode") == "dynamic"
     use_conversation = local_projection is None or bool(placement and placement.get("mps"))
+    final_only = bool(local_projection and local_projection.get("final_only"))
+    if final_only and use_conversation:
+        raise ValueError("TOKEN_FINAL requires independent requests")
     selection_providers = local_projection.get("provider_resources", {}) if local_projection else {}
     inputs = root / "inputs"
     inputs.mkdir(mode=0o700)
@@ -2101,8 +2110,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     publication["tokenizer_digest"] = request["tokenizer_digest"]
     request["tokenizer_file"] = str(assets["tokenizer"])
     if local_projection is not None:
-        # One Runtime/PreparedModel, two sequential independent requests.
-        if not use_conversation:
+        if final_only:
+            request.update(generation_mode="TOKEN_FINAL", output_mode="FULL",
+                           workload=dict(mode="closed-loop", concurrency=1, interval_ms=0))
+        elif not use_conversation:
             request["independent_requests"] = True
         request.update(local_projection["placement_options"])
         if (request.get("placement_score_mode") in ("request-cost", "learned-cost", "linear-rank") and

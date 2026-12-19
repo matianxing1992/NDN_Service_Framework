@@ -1683,6 +1683,12 @@ def _translate_requester(requester, network, security, controller, requester_ide
     independent = _boolean(request.get("independent_requests", False),
                            "requester.request.independent_requests")
     workload = request.get("workload")
+    if request.get("generation_mode") == "TOKEN_FINAL":
+        if (requester.keys() & {"conversation", "kv_handoff", "stream_oracle"} or
+                request.get("output_mode", "FULL") != "FULL" or
+                requester.get("model_input", {}).get("mode") == "stored"):
+            _fail("requester.request.generation_mode",
+                  "TOKEN_FINAL requires a full result without conversation, KV or stored input")
     if "workload" in request:
         field = "requester.request.workload"
         workload = _object(workload, field, {"mode", "concurrency", "interval_ms"},

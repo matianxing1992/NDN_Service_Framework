@@ -158,14 +158,16 @@ main(int argc, char** argv)
     auto rangeControl = ndnsf::di::NativeAssemblyControl{
       std::chrono::steady_clock::now() + std::chrono::seconds(180), [] {}, 2ULL << 30, 2ULL << 30};
     std::string preflightCatalog;
-    if (preflightMode || preflightTensorLayout) {
+    if (preflightMode || preflightTensorLayout || (planningMode && argc == 6)) {
       std::ifstream catalogStream(argv[2]);
       if (!catalogStream) throw std::runtime_error("cannot open preflight catalog");
       preflightCatalog.assign(std::istreambuf_iterator<char>(catalogStream), {});
       const auto catalogJson = ndnsf::di::nativeParseJson(preflightCatalog);
-      const auto& limits = catalogJson.at("recipe");
-      rangeControl.maxSourceBytes = limits.at("max_source_bytes").get<std::uint64_t>();
-      rangeControl.maxAssembledBytes = limits.at("max_assembled_bytes").get<std::uint64_t>();
+      if (!planningMode || catalogJson.contains("recipe")) {
+        const auto& limits = catalogJson.at("recipe");
+        rangeControl.maxSourceBytes = limits.at("max_source_bytes").get<std::uint64_t>();
+        rangeControl.maxAssembledBytes = limits.at("max_assembled_bytes").get<std::uint64_t>();
+      }
     }
     if (argc == 6) {
       source.initializerRangeSource = ndnsf::di::openNativeCanonicalInitializerFile(
@@ -259,10 +261,12 @@ main(int argc, char** argv)
         source.initializerBytes = ndnsf::di::NativeCanonicalByteBuffer{
           std::vector<std::uint8_t>{std::istreambuf_iterator<char>(weights), {}}};
       }
-      std::ifstream descriptorStream(argv[2]);
-      if (!descriptorStream) throw std::runtime_error("cannot open the descriptor");
-      const auto descriptorJson = ndnsf::di::nativeParseJson(
-        std::string{std::istreambuf_iterator<char>(descriptorStream), {}});
+      if (argc != 6) {
+        std::ifstream descriptorStream(argv[2]);
+        if (!descriptorStream) throw std::runtime_error("cannot open the descriptor");
+        preflightCatalog.assign(std::istreambuf_iterator<char>(descriptorStream), {});
+      }
+      const auto descriptorJson = ndnsf::di::nativeParseJson(preflightCatalog);
       const auto declared = ndnsf::di::NativeModelDescriptor::fromCanonicalJson(
         ndnsf::di::nativeCanonicalJson(descriptorJson.at("model")));
       const auto control = argc == 6 ? rangeControl : ndnsf::di::NativeAssemblyControl{

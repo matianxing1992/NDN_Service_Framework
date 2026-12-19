@@ -3094,7 +3094,7 @@ def test_minindn_multihop_routes_use_first_hop_port_and_reuse_faces(ops, tmp_pat
              for name, port in [('a', 6363), ('b', 6364), ('c', 6365)]]
     config = dict(nodes=nodes, platform=dict(kind='minindn'),
                   actors=[dict(node='c', identity='/provider/c', external=False)],
-                  network=dict(group='/group', routes=[]))
+                  network=dict(group='/provider', routes=[]))
     root = tmp_path / 'routes'
     module.cluster._private_directory(root)
     facility = module.MiniNdnFacility(config, root,
@@ -3132,6 +3132,7 @@ def test_minindn_multihop_routes_use_first_hop_port_and_reuse_faces(ops, tmp_pat
     routes = [argv for source, argv in calls if source == 'a' and argv[1:3] == ['route', 'add']]
     assert any(argv[3:5] == ['/provider/c', '261'] for argv in routes)
     assert any(argv[3:5] == ['/provider/c/KEY', '261'] for argv in routes)
+    assert all(('capture' in argv) == (argv[3] != '/provider') for argv in routes)
 
 
 @pytest.mark.parametrize('group_disappears', [True, False])
@@ -9065,12 +9066,13 @@ def test_multiple_turns_require_explicit_request_mode(ops, deployment):
     assert sorted(root.rglob('*')) == before
 
 
-def test_workload_is_forwarded_with_independent_full_result_inputs(ops, deployment):
+@pytest.mark.parametrize("mode", ["TOKEN_DIAGNOSTIC", "TOKEN_FINAL"])
+def test_workload_is_forwarded_with_independent_full_result_inputs(ops, deployment, mode):
     parser, _ = ops
     root, config = deployment
     requester = _independent_deployment(root, config)['requester']
     workload = {'mode': 'open-loop', 'concurrency': 2, 'interval_ms': 25}
-    requester['request'] = {'workload': workload}
+    requester['request'] = {'workload': workload, 'generation_mode': mode}
     frozen = parser.load_deployment(write_config(root, config))
     assert frozen['requester']['request']['workload'] == workload
     cluster = importlib.import_module('_spec217_ops.cluster')
@@ -9081,10 +9083,14 @@ def test_workload_is_forwarded_with_independent_full_result_inputs(ops, deployme
         dict(boot_id='a' * 32, configuration_sha256='b' * 64))
     native = json.loads((output / 'requester.json').read_text())
     assert native['request']['workload'] == workload
+    assert native['request']['generation_mode'] == mode
     assert len(native['turns']) == 2
 
 
 @pytest.mark.parametrize(('workload', 'extra', 'message'), [
+    ({'mode': 'closed-loop', 'concurrency': 1},
+     {'generation_mode': 'TOKEN_FINAL', 'output_mode': 'TOKEN_STREAMING'},
+     'TOKEN_FINAL requires a full result'),
     ({'mode': 'open-loop', 'concurrency': 1}, {}, 'invalid concurrency or arrival interval'),
     ({'mode': 'closed-loop', 'concurrency': 33}, {}, 'invalid concurrency or arrival interval'),
     ({'mode': 'closed-loop', 'concurrency': 2}, {'output_mode': 'TOKEN_STREAMING'},
