@@ -8107,6 +8107,8 @@ struct Spec231DiAdmissionControl
 
   Spec231DiFault fault;
   bool colocated = false;
+  bool singleRole = false;
+  bool earlyEos = false;
   bool useExecutionLeases = false;
   bool observeDependencyRoute = false;
   std::size_t handlerThreads = 2;
@@ -8252,7 +8254,7 @@ class Spec231GrantFiles
 public:
   Spec231GrantFiles(const std::shared_ptr<EVP_PKEY>& authority,
                     const std::shared_ptr<EVP_PKEY>& recipient,
-                    const std::vector<std::string>& providers)
+                    const std::vector<std::string>& providers, bool singleRole)
   {
     char pattern[] = "/tmp/ndnsf-spec231-grants-XXXXXX";
     const auto* made = ::mkdtemp(pattern);
@@ -8261,10 +8263,11 @@ public:
     try {
       const auto directory = m_root / "keys";
       std::filesystem::create_directory(directory);
-      for (size_t role = 0; role < 2; ++role) {
+      for (size_t role = 0; role < (singleRole ? 1U : 2U); ++role) {
         const auto staged = modelPath(role);
         std::filesystem::create_directory(staged.parent_path());
-        std::filesystem::copy_file(findSpec175TinyTwoRoleFixture() /
+        std::filesystem::copy_file(singleRole ? findSpec175TinyOneRoleFixture() :
+          findSpec175TinyTwoRoleFixture() /
           ("role-" + std::to_string(role) + ".onnx"), staged);
       }
       const auto publicPem = r4B6PublicPem(authority);
@@ -8500,7 +8503,7 @@ spec231ConfigureNativeProvider(NativeProviderHandlerConfig& config,
   config.maxGenerationEpochs = 2;
   config.generationStateInputNames = {"attention_kv_in", "recurrent_state_in", "convolution_state_in"};
   config.generationStateOutputNames = {"attention_kv_out", "recurrent_state_out", "convolution_state_out"};
-  config.generationEosTokenIds = {2};
+  config.generationEosTokenIds = {control.earlyEos ? 4 : 2};
   config.requireGenerationTextOutput = true;
   config.generationDecodersFactory = [&control](const std::string& digest) {
     ++control.tokenizerLoads;
@@ -8511,7 +8514,8 @@ spec231ConfigureNativeProvider(NativeProviderHandlerConfig& config,
   config.fetchTimeoutMs = 6000;
   config.dependencyFetchTimeoutMs = 6000;
   config.maxSegmentSize = 1400;
-  config.runnerPreparationFactory = [roleModels, boot = config.providerBootId]
+  config.runnerPreparationFactory = [roleModels, boot = config.providerBootId,
+                                     singleRole = control.singleRole]
     (Context& context, const NativeSelectionProjectionV3& projection,
      const std::shared_ptr<ProtectedRuntime>& protectedRuntime) {
       if (!protectedRuntime || protectedRuntime->state() != ProtectedRuntimeState::GrantVerified)
@@ -8529,14 +8533,14 @@ spec231ConfigureNativeProvider(NativeProviderHandlerConfig& config,
       spec.metadata["inputNames"] = roleIndex == 0
         ? "input_ids,attention_kv_in,recurrent_state_in,convolution_state_in"
         : "hidden_in,attention_kv_in,recurrent_state_in,convolution_state_in";
-      spec.metadata["outputNames"] = roleIndex == 0
+      spec.metadata["outputNames"] = roleIndex == 0 && !singleRole
         ? "hidden_out,attention_kv_out,recurrent_state_out,convolution_state_out"
         : "logits,attention_kv_out,recurrent_state_out,convolution_state_out";
       spec.metadata["stateInputNames"] = "attention_kv_in,recurrent_state_in,convolution_state_in";
       spec.metadata["stateOutputNames"] = "attention_kv_out,recurrent_state_out,convolution_state_out";
       spec.metadata["inputScope.input_ids"] = "request-input";
       spec.metadata["inputScope.hidden_in"] = "spec231-activation";
-      spec.metadata["outputAlias.hidden_out"] = "hidden_in";
+      if (!singleRole) spec.metadata["outputAlias.hidden_out"] = "hidden_in";
       spec.metadata["evidence.providerName"] = context.localProvider().toUri();
       spec.metadata["evidence.providerBootId"] = boot;
       spec.metadata["evidence.epoch"] = "1";
@@ -8615,7 +8619,9 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
 {
   using namespace ndn_service_framework;
   const bool colocated = spec231 && spec231->colocated;
-  const bool twoRolePipeline = spec196TargetedPlacement || spec231 != nullptr;
+  const bool singleRole = spec231 && spec231->singleRole;
+  const bool twoRolePipeline = spec196TargetedPlacement || (spec231 && !singleRole);
+  const std::int64_t stateLayers = singleRole ? 4 : 2;
   std::unique_ptr<Spec231GrantFiles> spec231GrantFiles;
   test::BootstrapProfile profile;
   profile.groupPrefix = ndn::Name("/ndnsf/spec182/r4-b6");
@@ -8724,7 +8730,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     ? "sha256:bf0f0fa65dc5aafe690ee497b4c8e2abe408fb4788c5ef035964dc94f15ca5a6"
     : nativePlanningDigest("r4-b6-tokenizer");
   auto conversationRoleMap = NativeJson::array({NativeJson::array({role, providerName})});
-  if (spec231) {
+  if (spec231 && !singleRole) {
     conversationRoleMap.push_back(NativeJson::array({roleB,
       colocated ? providerName : alternateProviderName}));
   }
@@ -8756,16 +8762,18 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     {"attention_kv_out", "float32", {std::int64_t(1)}, std::nullopt},
     {"recurrent_state_out", "float32", {std::int64_t(1)}, std::nullopt},
     {"convolution_state_out", "float32", {std::int64_t(1)}, std::nullopt}};
-  if (spec231) {
+  if (spec231 && !singleRole) {
     graph.edges[0].id = "hidden_in";
     graph.edges[0].tensor = {"hidden_in", "float32",
       {std::int64_t(1), std::string("sequence"), std::int64_t(8)}, std::uint64_t(4096)};
     graph.legalCutEdges = {"hidden_in"};
+  }
+  if (spec231) {
     graph.modelInputs[0].shape = {std::int64_t(1), std::string("sequence")};
     graph.modelOutputs[0].shape = {std::int64_t(1), std::string("sequence"), std::int64_t(32)};
     for (size_t i = 1; i < graph.modelInputs.size(); ++i) {
-      graph.modelInputs[i].shape = {std::int64_t(2), std::int64_t(8)};
-      graph.modelOutputs[i].shape = {std::int64_t(2), std::int64_t(8)};
+      graph.modelInputs[i].shape = {stateLayers, std::int64_t(8)};
+      graph.modelOutputs[i].shape = {stateLayers, std::int64_t(8)};
     }
   }
   NativeInspectedModel inspected{
@@ -8812,13 +8820,13 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   if (spec231) {
     if (spec231->fault == Spec231DiFault::HOST_MEMORY_LEASE_LIMIT)
       preparedRole.requiredDeviceMemoryMb = 1;
-    preparedRole.layerEnd = 2;
+    preparedRole.layerEnd = stateLayers;
     preparedRole.expectedInputs[0].shape = {std::int64_t(1), std::string("sequence")};
-    preparedRole.expectedOutputs[0] = {"hidden_in", "float32",
-      {std::int64_t(1), std::string("sequence"), std::int64_t(8)}};
+    preparedRole.expectedOutputs[0] = {singleRole ? "logits" : "hidden_in", "float32",
+      {std::int64_t(1), std::string("sequence"), std::int64_t(singleRole ? 32 : 8)}};
     for (size_t i = 1; i < preparedRole.expectedInputs.size(); ++i) {
-      preparedRole.expectedInputs[i].shape = {std::int64_t(2), std::int64_t(8)};
-      preparedRole.expectedOutputs[i].shape = {std::int64_t(2), std::int64_t(8)};
+      preparedRole.expectedInputs[i].shape = {stateLayers, std::int64_t(8)};
+      preparedRole.expectedOutputs[i].shape = {stateLayers, std::int64_t(8)};
     }
   }
   auto preparedRoleB = preparedRole;
@@ -8867,7 +8875,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     candidate.resultEgressRole = roleB;
     candidate.candidateDigest = candidate.computedDigest();
   }
-  if (spec231) {
+  if (spec231 && !singleRole) {
     candidate.crossPartitionTensors = {"hidden_in"};
     auto& activation = candidate.executionPlan.dependencies.front();
     activation.keyScope = "spec231-activation";
@@ -8908,7 +8916,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
                         catalogPublished.errorMessage);
   if (spec231) {
     binding.artifactNameByRole[role] = catalogPublished.encryptedDataName.toUri();
-    binding.artifactNameByRole[roleB] = catalogPublished.encryptedDataName.toUri();
+    if (!singleRole) binding.artifactNameByRole[roleB] = catalogPublished.encryptedDataName.toUri();
   }
   binding.sourceByRole[role] = catalogPublished.encryptedDataName.toUri();
   if (twoRolePipeline)
@@ -9026,7 +9034,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   offerConfig.bootEpoch = providerName + ":" + environment.provider().getProviderBootEpoch();
   offerConfig.signerKeyId = offerKeyId;
   offerConfig.acceptedRoles = {role};
-  if (spec196TargetedPlacement || colocated)
+  if (spec196TargetedPlacement || (colocated && !singleRole))
     offerConfig.acceptedRoles.push_back(roleB);
   offerConfig.backends = {"onnxruntime-cpu"};
   const bool selectionProvisionedRoles =
@@ -9107,7 +9115,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     auto grantProviders = std::vector<std::string>{providerName};
     if (alternateProvider) grantProviders.push_back(alternateProviderName);
     spec231GrantFiles = std::make_unique<Spec231GrantFiles>(
-      authorityKey, recipientKey, grantProviders);
+      authorityKey, recipientKey, grantProviders, singleRole);
     publishGrant = NativeAuthenticatedGrantClient::publishThroughCore(
       std::shared_ptr<ServiceUser>(&environment.user(), [](ServiceUser*) {}));
     const auto realPublish = publishGrant;
@@ -9172,7 +9180,12 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     bool failFirst) {
     const auto localProviderBootId = localOfferConfig.provider + "-boot";
     const auto localProviderBootEpoch = provider.getProviderBootEpoch();
-    auto ackHandler = [localOfferConfig, ackCalls, repositoryReferenceObserved,
+    const auto cert = environment.keyChain().getPib().getIdentity(provider.getName())
+      .getDefaultKey().getDefaultCertificate();
+    const auto& certificateWire = cert.wireEncode();
+    const auto recipient = selectionGatedHex(
+      ndn::span<const uint8_t>(certificateWire.data(), certificateWire.size()));
+    auto ackHandler = [localOfferConfig, ackCalls, repositoryReferenceObserved, recipient,
        observedRequestWireSize, expectedReferenceDataName,
        expectedReferenceManifestDigest, spec196TargetedPlacement, v4OfferCalls,
        localProviderBootEpoch]
@@ -9222,7 +9235,9 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
           std::chrono::system_clock::now().time_since_epoch()).count());
       const auto issued = issueNativeProviderOfferV3(
         std::vector<std::uint8_t>(payload.begin(), payload.end()), localOfferConfig,
-        nowMs);
+        nowMs, request.isInvocationV3() && request.hasRequestCapabilities() &&
+          request.getRequestCapabilities().hasField(NATIVE_TENSOR_RECIPIENT_V1)
+          ? recipient : std::string{});
       if (!issued || !issued->status) {
         decision.message = issued ? issued->message : "DI_V3_REQUEST_NOT_SELECTED";
         return decision;
@@ -9282,7 +9297,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
         {localRole, {roleIndex, spec231GrantFiles->modelPath(roleIndex).string()}}};
       if (selectionProvisionedRoles)
         models.emplace(role, std::make_pair(0U, spec231GrantFiles->modelPath(0).string()));
-      if (colocated || selectionProvisionedRoles) models.emplace(roleB, std::make_pair(1U,
+      if ((colocated && !singleRole) || selectionProvisionedRoles) models.emplace(roleB, std::make_pair(1U,
         spec231GrantFiles->modelPath(1).string()));
       spec231ConfigureNativeProvider(config, provider, environment, *spec231, std::move(models));
       const bool holdPendingMemory = spec231->fault == Spec231DiFault::CGROUP_PENDING_MEMORY_LIMIT;
@@ -9351,8 +9366,8 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
               value = testsCpuRuntimeLimit ? "2097152\n" : "16384\n";
             else if (path == "/sys/fs/cgroup/job/memory.current")
               value = reject ? "16384\n" : "1024\n";
-            else if (path == "/sys/fs/cgroup/job/cpu.max" && holdExecutingMemory)
-              value = "300000 100000\n";
+            else if (path == "/sys/fs/cgroup/job/cpu.max")
+              value = holdExecutingMemory ? "300000 100000\n" : "200000 100000\n";
             else
               return {};
             return {ResourceProbeStatus::Measured, std::move(value), ""};
@@ -9365,8 +9380,8 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
         else {
           BOOST_REQUIRE(snapshot.isMeasured());
         }
-        if (holdExecutingMemory)
-          BOOST_CHECK_EQUAL(snapshot.effectiveCpuMillicores(), 3000U);
+        if (!nicUnavailable)
+          BOOST_CHECK_EQUAL(snapshot.effectiveCpuMillicores(), holdExecutingMemory ? 3000U : 2000U);
         definition.executionResourceProbe = std::move(probe);
         if (roleIndex == 1 && spec231->fault == Spec231DiFault::STAGING_FILESYSTEM_LIMIT) {
           struct FixedResourceProbe final : ProviderResourceProbe
@@ -9387,7 +9402,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
         definition.executionLeaseLimits.stagingBytes = 4095;
       definition.allowedRoles = {roleIndex == 0 &&
           spec231->fault != Spec231DiFault::WRONG_REGISTERED_ROLE ? role : roleB};
-      if (colocated) {
+      if (colocated && !singleRole) {
         definition.allowedRoles = {role};
         if (spec231->fault != Spec231DiFault::WRONG_REGISTERED_ROLE)
           definition.allowedRoles.push_back(roleB);
@@ -9771,7 +9786,8 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   else {
     runtime.contract = {serviceName, "task", model.adapterId,
       model.adapter.descriptorDigest(), nativePlanningDigest("r4-b6-composition"),
-      nativePlanningDigest("r4-b6-task"), unaryRequest ? "TOKEN_DIAGNOSTIC" : "TOKEN_STREAMING",
+      nativePlanningDigest("r4-b6-task"),
+      unaryRequest ? "TOKEN_DIAGNOSTIC" : spec231 ? "TOKEN_FINAL" : "TOKEN_STREAMING",
       unaryRequest ? std::string{} : tokenizerDigest};
     runtime.requesterIdentity = requesterName;
     runtime.protectionEpoch = protectionEpoch;
@@ -9805,6 +9821,10 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
       {roleB, {{"attention_kv_out", {"attention_kv_out"}},
                {"recurrent_state_out", {"recurrent_state_out"}},
                {"convolution_state_out", {"convolution_state_out"}}}}};
+    if (singleRole) {
+      runtime.stateMapping.inputs.erase(roleB);
+      runtime.stateMapping.outputs.erase(roleB);
+    }
   }
   NativeModelRef modelRef;
   static_cast<NativeModelDescriptor&>(modelRef) = model;
@@ -9824,9 +9844,9 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     else application.payload = {1, 2, 3};
   }
   const auto generationOptions = nativeCanonicalJson(NativeJson{
-    {"useCache", true}, {"outputMode", "TOKEN_STREAMING"}, {"maxNewTokens", 2},
-    {"eosTokenIds", NativeJson::array({2})}, {"tokenizerDigest", tokenizerDigest},
-    {"tokenInputName", "input_ids"},
+    {"useCache", true}, {"outputMode", spec231 ? "FULL" : "TOKEN_STREAMING"}, {"maxNewTokens", 2},
+    {"eosTokenIds", NativeJson::array({spec231 && spec231->earlyEos ? 4 : 2})},
+    {"tokenizerDigest", tokenizerDigest}, {"tokenInputName", "input_ids"},
     {"stateInputNames", NativeJson::array({"attention_kv_in", "recurrent_state_in", "convolution_state_in"})},
     {"stateOutputNames", NativeJson::array({"attention_kv_out", "recurrent_state_out", "convolution_state_out"})},
     {"greedy", true}});
@@ -9842,7 +9862,10 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     options.providerNames = {ndn::Name(providerName), ndn::Name(alternateProviderName)};
     std::sort(options.providerNames.begin(), options.providerNames.end());
   }
-  if (!unaryRequest) {
+  if (spec231) {
+    options.generation = nativeGenerationFromOptions(application.options, std::string(32, '1'));
+  }
+  else if (!unaryRequest) {
     options.stream = StreamRequestOptions{};
     options.stream->generationId.fill(0x11);
     options.stream->maxEvents = 8;
@@ -10022,6 +10045,12 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   auto first = client.requestCooperative(modelRef, application,
                               splitter, placement, options);
   if (spec231) {
+    auto callbacks = std::make_shared<std::atomic<unsigned>>(0);
+    auto subscription = first.onCompletion([callbacks](auto, auto) { ++*callbacks; });
+    const auto pending = first.progress();
+    BOOST_CHECK(!pending.completed);
+    BOOST_REQUIRE(pending.total);
+    BOOST_CHECK_EQUAL(*pending.total, 2U);
     const auto await = [&](const std::function<bool()>& ready,
                            const char* boundary = "native-progression") {
       const auto deadline = std::chrono::steady_clock::now() + 30s;
@@ -10252,6 +10281,8 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
       }
     }
     await([&] { return first.status() != NativeRequestStatus::Pending; });
+    await([&] { return callbacks->load() != 0; }, "terminal-callback");
+    BOOST_CHECK_EQUAL(callbacks->load(), 1U);
     const bool lowCapacity = colocated && spec231->handlerThreads < 2;
     const bool successExpected = !lowCapacity &&
       (spec231->fault == Spec231DiFault::NONE ||
@@ -10266,11 +10297,21 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
       }
       BOOST_REQUIRE(first.status() == NativeRequestStatus::Succeeded);
       const auto document = nativeParseJson(std::string(outcome.payload.begin(), outcome.payload.end()));
-      BOOST_CHECK(document.at("tokenIds") == NativeJson::array({4, 5}));
+      const auto expected = spec231->earlyEos ? NativeJson::array({4}) : NativeJson::array({4, 5});
+      const auto done = first.progress();
+      BOOST_REQUIRE(done.phase == RequestPhase::SUCCEEDED);
+      BOOST_REQUIRE(done.completed);
+      BOOST_CHECK_EQUAL(*done.completed, expected.size());
+      BOOST_CHECK(document.at("tokenIds") == expected);
+      BOOST_CHECK(document.at("text") == (spec231->earlyEos ? "token-4" : "token-4 token-5"));
+      BOOST_CHECK(document.at("generatedTokens") == expected.size());
+      BOOST_CHECK(document.at("generationId") == std::string(32, '1'));
+      BOOST_CHECK(document.at("finishReason") == (spec231->earlyEos ? "eos" : "max_tokens"));
       for (size_t actor = 0; actor < 2; ++actor) {
         for (size_t epoch = 0; epoch < 2; ++epoch) {
-          BOOST_CHECK_EQUAL(spec231->entered[actor][epoch].load(), 1U);
-          BOOST_CHECK_EQUAL(spec231->completed[actor][epoch].load(), 1U);
+          const auto runs = (actor == 0 || !singleRole) && epoch < expected.size() ? 1U : 0U;
+          BOOST_CHECK_EQUAL(spec231->entered[actor][epoch].load(), runs);
+          BOOST_CHECK_EQUAL(spec231->completed[actor][epoch].load(), runs);
         }
       }
       if (spec231->fault == Spec231DiFault::COMMIT_THEN_CANCEL) {
@@ -10279,7 +10320,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
         BOOST_CHECK(first.result(0ms).payload == outcome.payload);
         BOOST_CHECK(!first.diagnostics().cancellationRequested);
       }
-      BOOST_CHECK_GE(spec231->grantsFetched.load(), 2U);
+      BOOST_CHECK_GE(spec231->grantsFetched.load(), singleRole ? 1U : 2U);
       BOOST_CHECK_GT(spec231->tokenizerLoads.load(), 0U);
       if (spec231->useExecutionLeases) {
         await([&] {
@@ -10301,7 +10342,7 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
         }
         auto nextOptions = options;
         nextOptions.workStatistics = std::make_shared<NativeWorkStatistics>();
-        nextOptions.stream->generationId.fill(0x22);
+        BOOST_REQUIRE(!nextOptions.stream);
         nextOptions.generation = nativeGenerationFromOptions(application.options, std::string(32, '2'));
         auto next = client.requestCooperative(modelRef, application, splitter, placement, nextOptions);
         await([&] { return next.status() != NativeRequestStatus::Pending; }, "reuse-released-slot");
@@ -10800,6 +10841,27 @@ runAuthenticatedPipelineRouteCase(Spec231DiAdmissionControl& control)
     false, false, false, false, false, false, Spec196ProbeResponseFault::None,
     false, Spec196ProbeResponseFault::None, &control);
   BOOST_REQUIRE(control.drained);
+}
+
+BOOST_AUTO_TEST_CASE(AuthenticatedSingleRoleGenerationUsesOnlySelfFeedback)
+{
+  Spec231DiAdmissionControl control(Spec231DiFault::NONE);
+  control.colocated = true;
+  control.singleRole = true;
+  runAuthenticatedPipelineRouteCase(control);
+  // Only a multi-role dispatch has a shared local dispatch table.
+  BOOST_CHECK(!control.dispatchRoles[0]);
+  BOOST_CHECK_EQUAL(control.selectionDigestsByRequest[0].size(), 1U);
+  BOOST_CHECK(control.selectionDigestsByRequest[1].empty());
+  BOOST_CHECK_EQUAL(control.dependencyInterests.load(), 0U);
+  BOOST_CHECK_EQUAL(control.dependencyData.load(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(AuthenticatedTwoStageGenerationStopsAtFirstEos)
+{
+  Spec231DiAdmissionControl control(Spec231DiFault::NONE);
+  control.earlyEos = true;
+  runAuthenticatedPipelineRouteCase(control);
 }
 
 BOOST_AUTO_TEST_CASE(AuthenticatedTwoStageGenerationUsesLocalDependencies)

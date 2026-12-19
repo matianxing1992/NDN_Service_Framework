@@ -368,7 +368,18 @@ validateNativeAutomaticSelectionRequestBinding(
   const auto selectedSeed = header.contains("automatic_shape_seed")
     ? std::optional<NativeAutomaticShapeSeed>(
         nativeAutomaticShapeSeedFromJson(header.at("automatic_shape_seed"))) : std::nullopt;
-  if (!seed && !selectedSeed) return;
+  if (!seed && !selectedSeed) {
+    if (request && request->contains("task") &&
+        request->at("task").value("generation_mode", "") == "TOKEN_FINAL") {
+      const auto generation = header.find("generation_contract");
+      if (generation == header.end() || !generation->is_object() ||
+          (header.value("schema", "") == "ndnsf-di-selection-v3" &&
+           generation->value("mode", "") != "TOKEN_FINAL") ||
+          header.value("request_contract_digest", "") != nativePlanningDigest(requestWire))
+        throw std::invalid_argument("final generation lost its request binding");
+    }
+    return;
+  }
   if (!seed || !selectedSeed ||
       (header.value("schema", NativeJson{}) != "ndnsf-di-selection-v4" &&
        header.value("schema", NativeJson{}) != "ndnsf-di-selection-invocation-v4") ||
@@ -380,10 +391,19 @@ validateNativeAutomaticSelectionRequestBinding(
       !request->contains("attempt") || !request->at("attempt").is_number_integer() ||
       (!request->at("attempt").is_number_unsigned() && request->at("attempt").get<std::int64_t>() < 0) ||
       request->at("attempt").get<std::uint64_t>() == 0 ||
-      request->at("attempt") != header.value("attempt", NativeJson{}) ||
-      request->at("task").value("generation_mode", NativeJson{}) !=
-        (header.contains("generation_contract") ? "TOKEN_STREAMING" : "TOKEN_DIAGNOSTIC"))
+      request->at("attempt") != header.value("attempt", NativeJson{}))
     throw std::invalid_argument("automatic Selection differs from its original request");
+
+  const auto mode = request->at("task").value("generation_mode", "");
+  const auto generation = header.find("generation_contract");
+  // Compact invocations inherit mode from the fixed role template. The decoded
+  // projection passes through this check again with its resolved mode.
+  if ((generation != header.end()) != (mode != "TOKEN_DIAGNOSTIC") ||
+      (generation != header.end() &&
+       (!generation->is_object() ||
+        ((header.at("schema") == "ndnsf-di-selection-v4" || generation->contains("mode")) &&
+         generation->value("mode", "") != mode))))
+    throw std::invalid_argument("automatic Selection changed generation mode");
 }
 
 void
@@ -397,7 +417,8 @@ validateNativeAutomaticSelectionRequestBinding(
     {"request_contract_digest", projection.requestContractDigest}};
   if (projection.automaticShapeSeed)
     header["automatic_shape_seed"] = nativeAutomaticShapeSeedToJson(*projection.automaticShapeSeed);
-  if (projection.generationContract.enabled) header["generation_contract"] = NativeJson::object();
+  if (projection.generationContract.enabled)
+    header["generation_contract"] = {{"mode", projection.generationContract.mode}};
   validateNativeAutomaticSelectionRequestBinding(requestWire, header);
   if (projection.automaticShapeSeed && projection.selectedRoleContract().adapterId != "automatic-onnx")
     throw std::invalid_argument("automatic Selection adapter differs from its original request");
@@ -432,9 +453,45 @@ validateNativeAutomaticRequestBinding(
 }
 
 bool
+matchesNativeGenerationResult(const NativeJson& value, const std::string& requestId,
+                              const NativeGenerationExecutionContractV1& generation)
+{
+  if (!value.is_object() || value.value("schema", "") != "NDNSF-DI-FINAL-V1" ||
+      value.value("generationId", "") != generation.generationId ||
+      value.value("requestId", "") != requestId ||
+      !value.contains("text") || !value.at("text").is_string() ||
+      !value.contains("tokenIds") || !value.at("tokenIds").is_array())
+    return false;
+  const auto& tokens = value.at("tokenIds");
+  if (tokens.empty() || tokens.size() > generation.maxGeneratedTokens ||
+      !value.contains("generatedTokens") || !value.at("generatedTokens").is_number_integer() ||
+      value.at("generatedTokens") != tokens.size())
+    return false;
+  bool eos = false;
+  for (const auto& token : tokens) {
+    if (eos || !token.is_number_integer() || token < 0 ||
+        token.get<std::uint64_t>() > static_cast<std::uint64_t>(INT64_MAX))
+      return false;
+    eos = std::find(generation.eosTokenIds.begin(), generation.eosTokenIds.end(),
+                    token.get<std::int64_t>()) != generation.eosTokenIds.end();
+  }
+  const auto& text = value.at("text").get_ref<const std::string&>();
+  const bool stopped = std::any_of(generation.stopStrings.begin(), generation.stopStrings.end(),
+    [&] (const auto& suffix) {
+      return text.size() >= suffix.size() &&
+             text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+    });
+  if ((!eos && !stopped && tokens.size() != generation.maxGeneratedTokens) ||
+      value.value("finishHint", "") != (eos ? "EOS" : stopped ? "STOP_SEQUENCE" : "MAX_TOKENS") ||
+      value.value("finishReason", "") != (eos ? "eos" : stopped ? "stop_sequence" : "max_tokens"))
+    return false;
+  return true;
+}
+
+bool
 isSupportedNativeGenerationMode(const std::string& mode) noexcept
 {
-  return mode == "TOKEN_DIAGNOSTIC" || mode == "TOKEN_STREAMING";
+  return mode == "TOKEN_DIAGNOSTIC" || mode == "TOKEN_STREAMING" || mode == "TOKEN_FINAL";
 }
 
 NativeGenerationExecutionContractV1 nativeGenerationFromOptions(
@@ -454,8 +511,8 @@ NativeGenerationExecutionContractV1 nativeGenerationFromOptions(
   auto outputMode = values.is_object() ? values.value("outputMode", std::string{}) : "";
   std::transform(outputMode.begin(), outputMode.end(), outputMode.begin(), [](unsigned char c) { return std::toupper(c); });
   if (!values.is_object() || !values.contains("useCache") || values.at("useCache") != true ||
-      outputMode != "TOKEN_STREAMING")
-    throw std::invalid_argument("generation requires cached TOKEN_STREAMING options");
+      (outputMode != "TOKEN_STREAMING" && outputMode != "FULL"))
+    throw std::invalid_argument("generation requires cached token output options");
   for (const auto name : {"generationId", "generation_id"})
     if (values.contains(name) && values.at(name) != generationId)
       throw std::invalid_argument("application generation identity mismatch");
@@ -481,7 +538,9 @@ NativeGenerationExecutionContractV1 nativeGenerationFromOptions(
     return result;
   };
   NativeGenerationExecutionContractV1 result;
-  result.enabled = true; result.mode = "TOKEN_STREAMING"; result.generationId = generationId;
+  result.enabled = true;
+  result.mode = outputMode == "FULL" ? "TOKEN_FINAL" : "TOKEN_STREAMING";
+  result.generationId = generationId;
   result.maxGeneratedTokens = integer(values.at("maxNewTokens"));
   result.tokenizerDigest = values.at("tokenizerDigest").get<std::string>();
   if (!values.at("eosTokenIds").is_array()) throw std::invalid_argument("eosTokenIds must be an array");
@@ -677,7 +736,7 @@ NativeEncodedRequest encodeNativeRequestEnvelopeImpl(
       !attempt || !deadlineMs ||
       !isSupportedNativeGenerationMode(contract.generationMode) ||
       (!contract.tokenizerDigest.empty() && !digest(contract.tokenizerDigest)) ||
-      (contract.generationMode == "TOKEN_STREAMING" && contract.tokenizerDigest.empty()) ||
+      (contract.generationMode != "TOKEN_DIAGNOSTIC" && contract.tokenizerDigest.empty()) ||
       contract.adapterName != model.adapterId ||
       contract.adapterDescriptorDigest != model.adapter.descriptorDigest() ||
       !digest(contract.adapterCompositionDigest) || !digest(contract.taskDescriptorDigest) ||
@@ -690,7 +749,7 @@ NativeEncodedRequest encodeNativeRequestEnvelopeImpl(
     throw std::invalid_argument("DI request input exceeds limit");
 
   if (automaticShapeSeed) {
-    if (contract.generationMode == "TOKEN_STREAMING") {
+    if (contract.generationMode != "TOKEN_DIAGNOSTIC") {
       const auto options = nativeParseJson(std::string(input.options.begin(), input.options.end()));
       const auto count = options.is_object() ? options.find("maxNewTokens") : options.end();
       if (!options.is_object() || count == options.end() || !count->is_number_integer() ||

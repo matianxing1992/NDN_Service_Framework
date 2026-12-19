@@ -391,6 +391,37 @@ BOOST_AUTO_TEST_CASE(NativeGenerationBudgetAccepts1025AndRetainsWireBounds)
     return nativeGenerationFromOptions({wire.begin(), wire.end()}, std::string(32, 'a'));
   };
   const auto samplingDigest = decodeOptions(options).samplingDigest;
+  auto full = options;
+  full["outputMode"] = "FULL";
+  const auto final = decodeOptions(full);
+  BOOST_CHECK_EQUAL(final.mode, "TOKEN_FINAL");
+  BOOST_CHECK_EQUAL(final.samplingDigest, samplingDigest);
+  auto budget = final;
+  budget.maxGeneratedTokens = 2;
+  budget.eosTokenIds = {2};
+  NativeJson answer{{"schema", "NDNSF-DI-FINAL-V1"}, {"requestId", "/request"},
+    {"generationId", budget.generationId}, {"text", "a"}, {"finishHint", "EOS"},
+    {"finishReason", "eos"}, {"tokenIds", {1, 2}}, {"generatedTokens", 2}};
+  BOOST_CHECK(matchesNativeGenerationResult(answer, "/request", budget));
+  BOOST_CHECK(!matchesNativeGenerationResult(answer, "/other", budget));
+  for (const auto& mutation : std::vector<NativeJson>{
+         {{"generationId", std::string(32, 'b')}}, {{"generatedTokens", 3}},
+         {{"tokenIds", {1, 1, 2}}, {"generatedTokens", 3}}, {{"tokenIds", {2, 1}}},
+         {{"finishReason", "max_tokens"}}, {{"tokenIds", {1}}, {"generatedTokens", 1}}}) {
+    auto altered = answer;
+    altered.update(mutation);
+    BOOST_CHECK(!matchesNativeGenerationResult(altered, "/request", budget));
+  }
+  auto finalWire = nativeParseJson(streamingProjectionJson());
+  auto& sealed = finalWire["generation_contract"];
+  sealed["mode"] = final.mode;
+  sealed["generation_id"] = final.generationId;
+  BOOST_CHECK_EQUAL(parseProjection(finalWire.dump()).generationContract.mode, "TOKEN_FINAL");
+  sealed["committed_prefix_token_ids"] = NativeJson::array({1});
+  BOOST_CHECK_THROW(parseProjection(finalWire.dump()), std::invalid_argument);
+  sealed["committed_prefix_token_ids"] = NativeJson::array();
+  sealed["generation_id"] = "";
+  BOOST_CHECK_THROW(parseProjection(finalWire.dump()), std::invalid_argument);
   for (const auto budget : {1, 64, 1024, 1025}) {
     BOOST_TEST_CONTEXT("generation budget=" << budget) {
       options["maxNewTokens"] = budget;
@@ -2715,6 +2746,35 @@ BOOST_AUTO_TEST_CASE(OriginalRequestSeedAndModeAreCheckedBeforeBackendUse)
     if (failure == 8) selected["schema_version"] = "4";
     BOOST_CHECK_THROW(validateNativeAutomaticSelectionRequestBinding(wire, selected), std::exception);
   }
+  auto finalRequest = request;
+  finalRequest["task"]["generation_mode"] = "TOKEN_FINAL";
+  const auto finalWire = nativeCanonicalJson(finalRequest);
+  auto finalSelection = projection;
+  finalSelection.requestContractDigest = nativePlanningDigest(finalWire);
+  finalSelection.generationContract.enabled = true;
+  finalSelection.generationContract.mode = "TOKEN_FINAL";
+  BOOST_CHECK_NO_THROW(validateNativeAutomaticSelectionRequestBinding(finalWire, finalSelection));
+  finalSelection.generationContract.mode = "TOKEN_STREAMING";
+  BOOST_CHECK_THROW(validateNativeAutomaticSelectionRequestBinding(finalWire, finalSelection),
+                    std::invalid_argument);
+  finalRequest.erase("automatic_shape_seed");
+  finalRequest["schema"] = "ndnsf-di-request-envelope-v2";
+  finalRequest["schema_version"] = 2;
+  finalRequest["task"]["adapter"] = "qwen";
+  const auto regularWire = nativeCanonicalJson(finalRequest);
+  finalSelection.automaticShapeSeed.reset();
+  finalSelection.requestContractDigest = nativePlanningDigest(regularWire);
+  BOOST_CHECK_THROW(validateNativeAutomaticSelectionRequestBinding(regularWire, finalSelection),
+                    std::invalid_argument);
+  finalSelection.generationContract.mode = "TOKEN_FINAL";
+  BOOST_CHECK_NO_THROW(validateNativeAutomaticSelectionRequestBinding(regularWire, finalSelection));
+  finalSelection.generationContract.enabled = false;
+  BOOST_CHECK_THROW(validateNativeAutomaticSelectionRequestBinding(regularWire, finalSelection),
+                    std::invalid_argument);
+  finalSelection.generationContract.enabled = true;
+  finalSelection.requestContractDigest.clear();
+  BOOST_CHECK_THROW(validateNativeAutomaticSelectionRequestBinding(regularWire, finalSelection),
+                    std::invalid_argument);
   auto invocationHeader = header;
   invocationHeader["schema"] = "ndnsf-di-selection-invocation-v4";
   BOOST_CHECK_NO_THROW(validateNativeAutomaticSelectionRequestBinding(wire, invocationHeader));

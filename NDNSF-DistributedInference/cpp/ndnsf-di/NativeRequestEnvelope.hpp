@@ -125,6 +125,11 @@ validateNativeAutomaticSelectionRequestBinding(
 bool
 isSupportedNativeGenerationMode(const std::string& mode) noexcept;
 
+/** Check a complete non-streamed answer against the admitted request. */
+bool
+matchesNativeGenerationResult(const NativeJson& value, const std::string& requestId,
+                              const NativeGenerationExecutionContractV1& generation);
+
 /** Derive the generation values from the same application options bytes bound
  * into the request envelope. Placement adds stride and authenticated recovery
  * prefixes later; it cannot substitute different sampling or tokenizer data. */

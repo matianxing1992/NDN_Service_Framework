@@ -2489,7 +2489,9 @@ NativeSelectionProjectionV3 decodeSelectionProjectionV3(
                   [] (const auto& value) {
                     return !value.empty() && value.size() <= 256;
                   });
-    if (contract.mode != "TOKEN_STREAMING" ||
+    if ((contract.mode != "TOKEN_STREAMING" && contract.mode != "TOKEN_FINAL") ||
+        (contract.mode == "TOKEN_FINAL" &&
+         (contract.generationId.empty() || !contract.committedPrefixTokenIds.empty())) ||
         contract.maxGeneratedTokens == 0 || contract.maxGeneratedTokens > MAX_NATIVE_GENERATED_TOKENS ||
         contract.tokenInputName.empty() || contract.stateInputNames.empty() ||
         contract.stateInputNames.size() != contract.stateOutputNames.size() ||

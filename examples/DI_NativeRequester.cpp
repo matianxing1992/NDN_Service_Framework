@@ -2055,6 +2055,8 @@ run(int argc, char** argv, bool& drainFailed)
         "request replacement options require allow_replacement=true and max_replacements=1");
     streamOptions.maxReplacements = static_cast<std::uint8_t>(maxReplacements);
     options.stream = streamOptions;
+  }
+  if (streaming || generationMode == "TOKEN_FINAL") {
     if (const auto maxTokens = request.get_optional<std::size_t>("max_new_tokens"))
       options.generation = GenerationOptions{*maxTokens};
   }

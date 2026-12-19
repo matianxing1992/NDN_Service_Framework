@@ -408,15 +408,19 @@ std::string verifiedGenerationDefaults(const PreparedModelPackage& package)
   try {
     const auto registration = nativeParseJson(package.registration->configurationJson);
     const auto& request = registration.at("request");
-    if (request.value("generation_mode", std::string("TOKEN_DIAGNOSTIC")) !=
-        "TOKEN_STREAMING")
+    const auto mode = request.value("generation_mode", std::string("TOKEN_DIAGNOSTIC"));
+    if (mode != "TOKEN_STREAMING" && mode != "TOKEN_FINAL")
       return {};
     if (!request.contains("generation_defaults") ||
         !request.at("generation_defaults").is_object())
-      throw std::invalid_argument("verified TOKEN_STREAMING task has no generation defaults");
+      throw std::invalid_argument("verified task has no generation defaults");
     auto defaults = request.at("generation_defaults");
     defaults["useCache"] = true;
-    defaults["outputMode"] = "TOKEN_STREAMING";
+    defaults["outputMode"] = mode == "TOKEN_FINAL" ? "FULL" : "TOKEN_STREAMING";
+    if (mode == "TOKEN_FINAL") {
+      defaults.erase("generationId");
+      defaults.erase("generation_id");
+    }
     if (!defaults.contains("tokenizerDigest"))
       defaults["tokenizerDigest"] = request.value("tokenizer_digest", std::string{});
     if (!defaults.contains("maxNewTokens"))
@@ -1115,7 +1119,7 @@ NativeRequestOptions PreparedModel::projectOptions(const RequestOptions& options
   const bool verifiedStreamingDefault = m_package->capabilities.streaming;
   if (options.stream) {
     if (!options.stream->enabled) {
-      if (options.generation || native.outputMode == "TOKEN_STREAMING" || verifiedStreamingDefault)
+      if (native.outputMode == "TOKEN_STREAMING" || verifiedStreamingDefault)
         throw DiError("INVALID_ARGUMENT", "local", "request",
                       "disabled stream options cannot carry streaming output");
     }
@@ -1144,23 +1148,17 @@ NativeRequestOptions PreparedModel::projectOptions(const RequestOptions& options
     native.outputMode = "TOKEN_STREAMING";
   }
   if (options.generation) {
-    if (!native.stream || options.generation->maxNewTokens == 0 ||
+    if (!m_package->registration || options.generation->maxNewTokens == 0 ||
         options.generation->maxNewTokens > MAX_NATIVE_GENERATED_TOKENS)
       throw DiError("INVALID_GENERATION_OPTIONS", "local", "request",
-                    "generation requires an enabled stream and a bounded token count");
-    // A public generation request is meaningful only when the verified
-    // package's frozen Runtime contract is TOKEN_STREAMING.  The native
-    // requester derives and authenticates the complete generation contract
-    // from the final application-options bytes after requestInternal applies
-    // this maxNewTokens override.  Rejecting a diagnostic contract here keeps
-    // the budget from becoming an unauthenticated local hint.
+                    "generation requires a bounded token count");
     try {
       const auto registration = nativeParseJson(m_package->registration->configurationJson);
       const auto mode = registration.at("request").value(
         "generation_mode", std::string("TOKEN_DIAGNOSTIC"));
-      if (mode != "TOKEN_STREAMING")
+      if (mode != (native.stream ? "TOKEN_STREAMING" : "TOKEN_FINAL"))
         throw DiError("INVALID_GENERATION_OPTIONS", "local", "request",
-                      "generation options require a TOKEN_STREAMING runtime contract");
+                      "generation options disagree with the runtime delivery mode");
     }
     catch (const DiError&) {
       throw;
@@ -1219,7 +1217,7 @@ RequestHandle PreparedModel::requestInternal(
         std::stoul(continuation->generationId.substr(i * 2, 2), nullptr, 16));
     }
   }
-  if (nativeOptions.stream && nativeInput.options.empty()) {
+  if (nativeInput.options.empty() && m_package->registration) {
     const auto defaults = verifiedGenerationDefaults(*m_package);
     if (!defaults.empty())
       nativeInput.options.assign(defaults.begin(), defaults.end());

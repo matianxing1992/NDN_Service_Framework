@@ -1625,13 +1625,13 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
     throw std::invalid_argument("native request runtime contract identity is incomplete");
   if (!isSupportedNativeGenerationMode(runtime.contract.generationMode))
     throw std::invalid_argument(
-      "native request runtime generation mode must be TOKEN_DIAGNOSTIC or TOKEN_STREAMING");
+      "unsupported native generation mode");
   if (!runtime.contract.tokenizerDigest.empty())
     requireDigestValue(contract.at("tokenizer_digest"), "runtime.contract.tokenizer_digest");
-  if (runtime.contract.generationMode == "TOKEN_STREAMING" &&
+  if (runtime.contract.generationMode != "TOKEN_DIAGNOSTIC" &&
       runtime.contract.tokenizerDigest.empty())
     throw std::invalid_argument(
-      "native request runtime TOKEN_STREAMING requires tokenizer digest");
+      "native token generation requires tokenizer digest");
   requireDigestValue(contract.at("adapter_descriptor_digest"), "runtime.contract.adapter_descriptor_digest");
   requireDigestValue(contract.at("adapter_composition_digest"), "runtime.contract.adapter_composition_digest");
   requireDigestValue(contract.at("task_descriptor_digest"), "runtime.contract.task_descriptor_digest");
@@ -2633,9 +2633,13 @@ NativePlannedRequest planNativeRequestImpl(
     }
     auto generationContract = options.generation;
     if (generationContract) {
-      if (!options.stream || !options.generation->enabled ||
-          options.generation->mode != "TOKEN_STREAMING")
-        throw std::invalid_argument("generation requires the authenticated streaming request path");
+      const bool finalOnly = runtime.contract.generationMode == "TOKEN_FINAL";
+      if (!generationContract->enabled ||
+          generationContract->mode != runtime.contract.generationMode ||
+          (finalOnly ? (!closure.invocationV3 || options.stream || options.outputMode != "FULL" ||
+                        !generationContract->committedPrefixTokenIds.empty() || conversationTurn)
+                     : (!options.stream || generationContract->mode != "TOKEN_STREAMING")))
+        throw std::invalid_argument("generation mode differs from request delivery");
       if (runtime.fixedRoleSourcePublisher && runtime.fixedRoleAssignments) {
         if (selectedProvidersSupportCapability(proposal, offers,
                                                 NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1)) {

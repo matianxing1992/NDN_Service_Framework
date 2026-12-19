@@ -3623,9 +3623,9 @@ void
 bindQwenTpGenerationState(const NativeExecutionPlan& plan,
                           NativeGenerationExecutionContractV1& contract)
 {
-  if (!contract.enabled || contract.mode != "TOKEN_STREAMING") {
+  if (!contract.enabled || (contract.mode != "TOKEN_STREAMING" && contract.mode != "TOKEN_FINAL")) {
     throw std::invalid_argument(
-      "tensor-parallel generation state needs a streaming generation contract");
+      "tensor-parallel generation state needs a token generation contract");
   }
   std::vector<std::string> inputs;
   std::vector<std::string> outputs;

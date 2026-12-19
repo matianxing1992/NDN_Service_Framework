@@ -13,6 +13,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeAuthenticatedGrantClient.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ModelPreparationCache.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-repository-publication.hpp"
@@ -676,7 +677,7 @@ FrozenConfig freezeConfig(const std::filesystem::path& path,
   std::string generationMode = "TOKEN_DIAGNOSTIC";
   if (!publishOnly && request.contains("generation_mode"))
     generationMode = requiredString(request, "generation_mode");
-  if (generationMode != "TOKEN_DIAGNOSTIC" && generationMode != "TOKEN_STREAMING")
+  if (!isSupportedNativeGenerationMode(generationMode))
     throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "request",
                   "request generation_mode is unsupported");
   if (!publishOnly && request.contains("segment_manifest_dependency_id")) {
@@ -699,11 +700,11 @@ FrozenConfig freezeConfig(const std::filesystem::path& path,
       throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "request",
                     "request tokenizer_digest is not a sha256 digest");
   }
-  if (generationMode == "TOKEN_STREAMING" &&
+  if (generationMode != "TOKEN_DIAGNOSTIC" &&
       (!request.contains("tokenizer_digest") ||
        !isDigest(requiredString(request, "tokenizer_digest"))))
     throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "request",
-                  "TOKEN_STREAMING requires a tokenizer digest");
+                  "token generation requires a tokenizer digest");
   if (!publishOnly && protectionEpoch == "plaintext-v1")
     throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "trust",
                   "protected Runtime cannot use plaintext-v1 protection epoch");

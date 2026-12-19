@@ -124,7 +124,7 @@ struct NativeInferenceDiagnostics
 {
   std::uint64_t observationDropped = 0;
   // Local cancel and local client drain do not establish remote confirmation.
-  // These receipts apply to ordinary TOKEN_STREAMING generation only.
+  // Ordinary token generation can use either streamed or final-only delivery.
   bool cancellationRequested = false;
   std::uint64_t cancellationExpectedRoles = 0;
   std::uint64_t cancellationFencedRoles = 0;

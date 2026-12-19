@@ -1041,6 +1041,14 @@ struct NativeInferenceHandle::Operation
       throw NativeDiError("StreamFinalMismatch", "provider", "stream-final",
                           "generation final exceeds wire bound", requestId, attempt);
     const auto value = nativeParseJson(std::string(payload.begin(), payload.end()));
+    if (options.generation && options.generation->mode == "TOKEN_FINAL") {
+      if (!matchesNativeGenerationResult(value, coreRequestId, *options.generation))
+        throw NativeDiError("INVALID_GENERATION_RESULT", "provider", "response",
+                            "final answer disagrees with the sealed generation", requestId, attempt);
+      acceptedTokenIds = value.at("tokenIds").get<std::vector<std::int64_t>>();
+      acceptedTerminalHint = value.at("finishHint").get<std::string>();
+      return true;
+    }
     bool tokensMatch = value.is_object() && value.contains("tokenIds") &&
       value.at("tokenIds").is_array() && value.at("tokenIds").size() == acceptedTokenIds.size();
     if (tokensMatch) {
@@ -3724,6 +3732,9 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           auto adapter = operation->adapters->find(operation->model.adapterId);
           NativeInferenceResult result;
           result.payload = adapter->decodeResult(message.getPayload());
+          if (operation->options.generation &&
+              !operation->validateGenerationFinal(sourceAttempt, result.payload))
+            return;
           result.modelDigest = std::move(modelDigest);
           result.planDigest = std::move(planDigest);
           settleExecutionLeases(operation, sourceAttempt);
@@ -4265,7 +4276,8 @@ NativeInferenceHandle::progress() const
   {
     std::lock_guard<std::mutex> lock(m_operation->mutex);
     if (m_operation->maxGenerationTokens != 0) {
-      snapshot.completed = m_operation->acceptedTokenIds.size();
+      if (m_operation->options.stream || !m_operation->acceptedTokenIds.empty())
+        snapshot.completed = m_operation->acceptedTokenIds.size();
       snapshot.total = m_operation->maxGenerationTokens;
     }
     switch (m_operation->phase) {
@@ -4721,6 +4733,11 @@ NativeInferenceClient::requestCooperative(
     if (options.requireTensorSegmentManifests && !m_runtime)
       throw NativeDiError("INVALID_CLIENT_CONFIGURATION", "local", "request",
                           "signed tensor segment manifests require native request planning");
+    const bool finalOnly = requestContract && requestContract->generationMode == "TOKEN_FINAL";
+    if (finalOnly && (!m_user->usesInvocationV3() || options.stream || options.conversation ||
+                      options.outputMode != "FULL" || requestContract->tokenizerDigest.empty()))
+      throw NativeDiError("INVALID_GENERATION_OPTIONS", "local", "request",
+                          "TOKEN_FINAL requires a v3 full response and a pinned tokenizer");
     if (requestContract) {
       const auto& contract = *requestContract;
       if (!contract.tokenizerDigest.empty() &&
@@ -4731,9 +4748,9 @@ NativeInferenceClient::requestCooperative(
           (contract.tokenizerDigest.empty() || !options.stream))
         throw NativeDiError("INVALID_STREAM_OPTIONS", "local", "request",
                             "TOKEN_STREAMING runtime requires pinned tokenizer digest and stream options");
-      if (contract.generationMode != "TOKEN_STREAMING" && options.generation)
+      if (!finalOnly && contract.generationMode != "TOKEN_STREAMING" && options.generation)
         throw NativeDiError("INVALID_GENERATION_OPTIONS", "local", "request",
-                            "generation options require a TOKEN_STREAMING runtime contract");
+                            "generation options require a token generation contract");
     }
     if (options.outputMode == FULL_WITH_PROGRESS &&
         (!options.stream || options.stream->allowReplacement || options.stream->maxReplacements ||
@@ -4741,7 +4758,7 @@ NativeInferenceClient::requestCooperative(
          (requestContract && requestContract->generationMode == "TOKEN_STREAMING")))
       throw NativeDiError("INVALID_STREAM_OPTIONS", "local", "request",
                           "full-result progress requires a non-token stream without replacement");
-    if (options.generation && !options.stream)
+    if (options.generation && !options.stream && !finalOnly)
       throw NativeDiError("INVALID_GENERATION_OPTIONS", "local", "request",
                           "generation options require stream options");
     model.validate();
@@ -4824,11 +4841,14 @@ NativeInferenceClient::requestCooperative(
     }
     operation->deadline = submittedAt + std::chrono::milliseconds(operation->options.timeoutMs);
     operation->wireDeadlineMs = submittedEpochMs + operation->options.timeoutMs;
-    if (operation->options.stream) {
-      auto& stream = *operation->options.stream;
-      const bool generationRequested = operation->options.generation.has_value() ||
+    if (operation->options.stream || finalOnly) {
+      auto& stream = operation->options.stream;
+      ndn_service_framework::StreamGenerationId finalIdentity{};
+      auto& identity = stream ? stream->generationId : finalIdentity;
+      const bool generationRequested = finalOnly || operation->options.generation.has_value() ||
         (operation->requestContract && operation->requestContract->generationMode == "TOKEN_STREAMING");
-      if (stream.mode != ndn_service_framework::InvocationMode::Normal || stream.attemptEpoch != 1)
+      if (stream && (stream->mode != ndn_service_framework::InvocationMode::Normal ||
+                     stream->attemptEpoch != 1))
         throw NativeDiError("INVALID_STREAM_OPTIONS", "local", "request",
                             "stream collaboration must start in Normal attempt 1");
       std::string requestedGenerationId = operation->options.generation ? operation->options.generation->generationId : "";
@@ -4837,37 +4857,47 @@ NativeInferenceClient::requestCooperative(
         requestedGenerationId = application.value("generationId", application.value("generation_id", std::string{}));
       }
       if (!requestedGenerationId.empty() &&
-          (requestedGenerationId.size() != stream.generationId.size() * 2 ||
+          (requestedGenerationId.size() != identity.size() * 2 ||
            requestedGenerationId.find_first_not_of("0123456789abcdef") != std::string::npos))
         throw NativeDiError("INVALID_GENERATION_OPTIONS", "local", "request",
                             "generation identity must be lowercase 16-byte hex");
-      if (stream.generationId == ndn_service_framework::StreamGenerationId{} && !requestedGenerationId.empty()) {
-        for (std::size_t i = 0; i < stream.generationId.size(); ++i)
-          stream.generationId[i] = static_cast<std::uint8_t>(
+      if (identity == ndn_service_framework::StreamGenerationId{} && !requestedGenerationId.empty()) {
+        for (std::size_t i = 0; i < identity.size(); ++i)
+          identity[i] = static_cast<std::uint8_t>(
             std::stoul(requestedGenerationId.substr(i * 2, 2), nullptr, 16));
       }
-      if (stream.generationId == ndn_service_framework::StreamGenerationId{} &&
-          RAND_bytes(stream.generationId.data(), stream.generationId.size()) != 1)
+      if (identity == ndn_service_framework::StreamGenerationId{} &&
+          RAND_bytes(identity.data(), identity.size()) != 1)
         throw NativeDiError("STREAM_ID_ALLOCATION_FAILED", "local", "request",
                             "cannot allocate generation identity");
       static constexpr char hex[] = "0123456789abcdef";
-      for (const auto byte : stream.generationId) {
+      for (const auto byte : identity) {
         operation->generationId += hex[byte >> 4];
         operation->generationId += hex[byte & 15];
       }
       if (!requestedGenerationId.empty() && requestedGenerationId != operation->generationId)
         throw NativeDiError("INVALID_GENERATION_OPTIONS", "local", "request",
-                            "generation identity disagrees with stream identity");
-      stream.streamEpoch = 1;
-      stream.deadlineEpochMs = operation->wireDeadlineMs;
+                            "generation identity mismatch");
+      if (stream) {
+        stream->streamEpoch = 1;
+        stream->deadlineEpochMs = operation->wireDeadlineMs;
+      }
       if (generationRequested) {
         const bool preparedStatePorts = model.modelFormat == "gguf" &&
           (model.adapterId == "deepseek-v41" || model.adapterId == GGUF_FOLDER_ADAPTER);
         auto derived = nativeGenerationFromOptions(input.options, operation->generationId,
                                                    preparedStatePorts);
-        if (operation->runtime &&
-            !operation->runtime->contract.tokenizerDigest.empty() &&
-            derived.tokenizerDigest != operation->runtime->contract.tokenizerDigest)
+        if (derived.mode != (finalOnly ? "TOKEN_FINAL" : "TOKEN_STREAMING"))
+          throw NativeDiError("INVALID_GENERATION_OPTIONS", "local", "request",
+                              "generation options differ from the runtime mode");
+        if (finalOnly) {
+          auto application = nativeParseJson(std::string(input.options.begin(), input.options.end()));
+          application["generationId"] = operation->generationId;
+          const auto bound = nativeCanonicalJson(application);
+          operation->input.options.assign(bound.begin(), bound.end());
+        }
+        if (requestContract && !requestContract->tokenizerDigest.empty() &&
+            derived.tokenizerDigest != requestContract->tokenizerDigest)
           throw NativeDiError("TOKENIZER_DIGEST_MISMATCH", "local", "request",
                               "generation tokenizer digest disagrees with operator-pinned runtime digest");
         if (operation->options.generation) {
@@ -4881,27 +4911,29 @@ NativeInferenceClient::requestCooperative(
         operation->options.generation = std::move(derived);
         auto& generation = *operation->options.generation;
         if (!generation.enabled || !generation.maxGeneratedTokens ||
-            generation.maxGeneratedTokens > (1U << 20) ||
+            generation.maxGeneratedTokens > MAX_NATIVE_GENERATED_TOKENS ||
             (!generation.generationId.empty() && generation.generationId != operation->generationId))
           throw NativeDiError("INVALID_GENERATION_OPTIONS", "local", "request",
                               "generation contract disagrees with stream identity or budget");
         generation.generationId = operation->generationId;
         operation->samplingDigest = generation.samplingDigest;
         operation->maxGenerationTokens = generation.maxGeneratedTokens;
-        const auto requiredStreamEvents = nativeStreamEventBudgetForGeneration(
-          generation.maxGeneratedTokens);
-        // StreamRequestOptions::maxEvents includes the terminal event and is
-        // independently bounded by the Core stream protocol. Derive the
-        // minimum from the authenticated generation contract so a caller
-        // cannot request 1025 tokens with the generic 512-event default.
-        if (requiredStreamEvents > 4096) {
-          throw NativeDiError(
-            "INVALID_GENERATION_OPTIONS", "local", "request",
-            "generation budget exceeds the native stream event bound");
+        if (stream) {
+          const auto requiredStreamEvents = nativeStreamEventBudgetForGeneration(
+            generation.maxGeneratedTokens);
+          // StreamRequestOptions::maxEvents includes the terminal event and is
+          // independently bounded by the Core stream protocol. Derive the
+          // minimum from the authenticated generation contract so a caller
+          // cannot request 1025 tokens with the generic 512-event default.
+          if (requiredStreamEvents > 4096) {
+            throw NativeDiError(
+              "INVALID_GENERATION_OPTIONS", "local", "request",
+              "generation budget exceeds the native stream event bound");
+          }
+          stream->maxEvents = std::max<std::uint32_t>(
+            stream->maxEvents,
+            static_cast<std::uint32_t>(requiredStreamEvents));
         }
-        operation->options.stream->maxEvents = std::max<std::uint32_t>(
-          operation->options.stream->maxEvents,
-          static_cast<std::uint32_t>(requiredStreamEvents));
       }
     }
     // Keep a weak diagnostic index for the existing tests and a separate

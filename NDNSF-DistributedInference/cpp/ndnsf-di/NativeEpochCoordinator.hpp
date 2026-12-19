@@ -143,6 +143,8 @@ struct NativeEpochCoordinatorConfig
   // boundaries so cancellation or the absolute request deadline cannot admit
   // another token or state successor.
   std::function<std::optional<NativeEpochStopReason>()> stopCheck;
+  // Include the sealed invocation identity in the sole generation response.
+  bool finalOnly = false;
   // Same request authority used by prepared roles, propagated through queued
   // execution and state staging; no generation-specific authorization owner.
   std::function<void()> executionGuard;

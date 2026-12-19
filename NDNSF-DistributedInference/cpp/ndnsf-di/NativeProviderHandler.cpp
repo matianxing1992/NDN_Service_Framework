@@ -476,6 +476,40 @@ nativeRequestContractDigestMatches(const std::string& expectedDigest,
   return expectedDigest == actual.str();
 }
 
+ndn::Buffer
+decodeInlineBytes(const std::string& encoded)
+{
+  if (encoded.empty()) return {};
+  if (encoded.size() % 4 != 0 || encoded.size() > INT_MAX)
+    throw std::invalid_argument("invalid DI inline base64 length");
+  ndn::Buffer decoded(3 * (encoded.size() / 4));
+  const auto size = EVP_DecodeBlock(decoded.data(),
+    reinterpret_cast<const unsigned char*>(encoded.data()), static_cast<int>(encoded.size()));
+  const auto padding = (encoded.back() == '=') + (encoded[encoded.size() - 2] == '=');
+  if (size < padding) throw std::invalid_argument("invalid DI inline base64");
+  decoded.resize(size - padding);
+  return decoded;
+}
+
+bool
+matchesFinalGeneration(const std::string& wire, const NativeSelectionProjectionV3& projection)
+{
+  const auto root = parseNativeRequestEnvelope(wire);
+  if (!root || root->at("task").value("generation_mode", "") != "TOKEN_FINAL" ||
+      root->value("options_transport", "INLINE") != "INLINE" ||
+      projection.conversationTurnBinding || projection.attempt != 1)
+    return false;
+  const auto& generation = projection.generationContract;
+  const auto bytes = decodeInlineBytes(root->at("options_payload_b64").get<std::string>());
+  const auto options = nativeParseJson(std::string(bytes.begin(), bytes.end()));
+  if (options.value("generationId", "") != generation.generationId)
+    return false;
+  auto expected = nativeGenerationFromOptions(
+    {bytes.begin(), bytes.end()}, generation.generationId);
+  expected.streamingOperationStride = generation.streamingOperationStride;
+  return nativeGenerationJson(expected) == nativeGenerationJson(generation);
+}
+
 bool
 nativeGenerationIdMatchesStreamOptions(
   const std::string& generationId,
@@ -1565,29 +1599,7 @@ initialInputsFromRequest(ndn_service_framework::ServiceProvider::CollaborationCo
             statistics->addCount("request.encodedInputValueBytes", encoded.size());
             statistics->addCount("request.inputEnvelopeRepresentationBytes", wire.size());
           }
-          if (encoded.empty()) {
-            payload = ndn::Buffer{};
-          }
-          else {
-            if (encoded.size() % 4 != 0) {
-              throw std::invalid_argument(
-                "native DI inline input is not canonical base64");
-            }
-            ndn::Buffer decoded(3 * (encoded.size() / 4));
-            const auto size = EVP_DecodeBlock(
-              decoded.data(),
-              reinterpret_cast<const unsigned char*>(encoded.data()),
-              static_cast<int>(encoded.size()));
-            if (size < 0) {
-              throw std::invalid_argument(
-                "native DI inline input is not canonical base64");
-            }
-            std::size_t padding = 0;
-            if (!encoded.empty() && encoded.back() == '=') ++padding;
-            if (encoded.size() > 1 && encoded[encoded.size() - 2] == '=') ++padding;
-            decoded.resize(static_cast<std::size_t>(size) - padding);
-            payload = std::move(decoded);
-          }
+          payload = decodeInlineBytes(encoded);
         }
         else {
           throw std::invalid_argument(
@@ -2868,6 +2880,8 @@ generationConfigFromAuthenticatedRequest(
     const auto& sealed = projection->generationContract;
     const auto localState = localGenerationStateNames(*projection);
     result.enabled = true;
+    if (sealed.mode == "TOKEN_FINAL" && projection->dataflow.terminalResponseOwner)
+      result.requireTextOutput = true;
     result.maxEpochs = sealed.maxGeneratedTokens;
     result.tokenInputName = sealed.tokenInputName;
     result.stateInputNames = localState.inputs;
@@ -4231,14 +4245,18 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             return;
           }
         }
-        if (selectionProjection->generationContract.enabled &&
-            !selectionProjection->generationContract.generationId.empty() &&
-            (!request.hasStreamRequestOptions() ||
-             !nativeGenerationIdMatchesStreamOptions(
-               selectionProjection->generationContract.generationId,
-               request.getStreamRequestOptions().generationId))) {
-          failInvocation("DI_SELECTION_GENERATION_MISMATCH");
-          return;
+        const auto& generation = selectionProjection->generationContract;
+        if (generation.enabled) {
+          const bool valid = generation.mode == "TOKEN_FINAL"
+            ? request.isInvocationV3() && !request.hasStreamRequestOptions() &&
+                matchesFinalGeneration(requestPayloadText, *selectionProjection)
+            : request.hasStreamRequestOptions() &&
+                nativeGenerationIdMatchesStreamOptions(generation.generationId,
+                  request.getStreamRequestOptions().generationId);
+          if (!valid) {
+            failInvocation("DI_SELECTION_GENERATION_MISMATCH");
+            return;
+          }
         }
         if (!config.runnerPreparationFactory &&
             (!config.allowPreassembledV3Compatibility ||
@@ -6015,7 +6033,17 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             return std::nullopt;
           };
         }
+        else {
+          coordinatorConfig.stopCheck = [localWorkCurrent, deadline = ctx.assignment().workDeadline] ()
+            -> std::optional<NativeEpochStopReason> {
+            if (std::chrono::steady_clock::now() >= deadline)
+              return NativeEpochStopReason::Deadline;
+            if (!localWorkCurrent()) return NativeEpochStopReason::Cancelled;
+            return std::nullopt;
+          };
+        }
         coordinatorConfig.eventSink = std::move(eventSink);
+        coordinatorConfig.finalOnly = selectionProjection->generationContract.mode == "TOKEN_FINAL";
         if (!selectionProjection->assemblyContract().ggufMaterialIndexDigest.empty())
           coordinatorConfig.committedEpochObserver = config.ggufCommittedEpochObserver;
         auto completion = makeCompletion();

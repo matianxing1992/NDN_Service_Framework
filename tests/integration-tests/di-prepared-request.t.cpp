@@ -1075,7 +1075,7 @@ std::string readTextFile(const std::filesystem::path& path)
 }
 
 std::shared_ptr<ndn_service_framework::test::NdnsfIntegrationEnvironment>
-makeInProcessRuntimeEnvironment()
+makeInProcessRuntimeEnvironment(bool productionIngress = true)
 {
   ndn_service_framework::test::BootstrapProfile profile;
   profile.groupPrefix = ndn::Name("/group");
@@ -1090,7 +1090,7 @@ makeInProcessRuntimeEnvironment()
   auto environment = std::make_shared<
     ndn_service_framework::test::NdnsfIntegrationEnvironment>(profile);
   environment->bootstrap();
-  environment->enableProductionIngressForTest();
+  if (productionIngress) environment->enableProductionIngressForTest();
   return environment;
 }
 
@@ -2080,12 +2080,14 @@ BOOST_AUTO_TEST_CASE(VideoUsesTheRuntimeBoundRequestHandle)
   BOOST_CHECK(drainWithInProcessPump(binding, runtime, testDrainTimeout()));
 }
 
+// Stream lifecycle tests use the local Core stream API. Production invocation
+// v3 rejects stream admission before creating a reader.
 BOOST_AUTO_TEST_CASE(StreamingRequestReaderPreservesTerminalEventAcrossCancel)
 {
   RuntimeFixture fixture(true);
   InProcessRuntimeBinding binding;
   auto runtime = Runtime::open(runtimeConfig(fixture));
-  binding = bindInProcessRuntime(fixture, runtime);
+  binding = bindInProcessRuntime(fixture, runtime, makeInProcessRuntimeEnvironment(false));
   auto prepared = prepareWithInProcessPump(runtime, *binding.environment);
   RequestOptions options;
   options.timeout = std::chrono::milliseconds(500);
@@ -2159,7 +2161,7 @@ BOOST_AUTO_TEST_CASE(VerifiedStreamingDefaultsMaterializeWithoutExplicitOptions)
   RuntimeFixture fixture(true);
   InProcessRuntimeBinding binding;
   auto runtime = Runtime::open(runtimeConfig(fixture));
-  binding = bindInProcessRuntime(fixture, runtime);
+  binding = bindInProcessRuntime(fixture, runtime, makeInProcessRuntimeEnvironment(false));
   auto prepared = prepareWithInProcessPump(runtime, *binding.environment);
   BOOST_REQUIRE(prepared.capabilities().streaming);
   BOOST_CHECK(std::find(prepared.capabilities().outputModes.begin(),
@@ -2175,6 +2177,57 @@ BOOST_AUTO_TEST_CASE(VerifiedStreamingDefaultsMaterializeWithoutExplicitOptions)
   handle.cancel();
   BOOST_CHECK(handle.status() == RequestStatus::Cancelled ||
               handle.status() == RequestStatus::Failed);
+  runtime->close();
+  BOOST_CHECK(drainWithInProcessPump(binding, runtime, testDrainTimeout()));
+}
+
+BOOST_AUTO_TEST_CASE(InvocationV3RejectsStreamingBeforeSubmission)
+{
+  RuntimeFixture fixture(true);
+  InProcessRuntimeBinding binding;
+  auto runtime = Runtime::open(runtimeConfig(fixture));
+  binding = bindInProcessRuntime(fixture, runtime);
+  auto prepared = prepareWithInProcessPump(runtime, *binding.environment);
+  BOOST_CHECK_EXCEPTION(runtime->user().request(prepared, Input::inlineBytes({0x01}), RequestOptions{}),
+                        DiError, [] (const auto& error) {
+                          return error.code() == "UNSUPPORTED_FEATURE";
+                        });
+  runtime->close();
+  BOOST_CHECK(drainWithInProcessPump(binding, runtime, testDrainTimeout()));
+}
+
+BOOST_AUTO_TEST_CASE(FinalGenerationUsesVerifiedDefaultsAndBoundedOverride)
+{
+  RuntimeFixture fixture(true);
+  NativeJson config;
+  std::ifstream(fixture.configPath) >> config;
+  auto& request = config.at("request");
+  request["generation_mode"] = "TOKEN_FINAL";
+  request["generation_defaults"]["outputMode"] = "FULL";
+  config.erase("conversation");
+  std::ofstream(fixture.configPath) << nativeCanonicalJson(config);
+  InProcessRuntimeBinding binding;
+  auto runtime = Runtime::open(runtimeConfig(fixture));
+  binding = bindInProcessRuntime(fixture, runtime);
+  auto prepared = prepareWithInProcessPump(runtime, *binding.environment);
+  BOOST_CHECK(!prepared.capabilities().streaming);
+  RequestOptions options;
+  options.timeout = std::chrono::seconds(2);
+  options.ackTimeout = std::chrono::milliseconds(100);
+  const auto input = Input::inlineBytes({0x01, 0x02, 0x03});
+  for (const auto budget : {32U, 4U}) {
+    if (budget == 4) options.generation = GenerationOptions{budget};
+    auto handle = runtime->user().request(prepared, input, options);
+    const auto pending = handle.progress();
+    BOOST_CHECK(!pending.completed);
+    BOOST_REQUIRE(pending.total);
+    BOOST_CHECK_EQUAL(*pending.total, budget);
+    handle.cancel();
+    BOOST_CHECK(handle.progress().phase == RequestPhase::CANCELLED);
+  }
+  options.stream = StreamOptions{true};
+  BOOST_CHECK_EXCEPTION(runtime->user().request(prepared, input, options), DiError,
+    [] (const auto& error) { return error.code() == "UNSUPPORTED_CAPABILITY"; });
   runtime->close();
   BOOST_CHECK(drainWithInProcessPump(binding, runtime, testDrainTimeout()));
 }

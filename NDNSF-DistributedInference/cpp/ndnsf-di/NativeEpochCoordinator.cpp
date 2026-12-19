@@ -1516,7 +1516,8 @@ makeTokenEvent(std::int64_t token,
 std::vector<std::uint8_t>
 makeFinalPayload(const std::vector<std::int64_t>& generated,
                  const std::string& finishHint,
-                 const std::string& textValue)
+                 const std::string& textValue,
+                 const NativeEpochCoordinatorConfig& config)
 {
   const auto finishReason = finishHint == "EOS" ? "eos" :
     finishHint == "STOP_SEQUENCE" ? "stop_sequence" :
@@ -1530,7 +1531,13 @@ makeFinalPayload(const std::vector<std::int64_t>& generated,
     if (i != 0) text << ',';
     text << generated[i];
   }
-  text << "]}";
+  text << ']';
+  if (config.finalOnly) {
+    text << ",\"requestId\":" << jsonEscape(config.requestId)
+         << ",\"generationId\":" << jsonEscape(config.stateIdentityTemplate->generationId)
+         << ",\"generatedTokens\":" << generated.size();
+  }
+  text << '}';
   const auto value = text.str();
   return std::vector<std::uint8_t>(value.begin(), value.end());
 }
@@ -1625,6 +1632,9 @@ public:
       terminalRole = feedbackScopeFor(
         roleSpecForEpoch(config, 0)).has_value();
     }
+    if (config.finalOnly && (!config.stateIdentityTemplate || config.requestId.empty() ||
+        config.stateIdentityTemplate->generationId.empty() || config.eventSink))
+      throw std::invalid_argument("final generation requires a sealed identity and no event sink");
     if (!terminalRole && config.eventSink) {
       throw std::invalid_argument("only the terminal role may publish token events");
     }
@@ -2308,7 +2318,7 @@ private:
 
       const auto feedbackReadyNs = transferNowNs(config);
       std::vector<std::uint8_t> event;
-      if (!replayingCommittedPrefix) {
+      if (config.eventSink && !replayingCommittedPrefix) {
         const auto eventWire = makeTokenEvent(
           token, epoch + 1, candidateTokenIds, finishHint,
           config.samplingDigest, textDelta);
@@ -2390,7 +2400,8 @@ private:
       observeCommittedEpoch(config, executable, roleResult, token);
       if (terminal) {
         result.finalPayload = makeFinalPayload(generated, finishHint,
-                                               config.textDecoder ? candidateText : generatedText);
+                                               config.textDecoder ? candidateText : generatedText,
+                                               config);
         if (config.checkpointFinalize) {
           // The final token feedback carries CHECKPOINT_FINALIZE and is
           // consumed by the next bounded loop iteration above.  Do not return
