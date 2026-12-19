@@ -2475,7 +2475,14 @@ ProviderGroupCoordinator::openBoundSegment(
   const auto statistics = m_options.workStatistics.lock();
   NativeWorkScope openWork(statistics, "tensor-segment-open", NativeWorkKind::LOCAL);
   NativeWorkScope bindingWork(statistics, "tensor-segment-binding", NativeWorkKind::LOCAL);
-  validateManifestAgainstCapability(manifest);
+  // Only the frozen EP3 manifest on this group may reuse validation and
+  // derivation. The key generation also changes on cancellation/replacement.
+  if (batch && (&batch->owner != this || &batch->manifest != &manifest ||
+                !manifest.externalSegmentDigests ||
+                (!batch->key.empty() && batch->generation != snapshot.generation)))
+    throw std::runtime_error("EP segment changed operation key context");
+  if (!batch || batch->key.empty())
+    validateManifestAgainstCapability(manifest);
   auto digest = manifestDigestForTransport(manifest);
   if (segment.descriptor.manifestDigest != digest ||
       segment.descriptor.segmentCount != manifest.segmentCount ||
@@ -2500,18 +2507,9 @@ ProviderGroupCoordinator::openBoundSegment(
   if (!batch) {
     singleKey = deriveOperationKeyWithDigest(snapshot.key, m_capability, manifest, digest);
   }
-  else {
-    auto info = operationKeyInfo(m_capability, manifest, digest);
-    if (batch->key.empty()) {
-      if (snapshot.key.size() != KEY_BYTES)
-        throw std::invalid_argument("NDNSF_DATA_V1 epoch key must be 256 bits");
-      batch->generation = snapshot.generation;
-      batch->info = std::move(info);
-      batch->key = hkdf32(snapshot.key, batch->info);
-    }
-    else if (batch->generation != snapshot.generation || batch->info != info) {
-      throw std::runtime_error("EP segment changed operation key context");
-    }
+  else if (batch->key.empty()) {
+    batch->generation = snapshot.generation;
+    batch->key = deriveOperationKeyWithDigest(snapshot.key, m_capability, manifest, digest);
   }
   keyWork.finish();
   NativeWorkScope decryptWork(statistics, "tensor-segment-aead-open", NativeWorkKind::LOCAL);

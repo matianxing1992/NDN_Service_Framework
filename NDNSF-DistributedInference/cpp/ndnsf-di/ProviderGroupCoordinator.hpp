@@ -474,16 +474,21 @@ private:
     ProviderGroupBytes key;
     std::uint64_t generation;
   };
-  // One authenticated EP fetch. Reuse only an identical HKDF input while
-  // the runtime generation is unchanged. Never retain the key on the group.
+  // One EP fetch owns its immutable operation context. No key survives the fetch.
   struct DirectionBatch
   {
-    DirectionBatch() = default;
+    DirectionBatch(const ProviderGroupCoordinator& group, CollectiveOperationManifestV1&& first)
+      : owner(group)
+      , manifest(std::move(first))
+    {
+    }
+
     ~DirectionBatch();
     DirectionBatch(const DirectionBatch&) = delete;
     DirectionBatch& operator=(const DirectionBatch&) = delete;
 
-    ProviderGroupBytes info;
+    const ProviderGroupCoordinator& owner;
+    const CollectiveOperationManifestV1 manifest;
     ndn::Buffer key;
     std::uint64_t generation = 0;
   };

@@ -1340,6 +1340,61 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                 << " v1=" << (edge.useNdnsfDataV1 ? 1 : 0)
                 << " role=" << edge.consumerRole << std::endl;
     }
+    // Both exact reads and manifest-backed reads restore the same inner
+    // envelope. Only EP3 shares a manifest. Its wire carries the operation
+    // digest, rank and index on every segment, never the other bindings.
+    std::optional<ProviderGroupCoordinator::DirectionBatch> directionBatch;
+    const auto bindSegment = [&] (SealedCollectiveOperationV1& decoded,
+                                  const GroupCapabilityV1& capability, std::uint64_t count,
+                                  std::uint64_t segmentSize, std::uint64_t totalBytes,
+                                  std::uint64_t createdAtMs) -> const CollectiveOperationManifestV1& {
+      auto& wire = decoded.manifest;
+      if (!wire.externalSegmentDigests)
+        return wire;
+      if (wire.producerRank != authority.producerRank ||
+          (directionBatch &&
+           wire.transportManifestDigest != directionBatch->manifest.transportManifestDigest))
+        throw std::runtime_error("member-only operation or rank changed");
+      if (!directionBatch) {
+        wire.capabilityDigest = capability.capabilityDigest;
+        wire.epochKeyId = capability.epochKeyId;
+        wire.requestId = capability.requestId;
+        wire.attemptId = capability.attemptId;
+        wire.planDigest = capability.planDigest;
+        wire.groupId = capability.groupId;
+        wire.epoch = capability.epoch;
+        wire.operationIndex = edge.collectiveOperationIndex;
+        wire.operationKind = edge.operationKind;
+        wire.segmentCount = count;
+        wire.segmentSize = segmentSize;
+        wire.totalBytes = totalBytes;
+        wire.sourceLayoutDigest = edge.collectiveSourceLayoutDigest;
+        wire.targetLayoutDigest = edge.collectiveTargetLayoutDigest;
+        wire.tensorDigest = edge.tensorDigest;
+        wire.createdAtMs = createdAtMs;
+        // The Selection may tighten deadlines but cannot rewrite the sealed AAD.
+        wire.noProgressMs = capability.noProgressMs;
+        wire.hardDeadlineMs = capability.hardDeadlineMs;
+        if (m_dispatchMacKey)
+          directionBatch.emplace(*m_groupCoordinator, std::move(wire));
+      }
+      const auto& manifest = directionBatch ? directionBatch->manifest : wire;
+      auto& descriptor = decoded.segments.front().descriptor;
+      descriptor.requestId = manifest.requestId;
+      descriptor.attemptId = manifest.attemptId;
+      descriptor.planDigest = manifest.planDigest;
+      descriptor.groupId = manifest.groupId;
+      descriptor.epoch = manifest.epoch;
+      descriptor.operationKind = manifest.operationKind;
+      descriptor.tensorDigest = manifest.tensorDigest;
+      descriptor.operationIndex = manifest.operationIndex;
+      descriptor.segmentCount = manifest.segmentCount;
+      descriptor.totalBytes = manifest.totalBytes;
+      descriptor.segmentSize = manifest.segmentSize;
+      descriptor.noProgressMs = manifest.noProgressMs;
+      descriptor.hardDeadlineMs = manifest.hardDeadlineMs;
+      return manifest;
+    };
     if (memberOnly && (edge.expectedSegments > 0 || edge.segmentManifest)) {
       // Member-only salt+MAC data plane: the per-segment MAC authenticates
       // each member; the explicit expected member count is the transport
@@ -1517,52 +1572,11 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       memberBundle.name = edge.tensors.size() == 1 ? edge.tensors.front() : edge.plannedDataName;
       if (count > 1)
         memberBundle.payload.reserve(static_cast<std::size_t>(sealedTotalBytes));
-      ProviderGroupCoordinator::DirectionBatch batch;
       for (std::size_t index = 0; index < decodedMembers.size(); ++index) {
         auto& member = decodedMembers[index];
-        // EP3 transmits a single operation digest, rank and per-packet index.
-        // Bind the common fields once, preserving every wire rank and index.
-        auto& wireManifest = member.decoded.manifest;
-        auto& decodedManifest = packedExpert
-          ? decodedMembers.front().decoded.manifest : wireManifest;
-        auto& decodedSegment = member.decoded.segments.front();
-        if (wireManifest.externalSegmentDigests) {
-          if (wireManifest.producerRank != memberProducerRank ||
-              wireManifest.transportManifestDigest != decodedManifest.transportManifestDigest)
-            throw std::runtime_error("member-only operation or rank changed");
-          if (!packedExpert || index == 0) {
-            decodedManifest.capabilityDigest = memberCapability.capabilityDigest;
-            decodedManifest.epochKeyId = memberCapability.epochKeyId;
-            decodedManifest.requestId = memberCapability.requestId;
-            decodedManifest.attemptId = memberCapability.attemptId;
-            decodedManifest.planDigest = memberCapability.planDigest;
-            decodedManifest.groupId = memberCapability.groupId;
-            decodedManifest.epoch = memberCapability.epoch;
-            decodedManifest.operationIndex = edge.collectiveOperationIndex;
-            decodedManifest.operationKind = edge.operationKind;
-            decodedManifest.segmentCount = count;
-            decodedManifest.segmentSize = sealedSegmentSize;
-            decodedManifest.totalBytes = sealedTotalBytes;
-            decodedManifest.sourceLayoutDigest = edge.collectiveSourceLayoutDigest;
-            decodedManifest.targetLayoutDigest = edge.collectiveTargetLayoutDigest;
-            decodedManifest.tensorDigest = edge.tensorDigest;
-            decodedManifest.noProgressMs = memberCapability.noProgressMs;
-            decodedManifest.hardDeadlineMs = memberCapability.hardDeadlineMs;
-          }
-          decodedSegment.descriptor.requestId = memberCapability.requestId;
-          decodedSegment.descriptor.attemptId = memberCapability.attemptId;
-          decodedSegment.descriptor.planDigest = decodedManifest.planDigest;
-          decodedSegment.descriptor.groupId = memberCapability.groupId;
-          decodedSegment.descriptor.epoch = memberCapability.epoch;
-          decodedSegment.descriptor.operationKind = decodedManifest.operationKind;
-          decodedSegment.descriptor.tensorDigest = decodedManifest.tensorDigest;
-          decodedSegment.descriptor.operationIndex = decodedManifest.operationIndex;
-          decodedSegment.descriptor.segmentCount = decodedManifest.segmentCount;
-          decodedSegment.descriptor.totalBytes = decodedManifest.totalBytes;
-          decodedSegment.descriptor.segmentSize = decodedManifest.segmentSize;
-          decodedSegment.descriptor.noProgressMs = decodedManifest.noProgressMs;
-          decodedSegment.descriptor.hardDeadlineMs = decodedManifest.hardDeadlineMs;
-        }
+        const auto& decodedManifest = bindSegment(member.decoded, memberCapability, count,
+                                                   sealedSegmentSize, sealedTotalBytes, 0);
+        const auto& decodedSegment = member.decoded.segments.front();
         if (decodedSegment.descriptor.segmentNo != index ||
             decodedSegment.descriptor.producerRank != memberProducerRank ||
             decodedManifest.segmentCount != count ||
@@ -1584,7 +1598,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         }
         auto accepted = m_groupCoordinator->acceptAndOpenSegmentWithNameBorrowed(
           decodedManifest, decodedSegment, member.ciphertext, member.exactName,
-          m_dispatchMacKey ? &batch : nullptr);
+          directionBatch ? &*directionBatch : nullptr);
         if (memberDiag) {
           std::cout << "NDNSF_MEMBER_ONLY_ACCEPT_OK index=" << index << std::endl;
         }
@@ -2476,7 +2490,6 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         const bool timeDecode = std::getenv("NDNSF_DI_DECODE_TIMING") != nullptr;
         std::chrono::steady_clock::duration decodeImplTime{};
         std::chrono::steady_clock::duration decodeRestTime{};
-        ProviderGroupCoordinator::DirectionBatch batch;
         using ExactName = ProviderGroupCoordinator::ExactSegmentName;
         std::optional<ExactName> firstName;
         const auto decodeLoopStarted = std::chrono::steady_clock::now();
@@ -2510,7 +2523,6 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             throw std::runtime_error(
               "NDNSF_DATA_V1 segment inner manifest mismatch");
           }
-          auto& decodedManifest = decoded.manifest;
           auto& decodedSegment = decoded.segments.front();
           const auto ciphertext = borrowedCiphertext.data() != nullptr ? borrowedCiphertext
             : ndn::span<const std::uint8_t>(decodedSegment.ciphertext.data(),
@@ -2523,47 +2535,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               ciphertext.size() != expectedBytes) {
             throw std::runtime_error("exact tensor segment index/rank/size mismatch");
           }
-          if (decodedManifest.externalSegmentDigests) {
-            decodedManifest.capabilityDigest = capability.capabilityDigest;
-            decodedManifest.epochKeyId = capability.epochKeyId;
-            decodedManifest.requestId = capability.requestId;
-            decodedManifest.attemptId = capability.attemptId;
-            decodedManifest.planDigest = capability.planDigest;
-            decodedManifest.groupId = capability.groupId;
-            decodedManifest.epoch = capability.epoch;
-            decodedManifest.operationIndex = edge.collectiveOperationIndex;
-            decodedManifest.producerRank = producerRank;
-            decodedManifest.operationKind = edge.operationKind;
-            decodedManifest.segmentCount = manifest.segmentCount;
-            decodedManifest.totalBytes = manifest.totalBytes;
-            decodedManifest.segmentSize = manifest.segmentSize;
-            decodedManifest.sourceLayoutDigest =
-              edge.collectiveSourceLayoutDigest;
-            decodedManifest.targetLayoutDigest =
-              edge.collectiveTargetLayoutDigest;
-            decodedManifest.tensorDigest = edge.tensorDigest;
-            decodedManifest.createdAtMs = manifest.createdAtMs;
-            // sealOperation authenticates the inner segment with capability
-            // budgets. The Selection edge separately limits this fetch and
-            // may have a tighter deadline; it cannot rewrite authenticated AAD.
-            decodedManifest.noProgressMs = capability.noProgressMs;
-            decodedManifest.hardDeadlineMs = capability.hardDeadlineMs;
-            decodedSegment.descriptor.requestId = capability.requestId;
-            decodedSegment.descriptor.attemptId = capability.attemptId;
-            decodedSegment.descriptor.planDigest = edge.planDigest;
-            decodedSegment.descriptor.groupId = capability.groupId;
-            decodedSegment.descriptor.epoch = capability.epoch;
-            decodedSegment.descriptor.operationKind = edge.operationKind;
-            decodedSegment.descriptor.tensorDigest = edge.tensorDigest;
-            decodedSegment.descriptor.operationIndex =
-              decodedManifest.operationIndex;
-            decodedSegment.descriptor.producerRank = decodedManifest.producerRank;
-            decodedSegment.descriptor.segmentCount = decodedManifest.segmentCount;
-            decodedSegment.descriptor.totalBytes = decodedManifest.totalBytes;
-            decodedSegment.descriptor.segmentSize = decodedManifest.segmentSize;
-            decodedSegment.descriptor.noProgressMs = decodedManifest.noProgressMs;
-            decodedSegment.descriptor.hardDeadlineMs = decodedManifest.hardDeadlineMs;
-          }
+          const auto& decodedManifest = bindSegment(decoded, capability, manifest.segmentCount,
+                                                     manifest.segmentSize, manifest.totalBytes,
+                                                     manifest.createdAtMs);
           if (decodedManifest.requestId != capability.requestId ||
               decodedManifest.attemptId != capability.attemptId ||
               decodedManifest.planDigest != capability.planDigest ||
@@ -2587,7 +2561,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           const auto& segment = decodedSegment;
           auto accepted =
             m_groupCoordinator->acceptAndOpenSegmentWithNameBorrowed(
-              decodedManifest, segment, ciphertext, exactName, m_dispatchMacKey ? &batch : nullptr);
+              decodedManifest, segment, ciphertext, exactName,
+              directionBatch ? &*directionBatch : nullptr);
           // Identical duplicates remain readable/idempotent in the exact path.
           plaintextBySegment.emplace(
             segment.descriptor.segmentNo,
