@@ -17237,10 +17237,21 @@ namespace ndn_service_framework
                         if (state->completed.load()) return;
                         const auto& manifest = *state->manifest;
                         if (index >= manifest.early.size() || manifest.early[index].admitted) {
-                            manifestName = index < manifest.firstSource()
-                                ? manifest.verifier->pageFullName(static_cast<uint32_t>(index - 1))
-                                : manifest.verifier->sourceFullName(
+                            if (index < manifest.firstSource()) {
+                                manifestName = manifest.verifier->pageFullName(
+                                    static_cast<uint32_t>(index - 1));
+                            }
+                            else if (!manifest.early.empty() && attempt == 1) {
+                                // Use the sealed source name across all windows, even if a
+                                // peer is still waiting for the root. This keeps Interests
+                                // aggregatable. matchesSource checks the full wire digest.
+                                if (!manifest.verifier->isCurrent())
+                                    throw std::runtime_error("manifest authority expired");
+                            }
+                            else {
+                                manifestName = manifest.verifier->sourceFullName(
                                     static_cast<uint32_t>(index - manifest.firstSource()));
+                            }
                         }
                     }
                     catch (const std::exception& error) {

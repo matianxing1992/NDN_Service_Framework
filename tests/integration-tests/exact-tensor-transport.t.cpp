@@ -835,7 +835,9 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool pairWindow = mode == "tp-pair-window";
   const bool pair = mode == "pp-pair" || mode == "tp-pair" || pairWindow;
   const bool manifestMac = mode == "manifest-authenticated-mac";
-  const bool overlap = mode == "manifest-overlap" || mode == "manifest-overlap-flat" ||
+  const bool corruptRefill = mode == "manifest-overlap-corrupt-refill";
+  const bool overlap = corruptRefill || mode == "manifest-overlap" ||
+    mode == "manifest-overlap-flat" ||
                        mode == "manifest-overlap-corrupt";
   bool holdRoot = overlap;
   const bool manifestAuthenticated =
@@ -849,6 +851,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   bool holdManifestMember = (manifestAuthenticated || inlineOversize || inlineWithMembers) &&
     prefetchWorkerCount != 0;
   std::optional<ndn::Data> heldManifestMember;
+  std::optional<ndn::Data> heldRefill;
   const uint32_t manifestSourceSegments = mode == "manifest-overlap-flat" ? 8 : 129;
   const bool largerDiskSegments = mode == "large-disk-publication-7600";
   const bool largeDiskPublication = mode == "large-disk-publication" || largerDiskSegments;
@@ -1016,6 +1019,11 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     if (root && segmentNamesBeforeManifest == 0)
       segmentNamesBeforeManifest = requestedSegments.size();
     const bool segment = (data.getName().size() >= 2 && data.getName().get(-2) == ndn::name::Component("DATA") && data.getName().get(-1).isSegment());
+    if (corruptRefill && segment &&
+        data.getName().at(-1).toSegment() == manifestSourceSegments - 1) {
+      heldRefill = data;
+      return;
+    }
     const auto heldIndex = rollingMembers ? 3U : inlineWithMembers ? 1U : 0U;
     if (holdManifestMember && segment &&
         data.getName().at(-1).toSegment() == heldIndex) {
@@ -2621,6 +2629,25 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       return;
     }
     consumerFace.receive(*heldManifestMember);
+    if (corruptRefill) {
+      environment.pumpUntil([&] { return heldRefill.has_value(); });
+      BOOST_REQUIRE(heldRefill);
+      BOOST_REQUIRE(issuedSourceInterests.count(heldRefill->getName()));
+      BOOST_REQUIRE_LT(segmentNamesBeforeManifest, manifestSourceSegments);
+      auto content = ndn::Buffer(heldRefill->getContent().value_begin(),
+                                 heldRefill->getContent().value_end());
+      BOOST_REQUIRE(!content.empty());
+      content.back() ^= 1;
+      heldRefill->setContent(content);
+      heldRefill->setSignatureValue(ndn::Buffer(32, 0));
+      consumerFace.receive(*heldRefill);
+      environment.pumpUntil([&] { return completions->load() != 0; });
+      BOOST_REQUIRE(fetched.wait_for(0ms) == std::future_status::ready);
+      BOOST_CHECK_THROW(fetched.get(), std::exception);
+      consumerIo.drainPendingPrefetches();
+      BOOST_CHECK_EQUAL(completions->load(), 1U);
+      return;
+    }
     environment.pumpUntil([&] { return completions->load() != 0; });
     BOOST_CHECK_EQUAL(completions->load(), 1U);
     if (joined->valid()) {
@@ -3164,8 +3191,9 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       }
       else {
         BOOST_CHECK_EQUAL(packet.getSignatureType(), ndn::tlv::DigestSha256);
-        BOOST_CHECK(issuedSourceInterests.count(packet.getFullName()) != 0 ||
-                    (overlap && issuedSourceInterests.count(name) != 0));
+        // Both pages in the 129-member fixture fit in the early window.
+        // Later DATA Interests must use the same names as the initial ones.
+        BOOST_CHECK(issuedSourceInterests.count(overlap ? name : packet.getFullName()));
       }
     }
     const auto originals = uniquePackets;
@@ -3294,6 +3322,11 @@ BOOST_AUTO_TEST_CASE(ExactManifestWindowParksMembersUntilRootAndPagesValidate)
 {
   runTransfer("manifest-overlap", true, 0, 1);
   runTransfer("manifest-overlap-flat", true, 0, 2);
+}
+
+BOOST_AUTO_TEST_CASE(ExactManifestWindowRejectsCorruptRefillAfterRootAdmission)
+{
+  runTransfer("manifest-overlap-corrupt-refill", true, 0, 1);
 }
 
 BOOST_AUTO_TEST_CASE(ExactManifestWindowRejectsEarlyCorruptMember)
