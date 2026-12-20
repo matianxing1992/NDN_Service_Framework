@@ -86,7 +86,12 @@ Only local applications can register or unregister prefixes on their own
 socket. Keep the socket directory private. Closing a stream removes its
 routes and pending requests. One poll loop serves up to 64 connected UDP links
 and at least 64 local streams, with 4 MiB of queued output per local stream
-and 4096 pending records each for exact and prefix Interests.
+and 4096 pending records each for exact and prefix Interests. Each ready UDP
+link yields up to eight datagrams without waiting for a full batch. The node
+discards truncated datagrams and processes each complete frame separately.
+It drains the local Unix queues at the end of a burst, keeping any unsent
+suffix for the next writable event. Each outgoing UDP packet remains a
+separate datagram.
 
 The optional Content Store uses each node's `nfd.cs_max_packets` (default 0,
 maximum 65536). It evicts oldest entries first, limiting the total Name and

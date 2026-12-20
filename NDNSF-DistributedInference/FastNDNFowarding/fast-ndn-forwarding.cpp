@@ -234,7 +234,7 @@ struct Client
   }
 
   bool
-  forwardLocked(std::string_view wire)
+  forwardLocked(std::string_view wire, bool batchStream = false)
   {
     if (dead)
       return false;
@@ -252,7 +252,7 @@ struct Client
       ++sentPackets;
       return true;
     }
-    const bool direct = backlog.empty();
+    const bool direct = !batchStream && backlog.empty();
     if (direct)
       writeLocked(wire);
     if (dead || wire.empty())
@@ -968,6 +968,7 @@ private:
         messages[n].msg_hdr.msg_iovlen = 1;
       }
       const auto received = recvmmsg(client.fd, messages.data(), BURST, MSG_DONTWAIT, nullptr);
+      m_batchStreams = received > 1 && m_end > m_links;
       for (int n = 0; n < received; ++n) {
         Frame frame;
         std::string_view wire(bytes[n].data(), messages[n].msg_len);
@@ -977,6 +978,16 @@ private:
           process(i, frame);
         else
           ++m_invalid;
+      }
+      // Reuse the bounded stream queues for this burst only. A short
+      // write leaves the suffix for POLLOUT. UDP stays packet-oriented.
+      if (m_batchStreams) {
+        m_batchStreams = false;
+        for (auto slot = m_links; slot < m_end; ++slot) {
+          if (m_flush[slot])
+            m_faces[slot].client->flush();
+        }
+        m_flush.reset();
       }
     }
   }
@@ -1002,7 +1013,10 @@ private:
   sendTo(std::size_t i, std::string_view wire, bool data)
   {
     auto& face = m_faces[i];
-    if (face.client->forwardLocked(wire)) {
+    const bool batch = m_batchStreams && i >= m_links;
+    if (face.client->forwardLocked(wire, batch)) {
+      if (batch)
+        m_flush.set(i);
       ++(data ? face.out.data : face.out.interests);
       face.out.bytes += wire.size();
     }
@@ -1270,6 +1284,8 @@ private:
   ndn::KeyChain m_keys{"pib-memory:", "tpm-memory:"};
   std::array<Face, MAX_FACES> m_faces;
   std::size_t m_links = 0, m_end = 0;
+  bool m_batchStreams = false;
+  Faces m_flush;
   Table m_exact, m_prefix;
   std::unordered_map<std::string, Entry> m_cache;
   std::list<const std::string*> m_order;
