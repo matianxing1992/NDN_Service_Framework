@@ -347,7 +347,7 @@ def load_deployment(path, *, prepare_only=False):
     publish_only = config.get('operation') == 'prepare' and model_input.get('mode') == 'publish-stored'
     platform = _object(config["platform"], "platform", {
         "kind", "sif", "sif_sha256", "sif_source", "build_record", "apptainer", "slurm",
-        "topology", "topology_sha256", "egress", "source_cache_payloads", "source_cache_objects",
+        "topology", "topology_sha256", "egress", "forwarder", "source_cache_payloads", "source_cache_objects",
         "gguf_shard_source"}, {"kind"})
     if not isinstance(platform["kind"], str) or platform["kind"] not in (
             "host", "minindn", "slurm-apptainer"):
@@ -365,7 +365,10 @@ def load_deployment(path, *, prepare_only=False):
                   'requires shake256-v1 and a Slurm allocation-local source under /tmp')
     if platform["kind"] == "host" and platform.keys() != {"kind"}:
         _fail("platform", "host cannot declare container/scheduler inputs")
-    if namespaced and platform.keys() - {"egress"} != {"kind", "topology", "topology_sha256"}:
+    fast_nodes = platform.get('forwarder') == 'fast'
+    if 'forwarder' in platform and (not namespaced or not fast_nodes or benchmark):
+        _fail("platform.forwarder", "fast requires a MiniNDN inference deployment")
+    if namespaced and platform.keys() - {"egress", "forwarder"} != {"kind", "topology", "topology_sha256"}:
         _fail("platform", "minindn requires kind, topology and topology_sha256")
     if not local and platform.keys() & {"topology", "topology_sha256", "egress"}:
         _fail("platform", "Slurm cannot declare MiniNDN inputs")
@@ -783,6 +786,12 @@ def load_deployment(path, *, prepare_only=False):
             if len(owners) > 1 and not all(row["allow_sharing"] for row in owners):
                 _fail("actor.resources.gpu_devices", "shared device requires explicit sharing by all owners")
     fast = [n for n in nodes.values() if "fast_tensor_port" in n]
+    if fast_nodes:
+        if fast or any(n['nfd'].get('cs_max_packets', 0) > 65536 for n in nodes.values()):
+            _fail("platform.forwarder", "fast needs a single forwarder and at most 65536 CS entries")
+        # Static multicast is loop-free on trees. Do not silently flood cyclic graphs.
+        if len(topology.options("links")) != len(nodes) - 1:
+            _fail("platform.forwarder", "fast requires a tree topology")
     if fast:
         router = fast[0]
         providers = by_kind["provider"]
@@ -898,7 +907,7 @@ def load_deployment(path, *, prepare_only=False):
             _fail(field, "output overlaps native conversation journal")
     if local:
         _check_installed_files(release, ledger, by_kind,
-                               extra_programs=('bin/fast-ndn-forwarding',) if fast else ())
+                               extra_programs=('bin/fast-ndn-forwarding',) if fast or fast_nodes else ())
     return config
 
 

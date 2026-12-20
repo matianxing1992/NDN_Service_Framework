@@ -1560,10 +1560,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                 << " v1=" << (edge.useNdnsfDataV1 ? 1 : 0)
                 << " role=" << edge.consumerRole << std::endl;
     }
-    // Both exact reads and manifest-backed reads restore the same inner
-    // envelope. Only EP3 shares a manifest. Its wire carries the operation
-    // digest, rank and index on every segment, never the other bindings.
-    std::optional<ProviderGroupCoordinator::DirectionBatch> directionBatch;
+    // Compact members carry the same operation commitment. Freeze its bindings
+    // once per fetch. Only EP direction authentication omits the inner HMAC.
+    std::optional<ProviderGroupCoordinator::SegmentBatch> segmentBatch;
     const auto bindSegment = [&] (SealedCollectiveOperationV1& decoded,
                                   const GroupCapabilityV1& capability, std::uint64_t count,
                                   std::uint64_t segmentSize, std::uint64_t totalBytes,
@@ -1572,10 +1571,10 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       if (!wire.externalSegmentDigests)
         return wire;
       if (wire.producerRank != authority.producerRank ||
-          (directionBatch &&
-           wire.transportManifestDigest != directionBatch->manifest.transportManifestDigest))
-        throw std::runtime_error("member-only operation or rank changed");
-      if (!directionBatch) {
+          (segmentBatch &&
+           wire.transportManifestDigest != segmentBatch->manifest.transportManifestDigest))
+        throw std::runtime_error("compact operation or rank changed");
+      if (!segmentBatch) {
         wire.capabilityDigest = capability.capabilityDigest;
         wire.epochKeyId = capability.epochKeyId;
         wire.requestId = capability.requestId;
@@ -1595,10 +1594,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         // The Selection may tighten deadlines but cannot rewrite the sealed AAD.
         wire.noProgressMs = capability.noProgressMs;
         wire.hardDeadlineMs = capability.hardDeadlineMs;
-        if (m_dispatchMacKey)
-          directionBatch.emplace(*m_groupCoordinator, std::move(wire));
+        segmentBatch.emplace(*m_groupCoordinator, std::move(wire), m_dispatchMacKey != nullptr);
       }
-      const auto& manifest = directionBatch ? directionBatch->manifest : wire;
+      const auto& manifest = segmentBatch ? segmentBatch->manifest : wire;
       auto& descriptor = decoded.segments.front().descriptor;
       descriptor.requestId = manifest.requestId;
       descriptor.attemptId = manifest.attemptId;
@@ -1843,7 +1841,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         }
         auto accepted = m_groupCoordinator->acceptAndOpenSegmentWithNameBorrowed(
           decodedManifest, decodedSegment, member.ciphertext, member.exactName,
-          directionBatch ? &*directionBatch : nullptr);
+          segmentBatch ? &*segmentBatch : nullptr);
         if (memberDiag) {
           std::cout << "NDNSF_MEMBER_ONLY_ACCEPT_OK index=" << index << std::endl;
         }
@@ -2807,7 +2805,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           auto accepted =
             m_groupCoordinator->acceptAndOpenSegmentWithNameBorrowed(
               decodedManifest, segment, ciphertext, exactName,
-              directionBatch ? &*directionBatch : nullptr);
+              segmentBatch ? &*segmentBatch : nullptr);
           // Identical duplicates remain readable/idempotent in the exact path.
           plaintextBySegment.emplace(
             segment.descriptor.segmentNo,

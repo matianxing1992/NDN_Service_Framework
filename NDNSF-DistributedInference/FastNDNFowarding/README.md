@@ -61,6 +61,42 @@ entry in `result.json` records the CPUs, the monotonic binding time in
 microseconds and the number of verified rounds. Binding can occur during
 the first prefill. A missing host or a changed affinity fails the run.
 
+## MiniNDN node mode
+
+Set `"forwarder": "fast"` in the MiniNDN `platform` object for an inference
+deployment on a tree. Omit `fast_tensor_port`. The default remains NFD.
+The launcher starts one installed Fast process per namespace, including the
+router, under the existing `nfd.<node>` placement and cleanup slot. Applications
+connect through the node's Unix socket. All inter-node traffic uses the existing
+links and ports. For example, a leaf can run
+
+```sh
+fast-ndn-forwarding --node "$dir/leaf.sock" --cs-max-packets 0 \
+  --multicast /example/group --link 10.0.0.1:6363 10.0.0.2:6363 \
+  --prefix /example/group --prefix /example/producer
+```
+
+Each `--link LOCAL PEER` owns the following static prefixes. Equal longest
+matches multicast. A versioned local subscription inherits the configured
+group's network routes. A longer static Producer route takes precedence.
+Only local applications can register or unregister prefixes on their own
+socket. Keep the socket directory private. Closing a stream removes its
+routes and pending requests. One poll loop serves up to 64 connected UDP links
+and at least 64 local streams, with 4 MiB of queued output per local stream
+and 4096 pending records each for exact and prefix Interests.
+
+The optional Content Store uses each node's `nfd.cs_max_packets` (default 0,
+maximum 65536). It evicts oldest entries first, limiting the total Name and
+original Data bytes to 64 MiB. A hit never adds another queue record. Only
+solicited Data with positive freshness is admitted. Exact lookups check expiry
+and any requested implicit digest. Prefix Interests go upstream. Send SIGUSR1
+for live UDP face, route, PIT aggregation and cache counters. The launcher
+captures them before and after the request workload for `check-minindn-star.py`.
+
+This mode implements the local RIB commands used by ndn-cxx and forwards bare
+Interest and Data packets. Use NFD for other management commands, forwarding
+hints, LP fragmentation, cyclic topologies and Repo benchmarks.
+
 ## MiniNDN tensor router
 
 Set `fast_tensor_port` on one forwarding-only node in a MiniNDN deployment,

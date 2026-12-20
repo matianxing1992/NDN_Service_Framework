@@ -1270,6 +1270,9 @@ namespace ndn_service_framework{
                 std::function<bool(std::function<void()>)> makeDependencyCompletionSubmitter();
                 std::function<bool(std::function<void()>)> makeDependencyCompletionSubmitter(
                     bool allowHandler);
+                /** Independent inputs may use both fetch workers. Handler work stays serial. */
+                std::function<bool(std::function<void()>)> makeDependencyCompletionSubmitter(
+                    bool allowHandler, bool parallelInputs);
                 bool usesHandlerForCollaborationCompletions() const noexcept;
                 /** Attach a service's ready queue to this serial handler. Keep the
                  * returned notification while the service owns the source. */

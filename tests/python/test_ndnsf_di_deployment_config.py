@@ -2846,6 +2846,15 @@ def test_minindn_fast_router_requires_installed_binary(ops, minindn_deployment):
         sha256=hashlib.sha256(binary.read_bytes()).hexdigest()))
     manifest.write_text(json.dumps(ledger))
     parser.load_deployment(write_config(base, config))
+    config['platform']['forwarder'] = 'fast'
+    with pytest.raises(parser.DeploymentConfigError, match='platform.forwarder'):
+        parser.load_deployment(write_config(base, config))
+    del router['fast_tensor_port']
+    router['nfd']['cs_max_packets'] = 65537
+    with pytest.raises(parser.DeploymentConfigError, match='platform.forwarder'):
+        parser.load_deployment(write_config(base, config))
+    router['nfd']['cs_max_packets'] = 1024
+    parser.load_deployment(write_config(base, config))
     binary.write_bytes(b'changed')
     with pytest.raises(parser.DeploymentConfigError, match='mismatch: fast-ndn-forwarding'):
         parser.load_deployment(write_config(base, config))

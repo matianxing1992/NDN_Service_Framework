@@ -1050,8 +1050,9 @@ def _host_preflight(config):
     nodes = config['nodes']
     if any(node['cpus'] > len(os.sched_getaffinity(0)) for node in nodes):
         raise ClusterError('configured node CPUs exceed this process allocation')
-    if not shutil.which('nfdc') or (any(node['nfd']['mode'] == 'managed' for node in nodes)
-                                  and not shutil.which('nfd')):
+    if config['platform'].get('forwarder') != 'fast' and (
+            not shutil.which('nfdc') or (any(n['nfd']['mode'] == 'managed' for n in nodes)
+                                        and not shutil.which('nfd'))):
         raise ClusterError('required nfd/nfdc executable is unavailable')
     if any(actor['id'] == 'nfd.' + node['id'] for actor in config['actors'] for node in nodes):
         raise ClusterError('actor ID conflicts with the managed NFD ID')
@@ -1482,7 +1483,10 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                 if warmup_first_turn and actor['kind'] == 'requester':
                     launches.append(_warmup_requester_launch(config, actor, directory, state))
                 launches.append((actor, argv, env))
+            fast_nodes = config['platform'].get('forwarder') == 'fast'
             for node in config['nodes']:
+                if fast_nodes:
+                    continue
                 node_directory = directory if facility is None else directory / ('nfd-' + node['id'])
                 node_directory.mkdir(exist_ok=True)
                 if repo_benchmark is None:
@@ -1492,7 +1496,7 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                     _start_forwarder(config, node, state, root, node_directory, children,
                                      deadline, guard, spawn, disable_cs=True)
             if facility is not None:
-                if any('fast_tensor_port' in node for node in config['nodes']):
+                if fast_nodes or any('fast_tensor_port' in node for node in config['nodes']):
                     facility.routes(directory, guard, spawn, children)
                 else:
                     facility.routes(directory, guard)

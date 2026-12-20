@@ -11395,8 +11395,15 @@ namespace ndn_service_framework
     std::function<bool(std::function<void()>)>
     ServiceProvider::CollaborationContext::makeDependencyCompletionSubmitter(bool allowHandler)
     {
+        return makeDependencyCompletionSubmitter(allowHandler, false);
+    }
+
+    std::function<bool(std::function<void()>)>
+    ServiceProvider::CollaborationContext::makeDependencyCompletionSubmitter(
+        bool allowHandler, bool parallelInputs)
+    {
         return [weak = std::weak_ptr<RegistrationControl>(m_provider.m_registrationControl),
-                allowHandler](
+                allowHandler, parallelInputs](
                 std::function<void()> task) {
             const auto control = weak.lock();
             auto* const owner = control ? control->acquireOwner() : nullptr;
@@ -11405,7 +11412,7 @@ namespace ndn_service_framework
             std::unique_ptr<RegistrationControl, decltype(releaseOwner)>
                 dispatchLease(control.get(), releaseOwner);
             auto& pool = allowHandler ? owner->collaborationCompletionPool() : owner->m_fetchPool;
-            return pool.post(std::move(task), false);
+            return pool.post(std::move(task), parallelInputs && !allowHandler);
         };
     }
 

@@ -63,6 +63,23 @@ def check_snapshot(config, snapshot):
             addresses[row['links'][0]['peer_ip'] + ':' + str(fast_port)] = 'fast.router'
             peers.add('fast.router')
         faces = {}
+        if config.get('platform', {}).get('forwarder') == 'fast':
+            routes = defaultdict(set)
+            for line in row['fast'].splitlines():
+                fields = line.split()
+                if fields[0] == 'face':
+                    _, face, addr, ii, di, bi, io, do, bo, drops = fields
+                    require(addr in addresses and face not in faces and drops == '0',
+                            'Fast forwarding link ' + name)
+                    faces[face] = addresses[addr]
+                    traffic[name, faces[face]] = (face, list(map(int, [ii, di, 0, bi, io, do, 0, bo])))
+                if fields[0] == 'route':
+                    routes[fields[2]].add(faces[fields[1]])
+            require(set(faces.values()) == peers and len(faces) == len(peers), 'Fast faces ' + name)
+            expected = {prefix: {owner if name == router else router for owner in owners - {name}}
+                        for prefix, owners in origins.items() if owners - {name}}
+            require(routes == expected, 'Fast next hops ' + name)
+            continue
         for line in row['face'].splitlines():
             match = re.search(r'faceid=(\d+)\s+remote=(\S+)', line)
             if not match:
@@ -140,11 +157,17 @@ def cs_delta(config, before, after):
             info = dict(re.findall(r'(\w+)\s*=\s*(\w+)', snapshot[name].get('cs', '')))
             require(info.get('capacity') == str(cap) and int(info['nEntries']) <= cap,
                     'CS capacity ' + name)
-            if cap:
+            if 'fast' in snapshot[name]:
+                require(int(info['nBytes']) <= 64 * 1024 * 1024 and info['invalid'] == '0',
+                        'Fast CS or invalid frames ' + name)
+            elif cap:
                 require(info.get('admit') == info.get('serve') == 'on', 'CS disabled ' + name)
             rows.append(info)
         delta = {k: int(rows[1][k]) - int(rows[0][k]) for k in ('nHits', 'nMisses')}
         require(min(delta.values()) >= 0, 'CS reset ' + name)
+        if 'fast' in after[name]:
+            delta.update({k: int(rows[1][k]) - int(rows[0][k]) for k in ('nEvicted', 'aggregated')})
+            delta['bytes'] = int(rows[1]['nBytes'])
         result[name] = dict(delta, capacity=cap, entries=int(rows[1]['nEntries']))
     return result
 

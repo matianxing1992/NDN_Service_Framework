@@ -6,6 +6,8 @@
 
 #include <ndn-cxx/data.hpp>
 #include <ndn-cxx/interest.hpp>
+#include <ndn-cxx/mgmt/control-response.hpp>
+#include <ndn-cxx/mgmt/nfd/control-parameters.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 
@@ -141,6 +143,8 @@ sendFrame(Socket& socket, const ndn::Block& block)
 void
 expectFrame(Socket& socket, const ndn::Block& block)
 {
+  pollfd descriptor{socket.native_handle(), POLLIN, 0};
+  check(poll(&descriptor, 1, 2000) == 1, "no forwarded packet");
   std::vector<std::uint8_t> bytes(block.size());
   boost::asio::read(socket, boost::asio::buffer(bytes));
   check(std::equal(bytes.begin(), bytes.end(), block.data()), "wrong wire packet");
@@ -531,4 +535,122 @@ BOOST_AUTO_TEST_CASE(FastTensorExchangeBinaryKeysOwnDetailedSamples)
                    std::string::npos);
   }
   BOOST_CHECK(seenA && seenB);
+}
+
+BOOST_AUTO_TEST_CASE(FastNodeRegistersAndBoundsOriginalData)
+{
+  const auto binary = ndnsf::test::testBinaryPath("fast-ndn-forwarding");
+  Forwarder server({binary.string(), "--node", "n", "--cs-max-packets", "1"});
+  auto producer = server.connect("n");
+  auto a = server.connect("n");
+  auto b = server.connect("n");
+  auto registration = [&](bool add) {
+    ndn::nfd::ControlParameters params;
+    params.setName(ndn::Name("/test"));
+    ndn::Name name("/localhost/nfd/rib");
+    name.append(add ? "register" : "unregister").append(params.wireEncode());
+    sendFrame(producer, interest(name));
+    std::array<uint8_t, 4096> wire;
+    pollfd fd{producer.native_handle(), POLLIN, 0};
+    check(poll(&fd, 1, 2000) == 1, "registration timed out");
+    const auto n = producer.read_some(boost::asio::buffer(wire));
+    const ndn::Data response(ndn::Block({wire.data(), n}));
+    check(response.getName() == name, "mismatched RIB reply");
+    ndn::mgmt::ControlResponse result(response.getContent().blockFromValue());
+    check(result.getCode() == 200, "registration rejected");
+  };
+  registration(true);
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  auto makeData = [&](const char* name, int ms) {
+    ndn::Data data{ndn::Name(name)};
+    data.setFreshnessPeriod(ndn::time::milliseconds(ms));
+    keys.sign(data, ndn::signingWithSha256());
+    return data.wireEncode();
+  };
+  const auto first = makeData("/test/one", 60000);
+  const auto second = makeData("/test/two", 80);
+  const auto ia = interest(ndn::Name("/test/one"));
+  const auto ib = interest(ndn::Name("/test/two"));
+  sendFrame(a, ia);
+  expectFrame(producer, ia);
+  sendFrame(b, ia);
+  expectQuiet(producer);
+  sendFrame(b, first);
+  expectQuiet(a);
+  sendFrame(producer, first);
+  expectFrame(a, first);
+  expectFrame(b, first);
+  const auto full = interest(ndn::Data(first).getFullName());
+  sendFrame(a, full);
+  expectFrame(a, first);
+  expectQuiet(producer);
+  const auto wrong = interest(ndn::Data(makeData("/test/one", 1234)).getFullName());
+  sendFrame(a, wrong);
+  expectFrame(producer, wrong);
+  sendFrame(producer, first);
+  expectQuiet(a);
+  sendFrame(a, ib);
+  expectFrame(producer, ib);
+  sendFrame(producer, second);
+  expectFrame(a, second);
+  sendFrame(a, ia);
+  expectFrame(producer, ia); // First entry was evicted at capacity.
+  std::this_thread::sleep_for(100ms);
+  sendFrame(a, ib);
+  expectFrame(producer, ib);
+  auto prefix = ndn::Interest(ndn::Name("/test")).setCanBePrefix(true).wireEncode();
+  sendFrame(b, prefix);
+  expectFrame(producer, prefix);
+  sendFrame(producer, first);
+  expectFrame(b, first);
+  expectFrame(a, first);
+  registration(false);
+  sendFrame(a, ib);
+  expectQuiet(producer);
+  registration(true);
+  sendFrame(a, ib);
+  expectFrame(producer, ib);
+  producer.close();
+  std::this_thread::sleep_for(50ms);
+  auto replacement = server.connect("n");
+  sendFrame(replacement, second);
+  expectQuiet(a);
+  check(server.stop(), "Fast node shutdown");
+}
+
+BOOST_AUTO_TEST_CASE(FastNodeInheritsGroupAcrossVersionedLocalRegistration)
+{
+  using Udp = boost::asio::ip::udp;
+  boost::asio::io_context io;
+  const Udp::endpoint local(boost::asio::ip::address_v4::loopback(), 0);
+  Udp::socket peer(io, local), reservation(io, local);
+  const auto address = [](const Udp::socket& socket) {
+    return "127.0.0.1:" + std::to_string(socket.local_endpoint().port());
+  };
+  const auto endpoint = address(reservation);
+  reservation.close();
+  Forwarder server({ndnsf::test::testBinaryPath("fast-ndn-forwarding").string(),
+                    "--node", "n", "--cs-max-packets", "0", "--multicast", "/g",
+                    "--link", endpoint, address(peer), "--prefix", "/g"});
+  auto participant = server.connect("n");
+  ndn::nfd::ControlParameters params;
+  ndn::Name version("/g");
+  version.appendVersion(3);
+  params.setName(version);
+  ndn::Name name("/localhost/nfd/rib/register");
+  sendFrame(participant, interest(name.append(params.wireEncode())));
+  std::array<uint8_t, ndn::MAX_NDN_PACKET_SIZE> bytes;
+  pollfd fd{participant.native_handle(), POLLIN, 0};
+  check(poll(&fd, 1, 2000) == 1, "registration timed out");
+  participant.read_some(boost::asio::buffer(bytes));
+  const auto sync = ndn::Interest(version).setApplicationParameters(
+    ndn::Block(ndn::tlv::ApplicationParameters)).wireEncode();
+  sendFrame(participant, sync);
+  pollfd network{peer.native_handle(), POLLIN, 0};
+  check(poll(&network, 1, 2000) == 1, "local registration hid the multicast route");
+  const auto size = peer.receive(boost::asio::buffer(bytes));
+  BOOST_REQUIRE_EQUAL(size, sync.size());
+  BOOST_CHECK(std::equal(bytes.begin(), bytes.begin() + size, sync.data()));
+  expectQuiet(participant);
+  check(server.stop(), "Fast node shutdown");
 }

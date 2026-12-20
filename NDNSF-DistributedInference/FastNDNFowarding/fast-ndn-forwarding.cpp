@@ -3,6 +3,10 @@
 // The endpoints still own object validation, trust, and service permission.
 
 #include <ndn-cxx/interest.hpp>
+#include <ndn-cxx/mgmt/control-response.hpp>
+#include <ndn-cxx/mgmt/nfd/control-command.hpp>
+#include <ndn-cxx/security/key-chain.hpp>
+#include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/util/sha256.hpp>
 
 #include <arpa/inet.h>
@@ -16,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -23,7 +28,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <memory>
+#include <sstream>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -134,6 +141,27 @@ struct Client;
 
 using Digest = std::array<std::uint8_t, ndn::util::Sha256::DIGEST_SIZE>;
 
+bool
+splitDigest(std::string_view& components, std::optional<Digest>& digest)
+{
+  // The implicit digest is present in the Interest full name only. Check
+  // component boundaries so that a suffix inside a binary label is opaque.
+  auto remaining = components;
+  while (!remaining.empty()) {
+    Frame component;
+    if (parseTlv(remaining, component, ndn::MAX_NDN_PACKET_SIZE) != ParseResult::COMPLETE)
+      return false;
+    remaining.remove_prefix(component.wire.size());
+    if (component.type == ndn::tlv::ImplicitSha256DigestComponent) {
+      if (!remaining.empty() || component.value.size() != ndn::util::Sha256::DIGEST_SIZE)
+        return false;
+      std::memcpy(digest.emplace().data(), component.value.data(), component.value.size());
+      components.remove_suffix(component.wire.size());
+    }
+  }
+  return !components.empty();
+}
+
 struct Waiter
 {
   std::weak_ptr<Client> face;
@@ -209,7 +237,7 @@ struct Client
   {
     if (dead)
       return false;
-    if (!worker) {
+    if (limit == 0) {
       // Datagram boundaries must survive backpressure. A failed send is
       // recovered by the consumer's ordinary Interest retransmission.
       ssize_t n;
@@ -236,7 +264,7 @@ struct Client
       dead = true;
     else
       backlog.append(wire);
-    if (direct || dead)
+    if (worker && (direct || dead))
       worker->wake();
     return !dead;
   }
@@ -264,22 +292,9 @@ struct Client
   request(const std::shared_ptr<Client>& from, std::string_view components, std::string_view wire,
           std::chrono::milliseconds lifetime)
   {
-    // The implicit digest is present in the Interest full name only. Check
-    // component boundaries so that a suffix inside a binary label is opaque.
     std::optional<Digest> digest;
-    auto remaining = components;
-    while (!remaining.empty()) {
-      Frame component;
-      if (parseTlv(remaining, component, ndn::MAX_NDN_PACKET_SIZE) != ParseResult::COMPLETE)
-        return false;
-      remaining.remove_prefix(component.wire.size());
-      if (component.type == ndn::tlv::ImplicitSha256DigestComponent) {
-        if (!remaining.empty() || component.value.size() != ndn::util::Sha256::DIGEST_SIZE)
-          return false;
-        std::memcpy(digest.emplace().data(), component.value.data(), component.value.size());
-        components.remove_suffix(component.wire.size());
-      }
-    }
+    if (!splitDigest(components, digest))
+      return false;
     std::string name(components);
     std::lock_guard<std::mutex> lock(mutex);
     const auto now = Clock::now();
@@ -363,6 +378,39 @@ struct Client
   std::unordered_multimap<std::string, Waiter> pending;
   Clock::time_point nextSweep{};
 };
+
+template<typename Handler>
+void
+receiveStream(Client& source, std::size_t limit, Handler handle)
+{
+  if (source.rx.size() == source.used)
+    source.rx.resize(source.used + READ_CHUNK);
+  const auto received = recv(source.fd, source.rx.data() + source.used,
+                             source.rx.size() - source.used, MSG_DONTWAIT);
+  if (received <= 0) {
+    if (received == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+      source.dead = true;
+    return;
+  }
+  source.used += static_cast<std::size_t>(received);
+  std::string_view input(source.rx.data(), source.used);
+  while (!input.empty()) {
+    Frame packet;
+    const auto result = parseTlv(input, packet, limit);
+    if (result == ParseResult::NEED_MORE)
+      break;
+    if (result == ParseResult::INVALID) {
+      source.dead = true;
+      break;
+    }
+
+    handle(packet);
+    input.remove_prefix(packet.wire.size());
+  }
+  if (input.size() != source.used && !input.empty())
+    std::memmove(source.rx.data(), input.data(), input.size());
+  source.used = input.size();
+}
 
 struct Listener
 {
@@ -449,29 +497,8 @@ struct Forwarder
   void
   receive(const std::shared_ptr<Client>& client)
   {
-    auto& source = *client;
-    if (source.rx.size() == source.used)
-      source.rx.resize(source.used + READ_CHUNK);
-    const auto received = recv(source.fd, source.rx.data() + source.used,
-                               source.rx.size() - source.used, MSG_DONTWAIT);
-    if (received <= 0) {
-      if (received == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
-        source.dead = true;
-      return;
-    }
-    source.used += static_cast<std::size_t>(received);
-    std::string_view input(source.rx.data(), source.used);
-    while (!input.empty()) {
-      Frame packet;
-      const auto limit = routed() ? ndn::MAX_NDN_PACKET_SIZE : MAX_FRAME + 18;
-      const auto result = parseTlv(input, packet, limit);
-      if (result == ParseResult::NEED_MORE)
-        break;
-      if (result == ParseResult::INVALID) {
-        source.dead = true;
-        break;
-      }
-
+    receiveStream(*client, routed() ? ndn::MAX_NDN_PACKET_SIZE : MAX_FRAME + 18,
+                  [&](const Frame& packet) {
       const auto start = timing ? Clock::now() : Clock::time_point{};
       if (route(client, packet) && timing) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -481,11 +508,7 @@ struct Forwarder
                       packet.type == ndn::tlv::Interest ? interestTiming : otherTiming;
         stats.add(elapsed.count());
       }
-      input.remove_prefix(packet.wire.size());
-    }
-    if (input.size() != source.used && !input.empty())
-      std::memmove(source.rx.data(), input.data(), input.size());
-    source.used = input.size();
+    });
   }
 
   void
@@ -575,6 +598,26 @@ parseEndpoint(const std::string& text, sockaddr_in& endpoint)
   return true;
 }
 
+std::shared_ptr<Client>
+openLink(const std::string& localAddress, const std::string& peerAddress)
+{
+  sockaddr_in local{}, peer{};
+  if (!parseEndpoint(localAddress, local) || !parseEndpoint(peerAddress, peer))
+    return nullptr;
+  const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0)
+    return nullptr;
+  auto face = std::make_shared<Client>(fd, nullptr, 0);
+  int buffer = 1 << 20;
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
+  if (bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0 ||
+      connect(fd, reinterpret_cast<sockaddr*>(&peer), sizeof(peer)) != 0) {
+    std::perror("UDP face");
+    return nullptr;
+  }
+  return face;
+}
+
 // Each connected socket accepts only its configured leaf NFD. The same
 // longest-prefix lookup, pending table and exact Data matching serve both modes.
 int
@@ -582,20 +625,10 @@ runUdp(Forwarder& server, std::chrono::milliseconds duration)
 {
   std::vector<pollfd> inputs;
   for (auto& listener : server.listeners) {
-    sockaddr_in local{}, peer{};
-    if (!parseEndpoint(listener->path, local) || !parseEndpoint(listener->peer, peer))
-      return 2;
-    const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0)
+    auto face = openLink(listener->path, listener->peer);
+    if (!face)
       return 1;
-    auto face = std::make_shared<Client>(fd, nullptr, 0);
-    int buffer = 1 << 20;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
-    if (bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0 ||
-        connect(fd, reinterpret_cast<sockaddr*>(&peer), sizeof(peer)) != 0) {
-      std::perror("UDP face");
-      return 1;
-    }
+    const int fd = face->fd;
     inputs.push_back({fd, POLLIN, 0});
     listener->active = face;
     server.clients.push_back(std::move(face));
@@ -677,11 +710,548 @@ stripUnixUri(std::string path)
   return path;
 }
 
+bool
+listenUnix(Listener& listener)
+{
+  sockaddr_un address{};
+  const auto& path = listener.path;
+  if (path.empty() || path.size() >= sizeof(address.sun_path)) {
+    std::fprintf(stderr, "invalid socket path\n");
+    return false;
+  }
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+  const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0 || bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    std::fprintf(stderr, "bind %s: %s\n", path.c_str(), std::strerror(errno));
+    if (fd >= 0)
+      close(fd);
+    return false;
+  }
+  listener.fd = fd;
+  if (listen(fd, MAX_CLIENTS) != 0) {
+    std::fprintf(stderr, "listen %s: %s\n", path.c_str(), std::strerror(errno));
+    return false;
+  }
+  return true;
+}
+
+volatile sig_atomic_t gSnapshot = 0;
+
+void
+onSnapshot(int)
+{
+  gSnapshot = 1;
+}
+
+std::string_view
+asWire(const ndn::Block& block)
+{
+  return {reinterpret_cast<const char*>(block.data()), block.size()};
+}
+
+ndn::Block
+asBlock(std::string_view wire)
+{
+  return ndn::Block({reinterpret_cast<const uint8_t*>(wire.data()), wire.size()});
+}
+
+std::string
+componentsOf(const ndn::Name& name)
+{
+  const auto& block = name.wireEncode();
+  return {reinterpret_cast<const char*>(block.value()), block.value_size()};
+}
+
+bool
+matchesDigest(const std::optional<Digest>& expected, std::string_view wire,
+              ndn::ConstBufferPtr& digest)
+{
+  if (!expected)
+    return true;
+  if (!digest)
+    digest = ndn::util::Sha256::computeDigest(
+      {reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size()});
+  return std::equal(digest->begin(), digest->end(), expected->begin());
+}
+
+// A single poll loop owns the node. Slots are released only after removing
+// their registrations and pending traffic. No packet can outlive its face.
+class FastNode
+{
+  static constexpr std::size_t MAX_FACES = MAX_CLIENTS * 2;
+  static constexpr std::size_t MAX_CACHE_BYTES = 64 * 1024 * 1024;
+  using Faces = std::bitset<MAX_FACES>;
+
+  struct Face
+  {
+    std::shared_ptr<Client> client;
+    std::string peer;
+    std::vector<std::pair<std::string, std::string>> prefixes;
+    struct Counts
+    {
+      std::uint64_t interests = 0, data = 0, bytes = 0;
+    } in, out;
+  };
+
+  struct Pending
+  {
+    std::size_t requester;
+    Faces upstream;
+    Clock::time_point expires;
+    std::optional<Digest> digest;
+    bool fresh;
+  };
+
+  using Table = std::unordered_multimap<std::string, Pending>;
+  struct Entry
+  {
+    std::string wire;
+    Clock::time_point expires;
+    std::list<const std::string*>::iterator position;
+  };
+
+public:
+  int
+  run(int argc, char** argv)
+  {
+    if (argc < 5 || std::string_view(argv[3]) != "--cs-max-packets")
+      return 2;
+    m_listener.path = argv[2];
+    const char* end = argv[4] + std::strlen(argv[4]);
+    const auto cap = std::from_chars(argv[4], end, m_capacity);
+    if (cap.ec != std::errc{} || cap.ptr != end || m_capacity > 65536)
+      return 2;
+    for (int i = 5; i < argc; ++i) {
+      const std::string_view arg(argv[i]);
+      if (arg == "--multicast" && i + 1 < argc && m_group.empty()) {
+        m_group = componentsOf(ndn::Name(argv[++i]));
+      }
+      else if (arg == "--link" && i + 2 < argc && m_links < MAX_CLIENTS) {
+        auto& face = m_faces[m_links++];
+        face.peer = argv[i + 2];
+        face.client = openLink(argv[i + 1], face.peer);
+        if (!face.client)
+          return 1;
+        i += 2;
+      }
+      else if (arg == "--prefix" && i + 1 < argc && m_links) {
+        ndn::Name name(argv[++i]);
+        m_faces[m_links - 1].prefixes.emplace_back(componentsOf(name), name.toUri());
+      }
+      else {
+        return 2;
+      }
+    }
+    m_end = m_links;
+    struct sigaction action{};
+    sigemptyset(&action.sa_mask);
+    action.sa_handler = onSignal;
+    sigaction(SIGINT, &action, nullptr);
+    sigaction(SIGTERM, &action, nullptr);
+    action.sa_handler = onSnapshot;
+    sigaction(SIGUSR1, &action, nullptr);
+    if (!listenUnix(m_listener))
+      return 1;
+    std::fprintf(stderr, "FASTNDN_NODE_READY links=%zu\n", m_links);
+    auto nextSweep = Clock::now();
+    while (!gSignalStop) {
+      if (gSnapshot) {
+        gSnapshot = 0;
+        report();
+      }
+      if (Clock::now() >= nextSweep) {
+        sweep();
+        nextSweep = Clock::now() + 50ms;
+      }
+      pollOnce();
+    }
+    report();
+    return 0;
+  }
+
+private:
+  void
+  pollOnce()
+  {
+    std::array<pollfd, MAX_FACES + 1> inputs;
+    std::array<std::size_t, MAX_FACES + 1> slots;
+    inputs[0] = {m_listener.fd, POLLIN, 0};
+    std::size_t count = 1;
+    for (std::size_t i = 0; i < m_end; ++i) {
+      auto& client = m_faces[i].client;
+      if (!client)
+        continue;
+      if (client->dead) {
+        sweep(i);
+        m_faces[i] = {};
+        continue;
+      }
+      slots[count] = i;
+      inputs[count++] = {client->fd, POLLIN, 0};
+      if (!client->backlog.empty())
+        inputs[count - 1].events |= POLLOUT;
+    }
+    if (poll(inputs.data(), count, 50) < 0) {
+      if (errno == EINTR)
+        return;
+      throw std::system_error(errno, std::generic_category(), "poll");
+    }
+    if (inputs[0].revents & POLLIN) {
+      const int fd = accept4(m_listener.fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+      if (fd >= 0) {
+        auto slot = m_links;
+        while (slot < MAX_FACES && m_faces[slot].client)
+          ++slot;
+        if (slot == MAX_FACES)
+          close(fd);
+        else {
+          m_faces[slot].client = std::make_shared<Client>(fd, nullptr, MAX_BACKLOG);
+          m_end = std::max(m_end, slot + 1);
+        }
+      }
+    }
+    for (std::size_t j = 1; j < count; ++j) {
+      const auto events = inputs[j].revents;
+      if (!events)
+        continue;
+      const auto i = slots[j];
+      auto& client = *m_faces[i].client;
+      if (events & (POLLERR | POLLHUP | POLLNVAL)) {
+        if (i < m_links)
+          throw std::runtime_error("UDP link failed");
+        client.dead = true;
+        continue;
+      }
+      if (events & POLLOUT)
+        client.flush();
+      if (!(events & POLLIN))
+        continue;
+      if (i >= m_links) {
+        receiveStream(client, ndn::MAX_NDN_PACKET_SIZE,
+                      [&](const Frame& frame) { process(i, frame); });
+        continue;
+      }
+      std::array<char, ndn::MAX_NDN_PACKET_SIZE + 1> bytes;
+      for (unsigned n = 0; n < 32; ++n) {
+        const auto size = recv(client.fd, bytes.data(), bytes.size(), MSG_DONTWAIT);
+        if (size < 0)
+          break;
+        Frame frame;
+        std::string_view wire(bytes.data(), size);
+        if (parseTlv(wire, frame, ndn::MAX_NDN_PACKET_SIZE) == ParseResult::COMPLETE &&
+            frame.wire.size() == wire.size())
+          process(i, frame);
+        else
+          ++m_invalid;
+      }
+    }
+  }
+
+  void
+  sweep(std::size_t closing = MAX_FACES)
+  {
+    const auto now = Clock::now();
+    for (auto* table : {&m_exact, &m_prefix}) {
+      for (auto it = table->begin(); it != table->end();) {
+        auto& p = it->second;
+        if (closing != MAX_FACES)
+          p.upstream.reset(closing);
+        if (p.expires <= now || p.requester == closing || p.upstream.none())
+          it = table->erase(it);
+        else
+          ++it;
+      }
+    }
+  }
+
+  void
+  sendTo(std::size_t i, std::string_view wire, bool data)
+  {
+    auto& face = m_faces[i];
+    if (face.client->forwardLocked(wire)) {
+      ++(data ? face.out.data : face.out.interests);
+      face.out.bytes += wire.size();
+    }
+  }
+
+  void
+  registerPrefix(std::size_t i, const ndn::Name& command)
+  {
+    using namespace ndn::nfd;
+    static const ndn::Name add("/localhost/nfd/rib/register");
+    static const ndn::Name remove("/localhost/nfd/rib/unregister");
+    if (command.size() < 5 || !(add.isPrefixOf(command) || remove.isPrefixOf(command)))
+      return;
+    const bool insert = add.isPrefixOf(command);
+    ControlParameters p(command[4].blockFromValue());
+    if (insert) {
+      RibRegisterCommand::validateRequest(p);
+      RibRegisterCommand::applyDefaultsToRequest(p);
+    }
+    else {
+      RibUnregisterCommand::validateRequest(p);
+      RibUnregisterCommand::applyDefaultsToRequest(p);
+    }
+    auto& prefixes = m_faces[i].prefixes;
+    const auto path = componentsOf(p.getName());
+    auto it = std::find_if(prefixes.begin(), prefixes.end(),
+                           [&](const auto& row) { return row.first == path; });
+    ndn::mgmt::ControlResponse response(200, "OK");
+    if (p.getFaceId() != 0 || p.hasExpirationPeriod() || path.empty() ||
+        (insert && it == prefixes.end() && prefixes.size() >= MAX_PENDING)) {
+      response = ndn::mgmt::ControlResponse(400, "Unsupported registration");
+    }
+    else {
+      if (insert && it == prefixes.end())
+        prefixes.emplace_back(path, p.getName().toUri());
+      if (!insert && it != prefixes.end())
+        prefixes.erase(it);
+      response.setBody(p.setFaceId(256 + i).wireEncode());
+    }
+    ndn::Data data(command);
+    data.setContent(response.wireEncode());
+    m_keys.sign(data, ndn::signingWithSha256());
+    sendTo(i, asWire(data.wireEncode()), true);
+  }
+
+  void
+  process(std::size_t i, const Frame& packet)
+  {
+    Frame name;
+    const bool data = packet.type == ndn::tlv::Data;
+    if ((!data && packet.type != ndn::tlv::Interest) ||
+        parseTlv(packet.value, name, ndn::MAX_NDN_PACKET_SIZE) != ParseResult::COMPLETE ||
+        name.type != ndn::tlv::Name || name.value.empty()) {
+      ++m_invalid;
+      return;
+    }
+    auto& in = m_faces[i].in;
+    ++(data ? in.data : in.interests);
+    in.bytes += packet.wire.size();
+    try {
+      static const auto local = componentsOf(ndn::Name("/localhost"));
+      if (name.value.substr(0, local.size()) == local) {
+        if (!data && i >= m_links)
+          registerPrefix(i, ndn::Name(asBlock(name.wire)));
+        return;
+      }
+      if (data)
+        reply(i, std::string(name.value), packet.wire);
+      else
+        request(i, name, packet);
+    }
+    catch (const std::exception&) {
+      ++m_invalid;
+    }
+  }
+
+  void
+  request(std::size_t i, const Frame& name, const Frame& packet)
+  {
+    auto wire = packet.wire;
+    auto fields = packet.value.substr(name.wire.size());
+    auto lifetime = getLifetime(fields);
+    bool fresh = false, prefix = false, localOnly = false;
+    std::optional<ndn::Interest> parsed;
+    if (lifetime == 0ms) {
+      auto& interest = parsed.emplace(asBlock(wire));
+      const auto ms = interest.getInterestLifetime().count();
+      if (ms <= 0 || ms > 3600000 || !interest.getForwardingHint().empty())
+        return;
+      lifetime = std::chrono::milliseconds(ms);
+      fresh = interest.getMustBeFresh();
+      prefix = interest.getCanBePrefix();
+      if (auto hop = interest.getHopLimit()) {
+        if (!*hop)
+          return;
+        localOnly = *hop == 1;
+        wire = asWire(interest.setHopLimit(*hop - 1).wireEncode());
+      }
+    }
+    else {
+      fresh = !fields.empty() && static_cast<unsigned char>(fields.front()) == ndn::tlv::MustBeFresh;
+    }
+    auto path = name.value;
+    std::optional<Digest> digest;
+    if (!splitDigest(path, digest))
+      return;
+    const std::string key(path);
+    const auto now = Clock::now();
+    if (m_capacity && !prefix) {
+      auto it = m_cache.find(key);
+      ndn::ConstBufferPtr hash;
+      if (it != m_cache.end() && it->second.expires > now &&
+          matchesDigest(digest, it->second.wire, hash)) {
+        ++m_hits;
+        sendTo(i, it->second.wire, true);
+        return;
+      }
+      ++m_misses;
+    }
+
+    Faces upstream;
+    // A more specific local subscription (e.g. an SVS version) inherits
+    // multicast next hops. More specific static Producer routes capture.
+    Faces inherited;
+    std::size_t longest = 0;
+    for (std::size_t j = localOnly ? m_links : 0; j < m_end; ++j) {
+      if (j == m_links && longest == m_group.size() && path.substr(0, longest) == m_group)
+        inherited = upstream;
+      for (const auto& row : m_faces[j].prefixes) {
+        if (row.first.size() >= longest && path.substr(0, row.first.size()) == row.first) {
+          if (longest < row.first.size())
+            upstream.reset();
+          longest = row.first.size();
+          upstream.set(j);
+        }
+      }
+    }
+    upstream |= inherited;
+    upstream.reset(i);
+    if (upstream.none())
+      return;
+    auto& table = prefix ? m_prefix : m_exact;
+    const auto range = table.equal_range(key);
+    bool aggregate = false;
+    for (auto it = range.first; it != range.second; ++it) {
+      auto& p = it->second;
+      if (p.digest != digest || p.fresh != fresh)
+        continue;
+      if (p.requester == i) {
+        table.erase(it);
+        aggregate = false;
+        break;
+      }
+      if (p.expires > now && p.upstream == upstream)
+        aggregate = true;
+    }
+    if (table.size() >= MAX_PENDING * 4)
+      return;
+    table.emplace(key, Pending{i, upstream, now + lifetime, digest, fresh});
+    if (aggregate) {
+      ++m_aggregated;
+      return;
+    }
+    for (std::size_t j = 0; j < m_end; ++j) {
+      if (upstream[j])
+        sendTo(j, wire, false);
+    }
+  }
+
+  void
+  reply(std::size_t i, const std::string& name, std::string_view wire)
+  {
+    Faces targets;
+    ndn::ConstBufferPtr hash;
+    const auto now = Clock::now();
+    auto satisfy = [&](Table& table, auto range) {
+      for (auto it = range.first; it != range.second;) {
+        const auto& p = it->second;
+        if (p.upstream[i] && p.expires > now && matchesDigest(p.digest, wire, hash)) {
+          targets.set(p.requester);
+          it = table.erase(it);
+        }
+        else
+          ++it;
+      }
+    };
+    satisfy(m_exact, m_exact.equal_range(name));
+    if (!m_prefix.empty()) {
+      std::string_view rest(name);
+      while (!rest.empty()) {
+        Frame part;
+        if (parseTlv(rest, part, ndn::MAX_NDN_PACKET_SIZE) != ParseResult::COMPLETE)
+          return;
+        rest.remove_prefix(part.wire.size());
+        satisfy(m_prefix, m_prefix.equal_range(name.substr(0, name.size() - rest.size())));
+      }
+    }
+    if (targets.none())
+      return;
+    for (std::size_t j = 0; j < m_end; ++j) {
+      if (targets[j])
+        sendTo(j, wire, true);
+    }
+    if (m_capacity)
+      store(name, wire, now);
+  }
+
+  void
+  store(const std::string& key, std::string_view wire, Clock::time_point now)
+  {
+    const auto ms = ndn::Data(asBlock(wire)).getFreshnessPeriod().count();
+    if (ms <= 0)
+      return;
+    auto previous = m_cache.find(key);
+    if (previous != m_cache.end()) {
+      m_bytes -= key.size() + previous->second.wire.size();
+      m_order.erase(previous->second.position);
+      m_cache.erase(previous);
+    }
+    // FIFO holds pointers to stable map keys. Cache hits never grow a queue.
+    const auto size = key.size() + wire.size();
+    while (m_cache.size() >= m_capacity || m_bytes + size > MAX_CACHE_BYTES) {
+      auto& oldest = *m_order.front();
+      m_order.pop_front();
+      auto it = m_cache.find(oldest);
+      m_bytes -= oldest.size() + it->second.wire.size();
+      m_cache.erase(it);
+      ++m_evicted;
+    }
+    auto it = m_cache.emplace(key, Entry{std::string(wire),
+      now + std::chrono::milliseconds(std::min<int64_t>(ms, 3600000)), {}}).first;
+    it->second.position = m_order.insert(m_order.end(), &it->first);
+    m_bytes += size;
+  }
+
+  void
+  report() const
+  {
+    std::ostringstream out;
+    out << "FASTNDN_SNAPSHOT\n";
+    for (std::size_t i = 0; i < m_links; ++i) {
+      const auto& f = m_faces[i];
+      out << "face " << i << " " << f.peer << " " << f.in.interests << " " << f.in.data
+          << " " << f.in.bytes << " " << f.out.interests << " " << f.out.data
+          << " " << f.out.bytes << " " << f.client->dropped << "\n";
+      for (const auto& row : f.prefixes)
+        out << "route " << i << " " << row.second << "\n";
+    }
+    out << "cs capacity=" << m_capacity << " nEntries=" << m_cache.size()
+        << " nBytes=" << m_bytes << " nHits=" << m_hits << " nMisses=" << m_misses
+        << " nEvicted=" << m_evicted << " aggregated=" << m_aggregated
+        << " invalid=" << m_invalid << "\nFASTNDN_END\n";
+    std::fputs(out.str().c_str(), stderr);
+  }
+
+private:
+  std::string m_group;
+  Listener m_listener;
+  ndn::KeyChain m_keys{"pib-memory:", "tpm-memory:"};
+  std::array<Face, MAX_FACES> m_faces;
+  std::size_t m_links = 0, m_end = 0;
+  Table m_exact, m_prefix;
+  std::unordered_map<std::string, Entry> m_cache;
+  std::list<const std::string*> m_order;
+  std::size_t m_capacity = 0, m_bytes = 0;
+  std::uint64_t m_hits = 0, m_misses = 0, m_evicted = 0, m_aggregated = 0, m_invalid = 0;
+};
+
 } // namespace
 
 int
 main(int argc, char** argv)
 {
+  if (argc > 1 && std::string_view(argv[1]) == "--node") {
+    try {
+      return FastNode().run(argc, argv);
+    }
+    catch (const std::exception& error) {
+      std::fprintf(stderr, "Fast node: %s\n", error.what());
+      return 1;
+    }
+  }
   std::string socketPath = "/tmp/fast-ndn-forwarding.sock";
   unsigned workersCount = DEFAULT_WORKERS;
   bool workersSpecified = false;
@@ -818,26 +1388,9 @@ main(int argc, char** argv)
 
   std::vector<pollfd> inputs;
   for (auto& listener : server.listeners) {
-    sockaddr_un address{};
-    const auto& path = listener->path;
-    if (path.empty() || path.size() >= sizeof(address.sun_path)) {
-      std::fprintf(stderr, "invalid socket path\n");
-      return 2;
-    }
-    address.sun_family = AF_UNIX;
-    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
-    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0 || bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-      std::fprintf(stderr, "bind %s: %s\n", path.c_str(), std::strerror(errno));
-      if (fd >= 0)
-        close(fd);
+    if (!listenUnix(*listener))
       return 1;
-    }
-    listener->fd = fd;
-    if (listen(fd, MAX_CLIENTS) != 0) {
-      std::fprintf(stderr, "listen %s: %s\n", path.c_str(), std::strerror(errno));
-      return 1;
-    }
+    const int fd = listener->fd;
     inputs.push_back({fd, POLLIN, 0});
   }
 

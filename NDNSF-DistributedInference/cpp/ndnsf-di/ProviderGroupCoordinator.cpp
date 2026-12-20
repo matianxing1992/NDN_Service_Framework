@@ -1082,7 +1082,7 @@ ProviderGroupCoordinator::RuntimeKeySnapshot::RuntimeKeySnapshot(
 {
 }
 
-ProviderGroupCoordinator::DirectionBatch::~DirectionBatch()
+ProviderGroupCoordinator::SegmentBatch::~SegmentBatch()
 {
   cleanse(key);
 }
@@ -2494,17 +2494,17 @@ ProviderGroupCoordinator::openBoundSegment(
   const NdnsfDataV1Segment& segment,
   ndn::span<const std::uint8_t> ciphertext,
   const std::string& canonicalName,
-  const RuntimeKeySnapshot& snapshot, DirectionBatch* batch)
+  const RuntimeKeySnapshot& snapshot, SegmentBatch* batch)
 {
   const auto statistics = m_options.workStatistics.lock();
   NativeWorkScope openWork(statistics, "tensor-segment-open", NativeWorkKind::LOCAL);
   NativeWorkScope bindingWork(statistics, "tensor-segment-binding", NativeWorkKind::LOCAL);
-  // Only the frozen EP3 manifest on this group may reuse validation and
+  // Only the frozen compact manifest on this group may reuse validation and
   // derivation. The key generation also changes on cancellation/replacement.
   if (batch && (&batch->owner != this || &batch->manifest != &manifest ||
                 !manifest.externalSegmentDigests ||
                 (!batch->key.empty() && batch->generation != snapshot.generation)))
-    throw std::runtime_error("EP segment changed operation key context");
+    throw std::runtime_error("segment changed operation key context");
   if (!batch || batch->key.empty())
     validateManifestAgainstCapability(manifest);
   auto digest = manifestDigestForTransport(manifest);
@@ -2526,19 +2526,16 @@ ProviderGroupCoordinator::openBoundSegment(
     throw std::runtime_error("NDNSF_DATA_V1 nonce derivation mismatch");
   }
   bindingWork.finish();
-  NativeWorkScope keyWork(statistics, "tensor-operation-key-derive", NativeWorkKind::LOCAL);
   ndn::Buffer singleKey;
-  if (!batch) {
-    singleKey = deriveOperationKeyWithDigest(snapshot.key, m_capability, manifest, digest);
+  auto& operationKey = batch ? batch->key : singleKey;
+  if (operationKey.empty()) {
+    NativeWorkScope keyWork(statistics, "tensor-operation-key-derive", NativeWorkKind::LOCAL);
+    if (batch) batch->generation = snapshot.generation;
+    operationKey = deriveOperationKeyWithDigest(snapshot.key, m_capability, manifest, digest);
   }
-  else if (batch->key.empty()) {
-    batch->generation = snapshot.generation;
-    batch->key = deriveOperationKeyWithDigest(snapshot.key, m_capability, manifest, digest);
-  }
-  keyWork.finish();
   NativeWorkScope decryptWork(statistics, "tensor-segment-aead-open", NativeWorkKind::LOCAL);
   auto plaintext = NdnsfCollectiveControl::openWithCiphertext(
-    segment, ciphertext, batch ? batch->key : singleKey, canonicalName, batch != nullptr);
+    segment, ciphertext, operationKey, canonicalName, batch && batch->directionMac);
   decryptWork.finish();
   if (!manifest.externalSegmentDigests &&
       hex(plaintext) != manifest.orderedSegmentDigests[segment.descriptor.segmentNo]) {
@@ -2647,7 +2644,7 @@ ProviderGroupCoordinator::acceptAndOpenSegmentWithNameBorrowed(
   const CollectiveOperationManifestV1& manifest,
   const NdnsfDataV1Segment& segment,
   ndn::span<const std::uint8_t> ciphertext,
-  const ExactSegmentName& expectedDataName, DirectionBatch* batch)
+  const ExactSegmentName& expectedDataName, SegmentBatch* batch)
 {
   // Resolve the signed rank to one complete admitted Producer and validate the
   // owned name before touching runtime key, progress or replay state.
@@ -2666,7 +2663,7 @@ ProviderGroupCoordinator::acceptAndOpenBoundSegment(
   const CollectiveOperationManifestV1& manifest,
   const NdnsfDataV1Segment& segment,
   ndn::span<const std::uint8_t> ciphertext,
-  const std::string& canonicalName, DirectionBatch* batch)
+  const std::string& canonicalName, SegmentBatch* batch)
 {
   const auto snapshot = captureRuntimeKey();
   {

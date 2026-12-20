@@ -478,21 +478,24 @@ private:
     ProviderGroupBytes key;
     std::uint64_t generation;
   };
-  // One EP fetch owns its immutable operation context. No key survives the fetch.
-  struct DirectionBatch
+  // One compact fetch owns its immutable operation context. No key survives the fetch.
+  struct SegmentBatch
   {
-    DirectionBatch(const ProviderGroupCoordinator& group, CollectiveOperationManifestV1&& first)
+    SegmentBatch(const ProviderGroupCoordinator& group, CollectiveOperationManifestV1&& first,
+                 bool usesDirectionMac)
       : owner(group)
       , manifest(std::move(first))
+      , directionMac(usesDirectionMac)
     {
     }
 
-    ~DirectionBatch();
-    DirectionBatch(const DirectionBatch&) = delete;
-    DirectionBatch& operator=(const DirectionBatch&) = delete;
+    ~SegmentBatch();
+    SegmentBatch(const SegmentBatch&) = delete;
+    SegmentBatch& operator=(const SegmentBatch&) = delete;
 
     const ProviderGroupCoordinator& owner;
     const CollectiveOperationManifestV1 manifest;
+    const bool directionMac;
     ndn::Buffer key;
     std::uint64_t generation = 0;
   };
@@ -595,18 +598,18 @@ private:
                    const NdnsfDataV1Segment& segment,
                    ndn::span<const std::uint8_t> ciphertext,
                    const std::string& canonicalName,
-                   const RuntimeKeySnapshot& snapshot, DirectionBatch* batch = nullptr);
+                   const RuntimeKeySnapshot& snapshot, SegmentBatch* batch = nullptr);
   std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
   acceptAndOpenBoundSegment(const CollectiveOperationManifestV1& manifest,
                             const NdnsfDataV1Segment& segment,
                             ndn::span<const std::uint8_t> ciphertext,
-                            const std::string& canonicalName, DirectionBatch* batch = nullptr);
+                            const std::string& canonicalName, SegmentBatch* batch = nullptr);
   std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
   acceptAndOpenSegmentWithNameBorrowed(
     const CollectiveOperationManifestV1& manifest,
     const NdnsfDataV1Segment& segment,
     ndn::span<const std::uint8_t> ciphertext,
-    const ExactSegmentName& expectedDataName, DirectionBatch* batch = nullptr);
+    const ExactSegmentName& expectedDataName, SegmentBatch* batch = nullptr);
   DataSegmentReplayWindow&
   replayWindow(std::uint64_t operationIndex, const std::string& manifestDigest);
 

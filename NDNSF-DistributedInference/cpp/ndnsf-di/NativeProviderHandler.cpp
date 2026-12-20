@@ -4531,8 +4531,10 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
                                       bool deferInlineRootSetup = false) {
         ProviderRoleWorker::DependencyReadySubmitter submitReady;
         if (useCoreFetchWorker) {
-          submitReady = [submit = ctx.makeDependencyCompletionSubmitter(shareReadyCompletions)](
-              auto task) {
+          const bool parallelInputs = std::any_of(executionPlan.dependencies.begin(),
+            executionPlan.dependencies.end(), isSharedTensorPartial);
+          auto submit = ctx.makeDependencyCompletionSubmitter(shareReadyCompletions, parallelInputs);
+          submitReady = [submit = std::move(submit)](auto task) {
             return submit(std::move(task.run));
           };
         }

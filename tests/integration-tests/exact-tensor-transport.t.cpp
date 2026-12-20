@@ -1207,6 +1207,11 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       requestId.toUri(), "attempt-1", planDigest, groupId, 3, std::move(members),
       permittedOperations, inflightBudget,
       pair ? 200 : shortDeadline ? 700 : 5000, shortDeadline ? 1800 : 30000);
+  const auto consumerWork = (mode == "prefetch" || mode == "prefetch-renewals" || adaptiveWindow ||
+                             manifestAuthenticated || shareApplicationWorker ||
+                             holdManifestMember)
+    ? makeNativeWorkStatistics() : nullptr;
+  if (mode == "prefetch") options.workStatistics = consumerWork;
   if (pair) options.localProvider = consumer.getName().toUri();
   auto consumerCoordinator = std::make_shared<ProviderGroupCoordinator>(options);
   if (pair) {
@@ -1428,10 +1433,6 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   }
   const auto producerWork = (mode == "prefetch" || sharedFanout || largeDiskPublication)
     ? makeNativeWorkStatistics() : nullptr;
-  const auto consumerWork = (mode == "prefetch" || mode == "prefetch-renewals" || adaptiveWindow ||
-                             manifestAuthenticated || shareApplicationWorker ||
-                             holdManifestMember)
-    ? makeNativeWorkStatistics() : nullptr;
   NdnsfCollaborationDependencyIo producerIo(
       producerContext, 5000, chunkSize, 60000, producerCoordinator, nullptr, 0, producerWork,
       largeDiskPublication ? 64U << 20 : mode == "disk" ? 1U << 20 : 0U,
@@ -1448,6 +1449,24 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   }
   auto applicationWorker = shareApplicationWorker ? std::make_unique<ProviderRoleWorker>(1)
                                                  : nullptr;
+  if (mode == "shared-tp-partial") {
+    // A pending completion must not serialize the other independent SUM inputs.
+    const auto submit = consumerContext.makeDependencyCompletionSubmitter(false, true);
+    std::promise<void> gate;
+    const auto release = gate.get_future().share();
+    auto started = std::make_shared<std::promise<void>>();
+    auto other = std::make_shared<std::promise<void>>();
+    BOOST_REQUIRE(submit([started, release] {
+      started->set_value();
+      release.wait_for(3s);
+    }));
+    BOOST_REQUIRE(started->get_future().wait_for(1s) == std::future_status::ready);
+    BOOST_REQUIRE(submit([other] { other->set_value(); }));
+    BOOST_CHECK(other->get_future().wait_for(1s) == std::future_status::ready);
+    gate.set_value();
+    BOOST_CHECK_EQUAL(ndn_service_framework::test::TensorOriginalOracle::startedFetchWorkers(
+                        consumer), 2U);
+  }
   const auto submitCore = shareCoreHandler || readyExecutor == ReadyExecutor::CORE_FETCH
     ? consumerContext.makeDependencyCompletionSubmitter(shareCoreHandler)
     : std::function<bool(std::function<void()>)>{};
@@ -2896,6 +2915,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       BOOST_CHECK_GT(lookup.calls, 0U);
     }
     const auto snapshot = consumerWork->snapshot();
+    BOOST_CHECK_EQUAL(snapshot.phases.at("tensor-operation-key-derive").calls, 1U);
+    BOOST_CHECK_EQUAL(snapshot.phases.at("tensor-segment-open").calls, 13U);
     BOOST_REQUIRE(snapshot.phases.count("dependency-prefetch-worker"));
     const auto& prefetchWorker = snapshot.phases.at("dependency-prefetch-worker");
     BOOST_CHECK(prefetchWorker.kind == NativeWorkKind::LOCAL);

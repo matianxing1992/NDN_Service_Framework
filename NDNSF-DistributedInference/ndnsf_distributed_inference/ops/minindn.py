@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -53,6 +54,7 @@ class MiniNdnFacility:
         self.network = None
         self.hosts = {}
         self.egress = []
+        self.fast_nodes = {}
         self.switched = False
         self.children = []
         self.record = {'schema': 'ndnsf-di-minindn-facility-v1', 'status': 'STARTING',
@@ -247,6 +249,22 @@ class MiniNdnFacility:
                     links.append(link_row)
             row = dict(host=node['host'], links=links, socket=node['nfd']['socket'])
             snapshot[source] = row
+            if source in self.fast_nodes:
+                child, log = self.fast_nodes[source]
+                with log.open() as stream:
+                    stream.seek(0, os.SEEK_END)
+                    child.send_signal(signal.SIGUSR1)
+                    with _bounded(self.deadline):
+                        text = ''
+                        while 'FASTNDN_END' not in text:
+                            guard()
+                            text += stream.read()
+                            if child.poll() is not None:
+                                raise cluster.ClusterError('FAST_NODE_STOPPED:' + source)
+                            time.sleep(0.01)
+                row['fast'] = text.split('FASTNDN_SNAPSHOT\n', 1)[1].split('FASTNDN_END', 1)[0]
+                row['cs'] = next(line for line in row['fast'].splitlines() if line.startswith('cs '))
+                continue
             for kind in ('face', 'fib', 'route', 'strategy', 'cs'):
                 verb = 'info' if kind == 'cs' else 'list'
                 child, row[kind] = self.management(source, ['nfdc', kind, verb])
@@ -306,6 +324,7 @@ class MiniNdnFacility:
             return match.group(1)
 
         with _bounded(self.deadline):
+            fast = self.config['platform'].get('forwarder') == 'fast'
             for source, node in nodes.items():
                 faces = {}
                 distances, queue = {}, [(0, source, '')]
@@ -329,6 +348,9 @@ class MiniNdnFacility:
                     if any(source == owner and destination == ids[row['to']] and
                            hop_node != destination for owner, _, _, row in self.egress):
                         raise cluster.ClusterError('MININDN_SHAPED_ROUTE_NOT_DIRECT')
+                    if fast:
+                        faces.setdefault(hop_node, set()).add(prefix)
+                        continue
                     if hop_node not in faces:
                         faces[hop_node] = create_face(source, address, nodes[hop_node]['nfd']['port'])
                     # A Producer below a multicast group must not inherit the group's
@@ -338,6 +360,39 @@ class MiniNdnFacility:
                     if prefix.startswith(self.config['network']['group'].rstrip('/') + '/'):
                         route.append('capture')
                     apply(source, route)
+                if fast:
+                    binary = Path(self.config['release']['prefix']) / 'bin/fast-ndn-forwarding'
+                    socket = Path(node['nfd']['socket'])
+                    socket.parent.mkdir(parents=True, exist_ok=True)
+                    argv = [str(binary), '--node', str(socket), '--cs-max-packets',
+                            str(node['nfd'].get('cs_max_packets', 0)), '--multicast',
+                            self.config['network']['group']]
+                    for neighbor, prefixes in faces.items():
+                        local = graph[neighbor][source][1]
+                        peer = graph[source][neighbor][1]
+                        argv.extend(['--link', f"{local}:{node['nfd']['port']}",
+                                     f"{peer}:{nodes[neighbor]['nfd']['port']}"])
+                        for prefix in sorted(prefixes):
+                            argv.extend(['--prefix', prefix])
+                    name = 'nfd.' + source
+                    home = self.root / ('nfd-' + source)
+                    cluster._private_directory(home)
+                    env = cluster._environment(home, str(socket), name, self.state)
+                    child, row = spawn(name, 'nfd', argv, env, source)
+                    children.append(({'id': name, 'kind': 'nfd'}, child, row))
+                    log = Path(row['log'])
+                    while 'FASTNDN_NODE_READY' not in log.read_text():
+                        guard()
+                        if child.poll() is not None:
+                            raise cluster.ClusterError('FAST_NODE_START_FAILED:' + source)
+                        time.sleep(0.01)
+                    info = socket.lstat()
+                    if not stat.S_ISSOCK(info.st_mode):
+                        raise cluster.ClusterError('FAST_NODE_SOCKET_MISSING:' + source)
+                    row['socket'] = dict(path=str(socket),
+                                         identity=[info.st_dev, info.st_ino, info.st_mtime_ns])
+                    self.fast_nodes[source] = (child, log)
+                    self._save()
 
             for router, node in nodes.items():
                 if 'fast_tensor_port' not in node:
