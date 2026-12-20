@@ -856,7 +856,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool largerDiskSegments = mode == "large-disk-publication-7600";
   const bool largeDiskPublication = mode == "large-disk-publication" || largerDiskSegments;
   const bool sharedCancellation = mode == "shared-tp-cancel";
-  const bool sharedFanout = mode == "shared-tp-partial" || sharedCancellation;
+  const bool sharedWindow = mode == "shared-tp-window";
+  const bool sharedFanout = mode == "shared-tp-partial" || sharedCancellation || sharedWindow;
   const bool manifestLate = mode == "manifest-late";
   const bool manifestTimeout = mode == "manifest-timeout";
   const bool segmentTimeout = mode == "segment-timeout";
@@ -1242,7 +1243,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   endpoint.operation = operation.kind;
   endpoint.round = operation.operationIndex;
   endpoint.namingOperationStride = feedback ? 3 : 0;
-  if (observedSizing) endpoint.namingOperationStride = 8;
+  if (observedSizing || sharedWindow) endpoint.namingOperationStride = 8;
   endpoint.sourceKind = "ROLE";
   endpoint.producerRole = feedback ? "S1R0" : "S0R0";
   endpoint.producerRank = 0;
@@ -1264,6 +1265,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   if (manifestAuthenticated) {
     endpoint.segmentManifest = TensorSegmentManifestGeometry{manifestSourceSegments, 7000, !overlap};
   }
+  if (sharedWindow)
+    endpoint.segmentManifest = TensorSegmentManifestGeometry{21, 7000, false};
   if (serialMember) {
     endpoint.segmentManifest = TensorSegmentManifestGeometry{
       static_cast<std::uint32_t>(operation.maxSegments), 7000, true};
@@ -1369,6 +1372,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   TensorBundle original;
   original.name = endpoint.tensorId;
   original.payload.resize(inlineOversize ? chunkSize + 17 :
+    sharedWindow ? 20 * chunkSize + 17 :
     rollingMembers ? 6 * chunkSize + 17 :
     (mode == "inline-single" || deferredInlineRoot || deferredBarrier) ? 5994 :
     manifestAuthenticated ? (manifestSourceSegments - 1) * chunkSize + 17 :
@@ -2345,8 +2349,18 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
         otherWires.emplace(data.getName(), ndn::Buffer(wire.begin(), wire.end()));
         otherFace.receive(data);
       });
-    holdManifestInterests = sharedCancellation;
+    holdManifestInterests = sharedCancellation || sharedWindow;
     auto first = consumerIo.prefetchInput("session-v3", edge);
+    if (sharedWindow) {
+      environment.pumpUntil([&] {
+        return !heldManifestInterests.empty() && requestedSegments.size() >= 15;
+      });
+      BOOST_REQUIRE_EQUAL(heldManifestInterests.size(), 1U);
+      BOOST_REQUIRE_EQUAL(requestedSegments.size(), 15U);
+      BOOST_CHECK(first.wait_for(0ms) == std::future_status::timeout);
+      holdManifestInterests = false;
+      producerFace.receive(heldManifestInterests.front());
+    }
     if (sharedCancellation) {
       environment.pumpUntil([&] { return !heldManifestInterests.empty(); });
       BOOST_REQUIRE(!heldManifestInterests.empty());
@@ -4283,6 +4297,10 @@ BOOST_AUTO_TEST_CASE(PooledFinalizePrefetchAbandonmentCancelsAndDrains)
   runTransfer("cancel", true, 0, 1, true);
 }
 BOOST_AUTO_TEST_CASE(ExactTensorRetryReusesOriginalSignedPacketsAndRejectsConflicts) { runTransfer("reuse"); }
+BOOST_AUTO_TEST_CASE(SharedTpPartialFillsOneWindowAndRefillsAfterRoot)
+{
+  runTransfer("shared-tp-window", true);
+}
 BOOST_AUTO_TEST_CASE(SharedTpPartialReachesTwoProvidersAsOneOriginal)
 {
   runTransfer("shared-tp-partial", false);

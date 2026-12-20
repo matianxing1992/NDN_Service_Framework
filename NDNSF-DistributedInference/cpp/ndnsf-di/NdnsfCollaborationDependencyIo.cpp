@@ -10,6 +10,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/pipeline-activation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-ready-notification.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
+#include "ndn-service-framework/exact-data-congestion-window.hpp"
 
 #include <ndn-cxx/util/scope.hpp>
 
@@ -45,12 +46,13 @@ tensorReadWindow(const DependencyEdge& edge, std::uint64_t wireLimit, bool membe
   const auto packets = wireLimit / ndn::MAX_NDN_PACKET_SIZE;
   if (edge.operationKind == "TENSOR_PARTIAL" &&
       (membersOnly || edge.consumerRoles.size() > 1)) {
-    // Each peer can have two partials in flight. Cap both the peer and
-    // the burst for one SUM, keeping the initial window full for three peers.
-    constexpr std::size_t PER_PEER = 8;
-    constexpr std::size_t PER_SUM = 24;
+    // Shared sources have one signed root and independent per-peer windows.
+    // Bound each SUM to three initial windows, including the root Interests.
+    constexpr auto INITIAL = ndn_service_framework::detail::ExactDataCongestionWindow::INITIAL_WINDOW;
+    constexpr std::size_t PAIR_LIMIT = 8;
     const auto peers = std::max<std::size_t>(1, edge.consumerRoles.size());
-    const auto batchLimit = std::clamp<std::size_t>(PER_SUM / peers, 1, PER_PEER);
+    const auto perPeer = membersOnly || peers == 1 ? PAIR_LIMIT : INITIAL;
+    const auto batchLimit = std::clamp<std::size_t>(3 * INITIAL / peers, 1, perPeer);
     return std::min<std::uint64_t>(packets, batchLimit);
   }
   // Bound queued MAC validation for large sparse returns.
