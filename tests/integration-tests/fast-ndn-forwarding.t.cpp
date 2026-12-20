@@ -654,3 +654,65 @@ BOOST_AUTO_TEST_CASE(FastNodeInheritsGroupAcrossVersionedLocalRegistration)
   expectQuiet(participant);
   check(server.stop(), "Fast node shutdown");
 }
+
+BOOST_AUTO_TEST_CASE(FastNodeBoundsUdpBurstsAndKeepsOnlyFreshOriginals)
+{
+  using Udp = boost::asio::ip::udp;
+  boost::asio::io_context io;
+  const Udp::endpoint local(boost::asio::ip::address_v4::loopback(), 0);
+  Udp::socket peer(io, local), reservation(io, local);
+  const auto address = [](const Udp::endpoint& ep) {
+    return "127.0.0.1:" + std::to_string(ep.port());
+  };
+  const auto target = reservation.local_endpoint();
+  reservation.close();
+  Forwarder server({ndnsf::test::testBinaryPath("fast-ndn-forwarding").string(),
+                    "--node", "n", "--cs-max-packets", "2",
+                    "--link", address(target), address(peer.local_endpoint()), "--prefix", "/p"});
+  auto reader = server.connect("n");
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto cert = keys.createIdentity(ndn::Name("/p")).getDefaultKey().getDefaultCertificate();
+  std::vector<ndn::Block> packets;
+  pollfd network{peer.native_handle(), POLLIN, 0};
+  auto request = [&](const ndn::Name& name) {
+    auto wire = interest(name);
+    sendFrame(reader, wire);
+    check(poll(&network, 1, 2000) == 1, "missing upstream Interest");
+    std::array<uint8_t, ndn::MAX_NDN_PACKET_SIZE> bytes;
+    const auto size = peer.receive(boost::asio::buffer(bytes));
+    BOOST_REQUIRE_EQUAL(size, wire.size());
+    BOOST_CHECK(std::equal(bytes.begin(), bytes.begin() + size, wire.data()));
+  };
+  for (unsigned i = 0; i < 19; ++i) {
+    ndn::Data packet(ndn::Name("/p").appendSegment(i));
+    request(packet.getName());
+    packet.setFreshnessPeriod(ndn::time::milliseconds(i == 18 ? 0 : 60000));
+    packet.setContent(std::vector<uint8_t>(4100, 1));
+    keys.sign(packet, i == 17 ? ndn::security::signingByCertificate(cert)
+                              : ndn::signingWithSha256());
+    if (i == 0) {
+      // A truncated datagram must not masquerade as a maximum-sized Data.
+      const auto size = ndn::MAX_NDN_PACKET_SIZE - packet.wireEncode().size() + 4100;
+      packet.setContent(std::vector<uint8_t>(size, 1));
+      keys.sign(packet, ndn::signingWithSha256());
+      const auto& full = packet.wireEncode();
+      BOOST_REQUIRE_EQUAL(full.size(), ndn::MAX_NDN_PACKET_SIZE);
+      ndn::Buffer oversized(full.begin(), full.end());
+      oversized.push_back(0);
+      peer.send_to(boost::asio::buffer(oversized.data(), oversized.size()), target);
+      expectQuiet(reader);
+    }
+    packets.push_back(packet.wireEncode());
+  }
+  for (const auto& packet : packets)
+    peer.send_to(boost::asio::buffer(packet.data(), packet.size()), target);
+  for (const auto& packet : packets)
+    expectFrame(reader, packet);
+  for (auto i : {16, 17}) {
+    sendFrame(reader, interest(ndn::Data(packets[i]).getFullName()));
+    expectFrame(reader, packets[i]);
+  }
+  request(ndn::Data(packets[15]).getName());
+  request(ndn::Data(packets[18]).getName());
+  check(server.stop(), "Fast node shutdown");
+}

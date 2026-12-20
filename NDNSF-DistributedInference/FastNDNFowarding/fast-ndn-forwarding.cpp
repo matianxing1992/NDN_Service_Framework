@@ -3,6 +3,7 @@
 // The endpoints still own object validation, trust, and service permission.
 
 #include <ndn-cxx/interest.hpp>
+#include <ndn-cxx/meta-info.hpp>
 #include <ndn-cxx/mgmt/control-response.hpp>
 #include <ndn-cxx/mgmt/nfd/control-command.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
@@ -775,6 +776,30 @@ matchesDigest(const std::optional<Digest>& expected, std::string_view wire,
   return std::equal(digest->begin(), digest->end(), expected->begin());
 }
 
+// The PIT has matched the complete Name. For the ordinary digest-signed
+// envelope, decode just MetaInfo without copying the payload or rebuilding
+// every Name component. Let ndn-cxx handle every other Data format.
+std::int64_t
+cacheFreshnessMs(const Frame& packet, std::string_view fields)
+{
+  static const auto digestInfo = ndn::SignatureInfo(ndn::tlv::DigestSha256).wireEncode();
+  auto take = [&](Frame& field, std::uint32_t type) {
+    if (parseTlv(fields, field, ndn::MAX_NDN_PACKET_SIZE) != ParseResult::COMPLETE ||
+        field.type != type)
+      return false;
+    fields.remove_prefix(field.wire.size());
+    return true;
+  };
+  Frame meta, field;
+  if (take(meta, ndn::tlv::MetaInfo) && take(field, ndn::tlv::Content) &&
+      take(field, ndn::tlv::SignatureInfo) && field.wire == asWire(digestInfo) &&
+      take(field, ndn::tlv::SignatureValue) && field.value.size() == ndn::util::Sha256::DIGEST_SIZE &&
+      fields.empty()) {
+    return ndn::MetaInfo(asBlock(meta.wire)).getFreshnessPeriod().count();
+  }
+  return ndn::Data(asBlock(packet.wire)).getFreshnessPeriod().count();
+}
+
 // A single poll loop owns the node. Slots are released only after removing
 // their registrations and pending traffic. No packet can outlive its face.
 class FastNode
@@ -932,14 +957,22 @@ private:
                       [&](const Frame& frame) { process(i, frame); });
         continue;
       }
-      std::array<char, ndn::MAX_NDN_PACKET_SIZE + 1> bytes;
-      for (unsigned n = 0; n < 32; ++n) {
-        const auto size = recv(client.fd, bytes.data(), bytes.size(), MSG_DONTWAIT);
-        if (size < 0)
-          break;
+      // Drain one bounded burst per ready link. Never wait to fill it.
+      constexpr std::size_t BURST = 8;
+      std::array<std::array<char, ndn::MAX_NDN_PACKET_SIZE>, BURST> bytes;
+      std::array<iovec, BURST> buffers;
+      std::array<mmsghdr, BURST> messages{};
+      for (std::size_t n = 0; n < BURST; ++n) {
+        buffers[n] = {bytes[n].data(), bytes[n].size()};
+        messages[n].msg_hdr.msg_iov = &buffers[n];
+        messages[n].msg_hdr.msg_iovlen = 1;
+      }
+      const auto received = recvmmsg(client.fd, messages.data(), BURST, MSG_DONTWAIT, nullptr);
+      for (int n = 0; n < received; ++n) {
         Frame frame;
-        std::string_view wire(bytes.data(), size);
-        if (parseTlv(wire, frame, ndn::MAX_NDN_PACKET_SIZE) == ParseResult::COMPLETE &&
+        std::string_view wire(bytes[n].data(), messages[n].msg_len);
+        if (!(messages[n].msg_hdr.msg_flags & MSG_TRUNC) &&
+            parseTlv(wire, frame, ndn::MAX_NDN_PACKET_SIZE) == ParseResult::COMPLETE &&
             frame.wire.size() == wire.size())
           process(i, frame);
         else
@@ -1037,7 +1070,7 @@ private:
         return;
       }
       if (data)
-        reply(i, std::string(name.value), packet.wire);
+        reply(i, name, packet);
       else
         request(i, name, packet);
     }
@@ -1140,8 +1173,10 @@ private:
   }
 
   void
-  reply(std::size_t i, const std::string& name, std::string_view wire)
+  reply(std::size_t i, const Frame& label, const Frame& packet)
   {
+    const auto wire = packet.wire;
+    std::string name(label.value);
     Faces targets;
     ndn::ConstBufferPtr hash;
     const auto now = Clock::now();
@@ -1158,13 +1193,16 @@ private:
     };
     satisfy(m_exact, m_exact.equal_range(name));
     if (!m_prefix.empty()) {
+      std::string key;
+      key.reserve(name.size());
       std::string_view rest(name);
       while (!rest.empty()) {
         Frame part;
         if (parseTlv(rest, part, ndn::MAX_NDN_PACKET_SIZE) != ParseResult::COMPLETE)
           return;
         rest.remove_prefix(part.wire.size());
-        satisfy(m_prefix, m_prefix.equal_range(name.substr(0, name.size() - rest.size())));
+        key.append(part.wire);
+        satisfy(m_prefix, m_prefix.equal_range(key));
       }
     }
     if (targets.none())
@@ -1174,13 +1212,14 @@ private:
         sendTo(j, wire, true);
     }
     if (m_capacity)
-      store(name, wire, now);
+      store(std::move(name), packet, packet.value.substr(label.wire.size()), now);
   }
 
   void
-  store(const std::string& key, std::string_view wire, Clock::time_point now)
+  store(std::string key, const Frame& packet, std::string_view fields, Clock::time_point now)
   {
-    const auto ms = ndn::Data(asBlock(wire)).getFreshnessPeriod().count();
+    const auto wire = packet.wire;
+    const auto ms = cacheFreshnessMs(packet, fields);
     if (ms <= 0)
       return;
     auto previous = m_cache.find(key);
@@ -1199,7 +1238,7 @@ private:
       m_cache.erase(it);
       ++m_evicted;
     }
-    auto it = m_cache.emplace(key, Entry{std::string(wire),
+    auto it = m_cache.emplace(std::move(key), Entry{std::string(wire),
       now + std::chrono::milliseconds(std::min<int64_t>(ms, 3600000)), {}}).first;
     it->second.position = m_order.insert(m_order.end(), &it->first);
     m_bytes += size;
