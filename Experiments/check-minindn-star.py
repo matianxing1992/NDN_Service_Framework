@@ -56,6 +56,8 @@ def check_snapshot(config, snapshot):
                     not re.search(r'\bloss\b', link['qdisc']) and
                     re.search(r'\brate (?:1Gbit|1000Mbit)\b', link['class']),
                     'link parameters ' + name)
+            if 'mtu' in config.get('platform', {}):
+                require(link.get('mtu') == config['platform']['mtu'], 'link MTU ' + name)
             addresses[link['peer_ip'] + ':' + str(nodes[peer]['nfd']['port'])] = peer
         require(len(row['links']) == len(peers) and set(addresses.values()) == peers,
                 'adjacency ' + name)

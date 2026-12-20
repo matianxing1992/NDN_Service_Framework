@@ -347,7 +347,7 @@ def load_deployment(path, *, prepare_only=False):
     publish_only = config.get('operation') == 'prepare' and model_input.get('mode') == 'publish-stored'
     platform = _object(config["platform"], "platform", {
         "kind", "sif", "sif_sha256", "sif_source", "build_record", "apptainer", "slurm",
-        "topology", "topology_sha256", "egress", "forwarder", "source_cache_payloads", "source_cache_objects",
+        "topology", "topology_sha256", "egress", "forwarder", "mtu", "source_cache_payloads", "source_cache_objects",
         "gguf_shard_source"}, {"kind"})
     if not isinstance(platform["kind"], str) or platform["kind"] not in (
             "host", "minindn", "slurm-apptainer"):
@@ -368,7 +368,10 @@ def load_deployment(path, *, prepare_only=False):
     fast_nodes = platform.get('forwarder') == 'fast'
     if 'forwarder' in platform and (not namespaced or not fast_nodes or benchmark):
         _fail("platform.forwarder", "fast requires a MiniNDN inference deployment")
-    if namespaced and platform.keys() - {"egress", "forwarder"} != {"kind", "topology", "topology_sha256"}:
+    if 'mtu' in platform and (
+            not namespaced or _integer(platform['mtu'], 'platform.mtu', 68) > 65535):
+        _fail('platform.mtu', 'expected a MiniNDN IPv4 interface MTU of 68..65535')
+    if namespaced and platform.keys() - {"egress", "forwarder", "mtu"} != {"kind", "topology", "topology_sha256"}:
         _fail("platform", "minindn requires kind, topology and topology_sha256")
     if not local and platform.keys() & {"topology", "topology_sha256", "egress"}:
         _fail("platform", "Slurm cannot declare MiniNDN inputs")

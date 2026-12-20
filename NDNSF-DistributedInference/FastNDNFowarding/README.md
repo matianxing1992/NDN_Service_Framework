@@ -68,7 +68,10 @@ deployment on a tree. Omit `fast_tensor_port`. The default remains NFD.
 The launcher starts one installed Fast process per namespace, including the
 router, under the existing `nfd.<node>` placement and cleanup slot. Applications
 connect through the node's Unix socket. All inter-node traffic uses the existing
-links and ports. For example, a leaf can run
+links and ports. Set the optional MiniNDN `platform.mtu` in bytes to compare
+link MTUs. The launcher sets both ends before starting forwarders and checks
+the live values in both snapshots. Omitting the field retains MiniNDN's MTU.
+For example, a leaf can run
 
 ```sh
 fast-ndn-forwarding --node "$dir/leaf.sock" --cs-max-packets 0 \

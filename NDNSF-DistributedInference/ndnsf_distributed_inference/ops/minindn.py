@@ -199,6 +199,16 @@ class MiniNdnFacility:
                                                    network_namespace=shell['network_namespace'])
         if len({row['network_namespace'] for row in self.record['nodes'].values()}) != len(names):
             raise cluster.ClusterError('MININDN_NAMESPACE_NOT_DISTINCT')
+        mtu = self.config['platform'].get('mtu')
+        if mtu is not None:
+            for node in self.config['nodes']:
+                for interface in self.hosts[node['host']].intfList():
+                    if interface.link:
+                        guard()
+                        child, _ = self.management(node['id'], [
+                            'ip', 'link', 'set', 'dev', interface.name, 'mtu', str(mtu)])
+                        if child.returncode:
+                            raise cluster.ClusterError('MININDN_SET_MTU:' + interface.name)
         self.record['status'] = 'STARTED'
         self._save()
         guard()
@@ -246,6 +256,12 @@ class MiniNdnFacility:
                             source, ['tc', '-s', kind, 'show', 'dev', interface.name])
                         if child.returncode:
                             raise cluster.ClusterError('MININDN_TC_READBACK:' + source)
+                    if 'mtu' in self.config['platform']:
+                        child, raw = self.management(source, [
+                            'ip', '-j', 'link', 'show', 'dev', interface.name])
+                        if child.returncode or json.loads(raw)[0]['mtu'] != self.config['platform']['mtu']:
+                            raise cluster.ClusterError('MININDN_MTU_READBACK:' + interface.name)
+                        link_row['mtu'] = self.config['platform']['mtu']
                     links.append(link_row)
             row = dict(host=node['host'], links=links, socket=node['nfd']['socket'])
             snapshot[source] = row

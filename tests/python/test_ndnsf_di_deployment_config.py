@@ -2854,6 +2854,11 @@ def test_minindn_fast_router_requires_installed_binary(ops, minindn_deployment):
     with pytest.raises(parser.DeploymentConfigError, match='platform.forwarder'):
         parser.load_deployment(write_config(base, config))
     router['nfd']['cs_max_packets'] = 1024
+    for mtu in (True, 67, '9000', 65536):
+        config['platform']['mtu'] = mtu
+        with pytest.raises(parser.DeploymentConfigError, match='platform.mtu'):
+            parser.load_deployment(write_config(base, config))
+    config['platform']['mtu'] = 9000
     parser.load_deployment(write_config(base, config))
     binary.write_bytes(b'changed')
     with pytest.raises(parser.DeploymentConfigError, match='mismatch: fast-ndn-forwarding'):
