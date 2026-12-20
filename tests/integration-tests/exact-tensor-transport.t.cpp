@@ -3601,6 +3601,31 @@ BOOST_AUTO_TEST_CASE(DirectionManifestFifoPreservesImplicitDigests)
   Context::retireManifest(context, *pages);
   BOOST_CHECK(!lookup(large.rootName()));
 
+  // A certificate-signed root still commits exactly the public KeyChain
+  // DigestSha256 wire for every member and page, including the short tail.
+  const SegmentManifestScope shared{producer.getName(),
+                                    ndn::Name(producer.getName()).append("shared-pages")};
+  const auto reference = ManifestPublication::prepare(
+    environment.keyChain(), ndn::security::signingByIdentity(producer.getName()),
+    shared, {count, 2U << 20, count},
+    sources, {}, ndn::time::milliseconds(60000));
+  CollaborationTransferMetrics signedMetrics;
+  auto publishing = std::async(std::launch::async, [&] {
+    return Context::publishManifestSources(context, shared, sources, 2U << 20, signedMetrics);
+  });
+  environment.pumpUntil([&] { return publishing.wait_for(0ms) == std::future_status::ready; });
+  auto signedBatch = publishing.get();
+  BOOST_REQUIRE(signedBatch);
+  BOOST_CHECK_EQUAL(signedMetrics.manifestCertificateSignatures, 1U);
+  for (const auto& expected : reference.packets()) {
+    if (expected.getName() == shared.rootName())
+      continue;
+    const auto original = lookup(expected.getName());
+    BOOST_REQUIRE(original);
+    BOOST_CHECK(original->wireEncode() == expected.wireEncode());
+  }
+  Context::retireManifest(context, *signedBatch);
+
   ndn::Data first(scope.sourceName(0));
   first.setFinalBlock(ndn::name::Component::fromSegment(count - 1));
   first.setFreshnessPeriod(ndn::time::milliseconds(60000)).setContent(ndn::Buffer{1, 2});

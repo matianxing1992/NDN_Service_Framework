@@ -46,11 +46,12 @@ tensorReadWindow(const DependencyEdge& edge, std::uint64_t wireLimit, bool membe
   const auto packets = wireLimit / ndn::MAX_NDN_PACKET_SIZE;
   if (edge.operationKind == "TENSOR_PARTIAL" &&
       (membersOnly || edge.consumerRoles.size() > 1)) {
-    // Share a burst across the other ranks of one SUM. A pair can prefetch
-    // two batches from its peer. This limits each batch, not the whole Face.
-    constexpr std::size_t BURST_PACKETS = 16;
-    const auto divisor = std::max<std::size_t>(2, edge.consumerRoles.size());
-    const auto batchLimit = std::max<std::size_t>(1, BURST_PACKETS / divisor);
+    // Each peer can have two partials in flight. Cap both the peer and
+    // the burst for one SUM, keeping the initial window full for three peers.
+    constexpr std::size_t PER_PEER = 8;
+    constexpr std::size_t PER_SUM = 24;
+    const auto peers = std::max<std::size_t>(1, edge.consumerRoles.size());
+    const auto batchLimit = std::clamp<std::size_t>(PER_SUM / peers, 1, PER_PEER);
     return std::min<std::uint64_t>(packets, batchLimit);
   }
   // Bound queued MAC validation for large sparse returns.

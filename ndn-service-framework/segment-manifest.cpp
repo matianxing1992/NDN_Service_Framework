@@ -6,8 +6,10 @@
 #include <cstdlib>
 #include <iostream>
 
+#include <ndn-cxx/encoding/encoding-buffer.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
+#include <ndn-cxx/util/sha256.hpp>
 
 #include <algorithm>
 #include <stdexcept>
@@ -370,8 +372,8 @@ ManifestPublication::prepareImpl(ndn::security::KeyChain& keyChain,
 
   uint64_t sourceWireBytes = 0;
   const auto sourcesStarted = std::chrono::steady_clock::now();
-  // Keep custom callbacks and KeyChain operations serial. With a direction MAC,
-  // construct names on the publisher before letting the Face touch distinct packets.
+  // The publisher constructs names and signs the root with its KeyChain.
+  // The Face may assist with independent source packets, never the KeyChain.
   constexpr uint32_t BATCH_SIZE = 2 * detail::MemberSigning::MAX_ASSIST;
   constexpr uint32_t MIN_SHARED_PACKETS = 4;
   constexpr size_t MIN_SHARED_BYTES = 24 * 1024;
@@ -395,7 +397,18 @@ ManifestPublication::prepareImpl(ndn::security::KeyChain& keyChain,
     if (signing && size >= MIN_SHARED_PACKETS && bytes >= MIN_SHARED_BYTES) {
       signing->run(size, [&] (size_t i) {
         auto& data = result.m_packets[offset + i];
-        packetAuthenticator(data);
+        if (packetAuthenticator) {
+          packetAuthenticator(data);
+        }
+        else {
+          // Digest-only members are committed by the signed root. Use the
+          // ndn-cxx two-step encoder on this packet's private storage.
+          data.setSignatureInfo(ndn::SignatureInfo(ndn::tlv::DigestSha256));
+          ndn::EncodingBuffer encoder;
+          data.wireEncode(encoder, true);
+          const auto digest = ndn::util::Sha256::computeDigest({encoder.data(), encoder.size()});
+          data.wireEncode(encoder, *digest);
+        }
         compactSignedWire(data);
         // Cache the implicit digest for appendRecord only after fixing the wire.
         data.getFullName();

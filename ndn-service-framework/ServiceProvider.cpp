@@ -7806,9 +7806,9 @@ namespace ndn_service_framework
         const auto prepareStarted = std::chrono::steady_clock::now();
         auto original = [&] {
             detail::MemberSigning* signing = nullptr;
-            if (packetAuthenticator &&
-                metrics->memberAuthMode == CollaborationMemberAuthMode::DirectionMac &&
-                !metrics->localWorkObserver.observe) {
+            if (!packetAuthenticator ||
+                (metrics->memberAuthMode == CollaborationMemberAuthMode::DirectionMac &&
+                 !metrics->localWorkObserver.observe)) {
                 signing = &boost::asio::use_service<detail::MemberSigning>(
                     m_provider.m_face.getIoContext());
             }
