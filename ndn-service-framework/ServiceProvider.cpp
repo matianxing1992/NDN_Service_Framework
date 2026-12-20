@@ -143,6 +143,8 @@ namespace ndn_service_framework
         std::chrono::steady_clock::time_point deadline;
         std::uint64_t diskLimit = 0;
         detail::ExactPacketIndex exactIndex;
+        std::uint64_t recentBegin = 0;
+        std::vector<std::shared_ptr<const ndn::Data>> recent;
         bool visible = true;
         ndn::Name responsePrefix;
         std::uint64_t responseSegmentCount = 0;
@@ -8081,7 +8083,10 @@ namespace ndn_service_framework
         size_t contentBytes = 0;
         size_t controlWireBytes = 0;
         for (const auto& packet : publication.m_packets) {
-            if (m_provider.findRetainedExactPacket(packet->getName()).first) {
+            // The file path checks the entire batch for conflicts under the
+            // retention lock immediately before committing it.
+            if (!maxRetainedDiskBytes &&
+                m_provider.findRetainedExactPacket(packet->getName()).first) {
                 throw std::invalid_argument("immutable manifest Data name is already retained");
             }
             wireBytes += packet->wireEncode().size();
@@ -22735,11 +22740,25 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             if (m_retainedPacketReadPool.getThreadCount() == 0)
                 m_retainedPacketReadPool.setThreadCount(1);
         }
+        // Only the most recent multi-packet batch can serve a refill directly.
+        // Stage references before committing and finish lazy digest computation
+        // before sharing the immutable packets with the Face.
+        constexpr std::size_t MAX_RECENT_PACKETS = 128;
+        decltype(owner->recent) recent;
+        if (visible && originals.size() > 1 && originals.size() <= MAX_RECENT_PACKETS) {
+            recent = originals;
+            for (const auto& packet : recent)
+                packet->getFullName();
+        }
         const auto begin = owner->file->appendExact(originals, requireCurrent);
         if (first) {
             scheduleRetainedPacketExpiry(owner);
         }
         owner->exactIndex.commit(std::move(batchIndex), begin);
+        for (const auto& entry : retained)
+            entry->recent.clear();
+        owner->recentBegin = begin;
+        owner->recent = std::move(recent);
         if (first) {
             retained.push_back(owner);
             request = owner;
@@ -22826,6 +22845,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
     {
         std::lock_guard<std::mutex> lock(m_retainedPacketMutex);
         request->retired.store(true);
+        request->recent.clear();
         // Keep the reservation charged while a queued reader owns the file.
         if (request.use_count() <= 2) {
             auto& retained = m_retainedPackets;
@@ -22873,6 +22893,19 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             }
         }
         if (!request) return false;
+        if (!request->responseFile) {
+            std::lock_guard<std::mutex> lock(m_retainedPacketMutex);
+            if (!request->isCurrent() || !request->visible || m_fetchStopping->load())
+                return false;
+            if (index >= request->recentBegin &&
+                index - request->recentBegin < request->recent.size()) {
+                const auto& packet = *request->recent[index - request->recentBegin];
+                if (!interest.matchesData(packet)) return false;
+                putMeasuredDataOnFace(m_face, packet, "exact-recent",
+                    controlTimingEnvEnabled(), std::chrono::steady_clock::now());
+                return true;
+            }
+        }
         auto reads = m_retainedPacketReads;
         auto count = reads->load();
         do {

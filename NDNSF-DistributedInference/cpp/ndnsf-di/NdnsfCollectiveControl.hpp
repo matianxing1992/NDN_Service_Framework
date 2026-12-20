@@ -145,9 +145,12 @@ public:
 private:
   friend class ProviderGroupCoordinator;
   // Only an authenticating owner may bypass the public open-and-accept path.
-  Result acceptAuthenticated(const NdnsfDataV1Segment& segment,
-                             ndn::span<const std::uint8_t> ciphertext,
-                             std::size_t plaintextBytes);
+  static std::string
+  fingerprintOf(const NdnsfDataV1Segment& segment, ndn::span<const std::uint8_t> ciphertext,
+                bool keepSealedBytes);
+  Result
+  acceptAuthenticated(const NdnsfDataV1Segment& segment, std::string fingerprint,
+                      std::size_t plaintextBytes);
 
   std::size_t m_maxSegments;
   std::size_t m_maxBytes;
@@ -157,8 +160,6 @@ private:
   std::uint64_t m_segmentCount = 0;
   std::uint64_t m_totalBytes = 0;
   std::size_t m_acceptedBytes = 0;
-  // A serial EP receiver owns only one window and can compare exact sealed bytes.
-  bool m_storeSealedBytes = false;
   std::map<std::uint64_t, std::string> m_seen;
 };
 

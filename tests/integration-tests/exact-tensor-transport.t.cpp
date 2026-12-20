@@ -2943,6 +2943,12 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     BOOST_REQUIRE_GT(firstWires.size(), 1U);
     for (const auto& item : firstWires)
       BOOST_CHECK_EQUAL(producer.evictImsPrefixForTest(item.first), 0U);
+    // Evict the current packet batch before replay. The original request
+    // must remain readable by name from the private file.
+    std::vector<std::shared_ptr<const ndn::Data>> later;
+    const auto next = ndn::Name(producer.getName()).append("next-publication");
+    BOOST_REQUIRE(ndn_service_framework::test::ExactPublicationOracle::publish(
+      producerContext, next, ndn::Buffer{1}, nullptr, later, 60000, 1U << 20));
     BOOST_REQUIRE_NO_THROW(producerIo.publishOutput("session-v3", edge, original));
     auto reread = consumerIo.prefetchInput("session-v3", edge);
     environment.pumpUntil([&] { return reread.wait_for(0ms) == std::future_status::ready; });

@@ -9,6 +9,7 @@
 #include <map>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace ndn_service_framework::detail {
@@ -21,13 +22,13 @@ public:
   find(const ndn::Name& name) const
   {
     if (const auto segment = canonicalSegment(name)) {
-      const auto prefix = name.getPrefix(-1);
+      const auto prefix = keyOf(name, true);
       const auto run = precedingRun(m_runs, prefix, *segment);
       if (run != m_runs.end() && *segment - run->first.second < run->second.count)
         return run->second.ordinal + (*segment - run->first.second);
       return std::nullopt;
     }
-    const auto item = m_names.find(name);
+    const auto item = m_names.find(keyOf(name));
     return item == m_names.end() ? std::nullopt : std::optional{item->second};
   }
 
@@ -36,7 +37,7 @@ public:
   add(const ndn::Name& name, std::uint64_t ordinal, std::uint64_t budget)
   {
     if (const auto segment = canonicalSegment(name)) {
-      auto prefix = name.getPrefix(-1);
+      auto prefix = keyOf(name, true);
       const auto run = precedingRun(m_runs, prefix, *segment);
       if (run != m_runs.end()) {
         const auto distance = *segment - run->first.second;
@@ -48,7 +49,7 @@ public:
           return;
         }
       }
-      const auto charge = 160 + 2 * prefix.wireEncode().size();
+      const auto charge = 160 + 2 * (1 + ndn::tlv::sizeOfVarNumber(prefix.size()) + prefix.size());
       checkBudget(charge, budget);
       m_runs.emplace(std::make_pair(std::move(prefix), *segment), Run{ordinal, 1});
       m_bytes += charge;
@@ -56,7 +57,7 @@ public:
     }
     const auto charge = 128 + 2 * name.wireEncode().size();
     checkBudget(charge, budget);
-    if (!m_names.emplace(name, ordinal).second)
+    if (!m_names.emplace(keyOf(name), ordinal).second)
       throw std::invalid_argument("exact packet retention repeats a committed name");
     m_bytes += charge;
   }
@@ -86,7 +87,22 @@ private:
     std::uint64_t ordinal;
     std::uint64_t count;
   };
-  using Runs = std::map<std::pair<ndn::Name, std::uint64_t>, Run>;
+  using Runs = std::map<std::pair<std::string, std::uint64_t>, Run>;
+
+  // Compare contiguous component TLVs, including types and lengths. Only
+  // canonical segment numbers are split off into the run index.
+  static std::string
+  keyOf(const ndn::Name& name, bool stripSegment = false)
+  {
+    if (!name.hasWire()) {
+      auto encoded = name;
+      encoded.wireEncode();
+      return keyOf(encoded, stripSegment);
+    }
+    const auto& wire = name.wireEncode();
+    const auto length = wire.value_size() - (stripSegment ? name[-1].size() : 0);
+    return std::string(reinterpret_cast<const char*>(wire.value()), length);
+  }
 
   static std::optional<std::uint64_t>
   canonicalSegment(const ndn::Name& name)
@@ -104,7 +120,7 @@ private:
 
   template<typename RunMap>
   static auto
-  precedingRun(RunMap& runs, const ndn::Name& prefix, std::uint64_t number)
+  precedingRun(RunMap& runs, const std::string& prefix, std::uint64_t number)
     -> decltype(runs.begin())
   {
     const auto next = runs.upper_bound({prefix, number});
@@ -123,7 +139,7 @@ private:
 
 private:
   Runs m_runs;
-  std::map<ndn::Name, std::uint64_t> m_names;
+  std::map<std::string, std::uint64_t> m_names;
   std::uint64_t m_bytes = 0;
 };
 

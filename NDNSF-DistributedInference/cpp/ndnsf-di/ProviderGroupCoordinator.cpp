@@ -2591,7 +2591,6 @@ ProviderGroupCoordinator::replayWindow(std::uint64_t operationIndex,
     operation.maxSegments,
     static_cast<std::size_t>(std::min<std::uint64_t>(
       operation.maxBytes, std::numeric_limits<std::size_t>::max())));
-  window->m_storeSealedBytes = m_serialExpertInput.has_value();
   auto* result = window.get();
   m_replayWindows.emplace(manifestDigest, std::move(window));
   return *result;
@@ -2666,10 +2665,12 @@ ProviderGroupCoordinator::acceptAndOpenBoundSegment(
   const std::string& canonicalName, SegmentBatch* batch)
 {
   const auto snapshot = captureRuntimeKey();
+  bool serial;
   {
     std::lock_guard<std::mutex> lock(m_stateMutex);
     if (!runtimeKeyActiveLocked(snapshot))
       throw std::runtime_error("NDNSF_DATA_V1 group is terminal");
+    serial = m_serialExpertInput.has_value();
     if (m_groupStartedAtMs == 0) {
       m_groupStartedAtMs = manifest.createdAtMs != 0
         ? manifest.createdAtMs
@@ -2678,13 +2679,16 @@ ProviderGroupCoordinator::acceptAndOpenBoundSegment(
     }
   }
   auto opened = openBoundSegment(manifest, segment, ciphertext, canonicalName, snapshot, batch);
+  // Hash independent, authenticated inputs concurrently. Only a serial
+  // expert receiver can retain exact sealed bytes instead of a digest.
+  auto fingerprint = DataSegmentReplayWindow::fingerprintOf(segment, ciphertext, serial);
   std::lock_guard<std::mutex> lock(m_stateMutex);
-  if (!runtimeKeyActiveLocked(snapshot)) {
+  if (!runtimeKeyActiveLocked(snapshot) || serial != m_serialExpertInput.has_value()) {
     cleanse(opened.plaintext);
     throw std::runtime_error("NDNSF_DATA_V1 group key changed before acceptance");
   }
   const auto result = replayWindow(manifest.operationIndex, opened.manifestDigest)
-    .acceptAuthenticated(segment, ciphertext, opened.plaintext.size());
+    .acceptAuthenticated(segment, std::move(fingerprint), opened.plaintext.size());
   if (result == DataSegmentReplayWindow::Result::Accepted) {
     m_lastProgressMs = std::max(m_lastProgressMs, manifest.createdAtMs);
   }

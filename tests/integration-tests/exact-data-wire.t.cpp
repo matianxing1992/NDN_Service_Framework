@@ -854,6 +854,18 @@ BOOST_AUTO_TEST_CASE(ExactIndexCoalescesOnlyConsecutiveTypedNamesAndOrdinals)
   BOOST_CHECK(index.find(ndn::Name(prefix).appendSegment(segments + 5)) == segments + 32);
   BOOST_CHECK(index.find(ndn::Name(prefix).appendSegment(segments + 4)) == segments + 33);
   BOOST_CHECK(!index.find(ndn::Name(prefix).appendSegment(segments + 3)));
+
+  // The value octets match, but component types and boundaries do not.
+  const auto longPrefix = ndn::Name(prefix).append(std::string(260, 'x'));
+  const auto typed = ndn::Name(longPrefix).appendSegment(1);
+  const auto generic = ndn::Name(longPrefix).append("\x01");
+  detail::ExactPacketIndex binary;
+  binary.add(typed, 2, 4096);
+  binary.add(generic, 3, 4096);
+  BOOST_CHECK(binary.find(ndn::Name(typed.wireEncode())) == 2U);
+  BOOST_CHECK(binary.find(ndn::Name(generic.wireEncode())) == 3U);
+  BOOST_CHECK(!binary.find(ndn::Name(prefix).append(std::string(259, 'x')).append("x")
+                           .appendSegment(1)));
 }
 
 BOOST_AUTO_TEST_CASE(FileBackedExactDataSurvivesLocalCompletionAndHonorsRevocation)

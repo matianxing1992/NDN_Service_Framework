@@ -575,15 +575,34 @@ DataSegmentReplayWindow::accept(const NdnsfDataV1Segment& segment,
                                 const std::string& expectedDataName)
 {
   const auto plaintext = NdnsfCollectiveControl::open(segment, epochKey, expectedDataName);
-  return acceptAuthenticated(
-    segment,
-    ndn::span<const std::uint8_t>(segment.ciphertext.data(), segment.ciphertext.size()),
-    plaintext.size());
+  return acceptAuthenticated(segment, fingerprintOf(segment, segment.ciphertext, false),
+                             plaintext.size());
+}
+
+std::string
+DataSegmentReplayWindow::fingerprintOf(const NdnsfDataV1Segment& segment,
+                                       ndn::span<const std::uint8_t> ciphertext,
+                                       bool keepSealedBytes)
+{
+  // Only an authenticated segment reaches this point. GCM preserves length
+  // and uses a fixed-size tag, so this is an unambiguous, byte-bounded key.
+  std::string fingerprint;
+  if (keepSealedBytes) {
+    fingerprint.reserve(ciphertext.size() + segment.authTag.size());
+    fingerprint.append(reinterpret_cast<const char*>(ciphertext.data()), ciphertext.size());
+    fingerprint.append(reinterpret_cast<const char*>(segment.authTag.data()),
+                       segment.authTag.size());
+  }
+  else {
+    fingerprint = hexDigest(ciphertext,
+      ndn::span<const std::uint8_t>(segment.authTag.data(), segment.authTag.size()));
+  }
+  return fingerprint;
 }
 
 DataSegmentReplayWindow::Result
 DataSegmentReplayWindow::acceptAuthenticated(const NdnsfDataV1Segment& segment,
-                                             ndn::span<const std::uint8_t> ciphertext,
+                                             std::string fingerprint,
                                              std::size_t plaintextBytes)
 {
   if (!m_bound) {
@@ -610,19 +629,6 @@ DataSegmentReplayWindow::acceptAuthenticated(const NdnsfDataV1Segment& segment,
     throw std::invalid_argument("NDNSF_DATA_V1 replay window byte bound exceeded");
   }
 
-  // Only an authenticated segment reaches this point. GCM preserves length
-  // and uses a fixed-size tag, so this is an unambiguous, byte-bounded key.
-  std::string fingerprint;
-  if (m_storeSealedBytes) {
-    fingerprint.reserve(ciphertext.size() + segment.authTag.size());
-    fingerprint.append(reinterpret_cast<const char*>(ciphertext.data()), ciphertext.size());
-    fingerprint.append(reinterpret_cast<const char*>(segment.authTag.data()),
-                       segment.authTag.size());
-  }
-  else {
-    fingerprint = hexDigest(ciphertext,
-      ndn::span<const std::uint8_t>(segment.authTag.data(), segment.authTag.size()));
-  }
   if (found != m_seen.end()) {
     if (found->second == fingerprint)
       return Result::Duplicate;
