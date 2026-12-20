@@ -2388,22 +2388,26 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           detail::logNativeWorkPhase(edge.requestId, "tensor_manifest_decode_validate",
                                     manifestDecodeTiming, edge.consumerRole);
           segmentsStartedAt = ReadClock::now();
-          if (ready && ready->membersReady) {
-            // The continuation checks the root before any page or source is
-            // issued, so pass the actual count while the manifest is intact.
-            const auto actualSources =
-              static_cast<std::uint32_t>(manifest.segmentCount);
-            ready->admittedManifest.emplace(PendingRoot::AdmittedManifest{
-              std::move(manifest), manifestFetchedAt, segmentsStartedAt, {}, {}});
-            ready->operation.emplace(std::move(*authenticatedBatch));
-            if (!ready->operation->continueAfterManifest(actualSources)) {
+          if (authenticatedBatch) {
+            if (!authenticatedBatch->continueAfterManifest(
+                  static_cast<std::uint32_t>(manifest.segmentCount))) {
               throw std::runtime_error("tensor manifest authority or source count rejected");
             }
-            // The parked read owns its cancellation flag until the members settle.
-            abortOnExit.cancelled.reset();
-            return std::nullopt;
+            // Never park the worker on a pending network read. An already
+            // settled batch can proceed to get() and recheck authority here.
+            if (ready && ready->membersReady) {
+              if (authenticatedBatch->wait_for(std::chrono::milliseconds(0)) !=
+                  std::future_status::ready) {
+                ready->admittedManifest.emplace(PendingRoot::AdmittedManifest{
+                  std::move(manifest), manifestFetchedAt, segmentsStartedAt, {}, {}});
+                ready->operation.emplace(std::move(*authenticatedBatch));
+                abortOnExit.cancelled.reset();
+                return std::nullopt;
+              }
+              if (m_workStatistics) m_workStatistics->addCount("tensor.membersAlreadyReady", 1);
+            }
           }
-          if (ready && (manifest.segmentCount > 1 || !inlineFirstReceived)) {
+          else if (ready && (manifest.segmentCount > 1 || !inlineFirstReceived)) {
             if (m_workStatistics) m_workStatistics->addCount("tensor.inlineRootFallbacks", 1);
           }
           collected.inlineFirstReceived = inlineFirstReceived;
@@ -2479,11 +2483,6 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         const auto firstBatchIndex = (speculativeFirstStarted ||
           (!speculativeWholeUsed && collected.inlineFirstReceived)) ? 1U : 0U;
         if (authenticatedBatch) {
-          if (!resumingMembers &&
-              !authenticatedBatch->continueAfterManifest(
-                static_cast<std::uint32_t>(manifest.segmentCount))) {
-            throw std::runtime_error("tensor manifest authority or source count rejected");
-          }
           NativeWorkScope wait(m_workStatistics, "dependency-next-batch-wait", NativeWorkKind::WAIT);
           auto result = authenticatedBatch->get();
           if (!result || result->contents.size() != manifest.segmentCount) {

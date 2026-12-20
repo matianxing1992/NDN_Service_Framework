@@ -16145,11 +16145,12 @@ namespace ndn_service_framework
             }
         };
         if (state->manifest) {
-            operation->continueManifest = [state, shouldCancel, refill](
+            operation->continueManifest = [state, shouldCancel, refill, weakOperation](
                 std::optional<std::uint32_t> expectedActualSources) {
                 if (ExactClock::now() >= state->deadline || (shouldCancel && shouldCancel())) {
                     return false;
                 }
+                decltype(ManifestProgress::parked) completeBatch;
                 {
                     std::lock_guard<std::mutex> lock(state->mutex);
                     auto& manifest = *state->manifest;
@@ -16165,8 +16166,23 @@ namespace ndn_service_framework
                     }
                     manifest.resumed = true;
                     manifest.allowVerifiedMembers();
+                    // A flat, fully prefetched batch needs no more Face I/O.
+                    // Transfer ownership under the lock, then use the same
+                    // per-packet admission and completion as a live arrival.
+                    if (manifest.verifier->pageCount() == 0 &&
+                        manifest.parked.size() == manifest.verifier->sourceCount()) {
+                        completeBatch.swap(manifest.parked);
+                    }
                 }
-                (*refill)();
+                if (!completeBatch.empty()) {
+                    auto owner = weakOperation.lock();
+                    if (!owner) return false;
+                    for (const auto& [index, data] : completeBatch)
+                        owner->verifyManifestMember(index, *data);
+                }
+                else {
+                    (*refill)();
+                }
                 return true;
             };
         }

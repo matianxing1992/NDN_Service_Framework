@@ -856,7 +856,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool largerDiskSegments = mode == "large-disk-publication-7600";
   const bool largeDiskPublication = mode == "large-disk-publication" || largerDiskSegments;
   const bool sharedCancellation = mode == "shared-tp-cancel";
-  const bool sharedWindow = mode == "shared-tp-window";
+  const bool sharedReady = mode == "shared-tp-ready";
+  const bool sharedWindow = sharedReady || mode == "shared-tp-window";
   const bool sharedFanout = mode == "shared-tp-partial" || sharedCancellation || sharedWindow;
   const bool manifestLate = mode == "manifest-late";
   const bool manifestTimeout = mode == "manifest-timeout";
@@ -1216,7 +1217,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       requestId.toUri(), "attempt-1", planDigest, groupId, 3, std::move(members),
       permittedOperations, inflightBudget,
       pair ? 200 : shortDeadline ? 700 : 5000, shortDeadline ? 1800 : 30000);
-  const auto consumerWork = (mode == "prefetch" || mode == "prefetch-renewals" || adaptiveWindow ||
+  const auto consumerWork = (sharedReady || mode == "prefetch" || mode == "prefetch-renewals" || adaptiveWindow ||
                              manifestAuthenticated || shareApplicationWorker ||
                              holdManifestMember)
     ? makeNativeWorkStatistics() : nullptr;
@@ -1266,7 +1267,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     endpoint.segmentManifest = TensorSegmentManifestGeometry{manifestSourceSegments, 7000, !overlap};
   }
   if (sharedWindow)
-    endpoint.segmentManifest = TensorSegmentManifestGeometry{21, 7000, false};
+    endpoint.segmentManifest = TensorSegmentManifestGeometry{sharedReady ? 3U : 21U, 7000, false};
   if (serialMember) {
     endpoint.segmentManifest = TensorSegmentManifestGeometry{
       static_cast<std::uint32_t>(operation.maxSegments), 7000, true};
@@ -1372,6 +1373,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   TensorBundle original;
   original.name = endpoint.tensorId;
   original.payload.resize(inlineOversize ? chunkSize + 17 :
+    sharedReady ? 2 * chunkSize + 17 :
     sharedWindow ? 20 * chunkSize + 17 :
     rollingMembers ? 6 * chunkSize + 17 :
     (mode == "inline-single" || deferredInlineRoot || deferredBarrier) ? 5994 :
@@ -2352,11 +2354,12 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     holdManifestInterests = sharedCancellation || sharedWindow;
     auto first = consumerIo.prefetchInput("session-v3", edge);
     if (sharedWindow) {
+      const auto early = sharedReady ? 3U : 15U;
       environment.pumpUntil([&] {
-        return !heldManifestInterests.empty() && requestedSegments.size() >= 15;
+        return !heldManifestInterests.empty() && requestedSegments.size() >= early;
       });
       BOOST_REQUIRE_EQUAL(heldManifestInterests.size(), 1U);
-      BOOST_REQUIRE_EQUAL(requestedSegments.size(), 15U);
+      BOOST_REQUIRE_EQUAL(requestedSegments.size(), early);
       BOOST_CHECK(first.wait_for(0ms) == std::future_status::timeout);
       holdManifestInterests = false;
       producerFace.receive(heldManifestInterests.front());
@@ -2382,6 +2385,12 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     }
     BOOST_REQUIRE(second.wait_for(0ms) == std::future_status::ready);
     BOOST_CHECK(second.get().payload == original.payload);
+    if (sharedReady) {
+      const auto counts = consumerWork->snapshot().counts;
+      BOOST_CHECK_EQUAL(counts.at("tensor.membersAlreadyReady"), 1U);
+      BOOST_CHECK_EQUAL(counts.at("tensor.ready.root.tasks"), 1U);
+      BOOST_CHECK_EQUAL(counts.count("tensor.ready.members.tasks"), 0U);
+    }
     BOOST_CHECK(otherWires == uniquePackets);
     BOOST_CHECK_EQUAL(otherWires.size(), expectedSegments + 1);
     BOOST_CHECK_EQUAL(producerWork->snapshot().counts.at("tensor.objectManifestCalls"), 1U);
@@ -4297,6 +4306,10 @@ BOOST_AUTO_TEST_CASE(PooledFinalizePrefetchAbandonmentCancelsAndDrains)
   runTransfer("cancel", true, 0, 1, true);
 }
 BOOST_AUTO_TEST_CASE(ExactTensorRetryReusesOriginalSignedPacketsAndRejectsConflicts) { runTransfer("reuse"); }
+BOOST_AUTO_TEST_CASE(SharedTpPartialAdmitsParkedBatchOnRootWorker)
+{
+  runTransfer("shared-tp-ready", true, 0, 1);
+}
 BOOST_AUTO_TEST_CASE(SharedTpPartialFillsOneWindowAndRefillsAfterRoot)
 {
   runTransfer("shared-tp-window", true);
