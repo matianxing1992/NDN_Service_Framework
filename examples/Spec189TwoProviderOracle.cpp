@@ -880,7 +880,7 @@ validateProviderStatistics(const StatisticsRows& source, const NativeJson& row,
 std::set<std::string>
 validateEntryExecutions(const NativeJson& row, const StatisticsRows& source,
                         const std::vector<std::string>& expectedEntries,
-                        const std::string& boundary)
+                        const std::string& boundary, bool allowInterval = false)
 {
   const auto role = row.at("role").get<std::string>();
   const std::set<std::string> expected(expectedEntries.begin(), expectedEntries.end());
@@ -889,12 +889,14 @@ validateEntryExecutions(const NativeJson& row, const StatisticsRows& source,
   for (const auto& metrics : row.value("runtimeMetrics", NativeJson::array())) {
     std::set<std::string> observed;
     std::set<std::string> steps;
+    bool intervalSeen = false;
     for (const auto& step : metrics.value("stepBackendExecutions", NativeJson::array())) {
-      if (step.at("operation") != "CALL_SUBGRAPH") continue;
+      const bool interval = step.at("operation") == "CALL_INTERVAL";
+      if (!interval && step.at("operation") != "CALL_SUBGRAPH") continue;
       const auto entry = step.at("entryId").get<std::string>();
       const auto stepId = step.at("stepId").get<std::string>();
       const auto& timing = step.at("identity");
-      if (stepId.empty() || !steps.insert(stepId).second || !observed.insert(entry).second ||
+      if (intervalSeen || stepId.empty() || !steps.insert(stepId).second ||
           step.at("completed") != true || timing.is_null() ||
           timing.at("completed") != true || timing.at("requestId") != row.at("requestId") ||
           timing.at("attemptEpoch") != row.at("attemptEpoch") ||
@@ -905,6 +907,22 @@ validateEntryExecutions(const NativeJson& row, const StatisticsRows& source,
           timing.at("finishedSteadyNs") != step.at("finishedSteadyNs"))
         chainFailure(boundary + "execution");
       (void)statisticsInterval(timing, "startedSteadyNs", "finishedSteadyNs");
+      if (interval) {
+        // A single exchange graph covers the suffix. Count the backend once
+        // and require disjoint coverage of the original sealed entries.
+        if (!allowInterval || !entry.empty() || timing != metrics.at("lastBackendExecution") ||
+            !step.contains("coveredEntries") || !step.at("coveredEntries").is_array() ||
+            step.at("coveredEntries").empty())
+          chainFailure(boundary + "interval");
+        intervalSeen = true;
+        for (const auto& id : step.at("coveredEntries")) {
+          if (!id.is_string() || !observed.insert(id.get<std::string>()).second)
+            chainFailure(boundary + "interval");
+        }
+      }
+      else if (!observed.insert(entry).second || step.contains("coveredEntries")) {
+        chainFailure(boundary + "execution");
+      }
     }
     if (observed != expected)
       chainFailure(boundary + "execution");
@@ -4389,7 +4407,8 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
             (runtimeVersion && *runtimeVersion != version))
           chainFailure("sampled-generation-provider-binding");
         validateEntryExecutions(record, rows, entries.get<std::vector<std::string>>(),
-                                "sampled-generation-entry-");
+                                "sampled-generation-entry-",
+                                parameters.value("compile-tp-onnx", false));
         runtimeVersion = version;
         record["generationId"] = receipt.at("generationId");
         const bool head = assignment.size() == 1 ||

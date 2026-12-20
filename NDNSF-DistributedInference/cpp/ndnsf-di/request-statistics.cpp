@@ -42,6 +42,8 @@ stepTimingsValue(const std::vector<StepBackendTiming>& timings)
       {"finishedSteadyNs", record.execution.finishedSteadyNs},
       {"completed", record.execution.completed},
       {"identity", backendTimingValue(record.execution)}});
+    if (record.operation == "CALL_INTERVAL")
+      records.back()["coveredEntries"] = record.coveredEntries;
   }
   return records;
 }

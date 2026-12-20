@@ -59,6 +59,8 @@ struct StepBackendTiming
   std::string entryId;
   std::string operation;
   NativeBackendExecutionTiming execution;
+  // A compiled suffix has one backend timing for all its sealed calls.
+  std::vector<std::string> coveredEntries;
 };
 
 struct OutputPublishTiming

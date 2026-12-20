@@ -2321,8 +2321,14 @@ ProviderRoleWorker::runSealedInterval(WorkItem& item, const NativeStepInterval& 
       item.stepStateScopes.emplace(name, value->second);
   }
   if (item.role.collectWorkerDiagnostics) {
-    if (auto run = item.runner->lastBackendExecution(); run && run->matches(bound))
-      item.stepBackendTimings.push_back({interval.firstStep, {}, "CALL_INTERVAL", std::move(*run)});
+    if (auto run = item.runner->lastBackendExecution(); run && run->matches(bound)) {
+      StepBackendTiming timing{interval.firstStep, {}, "CALL_INTERVAL", std::move(*run), {}};
+      for (auto step = first; step != steps.end(); ++step) {
+        if (step->operation == "CALL_SUBGRAPH")
+          timing.coveredEntries.push_back(step->artifactEntry);
+      }
+      item.stepBackendTimings.push_back(std::move(timing));
+    }
   }
   item.resumeStepIndex = steps.size();
 }

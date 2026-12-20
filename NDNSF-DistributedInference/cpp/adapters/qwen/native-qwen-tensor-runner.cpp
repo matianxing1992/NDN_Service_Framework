@@ -529,6 +529,7 @@ prepareQwenTensorInterval(const NativeModelRunnerSpec& spec,
   for (const auto& slot : final.outputSlots)
     interval.outputs.emplace(OnnxRankSlot{final.stepId, slot.slotId}, slot.slotId);
 
+  std::map<std::string, std::string> referencedGraphs;
   auto region = compileOnnxRankRegion(suffix, entries, interval.inputs, interval.outputs,
     [&](const NativeSubgraphEntryContract& entry) {
       requireActive();
@@ -544,10 +545,41 @@ prepareQwenTensorInterval(const NativeModelRunnerSpec& spec,
       onnx::ModelProto result;
       if (!result.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())))
         throw std::invalid_argument("Qwen rank interval fragment is not ONNX");
+      // Packed K slices live inline in the verified fragments. The compiled
+      // graph can exceed protobuf's 2 GiB limit if it copies all of them.
+      // Reuse an exact byte range in the immutable file kept by RegionGraphFile.
+      for (auto& weight : *result.mutable_graph()->mutable_initializer()) {
+        if (weight.data_type() != onnx::TensorProto::UINT8 || weight.dims_size() != 3 ||
+            weight.raw_data().empty() || weight.data_location() == onnx::TensorProto::EXTERNAL)
+          continue;
+        const auto length = weight.raw_data().size();
+        const auto offset = bytes.find(weight.raw_data());
+        if (offset == std::string::npos || weight.external_data_size() != 0)
+          throw std::invalid_argument("invalid inline Qwen packed weight");
+        std::string{}.swap(*weight.mutable_raw_data());
+        weight.clear_raw_data();
+        weight.set_data_location(onnx::TensorProto::EXTERNAL);
+        const auto addField = [&](const char* key, const std::string& value) {
+          auto* field = weight.add_external_data();
+          field->set_key(key);
+          field->set_value(value);
+        };
+        addField("location", entry.relativeGraphPath);
+        addField("offset", std::to_string(offset));
+        addField("length", std::to_string(length));
+        referencedGraphs.emplace(entry.relativeGraphPath, entry.graphDigest);
+      }
       return result;
     });
   requireActive();
-  if (region.model.ByteSizeLong() > limit)
+  // Retain the source identity in the executable digest even when two
+  // variants have the same file names and offsets.
+  for (const auto& [name, digest] : referencedGraphs) {
+    auto* property = region.model.add_metadata_props();
+    property->set_key("ndnsf.fragment." + name);
+    property->set_value(digest);
+  }
+  if (region.model.ByteSizeLong() > std::min<std::uint64_t>(limit, std::numeric_limits<int>::max()))
     throw std::invalid_argument("Qwen rank interval exceeds the assembled byte limit");
   std::string wire;
   if (!region.model.SerializeToString(&wire))
