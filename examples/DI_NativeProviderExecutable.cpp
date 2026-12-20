@@ -1813,10 +1813,10 @@ main(int argc, char** argv)
         config.capabilities.emplace_back(NATIVE_ONNX_ENTRY_CAPABILITY_V1);
         config.capabilities.emplace_back(NATIVE_ONNX_STATEFUL_ENTRY_CAPABILITY_V1);
       }
-      if (!options.tensorOnDemand || options.compileTpOnnx) {
-        config.capabilities.emplace_back(NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1);
-        config.capabilities.emplace_back(NATIVE_RECEIVING_STAGE_SUM_CAPABILITY_V1);
-      }
+      // Read scheduling must not change the reduction graph or multiply retained
+      // publications by the number of consumers in the on-demand control.
+      config.capabilities.emplace_back(NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1);
+      config.capabilities.emplace_back(NATIVE_RECEIVING_STAGE_SUM_CAPABILITY_V1);
       if (!options.tensorOnDemand && options.segmentManifestEnabled)
         config.capabilities.emplace_back(NATIVE_DIRECTIONAL_TENSOR_V1);
       config.tensorRetentionBytes = options.exactPacketDiskMiB
