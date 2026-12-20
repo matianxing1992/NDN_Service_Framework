@@ -1639,11 +1639,14 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         std::min<std::uint64_t>(memberWireLimit / ndn::MAX_NDN_PACKET_SIZE, 32);
       if (memberWindow == 0) throw std::length_error("member read cannot reserve one packet");
       const auto noProgress = std::chrono::milliseconds(edge.noProgressDeadlineMs);
-      // Only a single-trunk router can skip a peer. Its dispatch starts the
-      // progress clock when its first member arrives, under the same hard deadline.
-      const bool waitForDispatch = !m_gather && edge.operationKind == "EXPERT_DISPATCH";
+      // A directional PP/TP read may start before the producer loads its rank.
+      // As with manifest readiness, start the idle timer on the first verified
+      // member. Keep the group deadline, cancellation and expert return policy.
+      const bool awaitFirstMember = (!m_gather && edge.operationKind == "EXPERT_DISPATCH") ||
+        (edge.segmentManifest && edge.segmentManifest->memberBytes &&
+         edge.operationKind != "EXPERT_DISPATCH" && edge.operationKind != "EXPERT_RETURN");
       const auto progress = edge.memberOnlyDataPlane ? std::make_shared<ProgressDeadline>(
-        waitForDispatch ? 0 :
+        awaitFirstMember ? 0 :
           std::min(authority.deadline, ReadClock::now() + noProgress).time_since_epoch().count())
         : nullptr;
       const auto stalled = [progress] (ReadClock::time_point now) {
@@ -1748,7 +1751,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         if (stalled(ReadClock::now()))
           throw std::runtime_error(edge.operationKind == "EXPERT_RETURN" ?
             "exact expert return exceeded its no-progress deadline" :
-            "exact expert dispatch exceeded its no-progress deadline");
+            edge.operationKind == "EXPERT_DISPATCH" ?
+            "exact expert dispatch exceeded its no-progress deadline" :
+            "exact tensor transfer exceeded its no-progress deadline");
         throw std::runtime_error("member-only tensor batch incomplete");
       }
       const auto openStarted = detail::nativePhaseStarted();

@@ -250,6 +250,8 @@ public:
                          const std::shared_ptr<NativeWorkStatistics>& statistics = {});
   void registerHostPlaintextLease(std::string leaseId, Zeroizer zeroizer);
   void registerDevicePlaintextLease(std::string leaseId, Zeroizer zeroizer);
+  /** Drain a failed operation and preserve the cause for concurrent lease guards. */
+  void fail(std::string reason);
   void cancel(std::string reason);
   void complete();
 

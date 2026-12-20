@@ -51,6 +51,12 @@ private:
   std::size_t m_tokenizerBytes = 0;
 };
 
+/** Name an exact, digest-bound interval of the published initializer file. */
+ndn::Name
+makeNativeFilesystemRangeName(const ndn::Name& prefix, const std::string& initializerDigest,
+                              std::uint64_t offset, std::uint64_t bytes,
+                              const std::string& payloadDigest);
+
 /** Read one digest-checked local object/range under the selected namespace.
  * Missing, malformed or corrupt entries fail without network fallback.
  */

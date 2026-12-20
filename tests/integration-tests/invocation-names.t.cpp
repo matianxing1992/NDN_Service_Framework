@@ -164,6 +164,73 @@ struct InvocationNamesOracle
     BOOST_CHECK(provider.m_pendingCleanupDeadlines.at(key) == deadline);
   }
 
+  static void checkWorkDeadline(ServiceProvider& provider, const ndn::Name& user,
+                                const ndn::Name& service)
+  {
+    const ndn::Name id("/bounded/work");
+    const auto key = makeRequestNameV2(user, service, id);
+    provider.setPendingRequestTimeoutGrace(ndn::time::milliseconds(0));
+    provider.schedulePendingRequestCleanup(key);
+    const auto provisional = provider.m_pendingCleanupDeadlines.at(key);
+    const auto start = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    provider.schedulePendingRequestCleanup(key, ndn::time::seconds(3), true,
+                                           ndn::time::seconds(16), start);
+    const auto admission = provider.m_pendingCleanupDeadlines.at(key);
+    const auto expiry = provider.m_pendingCleanupExpiryUnixMs.at(key);
+    const auto limit = provider.m_authoritativePendingCleanupDeadlines.at(key).limit;
+    BOOST_CHECK(limit == start + std::chrono::seconds(16));
+    BOOST_CHECK(admission == start + std::chrono::seconds(3));
+    provider.schedulePendingRequestCleanup(key, ndn::time::seconds(30), true,
+                                           ndn::time::seconds(90));
+    provider.checkPendingCleanup(key, provisional);
+    provider.m_pendingRegistrationStates[key] =
+      std::make_shared<ServiceProvider::RegistrationState>(service, 1);
+    auto& input = provider.m_requestScopedInvocations[key];
+    input.binding.controllerVersion = {100, 1};
+    input.keys.expiresAtMs = expiry;
+    input.inputObserved = true;
+    BOOST_CHECK(!provider.activateCollaborationDeadline(key));
+    provider.m_selectedProviderRequests.insert(key);
+    input.inputObserved = false;
+    BOOST_CHECK(!provider.activateCollaborationDeadline(key));
+    input.inputObserved = true;
+    const auto past = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    provider.m_pendingCleanupDeadlines.at(key) = past;
+    BOOST_CHECK(!provider.activateCollaborationDeadline(key));
+    provider.m_pendingCleanupDeadlines.at(key) = admission;
+    BOOST_REQUIRE(provider.activateCollaborationDeadline(key));
+    BOOST_CHECK(!provider.activateCollaborationDeadline(key));
+    BOOST_CHECK(provider.m_pendingCleanupDeadlines.at(key) == admission);
+    BOOST_CHECK_EQUAL(provider.m_pendingCleanupExpiryUnixMs.at(key), expiry);
+    BOOST_CHECK_GT(input.keys.expiresAtMs, expiry);
+    BOOST_CHECK_LE(input.keys.expiresAtMs, expiry + 13002);
+    const auto fence = provider.makeCollaborationWorkFence(user, id, service, {}, {});
+    BOOST_CHECK(fence.deadline == limit);
+    // The Face sees the queued inline result only after the work limit.
+    RequestMessage request, admitted;
+    request.setUserToken(makeOneTimeToken());
+    request.setControllerVersion({100, 1});
+    request.setStrategy(tlv::FirstResponding);
+    BOOST_REQUIRE(admitted.wireDecodeV3(request.wireEncodeV3()));
+    BOOST_REQUIRE(input.collaboration);
+    BOOST_CHECK(input.collaboration->workLimit == limit);
+    provider.publishCollaborationFinalResponse(user, service, id, admitted,
+                                               makeFilledBuffer(5, 'x'), "late", true, {});
+    input.collaboration->workLimit = past;
+    auto& io = provider.m_face.getIoContext();
+    if (io.stopped())
+      io.restart();
+    BOOST_REQUIRE_GT(io.poll(), 0U);
+    BOOST_CHECK(!provider.getProviderRequestStatus(id));
+    provider.m_pendingCleanupDeadlines.at(key) = past;
+    provider.checkPendingCleanup(key, past);
+    BOOST_CHECK_EQUAL(provider.m_requestScopedInvocations.count(key), 1U);
+    provider.m_authoritativePendingCleanupDeadlines.at(key).limit = past;
+    provider.checkPendingCleanup(key, past);
+    BOOST_CHECK_EQUAL(provider.m_requestScopedInvocations.count(key), 0U);
+    BOOST_CHECK_EQUAL(provider.m_authoritativePendingCleanupDeadlines.count(key), 0U);
+  }
+
   static bool expireOffer(ServiceProvider& provider, const ndn::Name& key)
   { return provider.expirePendingRequestState(key); }
 
@@ -1392,6 +1459,15 @@ BOOST_AUTO_TEST_CASE(TargetedPoolRecoversAfterRegistrationChangeAndIssuerStateLo
   exercise(false, true);
   exercise(true, false);
   exercise(false, false);
+}
+
+BOOST_AUTO_TEST_CASE(SelectedCollaborationKeepsItsOriginalWorkLimitAcrossStatusRefresh)
+{
+  auto config = profile();
+  test::NdnsfIntegrationEnvironment environment(config);
+  environment.bootstrap();
+  InvocationNamesOracle::checkWorkDeadline(environment.provider(), config.userIdentity,
+                                            config.serviceName);
 }
 
 BOOST_AUTO_TEST_CASE(CleanupGraceCannotAuthorizeLateSelection)

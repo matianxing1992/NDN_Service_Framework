@@ -381,9 +381,9 @@ ProtectedRuntime::withContentKey(
   const bool cancelled = checkCancellation && m_grantConfig->shouldCancel();
   if (!authorized || expired || !consume || cancelled) {
     if (!authorized && m_state == ProtectedRuntimeState::FailedClosed && !m_terminalReason.empty()) {
-      const auto firstFailure = m_terminalReason;
       try { drainLocked(); } catch (...) {}
-      throw std::runtime_error(firstFailure);
+      m_state = ProtectedRuntimeState::FailedClosed;
+      throw std::runtime_error(m_terminalReason);
     }
     const auto* reason = !authorized ? "UNAUTHORIZED_STATE" :
                          expired ? "GRANT_EXPIRED" :
@@ -707,6 +707,18 @@ ProtectedRuntime::drainLocked()
   if (failed) {
     throw std::runtime_error("protected plaintext zeroization failed");
   }
+}
+
+void
+ProtectedRuntime::fail(std::string reason)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (m_state == ProtectedRuntimeState::Zeroized)
+    return;
+  if (m_state != ProtectedRuntimeState::FailedClosed || m_terminalReason.empty())
+    m_terminalReason = std::move(reason);
+  try { drainLocked(); } catch (...) {}
+  m_state = ProtectedRuntimeState::FailedClosed;
 }
 
 void

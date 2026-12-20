@@ -877,6 +877,41 @@ validateProviderStatistics(const StatisticsRows& source, const NativeJson& row,
   }
 }
 
+std::set<std::string>
+validateEntryExecutions(const NativeJson& row, const StatisticsRows& source,
+                        const std::vector<std::string>& expectedEntries,
+                        const std::string& boundary)
+{
+  const auto role = row.at("role").get<std::string>();
+  const std::set<std::string> expected(expectedEntries.begin(), expectedEntries.end());
+  if (expected.size() != expectedEntries.size() || expected.count("") != 0)
+    chainFailure(boundary + "contract");
+  for (const auto& metrics : row.value("runtimeMetrics", NativeJson::array())) {
+    std::set<std::string> observed;
+    std::set<std::string> steps;
+    for (const auto& step : metrics.value("stepBackendExecutions", NativeJson::array())) {
+      if (step.at("operation") != "CALL_SUBGRAPH") continue;
+      const auto entry = step.at("entryId").get<std::string>();
+      const auto stepId = step.at("stepId").get<std::string>();
+      const auto& timing = step.at("identity");
+      if (stepId.empty() || !steps.insert(stepId).second || !observed.insert(entry).second ||
+          step.at("completed") != true || timing.is_null() ||
+          timing.at("completed") != true || timing.at("requestId") != row.at("requestId") ||
+          timing.at("attemptEpoch") != row.at("attemptEpoch") ||
+          timing.at("role") != role || timing.at("providerBootId") != source.boot ||
+          timing.at("sessionId") != metrics.at("lastBackendExecution").at("sessionId") ||
+          timing.at("inferenceEpoch") != metrics.at("inferenceEpoch") ||
+          timing.at("startedSteadyNs") != step.at("startedSteadyNs") ||
+          timing.at("finishedSteadyNs") != step.at("finishedSteadyNs"))
+        chainFailure(boundary + "execution");
+      (void)statisticsInterval(timing, "startedSteadyNs", "finishedSteadyNs");
+    }
+    if (observed != expected)
+      chainFailure(boundary + "execution");
+  }
+  return expected;
+}
+
 void
 validateGpuExecution(const NativeJson& row, const StatisticsRows& source, unsigned round,
                      const NativeJson& receipt, const std::vector<std::string>& admitted)
@@ -925,34 +960,8 @@ validateGpuExecution(const NativeJson& row, const StatisticsRows& source, unsign
     }
     return false;
   };
-  const std::set<std::string> expected(expectedEntries.begin(), expectedEntries.end());
-  if (expected.size() != expectedEntries.size() || expected.count("") != 0)
-    chainFailure("deployment-gpu-entry-contract");
-  bool observedEntries = false;
-  for (const auto& metrics : row.value("runtimeMetrics", NativeJson::array())) {
-    std::set<std::string> observed;
-    std::set<std::string> steps;
-    for (const auto& step : metrics.value("stepBackendExecutions", NativeJson::array())) {
-      if (step.at("operation") != "CALL_SUBGRAPH") continue;
-      observedEntries = true;
-      const auto entry = step.at("entryId").get<std::string>();
-      const auto stepId = step.at("stepId").get<std::string>();
-      const auto& timing = step.at("identity");
-      if (stepId.empty() || !steps.insert(stepId).second || !observed.insert(entry).second ||
-          step.at("completed") != true || timing.is_null() ||
-          timing.at("completed") != true || timing.at("requestId") != row.at("requestId") ||
-          timing.at("attemptEpoch") != row.at("attemptEpoch") ||
-          timing.at("role") != role || timing.at("providerBootId") != source.boot ||
-          timing.at("sessionId") != metrics.at("lastBackendExecution").at("sessionId") ||
-          timing.at("inferenceEpoch") != metrics.at("inferenceEpoch") ||
-          timing.at("startedSteadyNs") != step.at("startedSteadyNs") ||
-          timing.at("finishedSteadyNs") != step.at("finishedSteadyNs"))
-        chainFailure("deployment-gpu-entry-execution");
-      (void)statisticsInterval(timing, "startedSteadyNs", "finishedSteadyNs");
-    }
-    if (observed != expected)
-      chainFailure("deployment-gpu-entry-execution");
-  }
+  const auto expected = validateEntryExecutions(row, source, expectedEntries,
+                                                "deployment-gpu-entry-");
   if (expected.empty()) {
     if (!evidence.entryProfiles.empty() ||
         !profileBound(evidence.profileRequestId, evidence.profileAttemptEpoch) ||
@@ -966,7 +975,7 @@ validateGpuExecution(const NativeJson& row, const StatisticsRows& source, unsign
         chainFailure("deployment-gpu-entry-profile-binding");
       profiles.insert(profile.entryId);
     }
-    if (profiles != expected || !observedEntries)
+    if (profiles != expected || row.at("runtimeMetrics").empty())
       chainFailure("deployment-gpu-entry-profile-coverage");
   }
   std::set<std::string> kernelOwners;
@@ -4253,8 +4262,10 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
   const auto requesterConfig = readJson(requesterRoot / (requesterId + ".json"));
   const auto& turns = requesterConfig.at("turns");
   const auto& request = requesterConfig.at("request");
-  if (config.value("performance_only", false)) {
-    const bool finalOnly = request.value("generation_mode", "") == "TOKEN_FINAL";
+  const bool finalOnly = request.value("generation_mode", "") == "TOKEN_FINAL";
+  const bool sampled = finalOnly && !config.value("performance_only", false) &&
+                       state.value("runtime_timing", false) && modelReference;
+  if (sampled || config.value("performance_only", false)) {
     if (finalOnly) {
       const auto& workload = request.at("workload");
       if (requesterConfig.contains("conversation") || request.value("independent_requests", false) ||
@@ -4262,15 +4273,18 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
           workload.at("concurrency") != 1 || workload.value("interval_ms", 0) != 0)
         chainFailure("deployment-performance-final-workload");
     }
-    if (!state.value("performance_only", false) || !minindn || !modelReference || exact ||
+    if (state.value("performance_only", false) == sampled || !minindn || !modelReference || exact ||
         requireDistributedGpu || cudaReferenceDevice || !referenceSourcePath.empty() ||
-        state.value("diagnostic_logging", false) || state.value("runtime_timing", false) ||
-        requesterConfig.contains("statistics_file") || requesterConfig.contains("oracle") ||
+        state.value("diagnostic_logging", false) || state.value("runtime_timing", false) != sampled ||
+        requesterConfig.contains("statistics_file") != sampled || requesterConfig.contains("oracle") ||
         (!finalOnly && requesterConfig.at("conversation").contains("checkpoint_output_file")))
       chainFailure("deployment-performance-only-configuration");
     auto expected = projectedRequester(config);
     if (!expected.contains("schema")) expected["schema"] = "ndnsf-di-native-requester-v1";
-    expected.erase("statistics_file");
+    if (sampled)
+      expected["statistics_file"] = (requesterRoot / (requesterId + "-statistics.jsonl")).string();
+    else
+      expected.erase("statistics_file");
     expected.erase("oracle");
     if (!finalOnly) expected.at("conversation").erase("checkpoint_output_file");
     for (auto& turn : expected.at("turns")) turn.erase("checkpoint_output_file");
@@ -4284,6 +4298,7 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
         chainFailure("deployment-performance-warmup");
     }
     for (const auto& row : state.at("launches")) {
+      if (sampled) continue;
       const auto& argv = row.at("argv");
       for (const auto* option : {"--statistics-file", "--sample-kv-state-values",
                                   "--capture-complete-kv-state", "--capture-logits-output",
@@ -4296,6 +4311,7 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
       if (turn.contains("checkpoint_output_file"))
         chainFailure("deployment-performance-only-capture");
     }
+    std::vector<NativeJson> receipts;
     if (finalOnly) {
       ndnsf::di::qwen::NativeTokenizer tokenizer(request.at("tokenizer_file").get<std::string>(),
                                                 request.at("tokenizer_digest").get<std::string>());
@@ -4318,10 +4334,73 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
             output.at("generationId") != row.at("generationId") ||
             output.at("text") != tokenizer.decode(output.at("tokenIds").get<std::vector<std::int64_t>>()))
           chainFailure("deployment-final-result-binding");
+        receipts.push_back(row);
       }
       if (completed != turns.size()) chainFailure("deployment-final-request-count");
     }
-    auto reference = spec220::oracle::validateOnnxReference(requesterConfig, std::nullopt);
+    std::vector<StatisticsRows> providers;
+    std::vector<spec220::oracle::CompleteKvCapture> captures;
+    std::optional<std::string> runtimeVersion;
+    if (sampled) {
+      providers.reserve(config.at("actors").size()); // Captures borrow the request vectors.
+      const auto& assignment = requesterConfig.at("fixed_placement").at("role_providers");
+      std::set<std::string> roles;
+      if (receipts.size() != 1 || !request.value("require_resource_evidence", false))
+        chainFailure("sampled-qualification-requires-one-strict-request");
+      const auto& receipt = receipts.front();
+      const auto generated = tokenCount(readJson(
+        turns.front().at("output_file").get<std::string>()).at("tokenIds"));
+      for (const auto& actor : config.at("actors")) {
+        if (actor.at("kind") != "provider") continue;
+        const auto id = actor.at("id").get<std::string>();
+        const auto& parameters = actor.at("parameters");
+        if (!parameters.value("sample-kv-state-values", false) ||
+            parameters.value("capture-logits-output", "") != "logits")
+          chainFailure("sampled-generation-probe");
+        const auto path = (root / (id + "-statistics.jsonl")).string();
+        providers.push_back(readStatistics(path, "ndnsf-di-native-request-statistics-v1", 1, true));
+        auto& rows = providers.back();
+        auto& record = rows.requests.front();
+        const auto role = record.at("role").get<std::string>();
+        validateProviderStatistics(rows, record, receipt.at("requestId").get<std::string>(),
+                                   receipt.at("planDigest").get<std::string>(),
+                                   actor.at("identity").get<std::string>());
+        const auto& entries = record.at("sealedComputeEntries");
+        const auto& evidence = record.at("finalExecutionEvidence");
+        const auto version = evidence.at("runtimeVersion").get<std::string>();
+        if (assignment.at(role) != rows.provider || !roles.insert(role).second ||
+            nonnegativeInteger(record.at("epochsExecuted")) != generated ||
+            evidence.at("executionCompleted") != "true" || evidence.at("cpuFallbackUsed") != "false" ||
+            evidence.at("device").at("kind") != "cpu" ||
+            evidence.at("runnerKind") != "onnxruntime-cpu" || evidence.at("realCompute") != "true" ||
+            evidence.at("loadCompleted") != "true" || evidence.at("exactForwardCacheHit") != "false" ||
+            evidence.at("roles") != NativeJson::array({role}) ||
+            evidence.at("providerName") != rows.provider || evidence.at("providerBootId") != rows.boot ||
+            evidence.at("requestId") != record.at("requestId") ||
+            evidence.at("planDigest") != record.at("planDigest") ||
+            evidence.at("attemptEpoch") != std::to_string(nonnegativeInteger(record.at("attemptEpoch"))) ||
+            evidence.at("modelDigest") != record.at("admittedModelDigest") ||
+            evidence.at("artifactDigests").at(role) != record.at("admittedArtifactDigest") ||
+            (assignment.size() > 1 && entries.empty()) ||
+            (runtimeVersion && *runtimeVersion != version))
+          chainFailure("sampled-generation-provider-binding");
+        validateEntryExecutions(record, rows, entries.get<std::vector<std::string>>(),
+                                "sampled-generation-entry-");
+        runtimeVersion = version;
+        record["generationId"] = receipt.at("generationId");
+        const bool head = assignment.size() == 1 ||
+          std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+            return entry.template get<std::string>().rfind(role + "/HEAD/", 0) == 0;
+          });
+        captures.push_back({path + ".generation-samples", rows.provider, rows.boot,
+                            rows.requests, head});
+      }
+      if (roles.empty() || roles.size() != assignment.size() ||
+          std::count_if(captures.begin(), captures.end(),
+            [](const auto& capture) { return capture.captureLogits; }) != 1)
+        chainFailure("sampled-generation-owner-cover");
+    }
+    auto reference = spec220::oracle::validateOnnxReference(requesterConfig, runtimeVersion, captures);
     NativeJson results = NativeJson::array();
     for (const auto& round : reference.at("rounds")) {
       const auto generated = round.at("tokenIds").size();
@@ -4332,11 +4411,13 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
       results.push_back({{"newInputTokens", input}, {"generatedTokens", generated},
                          {"prefixTokens", round.at("prefixTokens")}});
     }
-    return {{"scope", "deployment-production-timing-reference"}, {"bootId", boot},
+    return {{"scope", sampled ? "deployment-sampled-generation" :
+                               "deployment-production-timing-reference"}, {"bootId", boot},
       {"configurationSha256", digest}, {"rounds", std::move(results)},
       {"modelReference", std::move(reference)},
       {"checkpointAuthentication", finalOnly ? "NOT_APPLICABLE" : "VERIFIED"},
-      {"providerRuntimeVersionMatch", "NOT_EVALUATED"}, {"cleanup", "ZERO_NONFORCED"}};
+      {"providerRuntimeVersionMatch", sampled ? "VERIFIED" : "NOT_EVALUATED"},
+      {"cleanup", "ZERO_NONFORCED"}};
   }
   if (request.value("independent_requests", false)) {
     if (modelReference) {

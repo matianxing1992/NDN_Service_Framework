@@ -18,7 +18,7 @@ TOY = dict(hidden_size=128, intermediate_size=640, num_attention_heads=8,
            linear_num_value_heads=15, linear_key_head_dim=128, linear_value_head_dim=128,
            linear_conv_kernel_dim=4, layer_types=["linear_attention", "full_attention"],
            vocab_size=256, num_hidden_layers=2, rms_norm_eps=1e-6, hidden_act="silu",
-           attn_output_gate=True, rope_parameters=dict(rope_theta=10000, partial_rotary_factor=.5),
+           attn_output_gate=True, rope_parameters=dict(rope_theta=10000000, partial_rotary_factor=.5),
            max_position_embeddings=128)
 
 
@@ -269,7 +269,9 @@ class Decoder:
                                        label="attn_mask/length", to=T.INT32), [], T.INT32)
         rope = c["rope_parameters"]
         self.rotary = int(c["head_dim"] * rope["partial_rotary_factor"])
-        inv = rope["rope_theta"] ** (-np.arange(0, self.rotary, 2, dtype=np.float32) / self.rotary)
+        # A large integer base promotes the frequency table to FP64 on NumPy 1.x.
+        theta = np.float32(rope["rope_theta"])
+        inv = theta ** (-np.arange(0, self.rotary, 2, dtype=np.float32) / self.rotary)
         phase = np.outer(np.arange(c["max_position_embeddings"], dtype=np.float32), inv)
         # Every full-attention entry references the same tables in the sidecar.
         self.cos = self.external("model.rotary_emb.cos_cache", phase.shape, T.FLOAT, [np.cos(phase)])
@@ -376,7 +378,8 @@ def freeze_profiles(args):
                  content_digest=digest(recipe["files"]), semantics_digest=digest(config),
                  graph_digest=planning_graph_digest(repository, revision, "float32", [[0, layers]]))
     mapping = {"embedding": [], "final-norm-head": []}
-    for i, node in enumerate(onnx.load(str(graph), load_external_data=False).graph.node):
+    graph_proto = onnx.load(str(graph), load_external_data=False).graph
+    for i, node in enumerate(graph_proto.node):
         match = re.match(r"/model/layers\.(\d+)/", node.name)
         if match and int(match[1]) < layers:
             group = "layer-%02d" % int(match[1])
@@ -389,7 +392,14 @@ def freeze_profiles(args):
     role = catalog["splitter"]["roles"][0]
     mib = 1 << 20
     budget = size + 16 * mib
-    catalog["recipe"].update(max_assembled_bytes=2 * budget, max_source_bytes=budget,
+    # The assembler retains authenticated material while the protobuf and its
+    # serialized copy coexist. Small sidecar tensors are inlined, so even an
+    # external-data export can require three copies of those bytes.
+    external_sizes = (int(item.value) for t in graph_proto.initializer
+                      for item in t.external_data if item.key == "length")
+    inline = sum(length for length in external_sizes if length <= mib)
+    assembled = max(2 * budget, budget + 2 * (graph.stat().st_size + inline))
+    catalog["recipe"].update(max_assembled_bytes=assembled, max_source_bytes=budget,
                              artifact_profile_digest=digest([receipt["exporter"], model["content_digest"]]))
     split = catalog["splitter"]
     # FP32 state for one sequence, including fixed recurrent and convolution state.
@@ -413,7 +423,7 @@ def freeze_profiles(args):
     catalog["state_inputs"], catalog["state_outputs"] = {role: inputs}, {role: outputs}
     ins, outs = ([v[0] for v in table.values()] for table in (inputs, outputs))
     options.update(outputMode="FULL", stateInputNames=ins, stateOutputNames=outs,
-                   maxNewTokens=args.new_tokens, eosTokenIds=[255] if toy else [config["eos_token_id"]],
+                   maxNewTokens=args.new_tokens, eosTokenIds=[255] if toy else receipt["eosTokenIds"],
                    stateSuccessorMap=",".join(x + "=" + y for x, y in zip(ins, outs)))
     write(root / "generation.json", options)
     write(root / "base.json", catalog)
@@ -425,13 +435,19 @@ def freeze_profiles(args):
     topology = root / "topology.conf"
     shutil.copyfile(Path(__file__).resolve().parent / "Topology/qwen-cpu-star.conf", topology)
     budgets = base["budgets"]
-    budgets.update(maxPreparedBytes=3 * budget + 512 * mib, storageBytes=8 * budget + 8192 * mib,
-                   artifactCacheMaxMiB=2 * budget // mib + 512)
+    # ModelPreparationCache reserves two source bounds plus the assembly
+    # bound. ProviderArtifactCache charges one source, one assembly and 64 KiB.
+    # Leave headroom for tokenizer, catalog and parser overhead.
+    budgets.update(maxPreparedBytes=2 * budget + assembled + 512 * mib,
+                   storageBytes=8 * budget + 8192 * mib,
+                   artifactCacheMaxMiB=(budget + assembled + mib - 1) // mib + 512)
     if toy:
         budgets.update(requestTimeoutMs=90000, noProgressMs=45000, permissionWaitMs=45000)
     roles = ["requester"] + ["provider%d" % i for i in range(4)] + ["router"]
     for label, degrees in [("single", [1]), ("pp2", [1, 1]), ("tp2", [2]), ("tp3", [3]),
                            ("tp4", [4])]:
+        if (not toy or args.qualification) and label == "pp2":
+            continue
         spec = dict(catalog=catalog, layouts=[dict(tensor_degrees=degrees)], max_candidates=1)
         write(root / (label + "-layout.json"), spec)
         derived = json.loads(subprocess.check_output(
@@ -445,6 +461,9 @@ def freeze_profiles(args):
             resources_row = {"cpus": 4, "onnx-cpu-threads": 4, "limit-memory-mib": args.memory_mib,
                              "limit-nic-mbps": 1000, "limit-disk-mib": args.disk_mib,
                              "disk-media": "ssd", "nic-interface": name + "-eth0"}
+            if not toy or args.qualification:
+                resources_row["exact-packet-disk-mib"] = 1024
+                resources_row["admission-lease-ttl-ms"] = budgets["requestTimeoutMs"]
             providers.append(dict(node=name, roles=[unit], resources=resources_row))
         profile = dict(schema="ndnsf-experiment-local-profile-v1", id="qwen-" + label,
                        assetRecipe=record(root / "assets.json"), catalog=record(path),
@@ -457,8 +476,15 @@ def freeze_profiles(args):
                        platform=dict(kind="minindn", default_node="requester", topology=record(topology)),
                        nodes=[dict(id=n, host=n, cpus=4, gpu_devices=[]) for n in roles],
                        fixture=dict(turns=[dict(input_tokens=prompt)] * 4), providers=providers)
+        if args.qualification:
+            profile["fixture"]["turns"] = profile["fixture"]["turns"][:1]
+            profile["providerCapture"] = {
+                "provider-%d" % i: {"sample-kv-state-values": True,
+                                    "capture-complete-kv-state": False,
+                                    "capture-logits-output": ["logits"]}
+                for i in range(len(providers))}
         write(root / (label + ".json"), profile)
-        if label == "tp2":
+        if toy and not args.qualification and label == "tp2":
             profile["placementMode"] = "dynamic"
             for provider in providers:
                 del provider["roles"]
@@ -475,6 +501,8 @@ def main():
     parser.add_argument("--prefix", type=Path, default=Path("/usr/local"))
     parser.add_argument("--memory-mib", type=int, default=8192)
     parser.add_argument("--disk-mib", type=int, default=8192)
+    parser.add_argument("--qualification", action="store_true",
+                        help="one independent request with sparse state and logit checks")
     parser.add_argument("--new-tokens", type=int, default=4)
     parser.add_argument("--tokens", type=int, nargs="+")
     parser.add_argument("--repository")
@@ -483,8 +511,17 @@ def main():
     args = parser.parse_args()
     if args.profiles:
         return freeze_profiles(args)
+    if args.qualification:
+        parser.error("--qualification requires --profiles")
     root = args.checkpoint.resolve() if args.checkpoint else None
     config = TOY if args.toy else json.loads((root / "config.json").read_text())["text_config"]
+    end = [255] if args.toy else json.loads((root / "generation_config.json").read_text())["eos_token_id"]
+    if isinstance(end, int):
+        end = [end]
+    if (not isinstance(end, list) or not end or
+            any(type(i) is not int or not 0 <= i < config["vocab_size"] for i in end) or
+            len(set(end)) != len(end)):
+        raise ValueError("invalid generation EOS ids")
     args.output.mkdir(parents=True, exist_ok=False)
     weights = Weights(root)
     graph_path = args.output / "model.onnx"
@@ -493,7 +530,7 @@ def main():
         model = Decoder(config, weights, data).export()
     graph_path.write_bytes(model.SerializeToString())
     recipe = dict(blockSize=BLOCK, bits=4, zeroPoint=8, dtype="float32", toy=args.toy,
-                  text_config=config, exporter=sha256(Path(__file__)), onnx=onnx.__version__,
+                  text_config=config, eosTokenIds=end, exporter=sha256(Path(__file__)), onnx=onnx.__version__,
                   numpy=np.__version__, weights={p.name: sha256(p) for p in weights.headers},
                   files={p.name: dict(sha256=sha256(p), bytes=p.stat().st_size)
                          for p in (graph_path, data_path)})

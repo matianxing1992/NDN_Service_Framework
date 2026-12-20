@@ -43,8 +43,8 @@ class OnnxKvStateProbe final : public OnnxKvStateObserver,
 {
 public:
   /** logitsOutput is a comma-separated list of bounded ONNX output names to
-   *  capture verbatim (logits plus explicitly named diagnostics); it requires
-   *  complete KV mode. maxRequestBytes, when nonzero, bounds the encoded
+   *  capture. In sample mode only logits are allowed, with the same bounded
+   *  index sampling as state. maxRequestBytes, when nonzero, bounds the encoded
    *  records of one requestId.
    */
   OnnxKvStateProbe(std::filesystem::path destination, std::string provider,
@@ -62,8 +62,8 @@ public:
       throw std::runtime_error("qualification KV destination must be absent");
     if (!m_destination.is_absolute() || m_provider.empty() || m_provider.size() > 4096)
       throw std::invalid_argument("invalid qualification KV destination or provider");
-    if (!logitsOutput.empty() && !m_captureComplete)
-      throw std::invalid_argument("logits qualification requires complete KV mode");
+    if (!logitsOutput.empty() && !m_captureComplete && logitsOutput != "logits")
+      throw std::invalid_argument("sampled generation requires the logits output");
     if (m_captureComplete && m_maxRequestBytes > MAX_COMPLETE_KV_CAPTURE_BYTES)
       throw std::invalid_argument("qualification request bound exceeds total bound");
     if (!logitsOutput.empty() && logitsOutput.size() > 4096)
@@ -80,7 +80,7 @@ public:
         break;
       begin = comma + 1;
     }
-    if (m_captureComplete && ::mkdir(m_destination.c_str(), S_IRWXU) != 0)
+    if ((m_captureComplete || !m_outputNames.empty()) && ::mkdir(m_destination.c_str(), S_IRWXU) != 0)
       throw std::runtime_error("cannot create private qualification KV directory");
   }
 
@@ -93,7 +93,7 @@ public:
     return lineage.transitionKind == GenerationEpochLineageV1::PREFILL ||
       lineage.transitionKind == GenerationEpochLineageV1::CHECKPOINT_FINALIZE ||
       (lineage.transitionKind == GenerationEpochLineageV1::DECODE &&
-       (m_captureComplete || context.inferenceEpoch == 1));
+       (m_captureComplete || !m_outputNames.empty() || context.inferenceEpoch == 1));
   }
 
   bool
@@ -376,7 +376,7 @@ private:
     std::lock_guard<std::mutex> lock(m_mutex);
     const EpochKey key{context.requestId, context.attemptEpoch, context.role,
                        context.inferenceEpoch, logits};
-    if (m_captureComplete) {
+    if (m_captureComplete || !m_outputNames.empty()) {
       // Stateful child entries may observe disjoint tensors for the same epoch.
       batches.push_back(std::move(tensors));
       if (batches.size() > MAX_COMPLETE_KV_CAPTURE_RECORDS - m_completeRecords)
@@ -393,7 +393,8 @@ private:
         std::set<std::string> batchNames;
         for (const auto& tensor : batch)
           batchNames.insert(tensor.at("inputName").get<std::string>());
-        NativeJson document{{"schema", "ndnsf-di-kv-complete-v1"},
+        NativeJson document{{"schema", m_captureComplete ? "ndnsf-di-kv-complete-v1"
+                                                        : "ndnsf-di-generation-samples-v1"},
           {"provider", m_provider}, {"record", observation}};
         document["record"][logits ? "logits" : "tensors"] = std::move(batch);
         // Encode each record once while retaining round-trip floating-point precision.

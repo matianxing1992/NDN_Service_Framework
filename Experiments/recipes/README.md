@@ -157,6 +157,30 @@ its external weights, tokenizer, upstream configuration, and license.
 Use the matching pre-exported files when sealing this manifest on Tiger.
 The recipe describes their exact identities and the text position transform.
 
+For the CPU INT4 experiment, use the text weights of
+[Qwen/Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B/tree/6a9e13bd6fc8f0983b9b99948120bc37f49c13e9)
+(Apache-2.0). Keep the snapshot, its license and private outputs on the same filesystem.
+Verify each shard against its upstream SHA-256. Use NumPy 1.24.4, ONNX 1.17 and the
+installed ORT 1.26 CPU build. The export records source and output digests in
+`recipe.json`. Set `prompt` to the JSON output of `ndnsf-di-tokenize-input`.
+
+```sh
+umask 077
+tool=/usr/local/share/ndnsf/Experiments/prepare-qwen-hybrid-int4.py
+revision=6a9e13bd6fc8f0983b9b99948120bc37f49c13e9
+python3 "$tool" --checkpoint "$snapshot" --output "$work/int4"
+tokens=$(python3 -c 'import sys,json; print(*json.load(open(sys.argv[1]))["tokenIds"])' "$prompt")
+python3 "$tool" --profiles "$work/int4" --output "$work/qualification" \
+  --repository Qwen/Qwen3.6-27B --revision "$revision" --tokenizer "$snapshot/tokenizer.json" \
+  --memory-mib 98304 --disk-mib 90000 --qualification --new-tokens 32 --tokens $tokens
+```
+
+Use the generated local profile and sealed asset manifest with offline deployment
+preparation. For qualification run one request with `cluster up --timing` and check
+the deployment state with `di-two-provider-oracle --model-reference --require-multi-token`.
+Repeat profile generation into a fresh directory without `--qualification` for four
+independent requests with sample capture disabled.
+
 ## Wired Repo original-packet restart
 
 Use the installed `ndnsf-repo-file-benchmark` target and Ops wheel. Prepare a private

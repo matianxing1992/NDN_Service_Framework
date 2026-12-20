@@ -3631,7 +3631,11 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     NamedTensorView tensor;
     tensor.name = stateOutput ? outputNameFor(i) : std::move(outputName);
     if (observeOutput) {
-      outputObserver->recordOutput(effectiveContext, sampleKvState(value, tensor.name, true));
+      // The logits head may have no state inputs of its own. Query the shared
+      // probe directly so it uses the same sampling policy on every child.
+      const auto* probe = dynamic_cast<const OnnxCompleteKvStateObserver*>(outputObserver);
+      const bool complete = !probe || probe->wantsCompleteSmallState(effectiveContext);
+      outputObserver->recordOutput(effectiveContext, sampleKvState(value, tensor.name, complete));
     }
     tensor.elementType = elementType;
     tensor.shape = shape.empty() ? tensorInfo.GetShape() : std::move(shape);

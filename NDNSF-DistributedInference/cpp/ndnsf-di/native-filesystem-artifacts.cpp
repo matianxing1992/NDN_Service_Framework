@@ -54,6 +54,15 @@ objectPath(const std::filesystem::path& root, const std::string& hex)
 
 } // namespace
 
+ndn::Name
+makeNativeFilesystemRangeName(const ndn::Name& prefix, const std::string& initializerDigest,
+                              std::uint64_t offset, std::uint64_t bytes,
+                              const std::string& payloadDigest)
+{
+  return ndn::Name(prefix).append("RANGE").append(initializerDigest.substr(7))
+    .append(std::to_string(offset)).append(std::to_string(bytes)).append(payloadDigest.substr(7));
+}
+
 NativeFilesystemSourceProvider::NativeFilesystemSourceProvider(std::filesystem::path root)
   : m_root(std::move(root))
 {
@@ -201,9 +210,8 @@ NativeFilesystemArtifactPublisher::publish(
       if (initializer.size() != 71 || initializer.substr(0, 7) != "sha256:" ||
           !validHex(initializer.substr(7)))
         throw std::invalid_argument("DI_FILESYSTEM_CACHE_INITIALIZER_IDENTITY_INVALID");
-      const auto name = ndn::Name(m_prefix).append("RANGE").append(initializer.substr(7))
-        .append(std::to_string(payload.rangeOffset))
-        .append(std::to_string(bytes)).append(payload.digest.substr(7))
+      const auto name = makeNativeFilesystemRangeName(
+        m_prefix, initializer, payload.rangeOffset, bytes, payload.digest)
         .toUri(ndn::name::UriFormat::CANONICAL);
       result.materialPayloadIds.at(index) = payload.payloadId;
       result.materialDataNames.at(index) = name;

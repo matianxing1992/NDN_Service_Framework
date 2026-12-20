@@ -965,6 +965,41 @@ BOOST_FIXTURE_TEST_CASE(ProtectedRuntimeRealGrantOwnsKeyAndDrains, BoundGrantFix
   BOOST_CHECK_THROW(runtime.withContentKey(now, [] (const auto&) {}), std::runtime_error);
 }
 
+BOOST_FIXTURE_TEST_CASE(AssemblyFailureDrainsBeforeReportingOriginalCause, BoundGrantFixture)
+{
+  ProtectedRuntime runtime(binding, config);
+  runtime.verifyGrant(binding, now);
+  unsigned wiped = 0;
+  runtime.registerHostPlaintextLease("model", [&] { ++wiped; });
+  runtime.fail("DI_NATIVE_ONNX_MATERIAL_LIMIT");
+  BOOST_CHECK_EQUAL(wiped, 1U);
+  BOOST_CHECK(runtime.state() == ProtectedRuntimeState::FailedClosed);
+  bool used = false;
+  for (int i = 0; i < 2; ++i) {
+    BOOST_CHECK_EXCEPTION(runtime.withContentKey(now, [&](const auto&) { used = true; }),
+      std::runtime_error, [](const auto& error) {
+        return std::string(error.what()) == "DI_NATIVE_ONNX_MATERIAL_LIMIT";
+      });
+  }
+  BOOST_CHECK(!used);
+  runtime.cancel("cleanup");
+  BOOST_CHECK(runtime.state() == ProtectedRuntimeState::Zeroized);
+  BOOST_CHECK_EQUAL(wiped, 1U);
+}
+
+BOOST_FIXTURE_TEST_CASE(AssemblyFailureDrainsAfterLeaseRegistrationFailure, BoundGrantFixture)
+{
+  bool wiped = false;
+  ProtectedRuntime runtime(binding, config);
+  runtime.verifyGrant(binding, now);
+  runtime.registerHostPlaintextLease("duplicate", [&] { wiped = true; });
+  BOOST_CHECK_THROW(runtime.registerHostPlaintextLease("duplicate", [] {}), std::runtime_error);
+  runtime.fail("assembly failed");
+  BOOST_CHECK(wiped);
+  BOOST_CHECK_EQUAL(runtime.terminalReason(), "protected plaintext lease registration failed");
+  BOOST_CHECK(runtime.state() == ProtectedRuntimeState::FailedClosed);
+}
+
 BOOST_FIXTURE_TEST_CASE(ProtectedRuntimeRejectsSealedGrantSubstitution, BoundGrantFixture)
 {
   binding.grantDigest = "sha256:" + std::string(64, 'f');

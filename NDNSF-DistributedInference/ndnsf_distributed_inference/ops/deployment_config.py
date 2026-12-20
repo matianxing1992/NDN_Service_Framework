@@ -1185,11 +1185,12 @@ def _translate_native(config, by_kind, resolve):
                 field = "provider.parameters.capture-logits-output"
                 name = _string(parameters["capture-logits-output"], field)
                 names = name.split(",")
-                if (not parameters.get("capture-complete-kv-state") or
+                sampled = parameters.get("sample-kv-state-values") and name == "logits"
+                if (not (parameters.get("capture-complete-kv-state") or sampled) or
                         len(name.encode()) > 4096 or len(names) > 64 or
                         any(not value or len(value.encode()) > 1024 for value in names) or
                         len(set(names)) != len(names)):
-                    _fail(field, "requires complete KV mode and unique output names of at most "
+                    _fail(field, "requires compatible KV mode and unique output names of at most "
                                  "1024 bytes each")
             if "capture-max-request-bytes" in parameters:
                 field = "provider.parameters.capture-max-request-bytes"

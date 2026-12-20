@@ -2781,6 +2781,8 @@ namespace ndn_service_framework{
                 std::shared_ptr<RegistrationState> registration;
                 ControllerVersion version{};
                 uint64_t deadline = 0;
+                std::chrono::steady_clock::time_point workLimit =
+                    std::chrono::steady_clock::time_point::max();
                 std::shared_ptr<RequestMessage> ackOwner;
                 std::map<ndn::Name, std::string> ack;
                 std::map<std::string, TargetedProviderTokenState> batch;
@@ -2808,7 +2810,14 @@ namespace ndn_service_framework{
 
             void schedulePendingRequestCleanup(const ndn::Name& pendingKey,
                                                ndn::time::milliseconds ttl = ndn::time::seconds(30),
-                                               bool authoritative = false);
+                                               bool authoritative = false,
+                                               ndn::time::milliseconds workTtl = {},
+                                               std::chrono::steady_clock::time_point acceptedAt =
+                                                   std::chrono::steady_clock::now());
+
+            bool activateCollaborationDeadline(const ndn::Name& key);
+            void checkPendingCleanup(const ndn::Name& key,
+                                     std::chrono::steady_clock::time_point admission);
 
             struct CollaborationWorkFence
             {
@@ -3692,6 +3701,7 @@ namespace ndn_service_framework{
                 bool inputNestedInRequest = false;
                 std::shared_ptr<detail::SegmentManifestFetch> inputManifestFetch{};
                 std::shared_ptr<RegistrationState> issuer{};
+                std::shared_ptr<TokenPublication> collaboration{};
                 size_t batchHint = 0;
             };
             // One state entry is created only after a Selection envelope is
@@ -3772,7 +3782,12 @@ namespace ndn_service_framework{
             std::map<ndn::Name, std::chrono::steady_clock::time_point>
                 m_pendingCleanupDeadlines;
             std::map<ndn::Name, uint64_t> m_pendingCleanupExpiryUnixMs;
-            std::set<ndn::Name> m_authoritativePendingCleanupDeadlines;
+            struct AcceptedWork
+            {
+                std::chrono::steady_clock::time_point limit;
+                bool active = false;
+            };
+            std::map<ndn::Name, AcceptedWork> m_authoritativePendingCleanupDeadlines;
             std::map<ndn::Name, ProviderRequestLifecycleStatus>
                 m_providerRequestLifecycleStatuses;
             std::map<std::string, SelectionExecutionStatus>

@@ -656,7 +656,7 @@ def load_local_profile(path):
                 row["resources"], "providers.resources",
                 ("cpus", "limit-memory-mib", "limit-disk-mib", "limit-nic-mbps", "disk-media"),
                 ("limit-cpu-millicores", "nic-interface", "admission-lease-ttl-ms",
-                 "onnx-cpu-threads"))
+                 "onnx-cpu-threads", "exact-packet-disk-mib"))
             # The native Provider clamps execution leases to at least one second.
             # A requester timeout must never silently extend Provider authority.
             if "admission-lease-ttl-ms" in resource_limits:
@@ -670,6 +670,9 @@ def load_local_profile(path):
                     if field not in ("disk-media", "nic-interface")) or
                     resource_limits["disk-media"] not in ("ssd", "nvme", "hdd", "network", "memory") or
                     resource_limits.get("limit-cpu-millicores", cpus * 1000) > cpus * 1000):
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_RESOURCE_INVALID: " + actor)
+            if resource_limits.get("exact-packet-disk-mib", 0) > min(
+                    131072, resource_limits["limit-disk-mib"]):
                 raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_RESOURCE_INVALID: " + actor)
             if "onnx-cpu-threads" in resource_limits:
                 budget = resource_limits.get("limit-cpu-millicores", cpus * 1000)
@@ -849,7 +852,7 @@ def load_local_profile(path):
         for provider_id, row in capture_rows.items():
             label = "providerCapture." + provider_id
             row = _local_object(row, label, ("capture-complete-kv-state",),
-                                ("capture-logits-output",
+                                ("capture-logits-output", "sample-kv-state-values",
                                  "capture-max-request-bytes"))
             complete = row["capture-complete-kv-state"]
             if type(complete) is not bool:
@@ -870,7 +873,13 @@ def load_local_profile(path):
                     raise ValueError(
                         "DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID: " + label)
                 values["capture-max-request-bytes"] = ceiling
-            if any(key != "capture-complete-kv-state" for key in values) and not complete:
+            if "sample-kv-state-values" in row:
+                if (row["sample-kv-state-values"] is not True or complete or not final_only or
+                        values.get("capture-logits-output") != "logits" or
+                        "capture-max-request-bytes" in row):
+                    raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID: " + label)
+                values["sample-kv-state-values"] = True
+            elif any(key != "capture-complete-kv-state" for key in values) and not complete:
                 raise ValueError(
                     "DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID: " + label +
                     " requires capture-complete-kv-state")
@@ -1745,6 +1754,15 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         if (len(roles) != len(stage_providers) or
                 set(stage_providers) != set(range(len(provider_nodes)))):
             raise ValueError("DEPLOYMENT_PIPELINE_ROLE_MAP_INVALID")
+    # A local roster can host any admitted rank. Size the session cache for
+    # the largest candidate before assigning ranks, including hybrid stages.
+    tensor_layers = 0
+    for candidate in splitter.get("layouts", [splitter]):
+        if (tensor_parallel or profile.get("tensorProjection") or
+                (splitter.get("kind") == "QWEN" and
+                 any(d > 1 for d in candidate.get("tensor_degrees", [])))):
+            layers = sum(end - begin for begin, end in candidate.get("layer_ranges", []))
+            tensor_layers = max(tensor_layers, layers)
     if splitter.get("kind") == "DEEPSEEK_V41":
         # The native DeepSeek adapter verifies the ONNX source and derives the
         # layout from that graph and its versioned facts.
@@ -1934,9 +1952,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
               profile["budgets"]["queueWaitBoundMsPerItem"]
         if model_cache is not None:
             parameters[actor]["cache-compatibility-source-dir"] = model_cache["source_directory"]
-        if tensor_parallel or profile.get("tensorProjection"):
-            layer_begin, layer_end = splitter["layer_ranges"][0]
-            parameters[actor]["runner-cache-entries"] = 4 * (layer_end - layer_begin) + 2
+        if tensor_layers:
+            parameters[actor]["runner-cache-entries"] = 4 * tensor_layers + 2
             if profile.get("tensorProjection") and provider_cpus == 3:
                 parameters[actor].update({"handler-threads": 1, "ack-threads": 0})
         if wired:

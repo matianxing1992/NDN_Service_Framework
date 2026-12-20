@@ -2180,6 +2180,17 @@ def test_capture_request_bound_requires_integer_before_launch(ops, deployment, v
     assert not (root / 'state_root').exists()
 
 
+def test_sampled_state_allows_only_the_logits_probe(ops, deployment):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    root, config = deployment
+    parameters = config['actors'][-1].setdefault('parameters', {})
+    parameters.update({'sample-kv-state-values': True, 'capture-logits-output': 'logits'})
+    module.load_deployment(write_config(root, config))
+    parameters['capture-logits-output'] = 'hidden'
+    with pytest.raises(ValueError, match='capture-logits-output'):
+        module.load_deployment(write_config(root, config))
+
+
 def test_capture_request_bound_requires_complete_kv_mode(ops, deployment):
     module = importlib.import_module('_spec217_ops.deployment_config')
     root, config = deployment

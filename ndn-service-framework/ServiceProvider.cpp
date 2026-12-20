@@ -10017,6 +10017,8 @@ namespace ndn_service_framework
         }
         constexpr uint64_t MAX_PENDING_STATE_TTL_MS =
             60ULL * 60ULL * 1000ULL;
+        const auto acceptedAt = std::chrono::steady_clock::now();
+        const auto acceptedUnixMs = nowMilliseconds();
         uint64_t ttlMs = decision.pendingStateTtlMs == 0 ? 30000 :
             std::min(decision.pendingStateTtlMs, MAX_PENDING_STATE_TTL_MS);
         if (requestMessage.isInvocationV3() && decision.reservationLease &&
@@ -10028,14 +10030,18 @@ namespace ndn_service_framework
             const auto end = text.data() + text.size();
             const auto parsed = std::from_chars(text.data(), end, expiry);
             const auto now = nowMilliseconds();
-            if (parsed.ec != std::errc{} || parsed.ptr != end || expiry <= now) {
+            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                expiry <= std::max(now, acceptedUnixMs)) {
                 decision.status = false;
                 decision.message = "Invalid or expired reservation lease";
             }
             else {
-                ttlMs = std::min<uint64_t>(ttlMs, expiry - now);
+                ttlMs = std::min<uint64_t>(ttlMs, expiry - acceptedUnixMs);
             }
         }
+        // Freeze the Provider and reservation limit before the current
+        // policy snapshot shortens the window for accepting Selection.
+        const auto workTtl = ndn::time::milliseconds(ttlMs);
         if (traceSpec192Status) {
             traceSpec192StatusAcknowledgement(
                 decision.status ? "ack-decision-accepted" : "ack-decision-denied");
@@ -10053,8 +10059,7 @@ namespace ndn_service_framework
             const auto state = m_revocationStates.find(serviceName.toUri());
             if (state != m_revocationStates.end() && state->second.hasCurrentStatus()) {
                 const auto expiry = state->second.currentStatus().getValidUntilMs();
-                const auto now = nowMilliseconds();
-                ttlMs = expiry > now ? std::min(ttlMs, expiry - now) : 0;
+                ttlMs = expiry > acceptedUnixMs ? std::min(ttlMs, expiry - acceptedUnixMs) : 0;
             }
         }
         if (!ttlMs) {
@@ -10080,7 +10085,8 @@ namespace ndn_service_framework
                       << " requestId=" << requestId.toUri()
                       << " serviceName=" << serviceName.toUri()
                       << " pendingKey=" << pendingKey.toUri());
-            schedulePendingRequestCleanup(pendingKey, ndn::time::milliseconds(ttlMs), true);
+            schedulePendingRequestCleanup(pendingKey, ndn::time::milliseconds(ttlMs),
+                                          true, workTtl, acceptedAt);
             if (m_useTokens) {
                 auto tokenIt = pendingProviderTokens.find(pendingKey);
                 if (tokenIt != pendingProviderTokens.end()) {
@@ -12561,16 +12567,21 @@ namespace ndn_service_framework
                 traceSpec192StatusResponse("response-publish-call-entered");
             }
             ResponseNameV2 context{providerName, requesterName, serviceName, requestId};
-            if (requestScopedState && requestScopedState->issuer) {
-                auto publication = std::make_shared<TokenPublication>();
-                publication->registration = requestScopedState->issuer;
-                publication->deadline = requestScopedState->keys.expiresAtMs;
-                publication->version = requestScopedState->binding.controllerVersion;
+            if (requestScopedState && (requestScopedState->issuer || requestScopedState->collaboration)) {
+                auto publication = requestScopedState->collaboration;
+                if (!publication) {
+                    publication = std::make_shared<TokenPublication>();
+                    publication->registration = requestScopedState->issuer;
+                    publication->deadline = requestScopedState->keys.expiresAtMs;
+                    publication->version = requestScopedState->binding.controllerVersion;
+                }
                 if (publication->registration->closed || publication->deadline <= nowMilliseconds() ||
+                    std::chrono::steady_clock::now() >= publication->workLimit ||
                     !isAcceptableControllerVersion(serviceName, publication->version) ||
                     !authorizeControllerTransition(serviceName, ProtectedTransition::PROVIDER_EXECUTION))
                     return;
-                response.setIssuer(m_processStartedAtUs, publication->registration->generation);
+                if (requestScopedState->issuer)
+                    response.setIssuer(m_processStartedAtUs, publication->registration->generation);
                 if (optimizedResponse.success && requestScopedState->batchHint)
                     attachTargetedTokenBatch(requesterName, serviceName,
                                             requestScopedState->batchHint, response, *publication);
@@ -13003,6 +13014,9 @@ namespace ndn_service_framework
                                             }
                                         }
                                         bindLocalDispatchRoles(assignments);
+                                        if (readyRequest.isInvocationV3() &&
+                                            !activateCollaborationDeadline(inputKey))
+                                            return;
                                         if (assignments.size() > 1) {
                                             std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
                                             m_collaborationLocalRolesRemaining.emplace(
@@ -19124,6 +19138,17 @@ namespace ndn_service_framework
              requestMessage,
              selectionDigest,
              response = std::move(response)]() mutable {
+                if (requestMessage.isInvocationV3() &&
+                    requestMessage.getRequestMode() == tlv::NormalRequest) {
+                    const auto key = makeRequestNameV2(requesterName, serviceName, requestId);
+                    std::lock_guard lock(m_pendingRequestMutex);
+                    const auto input = m_requestScopedInvocations.find(key);
+                    if (input == m_requestScopedInvocations.end() || !input->second.collaboration ||
+                        input->second.collaboration->registration->closed ||
+                        input->second.collaboration->version != requestMessage.getControllerVersion() ||
+                        std::chrono::steady_clock::now() >= input->second.collaboration->workLimit)
+                        return;
+                }
                 finishRequestExecutionOnEventLoop(requesterName,
                                                   identity,
                                                   serviceName,
@@ -19372,8 +19397,11 @@ namespace ndn_service_framework
             if (found != m_pendingCleanupDeadlines.end()) {
                 // Provider-approved work uses its existing bounded horizon.
                 // Individual fetches retain their separate transport budget.
-                deadline = m_authoritativePendingCleanupDeadlines.count(pendingKey) != 0
-                    ? found->second : std::min(deadline, found->second);
+                const auto work = m_authoritativePendingCleanupDeadlines.find(pendingKey);
+                if (work == m_authoritativePendingCleanupDeadlines.end())
+                    deadline = std::min(deadline, found->second);
+                else
+                    deadline = work->second.active ? work->second.limit : found->second;
             }
         }
         const auto stopping = m_fetchStopping;
@@ -21057,6 +21085,7 @@ namespace ndn_service_framework
                 if (publication) {
                     if (!publication->registration || publication->registration->closed ||
                         publication->deadline <= nowMilliseconds() ||
+                        std::chrono::steady_clock::now() >= publication->workLimit ||
                         publication->version != wrappingVersion ||
                         !hasProviderPermission(identity, serviceName, m_authorizations))
                         return;
@@ -21277,80 +21306,97 @@ namespace ndn_service_framework
             std::move(onSuccess), std::move(onError));
     }
 
-    void ServiceProvider::schedulePendingRequestCleanup(
-        const ndn::Name& pendingKey,
-        ndn::time::milliseconds ttl,
-        bool authoritative)
+    bool
+    ServiceProvider::activateCollaborationDeadline(const ndn::Name& key)
     {
-        const auto total = ttl + m_pendingRequestTimeoutGrace;
-        bool scheduleTimer = false;
+        // Only the committed V3 Selection with authenticated input can
+        // enter execution. Keep admission and the original ACK expiry fixed.
+        std::scoped_lock lock(m_pendingRequestMutex, m_pendingCleanupDeadlineMutex);
+        const auto input = m_requestScopedInvocations.find(key);
+        const auto registration = m_pendingRegistrationStates.find(key);
+        const auto admission = m_pendingCleanupDeadlines.find(key);
+        const auto work = m_authoritativePendingCleanupDeadlines.find(key);
+        const auto now = std::chrono::steady_clock::now();
+        const auto unixNow = nowMilliseconds();
+        if (input == m_requestScopedInvocations.end() || !input->second.inputObserved ||
+            registration == m_pendingRegistrationStates.end() || !registration->second ||
+            registration->second->closed || input->second.keys.expiresAtMs <= unixNow ||
+            !m_selectedProviderRequests.count(key) ||
+            admission == m_pendingCleanupDeadlines.end() || admission->second <= now ||
+            work == m_authoritativePendingCleanupDeadlines.end() || work->second.active ||
+            work->second.limit < admission->second) {
+            return false;
+        }
+        // V3 uses a local response publication deadline. The work fence and
+        // Response commit still require live authority at the same version.
+        work->second.active = true;
+        if (work->second.limit > admission->second) {
+            input->second.keys.expiresAtMs = unixNow +
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    work->second.limit - now).count();
+        }
+        auto& publication = input->second.collaboration;
+        publication = std::make_shared<TokenPublication>();
+        publication->registration = registration->second;
+        publication->version = input->second.binding.controllerVersion;
+        publication->deadline = input->second.keys.expiresAtMs;
+        publication->workLimit = work->second.limit;
+        return true;
+    }
+
+    void
+    ServiceProvider::schedulePendingRequestCleanup(
+        const ndn::Name& pendingKey, ndn::time::milliseconds ttl, bool authoritative,
+        ndn::time::milliseconds workTtl, std::chrono::steady_clock::time_point acceptedAt)
+    {
+        const auto deadline = acceptedAt + std::chrono::milliseconds(ttl.count());
+        ndn::time::milliseconds remaining{0};
         {
-            std::lock_guard<std::mutex> lock(m_pendingCleanupDeadlineMutex);
-            const auto existing = m_pendingCleanupDeadlines.find(pendingKey);
-            if (existing == m_pendingCleanupDeadlines.end()) {
-                scheduleTimer = true;
+            std::lock_guard lock(m_pendingCleanupDeadlineMutex);
+            if (m_pendingCleanupDeadlines.count(pendingKey) &&
+                (!authoritative || m_authoritativePendingCleanupDeadlines.count(pendingKey))) {
+                return; // Neither duplicate Request nor ACK extends the original window.
             }
-            else if (!authoritative ||
-                     m_authoritativePendingCleanupDeadlines.find(pendingKey) !=
-                         m_authoritativePendingCleanupDeadlines.end()) {
-                // Duplicate Request traffic cannot extend the provisional
-                // horizon, and duplicate ACKs cannot extend the first
-                // Provider-authorized horizon.
+            m_pendingCleanupDeadlines[pendingKey] = deadline;
+            const auto unixNow = nowMilliseconds();
+            remaining = ndn::time::milliseconds(std::max<int64_t>(0,
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now()).count()));
+            m_pendingCleanupExpiryUnixMs[pendingKey] = unixNow + remaining.count();
+            if (authoritative) {
+                m_authoritativePendingCleanupDeadlines.emplace(pendingKey, AcceptedWork{
+                    std::max(deadline, acceptedAt + std::chrono::milliseconds(workTtl.count()))});
+            }
+        }
+        // An ACK can shorten the provisional window. The old timer checks
+        // its captured deadline before touching a later acceptance.
+        m_scheduler.schedule(
+            std::max(remaining + m_pendingRequestTimeoutGrace, ndn::time::milliseconds(1)),
+            [this, pendingKey, deadline] { checkPendingCleanup(pendingKey, deadline); });
+    }
+
+    void
+    ServiceProvider::checkPendingCleanup(
+        const ndn::Name& key, std::chrono::steady_clock::time_point admission)
+    {
+        {
+            std::lock_guard lock(m_pendingCleanupDeadlineMutex);
+            const auto found = m_pendingCleanupDeadlines.find(key);
+            if (found == m_pendingCleanupDeadlines.end() || found->second != admission)
+                return;
+            const auto work = m_authoritativePendingCleanupDeadlines.find(key);
+            const auto limit = work != m_authoritativePendingCleanupDeadlines.end() &&
+                work->second.active ? work->second.limit : admission;
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                limit + std::chrono::milliseconds(m_pendingRequestTimeoutGrace.count()) -
+                std::chrono::steady_clock::now());
+            if (remaining.count() > 0) {
+                m_scheduler.schedule(ndn::time::milliseconds(remaining.count()),
+                    [this, key, admission] { checkPendingCleanup(key, admission); });
                 return;
             }
-            // Grace postpones cleanup only. It cannot authorize a late Selection.
-            const auto deadline = std::chrono::steady_clock::now() +
-                std::chrono::milliseconds(ttl.count());
-            const auto expiry = nowMilliseconds() +
-                static_cast<uint64_t>(std::max<int64_t>(1, ttl.count()));
-            m_pendingCleanupDeadlines[pendingKey] = deadline;
-            m_pendingCleanupExpiryUnixMs[pendingKey] = expiry;
-            if (authoritative) {
-                m_authoritativePendingCleanupDeadlines.insert(pendingKey);
-            }
         }
-        if (!scheduleTimer) {
-            return;
-        }
-        m_scheduler.schedule(
-            std::max(total, ndn::time::milliseconds(1)),
-            [this, pendingKey] {
-                ndn::time::milliseconds remaining{0};
-                {
-                    std::lock_guard<std::mutex> lock(
-                        m_pendingCleanupDeadlineMutex);
-                    const auto found =
-                        m_pendingCleanupDeadlines.find(pendingKey);
-                    if (found == m_pendingCleanupDeadlines.end()) {
-                        return;
-                    }
-                    const auto now = std::chrono::steady_clock::now();
-                    const auto cleanupAt = found->second +
-                        std::chrono::milliseconds(m_pendingRequestTimeoutGrace.count());
-                    if (cleanupAt > now) {
-                        const auto remainingStd =
-                            std::chrono::ceil<std::chrono::milliseconds>(cleanupAt - now);
-                        remaining =
-                            ndn::time::milliseconds(remainingStd.count());
-                    }
-                }
-                if (remaining.count() > 0) {
-                    m_scheduler.schedule(
-                        std::max(remaining, ndn::time::milliseconds(1)),
-                        [this, pendingKey] {
-                            {
-                                std::lock_guard lock(m_pendingCleanupDeadlineMutex);
-                                const auto entry = m_pendingCleanupDeadlines.find(pendingKey);
-                                if (entry == m_pendingCleanupDeadlines.end() ||
-                                    entry->second > std::chrono::steady_clock::now())
-                                    return; // A new acceptance owns this name and its own timer.
-                            }
-                            expirePendingRequestState(pendingKey);
-                        });
-                    return;
-                }
-                expirePendingRequestState(pendingKey);
-            });
+        expirePendingRequestState(key);
     }
 
     void ServiceProvider::PublishMessage(

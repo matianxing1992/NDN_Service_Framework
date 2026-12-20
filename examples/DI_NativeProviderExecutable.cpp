@@ -1913,8 +1913,9 @@ main(int argc, char** argv)
     std::shared_ptr<OnnxKvStateProbe> stateProbe;
     if (options.sampleKvStateValues && options.captureCompleteKvState)
       throw std::invalid_argument("choose one KV qualification mode");
-    if (!options.captureLogitsOutput.empty() && !options.captureCompleteKvState)
-      throw std::invalid_argument("logits qualification requires complete KV mode");
+    const bool sampleGeneration = options.sampleKvStateValues && options.captureLogitsOutput == "logits";
+    if (!options.captureLogitsOutput.empty() && !options.captureCompleteKvState && !sampleGeneration)
+      throw std::invalid_argument("logits qualification requires a compatible KV mode");
     if (options.captureMaxRequestBytes != 0 && !options.captureCompleteKvState)
       throw std::invalid_argument("request capture bound requires complete KV mode");
     if (options.sampleKvStateValues || options.captureCompleteKvState) {
@@ -1929,7 +1930,8 @@ main(int argc, char** argv)
         captureMaxRequestBytes = MAX_COMPLETE_KV_CAPTURE_REQUEST_BYTES;
       stateProbe = std::make_shared<OnnxKvStateProbe>(
         std::filesystem::absolute(options.statisticsFile +
-          (options.captureCompleteKvState ? ".kv-complete" : ".kv-samples.json")),
+          (options.captureCompleteKvState ? ".kv-complete" :
+           sampleGeneration ? ".generation-samples" : ".kv-samples.json")),
         options.providerName, options.captureCompleteKvState, options.captureLogitsOutput,
         captureMaxRequestBytes);
     }
@@ -3331,7 +3333,7 @@ main(int argc, char** argv)
             config.kvStateStore->setProviderBootId(providerBootId);
             config.stageServiceTimeObserver = stageServiceTimeObserver;
             config.executionEvidenceObserver = executionEvidenceObserver;
-            if (stateProbe && !options.captureLogitsOutput.empty()) {
+            if (stateProbe && options.captureCompleteKvState && !options.captureLogitsOutput.empty()) {
               config.observeReduction = [stateProbe] (const RoleExecutionContext& context,
                                                        const TensorBundle& output) {
                 stateProbe->recordReduction(context, output);

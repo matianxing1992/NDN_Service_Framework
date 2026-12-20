@@ -528,6 +528,17 @@ class LocalProfileProjectionTest(unittest.TestCase):
             path.write_text(json.dumps(profile))
             *_, projection = prepare.load_local_profile(path)
             self.assertTrue(projection["final_only"])
+            capture = {"capture-complete-kv-state": False,
+                       "sample-kv-state-values": True, "capture-logits-output": ["logits"]}
+            profile["providerCapture"] = {"provider-0": capture}
+            path.write_text(json.dumps(profile))
+            *_, projection = prepare.load_local_profile(path)
+            self.assertTrue(projection["providerCapture"]["provider-0"]["sample-kv-state-values"])
+            capture["capture-complete-kv-state"] = True
+            path.write_text(json.dumps(profile))
+            with self.assertRaisesRegex(ValueError, "PROVIDER_CAPTURE_INVALID"):
+                prepare.load_local_profile(path)
+            del profile["providerCapture"]
             self.assertEqual([turn["generation_id"] for turn in projection["turns"]],
                              [str(i) * 32 for i in range(1, 5)])
             for override, error in (({"generationId": "2" * 32}, "NOT_DISTINCT"),
@@ -1174,6 +1185,9 @@ class SourceCacheRepoOmissionTest(unittest.TestCase):
             splitter = config["requester"]["catalog"]["splitter"]
             self.assertEqual(splitter["tensor_rank_weights_by_role"],
                              {base: [3, 3, 2]})
+            self.assertEqual([actor["parameters"]["runner-cache-entries"]
+                              for actor in config["actors"] if actor["kind"] == "provider"],
+                             [10, 10, 10])
             provider_roles = sorted(
                 role for actor in config["actors"] if actor["kind"] == "provider"
                 for role in actor["parameters"]["roles"].split(","))

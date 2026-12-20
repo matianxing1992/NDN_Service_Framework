@@ -1886,6 +1886,54 @@ BOOST_AUTO_TEST_CASE(ExternalInitializerUsesBoundedChunksAndReassemblesAfterSele
   BOOST_CHECK_THROW(materializeNativeCanonicalModel(rangeSource, {0}, cancelled),
                     std::runtime_error);
   BOOST_CHECK_EQUAL(range->reads, 1U);
+  rangeSource.materialPayloads = rangeManifest->payloads;
+  const auto reused = materializeNativeCanonicalModelFiles(rangeSource, {0}, {}, {}, control, {});
+  BOOST_CHECK_EQUAL(reused.initializerBytes, rawBytes);
+  BOOST_CHECK_EQUAL(reused.initializerDigest, nativePlanningDigest(range->bytes.data(), rawBytes));
+  rangeSource.modelBytes = reused.modelBytes;
+  BOOST_CHECK_EQUAL(canonicalOnnxSourceIdentity(rangeSource, control).initializerDigest,
+                    canonicalOnnxSourceIdentity(source, control).initializerDigest);
+}
+
+BOOST_AUTO_TEST_CASE(LocalMaterialReuseRequiresTheExactFileCover)
+{
+  Input input(true);
+  const NativeAssemblyControl control{
+    Clock::now() + std::chrono::seconds(30), [] {}, 1U << 20, 1U << 20};
+  auto file = std::make_shared<InitializerRangeFixture>();
+  file->bytes = input.source->initializerBytes->asVector();
+  auto& source = *input.source;
+  source.initializerBytes.reset();
+  source.initializerRangeSource = file;
+  source.materialManifest = deriveNativeCanonicalMaterialManifest(source, control);
+  const auto assemble = [&] {
+    source.materialPayloads = source.materialManifest->payloads;
+    return materializeNativeCanonicalModelFiles(source, {0, 1}, {}, {}, control, {});
+  };
+  const auto files = assemble();
+  BOOST_CHECK_EQUAL(files.initializerBytes, 0U);
+  BOOST_CHECK(files.initializerDigest.empty());
+  NativeCanonicalSource rebuilt;
+  rebuilt.modelBytes = files.modelBytes;
+  BOOST_CHECK_NO_THROW(canonicalOnnxSourceIdentity(rebuilt, control));
+  onnx::ModelProto graph;
+  BOOST_REQUIRE(graph.ParseFromArray(files.modelBytes.data(), files.modelBytes.size()));
+  BOOST_REQUIRE_GE(graph.graph().initializer_size(), 1);
+  BOOST_CHECK(!graph.graph().initializer(0).raw_data().empty());
+
+  // A valid subrange alone cannot authorize reusing a larger file.
+  file->bytes.push_back(0);
+  BOOST_CHECK_THROW(assemble(), std::runtime_error);
+  file->bytes.pop_back();
+  file->bytes.front() ^= 1;
+  BOOST_CHECK_EXCEPTION(assemble(), std::invalid_argument, [] (const auto& error) {
+    return std::string(error.what()) == "native canonical material payload digest differs";
+  });
+  file->bytes.front() ^= 1;
+  auto other = std::make_shared<InitializerRangeFixture>();
+  other->bytes = file->bytes;
+  source.initializerRangeSource = other;
+  BOOST_CHECK_THROW(assemble(), std::runtime_error);
 }
 
 BOOST_AUTO_TEST_CASE(RangeOnlyInitializerPreservesMaterialAndAssemblyIdentity)

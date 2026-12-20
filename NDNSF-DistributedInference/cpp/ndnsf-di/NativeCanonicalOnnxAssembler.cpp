@@ -102,24 +102,28 @@ logAssemblyProgressLine(const NativeSelectionProjectionV3& projection,
 }
 
 void
-logAssemblyFailureLine(const NativeSelectionProjectionV3& projection) noexcept
+reportAssemblyFailure(const NativeSelectionProjectionV3& projection,
+                      ProtectedRuntime* runtime) noexcept
 {
+  const auto report = [&](const char* reason) {
+    try {
+      if (runtime) runtime->fail(reason);
+    }
+    catch (...) { /* Preserve the original assembly failure. */ }
+    try {
+      logRuntimeEvidence("NDNSF_DI_ASSEMBLY_FAILURE requestId=" + projection.requestId +
+        " role=" + projection.assemblyContract().selectedRole + " error=" + reason);
+    }
+    catch (...) { /* Preserve noexcept diagnostics. */ }
+  };
   try {
     throw;
   }
   catch (const std::exception& error) {
-    try {
-      logRuntimeEvidence("NDNSF_DI_ASSEMBLY_FAILURE requestId=" + projection.requestId +
-        " role=" + projection.assemblyContract().selectedRole + " error=" + error.what());
-    }
-    catch (...) { /* Never replace the original preparation exception. */ }
+    report(error.what());
   }
   catch (...) {
-    try {
-      logRuntimeEvidence("NDNSF_DI_ASSEMBLY_FAILURE requestId=" + projection.requestId +
-        " role=" + projection.assemblyContract().selectedRole + " error=non-standard-exception");
-    }
-    catch (...) { /* Preserve noexcept diagnostics. */ }
+    report("non-standard-exception");
   }
 }
 
@@ -3138,6 +3142,7 @@ prepareNativeCanonicalOnnxRole(
     std::string automaticSourceBindingJson;
     NativeCanonicalMaterializedFiles materializedFiles;
     const auto initializerFile = rootPath / "model.onnx.data";
+    std::filesystem::path sharedInitializer;
     std::shared_ptr<const NativeCanonicalByteRangeSource> initializerFileOwner;
     struct CanonicalSourceScrubber
     {
@@ -3434,6 +3439,7 @@ prepareNativeCanonicalOnnxRole(
         std::string bundleDigest;
         std::uint64_t bundleBytes = 0;
         std::uint64_t bundleOffset = 0;
+        std::optional<std::uint64_t> localOffset{};
       };
       std::map<std::string, MaterialObjectReceipt> objects;
       std::map<std::string, std::pair<std::string, std::uint64_t>> bundleIdentities;
@@ -3549,12 +3555,73 @@ prepareNativeCanonicalOnnxRole(
       // the same working-set ceiling while it is being authenticated.
       std::uint64_t selectedMaterialBytes = std::max(materialMetadataBytes,
                                                      *parseReservation);
+      // A local publication already has an immutable initializer file. Reuse it
+      // only for an exact, ordered cover by the selected receipt. A partial
+      // graph, different backing, or transformed role keeps the packing path.
+      const auto bindLocalRanges = [&] {
+        if (!filesystemMaterials || !metadata || isEntryProgram || sourceTransform)
+          return;
+        const auto bytes = firstUint64(*metadata, {"canonicalInitializerBytes"});
+        const auto digest = firstString(*metadata, {"canonicalInitializerObjectDigest"});
+        if (!bytes || bytes > assemblyControl.maxSourceBytes || !isSha256Digest(digest))
+          return;
+        const auto file = options.cacheCompatibilitySourceDir / "payloads" / "sha256" /
+                          digest.substr(7, 2) / digest.substr(7);
+        struct stat sourceInfo{}, cacheInfo{};
+        if (::lstat(file.c_str(), &sourceInfo) != 0 || !S_ISREG(sourceInfo.st_mode) ||
+            ::stat(rootPath.c_str(), &cacheInfo) != 0 || sourceInfo.st_dev != cacheInfo.st_dev ||
+            std::filesystem::canonical(file) != file)
+          return;
+        const auto prefix = rootName.getPrefix(-2);
+        std::uint64_t offset = 0;
+        for (const auto& reference : materialManifest->references) {
+          if (reference.kind != "shared-initializer" ||
+              !selectedObjects.count(reference.payloadId))
+            continue;
+          for (const auto& id : reference.chunkPayloadIds) {
+            assemblyControl.requireActive();
+            auto& item = selectedObjects.at(id);
+            if (!item.bundleDigest.empty() || item.localOffset || !isSha256Digest(item.digest) ||
+                item.bytes > bytes - offset ||
+                ndn::Name(item.dataName) != makeNativeFilesystemRangeName(
+                  prefix, digest, offset, item.bytes, item.digest))
+              return;
+            item.localOffset = offset;
+            offset += item.bytes;
+          }
+        }
+        if (offset != bytes)
+          return;
+        if (selectedMaterialBytes > assemblyControl.maxAssembledBytes ||
+            bytes > assemblyControl.maxAssembledBytes - selectedMaterialBytes)
+          throw std::runtime_error("DI_CANONICAL_MATERIAL_BUDGET_EXCEEDED");
+        canonicalSource.initializerRangeSource = openNativeCanonicalInitializerFile(
+          file.string(), bytes, digest, assemblyControl);
+        selectedMaterialBytes += bytes;
+        sharedInitializer = file;
+        initializerFileOwner = canonicalSource.initializerRangeSource;
+        logAssemblyProgressLine(projection, "SHARED_INITIALIZER_VERIFIED", 0.25, bytes,
+                                "filesystem-ranges");
+      };
+      bindLocalRanges();
       // Group by serving object so each authenticated bundle can be released
       // before fetching the next one. Selected slices live in the existing
       // private staging directory instead of retaining every bundle on heap.
       std::map<std::string, std::vector<std::string>> payloadsByObject;
-      for (const auto& item : selectedObjects)
-        payloadsByObject[item.second.dataName].push_back(item.first);
+      for (const auto& [id, item] : selectedObjects) {
+        if (!sharedInitializer.empty() && item.localOffset) {
+          NativeCanonicalSource::MaterialPayload payload;
+          payload.payloadId = id;
+          payload.digest = item.digest;
+          payload.rangeSource = canonicalSource.initializerRangeSource;
+          payload.rangeOffset = *item.localOffset;
+          payload.rangeSize = item.bytes;
+          canonicalSource.materialPayloads.push_back(std::move(payload));
+        }
+        else {
+          payloadsByObject[item.dataName].push_back(id);
+        }
+      }
       std::filesystem::path spoolDirectory;
       BOOST_SCOPE_EXIT_ALL(&spoolDirectory, &protectedRole) {
         if (!spoolDirectory.empty()) {
@@ -3598,7 +3665,7 @@ prepareNativeCanonicalOnnxRole(
         logAssemblyProgressLine(projection, "MATERIAL_SPOOL_CREATED", 0.25, 0, "job-scratch");
       ndn::util::Sha256 spoolHash;
       std::uint64_t spoolBytes = 0;
-      std::size_t selectedMaterialIndex = 0;
+      std::size_t selectedMaterialIndex = canonicalSource.materialPayloads.size();
       // Content-addressed material payload cache.  It is role/recipe neutral:
       // any authenticated payload digest selected by this role can be reused.
       std::optional<NativeMaterialFragmentCache> fragmentCache;
@@ -3714,8 +3781,10 @@ prepareNativeCanonicalOnnxRole(
       spoolControl.maxSourceBytes = assemblyControl.maxAssembledBytes;
       auto spoolOwner = openNativeCanonicalInitializerFile(
         spoolPath.string(), spoolBytes, "sha256:" + spoolDigest, spoolControl);
-      for (auto& payload : canonicalSource.materialPayloads)
-        payload.rangeSource = spoolOwner;
+      for (auto& payload : canonicalSource.materialPayloads) {
+        if (!payload.rangeSource)
+          payload.rangeSource = spoolOwner;
+      }
       const auto releaseMaterialSpool = [&] {
         // The materializer consumed these ranges. The runner owns its own sidecar.
         std::vector<NativeCanonicalSource::MaterialPayload>{}.swap(canonicalSource.materialPayloads);
@@ -4001,6 +4070,17 @@ prepareNativeCanonicalOnnxRole(
           entry.sourceNodes.push_back("onnx-node-" + std::to_string(index));
         materializedFiles = materializeNativeOnnxEntrySource(canonicalSource, entry,
           role.nodeIndices, *call, assemblyControl, appendInitializer);
+      }
+      else if (!sharedInitializer.empty()) {
+        materializedFiles = materializeNativeCanonicalModelFiles(canonicalSource, role.nodeIndices,
+          role.expectedInputs, role.expectedOutputs, assemblyControl, {});
+        if (!materializedFiles.initializerBytes) {
+          sharedInitializer.clear();
+          canonicalSource.initializerRangeSource.reset();
+        }
+        else if (materializedFiles.initializerDigest !=
+                 firstString(*metadata, {"canonicalInitializerObjectDigest"}))
+          throw std::runtime_error("DI_CANONICAL_MATERIAL_PAYLOAD_DIGEST_MISMATCH");
       }
       else {
         materializedFiles = materializeNativeCanonicalModelFiles(canonicalSource, role.nodeIndices,
@@ -4621,6 +4701,48 @@ prepareNativeCanonicalOnnxRole(
     if (hasExternalInitializer) {
       const auto finalInitializer = finalDir / "model.onnx.data";
       requireAssemblyDirectoryUnderCacheRoot(options.cacheDir, finalInitializer);
+      // Link directly into the persistent cache, never into the staging
+      // lease whose eraser must not touch shared source bytes. Verify the
+      // resulting member through the same path as a cache reopen.
+      if (!sharedInitializer.empty() && !std::filesystem::exists(finalInitializer)) {
+        std::error_code linkError;
+        storeWhileAuthorized([&] {
+          std::filesystem::create_hard_link(sharedInitializer, finalInitializer, linkError);
+        });
+        if (linkError) {
+          // A readable source on a bind mount may not support hard links.
+          // Keep failure cleanup under the staging lease and verify the copy below.
+          if (linkError != std::errc::cross_device_link &&
+              linkError != std::errc::operation_not_permitted &&
+              linkError != std::errc::permission_denied &&
+              linkError != std::errc::operation_not_supported &&
+              linkError != std::errc::too_many_links)
+            throw std::system_error(linkError, "link shared initializer");
+          int fd = -1;
+          BOOST_SCOPE_EXIT_ALL(&fd) { if (fd >= 0) ::close(fd); };
+          storeWhileAuthorized([&] {
+            fd = ::open(initializerFile.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+                        O_CLOEXEC, S_IRUSR | S_IWUSR);
+            if (fd < 0)
+              throw std::runtime_error("DI_CANONICAL_INITIALIZER_FILE_CREATE_FAILED");
+          });
+          std::uint64_t pending = 0;
+          auto* sync = isNfsDirectory(rootPath) ? &pending : nullptr;
+          for (std::uint64_t offset = 0; offset < materializedFiles.initializerBytes;) {
+            const auto count = std::min(NativeCanonicalMaterialBundleMaxBytes,
+                                        materializedFiles.initializerBytes - offset);
+            const auto bytes = initializerFileOwner->read(offset, count);
+            writeMaterial(fd, bytes.data(), count, sync);
+            offset += count;
+          }
+          syncMaterial(fd, sync);
+          const auto status = ::close(fd);
+          fd = -1;
+          if (status != 0)
+            throw std::runtime_error("DI_CANONICAL_INITIALIZER_FILE_CLOSE_FAILED");
+          storeWhileAuthorized([&] { std::filesystem::rename(initializerFile, finalInitializer); });
+        }
+      }
       if (std::filesystem::exists(finalInitializer)) {
         if (std::filesystem::is_symlink(std::filesystem::symlink_status(finalInitializer)) ||
             std::filesystem::file_size(finalInitializer) != materializedFiles.initializerBytes ||
@@ -4804,19 +4926,10 @@ prepareNativeCanonicalOnnxRole(
     return spec;
   }
   catch (...) {
-    logAssemblyFailureLine(projection);
+    reportAssemblyFailure(projection, protectedRole ? options.protectedRuntime.get() : nullptr);
     logAssemblyProgressLine(projection, "ASSEMBLY_FAILED", 0.0, 0, "exception");
     const auto failure = std::current_exception();
     if (protectedRole) {
-      try {
-        options.protectedRuntime->cancel("native assembly failed");
-      }
-      catch (...) {
-        // Preserve the first assembly/cleanup boundary. ProtectedRuntime
-        // zeroization remains best effort here; replacing the source-staging
-        // or artifact error with a later zeroization exception hides the
-        // production failure that selected the cleanup path.
-      }
       // Registration itself can fail before the empty directory gains a
       // lease. Remove only an empty directory here; leases own all wiping.
       std::error_code ignored;

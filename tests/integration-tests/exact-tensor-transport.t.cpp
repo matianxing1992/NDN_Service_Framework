@@ -1205,7 +1205,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const auto capability = producerCoordinator->createCapability(
       requestId.toUri(), "attempt-1", planDigest, groupId, 3, std::move(members),
       permittedOperations, inflightBudget,
-      shortDeadline ? 700 : 5000, shortDeadline ? 1800 : 30000);
+      pair ? 200 : shortDeadline ? 700 : 5000, shortDeadline ? 1800 : 30000);
   if (pair) options.localProvider = consumer.getName().toUri();
   auto consumerCoordinator = std::make_shared<ProviderGroupCoordinator>(options);
   if (pair) {
@@ -1651,8 +1651,13 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     altered = edge;
     altered.collectiveProducerRank = "1";
     BOOST_CHECK_THROW(producerIo.publishOutput("session-v3", altered, original), std::exception);
-    producerIo.publishOutput("session-v3", edge, original);
     auto pending = consumerIo.prefetchInput("session-v3", edge);
+    environment.pumpUntil([&] { return segmentInterests > 0; });
+    // Simulate a cold producer while continuing to pump the receiver Face.
+    const auto readyAt = std::chrono::steady_clock::now() + 350ms;
+    environment.pumpUntil([&] { return std::chrono::steady_clock::now() >= readyAt; });
+    BOOST_REQUIRE(pending.wait_for(0ms) != std::future_status::ready);
+    producerIo.publishOutput("session-v3", edge, original);
     environment.pumpUntil([&] { return pending.wait_for(0ms) == std::future_status::ready; });
     BOOST_REQUIRE(pending.wait_for(0ms) == std::future_status::ready);
     BOOST_CHECK(pending.get().payload == original.payload);

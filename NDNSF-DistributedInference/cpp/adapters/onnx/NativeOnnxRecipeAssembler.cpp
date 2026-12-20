@@ -3896,6 +3896,15 @@ materializeCanonicalModel(NativeCanonicalSource& source,
     });
     return "sha256:" + value;
   };
+  const bool reuseFile = files && !append && source.initializerRangeSource;
+  bool externalReferenced = false;
+  const auto accountInlineRange = [&] (const std::vector<std::uint8_t>& bytes) {
+    if (reuseFile) {
+      // Inline values still occupy space between the shared file's external ranges.
+      sidecarHash.update(ndn::span<const std::uint8_t>(bytes.data(), bytes.size()));
+      files->initializerBytes = checkedAdd(files->initializerBytes, bytes.size());
+    }
+  };
   const auto materializeInitializer = [&] (const auto& reference) {
     const auto header = payloads.find(reference.payloadId);
     if (header == payloads.end())
@@ -3925,6 +3934,9 @@ materializeCanonicalModel(NativeCanonicalSource& source,
           chunk->second->byteSize() > NativeCanonicalMaterialBundleMaxBytes) {
         fail("MATERIAL_INITIALIZER");
       }
+      if (reuseFile && (chunk->second->rangeSource != source.initializerRangeSource ||
+                        chunk->second->rangeOffset != checkedAdd(files->initializerBytes, rawBytes)))
+        fail("MATERIAL_INITIALIZER_RANGE");
       rawBytes = checkedAdd(rawBytes, chunk->second->byteSize());
     }
     // ONNX Runtime (and its shape inference) must read the *values* of small
@@ -3962,6 +3974,7 @@ materializeCanonicalModel(NativeCanonicalSource& source,
       if (inlineRaw.size() != rawBytes ||
           finishHash(inlineHash) != reference.sharedDigest)
         fail("MATERIAL_INITIALIZER");
+      accountInlineRange(inlineRaw);
       initializer.clear_external_data();
       initializer.set_data_location(onnx::TensorProto::DEFAULT);
       initializer.set_raw_data(reinterpret_cast<const char*>(inlineRaw.data()),
@@ -3972,11 +3985,12 @@ materializeCanonicalModel(NativeCanonicalSource& source,
     if (files != nullptr && initializer.data_type() != onnx::TensorProto::INT4 &&
         initializer.data_type() != onnx::TensorProto::UINT4 &&
         initializer.data_type() != onnx::TensorProto::STRING) {
-      if (!append || rawBytes == 0 || control.maxAssembledBytes == 0 ||
+      if ((!append && !reuseFile) || rawBytes == 0 || control.maxAssembledBytes == 0 ||
           rawBytes != rawByteLength(initializer.data_type(), tensorElementCount(initializer)) ||
           files->initializerBytes > control.maxAssembledBytes ||
           rawBytes > control.maxAssembledBytes - files->initializerBytes)
         fail("MATERIAL_INITIALIZER");
+      externalReferenced = true;
       const auto offset = files->initializerBytes;
       ndn::util::Sha256 initializerHash;
       for (const auto& chunkId : reference.chunkPayloadIds) {
@@ -3984,7 +3998,8 @@ materializeCanonicalModel(NativeCanonicalSource& source,
         const auto bytes = payloads.at(chunkId)->copyBytes(checkMaterialActive);
         if (digest(bytes) != payloads.at(chunkId)->digest)
           fail("MATERIAL_PAYLOAD");
-        append(bytes);
+        if (!reuseFile)
+          append(bytes);
         checkActive(control);
         const auto view = ndn::span<const std::uint8_t>(bytes.data(), bytes.size());
         initializerHash.update(view);
@@ -4034,6 +4049,7 @@ materializeCanonicalModel(NativeCanonicalSource& source,
       releaseMaterialPayload(chunkId);
     }
     releaseMaterialPayload(reference.payloadId);
+    accountInlineRange(raw);
     initializer.set_raw_data(reinterpret_cast<const char*>(raw.data()), static_cast<int>(raw.size()));
     raw.clear();
     raw.shrink_to_fit();
@@ -4072,11 +4088,26 @@ materializeCanonicalModel(NativeCanonicalSource& source,
   const auto finalWorkingSet = checkedAdd(
     retainedMaterialBytes, checkedAdd(result.size(), model.ByteSizeLong()));
   if (control.maxAssembledBytes == 0 || result.size() > control.maxAssembledBytes ||
-      finalWorkingSet > control.maxAssembledBytes)
+      finalWorkingSet > control.maxAssembledBytes) {
+    logRuntimeEvidence("NDNSF_DI_NATIVE_ONNX_MATERIAL_LIMIT stage=serialize retained=" +
+      std::to_string(retainedMaterialBytes) + " graph=" + std::to_string(result.size()) +
+      " peak=" + std::to_string(finalWorkingSet) +
+      " limit=" + std::to_string(control.maxAssembledBytes));
     fail("MATERIAL_LIMIT");
+  }
+  if (reuseFile) {
+    if (files->initializerBytes != source.initializerRangeSource->size())
+      fail("MATERIAL_INITIALIZER_RANGE");
+    if (!externalReferenced)
+      files->initializerBytes = 0;
+  }
   if (files != nullptr && files->initializerBytes != 0) {
-    if (files->initializerBytes > control.maxAssembledBytes - result.size())
+    if (files->initializerBytes > control.maxAssembledBytes - result.size()) {
+      logRuntimeEvidence("NDNSF_DI_NATIVE_ONNX_MATERIAL_LIMIT stage=sidecar bytes=" +
+        std::to_string(files->initializerBytes) + " graph=" + std::to_string(result.size()) +
+        " limit=" + std::to_string(control.maxAssembledBytes));
       fail("MATERIAL_LIMIT");
+    }
     files->initializerDigest = finishHash(sidecarHash);
   }
   return result;

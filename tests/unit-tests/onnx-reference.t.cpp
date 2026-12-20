@@ -388,6 +388,17 @@ BOOST_AUTO_TEST_CASE(CompleteProviderKvIsReassembledByRankAndCheckedAtEveryEpoch
   BOOST_CHECK_EXCEPTION(replay(), std::runtime_error, [](const auto& error) {
     return reason(error, "complete-kv-epoch-binding");
   });
+  wrongEpoch["record"]["inferenceEpoch"] = 2.5;
+  nativeExportPrivateCheckpoint(path, wrongEpoch);
+  BOOST_CHECK_EXCEPTION(replay(), std::runtime_error, [](const auto& error) {
+    return reason(error, "complete-kv-epoch-binding");
+  });
+  auto wrongShape = tampered;
+  wrongShape["record"]["tensors"][0]["shape"][0] = 1.5;
+  nativeExportPrivateCheckpoint(path, wrongShape);
+  BOOST_CHECK_EXCEPTION(replay(), std::runtime_error, [](const auto& error) {
+    return reason(error, "invalid-capture-shape");
+  });
   tampered["record"]["tensors"][0]["values"][1] = -2.00005;
   nativeExportPrivateCheckpoint(path, tampered);
   BOOST_CHECK_CLOSE(replay().at("providerStateMaxAbsoluteError").get<double>(), 0.00005, 1e-6);
@@ -675,6 +686,22 @@ BOOST_AUTO_TEST_CASE(ActualResidentStateProbeCapturesPrefillDecodeAndFinalize)
         if (complete && epoch == finalEpoch) {
           const OnnxKvStateSample other{"past-other-layer", "float32", {1, 2}, {0, 1},
                                         {1.0 / 3, -std::ldexp(1.0, -126)}};
+          const auto sampledDir = destination / "sampled";
+          OnnxKvStateProbe sampled(sampledDir, "/reference-provider", false, "logits");
+          BOOST_REQUIRE(sampled.wants(context));
+          BOOST_REQUIRE(!sampled.wantsCompleteSmallState(context));
+          sampled.record(context, {other});
+          auto logits = other;
+          logits.inputName = "logits";
+          sampled.recordOutput(context, logits);
+          BOOST_CHECK_THROW(sampled.record(context, {other}), std::runtime_error);
+          BOOST_CHECK_THROW(sampled.recordOutput(context, logits), std::runtime_error);
+          std::ifstream saved(sampledDir / "1.json");
+          NativeJson observation;
+          saved >> observation;
+          BOOST_CHECK_EQUAL(observation.at("schema"), "ndnsf-di-generation-samples-v1");
+          BOOST_CHECK(observation.at("record").at("logits").at(0).at("indices") ==
+                      NativeJson::array({0, 1}));
           BOOST_CHECK_NO_THROW(probe->record(context, {other}));
           std::ifstream fragmentFile(destination / "8.json");
           NativeJson fragment;

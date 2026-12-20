@@ -1,6 +1,7 @@
 #include "spec220-onnx-reference-oracle.hpp"
 #include "onnx-kv-state-probe.hpp"
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeEpochCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationJournal.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationWire.hpp"
@@ -149,11 +150,33 @@ class CompleteKvReplay
 public:
   void
   loadEvidence(const NativeJson& catalog, const std::vector<CompleteKvCapture>& captures,
-               const std::map<std::string, std::string>& referenceSuccessors, bool independent)
+               const std::map<std::string, std::string>& referenceSuccessors, bool independent,
+               bool sampled, const std::map<std::string, Ort::Value>& initial)
   {
     if (captures.empty())
       return;
     m_independent = independent;
+    m_sampled = sampled;
+    if (sampled) {
+      // Derive each linear layer's Q/K/V packing from the unsplit ORT state,
+      // independently of the splitter and its rank recipes.
+      for (const auto& [input, state] : initial) {
+        const auto suffix = input.rfind(".conv_state");
+        if (suffix == std::string::npos) continue;
+        const auto recurrent = input.substr(0, suffix) + ".recurrent_state";
+        const auto conv = state.GetTensorTypeAndShapeInfo().GetShape();
+        const auto rec = initial.at(recurrent).GetTensorTypeAndShapeInfo().GetShape();
+        if (conv.size() != 3 || rec.size() != 4 || conv[0] != 1 || rec[0] != 1 ||
+            rec[1] <= 0 || rec[2] <= 0 || rec[2] != rec[3] || conv[2] <= 0 ||
+            conv[1] <= 0 || conv[1] % rec[2] || conv[1] / rec[2] <= rec[1])
+          reject("sample-linear-state-shape");
+        const auto pair = conv[1] / rec[2] - rec[1];
+        if (pair % 2 || rec[1] % (pair / 2)) reject("sample-linear-groups");
+        const auto groups = static_cast<std::size_t>(pair / 2);
+        m_linear.emplace(input, Linear{groups, static_cast<std::size_t>(rec[1]) / groups});
+        m_linear.emplace(recurrent, Linear{groups, 0});
+      }
+    }
     const auto& splitter = catalog.at("splitter");
     const auto& stages = splitter.at("roles");
     const auto& degrees = splitter.at("tensor_degrees");
@@ -225,7 +248,7 @@ public:
       reject("complete-kv-role-cover");
     std::uintmax_t totalBytes = 0;
     for (const auto& capture : captures) {
-      if (m_independent && capture.captureLogits)
+      if (m_independent && !m_sampled && capture.captureLogits)
         reject("independent-capture-logits");
       m_requireLogits = m_requireLogits || capture.captureLogits;
       struct stat directory{};
@@ -269,7 +292,8 @@ public:
     const auto& weights = m_weights.at(input);
     const auto total = std::accumulate(weights.begin(), weights.end(), std::uint64_t{0});
     const auto count = info.GetElementCount();
-    if (degree > 1 && (shape.size() != 4 || shape.front() != 1 || shape[1] <= 0 ||
+    const auto linear = m_linear.find(input);
+    if (degree > 1 && linear == m_linear.end() && (shape.size() != 4 || shape.front() != 1 || shape[1] <= 0 ||
         shape[2] <= 0 || static_cast<std::uint64_t>(shape[2]) != prefixTokens ||
         shape[3] <= 0 || count % shape[1] != 0))
       reject("complete-kv-head-cover:" + input);
@@ -291,7 +315,24 @@ public:
       const auto& scalars = tensor.values;
       auto rankShape = shape;
       auto extent = count;
-      if (degree > 1) {
+      std::size_t firstGroup = 0;
+      std::size_t localGroups = 0;
+      std::size_t convStride = 0;
+      if (m_sampled) {
+        if (shape.size() < 2 || shape[1] <= 0 || shape[0] != 1 || count % shape[1] != 0)
+          reject("sample-state-shape" + context);
+        const auto groups = linear == m_linear.end() ? static_cast<std::size_t>(shape[1])
+                                                      : linear->second.groups;
+        if (groups < degree || count % groups || shape[1] % groups)
+          reject("sample-state-group-cover" + context);
+        firstGroup = rank * (groups / degree) + std::min(rank, groups % degree);
+        localGroups = groups / degree + (rank < groups % degree);
+        rankShape[1] = shape[1] / groups * localGroups;
+        extent = count / groups * localGroups;
+        if (linear != m_linear.end() && linear->second.valueRatio)
+          convStride = count / groups / (2 + linear->second.valueRatio);
+      }
+      else if (degree > 1) {
         // Independent BNSH oracle. Weights partition the head axis in rank
         // order. Each share must be integral, without rounding or padding.
         const auto heads = static_cast<std::uint64_t>(shape[1]);
@@ -302,15 +343,24 @@ public:
         rankShape[1] = static_cast<std::int64_t>(share);
         extent = count / heads * share;
       }
-      if (extent == 0 || extent > MAX_COMPLETE_ONNX_KV_ELEMENTS || extent > count - offset)
+      if (!extent || (!m_sampled && extent > MAX_COMPLETE_ONNX_KV_ELEMENTS) ||
+          extent > count - offset)
         reject("complete-kv-value-bound");
       if (tensor.shape != rankShape || tensor.elementType != elementType ||
-          scalars.size() != extent)
+          scalars.size() != points(extent))
         reject("complete-kv-shape-or-type" + context);
       std::size_t overTolerance = 0;
       double shardMaxError = 0;
-      for (std::size_t i = 0; i < extent; ++i) {
-        const auto index = offset + i;
+      for (std::size_t i = 0; i < scalars.size(); ++i) {
+        const auto local = sampledIndex(i, extent, tensor.indices);
+        auto index = offset + local;
+        if (convStride) {
+          const auto part = std::min<std::size_t>(2, local / (localGroups * convStride));
+          const auto multiplier = part == 2 ? linear->second.valueRatio : 1;
+          index = (part * linear->second.groups + firstGroup * multiplier) * convStride +
+                  (local - part * localGroups * convStride);
+        }
+        if (index >= count) reject("sample-shard-index" + context);
         const double actual = scalars[i];
         double reference;
         switch (type) {
@@ -332,7 +382,7 @@ public:
           reject("complete-kv-inexact-int64" + context);
         const auto error = std::abs(reference - actual);
         const double tolerance = type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-          type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ? 1e-5 + 1e-4 * std::abs(reference) : 0;
+          type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ? bound(reference) : 0;
         if (!std::isfinite(error) || error > tolerance) {
           if (m_firstKvMismatch.empty()) {
             const NativeJson values{{"observed", actual}, {"reference", reference},
@@ -349,7 +399,7 @@ public:
       }
       if (overTolerance != 0) {
         m_kvMismatchShards.push_back({{"tensor", input}, {"role", owner->second[rank]},
-                                     {"values", extent}, {"overTolerance", overTolerance},
+                                     {"values", scalars.size()}, {"overTolerance", overTolerance},
                                      {"maxAbsoluteError", shardMaxError}});
       }
       offset += extent;
@@ -385,20 +435,37 @@ public:
       type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ? "float16" : nullptr;
     if (!elementType || tensor.at("inputName") != name ||
         tensor.at("shape") != NativeJson(info.GetShape()) || tensor.at("elementType") != elementType ||
-        scalars.size() != info.GetElementCount())
+        scalars.size() != points(info.GetElementCount()))
       reject("complete-logits-shape-or-type" + context);
-    for (std::size_t index = 0; index < scalars.size(); ++index) {
-      if (!scalars[index].is_number())
+    const auto indices = tensor.value("indices", std::vector<std::size_t>{});
+    for (std::size_t i = 0; i < scalars.size(); ++i) {
+      const auto index = sampledIndex(i, info.GetElementCount(), indices);
+      if (!scalars[i].is_number())
         reject("complete-logits-scalar" + context);
       const double reference = type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
         ? value.GetTensorData<float>()[index] : value.GetTensorData<Ort::Float16_t>()[index].ToFloat();
-      const double error = std::abs(reference - scalars[index].get<double>());
-      if (!std::isfinite(error) || error > 1e-5 + 1e-4 * std::abs(reference))
+      const double error = std::abs(reference - scalars[i].get<double>());
+      if (!std::isfinite(error) || error > bound(reference))
         reject("complete-logits-value" + context + ":index=" + std::to_string(index));
       maxLogitsError = std::max(maxLogitsError, error);
       ++logitsCompared;
     }
     m_logits.erase(found);
+  }
+
+  void
+  validateSamplePrefixes(std::vector<std::int64_t> tokens,
+                         const std::vector<std::int64_t>& generated,
+                         const std::string& tokenizer) const
+  {
+    const auto prompt = tokens.size();
+    if (m_prefixes.size() != generated.size()) reject("sample-epoch-count");
+    for (std::size_t epoch = 0; epoch < generated.size(); ++epoch) {
+      const auto& digest = m_prefixes.at(epoch);
+      if (digest.first != nativeGenerationStatePrefixDigest(tokens, prompt, tokenizer))
+        reject("sample-prefix-digest");
+      tokens.push_back(generated[epoch]);
+    }
   }
 
   void
@@ -419,17 +486,78 @@ private:
   std::string m_firstKvMismatch;
   NativeJson m_kvMismatchShards = NativeJson::array();
 
+  struct Linear
+  {
+    std::size_t groups;
+    std::size_t valueRatio;
+  };
+
+  std::map<std::string, Linear> m_linear;
+  bool m_sampled = false;
+
+  double
+  bound(double reference) const
+  {
+    // Retain the existing complete-capture tolerance. For a sampled hybrid
+    // decoder allow 32 two-layer FP32 error budgets across 64 layers.
+    return m_sampled ? 32 * 3e-5 + 1e-3 * std::abs(reference)
+                     : 1e-5 + 1e-4 * std::abs(reference);
+  }
+
+  std::size_t
+  points(std::size_t count) const
+  {
+    return m_sampled ? std::min<std::size_t>(16, count) : count;
+  }
+
+  std::size_t
+  sampledIndex(std::size_t i, std::size_t count, const std::vector<std::size_t>& indices) const
+  {
+    if (!m_sampled) return i;
+    const auto n = points(count);
+    if (!n || indices.size() != n || i >= n ||
+        count > std::numeric_limits<std::size_t>::max() / n)
+      reject("sample-index-cover");
+    const auto expected = n == 1 ? 0 : (count - 1) * i / (n - 1);
+    if (indices[i] != expected) reject("sample-index-mismatch");
+    return expected;
+  }
+
   struct ObservedState
   {
     std::vector<std::int64_t> shape;
     std::string elementType;
     std::vector<double> values;
+    std::vector<std::size_t> indices;
   };
+
+  static bool
+  validIndex(const NativeJson& value)
+  {
+    return value.is_number_integer() && (value.is_number_unsigned()
+      ? value.get<std::uint64_t>() <= INT64_MAX : value.get<std::int64_t>() >= 0);
+  }
+
+  void
+  checkGeometry(const NativeJson& tensor) const
+  {
+    const auto& shape = tensor.at("shape");
+    if (!shape.is_array() || shape.empty() || shape.size() > 8 ||
+        !std::all_of(shape.begin(), shape.end(), validIndex))
+      reject("invalid-capture-shape");
+    if (m_sampled) {
+      const auto& indices = tensor.at("indices");
+      if (!indices.is_array() || indices.empty() || indices.size() > 16 ||
+          !std::all_of(indices.begin(), indices.end(), validIndex))
+        reject("invalid-capture-indices");
+    }
+  }
 
   void
   load(const NativeJson& document, const CompleteKvCapture& capture)
   {
-    if (document.at("schema") != "ndnsf-di-kv-complete-v1" ||
+    const auto schema = m_sampled ? "ndnsf-di-generation-samples-v1" : "ndnsf-di-kv-complete-v1";
+    if (document.at("schema") != schema ||
         document.at("provider") != capture.provider)
       reject("complete-kv-provider");
     const auto& record = document.at("record");
@@ -447,10 +575,14 @@ private:
       }
     }
     if (request == nullptr || record.at("providerBootId") != capture.boot ||
+        (m_sampled && record.at("generationId") != request->at("generationId")) ||
         record.at("role") != request->at("role") ||
         record.at("attemptEpoch") != request->at("attemptEpoch") ||
         record.at("planDigest") != request->at("planDigest"))
       reject("complete-kv-request-binding");
+    if (!validIndex(record.at("inferenceEpoch")) || !validIndex(record.at("attemptEpoch")) ||
+        !validIndex(record.at("logicalPrefixTokenCount")) || !validIndex(request->at("epochsExecuted")))
+      reject("complete-kv-epoch-binding");
     const auto epoch = record.at("inferenceEpoch").get<std::size_t>();
     const auto count = request->at("epochsExecuted").get<std::size_t>();
     if (epoch >= count || record.at("sessionId") != request->at("runtimeMetrics").at(epoch)
@@ -466,14 +598,25 @@ private:
     if (measured == capture.requests.end()) {
       return;
     }
+    if (m_sampled) {
+      const auto lineage = std::make_pair(record.at("logicalPrefixDigest").get<std::string>(),
+                                          record.at("positionDigest").get<std::string>());
+      if (!validIndex(record.at("streamEpoch")) || record.at("streamEpoch") != 1 ||
+          !validIndex(record.at("operationIndex")) || record.at("operationIndex") != 0 ||
+          lineage.second.size() != 71 || lineage.second.compare(0, 7, "sha256:") != 0 ||
+          lineage.second.find_first_not_of("0123456789abcdef", 7) != std::string::npos ||
+          m_prefixes.emplace(epoch, lineage).first->second != lineage)
+        reject("sample-lineage");
+    }
     const auto round = static_cast<std::size_t>(measured - capture.requests.begin());
     const auto role = record.at("role").get<std::string>();
     if (record.contains("logits")) {
       const auto& logits = record.at("logits");
       if (!capture.captureLogits || record.contains("tensors") ||
-          request->at("eventsPublished") != count - 1 ||
+          request->at("eventsPublished") != (m_sampled ? 0 : count - 1) ||
           !logits.is_array() || logits.size() != 1)
         reject("complete-logits-publisher");
+      checkGeometry(logits.at(0));
       const auto& values = logits.at(0).at("values");
       if (!values.is_array() || values.empty() || values.size() > 4096)
         reject("complete-logits-value-bound");
@@ -496,8 +639,10 @@ private:
       if (rank == owner->second.end())
         reject("complete-kv-unexpected-role:" + role + ":tensor=" + input);
       const auto index = static_cast<std::size_t>(rank - owner->second.begin());
+      checkGeometry(tensor);
       ObservedState state{tensor.at("shape").get<std::vector<std::int64_t>>(),
-                          tensor.at("elementType").get<std::string>(), {}};
+                          tensor.at("elementType").get<std::string>(), {},
+                          tensor.value("indices", std::vector<std::size_t>{})};
       state.values.reserve(values.size());
       for (const auto& value : values) {
         if (!value.is_number())
@@ -512,6 +657,7 @@ private:
   using TensorKey = std::tuple<std::size_t, std::size_t, std::string, std::size_t>;
   std::map<std::string, std::vector<std::string>> m_owners;
   std::map<std::string, std::vector<std::uint64_t>> m_weights;
+  std::map<std::size_t, std::pair<std::string, std::string>> m_prefixes;
   std::map<TensorKey, ObservedState> m_tensors;
   std::map<std::pair<std::size_t, std::size_t>, NativeJson> m_logits;
   bool m_requireLogits = false;
@@ -805,7 +951,7 @@ validateOnnxReference(const NativeJson& requester,
     }
     if (states.size() != successors.size()) reject("missing-state-input");
     if (round == 0)
-      completeKv.loadEvidence(catalog, captures, successors, independent);
+      completeKv.loadEvidence(catalog, captures, successors, independent, finalOnly, states);
     const auto raw = readSmall(turn.at("input_file").get<std::string>());
     const auto tensors = decodeTensorBundle(std::vector<std::uint8_t>(raw.begin(), raw.end()));
     if (tensors.size() != 1 || tensors.front().name != tokenName ||
@@ -825,6 +971,9 @@ validateOnnxReference(const NativeJson& requester,
     const auto expected = observed.at("tokenIds").get<std::vector<std::int64_t>>();
     if (expected.empty() || expected.size() > maximum) reject("output-count");
     if (finalOnly) {
+      if (!captures.empty())
+        completeKv.validateSamplePrefixes(tokens, expected,
+                                          request->at("tokenizer_digest").get<std::string>());
       const auto id = observed.at("requestId").get<std::string>();
       const auto generation = options.at("generationId").get<std::string>();
       if (id.empty() || generation.empty() || observed.at("schema") != "NDNSF-DI-FINAL-V1" ||
@@ -900,16 +1049,25 @@ validateOnnxReference(const NativeJson& requester,
         };
         std::size_t best = 0;
         float bestScore = -std::numeric_limits<float>::infinity();
+        float secondScore = bestScore;
         for (std::size_t i = 0; i < vocab; ++i) {
           const auto value = score(i);
           if (!std::isfinite(value)) reject("logits-nonfinite");
-          if (value > bestScore) { best = i; bestScore = value; }
+          if (value > bestScore) {
+            secondScore = bestScore;
+            best = i;
+            bestScore = value;
+          }
+          else if (value > secondScore) {
+            secondScore = value;
+          }
         }
         if (static_cast<std::int64_t>(best) != expected[step]) {
           reject("token-mismatch:round=" + std::to_string(round) +
                  ":step=" + std::to_string(step) + ":reference=" + std::to_string(best) +
                  ":observed=" + std::to_string(expected[step]) +
                  ":bestLogit=" + std::to_string(score(best)) +
+                 ":top2Margin=" + std::to_string(bestScore - secondScore) +
                  ":observedLogit=" + (expected[step] >= 0 &&
                    static_cast<std::size_t>(expected[step]) < vocab
                    ? std::to_string(score(expected[step])) : "out-of-range"));
@@ -993,6 +1151,7 @@ validateOnnxReference(const NativeJson& requester,
     {"runtimeVersion", Ort::GetVersionString()},
     {"executionProvider", cudaDevice ? "CUDAExecutionProvider" : "CPUExecutionProvider"},
     {"sourceDigest", source.at("digest")}, {"loadWallSeconds", loadSeconds}, {"rounds", rounds},
+    {"providerStateSampled", finalOnly && !captures.empty()},
     {"providerStateValuesCompared", completeKv.valuesCompared != 0},
     {"providerStateValueCount", completeKv.valuesCompared},
     {"providerStateMaxAbsoluteError", completeKv.maxError},

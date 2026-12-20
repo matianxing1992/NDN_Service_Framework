@@ -553,8 +553,9 @@ struct NativeCanonicalMaterializedFiles
  * Rebuild the selected graph while streaming large numeric initializers to
  * model.onnx.data. The synchronous sink receives at most one material window;
  * its caller owns the file, authorization fences and failure cleanup. The
- * returned graph names only that fixed relative file. Small/legacy packed
- * initializers retain their inline representation.
+ * returned graph names only that fixed relative file. An empty sink with
+ * initializerRangeSource reuses the authenticated file in place. Chunks must
+ * cover that file exactly in initializer order. Small initializers stay inline.
  */
 NativeCanonicalMaterializedFiles
 materializeNativeCanonicalModelFiles(
