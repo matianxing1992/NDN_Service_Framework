@@ -2679,8 +2679,8 @@ ProviderGroupCoordinator::acceptAndOpenBoundSegment(
     }
   }
   auto opened = openBoundSegment(manifest, segment, ciphertext, canonicalName, snapshot, batch);
-  // Hash independent, authenticated inputs concurrently. Only a serial
-  // expert receiver can retain exact sealed bytes instead of a digest.
+  // Compute replay identity only after opening the segment. A serial
+  // expert receiver can retain the sealed bytes in its bounded window.
   auto fingerprint = DataSegmentReplayWindow::fingerprintOf(segment, ciphertext, serial);
   std::lock_guard<std::mutex> lock(m_stateMutex);
   if (!runtimeKeyActiveLocked(snapshot) || serial != m_serialExpertInput.has_value()) {

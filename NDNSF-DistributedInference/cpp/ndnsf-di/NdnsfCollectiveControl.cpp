@@ -593,6 +593,11 @@ DataSegmentReplayWindow::fingerprintOf(const NdnsfDataV1Segment& segment,
     fingerprint.append(reinterpret_cast<const char*>(segment.authTag.data()),
                        segment.authTag.size());
   }
+  else if (!segment.hmac.empty()) {
+    // openWithCiphertext verified this full HMAC over the descriptor, name,
+    // nonce, ciphertext and GCM tag before either caller reaches this point.
+    fingerprint.assign(reinterpret_cast<const char*>(segment.hmac.data()), segment.hmac.size());
+  }
   else {
     fingerprint = hexDigest(ciphertext,
       ndn::span<const std::uint8_t>(segment.authTag.data(), segment.authTag.size()));

@@ -24,7 +24,6 @@
 #include <functional>
 #include <future>
 #include <limits>
-#include <map>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -2728,7 +2727,15 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         const auto segmentsDecodeTiming = detail::nativePhaseStarted();
         NativeWorkScope decodeSegmentsWork(m_workStatistics, "tensor-segments-decode-open",
                                            NativeWorkKind::LOCAL);
-        std::map<std::uint64_t, std::vector<std::uint8_t>> plaintextBySegment;
+        // All ciphertext is owned by this read. GCM preserves length, so
+        // the actual received bytes also bound the contiguous plaintext.
+        if (collected.segments.size() != manifest.segmentCount ||
+            manifest.totalBytes > collected.fetchedBytes)
+          throw std::runtime_error("NDNSF_DATA_V1 exact tensor object is incomplete");
+        TensorBundle bundle;
+        bundle.name = edge.tensors.size() == 1 ? edge.tensors.front() : edge.plannedDataName;
+        if (manifest.segmentCount > 1)
+          bundle.payload.reserve(manifest.totalBytes);
         // Diagnostic only (NDNSF_DI_DECODE_TIMING): split the per-segment cost
         // into inner-manifest decode and everything else in the loop.
         const bool timeDecode = std::getenv("NDNSF_DI_DECODE_TIMING") != nullptr;
@@ -2807,10 +2814,14 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             m_groupCoordinator->acceptAndOpenSegmentWithNameBorrowed(
               decodedManifest, segment, ciphertext, exactName,
               segmentBatch ? &*segmentBatch : nullptr);
-          // Identical duplicates remain readable/idempotent in the exact path.
-          plaintextBySegment.emplace(
-            segment.descriptor.segmentNo,
-            std::move(accepted.second));
+          // The authenticated descriptor above must match the next index.
+          auto& plaintext = accepted.second;
+          if (plaintext.size() > manifest.totalBytes - bundle.payload.size())
+            throw std::runtime_error("TensorObjectManifestV1 reconstructed content mismatch");
+          if (manifest.segmentCount == 1)
+            bundle.payload = std::move(plaintext);
+          else
+            bundle.payload.insert(bundle.payload.end(), plaintext.begin(), plaintext.end());
         }
         if (timeDecode) {
           const auto loopTotal = std::chrono::steady_clock::now() - decodeLoopStarted;
@@ -2822,45 +2833,12 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                     << " rest=" << ms(loopTotal - decodeImplTime)
                     << " segments=" << collected.segments.size() << std::endl;
         }
-        if (plaintextBySegment.size() != manifest.segmentCount) {
-          throw std::runtime_error(
-            "NDNSF_DATA_V1 exact tensor object is incomplete");
-        }
         decodeSegmentsWork.finish();
         detail::logNativeWorkPhase(edge.requestId, "tensor_segments_decode_decrypt",
                                   segmentsDecodeTiming, edge.consumerRole);
         const auto reconstructTiming = detail::nativePhaseStarted();
         NativeWorkScope reconstructWork(m_workStatistics, "tensor-reconstruct-validate",
                                         NativeWorkKind::LOCAL);
-        TensorBundle bundle;
-        bundle.name = edge.tensors.size() == 1 ?
-          edge.tensors.front() : edge.plannedDataName;
-        std::size_t plaintextBytes = 0;
-        for (const auto& item : plaintextBySegment) {
-          if (item.second.size() > bundle.payload.max_size() - plaintextBytes ||
-              item.second.size() > manifest.totalBytes - plaintextBytes) {
-            throw std::runtime_error(
-              "TensorObjectManifestV1 reconstructed content mismatch");
-          }
-          plaintextBytes += item.second.size();
-        }
-        if (plaintextBytes != manifest.totalBytes) {
-          throw std::runtime_error(
-            "TensorObjectManifestV1 reconstructed content mismatch");
-        }
-        // A single-segment object already is the one authenticated contiguous buffer, so
-        // take its storage instead of copying the complete payload once more.
-        if (plaintextBySegment.size() == 1) {
-          bundle.payload = std::move(plaintextBySegment.begin()->second);
-        }
-        else {
-          // Reserve from accepted plaintext, not an unchecked manifest length.
-          bundle.payload.reserve(plaintextBytes);
-          for (const auto& item : plaintextBySegment) {
-            bundle.payload.insert(bundle.payload.end(),
-                                  item.second.begin(), item.second.end());
-          }
-        }
         if (bundle.payload.size() != manifest.totalBytes ||
             sha256TensorBytes(bundle.payload) != manifest.contentDigest) {
           throw std::runtime_error(

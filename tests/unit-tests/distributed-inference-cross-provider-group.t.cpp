@@ -383,6 +383,11 @@ BOOST_AUTO_TEST_CASE(ReplayWindowMakesIdenticalDuplicateIdempotent)
   DataSegmentReplayWindow window(2, 6);
   BOOST_CHECK(window.accept(segment, key, dataName) ==
               DataSegmentReplayWindow::Result::Accepted);
+  auto forged = segment;
+  forged.ciphertext.front() ^= 1; // Reusing the accepted HMAC must not satisfy a retry.
+  BOOST_CHECK_THROW(window.accept(forged, key, dataName), std::runtime_error);
+  BOOST_CHECK_EQUAL(window.acceptedSegments(), 1U);
+  BOOST_CHECK_EQUAL(window.acceptedBytes(), 3U);
   BOOST_CHECK(window.accept(segment, key, dataName) ==
               DataSegmentReplayWindow::Result::Duplicate);
   BOOST_CHECK(window.accept(second, key, second.dataName) ==
