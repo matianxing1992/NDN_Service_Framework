@@ -1138,14 +1138,17 @@ makeSessionOptions(
   void* cudaComputeStream,
   OnnxTensorExchange* tensorExchange,
   const std::vector<std::pair<std::string, std::shared_ptr<SharedGpuInitializer>>>&
-    sharedInitializers)
+    sharedInitializers, bool pooledCpu)
 {
   Ort::SessionOptions options;
   const bool cpu = selection.selectedProvider == "cpu";
   const auto threads = cpu ? spec.onnxCpuThreads : detail::ONNX_RUNTIME_ROLE_THREADS;
   if (!threads || threads > 4096)
     throw std::invalid_argument("invalid ONNX CPU thread budget");
-  options.SetIntraOpNumThreads(static_cast<int>(threads));
+  if (pooledCpu)
+    options.DisablePerSessionThreads();
+  else
+    options.SetIntraOpNumThreads(static_cast<int>(threads));
   if (cpu) {
     options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
     options.SetInterOpNumThreads(1);
@@ -2088,6 +2091,26 @@ readAutomaticSourceBinding(const NativeModelRunnerSpec& spec)
 
 } // namespace
 
+// ORT uses the first environment in a process. Only the standalone Provider
+// requests a global pool. Embedded factories retain their own session budgets.
+struct OnnxProviderCpuPool
+{
+  explicit OnnxProviderCpuPool(std::uint32_t count)
+    : threads(count)
+  {
+    if (count < 2 || count > 4096)
+      throw std::invalid_argument("invalid Provider CPU pool size");
+    Ort::ThreadingOptions threading;
+    threading.SetGlobalIntraOpNumThreads(static_cast<int>(count))
+      .SetGlobalInterOpNumThreads(1)
+      .SetGlobalSpinControl(0);
+    environment = std::make_shared<Ort::Env>(threading, ORT_LOGGING_LEVEL_WARNING, "ndnsf-di");
+  }
+
+  const std::uint32_t threads;
+  std::shared_ptr<Ort::Env> environment;
+};
+
 class OnnxRuntimeModelRunner::SharedSession
 {
 public:
@@ -2099,10 +2122,12 @@ public:
     std::vector<std::string> symbolicDimensions;
   };
 
-  explicit SharedSession(const NativeModelRunnerSpec& spec)
+  explicit SharedSession(const NativeModelRunnerSpec& spec,
+                         const std::shared_ptr<OnnxProviderCpuPool>& pool = {})
     : automaticIo(readAutomaticOnnxRunnerIo(spec))
     , automaticSource(readAutomaticSourceBinding(spec))
-    , environment(ORT_LOGGING_LEVEL_WARNING, "ndnsf-di")
+    , environment(pool ? pool->environment
+                       : std::make_shared<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "ndnsf-di"))
     , selection(resolveRuntimeProviderSelection(spec))
     , graphMetadata(detail::inspectOnnxRuntimeGraphMetadata(spec.path,
                     selection.selectedProvider == "cuda" &&
@@ -2113,7 +2138,7 @@ public:
                     selection.selectedProvider == "cuda" ? spec.onnxExchangeSteps :
                                                           std::vector<std::string>{}))
     , cudaDeviceContext(selection.selectedProvider == "cuda"
-        ? SharedCudaDeviceContext::acquire(environment, selection, spec)
+        ? SharedCudaDeviceContext::acquire(*environment, selection, spec)
         : nullptr)
     , cudaComputeStream(cudaDeviceContext
         ? cudaDeviceContext->acquireComputeStream(spec)
@@ -2125,8 +2150,8 @@ public:
                      std::make_unique<OnnxTensorExchange>())
     , sessionOptions(makeSessionOptions(selection, spec, graphMetadata, cudaDeviceContext.get(),
                                         cudaComputeStream.get(), tensorExchange.get(),
-                                        sharedGpuInitializers))
-    , session(environment, spec.path.c_str(), sessionOptions)
+                                        sharedGpuInitializers, pool != nullptr))
+    , session(*environment, spec.path.c_str(), sessionOptions)
   {
     detail::verifyOnnxRuntimeGraphMetadataSource(spec.path, graphMetadata);
     Ort::AllocatorWithDefaultOptions allocator;
@@ -2169,7 +2194,7 @@ public:
   const std::optional<AutomaticOnnxSourceBinding> automaticSource;
   // ORT shares the native environment. Own its reference through session teardown,
   // then release it here rather than during process-wide static destruction.
-  Ort::Env environment;
+  std::shared_ptr<Ort::Env> environment;
   OnnxRuntimeProviderSelection selection;
   detail::OnnxRuntimeGraphMetadata graphMetadata;
   std::shared_ptr<SharedCudaDeviceContext> cudaDeviceContext;
@@ -2593,6 +2618,14 @@ OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
   NativeModelRunnerSpec spec,
   std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
   std::shared_ptr<OnnxKvStateObserver> stateObserver)
+  : OnnxRuntimeModelRunner(std::move(spec), std::move(sessionCache), std::move(stateObserver),
+                           nullptr)
+{
+}
+
+OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
+  NativeModelRunnerSpec spec, std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
+  std::shared_ptr<OnnxKvStateObserver> stateObserver, std::shared_ptr<OnnxProviderCpuPool> pool)
   : m_spec(std::move(spec))
 {
   if (m_spec.path.empty()) {
@@ -2627,9 +2660,14 @@ OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
   // hint. The identity includes the model, graph, backend, ORT, IO/KV and
   // protection contract; residentSession remains reserved for the separate
   // protected-residency authority path in Provider.
-  const auto identity = sessionEligible ? nativeSessionIdentity(m_spec, selection) : std::string{};
+  if (selection.selectedProvider != "cpu") pool.reset();
+  if (pool && pool->threads != m_spec.onnxCpuThreads)
+    throw std::invalid_argument("ONNX session differs from Provider CPU thread budget");
+  auto identity = sessionEligible ? nativeSessionIdentity(m_spec, selection) : std::string{};
+  if (pool && !identity.empty()) identity += ":provider-pool";
   if (!sessionCache || identity.empty()) {
-    m_impl = std::make_unique<Impl>(m_spec);
+    m_impl = std::make_unique<Impl>(m_spec, std::make_shared<SharedSession>(m_spec, pool),
+                                   OnnxRuntimeSessionCache::Lease{});
     const auto* stageIo = m_impl->statefulIo ? m_impl->statefulIo.get() :
     (m_impl->sharedSession->automaticIo ? &m_impl->sharedSession->automaticIo->io : nullptr);
   validateAutomaticStagePorts(m_spec, stageIo);
@@ -2642,8 +2680,8 @@ OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
   std::vector<NativeProviderResidencyIdentityV4> residencyIdentities;
   if (m_spec.residencyIdentity)
     residencyIdentities.push_back(*m_spec.residencyIdentity);
-  auto lease = sessionCache->acquire(identity, [spec = m_spec] {
-    return loadSharedSession(spec);
+  auto lease = sessionCache->acquire(identity, [spec = m_spec, pool] {
+    return loadSharedSession(spec, pool);
   }, std::chrono::steady_clock::time_point::max(), {},
      std::move(residencyIdentities),
      protectedResidentAdmitted ? runnerMetadataValue(m_spec, {"protectedResidentIdentity"}) :
@@ -2853,9 +2891,10 @@ OnnxRuntimeModelRunner::warmup()
 }
 
 std::shared_ptr<void>
-OnnxRuntimeModelRunner::loadSharedSession(const NativeModelRunnerSpec& spec)
+OnnxRuntimeModelRunner::loadSharedSession(const NativeModelRunnerSpec& spec,
+                                          const std::shared_ptr<OnnxProviderCpuPool>& pool)
 {
-  auto sharedSession = std::make_shared<SharedSession>(spec);
+  auto sharedSession = std::make_shared<SharedSession>(spec, pool);
   OnnxRuntimeModelRunner warmupRunner(spec, sharedSession, false);
   warmupRunner.warmup();
   return sharedSession;
@@ -4226,8 +4265,23 @@ registerOnnxRuntimeBackend(
   std::function<std::shared_ptr<NativeModelRunner>(
     const NativeModelRunnerSpec&, std::shared_ptr<NativeModelRunner>)> decorate)
 {
+  registerOnnxRuntimeBackend(factory, std::move(sessionCache), std::move(stateObserver),
+                             std::move(decorate), 1);
+}
+
+void
+registerOnnxRuntimeBackend(
+  RegistryNativeModelRunnerFactory& factory,
+  std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
+  std::shared_ptr<OnnxKvStateObserver> stateObserver,
+  std::function<std::shared_ptr<NativeModelRunner>(
+    const NativeModelRunnerSpec&, std::shared_ptr<NativeModelRunner>)> decorate,
+  std::uint32_t processCpuThreads)
+{
   const auto creator = [sessionCache = std::move(sessionCache),
                         stateObserver = std::move(stateObserver),
+                        pool = processCpuThreads == 1 ? nullptr :
+                          std::make_shared<OnnxProviderCpuPool>(processCpuThreads),
                         decorate = std::move(decorate)] (
                          const NativeModelRunnerSpec& spec) {
     if (sessionCache) {
@@ -4235,7 +4289,7 @@ registerOnnxRuntimeBackend(
       // no background thread is needed for the bounded one-slot cache.
       sessionCache->evictIdle();
     }
-    auto runner = std::make_shared<OnnxRuntimeModelRunner>(spec, sessionCache, stateObserver);
+    auto runner = std::make_shared<OnnxRuntimeModelRunner>(spec, sessionCache, stateObserver, pool);
     if (decorate) return decorate(spec, std::move(runner));
     return std::shared_ptr<NativeModelRunner>(std::move(runner));
   };
@@ -5047,6 +5101,13 @@ OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
 {
 }
 
+OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
+  NativeModelRunnerSpec spec, std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
+  std::shared_ptr<OnnxKvStateObserver> observer, std::shared_ptr<OnnxProviderCpuPool>)
+  : OnnxRuntimeModelRunner(std::move(spec), std::move(sessionCache), std::move(observer))
+{
+}
+
 OnnxRuntimeModelRunner::~OnnxRuntimeModelRunner() = default;
 
 void
@@ -5197,7 +5258,22 @@ void
 registerOnnxRuntimeBackend(
   RegistryNativeModelRunnerFactory& factory,
   std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
-  std::shared_ptr<OnnxKvStateObserver> stateObserver)
+  std::shared_ptr<OnnxKvStateObserver> stateObserver,
+  std::function<std::shared_ptr<NativeModelRunner>(
+    const NativeModelRunnerSpec&, std::shared_ptr<NativeModelRunner>)> decorate)
+{
+  registerOnnxRuntimeBackend(factory, std::move(sessionCache), std::move(stateObserver),
+                             std::move(decorate), 1);
+}
+
+void
+registerOnnxRuntimeBackend(
+  RegistryNativeModelRunnerFactory& factory,
+  std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
+  std::shared_ptr<OnnxKvStateObserver> stateObserver,
+  std::function<std::shared_ptr<NativeModelRunner>(
+    const NativeModelRunnerSpec&, std::shared_ptr<NativeModelRunner>)>,
+  std::uint32_t)
 {
   const auto creator = [sessionCache = std::move(sessionCache),
                         stateObserver = std::move(stateObserver)] (

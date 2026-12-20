@@ -9,6 +9,7 @@
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 
+#include <boost/asio/ip/udp.hpp>
 #include <boost/asio/local/stream_protocol.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/asio/write.hpp>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -54,6 +56,19 @@ public:
       args.push_back("1");
       args.push_back("--poll-after-read");
     }
+    start(args);
+  }
+
+  explicit
+  Forwarder(std::vector<std::string> args)
+  {
+    start(args);
+  }
+
+private:
+  void
+  start(std::vector<std::string>& args)
+  {
     std::vector<char*> argv;
     argv.reserve(args.size() + 1);
     for (auto& arg : args)
@@ -67,7 +82,7 @@ public:
     if (m_child == 0) {
       alarm(30);
       if (chdir(path.c_str()) == 0)
-        execv(binary, argv.data());
+        execv(argv.front(), argv.data());
       _exit(126);
     }
     if (m_child < 0) {
@@ -76,6 +91,7 @@ public:
     }
   }
 
+public:
   ~Forwarder()
   {
     if (m_child > 0)
@@ -321,6 +337,66 @@ test(const char* binary, bool pollsAfterRead)
 }
 
 } // namespace
+
+BOOST_AUTO_TEST_CASE(FastNdnUdpAggregatesExactInterestsAndPreservesRetries)
+{
+  using Udp = boost::asio::ip::udp;
+  boost::asio::io_context io;
+  const Udp::endpoint local(boost::asio::ip::address_v4::loopback(), 0);
+  std::vector<Udp::socket> leaves, reservations;
+  std::vector<Udp::endpoint> ports;
+  std::vector<std::string> args{ndnsf::test::testBinaryPath("fast-ndn-forwarding").string()};
+  for (int i = 0; i < 3; ++i) {
+    leaves.emplace_back(io, local);
+    reservations.emplace_back(io, local);
+    ports.push_back(reservations.back().local_endpoint());
+    args.insert(args.end(), {"--udp-route", "/leaf/" + std::to_string(i),
+      "127.0.0.1:" + std::to_string(ports.back().port()),
+      "127.0.0.1:" + std::to_string(leaves.back().local_endpoint().port())});
+  }
+  reservations.clear();
+  Forwarder server(std::move(args));
+  const auto send = [&](unsigned leaf, const ndn::Block& block) {
+    leaves[leaf].send_to(boost::asio::buffer(block.data(), block.size()), ports[leaf]);
+  };
+  const auto ready = [&](unsigned leaf, int ms) {
+    pollfd fd{leaves[leaf].native_handle(), POLLIN, 0};
+    return poll(&fd, 1, ms) == 1 && (fd.revents & POLLIN);
+  };
+  const auto expect = [&](unsigned leaf, const ndn::Block& block) {
+    BOOST_REQUIRE(ready(leaf, 1000));
+    std::array<std::uint8_t, ndn::MAX_NDN_PACKET_SIZE> bytes;
+    Udp::endpoint from;
+    const auto n = leaves[leaf].receive_from(boost::asio::buffer(bytes), from);
+    BOOST_REQUIRE(from == ports[leaf]);
+    BOOST_REQUIRE_EQUAL(n, block.size());
+    BOOST_CHECK(std::equal(bytes.begin(), bytes.begin() + n, block.data()));
+  };
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  ndn::Data packet(ndn::Name("/leaf/0/x").appendSegment(0));
+  packet.setContent(std::vector<std::uint8_t>(7168, 42));
+  keys.sign(packet, ndn::signingWithSha256());
+  const auto query = interest(packet.getFullName());
+  for (int i = 0; i < 100; ++i) {
+    send(1, query);
+    if (ready(0, 25))
+      break;
+  }
+  expect(0, query);
+  send(2, query);
+  BOOST_CHECK(!ready(0, 50));
+  send(1, query);
+  expect(0, query);
+  send(2, packet.wireEncode());
+  BOOST_CHECK(!ready(1, 25));
+  send(0, packet.wireEncode());
+  expect(1, packet.wireEncode());
+  expect(2, packet.wireEncode());
+  send(0, packet.wireEncode());
+  BOOST_CHECK(!ready(1, 25));
+  BOOST_CHECK(!ready(2, 25));
+  BOOST_CHECK(server.stop());
+}
 
 BOOST_AUTO_TEST_CASE(FastNdnForwardingRoutesExactPackets)
 {

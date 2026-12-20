@@ -19,6 +19,12 @@ void registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& 
   std::shared_ptr<OnnxKvStateObserver> stateObserver = {},
   std::string wanDenoiseLoop = {});
 
+/** For a standalone Provider owning the first ORT environment in its process. */
+void registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& factory,
+  std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
+  std::shared_ptr<OnnxKvStateObserver> stateObserver,
+  std::string wanDenoiseLoop, std::uint32_t processCpuThreads);
+
 /** Local manifest entries for file-backed GGUF roles, independent of Selection. */
 struct NativeGgufPipelineDeployment
 {

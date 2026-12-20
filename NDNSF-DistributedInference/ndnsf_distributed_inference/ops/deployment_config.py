@@ -597,7 +597,7 @@ def load_deployment(path, *, prepare_only=False):
     nodes = {}
     nfd_endpoints = set()
     for node in _array(config["nodes"], "nodes", True):
-        _object(node, "node", {"id", "host", "cpus", "gpu_devices", "nfd"},
+        _object(node, "node", {"id", "host", "cpus", "gpu_devices", "nfd", "fast_tensor_port"},
                 {"id", "host", "cpus", "nfd"})
         node_id = _identifier(node["id"], "node.id")
         if node_id in nodes:
@@ -621,8 +621,13 @@ def load_deployment(path, *, prepare_only=False):
                     _fail("node.gpu_devices", "allocation-relative index exceeds reservation")
         if len(set(devices)) != len(devices):
             _fail("node.gpu_devices", "duplicate device")
-        nfd = _object(node["nfd"], "node.nfd", {"mode", "socket", "address", "port"},
+        nfd = _object(node["nfd"], "node.nfd",
+                      {"mode", "socket", "address", "port", "cs_max_packets"},
                       {"mode", "socket", "address", "port"})
+        if "cs_max_packets" in nfd:
+            if not namespaced:
+                _fail("node.nfd.cs_max_packets", "requires managed MiniNDN")
+            _integer(nfd["cs_max_packets"], "node.nfd.cs_max_packets", 0)
         if not isinstance(nfd["mode"], str) or nfd["mode"] not in {"managed", "external"}:
             _fail("node.nfd.mode", "expected managed or external")
         nfd["socket"] = resolve(nfd["socket"], "node.nfd.socket")
@@ -634,6 +639,10 @@ def load_deployment(path, *, prepare_only=False):
         _string(nfd["address"], "node.nfd.address")
         if _integer(nfd["port"], "node.nfd.port") > 65535:
             _fail("node.nfd.port", "port exceeds 65535")
+        if "fast_tensor_port" in node:
+            port = _integer(node["fast_tensor_port"], "node.fast_tensor_port")
+            if not namespaced or port > 65535 or port == nfd["port"]:
+                _fail("node.fast_tensor_port", "requires a distinct MiniNDN UDP port")
         endpoint = (node["host"], nfd["address"], nfd["port"])
         if endpoint in nfd_endpoints:
             _fail("nodes", "duplicate NFD endpoint")
@@ -773,6 +782,17 @@ def load_deployment(path, *, prepare_only=False):
             owners = [row for row in rows if device in row["gpu_devices"]]
             if len(owners) > 1 and not all(row["allow_sharing"] for row in owners):
                 _fail("actor.resources.gpu_devices", "shared device requires explicit sharing by all owners")
+    fast = [n for n in nodes.values() if "fast_tensor_port" in n]
+    if fast:
+        router = fast[0]
+        providers = by_kind["provider"]
+        leaves = {a.get("node") for a in providers if not a["external"]}
+        links = {frozenset(key.split(':')) for key in topology.options("links")}
+        if (len(fast) != 1 or not 2 <= len(providers) <= 64 or len(leaves) != len(providers)
+                or any(a.get("node") == router["id"] for a in actors.values())
+                or "fast." + router["id"] in actors
+                or any(frozenset((router["host"], nodes[n]["host"])) not in links for n in leaves)):
+            _fail("node.fast_tensor_port", "requires one router adjacent to distinct Provider leaves")
     if namespaced:
         rows = [row for group in reservations.values() for row in group]
         devices = {device for row in rows for device in row['gpu_devices']}
@@ -798,7 +818,12 @@ def load_deployment(path, *, prepare_only=False):
         if not isinstance(route["from"], str) or not isinstance(route["to"], str) or (
                 route["from"] not in nodes or route["to"] not in nodes or route["from"] == route["to"]):
             _fail("route", "expected two distinct declared nodes")
-        _name(route["prefix"], "route.prefix")
+        prefix = _name(route["prefix"], "route.prefix")
+        if fast:
+            from ndn.encoding import Name
+            if any(Name.is_prefix(a["identity"] + "/NDNSF-DI/tensor", prefix)
+                   for a in by_kind["provider"]):
+                _fail("route.prefix", "conflicts with Fast tensor forwarding")
 
     if 'requester_edge' in config:
         field = 'requester_edge'
@@ -872,7 +897,8 @@ def load_deployment(path, *, prepare_only=False):
                 (directory and output in journal_root.parents)):
             _fail(field, "output overlaps native conversation journal")
     if local:
-        _check_installed_files(release, ledger, by_kind)
+        _check_installed_files(release, ledger, by_kind,
+                               extra_programs=('bin/fast-ndn-forwarding',) if fast else ())
     return config
 
 

@@ -1,10 +1,11 @@
-// Local NDN-TLV forwarding over Unix streams. The legacy shared socket is
+// NDN-TLV forwarding over Unix streams or connected UDP faces. The legacy shared socket is
 // a hub. In routed mode each private socket identifies one Producer prefix.
 // The endpoints still own object validation, trust, and service permission.
 
 #include <ndn-cxx/interest.hpp>
 #include <ndn-cxx/util/sha256.hpp>
 
+#include <arpa/inet.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/eventfd.h>
@@ -16,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -158,7 +160,7 @@ struct Worker
 
 struct Client
 {
-  Client(int socket, Worker& owner, std::size_t queueLimit)
+  Client(int socket, Worker* owner, std::size_t queueLimit)
     : fd(socket)
     , worker(owner)
     , limit(queueLimit)
@@ -207,6 +209,20 @@ struct Client
   {
     if (dead)
       return false;
+    if (!worker) {
+      // Datagram boundaries must survive backpressure. A failed send is
+      // recovered by the consumer's ordinary Interest retransmission.
+      ssize_t n;
+      do {
+        n = send(fd, wire.data(), wire.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+      } while (n < 0 && errno == EINTR);
+      if (n != static_cast<ssize_t>(wire.size())) {
+        ++dropped;
+        return false;
+      }
+      ++sentPackets;
+      return true;
+    }
     const bool direct = backlog.empty();
     if (direct)
       writeLocked(wire);
@@ -221,7 +237,7 @@ struct Client
     else
       backlog.append(wire);
     if (direct || dead)
-      worker.wake();
+      worker->wake();
     return !dead;
   }
 
@@ -270,14 +286,23 @@ struct Client
     if (pending.size() >= MAX_PENDING && now >= nextSweep)
       sweepLocked(now);
     auto range = pending.equal_range(name);
+    bool aggregate = false;
     for (auto it = range.first; it != range.second; ++it) {
-      if (it->second.face.lock() == from && it->second.digest == digest) {
+      if (it->second.digest != digest)
+        continue;
+      if (it->second.face.lock() == from) {
         it->second.expires = now + lifetime;
         return forwardLocked(wire);
       }
+      // UDP has fixed faces and no Content Store. All matches require
+      // original Data. Preserve same-face retry forwarding.
+      if (!worker && it->second.expires > now)
+        aggregate = true;
     }
-    if (pending.size() >= MAX_PENDING || !forwardLocked(wire))
+    if (pending.size() >= MAX_PENDING || (!aggregate && !forwardLocked(wire)))
       return false;
+    if (aggregate)
+      ++aggregated;
     pending.emplace(std::move(name), Waiter{from, now + lifetime, digest});
     return true;
   }
@@ -324,7 +349,10 @@ struct Client
   }
 
   int fd;
-  Worker& worker;
+  Worker* worker; // Stream owner. UDP faces run on the main poll loop.
+  std::uint64_t sentPackets = 0;
+  std::uint64_t aggregated = 0;
+  std::uint64_t dropped = 0;
   const std::size_t limit;
   std::atomic<bool> dead{false};
   std::vector<char> rx;
@@ -339,6 +367,7 @@ struct Client
 struct Listener
 {
   std::string path;
+  std::string peer;
   std::string prefix;
   std::mutex mutex;
   std::weak_ptr<Client> active;
@@ -528,6 +557,104 @@ struct Forwarder
   }
 };
 
+bool
+parseEndpoint(const std::string& text, sockaddr_in& endpoint)
+{
+  const auto colon = text.find(':');
+  if (colon == std::string::npos ||
+      inet_pton(AF_INET, text.substr(0, colon).c_str(), &endpoint.sin_addr) != 1 ||
+      endpoint.sin_addr.s_addr == INADDR_ANY)
+    return false;
+  std::uint16_t port = 0;
+  const auto* end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data() + colon + 1, end, port);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || port == 0)
+    return false;
+  endpoint.sin_family = AF_INET;
+  endpoint.sin_port = htons(port);
+  return true;
+}
+
+// Each connected socket accepts only its configured leaf NFD. The same
+// longest-prefix lookup, pending table and exact Data matching serve both modes.
+int
+runUdp(Forwarder& server, std::chrono::milliseconds duration)
+{
+  std::vector<pollfd> inputs;
+  for (auto& listener : server.listeners) {
+    sockaddr_in local{}, peer{};
+    if (!parseEndpoint(listener->path, local) || !parseEndpoint(listener->peer, peer))
+      return 2;
+    const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+      return 1;
+    auto face = std::make_shared<Client>(fd, nullptr, 0);
+    int buffer = 1 << 20;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
+    if (bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0 ||
+        connect(fd, reinterpret_cast<sockaddr*>(&peer), sizeof(peer)) != 0) {
+      std::perror("UDP face");
+      return 1;
+    }
+    inputs.push_back({fd, POLLIN, 0});
+    listener->active = face;
+    server.clients.push_back(std::move(face));
+  }
+  std::fprintf(stderr, "FASTNDN_UDP_READY faces=%zu\n", inputs.size());
+  std::array<char, ndn::MAX_NDN_PACKET_SIZE + 1> bytes;
+  std::uint64_t interests = 0, data = 0, invalid = 0;
+  const auto start = Clock::now();
+  while (!gSignalStop && (!duration.count() || Clock::now() - start < duration)) {
+    const int ready = poll(inputs.data(), inputs.size(), 50);
+    if (ready < 0 && errno == EINTR)
+      continue;
+    if (ready < 0)
+      return 1;
+    const auto now = Clock::now();
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      auto& face = server.clients[i];
+      if (!face->pending.empty() && now >= face->nextSweep)
+        face->sweepLocked(now);
+      if (inputs[i].revents & (POLLERR | POLLHUP | POLLNVAL))
+        return 1;
+      if (!(inputs[i].revents & POLLIN))
+        continue;
+      const auto n = recv(face->fd, bytes.data(), bytes.size(), MSG_DONTWAIT);
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+          continue;
+        return 1;
+      }
+      Frame packet;
+      const std::string_view wire(bytes.data(), static_cast<std::size_t>(n));
+      if (parseTlv(wire, packet, ndn::MAX_NDN_PACKET_SIZE) != ParseResult::COMPLETE ||
+          packet.wire.size() != wire.size() ||
+          (packet.type != ndn::tlv::Data && packet.type != ndn::tlv::Interest)) {
+        ++invalid;
+        continue;
+      }
+      if (server.route(face, packet)) {
+        if (packet.type == ndn::tlv::Data)
+          ++data;
+        else
+          ++interests;
+      }
+    }
+  }
+  std::uint64_t sent = 0, aggregated = 0, dropped = 0;
+  for (const auto& face : server.clients) {
+    sent += face->sentPackets;
+    aggregated += face->aggregated;
+    dropped += face->dropped;
+  }
+  std::fprintf(stderr, "FASTNDN_UDP interests=%llu data=%llu sent=%llu aggregated=%llu "
+                       "dropped=%llu invalid=%llu\n",
+               static_cast<unsigned long long>(interests), static_cast<unsigned long long>(data),
+               static_cast<unsigned long long>(sent), static_cast<unsigned long long>(aggregated),
+               static_cast<unsigned long long>(dropped), static_cast<unsigned long long>(invalid));
+  return 0;
+}
+
 void
 printTiming(const char* label, const Timing& timing)
 {
@@ -557,6 +684,7 @@ main(int argc, char** argv)
 {
   std::string socketPath = "/tmp/fast-ndn-forwarding.sock";
   unsigned workersCount = DEFAULT_WORKERS;
+  bool workersSpecified = false;
   Forwarder server;
   bool hub = false;
   std::uint64_t durationMs = 0;
@@ -571,8 +699,9 @@ main(int argc, char** argv)
       hub = true;
       socketPath = argv[i];
     }
-    else if (arg == "--route") {
-      if (i + 2 >= argc || server.listeners.size() >= MAX_CLIENTS) {
+    else if (arg == "--route" || arg == "--udp-route") {
+      const bool udp = arg == "--udp-route";
+      if (i + (udp ? 3 : 2) >= argc || server.listeners.size() >= MAX_CLIENTS) {
         std::fprintf(stderr, "expected --route PREFIX PATH, up to 64 routes\n");
         return 2;
       }
@@ -588,8 +717,18 @@ main(int argc, char** argv)
         std::fprintf(stderr, "invalid route: %s\n", e.what());
         return 2;
       }
-      listener->path = stripUnixUri(argv[++i]);
+      if (udp) {
+        listener->path = argv[++i];
+        listener->peer = argv[++i];
+        if (listener->peer.empty())
+          return 2;
+      }
+      else {
+        listener->path = stripUnixUri(argv[++i]);
+      }
       for (const auto& existing : server.listeners) {
+        if (udp == existing->peer.empty() || (udp && listener->peer == existing->peer))
+          return 2;
         if (listener->path == existing->path || listener->prefix == existing->prefix) {
           std::fprintf(stderr, "duplicate route or socket\n");
           return 2;
@@ -598,6 +737,7 @@ main(int argc, char** argv)
       server.listeners.push_back(std::move(listener));
     }
     else if (arg == "--workers" || arg == "-w") {
+      workersSpecified = true;
       if (++i >= argc) {
         std::fprintf(stderr, "missing worker count\n");
         return 2;
@@ -632,6 +772,7 @@ main(int argc, char** argv)
     else if (arg == "--help" || arg == "-h") {
       std::fprintf(stderr,
                    "usage: fast-ndn-forwarding [--socket PATH | --route PREFIX PATH ...]\n"
+                   "       fast-ndn-forwarding --udp-route PREFIX LOCAL_IP:PORT PEER_IP:PORT ...\n"
                    "       [--workers N] [--poll-after-read] [--timing] [--duration SECONDS]\n");
       return 0;
     }
@@ -666,6 +807,14 @@ main(int argc, char** argv)
   sigemptyset(&action.sa_mask);
   sigaction(SIGINT, &action, nullptr);
   sigaction(SIGTERM, &action, nullptr);
+
+  if (!server.listeners.front()->peer.empty()) {
+    if (server.pollAfterRead || server.timing || workersSpecified) {
+      std::fprintf(stderr, "UDP uses one poll loop and aggregate counters only\n");
+      return 2;
+    }
+    return runUdp(server, std::chrono::milliseconds(durationMs));
+  }
 
   std::vector<pollfd> inputs;
   for (auto& listener : server.listeners) {
@@ -733,7 +882,7 @@ main(int argc, char** argv)
       setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
       setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
       auto& target = *workers[nextWorker];
-      auto client = std::make_shared<Client>(fd, target,
+      auto client = std::make_shared<Client>(fd, &target,
                                              server.routed() ? MAX_BACKLOG : MAX_FRAME + 18);
       {
         std::lock_guard<std::mutex> lock(server.clientsMutex);

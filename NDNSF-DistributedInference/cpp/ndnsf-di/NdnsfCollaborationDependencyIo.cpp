@@ -39,7 +39,23 @@ namespace {
 using CollaborationTransferMetrics =
   ndn_service_framework::CollaborationTransferMetrics;
 
-// Bound Interest bursts independently of the object byte budget, including early reads.
+// Bound simultaneous bursts at the receiving Face as well as retained wire bytes.
+std::uint64_t
+tensorReadWindow(const DependencyEdge& edge, std::uint64_t wireLimit, bool membersOnly)
+{
+  const auto packets = wireLimit / ndn::MAX_NDN_PACKET_SIZE;
+  if (edge.operationKind == "TENSOR_PARTIAL" &&
+      (membersOnly || edge.consumerRoles.size() > 1)) {
+    // Share a burst across the other ranks of one SUM. A pair can prefetch
+    // two batches from its peer. This limits each batch, not the whole Face.
+    constexpr std::size_t BURST_PACKETS = 16;
+    const auto divisor = std::max<std::size_t>(2, edge.consumerRoles.size());
+    const auto batchLimit = std::max<std::size_t>(1, BURST_PACKETS / divisor);
+    return std::min<std::uint64_t>(packets, batchLimit);
+  }
+  // Bound queued MAC validation for large sparse returns.
+  return membersOnly ? std::min<std::uint64_t>(packets, 32) : packets;
+}
 
 std::uint64_t
 inferenceEpochForEdge(const DependencyEdge& edge)
@@ -1471,7 +1487,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       }
       const auto wireLimit =
         std::min<std::uint64_t>(m_groupCoordinator->capability().maxInflightBytes, 64U << 20);
-      const auto window = wireLimit / ndn::MAX_NDN_PACKET_SIZE;
+      const auto window = tensorReadWindow(edge, wireLimit, false);
       // Discovery seals only the upper bound. Core reserves that bound but
       // admits members from the authenticated root's actual source count.
       const std::optional<std::uint32_t> expectedSources =
@@ -1632,11 +1648,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       configureMac(edge, memberAuthMetrics, key);
       const auto memberWireLimit =
         std::min<std::uint64_t>(memberCapability.maxInflightBytes, 64U << 20);
-      // A large sparse return can have hundreds of members. Bound the
-      // outstanding reads to the initial exact-fetch window so queued MAC
-      // validation cannot starve the same Face's Interest completions.
-      const auto memberWindow =
-        std::min<std::uint64_t>(memberWireLimit / ndn::MAX_NDN_PACKET_SIZE, 32);
+      const auto memberWindow = tensorReadWindow(edge, memberWireLimit, true);
       if (memberWindow == 0) throw std::length_error("member read cannot reserve one packet");
       const auto noProgress = std::chrono::milliseconds(edge.noProgressDeadlineMs);
       // A directional PP/TP read may start before the producer loads its rank.

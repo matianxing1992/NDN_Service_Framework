@@ -32,6 +32,7 @@ std::string nativeSessionIdentity(const NativeModelRunnerSpec& spec,
                                   const OnnxRuntimeProviderSelection& selection);
 
 class OnnxRuntimeSessionCache;
+struct OnnxProviderCpuPool;
 struct AutomaticOnnxGenerationProbe;
 
 /** Bounded scalar observations of one actual resident KV tensor, for qualification only. */
@@ -227,6 +228,10 @@ public:
   OnnxRuntimeModelRunner(NativeModelRunnerSpec spec,
                          std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
                          std::shared_ptr<OnnxKvStateObserver> stateObserver);
+  OnnxRuntimeModelRunner(NativeModelRunnerSpec spec,
+                         std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
+                         std::shared_ptr<OnnxKvStateObserver> stateObserver,
+                         std::shared_ptr<OnnxProviderCpuPool> pool);
   ~OnnxRuntimeModelRunner() final;
 
   std::shared_ptr<const AutomaticOnnxRequestBinding>
@@ -312,7 +317,8 @@ private:
   void initializeEvidence();
   void warmup();
   static std::shared_ptr<void>
-  loadSharedSession(const NativeModelRunnerSpec& spec);
+  loadSharedSession(const NativeModelRunnerSpec& spec,
+                    const std::shared_ptr<OnnxProviderCpuPool>& pool);
   OnnxRuntimeModelRunner(NativeModelRunnerSpec spec,
                          std::shared_ptr<SharedSession> sharedSession,
                          bool runWarmup);
@@ -336,6 +342,16 @@ registerOnnxRuntimeBackend(RegistryNativeModelRunnerFactory& factory,
                            std::function<std::shared_ptr<NativeModelRunner>(
                              const NativeModelRunnerSpec&,
                              std::shared_ptr<NativeModelRunner>)> decorate = {});
+
+/** Use a single pool only when this factory owns the Provider process. */
+void
+registerOnnxRuntimeBackend(RegistryNativeModelRunnerFactory& factory,
+                           std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
+                           std::shared_ptr<OnnxKvStateObserver> stateObserver,
+                           std::function<std::shared_ptr<NativeModelRunner>(
+                             const NativeModelRunnerSpec&,
+                             std::shared_ptr<NativeModelRunner>)> decorate,
+                           std::uint32_t processCpuThreads);
 
 } // namespace ndnsf::di
 

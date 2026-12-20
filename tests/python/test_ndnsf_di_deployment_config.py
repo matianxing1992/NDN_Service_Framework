@@ -2793,6 +2793,83 @@ def test_native_qualification_barriers_reject_unsafe_inputs(ops, minindn_deploym
         parser.load_deployment(write_config(root, config))
 
 
+@pytest.mark.parametrize('late,refetch,shared', [('3', False, True), ('2', False, False),
+                                                ('3', True, False)])
+def test_tensor_cs_trace_requires_another_consumer_without_refetch(tmp_path, monkeypatch,
+                                                                  late, refetch, shared):
+    verify = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))['verify_tensor']
+    actors = [dict(kind='provider', identity='/p' + i, node='p' + i) for i in '123']
+    faces = {('router', 'p' + i): (i, []) for i in '123'}
+    monkeypatch.setitem(verify.__globals__, 'check_snapshot', lambda *_: faces)
+    name = '/p1/NDNSF-DI/tensor/op/TENSOR_PARTIAL/DATA/seg=0'
+    trace = [f'onIncomingInterest in=2 interest={name}', f'onContentStoreMiss interest={name}',
+             f'onOutgoingInterest out=1 interest={name}', f'onIncomingData in=1 data={name}',
+             f'onOutgoingData out=2 data={name}', f'onIncomingInterest in={late} interest={name}']
+    if refetch:
+        trace.append(f'onOutgoingInterest out=1 interest={name}')
+    trace += [f'onContentStoreHit interest={name}', f'onOutgoingData out={late} data={name}']
+    (tmp_path / 'nfd.router.log').write_text('\n'.join(trace))
+    result = verify(tmp_path, dict(actors=actors), {})
+    assert ('cs' in result) == shared
+    if shared:
+        assert result['cs']['original_consumers'] == ['p2']
+        assert result['cs']['consumers'] == ['p3']
+
+
+@pytest.mark.parametrize('port', [True, 0, 65536, '6364', 6364])
+def test_minindn_fast_port_requires_a_dedicated_router(ops, minindn_deployment, port):
+    parser, _ = ops
+    base, config = minindn_deployment
+    config['nodes'][0]['fast_tensor_port'] = port
+    with pytest.raises(parser.DeploymentConfigError, match='fast_tensor_port'):
+        parser.load_deployment(write_config(base, config))
+
+
+def test_minindn_fast_router_requires_installed_binary(ops, minindn_deployment):
+    parser, _ = ops
+    base, config = minindn_deployment
+    router = copy.deepcopy(config['nodes'][0])
+    router.update(id='router', host='router', fast_tensor_port=6364)
+    router['nfd']['socket'] = 'router.sock'
+    config['nodes'].append(router)
+    topology = base / 'topology.conf'
+    topology.write_text('[nodes]\na: _\nb: _\nrouter: _\n[links]\na:router  \nb:router  \n')
+    config['platform']['topology_sha256'] = 'sha256:' + hashlib.sha256(topology.read_bytes()).hexdigest()
+    with pytest.raises(parser.DeploymentConfigError, match='missing: fast-ndn-forwarding'):
+        parser.load_deployment(write_config(base, config))
+    binary = base / 'release/bin/fast-ndn-forwarding'
+    binary.write_bytes(b'udp')
+    binary.chmod(0o755)
+    manifest = base / 'installed.json'
+    ledger = json.loads(manifest.read_text())
+    ledger['files'][str(binary)] = dict(installed=dict(kind='file', mode=0o755,
+        sha256=hashlib.sha256(binary.read_bytes()).hexdigest()))
+    manifest.write_text(json.dumps(ledger))
+    parser.load_deployment(write_config(base, config))
+    binary.write_bytes(b'changed')
+    with pytest.raises(parser.DeploymentConfigError, match='mismatch: fast-ndn-forwarding'):
+        parser.load_deployment(write_config(base, config))
+
+
+def test_minindn_cs_capacity_is_explicit_per_forwarder(ops, minindn_deployment):
+    parser, _ = ops
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    base, config = minindn_deployment
+    nfd = config['nodes'][1]['nfd']
+    for bad in (True, -1, '1024', 0.5):
+        nfd['cs_max_packets'] = bad
+        with pytest.raises(parser.DeploymentConfigError, match='cs_max_packets'):
+            parser.load_deployment(write_config(base, config))
+    nfd['cs_max_packets'] = 1024
+    parsed = parser.load_deployment(write_config(base, config))
+    assert 'cs_max_packets' not in parsed['nodes'][0]['nfd']
+    assert 'cs_max_packets 0 ' in cluster._nfd_config('/tmp/nfd.sock', 6363)
+    for perf in (False, True):
+        rendered = cluster._nfd_config('/tmp/nfd.sock', 6363, performance_only=perf,
+                                       cs_max_packets=parsed['nodes'][1]['nfd']['cs_max_packets'])
+        assert 'cs_max_packets 1024 ' in rendered
+
+
 @pytest.mark.parametrize('change', ['none', 'digest', 'missing-node', 'same-socket', 'same-home', 'external-nfd'])
 def test_minindn_configuration_is_local_and_topology_bound(ops, minindn_deployment, change):
     parser, _ = ops

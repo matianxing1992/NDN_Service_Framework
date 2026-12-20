@@ -247,13 +247,14 @@ class MiniNdnFacility:
                     links.append(link_row)
             row = dict(host=node['host'], links=links, socket=node['nfd']['socket'])
             snapshot[source] = row
-            for kind in ('face', 'fib', 'route', 'strategy'):
-                child, row[kind] = self.management(source, ['nfdc', kind, 'list'])
+            for kind in ('face', 'fib', 'route', 'strategy', 'cs'):
+                verb = 'info' if kind == 'cs' else 'list'
+                child, row[kind] = self.management(source, ['nfdc', kind, verb])
                 if child.returncode:
                     raise cluster.ClusterError('MININDN_READBACK_FAILED:' + source + ':' + kind)
         write_json(directory / ('forwarding-' + phase + '.json'), snapshot)
 
-    def routes(self, directory, guard):
+    def routes(self, directory, guard, spawn=None, children=None):
         # MiniNDN's routing helper launches unchecked shell commands on a thread
         # pool. Keep topology routing here as bounded, checked nfdc commands.
         nodes = {node['id']: node for node in self.config['nodes']}
@@ -296,6 +297,14 @@ class MiniNdnFacility:
                 raise cluster.ClusterError('MININDN_ROUTE_FAILED:' + source)
             return text
 
+        def create_face(source, address, port):
+            uri = 'udp://' + address + ':' + str(port)
+            text = apply(source, ['nfdc', 'face', 'create', uri, 'persistency', 'permanent'])
+            match = re.search(r'face-(?:created|exists|updated) id=([0-9]+)', text)
+            if not match:
+                raise cluster.ClusterError('MININDN_FACE_ID_MISSING:' + source)
+            return match.group(1)
+
         with _bounded(self.deadline):
             for source, node in nodes.items():
                 faces = {}
@@ -321,12 +330,7 @@ class MiniNdnFacility:
                            hop_node != destination for owner, _, _, row in self.egress):
                         raise cluster.ClusterError('MININDN_SHAPED_ROUTE_NOT_DIRECT')
                     if hop_node not in faces:
-                        uri = 'udp://' + address + ':' + str(nodes[hop_node]['nfd']['port'])
-                        text = apply(source, ['nfdc', 'face', 'create', uri, 'persistency', 'permanent'])
-                        match = re.search(r'face-(?:created|exists|updated) id=([0-9]+)', text)
-                        if not match:
-                            raise cluster.ClusterError('MININDN_FACE_ID_MISSING:' + source)
-                        faces[hop_node] = match.group(1)
+                        faces[hop_node] = create_face(source, address, nodes[hop_node]['nfd']['port'])
                     # A Producer below a multicast group must not inherit the group's
                     # other next hops at an intermediate router.
                     route = ['nfdc', 'route', 'add', prefix, faces[hop_node],
@@ -334,6 +338,35 @@ class MiniNdnFacility:
                     if prefix.startswith(self.config['network']['group'].rstrip('/') + '/'):
                         route.append('capture')
                     apply(source, route)
+
+            for router, node in nodes.items():
+                if 'fast_tensor_port' not in node:
+                    continue
+                # Capture only remote tensor prefixes. NFD retains the Producer's
+                # local registration and the complete service control plane.
+                port = node['fast_tensor_port']
+                providers = {a['node']: a['identity'] + '/NDNSF-DI/tensor'
+                             for a in self.config['actors'] if a['kind'] == 'provider'}
+                binary = Path(self.config['release']['prefix']) / 'bin/fast-ndn-forwarding'
+                argv = [str(binary)]
+                for leaf, prefix in providers.items():
+                    local = graph[leaf][router][1]
+                    peer = graph[router][leaf][1]
+                    argv.extend(['--udp-route', prefix, f'{local}:{port}',
+                                 f"{peer}:{nodes[leaf]['nfd']['port']}"])
+                name = 'fast.' + router
+                env = cluster._environment(self.root / ('nfd-' + router), node['nfd']['socket'],
+                                           name, self.state)
+                child, row = spawn(name, 'fast-forwarder', argv, env, router)
+                children.append(({'id': name, 'kind': 'fast-forwarder'}, child, row))
+                while 'FASTNDN_UDP_READY' not in Path(row['log']).read_text():
+                    guard()
+                    time.sleep(0.01)
+                for leaf in providers:
+                    face = create_face(leaf, graph[leaf][router][1], port)
+                    for other, prefix in providers.items():
+                        if other != leaf:
+                            apply(leaf, ['nfdc', 'route', 'add', prefix, face, 'capture'])
         guard()
 
     def shape(self, directory, guard, phase):

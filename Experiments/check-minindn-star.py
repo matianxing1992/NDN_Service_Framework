@@ -34,6 +34,9 @@ def check_snapshot(config, snapshot):
         origins[route['prefix']].add(route['to'])
     require(set(snapshot) == set(nodes) and router in nodes and len(leaves) >= 2, 'node cover')
     require(len({row['socket'] for row in snapshot.values()}) == len(nodes), 'shared socket')
+    fast_port = nodes[router].get('fast_tensor_port')
+    providers = {a['node']: a['identity'] + '/NDNSF-DI/tensor'
+                 for a in participants if a['kind'] == 'provider'}
     traffic = {}
     for name, row in snapshot.items():
         require(row['socket'] == nodes[name]['nfd']['socket'] and
@@ -56,6 +59,9 @@ def check_snapshot(config, snapshot):
             addresses[link['peer_ip'] + ':' + str(nodes[peer]['nfd']['port'])] = peer
         require(len(row['links']) == len(peers) and set(addresses.values()) == peers,
                 'adjacency ' + name)
+        if fast_port and name in providers:
+            addresses[row['links'][0]['peer_ip'] + ':' + str(fast_port)] = 'fast.router'
+            peers.add('fast.router')
         faces = {}
         for line in row['face'].splitlines():
             match = re.search(r'faceid=(\d+)\s+remote=(\S+)', line)
@@ -81,6 +87,11 @@ def check_snapshot(config, snapshot):
                 rib[prefix].add(faces[face])
         for prefix, hops in re.findall(r'(\S+)\s+nexthops=\{([^}]*)\}', row['fib']):
             fib[prefix].update(faces[f] for f in re.findall(r'faceid=(\d+)', hops) if f in faces)
+        if fast_port and name in providers:
+            for remote, tensor_prefix in providers.items():
+                if remote != name:
+                    require(rib[tensor_prefix] == fib[tensor_prefix] == {'fast.router'},
+                            'missing Fast tensor route ' + name + ' ' + tensor_prefix)
         for prefix, owners in origins.items():
             expected = {owner if name == router else router for owner in owners - {name}}
             if expected:
@@ -103,11 +114,69 @@ def check(config, before, after):
     for actor in config['actors']:
         if actor['external'] or actor['node'] == 'router':
             continue
+        if actor['kind'] == 'provider' and (actor['node'], 'fast.router') in final:
+            tensor = delta[actor['node'] + '/fast.router']
+            require(tensor['outInterests'] + tensor['inInterests'] and
+                    tensor['inData'] + tensor['outData'], 'missing Fast tensor traffic')
         counts = delta['router/' + actor['node']]
         require(counts['inBytes'] and counts['outBytes'] and
                 counts['inInterests'] + counts['outInterests'] and
                 counts['inData'] + counts['outData'], 'missing relay traffic ' + actor['node'])
     return delta
+
+
+def cs_delta(config, before, after):
+    """Keep the all-prefix counters separate from per-name debug evidence."""
+    if not any('cs' in row for snapshot in (before, after) for row in snapshot.values()):
+        require(not any(n['nfd'].get('cs_max_packets') for n in config['nodes']),
+                'missing CS counters')
+        return {}
+    result = {}
+    for node in config['nodes']:
+        name = node['id']
+        cap = node['nfd'].get('cs_max_packets', 0)
+        rows = []
+        for snapshot in (before, after):
+            info = dict(re.findall(r'(\w+)\s*=\s*(\w+)', snapshot[name].get('cs', '')))
+            require(info.get('capacity') == str(cap) and int(info['nEntries']) <= cap,
+                    'CS capacity ' + name)
+            if cap:
+                require(info.get('admit') == info.get('serve') == 'on', 'CS disabled ' + name)
+            rows.append(info)
+        delta = {k: int(rows[1][k]) - int(rows[0][k]) for k in ('nHits', 'nMisses')}
+        require(min(delta.values()) >= 0, 'CS reset ' + name)
+        result[name] = dict(delta, capacity=cap, entries=int(rows[1]['nEntries']))
+    return result
+
+
+def verify_fast(directory, config, before, trace):
+    """Match a bare packet on both leaf NFDs when DEBUG logs are available."""
+    log = (directory / 'fast.router.log').read_text()
+    totals = re.search(r'^FASTNDN_UDP (.+)$', log, re.MULTILINE)
+    require(totals, 'missing Fast closeout counters')
+    result = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', totals[1])}
+    require(result['interests'] and result['data'] and not result['invalid'], 'Fast forwarding')
+    if not trace:
+        return result
+    producers = {a['identity']: a['node'] for a in config['actors'] if a['kind'] == 'provider'}
+    received = defaultdict(set)
+    sent = defaultdict(set)
+    for (node, peer), (face, _) in check_snapshot(config, before).items():
+        if peer != 'fast.router':
+            continue
+        event = re.compile(r'on(Incoming|Outgoing)Data (?:in|out)=\(?' + face +
+                           r'(?!\d)\S* data=(\S+)')
+        with (directory / ('nfd.' + node + '.log')).open(errors='replace') as stream:
+            for line in stream:
+                match = event.search(line)
+                if match and '/NDNSF-DI/tensor/' in match[2] and '/DATA/' in match[2]:
+                    (sent if match[1] == 'Outgoing' else received)[match[2]].add(node)
+    for name, sources in sent.items():
+        owner = producers.get(name.split('/NDNSF-DI/tensor/')[0])
+        if sources == {owner} and received[name] - sources:
+            result['tensor'] = dict(name=name, producer=owner, consumers=sorted(received[name]))
+            return result
+    raise ValueError('missing matching Fast Data across Provider leaves')
 
 
 def verify_tensor(directory, config, before):
@@ -119,6 +188,13 @@ def verify_tensor(directory, config, before):
                        r'(?:in|out)=\(?(\d+)\S* (?:interest|data)=(\S+)')
     pending = {}
     forwarded = {}
+    first = None
+    # Only a Data arrival followed by sends on distinct pending downstream
+    # faces proves multicast. A CS hit starts a separate response.
+    waiting = defaultdict(set)
+    deliveries = {}
+    upstream = defaultdict(int)
+    evidence = {}
     with (directory / 'nfd.router.log').open(errors='replace') as stream:
         for line in stream:
             if '/NDNSF-DI/tensor/' not in line:
@@ -126,6 +202,17 @@ def verify_tensor(directory, config, before):
             miss = re.search(r'onContentStoreMiss interest=(\S+)', line)
             if miss and miss[1] in pending:
                 pending[miss[1]]['miss'] = True
+            hit = re.search(r'onContentStoreHit .*?interest=(\S+)', line)
+            if hit:
+                name = hit[1]
+                if name in waiting:
+                    requested = waiting.pop(name)
+                    previous = deliveries.pop(name, None)
+                    if previous and previous[0] == 'multicast' and len(requested) == 1:
+                        # A retry on the original face is not cross-consumer reuse.
+                        original = previous[2]
+                        if original and requested.isdisjoint(original):
+                            deliveries[name] = ('cs', requested, set(), original)
             match = event.search(line)
             if not match:
                 continue
@@ -133,6 +220,25 @@ def verify_tensor(directory, config, before):
             owner = producers.get(name.split('/NDNSF-DI/tensor/')[0])
             if not owner or face not in peers or '/DATA/' not in name:
                 continue
+            if '/op/TENSOR_PARTIAL/' in name and '/sha256digest=' not in name:
+                if kind == 'IncomingInterest' and peers[face] != owner:
+                    waiting[name].add(face)
+                elif kind == 'OutgoingInterest':
+                    deliveries.pop(name, None)
+                    if peers[face] == owner:
+                        upstream[name] += 1
+                elif kind == 'IncomingData' and peers[face] == owner and upstream[name]:
+                    deliveries[name] = ('multicast', waiting.pop(name, set()), set(), set())
+                elif kind == 'OutgoingData' and name in deliveries:
+                    source, requested, sent, original = deliveries[name]
+                    if face in requested:
+                        sent.add(face)
+                    if len(sent) >= (2 if source == 'multicast' else 1):
+                        row = dict(name=name, producer=owner, upstream_interests=upstream[name],
+                                   consumers=sorted(peers[f] for f in sent))
+                        if original:
+                            row['original_consumers'] = sorted(peers[f] for f in original)
+                        evidence.setdefault(source, row)
             if kind == 'IncomingInterest' and peers[face] != owner:
                 pending[name] = dict(consumer=peers[face], producer=owner, name=name)
             elif kind == 'OutgoingInterest' and name in pending:
@@ -146,8 +252,10 @@ def verify_tensor(directory, config, before):
                 if kind == 'IncomingData' and peers[face] == owner:
                     row['returned'] = True
                 if kind == 'OutgoingData' and peers[face] == row['consumer'] and row.get('returned'):
-                    return row
-    raise ValueError('missing fresh tensor Interest/Data across distinct Provider faces')
+                    if first is None:
+                        first = dict(row)
+    require(first is not None, 'missing fresh tensor Interest/Data across distinct Provider faces')
+    return dict(first, **evidence)
 
 
 if __name__ == '__main__':
@@ -161,7 +269,13 @@ if __name__ == '__main__':
     config = (load('configuration') if (directory / 'configuration.json').exists()
               else load('result')['deployment'])
     before = load('forwarding-before')
-    result = check(config, before, load('forwarding-after'))
-    if args.trace:
+    after = load('forwarding-after')
+    result = check(config, before, after)
+    cs = cs_delta(config, before, after)
+    if cs:
+        result['cs'] = cs
+    if any('fast_tensor_port' in node for node in config['nodes']):
+        result['fast'] = verify_fast(directory, config, before, args.trace)
+    elif args.trace:
         result['tensor'] = verify_tensor(directory, config, before)
     print(json.dumps(result))

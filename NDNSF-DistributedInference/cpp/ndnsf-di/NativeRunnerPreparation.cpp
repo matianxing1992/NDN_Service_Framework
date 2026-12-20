@@ -38,11 +38,21 @@ registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& facto
   std::shared_ptr<OnnxKvStateObserver> stateObserver,
   std::string wanDenoiseLoop)
 {
+  registerMaintainedNativeProviderBackends(factory, std::move(sessionCache),
+    std::move(stateObserver), std::move(wanDenoiseLoop), 1);
+}
+
+void
+registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& factory,
+  std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
+  std::shared_ptr<OnnxKvStateObserver> stateObserver,
+  std::string wanDenoiseLoop, std::uint32_t processCpuThreads)
+{
   registerOnnxRuntimeBackend(factory, std::move(sessionCache), std::move(stateObserver),
     [loop = std::move(wanDenoiseLoop)] (const NativeModelRunnerSpec& spec,
                                        std::shared_ptr<NativeModelRunner> runner) {
       return wan::decorateWanDenoiseLoop(spec, std::move(runner), loop);
-    });
+    }, processCpuThreads);
   factory.registerBackend("native-yolo-postprocess", makeNativeYoloMergeRunner);
   factory.registerBackend("llama-server", makeLlamaServerRunner);
   factory.registerBackend(GGUF_CHAT_CPU_BACKEND, makeLlamaServerRunner);

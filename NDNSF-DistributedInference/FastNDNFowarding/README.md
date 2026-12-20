@@ -1,7 +1,7 @@
 # FastNDNFowarding
 
-This local forwarder carries concatenated NDN-TLV frames over Unix streams.
-It has two independent modes. Use a private directory and fresh socket paths.
+This forwarder carries NDN-TLV frames over Unix streams or connected UDP faces.
+For Unix streams, use a private directory and fresh socket paths.
 The process refuses an existing path and removes the sockets it owns at exit.
 
 ## Directed tensor forwarding
@@ -61,6 +61,37 @@ entry in `result.json` records the CPUs, the monotonic binding time in
 microseconds and the number of verified rounds. Binding can occur during
 the first prefill. A missing host or a changed affinity fails the run.
 
+## MiniNDN tensor router
+
+Set `fast_tensor_port` on one forwarding-only node in a MiniNDN deployment,
+for example `"fast_tensor_port": 6364` alongside the node's `nfd` object.
+Use a port distinct from NFD's. Each Provider needs its own directly connected
+leaf. The installed cluster launcher starts Fast in the router namespace with
+the router NFD's CPU placement. It adds a second UDP face at each Provider
+NFD and capture routes for the other Providers' `/NDNSF-DI/tensor` subtrees.
+The original faces carry control traffic. The links retain their configured
+bandwidth and delay. Omit the field to use NFD for all forwarding.
+
+For example, with two point-to-point links and leaf NFDs listening on UDP 6363,
+run this command in the router namespace. The deployment launcher derives the
+addresses from the actual link endpoints.
+
+```sh
+fast-ndn-forwarding \
+  --udp-route /example/a/NDNSF-DI/tensor 10.0.0.2:6364 10.0.0.1:6363 \
+  --udp-route /example/b/NDNSF-DI/tensor 10.0.0.6:6364 10.0.0.5:6363
+```
+
+Each `--udp-route PREFIX LOCAL_IP:PORT PEER_IP:PORT` binds an IPv4 router interface
+and connects it to the adjacent leaf NFD. Use two to 64 routes with distinct
+prefixes, local addresses and peers. A single poll loop handles one bare
+Interest or Data packet per datagram. A second leaf requesting the same
+pending name and digest joins the pending entry. Same-leaf retries still
+reach the Producer. There is no CS, LP fragmentation or management protocol
+on these faces. The exit log reports matched Interests and Data, aggregated
+Interests, sends, send errors and invalid frames. The leaf face counters in
+`check-minindn-star.py` distinguish Fast from control traffic.
+
 ## Shared socket
 
 ```sh
@@ -72,13 +103,13 @@ connection without echo. It allows a larger backlog (one maximum hub frame)
 for compatibility. Its registration-free connections must keep their reads
 active. Normal ndn-cxx prefix registration requires NFD.
 
-Both modes use two workers by default. Set `--workers N` for 1 to 32 workers.
+Both Unix modes use two workers by default. Set `--workers N` for 1 to 32 workers.
 `--timing` reports the time to route each complete frame and hand it to
 send or a bounded output queue. It excludes socket delivery and receiver
 scheduling. `--duration SECONDS` bounds a standalone run.
 
 Build the Waf targets `fast-ndn-forwarding` and `fast-ndn-forwarding-tests`.
-The native test uses four connections. The existing host smoke test checks
+Native tests cover four Unix connections and three UDP faces. The existing host smoke test checks
 the hub's fan-out, no echo and timing counters.
 
 ```sh

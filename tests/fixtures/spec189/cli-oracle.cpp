@@ -991,12 +991,14 @@ int main(int argc, char** argv)
 
     // Synthetic namespace receipts exercise the native oracle only; they do
     // not claim that this fixture created a topology or ran real inference.
-    const auto miniNdnFixture = [&] (bool colocated = false) {
+    const auto miniNdnFixture = [&] (bool colocated = false, bool fast = false) {
       deploymentFixture();
       auto config = readJsonFile(root / "configuration.json");
       config["platform"] = {{"kind", "minindn"}};
       config["nodes"] = NativeJson::array({{{"id", "a"}, {"host", "node-a"}},
                                           {{"id", "b"}, {"host", "node-b"}}});
+      if (fast)
+        config["nodes"].push_back({{"id", "r"}, {"host", "node-r"}, {"fast_tensor_port", 6364}});
       if (colocated) {
         const std::string provider = "/example/ndnsf-qwen06b/provider-0";
         config["actors"].erase(2);
@@ -1091,8 +1093,9 @@ int main(int argc, char** argv)
         {"failure", nullptr}, {"namespace_survivors", NativeJson::array()},
         {"remaining_interfaces", NativeJson::array()}, {"nodes", NativeJson::object()},
         {"launches", NativeJson::array()}, {"cleanup", NativeJson::array()}};
-      for (const std::string node : {"a", "b"}) {
-        const auto space = node == "a" ? "net:[101]" : "net:[102]";
+      for (const auto& entry : config["nodes"]) {
+        const auto node = entry.at("id").get<std::string>();
+        const auto space = node == "a" ? "net:[101]" : node == "b" ? "net:[102]" : "net:[103]";
         const auto shell = "namespace.node-" + node;
         facility["nodes"][node] = {{"host", "node-" + node}, {"shell", shell},
                                    {"network_namespace", space}};
@@ -1101,12 +1104,28 @@ int main(int argc, char** argv)
         state["launches"].push_back(launch("nfd." + node, space));
         state["cleanup"].push_back({{"id", "nfd." + node}, {"status", "ZERO"}, {"forced", false}});
       }
+      if (fast) {
+        state["launches"].push_back(launch("fast.r", "net:[103]"));
+        state["cleanup"].push_back({{"id", "fast.r"}, {"status", "ZERO"}, {"forced", false}});
+      }
       state["facility"] = facility;
       write(root / "configuration.json", config.dump());
       write(root / "deployment-state.json", state.dump());
     };
     miniNdnFixture();
     check("", "", "", deployment);
+    miniNdnFixture(false, true);
+    check("", "", "", deployment);
+    {
+      auto state = readJsonFile(root / "deployment-state.json");
+      state["launches"].back()["network_namespace"] = "net:[102]";
+      write(root / "deployment-state.json", state.dump());
+      check("", "", "deployment-minindn-actor-namespace", deployment);
+      state["launches"].erase(state["launches"].size() - 1);
+      state["cleanup"].erase(state["cleanup"].size() - 1);
+      write(root / "deployment-state.json", state.dump());
+      check("", "", "deployment-minindn-actor-namespace", deployment);
+    }
     miniNdnFixture(true);
     check("", "", "", deployment);
     auto fixedRoleDeployment = deployment;

@@ -832,7 +832,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool serialMember = failPreparation || mode == "serial-member-cancel" ||
                             mode == "serial-member-poll-cancel" ||
                             mode == "serial-member-publish";
-  const bool pair = mode == "pp-pair" || mode == "tp-pair";
+  const bool pairWindow = mode == "tp-pair-window";
+  const bool pair = mode == "pp-pair" || mode == "tp-pair" || pairWindow;
   const bool manifestMac = mode == "manifest-authenticated-mac";
   const bool overlap = mode == "manifest-overlap" || mode == "manifest-overlap-flat" ||
                        mode == "manifest-overlap-corrupt";
@@ -1358,6 +1359,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     rollingMembers ? 6 * chunkSize + 17 :
     (mode == "inline-single" || deferredInlineRoot || deferredBarrier) ? 5994 :
     manifestAuthenticated ? (manifestSourceSegments - 1) * chunkSize + 17 :
+    pairWindow ? 655360 :
     adaptiveWindow ? 64 * 7000 + 17 :
     (windowCancellation || windowRefill || mode == "inline-window") ? 20 * 7000 + 17 :
     (prefetch || boundedWindow) ? 12 * 7000 + 17 :
@@ -1656,6 +1658,10 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     // Simulate a cold producer while continuing to pump the receiver Face.
     const auto readyAt = std::chrono::steady_clock::now() + 350ms;
     environment.pumpUntil([&] { return std::chrono::steady_clock::now() >= readyAt; });
+    if (pairWindow) {
+      BOOST_REQUIRE_GT(expectedSegments, 8U);
+      BOOST_CHECK_EQUAL(requestedSegments.size(), 8U);
+    }
     BOOST_REQUIRE(pending.wait_for(0ms) != std::future_status::ready);
     producerIo.publishOutput("session-v3", edge, original);
     environment.pumpUntil([&] { return pending.wait_for(0ms) == std::future_status::ready; });
@@ -3254,6 +3260,7 @@ BOOST_AUTO_TEST_CASE(PairMemberTransferRequiresExactPpOrTpDirection)
 {
   runTransfer("pp-pair", true, 0, 1);
   runTransfer("tp-pair", true, 0, 1);
+  runTransfer("tp-pair-window", true, 0, 1);
 }
 
 BOOST_AUTO_TEST_CASE(ExactManifestWindowParksMembersUntilRootAndPagesValidate)

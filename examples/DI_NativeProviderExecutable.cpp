@@ -1936,7 +1936,7 @@ main(int argc, char** argv)
         captureMaxRequestBytes);
     }
     registerMaintainedNativeProviderBackends(*factory, sessionCache, stateProbe,
-                                             options.wanDenoiseLoop);
+                                             options.wanDenoiseLoop, options.onnxCpuThreads);
     if (options.wiringCheckOnly || options.tracerDeterministicRunner) {
       factory->registerBackend(
         "onnxruntime",

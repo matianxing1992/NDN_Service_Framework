@@ -930,7 +930,7 @@ def _cancelled(root, state):
         raise ClusterError('DEPLOYMENT_CANCELLED')
 
 
-def _nfd_config(socket, port, *, performance_only=False):
+def _nfd_config(socket, port, *, performance_only=False, cs_max_packets=0):
     if any(char in str(socket) for char in ('"', '\\', '\n', '\r')):
         raise ClusterError('NFD socket contains unsupported configuration characters')
     # Diagnostic only: the generated configuration logs nothing, which makes "the forwarder never saw it"
@@ -938,7 +938,7 @@ def _nfd_config(socket, port, *, performance_only=False):
     import os as _os
     level = 'DEBUG' if not performance_only and _os.environ.get('NDNSF_NFD_DEBUG') == '1' else 'NONE'
     return (f'general {{}}\nlog {{ default_level {level} }}\n'
-            f'tables {{ cs_max_packets 0 }}\n'
+            f'tables {{ cs_max_packets {cs_max_packets} }}\n'
             f'face_system {{ unix {{ path "{socket}" }} '
             f'tcp {{ listen yes port {port} enable_v4 yes enable_v6 no }} '
             f'udp {{ listen yes port {port} enable_v4 yes enable_v6 no mcast no }} }}\n'
@@ -1105,7 +1105,8 @@ def _start_forwarder(config, node, state, root, directory, children, deadline, g
         Path(nfd['socket']).parent.mkdir(parents=True, exist_ok=True)
         path = directory / 'nfd.conf'
         path.write_text(_nfd_config(nfd['socket'], nfd['port'],
-                                    performance_only=state.get('performance_only', False)))
+                                    performance_only=state.get('performance_only', False),
+                                    cs_max_packets=0 if disable_cs else nfd.get('cs_max_packets', 0)))
         child, row = spawn('nfd.' + node['id'], 'nfd',
                            [shutil.which('nfd'), '--config', str(path)], env, node['id'])
         children.append(({'id': row['id'], 'kind': 'nfd'}, child, row))
@@ -1455,8 +1456,9 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                     return _spawn(state, root, actor_id, kind, argv, env, guard)
                 settings = dict(launcher=facility.launcher(node_id),
                                 network_namespace=facility.namespace(node_id))
-                if actor_id in cpu_placement:
-                    settings['cpu_affinity'] = cpu_placement[actor_id]
+                placement_id = 'nfd.' + node_id if kind == 'fast-forwarder' else actor_id
+                if placement_id in cpu_placement:
+                    settings['cpu_affinity'] = cpu_placement[placement_id]
                 return _spawn(state, root, actor_id, kind, argv, env, guard, **settings)
 
             launches = []
@@ -1490,7 +1492,10 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                     _start_forwarder(config, node, state, root, node_directory, children,
                                      deadline, guard, spawn, disable_cs=True)
             if facility is not None:
-                facility.routes(directory, guard)
+                if any('fast_tensor_port' in node for node in config['nodes']):
+                    facility.routes(directory, guard, spawn, children)
+                else:
+                    facility.routes(directory, guard)
                 if config['platform'].get('egress'):
                     facility.shape(directory, guard, 'initial')
             # Controller.start() proves its own PUBPARAMS path; NAC clients depend on it.

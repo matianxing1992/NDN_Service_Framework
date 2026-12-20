@@ -1040,8 +1040,12 @@ validateMiniNdn(const NativeJson& state, const NativeJson& config,
       expected.emplace("requester-warmup", namespaces.at(actor.at("node").get<std::string>()));
     }
   }
-  for (const auto& [id, value] : namespaces)
-    expected.emplace("nfd." + id, value);
+  for (const auto& node : config.at("nodes")) {
+    const auto id = node.at("id").get<std::string>();
+    expected.emplace("nfd." + id, namespaces.at(id));
+    if (node.contains("fast_tensor_port"))
+      expected.emplace("fast." + id, namespaces.at(id));
+  }
   for (const auto& launch : state.at("launches")) {
     const auto id = launch.at("id").get<std::string>();
     if (!expected.count(id) || launch.at("network_namespace") != expected.at(id))

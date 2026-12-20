@@ -6457,6 +6457,54 @@ BOOST_AUTO_TEST_CASE(NamedLogitsWinsOverLargeHiddenOutput)
   std::filesystem::remove_all(root);
 }
 
+BOOST_AUTO_TEST_CASE(ProviderCpuPoolBoundsConcurrentSubgraphSessions)
+{
+  const auto root = std::filesystem::temp_directory_path() /
+    ("onnx-provider-cpu-" + std::to_string(getpid()));
+  BOOST_REQUIRE(std::filesystem::create_directory(root));
+  const auto file = root / "model.onnx";
+  {
+    std::ofstream out(file, std::ios::binary);
+    BOOST_REQUIRE(makeTinyRankGraph().SerializeToOstream(&out));
+  }
+  NativeModelRunnerSpec spec;
+  spec.backend = "onnxruntime-cpu";
+  spec.role = "S0R0";
+  spec.kind = "onnx";
+  spec.path = file.string();
+  spec.onnxCpuThreads = 4;
+  const auto threads = [] {
+    return std::distance(std::filesystem::directory_iterator("/proc/self/task"),
+                         std::filesystem::directory_iterator());
+  };
+  const auto before = threads();
+  {
+    RegistryNativeModelRunnerFactory factory;
+    registerOnnxRuntimeBackend(factory, nullptr, nullptr, {}, 4);
+    std::vector<std::shared_ptr<NativeModelRunner>> runners;
+    for (unsigned i = 0; i < 16; ++i) {
+      runners.push_back(factory.create(spec));
+    }
+    BOOST_CHECK_EQUAL(threads(), before + 3);
+    spec.onnxCpuThreads = 2;
+    BOOST_CHECK_THROW(factory.create(spec), std::invalid_argument);
+    spec.onnxCpuThreads = 4;
+
+    auto cache = std::make_shared<OnnxRuntimeSessionCache>();
+    RegistryNativeModelRunnerFactory embedded;
+    registerOnnxRuntimeBackend(embedded, cache);
+    const auto separate = embedded.create(spec);
+    BOOST_CHECK_EQUAL(threads(), before + 6);
+  }
+  std::filesystem::remove_all(root);
+  // Linux can briefly list an exiting worker after pthread_join returns.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (threads() > before && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  BOOST_CHECK_EQUAL(threads(), before);
+}
+
 BOOST_AUTO_TEST_CASE(TinyRankArtifactRunsAStepThroughTheRealFactory)
 {
   // The whole chain on a real artifact: classify, extract, write, table, spec,
