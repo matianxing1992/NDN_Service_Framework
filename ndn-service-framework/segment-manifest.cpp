@@ -375,8 +375,8 @@ ManifestPublication::prepareImpl(ndn::security::KeyChain& keyChain,
   // The publisher constructs names and signs the root with its KeyChain.
   // The Face may assist with independent source packets, never the KeyChain.
   constexpr uint32_t BATCH_SIZE = 2 * detail::MemberSigning::MAX_ASSIST;
-  constexpr uint32_t MIN_SHARED_PACKETS = 4;
-  constexpr size_t MIN_SHARED_BYTES = 24 * 1024;
+  constexpr uint32_t MIN_SHARED_PACKETS = 3;
+  constexpr size_t MIN_SHARED_BYTES = 16 * 1024;
   const uint32_t batchSize = signing ? BATCH_SIZE : 1;
   for (uint32_t first = 0; first < count; first += batchSize) {
     const auto size = std::min(batchSize, count - first);

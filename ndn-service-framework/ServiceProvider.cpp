@@ -7823,8 +7823,8 @@ namespace ndn_service_framework
         const auto prepareDone = std::chrono::steady_clock::now();
         std::vector<std::shared_ptr<const ndn::Data>> packets;
         packets.reserve(original.packets().size());
-        for (const auto& packet : original.packets()) {
-            packets.push_back(std::make_shared<const ndn::Data>(packet));
+        for (auto& packet : original.m_packets) {
+            packets.push_back(std::make_shared<const ndn::Data>(std::move(packet)));
         }
         std::shared_ptr<ExactManifestPublication> publication(new ExactManifestPublication(
             m_provider.m_fetchStopping, m_requesterName, m_requestId, keyScope, std::move(packets)));
