@@ -342,7 +342,8 @@ test(const char* binary, bool pollsAfterRead)
 
 } // namespace
 
-BOOST_AUTO_TEST_CASE(FastNdnUdpAggregatesExactInterestsAndPreservesRetries)
+static void
+checkUdpAggregation(bool node)
 {
   using Udp = boost::asio::ip::udp;
   boost::asio::io_context io;
@@ -350,13 +351,19 @@ BOOST_AUTO_TEST_CASE(FastNdnUdpAggregatesExactInterestsAndPreservesRetries)
   std::vector<Udp::socket> leaves, reservations;
   std::vector<Udp::endpoint> ports;
   std::vector<std::string> args{ndnsf::test::testBinaryPath("fast-ndn-forwarding").string()};
+  if (node)
+    args.insert(args.end(), {"--node", "n", "--cs-max-packets", "64"});
   for (int i = 0; i < 3; ++i) {
     leaves.emplace_back(io, local);
     reservations.emplace_back(io, local);
     ports.push_back(reservations.back().local_endpoint());
-    args.insert(args.end(), {"--udp-route", "/leaf/" + std::to_string(i),
-      "127.0.0.1:" + std::to_string(ports.back().port()),
-      "127.0.0.1:" + std::to_string(leaves.back().local_endpoint().port())});
+    const auto prefix = "/leaf/" + std::to_string(i);
+    const auto from = "127.0.0.1:" + std::to_string(ports.back().port());
+    const auto to = "127.0.0.1:" + std::to_string(leaves.back().local_endpoint().port());
+    if (node)
+      args.insert(args.end(), {"--link", from, to, "--prefix", prefix});
+    else
+      args.insert(args.end(), {"--udp-route", prefix, from, to});
   }
   reservations.clear();
   Forwarder server(std::move(args));
@@ -399,7 +406,48 @@ BOOST_AUTO_TEST_CASE(FastNdnUdpAggregatesExactInterestsAndPreservesRetries)
   send(0, packet.wireEncode());
   BOOST_CHECK(!ready(1, 25));
   BOOST_CHECK(!ready(2, 25));
+  if (node) {
+    // Cross the queue capacity and force the receive buffers to be reused.
+    std::vector<ndn::Block> originals;
+    for (unsigned i = 1; i <= 48; ++i) {
+      ndn::Data data(ndn::Name("/leaf/0/x").appendSegment(i));
+      data.setFreshnessPeriod(ndn::time::milliseconds(60000));
+      data.setContent(std::vector<std::uint8_t>(512, i));
+      keys.sign(data, ndn::signingWithSha256());
+      originals.push_back(data.wireEncode());
+      const auto request = interest(data.getName());
+      send(1, request);
+      expect(0, request);
+      // The final unicast must stay behind all preceding multicast replies.
+      if (i != 48)
+        send(2, request);
+    }
+    BOOST_REQUIRE(!ready(0, 50));
+    for (const auto& original : originals)
+      send(0, original);
+    for (const auto& original : originals) {
+      expect(1, original);
+      if (&original != &originals.back())
+        expect(2, original);
+    }
+    BOOST_CHECK(!ready(2, 25));
+    for (const auto& original : originals)
+      send(1, interest(ndn::Data(original).getFullName()));
+    for (const auto& original : originals)
+      expect(1, original);
+    BOOST_CHECK(!ready(0, 25));
+  }
   BOOST_CHECK(server.stop());
+}
+
+BOOST_AUTO_TEST_CASE(FastNdnUdpAggregatesExactInterestsAndPreservesRetries)
+{
+  checkUdpAggregation(false);
+}
+
+BOOST_AUTO_TEST_CASE(FastNodeOrdersMulticastAndCachedUdpReplies)
+{
+  checkUdpAggregation(true);
 }
 
 BOOST_AUTO_TEST_CASE(FastNdnForwardingRoutesExactPackets)

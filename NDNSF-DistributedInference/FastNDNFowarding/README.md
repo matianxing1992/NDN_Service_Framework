@@ -93,6 +93,13 @@ It drains the local Unix queues at the end of a burst, keeping any unsent
 suffix for the next writable event. Each outgoing UDP packet remains a
 separate datagram.
 
+Nodes with three or more UDP links use two send threads for Data with multiple
+downstreams. The poll loop still matches Interests and owns the Content Store.
+Each link maps to one FIFO. Unicast traffic uses the poll loop directly while
+its FIFO is idle. Otherwise it queues behind earlier packets. Each FIFO holds
+up to 32 datagrams including the one being sent. A full FIFO pauses the poll
+loop until a slot is free. Snapshots and shutdown drain both queues.
+
 The optional Content Store uses each node's `nfd.cs_max_packets` (default 0,
 maximum 65536). It evicts oldest entries first, limiting the total Name and
 original Data bytes to 64 MiB. A hit never adds another queue record. Only

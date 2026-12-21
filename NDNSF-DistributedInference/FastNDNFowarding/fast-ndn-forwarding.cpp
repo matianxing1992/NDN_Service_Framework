@@ -25,6 +25,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -53,7 +54,8 @@ constexpr std::size_t MAX_PENDING = 1024;
 constexpr std::size_t MAX_BACKLOG = 4U * 1024U * 1024U;
 constexpr unsigned DEFAULT_WORKERS = 2;
 
-volatile sig_atomic_t gSignalStop = 0;
+static_assert(std::atomic<sig_atomic_t>::is_always_lock_free);
+std::atomic<sig_atomic_t> gSignalStop{0};
 
 void
 onSignal(int)
@@ -365,7 +367,7 @@ struct Client
   }
 
   int fd;
-  Worker* worker; // Stream owner. UDP faces run on the main poll loop.
+  Worker* worker; // Stream owner, unused for datagrams.
   std::uint64_t sentPackets = 0;
   std::uint64_t aggregated = 0;
   std::uint64_t dropped = 0;
@@ -737,7 +739,7 @@ listenUnix(Listener& listener)
   return true;
 }
 
-volatile sig_atomic_t gSnapshot = 0;
+std::atomic<sig_atomic_t> gSnapshot{0};
 
 void
 onSnapshot(int)
@@ -800,8 +802,8 @@ cacheFreshnessMs(const Frame& packet, std::string_view fields)
   return ndn::Data(asBlock(packet.wire)).getFreshnessPeriod().count();
 }
 
-// A single poll loop owns the node. Slots are released only after removing
-// their registrations and pending traffic. No packet can outlive its face.
+// A single poll loop owns forwarding decisions. Only fixed UDP links can
+// delegate sends. Their sockets outlive the send queues.
 class FastNode
 {
   static constexpr std::size_t MAX_FACES = MAX_CLIENTS * 2;
@@ -817,6 +819,92 @@ class FastNode
     {
       std::uint64_t interests = 0, data = 0, bytes = 0;
     } in, out;
+
+    bool
+    send(std::string_view wire, bool isData, bool batch = false)
+    {
+      if (!client->forwardLocked(wire, batch))
+        return false;
+      ++(isData ? out.data : out.interests);
+      out.bytes += wire.size();
+      return true;
+    }
+  };
+
+  // Only the poll loop enqueues. It can send unicast directly on an idle queue.
+  // The head stays reserved until send returns, including under backpressure.
+  class UdpSender
+  {
+  public:
+    UdpSender()
+      : m_thread([this] { run(); })
+    {
+    }
+
+    ~UdpSender()
+    {
+      {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_stop = true;
+      }
+      m_work.notify_one();
+      m_thread.join();
+    }
+
+    bool
+    enqueue(Face& face, std::string_view wire, bool data, bool multicast)
+    {
+      std::unique_lock<std::mutex> lock(m_mutex);
+      if (!multicast && m_size == 0)
+        return false;
+      m_progress.wait(lock, [&] { return m_size < m_queue.size(); });
+      auto& item = m_queue[(m_head + m_size) % m_queue.size()];
+      item.face = &face;
+      item.wire.assign(wire);
+      item.data = data;
+      if (++m_size == 1)
+        m_work.notify_one();
+      return true;
+    }
+
+    void
+    drain()
+    {
+      std::unique_lock<std::mutex> lock(m_mutex);
+      m_progress.wait(lock, [&] { return m_size == 0; });
+    }
+
+  private:
+    void
+    run()
+    {
+      std::unique_lock<std::mutex> lock(m_mutex);
+      for (;;) {
+        m_work.wait(lock, [&] { return m_stop || m_size != 0; });
+        if (m_size == 0)
+          return;
+        const auto& item = m_queue[m_head];
+        lock.unlock();
+        item.face->send(item.wire, item.data);
+        lock.lock();
+        m_head = (m_head + 1) % m_queue.size();
+        if (--m_size == 0 || m_size == m_queue.size() - 1)
+          m_progress.notify_one();
+      }
+    }
+
+    struct Item
+    {
+      Face* face;
+      std::string wire;
+      bool data;
+    };
+    std::array<Item, 32> m_queue;
+    std::size_t m_head = 0, m_size = 0;
+    bool m_stop = false;
+    std::mutex m_mutex;
+    std::condition_variable m_work, m_progress;
+    std::thread m_thread;
   };
 
   struct Pending
@@ -878,11 +966,14 @@ public:
     sigaction(SIGUSR1, &action, nullptr);
     if (!listenUnix(m_listener))
       return 1;
+    if (m_links >= 3) {
+      for (auto& sender : m_senders)
+        sender = std::make_unique<UdpSender>();
+    }
     std::fprintf(stderr, "FASTNDN_NODE_READY links=%zu\n", m_links);
     auto nextSweep = Clock::now();
     while (!gSignalStop) {
-      if (gSnapshot) {
-        gSnapshot = 0;
+      if (gSnapshot.exchange(0)) {
         report();
       }
       if (Clock::now() >= nextSweep) {
@@ -1010,16 +1101,15 @@ private:
   }
 
   void
-  sendTo(std::size_t i, std::string_view wire, bool data)
+  sendTo(std::size_t i, std::string_view wire, bool data, bool multicast = false)
   {
     auto& face = m_faces[i];
+    if (i < m_links && m_senders[0] &&
+        m_senders[i % m_senders.size()]->enqueue(face, wire, data, multicast))
+      return;
     const bool batch = m_batchStreams && i >= m_links;
-    if (face.client->forwardLocked(wire, batch)) {
-      if (batch)
-        m_flush.set(i);
-      ++(data ? face.out.data : face.out.interests);
-      face.out.bytes += wire.size();
-    }
+    if (face.send(wire, data, batch) && batch)
+      m_flush.set(i);
   }
 
   void
@@ -1221,9 +1311,10 @@ private:
     }
     if (targets.none())
       return;
+    const bool multicast = targets.count() > 1;
     for (std::size_t j = 0; j < m_end; ++j) {
       if (targets[j])
-        sendTo(j, wire, true);
+        sendTo(j, wire, true, multicast);
     }
     if (m_capacity)
       store(std::move(name), packet, packet.value.substr(label.wire.size()), now);
@@ -1261,6 +1352,10 @@ private:
   void
   report() const
   {
+    for (const auto& sender : m_senders) {
+      if (sender)
+        sender->drain();
+    }
     std::ostringstream out;
     out << "FASTNDN_SNAPSHOT\n";
     for (std::size_t i = 0; i < m_links; ++i) {
@@ -1283,6 +1378,7 @@ private:
   Listener m_listener;
   ndn::KeyChain m_keys{"pib-memory:", "tpm-memory:"};
   std::array<Face, MAX_FACES> m_faces;
+  std::array<std::unique_ptr<UdpSender>, 2> m_senders;
   std::size_t m_links = 0, m_end = 0;
   bool m_batchStreams = false;
   Faces m_flush;
