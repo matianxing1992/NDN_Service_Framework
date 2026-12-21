@@ -856,7 +856,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool largerDiskSegments = mode == "large-disk-publication-7600";
   const bool largeDiskPublication = mode == "large-disk-publication" || largerDiskSegments;
   const bool sharedCancellation = mode == "shared-tp-cancel";
-  const bool sharedReady = mode == "shared-tp-ready";
+  const bool sharedPending = mode == "shared-tp-pending";
+  const bool sharedReady = sharedPending || mode == "shared-tp-ready";
   const bool sharedWindow = sharedReady || mode == "shared-tp-window";
   const bool sharedFanout = mode == "shared-tp-partial" || sharedCancellation || sharedWindow;
   const bool manifestLate = mode == "manifest-late";
@@ -1883,7 +1884,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
                               ndn::Buffer(wire.begin(), wire.end()));
     BOOST_REQUIRE(producerContext.publishSignedExactData(groupId, publications, 60000));
   }
-  else if (mode != "prefetch-renewals") {
+  else if (mode != "prefetch-renewals" && !sharedPending) {
     if (mode == "inline-fallback") {
       auto wrongFraming = edge;
       wrongFraming.inlineFirstSegment = false;
@@ -2351,9 +2352,25 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
         otherWires.emplace(data.getName(), ndn::Buffer(wire.begin(), wire.end()));
         otherFace.receive(data);
       });
-    holdManifestInterests = sharedCancellation || sharedWindow;
+    holdManifestInterests = sharedCancellation || (sharedWindow && !sharedPending);
     auto first = consumerIo.prefetchInput("session-v3", edge);
-    if (sharedWindow) {
+    if (sharedPending) {
+      using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+      environment.pumpUntil([&] { return Oracle::pendingExactSize(producer) == 4; });
+      BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(producer), 4U);
+      // Deliver the members to the first reader but withhold the signed root.
+      // This exercises live PIT satisfaction, including on a late publication.
+      holdRoot = true;
+      producerIo.publishOutput("session-v3", edge, original);
+      environment.pumpUntil([&] { return heldManifest && uniquePackets.size() == 4; });
+      BOOST_REQUIRE(heldManifest);
+      BOOST_CHECK_EQUAL(uniquePackets.size(), 4U);
+      BOOST_CHECK(first.wait_for(0ms) == std::future_status::timeout);
+      holdRoot = false;
+      consumerFace.receive(*heldManifest);
+      environment.pumpUntil([&] { return first.wait_for(0ms) == std::future_status::ready; });
+    }
+    else if (sharedWindow) {
       const auto early = sharedReady ? 3U : 15U;
       environment.pumpUntil([&] {
         return !heldManifestInterests.empty() && requestedSegments.size() >= early;
@@ -4306,6 +4323,10 @@ BOOST_AUTO_TEST_CASE(PooledFinalizePrefetchAbandonmentCancelsAndDrains)
   runTransfer("cancel", true, 0, 1, true);
 }
 BOOST_AUTO_TEST_CASE(ExactTensorRetryReusesOriginalSignedPacketsAndRejectsConflicts) { runTransfer("reuse"); }
+BOOST_AUTO_TEST_CASE(SharedTpPartialWaitsForRootAfterSatisfyingPendingInterests)
+{
+  runTransfer("shared-tp-pending", true, 0, 1);
+}
 BOOST_AUTO_TEST_CASE(SharedTpPartialAdmitsParkedBatchOnRootWorker)
 {
   runTransfer("shared-tp-ready", true, 0, 1);
