@@ -98,7 +98,9 @@ downstreams. The poll loop still matches Interests and owns the Content Store.
 Each link maps to one FIFO. Unicast traffic uses the poll loop directly while
 its FIFO is idle. Otherwise it queues behind earlier packets. Each FIFO holds
 up to 32 datagrams including the one being sent. A full FIFO pauses the poll
-loop until a slot is free. Snapshots and shutdown drain both queues.
+loop until a slot is free. The UDP queues and the Content Store share one
+immutable copy of a multicast Data packet. Eviction releases only the store's
+reference. Snapshots and shutdown drain both queues.
 
 The optional Content Store uses each node's `nfd.cs_max_packets` (default 0,
 maximum 65536). It evicts oldest entries first, limiting the total Name and

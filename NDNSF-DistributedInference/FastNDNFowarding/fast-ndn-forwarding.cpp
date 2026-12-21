@@ -809,6 +809,7 @@ class FastNode
   static constexpr std::size_t MAX_FACES = MAX_CLIENTS * 2;
   static constexpr std::size_t MAX_CACHE_BYTES = 64 * 1024 * 1024;
   using Faces = std::bitset<MAX_FACES>;
+  using Wire = std::shared_ptr<const std::string>;
 
   struct Face
   {
@@ -852,7 +853,7 @@ class FastNode
     }
 
     bool
-    enqueue(Face& face, std::string_view wire, bool data, bool multicast)
+    enqueue(Face& face, std::string_view wire, bool data, bool multicast, const Wire& owner)
     {
       std::unique_lock<std::mutex> lock(m_mutex);
       if (!multicast && m_size == 0)
@@ -860,7 +861,7 @@ class FastNode
       m_progress.wait(lock, [&] { return m_size < m_queue.size(); });
       auto& item = m_queue[(m_head + m_size) % m_queue.size()];
       item.face = &face;
-      item.wire.assign(wire);
+      item.wire = owner ? owner : std::make_shared<const std::string>(wire);
       item.data = data;
       if (++m_size == 1)
         m_work.notify_one();
@@ -883,9 +884,10 @@ class FastNode
         m_work.wait(lock, [&] { return m_stop || m_size != 0; });
         if (m_size == 0)
           return;
-        const auto& item = m_queue[m_head];
+        auto item = std::move(m_queue[m_head]);
         lock.unlock();
-        item.face->send(item.wire, item.data);
+        item.face->send(*item.wire, item.data);
+        item.wire.reset();
         lock.lock();
         m_head = (m_head + 1) % m_queue.size();
         if (--m_size == 0 || m_size == m_queue.size() - 1)
@@ -896,7 +898,7 @@ class FastNode
     struct Item
     {
       Face* face;
-      std::string wire;
+      Wire wire;
       bool data;
     };
     std::array<Item, 32> m_queue;
@@ -919,7 +921,7 @@ class FastNode
   using Table = std::unordered_multimap<std::string, Pending>;
   struct Entry
   {
-    std::string wire;
+    Wire wire;
     Clock::time_point expires;
     std::list<const std::string*>::iterator position;
   };
@@ -1101,11 +1103,12 @@ private:
   }
 
   void
-  sendTo(std::size_t i, std::string_view wire, bool data, bool multicast = false)
+  sendTo(std::size_t i, std::string_view wire, bool data, bool multicast = false,
+         const Wire& owner = {})
   {
     auto& face = m_faces[i];
     if (i < m_links && m_senders[0] &&
-        m_senders[i % m_senders.size()]->enqueue(face, wire, data, multicast))
+        m_senders[i % m_senders.size()]->enqueue(face, wire, data, multicast, owner))
       return;
     const bool batch = m_batchStreams && i >= m_links;
     if (face.send(wire, data, batch) && batch)
@@ -1219,9 +1222,9 @@ private:
       auto it = m_cache.find(key);
       ndn::ConstBufferPtr hash;
       if (it != m_cache.end() && it->second.expires > now &&
-          matchesDigest(digest, it->second.wire, hash)) {
+          matchesDigest(digest, *it->second.wire, hash)) {
         ++m_hits;
-        sendTo(i, it->second.wire, true);
+        sendTo(i, *it->second.wire, true, false, it->second.wire);
         return;
       }
       ++m_misses;
@@ -1312,16 +1315,22 @@ private:
     if (targets.none())
       return;
     const bool multicast = targets.count() > 1;
+    // Each outgoing datagram and the CS retain the same immutable bytes.
+    // The receive buffer is reused on the next poll and cannot escape here.
+    Wire owner;
+    if (multicast && m_senders[0])
+      owner = std::make_shared<const std::string>(wire);
     for (std::size_t j = 0; j < m_end; ++j) {
       if (targets[j])
-        sendTo(j, wire, true, multicast);
+        sendTo(j, wire, true, multicast, owner);
     }
     if (m_capacity)
-      store(std::move(name), packet, packet.value.substr(label.wire.size()), now);
+      store(std::move(name), packet, packet.value.substr(label.wire.size()), now, std::move(owner));
   }
 
   void
-  store(std::string key, const Frame& packet, std::string_view fields, Clock::time_point now)
+  store(std::string key, const Frame& packet, std::string_view fields, Clock::time_point now,
+        Wire owner)
   {
     const auto wire = packet.wire;
     const auto ms = cacheFreshnessMs(packet, fields);
@@ -1329,7 +1338,7 @@ private:
       return;
     auto previous = m_cache.find(key);
     if (previous != m_cache.end()) {
-      m_bytes -= key.size() + previous->second.wire.size();
+      m_bytes -= key.size() + previous->second.wire->size();
       m_order.erase(previous->second.position);
       m_cache.erase(previous);
     }
@@ -1339,11 +1348,13 @@ private:
       auto& oldest = *m_order.front();
       m_order.pop_front();
       auto it = m_cache.find(oldest);
-      m_bytes -= oldest.size() + it->second.wire.size();
+      m_bytes -= oldest.size() + it->second.wire->size();
       m_cache.erase(it);
       ++m_evicted;
     }
-    auto it = m_cache.emplace(std::move(key), Entry{std::string(wire),
+    if (!owner)
+      owner = std::make_shared<const std::string>(wire);
+    auto it = m_cache.emplace(std::move(key), Entry{std::move(owner),
       now + std::chrono::milliseconds(std::min<int64_t>(ms, 3600000)), {}}).first;
     it->second.position = m_order.insert(m_order.end(), &it->first);
     m_bytes += size;

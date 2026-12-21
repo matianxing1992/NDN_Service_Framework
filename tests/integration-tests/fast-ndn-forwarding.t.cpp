@@ -353,7 +353,7 @@ checkUdpAggregation(bool node)
   std::vector<std::string> args{ndnsf::test::testBinaryPath("fast-ndn-forwarding").string()};
   if (node)
     args.insert(args.end(), {"--node", "n", "--cs-max-packets", "64"});
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < (node ? 4 : 3); ++i) {
     leaves.emplace_back(io, local);
     reservations.emplace_back(io, local);
     ports.push_back(reservations.back().local_endpoint());
@@ -409,7 +409,8 @@ checkUdpAggregation(bool node)
   if (node) {
     // Cross the queue capacity and force the receive buffers to be reused.
     std::vector<ndn::Block> originals;
-    for (unsigned i = 1; i <= 48; ++i) {
+    constexpr unsigned COUNT = 80;
+    for (unsigned i = 1; i <= COUNT; ++i) {
       ndn::Data data(ndn::Name("/leaf/0/x").appendSegment(i));
       data.setFreshnessPeriod(ndn::time::milliseconds(60000));
       data.setContent(std::vector<std::uint8_t>(512, i));
@@ -419,23 +420,35 @@ checkUdpAggregation(bool node)
       send(1, request);
       expect(0, request);
       // The final unicast must stay behind all preceding multicast replies.
-      if (i != 48)
+      if (i != COUNT) {
         send(2, request);
+        send(3, request);
+      }
     }
     BOOST_REQUIRE(!ready(0, 50));
     for (const auto& original : originals)
       send(0, original);
     for (const auto& original : originals) {
       expect(1, original);
-      if (&original != &originals.back())
+      if (&original != &originals.back()) {
         expect(2, original);
+        expect(3, original);
+      }
     }
     BOOST_CHECK(!ready(2, 25));
-    for (const auto& original : originals)
-      send(1, interest(ndn::Data(original).getFullName()));
-    for (const auto& original : originals)
-      expect(1, original);
+    BOOST_CHECK(!ready(3, 25));
+    // Both downstreams sharing a queue must receive even the packets evicted
+    // from the 64-entry CS. Late full-name hits use the retained wire.
+    for (auto it = originals.end() - 64; it != originals.end(); ++it)
+      send(1, interest(ndn::Data(*it).getFullName()));
+    for (auto it = originals.end() - 64; it != originals.end(); ++it)
+      expect(1, *it);
     BOOST_CHECK(!ready(0, 25));
+    const auto evicted = interest(ndn::Data(originals.front()).getFullName());
+    send(3, evicted);
+    expect(0, evicted);
+    send(0, originals.front());
+    expect(3, originals.front());
   }
   BOOST_CHECK(server.stop());
 }
