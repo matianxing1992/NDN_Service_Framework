@@ -5182,6 +5182,13 @@ validateNativeSelectionProjectionSetV3(
 
   for (const auto& projection : projections) {
     const auto& consumer = projection.executionRole.roleId;
+    // A projection owns one immutable generation contract for all of
+    // its tensor endpoints. Compare each pair once within this validation.
+    std::set<const NativeGenerationExecutionContractV1*> checked;
+    const auto sameGeneration = [&](const NativeGenerationExecutionContractV1* producer) {
+      return !checked.insert(producer).second ||
+             nativeGenerationJson(projection.generationContract) == nativeGenerationJson(*producer);
+    };
     for (const auto& endpoint : projection.dataflow.mustFetch) {
       if (endpoint.sourceKind == "APPLICATION_INPUT") {
         continue;
@@ -5208,16 +5215,14 @@ validateNativeSelectionProjectionSetV3(
         const auto& range = *projection.dataflow.endpointRange;
         if (!publisher.range || range.epochCount != publisher.range->epochCount ||
             range.operationStride != publisher.range->operationStride ||
-            nativeGenerationJson(projection.generationContract) !=
-              nativeGenerationJson(*publisher.generation))
+            !sameGeneration(publisher.generation))
           throw std::invalid_argument("paired compact endpoints have unequal generation ranges");
       }
       if (endpoint.operation == "TOKEN_FEEDBACK") {
         // Feedback is still signed and has one exact publisher above. It
         // belongs to the next epoch, not the initial readiness DAG.
         const auto& generation = projection.generationContract;
-        const auto& producerGeneration = *publisher.generation;
-        if (nativeGenerationJson(generation) != nativeGenerationJson(producerGeneration) ||
+        if (!sameGeneration(publisher.generation) ||
             !generation.enabled || !generation.streamingOperationStride ||
             generation.streamingOperationStride > (1U << 20) ||
             endpoint.namingOperationStride != generation.streamingOperationStride ||

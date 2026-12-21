@@ -331,20 +331,22 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
       endpoint.producerRank = group.rank.at(core.assignment.providerByRole.at(endpoint.producerRole));
       endpoint.round = operation.index;
       endpoint.namingCapabilityDigest = group.capabilityDigest;
-      // The rank and the operation index are part of the endpoint's certified identity, so
-      // they must be certified again here. Leaving the pre-remap digests in place makes the
-      // compact transport reconstruct an endpoint whose digest no longer describes it, and
-      // the Requester then rejects the Replay at ACK_CLOSED with a digest mismatch.
-      NativePlanProjectionBuilder::certifyEndpoint(endpoint);
+      // Final certification below covers the remapped rank, round and
+      // capability after expansion. Only the member capacity check needs
+      // the remapped name now.
       if (group.usesDirectionalMembers) {
+        std::optional<std::size_t> nameSize;
         for (const auto& shape : {endpoint.segmentManifest, endpoint.continuationSegmentManifest,
                                   endpoint.prefillTailSegmentManifest}) {
           if (!shape || !shape->memberBytes) continue;
-          const auto name = makeTensorSegmentDataName(makeTensorObjectName(endpoint),
-                                                      endpoint.segmentCount - 1);
+          if (!nameSize) {
+            NativePlanProjectionBuilder::certifyEndpoint(endpoint);
+            nameSize = makeTensorSegmentDataName(makeTensorObjectName(endpoint),
+                                                 endpoint.segmentCount - 1).wireEncode().size();
+          }
           // Decimal round, operation and batch indices can grow in the sealed range.
           const auto limit = ProviderGroupCoordinator::memberCapacity(
-            name.wireEncode().size() + 3 * 19 + 2, false);
+            *nameSize + 3 * 19 + 2, false);
           if (std::min<std::uint64_t>(shape->segmentPayloadBytes, shape->memberBytes) > limit)
             throw std::invalid_argument("DI_TENSOR_MEMBER_TOO_LARGE");
         }
@@ -352,14 +354,6 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     };
     for (auto& endpoint : projection.second.dataflow.mayPublish) remap(endpoint);
     for (auto& endpoint : projection.second.dataflow.mustFetch) remap(endpoint);
-    {
-      // The dataflow digest covers its endpoints, and the remap just changed their rank and
-      // operation index. Recomputing here is what keeps the digest describing the contract it
-      // travels with; the compact transport recomputes it too and refuses a mismatch.
-      auto recipe = nativeDataflowJson(projection.second.dataflow);
-      recipe.erase("dataflow_digest");
-      projection.second.dataflow.dataflowDigest = hash(recipe);
-    }
     if (core.generationContract.enabled) {
       const auto epochs = core.generationContract.maxGeneratedTokens + 1;
       const auto stride = core.generationContract.streamingOperationStride;

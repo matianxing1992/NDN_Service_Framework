@@ -51,6 +51,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NdnsfCollaborationDependencyIo.hpp"
+#include "tests/integration-tests/fixture-controller-status.hpp"
 #include "tests/integration-tests/ndnsf-integration-fixture.hpp"
 #include "tests/fixtures/service-provider-test-access.hpp"
 #include <thread>
@@ -3870,6 +3871,7 @@ BOOST_AUTO_TEST_CASE(SharedTpPlanningUsesSignedAckAndReopensFixedSelections)
   profile.userIdentity = ndn::Name("/requester");
   ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
   environment.bootstrap();
+  ndn_service_framework::test::installSignedFixtureStatus(environment);
   environment.enableProductionIngressForTest();
   environment.disconnectProviderPeerTransportForTest();
 
@@ -4212,6 +4214,9 @@ BOOST_AUTO_TEST_CASE(SharedTpPlanningUsesSignedAckAndReopensFixedSelections)
       ndn_service_framework::RequestMessage request;
       ndn::Buffer requestWire(encoded.wire.begin(), encoded.wire.end());
       request.setPayload(requestWire, requestWire.size());
+      // The deliberate preparation failure publishes a terminal response
+      // which echoes the request's one-time token.
+      request.setUserToken("0123456789abcdef0123456789abcdef");
       request.setStreamRequestOptions(*requestOptions.stream);
       assignment.selectionDigest = nativePlanningDigest(selected.assignmentPayload.data(),
                                                         selected.assignmentPayload.size());
@@ -4350,6 +4355,44 @@ BOOST_AUTO_TEST_CASE(SharedTpPlanningUsesSignedAckAndReopensFixedSelections)
   BOOST_CHECK(cancelledRuntime->state() == ProtectedRuntimeState::Zeroized);
   for (std::size_t i = 1; i < protectedRuntimes.size(); ++i)
     protectedRuntimes[i]->complete();
+
+  // The same consumer reads multiple partials from each of two peers.
+  // A match for one publisher must never cover the other or a later endpoint.
+  {
+    std::vector<NativeSelectionProjectionV3> peers;
+    for (const auto& entry : compactByRole)
+      peers.push_back(entry.second);
+    BOOST_REQUIRE_EQUAL(peers.size(), 3U);
+    validateNativeSelectionProjectionSetV3(peers);
+    auto& inputs = peers.front().dataflow.mustFetch;
+    std::vector<std::string> publishers;
+    for (const auto& input : inputs) {
+      if (input.operation == "TENSOR_PARTIAL" &&
+          std::find(publishers.begin(), publishers.end(), input.producerRole) == publishers.end())
+        publishers.push_back(input.producerRole);
+    }
+    BOOST_REQUIRE_EQUAL(publishers.size(), 2U);
+    const auto second = std::find_if(peers.begin(), peers.end(), [&](const auto& peer) {
+      return peer.executionRole.roleId == publishers.back();
+    });
+    BOOST_REQUIRE(second != peers.end());
+    ++second->generationContract.samplingSeed;
+    BOOST_CHECK_EXCEPTION(validateNativeSelectionProjectionSetV3(peers),
+                          std::invalid_argument, [] (const auto& error) {
+      return std::string(error.what()) == "paired compact endpoints have unequal generation ranges";
+    });
+    --second->generationContract.samplingSeed;
+    validateNativeSelectionProjectionSetV3(peers);
+    const auto later = std::find_if(inputs.rbegin(), inputs.rend(), [&](const auto& input) {
+      return input.operation == "TENSOR_PARTIAL" && input.producerRole == publishers.front();
+    });
+    BOOST_REQUIRE(later != inputs.rend());
+    later->dependencyId.clear();
+    BOOST_CHECK_EXCEPTION(validateNativeSelectionProjectionSetV3(peers),
+                          std::invalid_argument, [] (const auto& error) {
+      return std::string(error.what()) == "V3 shared TP partial has an invalid reader projection";
+    });
+  }
 
   NativePlanProjectionBuilder::certify(expandedInputs, shared.sealed);
   for (const auto& [roleId, expanded] : expandedInputs) {
