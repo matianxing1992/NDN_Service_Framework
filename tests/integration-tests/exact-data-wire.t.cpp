@@ -24,6 +24,30 @@
 namespace ndn_service_framework::test {
 using namespace std::chrono_literals;
 
+BOOST_AUTO_TEST_CASE(ManifestNamesKeepTypedSegmentsAndIndependentPrefixes)
+{
+  const ndn::Name prefix("/test/provider/NDNSF/TP/v=7");
+  SegmentManifestScope scope{ndn::Name("/test/provider"), prefix};
+  for (bool atPrefix : {false, true}) {
+    scope.rootAtObjectPrefix = atPrefix;
+    auto root = prefix;
+    if (!atPrefix) root.append("MANIFEST");
+    BOOST_CHECK_EQUAL(scope.rootName(), root);
+    auto page = root;
+    page.append("PAGE").append("256");
+    BOOST_CHECK_EQUAL(scope.pageName(256), page);
+    for (uint32_t index : {0U, 255U, 256U, 65535U, 65536U}) {
+      auto expected = prefix;
+      expected.append("DATA").appendSegment(index);
+      auto member = scope.sourceName(index);
+      BOOST_CHECK_EQUAL(member.wireEncode(), expected.wireEncode());
+      member.append("unrelated");
+      BOOST_CHECK_EQUAL(scope.sourceName(index), expected);
+      BOOST_CHECK_EQUAL(scope.objectPrefix, prefix);
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(ManifestResponseReferenceBindsCanonicalSourceGeometry)
 {
   LargeDataReference reference;

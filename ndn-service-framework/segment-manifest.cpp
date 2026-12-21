@@ -292,19 +292,27 @@ getSegmentManifestGroupRange(uint32_t sourceCount, uint32_t group)
 ndn::Name
 SegmentManifestScope::rootName() const
 {
-  return rootAtObjectPrefix ? objectPrefix : ndn::Name(objectPrefix).append("MANIFEST");
+  ndn::Name name(objectPrefix);
+  if (!rootAtObjectPrefix)
+    name.append("MANIFEST");
+  return name;
 }
 
 ndn::Name
 SegmentManifestScope::pageName(uint32_t page) const
 {
-  return rootName().append("PAGE").append(std::to_string(page));
+  auto name = rootName();
+  name.append("PAGE").append(std::to_string(page));
+  return name;
 }
 
 ndn::Name
 SegmentManifestScope::sourceName(uint32_t segment) const
 {
-  return ndn::Name(objectPrefix).append("DATA").appendSegment(segment);
+  static const ndn::name::Component data("DATA");
+  ndn::Name name(objectPrefix);
+  name.append(data).appendSegment(segment);
+  return name;
 }
 
 ManifestPublication::ManifestPublication(SegmentManifestScope scope)
@@ -576,7 +584,8 @@ SegmentManifestVerifier::record(const ndn::Data& data)
 ndn::Name
 SegmentManifestVerifier::fullName(ndn::Name name, const Record& entry)
 {
-  return name.appendImplicitSha256Digest(entry.digest);
+  name.appendImplicitSha256Digest(entry.digest);
+  return name;
 }
 
 bool

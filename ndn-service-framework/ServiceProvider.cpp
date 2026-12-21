@@ -1423,6 +1423,8 @@ namespace ndn_service_framework
             }
         }
 
+        constexpr std::size_t DIRECT_LIMIT = 4;
+
         void
         enqueueDataOnFace(
             ndn::Face& face,
@@ -1440,13 +1442,15 @@ namespace ndn_service_framework
             const auto queuedAt = timingEnabled ? std::chrono::steady_clock::now() :
                 std::chrono::steady_clock::time_point{};
             try {
-                if (packets.size() == 1) {
-                    putMeasuredDataOnFace(face, *packets.front(), "native-enqueue",
-                                          timingEnabled, queuedAt);
+                // Face::put already posts a copy. Skip the extra queue hop for short
+                // bursts (e.g. a root and three members), but coalesce larger batches.
+                if (packets.size() <= DIRECT_LIMIT) {
+                    for (const auto& packet : packets) {
+                        putMeasuredDataOnFace(face, *packet, "native-enqueue",
+                                              timingEnabled, queuedAt);
+                    }
                     return;
                 }
-                // Coalesce multi-packet publication onto one Face io_context wakeup
-                // instead of triggering one epoll_ctl interrupt per Data packet.
                 boost::asio::post(face.getIoContext(),
                     [&face, batch = std::move(packets), timingEnabled, queuedAt] {
                         try {
@@ -7720,7 +7724,8 @@ namespace ndn_service_framework
         const std::vector<std::pair<ndn::Name, ndn::Buffer>>& objects,
         int freshnessMs, CollaborationTransferMetrics* metrics,
         std::vector<std::shared_ptr<const ndn::Data>>& originals,
-        std::size_t maxWireBytes, std::uint64_t maxRetainedDiskBytes)
+        std::size_t maxWireBytes, std::uint64_t maxRetainedDiskBytes,
+        std::size_t memberWindow)
     {
         const auto current = currentExactPublicationPredicate();
         std::function<void(const std::vector<std::shared_ptr<const ndn::Data>>&)> retain;
@@ -7767,7 +7772,7 @@ namespace ndn_service_framework
         }
         return m_provider.publishCollaborationOwnedExactData(
             m_requestId, keyScope, objects, freshnessMs, metrics, &originals, maxWireBytes,
-            current, m_workAuthorityCommitMutex, retain, m_retainedMemoryNames.get());
+            current, m_workAuthorityCommitMutex, retain, m_retainedMemoryNames.get(), memberWindow);
     }
 
     bool
@@ -7784,7 +7789,8 @@ namespace ndn_service_framework
         KeyScope keyScope, const SegmentManifestScope& scope, const SegmentManifestLimits& limits,
         ndn::span<const ndn::ConstBufferPtr> contents,
         ndn::span<const uint8_t> applicationManifest, int freshnessMs,
-        CollaborationTransferMetrics* metrics, std::uint64_t maxRetainedDiskBytes)
+        CollaborationTransferMetrics* metrics, std::uint64_t maxRetainedDiskBytes,
+        bool prefetchWhole)
     {
         if (scope.producer != m_provider.identity ||
             m_assignment.dependencyTransport.redundancy != DependencyRedundancy::None ||
@@ -7832,8 +7838,8 @@ namespace ndn_service_framework
             publication->m_retainedRoot = scope.rootName();
         }
         const auto commitStarted = std::chrono::steady_clock::now();
-        const auto committed = commitManifestAuthenticatedExactData(keyScope, *publication,
-                                                                    metrics, maxRetainedDiskBytes);
+        const auto committed = commitManifestAuthenticatedExactData(
+            keyScope, *publication, metrics, maxRetainedDiskBytes, prefetchWhole);
         if (publishTiming) {
             const auto commitDone = std::chrono::steady_clock::now();
             const auto ms = [] (auto from, auto to) {
@@ -7894,8 +7900,9 @@ namespace ndn_service_framework
         for (uint32_t i = 0; i < count; ++i) {
             names.push_back(scope.sourceName(i));
         }
-        return m_provider.startCollaborationSignedExactDataBatch(m_requestId, keyScope, names,
-            scope.producer, timeout, cancelWhenWorkNotCurrent(std::move(shouldCancel)),
+        return m_provider.startCollaborationSignedExactDataBatch(
+            m_requestId, keyScope, std::move(names), scope.producer, timeout,
+            cancelWhenWorkNotCurrent(std::move(shouldCancel)),
             std::move(onFirstReadStarted), ExactDataFetchPhase::AwaitPublication,
             std::move(onValidatedData), std::move(observer), maxOutstanding, false, 0,
             std::move(onComplete), {}, {}, {}, false, {}, {},
@@ -8038,7 +8045,8 @@ namespace ndn_service_framework
     bool
     ServiceProvider::CollaborationContext::commitManifestAuthenticatedExactData(
         const KeyScope& keyScope, const ExactManifestPublication& publication,
-        CollaborationTransferMetrics* metrics, std::uint64_t maxRetainedDiskBytes)
+        CollaborationTransferMetrics* metrics, std::uint64_t maxRetainedDiskBytes,
+        bool prefetchWhole)
     {
         if (publication.m_owner.lock() != m_provider.m_fetchStopping ||
             publication.m_requester != m_requesterName ||
@@ -8152,17 +8160,8 @@ namespace ndn_service_framework
             }
         }
         authorityLock.unlock();
-        std::vector<std::shared_ptr<const ndn::Data>> toSend;
-        if (!m_provider.m_pendingExactImsInterests.empty() ||
-            !m_provider.m_pendingPrefixImsInterests.empty())
-            toSend.reserve(publication.m_packets.size());
-        for (const auto& packet : publication.m_packets) {
-            m_provider.collectPendingImsInterestsLocked(*packet, false, true, toSend, packet);
-        }
-        // Both explicit and full names were drained above. Registration rechecks
-        // the same cache under this lock, so unrelated waiters can stay pending.
-        cacheLock.unlock();
-        enqueueDataOnFace(m_provider.m_face, std::move(toSend));
+        m_provider.dispatchPendingTensor(std::move(cacheLock), publication.m_packets,
+                                         TensorBatch::MANIFEST, prefetchWhole && present.empty());
         if (metrics) {
             metrics->actualDataName = root.getName().toUri();
             metrics->transportPayloadBytes = contentBytes;
@@ -15039,7 +15038,7 @@ namespace ndn_service_framework
         std::size_t maxWireBytes, const std::function<bool()>& current,
         const std::shared_ptr<std::mutex>& authorityMutex,
         const std::function<void(const std::vector<std::shared_ptr<const ndn::Data>>&)>& retain,
-        std::set<ndn::Name>* memoryNames)
+        std::set<ndn::Name>* memoryNames, std::size_t memberWindow)
     {
         if (m_fetchStopping->load() || (current && !current())) return false;
         if (objects.empty()) {
@@ -15265,16 +15264,7 @@ namespace ndn_service_framework
         }
         if (authorityLock.owns_lock()) authorityLock.unlock();
         // Face dispatch must not run under the Context authority mutex.
-        std::vector<std::shared_ptr<const ndn::Data>> toSend;
-        if (!m_pendingExactImsInterests.empty() || !m_pendingPrefixImsInterests.empty())
-            toSend.reserve(prepared.size());
         for (const auto& item : prepared) {
-            runWithLocalWorkObserver(workObserver, "core-tensor-pending-satisfy", [&] {
-                // A later partial acknowledgement can populate the lazy full name.
-                // Give the Face its own snapshot while sharing the wire buffer.
-                collectPendingImsInterestsLocked(*item.data, false, false, toSend,
-                                                 deferIndex ? nullptr : item.data);
-            });
             NDN_LOG_DEBUG("NDNSF_DI_EXACT_DATA_PUBLISHED"
                           << " requestId=" << requestId.toUri()
                           << " keyScope=" << keyScope
@@ -15282,15 +15272,35 @@ namespace ndn_service_framework
                           << " bytes=" << item.data->getContent().value_size()
                           << " wireBytes=" << item.wireSize);
         }
-        // An earlier full-name Interest may still require cleanup on retirement.
-        // Keep the shortcut only when every old exact waiter has been drained.
-        if (deferIndex && !m_pendingExactImsInterests.empty())
-          indexedImsLocked();
-        immutableLock.unlock();
-        if (!toSend.empty()) {
+        if (memberWindow && originals && !reusedOriginal) {
+          runWithLocalWorkObserver(workObserver, "core-tensor-pending-satisfy", [&] {
+            dispatchPendingTensor(std::move(immutableLock), *originals,
+              deferIndex ? TensorBatch::DEFERRED_MEMBERS : TensorBatch::MEMBERS,
+              originals->size() <= memberWindow);
+          });
+        }
+        else {
+          std::vector<std::shared_ptr<const ndn::Data>> toSend;
+          if (!m_pendingExactImsInterests.empty() || !m_pendingPrefixImsInterests.empty())
+            toSend.reserve(prepared.size());
+          for (const auto& item : prepared) {
             runWithLocalWorkObserver(workObserver, "core-tensor-pending-satisfy", [&] {
-                enqueueDataOnFace(m_face, std::move(toSend));
+              // A later partial acknowledgement can populate the lazy full name.
+              // Give the Face its own snapshot while sharing the wire buffer.
+              collectPendingImsInterestsLocked(*item.data, false, false, toSend,
+                                               deferIndex ? nullptr : item.data);
             });
+          }
+          // An earlier full-name Interest may still require cleanup on retirement.
+          // Keep the shortcut only when every old exact waiter has been drained.
+          if (deferIndex && !m_pendingExactImsInterests.empty())
+            indexedImsLocked();
+          immutableLock.unlock();
+          if (!toSend.empty()) {
+            runWithLocalWorkObserver(workObserver, "core-tensor-pending-satisfy", [&] {
+              enqueueDataOnFace(m_face, std::move(toSend));
+            });
+          }
         }
         if (metrics != nullptr) {
             if (!prepared.empty()) {
@@ -15672,7 +15682,7 @@ namespace ndn_service_framework
     ServiceProvider::startCollaborationSignedExactDataBatch(
         const ndn::Name& requestId,
         const std::string& keyScope,
-        const std::vector<ndn::Name>& dataNames,
+        std::vector<ndn::Name> dataNames,
         const ndn::Name& expectedProducer,
         int timeoutMs,
         std::function<bool()> shouldCancel,
@@ -15768,7 +15778,7 @@ namespace ndn_service_framework
             std::function<bool()> onValidatedData;
         };
         const auto ownedRequest = std::make_shared<const ExactRequestOwner>(
-            ExactRequestOwner{dataNames, expectedProducer, requestId, keyScope,
+            ExactRequestOwner{std::move(dataNames), expectedProducer, requestId, keyScope,
                               shouldCancel, onValidatedData});
 
         struct ManifestProgress
@@ -15978,7 +15988,8 @@ namespace ndn_service_framework
             50, std::min(timeoutMs,
                          intEnvOrDefault(
                            "NDNSF_DI_EXACT_INTEREST_LIFETIME_MS", 500)));
-        const auto capacity = std::min({dataNames.size(), std::size_t{256},
+        const auto batchSize = ownedRequest->dataNames.size();
+        const auto capacity = std::min({batchSize, std::size_t{256},
             maxOutstanding == 0 ? std::size_t{128} : maxOutstanding});
         const auto initialRtoMs = std::min(timeoutMs, interestLifetimeMs);
         // An authenticated member batch may consume only Content. Keep its
@@ -15988,12 +15999,12 @@ namespace ndn_service_framework
             (memberAuth && !manifestRead && maxRetainedWireBytes != 0);
         const bool canConfirmPublication = phase == ExactDataFetchPhase::AwaitPublication &&
             !strict && !manifestRead;
-        const bool backsOffReadiness = canConfirmPublication && dataNames.size() > 1;
+        const bool backsOffReadiness = canConfirmPublication && batchSize > 1;
         // Bound both speculative readiness probes and confirmed transport recovery.
         // The exact operation still owns its original cancellation and deadlines.
         const auto maximumRtoMs = canConfirmPublication
             ? std::min<std::int64_t>(timeoutMs, 4LL * initialRtoMs) : initialRtoMs;
-        auto state = std::make_shared<ExactFetchState>(dataNames.size(), capacity,
+        auto state = std::make_shared<ExactFetchState>(batchSize, capacity,
             ndn::time::milliseconds(initialRtoMs), ndn::time::milliseconds(maximumRtoMs));
         for (const auto index : optionalSlots) state->slots[index].optional = true;
         if (memberAuth && memberAuth->usesMac()) {
@@ -16043,7 +16054,7 @@ namespace ndn_service_framework
             state->slots[i].creditHeld = true;
         state->nextToIssue = state->initialWindowSize;
         state->deadline = operation->deadline;
-        state->metrics.actualDataName = dataNames.front().toUri();
+        state->metrics.actualDataName = ownedRequest->dataNames.front().toUri();
         state->metrics.recoveryMode = recoverMissing ?
             (recoveryReady ? "xor-packet-set-v1" : "xor-wire-v1") : "none";
         state->metrics.recoveryGroupDataPackets = recoverMissing ? 8 : 0;
@@ -16220,6 +16231,9 @@ namespace ndn_service_framework
                 }
             };
             std::optional<ExactDataBatchResult> result;
+            ExactClock::time_point firstData = ExactClock::time_point::max();
+            ExactClock::time_point lastData{}, doneAt{};
+            std::size_t arrivals = 0;
             bool completed = false;
             bool rootReadable = false;
             bool startRecovery = false;
@@ -16516,6 +16530,17 @@ namespace ndn_service_framework
                 // Fence every callback before releasing/moving owned results.
                 if (completed) {
                     state->completed.store(true);
+                    // Snapshot the final attempts under the same lock as receivedAt.
+                    // Retries can reset it and recovered slots may have no Data callback.
+                    if (controlTimingEnvEnabled()) {
+                        doneAt = ExactClock::now();
+                        for (const auto& member : state->slots) {
+                            if (!member.receivedAt) continue;
+                            firstData = std::min(firstData, *member.receivedAt);
+                            lastData = std::max(lastData, *member.receivedAt);
+                            ++arrivals;
+                        }
+                    }
                     // Each slot owns its recovered-Data validator, whose
                     // completion path refers back to this state. Break that
                     // ownership cycle once the operation is terminal.
@@ -16576,7 +16601,7 @@ namespace ndn_service_framework
             };
             runWithLocalWorkObserver(localWorkObserver,
                                      "core-exact-data-slot-finalize", finalize);
-            if (completed && controlTimingEnvEnabled()) {
+            if (doneAt != ExactClock::time_point{}) {
                 NDN_LOG_WARN("NDNSF_EXACT_DATA_WINDOW name="
                     << ownedRequest->dataNames.front().toUri(ndn::name::UriFormat::CANONICAL)
                     << " initial=" << state->initialWindowSize
@@ -16588,6 +16613,9 @@ namespace ndn_service_framework
                     << " marks=" << state->congestion.marks()
                     << " decreases=" << state->congestion.decreases()
                     << " rtt_samples=" << state->congestion.rttSamples()
+                    << " arrivals=" << arrivals
+                    << " arrival_span_ms=" << (arrivals ? elapsedMsSince(firstData, lastData) : -1)
+                    << " last_to_done_ms=" << (arrivals ? elapsedMsSince(lastData, doneAt) : -1)
                     << " status=" << (state->error.empty() ? "complete" : "failed"));
             }
             if (completed && localWorkObserver.owner && localWorkObserver.addCount) {
@@ -16897,9 +16925,9 @@ namespace ndn_service_framework
         // The returned operation owns callbacks until completion/cancellation.
         // Individual callbacks borrow the fixed slots through shared state.
         auto& expressions = operation->expressions;
-        expressions.reserve(dataNames.size());
-        operation->retries.reserve(dataNames.size());
-        for (std::size_t index = 0; index < dataNames.size(); ++index) {
+        expressions.reserve(batchSize);
+        operation->retries.reserve(batchSize);
+        for (std::size_t index = 0; index < batchSize; ++index) {
             const auto slotPhase = state->manifest && index != 0
                 ? ExactDataFetchPhase::Published : phase;
             auto* slot = &state->slots[index];
@@ -23209,6 +23237,134 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         }
         NDN_LOG_TRACE("Pending IMS Interest: " << interest.getName().toUri()
                       << " pending=" << pendingCount());
+    }
+
+    void
+    ServiceProvider::dispatchPendingTensor(
+        std::unique_lock<std::mutex> cacheLock,
+        const std::vector<std::shared_ptr<const ndn::Data>>& packets,
+        TensorBatch kind, bool prefetchWhole)
+    {
+        const bool manifest = kind == TensorBatch::MANIFEST;
+        const bool deferred = kind == TensorBatch::DEFERRED_MEMBERS;
+        const bool timing = controlTimingEnvEnabled();
+        using Clock = std::chrono::steady_clock;
+        const auto stamp = [timing] { return timing ? Clock::now() : Clock::time_point{}; };
+        const auto started = stamp();
+        const auto waiting = m_pendingImsInterestsByName.size();
+        // A prefix waiter for another object must not force a scan per packet.
+        // The first packet is the root or DATA/seg=0. Its parent is common
+        // to every packet in the batch, including roots at the object prefix.
+        const auto& root = packets.front()->getName();
+        const auto prefixCount = m_pendingPrefixImsInterests.size();
+        const bool exactOnly = std::none_of(
+          m_pendingPrefixImsInterests.begin(), m_pendingPrefixImsInterests.end(),
+          [&root] (const auto& item) {
+            const auto& name = item.interest.getName();
+            const auto n = std::min(name.size(), root.size() - 1);
+            return name.compare(0, n, root, 0, n) == 0;
+          });
+        std::vector<std::shared_ptr<const ndn::Data>> toSend;
+        // The consumer prefetches this entire bounded set. Once the first valid
+        // exact Interest arrives, post the originals before retiring other waiters.
+        // Face::put only posts owned copies. Late requests still use the IMS.
+        const bool burst = prefetchWhole && exactOnly && packets.size() <= DIRECT_LIMIT;
+        bool dispatched = false;
+        std::size_t matched = 0;
+        Clock::time_point before{}, after{};
+        auto dispatch = [&] (auto&& batch) {
+          before = stamp();
+          enqueueDataOnFace(m_face, std::forward<decltype(batch)>(batch));
+          after = stamp();
+          dispatched = true;
+        };
+        // For sparse demand, visit at most as many exact names as a pair of
+        // ordinary and full-name lookups per packet. Pages and prefixes use
+        // the general matching path, preserving first-match publication order.
+        const bool byInterest = waiting && waiting <= packets.size() * 2 && exactOnly &&
+          (!manifest || (packets.size() > 1 && packets[1]->getFinalBlock())) &&
+          !isTruthyEnv("NDNSF_PENDING_IMS_TIMING");
+        if (byInterest) {
+          // DATA/seg=0..N-1 follow the optional root. A segment is only a
+          // slot hint. Check the entire Interest before retiring its bucket.
+          const std::size_t first = manifest ? 1 : 0;
+          auto& pending = m_pendingImsInterestsByName;
+          const auto now = ndn::time::steady_clock::now();
+          if (!burst)
+            toSend.resize(packets.size());
+          for (auto it = pending.begin(); it != pending.end();) {
+            const auto& name = it->first;
+            const bool full = !name.empty() && name[-1].isImplicitSha256Digest();
+            if (full && !manifest) {
+              // Member-only publication leaves full-name requests to the IMS.
+              ++it;
+              continue;
+            }
+            const auto length = name.size() - full;
+            std::size_t slot = 0;
+            if (length == packets[first]->getName().size() && name[length - 1].isSegment()) {
+              const auto segment = name[length - 1].toSegment();
+              if (segment < packets.size() - first)
+                slot = first + segment;
+            }
+            const auto& packet = packets[slot];
+            if (!it->second.front()->interest.matchesData(*packet)) {
+              ++it;
+              continue;
+            }
+            // A bucket has one exact name with possibly different lifetimes.
+            bool live = false;
+            for (auto waiter : it->second) {
+              if (!live && waiter->expiresAt > now) {
+                live = true;
+                ++matched;
+                if (!burst) {
+                  // A later acknowledgement can populate a deferred full name.
+                  toSend[slot] = deferred ? std::make_shared<const ndn::Data>(*packet) : packet;
+                }
+                else if (!dispatched) {
+                  dispatch(packets);
+                }
+              }
+              m_pendingExactImsInterests.erase(waiter);
+            }
+            it = pending.erase(it);
+          }
+          toSend.erase(std::remove(toSend.begin(), toSend.end(), nullptr), toSend.end());
+        }
+        else if (waiting || !exactOnly) {
+          toSend.reserve(packets.size());
+          for (const auto& packet : packets) {
+            collectPendingImsInterestsLocked(*packet, false, manifest, toSend,
+                                             deferred ? nullptr : packet);
+            if (burst && !dispatched && !toSend.empty())
+              dispatch(packets);
+            if (m_pendingExactImsInterests.empty() &&
+                (exactOnly || m_pendingPrefixImsInterests.empty()))
+              break;
+          }
+          matched = toSend.size();
+        }
+        if (deferred && !m_pendingExactImsInterests.empty())
+          indexedImsLocked();
+        const auto sent = dispatched ? packets.size() : toSend.size();
+        cacheLock.unlock();
+        if (!dispatched && !toSend.empty())
+          dispatch(std::move(toSend));
+        if (timing) {
+          const auto finished = Clock::now();
+          const auto us = [] (Clock::duration d) {
+            return std::chrono::duration<double, std::micro>(d).count();
+          };
+          NDN_LOG_WARN("NDNSF_TENSOR_DISPATCH packets=" << packets.size()
+                       << " manifest=" << manifest << " pending=" << waiting
+                       << " prefixes=" << prefixCount
+                       << " exact_only=" << exactOnly << " by_interest=" << byInterest
+                       << " burst=" << burst << " matched=" << matched << " sent=" << sent
+                       << " match_us=" << us((dispatched ? before : finished) - started)
+                       << " enqueue_us=" << us(after - before)
+                       << " cleanup_us=" << (burst && dispatched ? us(finished - after) : 0));
+        }
     }
 
     void ServiceProvider::collectPendingImsInterestsLocked(

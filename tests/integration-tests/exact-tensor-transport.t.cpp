@@ -3651,6 +3651,128 @@ BOOST_AUTO_TEST_CASE(ExactBatchNamesRemainOwnedAndOrdered)
   }
 }
 
+BOOST_AUTO_TEST_CASE(DirectionManifestDispatchRequiresLiveExactDemand)
+{
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  using Context = ndn_service_framework::test::ExactPublicationOracle;
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 1;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  auto& producer = environment.provider(0);
+  ServiceProvider::CollaborationAssignment assignment;
+  assignment.role = "manifest-authority";
+  assignment.service = profile.serviceName;
+  assignment.workDeadline = std::chrono::steady_clock::now() + 60s;
+  assignment.workCurrent = [] { return true; };
+  ServiceProvider::CollaborationContext context(
+    producer, profile.userIdentity, ndn::Name("/request/burst"), RequestMessage(), assignment);
+  const auto scope = [&] (const char* id) {
+    return SegmentManifestScope{producer.getName(),
+                                ndn::Name(producer.getName()).append("batch").append(id)};
+  };
+  const auto shortBatch = scope("short");
+  const auto large = scope("large");
+  const auto quiet = scope("quiet");
+  std::vector<ndn::Name> sent;
+  ndn::signal::ScopedConnection connection =
+    environment.providerFace(0).onSendData.connect([&] (const ndn::Data& data) {
+      sent.push_back(data.getName());
+    });
+  const auto remember = [&] (const ndn::Name& name) {
+    Oracle::remember(producer, Oracle::pendingInterest(name));
+  };
+  const auto drain = [&] {
+    const auto until = std::chrono::steady_clock::now() + 30ms;
+    environment.pumpUntil([&] { return std::chrono::steady_clock::now() >= until; });
+  };
+  const auto publish = [&] (const SegmentManifestScope& object, uint32_t n) {
+    return Context::publishManifest(context, object, n, {}, 0, n, nullptr, true);
+  };
+  const auto unrelated = scope("unrelated");
+  Oracle::remember(producer, Oracle::pendingInterest(unrelated.objectPrefix, true));
+  remember(shortBatch.sourceName(2));
+  const std::array<uint8_t, 32> wrong{};
+  const auto wrongName = quiet.sourceName(1).appendImplicitSha256Digest(wrong);
+  remember(wrongName);
+  remember(quiet.sourceName(3));
+  Oracle::remember(producer, Oracle::pendingInterest(quiet.rootName(), false, true,
+                                                    ndn::time::milliseconds(1)));
+  drain();
+  BOOST_REQUIRE(publish(quiet, 3));
+  drain();
+  BOOST_CHECK(sent.empty());
+  BOOST_CHECK(Oracle::pendingExactContains(producer, wrongName, true));
+  BOOST_CHECK(Oracle::pendingExactContains(producer, quiet.sourceName(3), true));
+  BOOST_CHECK(Oracle::pendingExactContains(producer, shortBatch.sourceName(2), true));
+  BOOST_CHECK(!Oracle::pendingExactContains(producer, quiet.rootName(), true));
+
+  // One live request for the last member is enough. Preserve wire order.
+  remember(shortBatch.sourceName(2));
+  auto original = publish(shortBatch, 3);
+  BOOST_REQUIRE(original);
+  drain();
+  BOOST_REQUIRE_EQUAL(sent.size(), 4U);
+  BOOST_CHECK_EQUAL(sent.front(), shortBatch.rootName());
+  for (uint32_t i = 0; i < 3; ++i)
+    BOOST_CHECK_EQUAL(sent[1 + i], shortBatch.sourceName(i));
+  BOOST_CHECK(!Oracle::pendingExactContains(producer, shortBatch.sourceName(2), true));
+  BOOST_REQUIRE(Context::replayManifest(context, *original));
+  drain();
+  BOOST_CHECK_EQUAL(sent.size(), 4U);
+  BOOST_REQUIRE(Oracle::replyFromIms(producer, Oracle::pendingInterest(shortBatch.sourceName(0))));
+  drain();
+  BOOST_REQUIRE_EQUAL(sent.size(), 5U);
+  BOOST_CHECK_EQUAL(sent.back(), shortBatch.sourceName(0));
+
+  // Sparse, out-of-order demand must not trigger an unbounded burst.
+  remember(large.sourceName(6));
+  remember(large.sourceName(1));
+  BOOST_REQUIRE(publish(large, 8));
+  drain();
+  BOOST_REQUIRE_EQUAL(sent.size(), 7U);
+  BOOST_CHECK_EQUAL(sent[5], large.sourceName(1));
+  BOOST_CHECK_EQUAL(sent[6], large.sourceName(6));
+
+  const auto prefix = scope("prefix");
+  Oracle::remember(producer, Oracle::pendingInterest(prefix.objectPrefix, true));
+  BOOST_REQUIRE(publish(prefix, 3));
+  drain();
+  BOOST_REQUIRE_EQUAL(sent.size(), 8U);
+  BOOST_CHECK_EQUAL(sent.back(), prefix.rootName());
+  const auto remaining = Oracle::pendingPrefixNames(producer);
+  BOOST_REQUIRE_EQUAL(remaining.size(), 1U);
+  BOOST_CHECK_EQUAL(remaining.front(), unrelated.objectPrefix);
+
+  // A member-only tensor has no root slot. The granted window still bounds
+  // speculative sends and a digest waiter is not a plain member request.
+  CollaborationTransferMetrics metrics;
+  metrics.memberAuthMode = CollaborationMemberAuthMode::DirectionMac;
+  metrics.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x59);
+  for (const auto window : {3U, 2U}) {
+    const auto members = scope(window == 3 ? "members" : "narrow");
+    std::vector<std::pair<ndn::Name, ndn::Buffer>> objects;
+    for (uint32_t i = 0; i < 3; ++i)
+      objects.emplace_back(members.sourceName(i), ndn::Buffer{1, 2, 3});
+    std::vector<std::shared_ptr<const ndn::Data>> originals;
+    const auto digestName = members.sourceName(0).appendImplicitSha256Digest(wrong);
+    remember(digestName);
+    remember(members.sourceName(2));
+    sent.clear();
+    BOOST_REQUIRE(Context::publishMembers(context, objects, metrics, window, originals));
+    drain();
+    BOOST_REQUIRE_EQUAL(originals.size(), 3U);
+    BOOST_REQUIRE_EQUAL(sent.size(), window == 3 ? 3U : 1U);
+    for (std::size_t i = 0; i < sent.size(); ++i)
+      BOOST_CHECK_EQUAL(sent[i], originals[window == 3 ? i : 2]->getName());
+    BOOST_CHECK(Oracle::pendingExactContains(producer, digestName, true));
+    BOOST_CHECK(!Oracle::pendingExactContains(producer, members.sourceName(2), true));
+    Context::retireMembers(context, originals);
+  }
+  BOOST_CHECK(Oracle::pendingExactConsistent(producer));
+}
+
 BOOST_AUTO_TEST_CASE(DirectionManifestFifoPreservesImplicitDigests)
 {
   using Oracle = ndn_service_framework::test::TensorOriginalOracle;

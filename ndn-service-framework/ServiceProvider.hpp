@@ -1320,7 +1320,8 @@ namespace ndn_service_framework{
                     const std::vector<std::pair<ndn::Name, ndn::Buffer>>& objects,
                     int freshnessMs, CollaborationTransferMetrics* metrics,
                     std::vector<std::shared_ptr<const ndn::Data>>& originals,
-                    std::size_t maxWireBytes, std::uint64_t maxRetainedDiskBytes = 0);
+                    std::size_t maxWireBytes, std::uint64_t maxRetainedDiskBytes = 0,
+                    std::size_t memberWindow = 0);
                 bool replayOwnedExactData(KeyScope keyScope,
                     const std::vector<std::shared_ptr<const ndn::Data>>& originals,
                     CollaborationTransferMetrics* metrics);
@@ -1369,7 +1370,8 @@ namespace ndn_service_framework{
                     const SegmentManifestLimits& limits,
                     ndn::span<const ndn::ConstBufferPtr> contents,
                     ndn::span<const uint8_t> applicationManifest, int freshnessMs,
-                    CollaborationTransferMetrics* metrics, std::uint64_t maxRetainedDiskBytes = 0);
+                    CollaborationTransferMetrics* metrics, std::uint64_t maxRetainedDiskBytes = 0,
+                    bool prefetchWhole = false);
 
                 /** Read a planned member set without a manifest root.
                  *
@@ -1419,7 +1421,8 @@ namespace ndn_service_framework{
 
                 bool commitManifestAuthenticatedExactData(
                     const KeyScope& keyScope, const ExactManifestPublication& publication,
-                    CollaborationTransferMetrics* metrics, std::uint64_t maxRetainedDiskBytes);
+                    CollaborationTransferMetrics* metrics, std::uint64_t maxRetainedDiskBytes,
+                    bool prefetchWhole = false);
 
                 bool hasRetainedExactData(const ndn::Name& name);
                 std::weak_ptr<RetainedPackets> m_retainedExactPacketSet;
@@ -2226,6 +2229,12 @@ namespace ndn_service_framework{
             void insertDataIntoIMS(const ndn::Data& data);
             void insertDataIntoIMS(const ndn::Data& data,
                                    const ndn::time::milliseconds& freshness);
+            enum class TensorBatch { MANIFEST, MEMBERS, DEFERRED_MEMBERS };
+            /** Take the cache lock through retirement of all matching waiters. */
+            void dispatchPendingTensor(
+                std::unique_lock<std::mutex> cacheLock,
+                const std::vector<std::shared_ptr<const ndn::Data>>& packets,
+                TensorBatch kind, bool prefetchWhole);
             void collectPendingImsInterestsLocked(
                 const ndn::Data& insertedData,
                 bool ownedStreamEvent,
@@ -3277,7 +3286,8 @@ namespace ndn_service_framework{
                 std::size_t maxWireBytes, const std::function<bool()>& current,
                 const std::shared_ptr<std::mutex>& authorityMutex,
                 const std::function<void(const std::vector<std::shared_ptr<const ndn::Data>>&)>&
-                    retain = {}, std::set<ndn::Name>* memoryNames = nullptr);
+                    retain = {}, std::set<ndn::Name>* memoryNames = nullptr,
+                std::size_t memberWindow = 0);
             bool replayCollaborationOwnedExactData(
                 const std::vector<std::shared_ptr<const ndn::Data>>& originals,
                 CollaborationTransferMetrics* metrics);
@@ -3361,7 +3371,7 @@ namespace ndn_service_framework{
             ExactDataFetchOperation startCollaborationSignedExactDataBatch(
                 const ndn::Name& requestId,
                 const std::string& keyScope,
-                const std::vector<ndn::Name>& dataNames,
+                std::vector<ndn::Name> dataNames,
                 const ndn::Name& expectedProducer,
                 int timeoutMs,
                 std::function<bool()> shouldCancel,

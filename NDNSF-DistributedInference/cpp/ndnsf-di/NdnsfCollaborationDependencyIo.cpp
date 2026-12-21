@@ -3649,7 +3649,9 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
           edge.transportScope.empty() ? edge.scope : edge.transportScope,
           tensorManifestScope(edge, m_ctx.localProvider(), validatedNames.plannedName),
           {sealedMax, limit, actualSources}, contents,
-          manifestWire, m_freshnessMs, &transportMetrics, m_exactPacketDiskBudget);
+          manifestWire, m_freshnessMs, &transportMetrics, m_exactPacketDiskBudget,
+          m_prefetchManifestMembers && !geometry.discoverSourceSegments &&
+            tensorReadWindow(edge, limit, false) > actualSources);
         if (!cachedPublication.manifest) {
           throw std::runtime_error("failed to publish manifest-authenticated tensor object");
         }
@@ -3731,7 +3733,8 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
           if (!m_ctx.publishOwnedExactData(
                 edge.transportScope.empty() ? edge.scope : edge.transportScope,
                 publications, m_freshnessMs, &transportMetrics,
-                cachedPublication.originals, batchWireBudget, m_exactPacketDiskBudget)) {
+                cachedPublication.originals, batchWireBudget, m_exactPacketDiskBudget,
+                memberOnly ? tensorReadWindow(edge, capability.maxInflightBytes, true) : 0)) {
             throw std::runtime_error("failed to publish exact signed NDNSF_DATA_V1 tensor object");
           }
           coreEnd = stamp();

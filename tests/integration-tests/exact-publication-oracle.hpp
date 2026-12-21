@@ -21,7 +21,7 @@ struct ExactPublicationOracle
   publishManifest(ServiceProvider::CollaborationContext& context, const SegmentManifestScope& scope,
                   uint32_t count = 2, ndn::span<const uint8_t> app = {}, uint64_t diskLimit = 0,
                   uint32_t maxSourceSegments = 4096,
-                  CollaborationTransferMetrics* metrics = nullptr)
+                  CollaborationTransferMetrics* metrics = nullptr, bool prefetchWhole = false)
   {
     std::vector<ndn::ConstBufferPtr> contents;
     contents.reserve(count);
@@ -30,7 +30,7 @@ struct ExactPublicationOracle
         static_cast<uint8_t>(2 * i + 1), static_cast<uint8_t>(2 * i + 2)}));
     }
     return context.publishManifestAuthenticatedExactData("manifest-authority", scope,
-      {maxSourceSegments, 65536, count}, contents, app, 60000, metrics, diskLimit);
+      {maxSourceSegments, 65536, count}, contents, app, 60000, metrics, diskLimit, prefetchWhole);
   }
 
   static auto
@@ -93,6 +93,16 @@ struct ExactPublicationOracle
   {
     return context.publishOwnedExactData(
       "exact-authority", {{name, payload}}, freshnessMs, metrics, originals, 65536, diskLimit);
+  }
+
+  static bool
+  publishMembers(ServiceProvider::CollaborationContext& context,
+                 const std::vector<std::pair<ndn::Name, ndn::Buffer>>& objects,
+                 CollaborationTransferMetrics& metrics, std::size_t window,
+                 std::vector<std::shared_ptr<const ndn::Data>>& originals)
+  {
+    return context.publishOwnedExactData(
+      "exact-authority", objects, 60000, &metrics, originals, 65536, 0, window);
   }
 
   static void
