@@ -729,9 +729,11 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
       e.prefetchBundleBytes = e.prefetchSegmentBytes = 0;
       const auto chunk = context.tensorSegmentBytesByProvider.find(provider);
       const auto manifestChunk = context.manifestSegmentBytesByProvider.find(provider);
-      const bool allowManifest = !feedback && manifestChunk != context.manifestSegmentBytesByProvider.end() &&
-        chunk != context.tensorSegmentBytesByProvider.end() && chunk->second != 0 &&
-        chunk->second <= ndn::MAX_NDN_PACKET_SIZE && manifestChunk->second == chunk->second &&
+      const bool knownChunk = chunk != context.tensorSegmentBytesByProvider.end() &&
+        chunk->second != 0 && chunk->second <= ndn::MAX_NDN_PACKET_SIZE;
+      const bool allowManifest = !feedback && knownChunk &&
+        manifestChunk != context.manifestSegmentBytesByProvider.end() &&
+        manifestChunk->second == chunk->second &&
         (context.segmentManifestDependencyId.empty() || context.segmentManifestDependencyId == e.dependencyId) &&
         std::all_of(e.consumerRoles.begin(), e.consumerRoles.end(), [&](const auto& role) {
           const auto& owner = core.assignment.providerByRole.at(role);
@@ -760,8 +762,12 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
       std::uint64_t firstBytes = 0;
       std::uint64_t laterBytes = 0;
       bool authenticatedSingleSegment = false;
-      if (feedback && core.generationContract.enabled &&
-          chunk != context.tensorSegmentBytesByProvider.end() && chunk->second != 0) {
+      // Size retained originals from sealed ports and the authenticated chunk
+      // limit even when every packet is certificate-signed without a manifest.
+      const bool sizeGeneration = context.compactGenerationEndpoints &&
+        core.generationContract.enabled && (allowManifest ||
+          (knownChunk && !feedback && core.generationContract.mode == "TOKEN_FINAL"));
+      if (feedback && core.generationContract.enabled && knownChunk) {
         // The terminal feedback may omit lineage. Int64 covers Int32 tokens too.
         firstBytes = laterBytes = tensorBundleEncodedSize({
           {e.tensorId.size(), 2, sizeof(std::int64_t)},
@@ -770,12 +776,14 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
                                   GenerationEpochLineageV1::CHECKPOINT_FINALIZE)});
         authenticatedSingleSegment = firstBytes <= chunk->second;
       }
-      if (allowManifest && context.compactGenerationEndpoints && core.generationContract.enabled &&
+      bool projectedGeneration = false;
+      if (sizeGeneration &&
           (dependency.operationKind == "TENSOR_PARTIAL" ||
            (e.operation == "PIPELINE" &&
             core.executionPlan.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2)) &&
           dependency.redistributions.empty() && dependency.producers.size() == 1 &&
           !dependency.producerStepId.empty()) {
+        projectedGeneration = allowManifest;
         const auto* output = exactStepPorts(core.executionPlan, dependency).first;
         const auto bytes = [&](std::size_t tokens, const char* kind) {
           return generationStepBytes(*output, e, core.generationContract, tokens, kind);
@@ -796,8 +804,7 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
           throw std::invalid_argument("missing required TP continuation proof");
         if (e.segmentManifest) e.inlineFirstSegment = false;
       }
-      else if (allowManifest && context.compactGenerationEndpoints &&
-               core.generationContract.enabled && e.operation == "PIPELINE" &&
+      else if (sizeGeneration && e.operation == "PIPELINE" &&
                dependency.redistributions.empty() && dependency.producers.size() == 1 &&
                dependency.consumers.size() == 1 &&
                ((isGgufFolderRangeAbi(core.roleContracts().at(e.producerRole).backendAbi) &&
@@ -806,12 +813,13 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
                 core.roleContracts().at(e.producerRole).backend.find("onnxruntime") == 0) &&
                context.prefillTokenCount > 0 &&
                context.prefillTokenCount <= std::numeric_limits<std::uint32_t>::max()) {
+        projectedGeneration = allowManifest;
         const auto& producerRole = core.roleContracts().at(e.producerRole);
         const auto total = static_cast<std::uint32_t>(context.prefillTokenCount);
         // ONNX state advances per invocation. Only the GGUF adapter implements
         // incremental state within one epoch, so size ONNX for the whole prompt.
         const bool gguf = isGgufFolderRangeAbi(producerRole.backendAbi);
-        const bool chunked = gguf && total > NATIVE_PREFILL_CHUNK_TOKENS_V1;
+        const bool chunked = allowManifest && gguf && total > NATIVE_PREFILL_CHUNK_TOKENS_V1;
         if (chunked && NativePlanProjectionBuilder::prefillChunkCount(total) == 0)
           throw std::invalid_argument("admitted prefill exceeds the bounded slice count");
         const auto tokens = chunked ? NATIVE_PREFILL_CHUNK_TOKENS_V1 : total;
@@ -866,12 +874,12 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
           }
         }
       }
-      else if (!e.bundleTensorNames.empty() && dependency.redistributions.empty() && dependency.producers.size() == 1 &&
+      if (!projectedGeneration && !e.bundleTensorNames.empty() &&
+          dependency.redistributions.empty() && dependency.producers.size() == 1 &&
           dependency.consumers.size() == 1 &&
           (dependency.operationKind == "ACTIVATION" || dependency.operationKind == "PIPELINE" ||
            (dependency.operationKind == "TENSOR_PARTIAL" && !core.generationContract.enabled)) &&
-          chunk != context.tensorSegmentBytesByProvider.end() && chunk->second != 0 &&
-          chunk->second <= ndn::MAX_NDN_PACKET_SIZE &&
+          knownChunk &&
           std::all_of(e.consumerRoles.begin(), e.consumerRoles.end(), [&](const auto& consumer) {
             const auto declared = context.tensorSegmentBytesByProvider.find(core.assignment.providerByRole.at(consumer));
             return declared != context.tensorSegmentBytesByProvider.end() && declared->second != 0 &&

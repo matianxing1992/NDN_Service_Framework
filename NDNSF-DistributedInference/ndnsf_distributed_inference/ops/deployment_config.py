@@ -1107,7 +1107,7 @@ def _translate_native(config, by_kind, resolve):
                 "limit-cpu-millicores", "limit-memory-mib", "limit-device-memory-mib", "limit-disk-mib",
                 "limit-nic-mbps", "nic-interface", "disk-media",
                 "cuda-compact-cublas-workspace",
-                "compile-tp-onnx", "onnx-cpu-threads", "tensor-on-demand",
+                "compile-tp-onnx", "onnx-cpu-threads", "tensor-on-demand", "tensor-auth",
                 "enable-segment-manifest",
                 "capture-complete-kv-state", "capture-logits-output",
                 "capture-max-request-bytes",
@@ -1181,6 +1181,13 @@ def _translate_native(config, by_kind, resolve):
                         or parameters.get("execution-policy") == "LEGACY_READY_SET_V1"):
                     _fail("provider.parameters.selection-provisioned",
                           "requires role-free startup with data-driven execution")
+            if "tensor-auth" in parameters:
+                auth = parameters["tensor-auth"]
+                if auth not in ("hmac-salt", "rsa", "ecdsa", "rsa-manifest", "ecdsa-manifest"):
+                    _fail("provider.parameters.tensor-auth", "unknown tensor authentication mode")
+                manifest = parameters.get("enable-segment-manifest")
+                if auth != "hmac-salt" and manifest is not None and manifest != auth.endswith("-manifest"):
+                    _fail("provider.parameters.tensor-auth", "conflicts with enable-segment-manifest")
             if "declared-cpu-ops" in parameters:
                 value = parameters["declared-cpu-ops"]
                 if (not isinstance(value, str) or len(value) > 512 or
@@ -1211,7 +1218,8 @@ def _translate_native(config, by_kind, resolve):
                     not actor["resources"]["gpu_devices"]):
                 _fail(field, "requires a GPU device")
             if "wan_generation" in requester:
-                if parameters.get("enable-segment-manifest") is False:
+                if (parameters.get("enable-segment-manifest") is False
+                        or parameters.get("tensor-auth") in ("rsa", "ecdsa")):
                     _fail("provider.parameters.enable-segment-manifest",
                           "Wan generation requires signed segment manifests")
                 # Freeze the effective setting in the managed launch rather than

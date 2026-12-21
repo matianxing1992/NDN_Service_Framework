@@ -206,6 +206,11 @@ approval again or hide an exception in a special-case branch.
    confer service permission; decryption does not replace signature validation.
    Reject missing or mismatched required identities, permissions or bindings.
    A trusted connection or cache hit must not bypass object admission.
+   For internal DI tensor Data only, a Selection-bound group may explicitly
+   negotiate one HMAC key derived from a salt encrypted for each member.
+   This authenticates group membership. Any member can impersonate a Producer
+   in that group. Keep tensor encryption, exact name and operation checks,
+   and independent authentication of service messages.
 
 4. **Transparent Repo.** Store and retrieve original Data without renaming,
    re-signing, re-encoding, re-encrypting, wrapping or modifying its wire packet,

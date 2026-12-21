@@ -3897,6 +3897,7 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
         'ack-threads': 0,
         'artifact-cache-entries': 2,
         'tensor-on-demand': True,
+        'tensor-auth': 'ecdsa-manifest',
         'selection-provisioned': True,
         'selection-offer-key-file': 'key.pem',
         'runner-cache-entries': runner_entries,
@@ -3918,6 +3919,7 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
     assert argv[argv.index('--ack-threads') + 1] == '0'
     assert argv[argv.index('--artifact-cache-entries') + 1] == '2'
     assert '--tensor-on-demand' in argv
+    assert argv[argv.index('--tensor-auth') + 1] == 'ecdsa-manifest'
     assert '--selection-provisioned' in argv
     assert '--require-execution-lease' not in argv
     assert argv[argv.index('--runner-cache-entries') + 1] == str(runner_entries)
@@ -3934,6 +3936,9 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
 
 
 @pytest.mark.parametrize(('parameters', 'message'), [
+    ({'tensor-auth': 'bogus'}, 'unknown tensor authentication mode'),
+    ({'tensor-auth': 'rsa', 'enable-segment-manifest': True}, 'conflicts with enable'),
+    ({'tensor-auth': 'ecdsa-manifest', 'enable-segment-manifest': False}, 'conflicts with enable'),
     ({'onnx-cpu-threads': 0}, 'onnx-cpu-threads.*expected integer'),
     ({'onnx-cpu-threads': 2}, 'onnx-cpu-threads.*exceeds Provider'),
     ({'onnx-cpu-threads': 1, 'limit-cpu-millicores': 999}, 'onnx-cpu-threads.*exceeds Provider'),

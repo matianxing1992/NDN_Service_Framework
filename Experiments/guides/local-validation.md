@@ -120,6 +120,20 @@ Provider 可用 `parameters.tensor-segment-bytes` 配置 DI 张量分段的载�
 做大对象验收时将其与 `exact-packet-disk-mib`、实际 Producer 名、签名方案和拓扑一起记录。
 安装版在已认证 ACK 中声明分段上限，并对每个实际签名包及整批保留执行现有 wire 检查。
 
+同一执行组的 Provider 用 `parameters.tensor-auth` 选择内部张量认证方式，命令行参数为
+`--tensor-auth`。请求、ACK、Selection 和响应继续独立验签。各模式均保留张量加密。
+
+| 配置 | 线上认证 |
+| --- | --- |
+| `hmac-salt`（默认） | 每组随机生成 salt，分别加密给获准成员。清单、分段和反馈共用组 HMAC。任一组员都能冒充组内发布者 |
+| `rsa` 或 `ecdsa` | 每个 Data 包均用指定证书签名并验签 |
+| `rsa-manifest` 或 `ecdsa-manifest` | 多段对象按指定算法签清单根，接收端按清单验原包。单段、反馈或未封定清单几何时逐包签名 |
+
+整组使用相同配置。旧端没有声明组能力时，在封定前协商原有双端或证书路径。
+已选 HMAC 后密钥缺失或验证失败即终止。显式证书模式需本机具备相应证书，避免再配
+冲突的 `enable-segment-manifest`。按需取件 `tensor-on-demand` 只控制调度。
+要求签名清单的请求保留原约束。独立的 EP3 流沿用按方向派生的双端 HMAC。
+
 Qwen CPU TP 三轮验收可直接对已有部署收据重放独立参考。使用同一安装前缀和本次部署
 的状态文件，其路径为 `deployment.json` 中的 `storage.state_root` 加
 `deployment_id/state.json`。Requester 正常退出后，确认所有角色和 MiniNDN

@@ -7683,6 +7683,14 @@ namespace ndn_service_framework
     }
 
     namespace {
+    bool
+    matchesSignatureType(const ndn::Data& data, ndn::KeyType key)
+    {
+      return key == ndn::KeyType::NONE ||
+        (key == ndn::KeyType::RSA && data.getSignatureType() == ndn::tlv::SignatureSha256WithRsa) ||
+        (key == ndn::KeyType::EC && data.getSignatureType() == ndn::tlv::SignatureSha256WithEcdsa);
+    }
+
     void
     recordFinitePublication(const std::vector<std::shared_ptr<const ndn::Data>>& originals,
                             size_t sourceCount, CollaborationTransferMetrics& metrics)
@@ -7821,7 +7829,11 @@ namespace ndn_service_framework
                     m_provider.m_face.getIoContext());
             }
             std::lock_guard<std::mutex> lock(m_provider._cache_mutex);
-            return ManifestPublication::prepareImpl(keyChain, m_provider.m_signingInfo, scope,
+            std::optional<ndn::security::SigningInfo> signer;
+            if (metrics && metrics->signatureKeyType != ndn::KeyType::NONE)
+                signer = m_provider.exactSigningInfo(metrics->signatureKeyType);
+            return ManifestPublication::prepareImpl(keyChain,
+                signer ? *signer : m_provider.m_signingInfo, scope,
                 limits, contents, applicationManifest,
                 ndn::time::milliseconds(freshnessMs <= 0 ? 60000 : freshnessMs),
                 packetAuthenticator, signing);
@@ -8069,6 +8081,7 @@ namespace ndn_service_framework
         const bool requestedMac = metrics && metrics->rootUsesMemberMac && metrics->usesMac();
         const bool macRoot = root.getSignatureType() == ndn::tlv::SignatureHmacWithSha256;
         if (macRoot != requestedMac ||
+            (metrics && !matchesSignatureType(root, metrics->signatureKeyType)) ||
             (macRoot && !verifyCollaborationDataMac(root, *metrics->sessionMacKey,
                                                     metrics->memberAuthMode)) ||
             (!macRoot && (!m_provider.validator ||
@@ -8342,11 +8355,27 @@ namespace ndn_service_framework
         std::size_t maxOutstanding,
         CollaborationLocalWorkObserver localWorkObserver)
     {
+        return startAuthenticatedExactDataBatch(keyScope, dataNames, expectedProducer, timeoutMs,
+            std::move(shouldCancel), std::move(onFirstReadStarted), phase,
+            std::move(onValidatedData), maxOutstanding, std::move(localWorkObserver), nullptr);
+    }
+
+    ServiceProvider::ExactDataFetchOperation
+    ServiceProvider::CollaborationContext::startAuthenticatedExactDataBatch(
+        const KeyScope& keyScope, const std::vector<ndn::Name>& dataNames,
+        const ndn::Name& expectedProducer, int timeoutMs,
+        std::function<bool()> shouldCancel,
+        std::function<void(std::exception_ptr)> onFirstReadStarted,
+        ExactDataFetchPhase phase, std::function<bool()> onValidatedData,
+        std::size_t maxOutstanding, CollaborationLocalWorkObserver localWorkObserver,
+        const CollaborationTransferMetrics* memberAuth)
+    {
         return m_provider.startCollaborationSignedExactDataBatch(
             m_requestId, keyScope, dataNames, expectedProducer, timeoutMs,
             cancelWhenWorkNotCurrent(std::move(shouldCancel)),
             std::move(onFirstReadStarted), phase,
-            std::move(onValidatedData), std::move(localWorkObserver), maxOutstanding);
+            std::move(onValidatedData), std::move(localWorkObserver), maxOutstanding,
+            false, 0, {}, {}, {}, {}, false, {}, {}, std::nullopt, memberAuth);
     }
 
     void ServiceProvider::CollaborationContext::subscribe(
@@ -15036,13 +15065,24 @@ namespace ndn_service_framework
       return CRYPTO_memcmp(value.value(), expected.data(), expected.size()) == 0;
     }
 
+    ndn::security::SigningInfo
+    ServiceProvider::exactSigningInfo(ndn::KeyType type) const
+    {
+      const auto& cert = type == ndn::KeyType::RSA ? identityCert : signingCert;
+      if (getCertificateKeyType(cert) != type)
+        throw std::invalid_argument("requested exact Data signer unavailable");
+      return ndn::security::signingByCertificate(cert);
+    }
+
     bool
     ServiceProvider::matchesOriginalAuth(const ndn::Data& packet,
-                                         const CollaborationTransferMetrics* mac) const
+                                         const CollaborationTransferMetrics* auth) const
     {
-      if (packet.getSignatureType() != ndn::tlv::SignatureHmacWithSha256)
-        return !mac && validator->isProducerSignerAuthorized(packet, identity);
-      return mac && verifyCollaborationDataMac(packet, *mac->sessionMacKey, mac->memberAuthMode);
+      if (auth && auth->usesMac())
+        return verifyCollaborationDataMac(packet, *auth->sessionMacKey, auth->memberAuthMode);
+      return (!auth || matchesSignatureType(packet, auth->signatureKeyType)) &&
+             packet.getSignatureType() != ndn::tlv::SignatureHmacWithSha256 &&
+             validator->isProducerSignerAuthorized(packet, identity);
     }
 
     bool
@@ -15064,6 +15104,9 @@ namespace ndn_service_framework
             return false;
         }
         const auto* mac = metrics && metrics->usesMac() ? metrics : nullptr;
+        std::optional<ndn::security::SigningInfo> pinnedSigner;
+        if (metrics && metrics->signatureKeyType != ndn::KeyType::NONE)
+            pinnedSigner = exactSigningInfo(metrics->signatureKeyType);
         const auto freshness = ndn::time::milliseconds(
             freshnessMs <= 0 ? 60000 : freshnessMs);
         const auto workObserver = metrics != nullptr ? metrics->localWorkObserver :
@@ -15176,7 +15219,7 @@ namespace ndn_service_framework
             if (existing) {
                 const auto& content = existing->getContent();
                 if (existing->getName() != object.first ||
-                    !matchesOriginalAuth(*existing, mac) ||
+                    !matchesOriginalAuth(*existing, metrics) ||
                     existing->getContentType() != ndn::tlv::ContentType_Blob ||
                     existing->getFinalBlock().has_value() ||
                     existing->getFreshnessPeriod() != freshness ||
@@ -15214,7 +15257,7 @@ namespace ndn_service_framework
             else {
                 runWithLocalWorkObserver(workObserver, "core-tensor-data-sign", [&] {
                     (m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain)
-                        .sign(*data, m_signingInfo);
+                        .sign(*data, pinnedSigner ? *pinnedSigner : m_signingInfo);
                 });
                 bool producerAuthorized = false;
                 runWithLocalWorkObserver(workObserver, "core-tensor-data-producer-admission", [&] {
@@ -15357,14 +15400,13 @@ namespace ndn_service_framework
     {
         if (m_fetchStopping->load() || (current && !current())) return false;
         if (originals.empty()) return false;
-        const auto* mac = metrics && metrics->usesMac() ? metrics : nullptr;
         std::size_t payloadBytes = 0, wireBytes = 0;
         std::unique_lock<std::mutex> immutableLock(_cache_mutex);
         std::map<ndn::Name, const ndn::Data*> expected;
         for (const auto& packet : originals) {
             if (!packet || !identity.isPrefixOf(packet->getName()))
                 throw std::invalid_argument("exact original Producer mismatch");
-            if (!matchesOriginalAuth(*packet, mac))
+            if (!matchesOriginalAuth(*packet, metrics))
                 throw std::invalid_argument("exact original Producer mismatch");
             if (!expected.emplace(packet->getName(), packet.get()).second)
                 throw std::invalid_argument("duplicate exact original replay Name");
@@ -15877,6 +15919,7 @@ namespace ndn_service_framework
             CollaborationMemberAuthMode memberMode =
                 CollaborationMemberAuthMode::AsymmetricSignature;
             std::shared_ptr<const std::vector<std::uint8_t>> memberMacKey;
+            ndn::KeyType signatureKeyType = ndn::KeyType::NONE;
             std::atomic<bool> completed{false};
             std::atomic<std::size_t> attempts{0};
             std::atomic<bool> networkCompleted{false};
@@ -16044,6 +16087,12 @@ namespace ndn_service_framework
                 state->slots[member].memberMode = memberAuth->memberAuthMode;
                 state->slots[member].memberMacKey = memberAuth->sessionMacKey;
             }
+        }
+        else if (memberAuth && memberAuth->signatureKeyType != ndn::KeyType::NONE) {
+            // The manifest authenticates its digest-signed pages and members.
+            const auto count = manifestRead ? 1U : state->slots.size();
+            for (std::size_t i = 0; i < count; ++i)
+                state->slots[i].signatureKeyType = memberAuth->signatureKeyType;
         }
         state->remaining -= optionalSlots.size();
         state->maxRetainedWireBytes = maxRetainedWireBytes;
@@ -17452,6 +17501,10 @@ namespace ndn_service_framework
                         if (slot->optional) {
                             std::lock_guard<std::mutex> lock(state->mutex);
                             state->metrics.repairWireBytes += data.wireEncode().size();
+                        }
+                        if (!matchesSignatureType(data, slot->signatureKeyType)) {
+                            finish({}, "exact Data signature algorithm mismatch");
+                            return;
                         }
                         if (state->manifest) {
                             const auto& wire = data.wireEncode();

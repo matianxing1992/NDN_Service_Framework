@@ -363,7 +363,7 @@ operationEncodedSize(const GroupOperationV1& operation)
 }
 
 // V1/V2 remain byte-compatible with the original full and compact layouts.
-// V3/V4 bind support flags and edge envelope commitments explicitly.
+// V3/V4 bind the pair commitments. V5/V6 bind the group policy as well.
 bool
 hasEdgeFields(const GroupCapabilityV1& capability)
 {
@@ -376,6 +376,17 @@ hasEdgeFields(const GroupCapabilityV1& capability)
 std::set<std::string>
 edgeProviders(const GroupCapabilityV1& capability)
 {
+  if (capability.groupMac) {
+    std::set<std::string> members;
+    for (const auto& member : capability.orderedMembers) {
+      if (!member.supportsEdgeSalt)
+        throw std::invalid_argument("group MAC requires unanimous support");
+      members.insert(member.provider);
+    }
+    if (members.size() < 2)
+      throw std::invalid_argument("group MAC requires multiple Providers");
+    return members;
+  }
   if (!hasEdgeFields(capability))
     return {};
   std::set<std::string> ranks;
@@ -876,10 +887,10 @@ GroupCapabilityV1::validate() const
       throw std::invalid_argument("GroupCapabilityV1 key commitment mismatch");
     }
   }
-  if (!wrappedEdgeSaltDigestByProvider.empty()) {
+  if (groupMac || !wrappedEdgeSaltDigestByProvider.empty()) {
     const auto endpoints = edgeProviders(*this);
     if (endpoints.size() != wrappedEdgeSaltDigestByProvider.size())
-      throw std::invalid_argument("edge salt requires one supported Provider pair");
+      throw std::invalid_argument("edge salt commitments do not cover the admitted Providers");
     for (const auto& [provider, digest] : wrappedEdgeSaltDigestByProvider) {
       if (!endpoints.count(provider) || digest.empty() ||
           wrappedEpochKeyByProvider.count(provider) != wrappedEdgeSaltByProvider.count(provider)) {
@@ -913,7 +924,9 @@ GroupCapabilityV1::encodeFields(bool includeDigest, bool compactOperations) cons
   Bytes output;
   if (!compactOperations) output.reserve(canonicalSize);
   const bool extended = hasEdgeFields(*this);
-  if (extended)
+  if (groupMac)
+    appendString(output, compactOperations ? "GroupCapabilityV6" : "GroupCapabilityV5");
+  else if (extended)
     appendString(output, compactOperations ? "GroupCapabilityV4" : "GroupCapabilityV3");
   else
     appendString(output, compactOperations ? "GroupCapabilityV2" : "GroupCapabilityV1");
@@ -1168,6 +1181,7 @@ ProviderGroupCoordinator::createCapabilityImpl(
   m_capability.attemptId = std::move(attemptId);
   m_capability.planDigest = std::move(planDigest);
   m_capability.groupId = std::move(groupId);
+  m_capability.groupMac = m_options.groupMac;
   m_capability.epoch = epoch;
   m_capability.orderedMembers = std::move(orderedMembers);
   m_capability.permittedOperations = std::move(permittedOperations);
@@ -1417,13 +1431,16 @@ ProviderGroupCoordinator::decodeCapability(const ProviderGroupBytes& wire)
   }
   WireCursor cursor(wire);
   const auto marker = cursor.readString();
-  const bool extended = marker == "GroupCapabilityV3" || marker == "GroupCapabilityV4";
-  const bool compact = marker == "GroupCapabilityV2" || marker == "GroupCapabilityV4";
+  const bool groupMac = marker == "GroupCapabilityV5" || marker == "GroupCapabilityV6";
+  const bool extended = groupMac || marker == "GroupCapabilityV3" || marker == "GroupCapabilityV4";
+  const bool compact = marker == "GroupCapabilityV2" || marker == "GroupCapabilityV4" ||
+                       marker == "GroupCapabilityV6";
   if (!compact && !extended && marker != "GroupCapabilityV1") {
     throw std::invalid_argument("invalid GroupCapabilityV1 marker");
   }
 
   GroupCapabilityV1 capability;
+  capability.groupMac = groupMac;
   capability.requestId = cursor.readString();
   capability.attemptId = cursor.readString();
   capability.planDigest = cursor.readString();
@@ -1523,7 +1540,8 @@ ProviderGroupCoordinator::decodeCapability(const ProviderGroupBytes& wire)
     }
   }
   const auto saltDigestCount = extended ? cursor.readU64() : 0;
-  if (saltDigestCount > 2) {
+  const auto saltLimit = groupMac ? memberCount : 2;
+  if (saltDigestCount > saltLimit) {
     throw std::invalid_argument(
       "GroupCapabilityV1 edge salt commitment count exceeds bound");
   }
@@ -1550,7 +1568,7 @@ ProviderGroupCoordinator::decodeCapability(const ProviderGroupBytes& wire)
     }
   }
   const auto saltProjectionCount = extended ? cursor.readU64() : 0;
-  if (saltProjectionCount > 2) {
+  if (saltProjectionCount > saltLimit) {
     throw std::invalid_argument(
       "GroupCapabilityV1 edge salt projection count exceeds bound");
   }

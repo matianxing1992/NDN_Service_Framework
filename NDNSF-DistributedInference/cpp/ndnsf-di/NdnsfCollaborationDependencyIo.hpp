@@ -72,19 +72,14 @@ public:
   void
   enableExpertDirectionMac(bool gather = false);
 
-  /** Keep the Producer-signature path for this IO's data transfer.
-   *
-   *  The shared edge salt is the default for collaboration data transfer: when
-   *  a key is provisioned, members and the manifest root are authenticated by
-   *  their per-object MAC. Setting this to true restores the Producer
-   *  signature path (the mechanism that remains available for edges that need
-   *  third-party verifiability, non-repudiation or several participants). */
+  /** Require Producer signatures, optionally pinning the certificate algorithm. */
   void
-  setSignaturePathOnly(bool enabled)
+  setSignaturePathOnly(bool enabled, ndn::KeyType key = ndn::KeyType::NONE)
   {
     if (enabled && (m_dispatchMacKey || m_sessionMacKey))
       throw std::logic_error("cannot combine a MAC session with mandatory signatures");
     m_signaturePathOnly = enabled;
+    m_signatureKeyType = enabled ? key : ndn::KeyType::NONE;
   }
 
   /** Compare root-first and fixed-window retrieval with identical admission. */
@@ -181,7 +176,7 @@ private:
   memberKey(const DependencyEdge& edge) const;
 
   void
-  configureMac(const DependencyEdge& edge,
+  configureAuthentication(const DependencyEdge& edge,
                ndn_service_framework::CollaborationTransferMetrics& metrics,
                std::shared_ptr<const std::vector<std::uint8_t>> key) const;
 
@@ -213,11 +208,12 @@ private:
   std::shared_ptr<const std::vector<std::uint8_t>> m_sessionMacKey;
   std::shared_ptr<const std::vector<std::uint8_t>> m_dispatchMacKey;
   std::shared_ptr<const std::vector<std::uint8_t>> m_returnMacKey;
-  // The signed pair admits at most two distinct Producer ranks per invocation.
+  // One group key or at most two directional keys per capability.
   mutable std::mutex m_directionMutex;
   mutable std::unordered_map<std::string,
     std::shared_ptr<const std::vector<std::uint8_t>>> m_directionKeys;
   bool m_signaturePathOnly = false;
+  ndn::KeyType m_signatureKeyType = ndn::KeyType::NONE;
   bool m_prefetchManifestMembers = true;
   bool m_memberOnly = false;
   const bool m_collectTransferObservations;

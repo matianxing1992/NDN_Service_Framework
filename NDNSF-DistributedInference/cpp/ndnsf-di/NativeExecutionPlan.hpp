@@ -6,6 +6,7 @@
 #include <ndn-cxx/encoding/block.hpp>
 #include <ndn-cxx/encoding/buffer.hpp>
 #include <ndn-cxx/name.hpp>
+#include <ndn-cxx/security/security-common.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -159,6 +160,23 @@ inline constexpr std::uint32_t NATIVE_MAX_PREFILL_CHUNKS_V1 = 1024;
 /** Per-role publication limits, also used for pre-Selection admission. */
 inline constexpr std::uint64_t NATIVE_EXACT_MEMORY_BYTES = 64ULL << 20;
 inline constexpr std::uint64_t NATIVE_EXACT_OBJECTS = 8192;
+/** Provider policy for internal tensor Data. The first profile is the default. */
+struct NativeTensorAuthProfile
+{
+  const char* name;
+  const char* capability;
+  ndn::KeyType signatureKeyType;
+  bool useManifest;
+};
+
+inline constexpr NativeTensorAuthProfile NATIVE_TENSOR_AUTH_PROFILES[] = {
+  {"hmac-salt", "tensor-group-mac-v1", ndn::KeyType::NONE, true},
+  {"rsa", "tensor-rsa-v1", ndn::KeyType::RSA, false},
+  {"ecdsa", "tensor-ecdsa-v1", ndn::KeyType::EC, false},
+  {"rsa-manifest", "tensor-rsa-manifest-v1", ndn::KeyType::RSA, true},
+  {"ecdsa-manifest", "tensor-ecdsa-manifest-v1", ndn::KeyType::EC, true},
+};
+inline constexpr auto NATIVE_GROUP_TENSOR_MAC_V1 = NATIVE_TENSOR_AUTH_PROFILES[0].capability;
 inline constexpr const char* NATIVE_DIRECTIONAL_TENSOR_V1 = "tensor-direction-members-v1";
 inline constexpr const char* NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1 = "tp-shared-partial-v1";
 /** Provider can materialize an ONNX Conv input-channel partial and suffix bias. */

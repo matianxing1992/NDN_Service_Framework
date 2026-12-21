@@ -252,6 +252,7 @@ struct NativeProviderHandlerConfig
   // beyond the plaintext segment payload.
   std::size_t maxSegmentSize = 7000;
   bool segmentManifestEnabled = true;
+  ndn::KeyType tensorSignatureKeyType = ndn::KeyType::NONE;
   bool tensorOnDemand = false;
   std::uint32_t onnxCpuThreads = 1;
   int freshnessMs = 60000;

@@ -169,14 +169,15 @@ namespace ndn_service_framework{
     struct CollaborationTransferMetrics
     {
         /** SessionMac derives a key per name. DirectionMac takes a 32-byte
-         * key already scoped by an admitted two-party plan and direction.
+         * key already scoped to an admitted group or direction.
          * Both authenticate each packet's entire signed portion. */
         using MemberAuthMode = CollaborationMemberAuthMode;
         MemberAuthMode memberAuthMode = MemberAuthMode::AsymmetricSignature;
+        /** Pin the certificate algorithm for exact Data or its manifest root.
+         * NONE retains the default signer and normal trust-schema policy. */
+        ndn::KeyType signatureKeyType = ndn::KeyType::NONE;
         std::shared_ptr<const std::vector<std::uint8_t>> sessionMacKey;
-        /** Authenticate the manifest root with the selected MAC too. The
-         *  approved Spec 285 edge-salt exception uses this; the default keeps
-         *  the root on its Producer signature. */
+        /** Authenticate the manifest root with the selected MAC too. */
         bool rootUsesMemberMac = false;
         /** Prefetch every known exact name when the admitted wire budget permits. */
         bool prefetchWhole = false;
@@ -186,7 +187,8 @@ namespace ndn_service_framework{
         {
           if (memberAuthMode == MemberAuthMode::AsymmetricSignature)
             return false;
-          if ((memberAuthMode != MemberAuthMode::SessionMac &&
+          if (signatureKeyType != ndn::KeyType::NONE ||
+              (memberAuthMode != MemberAuthMode::SessionMac &&
                memberAuthMode != MemberAuthMode::DirectionMac) ||
               !sessionMacKey || sessionMacKey->empty() ||
               (memberAuthMode == MemberAuthMode::DirectionMac && sessionMacKey->size() != 32))
@@ -1287,6 +1289,14 @@ namespace ndn_service_framework{
                 friend class ndnsf::di::NdnsfCollaborationDependencyIo;
                 friend struct test::ExactPublicationOracle;
                 friend struct test::Spec226RecoveryOracle;
+                ExactDataFetchOperation startAuthenticatedExactDataBatch(
+                    const KeyScope& keyScope, const std::vector<ndn::Name>& dataNames,
+                    const ndn::Name& expectedProducer, int timeoutMs,
+                    std::function<bool()> shouldCancel,
+                    std::function<void(std::exception_ptr)> onFirstReadStarted,
+                    ExactDataFetchPhase phase, std::function<bool()> onValidatedData,
+                    std::size_t maxOutstanding, CollaborationLocalWorkObserver localWorkObserver,
+                    const CollaborationTransferMetrics* memberAuth);
                 VerifiedExactDataFetchOperation startVerifiedSignedExactDataBatchImpl(
                     KeyScope keyScope, const CollaborationRole& producerRole,
                     const std::vector<ndn::Name>& dataNames,
@@ -3283,8 +3293,9 @@ namespace ndn_service_framework{
                 const std::vector<std::pair<ndn::Name, ndn::Buffer>>& objects,
                 int freshnessMs,
                 CollaborationTransferMetrics* metrics);
+            ndn::security::SigningInfo exactSigningInfo(ndn::KeyType type) const;
             bool matchesOriginalAuth(const ndn::Data& packet,
-                                     const CollaborationTransferMetrics* mac) const;
+                                     const CollaborationTransferMetrics* auth) const;
             bool publishCollaborationOwnedExactData(
                 const ndn::Name& requestId, const std::string& keyScope,
                 const std::vector<std::pair<ndn::Name, ndn::Buffer>>& objects,

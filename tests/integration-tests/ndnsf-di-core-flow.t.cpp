@@ -8113,6 +8113,10 @@ struct Spec231DiAdmissionControl
   unsigned onnxCpuThreads = 1;
   static constexpr unsigned SEGMENT_BYTES = 1400;
   std::uint64_t retentionBudget = 0;
+  bool offerGroupMac = false;
+  bool legacySecond = false;
+  size_t tensorPackets = 0;
+  size_t macPackets = 0;
   size_t directionalPackets = 0;
   std::array<bool, 2> retentionScope{};
   bool observeDependencyRoute = false;
@@ -8403,6 +8407,15 @@ spec231ConnectPeers(ndn_service_framework::test::NdnsfIntegrationEnvironment& en
     bridges.emplace_back(environment.providerFace(source).onSendData.connect(
       [&, source, destination](const ndn::Data& original) {
         ndn::Data packet(original);
+        if (control.offerGroupMac) {
+          const auto parsed = ndn_service_framework::parseProducerDataName(
+            packet.getName(), environment.provider(source).getName());
+          if (parsed && parsed->nameSpace == "NDNSF-DI" && parsed->category == "tensor") {
+            ++control.tensorPackets;
+            if (packet.getSignatureType() == ndn::tlv::SignatureHmacWithSha256)
+              ++control.macPackets;
+          }
+        }
         if (source == 0 && packet.getSignatureType() == ndn::tlv::SignatureHmacWithSha256) {
           const auto name = ndn_service_framework::parseProducerDataName(
             packet.getName(), environment.provider(source).getName());
@@ -9055,8 +9068,11 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
     offerConfig.capabilities.emplace_back(detail::NATIVE_EXACT_RETENTION_SCOPE);
     offerConfig.tensorRetentionBytes = NATIVE_EXACT_MEMORY_BYTES;
     offerConfig.onnxCpuThreads = spec231->onnxCpuThreads;
+    if (spec231->offerGroupMac)
+      offerConfig.capabilities.emplace_back(NATIVE_GROUP_TENSOR_MAC_V1);
     if (spec231->retentionBudget) {
-      offerConfig.capabilities.emplace_back(NATIVE_DIRECTIONAL_TENSOR_V1);
+      if (!spec231->offerGroupMac)
+        offerConfig.capabilities.emplace_back(NATIVE_DIRECTIONAL_TENSOR_V1);
       offerConfig.tensorRetentionBytes = spec231->retentionBudget;
     }
   }
@@ -9193,6 +9209,10 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
   NativeProviderOfferV3Config alternateOfferConfig;
   if (alternateProvider) {
     alternateOfferConfig = offerConfig;
+    if (spec231 && spec231->legacySecond) {
+      auto& caps = alternateOfferConfig.capabilities;
+      caps.erase(std::remove(caps.begin(), caps.end(), NATIVE_GROUP_TENSOR_MAC_V1), caps.end());
+    }
     alternateOfferConfig.provider = alternateProviderName;
     if (spec231 && !selectionProvisionedRoles) alternateOfferConfig.acceptedRoles = {roleB};
     alternateOfferConfig.bootEpoch = alternateProviderName + ":" +
@@ -9275,8 +9295,10 @@ runR4B6RealProviderConversationCase(bool exerciseReplacement = false,
           nativeCanonicalJson(NativeJson{{"schema", "ndnsf-di-tensor-transport-v1"},
             {"boot_epoch", localOfferConfig.bootEpoch}, {"segment_payload_bytes",
               Spec231DiAdmissionControl::SEGMENT_BYTES}});
-        decision.providerCapabilityFields[NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD] =
-          NATIVE_GENERATION_SEGMENT_MANIFEST_CAPABILITY;
+        if (std::find(localOfferConfig.capabilities.begin(), localOfferConfig.capabilities.end(),
+                      NATIVE_DIRECTIONAL_TENSOR_V1) != localOfferConfig.capabilities.end())
+          decision.providerCapabilityFields[NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD] =
+            NATIVE_GENERATION_SEGMENT_MANIFEST_CAPABILITY;
       }
       if (spec196TargetedPlacement) {
         NativeProviderOfferV4Config config;
@@ -10898,6 +10920,23 @@ BOOST_AUTO_TEST_CASE(Spec293FinalGenerationRejectsInsufficientRetentionBeforeSel
   BOOST_CHECK(!control.retentionScope[0] && !control.retentionScope[1]);
   BOOST_CHECK_EQUAL(control.entered[0][0].load(), 0U);
   BOOST_CHECK_EQUAL(control.entered[1][0].load(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(Spec293GroupMacRequiresBothOffersAndCoversFeedback)
+{
+  for (bool legacy : {false, true}) {
+    Spec231DiAdmissionControl control(Spec231DiFault::NONE);
+    // Retention must use sealed byte counts even without manifest support.
+    control.retentionBudget = 1ULL << 20;
+    control.offerGroupMac = true;
+    control.legacySecond = legacy;
+    runAuthenticatedPipelineRouteCase(control);
+    BOOST_REQUIRE_GT(control.tensorPackets, 0U);
+    BOOST_CHECK_EQUAL(control.macPackets, legacy ? 0U : control.tensorPackets);
+    for (size_t role = 0; role < 2; ++role)
+      for (size_t epoch = 0; epoch < 2; ++epoch)
+        BOOST_CHECK_EQUAL(control.completed[role][epoch].load(), 1U);
+  }
 }
 
 BOOST_AUTO_TEST_CASE(Spec293FinalGenerationReleasesPairedPackets)

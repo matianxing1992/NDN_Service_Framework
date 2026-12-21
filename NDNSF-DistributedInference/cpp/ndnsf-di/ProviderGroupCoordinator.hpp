@@ -79,9 +79,8 @@ struct GroupCapabilityV1
   std::map<std::string, std::string> wrappedEpochKeyDigestByProvider;
   /** Delivery projection: all envelopes at the sealer, one at a Provider. */
   std::map<std::string, ProviderGroupBytes> wrappedEpochKeyByProvider;
-  /** Edge salt (approved Spec 285 edge-salt exception): one random salt per
-   *  capability edge, wrapped to that edge's endpoints and kept once per
-   *  Provider (an object key is derived from it and the object name). */
+  /** One random salt per capability, wrapped separately for each admitted
+   *  endpoint of the pair or each member of the selected group. */
   std::map<std::string, ProviderGroupBytes> wrappedEdgeSaltByProvider;
   std::map<std::string, std::string> wrappedEdgeSaltDigestByProvider;
   std::string capabilityDigest;
@@ -89,6 +88,8 @@ struct GroupCapabilityV1
 
   // One active representation; V2 preserves authenticated logical order lazily.
   std::vector<GroupOperationRunV1> operationRuns;
+  /** All selected members authenticate internal tensor Data with one group key. */
+  bool groupMac = false;
 
   std::size_t operationCount() const;
   GroupOperationV1 operation(std::uint64_t operationIndex) const;
@@ -160,13 +161,15 @@ struct ProviderGroupCoordinatorOptions
   VerifyFn verifyManifest;
   // When explicit callbacks are absent, the coordinator uses HMAC-SHA256
   // with the request-scoped epoch key.  The outer authenticated Selection
-  // binds the capability issuer; signed SVSPubSub Data binds the producer
-  // transport identity.  The inner MAC prevents tampering/replay across
+  // binds the capability issuer. Group MACs authenticate membership only.
+  // The inner MAC prevents tampering/replay across
   // request, attempt, group, epoch, and operation bindings.
   std::size_t maxSegments = 1U << 20;
   std::uint64_t maxInflightBytes = 64ULL << 20;
   /** Request observation owner; the coordinator never extends its lifetime. */
   std::weak_ptr<NativeWorkStatistics> workStatistics;
+  /** Issuer only. Requires an affirmative offer from every group member. */
+  bool groupMac = false;
 };
 
 struct SealedCollectiveOperationV1

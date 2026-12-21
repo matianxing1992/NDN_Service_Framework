@@ -817,7 +817,8 @@ enum class ReadyExecutor { DEFAULT, APPLICATION, CORE_FETCH, CORE_HANDLER };
 void
 runTransfer(const std::string& mode, bool enableSpeculation = true,
             std::size_t repeatedFetches = 0, std::size_t prefetchWorkerCount = 0,
-            bool checkpointFinalize = false, ReadyExecutor readyExecutor = ReadyExecutor::DEFAULT)
+            bool checkpointFinalize = false, ReadyExecutor readyExecutor = ReadyExecutor::DEFAULT,
+            bool groupMac = false)
 {
   const bool collectTransferObservations = mode != "inline-quiet";
   const bool shareApplicationWorker = readyExecutor == ReadyExecutor::APPLICATION;
@@ -1129,11 +1130,15 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       ndn::Buffer(key.begin(), key.end()), publicKey);
     return ProviderGroupBytes(wrapped.begin(), wrapped.end());
   };
-  if (pair) {
+  options.groupMac = groupMac;
+  if (pair || groupMac) {
     options.localProvider = producer.getName().toUri();
     options.unwrapEpochKey = [&](const std::string& recipient, const ProviderGroupBytes& wrapped) {
       const auto certificate = recipient == producer.getName().toUri()
-        ? producer.getSigningCertificateName() : consumer.getSigningCertificateName();
+        ? producer.getSigningCertificateName()
+        : sharedFanout && recipient == environment.provider(2).getName().toUri()
+          ? environment.provider(2).getSigningCertificateName()
+          : consumer.getSigningCertificateName();
       const auto key = unwrapSelectionGatedInputKey(
         ndn::Buffer(wrapped.begin(), wrapped.end()), certificate, environment.keyChain());
       return ProviderGroupBytes(key.begin(), key.end());
@@ -1152,6 +1157,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
         ndn::Name(expectedManifestUri).getPrefix(-1).isPrefixOf(data.getName());
     }
     if (tensorPacket) {
+      if (groupMac)
+        BOOST_CHECK_EQUAL(data.getSignatureType(), ndn::tlv::SignatureHmacWithSha256);
       ++packets;
       const auto& wire = data.wireEncode();
       const ndn::Buffer bytes(wire.begin(), wire.end());
@@ -1220,6 +1227,10 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     const auto name = environment.provider(2).getName().toUri();
     members.push_back({name, 2, "offer-second-consumer", name});
   }
+  if (groupMac) {
+    for (auto& member : members)
+      member.supportsEdgeSalt = true;
+  }
   const auto capability = producerCoordinator->createCapability(
       requestId.toUri(), "attempt-1", planDigest, groupId, 3, std::move(members),
       permittedOperations, inflightBudget,
@@ -1229,9 +1240,9 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
                              holdManifestMember)
     ? makeNativeWorkStatistics() : nullptr;
   if (mode == "prefetch") options.workStatistics = consumerWork;
-  if (pair) options.localProvider = consumer.getName().toUri();
+  if (pair || groupMac) options.localProvider = consumer.getName().toUri();
   auto consumerCoordinator = std::make_shared<ProviderGroupCoordinator>(options);
-  if (pair) {
+  if (pair || groupMac) {
     consumerCoordinator->installCapability(capability.projectForProvider(options.localProvider),
                                             {}, true);
   }
@@ -2334,9 +2345,13 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     auto& other = environment.provider(2);
     auto& otherFace = environment.providerFace(2);
     const auto otherProvider = other.getName().toUri();
+    if (groupMac) options.localProvider = otherProvider;
     auto otherCoordinator = std::make_shared<ProviderGroupCoordinator>(options);
-    otherCoordinator->installCapability(capability,
-      producerCoordinator->epochKeyForProvider(otherProvider), true);
+    if (groupMac)
+      otherCoordinator->installCapability(capability.projectForProvider(otherProvider), {}, true);
+    else
+      otherCoordinator->installCapability(capability,
+        producerCoordinator->epochKeyForProvider(otherProvider), true);
     auto otherEdge = edge;
     otherEdge.consumerRole = "S1R1";
     auto otherAssignment = consumerAssignment;
@@ -3449,6 +3464,44 @@ BOOST_AUTO_TEST_CASE(SerialMemberGuardCancelsOutstandingInterestsOnReader)
 BOOST_AUTO_TEST_CASE(SerialReplyPreparationFailureCancelsOutstandingInterests)
 {
   runTransfer("serial-member-prepare-failure", true, 0, 1);
+}
+
+BOOST_AUTO_TEST_CASE(ExactBatchPinsCertificateAlgorithmOnReadAndReplay)
+{
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 2;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  environment.disconnectProviderPeerTransportForTest();
+  auto& producer = environment.provider(0);
+  auto& consumer = environment.provider(1);
+  auto& face = environment.providerFace(1);
+  const auto name = ndn::Name(producer.getName()).append("pinned-signature");
+  CollaborationTransferMetrics auth;
+  auth.signatureKeyType = ndn::KeyType::RSA;
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  BOOST_REQUIRE(Oracle::publish(producer, name, ndn::Buffer{1}, originals, &auth));
+  BOOST_REQUIRE_EQUAL(originals.size(), 1U);
+  BOOST_CHECK_EQUAL(originals[0]->getSignatureType(), ndn::tlv::SignatureSha256WithRsa);
+  auth.signatureKeyType = ndn::KeyType::EC;
+  BOOST_CHECK_THROW(Oracle::replay(producer, originals, &auth), std::invalid_argument);
+  bool issued = false;
+  ndn::signal::ScopedConnection connection =
+    face.onSendInterest.connect([&] (const ndn::Interest& interest) {
+      if (interest.getName() == name) issued = true;
+    });
+  for (auto key : {ndn::KeyType::EC, ndn::KeyType::RSA}) {
+    issued = false;
+    auth.signatureKeyType = key;
+    auto fetch = Oracle::fetchContent(consumer, {name}, producer.getName(), auth, 0);
+    environment.pumpUntil([&] { return issued; });
+    BOOST_REQUIRE(issued);
+    face.receive(*originals.front());
+    environment.pumpUntil([&] { return fetch.wait_for(0ms) == std::future_status::ready; });
+    BOOST_CHECK_EQUAL(fetch.get().has_value(), key == ndn::KeyType::RSA);
+  }
 }
 
 BOOST_AUTO_TEST_CASE(AuthenticatedMemberContentChargesFullWire)
@@ -4597,6 +4650,18 @@ BOOST_AUTO_TEST_CASE(SharedTpPartialRequestsEverySegmentBeforeRoot)
 {
   runTransfer("shared-tp-window", true);
 }
+BOOST_AUTO_TEST_CASE(GroupMacCoversManifestExactInlineAndFeedbackData)
+{
+  for (const auto* mode : {"shared-tp-window", "shared-tp-partial", "prefetch",
+                           "inline-members", "feedback-semantic"}) {
+    BOOST_TEST_CONTEXT(mode) {
+      const bool inlineRoot = std::string_view(mode) == "inline-members";
+      runTransfer(mode, true, 0, inlineRoot ? 1 : 0, false,
+                  inlineRoot ? ReadyExecutor::CORE_FETCH : ReadyExecutor::DEFAULT, true);
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(SharedTpPartialReachesTwoProvidersAsOneOriginal)
 {
   runTransfer("shared-tp-partial", false);

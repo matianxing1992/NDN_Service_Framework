@@ -741,6 +741,51 @@ BOOST_AUTO_TEST_CASE(CapabilityLookupIndexTracksCreatedInstalledAndReplacedRoute
   BOOST_CHECK_THROW(createdExplicit.findOperation(21), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(GroupMacBindsAllReadersAndProjectsOnlyLocalSalt)
+{
+  auto options = makeCoordinatorOptions();
+  options.groupMac = true;
+  options.randomBytes = [value = 0] (std::size_t n) mutable {
+    return ProviderGroupBytes(n, ++value);
+  };
+  ProviderGroupCoordinator issuer(options);
+  auto op = makeGroupOperation();
+  op.consumerRanks = {"1", "2"};
+  const auto full = issuer.createCapabilityFromRuns("/request/mac", "attempt-1", "plan", "g", 1,
+    {{"/P0", 0, "a", "/P0/t", true}, {"/P1", 1, "b", "/P1/t", true},
+     {"/P2", 2, "c", "/P2/t", true}}, {{op, 8, 4}}, 32, 100, 500);
+  BOOST_REQUIRE(full.groupMac);
+  BOOST_REQUIRE_EQUAL(full.wrappedEdgeSaltByProvider.size(), 3U);
+  for (const auto& member : full.orderedMembers) {
+    auto wire = ProviderGroupCoordinator::encodeCapability(full.projectForProvider(member.provider));
+    auto local = ProviderGroupCoordinator::decodeCapability(wire);
+    BOOST_REQUIRE(local.groupMac);
+    BOOST_CHECK_EQUAL(local.capabilityDigest, full.capabilityDigest);
+    BOOST_REQUIRE_EQUAL(local.wrappedEdgeSaltByProvider.size(), 1U);
+    BOOST_CHECK_EQUAL(local.wrappedEdgeSaltByProvider.count(member.provider), 1U);
+    options.localProvider = member.provider;
+    options.unwrapEpochKey = [] (const std::string& provider, const ProviderGroupBytes& wrapped) {
+      return ProviderGroupBytes(wrapped.begin() + provider.size() + 1, wrapped.end());
+    };
+    ProviderGroupCoordinator receiver(options);
+    receiver.installCapability(local, {}, true);
+    BOOST_CHECK(receiver.unwrapEdgeSalt(32) == ProviderGroupBytes(32, 2));
+    BOOST_CHECK_THROW(receiver.unwrapEdgeSalt(33), std::invalid_argument);
+    local.wrappedEdgeSaltByProvider.at(member.provider).back() ^= 1;
+    BOOST_CHECK_THROW(local.validate(), std::invalid_argument);
+  }
+  auto bad = full;
+  bad.orderedMembers.back().supportsEdgeSalt = false;
+  BOOST_CHECK_THROW(bad.validate(), std::invalid_argument);
+  bad = full;
+  bad.wrappedEdgeSaltByProvider.clear();
+  bad.wrappedEdgeSaltDigestByProvider.clear();
+  BOOST_CHECK_THROW(bad.validate(), std::invalid_argument);
+  bad = full;
+  bad.groupMac = false;
+  BOOST_CHECK_THROW(bad.validate(), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(EdgeSaltFollowsTheInstalledCapability)
 {
   const std::string local = "/provider/P0";

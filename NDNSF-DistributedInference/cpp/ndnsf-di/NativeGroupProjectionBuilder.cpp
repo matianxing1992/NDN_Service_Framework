@@ -31,6 +31,7 @@ struct Group {
   std::string capabilityDigest;
   bool directionalMembers = false;
   bool usesDirectionalMembers = false;
+  bool groupMac = false;
 };
 }
 
@@ -98,17 +99,39 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     const auto id = "group-" + hash(NativeJson{{"plan", sealed.planDigest},
       {"component", component++}, {"members", entry.second}}).substr(7, 32);
     auto& group = groups[id]; group.providers = entry.second;
-    group.directionalMembers = !context.requireTensorSegmentManifests &&
-      core.generationContract.mode == "TOKEN_FINAL" && group.providers.size() == 2 &&
-      std::all_of(group.providers.begin(), group.providers.end(), [&](const auto& provider) {
-        const auto& caps = keys.offer(provider).observation().capabilities;
-        return std::find(caps.begin(), caps.end(), NATIVE_DIRECTIONAL_TENSOR_V1) != caps.end();
-      });
+    // A pinned certificate profile applies to both directions. Older peers
+    // can still negotiate the existing signed or pair transport at planning.
+    const NativeTensorAuthProfile* selected = nullptr;
+    bool unanimous = true;
+    bool directional = true;
+    for (const auto& provider : group.providers) {
+      const auto& caps = keys.offer(provider).observation().capabilities;
+      const auto supports = [&](const char* cap) {
+        return std::find(caps.begin(), caps.end(), cap) != caps.end();
+      };
+      const NativeTensorAuthProfile* offered = nullptr;
+      for (const auto& policy : NATIVE_TENSOR_AUTH_PROFILES) {
+        if (!supports(policy.capability)) continue;
+        if (offered || (selected && selected != &policy))
+          throw std::invalid_argument("DI_TENSOR_AUTH_PROFILE_MISMATCH");
+        offered = &policy;
+      }
+      if (offered) selected = offered;
+      else unanimous = false;
+      directional = directional && supports(NATIVE_DIRECTIONAL_TENSOR_V1);
+    }
+    const bool pinned = selected && selected->signatureKeyType != ndn::KeyType::NONE;
+    if (pinned && !unanimous)
+      throw std::invalid_argument("DI_TENSOR_AUTH_PROFILE_MISMATCH");
+    const bool allowMac = !context.requireTensorSegmentManifests && !pinned;
+    group.groupMac = allowMac && selected && unanimous && group.providers.size() >= 2;
+    group.directionalMembers = allowMac && directional && group.providers.size() == 2 &&
+      core.generationContract.mode == "TOKEN_FINAL";
     for (const auto& provider : group.providers) {
       group.rank.emplace(provider, group.rank.size()); groupByProvider.emplace(provider, id);
     }
   }
-  // The salt belongs to one pair for the whole capability, including all
+  // Member-only geometry still requires one pair for the whole capability, including all
   // compact operation runs. A local sampler has no remote feedback Data.
   for (const auto& edge : core.executionPlan.dependencies) {
     if (edge.operationKind == "TOKEN_FEEDBACK" && edge.producers == edge.consumers) continue;
@@ -280,8 +303,9 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     for (const auto& provider : group.providers)
       members.push_back({provider, group.rank.at(provider),
                          keys.offer(provider).observation().offerDigest, keys.endpoint(provider),
-                         group.usesDirectionalMembers});
+                         group.groupMac || group.usesDirectionalMembers});
     auto options = keys.options(); options.maxSegments = context.maxSegments; options.maxInflightBytes = maxBytes;
+    options.groupMac = group.groupMac;
     options.workStatistics = context.workStatistics;
     ProviderGroupCoordinator coordinator(options);
     const auto capability = coordinator.createCapabilityFromRuns(core.requestId, "attempt-" + std::to_string(core.attempt),

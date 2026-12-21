@@ -287,6 +287,7 @@ struct Options
   bool allowPreassembledDiagnostic = false;
   bool enableAdmissionLease = false;
   bool allowSelectionGenerationOptions = false;
+  NativeTensorAuthProfile tensorAuth = NATIVE_TENSOR_AUTH_PROFILES[0];
   bool segmentManifestEnabled = true;
   bool tensorOnDemand = false;
   std::uint32_t onnxCpuThreads = 1;
@@ -844,6 +845,7 @@ Options
 parseArgs(int argc, char** argv)
 {
   Options options;
+  std::optional<bool> manifestOverride;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     auto readValue = [&] {
@@ -1034,14 +1036,22 @@ parseArgs(int argc, char** argv)
     else if (arg == "--allow-selection-generation-options") {
       options.allowSelectionGenerationOptions = true;
     }
+    else if (arg == "--tensor-auth") {
+      const auto value = readValue();
+      const auto found = std::find_if(std::begin(NATIVE_TENSOR_AUTH_PROFILES),
+        std::end(NATIVE_TENSOR_AUTH_PROFILES), [&](const auto& item) { return value == item.name; });
+      if (found == std::end(NATIVE_TENSOR_AUTH_PROFILES))
+        throw std::invalid_argument("invalid --tensor-auth: " + value);
+      options.tensorAuth = *found;
+    }
     else if (arg == "--tensor-on-demand") {
       options.tensorOnDemand = true;
     }
     else if (arg == "--enable-segment-manifest") {
-      options.segmentManifestEnabled = true;
+      manifestOverride = true;
     }
     else if (arg == "--disable-segment-manifest") {
-      options.segmentManifestEnabled = false;
+      manifestOverride = false;
     }
     else if (arg == "--enable-admission-lease") {
       options.enableAdmissionLease = true;
@@ -1220,6 +1230,10 @@ parseArgs(int argc, char** argv)
     if (setenv("NDNSF_DI_CUDA_GPU_MEM_LIMIT_MB", value.c_str(), 1) != 0)
       throw std::runtime_error("cannot export CUDA GPU memory limit");
   }
+  if (options.tensorAuth.signatureKeyType != ndn::KeyType::NONE && manifestOverride &&
+      *manifestOverride != options.tensorAuth.useManifest)
+    throw std::invalid_argument("segment manifest setting conflicts with --tensor-auth");
+  options.segmentManifestEnabled = manifestOverride.value_or(options.tensorAuth.useManifest);
   return options;
 }
 
@@ -1564,6 +1578,7 @@ printUsage(const char* program)
     << "[--selection-offer-key-file <ed25519.pem>] "
     << "[--offer-backend <name>] [--offer-device <device>] "
     << "[--offer-can-provision] [--offer-has-model]\n"
+    << "[--tensor-auth hmac-salt|rsa|ecdsa|rsa-manifest|ecdsa-manifest] "
     << "[--onnx-cpu-threads <1..4096>] [--tensor-on-demand] [--compile-tp-onnx] "
     << "[--limit-cpu-millicores <positive>] [--limit-memory-mib <positive-MiB>] "
     << "[--limit-device-memory-mib <positive-MiB>] "
@@ -1817,7 +1832,9 @@ main(int argc, char** argv)
       // publications by the number of consumers in the on-demand control.
       config.capabilities.emplace_back(NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1);
       config.capabilities.emplace_back(NATIVE_RECEIVING_STAGE_SUM_CAPABILITY_V1);
-      if (!options.tensorOnDemand && options.segmentManifestEnabled)
+      config.capabilities.emplace_back(options.tensorAuth.capability);
+      if (options.tensorAuth.signatureKeyType == ndn::KeyType::NONE &&
+          options.segmentManifestEnabled && !options.tensorOnDemand)
         config.capabilities.emplace_back(NATIVE_DIRECTIONAL_TENSOR_V1);
       config.tensorRetentionBytes = options.exactPacketDiskMiB
         ? static_cast<std::uint64_t>(options.exactPacketDiskMiB) << 20 : NATIVE_EXACT_MEMORY_BYTES;
@@ -2041,6 +2058,13 @@ main(int argc, char** argv)
       const auto tensorSegmentBytes = options.tensorSegmentBytes;
       const auto tensorRecipient =
         ndn_service_framework::getRsaEncryptionCertificateOrThrow(keyChain, providerCert);
+      if (options.tensorAuth.signatureKeyType == ndn::KeyType::EC) {
+        const auto signer = provider->getSigningCertificateName();
+        const auto key = ndn::security::extractKeyNameFromCertName(signer);
+        if (keyChain.getPib().getIdentity(providerIdentity).getKey(key).getKeyType() != ndn::KeyType::EC)
+          throw std::invalid_argument("--tensor-auth requires an ECDSA signing certificate");
+      }
+      logRuntimeEvidence(std::string("NDNSF_DI_TENSOR_AUTH_PROFILE ") + options.tensorAuth.name);
       const auto& recipientBlock = tensorRecipient.wireEncode();
       if (nativeOfferConfig) {
         if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
@@ -2930,6 +2954,7 @@ main(int argc, char** argv)
             config.compileTpOnnx = options.compileTpOnnx;
             config.maxSegmentSize = tensorSegmentBytes;
             config.segmentManifestEnabled = options.segmentManifestEnabled;
+            config.tensorSignatureKeyType = options.tensorAuth.signatureKeyType;
             config.tensorOnDemand = options.tensorOnDemand;
             config.onnxCpuThreads = options.onnxCpuThreads;
             config.exactPacketDiskBudget =

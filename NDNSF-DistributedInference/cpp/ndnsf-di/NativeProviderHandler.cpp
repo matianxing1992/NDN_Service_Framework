@@ -4178,6 +4178,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
            selectionProjection->conversationStateReference || selectionProjection->protectedKvRestore))
         throw std::invalid_argument("AUTOMATIC_CONVERSATION_UNSUPPORTED");
 
+      bool offeredGroupMac = false;
       if (selectionGenerationOptions &&
           (!selectionProjection || !selectionProjection->generationContract.enabled ||
            selectionProjection->requestContractDigest.empty())) {
@@ -4228,6 +4229,8 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             failInvocation("DI_SELECTION_OFFER_MISMATCH");
             return;
           }
+          offeredGroupMac = std::find(offer.capabilities.begin(), offer.capabilities.end(),
+                                      NATIVE_GROUP_TENSOR_MAC_V1) != offer.capabilities.end();
           const auto directional = [](const auto& endpoint) {
             return (endpoint.segmentManifest && endpoint.segmentManifest->memberBytes) ||
               (endpoint.continuationSegmentManifest && endpoint.continuationSegmentManifest->memberBytes) ||
@@ -4519,6 +4522,13 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         logProviderBoundaryStdout("POST_GRANT_CONTINUING", stageRequestId,
                                   ctx.localProvider().toUri(), role);
       }
+      if (groupCoordinator && groupCoordinator->hasCapability() &&
+          groupCoordinator->capability().groupMac &&
+          (!offeredGroupMac || config.tensorSignatureKeyType != ndn::KeyType::NONE)) {
+        if (protectedRuntime) protectedRuntime->cancel("DI_SELECTION_GROUP_MAC_UNSUPPORTED");
+        failInvocation("DI_SELECTION_GROUP_MAC_UNSUPPORTED");
+        return;
+      }
       logProviderBoundaryStdout("POST_PROTECTED_GRANT_DONE", stageRequestId,
                                 ctx.localProvider().toUri(), role);
       const bool collectWorkerDiagnostics =
@@ -4545,10 +4555,10 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           prefetchWorkerCount != 0 && !useCoreFetchWorker
             ? state->getDependencyReadyWorkers(config.workerQueueCapacity) : nullptr,
           std::move(submitReady), collectWorkerDiagnostics, deferInlineRootSetup);
-        if (config.tensorOnDemand) {
+        if (config.tensorOnDemand)
           network->setManifestMemberPrefetch(false);
-          network->setSignaturePathOnly(true);
-        }
+        if (config.tensorSignatureKeyType != ndn::KeyType::NONE)
+          network->setSignaturePathOnly(true, config.tensorSignatureKeyType);
         return network;
       };
       std::shared_ptr<DependencyIo> io;
