@@ -401,6 +401,12 @@ generationEpochLineageTensorName();
 std::size_t
 generationEpochLineageWireSize(const GenerationEpochLineageV1& lineage);
 
+/** Encode borrowed activations and the generation binding into one owned wire image. */
+TensorBundle
+encodeGenerationBoundViews(std::string name, std::vector<NamedTensorView> views,
+                           const GenerationEpochLineageV1& lineage,
+                           const std::shared_ptr<NativeWorkStatistics>& workStatistics = {});
+
 TensorBundle
 attachGenerationEpochLineage(const TensorBundle& bundle,
                              const GenerationEpochLineageV1& lineage);

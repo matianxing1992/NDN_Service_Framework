@@ -3450,14 +3450,14 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   }
 
   NativeWorkScope outputWork(ctx.workStatistics, "onnx-output-convert", NativeWorkKind::LOCAL);
-  // Backing storage for a local result. `namedOutputs` borrows from these buffers (and from
-  // `auxiliaryOutputs` for passthrough values), so a LocalTensorBundle must keep all of them
-  // alive for exactly as long as it exposes views -- the whole reason a local value carries an
-  // owner instead of borrowing a frame.
+  // Host buffers (including completed device downloads) and passthrough
+  // tensors can be moved into the local result without moving their bytes.
+  const bool allowLocal = effectiveContext.preferLocalTensorOutputs &&
+    !deviceResidentState && !effectiveContext.streamingStateExecution;
   struct LocalOutputOwner
   {
     std::vector<std::vector<std::uint8_t>> hostBuffers;
-    std::vector<NamedTensor> ownedTensors;
+    std::vector<NamedTensor> auxiliary;
   };
   std::vector<NamedTensorView> namedOutputs;
   namedOutputs.reserve(outputs.size());
@@ -3590,6 +3590,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
       std::find(m_impl->statefulIo->stateOutputNames.begin(),
                 m_impl->statefulIo->stateOutputNames.end(), outputNames[i]) !=
         m_impl->statefulIo->stateOutputNames.end();
+    const auto stagedBefore = outputHostBuffers.size();
     const void* hostData = value.GetTensorRawData();
     auto exportedBytes = outputBytes;
     std::vector<std::int64_t> shape;
@@ -3680,6 +3681,12 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     tensor.shape = shape.empty() ? tensorInfo.GetShape() : std::move(shape);
     tensor.payload = ndn::span<const std::uint8_t>(data, exportedBytes);
     validateNamedTensorView(tensor);
+    // Snapshot only borrowed ORT or state storage. A completed download
+    // already has independent storage in the returned owner.
+    if (allowLocal && exportedBytes != 0 && stagedBefore == outputHostBuffers.size()) {
+      outputHostBuffers.emplace_back(data, data + exportedBytes);
+      tensor.payload = {outputHostBuffers.back().data(), exportedBytes};
+    }
     borrowedOutputBytes += tensor.payload.size();
     namedOutputs.push_back(std::move(tensor));
   }
@@ -3710,49 +3717,12 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     }
   }
 
-  // A CPU caller that asked for local values gets typed views instead of one encoded buffer per
-  // call. The bytes are the same ones the wire path would have produced -- this only skips
-  // encoding them for a hop that is about to decode them again. Anything that is not a plain
-  // CPU typed output keeps the wire path: resident state is opaque to the caller, and CUDA,
-  // legacy PP and standalone reference runs never set the preference.
-  const bool localOutputs = effectiveContext.preferLocalTensorOutputs &&
-    !deviceResidentState && !effectiveContext.streamingStateExecution &&
-    !namedOutputs.empty();
-  std::shared_ptr<LocalOutputOwner> localOwner;
-  if (localOutputs) {
-    // Take ownership of every output's bytes before returning. The views above borrow ORT's
-    // output values (or the transient host buffers), and `outputs` dies when this function
-    // returns -- so a local value that kept those spans would read freed memory after the call.
-    // One copy into an owned record is what makes the local representation safe, and it is still
-    // an order of magnitude less work than encoding a bundle and decoding it again.
-    auto owner = std::make_shared<LocalOutputOwner>();
-    owner->ownedTensors.reserve(namedOutputs.size());
-    for (const auto& view : namedOutputs) {
-      NamedTensor copy;
-      copy.name = view.name;
-      copy.elementType = view.elementType;
-      copy.shape = view.shape;
-      copy.payload.assign(view.payload.begin(), view.payload.end());
-      owner->ownedTensors.push_back(std::move(copy));
-    }
-    // Rebuild the views only after the record stops growing, so each span points at storage that
-    // will not move again.
-    std::vector<NamedTensorView> ownedViews;
-    ownedViews.reserve(owner->ownedTensors.size());
-    for (const auto& tensor : owner->ownedTensors) {
-      NamedTensorView view;
-      view.name = tensor.name;
-      view.elementType = tensor.elementType;
-      view.shape = tensor.shape;
-      view.payload = ndn::span<const std::uint8_t>(tensor.payload.data(),
-                                                   tensor.payload.size());
-      ownedViews.push_back(std::move(view));
-    }
-    namedOutputs = std::move(ownedViews);
-    localOwner = owner;
+  std::uint64_t auxiliaryBytes = 0;
+  if (ctx.workStatistics) {
+    for (const auto& tensor : auxiliaryOutputs) auxiliaryBytes += tensor.payload.size();
   }
-
   std::map<std::string, TensorBundle> result;
+  const bool localOutputs = allowLocal && !namedOutputs.empty();
   // A local value is always one named bundle, so a spec that asks for a bundle gets one either
   // way; only the representation differs. That is why the bundle request must not override the
   // preference -- it did, and the local path was unreachable through the parent runner even
@@ -3774,7 +3744,8 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
                                            : std::string("onnx-output-bundle");
     auto local = std::make_shared<LocalTensorBundle>();
     local->tensors = namedOutputs;
-    local->owner = localOwner;
+    local->owner = std::make_shared<LocalOutputOwner>(
+      LocalOutputOwner{std::move(outputHostBuffers), std::move(auxiliaryOutputs)});
     bundle.localTensors = std::move(local);
     // The wire size is what this value would cost if it crossed a boundary, so a budget that
     // reads it plans for the real object rather than for zero.
@@ -3796,8 +3767,13 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     const auto scope = outputScopeFor(m_spec, namedOutputs.front().name, 0);
     TensorBundle bundle;
     bundle.name = namedOutputs.front().name;
-    if (!namedOutputs.front().payload.empty()) {
-      bundle.payload.assign(namedOutputs.front().payload.begin(), namedOutputs.front().payload.end());
+    const auto payload = namedOutputs.front().payload;
+    if (!outputHostBuffers.empty() && payload.data() == outputHostBuffers.back().data() &&
+        payload.size() == outputHostBuffers.back().size()) {
+      bundle.payload = std::move(outputHostBuffers.back());
+    }
+    else if (!payload.empty()) {
+      bundle.payload.assign(payload.begin(), payload.end());
     }
     bundle.expectedBytes = bundle.payload.size();
     result.emplace(scope, std::move(bundle));
@@ -3886,8 +3862,6 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   }
   outputWork.finish();
   if (ctx.workStatistics) {
-    std::uint64_t auxiliaryBytes = 0;
-    for (const auto& tensor : auxiliaryOutputs) auxiliaryBytes += tensor.payload.size();
     std::uint64_t finalBytes = 0;
     for (const auto& output : result) finalBytes += output.second.payload.size();
     ctx.workStatistics->addCount("onnx.outputBorrowedPayloadBytes", borrowedOutputBytes);

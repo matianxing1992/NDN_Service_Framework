@@ -636,9 +636,9 @@ private:
   std::optional<std::map<std::string, TensorBundle>>
   runPrefillChunks(WorkItem& item, RoleExecutionContext& ctx);
 
-  /** Publish an exact peer dependency through the role's admitted transport. */
+  /** Validate and publish a state-free value with its required generation binding. */
   void
-  publishPeerOutput(WorkItem& item, const DependencyEdge& edge, const TensorBundle& bundle,
+  publishPeerOutput(WorkItem& item, const DependencyEdge& edge, TensorBundle& stripped,
                     std::chrono::steady_clock::time_point outputReadyAt, bool runtimeTimingEnabled);
 
   std::map<std::string, TensorBundle>
@@ -654,7 +654,7 @@ private:
 
   static TensorBundle
   outputForEdge(const std::map<std::string, TensorBundle>& outputsByScope,
-                const DependencyEdge& edge);
+                const DependencyEdge& edge, const RoleSpec& role);
 
 private:
   struct QueueWakeup

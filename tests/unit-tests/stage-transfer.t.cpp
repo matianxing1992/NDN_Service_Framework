@@ -56,6 +56,14 @@ public:
     observation.retryCount = 0;
     std::lock_guard<std::mutex> lock(m_mutex);
     published[edge.scope] = bundle;
+    m_addresses[edge.scope] = bundle.payload.data();
+  }
+
+  const std::uint8_t*
+  publishedAddress(const std::string& scope) const
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_addresses.at(scope);
   }
 
   std::map<std::string, TensorBundle> snapshot() const
@@ -73,6 +81,7 @@ private:
   std::atomic<bool> m_valid{true};
   mutable std::mutex m_mutex;
   std::map<std::string, TensorBundle> published;
+  std::map<std::string, const std::uint8_t*> m_addresses;
 };
 
 TensorBundle
@@ -305,6 +314,9 @@ BOOST_AUTO_TEST_CASE(StageTransferBudgetUsesActualSelectedTensorAndTransportByte
   const auto published = io->snapshot();
   BOOST_REQUIRE_EQUAL(published.size(), phases.size());
   for (const auto& item : published) {
+    const auto& output = result.outputsByScope.at(item.first);
+    BOOST_REQUIRE(!output.payload.empty());
+    BOOST_CHECK(io->publishedAddress(item.first) == output.payload.data());
     const auto tensors = decodeTensorBundle(
       stripGenerationEpochLineage(item.second).payload);
     BOOST_REQUIRE_EQUAL(tensors.size(), 1U);
@@ -370,6 +382,38 @@ BOOST_AUTO_TEST_CASE(StageTransferBudgetRejectsDuplicateAndOutOfOrderSnapshots)
   previous.seenIdentities.clear();
   previous.tensorBytes = 16;
   BOOST_CHECK_THROW(cumulative.deltaFrom(previous), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(ExchangeOwnsOneBoundWireAndReusesItsActivation)
+{
+  const auto lineage = fixtureLineage("/request/borrow");
+  auto source = runnerBundle("input");
+  const auto selected = selectTensorViews(decodeTensorBundleViews(source), {"hidden"});
+  auto wire = encodeGenerationBoundViews("activation", selected, lineage);
+  BOOST_CHECK_EQUAL(wire.expectedBytes, wire.payload.size());
+  // Use the separate typed-local attachment and materialization path as the wire oracle.
+  auto local = std::make_shared<LocalTensorBundle>();
+  local->tensors = selected;
+  local->owner = std::make_shared<TensorBundle>(std::move(source));
+  TensorBundle input;
+  input.name = "activation";
+  input.localTensors = std::move(local);
+  const auto reference = materializeTensorBundleWire(attachGenerationEpochLineage(input, lineage));
+  BOOST_CHECK(wire.payload == reference.payload);
+  input = {};
+  BOOST_CHECK_THROW(encodeGenerationBoundViews("invalid", decodeTensorBundleViews(wire), lineage),
+                    std::invalid_argument);
+  const auto* activation = decodeTensorBundleViews(wire).front().payload.data();
+  auto partial = stripGenerationEpochLineageZeroCopy(std::move(wire));
+  wire = {};
+  BOOST_REQUIRE(partial.localTensors);
+  const auto values = decodeTensorBundleViews(partial);
+  BOOST_REQUIRE_EQUAL(values.size(), 1U);
+  BOOST_CHECK(values.front().payload.data() == activation);
+  BOOST_CHECK_EQUAL(values.front().name, "hidden");
+  const auto expected = float32Payload({1.0f, 2.0f});
+  BOOST_CHECK_EQUAL_COLLECTIONS(values.front().payload.begin(), values.front().payload.end(),
+                                expected.begin(), expected.end());
 }
 
 BOOST_AUTO_TEST_CASE(StrippingGenerationLineageRetainsTransferObservation)

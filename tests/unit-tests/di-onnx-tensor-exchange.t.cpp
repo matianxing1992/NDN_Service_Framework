@@ -521,6 +521,17 @@ BOOST_AUTO_TEST_CASE(NativeRunnerRequiresTheSealedInvocationBinding)
   };
   checkOne("y", 12.0f);
   checkOne("z", 48.0f);
+  // Reuse the allocator and release the original input before reading old views again.
+  BOOST_REQUIRE(result.at("onnx-output-bundle").localTensors);
+  ctx.sessionId = "second";
+  const float different = 5;
+  std::memcpy(value.payload.data(), &different, sizeof(different));
+  ctx.inputsByScope.at("x") = makeEncodedTensorBundle("x", {value});
+  const auto later = runner.run(ctx);
+  ctx.inputsByScope.clear();
+  BOOST_REQUIRE(later.at("onnx-output-bundle").localTensors);
+  checkOne("y", 12.0f);
+  checkOne("z", 48.0f);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

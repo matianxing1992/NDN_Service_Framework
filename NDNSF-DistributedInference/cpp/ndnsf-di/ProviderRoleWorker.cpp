@@ -380,69 +380,60 @@ completeStageTransferObservationImpl(const DependencyEdge& edge,
   validateStageTransferObservation(*bundle.transferObservation);
 }
 
-TensorBundle
-withoutProviderLocalState(const TensorBundle& bundle,
-                          const std::vector<std::string>& stateOutputNames,
-                          const std::shared_ptr<NativeWorkStatistics>& workStatistics,
-                          const std::unordered_set<std::string>* stateOutputNameSet = nullptr)
+GenerationEpochLineageV1
+peerLineage(GenerationEpochLineageV1 lineage, const DependencyEdge& edge)
 {
-  if (stateOutputNames.empty()) {
-    return bundle;
-  }
-  const auto matchesStateName = [&] (const std::string& name) {
-    if (stateOutputNameSet != nullptr) {
-      return stateOutputNameSet->count(name) != 0;
+  lineage.producerRole = edge.producerRole;
+  lineage.consumerRole = partialLineageConsumer(edge);
+  lineage.operationIndex = edge.collectiveOperationIndex;
+  return lineage;
+}
+
+/** Select and filter before encoding, so the binding travels in the same allocation. */
+TensorBundle
+preparePeerOutput(const TensorBundle& source, const RoleSpec& role, const DependencyEdge& edge,
+                  const std::string& name, const std::vector<std::string>& selection = {},
+                  const std::unordered_set<std::string>* stateNames = nullptr)
+{
+  const bool typed = source.localTensors || isEncodedTensorBundle(source.payload);
+  if (!typed && !selection.empty())
+    throw std::invalid_argument("cannot select named tensors from a non-encoded tensor bundle");
+  const bool bindWire = !source.localTensors && role.generationLineage;
+  TensorBundle result;
+  if (typed && (!selection.empty() || !role.stateOutputNames.empty() || bindWire)) {
+    auto views = decodeTensorBundleViews(source, role.workStatistics);
+    if (!selection.empty()) views = selectTensorViews(views, selection);
+    const auto first = std::remove_if(views.begin(), views.end(), [&] (const auto& view) {
+      if (stateNames) return stateNames->count(view.name) != 0;
+      const auto& names = role.stateOutputNames;
+      return std::find(names.begin(), names.end(), view.name) != names.end();
+    });
+    const bool changed = !selection.empty() || first != views.end();
+    views.erase(first, views.end());
+    if (views.empty() && changed)
+      throw std::logic_error("planned dependency output contains only Provider-local decode state");
+    if (bindWire) {
+      result = encodeGenerationBoundViews(name, std::move(views),
+        peerLineage(*role.generationLineage, edge), role.workStatistics);
+      if (!changed) result.expectedSegments = source.expectedSegments;
+      return result;
     }
-    return std::find(stateOutputNames.begin(), stateOutputNames.end(),
-                     name) != stateOutputNames.end();
-  };
-  if (bundle.localTensors) {
-    // A local result can carry the same successors. Selecting metadata is enough here: the views
-    // share the caller's owner, so nothing is re-encoded just to filter names out.
-    const auto views = decodeTensorBundleViews(bundle);
-    const auto isState = [&] (const NamedTensorView& tensor) {
-      return matchesStateName(tensor.name);
-    };
-    if (std::none_of(views.begin(), views.end(), isState)) return bundle;
-    auto local = std::make_shared<LocalTensorBundle>();
-    for (const auto& view : views) {
-      if (isState(view)) continue;
-      local->tensors.push_back(view);
+    if (changed) {
+      if (!source.localTensors) return makeEncodedTensorBundleViews(name, views);
+      auto local = std::make_shared<LocalTensorBundle>();
+      local->tensors = std::move(views);
+      local->owner = source.localTensors;
+      result.expectedBytes = tensorBundleWireSize(*local);
+      result.localTensors = std::move(local);
+      if (selection.empty()) result.transferObservation = source.transferObservation;
     }
-    if (local->tensors.empty()) {
-      throw std::logic_error(
-        "planned dependency output contains only Provider-local decode state");
-    }
-    local->owner = bundle.localTensors->owner;
-    TensorBundle stripped;
-    stripped.name = bundle.name;
-    stripped.localTensors = std::move(local);
-    stripped.expectedBytes = bundle.expectedBytes;
-    stripped.transferObservation = bundle.transferObservation;
-    return stripped;
   }
-  if (!isEncodedTensorBundle(bundle.payload)) {
-    return bundle;
-  }
-  // Resident runners already keep KV outputs outside the activation bundle.
-  // Validate its framing without copying/re-encoding every tensor in that case.
-  const auto views = decodeTensorBundleViews(bundle.payload, workStatistics);
-  if (std::none_of(views.begin(), views.end(), [&] (const auto& tensor) {
-        return matchesStateName(tensor.name);
-      })) {
-    return bundle;
-  }
-  auto tensors = decodeTensorBundle(bundle.payload, workStatistics);
-  tensors.erase(
-    std::remove_if(tensors.begin(), tensors.end(), [&] (const auto& tensor) {
-      return matchesStateName(tensor.name);
-    }),
-    tensors.end());
-  if (tensors.empty()) {
-    throw std::logic_error(
-      "planned dependency output contains only Provider-local decode state");
-  }
-  return makeEncodedTensorBundle(bundle.name, std::move(tensors));
+  if (!result.localTensors) result = source;
+  result.name = name;
+  result.localDelivery.reset();
+  if (role.generationLineage)
+    return attachGenerationEpochLineage(result, peerLineage(*role.generationLineage, edge));
+  return result;
 }
 
 TensorBundle
@@ -1856,7 +1847,7 @@ ProviderRoleWorker::execute(WorkItem& item)
 
 void
 ProviderRoleWorker::publishPeerOutput(
-  WorkItem& item, const DependencyEdge& edge, const TensorBundle& bundle,
+  WorkItem& item, const DependencyEdge& edge, TensorBundle& stripped,
   std::chrono::steady_clock::time_point outputReadyAt, bool runtimeTimingEnabled)
 {
   const auto* stateOutputNameSet = item.sealedStepIndex
@@ -1872,17 +1863,6 @@ ProviderRoleWorker::publishPeerOutput(
           "planned dependency explicitly names Provider-local decode state");
       }
     }
-  }
-  auto stripped = withoutProviderLocalState(bundle, item.role.stateOutputNames,
-                                           item.role.workStatistics, stateOutputNameSet);
-  stripped.localDelivery.reset();
-  // Bind the partial to this generation epoch before it enters the transport.
-  if (item.role.generationLineage) {
-    auto lineage = *item.role.generationLineage;
-    lineage.producerRole = edge.producerRole;
-    lineage.consumerRole = partialLineageConsumer(edge);
-    lineage.operationIndex = edge.collectiveOperationIndex;
-    stripped = attachGenerationEpochLineage(stripped, lineage);
   }
   validateTensorBundleForEdge(edge, stripped, false);
 #ifdef NDNSF_DI_EXPERIMENT_FAULTS
@@ -2022,7 +2002,7 @@ ProviderRoleWorker::runPrefillChunks(WorkItem& item, RoleExecutionContext& ctx)
       }
     }
     else if (!receives) {
-      auto bundle = outputForEdge(outputs, edge);
+      auto bundle = outputForEdge(outputs, edge, item.role);
       publishPeerOutput(item, edge, bundle, std::chrono::steady_clock::now(), trace);
       outputs.clear();
     }
@@ -2225,16 +2205,17 @@ ProviderRoleWorker::runSealedInterval(WorkItem& item, const NativeStepInterval& 
     }
 
     NativeWorkScope publishWork(statistics, "onnx-exchange-local-publication", NativeWorkKind::LOCAL);
-    // ORT owns the partial for this callback. Share one owned copy between the
-    // reduction and the step result, and let publication encode it with lineage.
-    auto owner = std::make_shared<std::vector<std::uint8_t>>();
-    if (!partial.payload.empty()) owner->assign(partial.payload.begin(), partial.payload.end());
-    auto localView = partial;
-    localView.payload = {owner->data(), owner->size()};
-    auto bundle = localValue(std::move(localView), owner);
-    if (statistics) statistics->addCount("onnx.exchange.partialOwnedBytes", owner->size());
-    publishPeerOutput(item, *publication, bundle, std::chrono::steady_clock::now(),
-                            runtimeTimingEnabled);
+    // ORT lends the input only during this callback. Encode directly from that
+    // view, then retain the same allocation for the SUM and the step result.
+    const auto readyAt = std::chrono::steady_clock::now();
+    if (index.stateOutputNameSet.count(partial.name) != 0)
+      throw std::logic_error("planned dependency output contains only Provider-local decode state");
+    auto wire = encodeGenerationBoundViews(partial.name, {partial},
+      peerLineage(*item.role.generationLineage, *publication), statistics);
+    publishPeerOutput(item, *publication, wire, readyAt, runtimeTimingEnabled);
+    auto bundle = stripGenerationEpochLineageZeroCopy(std::move(wire));
+    if (statistics)
+      statistics->addCount("onnx.exchange.partialReusedBytes", partial.payload.size());
     item.producedSteps.emplace(localKey, bundle);
     if (!contributions.emplace(local->slotId, std::move(bundle)).second)
       throw std::invalid_argument("sealed interval SUM repeats the local slot");
@@ -2870,8 +2851,9 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
         throw std::runtime_error(
           "sealed step output edge has no produced value: " + edge.scope);
       }
-      publishPeerOutput(item, edge, value->second, stepOutputReadyAt,
-                              runtimeTimingEnabled);
+      auto bound = preparePeerOutput(value->second, item.role, edge, value->second.name, {},
+                                     &stateOutputNameSet);
+      publishPeerOutput(item, edge, bound, stepOutputReadyAt, runtimeTimingEnabled);
     }
     // Issue any deferred next-layer prefetches now that our partial is on the wire.
     flushDeferredPrefetches(std::next(stepIt));
@@ -3338,11 +3320,8 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
           "planned dependency bundle explicitly names Provider-local decode state");
       }
     }
-    auto bundle = withoutProviderLocalState(
-      outputForEdge(result.outputsByScope, edge),
-      item.role.stateOutputNames, item.role.workStatistics);
     if (item.role.generationLineage) {
-      auto lineage = *item.role.generationLineage;
+      const auto& lineage = *item.role.generationLineage;
       if (lineage.requestId != item.role.requestId ||
           lineage.attemptEpoch != item.role.attemptEpoch ||
           lineage.inferenceEpoch != item.role.inferenceEpoch) {
@@ -3356,12 +3335,8 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
           " scope=" + edge.scope + " producer=" + edge.producerRole +
           " consumer=" + edge.consumerRole);
       }
-      lineage.producerRole = edge.producerRole;
-      lineage.consumerRole = partialLineageConsumer(edge);
-      lineage.operationIndex = edge.collectiveOperationIndex;
-      bundle = attachGenerationEpochLineage(bundle, lineage);
     }
-    bundle.localDelivery.reset();
+    auto bundle = outputForEdge(result.outputsByScope, edge, item.role);
     validateTensorBundleForEdge(edge, bundle, false);
     stagedOutputs.emplace_back(edge, std::move(bundle));
   }
@@ -3377,12 +3352,10 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
       NativeFaultPoint::BeforePublish, item.role.role, item.sessionId);
 #endif
     NativeWorkScope stageWork(item.role.workStatistics, "role-output-stage", NativeWorkKind::LOCAL);
-    auto& bundle = staged.second;
-    result.outputsByScope[edge.scope] = bundle;
-    if (collectDiagnostics) {
+    auto& bundle = result.outputsByScope[edge.scope];
+    bundle = std::move(staged.second);
+    if (collectDiagnostics)
       completeStageTransferObservation(edge, bundle, "send");
-      result.outputsByScope[edge.scope].transferObservation = bundle.transferObservation;
-    }
     // A final-token state-only pass must carry the real activation to the
     // next role, but only after the coordinator commits this role's state.
     // The already validated, lineage-bound bundle is returned for that step.
@@ -3498,7 +3471,7 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
 
 TensorBundle
 ProviderRoleWorker::outputForEdge(const std::map<std::string, TensorBundle>& outputsByScope,
-                                  const DependencyEdge& edge)
+                                  const DependencyEdge& edge, const RoleSpec& role)
 {
   const auto found = outputsByScope.find(edge.scope);
   const auto& bundleNames = edge.bundleTensorNames.empty()
@@ -3506,30 +3479,26 @@ ProviderRoleWorker::outputForEdge(const std::map<std::string, TensorBundle>& out
   if (found != outputsByScope.end()) {
     if (!bundleNames.empty() &&
         (found->second.localTensors || isEncodedTensorBundle(found->second.payload))) {
-      return selectTensorBundle(edge.scope, found->second, bundleNames);
+      return preparePeerOutput(found->second, role, edge, edge.scope, bundleNames);
     }
-    TensorBundle bundle = found->second;
-    bundle.name = edge.scope;
-    return bundle;
+    return preparePeerOutput(found->second, role, edge, edge.scope);
   }
 
   if (bundleNames.empty() && outputsByScope.size() == 1) {
-    return selectTensorBundle(edge.scope, outputsByScope.begin()->second, bundleNames);
+    return preparePeerOutput(outputsByScope.begin()->second, role, edge, edge.scope);
   }
 
   if (!bundleNames.empty()) {
     if (bundleNames.size() == 1) {
       const auto tensorOutput = outputsByScope.find(bundleNames.front());
       if (tensorOutput != outputsByScope.end()) {
-        TensorBundle bundle = tensorOutput->second;
-        bundle.name = bundleNames.front();
-        return bundle;
+        return preparePeerOutput(tensorOutput->second, role, edge, bundleNames.front());
       }
     }
     for (const auto& item : outputsByScope) {
       if (item.second.localTensors || isEncodedTensorBundle(item.second.payload)) {
         try {
-          return selectTensorBundle(edge.scope, item.second, bundleNames);
+          return preparePeerOutput(item.second, role, edge, edge.scope, bundleNames);
         }
         catch (const std::out_of_range&) {
         }

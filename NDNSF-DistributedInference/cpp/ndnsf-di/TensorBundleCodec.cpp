@@ -1739,8 +1739,8 @@ selectTensorBundle(std::string name,
     throw std::invalid_argument(
       "cannot select named tensors from a non-encoded tensor bundle");
   }
-  auto selected = selectTensors(decodeTensorBundle(bundle.payload), tensorNames);
-  return makeEncodedTensorBundle(std::move(name), selected);
+  auto selected = selectTensorViews(decodeTensorBundleViews(bundle.payload), tensorNames);
+  return makeEncodedTensorBundleViews(std::move(name), selected);
 }
 
 const std::string&
@@ -1807,19 +1807,29 @@ attachGenerationEpochLineage(const TensorBundle& bundle,
     throw std::invalid_argument(
       "generation lineage requires an encoded tensor bundle");
   }
-  auto tensors = decodeTensorBundle(bundle.payload);
+  auto result = encodeGenerationBoundViews(bundle.name, decodeTensorBundleViews(bundle), lineage);
+  result.expectedSegments = bundle.expectedSegments;
+  return result;
+}
+
+TensorBundle
+encodeGenerationBoundViews(std::string name, std::vector<NamedTensorView> views,
+                           const GenerationEpochLineageV1& lineage,
+                           const std::shared_ptr<NativeWorkStatistics>& workStatistics)
+{
   const auto& reserved = generationEpochLineageTensorName();
-  if (std::any_of(tensors.begin(), tensors.end(), [&] (const auto& tensor) {
+  if (std::any_of(views.begin(), views.end(), [&] (const auto& tensor) {
         return tensor.name == reserved;
       })) {
     throw std::invalid_argument("generation lineage tensor is duplicated");
   }
-  auto wire = encodeGenerationEpochLineage(lineage);
-  tensors.push_back(NamedTensor{
-    reserved, TensorElementType::UInt8,
-    {static_cast<std::int64_t>(wire.size())}, std::move(wire)});
-  auto result = makeEncodedTensorBundle(bundle.name, tensors);
-  result.expectedSegments = bundle.expectedSegments;
+  const auto wire = encodeGenerationEpochLineage(lineage);
+  views.push_back({reserved, TensorElementType::UInt8,
+                   {static_cast<std::int64_t>(wire.size())}, {wire.data(), wire.size()}});
+  TensorBundle result;
+  result.name = std::move(name);
+  result.payload = encodeTensorBundleViews(views, workStatistics);
+  result.expectedBytes = result.payload.size();
   return result;
 }
 

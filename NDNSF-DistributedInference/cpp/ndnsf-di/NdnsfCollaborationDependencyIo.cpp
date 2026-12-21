@@ -2492,9 +2492,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           }
           mergeTransferMetrics(transportMetrics, result->metrics);
           batchWires = std::move(result->contents);
-          collected.maximumBatchSize = std::min<std::uint64_t>({manifest.segmentCount, 256,
-            std::max<std::uint64_t>(1, std::min<std::uint64_t>(capability.maxInflightBytes,
-              64U << 20) / ndn::MAX_NDN_PACKET_SIZE)});
+          // DI receives a single verified batch. Core reports its actual
+          // Interest flight separately, including manifest and page slots.
+          collected.maximumBatchSize = batchWires.size();
           ++collected.batchCalls;
         }
         else if (resumingExactMembers) {
