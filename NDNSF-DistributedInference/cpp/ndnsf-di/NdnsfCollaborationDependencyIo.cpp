@@ -10,7 +10,6 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/pipeline-activation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-ready-notification.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
-#include "ndn-service-framework/exact-data-congestion-window.hpp"
 
 #include <ndn-cxx/util/scope.hpp>
 
@@ -44,17 +43,10 @@ std::uint64_t
 tensorReadWindow(const DependencyEdge& edge, std::uint64_t wireLimit, bool membersOnly)
 {
   const auto packets = wireLimit / ndn::MAX_NDN_PACKET_SIZE;
-  if (edge.operationKind == "TENSOR_PARTIAL" &&
-      (membersOnly || edge.consumerRoles.size() > 1)) {
-    // Shared sources have one signed root and independent per-peer windows.
-    // Bound each SUM to three initial windows, including the root Interests.
-    constexpr auto INITIAL = ndn_service_framework::detail::ExactDataCongestionWindow::INITIAL_WINDOW;
-    constexpr std::size_t PAIR_LIMIT = 8;
-    const auto peers = std::max<std::size_t>(1, edge.consumerRoles.size());
-    const auto perPeer = membersOnly || peers == 1 ? PAIR_LIMIT : INITIAL;
-    const auto batchLimit = std::clamp<std::size_t>(3 * INITIAL / peers, 1, perPeer);
-    return std::min<std::uint64_t>(packets, batchLimit);
-  }
+  // Fixed TP contributions are published together. Reserve by bytes, including
+  // the manifest and its pages, instead of dividing a fixed packet window.
+  if (edge.operationKind == "TENSOR_PARTIAL")
+    return packets;
   // Bound queued MAC validation for large sparse returns.
   return membersOnly ? std::min<std::uint64_t>(packets, 32) : packets;
 }
@@ -1498,6 +1490,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           : std::optional<std::uint32_t>(geometry.sourceSegments);
       CollaborationTransferMetrics memberAuthMetrics;
       configureMac(edge, memberAuthMetrics, memberKey(edge));
+      memberAuthMetrics.prefetchWhole = edge.operationKind == "TENSOR_PARTIAL" &&
+        m_prefetchManifestMembers && expectedSources.has_value();
       return m_ctx.startVerifiedManifestAuthenticatedExactData(
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
         tensorManifestScope(edge, authority.producerName, authority.plannedName),
@@ -1646,6 +1640,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       }
       CollaborationTransferMetrics memberAuthMetrics;
       configureMac(edge, memberAuthMetrics, key);
+      memberAuthMetrics.prefetchWhole = edge.operationKind == "TENSOR_PARTIAL";
       const auto memberWireLimit =
         std::min<std::uint64_t>(memberCapability.maxInflightBytes, 64U << 20);
       const auto memberWindow = tensorReadWindow(edge, memberWireLimit, true);

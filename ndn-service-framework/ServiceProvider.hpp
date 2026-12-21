@@ -177,6 +177,8 @@ namespace ndn_service_framework{
          *  approved Spec 285 edge-salt exception uses this; the default keeps
          *  the root on its Producer signature. */
         bool rootUsesMemberMac = false;
+        /** Prefetch every known exact name when the admitted wire budget permits. */
+        bool prefetchWhole = false;
 
         bool
         usesMac() const

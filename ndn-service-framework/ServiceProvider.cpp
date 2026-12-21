@@ -15989,7 +15989,17 @@ namespace ndn_service_framework
                          intEnvOrDefault(
                            "NDNSF_DI_EXACT_INTEREST_LIFETIME_MS", 500)));
         const auto batchSize = ownedRequest->dataNames.size();
-        const auto capacity = std::min({batchSize, std::size_t{256},
+        // An admitted fixed tensor has one immutable name per slot. Its first
+        // flight can include the whole object without a feedback round trip.
+        const auto wireBudget = manifestRead ? manifestRead->limits.maxWireBytes
+                                             : maxRetainedWireBytes;
+        const bool whole = memberAuth && memberAuth->prefetchWhole && !retainOriginalWire &&
+            maxOutstanding >= batchSize && batchSize <= wireBudget / ndn::MAX_NDN_PACKET_SIZE &&
+            (manifestRead ? manifestRead->prefetchMembers && manifestRead->deferSourceAdmission &&
+                            manifestRead->limits.expectedSourceSegments.has_value()
+                          : memberAuth->usesMac() &&
+                            batchSize <= SegmentManifestVerifier::MAX_SOURCE_PACKETS);
+        const auto capacity = whole ? batchSize : std::min({batchSize, std::size_t{256},
             maxOutstanding == 0 ? std::size_t{128} : maxOutstanding});
         const auto initialRtoMs = std::min(timeoutMs, interestLifetimeMs);
         // An authenticated member batch may consume only Content. Keep its
@@ -16034,6 +16044,8 @@ namespace ndn_service_framework
                        state->manifest->verifier->isCurrent();
             };
         }
+        if (whole)
+            state->congestion.startAtCapacity();
         state->initialWindowSize = state->congestion.size();
         if (auto* manifest = state->manifest.get()) {
             // Only a fixed DI projection admits speculative base names.

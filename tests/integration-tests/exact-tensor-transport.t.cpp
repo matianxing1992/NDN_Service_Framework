@@ -832,7 +832,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool serialMember = failPreparation || mode == "serial-member-cancel" ||
                             mode == "serial-member-poll-cancel" ||
                             mode == "serial-member-publish";
-  const bool pairWindow = mode == "tp-pair-window";
+  const bool fullLarge = mode == "tp-pair-large";
+  const bool pairWindow = mode == "tp-pair-window" || fullLarge;
   const bool pair = mode == "pp-pair" || mode == "tp-pair" || pairWindow;
   const bool manifestMac = mode == "manifest-authenticated-mac";
   const bool corruptRefill = mode == "manifest-overlap-corrupt-refill";
@@ -1190,6 +1191,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   auto producerCoordinator =
       std::make_shared<ProviderGroupCoordinator>(options);
   const auto inflightBudget =
+    fullLarge ? 3U << 20 :
     mode == "manifest-no-credit" ? ndn::MAX_NDN_PACKET_SIZE - 1 :
     mode == "manifest-overlap-flat" ? 18 * ndn::MAX_NDN_PACKET_SIZE :
     largeDiskPublication ? operation.maxBytes :
@@ -1382,7 +1384,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     rollingMembers ? 6 * chunkSize + 17 :
     (mode == "inline-single" || deferredInlineRoot || deferredBarrier) ? 5994 :
     manifestAuthenticated ? (manifestSourceSegments - 1) * chunkSize + 17 :
-    pairWindow ? 655360 :
+    fullLarge ? 256 * chunkSize + 17 : pairWindow ? 655360 :
     adaptiveWindow ? 64 * 7000 + 17 :
     (windowCancellation || windowRefill || mode == "inline-window") ? 20 * 7000 + 17 :
     (prefetch || boundedWindow) ? 12 * 7000 + 17 :
@@ -1697,7 +1699,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     environment.pumpUntil([&] { return std::chrono::steady_clock::now() >= readyAt; });
     if (pairWindow) {
       BOOST_REQUIRE_GT(expectedSegments, 8U);
-      BOOST_CHECK_EQUAL(requestedSegments.size(), 8U);
+      BOOST_CHECK_EQUAL(requestedSegments.size(), expectedSegments);
+      BOOST_CHECK(uniquePackets.empty());
     }
     BOOST_REQUIRE(pending.wait_for(0ms) != std::future_status::ready);
     producerIo.publishOutput("session-v3", edge, original);
@@ -2407,7 +2410,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       environment.pumpUntil([&] { return first.wait_for(0ms) == std::future_status::ready; });
     }
     else if (sharedWindow) {
-      const auto early = sharedReady ? 3U : 15U;
+      const auto early = sharedReady ? 3U : 21U;
       environment.pumpUntil([&] {
         return !heldManifestInterests.empty() && requestedSegments.size() >= early;
       });
@@ -3401,6 +3404,7 @@ BOOST_AUTO_TEST_CASE(PairMemberTransferRequiresExactPpOrTpDirection)
   runTransfer("pp-pair", true, 0, 1);
   runTransfer("tp-pair", true, 0, 1);
   runTransfer("tp-pair-window", true, 0, 1);
+  runTransfer("tp-pair-large", true, 0, 1);
 }
 
 BOOST_AUTO_TEST_CASE(ExactManifestWindowParksMembersUntilRootAndPagesValidate)
@@ -4510,7 +4514,7 @@ BOOST_AUTO_TEST_CASE(SharedTpPartialAdmitsParkedBatchOnRootWorker)
 {
   runTransfer("shared-tp-ready", true, 0, 1);
 }
-BOOST_AUTO_TEST_CASE(SharedTpPartialFillsOneWindowAndRefillsAfterRoot)
+BOOST_AUTO_TEST_CASE(SharedTpPartialRequestsEverySegmentBeforeRoot)
 {
   runTransfer("shared-tp-window", true);
 }

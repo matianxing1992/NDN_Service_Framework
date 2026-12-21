@@ -51,6 +51,15 @@ public:
     return std::min(m_limit, std::max<std::size_t>(1, std::floor(m_cwnd)));
   }
 
+  /** Seed a fully reserved batch before its first send. Loss and mark
+   *  handling use the same congestion state as a rolling read. */
+  void
+  startAtCapacity()
+  {
+    m_cwnd = m_limit;
+    m_peakWindow = m_limit;
+  }
+
   void
   noteSent(std::size_t index)
   {
