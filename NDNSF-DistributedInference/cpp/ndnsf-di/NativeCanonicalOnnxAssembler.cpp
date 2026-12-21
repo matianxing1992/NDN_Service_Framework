@@ -3761,12 +3761,16 @@ prepareNativeCanonicalOnnxRole(
           if (sliceOffset > fetched.size() || item.bytes > fetched.size() - sliceOffset)
             throw std::runtime_error("DI_CANONICAL_MATERIAL_BUNDLE_RANGE_INVALID");
           const auto* slice = fetched.data() + static_cast<std::size_t>(sliceOffset);
-          if (sha256Hex(ndn::span<const std::uint8_t>(slice, item.bytes)) != item.digest)
+          // fetchPlainObject verified the whole object. Only a slice of a
+          // bundle needs its own digest check after the identity checks above.
+          const ndn::span<const std::uint8_t> payload(slice, item.bytes);
+          if (bundled && sha256Hex(payload) != item.digest)
             throw std::runtime_error("DI_CANONICAL_MATERIAL_PAYLOAD_DIGEST_MISMATCH");
           appendMaterialPayload(payloadId, item, slice, "verified");
-          if (fragmentCache)
-            fragmentCache->write(item.digest,
-                                 ndn::span<const std::uint8_t>(slice, item.bytes));
+          // Standalone filesystem objects already reside in the source cache.
+          // Keep reusable bundle slices and fetched remote objects.
+          if (fragmentCache && (bundled || !filesystemMaterials))
+            fragmentCache->write(item.digest, payload);
         }
       }
       syncMaterial(spoolFd, spoolSync);

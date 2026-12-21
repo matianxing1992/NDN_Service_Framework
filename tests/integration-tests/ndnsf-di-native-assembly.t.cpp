@@ -12,6 +12,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeYoloMergeRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-material-fragment-cache.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "ndnsf-integration-fixture.hpp"
@@ -1744,6 +1745,12 @@ BOOST_AUTO_TEST_CASE(Spec189MaterialConsumerBoundsSelectedPayloadFetches)
   BOOST_CHECK(std::find(fetches->begin(), fetches->end(), sourceName.toUri()) == fetches->end());
   BOOST_CHECK_EQUAL(prepared.metadata.at("assembledFrom"), "canonical-root-post-selection");
   BOOST_CHECK_EQUAL(prepared.metadata.at("modelManifestDigest"), projection.assembly.modelManifestDigest);
+  // A direct network payload must still be reusable after the assembler closes.
+  const auto& graph = payloads.at(materialSource.materialManifest->templatePayloadId);
+  NativeMaterialFragmentCache reopened(std::filesystem::path(options.cacheDir) / "material");
+  const auto cached = reopened.read(digest(graph), graph.size(), graph.size());
+  BOOST_REQUIRE(cached);
+  BOOST_CHECK(*cached == graph);
   std::filesystem::remove_all(options.cacheDir, cleanupError);
 
   std::set<std::string> selectedIds{materialSource.materialManifest->templatePayloadId};
