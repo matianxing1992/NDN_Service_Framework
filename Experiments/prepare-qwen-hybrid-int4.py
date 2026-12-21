@@ -444,9 +444,10 @@ def freeze_profiles(args):
     if toy:
         budgets.update(requestTimeoutMs=90000, noProgressMs=45000, permissionWaitMs=45000)
     roles = ["requester"] + ["provider%d" % i for i in range(4)] + ["router"]
-    for label, degrees in [("single", [1]), ("pp2", [1, 1]), ("tp2", [2]), ("tp3", [3]),
-                           ("tp4", [4])]:
-        if (not toy or args.qualification) and label == "pp2":
+    for label, degrees in [("single", [1]), ("pp2", [1, 1]), ("pp4", [1, 1, 1, 1]),
+                           ("tp2", [2]), ("tp3", [3]), ("tp4", [4])]:
+        # The native planner assigns at least one complete layer to each stage.
+        if len(degrees) > layers:
             continue
         spec = dict(catalog=catalog, layouts=[dict(tensor_degrees=degrees)], max_candidates=1)
         write(root / (label + "-layout.json"), spec)

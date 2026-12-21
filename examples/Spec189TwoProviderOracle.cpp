@@ -4366,6 +4366,16 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
     if (sampled) {
       providers.reserve(config.at("actors").size()); // Captures borrow the request vectors.
       const auto& assignment = requesterConfig.at("fixed_placement").at("role_providers");
+      const auto& split = requesterConfig.at("catalog").at("splitter");
+      const auto& degrees = split.at("tensor_degrees");
+      // A pure pipeline executes one graph per stage. Only ranked layouts
+      // seal subgraph entries and identify the logits owner by its HEAD call.
+      const bool pipeline = assignment.size() > 1 && split.at("kind") == "QWEN" &&
+        degrees.size() == assignment.size() &&
+        std::all_of(degrees.begin(), degrees.end(), [](const auto& d) { return d == 1; });
+      if (pipeline && (split.at("roles").size() != assignment.size() ||
+                       split.at("result_egress_role") != split.at("roles").back()))
+        chainFailure("sampled-generation-pipeline-layout");
       std::set<std::string> roles;
       if (receipts.size() != 1 || !request.value("require_resource_evidence", false))
         chainFailure("sampled-qualification-requires-one-strict-request");
@@ -4403,7 +4413,9 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
             evidence.at("attemptEpoch") != std::to_string(nonnegativeInteger(record.at("attemptEpoch"))) ||
             evidence.at("modelDigest") != record.at("admittedModelDigest") ||
             evidence.at("artifactDigests").at(role) != record.at("admittedArtifactDigest") ||
-            (assignment.size() > 1 && entries.empty()) ||
+            (pipeline && (!entries.empty() ||
+              split.at("artifact_digests_by_role").at(role) != record.at("admittedArtifactDigest"))) ||
+            (!pipeline && assignment.size() > 1 && entries.empty()) ||
             (runtimeVersion && *runtimeVersion != version))
           chainFailure("sampled-generation-provider-binding");
         validateEntryExecutions(record, rows, entries.get<std::vector<std::string>>(),
@@ -4412,6 +4424,7 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
         runtimeVersion = version;
         record["generationId"] = receipt.at("generationId");
         const bool head = assignment.size() == 1 ||
+          (pipeline && split.at("result_egress_role") == role) ||
           std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
             return entry.template get<std::string>().rfind(role + "/HEAD/", 0) == 0;
           });
