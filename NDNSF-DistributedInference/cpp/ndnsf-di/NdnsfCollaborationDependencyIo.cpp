@@ -593,11 +593,18 @@ logDependencyObject(const std::string& sessionId,
   logRuntimeEvidence(record.str());
 }
 
+struct FetchQueueTiming
+{
+  std::optional<std::int64_t> rootNs;
+  std::optional<std::int64_t> membersNs;
+};
+
 void
 logDependencyStageMarker(const char* status,
-                          const std::string& sessionId,
-                          const DependencyEdge& edge,
-                         const ndn::Name& provider)
+                         const std::string& sessionId,
+                         const DependencyEdge& edge,
+                         const ndn::Name& provider,
+                         const FetchQueueTiming* timing = nullptr)
 {
   if (!isRuntimeEvidenceEnabled()) return;
   const auto steadyUs = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -621,6 +628,10 @@ logDependencyStageMarker(const char* status,
          << " operationIndex=" << edge.collectiveOperationIndex
          << " round=" << edge.round
          << " microbatch=" << edge.microbatch;
+  if (timing && timing->rootNs)
+    record << " root_queue_ns=" << *timing->rootNs;
+  if (timing && timing->membersNs)
+    record << " members_queue_ns=" << *timing->membersNs;
   logRuntimeEvidence(record.str());
 }
 
@@ -860,6 +871,7 @@ struct NdnsfCollaborationDependencyIo::PendingRoot
   // executor calls it, so a retired request never borrows the invocation.
   std::function<ExactOperation(PendingRoot&)> arm;
   detail::NativePhaseTiming timing;
+  FetchQueueTiming queueTiming;
   std::shared_ptr<detail::WorkReadyNotification> membersReady;
   std::function<std::optional<TensorBundle>(PendingRoot*)> fetch;
   struct Subscriber
@@ -1034,6 +1046,10 @@ NdnsfCollaborationDependencyIo::PrefetchQueue::run(std::shared_ptr<PendingRoot> 
         submitted - notified).count();
       const auto queueNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
         started - submitted).count();
+      // A rolling read may resume more than once. Keep the queue time for
+      // this dependency even if the request exhausts its span budget.
+      auto& total = members ? request->queueTiming.membersNs : request->queueTiming.rootNs;
+      total = total.value_or(0) + queueNs;
       statistics->addCount(members ? "tensor.ready.members.tasks" : "tensor.ready.root.tasks", 1);
       statistics->addCount(members ? "tensor.ready.members.dispatchNs"
                                   : "tensor.ready.root.dispatchNs", dispatchNs);
@@ -2865,7 +2881,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                                   reconstructTiming, edge.consumerRole);
         logDependencyObject(sessionId, edge, "fetch-exact-ndn",
                             bundle.payload.size(), "ok", manifest.totalBytes);
-        logDependencyStageMarker("complete", sessionId, edge, m_ctx.localProvider());
+        logDependencyStageMarker("complete", sessionId, edge, m_ctx.localProvider(),
+                                 ready ? &ready->queueTiming : nullptr);
         if (!sizingKey.empty() && !m_groupCoordinator->terminal()) {
           std::lock_guard<std::mutex> lock(m_decodedSizingMutex);
           if (!cancelled->load(std::memory_order_acquire)) {
