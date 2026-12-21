@@ -4,12 +4,12 @@
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -211,54 +211,32 @@ sha256(ndn::span<const std::uint8_t> input,
 }
 
 Bytes
-deriveHmacKey(const Bytes& epochKey)
+segmentHmac(const Bytes& epochKey, Bytes& aad, const NdnsfDataV1Segment& segment,
+            ndn::span<const std::uint8_t> ciphertext)
 {
-  Bytes input{'N', 'D', 'N', 'S', 'F', '_', 'D', 'A', 'T', 'A',
-              '_', 'V', '1', '/', 'H', 'M', 'A', 'C'};
-  input.insert(input.end(), epochKey.begin(), epochKey.end());
-  return sha256(ndn::span<const std::uint8_t>(input.data(), input.size()));
-}
+  static constexpr std::uint8_t DOMAIN[] = "NDNSF_DATA_V1/HMAC";
+  const auto key = sha256({DOMAIN, sizeof(DOMAIN) - 1}, epochKey);
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> macKey(
+    EVP_PKEY_new_raw_private_key(EVP_PKEY_HMAC, nullptr, key.data(), key.size()), EVP_PKEY_free);
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
 
-Bytes
-hmacSha256(const Bytes& key, const Bytes& input)
-{
-  Bytes output(EVP_MAX_MD_SIZE);
-  unsigned int length = 0;
-  if (HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()),
-           input.data(), input.size(), output.data(), &length) == nullptr ||
-      length != SHA256_BYTES) {
+  // Preserve the V1 length-prefixed fields. Feed the borrowed body between
+  // the header and trailer without copying it into the AAD scratch buffer.
+  appendBytes(aad, segment.nonce);
+  appendU32(aad, static_cast<std::uint32_t>(ciphertext.size()));
+  const auto trailer = aad.size();
+  appendBytes(aad, segment.authTag);
+  Bytes output(SHA256_BYTES);
+  auto length = output.size();
+  if (!macKey || !ctx ||
+      EVP_DigestSignInit(ctx.get(), nullptr, EVP_sha256(), nullptr, macKey.get()) != 1 ||
+      EVP_DigestSignUpdate(ctx.get(), aad.data(), trailer) != 1 ||
+      EVP_DigestSignUpdate(ctx.get(), ciphertext.data(), ciphertext.size()) != 1 ||
+      EVP_DigestSignUpdate(ctx.get(), aad.data() + trailer, aad.size() - trailer) != 1 ||
+      EVP_DigestSignFinal(ctx.get(), output.data(), &length) != 1 || length != output.size()) {
     throw std::runtime_error("NDNSF_DATA_V1 HMAC failed");
   }
-  output.resize(length);
   return output;
-}
-
-void
-authInput(Bytes& input, const NdnsfDataV1Segment& segment,
-          ndn::span<const std::uint8_t> ciphertext)
-{
-  std::size_t total = input.size();
-  const auto addBytes = [&total](std::size_t bytes) {
-    if (bytes > std::numeric_limits<std::size_t>::max() - total) {
-      throw std::invalid_argument("NDNSF_DATA_V1 authentication input is too large");
-    }
-    total += bytes;
-  };
-  const auto addField = [&addBytes](std::size_t size) {
-    if (size > std::numeric_limits<std::uint32_t>::max()) {
-      throw std::invalid_argument("NDNSF_DATA_V1 authentication field is too large");
-    }
-    addBytes(sizeof(std::uint32_t));
-    addBytes(size);
-  };
-  addField(segment.nonce.size());
-  addField(ciphertext.size());
-  addField(segment.authTag.size());
-  input.reserve(total);
-  appendBytes(input, segment.nonce);
-  appendU32(input, static_cast<std::uint32_t>(ciphertext.size()));
-  input.insert(input.end(), ciphertext.begin(), ciphertext.end());
-  appendBytes(input, segment.authTag);
 }
 
 std::string
@@ -447,12 +425,7 @@ NdnsfCollectiveControl::seal(const CollectiveSegmentDescriptor& descriptor,
   segment.nonce = moveNdnBuffer(std::move(encrypted.nonce));
   segment.ciphertext = moveNdnBuffer(std::move(encrypted.ciphertext));
   segment.authTag = moveNdnBuffer(std::move(encrypted.tag));
-  authInput(associatedData, segment,
-            ndn::span<const std::uint8_t>(segment.ciphertext.data(),
-                                         segment.ciphertext.size()));
-  segment.hmac = hmacSha256(
-    deriveHmacKey(epochKey),
-    associatedData);
+  segment.hmac = segmentHmac(epochKey, associatedData, segment, segment.ciphertext);
   segment.validate();
   return segment;
 }
@@ -503,8 +476,7 @@ NdnsfCollectiveControl::sealWithNonceView(
   // Only the admitted EP direction format authenticates the entire Data
   // with the direction key. Both formats bind the descriptor via GCM AAD.
   if (!directionMac) {
-    authInput(associatedData, segment, segment.ciphertext);
-    segment.hmac = hmacSha256(deriveHmacKey(operationKey), associatedData);
+    segment.hmac = segmentHmac(operationKey, associatedData, segment, segment.ciphertext);
   }
   validateSegmentWithCiphertext(segment, segment.ciphertext, directionMac);
 }
@@ -538,8 +510,7 @@ NdnsfCollectiveControl::openWithCiphertext(
   auto associatedData = segment.descriptor.associatedData(segment.dataName);
   const std::size_t aadPrefixBytes = associatedData.size();
   if (!directionMac) {
-    authInput(associatedData, segment, ciphertext);
-    const auto expectedHmac = hmacSha256(deriveHmacKey(epochKey), associatedData);
+    const auto expectedHmac = segmentHmac(epochKey, associatedData, segment, ciphertext);
     if (expectedHmac.size() != segment.hmac.size() ||
         CRYPTO_memcmp(expectedHmac.data(), segment.hmac.data(), expectedHmac.size()) != 0) {
       throw std::runtime_error("NDNSF_DATA_V1 HMAC verification failed");

@@ -12,6 +12,8 @@
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/key-params.hpp>
 #include <ndn-cxx/util/span.hpp>
+#include <openssl/hmac.h>
+#include <openssl/sha.h>
 
 #include <algorithm>
 #include <chrono>
@@ -345,6 +347,47 @@ BOOST_AUTO_TEST_CASE(SegmentRoundTripAuthenticatesAndDecrypts)
     decoded, key, segment.dataName);
   BOOST_CHECK_EQUAL_COLLECTIONS(recovered.begin(), recovered.end(),
                                 plaintext.begin(), plaintext.end());
+}
+
+BOOST_AUTO_TEST_CASE(SegmentMacMatchesContiguousV1Input)
+{
+  const auto key = makeKey();
+  const std::string label = "NDNSF_DATA_V1/HMAC";
+  std::vector<uint8_t> material(label.begin(), label.end());
+  material.insert(material.end(), key.begin(), key.end());
+  uint8_t macKey[SHA256_DIGEST_LENGTH];
+  BOOST_REQUIRE(SHA256(material.data(), material.size(), macKey));
+
+  std::vector<uint8_t> nonce(12, 0);
+  for (const auto size : {1, 255, 256, 7168, 7169}) {
+    auto descriptor = makeDescriptor();
+    descriptor.segmentSize = 7168;
+    descriptor.segmentCount = size > 7168 ? 2 : 1;
+    descriptor.totalBytes = size;
+    descriptor.segmentNo = descriptor.segmentCount - 1;
+    const auto name = "/provider/P0/NDNSF-DI/COLLECTIVE/v1/segment/" +
+                      std::to_string(descriptor.segmentNo);
+    const std::vector<uint8_t> plain(size - descriptor.segmentNo * 7168, 0xa5);
+    const auto check = [&] (const NdnsfDataV1Segment& segment) {
+      auto input = descriptor.associatedData(name);
+      for (const auto* field : {&segment.nonce, &segment.ciphertext, &segment.authTag}) {
+        for (int shift = 24; shift >= 0; shift -= 8)
+          input.push_back(static_cast<uint8_t>(field->size() >> shift));
+        input.insert(input.end(), field->begin(), field->end());
+      }
+      uint8_t expected[SHA256_DIGEST_LENGTH];
+      unsigned int length = 0;
+      BOOST_REQUIRE(HMAC(EVP_sha256(), macKey, sizeof(macKey), input.data(), input.size(),
+                         expected, &length));
+      BOOST_REQUIRE_EQUAL(length, sizeof(expected));
+      BOOST_CHECK_EQUAL_COLLECTIONS(segment.hmac.begin(), segment.hmac.end(),
+                                    expected, expected + length);
+      BOOST_CHECK(NdnsfCollectiveControl::open(segment, key, name) == plain);
+    };
+    check(NdnsfCollectiveControl::seal(descriptor, name, key, plain));
+    ++nonce.back();
+    check(NdnsfCollectiveControl::sealWithNonce(descriptor, name, key, nonce, plain));
+  }
 }
 
 BOOST_AUTO_TEST_CASE(TamperingAndEpochChangeFailClosed)
