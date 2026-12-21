@@ -857,7 +857,10 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool largeDiskPublication = mode == "large-disk-publication" || largerDiskSegments;
   const bool sharedCancellation = mode == "shared-tp-cancel";
   const bool sharedPending = mode == "shared-tp-pending";
-  const bool sharedReady = sharedPending || mode == "shared-tp-ready";
+  const bool sharedTimeout = mode == "shared-tp-late-timeout";
+  const bool sharedLate = sharedTimeout || mode == "shared-tp-late" ||
+                          mode == "shared-tp-late-cancel";
+  const bool sharedReady = sharedPending || sharedLate || mode == "shared-tp-ready";
   const bool sharedWindow = sharedReady || mode == "shared-tp-window";
   const bool sharedFanout = mode == "shared-tp-partial" || sharedCancellation || sharedWindow;
   const bool manifestLate = mode == "manifest-late";
@@ -1217,7 +1220,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const auto capability = producerCoordinator->createCapability(
       requestId.toUri(), "attempt-1", planDigest, groupId, 3, std::move(members),
       permittedOperations, inflightBudget,
-      pair ? 200 : shortDeadline ? 700 : 5000, shortDeadline ? 1800 : 30000);
+      pair || sharedTimeout ? 200 : shortDeadline ? 700 : 5000, shortDeadline ? 1800 : 30000);
   const auto consumerWork = (sharedReady || mode == "prefetch" || mode == "prefetch-renewals" || adaptiveWindow ||
                              manifestAuthenticated || shareApplicationWorker ||
                              holdManifestMember)
@@ -2352,9 +2355,42 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
         otherWires.emplace(data.getName(), ndn::Buffer(wire.begin(), wire.end()));
         otherFace.receive(data);
       });
-    holdManifestInterests = sharedCancellation || (sharedWindow && !sharedPending);
+    holdManifestInterests = sharedCancellation || (sharedWindow && !sharedPending && !sharedLate);
+    if (sharedLate)
+      holdManifestMember = true;
     auto first = consumerIo.prefetchInput("session-v3", edge);
-    if (sharedPending) {
+    if (sharedLate) {
+      environment.pumpUntil([&] { return heldManifestMember && uniquePackets.size() == 4; });
+      BOOST_REQUIRE(heldManifestMember);
+      BOOST_REQUIRE_EQUAL(uniquePackets.size(), 4U);
+      BOOST_CHECK(first.wait_for(0ms) == std::future_status::timeout);
+      if (sharedTimeout) {
+        // The signed root is present. Missing the first member must trigger
+        // the 200 ms inactivity limit well before the 5 s transport deadline.
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        environment.pumpUntil([&] {
+          return first.wait_for(0ms) == std::future_status::ready ||
+                 std::chrono::steady_clock::now() >= until;
+        });
+        BOOST_REQUIRE(first.wait_for(0ms) == std::future_status::ready);
+        BOOST_CHECK_THROW(first.get(), std::runtime_error);
+        consumerIo.drainPendingPrefetches();
+        return;
+      }
+      holdManifestMember = false;
+      if (mode == "shared-tp-late-cancel") {
+        consumerIo.cancelPendingPrefetches();
+        consumerFace.receive(*heldManifestMember);
+        environment.pumpUntil([&] { return first.wait_for(0ms) == std::future_status::ready; });
+        BOOST_REQUIRE(first.wait_for(0ms) == std::future_status::ready);
+        BOOST_CHECK_THROW(first.get(), std::runtime_error);
+        consumerIo.drainPendingPrefetches();
+        return;
+      }
+      consumerFace.receive(*heldManifestMember);
+      environment.pumpUntil([&] { return first.wait_for(0ms) == std::future_status::ready; });
+    }
+    else if (sharedPending) {
       using Oracle = ndn_service_framework::test::TensorOriginalOracle;
       environment.pumpUntil([&] { return Oracle::pendingExactSize(producer) == 4; });
       BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(producer), 4U);
@@ -2404,9 +2440,18 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     BOOST_CHECK(second.get().payload == original.payload);
     if (sharedReady) {
       const auto counts = consumerWork->snapshot().counts;
-      BOOST_CHECK_EQUAL(counts.at("tensor.membersAlreadyReady"), 1U);
       BOOST_CHECK_EQUAL(counts.at("tensor.ready.root.tasks"), 1U);
-      BOOST_CHECK_EQUAL(counts.count("tensor.ready.members.tasks"), 0U);
+      // Delivery can race the root worker. Either the worker consumes a
+      // complete batch, or a single notification resumes the parked read.
+      if (sharedLate && counts.count("tensor.ready.members.tasks")) {
+        BOOST_CHECK_EQUAL(counts.at("tensor.ready.members.tasks"), 1U);
+        BOOST_CHECK_EQUAL(counts.at("tensor.manifestMemberSuspensions"), 1U);
+        BOOST_CHECK_EQUAL(counts.count("tensor.membersAlreadyReady"), 0U);
+      }
+      else {
+        BOOST_CHECK_EQUAL(counts.at("tensor.membersAlreadyReady"), 1U);
+        BOOST_CHECK_EQUAL(counts.count("tensor.ready.members.tasks"), 0U);
+      }
     }
     BOOST_CHECK(otherWires == uniquePackets);
     BOOST_CHECK_EQUAL(otherWires.size(), expectedSegments + 1);
@@ -4323,6 +4368,18 @@ BOOST_AUTO_TEST_CASE(PooledFinalizePrefetchAbandonmentCancelsAndDrains)
   runTransfer("cancel", true, 0, 1, true);
 }
 BOOST_AUTO_TEST_CASE(ExactTensorRetryReusesOriginalSignedPacketsAndRejectsConflicts) { runTransfer("reuse"); }
+BOOST_AUTO_TEST_CASE(SharedTpPartialCompletesOnceWithALateMember)
+{
+  runTransfer("shared-tp-late", true, 0, 1);
+}
+BOOST_AUTO_TEST_CASE(SharedTpPartialTimesOutWithAMissingMember)
+{
+  runTransfer("shared-tp-late-timeout", true, 0, 1);
+}
+BOOST_AUTO_TEST_CASE(SharedTpPartialCanCancelWithALateMember)
+{
+  runTransfer("shared-tp-late-cancel", true, 0, 1);
+}
 BOOST_AUTO_TEST_CASE(SharedTpPartialWaitsForRootAfterSatisfyingPendingInterests)
 {
   runTransfer("shared-tp-pending", true, 0, 1);
