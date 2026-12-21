@@ -324,12 +324,13 @@ struct TensorOriginalOracle
   static auto
   fetchContent(ServiceProvider& consumer, const std::vector<ndn::Name>& names,
                const ndn::Name& producer,
-               const CollaborationTransferMetrics& metrics, std::size_t limit)
+               const CollaborationTransferMetrics& metrics, std::size_t limit,
+               std::size_t window = 1)
   {
     return consumer.startCollaborationSignedExactDataBatch(
       ndn::Name("/spec216/publication-probe"), "publication-probe", names, producer,
       2000, {}, {}, ServiceProvider::ExactDataFetchPhase::AwaitPublication, {}, {},
-      1, false, limit, {}, {}, {}, {}, false, {}, {}, std::nullopt, &metrics);
+      window, false, limit, {}, {}, {}, {}, false, {}, {}, std::nullopt, &metrics);
   }
 
   static bool replay(ServiceProvider& provider,
@@ -3511,6 +3512,84 @@ BOOST_AUTO_TEST_CASE(AuthenticatedMemberContentChargesFullWire)
   checkRead(bytes - 1, false);
   checkRead(bytes, false);
   checkRead(bytes, true);
+}
+
+BOOST_AUTO_TEST_CASE(ExactBatchReadFacesPreserveOrderValidationAndCancellation)
+{
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  using Faces = ndn_service_framework::ServiceProvider::CollaborationReadFaces;
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 2;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  environment.disconnectProviderPeerTransportForTest();
+  auto& producer = environment.provider(0);
+  auto& consumer = environment.provider(1);
+  auto& face = environment.providerFace(1);
+  Faces readers;
+  std::vector<ndn::signal::ScopedConnection> links;
+  std::map<ndn::Name, std::size_t> issued;
+  for (std::size_t i = 0; i < readers.size(); ++i) {
+    auto reader = std::make_shared<ndn::DummyClientFace>(
+      face.getIoContext(), environment.keyChain(), ndn::DummyClientFace::Options(false, false));
+    links.emplace_back(reader->onSendInterest.connect([&, i] (const ndn::Interest& interest) {
+      issued.emplace(interest.getName(), i);
+    }));
+    readers[i] = reader;
+  }
+  auto invalid = readers;
+  invalid.back() = invalid.front();
+  BOOST_CHECK_THROW(consumer.setCollaborationReadFaces(invalid), std::invalid_argument);
+  boost::asio::io_context other;
+  invalid.back() = std::make_shared<ndn::DummyClientFace>(other, environment.keyChain());
+  BOOST_CHECK_THROW(consumer.setCollaborationReadFaces(invalid), std::invalid_argument);
+  invalid.back().reset();
+  consumer.setCollaborationReadFaces(readers);
+  BOOST_CHECK_THROW(consumer.setCollaborationReadFaces(readers), std::logic_error);
+
+  CollaborationTransferMetrics auth;
+  auth.memberAuthMode = CollaborationMemberAuthMode::DirectionMac;
+  auth.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x5a);
+  auth.prefetchWhole = true;
+  std::vector<ndn::Name> names;
+  std::vector<ndn::Buffer> expected;
+  std::vector<std::pair<ndn::Name, ndn::Buffer>> batch;
+  for (std::uint8_t i = 0; i < 37; ++i) {
+    names.push_back(ndn::Name(producer.getName()).append("large-read").appendSegment(i));
+    expected.push_back(ndn::Buffer{i});
+    batch.emplace_back(names.back(), expected.back());
+  }
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &auth));
+  BOOST_REQUIRE_EQUAL(originals.size(), names.size());
+  for (int pass = 0; pass < 3; ++pass) {
+    issued.clear();
+    auto check = auth;
+    if (pass == 1)
+      check.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x33);
+    auto read = Oracle::fetchContent(consumer, names, producer.getName(), check,
+                                     names.size() * ndn::MAX_NDN_PACKET_SIZE, names.size());
+    environment.pumpUntil([&] { return issued.size() == names.size(); });
+    if (pass == 2) {
+      read.cancel();
+      face.processEvents(ndn::time::milliseconds(-1));
+      for (auto& reader : readers)
+        BOOST_CHECK_EQUAL(reader->getNPendingInterests(), 0U);
+    }
+    for (std::size_t i = names.size(); i-- > 0;) {
+      BOOST_REQUIRE_EQUAL(issued.at(names[i]), i % readers.size());
+      static_cast<ndn::DummyClientFace&>(*readers[i % readers.size()]).receive(*originals[i]);
+    }
+    environment.pumpUntil([&] { return read.wait_for(0ms) == std::future_status::ready; });
+    auto value = read.get();
+    BOOST_REQUIRE_EQUAL(value.has_value(), pass == 0);
+    if (value)
+      BOOST_CHECK(value->contents == expected);
+    face.processEvents(ndn::time::milliseconds(-1));
+    for (auto& reader : readers)
+      BOOST_CHECK_EQUAL(reader->getNPendingInterests(), 0U);
+  }
 }
 
 BOOST_AUTO_TEST_CASE(ExactBatchNamesRemainOwnedAndOrdered)

@@ -28,6 +28,7 @@
 #include <future>
 #include <exception>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -1718,6 +1719,15 @@ namespace ndn_service_framework{
             /** Reuse the application pool for nonblocking collaboration completions.
              * Configure before processing events. Synchronous reads retain the fetch pool. */
             void enableHandlerForCollaborationCompletions();
+
+            using CollaborationReadFaces = std::array<std::shared_ptr<ndn::Face>, 4>;
+            /** Isolate large remote batches from the publisher's pending Interests.
+             * Configure once before use, with distinct connections to the same forwarder
+             * on this Provider's event loop. By default all reads use the primary Face.
+             */
+            void
+            setCollaborationReadFaces(CollaborationReadFaces faces);
+
             /** Give one registered synchronous unary service an independent bounded worker.
              * Configure on the Face thread or before the Provider starts processing events. */
             void reserveUnaryHandler(const ndn::Name& serviceName);
@@ -2607,6 +2617,7 @@ namespace ndn_service_framework{
                 std::optional<ndn::Name> reservedUnaryService;
                 BoundedWorkerPool reservedUnaryPool{"ServiceProvider reserved unary handler", 32};
                 bool collaborationCompletionsOnHandler = false;
+                CollaborationReadFaces readFaces;
                 // Admission and retirement use Face. The mutex also covers owner destruction.
                 std::mutex preparationReadMutex;
                 std::deque<std::function<void()>> preparationReads;

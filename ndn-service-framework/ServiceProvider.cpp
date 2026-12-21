@@ -8672,6 +8672,22 @@ namespace ndn_service_framework
         m_registrationControl->collaborationCompletionsOnHandler = true;
     }
 
+    void
+    ServiceProvider::setCollaborationReadFaces(CollaborationReadFaces faces)
+    {
+        if (m_registrationControl->readFaces.front()) {
+            throw std::logic_error("collaboration read Faces already configured");
+        }
+        std::set<ndn::Face*> unique{&m_face};
+        for (const auto& face : faces) {
+            if (!face || &face->getIoContext() != &m_face.getIoContext() ||
+                !unique.insert(face.get()).second) {
+                throw std::invalid_argument("expected distinct read Faces on the Provider loop");
+            }
+        }
+        m_registrationControl->readFaces = std::move(faces);
+    }
+
     BoundedWorkerPool&
     ServiceProvider::collaborationCompletionPool() noexcept
     {
@@ -15907,6 +15923,7 @@ namespace ndn_service_framework
             std::atomic<std::size_t> peakRetainedWireBytes{0};
             std::size_t maxRetainedWireBytes = 0;
             bool strict = false;
+            bool splitReads = false;
             std::vector<ndn::Name> authorizedLocations;
             std::mutex mutex;
             std::promise<std::optional<ExactDataBatchResult>> result;
@@ -16061,6 +16078,11 @@ namespace ndn_service_framework
                 manifest->early.resize(state->initialWindowSize);
             }
         }
+        // Face matches Data against all pending Interests, including incoming ones.
+        // Keep the whole first flight and its dispatch barrier on the same executor.
+        state->splitReads = whole && expectedProducer != identity &&
+            state->initialWindowSize > detail::ExactDataCongestionWindow::INITIAL_WINDOW &&
+            m_registrationControl->readFaces.front();
         state->activeSlots = state->initialWindowSize;
         for (std::size_t i = 0; i < state->initialWindowSize; ++i)
             state->slots[i].creditHeld = true;
@@ -17863,7 +17885,9 @@ namespace ndn_service_framework
                         completeInlineValidation();
                     };
                 try {
-                    pending = m_face.expressInterest(
+                    const auto& faces = m_registrationControl->readFaces;
+                    auto& readFace = state->splitReads ? *faces[index % faces.size()] : m_face;
+                    pending = readFace.expressInterest(
                     interest, std::move(dataHandler),
                     [retry, attempt](const ndn::Interest&, const ndn::lp::Nack& nack) {
                         (*retry)(nack.getReason() == ndn::lp::NackReason::CONGESTION

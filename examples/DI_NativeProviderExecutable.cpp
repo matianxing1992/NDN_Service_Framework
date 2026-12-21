@@ -2099,6 +2099,11 @@ main(int argc, char** argv)
         std::string("NDNSF_DI_NETWORK_PROBE_REGISTERED service=") +
         ndn_service_framework::NETWORK_PROBE_SERVICE);
       provider->setUseTokens(!options.disableTokens);
+      ndn_service_framework::ServiceProvider::CollaborationReadFaces readFaces;
+      for (auto& reader : readFaces) {
+        reader = std::make_shared<ndn::Face>(nullptr, face.getIoContext(), keyChain);
+      }
+      provider->setCollaborationReadFaces(std::move(readFaces));
       provider->setHandlerThreads(options.handlerThreads);
       provider->setAckThreads(options.ackThreads);
       const bool shareCompletions = options.handlerThreads == 1 && options.ackThreads == 0;
