@@ -1034,6 +1034,14 @@ rule { id "restricted state" for data
   filter { type name regex "^<ndnsf|8=ndnsf><fast|8=fast><provider-0|8=provider-0><state|8=state><[0-9a-f]{16}|8=[0-9a-f]{16}><v=3|54=%03>$" }
   checker { type customized sig-type ecdsa-sha256
     key-locator { type name name /other relation equal } } }
+rule { id "sync state" for data
+  filter { type name regex "^<group|8=group><[a-f]{2}|8=[a-f]{2}><v=3|54=%03>$" }
+  checker { type customized sig-type ecdsa-sha256
+    key-locator { type name name /ndnsf/fast/provider-0 relation equal } } }
+rule { id "publications" for data
+  filter { type name regex "^<ndnsf|8=ndnsf><>*<pub|8=pub><>*$" }
+  checker { type customized sig-type ecdsa-sha256
+    key-locator { type name regex "^<ndnsf|8=ndnsf><fast|8=fast><provider-0|8=provider-0><>*$" } } }
 )"
         << "rule { id \"anchored SVS v3 state\" for data "
            "filter { type name regex \"^<ndnsf|8=ndnsf><fast|8=fast><group|8=group><v=3|54=%03>$\" } "
@@ -1086,6 +1094,14 @@ rule { id "restricted state" for data
   BOOST_CHECK(validator.tryFastValidateData(unrelated, err) ==
               TrustSchemaValidator::FastValidateOutcome::Fallback);
   BOOST_CHECK_EQUAL(validate(fixture.face, validator, unrelated, {}).success, 1U);
+  BOOST_CHECK(validator.tryFastValidateData(unrelated, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Accepted);
+  const auto denied = signWith(ndn::Name("/ndnsf/fast/provider-0/state/0123456789abcdef/v=3"),
+                               p0Cert);
+  BOOST_CHECK(validator.tryFastValidateData(denied, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Fallback);
+  BOOST_CHECK_EQUAL(validate(fixture.face, validator, denied, {}).errorCode,
+                    ndn::security::ValidationError::POLICY_ERROR);
 
   // 2. Tampered signature is rejected with INVALID_SIGNATURE.
   auto tampered = validData;
@@ -1111,10 +1127,55 @@ rule { id "restricted state" for data
   BOOST_CHECK(validator.tryFastValidateData(unknownSigner, err) ==
               TrustSchemaValidator::FastValidateOutcome::Fallback);
 
-  // 5. Rule 1 SVS exact-match Data falls back to full regex checker.
+  // 5. Check the configured rule first. Reuse only the policy decision.
+  const auto otherPath = fixture.isolation.directory() / "other.cert";
+  ndn::io::save(otherCert, otherPath.string());
+  std::ofstream(schemaPath, std::ios::app)
+    << "trust-anchor { type file file-name \"" << otherPath.string() << "\" }\n";
+  validator.load(schemaPath.string());
+  BOOST_REQUIRE(validator.tryFastValidateData(unknownSigner, err) ==
+                TrustSchemaValidator::FastValidateOutcome::Accepted);
   const auto svsData = signWith(ndn::Name("/ndnsf/fast/group/v=3"), p0Cert);
   BOOST_CHECK(validator.tryFastValidateData(svsData, err) ==
               TrustSchemaValidator::FastValidateOutcome::Fallback);
+
+  const auto state = signWith(ndn::Name("/group/ab/v=3"), p0Cert);
+  const auto publication = signWith(ndn::Name("/ndnsf/pub/seq=1"), p0Cert);
+  for (const auto& packet : {state, publication}) {
+    BOOST_CHECK(validator.tryFastValidateData(packet, err) ==
+                TrustSchemaValidator::FastValidateOutcome::Fallback);
+    BOOST_REQUIRE_EQUAL(validate(fixture.face, validator, packet, {}).success, 1U);
+    BOOST_CHECK(validator.tryFastValidateData(packet, err) ==
+                TrustSchemaValidator::FastValidateOutcome::Accepted);
+    auto changed = packet;
+    changed.setContent(ndn::Buffer{0x55});
+    BOOST_CHECK(validator.tryFastValidateData(changed, err) ==
+                TrustSchemaValidator::FastValidateOutcome::Rejected);
+    BOOST_CHECK_EQUAL(err.getCode(), ndn::security::ValidationError::INVALID_SIGNATURE);
+    fixture.keys.sign(changed, ndn::security::signingByCertificate(p0Cert));
+    BOOST_CHECK(validator.tryFastValidateData(changed, err) ==
+                TrustSchemaValidator::FastValidateOutcome::Accepted);
+    // A second pinned key is valid for its own namespace but not for this rule.
+    const auto wrongSigner = signWith(packet.getName(), otherCert);
+    BOOST_CHECK(validator.tryFastValidateData(wrongSigner, err) ==
+                TrustSchemaValidator::FastValidateOutcome::Fallback);
+    BOOST_CHECK_EQUAL(validate(fixture.face, validator, wrongSigner, {}).errorCode,
+                      ndn::security::ValidationError::POLICY_ERROR);
+  }
+  const auto otherState = signWith(ndn::Name("/group/zz/v=3"), p0Cert);
+  BOOST_CHECK(validator.tryFastValidateData(otherState, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Fallback);
+  BOOST_CHECK_EQUAL(validate(fixture.face, validator, otherState, {}).errorCode,
+                    ndn::security::ValidationError::POLICY_ERROR);
+  const auto nextPublication = signWith(ndn::Name("/ndnsf/pub/seq=2"), p0Cert);
+  BOOST_CHECK(validator.tryFastValidateData(nextPublication, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Accepted);
+  BOOST_CHECK_EQUAL(validate(fixture.face, validator, nextPublication, {}).success, 1U);
+  validator.load(schemaPath.string());
+  for (const auto& packet : {state, publication}) {
+    BOOST_CHECK(validator.tryFastValidateData(packet, err) ==
+                TrustSchemaValidator::FastValidateOutcome::Fallback);
+  }
 
   // 6. Expired pinned anchor falls back and is rejected by standard validator.
   testClock.clock->setNow(ndn::time::duration_cast<ndn::time::nanoseconds>(

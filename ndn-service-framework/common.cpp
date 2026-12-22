@@ -261,9 +261,8 @@ using ManifestRootValidationTag =
   ndn::SimpleTag<std::shared_ptr<ManifestRootValidation>, 0x4e534655>;
 
 
-// Compiled exact-equivalence representation of common trust-schema Data rules.
-// Any rule, filter, checker, or non-pinned signer outside this proven subset
-// returns Fallback and executes ndn-cxx's full ValidationPolicyConfig path.
+// Compile common Data rules. For other checks, reuse a successful policy
+// decision only when all its inputs match. Always verify the new signature.
 struct CompiledDataFilter
 {
   enum class Kind
@@ -347,11 +346,43 @@ struct CompiledDataRule
 {
   CompiledDataFilter filter;
   std::vector<CompiledDataChecker> checkers;
+  bool locatorOnly = true;
+
+  // One entry per rule, owned by this schema generation on the Face thread.
+  // A prefix guard cannot identify which actual rule matched. In that case
+  // even a locator-only checker requires the exact original packet name.
+  struct PolicyMatch
+  {
+    ndn::Name locator;
+    int32_t sigType;
+    std::optional<ndn::Name> exactName;
+  };
+  std::optional<PolicyMatch> lastMatch;
 };
 
 struct CompiledDataPolicy
 {
   std::vector<CompiledDataRule> rules;
+
+  void
+  remember(const ndn::Data& data)
+  {
+    if (data.getContentType() == ndn::tlv::ContentType_Key) {
+      return;
+    }
+    for (auto& rule : rules) {
+      if (!rule.filter.matches(data.getName())) {
+        continue;
+      }
+      const bool exact = rule.filter.kind == CompiledDataFilter::Kind::FallbackPrefix;
+      if (exact || rule.locatorOnly) {
+        rule.lastMatch = CompiledDataRule::PolicyMatch{
+          data.getSignatureInfo().getKeyLocator().getName(), data.getSignatureType(),
+          exact ? std::make_optional(data.getName()) : std::nullopt};
+      }
+      return;
+    }
+  }
 };
 
 struct PinnedKeyEntry
@@ -384,6 +415,7 @@ tryParseRegexSingleComponent(const std::string& expr)
     return std::nullopt;
   }
   std::optional<ndn::name::Component> parsed;
+  bool matchesUri = false;
   size_t pos = 0;
   while (pos <= expr.size()) {
     const auto bar = expr.find('|', pos);
@@ -397,6 +429,7 @@ tryParseRegexSingleComponent(const std::string& expr)
         return std::nullopt;
       }
       const auto comp = parsedName.get(0);
+      matchesUri |= token == comp.toUri();
       if (!parsed) {
         parsed = comp;
       }
@@ -412,7 +445,8 @@ tryParseRegexSingleComponent(const std::string& expr)
     }
     pos = bar + 1;
   }
-  return parsed;
+  // ndn-cxx matches the actual URI spelling, not all parseable aliases.
+  return matchesUri ? parsed : std::nullopt;
 }
 
 std::optional<CompiledDataFilter>
@@ -579,6 +613,7 @@ tryCompileDataPolicy(const boost::property_tree::ptree& config)
           return std::nullopt;
         }
         if (const auto hr = keyLocator->get_child_optional("hyper-relation")) {
+          rule.locatorOnly = false;
           const auto kRegex = hr->get_optional<std::string>("k-regex");
           const auto kExpand = hr->get_optional<std::string>("k-expand");
           const auto hRel = hr->get_optional<std::string>("h-relation");
@@ -788,10 +823,6 @@ public:
     const CompiledDataRule* matchedRule = nullptr;
     for (const auto& rule : m_compiledDataPolicy->rules) {
       if (rule.filter.matches(dataName)) {
-        if (rule.filter.kind == CompiledDataFilter::Kind::FallbackPrefix) {
-          // Preserve first-match order even if a later rule would accept.
-          return TrustSchemaValidator::FastValidateOutcome::Fallback;
-        }
         matchedRule = &rule;
         break;
       }
@@ -802,22 +833,32 @@ public:
       return TrustSchemaValidator::FastValidateOutcome::Rejected;
     }
 
-    bool checkerAccepted = false;
-    for (const auto& checker : matchedRule->checkers) {
-      if (checker.kind == CompiledDataChecker::Kind::FallbackToValidator) {
+    if (matchedRule->filter.kind == CompiledDataFilter::Kind::FallbackPrefix ||
+        matchedRule->locatorOnly) {
+      const auto& match = matchedRule->lastMatch;
+      if (!match || match->sigType != sigType || match->locator != keyLocatorName ||
+          (match->exactName && *match->exactName != dataName)) {
         return TrustSchemaValidator::FastValidateOutcome::Fallback;
       }
-      if (checker.sigType == sigType &&
-          checker.kind == CompiledDataChecker::Kind::IdentityPrefixOfData &&
-          matchesIdentityPrefixOfData(keyLocatorName, dataName)) {
-        checkerAccepted = true;
-        break;
-      }
     }
-    if (!checkerAccepted) {
-      error = ValidationError(ValidationError::POLICY_ERROR,
-        "Checking of data `" + dataName.toUri() + "` failed");
-      return TrustSchemaValidator::FastValidateOutcome::Rejected;
+    else {
+      bool checkerAccepted = false;
+      for (const auto& checker : matchedRule->checkers) {
+        if (checker.kind == CompiledDataChecker::Kind::FallbackToValidator) {
+          return TrustSchemaValidator::FastValidateOutcome::Fallback;
+        }
+        if (checker.sigType == sigType &&
+            checker.kind == CompiledDataChecker::Kind::IdentityPrefixOfData &&
+            matchesIdentityPrefixOfData(keyLocatorName, dataName)) {
+          checkerAccepted = true;
+          break;
+        }
+      }
+      if (!checkerAccepted) {
+        error = ValidationError(ValidationError::POLICY_ERROR,
+          "Checking of data `" + dataName.toUri() + "` failed");
+        return TrustSchemaValidator::FastValidateOutcome::Rejected;
+      }
     }
 
     const bool keyTypeMatches =
@@ -946,8 +987,8 @@ private:
                      "NDNSF requires certificate-backed signature validation"});
         return;
       }
-      if (const auto* dataState =
-            dynamic_cast<const ndn::security::DataValidationState*>(state.get())) {
+      const auto* dataState = dynamic_cast<const ndn::security::DataValidationState*>(state.get());
+      if (dataState) {
         if (const auto tag = dataState->getOriginalData().getTag<ManifestRootValidationTag>()) {
           const auto lifetime = state->getTag<ChainLifetimeTag>()->get();
           const auto expires = std::min(lifetime.expires, m_verifiedUntil);
@@ -972,6 +1013,9 @@ private:
         }
         else {
           m_verifiedUntil = std::min(m_verifiedUntil, lifetime.expires);
+          if (m_compiledDataPolicy && dataState) {
+            m_compiledDataPolicy->remember(dataState->getOriginalData());
+          }
           if (const auto chainCerts = state->getTag<ChainCertificatesTag>()) {
             cacheVerifiedChainCertificatesLocked(chainCerts->get(), lifetime);
           }
