@@ -18,7 +18,10 @@ def main():
     parser.add_argument('--workspace', default='/var/tmp/ndnsf-targeted-cp-rsa')
     parser.add_argument('--wire-only', action='store_true')
     parser.add_argument('--four-way', action='store_true')
+    parser.add_argument('--arms', nargs=2, choices=['basic', 'targeted'])
     args = parser.parse_args()
+    if args.arms and (not args.four_way or args.wire_only or len(set(args.arms)) != 2):
+        parser.error('use --four-way --arms basic targeted for the NDNSF-only comparison')
     here = Path(__file__).resolve().parent
     root = args.output_dir.resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -37,13 +40,15 @@ def main():
         trust = root / 'trust-schema.conf'
         prepare_trust_schema(seed, trust)
         candidate = candidate_identity(trust=trust, seed=seed,
-                                       tls=prepare_tls(workspace) if args.four_way else None)
+                                       tls=prepare_tls(workspace) if args.four_way and not args.arms else None)
     frozen = {'status': 'PARTIAL', 'budget_seconds': budget, 'cells': cells,
               'measurement_family': 'four-way' if args.four_way else 'wire-supplement' if args.wire_only else 'primary',
               'candidate': candidate,
               'start_wall_ns': time.time_ns(), 'bootstrap_seed': 20399,
               'source_sha256': {str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources},
               'completed': []}
+    if args.arms:
+        frozen['arm_scope'] = 'ndnsf-only'
     freeze_path = root / 'campaign.json'
     freeze_path.write_text(json.dumps(frozen, indent=2) + '\n')
     deadline = time.monotonic() + budget
@@ -59,6 +64,8 @@ def main():
             command += ['--expected-candidate', str(freeze_path)]
             if args.four_way:
                 command.append('--four-way')
+                if args.arms:
+                    command += ['--arms', *args.arms]
             elif args.wire_only:
                 command.append('--wire-only')
             elif cell == {'delay_ms': 10, 'loss': 0, 'seed': 20301}:

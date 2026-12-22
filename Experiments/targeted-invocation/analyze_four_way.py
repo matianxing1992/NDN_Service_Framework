@@ -12,7 +12,7 @@ from analyze import quantile, read_rows
 ARMS = ['BASIC', 'TARGETED_STEADY', 'GRPC', 'NSC']
 
 
-def cell(directory):
+def cell(directory, *, ndnsf_only=False):
     manifest = json.loads((directory / 'manifest.json').read_text())
     failures, results = [], []
     if manifest['status'] != 'RUN_COMPLETE' or manifest.get('cleanup_errors'):
@@ -38,16 +38,18 @@ def cell(directory):
           or manifest['delay_ms'] is None):
         failures.append('matched conditions')
     runs = [r for r in manifest['runs'] if r.get('purpose') == 'performance']
-    expected_order = ['basic', 'targeted', 'grpc', 'nsc']
-    offset = (manifest['block_seed'] - 20301) % 4
+    if manifest.get('arm_scope') != ('ndnsf-only' if ndnsf_only else None):
+        failures.append('unexpected arm scope')
+    expected_order = ['basic', 'targeted'] if ndnsf_only else ['basic', 'targeted', 'grpc', 'nsc']
+    offset = (manifest['block_seed'] - 20301) % len(expected_order)
     expected_order = expected_order[offset:] + expected_order[:offset]
     if manifest.get('arm_order') != expected_order:
-        failures.append('unbalanced four-arm order')
+        failures.append('unexpected comparison order')
     arm_names = {'BASIC': 'basic', 'TARGETED_STEADY': 'targeted', 'GRPC': 'grpc', 'NSC': 'nsc'}
     if [arm_names.get(r['arm']) for r in runs] != expected_order:
         failures.append('actual performance order mismatch')
-    if Counter(r['arm'] for r in runs) != Counter(ARMS):
-        failures.append('missing/duplicate four-arm cohort')
+    if Counter(r['arm'] for r in runs) != Counter(ARMS[:2] if ndnsf_only else ARMS):
+        failures.append('missing/duplicate comparison arms')
     ready_times = []
     for run in runs:
         rows = read_rows(directory / run['records'])
@@ -228,9 +230,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--ndnsf-only', action='store_true')
     args = parser.parse_args()
     paths = [args.input] if (args.input/'manifest.json').exists() else sorted(p.parent for p in args.input.glob('*/manifest.json'))
-    cells = [cell(p) for p in paths]
+    cells = [cell(p, ndnsf_only=args.ndnsf_only) for p in paths]
     expected = {(d, loss, seed) for d, loss in [(1,0),(10,0),(50,0),(10,1)] for seed in range(20301,20306)}
     observed = {(c['delay_ms'], c['loss'], c['seed']) for c in cells if c['qualified'] and not c['smoke']}
     campaign_path = args.input/'campaign.json'
@@ -238,6 +241,7 @@ def main():
     expected_names = {'d{}-loss{}-b{}'.format(d, loss, seed) for d, loss, seed in expected}
     frozen_candidate = hashlib.sha256(json.dumps(campaign.get('candidate'), sort_keys=True).encode()).hexdigest()
     campaign_complete = (campaign.get('status') == 'RUN_COMPLETE'
+                         and campaign.get('arm_scope') == ('ndnsf-only' if args.ndnsf_only else None)
                          and campaign.get('measurement_family') == 'four-way'
                          and len(campaign.get('completed', [])) == 20
                          and set(campaign.get('completed', [])) == expected_names
@@ -275,7 +279,7 @@ def main():
     paired_means = []
     for delay, loss in [(1,0),(10,0),(50,0),(10,1)]:
         selected = [c for c in cells if status == 'PASS' and mode == 'closed-loop' and (c['delay_ms'],c['loss']) == (delay,loss)]
-        for reference in ['BASIC', 'GRPC', 'NSC']:
+        for reference in (['BASIC'] if args.ndnsf_only else ['BASIC', 'GRPC', 'NSC']):
             for metric, description in [('p50_ms', 'block median'),
                                         ('mean_ms', 'successful block mean'),
                                         ('terminal_mean_ms', 'all-attempt terminal block mean')]:
@@ -284,7 +288,7 @@ def main():
                     arms = {r['arm']: r for r in c['runs']}
                     if arms[reference][metric] is not None and arms['TARGETED_STEADY'][metric] is not None:
                         values.append(arms[reference][metric]-arms['TARGETED_STEADY'][metric])
-                if values:
+                if values and (not args.ndnsf_only or len(values) == 5):
                     rng = random.Random(20399)
                     resamples = [statistics.mean(rng.choices(values, k=len(values))) for _ in range(10000)]
                     (paired if metric == 'p50_ms' else paired_means).append({
@@ -301,6 +305,8 @@ def main():
                               'first_call': 'first API submission after readiness; prior setup is excluded'},
                'analysis_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.ndnsf_only:
+        summary['arm_scope'] = 'ndnsf-only'
     (args.output/'summary.json').write_text(json.dumps(summary, indent=2)+'\n')
     print(json.dumps({'status': status, 'cells': len(cells), 'qualified': sum(c['qualified'] for c in cells),
                       'failures': [c['failures'] for c in cells if c['failures']]}))

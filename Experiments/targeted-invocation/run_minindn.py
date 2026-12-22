@@ -454,7 +454,8 @@ def run_cell(args, parser):
     shutil.copy2(HERE / 'hello.policies', policy)
     seed = seed_keys(root, fixed_root=True, runtime_signing=bool(args.wired_rate_rps))
     prepare_trust_schema(seed, trust)
-    tls = prepare_tls(root) if args.four_way else None
+    ndnsf_only = args.four_way and set(args.arms or []) == {'basic', 'targeted'}
+    tls = prepare_tls(root) if args.four_way and not ndnsf_only else None
     candidate = candidate_identity(policy, trust, tls, seed)
     if args.expected_candidate:
         expected = json.loads(Path(args.expected_candidate).read_text())['candidate']
@@ -616,7 +617,9 @@ def run_cell(args, parser):
                         '1' if args.actor_log_level is not None else '0']
         if mode in ('all', 'all-raw', 'single'):
             command += ['--other', OTHER]
-        if args.discovery_payload is not None:
+        if mode == 'discover':
+            command += ['--discovery-payload', 'descriptor-' + run_id]
+        elif args.discovery_payload is not None:
             command += ['--discovery-payload', args.discovery_payload]
         try:
             proc, log = launch(actor_node('gs'), run_id, command)
@@ -681,7 +684,7 @@ def run_cell(args, parser):
                 for owner in reversed(owners):
                     stop(owner)
         row = {'id': run_id, 'arm': 'ALL_RESPONDERS' if mode in ('all', 'all-raw') else
-               'SINGLE_OF_TWO' if mode == 'single' else
+               'SINGLE_OF_TWO' if mode == 'single' else 'DISCOVERY' if mode == 'discover' else
                'TARGETED_FIRST_CALL' if cold else
                ('BASIC' if mode == 'basic' else 'TARGETED_STEADY'), 'records': run_id + '.jsonl',
                'returncode': proc.returncode, 'purpose': purpose, 'payload_bytes': payload_bytes,
@@ -833,7 +836,11 @@ def run_cell(args, parser):
             stop(owner)
         manifest['history_isolation'] = 'fresh-sync-group-and-ready-providers-per-performance-run'
         arms = ['basic', 'targeted']
-        if args.four_way:
+        if ndnsf_only:
+            manifest['arm_scope'] = 'ndnsf-only'
+            if (args.seed - 20301) % 2:
+                arms.reverse()
+        elif args.four_way:
             arms += ['grpc', 'nsc']
             position = (args.seed - 20301) % 4
             arms = arms[position:] + arms[:position]
@@ -880,7 +887,8 @@ def run_cell(args, parser):
                     stop(capture)
         if args.all_responders_smoke:
             checks = []
-            for mode, size in ((m, n) for m in ('all', 'all-raw', 'single') for n in (64, 12288)):
+            probes = [(m, n) for m in ('all', 'all-raw', 'single') for n in (64, 12288)]
+            for mode, size in probes + [('discover', 64)]:
                 label = mode + '-' + str(size)
                 result = client(label, mode, cold=True, purpose='all-responders-qualification',
                                 payload_bytes=size)
@@ -897,6 +905,19 @@ def run_cell(args, parser):
                 if terminal[0]['command'] != command:
                     raise RuntimeError(label + ': command mismatch')
                 expected = (TARGET, OTHER) if mode in ('all', 'all-raw') else (TARGET,)
+                if mode == 'discover':
+                    choices = [row for row in result if row['event'] == 'discovery']
+                    signers = sorted([TARGET, OTHER])
+                    if choices != [{'schema': 'ndnsf-spec203-record-v1', 'event': 'discovery',
+                                    'request_id': request_id,
+                                    'signers': signers, 'selected': signers[0]}]:
+                        raise RuntimeError(label + ': incorrect discovery or selection')
+                    expected = (signers[0],)
+                    for node in ('drone1', 'drone2'):
+                        rows = records(output / (node + '-' + label + '.jsonl'))
+                        if [r['descriptor'] for r in rows if r['event'] == 'ack_handler'] != [
+                                'descriptor-' + label]:
+                            raise RuntimeError(label + ': unexpected participation input')
                 publication_log = (output / (label + '.log')).read_text(errors='replace')
                 published = re.findall(r'NDNSF_REQUEST_SCOPED_INPUT_MANIFEST_PUBLISHED name=(\S+) '
                                        r'source_segments=(\d+) plaintext_bytes=(\d+) requestId=(\S+)',
@@ -920,6 +941,8 @@ def run_cell(args, parser):
                     elif verified or replies:
                         raise RuntimeError(label + ': unexpected external object for ' + identity)
                     if identity not in expected:
+                        if executions[identity]:
+                            raise RuntimeError(label + ': nonselected Provider executed input')
                         continue
                     matches = executions[identity]
                     if len(matches) != 1 or not matches[0].get('payload_valid') or (
@@ -930,8 +953,8 @@ def run_cell(args, parser):
                     if {row.get('provider') for row in received} != set(expected) or len(received) != 2 or any(
                             not row.get('payload_verified') or not row.get('identity_verified') for row in received):
                         raise RuntimeError('All-Responders did not verify both returned results')
-                elif executions[OTHER]:
-                    raise RuntimeError('nonselected Provider executed protected input')
+                elif terminal[0].get('provider') != expected[0]:
+                    raise RuntimeError(label + ': response from wrong Provider')
                 if external and len(results) != len(expected):
                     raise RuntimeError(label + ': duplicate result object')
                 checks.append({'run': label, 'request_id': request_id, 'input_bytes': size,
@@ -1093,6 +1116,8 @@ finally:
             try:
                 code = stop(proc)
                 manifest['children'].append({'label': label, 'exit': code})
+                if code and any(owner['label'] == label for owner in manifest.get('provider_records', [])):
+                    raise RuntimeError(f'{label}: Provider exited with {code}')
             except Exception as error:
                 manifest['status'] = 'PARTIAL'
                 manifest.setdefault('cleanup_errors', []).append(str(error))
@@ -1130,6 +1155,8 @@ finally:
                 save(output / 'manifest.json', manifest)
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 lock.close()
+    if manifest['status'] != 'RUN_COMPLETE':
+        raise RuntimeError(f'incomplete cell: {manifest.get("cleanup_errors")}')
     print('SMOKE_COMPLETE' if args.smoke else 'CELL_COMPLETE', output, flush=True)
 
 
@@ -1149,7 +1176,7 @@ def main():
     parser.add_argument('--wired-rate-rps', type=int, choices=[10, 30, 50, 70],
                         help='one-provider Memphis--UCLA, zero-loss, fixed-rate four-way panel')
     parser.add_argument('--arms', nargs='+', choices=['basic', 'targeted', 'grpc', 'nsc'],
-                        help='run only these arms when completing a wired-rate panel')
+                        help='wired-rate subset or basic targeted for the NDNSF-only comparison')
     parser.add_argument('--actor-log-level', choices=['ERROR', 'INFO', 'DEBUG', 'TRACE'],
                         help='diagnostic override; exclude this run from timing campaigns')
     parser.add_argument('--discovery-payload',
@@ -1169,8 +1196,11 @@ def main():
         args.workspace = '/var/tmp/ndnsf-targeted-cp-' + profile
     if args.discovery_payload is not None and not Path(args.binding_python).is_absolute():
         parser.error('--binding-python must be absolute')
-    if args.arms and (not args.wired_rate_rps or len(set(args.arms)) != len(args.arms)):
-        parser.error('--arms requires --wired-rate-rps and distinct arm names')
+    if args.arms and (len(set(args.arms)) != len(args.arms) or not args.four_way or
+                      (not args.wired_rate_rps and set(args.arms) != {'basic', 'targeted'}) or
+                      args.baseline_check or args.all_responders_smoke or args.wire_only or
+                      args.discovery_payload is not None or args.isolation):
+        parser.error('use distinct wired-rate arms or --four-way --arms basic targeted')
     if args.wired_rate_rps and (not args.four_way or args.loss != 0 or args.baseline_check or
                               args.isolation or args.recovery_only or args.all_responders_smoke or
                               args.discovery_payload is not None or args.wire_only):

@@ -181,12 +181,15 @@ def grpc_outcomes(directory, manifest, run, tasks, window_ms):
     return outcomes, health_checks, attempts
 
 
-def analyze(directory, oracle):
+def analyze(directory, oracle, *, ndnsf_only=False):
     directory = Path(directory)
     manifest_path = directory / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     coarse = manifest["schema"] == "ndnsf-spec207-coarse-v1"
     feedback = manifest["schema"] == "ndnsf-feedback-ablation-v1"
+    require(not manifest.get("cleanup_errors") and manifest.get("children") and
+            all(child["exit"] == 0 for child in manifest["children"]),
+            "incomplete cleanup or abnormal process exit")
     require(manifest["schema"] in ("ndnsf-spec206-comparison-v1", "ndnsf-spec207-coarse-v1",
                                    "ndnsf-feedback-ablation-v1") and
             manifest["status"] == ("RUN_COMPLETE" if feedback else "ACTORS_COMPLETE_UNQUALIFIED") and
@@ -208,10 +211,19 @@ def analyze(directory, oracle):
                 row["arrival_ms"] == index * plan["period_ms"] and
                 row["class"] in ("compute", "memory"),
                 "task plan row mismatch")
+    require(not ndnsf_only or not (coarse or feedback), "single-arm scope requires matched comparison")
+    require(manifest.get("arm_scope") == ("ndnsf-only" if ndnsf_only else None),
+            "unexpected comparison scope")
+    arms = (["FEEDBACK", "ACK_ALL"] if feedback else
+            ["SOLICIT", "ADS_COARSE"] if coarse else
+            ["SOLICIT"] if ndnsf_only else ["SOLICIT", "NSC", "GRPC"])
+    offset = manifest["seed"] % len(arms)
+    expected = arms[offset:] + arms[:offset]
+    require(manifest["arm_order"] == expected and
+            [run["arm"] for run in manifest["runs"]] == expected and
+            len({run["id"] for run in manifest["runs"]}) == len(arms),
+            "missing, duplicate or misordered comparison arms")
     runs = []
-    if feedback:
-        require(len(manifest["runs"]) == 2 and
-                len({run["id"] for run in manifest["runs"]}) == 2, "duplicate feedback run")
     for run in manifest["runs"]:
         if run["arm"] == "GRPC":
             outcomes, health_checks, attempts = grpc_outcomes(
@@ -336,10 +348,6 @@ def analyze(directory, oracle):
                      "attempts": attempts,
                      "diagnostics": diagnostics,
                      "native_receipt": native, "traffic": traffic})
-    require({run["arm"] for run in runs} ==
-            ({"FEEDBACK", "ACK_ALL"} if feedback else
-             {"SOLICIT", "ADS_COARSE"} if coarse else {"SOLICIT", "NSC", "GRPC"}),
-            "wrong comparison arms")
     return {"schema": "ndnsf-feedback-reanalysis-v1" if feedback else
             "ndnsf-spec207-reanalysis-v1" if coarse else "ndnsf-spec206-reanalysis-v1",
             "scope": "record/capture consistency, not standalone signature re-verification",
@@ -351,6 +359,9 @@ def analyze(directory, oracle):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive")
+    parser.add_argument("--ndnsf-only", action="store_true",
+                        help="expect an explicitly declared SOLICIT-only matched run")
     parser.add_argument("--oracle", default="/usr/local/bin/ndnsf-dynamic-oracle")
     args = parser.parse_args()
-    print(json.dumps(analyze(args.archive, Path(args.oracle)), sort_keys=True))
+    print(json.dumps(analyze(args.archive, Path(args.oracle), ndnsf_only=args.ndnsf_only),
+                     sort_keys=True))

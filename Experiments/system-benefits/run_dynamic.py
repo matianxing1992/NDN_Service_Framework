@@ -485,6 +485,8 @@ def run(args, parser):
         if args.arm:
             arms = [args.arm]
         manifest["arm_order"] = arms
+        if cross_baselines and args.arm == "SOLICIT":
+            manifest["arm_scope"] = "ndnsf-only"
         for index, mode in enumerate(arms):
             if comparison:
                 origin_path.write_text("0\n")

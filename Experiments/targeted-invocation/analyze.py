@@ -138,8 +138,9 @@ def summarize_cell(directory):
     manifest = json.loads((directory / 'manifest.json').read_text())
     failures = []
     wire_failures = []
-    if (manifest.get('history_isolation') !=
-            'fresh-sync-group-and-ready-provider-pair-per-performance-run' or
+    if (manifest.get('history_isolation') not in (
+            'fresh-sync-group-and-ready-provider-pair-per-performance-run',
+            'fresh-sync-group-and-ready-providers-per-performance-run') or
             not manifest.get('provider_records')):
         failures.append('clean-history qualification requires isolated groups and provider owners')
     provider_records = manifest.get('provider_records', [

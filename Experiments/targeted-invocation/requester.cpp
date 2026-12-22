@@ -24,15 +24,17 @@ int main(int argc, char** argv) try {
   Options options(argc, argv);
   const std::string mode = options.get("--mode", "basic");
   if (mode != "basic" && mode != "targeted" && mode != "all" &&
-      mode != "all-raw" && mode != "single")
+      mode != "all-raw" && mode != "single" && mode != "discover")
     throw std::invalid_argument("unknown mode");
   const ndn::Name identity(options.get("--identity", "/example/hello/user"));
-  const ndn::Name target(options.get("--target", "/example/hello/provider/A"));
+  ndn::Name target = mode == "discover" ? ndn::Name() :
+    ndn::Name(options.get("--target", "/example/hello/provider/A"));
   const ndn::Name other(options.get("--other", "/example/hello/provider/B"));
   const ndn::Name service(options.get("--service", "/HELLO"));
   const ndn::Name controller(options.get("--controller", "/example/hello/controller"));
   const auto run = options.get("--run-id");
-  if (run.empty() || run.size() > 32 || target.empty()) throw std::invalid_argument("invalid run/target");
+  if (run.empty() || run.size() > 32 || (mode != "discover" && target.empty()))
+    throw std::invalid_argument("invalid run/target");
   const int warmup = options.number("--warmup-ms", 10000);
   const int window = options.number("--window-ms", 60000);
   const int count = options.number("--count", 0);
@@ -48,6 +50,8 @@ int main(int argc, char** argv) try {
   const int payloadBytes = options.number("--payload-bytes", 64);
   const bool hasDiscoveryPayload = options.values.count("--discovery-payload") != 0;
   const auto discoveryPayload = options.get("--discovery-payload");
+  if (mode == "discover" && (count != 1 || discoveryPayload.empty()))
+    throw std::invalid_argument("discovery probe requires one call with a descriptor");
   if (discoveryPayload.size() > nsf::RequestMessage::MAX_DISCOVERY_PAYLOAD_SIZE) {
     throw std::invalid_argument("discovery payload exceeds 4096 bytes");
   }
@@ -325,6 +329,26 @@ int main(int argc, char** argv) try {
       else if (mode == "all-raw")
         id = user.RequestService(std::vector<ndn::Name>{target, other}, service, request,
                                  timeout, onTimeout, onResponse, nsf::tlv::AllSelected);
+      else if (mode == "discover") {
+        id = user.RequestService(service, request, 1000,
+          nsf::ServiceUser::AckCandidatesHandler([&records, &target, attempt](const auto& candidates) {
+            std::vector<nsf::AckSelectionCandidate> selected;
+            std::set<std::string> signers;
+            for (const auto& candidate : candidates) {
+              const auto& evidence = candidate.authenticationEvidence;
+              if (!candidate.ack.getStatus() || !evidence.trustSchemaValidated ||
+                  evidence.signerIdentity != candidate.providerName.toUri())
+                continue;
+              signers.insert(evidence.signerIdentity);
+              if (selected.empty() || candidate.providerName < selected.front().providerName)
+                selected = {candidate};
+            }
+            if (!selected.empty()) target = selected.front().providerName;
+            records.write({{"event", "discovery"}, {"request_id", attempt->requestId},
+                           {"signers", signers}, {"selected", target.toUri()}});
+            return selected;
+          }), timeout, onTimeout, onResponse);
+      }
       else if (mode == "single")
         id = user.RequestService(std::vector<ndn::Name>{target, other}, service, request, 1000,
           nsf::ServiceUser::AckCandidatesHandler([&target](const auto& candidates) {
@@ -400,7 +424,8 @@ int main(int argc, char** argv) try {
   };
   const auto readinessStart = Clock::now();
   check = [&] {
-    if (user.isRequestBootstrapReady(service, mode == "all" || mode == "all-raw" ||
+    if (user.isRequestBootstrapReady(service, mode == "discover" ? std::vector<ndn::Name>{} :
+        mode == "all" || mode == "all-raw" ||
         mode == "single" ?
         std::vector<ndn::Name>{target, other} : std::vector<ndn::Name>{target})) {
       if (fixedRate) submit(true);
