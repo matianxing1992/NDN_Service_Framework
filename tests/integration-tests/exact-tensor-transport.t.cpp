@@ -1393,6 +1393,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   TensorBundle original;
   original.name = endpoint.tensorId;
   original.payload.resize(inlineOversize ? chunkSize + 17 :
+    sharedExact ? 32 * chunkSize + 17 :
     sharedReady ? 2 * chunkSize + 17 :
     sharedWindow ? 20 * chunkSize + 17 :
     rollingMembers ? 6 * chunkSize + 17 :
