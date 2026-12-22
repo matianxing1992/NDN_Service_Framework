@@ -129,7 +129,9 @@ Provider 可用 `parameters.tensor-segment-bytes` 配置 DI 张量分段的载�
 | `rsa` 或 `ecdsa` | 每个 Data 包均用指定证书签名并验签 |
 | `rsa-manifest` 或 `ecdsa-manifest` | 多段对象按指定算法签清单根，接收端按清单验原包。单段、反馈或未封定清单几何时逐包签名 |
 
-整组使用相同配置。旧端没有声明组能力时，在封定前协商原有双端或证书路径。
+整组使用相同配置。全员声明 `tp-shared-members-v1` 且使用组 HMAC 时，长度已封定的
+`TOKEN_FINAL` 共享 TP 贡献按段认证，所有接收者取同一组原包，无需额外的清单根。
+旧端没有声明组能力时，在封定前协商原有双端或证书路径。
 已选 HMAC 后密钥缺失或验证失败即终止。显式证书模式需本机具备相应证书，避免再配
 冲突的 `enable-segment-manifest`。按需取件 `tensor-on-demand` 只控制调度。
 要求签名清单的请求保留原约束。独立的 EP3 流沿用按方向派生的双端 HMAC。

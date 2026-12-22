@@ -30,6 +30,7 @@ struct Group {
   std::map<std::string, Operation> operations;
   std::string capabilityDigest;
   bool directionalMembers = false;
+  bool sharedMembers = false;
   bool usesDirectionalMembers = false;
   bool groupMac = false;
 };
@@ -104,6 +105,7 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     const NativeTensorAuthProfile* selected = nullptr;
     bool unanimous = true;
     bool directional = true;
+    bool shared = true;
     for (const auto& provider : group.providers) {
       const auto& caps = keys.offer(provider).observation().capabilities;
       const auto supports = [&](const char* cap) {
@@ -119,19 +121,21 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
       if (offered) selected = offered;
       else unanimous = false;
       directional = directional && supports(NATIVE_DIRECTIONAL_TENSOR_V1);
+      shared = shared && supports(NATIVE_SHARED_TP_MEMBERS_V1);
     }
     const bool pinned = selected && selected->signatureKeyType != ndn::KeyType::NONE;
     if (pinned && !unanimous)
       throw std::invalid_argument("DI_TENSOR_AUTH_PROFILE_MISMATCH");
     const bool allowMac = !context.requireTensorSegmentManifests && !pinned;
     group.groupMac = allowMac && selected && unanimous && group.providers.size() >= 2;
-    group.directionalMembers = allowMac && directional && group.providers.size() == 2 &&
-      core.generationContract.mode == "TOKEN_FINAL";
+    const bool exact = allowMac && directional && core.generationContract.mode == "TOKEN_FINAL";
+    group.directionalMembers = exact && group.providers.size() == 2;
+    group.sharedMembers = exact && group.groupMac && shared && group.providers.size() > 2;
     for (const auto& provider : group.providers) {
       group.rank.emplace(provider, group.rank.size()); groupByProvider.emplace(provider, id);
     }
   }
-  // Member-only geometry still requires one pair for the whole capability, including all
+  // Legacy direction keys require one pair for the whole capability, including all
   // compact operation runs. A local sampler has no remote feedback Data.
   for (const auto& edge : core.executionPlan.dependencies) {
     if (edge.operationKind == "TOKEN_FEEDBACK" && edge.producers == edge.consumers) continue;
@@ -177,7 +181,16 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     auto& binding = context.dependencies[i];
     binding.groupId = groupByProvider.at(core.assignment.providerByRole.at(dependency.producers.at(0)));
     binding.groupEpoch = "1";
-    binding.directionalMembers = groups.at(binding.groupId).directionalMembers;
+    const auto& group = groups.at(binding.groupId);
+    binding.directionalMembers = group.directionalMembers;
+    if (group.sharedMembers && isSharedTensorPartial(dependency)) {
+      // Ranks identify Providers. Multiple roles on one receiver still
+      // use the general manifest path.
+      std::set<std::string> receivers;
+      for (const auto& role : dependency.consumers)
+        receivers.insert(core.assignment.providerByRole.at(role));
+      binding.directionalMembers = receivers.size() == dependency.consumers.size();
+    }
     binding.operationIndex = feedback ? dependency.collectiveOperationIndex : i;
     for (const auto& role : dependency.producers) {
       const auto& provider = core.assignment.providerByRole.at(role);

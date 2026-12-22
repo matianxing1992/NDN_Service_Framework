@@ -4229,17 +4229,24 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             failInvocation("DI_SELECTION_OFFER_MISMATCH");
             return;
           }
-          offeredGroupMac = std::find(offer.capabilities.begin(), offer.capabilities.end(),
-                                      NATIVE_GROUP_TENSOR_MAC_V1) != offer.capabilities.end();
+          const auto supports = [&](const char* feature) {
+            return std::find(offer.capabilities.begin(), offer.capabilities.end(), feature) !=
+                   offer.capabilities.end();
+          };
+          offeredGroupMac = supports(NATIVE_GROUP_TENSOR_MAC_V1);
+          const bool exactMembers = supports(NATIVE_DIRECTIONAL_TENSOR_V1);
+          const bool sharedMembers = offeredGroupMac && supports(NATIVE_SHARED_TP_MEMBERS_V1);
           const auto directional = [](const auto& endpoint) {
             return (endpoint.segmentManifest && endpoint.segmentManifest->memberBytes) ||
               (endpoint.continuationSegmentManifest && endpoint.continuationSegmentManifest->memberBytes) ||
               (endpoint.prefillTailSegmentManifest && endpoint.prefillTailSegmentManifest->memberBytes);
           };
-          if ((std::any_of(flow.mayPublish.begin(), flow.mayPublish.end(), directional) ||
-               std::any_of(flow.mustFetch.begin(), flow.mustFetch.end(), directional)) &&
-              std::find(offer.capabilities.begin(), offer.capabilities.end(),
-                        NATIVE_DIRECTIONAL_TENSOR_V1) == offer.capabilities.end()) {
+          const auto unsupported = [&](const auto& endpoint) {
+            return directional(endpoint) &&
+              (!exactMembers || (endpoint.consumerRoles.size() > 1 && !sharedMembers));
+          };
+          if (std::any_of(flow.mayPublish.begin(), flow.mayPublish.end(), unsupported) ||
+              std::any_of(flow.mustFetch.begin(), flow.mustFetch.end(), unsupported)) {
             failInvocation("DI_SELECTION_DIRECTION_UNSUPPORTED");
             return;
           }

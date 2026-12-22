@@ -178,6 +178,7 @@ inline constexpr NativeTensorAuthProfile NATIVE_TENSOR_AUTH_PROFILES[] = {
 };
 inline constexpr auto NATIVE_GROUP_TENSOR_MAC_V1 = NATIVE_TENSOR_AUTH_PROFILES[0].capability;
 inline constexpr const char* NATIVE_DIRECTIONAL_TENSOR_V1 = "tensor-direction-members-v1";
+inline constexpr const char* NATIVE_SHARED_TP_MEMBERS_V1 = "tp-shared-members-v1";
 inline constexpr const char* NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1 = "tp-shared-partial-v1";
 /** Provider can materialize an ONNX Conv input-channel partial and suffix bias. */
 inline constexpr const char* NATIVE_SOURCE_TRANSFORM_CAPABILITY_V1 = "onnx-source-transform-v1";

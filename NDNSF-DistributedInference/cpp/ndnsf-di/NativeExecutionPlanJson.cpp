@@ -1016,10 +1016,10 @@ void validateNativeTensorEndpointV3(const NativeTensorEndpointV3& endpoint)
                                       (*geometry)->discoverSourceSegments,
                                       (*geometry)->memberBytes);
     if ((*geometry)->memberBytes &&
+        endpoint.operation != "TENSOR_PARTIAL" &&
         (endpoint.consumerRoles.size() != 1 ||
-         (endpoint.operation != "TENSOR_PARTIAL" && endpoint.operation != "PIPELINE" &&
-          endpoint.operation != "ACTIVATION"))) {
-      throw std::invalid_argument("directional tensor requires a single PP or TP receiver");
+         (endpoint.operation != "PIPELINE" && endpoint.operation != "ACTIVATION"))) {
+      throw std::invalid_argument("exact members require TP or a single pipeline receiver");
     }
     if (endpoint.sourceKind != "ROLE" || endpoint.consumerRoles.empty() ||
         (endpoint.namingOperationStride == 0 && endpoint.consumerRoles.size() != 1) ||

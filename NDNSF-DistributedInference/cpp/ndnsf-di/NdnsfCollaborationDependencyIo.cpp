@@ -381,20 +381,24 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
       edge.round != edge.collectiveOperationIndex || edge.plannedDataName.empty())
     throw std::invalid_argument("C04 tensor reference is incomplete");
   const auto* geometry = edge.segmentManifest ? &*edge.segmentManifest : nullptr;
-  const bool sealedPair = geometry && geometry->memberBytes != 0;
-  if (sealedPair && !edge.memberOnlyDataPlane)
+  const bool sealedMembers = geometry && geometry->memberBytes != 0;
+  if (sealedMembers && !edge.memberOnlyDataPlane)
     throw std::invalid_argument("sealed directional transfer lost its authentication mode");
   if (edge.memberOnlyDataPlane) {
     const bool expert = edge.operationKind == "EXPERT_RETURN" ||
                         edge.operationKind == "EXPERT_DISPATCH";
-    if (!geometry || edge.consumerRoles.size() != 1 ||
-        edge.consumerRoles.front() != edge.consumerRole || edge.inlineFirstSegment ||
-        edge.expectedSegments < ((directionMac || sealedPair) ? 1U : 2U) ||
+    const auto members = capability.orderedMembers.size();
+    const bool shared = sealedMembers && capability.groupMac && edge.namingOperationStride &&
+                        edge.operationKind == "TENSOR_PARTIAL" && edge.consumerRoles.size() > 1;
+    if (!geometry || edge.inlineFirstSegment ||
+        (!shared && (members != 2 || edge.consumerRoles.size() != 1)) ||
+        std::find(edge.consumerRoles.begin(), edge.consumerRoles.end(), edge.consumerRole) ==
+          edge.consumerRoles.end() ||
+        edge.expectedSegments < ((directionMac || sealedMembers) ? 1U : 2U) ||
         edge.expectedBytes == 0 || !member.supportsEdgeSalt ||
-        capability.orderedMembers.size() != 2 ||
-        capability.wrappedEdgeSaltDigestByProvider.size() != 2)
+        capability.wrappedEdgeSaltDigestByProvider.size() != members)
       throw std::invalid_argument("exact transfer lacks geometry or edge authority");
-    if (sealedPair) {
+    if (sealedMembers) {
       const auto operation = capability.operation(edge.collectiveOperationIndex);
       if (directionMac || geometry->discoverSourceSegments ||
           (!detail::isPipelineActivationTransfer(edge.operationKind) &&
@@ -405,9 +409,11 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
           edge.expectedBytes > operation.maxBytes ||
           edge.expectedSegments != geometry->sourceSegments ||
           edge.expectedSegments != 1 + (edge.expectedBytes - 1) / geometry->segmentPayloadBytes ||
-          operation.producerRanks.size() != 1 || operation.consumerRanks.size() != 1 ||
+          operation.producerRanks.size() != 1 ||
           operation.producerRanks.front() != std::to_string(member.rank) ||
-          operation.consumerRanks.front() == operation.producerRanks.front())
+          operation.consumerRanks.size() != edge.consumerRoles.size() ||
+          std::find(operation.consumerRanks.begin(), operation.consumerRanks.end(),
+                    operation.producerRanks.front()) != operation.consumerRanks.end())
         throw std::invalid_argument("tensor direction or sealed geometry mismatch");
     }
     else if (!expert || !geometry->discoverSourceSegments) {
@@ -1237,9 +1243,9 @@ NdnsfCollaborationDependencyIo::memberKey(const DependencyEdge& edge) const
       return m_returnMacKey;
     throw std::invalid_argument("DI_EP_DIRECTION_MAC_OPERATION");
   }
-  const bool pair = edge.segmentManifest && edge.segmentManifest->memberBytes;
+  const bool exact = edge.segmentManifest && edge.segmentManifest->memberBytes;
   const auto& cap = m_groupCoordinator->capability();
-  if (cap.groupMac || pair) {
+  if (cap.groupMac || exact) {
     if (m_signaturePathOnly || m_sessionMacKey)
       throw std::invalid_argument("tensor MAC conflicts with local signature policy");
     const auto rank = cap.groupMac ? std::string{} : producerRankForEdge(cap, edge);

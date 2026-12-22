@@ -1834,8 +1834,10 @@ main(int argc, char** argv)
       config.capabilities.emplace_back(NATIVE_RECEIVING_STAGE_SUM_CAPABILITY_V1);
       config.capabilities.emplace_back(options.tensorAuth.capability);
       if (options.tensorAuth.signatureKeyType == ndn::KeyType::NONE &&
-          options.segmentManifestEnabled && !options.tensorOnDemand)
+          options.segmentManifestEnabled && !options.tensorOnDemand) {
         config.capabilities.emplace_back(NATIVE_DIRECTIONAL_TENSOR_V1);
+        config.capabilities.emplace_back(NATIVE_SHARED_TP_MEMBERS_V1);
+      }
       config.tensorRetentionBytes = options.exactPacketDiskMiB
         ? static_cast<std::uint64_t>(options.exactPacketDiskMiB) << 20 : NATIVE_EXACT_MEMORY_BYTES;
       config.capabilities.emplace_back(ndnsf::di::detail::NATIVE_EXACT_RETENTION_SCOPE);

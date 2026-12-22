@@ -865,7 +865,9 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
                           mode == "shared-tp-late-cancel";
   const bool sharedReady = sharedPending || sharedLate || mode == "shared-tp-ready";
   const bool sharedWindow = sharedReady || mode == "shared-tp-window";
-  const bool sharedFanout = mode == "shared-tp-partial" || sharedCancellation || sharedWindow;
+  const bool sharedExact = mode == "shared-tp-exact";
+  const bool sharedFanout = mode == "shared-tp-partial" || sharedCancellation ||
+                            sharedWindow || sharedExact;
   const bool manifestLate = mode == "manifest-late";
   const bool manifestTimeout = mode == "manifest-timeout";
   const bool segmentTimeout = mode == "segment-timeout";
@@ -1262,7 +1264,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   endpoint.operation = operation.kind;
   endpoint.round = operation.operationIndex;
   endpoint.namingOperationStride = feedback ? 3 : 0;
-  if (observedSizing || sharedWindow) endpoint.namingOperationStride = 8;
+  if (observedSizing || sharedWindow || sharedExact) endpoint.namingOperationStride = 8;
   endpoint.sourceKind = "ROLE";
   endpoint.producerRole = feedback ? "S1R0" : "S0R0";
   endpoint.producerRank = 0;
@@ -1404,7 +1406,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   for (std::size_t index = 0; index < original.payload.size(); ++index) {
     original.payload[index] = static_cast<std::uint8_t>(index * 31 + 7);
   }
-  if (mode == "serial-member-publish" || pair) {
+  if (mode == "serial-member-publish" || pair || sharedExact) {
     // Unlike cancellation before delivery, a completed exact transfer
     // admits an encoded tensor bundle after opening all of its members.
     const auto count = static_cast<std::int64_t>(original.payload.size());
@@ -1446,7 +1448,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     original.payload = {'N', 'D', 'I', 'T', 'B', 'Z', '0', '1',
                         1, 0, 0, 4, 0, 0, 0, 0, 0x78};
   }
-  if (pair) {
+  if (pair || sharedExact) {
     const auto size = original.payload.size();
     const auto segments = static_cast<std::uint32_t>(1 + (size - 1) / chunkSize);
     endpoint.segmentManifest = TensorSegmentManifestGeometry{
@@ -2473,8 +2475,20 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       }
     }
     BOOST_CHECK(otherWires == uniquePackets);
-    BOOST_CHECK_EQUAL(otherWires.size(), expectedSegments + 1);
-    BOOST_CHECK_EQUAL(producerWork->snapshot().counts.at("tensor.objectManifestCalls"), 1U);
+    BOOST_CHECK_EQUAL(otherWires.size(), expectedSegments + (sharedExact ? 0 : 1));
+    const auto publications = producerWork->snapshot().counts;
+    if (sharedExact) {
+      BOOST_CHECK_EQUAL(publications.count("tensor.objectManifestCalls"), 0U);
+      auto invalid = otherEdge;
+      ++invalid.expectedBytes;
+      BOOST_CHECK_THROW(otherIo.prefetchInput("session-v3", invalid).get(), std::invalid_argument);
+      invalid = otherEdge;
+      invalid.consumerRoles = {invalid.consumerRole};
+      BOOST_CHECK_THROW(otherIo.prefetchInput("session-v3", invalid).get(), std::invalid_argument);
+    }
+    else {
+      BOOST_CHECK_EQUAL(publications.at("tensor.objectManifestCalls"), 1U);
+    }
     auto foreign = otherEdge;
     foreign.consumerRole = edge.consumerRole;
     BOOST_CHECK_THROW(otherIo.prefetchInput("session-v3", foreign).get(), std::invalid_argument);
@@ -4660,6 +4674,11 @@ BOOST_AUTO_TEST_CASE(GroupMacCoversManifestExactInlineAndFeedbackData)
                   inlineRoot ? ReadyExecutor::CORE_FETCH : ReadyExecutor::DEFAULT, true);
     }
   }
+}
+
+BOOST_AUTO_TEST_CASE(GroupMacSharedTpPartialNeedsNoRootForSealedMembers)
+{
+  runTransfer("shared-tp-exact", true, 0, 0, false, ReadyExecutor::DEFAULT, true);
 }
 
 BOOST_AUTO_TEST_CASE(SharedTpPartialReachesTwoProvidersAsOneOriginal)
