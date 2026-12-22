@@ -778,13 +778,13 @@ matchesDigest(const std::optional<Digest>& expected, std::string_view wire,
   return std::equal(digest->begin(), digest->end(), expected->begin());
 }
 
-// The PIT has matched the complete Name. For the ordinary digest-signed
-// envelope, decode just MetaInfo without copying the payload or rebuilding
-// every Name component. Let ndn-cxx handle every other Data format.
+// After PIT matching, read only MetaInfo for canonical SHA-256 envelopes.
+// The CS retains the original wire. Consumers still authenticate each packet.
 std::int64_t
 cacheFreshnessMs(const Frame& packet, std::string_view fields)
 {
   static const auto digestInfo = ndn::SignatureInfo(ndn::tlv::DigestSha256).wireEncode();
+  static const auto macInfo = ndn::SignatureInfo(ndn::tlv::SignatureHmacWithSha256).wireEncode();
   auto take = [&](Frame& field, std::uint32_t type) {
     if (parseTlv(fields, field, ndn::MAX_NDN_PACKET_SIZE) != ParseResult::COMPLETE ||
         field.type != type)
@@ -794,7 +794,8 @@ cacheFreshnessMs(const Frame& packet, std::string_view fields)
   };
   Frame meta, field;
   if (take(meta, ndn::tlv::MetaInfo) && take(field, ndn::tlv::Content) &&
-      take(field, ndn::tlv::SignatureInfo) && field.wire == asWire(digestInfo) &&
+      take(field, ndn::tlv::SignatureInfo) &&
+      (field.wire == asWire(digestInfo) || field.wire == asWire(macInfo)) &&
       take(field, ndn::tlv::SignatureValue) && field.value.size() == ndn::util::Sha256::DIGEST_SIZE &&
       fields.empty()) {
     return ndn::MetaInfo(asBlock(meta.wire)).getFreshnessPeriod().count();
@@ -1216,7 +1217,7 @@ private:
     std::optional<Digest> digest;
     if (!splitDigest(path, digest))
       return;
-    const std::string key(path);
+    std::string key(path);
     const auto now = Clock::now();
     if (m_capacity && !prefix) {
       auto it = m_cache.find(key);
@@ -1268,7 +1269,7 @@ private:
     }
     if (table.size() >= MAX_PENDING * 4)
       return;
-    table.emplace(key, Pending{i, upstream, now + lifetime, digest, fresh});
+    table.emplace(std::move(key), Pending{i, upstream, now + lifetime, digest, fresh});
     if (aggregate) {
       ++m_aggregated;
       return;

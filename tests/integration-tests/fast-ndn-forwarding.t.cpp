@@ -775,5 +775,26 @@ BOOST_AUTO_TEST_CASE(FastNodeBoundsUdpBurstsAndKeepsOnlyFreshOriginals)
   }
   request(ndn::Data(packets[15]).getName());
   request(ndn::Data(packets[18]).getName());
+
+  // Exercise the key-locator-free HMAC envelope used by group members.
+  // The forwarder treats the tag as opaque and preserves the entire packet.
+  for (int ms : {60000, 0}) {
+    ndn::Data packet(ndn::Name("/p/group").appendSegment(ms));
+    packet.setFreshnessPeriod(ndn::time::milliseconds(ms));
+    packet.setContent(std::vector<uint8_t>(7168, 0x42));
+    packet.setSignatureInfo(ndn::SignatureInfo(ndn::tlv::SignatureHmacWithSha256));
+    packet.setSignatureValue(std::vector<uint8_t>(32, 0xa5));
+    request(packet.getName());
+    const auto& wire = packet.wireEncode();
+    peer.send_to(boost::asio::buffer(wire.data(), wire.size()), target);
+    expectFrame(reader, wire);
+    if (ms > 0) {
+      sendFrame(reader, interest(packet.getFullName()));
+      expectFrame(reader, wire);
+    }
+    else {
+      request(packet.getName());
+    }
+  }
   check(server.stop(), "Fast node shutdown");
 }
