@@ -206,6 +206,10 @@ approval again or hide an exception in a special-case branch.
    confer service permission; decryption does not replace signature validation.
    Reject missing or mismatched required identities, permissions or bindings.
    A trusted connection or cache hit must not bypass object admission.
+   For NDNSF runtime identity signatures, prefer a valid local ECDSA certificate
+   with its private key. Fall back to RSA only when no such ECDSA signer is
+   available. Keep the RSA encryption credential for NAC-ABE separate. Verify
+   the actual signer in experiments, independently of the certificate issuer.
    For internal DI tensor Data only, a Selection-bound group may explicitly
    negotiate one HMAC key derived from a salt encrypted for each member.
    This authenticates group membership. Any member can impersonate a Producer

@@ -270,6 +270,7 @@ struct CompiledDataFilter
   {
     Any,
     ExactComponents,
+    FallbackPrefix,
     PrefixComponent,
     PrefixAndContainsComponent,
     CertificateName,
@@ -287,6 +288,8 @@ struct CompiledDataFilter
     switch (kind) {
       case Kind::Any:
         return true;
+      case Kind::FallbackPrefix:
+        return relationName.isPrefixOf(name);
       case Kind::ExactComponents:
         if (name.size() != components.size()) {
           return false;
@@ -467,12 +470,22 @@ tryCompileDataFilterRegex(const std::string& regex)
       return std::nullopt;
     }
     const auto close = body.find('>', pos + 1);
-    if (close == std::string::npos || close == pos + 1) {
+    if (close == std::string::npos || body.find('<', pos + 1) < close) {
       return std::nullopt;
     }
     const auto comp = tryParseRegexSingleComponent(body.substr(pos + 1, close - pos - 1));
     if (!comp) {
-      return std::nullopt;
+      // Each preceding literal was followed immediately by '<', so none can
+      // be optional. Only exclude names outside that mandatory prefix.
+      if (exact.empty()) {
+        return std::nullopt;
+      }
+      CompiledDataFilter filter;
+      filter.kind = CompiledDataFilter::Kind::FallbackPrefix;
+      for (const auto& component : exact) {
+        filter.relationName.append(component);
+      }
+      return filter;
     }
     exact.push_back(*comp);
     pos = close + 1;
@@ -582,7 +595,8 @@ tryCompileDataPolicy(const boost::property_tree::ptree& config)
             rule.checkers.push_back({CompiledDataChecker::Kind::FallbackToValidator, sigType});
           }
         }
-        else if (keyLocator->get_optional<std::string>("regex")) {
+        else if (keyLocator->get_optional<std::string>("regex") ||
+                 keyLocator->get_optional<std::string>("name")) {
           rule.checkers.push_back({CompiledDataChecker::Kind::FallbackToValidator, sigType});
         }
         else {
@@ -774,6 +788,10 @@ public:
     const CompiledDataRule* matchedRule = nullptr;
     for (const auto& rule : m_compiledDataPolicy->rules) {
       if (rule.filter.matches(dataName)) {
+        if (rule.filter.kind == CompiledDataFilter::Kind::FallbackPrefix) {
+          // Preserve first-match order even if a later rule would accept.
+          return TrustSchemaValidator::FastValidateOutcome::Fallback;
+        }
         matchedRule = &rule;
         break;
       }

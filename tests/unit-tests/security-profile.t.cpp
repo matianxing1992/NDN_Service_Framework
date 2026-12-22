@@ -571,13 +571,36 @@ BOOST_FIXTURE_TEST_CASE(BoundedHybridDecryptDoesNotWaitForApplicationWorker, Pro
 }
 
 
+BOOST_AUTO_TEST_CASE(ImsLowerBoundPrefersIndex)
+{
+  struct IndexedStorage
+  {
+    ndn::Name
+    lowerBound(const ndn::Name& query) const
+    {
+      return query;
+    }
+  };
+  const ndn::Name name("/range/indexed");
+  BOOST_CHECK_EQUAL(detail::imsLowerBound(IndexedStorage{}, name), name);
+}
+
 BOOST_FIXTURE_TEST_CASE(ImsLowerBoundPreservesFullNameRange, ProfileFixture)
 {
+  struct IteratorOnlyStorage
+  {
+    const ndn::InMemoryStorage& cache;
+    size_t size() const { return cache.size(); }
+    auto begin() const { return cache.begin(); }
+    auto end() const { return cache.end(); }
+  };
   for (const bool reverseInsertion : {false, true}) {
     ndn::InMemoryStorageFifo cache(32);
     const ndn::InMemoryStorage& storage = cache;
+    const IteratorOnlyStorage portable{storage};
     const ndn::Name name("/range/item");
     BOOST_CHECK(detail::imsLowerBound(storage, name) == storage.end());
+    BOOST_CHECK(detail::imsLowerBound(portable, name) == storage.end());
     const auto makePacket = [&](const ndn::Name& packetName, uint8_t value) {
       auto packet = std::make_shared<ndn::Data>(packetName);
       packet->setContent(ndn::Buffer{value});
@@ -605,6 +628,7 @@ BOOST_FIXTURE_TEST_CASE(ImsLowerBoundPreservesFullNameRange, ProfileFixture)
       const auto expected = std::find_if(fullNames.begin(), fullNames.end(),
         [&query] (const ndn::Name& fullName) { return !(fullName < query); });
       const auto found = detail::imsLowerBound(storage, query);
+      BOOST_CHECK(detail::imsLowerBound(portable, query) == found);
       if (expected == fullNames.end()) {
         BOOST_CHECK(found == storage.end());
       }

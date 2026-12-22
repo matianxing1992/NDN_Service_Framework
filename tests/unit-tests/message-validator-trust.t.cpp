@@ -206,6 +206,7 @@ struct ValidationResult
   size_t success = 0;
   size_t failure = 0;
   size_t certificateInterests = 0;
+  ndn::security::ValidationError::Code errorCode = ndn::security::ValidationError::NO_ERROR;
 };
 
 template<typename Validator>
@@ -219,6 +220,7 @@ validate(ndn::DummyClientFace& face, Validator& validator, const ndn::Data& data
     [&](const ndn::Data&) { ++result.success; },
     [&](const ndn::Data&, const ndn::security::ValidationError& error) {
       ++result.failure;
+      result.errorCode = error.getCode();
       BOOST_TEST_MESSAGE("Validation rejected: " << error);
     });
   for (int attempt = 0; attempt < 250 && result.success + result.failure == 0; ++attempt) {
@@ -1024,7 +1026,16 @@ BOOST_AUTO_TEST_CASE(CompiledTrustSchemaFastPathPreservesAllSecurityChecks)
     ndn::io::save(anchorCert, certPath.string());
     const auto confPath = fixture.isolation.directory() / (name + ".conf");
     std::ofstream out(confPath);
-    out << "rule { id \"anchored SVS v3 state\" for data "
+    out << R"(rule { id "experiment leaf" for data
+  filter { type name regex "^<ndnsf|8=ndnsf><fast|8=fast><provider-0|8=provider-0><KEY|8=KEY><><><>$" }
+  checker { type customized sig-type rsa-sha256
+    key-locator { type name name /root relation equal } } }
+rule { id "restricted state" for data
+  filter { type name regex "^<ndnsf|8=ndnsf><fast|8=fast><provider-0|8=provider-0><state|8=state><[0-9a-f]{16}|8=[0-9a-f]{16}><v=3|54=%03>$" }
+  checker { type customized sig-type ecdsa-sha256
+    key-locator { type name name /other relation equal } } }
+)"
+        << "rule { id \"anchored SVS v3 state\" for data "
            "filter { type name regex \"^<ndnsf|8=ndnsf><fast|8=fast><group|8=group><v=3|54=%03>$\" } "
            "checker { type customized sig-type ecdsa-sha256 "
            "key-locator { type name regex \"^<ndnsf|8=ndnsf><fast|8=fast>[^<KEY|8=KEY>]*<KEY|8=KEY><>{1,3}$\" } } }\n"
@@ -1060,6 +1071,21 @@ BOOST_AUTO_TEST_CASE(CompiledTrustSchemaFastPathPreservesAllSecurityChecks)
   ndn::security::ValidationError err(ndn::security::ValidationError::NO_ERROR);
   BOOST_CHECK(validator.tryFastValidateData(validData, err) ==
               TrustSchemaValidator::FastValidateOutcome::Accepted);
+
+  // Earlier restrictive rules must still win over the broad identity checker.
+  for (const auto* suffix : {"/KEY/id/issuer/v=1", "/state/0123456789abcdef/v=3"}) {
+    const auto restricted = signWith(ndn::Name(std::string("/ndnsf/fast/provider-0") + suffix),
+                                     p0Cert);
+    BOOST_CHECK(validator.tryFastValidateData(restricted, err) ==
+                TrustSchemaValidator::FastValidateOutcome::Fallback);
+    const auto result = validate(fixture.face, validator, restricted, {});
+    BOOST_CHECK_EQUAL(result.failure, 1U);
+    BOOST_CHECK_EQUAL(result.errorCode, ndn::security::ValidationError::POLICY_ERROR);
+  }
+  const auto unrelated = signWith(ndn::Name("/ndnsf/fast/provider-0/state/other"), p0Cert);
+  BOOST_CHECK(validator.tryFastValidateData(unrelated, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Fallback);
+  BOOST_CHECK_EQUAL(validate(fixture.face, validator, unrelated, {}).success, 1U);
 
   // 2. Tampered signature is rejected with INVALID_SIGNATURE.
   auto tampered = validData;
