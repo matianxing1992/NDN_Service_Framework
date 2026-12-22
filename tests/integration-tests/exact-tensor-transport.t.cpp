@@ -2480,6 +2480,9 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     if (sharedExact) {
       BOOST_CHECK_EQUAL(publications.count("tensor.objectManifestCalls"), 0U);
       auto invalid = otherEdge;
+      invalid.manifestDataName += "/extra";
+      BOOST_CHECK_THROW(otherIo.prefetchInput("session-v3", invalid).get(), std::invalid_argument);
+      invalid = otherEdge;
       ++invalid.expectedBytes;
       BOOST_CHECK_THROW(otherIo.prefetchInput("session-v3", invalid).get(), std::invalid_argument);
       invalid = otherEdge;

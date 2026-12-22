@@ -369,7 +369,7 @@ struct ValidatedTensorNames
 ValidatedTensorNames
 validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
                         const ndn::Name& producerName,
-                        const GroupCapabilityV1& capability,
+                        const GroupCapabilityV1& capability, const GroupOperationV1& operation,
                         const std::shared_ptr<NativeWorkStatistics>& statistics = {},
                         bool directionMac = false)
 {
@@ -399,7 +399,7 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
         capability.wrappedEdgeSaltDigestByProvider.size() != members)
       throw std::invalid_argument("exact transfer lacks geometry or edge authority");
     if (sealedMembers) {
-      const auto operation = capability.operation(edge.collectiveOperationIndex);
+      // Each caller already resolved this operation from the admitted capability.
       if (directionMac || geometry->discoverSourceSegments ||
           (!detail::isPipelineActivationTransfer(edge.operationKind) &&
            edge.operationKind != "TENSOR_PARTIAL") ||
@@ -441,8 +441,6 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
   const bool n5 = tensorPrefix &&
     isGenericNameComponent(plannedName.get(suffixOffset), "request");
   static const ndn::name::Component kManifestComp("MANIFEST");
-  ndn::Name manifestName(plannedName);
-  manifestName.append(kManifestComp);
   static const auto canonicalManifestSuffix =
     ndn::Name().append(kManifestComp).toUri(ndn::name::UriFormat::CANONICAL);
   const std::string_view manifestUri(edge.manifestDataName);
@@ -450,6 +448,13 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
   const bool manifestMatchesSuffix = manifestUri.substr(0, plannedUri.size()) == plannedUri &&
     (manifestUri.substr(plannedUri.size()) == canonicalManifestSuffix ||
      manifestUri.substr(plannedUri.size()) == "/MANIFEST");
+  // Exact members never request a root. Only materialize its Name for a
+  // noncanonical URI comparison or when the transport needs the root.
+  ndn::Name manifestName;
+  if (!edge.memberOnlyDataPlane || !manifestMatchesSuffix) {
+    manifestName = plannedName;
+    manifestName.append(kManifestComp);
+  }
   if (!tensorPrefix || (!n5 && suffixSize != 18) ||
       (!manifestMatchesSuffix && ndn::Name(edge.manifestDataName) != manifestName))
     throw std::invalid_argument("C04 tensor reference category or Producer mismatch");
@@ -1115,7 +1120,7 @@ validateLocalPipelineOperation(const DependencyEdge& edge, const std::string& pr
         operation.consumerRanks.end()) {
     throw std::invalid_argument("DI_LOCAL_DEPENDENCY_CAPABILITY_MISMATCH");
   }
-  validateTensorReference(edge, *member, ndn::Name(member->provider), capability);
+  validateTensorReference(edge, *member, ndn::Name(member->provider), capability, operation);
   return std::min<std::uint64_t>({operation.maxBytes, capability.maxInflightBytes, 64ULL << 20});
 }
 
@@ -1470,7 +1475,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       if (!producer)
         throw std::invalid_argument("tensor Producer rank is not in the capability");
       auto validatedNames = validateTensorReference(edge, producer->member, producer->name,
-                                                     capability, m_workStatistics,
+                                                     capability, operation, m_workStatistics,
                                                      m_dispatchMacKey != nullptr);
       if (!m_groupCoordinator->beginOperation(nowEpochMs())) {
         throw std::runtime_error(
@@ -1752,17 +1757,19 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           decodedMembers.emplace_back(std::move(name), first);
         }
       };
+      if (serial && serial->afterStart)
+        serial->afterStart();
+      // The full set is already in flight. Prepare the exact names on this
+      // reader while waiting for Core verification, including non-serial TP.
+      if (count <= memberWindow)
+        prepareMembers();
       if (serial) {
-        if (serial->afterStart)
-          serial->afterStart();
         constexpr auto POLL_BUDGET = std::chrono::microseconds(800);
         constexpr auto ARRIVAL_BUDGET = std::chrono::microseconds(2000);
         const auto until = m_pollSerial
           ? std::min(authority.deadline, ReadClock::now() +
                      (wakeup ? ARRIVAL_BUDGET : POLL_BUDGET))
           : authority.deadline;
-        if (count <= memberWindow)
-          prepareMembers();
         if (wakeup) {
           if (wakeup->waitUntil(until))
             memberOperation.pollMemberDataUntil(std::min(until, ReadClock::now() + POLL_BUDGET));
@@ -3322,7 +3329,7 @@ NdnsfCollaborationDependencyIo::publishOutputImpl(
     const std::string producerRank(producer->rank);
     const auto referenceStarted = stamp();
     const auto validatedNames = validateTensorReference(edge, producer->member, producer->name,
-                                                         capability, m_workStatistics,
+                                                         capability, operation, m_workStatistics,
                                                          m_dispatchMacKey != nullptr);
     const auto referenceDone = stamp();
     if (producer->name != m_ctx.localProvider())
