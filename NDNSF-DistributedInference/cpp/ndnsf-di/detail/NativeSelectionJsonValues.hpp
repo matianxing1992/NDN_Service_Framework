@@ -67,6 +67,9 @@ private:
 NativeJson
 tensorEndpointIdentity(const NativeTensorEndpointV3& endpoint);
 
+std::string
+tensorEndpointDigest(const NativeTensorEndpointV3& endpoint);
+
 void
 validateTensorNamingFields(const NativeTensorEndpointV3& endpoint);
 

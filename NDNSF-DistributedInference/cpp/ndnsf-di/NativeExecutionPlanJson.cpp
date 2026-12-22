@@ -279,78 +279,93 @@ NativeJson jsonValue(const NativeExecutionRoleV3& value)
  */
 NativeJson tensorSegmentManifestJson(const TensorSegmentManifestGeometry& geometry)
 {
-  if (geometry.discoverSourceSegments) {
-    return NativeJson{{"max_source_segments", geometry.sourceSegments},
-      {"segment_payload_bytes", geometry.segmentPayloadBytes}};
+  auto result = NativeJson::object();
+  result[geometry.discoverSourceSegments ? "max_source_segments" : "source_segments"] =
+    geometry.sourceSegments;
+  result["segment_payload_bytes"] = geometry.segmentPayloadBytes;
+  if (!geometry.discoverSourceSegments && geometry.memberBytes)
+    result["member_bytes"] = geometry.memberBytes;
+  return result;
+}
+
+// Keep identity fields in canonical key order so the digest can consume them
+// directly. Full Selection JSON and serial projections share this field list.
+template<typename Emit>
+void
+visitTensorIdentity(const NativeTensorEndpointV3& value, bool includeNamingBinding, Emit emit)
+{
+  emit("attempt", value.attempt);
+  emit("bundle_tensor_names", value.bundleTensorNames);
+  emit("consumer_roles", value.consumerRoles);
+  if (value.continuationSegmentManifest)
+    emit("continuation_segment_manifest_v1",
+         tensorSegmentManifestJson(*value.continuationSegmentManifest));
+  emit("group_epoch", value.groupEpoch);
+  emit("group_id", value.groupId);
+  emit("hard_deadline_ms", value.hardDeadlineMs);
+  if (value.inlineFirstSegment)
+    emit("inline_first_segment", true);
+  emit("layout_digest", value.layoutDigest);
+  emit("manifest_digest", value.manifestDigest);
+  emit("microbatch", value.microbatch);
+  if (includeNamingBinding && !value.namingCapabilityDigest.empty())
+    emit("naming_capability_digest", value.namingCapabilityDigest);
+  if (!value.namingStepId.empty()) {
+    emit("naming_layer_begin", value.namingLayerBegin);
+    emit("naming_layer_end", value.namingLayerEnd);
   }
-  NativeJson result{{"source_segments", geometry.sourceSegments},
-    {"segment_payload_bytes", geometry.segmentPayloadBytes}};
-  if (geometry.memberBytes) result["member_bytes"] = geometry.memberBytes;
+  emit("naming_operation_stride", value.namingOperationStride);
+  if (!value.namingStepId.empty()) {
+    emit("naming_port_id", value.namingPortId);
+    emit("naming_step_id", value.namingStepId);
+  }
+  emit("no_progress_deadline_ms", value.noProgressDeadlineMs);
+  emit("operation", value.operation);
+  emit("plan_digest", value.planDigest);
+  if (value.prefetchBundleBytes != 0 || value.prefetchSegmentBytes != 0) {
+    emit("prefetch_bundle_bytes", value.prefetchBundleBytes);
+    emit("prefetch_segment_bytes", value.prefetchSegmentBytes);
+  }
+  if (value.prefillTailSegmentManifest)
+    emit("prefill_tail_segment_manifest_v1",
+         tensorSegmentManifestJson(*value.prefillTailSegmentManifest));
+  if (value.prefillTokenCount != 0)
+    emit("prefill_token_count_v1", value.prefillTokenCount);
+  emit("producer_namespace", value.producerNamespace);
+  emit("producer_rank", value.producerRank);
+  emit("producer_role", value.producerRole);
+  if (includeNamingBinding && !value.publicRequestId.empty())
+    emit("public_request_id", value.publicRequestId);
+  emit("request_id", value.requestId);
+  emit("requester", value.requester);
+  emit("round", value.round);
+  emit("security_profile", value.securityProfile);
+  emit("segment_count", value.segmentCount);
+  if (value.segmentManifest)
+    emit("segment_manifest_v1", tensorSegmentManifestJson(*value.segmentManifest));
+  emit("source_kind", value.sourceKind);
+  emit("target_layout_digest", value.targetLayoutDigest);
+  emit("tensor_digest", value.tensorDigest);
+  emit("tensor_id", value.tensorId);
+}
+
+NativeJson
+tensorIdentityJson(const NativeTensorEndpointV3& value, bool includeNamingBinding)
+{
+  auto result = NativeJson::object();
+  visitTensorIdentity(value, includeNamingBinding, [&](const char* key, auto&& field) {
+    result[key] = std::forward<decltype(field)>(field);
+  });
   return result;
 }
 
 NativeJson jsonValue(const NativeTensorEndpointV3& value, bool includeNamingBinding)
 {
-  auto result = NativeJson::object();
-  result["producer_namespace"] = value.producerNamespace;
-  result["requester"] = value.requester;
-  result["request_id"] = value.requestId;
-  result["attempt"] = value.attempt;
-  result["plan_digest"] = value.planDigest;
-  result["group_id"] = value.groupId;
-  result["group_epoch"] = value.groupEpoch;
+  auto result = tensorIdentityJson(value, includeNamingBinding);
+  // The local dependency key and recipient view differ between peers.
+  // Neither participates in the shared endpoint identity.
   if (!value.dependencyId.empty()) result["dependency_id"] = value.dependencyId;
-  result["operation"] = value.operation;
-  result["round"] = value.round;
-  result["naming_operation_stride"] = value.namingOperationStride;
-  result["source_kind"] = value.sourceKind;
-  result["producer_role"] = value.producerRole;
-  result["producer_rank"] = value.producerRank;
   result["consumer_role"] = value.consumerRole;
-  result["consumer_roles"] = value.consumerRoles;
-  result["tensor_id"] = value.tensorId;
-  result["bundle_tensor_names"] = value.bundleTensorNames;
-  result["tensor_digest"] = value.tensorDigest;
-  result["layout_digest"] = value.layoutDigest;
-  result["target_layout_digest"] = value.targetLayoutDigest;
-  result["microbatch"] = value.microbatch;
-  result["segment_count"] = value.segmentCount;
-  if (value.prefetchBundleBytes != 0 || value.prefetchSegmentBytes != 0) {
-    result["prefetch_bundle_bytes"] = value.prefetchBundleBytes;
-    result["prefetch_segment_bytes"] = value.prefetchSegmentBytes;
-  }
-  result["manifest_digest"] = value.manifestDigest;
-  if (value.inlineFirstSegment) result["inline_first_segment"] = true;
-  if (value.segmentManifest) {
-    result["segment_manifest_v1"] = tensorSegmentManifestJson(*value.segmentManifest);
-  }
-  if (value.continuationSegmentManifest) {
-    result["continuation_segment_manifest_v1"] =
-      tensorSegmentManifestJson(*value.continuationSegmentManifest);
-  }
-  // Bounded epoch-zero prefill partition. Absent fields keep every ordinary
-  // and legacy endpoint digest byte-identical.
-  if (value.prefillTokenCount != 0)
-    result["prefill_token_count_v1"] = value.prefillTokenCount;
-  if (value.prefillTailSegmentManifest) {
-    result["prefill_tail_segment_manifest_v1"] =
-      tensorSegmentManifestJson(*value.prefillTailSegmentManifest);
-  }
-  result["security_profile"] = value.securityProfile;
-  if (includeNamingBinding && !value.namingCapabilityDigest.empty())
-    result["naming_capability_digest"] = value.namingCapabilityDigest;
-  if (includeNamingBinding && !value.publicRequestId.empty())
-    result["public_request_id"] = value.publicRequestId;
-  result["no_progress_deadline_ms"] = value.noProgressDeadlineMs;
-  result["hard_deadline_ms"] = value.hardDeadlineMs;
-  // The N5 coordinates are appended only when set, so an endpoint produced before this row keeps the same
-  // canonical JSON and therefore the same endpoint digest.
-  if (!value.namingStepId.empty()) {
-    result["naming_step_id"] = value.namingStepId;
-    result["naming_layer_begin"] = value.namingLayerBegin;
-    result["naming_layer_end"] = value.namingLayerEnd;
-    result["naming_port_id"] = value.namingPortId;
-  }
   result["endpoint_digest"] = value.endpointDigest;
   return result;
 }
@@ -1736,24 +1751,44 @@ detail::validateTensorNamingFields(const NativeTensorEndpointV3& endpoint)
 NativeJson
 detail::tensorEndpointIdentity(const NativeTensorEndpointV3& endpoint)
 {
-  auto identity = jsonValue(endpoint);
-  identity.erase("endpoint_digest");
-  identity.erase("consumer_role");
-  // `dependency_id` is a local binding key, not part of the certified wire contract: the
-  // digest must describe the same object on both sides of a compact transport that does not
-  // carry it. The remaining fields already separate every endpoint, because an operation
-  // index is unique within its group. Both this check and the certifier therefore exclude it
-  // -- one definition of the digest, used by producer and consumer alike.
-  identity.erase("dependency_id");
-  return identity;
+  return tensorIdentityJson(endpoint, true);
+}
+
+std::string
+detail::tensorEndpointDigest(const NativeTensorEndpointV3& endpoint)
+{
+  std::string wire;
+  wire.reserve(1536);
+  wire += '{';
+  visitTensorIdentity(endpoint, true, [&](std::string_view key, const auto& field) {
+    // Field names are fixed ASCII literals. Values follow the same canonical
+    // encoding as the Selection tree, including escaped strings and arrays.
+    if (wire.size() != 1)
+      wire += ',';
+    wire += '"';
+    wire += key;
+    wire += "\":";
+    using Field = std::decay_t<decltype(field)>;
+    if constexpr (std::is_same_v<Field, std::string>) {
+      if (!canonical_json_detail::appendUnescapedAsciiString(wire, field))
+        canonical_json_detail::append(wire, field);
+    }
+    else if constexpr (std::is_integral_v<Field> && !std::is_same_v<Field, bool>) {
+      canonical_json_detail::appendInteger(wire, field);
+    }
+    else {
+      canonical_json_detail::append(wire, field);
+    }
+  });
+  wire += '}';
+  return nativePlanningDigest(wire);
 }
 
 void
 detail::validateTensorEndpointForNaming(const NativeTensorEndpointV3& endpoint)
 {
   validateTensorNamingFields(endpoint);
-  const auto identity = tensorEndpointIdentity(endpoint);
-  if (endpoint.endpointDigest != nativePlanningDigest(nativeCanonicalJson(identity)))
+  if (endpoint.endpointDigest != tensorEndpointDigest(endpoint))
     throw std::invalid_argument("tensor endpoint binding digest mismatch");
 }
 

@@ -358,12 +358,20 @@ bool cpu(std::string value)
 NativeJson
 manifestIdentity(const NativeTensorEndpointV3& endpoint)
 {
-  return NativeJson{{"requestId", endpoint.requestId}, {"attempt", endpoint.attempt},
-      {"planDigest", endpoint.planDigest}, {"group", endpoint.groupId}, {"epoch", endpoint.groupEpoch},
-      {"operation", endpoint.operation}, {"round", endpoint.round}, {"producer", endpoint.producerRole},
-      {"consumers", endpoint.consumerRoles}, {"tensor", endpoint.tensorId},
-      {"bundleTensorNames", endpoint.bundleTensorNames},
-      {"tensorDigest", endpoint.tensorDigest}};
+  auto result = NativeJson::object();
+  result["attempt"] = endpoint.attempt;
+  result["bundleTensorNames"] = endpoint.bundleTensorNames;
+  result["consumers"] = endpoint.consumerRoles;
+  result["epoch"] = endpoint.groupEpoch;
+  result["group"] = endpoint.groupId;
+  result["operation"] = endpoint.operation;
+  result["planDigest"] = endpoint.planDigest;
+  result["producer"] = endpoint.producerRole;
+  result["requestId"] = endpoint.requestId;
+  result["round"] = endpoint.round;
+  result["tensor"] = endpoint.tensorId;
+  result["tensorDigest"] = endpoint.tensorDigest;
+  return result;
 }
 
 void
@@ -371,7 +379,7 @@ certifyEndpointImpl(NativeTensorEndpointV3& endpoint)
 {
   if (endpoint.sourceKind == "ROLE")
     endpoint.manifestDigest = hash(manifestIdentity(endpoint));
-  endpoint.endpointDigest = hash(detail::tensorEndpointIdentity(endpoint));
+  endpoint.endpointDigest = detail::tensorEndpointDigest(endpoint);
 }
 } // namespace
 

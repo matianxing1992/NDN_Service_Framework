@@ -10,7 +10,6 @@
 #include <limits>
 #include <openssl/sha.h>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -1219,12 +1218,14 @@ std::string nativePlanningDigest(const std::uint8_t* data, std::size_t size)
   if (!data && size) throw std::invalid_argument("native digest source is null");
   unsigned char digest[SHA256_DIGEST_LENGTH];
   SHA256(data, size, digest);
-  std::ostringstream out;
-  out << "sha256:" << std::hex;
-  for (const auto value : digest) {
-    out.width(2); out.fill('0'); out << static_cast<unsigned>(value);
+  static constexpr char HEX[] = "0123456789abcdef";
+  std::string out = "sha256:";
+  out.reserve(out.size() + 2 * sizeof(digest));
+  for (const auto byte : digest) {
+    out += HEX[byte >> 4];
+    out += HEX[byte & 0x0f];
   }
-  return out.str();
+  return out;
 }
 
 NativePreSplitFirstPlacement::NativePreSplitFirstPlacement(NativeStrategyIdentity identity)

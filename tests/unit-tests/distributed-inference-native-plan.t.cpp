@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalOnnxAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanProjectionBuilder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
@@ -2186,6 +2187,48 @@ BOOST_AUTO_TEST_CASE(NativeTensorEndpointUsesOneExactManifestAndSegmentGrammar)
   const ProjectedTensorName projected(full);
   BOOST_CHECK_THROW(projected.segmentWireSize(0), std::length_error);
   BOOST_CHECK_THROW(makeTensorSegmentDataName(full, 0), std::length_error);
+}
+
+BOOST_AUTO_TEST_CASE(NativeTensorEndpointDigestMatchesCanonicalSelectionFields)
+{
+  const auto check = [] (NativeTensorEndpointV3 value) {
+    NativePlanProjectionBuilder::certifyEndpoint(value);
+    auto identity = nativeEndpointJson(value);
+    identity.erase("endpoint_digest");
+    identity.erase("consumer_role");
+    identity.erase("dependency_id");
+    BOOST_CHECK_EQUAL(value.endpointDigest, nativePlanningDigest(nativeCanonicalJson(identity)));
+  };
+  auto base = endpoint("S0R0", "S0R1", digest('a'));
+  check(base);
+  base.dependencyId = "local-only";
+  base.namingCapabilityDigest = digest('f');
+  base.publicRequestId = "quoted\\\"中";
+  base.bundleTensorNames = {"one", std::string("a\0b", 3), "中文"};
+  base.namingOperationStride = 128;
+  base.namingStepId = "ATTN";
+  base.namingPortId = "partial";
+  base.namingLayerEnd = 64;
+  base.consumerRoles = {"S0R1", "S0R2", "S0R3"};
+  base.segmentCount = 128;
+  base.operation = "TENSOR_PARTIAL";
+  base.segmentManifest = TensorSegmentManifestGeometry{92, 7168, false, 655360};
+  base.continuationSegmentManifest = TensorSegmentManifestGeometry{3, 7168, false, 20480};
+  for (const auto sequence : {0U, 1U, 32U})
+    check(NativePlanProjectionBuilder::deriveGenerationEndpoint(base, {33, 128}, sequence));
+
+  auto sliced = endpoint("S0R0", "S0R1", digest('a'));
+  sliced.prefillTokenCount = 257;
+  sliced.segmentManifest = TensorSegmentManifestGeometry{32, 7000, true};
+  sliced.prefillTailSegmentManifest = TensorSegmentManifestGeometry{2, 7000};
+  check(sliced);
+
+  auto legacy = endpoint("S0R0", "S0R1", digest('a'));
+  legacy.inlineFirstSegment = true;
+  legacy.prefetchBundleBytes = 7001;
+  legacy.prefetchSegmentBytes = 7000;
+  legacy.round = std::numeric_limits<std::uint64_t>::max();
+  check(legacy);
 }
 
 BOOST_AUTO_TEST_CASE(NativePlanningDigestPreservesBinaryInput)
