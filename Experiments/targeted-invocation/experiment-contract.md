@@ -17,6 +17,17 @@ fresh owner首调用在缺少实际mode证据时只能标TARGETED_FIRST_CALL；�
 
 保持tokens enabled。若有效security profile让fast不适用，则报告ineligible路径，不能关闭安全补齐收益。模拟Provider注册同一NormalAndTargeted无物理动作echo handler，通过现有公开API调用；实验不使用UAV-APP、不修改产品代码。UAV仅论文用途示例。
 
+## Two-host latency diagnostic
+
+Add `--direct-link` to `run_minindn.py --four-way --wired-rate-rps R` and to
+`analyze_four_way.py` for this topology. The User and Controller share `gs`.
+The Provider runs on `drone1`. Each host runs its own NFD. One 1 Gbps link
+connects them with no added delay or loss. Both endpoints record their traffic
+control settings. The 5 ms handler and the fixed-rate workload stay unchanged.
+Keep these observations separate from the Memphis–UCLA comparison. A subset
+of rates qualifies individual cells only. Runs with actor tracing are for
+diagnosis and do not supply the reported service latency.
+
 ## Required Matrix
 
 - 主机制网络：有线MiniNDN，gs→relay→drone1；Controller在gs，同样的NFD/FIB/SVS；对称两条链路，1Gbps，loss=0；每链路单向delay d∈{1,10,50}ms。轴同时报告配置d和实测baseline path RTT，不将配置直接当应用RTT。

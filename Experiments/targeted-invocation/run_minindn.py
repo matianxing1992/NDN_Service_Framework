@@ -464,8 +464,12 @@ def run_cell(args, parser):
     node_names = {'gs': 'gs', 'drone1': 'drone1', 'drone2': 'drone2'}
     topology = None
     if args.wired_rate_rps:
-        topology = REPO / 'Experiments/Topology/testbed(loss=0%).conf'
-        node_names = {'gs': 'memphis', 'drone1': 'ucla'}
+        if args.direct_link:
+            topology = HERE / 'direct-link.conf'
+            node_names = {'gs': 'gs', 'drone1': 'drone1'}
+        else:
+            topology = REPO / 'Experiments/Topology/testbed(loss=0%).conf'
+            node_names = {'gs': 'memphis', 'drone1': 'ucla'}
         ndn = Minindn(parser=parser, controller=None, topoFile=str(topology), workDir=str(root / 'nodes'))
     else:
         topo = Topo()
@@ -507,7 +511,7 @@ def run_cell(args, parser):
     if topology:
         manifest.update({'topology': str(topology), 'topology_sha256': digest(topology),
                          'role_nodes': node_names, 'provider_count': 1,
-                         'rate_rps': args.wired_rate_rps, 'delay_ms': None,
+                         'rate_rps': args.wired_rate_rps, 'delay_ms': 0 if args.direct_link else None,
                          'workload_mode': 'open-loop'})
     binaries = ['/usr/local/bin/spec203-sim-requester', '/usr/local/bin/spec203-sim-provider',
                 '/usr/local/bin/spec203-sim-probe',
@@ -764,6 +768,18 @@ def run_cell(args, parser):
 
     try:
         ndn.start()
+        if args.direct_link:
+            if len(ndn.net.hosts) != 2 or len(ndn.net.links) != 1:
+                raise RuntimeError('direct link requires two hosts and one link')
+            settings = {}
+            for interface in actor_node('gs').connectionsTo(actor_node('drone1'))[0]:
+                qdisc = interface.node.cmd('tc qdisc show dev ' + interface.name)
+                classes = interface.node.cmd('tc class show dev ' + interface.name)
+                if ('qdisc ' not in qdisc or re.search(r'\b(?:delay|loss)\b', qdisc)
+                        or not re.search(r'\brate (?:1Gbit|1000Mbit)\b', classes)):
+                    raise RuntimeError('wrong direct link settings: ' + qdisc + classes)
+                settings[interface.node.name] = {'qdisc': qdisc, 'classes': classes}
+            manifest['link_settings'] = settings
         if args.delay_ms == 0.05:
             settings = {}
             for peer in ('gs', 'drone1', 'drone2'):
@@ -1166,13 +1182,15 @@ def main():
     parser.add_argument('--binding-python', default=sys.executable,
                         help='absolute Python interpreter with the installed candidate wheel')
     parser.add_argument('--output-dir', required=True)
-    parser.add_argument('--delay-ms', type=float, choices=[0.05, 1, 10, 50], default=10)
+    parser.add_argument('--delay-ms', type=float, choices=[0.05, 1, 10, 50])
     parser.add_argument('--loss', type=float, choices=[0, 1], default=0)
     parser.add_argument('--seed', type=int, choices=range(20301, 20306), default=20301)
     parser.add_argument('--smoke', action='store_true')
     parser.add_argument('--all-responders-smoke', action='store_true')
     parser.add_argument('--wire-only', action='store_true')
     parser.add_argument('--four-way', action='store_true')
+    parser.add_argument('--direct-link', action='store_true',
+                        help='use a two-host 1 Gbps link with no added delay for --wired-rate-rps')
     parser.add_argument('--wired-rate-rps', type=int, choices=[10, 30, 50, 70],
                         help='one-provider Memphis--UCLA, zero-loss, fixed-rate four-way panel')
     parser.add_argument('--arms', nargs='+', choices=['basic', 'targeted', 'grpc', 'nsc'],
@@ -1187,6 +1205,10 @@ def main():
     parser.add_argument('--rotate-certificate', action='store_true')
     parser.add_argument('--expected-candidate')
     args, _ = parser.parse_known_args()
+    if args.direct_link and (not args.wired_rate_rps or args.delay_ms is not None):
+        parser.error('--direct-link requires --wired-rate-rps and fixes the link delay at zero')
+    if args.delay_ms is None:
+        args.delay_ms = 0 if args.direct_link else 10
     if args.delay_ms == 0.05 and (not args.smoke or args.wired_rate_rps):
         parser.error('0.05 ms is for non-wired functional smoke')
     if args.delay_ms != 0.05:

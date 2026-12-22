@@ -12,7 +12,7 @@ from analyze import quantile, read_rows
 ARMS = ['BASIC', 'TARGETED_STEADY', 'GRPC', 'NSC']
 
 
-def cell(directory, *, ndnsf_only=False):
+def cell(directory, *, ndnsf_only=False, direct_link=False):
     manifest = json.loads((directory / 'manifest.json').read_text())
     failures, results = [], []
     if manifest['status'] != 'RUN_COMPLETE' or manifest.get('cleanup_errors'):
@@ -26,13 +26,16 @@ def cell(directory, *, ndnsf_only=False):
     workload = manifest.get('workload_mode')
     rate = manifest.get('rate_rps')
     fixed = workload == 'open-loop'
+    if direct_link and (not fixed or set(manifest.get('link_settings', {})) != {'gs', 'drone1'}):
+        failures.append('missing direct link or endpoint settings')
     if fixed:
-        if (rate not in (10, 30, 50, 70) or manifest['delay_ms'] is not None
+        here = Path(__file__).resolve().parent
+        topology = here / 'direct-link.conf' if direct_link else here.parent / 'Topology/testbed(loss=0%).conf'
+        roles = {'gs': 'gs', 'drone1': 'drone1'} if direct_link else {'gs': 'memphis', 'drone1': 'ucla'}
+        if (rate not in (10, 30, 50, 70) or manifest['delay_ms'] != (0 if direct_link else None)
                 or manifest.get('provider_count') != 1 or manifest['loss_percent'] != 0
-                or manifest.get('role_nodes') != {'gs': 'memphis', 'drone1': 'ucla'}
-                or manifest.get('topology_sha256') != hashlib.sha256(
-                    (Path(__file__).resolve().parents[1] / 'Topology/testbed(loss=0%).conf').read_bytes()
-                ).hexdigest()):
+                or manifest.get('role_nodes') != roles
+                or manifest.get('topology_sha256') != hashlib.sha256(topology.read_bytes()).hexdigest()):
             failures.append('wired conditions')
     elif (workload != 'closed-loop' or rate != 0 or manifest.get('provider_count') != 2
           or manifest['delay_ms'] is None):
@@ -231,9 +234,11 @@ def main():
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--ndnsf-only', action='store_true')
+    parser.add_argument('--direct-link', action='store_true',
+                        help='check only the two-host zero-delay topology')
     args = parser.parse_args()
     paths = [args.input] if (args.input/'manifest.json').exists() else sorted(p.parent for p in args.input.glob('*/manifest.json'))
-    cells = [cell(p, ndnsf_only=args.ndnsf_only) for p in paths]
+    cells = [cell(p, ndnsf_only=args.ndnsf_only, direct_link=args.direct_link) for p in paths]
     expected = {(d, loss, seed) for d, loss in [(1,0),(10,0),(50,0),(10,1)] for seed in range(20301,20306)}
     observed = {(c['delay_ms'], c['loss'], c['seed']) for c in cells if c['qualified'] and not c['smoke']}
     campaign_path = args.input/'campaign.json'
@@ -307,6 +312,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     if args.ndnsf_only:
         summary['arm_scope'] = 'ndnsf-only'
+    if args.direct_link:
+        summary['topology'] = 'direct-link'
     (args.output/'summary.json').write_text(json.dumps(summary, indent=2)+'\n')
     print(json.dumps({'status': status, 'cells': len(cells), 'qualified': sum(c['qualified'] for c in cells),
                       'failures': [c['failures'] for c in cells if c['failures']]}))
