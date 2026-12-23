@@ -68,6 +68,7 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/x509.h>
 #include <ndn-cxx/encoding/encoding-buffer.hpp>
 #include <ndn-cxx/encoding/estimator.hpp>
 
@@ -4545,6 +4546,7 @@ namespace ndn_service_framework
         (void)key.getCertificate(cert.getName());
         signingCert = cert;
         m_signingInfo = ndn::security::signingByCertificate(signingCert);
+        m_previewSignatureBytes = 0;
     }
 
     void
@@ -12648,10 +12650,18 @@ namespace ndn_service_framework
                     return;
                 if (requestScopedState->issuer)
                     response.setIssuer(m_processStartedAtUs, publication->registration->generation);
+                const auto start = controlTimingEnvEnabled() ? timelineSteadyMicroseconds() : 0;
                 if (optimizedResponse.success && requestScopedState->batchHint)
                     attachTargetedTokenBatch(requesterName, serviceName,
                                             requestScopedState->batchHint, response, *publication);
+                const auto ready = start ? timelineSteadyMicroseconds() : 0;
                 const auto wire = response.wireEncodeV3();
+                if (start) {
+                    const auto encoded = timelineSteadyMicroseconds();
+                    logControlTiming("provider", "RESPONSE_ENCODING", requestId,
+                                     {{"tokensUs", std::to_string(ready - start)},
+                                      {"wireUs", std::to_string(encoded - ready)}});
+                }
                 publishHybridMessageCandidates(responseName, {ndn::Buffer(wire.begin(), wire.end())},
                                                false, context, std::move(publication));
             }
@@ -20924,16 +20934,52 @@ namespace ndn_service_framework
         if (m_svsps == nullptr)
             return true;
 
-        auto previewEnvelope = envelope;
-        previewEnvelope.setNonce(ndn::Buffer(12));
-        previewEnvelope.setCipherText(ndn::Buffer(ciphertextBytes));
-        previewEnvelope.setAuthTag(ndn::Buffer(16));
+        if (ciphertextBytes > ndn::MAX_NDN_PACKET_SIZE)
+            return false;
 
-        auto& activeKeyChain = m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain;
+        // Only the wire length is needed here. EVP_PKEY_size includes the largest
+        // possible DER encoding for ECDSA, unlike a sample signature.
+        if (m_previewSignatureBytes == 0) {
+            const auto spki = signingCert.getPublicKey();
+            const auto* cursor = spki.data();
+            std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+                d2i_PUBKEY(nullptr, &cursor, spki.size()), EVP_PKEY_free);
+            if (!key || cursor != spki.data() + spki.size())
+                throw std::invalid_argument("invalid publication signing key");
+            switch (EVP_PKEY_base_id(key.get())) {
+              case EVP_PKEY_EC:
+                m_previewSignatureType = ndn::tlv::SignatureSha256WithEcdsa;
+                break;
+              case EVP_PKEY_RSA:
+                m_previewSignatureType = ndn::tlv::SignatureSha256WithRsa;
+                break;
+              default:
+                throw std::invalid_argument("unsupported publication signing key");
+            }
+            const int bytes = EVP_PKEY_size(key.get());
+            if (bytes <= 0 || static_cast<size_t>(bytes) > ndn::MAX_NDN_PACKET_SIZE)
+                throw std::invalid_argument("invalid publication signature size");
+            m_previewSignatureBytes = bytes;
+        }
+        auto info = m_signingInfo.getSignatureInfo();
+        info.setSignatureType(m_previewSignatureType);
+        if (!info.hasKeyLocator())
+            info.setKeyLocator(signingCert.getName());
+        const auto placeholder = std::make_shared<const ndn::Buffer>(m_previewSignatureBytes);
+        const auto preview = [&](ndn::Data& data) {
+            data.setFreshnessPeriod(ndn::time::milliseconds::max());
+            data.setSignatureInfo(info);
+            data.setSignatureValue(placeholder);
+            return data.wireEncode().size();
+        };
+        auto previewEnvelope = envelope;
+        previewEnvelope.setNonce(ndn::Buffer(HybridMessageCrypto::NONCE_SIZE));
+        previewEnvelope.setCipherText(ndn::Buffer(ciphertextBytes));
+        previewEnvelope.setAuthTag(ndn::Buffer(HybridMessageCrypto::TAG_SIZE));
         ndn::Data inner(messageName);
         inner.setContent(previewEnvelope.WireEncode());
-        inner.setFreshnessPeriod(ndn::time::milliseconds::max());
-        activeKeyChain.sign(inner, m_signingInfo);
+        if (preview(inner) > ndn::MAX_NDN_PACKET_SIZE)
+            return false;
 
         auto& sync = m_svsps->getSVSync();
         auto& core = sync.getCore();
@@ -20945,10 +20991,8 @@ namespace ndn_service_framework
             std::numeric_limits<ndn::svs::SeqNo>::max());
         ndn::Data outer(outerName);
         outer.setContent(inner.wireEncode());
-        outer.setFreshnessPeriod(ndn::time::milliseconds::max());
         outer.setContentType(ndn::tlv::Data);
-        activeKeyChain.sign(outer, m_signingInfo);
-        return outer.wireEncode().size() <= ndn::MAX_NDN_PACKET_SIZE;
+        return preview(outer) <= ndn::MAX_NDN_PACKET_SIZE;
     }
 
     std::optional<std::size_t>
@@ -20996,7 +21040,7 @@ namespace ndn_service_framework
             requestId = context.requestId;
             matched = true;
         }
-        const auto ack = parseRequestAckNameV2(logicalName);
+        const auto ack = responseContext ? std::nullopt : parseRequestAckNameV2(logicalName);
         if (!responseContext) {
             const auto response = parseResponseNameV3(logicalName, identity);
             if ((ack && ack->providerName == identity) || response) {
@@ -21158,8 +21202,8 @@ namespace ndn_service_framework
             traceSpec192StatusAcknowledgement("hybrid-key-wrap-ready");
         }
 
-        if (messageType == "ACK" && plaintextCandidates.size() > 1 &&
-            parseRequestAckNameV2(messageName)) {
+        // The wire name now includes a version. Use the parsed logical ACK for selection.
+        if (ack && plaintextCandidates.size() > 1) {
             const auto fitting = firstHybridAckCandidateWithinLimit(
                 messageName, envelope, plaintextCandidates);
             const auto selected = fitting.value_or(plaintextCandidates.size() - 1);
@@ -21179,6 +21223,7 @@ namespace ndn_service_framework
         }
         if (publication && !publication->batch.empty()) {
             // Keep the business result intact even if it alone requires SVS segmentation.
+            const auto started = controlTimingEnvEnabled() ? timelineSteadyMicroseconds() : 0;
             auto& bytes = plaintextCandidates.front();
             ResponseMessage candidate;
             if (!candidate.wireDecodeV3(ndn::Block(bytes)) || !candidate.getProviderTokenBatch())
@@ -21198,6 +21243,11 @@ namespace ndn_service_framework
                     candidate.clearProviderTokenBatch();
                 const auto wire = candidate.wireEncodeV3();
                 bytes = ndn::Buffer(wire.begin(), wire.end());
+            }
+            if (started) {
+                const auto elapsed = timelineSteadyMicroseconds() - started;
+                logControlTiming("provider", "TOKEN_BATCH_PREVIEW", requestId,
+                                 {{"previewUs", std::to_string(elapsed)}});
             }
         }
         const auto selectedPlaintextBytes = plaintextCandidates.front().size();
@@ -21683,6 +21733,7 @@ namespace ndn_service_framework
 
     void ServiceProvider::OnRequest(const ndn::svs::SVSPubSub::SubscriptionData &subscription)
     {
+        const auto receivedAt = controlTimingEnvEnabled() ? timelineSteadyMicroseconds() : 0;
         NDN_LOG_DEBUG("[ServiceProvider] OnRequest name="
                   << subscription.name.toUri()
                   << " producer=" << subscription.producerPrefix.toUri()
@@ -21722,8 +21773,10 @@ namespace ndn_service_framework
                       << " serviceName=" << requestV2->serviceName.toUri()
                       << " requestName=" << subscription.name.toUri());
             if (controlTimingEnvEnabled()) {
+              const auto elapsed = timelineSteadyMicroseconds() - receivedAt;
               logControlTiming("provider", "REQUEST_RECEIVED", requestV2->requestId,
-                               {{"serviceName", requestV2->serviceName.toUri()},
+                               {{"admissionUs", std::to_string(elapsed)},
+                                {"serviceName", requestV2->serviceName.toUri()},
                                 {"providerName", identity.toUri()},
                                 {"requesterName", requestV2->requesterName.toUri()},
                                 {"requestName", subscription.name.toUri()},

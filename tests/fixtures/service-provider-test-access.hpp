@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -262,6 +263,15 @@ struct ServiceProviderTestAccess
                                         "ready", payload, "user-token",
                                         "provider-token", &sourceRequest,
                                         &decision);
+  }
+
+  static ndn::Name
+  longestPublicationName(ServiceProvider& provider)
+  {
+    auto& sync = provider.m_svsps->getSVSync();
+    auto& core = sync.getCore();
+    return sync.getDataName(core.getNodeId(), core.getBootstrapTime(),
+                            std::numeric_limits<ndn::svs::SeqNo>::max());
   }
 
   static bool ackPacketWithinLimit(ServiceProvider& provider,

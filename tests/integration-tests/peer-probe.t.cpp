@@ -244,6 +244,37 @@ BOOST_AUTO_TEST_CASE(SignedAckPreviewMeasuresBothDataLayersAgainstNdnLimit)
     provider, ackName, envelope, 1024));
   BOOST_CHECK(!ServiceProviderTestAccess::ackPacketWithinLimit(
     provider, ackName, envelope, ndn::MAX_NDN_PACKET_SIZE));
+
+  // Find the largest admitted response and independently sign both real Data layers.
+  envelope.setMessageType("RESPONSE");
+  const ndn::Name reply("/spec194/provider/NDNSF/RESPONSE/request");
+  size_t low = 1;
+  size_t high = ndn::MAX_NDN_PACKET_SIZE;
+  while (low + 1 < high) {
+    const auto mid = (low + high) / 2;
+    if (ServiceProviderTestAccess::ackPacketWithinLimit(provider, reply, envelope, mid))
+      low = mid;
+    else
+      high = mid;
+  }
+  BOOST_REQUIRE_GT(low, 1024U);
+  envelope.setNonce(ndn::Buffer(HybridMessageCrypto::NONCE_SIZE));
+  envelope.setCipherText(ndn::Buffer(low));
+  envelope.setAuthTag(ndn::Buffer(HybridMessageCrypto::TAG_SIZE));
+  for (int i = 0; i < 8; ++i) {
+    BOOST_REQUIRE(ServiceProviderTestAccess::ackPacketWithinLimit(provider, reply, envelope, low));
+    BOOST_CHECK(!ServiceProviderTestAccess::ackPacketWithinLimit(provider, reply, envelope, high));
+    ndn::Data inner(reply);
+    inner.setContent(envelope.WireEncode());
+    inner.setFreshnessPeriod(ndn::time::milliseconds::max());
+    ServiceProviderTestAccess::signProbeData(provider, inner);
+    ndn::Data outer(ServiceProviderTestAccess::longestPublicationName(provider));
+    outer.setFreshnessPeriod(ndn::time::milliseconds::max());
+    outer.setContentType(ndn::tlv::Data);
+    outer.setContent(inner.wireEncode());
+    ServiceProviderTestAccess::signProbeData(provider, outer);
+    BOOST_CHECK_LE(outer.wireEncode().size(), ndn::MAX_NDN_PACKET_SIZE);
+  }
 }
 
 BOOST_AUTO_TEST_CASE(CoreMergesOnlyNamespacedV4AndPreservesV3AckPayload)
@@ -424,6 +455,9 @@ BOOST_AUTO_TEST_CASE(ProductionAckPublisherSelectsFittingBaseAndPublishesSignedO
   BOOST_CHECK(ServiceProviderTestAccess::ackPacketWithinLimit(
     provider, ackName, preview, candidates[2].size()));
 
+  const auto isPublication = [&](const ndn::Name& name, const ndn::Name& logical) {
+    return parseAckPublicationName(name, provider.getName()) && name.getPrefix(-1) == logical;
+  };
   std::optional<ndn::Data> publishedOuter;
   auto publicationConnection = env.providerFace(0).onSendData.connect(
     [&] (const ndn::Data& outer) {
@@ -432,7 +466,7 @@ BOOST_AUTO_TEST_CASE(ProductionAckPublisherSelectsFittingBaseAndPublishesSignedO
           return;
         }
         const ndn::Data inner(outer.getContent().blockFromValue());
-        if (inner.getName() == ackName) {
+        if (isPublication(inner.getName(), ackName)) {
           publishedOuter = outer;
         }
       }
@@ -449,12 +483,12 @@ BOOST_AUTO_TEST_CASE(ProductionAckPublisherSelectsFittingBaseAndPublishesSignedO
   BOOST_CHECK_LE(publishedOuter->wireEncode().size(), ndn::MAX_NDN_PACKET_SIZE);
   BOOST_CHECK(publishedOuter->getSignatureValue().value_size() > 0);
   const ndn::Data inner(publishedOuter->getContent().blockFromValue());
-  BOOST_CHECK_EQUAL(inner.getName(), ackName);
+  BOOST_CHECK(isPublication(inner.getName(), ackName));
   BOOST_CHECK_LE(inner.wireEncode().size(), ndn::MAX_NDN_PACKET_SIZE);
   BOOST_CHECK(inner.getSignatureValue().value_size() > 0);
 
   HybridMessageEnvelope publishedEnvelope;
-  BOOST_REQUIRE(publishedEnvelope.WireDecode(inner.getContent().blockFromValue()));
+  BOOST_REQUIRE(publishedEnvelope.wireDecodeV3(inner.getContent().blockFromValue()));
   // AES-GCM ciphertext length equals the selected plaintext candidate length.
   // This observes the actual production selection after signing/encryption.
   BOOST_CHECK_EQUAL(publishedEnvelope.getCipherText().size(), toBuffer(base).size());
@@ -496,7 +530,7 @@ BOOST_AUTO_TEST_CASE(ProductionAckPublisherSelectsFittingBaseAndPublishesSignedO
         const auto& innerName = innerData.getName();
         if (innerName.size() >= 2 && innerName[-1].isSegment() &&
             innerName[-2].isVersion() &&
-            innerName.getPrefix(-2) == oversizedAckName) {
+            isPublication(innerName.getPrefix(-2), oversizedAckName)) {
           const auto segmentNo = innerName[-1].toSegment();
           const auto finalBlock = innerData.getFinalBlock();
           if (finalBlock && finalBlock->isSegment()) {
@@ -514,7 +548,7 @@ BOOST_AUTO_TEST_CASE(ProductionAckPublisherSelectsFittingBaseAndPublishesSignedO
   const auto subscription = env.userPubSub().subscribeToProducer(
     env.profile().providerNode,
     [&] (const ndn::svs::SVSPubSub::SubscriptionData& publication) {
-      if (publication.name == oversizedAckName) {
+      if (isPublication(publication.name, oversizedAckName)) {
         oversizedPublishedValue.emplace(
           publication.data.begin(), publication.data.end());
       }
@@ -541,7 +575,7 @@ BOOST_AUTO_TEST_CASE(ProductionAckPublisherSelectsFittingBaseAndPublishesSignedO
     BOOST_CHECK(segment->second.second.getSignatureValue().value_size() > 0);
   }
   HybridMessageEnvelope oversizedEnvelope;
-  BOOST_REQUIRE(oversizedEnvelope.WireDecode(
+  BOOST_REQUIRE(oversizedEnvelope.wireDecodeV3(
     ndn::Block(*oversizedPublishedValue)));
   BOOST_CHECK_EQUAL(oversizedEnvelope.getCipherText().size(),
                     toBuffer(oversizedBase).size());

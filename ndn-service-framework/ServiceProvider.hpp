@@ -3618,6 +3618,9 @@ namespace ndn_service_framework{
             // Python wrapper starts the Face loop; Python does not call the
             // C++ setter used by the standalone examples.
             bool m_timelineTrace = timelineTraceEnvEnabled();
+            // Face-owned size bound for the configured Data signer, never a wire signature.
+            ndn::tlv::SignatureTypeValue m_previewSignatureType = ndn::tlv::NullSignature;
+            uint32_t m_previewSignatureBytes = 0;
             size_t m_currentPolicyEpoch = 0;
             mutable std::mutex m_controllerVersionMutex;
             std::optional<ControllerVersion> m_controllerVersion;

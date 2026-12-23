@@ -10908,7 +10908,8 @@ namespace ndn_service_framework
         const auto expected = hints.find("targeted.expected_provider_boot");
         PendingCall pendingCall;
         pendingCall.serviceName = serviceName;
-        pendingCall.requestMessage = requestMessage;
+        if (requestMessage.hasControllerVersion())
+            pendingCall.requestMessage.setControllerVersion(requestMessage.getControllerVersion());
         size_t hint = 0;
         const auto token = takeTargetedToken(provider, pendingCall,
             expected == hints.end() ? std::string{} : expected->second, hint);
@@ -10934,7 +10935,7 @@ namespace ndn_service_framework
         pendingCall.controlStatistics = std::move(controlStatistics);
         recordRequestInputMode(pendingCall.controlStatistics,
                                requestScopedConfidentiality, explicitDiscovery);
-        pendingCall.requestMessage = requestMessage;
+        pendingCall.requestMessage = std::move(requestMessage);
         pendingCall.requestScopedPlaintext = std::move(requestScopedPlaintext);
         pendingCall.requestScopedConfidentiality = requestScopedConfidentiality;
         pendingCall.strategy = ndn_service_framework::tlv::FirstResponding;
@@ -10946,9 +10947,7 @@ namespace ndn_service_framework
         }
         pendingCall.timeoutHandler = std::move(onTimeout);
         pendingCall.responseHandler = std::move(onResponseHandler);
-        pendingCall.targetedMode = hasCachedTargetedToken &&
-                                   requestMessage.getRequestMode() ==
-                                       ndn_service_framework::tlv::TargetedRequest;
+        pendingCall.targetedMode = hasCachedTargetedToken;
         addUniqueName(pendingCall.expectedResponseProviders, provider);
         m_pendingCalls[requestId] = std::move(pendingCall);
 
@@ -10971,10 +10970,7 @@ namespace ndn_service_framework
         }
 
         try {
-            admitOrQueuePendingCall(requestId,
-                                    requestMessage.getRequestMode() !=
-                                        ndn_service_framework::tlv::TargetedRequest,
-                                    false);
+            admitOrQueuePendingCall(requestId, !hasCachedTargetedToken, false);
         }
         catch (...) {
             // The public deadline and terminal callback also cover synchronous publication failure.
@@ -12045,8 +12041,14 @@ namespace ndn_service_framework
         // one delivery if the bounded pool rejects the work before enqueueing.
         std::function<void()> deliver = [handler = std::move(responseHandler),
                         message = std::move(responseMessage),
-                        requestId, traceEnabled = m_timelineTrace] {
+                        requestId, traceEnabled = m_timelineTrace,
+                        queued = controlTimingEnvEnabled() ? timelineSteadyMicroseconds() : 0] {
+            const auto started = queued ? timelineSteadyMicroseconds() : 0;
             handler(message);
+            if (queued) {
+                logControlTiming("user", "RESPONSE_CALLBACK", requestId,
+                                 {{"workerWaitUs", std::to_string(started - queued)}});
+            }
             if (traceEnabled) {
                 logTimelineTrace("user", "callback_done", requestId);
             }
@@ -13104,71 +13106,54 @@ namespace ndn_service_framework
                                                       const std::string& providerIdentity)
     {
         const bool v3 = m_svsps || !m_isLocalMock;
-        auto raw = std::make_shared<std::vector<uint8_t>>(buffer.begin(), buffer.end());
-        auto decodeAndFinish = [this, responseName, requestId, raw, dataName, v3,
-                                signerCertificate, wireDigest,
-                                providerIdentity]() mutable {
-            ndn_service_framework::ResponseMessage responseMessage;
+        auto decode = [v3](const ndn::Buffer& bytes, ResponseMessage& response) {
             try {
-                ndn::Block block(ndn::span<const uint8_t>(raw->data(), raw->size()));
-                if (block.size() != raw->size() || !(v3 ? responseMessage.wireDecodeV3(block) :
-                    responseMessage.WireDecode(block))) {
-                    NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=RESPONSE_VALIDATION_FAILED timestamp_us="
-                              << nowMicroseconds()
-                              << " requestId=" << requestId.toUri()
-                              << " reason=wire_decode_failed");
-                    return;
-                }
+                // Block owns the TLV bytes, including those retained by decoded fields.
+                const ndn::Block block(bytes);
+                return block.size() == bytes.size() &&
+                       (v3 ? response.wireDecodeV3(block) : response.WireDecode(block));
             }
             catch (const std::exception& e) {
                 NDN_LOG_ERROR("ResponseMessage decode failed: " << e.what());
+                return false;
+            }
+        };
+        auto decodeAndPost = [this, responseName, requestId, dataName, signerCertificate,
+                              wireDigest, providerIdentity, decode](const ndn::Buffer& bytes) {
+            ResponseMessage response;
+            if (!decode(bytes, response)) {
+                NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=RESPONSE_VALIDATION_FAILED timestamp_us="
+                              << nowMicroseconds() << " requestId=" << requestId
+                              << " reason=wire_decode_failed");
                 return;
             }
-            responseMessage.setAuthenticatedTransportEvidence(
+            response.setAuthenticatedTransportEvidence(
                 dataName, signerCertificate, wireDigest, providerIdentity);
-
             boost::asio::post(m_face.getIoContext(),
-                [this, responseName, requestId,
-                 raw,
-                 responseMessage = std::move(responseMessage)]() mutable {
-                    finishDecryptedResponseByName(responseName, requestId,
-                                                  std::move(responseMessage));
+                [this, responseName, requestId, response = std::move(response)]() mutable {
+                    finishDecryptedResponseByName(responseName, requestId, std::move(response));
                 });
         };
 
         if (buffer.size() <= HybridMessageCrypto::INLINE_CRYPTO_MAX_BYTES) {
-            decodeAndFinish();
+            decodeAndPost(buffer);
             return;
         }
-        if (m_handlerPool.getThreadCount() == 0 ||
-            !m_handlerPool.post(std::move(decodeAndFinish))) {
-            // Zero-worker runtimes deliberately decode on the Face thread, but
-            // they must still pass through finishDecryptedResponseByName().
-            // Calling handleDecryptedResponseByName() directly would bypass
-            // transparent large-response reference resolution and deliver the
-            // compact reference payload to the application.
-            ResponseMessage responseMessage;
-            try {
-                ndn::Block block(buffer);
-                if (block.size() != raw->size() || !(v3 ? responseMessage.wireDecodeV3(block) :
-                    responseMessage.WireDecode(block))) {
-                    NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=RESPONSE_VALIDATION_FAILED"
-                                  << " timestamp_us=" << nowMicroseconds()
-                                  << " requestId=" << requestId.toUri()
-                                  << " reason=wire_decode_failed_zero_worker");
-                    return;
-                }
-            }
-            catch (const std::exception& e) {
-                NDN_LOG_ERROR("ResponseMessage decode failed on zero-worker path: "
-                              << e.what());
-                return;
-            }
-            responseMessage.setAuthenticatedTransportEvidence(
-                dataName, signerCertificate, wireDigest, providerIdentity);
-            finishDecryptedResponseByName(responseName, requestId,
-                                          std::move(responseMessage));
+        if (m_handlerPool.getThreadCount() != 0 &&
+            m_handlerPool.post([run = std::move(decodeAndPost), buffer] { run(buffer); })) {
+            return;
         }
+        // Preserve the synchronous fallback for large responses if no worker is available.
+        ResponseMessage response;
+        if (!decode(buffer, response)) {
+            NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=RESPONSE_VALIDATION_FAILED timestamp_us="
+                          << nowMicroseconds() << " requestId=" << requestId
+                          << " reason=wire_decode_failed_zero_worker");
+            return;
+        }
+        response.setAuthenticatedTransportEvidence(
+            dataName, signerCertificate, wireDigest, providerIdentity);
+        finishDecryptedResponseByName(responseName, requestId, std::move(response));
     }
 
     void ServiceUser::finishDecryptedResponseByName(
@@ -13322,7 +13307,9 @@ namespace ndn_service_framework
                                              serviceName, requestId, providerName);
             return;
         }
-        if (!handleDecryptedResponseByName(responseName, responseMessage)) {
+        // parsePendingResponseName already bound this recipient, service and pending ID
+        // on the Face. All asynchronous continuations re-enter that check above.
+        if (!handleDecryptedResponse(requestId, providerName, responseMessage)) {
             NDN_LOG_DEBUG("OnResponse: no pending async callback for " << responseName);
         }
     }
@@ -16185,6 +16172,7 @@ namespace ndn_service_framework
 
     void ServiceUser::OnResponse(const ndn::svs::SVSPubSub::SubscriptionData &subscription)
     {
+        const auto receivedAt = controlTimingEnvEnabled() ? timelineSteadyMicroseconds() : 0;
 
         NDN_LOG_DEBUG("OnResponse: " << subscription.name);
 
@@ -16310,8 +16298,10 @@ namespace ndn_service_framework
                   << " responseName=" << responseName.toUri()
                   << " contentBytes=" << subscription.data.size());
         if (controlTimingEnvEnabled()) {
+          const auto elapsed = timelineSteadyMicroseconds() - receivedAt;
           logControlTiming("user", "RESPONSE_OBSERVED", RequestId,
-                           {{"providerName", providerName.toUri()},
+                           {{"admissionUs", std::to_string(elapsed)},
+                            {"providerName", providerName.toUri()},
                             {"serviceName", ServiceName.toUri()},
                             {"responseName", responseName.toUri()},
                             {"contentBytes", std::to_string(subscription.data.size())}});
