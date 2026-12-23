@@ -22,6 +22,10 @@
 
 #include "ndn-service-framework/common.hpp"
 #include "tests/boost-test.hpp"
+#include "ndn-service-framework/service-event-loop.hpp"
+
+#include <boost/asio/steady_timer.hpp>
+#include <ndn-cxx/util/dummy-client-face.hpp>
 
 #include <cstdlib>
 #include <optional>
@@ -67,6 +71,26 @@ private:
 };
 
 BOOST_FIXTURE_TEST_SUITE(Core, TestCoreFixture)
+
+BOOST_AUTO_TEST_CASE(ServiceEventsHandleTimersAndStopWithOutstandingWork)
+{
+  for (bool polling : {false, true}) {
+    ndn::DummyClientFace face;
+    auto& io = face.getIoContext();
+    boost::asio::steady_timer outstanding(io, std::chrono::minutes(1));
+    outstanding.async_wait([](const auto&) {});
+    boost::asio::steady_timer timer(io, std::chrono::milliseconds(2));
+    bool fired = false;
+    timer.async_wait([&](const auto& error) {
+      BOOST_CHECK(!error);
+      fired = true;
+      io.stop();
+    });
+    processServiceEvents(face, polling);
+    BOOST_CHECK(fired);
+    BOOST_CHECK(io.stopped());
+  }
+}
 
 BOOST_AUTO_TEST_CASE(EcdsaPreferredSigningInfoFallsBackToRsa)
 {

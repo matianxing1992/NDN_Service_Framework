@@ -1,10 +1,12 @@
 #include "common.hpp"
+#include <ndn-service-framework/service-event-loop.hpp>
 #include <iostream>
 #include <thread>
 
 int main(int argc, char** argv) try {
   using namespace sim203;
   Options options(argc, argv);
+  const bool pollFace = options.number("--poll-face", 0) != 0;
   const ndn::Name identity(options.get("--identity", "/example/hello/provider/A"));
   const ndn::Name controller(options.get("--controller", "/example/hello/controller"));
   const ndn::Name service(options.get("--service", "/HELLO"));
@@ -72,7 +74,7 @@ int main(int argc, char** argv) try {
   check = [&] {
     if (provider.hasProviderPermissionForService(service) && provider.isRequestDecryptionReady()) {
       ready = true;
-      records.write({{"event", "ready"}, {"provider", identity.toUri()}, {"mono_ns", nowNs()}});
+      records.write({{"event", "ready"}, {"poll_face", pollFace}, {"provider", identity.toUri()}, {"mono_ns", nowNs()}});
       std::cout << "SPEC203_PROVIDER_READY " << identity.toUri() << std::endl;
     } else if (Clock::now() - started > std::chrono::seconds(45)) {
       records.write({{"event", "readiness_timeout"}}); shutdownFace(face);
@@ -81,7 +83,7 @@ int main(int argc, char** argv) try {
   scheduler.schedule(ndn::time::milliseconds(100), check);
   boost::asio::signal_set signals(face.getIoContext(), SIGINT, SIGTERM);
   signals.async_wait([&](const auto&, int) { shutdownFace(face); });
-  face.processEvents();
+  nsf::processServiceEvents(face, pollFace);
   records.write({{"event", "shutdown"}, {"ready", ready}});
   return ready ? 0 : 2;
 } catch (const std::exception& error) {

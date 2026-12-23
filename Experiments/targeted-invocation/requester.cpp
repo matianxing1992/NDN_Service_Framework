@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include <ndn-service-framework/service-event-loop.hpp>
 
 #include <algorithm>
 #include <iostream>
@@ -22,6 +23,7 @@ ResponseVerdict checkResponse(const sim203::nsf::ResponseMessage& response,
 int main(int argc, char** argv) try {
   using namespace sim203;
   Options options(argc, argv);
+  const bool pollFace = options.number("--poll-face", 0) != 0;
   const std::string mode = options.get("--mode", "basic");
   if (mode != "basic" && mode != "targeted" && mode != "all" &&
       mode != "all-raw" && mode != "single" && mode != "discover")
@@ -410,7 +412,7 @@ int main(int argc, char** argv) try {
     scheduleStart = readyNs;
     t0 = readyNs + static_cast<uint64_t>(warmup) * 1000000;
     t1 = t0 + static_cast<uint64_t>(window) * 1000000;
-    records.write({{"event", "ready"}, {"run_id", run}, {"mode", mode}, {"target", target.toUri()},
+    records.write({{"event", "ready"}, {"poll_face", pollFace}, {"run_id", run}, {"mode", mode}, {"target", target.toUri()},
                    {"interval_ms", interval},
                    {"rate_rps", rateRps}, {"max_outstanding", maxOutstanding},
                    {"admission_control_enabled", user.getAdaptiveAdmissionOptions().enabled},
@@ -437,7 +439,7 @@ int main(int argc, char** argv) try {
   scheduler.schedule(ndn::time::milliseconds(100), check);
   boost::asio::signal_set signals(face.getIoContext(), SIGINT, SIGTERM);
   signals.async_wait([&](const auto&, int) { shutdownFace(face); });
-  face.processEvents();
+  nsf::processServiceEvents(face, pollFace);
   }
   // Fixed-rate slots begin at zero and end strictly before the window closes.
   const uint64_t plannedAttempts = fixedRate ?

@@ -28,6 +28,17 @@ Keep these observations separate from the Memphis–UCLA comparison. A subset
 of rates qualifies individual cells only. Runs with actor tracing are for
 diagnosis and do not supply the reported service latency.
 
+Use `--poll-face` to dedicate one logical CPU to each native Requester and
+Provider event loop. It polls for real Face events continuously until shutdown.
+The default blocks while idle. The flag does not pin CPUs or change the NFD,
+controller, gRPC or NSC. Compare the two modes separately and report CPU time.
+The candidate and both actors’ ready records identify active polling.
+
+On a direct link, `--endpoint-cpus 4 6` pins the gs actors and their NFD to
+logical CPU 4 and the drone1 actors and their NFD to CPU 6. Choose two
+available CPUs on distinct cores. Keep the same pair for the blocking control.
+The controller stays unpinned. Omitting this option leaves affinity unchanged.
+
 ## Required Matrix
 
 - 主机制网络：有线MiniNDN，gs→relay→drone1；Controller在gs，同样的NFD/FIB/SVS；对称两条链路，1Gbps，loss=0；每链路单向delay d∈{1,10,50}ms。轴同时报告配置d和实测baseline path RTT，不将配置直接当应用RTT。

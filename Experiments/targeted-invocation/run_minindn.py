@@ -84,7 +84,8 @@ def candidate_identity(policy=None, trust=None, tls=None, seed=None):
             'sources': {p.name: digest(p) for p in sources},
             'baseline_sources': {str(p.relative_to(REPO)): digest(p) for p in baseline_sources},
             'headers': {name: digest('/usr/local/include/ndn-service-framework/' + name)
-                for name in ['ServiceUser.hpp', 'ServiceProvider.hpp', 'NDNSFMessages.hpp']},
+                for name in ['ServiceUser.hpp', 'ServiceProvider.hpp', 'NDNSFMessages.hpp',
+                             'service-event-loop.hpp']},
             'policy': digest(policy or HERE / 'hello.policies'),
             'trust': digest(trust or REPO / 'examples/trust-schema.conf'),
             'ndn_trust_root': certificate_info(seed / 'root.cert'),
@@ -457,6 +458,11 @@ def run_cell(args, parser):
     ndnsf_only = args.four_way and set(args.arms or []) == {'basic', 'targeted'}
     tls = prepare_tls(root) if args.four_way and not ndnsf_only else None
     candidate = candidate_identity(policy, trust, tls, seed)
+    if args.poll_face:
+        candidate['ndnsf_poll_face'] = True
+    endpoint_cpus = dict(zip(('gs', 'drone1'), args.endpoint_cpus or ()))
+    if endpoint_cpus:
+        candidate['endpoint_cpus'] = endpoint_cpus
     if args.expected_candidate:
         expected = json.loads(Path(args.expected_candidate).read_text())['candidate']
         if candidate != expected:
@@ -546,8 +552,7 @@ def run_cell(args, parser):
         [*git_command, 'rev-parse', 'HEAD'], text=True).strip()
     (output / 'tracked-diff.patch').write_bytes(
         subprocess.check_output([*git_command, 'diff', 'HEAD']))
-    manifest['installed_header_sha256'] = {name: digest('/usr/local/include/ndn-service-framework/' + name)
-        for name in ['ServiceUser.hpp', 'ServiceProvider.hpp', 'NDNSFMessages.hpp']}
+    manifest['installed_header_sha256'] = candidate['headers']
 
     def launch(node, label, command, extra_env=None):
         log = output / (label + '.log')
@@ -573,6 +578,11 @@ def run_cell(args, parser):
         manifest['diagnostic_logging'] = args.actor_log_level is not None
         if label == 'controller':
             env.update(controller_environment(root, generation_state))
+        if args.poll_face and command[0] in (
+                '/usr/local/bin/spec203-sim-requester', '/usr/local/bin/spec203-sim-provider'):
+            command = [*command, '--poll-face', '1']
+        if endpoint_cpus and label != 'controller':
+            command = ['taskset', '--cpu-list', str(endpoint_cpus[role]), *command]
         manifest.setdefault('actor_environment', {})[label] = env
         manifest.setdefault('actor_commands', {})[label] = list(command)
         proc = getPopen(node, command, envDict=env, stdout=handle, stderr=subprocess.STDOUT)
@@ -796,6 +806,11 @@ def run_cell(args, parser):
                     settings[name] = {'qdisc': qdisc, 'classes': classes}
             manifest['link_settings'] = settings
         nfd_manager = AppManager(ndn, ndn.net.hosts, Nfd, logLevel='WARN')
+        if endpoint_cpus:
+            for app in nfd_manager.apps:
+                cpu = endpoint_cpus[app.node.name]
+                subprocess.run(['taskset', '--all-tasks', '--pid', '--cpu-list', str(cpu),
+                                str(app.process.pid)], check=True, stdout=subprocess.DEVNULL)
         # MiniNDN 0.7 reads integer edge weights from topology metadata once.
         # Use microseconds for the equal-weight smoke topology. The installed
         # TC links above retain their original delay throughout the run.
@@ -1189,6 +1204,10 @@ def main():
     parser.add_argument('--all-responders-smoke', action='store_true')
     parser.add_argument('--wire-only', action='store_true')
     parser.add_argument('--four-way', action='store_true')
+    parser.add_argument('--poll-face', action='store_true',
+                        help='dedicate one CPU per native Requester and Provider to Face polling')
+    parser.add_argument('--endpoint-cpus', nargs=2, type=int, metavar=('GS', 'DRONE1'),
+                        help='pin each direct-link endpoint and its NFD to one logical CPU')
     parser.add_argument('--direct-link', action='store_true',
                         help='use a two-host 1 Gbps link with no added delay for --wired-rate-rps')
     parser.add_argument('--wired-rate-rps', type=int, choices=[10, 30, 50, 70],
@@ -1207,6 +1226,10 @@ def main():
     args, _ = parser.parse_known_args()
     if args.direct_link and (not args.wired_rate_rps or args.delay_ms is not None):
         parser.error('--direct-link requires --wired-rate-rps and fixes the link delay at zero')
+    if args.endpoint_cpus:
+        cpus = set(args.endpoint_cpus)
+        if not args.direct_link or len(cpus) != 2 or not cpus <= os.sched_getaffinity(0):
+            parser.error('--endpoint-cpus requires --direct-link and two distinct allowed CPUs')
     if args.delay_ms is None:
         args.delay_ms = 0 if args.direct_link else 10
     if args.delay_ms == 0.05 and (not args.smoke or args.wired_rate_rps):

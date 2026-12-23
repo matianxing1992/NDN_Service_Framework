@@ -67,6 +67,9 @@ def cell(directory, *, ndnsf_only=False, direct_link=False):
         t0, t1 = ready[0]['t0_ns'], ready[0]['t1_ns']
         ready_times.append(ready[0].get('ready_ns', t0))
         native = run['arm'] in ['BASIC', 'TARGETED_STEADY']
+        poll_face = manifest['candidate'].get('ndnsf_poll_face', False)
+        if native and ready[0].get('poll_face', False) != poll_face:
+            failures.append(run['id'] + ': requester Face mode mismatch')
         if native and ready[0].get('mode') != arm_names[run['arm']]:
             failures.append(run['id'] + ': native mode mismatch')
         if t0 - ready[0].get('ready_ns', t0) != manifest['warmup_seconds']*1000000000:
@@ -109,6 +112,8 @@ def cell(directory, *, ndnsf_only=False, direct_link=False):
             provider_rows = [r for o in owners for r in read_rows(directory / o['records'])]
             for owner in owners:
                 evidence = read_rows(directory / owner['records'])
+                if any(r.get('poll_face', False) != poll_face for r in evidence if r['event'] == 'ready'):
+                    failures.append(owner['label'] + ': provider Face mode mismatch')
                 if (len([r for r in evidence if r['event'] == 'ready']) != 1
                         or len([r for r in evidence if r['event'] == 'shutdown']) != 1):
                     failures.append(owner['label'] + ': native owner lifecycle')
