@@ -1,9 +1,53 @@
 #include "tests/unit-tests/generic-dynamic-api-fixture.hpp"
+#include "ndn-service-framework/detail/invocation-decode.hpp"
+
+#include <boost/asio/executor_work_guard.hpp>
 
 namespace ndn_service_framework::test {
 
 BOOST_AUTO_TEST_SUITE(GenericDynamicApi)
 BOOST_AUTO_TEST_SUITE(AllSelectedAndWorkers)
+
+BOOST_AUTO_TEST_CASE(InvocationDecodeOwnsBytesAndFinishesOnFace)
+{
+  boost::asio::io_context io;
+  BoundedWorkerPool pool("unit-test invocation decode", 2);
+  pool.setThreadCount(1);
+  const auto limit = HybridMessageCrypto::INLINE_CRYPTO_MAX_BYTES;
+  for (const auto size : {size_t{64}, limit + 1}) {
+    ResponseMessage response;
+    response.setStatus(true);
+    ndn::Buffer payload(size);
+    std::fill(payload.begin(), payload.end(), 0x57);
+    response.setPayload(payload, size);
+    const auto wire = response.WireEncode();
+    auto guard = boost::asio::make_work_guard(io);
+    int callbacks = 0;
+    boost::asio::post(io, [&] {
+      ndn::Buffer bytes(wire.begin(), wire.end());
+      detail::decodeInvocation<ResponseMessage>(io, pool, bytes, false,
+        [&](ResponseMessage&& result, const std::string& error) {
+          BOOST_CHECK(io.get_executor().running_in_this_thread());
+          BOOST_CHECK(error.empty());
+          BOOST_CHECK(result.getPayload() == payload);
+          ++callbacks;
+          guard.reset();
+        });
+      BOOST_CHECK_EQUAL(callbacks, size == 64 ? 1 : 0);
+      bytes.push_back(0);
+      detail::decodeInvocation<ResponseMessage>(io, pool, bytes, false,
+        [&](ResponseMessage&&, const std::string& error) {
+          BOOST_CHECK(!error.empty());
+          ++callbacks;
+        });
+      std::fill(bytes.begin(), bytes.end(), 0);
+    });
+    io.run_for(std::chrono::seconds(2));
+    BOOST_REQUIRE_EQUAL(callbacks, 2);
+    io.restart();
+  }
+  pool.shutdown();
+}
 
 BOOST_AUTO_TEST_CASE(AllSelectedPublishesSelectionForEveryValidAckResponder)
 {

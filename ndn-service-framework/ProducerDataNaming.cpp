@@ -1,4 +1,5 @@
 #include "ProducerDataNaming.hpp"
+#include "detail/canonical-name-uri.hpp"
 
 #include <openssl/sha.h>
 #include <algorithm>
@@ -262,15 +263,10 @@ ndn::name::Component makeReversibleNameComponent(const ndn::Name& name)
 
 std::optional<ndn::Name> parseReversibleNameComponent(const ndn::name::Component& component)
 {
-  if (component.type() != ndn::tlv::GenericNameComponent) return std::nullopt;
-  try {
-    const std::string uri(reinterpret_cast<const char*>(component.value()), component.value_size());
-    if (uri.empty() || uri.front() != '/') return std::nullopt;
-    ndn::Name name(uri);
-    if (name.toUri(ndn::name::UriFormat::CANONICAL) != uri) return std::nullopt;
-    return name;
-  }
-  catch (const std::exception&) { return std::nullopt; }
+  if (!component.isGeneric() || component.value_size() == 0)
+    return std::nullopt;
+  return detail::parseCanonicalNameUri(
+    {reinterpret_cast<const char*>(component.value()), component.value_size()});
 }
 
 std::optional<ParsedProducerDataName> parseProducerDataName(

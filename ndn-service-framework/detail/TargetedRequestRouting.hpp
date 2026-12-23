@@ -1,6 +1,8 @@
 #ifndef NDN_SERVICE_FRAMEWORK_DETAIL_TARGETED_REQUEST_ROUTING_HPP
 #define NDN_SERVICE_FRAMEWORK_DETAIL_TARGETED_REQUEST_ROUTING_HPP
 
+#include "canonical-name-uri.hpp"
+
 #include <ndn-cxx/name.hpp>
 #include <optional>
 #include <string>
@@ -49,21 +51,14 @@ inline std::optional<ndn::Name> targetedRequestProvider(const ndn::Name& request
   const auto separator = value.find('|', TARGETED_REQUEST_ID_PREFIX.size());
   if (separator == std::string_view::npos)
     return std::nullopt;
-  const std::string target(value.substr(TARGETED_REQUEST_ID_PREFIX.size(),
-                                      separator - TARGETED_REQUEST_ID_PREFIX.size()));
-  const std::string nonce(value.substr(separator + 1));
-  try {
-    const ndn::Name provider(target);
-    const ndn::Name originalId(nonce);
-    if (provider.empty() || originalId.size() != 1 ||
-        provider.toUri(ndn::name::UriFormat::CANONICAL) != target ||
-        originalId.toUri(ndn::name::UriFormat::CANONICAL) != nonce)
-      return std::nullopt;
-    return provider;
-  }
-  catch (const ndn::Name::Error&) {
+  const auto start = TARGETED_REQUEST_ID_PREFIX.size();
+  auto provider = parseCanonicalNameUri(value.substr(start, separator - start));
+  if (!provider || provider->empty())
     return std::nullopt;
-  }
+  const auto originalId = parseCanonicalNameUri(value.substr(separator + 1));
+  if (!originalId || originalId->size() != 1)
+    return std::nullopt;
+  return provider;
 }
 
 } // namespace ndn_service_framework::detail

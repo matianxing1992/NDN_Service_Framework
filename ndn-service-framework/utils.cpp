@@ -354,23 +354,10 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
                 return std::nullopt;
             }
 
-            const auto& component = name.get(index);
-            std::string uri(reinterpret_cast<const char*>(component.value()),
-                            component.value_size());
-            if (component.type() != ndn::tlv::GenericNameComponent ||
-                uri.empty() || uri.front() != '/') {
+            auto parsed = parseReversibleNameComponent(name.get(index));
+            if (parsed && parsed->empty())
                 return std::nullopt;
-            }
-            try {
-                const ndn::Name parsed(uri);
-                if (parsed.empty() || parsed.toUri(ndn::name::UriFormat::CANONICAL) != uri) {
-                    return std::nullopt;
-                }
-                return parsed;
-            }
-            catch (const std::exception&) {
-                return std::nullopt;
-            }
+            return parsed;
         }
 
         std::optional<size_t>
@@ -682,7 +669,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
                                 const ndn::Name& requestId)
     {
         ndn::Name requestName;
-        requestName.append(requesterName).append(ndn::Name("/NDNSF/REQUEST"));
+        requestName.append(requesterName).append("NDNSF").append("REQUEST");
         appendProtocolNameComponent(requestName, serviceName);
         appendProtocolNameComponent(requestName, requestId);
         return requestName;
@@ -692,7 +679,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
                                              const ndn::Name& requestId)
     {
         ndn::Name requestName;
-        requestName.append(ndn::Name("/NDNSF/REQUEST"));
+        requestName.append("NDNSF").append("REQUEST");
         appendProtocolNameComponent(requestName, serviceName);
         appendProtocolNameComponent(requestName, requestId);
         return requestName;
@@ -737,7 +724,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
                                  const ndn::Name& requestId)
     {
         ndn::Name responseName;
-        responseName.append(providerName).append(ndn::Name("/NDNSF/RESPONSE"));
+        responseName.append(providerName).append("NDNSF").append("RESPONSE");
         appendNameUriComponent(responseName, requesterName);
         appendProtocolNameComponent(responseName, serviceName);
         appendProtocolNameComponent(responseName, requestId);
@@ -749,7 +736,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
                                               const ndn::Name& requestId)
     {
         ndn::Name responseName;
-        responseName.append(ndn::Name("/NDNSF/RESPONSE"));
+        responseName.append("NDNSF").append("RESPONSE");
         appendNameUriComponent(responseName, requesterName);
         appendProtocolNameComponent(responseName, serviceName);
         appendProtocolNameComponent(responseName, requestId);
@@ -815,7 +802,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
                                    const ndn::Name& requestId)
     {
         ndn::Name requestAckName;
-        requestAckName.append(providerName).append(ndn::Name("/NDNSF/ACK"));
+        requestAckName.append(providerName).append("NDNSF").append("ACK");
         appendNameUriComponent(requestAckName, requesterName);
         appendProtocolNameComponent(requestAckName, serviceName);
         appendProtocolNameComponent(requestAckName, requestId);
@@ -827,7 +814,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
                                                 const ndn::Name& requestId)
     {
         ndn::Name requestAckName;
-        requestAckName.append(ndn::Name("/NDNSF/ACK"));
+        requestAckName.append("NDNSF").append("ACK");
         appendNameUriComponent(requestAckName, requesterName);
         appendProtocolNameComponent(requestAckName, serviceName);
         appendProtocolNameComponent(requestAckName, requestId);
@@ -846,7 +833,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
                                             const ndn::Name& requestId)
     {
         ndn::Name serviceSelectionName;
-        serviceSelectionName.append(requesterName).append(ndn::Name("/NDNSF/SELECTION"));
+        serviceSelectionName.append(requesterName).append("NDNSF").append("SELECTION");
         appendNameUriComponent(serviceSelectionName, providerName);
         appendProtocolNameComponent(serviceSelectionName, serviceName);
         appendProtocolNameComponent(serviceSelectionName, requestId);
@@ -858,7 +845,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
                                                          const ndn::Name& requestId)
     {
         ndn::Name serviceSelectionName;
-        serviceSelectionName.append(ndn::Name("/NDNSF/SELECTION"));
+        serviceSelectionName.append("NDNSF").append("SELECTION");
         appendNameUriComponent(serviceSelectionName, providerName);
         appendProtocolNameComponent(serviceSelectionName, serviceName);
         appendProtocolNameComponent(serviceSelectionName, requestId);
@@ -1097,7 +1084,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
                                                 const ndn::Name& requestId)
     {
         ndn::Name serviceSelectionName;
-        serviceSelectionName.append(requesterName).append(ndn::Name("/NDNSF/SELECTION"));
+        serviceSelectionName.append(requesterName).append("NDNSF").append("SELECTION");
         appendProtocolNameComponent(serviceSelectionName, serviceName);
         appendProtocolNameComponent(serviceSelectionName, requestId);
         return serviceSelectionName;
@@ -1107,7 +1094,7 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
                                                              const ndn::Name& requestId)
     {
         ndn::Name serviceSelectionName;
-        serviceSelectionName.append(ndn::Name("/NDNSF/SELECTION"));
+        serviceSelectionName.append("NDNSF").append("SELECTION");
         appendProtocolNameComponent(serviceSelectionName, serviceName);
         appendProtocolNameComponent(serviceSelectionName, requestId);
         return serviceSelectionName;

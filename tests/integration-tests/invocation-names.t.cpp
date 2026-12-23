@@ -741,6 +741,13 @@ BOOST_AUTO_TEST_CASE(InvocationComponentAndAckVersion)
   check(makeServiceSelectionNameV2(user, actor, service, id), user, parseServiceSelectionNameV3);
   const auto routed = detail::makeTargetedRequestId(actor, typed);
   BOOST_CHECK(detail::targetedRequestProvider(routed) == actor);
+  for (const auto* suffix : {"/8=p|/8=id/8=extra", "/8=%70|/8=id", "/8=p|/8=%69d",
+                             "/8=p|/8=id|garbage", "/|/8=id", "/8=p|/"}) {
+    const auto value = std::string(detail::TARGETED_REQUEST_ID_PREFIX) + suffix;
+    const auto invalid = ndn::Name().append(ndn::name::Component(value));
+    BOOST_CHECK(!detail::targetedRequestProvider(invalid));
+    BOOST_CHECK(!parseRequestNameV3(makeRequestNameV2(user, service, invalid), user));
+  }
   BOOST_CHECK(!detail::targetedRequestProvider(
     detail::makeTargetedRequestId(ndn::Name("/" + std::string(4096, 'x')), id)));
   const auto plain = makeRequestAckNameV2(actor, user, service, ndn::Name("/id"));

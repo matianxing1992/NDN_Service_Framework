@@ -16,6 +16,7 @@
 #include "PeerProbeNaming.hpp"
 #include "exact-data-congestion-window.hpp"
 #include "detail/TargetedRequestRouting.hpp"
+#include "detail/invocation-decode.hpp"
 #include "detail/ProtectedTargetedRequest.hpp"
 #include "detail/in-memory-storage-range.hpp"
 #include "detail/segment-manifest-fetch.hpp"
@@ -21847,61 +21848,17 @@ void ServiceProvider::OnRequestDecryptionSuccessCallbackV2(
     const ndn::Name& requestId,
     const ndn::Buffer& buffer)
 {
-    auto raw = std::make_shared<std::vector<uint8_t>>(buffer.begin(), buffer.end());
-    auto decodeAndFinish = [this, requesterIdentity, serviceName,
-                            requestId, raw, v3 = bool(m_svsps) || !m_isLocalMock]() mutable {
-        ndn_service_framework::RequestMessage requestMessage;
-        try {
-            ndn::Block block(ndn::span<const uint8_t>(raw->data(), raw->size()));
-            if (block.size() != raw->size() || !(v3 ? requestMessage.wireDecodeV3(block) :
-                    requestMessage.WireDecode(block))) {
-                NDN_LOG_ERROR("OnRequestDecryptionSuccessCallbackV2: RequestMessage decode failed");
+    detail::decodeInvocation<RequestMessage>(
+        m_face.getIoContext(), m_handlerPool, buffer, m_svsps || !m_isLocalMock,
+        [this, requesterIdentity, serviceName, requestId](RequestMessage&& request,
+                                                          const std::string& error) {
+            if (!error.empty()) {
+                NDN_LOG_ERROR("RequestMessage decode failed: " << error);
                 return;
             }
-        }
-        catch (const std::exception& e) {
-            NDN_LOG_ERROR("OnRequestDecryptionSuccessCallbackV2: RequestMessage decode failed: "
-                          << e.what());
-            return;
-        }
-
-        boost::asio::post(m_face.getIoContext(),
-            [this, requesterIdentity, serviceName, requestId,
-             raw,
-             requestMessage = std::move(requestMessage)]() mutable {
-                finishDecodedRequestOnEventLoop(requesterIdentity,
-                                                serviceName,
-                                                requestId,
-                                                std::move(requestMessage));
-            });
-    };
-
-    if (buffer.size() <= HybridMessageCrypto::INLINE_CRYPTO_MAX_BYTES) {
-        decodeAndFinish();
-        return;
-    }
-    if (m_handlerPool.getThreadCount() != 0 &&
-        m_handlerPool.post(std::move(decodeAndFinish))) {
-        return;
-    }
-
-    try {
-        ndn::Block block(buffer);
-        ndn_service_framework::RequestMessage requestMessage;
-        if (block.size() != buffer.size() || !((m_svsps || !m_isLocalMock) ?
-            requestMessage.wireDecodeV3(block) : requestMessage.WireDecode(block))) {
-            NDN_LOG_ERROR("OnRequestDecryptionSuccessCallbackV2: RequestMessage decode failed");
-            return;
-        }
-        finishDecodedRequestOnEventLoop(requesterIdentity,
-                                        serviceName,
-                                        requestId,
-                                        std::move(requestMessage));
-    }
-    catch (const std::exception& e) {
-        NDN_LOG_ERROR("OnRequestDecryptionSuccessCallbackV2: RequestMessage decode failed: "
-                      << e.what());
-    }
+            finishDecodedRequestOnEventLoop(requesterIdentity, serviceName, requestId,
+                                            std::move(request));
+        });
 }
 
 void ServiceProvider::finishDecodedRequestOnEventLoop(
@@ -26949,11 +26906,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             return;
         }
 
-        auto raw = std::make_shared<std::vector<uint8_t>>(buffer.begin(), buffer.end());
-
-        auto spanBuf = ndn::span<const uint8_t>(raw->data(), raw->size());
-        auto [ok, block] = ndn::Block::fromBuffer(spanBuf);
-
+        auto [ok, block] = ndn::Block::fromBuffer(buffer);
         auto key = makeRequestNameV2(requesterName, serviceName, msgId);
         auto clearSelectionDecryptInFlight = [&] {
             std::lock_guard<std::mutex> lock(m_pendingRequestMutex);

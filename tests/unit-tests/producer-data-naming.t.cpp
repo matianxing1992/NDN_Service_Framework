@@ -169,6 +169,24 @@ BOOST_AUTO_TEST_CASE(ReversibleCanonicalRoutingFields)
   BOOST_REQUIRE(parseReversibleNameComponent(makeReversibleNameComponent(ndn::Name())));
 }
 
+BOOST_AUTO_TEST_CASE(CanonicalRoutingMatchesNdnCxx)
+{
+  // Compare the literal path and the typed/escaped path with ndn-cxx's canonical URI.
+  for (int i = 0; i <= 255; ++i) {
+    const std::string value = "prefix" + std::string(1, static_cast<char>(i)) + ".end";
+    ndn::Name name("/example/hello");
+    name.append(ndn::name::Component(value)).append("a-b_C~0");
+    const auto parsed = parseReversibleNameComponent(
+      ndn::name::Component(name.toUri(ndn::name::UriFormat::CANONICAL)));
+    BOOST_REQUIRE(parsed);
+    BOOST_CHECK_EQUAL(*parsed, name);
+  }
+  for (const auto* uri : {"/8=a/", "/8=a//8=b", "/8=a/8=", "/8=a/8=.", "/8=a/8=..",
+                          "/8=a/8=%62", "/8=a/08=b", "/8=a/8=b=c", "/8=a/b", "/8=a/8=%"}) {
+    BOOST_CHECK(!parseReversibleNameComponent(ndn::name::Component(uri)));
+  }
+}
+
 BOOST_AUTO_TEST_CASE(WireBudgetsAndIndependentRpc)
 {
   const auto name = makeProducerDataPrefix(ndn::Name("/producer"), "MODEL").append(std::string(1024, 'x'));

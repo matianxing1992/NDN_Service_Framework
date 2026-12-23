@@ -3,6 +3,7 @@
 #include "detail/controller-lease-budget.hpp"
 #include "detail/controller-version-floor.hpp"
 #include "detail/TargetedRequestRouting.hpp"
+#include "detail/invocation-decode.hpp"
 #include "detail/ProtectedTargetedRequest.hpp"
 #include "detail/OriginalPacketFile.hpp"
 #include "detail/in-memory-storage-range.hpp"
@@ -13105,55 +13106,20 @@ namespace ndn_service_framework
                                                       const std::string& wireDigest,
                                                       const std::string& providerIdentity)
     {
-        const bool v3 = m_svsps || !m_isLocalMock;
-        auto decode = [v3](const ndn::Buffer& bytes, ResponseMessage& response) {
-            try {
-                // Block owns the TLV bytes, including those retained by decoded fields.
-                const ndn::Block block(bytes);
-                return block.size() == bytes.size() &&
-                       (v3 ? response.wireDecodeV3(block) : response.WireDecode(block));
-            }
-            catch (const std::exception& e) {
-                NDN_LOG_ERROR("ResponseMessage decode failed: " << e.what());
-                return false;
-            }
-        };
-        auto decodeAndPost = [this, responseName, requestId, dataName, signerCertificate,
-                              wireDigest, providerIdentity, decode](const ndn::Buffer& bytes) {
-            ResponseMessage response;
-            if (!decode(bytes, response)) {
-                NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=RESPONSE_VALIDATION_FAILED timestamp_us="
-                              << nowMicroseconds() << " requestId=" << requestId
-                              << " reason=wire_decode_failed");
-                return;
-            }
-            response.setAuthenticatedTransportEvidence(
-                dataName, signerCertificate, wireDigest, providerIdentity);
-            boost::asio::post(m_face.getIoContext(),
-                [this, responseName, requestId, response = std::move(response)]() mutable {
-                    finishDecryptedResponseByName(responseName, requestId, std::move(response));
-                });
-        };
-
-        if (buffer.size() <= HybridMessageCrypto::INLINE_CRYPTO_MAX_BYTES) {
-            decodeAndPost(buffer);
-            return;
-        }
-        if (m_handlerPool.getThreadCount() != 0 &&
-            m_handlerPool.post([run = std::move(decodeAndPost), buffer] { run(buffer); })) {
-            return;
-        }
-        // Preserve the synchronous fallback for large responses if no worker is available.
-        ResponseMessage response;
-        if (!decode(buffer, response)) {
-            NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=RESPONSE_VALIDATION_FAILED timestamp_us="
-                          << nowMicroseconds() << " requestId=" << requestId
-                          << " reason=wire_decode_failed_zero_worker");
-            return;
-        }
-        response.setAuthenticatedTransportEvidence(
-            dataName, signerCertificate, wireDigest, providerIdentity);
-        finishDecryptedResponseByName(responseName, requestId, std::move(response));
+        detail::decodeInvocation<ResponseMessage>(
+            m_face.getIoContext(), m_handlerPool, buffer, m_svsps || !m_isLocalMock,
+            [this, responseName, requestId, dataName, signerCertificate, wireDigest,
+             providerIdentity](ResponseMessage&& response, const std::string& error) {
+                if (!error.empty()) {
+                    NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=RESPONSE_VALIDATION_FAILED"
+                                  << " timestamp_us=" << nowMicroseconds()
+                                  << " requestId=" << requestId << " reason=" << error);
+                    return;
+                }
+                response.setAuthenticatedTransportEvidence(
+                    dataName, signerCertificate, wireDigest, providerIdentity);
+                finishDecryptedResponseByName(responseName, requestId, std::move(response));
+            });
     }
 
     void ServiceUser::finishDecryptedResponseByName(
@@ -16427,62 +16393,35 @@ void ServiceUser::decodeRequestAck(
     AckAuthenticationEvidence authenticationEvidence, uint64_t readerObservation)
 {
     traceSpec192StatusAck(serviceName, "ack-decryption-complete");
-    auto raw = std::make_shared<std::vector<uint8_t>>(buffer.begin(), buffer.end());
-    auto decodeAndPost = [this, providerName, serviceName, requestID, raw,
-                          authenticationEvidence, readerObservation,
-                          v3 = bool(m_svsps) || !m_isLocalMock]() mutable {
-        RequestAckMessage AckMessage;
-        std::string error;
-        try {
-            ndn::Block block(ndn::span<const uint8_t>(raw->data(), raw->size()));
-            if (block.size() != raw->size() || !(v3 ? AckMessage.wireDecodeV3(block) :
-                AckMessage.WireDecode(block))) {
-                error = "wire_decode_failed";
+    detail::decodeInvocation<RequestAckMessage>(
+        m_face.getIoContext(), m_ackProcessingPool, buffer, m_svsps || !m_isLocalMock,
+        [this, providerName, serviceName, requestID, readerObservation, decodedBytes = buffer.size(),
+         authenticationEvidence = std::move(authenticationEvidence)]
+        (RequestAckMessage&& ack, const std::string& error) mutable {
+            traceSpec192StatusAck(serviceName, error.empty() ? "ack-wire-decode-complete" :
+                                                              "ack-wire-decode-failed");
+            const auto pending = m_pendingCalls.find(requestID);
+            if (pending != m_pendingCalls.end() && pending->second.controlStatistics &&
+                (readerObservation == 0 || isBasicReaderObservationCurrent(
+                    requestID, providerName, readerObservation))) {
+                pending->second.controlStatistics->record(
+                    error.empty() ? ControlByteKind::ACK_DECODED :
+                                    ControlByteKind::ACK_DECODE_FAILED,
+                    decodedBytes);
             }
-        }
-        catch (const std::exception& e) {
-            error = e.what();
-        }
-        traceSpec192StatusAck(serviceName,
-                              error.empty() ? "ack-wire-decode-complete" :
-                                              "ack-wire-decode-failed");
-
-        boost::asio::post(m_face.getIoContext(),
-            [this, providerName, serviceName, requestID,
-             authenticationEvidence, readerObservation,
-             decodedBytes = raw->size(),
-             AckMessage = std::move(AckMessage), error = std::move(error)]() mutable {
-                const auto pending = m_pendingCalls.find(requestID);
-                if (pending != m_pendingCalls.end() && pending->second.controlStatistics &&
-                    (readerObservation == 0 || isBasicReaderObservationCurrent(
-                        requestID, providerName, readerObservation))) {
-                    pending->second.controlStatistics->record(
-                        error.empty() ? ControlByteKind::ACK_DECODED :
-                                        ControlByteKind::ACK_DECODE_FAILED,
-                        decodedBytes);
-                }
-                if (!error.empty()) {
-                    NDN_LOG_ERROR("RequestAckMessage decode failed: " << error);
-                    if (readerObservation != 0) {
-                        releaseBasicReaderObservation(requestID, providerName, readerObservation);
-                        return;
-                    }
-                    OnRequestAckDecryptionErrorCallback(providerName, serviceName, requestID, error);
+            if (!error.empty()) {
+                NDN_LOG_ERROR("RequestAckMessage decode failed: " << error);
+                if (readerObservation != 0) {
+                    releaseBasicReaderObservation(requestID, providerName, readerObservation);
                     return;
                 }
-                finishRequestAckOnEventLoop(providerName, serviceName,
-                                            requestID, std::move(AckMessage),
-                                            std::move(authenticationEvidence), readerObservation);
-            });
-    };
-
-    const bool queued =
-        buffer.size() > HybridMessageCrypto::INLINE_CRYPTO_MAX_BYTES &&
-        m_ackProcessingPool.getThreadCount() != 0 &&
-        m_ackProcessingPool.post(decodeAndPost);
-    if (!queued) {
-        decodeAndPost();
-    }
+                OnRequestAckDecryptionErrorCallback(providerName, serviceName, requestID, error);
+                return;
+            }
+            finishRequestAckOnEventLoop(providerName, serviceName,
+                                        requestID, std::move(ack),
+                                        std::move(authenticationEvidence), readerObservation);
+        });
 }
 
 void ServiceUser::finishRequestAckOnEventLoop(

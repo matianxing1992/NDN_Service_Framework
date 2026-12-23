@@ -618,7 +618,8 @@ makeHybridMessageKeyName(const ndn::Name& serviceName,
                          const std::string& epochId)
 {
     // Existing private cryptographic key identifier; this is never published Data.
-    ndn::Name name("/NDNSF/HYBRID-KEY");
+    ndn::Name name;
+    name.append("NDNSF").append("HYBRID-KEY");
     name.append(serviceName).append("SENDER").append(senderPrefix)
         .append("ATTRIBUTE").append(ndn::Name(accessAttribute)).append(epochId);
     return name;
@@ -1335,12 +1336,19 @@ hybridMessageTypeForName(const ndn::Name& name)
 std::string
 hybridMessageTypeForName(const ndn::Name& name, const ndn::Name& actor)
 {
-    if (actor.empty() || !actor.isPrefixOf(name) || name.size() <= actor.size() + 1 ||
-        name[actor.size()] != ndn::name::Component("NDNSF")) return "UNKNOWN";
-    const auto& category = name[actor.size() + 1];
-    if (category == ndn::name::Component("event")) return "EVENT";
+    if (actor.empty() || !actor.isPrefixOf(name) || name.size() <= actor.size() + 1)
+        return "UNKNOWN";
+    const auto text = [] (const ndn::name::Component& component) -> std::string_view {
+        if (!component.isGeneric() || component.value_size() == 0)
+            return {};
+        return {reinterpret_cast<const char*>(component.value()), component.value_size()};
+    };
+    if (text(name[actor.size()]) != "NDNSF")
+        return "UNKNOWN";
+    const auto category = text(name[actor.size() + 1]);
+    if (category == "event") return "EVENT";
     for (const auto* value : {"REQUEST", "ACK", "SELECTION", "RESPONSE", "EVENT"}) {
-        if (category == ndn::name::Component(value)) return value;
+        if (category == value) return value;
     }
     return "UNKNOWN";
 }
