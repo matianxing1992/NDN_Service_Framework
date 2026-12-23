@@ -2,6 +2,7 @@
 #define NDNSF_DI_PREPARED_MODEL_HPP
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModelTypes.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ConversationTypes.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationContinuation.hpp"
 #include "ndn-service-framework/OperationRuntime.hpp"
@@ -303,6 +304,9 @@ public:
   ModelCapabilities capabilities() const;
   /** Maximum encoded input or result accepted by the verified adapter. */
   std::size_t maxPayloadBytes() const;
+  /** Training binding when this view was created by User::prepareTraining;
+   * empty for ordinary inference preparation. */
+  const std::optional<TrainingPreparedBinding>& trainingBinding() const noexcept;
 
 private:
   // A prepared view owns its lazily materialized native client while the

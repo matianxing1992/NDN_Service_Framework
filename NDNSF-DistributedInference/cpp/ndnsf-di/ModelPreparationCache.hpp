@@ -118,6 +118,11 @@ struct PreparationSpec
   /** Persist a committed reusable receipt before releasing its source owner. */
   std::function<void(const PreparationSpec&, const NativePreparedCanonicalPublication&,
                      std::chrono::steady_clock::time_point)> rememberPrepared;
+  /** Training identity included in the preparation cache key.  Empty for
+   * ordinary inference preparation. */
+  std::string trainingBindingDigest;
+  /** Immutable training binding attached to the prepared package. */
+  std::optional<TrainingPreparedBinding> trainingBinding;
 };
 
 /**

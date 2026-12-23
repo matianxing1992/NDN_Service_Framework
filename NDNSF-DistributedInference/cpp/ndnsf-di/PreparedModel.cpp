@@ -968,6 +968,13 @@ const PreparationReceipt& PreparedModel::receipt() const noexcept
   return m_receipt;
 }
 
+const std::optional<TrainingPreparedBinding>&
+PreparedModel::trainingBinding() const noexcept
+{
+  static const std::optional<TrainingPreparedBinding> empty;
+  return m_package ? m_package->trainingBinding : empty;
+}
+
 ModelCapabilities PreparedModel::capabilities() const
 {
   if (!m_package)

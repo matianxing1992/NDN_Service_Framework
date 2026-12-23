@@ -3,6 +3,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModelTypes.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-preparation.hpp"
 
 #include <cstddef>
@@ -84,6 +85,9 @@ struct PreparedModelPackage
    * root-authenticated object index for the lifetime of this prepared view.
    */
   std::shared_ptr<const NativeStoredModelBinding> storedModel;
+  /** Present only for a User::prepareTraining view; binds program, layout,
+   * initial values and paired prediction identities to the training package. */
+  std::optional<TrainingPreparedBinding> trainingBinding;
 };
 
 } // namespace ndnsf::di
