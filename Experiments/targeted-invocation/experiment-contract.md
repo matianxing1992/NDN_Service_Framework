@@ -28,16 +28,17 @@ Keep these observations separate from the Memphis–UCLA comparison. A subset
 of rates qualifies individual cells only. Runs with actor tracing are for
 diagnosis and do not supply the reported service latency.
 
-Use `--poll-face` to dedicate one logical CPU to each native Requester and
-Provider event loop. It polls for real Face events continuously until shutdown.
-The default blocks while idle. The flag does not pin CPUs or change the NFD,
-controller, gRPC or NSC. Compare the two modes separately and report CPU time.
-The candidate and both actors’ ready records identify active polling.
+The native Requester and Provider poll their Faces continuously by default.
+Reserve one logical CPU per endpoint. Use `--blocking-face` to sleep while idle
+or `--poll-face` to select polling explicitly. The C++ actors also accept
+`--poll-face 0` or `--poll-face 1`. The candidate and ready records identify
+the mode. Report CPU cost and keep the modes separate.
 
-On a direct link, `--endpoint-cpus 4 6` pins the gs actors and their NFD to
-logical CPU 4 and the drone1 actors and their NFD to CPU 6. Choose two
-available CPUs on distinct cores. Keep the same pair for the blocking control.
-The controller stays unpinned. Omitting this option leaves affinity unchanged.
+For the fixed-rate topology, `--endpoint-cpus 4 6` pins the requester and provider
+and their local NFDs to CPUs 4 and 6 respectively, including the baseline arms.
+For two providers use three CPU IDs in gs, drone1, drone2 order. Choose CPUs
+on distinct cores. The controller and transit routers retain their affinity.
+Without this option the launcher leaves CPU placement to the OS.
 
 ## Required Matrix
 

@@ -2,6 +2,7 @@
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/NegativeAckReason.hpp"
 #include "ndn-service-framework/ServiceProvider.hpp"
+#include "ndn-service-framework/service-event-loop.hpp"
 
 #include <ndn-cxx/face.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
@@ -238,6 +239,7 @@ main(int argc, char** argv)
       getOption(argc, argv, "--controller-prefix", CONTROLLER_PREFIX.toUri()));
     const ndn::Name providerRoot(
       getOption(argc, argv, "--provider-root", PROVIDER_IDENTITY.toUri()));
+    const bool pollFace = !hasFlag(argc, argv, "--blocking-face");
     const bool benchmark = hasFlag(argc, argv, "--benchmark");
     const bool streamBenchmark = hasFlag(argc, argv, "--stream");
     const bool performanceMode = hasFlag(argc, argv, "--performance-mode");
@@ -646,7 +648,7 @@ main(int argc, char** argv)
 
     NDN_LOG_INFO( "Provider " << providerLabel
               << " registered service /HELLO");
-    face.processEvents();
+    ndn_service_framework::processServiceEvents(face, pollFace);
     return 0;
   }
   catch (const std::exception& e) {

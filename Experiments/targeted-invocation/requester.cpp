@@ -23,7 +23,7 @@ ResponseVerdict checkResponse(const sim203::nsf::ResponseMessage& response,
 int main(int argc, char** argv) try {
   using namespace sim203;
   Options options(argc, argv);
-  const bool pollFace = options.number("--poll-face", 0) != 0;
+  const bool pollFace = options.number("--poll-face", nsf::DEFAULT_POLL_FACE) != 0;
   const std::string mode = options.get("--mode", "basic");
   if (mode != "basic" && mode != "targeted" && mode != "all" &&
       mode != "all-raw" && mode != "single" && mode != "discover")

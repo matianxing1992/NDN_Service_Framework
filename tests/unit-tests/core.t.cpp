@@ -86,7 +86,13 @@ BOOST_AUTO_TEST_CASE(ServiceEventsHandleTimersAndStopWithOutstandingWork)
       fired = true;
       io.stop();
     });
-    processServiceEvents(face, polling);
+    if (polling) {
+      BOOST_CHECK(DEFAULT_POLL_FACE);
+      processServiceEvents(face);
+    }
+    else {
+      processServiceEvents(face, false);
+    }
     BOOST_CHECK(fired);
     BOOST_CHECK(io.stopped());
   }

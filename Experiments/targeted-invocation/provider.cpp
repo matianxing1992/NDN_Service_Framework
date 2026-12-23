@@ -6,7 +6,7 @@
 int main(int argc, char** argv) try {
   using namespace sim203;
   Options options(argc, argv);
-  const bool pollFace = options.number("--poll-face", 0) != 0;
+  const bool pollFace = options.number("--poll-face", nsf::DEFAULT_POLL_FACE) != 0;
   const ndn::Name identity(options.get("--identity", "/example/hello/provider/A"));
   const ndn::Name controller(options.get("--controller", "/example/hello/controller"));
   const ndn::Name service(options.get("--service", "/HELLO"));

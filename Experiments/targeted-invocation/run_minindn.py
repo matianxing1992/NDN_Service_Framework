@@ -45,7 +45,25 @@ def records(path):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def candidate_identity(policy=None, trust=None, tls=None, seed=None):
+def add_face_options(parser):
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--poll-face', dest='poll_face', action='store_true', default=True,
+                      help='poll the native Requester and Provider Faces continuously (default)')
+    mode.add_argument('--blocking-face', dest='poll_face', action='store_false',
+                      help='block native Faces while idle to conserve CPU')
+    parser.add_argument('--endpoint-cpus', nargs='+', type=int, metavar='CPU',
+                        help='pin each endpoint and its NFD in order: gs, drone1, [drone2]')
+
+
+def check_endpoint_cpus(args, parser):
+    if args.endpoint_cpus:
+        count = 2 if getattr(args, 'wired_rate_rps', None) else 3
+        cpus = set(args.endpoint_cpus)
+        if len(args.endpoint_cpus) != count or len(cpus) != count or not cpus <= os.sched_getaffinity(0):
+            parser.error(f'--endpoint-cpus requires {count} distinct allowed CPUs')
+
+
+def candidate_identity(policy=None, trust=None, tls=None, seed=None, *, face_options):
     """Exact inputs that must stay constant across paired cells."""
     if seed is None or trust is None:
         raise RuntimeError('fixed-root candidate requires prepared identities and trust schema; '
@@ -79,7 +97,11 @@ def candidate_identity(policy=None, trust=None, tls=None, seed=None):
                           'protobuf_version': google.protobuf.__version__,
                           'grpc_native': digest(grpc._cython.cygrpc.__file__),
                           'tls_certificates': {p.name: digest(p) for p in tls.glob('*.crt')}}
-    return {'binaries': {p: digest(p) for p in binaries}, 'libraries': library_hashes,
+    placement = {}
+    if face_options.endpoint_cpus:
+        placement['endpoint_cpus'] = dict(zip(('gs', 'drone1', 'drone2'), face_options.endpoint_cpus))
+    return {**placement, 'ndnsf_poll_face': face_options.poll_face,
+            'binaries': {p: digest(p) for p in binaries}, 'libraries': library_hashes,
             'python_runtime': python_runtime,
             'sources': {p.name: digest(p) for p in sources},
             'baseline_sources': {str(p.relative_to(REPO)): digest(p) for p in baseline_sources},
@@ -457,12 +479,8 @@ def run_cell(args, parser):
     prepare_trust_schema(seed, trust)
     ndnsf_only = args.four_way and set(args.arms or []) == {'basic', 'targeted'}
     tls = prepare_tls(root) if args.four_way and not ndnsf_only else None
-    candidate = candidate_identity(policy, trust, tls, seed)
-    if args.poll_face:
-        candidate['ndnsf_poll_face'] = True
-    endpoint_cpus = dict(zip(('gs', 'drone1'), args.endpoint_cpus or ()))
-    if endpoint_cpus:
-        candidate['endpoint_cpus'] = endpoint_cpus
+    candidate = candidate_identity(policy, trust, tls, seed, face_options=args)
+    endpoint_cpus = candidate.get('endpoint_cpus', {})
     if args.expected_candidate:
         expected = json.loads(Path(args.expected_candidate).read_text())['candidate']
         if candidate != expected:
@@ -578,10 +596,10 @@ def run_cell(args, parser):
         manifest['diagnostic_logging'] = args.actor_log_level is not None
         if label == 'controller':
             env.update(controller_environment(root, generation_state))
-        if args.poll_face and command[0] in (
+        if command[0] in (
                 '/usr/local/bin/spec203-sim-requester', '/usr/local/bin/spec203-sim-provider'):
-            command = [*command, '--poll-face', '1']
-        if endpoint_cpus and label != 'controller':
+            command = [*command, '--poll-face', str(int(args.poll_face))]
+        if role in endpoint_cpus and label != 'controller':
             command = ['taskset', '--cpu-list', str(endpoint_cpus[role]), *command]
         manifest.setdefault('actor_environment', {})[label] = env
         manifest.setdefault('actor_commands', {})[label] = list(command)
@@ -807,8 +825,11 @@ def run_cell(args, parser):
             manifest['link_settings'] = settings
         nfd_manager = AppManager(ndn, ndn.net.hosts, Nfd, logLevel='WARN')
         if endpoint_cpus:
+            by_node = {node_names[role]: cpu for role, cpu in endpoint_cpus.items()}
             for app in nfd_manager.apps:
-                cpu = endpoint_cpus[app.node.name]
+                if app.node.name not in by_node:
+                    continue
+                cpu = by_node[app.node.name]
                 subprocess.run(['taskset', '--all-tasks', '--pid', '--cpu-list', str(cpu),
                                 str(app.process.pid)], check=True, stdout=subprocess.DEVNULL)
         # MiniNDN 0.7 reads integer edge weights from topology metadata once.
@@ -1204,10 +1225,7 @@ def main():
     parser.add_argument('--all-responders-smoke', action='store_true')
     parser.add_argument('--wire-only', action='store_true')
     parser.add_argument('--four-way', action='store_true')
-    parser.add_argument('--poll-face', action='store_true',
-                        help='dedicate one CPU per native Requester and Provider to Face polling')
-    parser.add_argument('--endpoint-cpus', nargs=2, type=int, metavar=('GS', 'DRONE1'),
-                        help='pin each direct-link endpoint and its NFD to one logical CPU')
+    add_face_options(parser)
     parser.add_argument('--direct-link', action='store_true',
                         help='use a two-host 1 Gbps link with no added delay for --wired-rate-rps')
     parser.add_argument('--wired-rate-rps', type=int, choices=[10, 30, 50, 70],
@@ -1226,10 +1244,7 @@ def main():
     args, _ = parser.parse_known_args()
     if args.direct_link and (not args.wired_rate_rps or args.delay_ms is not None):
         parser.error('--direct-link requires --wired-rate-rps and fixes the link delay at zero')
-    if args.endpoint_cpus:
-        cpus = set(args.endpoint_cpus)
-        if not args.direct_link or len(cpus) != 2 or not cpus <= os.sched_getaffinity(0):
-            parser.error('--endpoint-cpus requires --direct-link and two distinct allowed CPUs')
+    check_endpoint_cpus(args, parser)
     if args.delay_ms is None:
         args.delay_ms = 0 if args.direct_link else 10
     if args.delay_ms == 0.05 and (not args.smoke or args.wired_rate_rps):

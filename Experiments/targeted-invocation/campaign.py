@@ -9,7 +9,8 @@ import subprocess
 import signal
 import sys
 import time
-from run_minindn import candidate_identity, prepare_tls, prepare_trust_schema, seed_keys
+from run_minindn import (add_face_options, candidate_identity, check_endpoint_cpus,
+                         prepare_tls, prepare_trust_schema, seed_keys)
 
 
 def main():
@@ -19,7 +20,9 @@ def main():
     parser.add_argument('--wire-only', action='store_true')
     parser.add_argument('--four-way', action='store_true')
     parser.add_argument('--arms', nargs=2, choices=['basic', 'targeted'])
+    add_face_options(parser)
     args = parser.parse_args()
+    check_endpoint_cpus(args, parser)
     if args.arms and (not args.four_way or args.wire_only or len(set(args.arms)) != 2):
         parser.error('use --four-way --arms basic targeted for the NDNSF-only comparison')
     here = Path(__file__).resolve().parent
@@ -39,7 +42,7 @@ def main():
         seed = seed_keys(workspace, fixed_root=True)
         trust = root / 'trust-schema.conf'
         prepare_trust_schema(seed, trust)
-        candidate = candidate_identity(trust=trust, seed=seed,
+        candidate = candidate_identity(trust=trust, seed=seed, face_options=args,
                                        tls=prepare_tls(workspace) if args.four_way and not args.arms else None)
     frozen = {'status': 'PARTIAL', 'budget_seconds': budget, 'cells': cells,
               'measurement_family': 'four-way' if args.four_way else 'wire-supplement' if args.wire_only else 'primary',
@@ -62,6 +65,10 @@ def main():
                        '--output-dir', str(root / label), '--delay-ms', str(cell['delay_ms']),
                        '--loss', str(cell['loss']), '--seed', str(cell['seed'])]
             command += ['--expected-candidate', str(freeze_path)]
+            if not args.poll_face:
+                command.append('--blocking-face')
+            if args.endpoint_cpus:
+                command += ['--endpoint-cpus', *map(str, args.endpoint_cpus)]
             if args.four_way:
                 command.append('--four-way')
                 if args.arms:

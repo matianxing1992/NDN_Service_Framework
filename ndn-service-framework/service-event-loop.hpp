@@ -6,12 +6,14 @@
 
 namespace ndn_service_framework {
 
+inline constexpr bool DEFAULT_POLL_FACE = true;
+
 /** Run the Face on its owning thread until stopped or out of work.
- *  Active polling is opt-in and needs a CPU dedicated to this event loop.
+ *  Polling needs a CPU per endpoint. Pass false to block when idle.
  *  Both modes use the Face's own exception handling and shutdown path.
  */
 inline void
-processServiceEvents(ndn::Face& face, bool pollFace = false)
+processServiceEvents(ndn::Face& face, bool pollFace = DEFAULT_POLL_FACE)
 {
   if (!pollFace) {
     face.processEvents();

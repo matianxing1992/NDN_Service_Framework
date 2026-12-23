@@ -1,6 +1,7 @@
 #include "ndn-service-framework/CertificateBootstrap.hpp"
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
+#include "ndn-service-framework/service-event-loop.hpp"
 
 #include <ndn-cxx/face.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
@@ -650,6 +651,7 @@ main(int argc, char** argv)
     ndn::Scheduler scheduler(face.getIoContext());
 
     const bool useCustomSelection = hasFlag(argc, argv, "--custom-selection");
+    const bool pollFace = !hasFlag(argc, argv, "--blocking-face");
     const bool benchmark = hasFlag(argc, argv, "--benchmark");
     const bool targetedBenchmark = hasFlag(argc, argv, "--targeted");
     const bool streamBenchmark = hasFlag(argc, argv, "--stream");
@@ -952,7 +954,7 @@ main(int argc, char** argv)
       scheduler.schedule(ndn::time::seconds(2), [invokeStream] {
         (*invokeStream)();
       });
-      face.processEvents();
+      ndn_service_framework::processServiceEvents(face, pollFace);
       return exitCode;
     }
 
@@ -992,7 +994,7 @@ main(int argc, char** argv)
         NDN_LOG_INFO( "LARGE_DATA_PUBLISH_SERVING");
       });
 
-      face.processEvents();
+      ndn_service_framework::processServiceEvents(face, pollFace);
       return exitCode;
     }
 
@@ -2131,7 +2133,7 @@ main(int argc, char** argv)
           (*sendNext)();
         });
 
-        face.processEvents();
+        ndn_service_framework::processServiceEvents(face, pollFace);
         return exitCode;
       }
 
@@ -2364,7 +2366,7 @@ main(int argc, char** argv)
         (*runNext)();
       });
 
-      face.processEvents();
+      ndn_service_framework::processServiceEvents(face, pollFace);
       return exitCode;
     }
 
@@ -2535,7 +2537,7 @@ main(int argc, char** argv)
       }
     });
 
-    face.processEvents();
+    ndn_service_framework::processServiceEvents(face, pollFace);
     return 0;
   }
   catch (const std::exception& e) {
