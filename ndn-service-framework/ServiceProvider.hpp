@@ -2477,6 +2477,9 @@ namespace ndn_service_framework{
             onMissingData(const std::vector<ndn::svs::MissingDataInfo> &);
 
         private:
+            void
+            serveWrappedOriginals(const std::vector<std::shared_ptr<const ndn::Data>>& packets);
+
             friend struct PythonStreamFaultTestAccess;
 
             // All three helpers require m_controllerVersionMutex. Never retain

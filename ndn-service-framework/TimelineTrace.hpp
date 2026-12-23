@@ -12,8 +12,6 @@ namespace ndn_service_framework {
 
 using TimelineFields = std::initializer_list<std::pair<std::string, std::string>>;
 
-uint64_t timelineSteadyMicroseconds();
-
 std::optional<std::uint64_t>
 timelineThreadCpuMicroseconds() noexcept;
 
@@ -46,8 +44,6 @@ void logHybridCryptoTiming(const std::string& role,
                            const std::string& event,
                            const ndn::Name& requestId,
                            TimelineFields fields = {});
-
-bool controlTimingEnvEnabled();
 
 void logControlTiming(const std::string& role,
                       const std::string& event,

@@ -18,6 +18,10 @@
 #include <ndn-cxx/name.hpp>
 #include <ndn-cxx/security/certificate.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
+#include <boost/multi_index/member.hpp>
+#include <boost/multi_index/ordered_index.hpp>
+#include <boost/multi_index/sequenced_index.hpp>
+#include <boost/multi_index_container.hpp>
 #include "common.hpp"
 #include "NDNSFMessages.hpp"
 
@@ -31,11 +35,21 @@ namespace ndn_service_framework
 
     private:
         using Clock = std::chrono::steady_clock;
+        struct Publication
+        {
+            ndn::Name name;
+            uint64_t sequence;
+            Clock::time_point lastSeen;
+        };
         struct Session
         {
             uint64_t id = 0;
             Clock::time_point lastSeen;
-            std::map<ndn::Name, std::pair<uint64_t, Clock::time_point>> names;
+            // Keep one entry per name, ordered by the last accepted delivery.
+            boost::multi_index_container<Publication, boost::multi_index::indexed_by<
+                boost::multi_index::ordered_unique<
+                    boost::multi_index::member<Publication, ndn::Name, &Publication::name>>,
+                boost::multi_index::sequenced<>>> names;
         };
         std::mutex m_mutex;
         std::map<ndn::Name, Session> m_sessions;

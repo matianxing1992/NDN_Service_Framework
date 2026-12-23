@@ -4,6 +4,10 @@
 #include <ndn-cxx/ims/in-memory-storage.hpp>
 
 #include <algorithm>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <vector>
 
 namespace ndn_service_framework::detail {
 
@@ -37,6 +41,44 @@ auto
 imsLowerBound(const Storage& storage, const ndn::Name& name)
 {
   return imsLowerBoundImpl(storage, name, 0);
+}
+
+/** Check for conflicts before restoring any evicted packet.
+ *  The caller authorizes the batch and holds the IMS lock.
+ */
+template<typename Storage, typename Satisfy>
+void
+restoreWrappedOriginals(Storage& storage,
+                        const std::vector<std::shared_ptr<const ndn::Data>>& packets,
+                        Satisfy satisfy)
+{
+  std::map<ndn::Name, const ndn::Data*> originals;
+  for (const auto& packet : packets) {
+    const auto [it, inserted] = originals.emplace(packet->getName(), packet.get());
+    if (!inserted && it->second->wireEncode() != packet->wireEncode())
+      throw std::invalid_argument("wrapped key original batch conflict");
+  }
+  bool missing = false;
+  for (const auto& [name, original] : originals) {
+    bool resident = false;
+    // A matching digest does not exclude a conflicting variant under the same name.
+    for (auto it = imsLowerBound(storage, name);
+         it != storage.end() && name.isPrefixOf(it->getFullName()); ++it) {
+      if (it->getName() != name)
+        continue;
+      if (it->wireEncode() != original->wireEncode())
+        throw std::invalid_argument("immutable wrapped key original conflict");
+      resident = true;
+    }
+    missing |= !resident;
+  }
+  // An insertion may evict another packet in the batch. Replay in the original
+  // order on a partial miss, and skip all inserts only for a fully resident batch.
+  for (const auto& item : originals) {
+    if (missing)
+      storage.insert(*item.second);
+    satisfy(*item.second);
+  }
 }
 
 } // namespace ndn_service_framework::detail

@@ -435,6 +435,10 @@ BOOST_AUTO_TEST_CASE(InvocationPublicationAndSdkPressure)
   const auto original = crypto.findOriginal(query);
   BOOST_REQUIRE(original);
   BOOST_CHECK(original->wireEncode() == packet->wireEncode());
+  const auto originals = crypto.getWrappedOriginals(first.keyId);
+  BOOST_REQUIRE_EQUAL(originals.size(), 2);
+  BOOST_CHECK(originals.front() == original);
+  BOOST_CHECK(originals.back()->wireEncode() == packet->wireEncode());
   pin.reset();
   BOOST_CHECK(crypto.findOriginal(query));
   const std::vector<std::shared_ptr<ndn::Data>> batch(4095, packet);
@@ -442,6 +446,8 @@ BOOST_AUTO_TEST_CASE(InvocationPublicationAndSdkPressure)
   BOOST_CHECK_THROW(crypto.cacheWrappedSendPackets(service, "over", bytes, {packet}, {packet}),
                     std::runtime_error);
   crypto.invalidateService(service);
+  BOOST_CHECK(crypto.getWrappedOriginals(first.keyId).empty());
+  BOOST_CHECK(originals.front()->wireEncode() == packet->wireEncode());
   BOOST_CHECK(!crypto.findOriginal(query));
   BOOST_CHECK_NO_THROW(crypto.cacheWrappedSendPackets(service, "after", bytes, batch, batch));
   auto held = crypto.beginUnwrap();

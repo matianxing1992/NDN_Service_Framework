@@ -1696,6 +1696,9 @@ namespace ndn_service_framework{
             
 
         private:
+            void
+            serveWrappedOriginals(const std::vector<std::shared_ptr<const ndn::Data>>& packets);
+
             void PublishRequestV2(const std::vector<ndn::Name>& serviceProviderNames,
                                   const ndn::Name& serviceName,
                                   const ndn::Name& requestId,

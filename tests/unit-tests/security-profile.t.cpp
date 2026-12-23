@@ -878,6 +878,39 @@ BOOST_FIXTURE_TEST_CASE(ReplyContextRejectsAmbiguousServiceAndTransportBoundarie
   BOOST_CHECK_EQUAL(decoded->requestId, transportId);
 }
 
+BOOST_FIXTURE_TEST_CASE(WrappedKeyReplayRestoresMissingPacketsAndSatisfiesResidentOnes, ProfileFixture)
+{
+  ndn::InMemoryStorageFifo storage(8);
+  const auto makePacket = [&](const char* suffix, uint8_t value) {
+    auto packet = std::make_shared<ndn::Data>(ndn::Name(producer).append(suffix));
+    packet->setContent(ndn::Buffer{value});
+    keys.sign(*packet, ndn::security::signingByIdentity(producer));
+    return packet;
+  };
+  const auto first = makePacket("first", 1);
+  const auto second = makePacket("second", 2);
+  const std::vector<std::shared_ptr<const ndn::Data>> packets{first, second, first};
+  storage.insert(*second);
+  std::vector<ndn::Name> delivered;
+  auto satisfy = [&](const ndn::Data& data) { delivered.push_back(data.getFullName()); };
+  for (int pass = 0; pass < 2; ++pass) {
+    delivered.clear();
+    detail::restoreWrappedOriginals(storage, packets, satisfy);
+    BOOST_REQUIRE_EQUAL(storage.size(), 2);
+    BOOST_REQUIRE_EQUAL(delivered.size(), 2);
+    BOOST_CHECK(delivered.front() == first->getFullName());
+    BOOST_CHECK(delivered.back() == second->getFullName());
+  }
+
+  storage.erase(first->getName());
+  storage.insert(*makePacket("second", 3));
+  delivered.clear();
+  BOOST_CHECK_THROW(detail::restoreWrappedOriginals(storage, packets, satisfy),
+                    std::invalid_argument);
+  BOOST_CHECK(delivered.empty());
+  BOOST_CHECK_EQUAL(storage.size(), 2);
+}
+
 BOOST_FIXTURE_TEST_CASE(WrappedKeyReplayChecksAllVariantsAmongUnrelatedCachedPackets, ProfileFixture)
 {
   ServiceUser user(ServiceUser::LocalMockTag{}, face, ndn::Name("/spec205/group"),

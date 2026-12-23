@@ -866,10 +866,15 @@ public:
        verifiedKeyType == ndn::KeyType::EC) ||
       (sigType == ndn::tlv::SignatureSha256WithRsa &&
        verifiedKeyType == ndn::KeyType::RSA);
+    const auto start = controlTimingEnvEnabled() ? timelineSteadyMicroseconds() : 0;
     if (!keyTypeMatches || !ndn::security::verifySignature(data, *verifiedKey)) {
       error = ValidationError(ValidationError::INVALID_SIGNATURE,
         "Invalid signature of data `" + dataName.toUri() + "`");
       return TrustSchemaValidator::FastValidateOutcome::Rejected;
+    }
+    if (start != 0) {
+      const auto elapsed = timelineSteadyMicroseconds() - start;
+      NDN_LOG_TRACE("Signature verified verifyUs=" << elapsed << " name=" << data.getName());
     }
     if (const auto tag = data.getTag<ManifestRootValidationTag>()) {
       std::weak_ptr<const std::atomic<uint64_t>> generation = m_generation;

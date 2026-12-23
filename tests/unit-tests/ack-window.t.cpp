@@ -991,6 +991,24 @@ BOOST_FIXTURE_TEST_CASE(RandomFreezesActualPublicationArrivals, AckWindowFixture
   BOOST_CHECK(user.getSelectionPublishedProviders(custom).empty());
 }
 
+BOOST_AUTO_TEST_CASE(PublicationHistoryEvictsLeastRecentlyAcceptedName)
+{
+  PublicationHistory history;
+  const ndn::Name node("/p/provider/8");
+  BOOST_REQUIRE(history.accept(node, "/renewed", 1));
+  BOOST_REQUIRE(history.accept(node, "/duplicate", 1));
+  for (unsigned i = 0; i < 510; ++i) {
+    BOOST_REQUIRE(history.accept(node, ndn::Name("/other").appendNumber(i), 1));
+  }
+  BOOST_REQUIRE(history.accept(node, "/renewed", 2));
+  BOOST_CHECK(!history.accept(node, "/duplicate", 1));
+  BOOST_REQUIRE(history.accept(node, "/new", 1));
+  BOOST_CHECK(!history.accept(node, "/renewed", 1));
+  BOOST_CHECK(history.accept(node, "/duplicate", 1));
+  BOOST_CHECK(history.accept("/p/provider/9", "/renewed", 1));
+  BOOST_CHECK(!history.accept(node, "/new", 2));
+}
+
 BOOST_AUTO_TEST_CASE(PublicationHistoryKeepsIndependentNamesAndSessions)
 {
   PublicationHistory history;

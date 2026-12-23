@@ -527,9 +527,9 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
             return false;
 
         const auto actor = producer.getPrefix(-1);
+        std::lock_guard lock(m_mutex);
         const auto now = Clock::now();
         const auto cutoff = now - std::chrono::minutes(5);
-        std::lock_guard lock(m_mutex);
         if (m_sessions.size() >= 256 && !m_sessions.count(actor)) {
             const auto oldest = std::min_element(m_sessions.begin(), m_sessions.end(),
                 [](const auto& a, const auto& b) { return a.second.lastSeen < b.second.lastSeen; });
@@ -543,16 +543,22 @@ std::optional<uint64_t> controlNonceExpiry(const ndn::Name& controller,
         if (session.id != id)
             return false;
         auto& names = session.names;
+        auto& order = names.get<1>();
         const auto previous = names.find(name);
-        if (previous != names.end() && previous->second.second >= cutoff &&
-            previous->second.first >= sequence)
-            return false;
-        if (previous == names.end() && names.size() >= 512) {
-            const auto oldest = std::min_element(names.begin(), names.end(),
-                [](const auto& a, const auto& b) { return a.second.second < b.second.second; });
-            names.erase(oldest);
+        if (previous != names.end()) {
+            if (previous->lastSeen >= cutoff && previous->sequence >= sequence)
+                return false;
+            names.modify(previous, [sequence, now](Publication& publication) {
+                publication.sequence = sequence;
+                publication.lastSeen = now;
+            });
+            order.relocate(order.end(), names.project<1>(previous));
         }
-        names[name] = {sequence, now};
+        else {
+            order.push_back(Publication{name, sequence, now});
+            if (order.size() > 512)
+                order.pop_front();
+        }
         session.lastSeen = now;
         return true;
     }

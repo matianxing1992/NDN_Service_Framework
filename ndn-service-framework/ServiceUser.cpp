@@ -4199,15 +4199,17 @@ namespace ndn_service_framework
         if (m_requestLifecycleCallback) {
             m_requestLifecycleCallback(status);
         }
-        logControlTiming("user",
-                         requestLifecycleStateToString(state),
-                         requestId,
-                         {{"serviceName", status.serviceName.empty() ? "-" : status.serviceName.toUri()},
-                          {"selectedProvider", status.selectedProviderName.empty() ? "-" : status.selectedProviderName.toUri()},
-                          {"queuedDurationMs", std::to_string(status.queuedDurationMs)},
-                          {"inflightDurationMs", std::to_string(status.inflightDurationMs)},
-                          {"endToEndLatencyMs", std::to_string(status.endToEndLatencyMs)},
-                          {"cleanupReason", status.finalCleanupReason.empty() ? "-" : status.finalCleanupReason}});
+        if (controlTimingEnvEnabled()) {
+          logControlTiming("user",
+                           requestLifecycleStateToString(state),
+                           requestId,
+                           {{"serviceName", status.serviceName.empty() ? "-" : status.serviceName.toUri()},
+                            {"selectedProvider", status.selectedProviderName.empty() ? "-" : status.selectedProviderName.toUri()},
+                            {"queuedDurationMs", std::to_string(status.queuedDurationMs)},
+                            {"inflightDurationMs", std::to_string(status.inflightDurationMs)},
+                            {"endToEndLatencyMs", std::to_string(status.endToEndLatencyMs)},
+                            {"cleanupReason", status.finalCleanupReason.empty() ? "-" : status.finalCleanupReason}});
+        }
     }
 
     void ServiceUser::setPendingCallTimeoutGrace(ndn::time::milliseconds grace)
@@ -15969,11 +15971,13 @@ namespace ndn_service_framework
                 "user", "ACK", subscription,
                 ackV2->requestId, ackV2->serviceName,
                 ackV2->requesterName, ackV2->providerName);
-            logControlTiming("user", "ACK_OBSERVED", ackV2->requestId,
-                             {{"providerName", ackV2->providerName.toUri()},
-                              {"serviceName", ackV2->serviceName.toUri()},
-                              {"ackName", subscription.name.toUri()},
-                              {"contentBytes", std::to_string(subscription.data.size())}});
+            if (controlTimingEnvEnabled()) {
+              logControlTiming("user", "ACK_OBSERVED", ackV2->requestId,
+                               {{"providerName", ackV2->providerName.toUri()},
+                                {"serviceName", ackV2->serviceName.toUri()},
+                                {"ackName", subscription.name.toUri()},
+                                {"contentBytes", std::to_string(subscription.data.size())}});
+            }
             auto pendingCall = m_pendingCalls.find(ackV2->requestId);
             traceSpec192StatusAck(ackV2->serviceName,
                 pendingCall == m_pendingCalls.end() ?
@@ -16305,11 +16309,13 @@ namespace ndn_service_framework
                   << " serviceName=" << ServiceName.toUri()
                   << " responseName=" << responseName.toUri()
                   << " contentBytes=" << subscription.data.size());
-        logControlTiming("user", "RESPONSE_OBSERVED", RequestId,
-                         {{"providerName", providerName.toUri()},
-                          {"serviceName", ServiceName.toUri()},
-                          {"responseName", responseName.toUri()},
-                          {"contentBytes", std::to_string(subscription.data.size())}});
+        if (controlTimingEnvEnabled()) {
+          logControlTiming("user", "RESPONSE_OBSERVED", RequestId,
+                           {{"providerName", providerName.toUri()},
+                            {"serviceName", ServiceName.toUri()},
+                            {"responseName", responseName.toUri()},
+                            {"contentBytes", std::to_string(subscription.data.size())}});
+        }
         if (m_timelineTrace) {
             logTimelineTrace("user", "response_observed", RequestId,
                              {{"providerName", providerName.toUri()},
@@ -18057,30 +18063,24 @@ void ServiceUser::finishRequestAckOnEventLoop(
     }
     void ServiceUser::serveDataWithIMS(ndn::nacabe::SPtrVector<ndn::Data> &contentData, ndn::nacabe::SPtrVector<ndn::Data> &ckData)
     {
-        std::map<ndn::Name, std::shared_ptr<ndn::Data>> originals;
-        for (const auto* packets : {&contentData, &ckData}) for (const auto& packet : *packets) {
+        std::vector<std::shared_ptr<const ndn::Data>> packets(contentData.begin(), contentData.end());
+        packets.insert(packets.end(), ckData.begin(), ckData.end());
+        serveWrappedOriginals(packets);
+    }
+
+    void
+    ServiceUser::serveWrappedOriginals(
+      const std::vector<std::shared_ptr<const ndn::Data>>& packets)
+    {
+        for (const auto& packet : packets) {
             if (!packet || !identity.isPrefixOf(packet->getName()) ||
                 !validator->isProducerSignerAuthorized(*packet, identity) ||
                 packet->wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
                 throw std::invalid_argument("wrapped key original namespace/signature/budget rejected");
-            const auto inserted = originals.emplace(packet->getName(), packet);
-            if (!inserted.second && inserted.first->second->wireEncode() != packet->wireEncode())
-                throw std::invalid_argument("wrapped key original batch conflict");
         }
         std::lock_guard<std::mutex> lock(_cache_mutex);
-        for (const auto& [name, original] : originals) {
-          // Check every full-name digest variant before accepting an original.
-          for (auto entry = detail::imsLowerBound(m_IMS, name);
-               entry != m_IMS.end() && name.isPrefixOf(entry->getFullName()); ++entry) {
-            const auto& existing = *entry;
-            if (existing.getName() == name && existing.wireEncode() != original->wireEncode()) {
-              throw std::invalid_argument("immutable wrapped key original conflict");
-            }
-          }
-        }
-        for (const auto& original : originals) {
-            m_IMS.insert(*original.second);
-        }
+        detail::restoreWrappedOriginals(m_IMS, packets,
+          [](const ndn::Data&) {});
     }
 
     std::optional<RequestNameV2>
@@ -18109,13 +18109,14 @@ void ServiceUser::finishRequestAckOnEventLoop(
                                            AbstractMessage& message,
                                             std::function<void(bool, const std::string&)> onPublished)
     {
-        const auto plaintextBlock = hybridMessageTypeForName(messageName, identity) == "REQUEST" ?
+        const auto messageType = hybridMessageTypeForName(messageName, identity);
+        const auto plaintextBlock = messageType == "REQUEST" ?
             dynamic_cast<const RequestMessage&>(message).wireEncodeV3() :
             dynamic_cast<const ServiceSelectionMessage&>(message).wireEncodeV3();
         auto plaintext = ndn::Buffer(plaintextBlock.begin(), plaintextBlock.end());
         std::string expectedSelectionContext;
         std::optional<ControllerVersion> expectedControllerVersion;
-        if (hybridMessageTypeForName(messageName, identity) == "SELECTION") {
+        if (messageType == "SELECTION") {
             const auto context = resolvePendingPublicationContext(messageName);
             if (!context) {
                 if (onPublished) onPublished(false, "Selection lacks pending preparation context");
@@ -18208,15 +18209,17 @@ void ServiceUser::finishRequestAckOnEventLoop(
         // wrapped key inline so a cold receiver can decrypt without racing the
         // named-key Interest.  Subsequent packets carry only compact key/epoch
         // identifiers and recover the key by name when needed.
-        ndn::Buffer cachedWrappedKey;
-        const bool wrappedKeyKnown =
-            m_hybridMessageCrypto.getWrappedSendKey(key.keyId, cachedWrappedKey);
-        if (wrappedKeyKnown) {
-            std::vector<std::shared_ptr<ndn::Data>> originals, originalKeys;
-            if (m_hybridMessageCrypto.getWrappedSendPackets(key.keyId, originals, originalKeys))
-                serveDataWithIMS(originals, originalKeys);
+        const auto replayStart = controlTimingEnvEnabled() ? timelineSteadyMicroseconds() : 0;
+        const auto originals = m_hybridMessageCrypto.getWrappedOriginals(key.keyId);
+        if (!originals.empty()) {
+            serveWrappedOriginals(originals);
+            if (replayStart != 0) {
+                const auto elapsed = timelineSteadyMicroseconds() - replayStart;
+                logControlTiming("user", "WRAPPED_KEY_REPLAY", requestId,
+                                 {{"messageType", messageType}, {"replayUs", std::to_string(elapsed)}});
+            }
         }
-        if (!wrappedKeyKnown && m_hybridMessageCrypto.shouldAttachWrappedKey(key.keyId)) {
+        if (originals.empty() && m_hybridMessageCrypto.shouldAttachWrappedKey(key.keyId)) {
             if (m_timelineTrace) {
                 logTimelineTrace("user", "wrapped_key_published", requestId,
                                  {{"value", "true"},
@@ -18321,8 +18324,10 @@ void ServiceUser::finishRequestAckOnEventLoop(
                  selectionProvider, expectedSelectionContext, expectedControllerVersion,
                  wrappingVersion,
                  pin, keyId, epochId, aesStartUs, aesEndUs, wrappedKeyAttached,
+                 queuedAtUs = timelineSteadyMicroseconds(),
                  ciphertextBytes, error = std::move(error),
                  buffer = std::move(buffer), weakPublish, cryptoReported = false]() mutable {
+                const auto eventLoopLagUs = timelineSteadyMicroseconds() - queuedAtUs;
                 if (messageType == "REQUEST" || messageType == "SELECTION") {
                     const auto owner = m_pendingCalls.find(requestId);
                     if (owner == m_pendingCalls.end() || owner->second.timedOut ||
@@ -18406,7 +18411,6 @@ void ServiceUser::finishRequestAckOnEventLoop(
                                       {"messageName", messageName.toUri()},
                                       {"mode", "hybrid"}});
                 }
-                const auto queuedAtUs = nowMicroseconds();
                 NDN_LOG_DEBUG("[NDNSF_HYBRID] role=user event=HYBRID_PUBLISH"
                               << " messageName=" << messageName.toUri()
                               << " messageType=" << messageType
@@ -18420,16 +18424,17 @@ void ServiceUser::finishRequestAckOnEventLoop(
                           << beginUs
                           << " messageName=" << messageName.toUri()
                           << " contentBytes=" << contentBlock.value_size()
-                          << " eventLoopLagUs=" << (beginUs >= queuedAtUs ? beginUs - queuedAtUs : 0)
+                          << " eventLoopLagUs=" << eventLoopLagUs
                           << " mode=hybrid-message-crypto");
-                logControlTiming("user", "SVS_PUBLISH_BEGIN", requestId,
-                                 {{"serviceName", serviceName.toUri()},
-                                  {"messageType", messageType},
-                                  {"messageName", messageName.toUri()},
-                                  {"contentBytes", std::to_string(contentBlock.value_size())},
-                                  {"eventLoopLagUs", std::to_string(beginUs >= queuedAtUs ?
-                                                                    beginUs - queuedAtUs : 0)},
-                                  {"mode", "hybrid-message-crypto"}});
+                if (controlTimingEnvEnabled()) {
+                  logControlTiming("user", "SVS_PUBLISH_BEGIN", requestId,
+                                   {{"serviceName", serviceName.toUri()},
+                                    {"messageType", messageType},
+                                    {"messageName", messageName.toUri()},
+                                    {"contentBytes", std::to_string(contentBlock.value_size())},
+                                    {"eventLoopLagUs", std::to_string(eventLoopLagUs)},
+                                    {"mode", "hybrid-message-crypto"}});
+                }
                 if (m_timelineTrace) {
                     const auto& rid = requestId;
                     const auto& svc = serviceName;
@@ -18491,12 +18496,14 @@ void ServiceUser::finishRequestAckOnEventLoop(
                     NDN_LOG_WARN("Selection accepted; original direct serving failed name=" << messageName
                                  << " reason=" << error.what());
                 }
-                logControlTiming("user", "SVS_PUBLISH_DONE", requestId,
-                                 {{"serviceName", serviceName.toUri()},
-                                  {"messageType", messageType},
-                                  {"messageName", messageName.toUri()},
-                                  {"contentBytes", std::to_string(contentBlock.value_size())},
-                                  {"mode", "hybrid-message-crypto"}});
+                if (controlTimingEnvEnabled()) {
+                  logControlTiming("user", "SVS_PUBLISH_DONE", requestId,
+                                   {{"serviceName", serviceName.toUri()},
+                                    {"messageType", messageType},
+                                    {"messageName", messageName.toUri()},
+                                    {"contentBytes", std::to_string(contentBlock.value_size())},
+                                    {"mode", "hybrid-message-crypto"}});
+                }
                 if (m_timelineTrace) {
                     const auto& rid = requestId;
                     const auto& svc = serviceName;

@@ -424,6 +424,21 @@ HybridMessageCrypto::findOriginal(const ndn::Interest& interest)
   return nullptr;
 }
 
+std::vector<std::shared_ptr<const ndn::Data>>
+HybridMessageCrypto::getWrappedOriginals(const std::string& keyId) const
+{
+  std::lock_guard lock(m_mutex);
+  const auto it = m_wrappedSendPackets.find(keyId);
+  if (it == m_wrappedSendPackets.end())
+    return {};
+  const auto& packets = it->second;
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  originals.reserve(packets.content.size() + packets.contentKeys.size());
+  originals.insert(originals.end(), packets.content.begin(), packets.content.end());
+  originals.insert(originals.end(), packets.contentKeys.begin(), packets.contentKeys.end());
+  return originals;
+}
+
 bool
 HybridMessageCrypto::getWrappedSendPackets(const std::string& keyId,
   std::vector<std::shared_ptr<ndn::Data>>& content,
@@ -919,65 +934,97 @@ HybridMessageCrypto::decryptInvocation(const InvocationReceiver& owner,
       return true;
     }
     auto& counters = owner.counters;
-    const auto aad = hybridAssociatedData(name, ctx.category, requestId, service, producer,
-                                          fullId, epoch, true);
-    auto finish = [this, live, current, ctx, fullId, envelope, requestId, service, role, start,
-                   &io, &pool = owner.pool, &counters, tokens = owner.tokens,
-                   aad, success = std::move(success), reject]
-                  (const ndn::Buffer& key, bool cold) {
-      const auto ready = timelineSteadyMicroseconds();
-      if (!current()) {
-        reject("stale invocation key");
+    auto aad = hybridAssociatedData(name, ctx.category, requestId, service, producer,
+                                    fullId, epoch, true);
+    ndn::Buffer key;
+    const bool hit = findReceiveKey(fullId, key, counters, ctx.scope);
+    const bool timing = hybridCryptoTimingEnvEnabled();
+    if (timing) {
+      logHybridCryptoTiming(role, "hybrid_decrypt_key_cache", requestId,
+        {{"messageType", ctx.category}, {"hit", hit ? "true" : "false"},
+         {"wrappedKeyAttached", envelope.hasWrappedMessageKey() ? "true" : "false"},
+         {"entryToCacheLookupUs", std::to_string(timelineSteadyMicroseconds() - start)}});
+    }
+
+    // Keep the Face completion ordered even when the key and small payload are ready.
+    // Only a miss needs to carry the cache insertion context through the worker.
+    auto complete = [live, current, type = ctx.category, requestId, role, timing,
+                     &counters, tokens = owner.tokens, success = std::move(success), reject]
+                    (bool ok, const ndn::Buffer& plaintext, uint64_t end, const auto& cacheKey) {
+      if (!*live)
+        return;
+      if (timing) {
+        logHybridCryptoTiming(role, "hybrid_decrypt_callback_dispatch", requestId,
+          {{"messageType", type}, {"ok", ok ? "true" : "false"},
+           {"aesDoneToCallbackUs", std::to_string(timelineSteadyMicroseconds() - end)}});
+      }
+      if (!ok || !current()) {
+        ++counters.auth_decrypt_failure_count;
+        reject(ok ? "invocation expired during decryption" : "hybrid AES-GCM authentication failed");
         return;
       }
-      auto work = [this, live, current, ctx, fullId, envelope, requestId, service, role, start,
-                   &io, &counters, tokens, aad, key, cold, ready, success, reject] {
-        const auto aes = timelineSteadyMicroseconds();
-        ndn::Buffer plaintext;
-        const bool ok = hybridAesGcmDecrypt(key, envelope, {aad.data(), aad.size()}, plaintext);
-        const auto end = timelineSteadyMicroseconds();
+      cacheKey();
+      ++counters.symmetric_decrypt_count;
+      if (tokens && type != "SELECTION")
+        ++counters.user_token_symmetric_decrypt_count;
+      if (tokens && (type == "ACK" || type == "SELECTION"))
+        ++counters.provider_token_symmetric_decrypt_count;
+      if (success)
+        success(plaintext);
+    };
+    auto decrypt = [&io, timing, role, start, complete = std::move(complete)]
+                   (const ndn::Buffer& key, const HybridMessageEnvelope& envelope,
+                    const ndn::Buffer& aad, const ndn::Name& requestId, uint64_t ready,
+                    auto cacheKey) mutable {
+      const auto aes = timing ? timelineSteadyMicroseconds() : 0;
+      ndn::Buffer plaintext;
+      const bool ok = hybridAesGcmDecrypt(key, envelope, {aad.data(), aad.size()}, plaintext);
+      const auto end = timing ? timelineSteadyMicroseconds() : 0;
+      if (timing) {
         logHybridCryptoTiming(role, "hybrid_decrypt_aes_done", requestId,
-          {{"messageType", ctx.category}, {"aesUs", std::to_string(end - aes)},
+          {{"messageType", envelope.getMessageType()}, {"aesUs", std::to_string(end - aes)},
            {"entryToKeyReadyUs", std::to_string(ready - start)},
            {"keyReadyToAesStartUs", std::to_string(aes - ready)},
            {"cipherBytes", std::to_string(envelope.getCipherText().size())},
            {"ok", ok ? "true" : "false"}});
-        boost::asio::post(io, [this, live, current, ctx, fullId, epoch = envelope.getEpochId(),
-                               service, requestId, role, end, &counters, tokens, key, cold, ok,
-                               plaintext = std::move(plaintext), success, reject] {
-          if (!*live)
-            return;
-          logHybridCryptoTiming(role, "hybrid_decrypt_callback_dispatch", requestId,
-            {{"messageType", ctx.category}, {"ok", ok ? "true" : "false"},
-             {"aesDoneToCallbackUs", std::to_string(timelineSteadyMicroseconds() - end)}});
-          if (!ok || !current()) {
-            ++counters.auth_decrypt_failure_count;
-            reject(ok ? "invocation expired during decryption" : "hybrid AES-GCM authentication failed");
-            return;
-          }
-          if (cold)
-            cacheReceiveKey(service, fullId, epoch, key, ctx.scope);
-          ++counters.symmetric_decrypt_count;
-          if (tokens && ctx.category != "SELECTION")
-            ++counters.user_token_symmetric_decrypt_count;
-          if (tokens && (ctx.category == "ACK" || ctx.category == "SELECTION"))
-            ++counters.provider_token_symmetric_decrypt_count;
-          if (success)
-            success(plaintext);
-        });
+      }
+      boost::asio::post(io, [complete = std::move(complete), ok, end,
+                             plaintext = std::move(plaintext), cacheKey = std::move(cacheKey)] {
+        complete(ok, plaintext, end, cacheKey);
+      });
+    };
+    auto& pool = owner.pool;
+    const bool inlineAes = envelope.getCipherText().size() <= INLINE_CRYPTO_MAX_BYTES ||
+                           pool.getThreadCount() == 0;
+    if (hit && inlineAes) {
+      if (!current())
+        reject("stale invocation key");
+      else
+        decrypt(key, envelope, aad, requestId, timing ? timelineSteadyMicroseconds() : 0, [] {});
+      return true;
+    }
+
+    auto finish = [this, current, scope = ctx.scope, fullId, envelope, requestId, service,
+                   &pool, inlineAes, timing, aad = std::move(aad), decrypt = std::move(decrypt),
+                   reject](const ndn::Buffer& key, bool cold) {
+      const auto ready = timing ? timelineSteadyMicroseconds() : 0;
+      if (!current()) {
+        reject("stale invocation key");
+        return;
+      }
+      auto work = [this, scope, fullId, envelope, requestId, service, aad, key, cold, ready,
+                   decrypt = decrypt]() mutable {
+        decrypt(key, envelope, aad, requestId, ready,
+          [this, cold, service, fullId, epoch = envelope.getEpochId(), key, scope] {
+            if (cold)
+              cacheReceiveKey(service, fullId, epoch, key, scope);
+          });
       };
-      if (envelope.getCipherText().size() <= INLINE_CRYPTO_MAX_BYTES || pool.getThreadCount() == 0)
+      if (inlineAes)
         work();
       else if (!pool.post(std::move(work)))
         reject("invocation decrypt queue full");
     };
-
-    ndn::Buffer key;
-    const bool hit = findReceiveKey(fullId, key, counters, ctx.scope);
-    logHybridCryptoTiming(role, "hybrid_decrypt_key_cache", requestId,
-      {{"messageType", ctx.category}, {"hit", hit ? "true" : "false"},
-       {"wrappedKeyAttached", envelope.hasWrappedMessageKey() ? "true" : "false"},
-       {"entryToCacheLookupUs", std::to_string(timelineSteadyMicroseconds() - start)}});
     if (hit) {
       finish(key, false);
       return true;

@@ -69,6 +69,9 @@
 
 
 namespace ndn_service_framework{
+    bool controlTimingEnvEnabled();
+    uint64_t timelineSteadyMicroseconds();
+
     enum class CollaborationMemberAuthMode { AsymmetricSignature, SessionMac, DirectionMac };
     namespace test {
       struct InvocationNamesOracle;
@@ -799,16 +802,17 @@ namespace ndn_service_framework{
             // until it runs there.
             if (m_callbackIo != nullptr) {
                 if (auto self = weak_from_this().lock()) {
+                    const auto queued = controlTimingEnvEnabled() ? timelineSteadyMicroseconds() : 0;
                     auto ownedData = data;
                     auto ownedSuccessCb = successCb;
                     auto ownedFailureCb = failureCb;
                     boost::asio::post(
                       *m_callbackIo,
-                      [self, data = std::move(ownedData),
+                      [self, queued, data = std::move(ownedData),
                        success = std::move(ownedSuccessCb),
                        failure = std::move(ownedFailureCb)]() mutable {
                         self->validateDataOnFace(
-                          data, std::move(success), std::move(failure));
+                          data, std::move(success), std::move(failure), queued);
                       });
                     return;
                 }
@@ -820,25 +824,14 @@ namespace ndn_service_framework{
         validateDataOnFace(
           const ndn::Data& data,
           ndn::security::DataValidationSuccessCallback successCb,
-          ndn::security::DataValidationFailureCallback failureCb)
+          ndn::security::DataValidationFailureCallback failureCb,
+          uint64_t queued = 0)
         {
+            const auto wait = queued ? timelineSteadyMicroseconds() - queued : 0;
             // This callback runs on the Face executor after configured
             // cryptographic validation. A versioned invocation assembly
             // keeps one signer identity.
             const auto owner = weak_from_this().lock();
-            // Every escaping callback below retains the shared owner.
-            const auto admittedSuccess = std::move(successCb);
-            successCb = [owner, this, admittedSuccess, failureCb](const ndn::Data& validated) {
-                if (!acceptValidatedInvocationSegmentSigner(validated)) {
-                    ++m_failureCount;
-                    dispatchValidationCallback("segment signer rejection", failureCb,
-                        validated, ndn::security::ValidationError(
-                        ndn::security::ValidationError::POLICY_ERROR,
-                        "invocation segment signer conflict or binding capacity exhausted"));
-                    return;
-                }
-                dispatchValidationCallback("validated Data", admittedSuccess, validated);
-            };
             const auto sigType = data.getSignatureType();
             if ((sigType != ndn::tlv::SignatureSha256WithRsa &&
                  sigType != ndn::tlv::SignatureSha256WithEcdsa) ||
@@ -865,14 +858,28 @@ namespace ndn_service_framework{
                     "network Data validation requires a shared MessageValidator owner"));
                 return;
             }
+            // Every escaping callback below retains the shared owner.
+            auto admit = [owner, success = std::move(successCb)](
+                           const ndn::Data& validated, const auto& failure) {
+                if (!owner->acceptValidatedInvocationSegmentSigner(validated)) {
+                    ++owner->m_failureCount;
+                    owner->dispatchValidationCallback("segment signer rejection", failure,
+                        validated, ndn::security::ValidationError(
+                        ndn::security::ValidationError::POLICY_ERROR,
+                        "invocation segment signer conflict or binding capacity exhausted"));
+                    return;
+                }
+                owner->dispatchValidationCallback("validated Data", success, validated);
+            };
             ndn::security::ValidationError fastError(
                 ndn::security::ValidationError::NO_ERROR);
             const auto fastOutcome = m_validator.tryFastValidateData(data, fastError);
             if (fastOutcome == TrustSchemaValidator::FastValidateOutcome::Accepted) {
                 NDN_LOG_DEBUG(
                   "MessageValidator Data validated through compiled trust schema fast path "
-                  "name=" << data.getName());
-                dispatchValidationCallback("validated Data", successCb, data);
+                  "name=" << data.getName() << " dispatchUs=" << wait
+                  << " posted=" << (queued != 0));
+                admit(data, failureCb);
                 return;
             }
             if (fastOutcome == TrustSchemaValidator::FastValidateOutcome::Rejected) {
@@ -883,19 +890,16 @@ namespace ndn_service_framework{
                 dispatchValidationCallback("rejected Data", failureCb, data, fastError);
                 return;
             }
-            auto ownedSuccessCb = successCb;
-            auto ownedFailureCb = failureCb;
             m_validator.validate(
                 data,
-                [owner, success = std::move(ownedSuccessCb)](const ndn::Data& validatedData)
+                [owner, admit = std::move(admit), failure = failureCb](const ndn::Data& validatedData)
                 {
                     NDN_LOG_DEBUG(
                       "MessageValidator Data validated through configured validator "
                       "name=" << validatedData.getName());
-                    owner->dispatchValidationCallback(
-                        "validated Data", success, validatedData);
+                    admit(validatedData, failure);
                 },
-                [owner, failure = std::move(ownedFailureCb)](
+                [owner, failure = failureCb](
                     const ndn::Data& failedData,
                     const ndn::security::ValidationError& error)
                 {

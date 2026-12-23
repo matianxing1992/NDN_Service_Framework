@@ -125,6 +125,10 @@ public:
     void cacheWrappedSendPackets(const ndn::Name& service, const std::string& keyId, const ndn::Buffer& wrappedKey,
       const std::vector<std::shared_ptr<ndn::Data>>& content,
       const std::vector<std::shared_ptr<ndn::Data>>& contentKeys);
+    /** Snapshot immutable originals without copying ciphertext or packet bodies. */
+    std::vector<std::shared_ptr<const ndn::Data>>
+    getWrappedOriginals(const std::string& keyId) const;
+
     bool getWrappedSendPackets(const std::string& keyId,
       std::vector<std::shared_ptr<ndn::Data>>& content,
       std::vector<std::shared_ptr<ndn::Data>>& contentKeys) const;
