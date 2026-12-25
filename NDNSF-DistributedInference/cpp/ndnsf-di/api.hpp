@@ -7,7 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModel.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Conversation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/wan-video-request.hpp"
-#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceClient.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestOptions.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-optimizer.hpp"
