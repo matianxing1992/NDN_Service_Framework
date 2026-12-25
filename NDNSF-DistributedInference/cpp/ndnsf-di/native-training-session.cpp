@@ -41,8 +41,11 @@ std::shared_future<void>
 NativeTrainingSession::Wake::arm()
 {
   std::lock_guard<std::mutex> lock(mutex);
-  if (!promise) promise = std::make_shared<std::promise<void>>();
-  return promise->get_future().share();
+  if (!future.valid()) {
+    promise = std::make_shared<std::promise<void>>();
+    future = promise->get_future().share();
+  }
+  return future;
 }
 
 void
@@ -50,8 +53,14 @@ NativeTrainingSession::Wake::fire()
 {
   std::lock_guard<std::mutex> lock(mutex);
   if (!promise) return;
-  promise->set_value();
+  try {
+    promise->set_value();
+  }
+  catch (const std::future_error&) {
+    // A previous fire already settled this generation; only retire it.
+  }
   promise.reset();
+  future = std::shared_future<void>();
 }
 
 NativeTrainingSession::NativeTrainingSession(Admission admission)

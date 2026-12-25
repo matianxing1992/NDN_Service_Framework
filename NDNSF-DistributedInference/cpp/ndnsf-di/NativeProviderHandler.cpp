@@ -5355,7 +5355,12 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           (const NativeTrainingProgressReport& entry) {
           auto& ctx = this->ctx;
           ndn_service_framework::ServiceProvider::ServiceOperationStatus status;
-          status.operationId = executionOperationId;
+          // A member status is keyed by (role, operation id), and the handler
+          // already published its own execution status under this operation id
+          // at epoch 1 / sequence 1. Training progress therefore carries its
+          // own operation id so the two can never collide; the requester
+          // selects training progress by its details schema, not by this id.
+          status.operationId = executionOperationId + "/training";
           status.operation = "training";
           status.role = role;
           status.attempt = trainingStatusAttempt;

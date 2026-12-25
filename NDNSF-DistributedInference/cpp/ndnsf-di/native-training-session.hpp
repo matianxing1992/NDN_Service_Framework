@@ -231,11 +231,15 @@ private:
   /** Re-armable wake token of the multi-replica wait. An outstanding object
    *  read fulfills it as soon as it settles; the observer only fulfills a
    *  promise, so the Face delivers events and never submits to the worker
-   *  pool. */
+   *  pool. Every waiter of one arm generation observes the same shared
+   *  future; a fired generation is retired and the next arm starts a fresh
+   *  promise, so repeated arm calls before fire never retrieve one future
+   *  twice. */
   struct Wake
   {
     std::mutex mutex;
     std::shared_ptr<std::promise<void>> promise = std::make_shared<std::promise<void>>();
+    std::shared_future<void> future;
 
     std::shared_future<void>
     arm();
