@@ -3632,6 +3632,10 @@ awaitCoreRequestBootstrap(
       ready();
     }
     catch (const NativeDiError& error) { failOperation(operation, error, sourceAttempt); }
+    catch (const std::exception& error) { failOperation(operation, NativeDiError(
+      "NATIVE_REQUEST_BEGIN_FAILED", "runtime", "bootstrap",
+      std::string("Core bootstrap wait failed: ") + error.what(),
+      operation->requestId, sourceAttempt), sourceAttempt); }
     catch (...) { failOperation(operation, NativeDiError(
       "NATIVE_REQUEST_BEGIN_FAILED", "runtime", "bootstrap", "Core bootstrap wait failed",
       operation->requestId, sourceAttempt), sourceAttempt); }
@@ -4295,6 +4299,10 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
         operation->controlStatistics, discoveryPayload, operation->forceExternalInput);
     }
     catch (const NativeDiError& error) { failOperation(operation, error, sourceAttempt); }
+    catch (const std::exception& error) { failOperation(operation, NativeDiError(
+      "NATIVE_REQUEST_BEGIN_FAILED", "runtime", "begin",
+      std::string("Core request start failed: ") + error.what(),
+      operation->requestId, sourceAttempt), sourceAttempt); }
     catch (...) { failOperation(operation, NativeDiError(
       "NATIVE_REQUEST_BEGIN_FAILED", "runtime", "begin", "Core request start failed",
       operation->requestId, sourceAttempt), sourceAttempt); }
