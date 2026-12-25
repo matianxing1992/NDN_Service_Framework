@@ -347,7 +347,13 @@ encodeTrainingObjectFacts(const TrainingObjectFacts& facts)
   if (has("contribution_digest")) control["contribution_digest"] = facts.contributionDigest;
   if (has("bucket_digest")) control["bucket_digest"] = facts.bucketDigest;
   if (has("valid_samples")) control["valid_samples"] = facts.validSamples;
-  if (has("loss_sum")) control["loss_sum"] = facts.lossSum;
+  if (has("loss_sum")) {
+    // Refuse a non-finite loss at the producer boundary instead of letting the
+    // canonical serializer reject the object later.
+    if (!std::isfinite(facts.lossSum))
+      throw std::invalid_argument("canonical JSON requires finite numbers");
+    control["loss_sum"] = facts.lossSum;
+  }
   if (has("candidate_digest")) control["candidate_digest"] = facts.candidateDigest;
   if (has("version")) control["version"] = facts.version;
   if (has("decision")) control["decision"] = facts.decision;
