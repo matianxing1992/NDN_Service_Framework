@@ -2,6 +2,8 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-checkpoint.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-decision-log.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -59,6 +61,38 @@ readRow(const NativeJson& row, const char* what)
   return values;
 }
 
+/** Reject a path that is not absolute or that could escape its own spelling. */
+bool
+isContainedAbsolutePath(const std::filesystem::path& value)
+{
+  if (value.empty() || !value.is_absolute())
+    return false;
+  return std::none_of(value.begin(), value.end(), [] (const auto& part) {
+    return part == "..";
+  });
+}
+
+/** Reject a name that is not a canonical slash-separated NDN name. */
+bool
+isCanonicalName(const std::string& value)
+{
+  if (value.empty() || value.front() != '/' || value.back() == '/')
+    return false;
+  return std::all_of(value.begin(), value.end(), [] (unsigned char c) {
+    return c > 0x20 && c != 0x7f;
+  }) && value.find("//") == std::string::npos;
+}
+
+/** Component-wise prefix test of two canonical NDN names. */
+bool
+isNamePrefix(const std::string& prefix, const std::string& name)
+{
+  if (prefix.empty() || name.size() < prefix.size() ||
+      name.compare(0, prefix.size(), prefix) != 0) {
+    return false;
+  }
+  return name.size() == prefix.size() || name[prefix.size()] == '/';
+}
 
 } // namespace
 
@@ -210,6 +244,40 @@ NativeTrainingDirectoryShardSource::load(const NativeTrainingShardIdentityV1& sh
     {}};
 }
 
+void
+NativeTrainingProviderConfig::validate() const
+{
+  const bool saves = !checkpointDirectory.empty() || checkpointQuotaBytes != 0 ||
+    checkpointValidityMs != 0 || !saverIdentity.empty() || !producerPrefix.empty();
+  if (saves) {
+    if (!isContainedAbsolutePath(checkpointDirectory) || checkpointQuotaBytes == 0 ||
+        checkpointValidityMs == 0) {
+      throw std::invalid_argument(
+        "training snapshot configuration requires a contained directory, a quota and a validity");
+    }
+    // A snapshot may only be published under its own saver's complete prefix,
+    // so a configured publication without a Producer identity is refused.
+    if (!isCanonicalName(saverIdentity) || !isCanonicalName(producerPrefix) ||
+        !isNamePrefix(saverIdentity, producerPrefix)) {
+      throw std::invalid_argument(
+        "training snapshot publication requires a Producer identity and its own prefix");
+    }
+  }
+  const bool logs = !decisionLogDirectory.empty() || decisionRequestValidityMs != 0 ||
+    decisionReplayWindowMs != 0 || decisionMaxRecords != 0;
+  if (logs) {
+    if (!isContainedAbsolutePath(decisionLogDirectory) || decisionRequestValidityMs == 0 ||
+        decisionMaxRecords == 0) {
+      throw std::invalid_argument(
+        "training decision log configuration requires a contained directory, a request validity "
+        "and a reserved record capacity");
+    }
+    // The retained bound is the request validity plus the replay window; it must
+    // be computable before any record is written.
+    (void)TrainingDecisionRetention{decisionRequestValidityMs, decisionReplayWindowMs}.boundMs();
+  }
+}
+
 std::shared_ptr<NativeTrainingDirectoryShardSource>
 makeNativeTrainingShardSource(const NativeTrainingProviderConfig& config,
                               const NativeTrainingRoleBindingV1& binding)
@@ -238,7 +306,8 @@ makeNativeTrainingShardSource(const NativeTrainingProviderConfig& config,
 }
 
 std::shared_ptr<NativeTrainingSessionRunner>
-makeNativeTrainingSessionRunner(NativeTrainingRoleAdmission admission)
+makeNativeTrainingSessionRunner(NativeTrainingRoleAdmission admission,
+                                const NativeTrainingProviderConfig& config)
 {
   if (!admission.plan)
     throw std::invalid_argument("training role admission requires a sealed plan");
@@ -251,6 +320,7 @@ makeNativeTrainingSessionRunner(NativeTrainingRoleAdmission admission)
     throw std::invalid_argument("training role admission requires a local shard source");
   if (admission.programMaterial.empty())
     throw std::invalid_argument("training role admission requires its program material");
+  config.validate();
 
   const auto& plan = *admission.plan;
   plan.validate();
@@ -282,6 +352,42 @@ makeNativeTrainingSessionRunner(NativeTrainingRoleAdmission admission)
   sessionAdmission.shards = std::move(admission.shards);
   sessionAdmission.executionGuard = std::move(admission.executionGuard);
   sessionAdmission.progressSink = std::move(admission.progressSink);
+
+  // The decision log of this attempt is the Provider-local, restart-surviving
+  // record of applied decisions. Every role of one attempt keeps its own
+  // restricted log, so a slot of this attempt is only ever written here.
+  if (!config.decisionLogDirectory.empty()) {
+    TrainingDecisionLog::Options options;
+    options.directory = config.decisionLogDirectory;
+    options.retention.requestValidityMs = config.decisionRequestValidityMs;
+    options.retention.replayWindowMs = config.decisionReplayWindowMs;
+    options.maxRecords = config.decisionMaxRecords;
+    sessionAdmission.checkpointing.decisions =
+      std::make_shared<TrainingDecisionLog>(std::move(options));
+  }
+  sessionAdmission.checkpointing.saverIdentity = config.saverIdentity;
+  sessionAdmission.checkpointing.producerPrefix = config.producerPrefix;
+  sessionAdmission.checkpointing.originalAttemptActive =
+    std::move(admission.originalAttemptActive);
+  // A snapshot store is attached only together with the Producer-identity
+  // publication port it must publish through, and a restore source only when
+  // the sealed plan names a snapshot. The production Provider path can build
+  // neither port yet, so a saving or restoring plan keeps the session's own
+  // rejection instead of persisting or reading anything unprotected.
+
+  // Every wait of the session is bounded by the earliest admitted deadline; a
+  // timeout implies nothing about any other node.
+  std::optional<std::chrono::steady_clock::time_point> earliest;
+  for (const auto& deadline : {admission.deadlines.request, admission.deadlines.lease,
+                               admission.deadlines.local}) {
+    if (deadline && (!earliest || *deadline < *earliest))
+      earliest = deadline;
+  }
+  if (earliest) {
+    sessionAdmission.waitDeadline = [earliest] {
+      return *earliest;
+    };
+  }
   return std::make_shared<NativeTrainingSessionRunner>(
     std::make_shared<NativeTrainingSession>(std::move(sessionAdmission)));
 }

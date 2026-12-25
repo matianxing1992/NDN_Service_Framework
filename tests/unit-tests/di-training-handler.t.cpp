@@ -397,7 +397,11 @@ public:
     projection.ackClosedDigest = digestOf("handler-ack-closed");
     projection.offerDigest = digestOf("handler-offer");
     projection.securityPolicySnapshotDigest = digestOf("handler-policy");
-    projection.deadlineMs = 120000;
+    // deadlineMs is an absolute epoch deadline; a role whose Selection deadline
+    // already passed must fail fast, so give the fixture a live one.
+    projection.deadlineMs = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count()) + 120000;
     projection.selectedRole = role;
     projection.assembly = role;
     projection.executionRole.roleId = ROLE;
@@ -1188,15 +1192,21 @@ BOOST_AUTO_TEST_CASE(TrainingRoleWaitIsBoundedByTheWorkDeadline)
   BOOST_REQUIRE(outcome.statisticsObserved);
   BOOST_CHECK_EQUAL(outcome.sessionFactoryCalls, 1U);
   BOOST_CHECK_EQUAL(outcome.shardLoads, 1U);
-  // Only the newest status per (role, operation id) is retained, so the
-  // retained report proves the parked role started and never reached a later
-  // phase.
+  // Only the newest status per (role, operation id) is retained. Every wait is
+  // bounded by the earliest admitted deadline, so the parked wait ends at the
+  // work deadline and the retained report is that failure: the role started and
+  // never reached a later phase.
   BOOST_REQUIRE(outcome.retained.has_value());
   BOOST_CHECK_EQUAL(outcome.retained->detailsSchema, "ndnsf-di-training-progress-v1");
   BOOST_CHECK_EQUAL(outcome.retained->operation, "training");
   BOOST_CHECK_EQUAL(outcome.retained->role, ROLE);
-  BOOST_CHECK_EQUAL(outcome.retained->state, "RUNNING");
-  BOOST_CHECK_EQUAL(retainedDetails(outcome).at("phase").get<std::string>(), "start");
+  BOOST_CHECK_EQUAL(outcome.retained->state, "FAILED");
+  BOOST_CHECK_EQUAL(retainedDetails(outcome).at("phase").get<std::string>(), "failed");
+  BOOST_CHECK(contains(retainedDetails(outcome).value("failure_boundary", std::string{}),
+                       "wait deadline"));
+  BOOST_CHECK_EQUAL(countPhase(outcome, "computing"), 0U);
+  BOOST_CHECK_EQUAL(countPhase(outcome, "applied"), 0U);
+  BOOST_CHECK_EQUAL(countPhase(outcome, "complete"), 0U);
   BOOST_CHECK_EQUAL(outcome.reusePublications, 0U);
   // The invocation terminated instead of waiting on the unsettled load.
   BOOST_CHECK(!outcome.failureReason.empty());

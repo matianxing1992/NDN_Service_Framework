@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -110,6 +111,36 @@ struct NativeTrainingProviderConfig
    *  consulted only when the admitted request carries no material block, and the
    *  reconstructed program is still verified against the sealed role binding. */
   std::function<std::string(const std::string&)> programMaterialSource;
+
+  // Snapshot and decision-record ports. Every field of a group is set together
+  // or not at all: a half-configured group is rejected before any role is
+  // admitted, because a partial group cannot be honoured safely.
+  /** Restricted directory of this Provider's training snapshots. Empty means
+   *  this Provider saves no snapshot. */
+  std::filesystem::path checkpointDirectory;
+  /** Total bytes one save may occupy, counting the snapshot it replaces. */
+  std::uint64_t checkpointQuotaBytes = 0;
+  /** Validity of one saved snapshot. */
+  std::uint64_t checkpointValidityMs = 0;
+  /** Producer identity of this Provider as a snapshot saver. Required whenever
+   *  a snapshot publication is configured. */
+  std::string saverIdentity;
+  /** Producer-owned name prefix of this Provider's immutable snapshots. It must
+   *  lie under the saver identity. */
+  std::string producerPrefix;
+  /** Restricted directory of the restart-surviving decision records. Empty
+   *  means this Provider keeps no decision record. */
+  std::filesystem::path decisionLogDirectory;
+  /** Validity of the request a decision record belongs to. */
+  std::uint64_t decisionRequestValidityMs = 0;
+  /** Replay window that follows the request validity. */
+  std::uint64_t decisionReplayWindowMs = 0;
+  /** Reserved number of retained decision records. */
+  std::uint64_t decisionMaxRecords = 0;
+
+  /** Reject an incomplete or internally inconsistent port configuration.
+   *  @throws std::invalid_argument on any disagreement. */
+  void validate() const;
 };
 
 /** Everything the Provider-local owner needs to admit one training role. */
@@ -134,6 +165,23 @@ struct NativeTrainingRoleAdmission
   std::function<void(const NativeTrainingProgressReport&)> progressSink;
   /** Whether this role claims to return the terminal training result. */
   bool answers = false;
+  /** Deadlines that bound every wait of the session. The session waits no
+   *  longer than the earliest one that is set; an unset deadline does not
+   *  bound anything, and a timeout implies nothing about any other node. */
+  struct Deadlines
+  {
+    /** Validity of the admitted request. */
+    std::optional<std::chrono::steady_clock::time_point> request;
+    /** Authenticated execution lease of this role. */
+    std::optional<std::chrono::steady_clock::time_point> lease;
+    /** Provider-local resource deadline of this role. */
+    std::optional<std::chrono::steady_clock::time_point> local;
+  };
+  Deadlines deadlines;
+  /** Reports whether the original attempt of an explicitly restored snapshot
+   *  may still continue. A restore is refused while it returns true. Required
+   *  whenever the sealed plan names a snapshot to restore. */
+  std::function<bool()> originalAttemptActive;
 };
 
 /**
@@ -156,12 +204,15 @@ makeNativeTrainingShardSource(const NativeTrainingProviderConfig& config,
  * role position, the reconstructed program must match that binding's program,
  * layout, initializer and frozen-base digests, every shard the plan assigns to
  * this role must be authorized by the binding, and only the sealed terminal
- * owner may claim to answer. No sample is read here.
+ * owner may claim to answer. The configured decision log of this attempt and
+ * the earliest admitted deadline are attached here; an omitted configuration
+ * attaches no port at all. No sample is read here.
  *
  * @throws std::invalid_argument on any disagreement.
  */
 std::shared_ptr<NativeTrainingSessionRunner>
-makeNativeTrainingSessionRunner(NativeTrainingRoleAdmission admission);
+makeNativeTrainingSessionRunner(NativeTrainingRoleAdmission admission,
+                                const NativeTrainingProviderConfig& config = {});
 
 } // namespace ndnsf::di
 

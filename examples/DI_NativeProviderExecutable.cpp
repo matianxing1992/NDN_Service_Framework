@@ -1342,9 +1342,26 @@ loadTrainingProviderConfig(const std::string& path)
     throw std::invalid_argument("training config is unavailable or exceeds its size limit");
   wire.resize(length);
   const auto config = nativeParseJson(wire, 8);
-  if (!config.is_object() || config.size() != 8 ||
+  if (!config.is_object() ||
       config.value("schema", std::string{}) != "ndnsf-di-local-training-config-v1")
     throw std::invalid_argument("invalid training config schema");
+  // Every field is one of the eight original fields or one of the optional
+  // snapshot and decision-record fields; an unknown field is refused instead of
+  // being ignored.
+  {
+    static const std::array<const char*, 16> knownFields = {
+      "schema", "shard_root", "save_dir", "max_shard_samples", "max_shard_bytes",
+      "max_program_material_bytes", "shard_permissions", "program_material_dir",
+      "save_quota_bytes", "save_validity_ms", "saver_identity", "producer_prefix",
+      "decision_log_dir", "decision_request_validity_ms", "decision_replay_window_ms",
+      "decision_max_records"};
+    for (const auto& field : config.items()) {
+      const auto known = std::any_of(knownFields.begin(), knownFields.end(),
+        [&field] (const char* key) { return field.key() == key; });
+      if (!known)
+        throw std::invalid_argument("invalid training config field " + field.key());
+    }
+  }
 
   const auto readString = [&config] (const char* key) {
     if (!config.contains(key) || !config.at(key).is_string())
@@ -1366,6 +1383,15 @@ loadTrainingProviderConfig(const std::string& path)
       throw std::invalid_argument(std::string("invalid training config directory ") + key);
     return value;
   };
+  const auto readUnsigned = [&config] (const char* key) {
+    if (!config.contains(key) || !config.at(key).is_number_unsigned())
+      throw std::invalid_argument(std::string("invalid training config field ") + key);
+    return config.at(key).get<std::uint64_t>();
+  };
+  const auto countPresent = [&config] (const std::vector<const char*>& keys) {
+    return static_cast<std::size_t>(std::count_if(keys.begin(), keys.end(),
+      [&config] (const char* key) { return config.contains(key); }));
+  };
 
   NativeTrainingProviderConfig training;
   training.shardRoot = readDirectory("shard_root");
@@ -1384,6 +1410,41 @@ loadTrainingProviderConfig(const std::string& path)
   }
   const auto materialDir = readDirectory("program_material_dir");
   const auto materialLimit = training.maxProgramMaterialBytes;
+  // Optional snapshot ports. The group is all-or-none: a snapshot may only be
+  // saved when its quota, its validity and the Producer identity that publishes
+  // it are all configured.
+  {
+    const std::vector<const char*> saveKeys = {
+      "save_quota_bytes", "save_validity_ms", "saver_identity", "producer_prefix"};
+    const auto present = countPresent(saveKeys);
+    if (present != 0 && present != saveKeys.size())
+      throw std::invalid_argument("training config snapshot fields are incomplete");
+    if (present != 0) {
+      training.checkpointDirectory = saveDir;
+      training.checkpointQuotaBytes = readCount("save_quota_bytes");
+      training.checkpointValidityMs = readCount("save_validity_ms");
+      training.saverIdentity = readString("saver_identity");
+      training.producerPrefix = readString("producer_prefix");
+    }
+  }
+  // Optional decision-record port. It is also all-or-none, and it keeps only
+  // small digests and dedup markers for the request validity plus the replay
+  // window.
+  {
+    const std::vector<const char*> decisionKeys = {
+      "decision_log_dir", "decision_request_validity_ms", "decision_replay_window_ms",
+      "decision_max_records"};
+    const auto present = countPresent(decisionKeys);
+    if (present != 0 && present != decisionKeys.size())
+      throw std::invalid_argument("training config decision record fields are incomplete");
+    if (present != 0) {
+      training.decisionLogDirectory = readDirectory("decision_log_dir");
+      training.decisionRequestValidityMs = readCount("decision_request_validity_ms");
+      training.decisionReplayWindowMs = readUnsigned("decision_replay_window_ms");
+      training.decisionMaxRecords = readCount("decision_max_records");
+    }
+  }
+  training.validate();
   training.programMaterialSource = [materialDir, materialLimit]
     (const std::string& programDigest) {
     // The digest is validated by the caller; it names one immutable material.
@@ -3121,7 +3182,7 @@ main(int argc, char** argv)
                   -> std::shared_ptr<NativeModelRunner> {
                   admission.shards =
                     makeNativeTrainingShardSource(*trainingConfig, admission.binding);
-                  return makeNativeTrainingSessionRunner(std::move(admission));
+                  return makeNativeTrainingSessionRunner(std::move(admission), *trainingConfig);
                 };
             }
             // The executable option is the deployment-owned budget for

@@ -5350,6 +5350,45 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         const auto trainingStatusSequence =
           std::make_shared<std::atomic<std::uint64_t>>(0);
         const auto trainingStatusAttempt = expectedAttempt;
+        // Every wait of the session is bounded by the earliest of the request
+        // validity of the authenticated Selection, the execution lease and the
+        // local fence. The lease deadline already carries the tighter local
+        // execution fence, so it is also the local bound; a request deadline
+        // beyond it cannot extend anything and is clamped to it.
+        const auto trainingLeaseDeadline = ctx.assignment().workDeadline;
+        std::optional<std::chrono::steady_clock::time_point> trainingRequestDeadline;
+        if (selectionProjection && selectionProjection->deadlineMs != 0) {
+          const auto trainingSteadyNow = std::chrono::steady_clock::now();
+          const auto trainingNowEpoch =
+            static_cast<std::uint64_t>(std::max<long long>(0, epochMs()));
+          const auto trainingLeaseRemainingMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+              trainingLeaseDeadline - trainingSteadyNow).count();
+          const auto trainingRemainingMs = selectionProjection->deadlineMs > trainingNowEpoch
+            ? std::min<std::int64_t>(
+                static_cast<std::int64_t>(std::min<std::uint64_t>(
+                  selectionProjection->deadlineMs - trainingNowEpoch,
+                  static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))),
+                std::max<std::int64_t>(0, trainingLeaseRemainingMs))
+            : std::int64_t{0};
+          trainingRequestDeadline =
+            trainingSteadyNow + std::chrono::milliseconds(trainingRemainingMs);
+        }
+        // An attempt that is not an explicit restore is the original attempt of
+        // its own snapshots and reports itself live while it stays
+        // authoritative. The sealed plan of a restore names only a content
+        // digest, so this Provider can neither identify the original attempt of
+        // that snapshot nor prove it has ended; a restore is therefore refused
+        // while the original attempt may still continue.
+        const auto trainingRestores =
+          roleSpec.training && !roleSpec.training->spec.restoreReference.empty();
+        const auto trainingOriginalAttemptActive =
+          [attemptAuthority = state, admittedAttempt = roleExecutionAttempt, trainingRestores] {
+            if (trainingRestores)
+              return true;
+            return admittedAttempt &&
+              attemptAuthority->attemptAuthority.isAuthoritative(*admittedAttempt);
+          };
         const auto trainingStatus = [this, role, executionOperationId, trainingStatusSequence,
                                      trainingStatusAttempt]
           (const NativeTrainingProgressReport& entry) {
@@ -5385,7 +5424,9 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
                          expectedAdapter, expectedRequestId, expectedAttempt,
                          trainingSessionFactory = config.trainingSessionPreparationFactory,
                          trainingPlan = roleSpec.training, trainingBinding,
-                         trainingProgramMaterial, trainingRoleAnswers, executionGuard]
+                         trainingProgramMaterial, trainingRoleAnswers, executionGuard,
+                         trainingRequestDeadline, trainingLeaseDeadline,
+                         trainingOriginalAttemptActive]
           () -> NativePreparedRunner {
           auto prepared = trainingPreparation();
           if (!trainingPlan || !trainingBinding) {
@@ -5404,6 +5445,9 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           admission.trainingRunner = prepared.runner;
           admission.executionGuard = executionGuard;
           admission.answers = trainingRoleAnswers;
+          admission.deadlines.request = trainingRequestDeadline;
+          admission.deadlines.lease = trainingLeaseDeadline;
+          admission.originalAttemptActive = trainingOriginalAttemptActive;
           auto sessionRunner = trainingSessionFactory(std::move(admission));
           if (!sessionRunner) {
             throw std::runtime_error("DI_TRAINING_ADAPTER_MISMATCH");
