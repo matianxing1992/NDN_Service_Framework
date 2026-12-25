@@ -1135,12 +1135,11 @@ BOOST_AUTO_TEST_CASE(NonCoordinatorRoleThatClaimsToAnswerIsRejected)
   BOOST_CHECK(contains(message, "sealed terminal owner"));
   BOOST_CHECK_EQUAL(counting->loads(), 0U);
 
-  // The same role without the claim reaches the session's own replica
-  // boundary, still before any shard load: the terminal-owner check is the
-  // boundary that rejects the claim, not a side effect of it.
+  // The same role without the claim is admitted: a multi-replica synchronous
+  // DP plan is admitted by the session, so the terminal-owner check is the
+  // boundary that rejects the claim, not a side effect of it. Still no load.
   admission.answers = false;
-  BOOST_CHECK(contains(rejectionOf([&] { makeNativeTrainingSessionRunner(admission); }),
-                       "single-replica"));
+  BOOST_CHECK_NO_THROW(makeNativeTrainingSessionRunner(admission));
   BOOST_CHECK_EQUAL(counting->loads(), 0U);
 }
 

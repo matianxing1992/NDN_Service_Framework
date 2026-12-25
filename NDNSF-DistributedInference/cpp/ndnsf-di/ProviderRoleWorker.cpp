@@ -1788,9 +1788,28 @@ ProviderRoleWorker::execute(WorkItem& item)
     const auto promise = item.promise;
     std::shared_ptr<NativeTrainingSession> session;
     try {
-      if (!item.role.outputs.empty()) {
-        throw std::runtime_error(
-          "training role must not declare an ordinary output edge");
+      // A training role publishes only the sealed training edges of its own
+      // plan; an ordinary role output edge is still refused.
+      const std::vector<NativeTrainingPlanEdgeV1> emptyEdges;
+      const auto& sealedEdges = item.role.training ? item.role.training->edges : emptyEdges;
+      const auto isSealedEdge = [&sealedEdges, &item] (const DependencyEdge& edge, bool output) {
+        return std::any_of(sealedEdges.begin(), sealedEdges.end(),
+          [&edge, &item, output] (const NativeTrainingPlanEdgeV1& sealed) {
+            if (sealed.operationKind != edge.operationKind ||
+                sealed.writers.front() != edge.producerRole) {
+              return false;
+            }
+            if (output) return edge.producerRole == item.role.role;
+            return edge.consumerRole == item.role.role &&
+                   std::find(sealed.readers.begin(), sealed.readers.end(), item.role.role) !=
+                     sealed.readers.end();
+          });
+      };
+      for (const auto& edge : item.role.outputs) {
+        if (!isSealedEdge(edge, true)) {
+          throw std::runtime_error(
+            "training role must not declare an ordinary output edge");
+        }
       }
       // Training roles never capture backend tensors and never dump samples;
       // counters and timings stay on.
@@ -1817,7 +1836,22 @@ ProviderRoleWorker::execute(WorkItem& item)
       }
       // The session honors cancellation and an expired attempt through the same
       // fence the ordinary role path uses, before it reads any sample.
-      if (!session->started()) session->setExecutionGuard(item.executionGuard);
+      if (!session->started()) {
+        session->setExecutionGuard(item.executionGuard);
+        if (item.role.training && item.role.training->spec.replicas > 1) {
+          // A multi-replica role carries its sealed edges on the existing
+          // protected dependency path. Only the sealed training edges travel;
+          // the session never reads another projected input.
+          NativeTrainingTransport transport;
+          transport.io = item.io;
+          transport.sessionId = item.sessionId;
+          for (const auto& edge : item.role.inputs) {
+            if (isSealedEdge(edge, false)) transport.inputs.push_back(edge);
+          }
+          transport.outputs = item.role.outputs;
+          session->attachTransport(std::move(transport));
+        }
+      }
       const bool collectDiagnostics = item.role.collectWorkerDiagnostics;
       const auto workerStartedAt = collectDiagnostics ? std::chrono::steady_clock::now() :
         std::chrono::steady_clock::time_point{};
@@ -1858,9 +1892,10 @@ ProviderRoleWorker::execute(WorkItem& item)
         {
           WorkItem item;
           std::shared_future<void> resume;
+          std::shared_ptr<NativeTrainingSession> session;
         };
         auto state = std::make_shared<TrainingWaitState>(
-          TrainingWaitState{std::move(item), advance.resume});
+          TrainingWaitState{std::move(item), advance.resume, session});
         item = {};
         const auto waitId = state->item.sessionId + "|" + state->item.role.role +
           "|training|" + std::to_string(m_nextDependencyWaitId.fetch_add(1));
@@ -1882,15 +1917,31 @@ ProviderRoleWorker::execute(WorkItem& item)
           },
           [this, state] (const DependencyWaitResult& waitResult) mutable {
             if (waitResult.status != DependencyWaitStatus::Completed) {
+              // A failed wait releases every retained object before it settles
+              // the failure, exactly as the catch path and the terminal path do.
+              if (state->session) {
+                try { state->session->release(); }
+                catch (...) { }
+              }
               failPromise(state->item.promise, std::make_exception_ptr(std::runtime_error(
                 std::string("training wait failed: ") + toString(waitResult.status))));
               return;
             }
             const auto resumed = state->item.promise;
             try { enqueueReady(std::move(state->item)); }
-            catch (...) { failPromise(resumed, std::current_exception()); }
+            catch (...) {
+              if (state->session) {
+                try { state->session->release(); }
+                catch (...) { }
+              }
+              failPromise(resumed, std::current_exception());
+            }
           });
         if (submitted != DependencyWaitSubmitResult::Accepted) {
+          if (state->session) {
+            try { state->session->release(); }
+            catch (...) { }
+          }
           failPromise(state->item.promise, std::make_exception_ptr(std::runtime_error(
             std::string("training wait admission failed: ") + toString(submitted))));
         }

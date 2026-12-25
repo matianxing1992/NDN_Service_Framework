@@ -3,6 +3,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-local.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-object-delivery.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-state-store.hpp"
 
@@ -11,11 +12,15 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace ndnsf::di {
+
+class DependencyIo;
+class PromptCancellableDependencyIo;
 
 /** Canonical wire identities of the training progress and result payloads. */
 inline constexpr char NATIVE_TRAINING_PROGRESS_SCHEMA_V1[] =
@@ -72,6 +77,24 @@ struct NativeTrainingAdvanceResult
 {
   NativeTrainingAdvance state = NativeTrainingAdvance::Wait;
   std::shared_future<void> resume;
+};
+
+/**
+ * Delivery port of one admitted multi-replica training role.
+ *
+ * The projected sealed edges are the only transport identity the session uses:
+ * one endpoint per sealed edge class, carried by the existing protected
+ * dependency path. The session instantiates the current global step and bucket
+ * from those edges and never mints a Producer prefix of its own.
+ */
+struct NativeTrainingTransport
+{
+  std::shared_ptr<DependencyIo> io;
+  std::string sessionId;
+  /** Sealed edges this role reads. */
+  std::vector<DependencyEdge> inputs;
+  /** Sealed edges this role writes. */
+  std::vector<DependencyEdge> outputs;
 };
 
 /**
@@ -139,6 +162,15 @@ public:
   void
   setProgressSink(std::function<void(const NativeTrainingProgressReport&)> sink);
 
+  /**
+   * Install the delivery port of a multi-replica role before the first
+   * advance(). Every edge must be a sealed training edge of this role's plan
+   * that this role writes or reads; an ordinary role edge is rejected. A
+   * single-replica session carries no edge and never needs a port.
+   */
+  void
+  attachTransport(NativeTrainingTransport transport);
+
   /** Move to exactly one local execution completion, one wait, or the terminal
    *  state. The terminal state is stable: later calls keep returning it. */
   NativeTrainingAdvanceResult advance();
@@ -157,6 +189,61 @@ private:
     NativeTrainingShardLoad load;
   };
 
+  /** One sealed object this round still has to read. */
+  struct ObjectRequest
+  {
+    /** Stable local key: kind, writer and bucket. */
+    std::string key;
+    std::string kind;
+    std::string writer;
+    std::uint64_t bucket = 0;
+    /** A lost Advance or final acknowledgement is refetched under the same
+     *  object name; every other missing object fails the round. */
+    bool refetchable = false;
+  };
+
+  /** One outstanding or admitted object read. */
+  struct ObjectFetch
+  {
+    DependencyEdge edge;
+    std::shared_future<TensorBundle> result;
+    /** Present only for a transport without a completion notification; it
+     *  observes the settled read off the worker pool. */
+    std::shared_future<void> waiter;
+  };
+
+  /** Phases of one multi-replica global step, in sealed edge order. */
+  enum class RoundPhase
+  {
+    Start,
+    Compute,
+    Publish,
+    Collect,
+    Ready,
+    Decide,
+    Decision,
+    Applied,
+    Advance,
+    Complete,
+    Finished,
+  };
+
+  /** Re-armable wake token of the multi-replica wait. An outstanding object
+   *  read fulfills it as soon as it settles; the observer only fulfills a
+   *  promise, so the Face delivers events and never submits to the worker
+   *  pool. */
+  struct Wake
+  {
+    std::mutex mutex;
+    std::shared_ptr<std::promise<void>> promise = std::make_shared<std::promise<void>>();
+
+    std::shared_future<void>
+    arm();
+
+    void
+    fire();
+  };
+
   void
   start();
 
@@ -171,6 +258,69 @@ private:
 
   void
   releaseTrainingState();
+
+  /** Multi-replica advance: one phase transition, one wait, or the terminal
+   *  state. */
+  NativeTrainingAdvanceResult
+  advanceMulti();
+
+  /** The sealed projected edge this role reads for one kind and writer. */
+  const DependencyEdge&
+  sealedInputEdge(const std::string& kind, const std::string& writer) const;
+
+  /** The sealed projected edge this role writes for one kind. */
+  const DependencyEdge&
+  sealedOutputEdge(const std::string& kind) const;
+
+  /** Check one projected edge against the sealed plan edge of its class. */
+  void
+  requireSealedEdge(const DependencyEdge& edge, const std::string& kind,
+                    const std::string& writer, bool output) const;
+
+  /** Start one object read and return its fetch entry. */
+  ObjectFetch
+  startObjectFetch(const DependencyEdge& edge);
+
+  /** Read and admit every requested object. Returns nothing when all of them
+   *  are admitted, or the wait the caller must park on. */
+  std::optional<NativeTrainingAdvanceResult>
+  awaitObjects(const std::vector<ObjectRequest>& requests);
+
+  /** Admit one fetched object for its exact sealed class and round. */
+  TrainingObjectAdmission
+  admitObject(const ObjectRequest& request, const TensorBundle& bundle);
+
+  /** Admit the control facts every training object of this round carries. */
+  void
+  requireRoundFacts(const TrainingObjectFacts& facts, const std::string& kind,
+                    const std::string& writer) const;
+
+  /** Encode and publish one object of this role on its sealed output edge and
+   *  return the digest of its canonical control facts. */
+  std::string
+  publishObject(const std::string& kind, std::uint64_t bucket,
+                const TrainingObjectFacts& facts, const std::vector<float>& values);
+
+  /** The facts every object of this round carries. */
+  TrainingObjectFacts
+  baseFacts(const std::string& kind, std::uint64_t bucket) const;
+
+  /** Publish this role's own contribution: one object per sealed bucket. */
+  void
+  publishOwnContribution();
+
+  /** Sum every admitted contribution in sealed role order and divide once. */
+  void
+  aggregateContributions();
+
+  /** Encode the object key of one read. */
+  static std::string
+  objectKey(const std::string& kind, const std::string& writer, std::uint64_t bucket);
+
+  /** Drop every per-round object; the previous Advance digest is kept until
+   *  the peers confirmed it. */
+  void
+  clearRound();
 
   Admission m_admission;
   std::string m_planDigest;
@@ -188,6 +338,45 @@ private:
   bool m_terminal = false;
   bool m_released = false;
   std::vector<std::uint8_t> m_result;
+
+  /** Multi-replica state. Empty for a single-replica session. */
+  std::optional<NativeTrainingTransport> m_transport;
+  /** Sealed role names in sealed order; the summation order. */
+  std::vector<std::string> m_roles;
+  /** Sorted unique sealed role names; the decision member set. */
+  std::vector<std::string> m_memberNames;
+  TrainingBucketLayout m_buckets;
+  RoundPhase m_phase = RoundPhase::Start;
+  /** Committed version this round started from. */
+  std::uint64_t m_roundVersion = 0;
+  /** Outstanding and admitted object reads of the current phase. */
+  std::map<std::string, ObjectFetch> m_fetches;
+  /** Admitted objects of this round, keyed by object key. The bundle stays in
+   *  `m_retained` so every borrowed view keeps its underlying package. */
+  std::map<std::string, TrainingObjectAdmission> m_admitted;
+  std::map<std::string, TensorBundle> m_retained;
+  /** Per-writer contribution facts, used to reject conflicting duplicates. */
+  std::map<std::string, TrainingObjectFacts> m_contributions;
+  /** This role's own accumulated gradient sum, loss sum and valid samples. */
+  std::vector<float> m_localGradient;
+  double m_localLossSum = 0.0;
+  std::uint64_t m_localRoundSamples = 0;
+  std::string m_localContributionDigest;
+  /** Candidate of this round and its canonical parameter digest. */
+  TrainingLocalState m_candidate;
+  std::string m_candidateDigest;
+  /** Total valid samples of the aggregated round; divided exactly once. */
+  std::uint64_t m_roundSamples = 0;
+  double m_roundLossSum = 0.0;
+  /** Digest of the Advance object of the previous version, carried by the next
+   *  Ready so the coordinator releases it only after its peers confirmed. */
+  std::string m_previousAdvanceDigest;
+  /** Digest of the Advance object of this round. */
+  std::string m_advanceDigest;
+  /** Serializes the coordinator's Ready check, decision and its publication. */
+  std::mutex m_decisionMutex;
+  /** Wake token of the current multi-replica wait. */
+  std::shared_ptr<Wake> m_wake;
 };
 
 /** Return the training session a runner carries, or null when the runner is

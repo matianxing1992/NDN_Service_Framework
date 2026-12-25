@@ -59,26 +59,6 @@ readRow(const NativeJson& row, const char* what)
   return values;
 }
 
-/** Every shard identity the sealed plan assigns to one role position. */
-std::vector<NativeTrainingShardIdentityV1>
-roleShardIdentities(const NativeTrainingPlanV1& plan, std::uint64_t roleIndex)
-{
-  std::vector<NativeTrainingShardIdentityV1> identities;
-  const auto add = [&identities] (const TrainingShardRange& range) {
-    const NativeTrainingShardIdentityV1 identity{range.id, range.version, range.digest};
-    if (std::find(identities.begin(), identities.end(), identity) == identities.end())
-      identities.push_back(identity);
-  };
-  for (const auto& role : plan.spec.roles) {
-    if (role.roleIndex == roleIndex) add(role.shard);
-  }
-  for (const auto& step : plan.spec.steps) {
-    for (const auto& range : step.ranges) {
-      if (range.roleIndex == roleIndex) add(range.range);
-    }
-  }
-  return identities;
-}
 
 } // namespace
 
@@ -282,14 +262,9 @@ makeNativeTrainingSessionRunner(NativeTrainingRoleAdmission admission)
   // sealed binding before it is used.
   auto program = reconstructTrainingProgram(admission.programMaterial, admission.binding);
 
-  const auto assigned = roleShardIdentities(plan, admission.binding.roleIndex);
-  if (assigned.empty())
-    throw std::invalid_argument("training role owns no shard in the sealed plan");
-  for (const auto& identity : assigned) {
-    if (std::find(admission.binding.shards.begin(), admission.binding.shards.end(),
-                  identity) == admission.binding.shards.end())
-      throw std::invalid_argument("training role binding does not authorize an assigned shard");
-  }
+  // The binding was just required to equal the one this plan seals for this
+  // role position, and that binding carries exactly the plan's assigned
+  // shards, so no separate shard-authorization check is needed here.
 
   // Only the sealed terminal owner may claim to answer the requester.
   if (admission.answers && plan.coordinatorRole() != admission.role)
