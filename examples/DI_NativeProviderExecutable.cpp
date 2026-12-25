@@ -3597,7 +3597,7 @@ main(int argc, char** argv)
             }
             installNativeProviderGroupCoordinatorFactory(
               config, options.providerName, tensorRecipientName,
-              &keyChain);
+              &keyChain, provider->getSigningCertificateName().toUri());
             // spec182 CD-014: the host injects its shared lease table; the
             // executable only declares that the service wants one.
             if (options.requireExecutionLease) {

@@ -4922,8 +4922,38 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           failInvocation("DI_TRAINING_ATTEMPT_EXPIRED");
           return;
         }
-        if (roleSpec.steps != nullptr || !roleSpec.inputs.empty() ||
-            !roleSpec.outputs.empty() || authenticatedGeneration.enabled) {
+        // A multi-replica training role carries its sealed training edges in the
+        // ordinary input/output sets, because the worker builds the delivery
+        // port from them. Only an edge that is not a sealed training edge of
+        // this role's own plan conflicts; a step template or an authenticated
+        // generation still does.
+        bool trainingContractConflict =
+          roleSpec.steps != nullptr || authenticatedGeneration.enabled;
+        if (roleSpec.training) {
+          const auto& sealedEdges = roleSpec.training->edges;
+          const auto isSealedEdge = [&sealedEdges, &roleSpec] (const DependencyEdge& edge,
+                                                                bool output) {
+            return std::any_of(sealedEdges.begin(), sealedEdges.end(),
+              [&edge, &roleSpec, output] (const NativeTrainingPlanEdgeV1& sealed) {
+                if (sealed.operationKind != edge.operationKind ||
+                    sealed.writers.front() != edge.producerRole) {
+                  return false;
+                }
+                if (output) return edge.producerRole == roleSpec.role;
+                return edge.consumerRole == roleSpec.role &&
+                  std::find(sealed.readers.begin(), sealed.readers.end(), roleSpec.role) !=
+                    sealed.readers.end();
+              });
+          };
+          for (const auto& edge : roleSpec.inputs)
+            if (!isSealedEdge(edge, false)) trainingContractConflict = true;
+          for (const auto& edge : roleSpec.outputs)
+            if (!isSealedEdge(edge, true)) trainingContractConflict = true;
+        }
+        else if (!roleSpec.inputs.empty() || !roleSpec.outputs.empty()) {
+          trainingContractConflict = true;
+        }
+        if (trainingContractConflict) {
           completeExecutionLease();
           failInvocation("DI_TRAINING_ROLE_CONTRACT_CONFLICT");
           return;

@@ -166,7 +166,8 @@ std::string nativeProtectedFencingToken(
 
 void installNativeProviderGroupCoordinatorFactory(
   NativeProviderHandlerConfig& config, const std::string& localProvider,
-  const std::string& providerCertificateName, ndn::KeyChain* keyChain)
+  const std::string& providerCertificateName, ndn::KeyChain* keyChain,
+  const std::string& manifestSignerCertificateName)
 {
   const bool requiresGroupCapability = std::any_of(
     config.plan.dependencies.begin(), config.plan.dependencies.end(),
@@ -179,6 +180,8 @@ void installNativeProviderGroupCoordinatorFactory(
   config.groupCoordinatorFactory =
     [requiresGroupCapability, manifestAuthentication, localProvider,
      providerCertName = ndn::Name(providerCertificateName),
+     manifestSignerCertName = ndn::Name(manifestSignerCertificateName.empty()
+       ? providerCertificateName : manifestSignerCertificateName),
      expectedPlanDigest = config.planDigest, keyChain] (
         ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
         const std::map<std::string, std::string>& fields,
@@ -217,14 +220,23 @@ void installNativeProviderGroupCoordinatorFactory(
       ProviderGroupCoordinatorOptions groupOptions;
       groupOptions.workStatistics = statistics;
       groupOptions.localProvider = localProvider;
-      if (manifestAuthentication) {
+      // A selection-provisioned Provider installs this factory with an empty
+      // startup plan, so the sealed plan's manifest requirement is only visible
+      // here. A capability that carries a sealer signature and no group MAC is
+      // manifest-authenticated: the requester sealed it with its own ECDSA
+      // receipt, which only the manifest verifier can check.
+      const bool manifestAuth = manifestAuthentication ||
+        (!capability.groupMac && !capability.sealerSignature.empty());
+      if (manifestAuth) {
         // A manifest-authenticated capability never authenticates with a group
         // MAC, and this Provider must own an ECDSA signer for its own manifests.
         if (capability.groupMac)
           throw std::runtime_error("DI_TRAINING_GROUP_MAC_FORBIDDEN");
         if (keyChain == nullptr)
           throw std::runtime_error("DI_TRAINING_MANIFEST_SIGNER_REQUIRED");
-        const auto certificate = resolveCertificate(*keyChain, providerCertName);
+        // Manifest receipts are signed with this Provider's own ECDSA signing
+        // certificate; the RSA recipient certificate only unwraps epoch keys.
+        const auto certificate = resolveCertificate(*keyChain, manifestSignerCertName);
         if (certificate.getIdentity() != ndn::Name(localProvider) ||
             ndn_service_framework::getCertificateKeyType(certificate) != ndn::KeyType::EC)
           throw std::runtime_error("DI_TRAINING_MANIFEST_SIGNER_REQUIRED");
