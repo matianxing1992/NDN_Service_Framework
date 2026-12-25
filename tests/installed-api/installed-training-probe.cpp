@@ -4,9 +4,10 @@
 //
 //   di-training-probe prepare --work-root DIR [--shard-id ID] [--shard-version V]
 //                             [--requester-identity NAME] [--provider-identity NAME]...
-//                             [--steps N]
+//                             [--steps N] [--mode sync-dp|fedavg] [--rounds N]
 //   di-training-probe verify  --work-root DIR --requester-config DEPLOYMENT.json
 //                             [--steps N] [--replicas N]
+//                             [--mode sync-dp|fedavg] [--rounds N]
 //
 // `prepare` writes every piece of material under the explicit work root: the
 // training and prediction ONNX graphs, their FULL ONNX_SOURCE catalogs, the
@@ -34,6 +35,14 @@
 // role/edge table, per-role shard isolation, and two discriminating FP64
 // alternatives (mean of the per-role means, and every role delivering role 0's
 // shard rows) that the delivered result must NOT match.
+//
+// `--mode fedavg` selects the federated plan of the same fixture: `rounds`
+// instead of steps, accumulation 1, one distinct shard per role, a grant whose
+// update receivers are exactly what the sealed DELTA edges need (a member's
+// DELTA goes to the coordinator only), and an independent FP64 simulation of
+// per-batch local SGD with the tail batch kept, aggregated by sample count
+// including the coordinator's own contribution.  The single-replica path and
+// the DP path are unchanged.
 //
 // The FP64 reference below never calls the product aggregator, optimizer or
 // any ONNX gradient output: it recomputes forward, backward, the LoRA chain
@@ -96,6 +105,9 @@ constexpr std::uint64_t kShardRows = 16;
 constexpr std::uint64_t kBatchRows = 4;
 
 const std::vector<std::uint64_t> kSupportedSteps{1, 2, 4};
+
+/** FedAvg round counts this fixture lays out and references. */
+const std::vector<std::uint64_t> kSupportedRounds{1, 2, 3};
 
 /** Highest replica count this fixture lays out; the maintained star topology
  * carries at most four Provider nodes. */
@@ -427,10 +439,10 @@ probeInitialValues()
 // ---------------------------------------------------------------------------
 
 std::vector<float>
-shardFeatures()
+shardFeaturesFor(std::uint64_t rows)
 {
-  std::vector<float> values(kShardRows * static_cast<std::uint64_t>(kFeatureWidth));
-  for (std::uint64_t row = 0; row < kShardRows; ++row)
+  std::vector<float> values(rows * static_cast<std::uint64_t>(kFeatureWidth));
+  for (std::uint64_t row = 0; row < rows; ++row)
     for (std::int64_t column = 0; column < kFeatureWidth; ++column)
       values[row * static_cast<std::uint64_t>(kFeatureWidth) + column] = static_cast<float>(
         (static_cast<double>((row * 7 + static_cast<std::uint64_t>(column) * 3) % 13) / 12.0) *
@@ -439,15 +451,27 @@ shardFeatures()
 }
 
 std::vector<float>
-shardLabels()
+shardFeatures()
 {
-  std::vector<float> values(kShardRows * static_cast<std::uint64_t>(kLabelWidth));
-  for (std::uint64_t row = 0; row < kShardRows; ++row)
+  return shardFeaturesFor(kShardRows);
+}
+
+std::vector<float>
+shardLabelsFor(std::uint64_t rows)
+{
+  std::vector<float> values(rows * static_cast<std::uint64_t>(kLabelWidth));
+  for (std::uint64_t row = 0; row < rows; ++row)
     for (std::int64_t column = 0; column < kLabelWidth; ++column)
       values[row * static_cast<std::uint64_t>(kLabelWidth) + column] = static_cast<float>(
         (static_cast<double>((row * 5 + static_cast<std::uint64_t>(column) * 11) % 17) / 16.0) -
         0.5);
   return values;
+}
+
+std::vector<float>
+shardLabels()
+{
+  return shardLabelsFor(kShardRows);
 }
 
 /** Held-out evaluation rows; they are not part of any training shard. */
@@ -825,6 +849,10 @@ struct PrepareArguments
   std::vector<std::string> providerIdentities;
   /** Step count of a multi-replica layout. Ignored for one role. */
   std::uint64_t steps = 4;
+  /** "sync-dp" (default) or "fedavg". */
+  std::string mode = "sync-dp";
+  /** FedAvg round count. Ignored for a DP work root. */
+  std::uint64_t rounds = 2;
 };
 
 std::filesystem::path
@@ -1024,6 +1052,212 @@ referenceForeignShard(const ReplicaLayout& layout, const std::vector<double>& fe
   return state;
 }
 
+// ---------------------------------------------------------------------------
+// FedAvg layout and its independent FP64 reference.
+// ---------------------------------------------------------------------------
+
+/** Sample counts of one FedAvg role. Every role owns at least two local
+ *  batches and a tail batch that is not a full batch, and no two roles own the
+ *  same count, so weighting by sample count stays distinguishable from the mean
+ *  of the per-role deltas and a dropped tail changes the result. */
+std::vector<std::uint64_t>
+fedAvgRoleCounts(std::uint64_t replicas)
+{
+  if (replicas < 2 || replicas > kMaxReplicas)
+    throw std::runtime_error("a FedAvg layout needs between two and " +
+                             std::to_string(kMaxReplicas) + " Provider roles");
+  std::vector<std::uint64_t> counts;
+  for (std::uint64_t role = 0; role < replicas; ++role) {
+    std::uint64_t count = 5 + role;
+    if (count % kBatchRows == 0)
+      ++count;
+    counts.push_back(count);
+  }
+  return counts;
+}
+
+struct FedAvgLayout
+{
+  std::uint64_t replicas = 0;
+  std::uint64_t rounds = 0;
+  /** Per role, the global rows of its own immutable shard, in shard order. */
+  std::vector<std::vector<std::size_t>> roleRows;
+  std::uint64_t totalRows = 0;
+};
+
+FedAvgLayout
+buildFedAvgLayout(std::uint64_t replicas, std::uint64_t rounds)
+{
+  FedAvgLayout layout;
+  layout.replicas = replicas;
+  layout.rounds = rounds;
+  std::size_t cursor = 0;
+  for (const auto count : fedAvgRoleCounts(replicas)) {
+    std::vector<std::size_t> rows;
+    for (std::uint64_t index = 0; index < count; ++index)
+      rows.push_back(cursor++);
+    layout.roleRows.push_back(std::move(rows));
+  }
+  layout.totalRows = cursor;
+  return layout;
+}
+
+/** The four trainable factor groups in layout order. */
+std::vector<double>*
+factorGroup(FactorState& state, std::size_t index)
+{
+  switch (index) {
+    case 0: return &state.a1;
+    case 1: return &state.b1;
+    case 2: return &state.a2;
+    default: return &state.b2;
+  }
+}
+
+const std::vector<double>*
+factorGroup(const FactorState& state, std::size_t index)
+{
+  switch (index) {
+    case 0: return &state.a1;
+    case 1: return &state.b1;
+    case 2: return &state.a2;
+    default: return &state.b2;
+  }
+}
+
+/** One member's local epoch from `start`: per-batch mean gradient applied
+ *  immediately by plain SGD without momentum, in shard order, with the tail
+ *  batch kept unless `keepTail` is false. */
+FactorState
+fedAvgLocalEpoch(const FactorState& start, const std::vector<double>& features,
+                 const std::vector<double>& labels, const std::vector<std::size_t>& rows,
+                 bool keepTail, std::uint64_t* usedRows)
+{
+  FactorState local = start;
+  std::vector<double> rowFeatures;
+  std::vector<double> rowLabels;
+  std::uint64_t used = 0;
+  std::size_t offset = 0;
+  while (offset < rows.size()) {
+    const auto count = std::min<std::size_t>(static_cast<std::size_t>(kBatchRows),
+                                             rows.size() - offset);
+    if (!keepTail && count < static_cast<std::size_t>(kBatchRows))
+      break;
+    const std::vector<std::size_t> batch(rows.begin() + static_cast<std::ptrdiff_t>(offset),
+                                         rows.begin() + static_cast<std::ptrdiff_t>(offset + count));
+    gatherRows(features, labels, batch, rowFeatures, rowLabels);
+    addScaled(local, referenceGradient(local, rowFeatures, rowLabels, count),
+              -kLearningRate / static_cast<double>(count));
+    used += count;
+    offset += count;
+  }
+  if (usedRows != nullptr)
+    *usedRows = used;
+  return local;
+}
+
+/** The delivered FedAvg result and the wrong aggregations it must differ from. */
+enum class FedAvgVariant
+{
+  /** theta' = theta_t + sum(n_i * delta_i) / sum(n_i), coordinator included. */
+  SampleCount,
+  /** Wrong: every delta weighted equally, sample counts ignored. */
+  EqualWeight,
+  /** Wrong: the coordinator's own contribution left out of the average. */
+  CoordinatorExcluded,
+  /** Wrong: every member drops its tail batch and reports the rows it used. */
+  DroppedTail,
+  /** Wrong: the composed weight delta is averaged instead of the A and B
+   *  deltas, and re-projected onto B alone. */
+  ProductSpace,
+};
+
+FactorState
+referenceFedAvg(const FedAvgLayout& layout, const std::vector<double>& features,
+                const std::vector<double>& labels, FedAvgVariant variant)
+{
+  FactorState state = initialFactorState();
+  for (std::uint64_t round = 0; round < layout.rounds; ++round) {
+    // Every member starts this round from the same committed theta_t.
+    const FactorState theta = state;
+    std::vector<FactorState> locals;
+    std::vector<std::uint64_t> counts;
+    for (std::uint64_t role = 0; role < layout.replicas; ++role) {
+      std::uint64_t used = 0;
+      locals.push_back(fedAvgLocalEpoch(theta, features, labels, layout.roleRows[role],
+                                        variant != FedAvgVariant::DroppedTail, &used));
+      counts.push_back(used);
+    }
+
+    double total = 0.0;
+    for (std::uint64_t role = 0; role < layout.replicas; ++role) {
+      if (variant == FedAvgVariant::CoordinatorExcluded && role == 0)
+        continue;
+      total += variant == FedAvgVariant::EqualWeight ? 1.0 : static_cast<double>(counts[role]);
+    }
+
+    FactorState next = theta;
+    if (variant == FedAvgVariant::ProductSpace) {
+      const auto base = effectiveWeights(theta);
+      std::vector<double> dw1(base.w1.size(), 0.0);
+      std::vector<double> dw2(base.w2.size(), 0.0);
+      for (std::uint64_t role = 0; role < layout.replicas; ++role) {
+        const auto local = effectiveWeights(locals[role]);
+        const double weight = static_cast<double>(counts[role]);
+        for (std::size_t i = 0; i < dw1.size(); ++i)
+          dw1[i] += weight * (local.w1[i] - base.w1[i]);
+        for (std::size_t i = 0; i < dw2.size(); ++i)
+          dw2[i] += weight * (local.w2[i] - base.w2[i]);
+      }
+      double normA1 = 0.0;
+      double normA2 = 0.0;
+      for (const auto value : theta.a1) normA1 += value * value;
+      for (const auto value : theta.a2) normA2 += value * value;
+      for (std::int64_t j = 0; j < kHiddenWidth; ++j) {
+        double projection = 0.0;
+        for (std::int64_t k = 0; k < kFeatureWidth; ++k)
+          projection += (dw1[static_cast<std::size_t>(k * kHiddenWidth + j)] / total) *
+                        theta.a1[static_cast<std::size_t>(k)];
+        next.b1[static_cast<std::size_t>(j)] += projection / (kAlphaOverRank * normA1);
+      }
+      for (std::int64_t j = 0; j < kLabelWidth; ++j) {
+        double projection = 0.0;
+        for (std::int64_t a = 0; a < kHiddenWidth; ++a)
+          projection += (dw2[static_cast<std::size_t>(a * kLabelWidth + j)] / total) *
+                        theta.a2[static_cast<std::size_t>(a)];
+        next.b2[static_cast<std::size_t>(j)] += projection / (kAlphaOverRank * normA2);
+      }
+      state = next;
+      continue;
+    }
+
+    // Sum the weighted deltas in sealed role order and divide exactly once.
+    FactorState accumulated = zeroFactorState();
+    for (std::uint64_t role = 0; role < layout.replicas; ++role) {
+      if (variant == FedAvgVariant::CoordinatorExcluded && role == 0)
+        continue;
+      const double weight = variant == FedAvgVariant::EqualWeight
+        ? 1.0 : static_cast<double>(counts[role]);
+      for (std::size_t group = 0; group < 4; ++group) {
+        const auto& from = *factorGroup(locals[role], group);
+        const auto& base = *factorGroup(theta, group);
+        auto& into = *factorGroup(accumulated, group);
+        for (std::size_t i = 0; i < into.size(); ++i)
+          into[i] += weight * (from[i] - base[i]);
+      }
+    }
+    for (std::size_t group = 0; group < 4; ++group) {
+      const auto& base = *factorGroup(theta, group);
+      const auto& sum = *factorGroup(accumulated, group);
+      auto& into = *factorGroup(next, group);
+      for (std::size_t i = 0; i < into.size(); ++i)
+        into[i] = base[i] + sum[i] / total;
+    }
+    state = next;
+  }
+  return state;
+}
+
 NativeJson
 parameterTableJson(const FactorState& state)
 {
@@ -1056,6 +1290,16 @@ runPrepare(const PrepareArguments& options)
   if (replicas > 1 && std::find(kSupportedSteps.begin(), kSupportedSteps.end(), options.steps) ==
       kSupportedSteps.end())
     throw std::runtime_error("a multi-Provider layout needs --steps 1, 2 or 4");
+  const bool fedAvg = options.mode == "fedavg";
+  if (options.mode != "sync-dp" && !fedAvg)
+    throw std::runtime_error("--mode must be sync-dp or fedavg");
+  if (fedAvg) {
+    if (replicas < 2)
+      throw std::runtime_error("a FedAvg work root needs one --provider-identity per role");
+    if (std::find(kSupportedRounds.begin(), kSupportedRounds.end(), options.rounds) ==
+        kSupportedRounds.end())
+      throw std::runtime_error("a FedAvg layout needs --rounds 1, 2 or 3");
+  }
 
   const auto modelsDirectory = root / "models";
   const auto catalogDirectory = root / "catalog";
@@ -1089,8 +1333,20 @@ runPrepare(const PrepareArguments& options)
   // the caller's shard identity and the whole global sample set in file order,
   // so its material stays exactly what the single-replica path wrote.
   const auto layout = buildReplicaLayout(replicas, replicas == 1 ? 4 : options.steps);
-  const auto features = shardFeatures();
-  const auto labels = shardLabels();
+  const auto fedAvgLayout = fedAvg ? buildFedAvgLayout(replicas, options.rounds) : FedAvgLayout{};
+  const auto features = fedAvg ? shardFeaturesFor(fedAvgLayout.totalRows) : shardFeatures();
+  const auto labels = fedAvg ? shardLabelsFor(fedAvgLayout.totalRows) : shardLabels();
+  // Global rows of each role's own shard, in shard order. A FedAvg role owns
+  // its whole shard; a DP role owns its per-step ranges in step order.
+  std::vector<std::vector<std::size_t>> roleShardRows(replicas);
+  for (std::uint64_t role = 0; role < replicas; ++role) {
+    if (fedAvg) {
+      roleShardRows[role] = fedAvgLayout.roleRows[role];
+      continue;
+    }
+    for (const auto& stepRows : layout.roleStepRows[role])
+      roleShardRows[role].insert(roleShardRows[role].end(), stepRows.begin(), stepRows.end());
+  }
   struct RoleShard
   {
     std::string id;
@@ -1108,8 +1364,8 @@ runPrepare(const PrepareArguments& options)
       {"feature_width", static_cast<std::uint64_t>(kFeatureWidth)},
       {"label_width", static_cast<std::uint64_t>(kLabelWidth)},
       {"samples", NativeJson::array()}};
-    for (const auto& stepRows : layout.roleStepRows[role]) {
-      for (const auto row : stepRows) {
+    {
+      for (const auto row : roleShardRows[role]) {
         NativeJson featureRow = NativeJson::array();
         NativeJson labelRow = NativeJson::array();
         for (std::int64_t column = 0; column < kFeatureWidth; ++column)
@@ -1128,7 +1384,8 @@ runPrepare(const PrepareArguments& options)
     const auto shardDigest = nativePlanningDigest(shardWire);
     const auto shardPath = shardRoot / id / (options.shardVersion + ".shard");
     writeFile(shardPath, shardWire);
-    roleShards.push_back({id, shardDigest, shardPath, layout.roleRows[role]});
+    roleShards.push_back({id, shardDigest, shardPath,
+                          static_cast<std::uint64_t>(roleShardRows[role].size())});
   }
 
   // One Provider-local training configuration per role: exactly the eight
@@ -1150,9 +1407,24 @@ runPrepare(const PrepareArguments& options)
     std::filesystem::create_directories(providerCache);
 
     std::vector<std::string> receivers;
-    for (std::uint64_t other = 0; other < replicas; ++other)
-      if (other != role)
-        receivers.push_back(providerIdentities[other]);
+    if (fedAvg) {
+      // The sealed FedAvg edges decide the receivers: a member's DELTA and its
+      // member-to-coordinator credentials are read by the coordinator only,
+      // while the coordinator's START, CANDIDATE, DECISION and ADVANCE are read
+      // by every non-coordinator.
+      if (role == 0) {
+        for (std::uint64_t other = 1; other < replicas; ++other)
+          receivers.push_back(providerIdentities[other]);
+      }
+      else {
+        receivers.push_back(providerIdentities[0]);
+      }
+    }
+    else {
+      for (std::uint64_t other = 0; other < replicas; ++other)
+        if (other != role)
+          receivers.push_back(providerIdentities[other]);
+    }
     std::sort(receivers.begin(), receivers.end());
 
     NativeTrainingOfferGrantV1 grant;
@@ -1191,42 +1463,88 @@ runPrepare(const PrepareArguments& options)
   const auto referenceLabels = toDouble(labels);
   const auto evaluation = toDouble(predictionFeatures());
   NativeJson scenarios = NativeJson::array();
-  for (const auto steps : kSupportedSteps) {
-    const auto rowsPerStep = static_cast<std::size_t>(kShardRows / steps);
-    FactorState state = initialFactorState();
-    for (std::uint64_t step = 0; step < steps; ++step) {
-      const auto begin = static_cast<std::size_t>(step * rowsPerStep);
-      const std::vector<double> stepFeatures(
-        referenceFeatures.begin() + static_cast<std::ptrdiff_t>(begin * kFeatureWidth),
-        referenceFeatures.begin() + static_cast<std::ptrdiff_t>((begin + rowsPerStep) * kFeatureWidth));
-      const std::vector<double> stepLabels(
-        referenceLabels.begin() + static_cast<std::ptrdiff_t>(begin * kLabelWidth),
-        referenceLabels.begin() + static_cast<std::ptrdiff_t>((begin + rowsPerStep) * kLabelWidth));
-      state = referenceStep(state, stepFeatures, stepLabels, rowsPerStep);
+  if (!fedAvg) {
+    for (const auto steps : kSupportedSteps) {
+      const auto rowsPerStep = static_cast<std::size_t>(kShardRows / steps);
+      FactorState state = initialFactorState();
+      for (std::uint64_t step = 0; step < steps; ++step) {
+        const auto begin = static_cast<std::size_t>(step * rowsPerStep);
+        const std::vector<double> stepFeatures(
+          referenceFeatures.begin() + static_cast<std::ptrdiff_t>(begin * kFeatureWidth),
+          referenceFeatures.begin() + static_cast<std::ptrdiff_t>((begin + rowsPerStep) * kFeatureWidth));
+        const std::vector<double> stepLabels(
+          referenceLabels.begin() + static_cast<std::ptrdiff_t>(begin * kLabelWidth),
+          referenceLabels.begin() + static_cast<std::ptrdiff_t>((begin + rowsPerStep) * kLabelWidth));
+        state = referenceStep(state, stepFeatures, stepLabels, rowsPerStep);
+      }
+      const auto logits = forwardLogits(effectiveWeights(state),
+                                        forwardHidden(effectiveWeights(state), evaluation,
+                                                      static_cast<std::size_t>(kSampleCapacity)),
+                                        static_cast<std::size_t>(kSampleCapacity));
+      NativeJson expectedLogits = NativeJson::array();
+      for (const auto value : logits)
+        expectedLogits.push_back(value);
+      scenarios.push_back(NativeJson{{"steps", steps},
+                                     {"parameters", parameterTableJson(state)},
+                                     {"logits", expectedLogits}});
     }
-    const auto logits = forwardLogits(effectiveWeights(state),
-                                      forwardHidden(effectiveWeights(state), evaluation,
-                                                    static_cast<std::size_t>(kSampleCapacity)),
-                                      static_cast<std::size_t>(kSampleCapacity));
-    NativeJson expectedLogits = NativeJson::array();
-    for (const auto value : logits)
-      expectedLogits.push_back(value);
-    scenarios.push_back(NativeJson{{"steps", steps},
-                                   {"parameters", parameterTableJson(state)},
-                                   {"logits", expectedLogits}});
   }
   // Discriminating alternatives of a multi-replica layout. They are computed
   // by the same independent FP64 loops and must never match a delivered
   // result: the mean of the per-role means, and every role delivering role 0's
   // shard rows.
   NativeJson alternatives = NativeJson::object();
-  if (replicas > 1) {
+  if (replicas > 1 && !fedAvg) {
     alternatives = NativeJson{
       {"steps", layout.steps},
       {"per_role_mean", parameterTableJson(referencePerRoleMean(layout, referenceFeatures,
-                                                               referenceLabels))},
+                                                                referenceLabels))},
       {"foreign_shard", parameterTableJson(referenceForeignShard(layout, referenceFeatures,
-                                                                 referenceLabels))}};
+                                                                  referenceLabels))}};
+  }
+
+  // Independent FP64 FedAvg expectation and its discriminating alternatives.
+  // Every round starts from the same committed theta_t on every member, each
+  // member runs per-batch mean SGD over its own shard with the tail batch kept,
+  // and the coordinator aggregates the deltas by sample count, including its
+  // own contribution, with one division.
+  NativeJson fedAvgReference = NativeJson::object();
+  if (fedAvg) {
+    const auto logitsOf = [&evaluation] (const FactorState& state) {
+      NativeJson row = NativeJson::array();
+      for (const auto value : forwardLogits(effectiveWeights(state),
+                                            forwardHidden(effectiveWeights(state), evaluation,
+                                                          static_cast<std::size_t>(kSampleCapacity)),
+                                            static_cast<std::size_t>(kSampleCapacity)))
+        row.push_back(value);
+      return row;
+    };
+    NativeJson fedAvgScenarios = NativeJson::array();
+    for (const auto rounds : kSupportedRounds) {
+      FedAvgLayout scenarioLayout = fedAvgLayout;
+      scenarioLayout.rounds = rounds;
+      const auto state = referenceFedAvg(scenarioLayout, referenceFeatures, referenceLabels,
+                                         FedAvgVariant::SampleCount);
+      fedAvgScenarios.push_back(NativeJson{{"rounds", rounds},
+                                           {"parameters", parameterTableJson(state)},
+                                           {"logits", logitsOf(state)}});
+    }
+    fedAvgReference = NativeJson{
+      {"rounds", fedAvgLayout.rounds},
+      {"scenarios", fedAvgScenarios},
+      {"alternatives", NativeJson{
+         {"equal_weight_deltas",
+          parameterTableJson(referenceFedAvg(fedAvgLayout, referenceFeatures, referenceLabels,
+                                             FedAvgVariant::EqualWeight))},
+         {"coordinator_excluded",
+          parameterTableJson(referenceFedAvg(fedAvgLayout, referenceFeatures, referenceLabels,
+                                             FedAvgVariant::CoordinatorExcluded))},
+         {"dropped_tail",
+          parameterTableJson(referenceFedAvg(fedAvgLayout, referenceFeatures, referenceLabels,
+                                             FedAvgVariant::DroppedTail))},
+         {"product_space",
+          parameterTableJson(referenceFedAvg(fedAvgLayout, referenceFeatures, referenceLabels,
+                                             FedAvgVariant::ProductSpace))}}}};
   }
   const NativeJson reference{
     {"schema", kReferenceSchema},
@@ -1237,14 +1555,15 @@ runPrepare(const PrepareArguments& options)
        return row;
      }()},
     {"scenarios", scenarios},
-    {"alternatives", alternatives}};
+    {"alternatives", alternatives},
+    {"fedavg", fedAvgReference}};
   const auto referencePath = root / "reference.json";
   writeFile(referencePath, nativeCanonicalJson(reference));
 
   NativeJson roleRows = NativeJson::array();
   for (std::uint64_t role = 0; role < replicas; ++role) {
     NativeJson stepRanges = NativeJson::array();
-    if (replicas > 1)
+    if (replicas > 1 && !fedAvg)
       for (const auto& range : layout.roleStepRanges[role])
         stepRanges.push_back(NativeJson{{"begin", range.first}, {"count", range.second}});
     NativeJson receivers = NativeJson::array();
@@ -1293,12 +1612,20 @@ runPrepare(const PrepareArguments& options)
     {"requester_identity", options.requesterIdentity},
     {"provider_identity", providerIdentities.front()},
     {"replicas", replicas},
-    {"layout_steps", layout.steps},
+    {"mode", fedAvg ? "fedavg" : "sync-dp"},
+    {"layout_steps", fedAvg ? std::uint64_t{0} : layout.steps},
+    {"layout_rounds", fedAvg ? fedAvgLayout.rounds : std::uint64_t{0}},
     {"roles", roleRows},
     {"supported_steps", [&] {
        NativeJson row = NativeJson::array();
        for (const auto steps : kSupportedSteps)
          row.push_back(steps);
+       return row;
+     }()},
+    {"supported_rounds", [&] {
+       NativeJson row = NativeJson::array();
+       for (const auto rounds : kSupportedRounds)
+         row.push_back(rounds);
        return row;
      }()}};
   const auto manifestPath = root / "probe-manifest.json";
@@ -1320,12 +1647,18 @@ runPrepare(const PrepareArguments& options)
   std::cout << "REQUESTER_IDENTITY " << options.requesterIdentity << "\n";
   std::cout << "PROVIDER_IDENTITY " << providerIdentities.front() << "\n";
   std::cout << "REPLICAS " << replicas << "\n";
-  std::cout << "LAYOUT_STEPS " << layout.steps << "\n";
+  std::cout << "LAYOUT_STEPS " << (fedAvg ? std::uint64_t{0} : layout.steps) << "\n";
+  std::cout << "MODE " << (fedAvg ? "fedavg" : "sync-dp") << "\n";
+  std::cout << "LAYOUT_ROUNDS " << (fedAvg ? fedAvgLayout.rounds : std::uint64_t{0}) << "\n";
   std::cout << "MANIFEST " << manifestPath.string() << "\n";
   std::cout << "REFERENCE " << referencePath.string() << "\n";
   std::cout << "SUPPORTED_STEPS";
   for (const auto steps : kSupportedSteps)
     std::cout << " " << steps;
+  std::cout << "\n";
+  std::cout << "SUPPORTED_ROUNDS";
+  for (const auto rounds : kSupportedRounds)
+    std::cout << " " << rounds;
   std::cout << "\n";
 
   // Every Provider startup argument this probe knows the training path needs.
@@ -1392,8 +1725,11 @@ runPrepare(const PrepareArguments& options)
                "identity and to the requester identity, in addition to the served service\n";
 
   std::cout << "VERIFY_COMMAND di-training-probe verify --work-root " << root.string()
-            << " --requester-config <deployment requester.json> --steps "
-            << (replicas == 1 ? 4 : layout.steps);
+            << " --requester-config <deployment requester.json>";
+  if (fedAvg)
+    std::cout << " --mode fedavg --rounds " << fedAvgLayout.rounds;
+  else
+    std::cout << " --steps " << (replicas == 1 ? 4 : layout.steps);
   if (replicas > 1)
     std::cout << " --replicas " << replicas;
   std::cout << "\n";
@@ -1411,6 +1747,10 @@ struct VerifyArguments
   std::filesystem::path requesterConfig;
   std::uint64_t steps = 1;
   std::uint64_t replicas = 1;
+  /** "sync-dp" (default) or "fedavg". */
+  std::string mode = "sync-dp";
+  /** FedAvg round count. Ignored for a DP plan. */
+  std::uint64_t rounds = 2;
 };
 
 /** One logical role of the plan this verify run submits. */
@@ -1473,6 +1813,37 @@ manifestRoles(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t 
     for (const auto& range : ranges)
       role.stepRanges.push_back({range.at("begin").get<std::uint64_t>(),
                                  range.at("count").get<std::uint64_t>()});
+    roles.push_back(std::move(role));
+  }
+  return roles;
+}
+
+/** Resolve the roles of a FedAvg work root. Every role owns exactly one shard
+ *  and no per-step range; the sealed plan carries no step table. */
+std::vector<VerifyRole>
+manifestFedAvgRoles(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t rounds)
+{
+  if (manifest.value("mode", std::string{}) != "fedavg")
+    throw std::runtime_error("this work root was not prepared with --mode fedavg");
+  if (manifest.at("layout_rounds").get<std::uint64_t>() != rounds)
+    throw std::runtime_error("this work root was laid out for " +
+                             std::to_string(manifest.at("layout_rounds").get<std::uint64_t>()) +
+                             " rounds; re-run prepare with --rounds " + std::to_string(rounds));
+  const auto& rows = manifest.at("roles");
+  if (!rows.is_array() || rows.size() != replicas)
+    throw std::runtime_error("this work root does not carry one role per requested replica; "
+                             "re-run prepare with one --provider-identity per role");
+  std::vector<VerifyRole> roles;
+  for (const auto& row : rows) {
+    if (row.at("role_index").get<std::uint64_t>() != roles.size())
+      throw std::runtime_error("probe manifest roles are not ascending");
+    VerifyRole role;
+    role.providerIdentity = row.at("provider_identity").get<std::string>();
+    const auto& shard = row.at("shard");
+    role.shardId = shard.at("id").get<std::string>();
+    role.shardVersion = shard.at("version").get<std::string>();
+    role.shardDigest = shard.at("digest").get<std::string>();
+    role.rows = shard.at("rows").get<std::uint64_t>();
     roles.push_back(std::move(role));
   }
   return roles;
@@ -1543,7 +1914,13 @@ runVerify(const VerifyArguments& options)
   const auto providerIdentity = manifest.value("provider_identity", std::string{});
   if (providerIdentity.empty())
     throw std::runtime_error("probe manifest carries no provider identity");
-  const auto roles = manifestRoles(manifest, options.replicas, options.steps);
+  const bool fedAvg = options.mode == "fedavg";
+  if (options.mode != "sync-dp" && !fedAvg)
+    throw std::runtime_error("--mode must be sync-dp or fedavg");
+  if (fedAvg && options.replicas < 2)
+    throw std::runtime_error("a FedAvg plan needs at least two Provider roles");
+  const auto roles = fedAvg ? manifestFedAvgRoles(manifest, options.replicas, options.rounds)
+                            : manifestRoles(manifest, options.replicas, options.steps);
 
   const auto program = TrainingProgram::fromCanonicalJson(
     manifest.at("program_canonical_json").get<std::string>());
@@ -1552,12 +1929,27 @@ runVerify(const VerifyArguments& options)
     throw std::runtime_error("probe reference schema is not " + std::string(kReferenceSchema));
 
   const NativeJson* scenario = nullptr;
-  for (const auto& entry : reference.at("scenarios"))
-    if (entry.at("steps").get<std::uint64_t>() == options.steps)
-      scenario = &entry;
-  if (scenario == nullptr)
-    throw std::runtime_error("the probe reference has no expectation for --steps " +
-                             std::to_string(options.steps));
+  if (fedAvg) {
+    const auto& fedAvgReference = reference.at("fedavg");
+    if (!fedAvgReference.is_object() ||
+        fedAvgReference.value("rounds", std::uint64_t{0}) != options.rounds)
+      throw std::runtime_error("the probe reference has no FedAvg expectation for --rounds " +
+                               std::to_string(options.rounds));
+    for (const auto& entry : fedAvgReference.at("scenarios"))
+      if (entry.at("rounds").get<std::uint64_t>() == options.rounds)
+        scenario = &entry;
+    if (scenario == nullptr)
+      throw std::runtime_error("the probe reference has no FedAvg expectation for --rounds " +
+                               std::to_string(options.rounds));
+  }
+  else {
+    for (const auto& entry : reference.at("scenarios"))
+      if (entry.at("steps").get<std::uint64_t>() == options.steps)
+        scenario = &entry;
+    if (scenario == nullptr)
+      throw std::runtime_error("the probe reference has no expectation for --steps " +
+                               std::to_string(options.steps));
+  }
 
   std::map<std::string, std::vector<double>> expectedParameters;
   for (const auto& parameter : scenario->at("parameters"))
@@ -1610,7 +2002,7 @@ runVerify(const VerifyArguments& options)
                "prepared model carries no training binding");
 
   TrainingSpec spec;
-  spec.mode = TrainingReplicaMode::SyncDp;
+  spec.mode = fedAvg ? TrainingReplicaMode::FedAvg : TrainingReplicaMode::SyncDp;
   spec.replicas = static_cast<std::uint64_t>(roles.size());
   spec.optimizer.kind = TrainingOptimizerKind::Sgd;
   spec.optimizer.learningRate = kLearningRate;
@@ -1623,21 +2015,29 @@ runVerify(const VerifyArguments& options)
                   0, roles[index].rows, kBatchRows};
     spec.roles.push_back(role);
   }
-  for (std::uint64_t step = 0; step < options.steps; ++step) {
-    TrainingStepAssignment assignment;
-    assignment.stepIndex = step;
-    for (std::size_t index = 0; index < roles.size(); ++index) {
-      const auto& range = roles[index].stepRanges[step];
-      TrainingStepRoleRange entry;
-      entry.roleIndex = index;
-      entry.range = {roles[index].shardId, roles[index].shardVersion,
-                     roles[index].shardDigest, range.first, range.second, kBatchRows};
-      assignment.ranges.push_back(entry);
-      accumulation = std::max(accumulation, (range.second + kBatchRows - 1) / kBatchRows);
-    }
-    spec.steps.push_back(assignment);
+  if (fedAvg) {
+    // A federated plan carries rounds instead of steps and never accumulates
+    // gradients: every member applies its own per-batch mean gradient locally.
+    spec.rounds = options.rounds;
+    spec.accumulation = 1;
   }
-  spec.accumulation = accumulation;
+  else {
+    for (std::uint64_t step = 0; step < options.steps; ++step) {
+      TrainingStepAssignment assignment;
+      assignment.stepIndex = step;
+      for (std::size_t index = 0; index < roles.size(); ++index) {
+        const auto& range = roles[index].stepRanges[step];
+        TrainingStepRoleRange entry;
+        entry.roleIndex = index;
+        entry.range = {roles[index].shardId, roles[index].shardVersion,
+                       roles[index].shardDigest, range.first, range.second, kBatchRows};
+        assignment.ranges.push_back(entry);
+        accumulation = std::max(accumulation, (range.second + kBatchRows - 1) / kBatchRows);
+      }
+      spec.steps.push_back(assignment);
+    }
+    spec.accumulation = accumulation;
+  }
 
   TrainingRequest request{prepared, spec, NativeRequestOptions{}};
   request.options.timeoutMs = 600000;
@@ -1654,9 +2054,11 @@ runVerify(const VerifyArguments& options)
   const auto result = handle.result(std::chrono::milliseconds(600000));
   const auto trained = result.training();
 
-  report.check("committed-steps", trained.finalVersion == options.steps,
+  const auto expectedVersion = fedAvg ? options.rounds : options.steps;
+  report.check(fedAvg ? "committed-rounds" : "committed-steps",
+               trained.finalVersion == expectedVersion,
                "final version " + std::to_string(trained.finalVersion) + " differs from " +
-               std::to_string(options.steps));
+               std::to_string(expectedVersion));
   report.check("member-count", trained.memberCount == roles.size(),
                "member count " + std::to_string(trained.memberCount) + " differs from " +
                std::to_string(roles.size()));
@@ -1670,7 +2072,9 @@ runVerify(const VerifyArguments& options)
   const auto reloaded = TrainingResult::load(resultPath, program, expectedDigest);
   report.check("result-reload", true, "");
 
-  const bool singleStep = options.steps == 1;
+  // A FedAvg round already carries several local steps and one aggregation, so
+  // it always uses the accumulated Spec 294 bounds.
+  const bool singleStep = !fedAvg && options.steps == 1;
   const double parameterAtol = singleStep ? kSingleStepAtol : kAccumulatedAtol;
   const double parameterRtol = singleStep ? kSingleStepRtol : kAccumulatedRtol;
 
@@ -1696,7 +2100,7 @@ runVerify(const VerifyArguments& options)
   }
 
   // The first step moves only B because B starts at zero; later steps move A.
-  if (options.steps >= 2) {
+  if (expectedVersion >= 2) {
     // The first step leaves A untouched because B starts at zero; a later step
     // must move A. The initial values come from the program, not the result.
     const auto& layout = program.layout();
@@ -1717,13 +2121,11 @@ runVerify(const VerifyArguments& options)
                  "no A factor moved although B was non-zero after the first step");
   }
 
-  // DP-specific properties of a multi-replica plan.
-  if (roles.size() > 1) {
-    // The sealed training template the Providers executed is rebuilt here from
-    // this request's own facts; the result reports the digest of the template
-    // it committed, so an equal digest ties the executed plan to this spec.
+  // Sealed parameter byte table of the prepared training binding, in port
+  // order; both multi-replica plan checks rebuild the template from it.
+  const auto parameterByteSizes = [&program, &prepared] () {
     const auto& binding = *prepared.trainingBinding();
-    std::vector<std::uint64_t> parameterByteSizes;
+    std::vector<std::uint64_t> sizes;
     for (const auto& name : binding.inputPorts) {
       if (name == TRAINING_FEATURES_INPUT || name == TRAINING_LABELS_INPUT ||
           name == TRAINING_MASK_INPUT)
@@ -1737,8 +2139,17 @@ runVerify(const VerifyArguments& options)
       std::uint64_t elements = 1;
       for (const auto dimension : found->shape)
         elements *= static_cast<std::uint64_t>(dimension);
-      parameterByteSizes.push_back(elements * sizeof(float));
+      sizes.push_back(elements * sizeof(float));
     }
+    return sizes;
+  }();
+
+  // DP-specific properties of a multi-replica plan.
+  if (!fedAvg && roles.size() > 1) {
+    // The sealed training template the Providers executed is rebuilt here from
+    // this request's own facts; the result reports the digest of the template
+    // it committed, so an equal digest ties the executed plan to this spec.
+    const auto& binding = *prepared.trainingBinding();
     const auto plan = buildNativeTrainingPlanV1(spec,
       nativeTrainingGeometryFromLayout(program.layout()), binding.programDigest,
       binding.layoutDigest, binding.initializerDigest, binding.frozenBaseDigest,
@@ -1847,6 +2258,204 @@ runVerify(const VerifyArguments& options)
     }
   }
 
+  // FedAvg-specific properties of the sealed multi-replica plan.
+  if (fedAvg) {
+    const auto& binding = *prepared.trainingBinding();
+    const auto plan = buildNativeTrainingPlanV1(spec,
+      nativeTrainingGeometryFromLayout(program.layout()), binding.programDigest,
+      binding.layoutDigest, binding.initializerDigest, binding.frozenBaseDigest,
+      binding.trainingSourceDigest, binding.trainingGraphDigest, parameterByteSizes);
+    const auto expectedPlanDigest =
+      nativePlanningDigest(nativeCanonicalJson(plan.canonicalJson()));
+    report.check("fedavg-sealed-plan", trained.planDigest == expectedPlanDigest,
+                 "result plan digest " + trained.planDigest +
+                 " differs from the plan this request sealed " + expectedPlanDigest);
+    report.check("fedavg-sealed-spec",
+                 plan.spec.mode == TrainingReplicaMode::FedAvg && plan.spec.rounds == options.rounds &&
+                 plan.spec.accumulation == 1 && plan.spec.steps.empty(),
+                 "the sealed plan is not a federated plan of " + std::to_string(options.rounds) +
+                 " rounds without gradient accumulation");
+
+    const auto planRoles = plan.roles();
+    bool roleNamesMatch = planRoles.size() == roles.size();
+    for (std::size_t index = 0; roleNamesMatch && index < planRoles.size(); ++index)
+      roleNamesMatch = planRoles[index] == "trainer-" + std::to_string(index);
+    report.check("fedavg-sealed-roles", roleNamesMatch,
+                 "sealed role names are not trainer-0..trainer-N-1");
+
+    // No GRADIENT object exists in a federated round: the sealed plan carries no
+    // GRADIENT edge at all, and a member publishes only DELTA.
+    bool gradientEdge = false;
+    for (const auto& edge : plan.edges)
+      if (edge.operationKind == "GRADIENT")
+        gradientEdge = true;
+    report.check("fedavg-no-gradient-object", !gradientEdge,
+                 "the sealed federated plan carries a GRADIENT edge");
+
+    const auto edgeFor = [&plan] (const std::string& kind, const std::string& writer)
+      -> const NativeTrainingPlanEdgeV1* {
+      for (const auto& edge : plan.edges)
+        if (edge.operationKind == kind && edge.writers.size() == 1 &&
+            edge.writers.front() == writer)
+          return &edge;
+      return nullptr;
+    };
+    const auto coordinator = planRoles.front();
+    const std::vector<std::string> nonCoordinator(planRoles.begin() + 1, planRoles.end());
+    const std::vector<std::string> coordinatorOnly{coordinator};
+    std::string edgeBoundary;
+    for (const auto& role : nonCoordinator) {
+      if (!edgeBoundary.empty())
+        break;
+      const auto* delta = edgeFor("DELTA", role);
+      if (delta == nullptr)
+        edgeBoundary = "role " + role + " writes no DELTA edge";
+      else if (delta->readers != coordinatorOnly)
+        edgeBoundary = "the DELTA edge of " + role + " does not name the coordinator alone";
+    }
+    for (const auto& kind : {std::string("CANDIDATE"), std::string("START"),
+                             std::string("DECISION"), std::string("ADVANCE")}) {
+      if (!edgeBoundary.empty())
+        break;
+      const auto* edge = edgeFor(kind, coordinator);
+      if (edge == nullptr)
+        edgeBoundary = "the coordinator writes no " + kind + " edge";
+      else if (edge->readers != nonCoordinator)
+        edgeBoundary = "the " + kind + " edge readers are not the non-coordinator roles";
+    }
+    for (const auto& kind : {std::string("READY"), std::string("APPLIED"),
+                             std::string("COMPLETE")}) {
+      if (!edgeBoundary.empty())
+        break;
+      for (const auto& role : nonCoordinator) {
+        const auto* edge = edgeFor(kind, role);
+        if (edge == nullptr) {
+          edgeBoundary = "role " + role + " writes no " + kind + " edge";
+          break;
+        }
+        if (edge->readers != coordinatorOnly) {
+          edgeBoundary = "the " + kind + " edge of " + role +
+                         " does not name the coordinator alone";
+          break;
+        }
+      }
+    }
+    report.check("fedavg-sealed-edges", edgeBoundary.empty(), edgeBoundary);
+
+    std::string isolationBoundary;
+    std::set<std::string> shardIds;
+    for (std::size_t index = 0; index < roles.size() && isolationBoundary.empty(); ++index) {
+      const auto roleBinding = nativeTrainingRoleBindingFor(plan, index);
+      const std::vector<NativeTrainingShardIdentityV1> expected{
+        {roles[index].shardId, roles[index].shardVersion, roles[index].shardDigest}};
+      if (roleBinding.shards != expected)
+        isolationBoundary = "role " + std::to_string(index) + " is authorized for " +
+          std::to_string(roleBinding.shards.size()) +
+          " shard identities instead of exactly its own";
+      else if (!shardIds.insert(roles[index].shardId).second)
+        isolationBoundary = "two roles own the same shard identity " + roles[index].shardId;
+    }
+    report.check("fedavg-role-own-shard", isolationBoundary.empty(), isolationBoundary);
+
+    // Every member must take more than one local step and must keep a tail
+    // batch that is not a full batch.
+    std::string localBoundary;
+    for (std::size_t index = 0; index < roles.size() && localBoundary.empty(); ++index) {
+      const auto rows = roles[index].rows;
+      if (rows <= kBatchRows)
+        localBoundary = "role " + std::to_string(index) + " owns " + std::to_string(rows) +
+                        " rows, fewer than two local batches of " + std::to_string(kBatchRows);
+      else if (rows % kBatchRows == 0)
+        localBoundary = "role " + std::to_string(index) + " owns " + std::to_string(rows) +
+                        " rows and has no tail batch";
+    }
+    report.check("fedavg-local-steps-with-tail", localBoundary.empty(), localBoundary);
+
+    std::vector<float> committed;
+    for (const auto& parameter : reloaded.parameters)
+      committed.insert(committed.end(), parameter.values.begin(), parameter.values.end());
+    const auto recomputed = nativeTrainingParameterDigest(program.layout(), committed);
+    report.check("fedavg-committed-candidate", reloaded.parameterDigest == recomputed,
+                 "delivered candidate digest " + reloaded.parameterDigest +
+                 " does not describe the delivered parameters " + recomputed);
+    report.note("fedavg-round-start the FP64 expectation starts every round from the single "
+                "committed candidate on every member; this probe observes the committed version, "
+                "the member count, the sealed plan and the delivered parameters, not the "
+                "per-round per-member start state");
+    report.note("fedavg-no-gradient-object the sealed plan carries no GRADIENT edge; this probe "
+                "observes the sealed plan and the delivered result, not the objects each Provider "
+                "published on the wire");
+
+    // Discriminating alternatives: the delivered result must be outside the
+    // same tolerance of every wrong aggregation.
+    const auto& alternatives = reference.at("fedavg").at("alternatives");
+    const std::vector<std::pair<std::string, std::string>> discriminators{
+      {"fedavg-not-equal-weight-deltas", "equal_weight_deltas"},
+      {"fedavg-not-coordinator-excluded", "coordinator_excluded"},
+      {"fedavg-not-dropped-tail", "dropped_tail"}};
+    for (const auto& [name, key] : discriminators) {
+      std::map<std::string, std::vector<double>> alternative;
+      for (const auto& parameter : alternatives.at(key))
+        alternative[parameter.at("name").get<std::string>()] =
+          parameter.at("values").get<std::vector<double>>();
+      std::string divergence;
+      for (const auto& parameter : reloaded.parameters) {
+        const auto found = alternative.find(parameter.name);
+        if (found == alternative.end())
+          continue;
+        const auto violation = firstViolation(parameter.values, found->second, parameterAtol,
+                                              parameterRtol, parameter.name);
+        if (violation) {
+          divergence = *violation;
+          break;
+        }
+      }
+      report.check(name, !divergence.empty(),
+                   "the delivered result is indistinguishable from the " + key + " alternative");
+      if (!divergence.empty())
+        report.note(name + " first-divergence=" + divergence);
+    }
+
+    // The composed-product alternative (averaging the BA product instead of the
+    // A and B deltas) is reported, not asserted: for this fixture it stays
+    // inside the Spec 294 tolerance of the delivered result, so it cannot
+    // discriminate. The per-factor comparison above is the check that the A and
+    // B deltas are averaged separately.
+    {
+      std::map<std::string, std::vector<double>> alternative;
+      for (const auto& parameter : alternatives.at("product_space"))
+        alternative[parameter.at("name").get<std::string>()] =
+          parameter.at("values").get<std::vector<double>>();
+      double worst = -1.0;
+      double worstAllowed = 0.0;
+      std::size_t outside = 0;
+      for (const auto& parameter : reloaded.parameters) {
+        const auto found = alternative.find(parameter.name);
+        if (found == alternative.end())
+          continue;
+        for (std::size_t i = 0; i < parameter.values.size() && i < found->second.size(); ++i) {
+          const double allowed = parameterAtol + parameterRtol * std::abs(found->second[i]);
+          const double difference =
+            std::abs(static_cast<double>(parameter.values[i]) - found->second[i]);
+          if (difference > allowed)
+            ++outside;
+          if (difference > worst) {
+            worst = difference;
+            worstAllowed = allowed;
+          }
+        }
+      }
+      std::ostringstream note;
+      note << "fedavg-product-space-alternative max-divergence=" << worst
+           << " allowed=" << worstAllowed
+           << " elements-outside-tolerance=" << outside
+           << (outside == 0
+                 ? " (inside the Spec 294 tolerance for this fixture; not a discriminator)"
+                 : " (distinguishable from the delivered result)");
+      report.note(note.str());
+    }
+  }
+
   // Negative cases: a tampered file and a wrong expected digest are rejected.
   {
     const auto tamperedPath = temporary / "training-result-tampered.bin";
@@ -1946,11 +2555,14 @@ printUsage()
     << "usage: di-training-probe prepare --work-root DIR [--shard-id ID]\n"
     << "                                  [--shard-version V] [--requester-identity NAME]\n"
     << "                                  [--provider-identity NAME]... [--steps N]\n"
+    << "                                  [--mode sync-dp|fedavg] [--rounds N]\n"
     << "       di-training-probe verify --work-root DIR --requester-config DEPLOYMENT.json\n"
     << "                                 [--steps N] [--replicas N]\n"
+    << "                                 [--mode sync-dp|fedavg] [--rounds N]\n"
     << "  one --provider-identity per logical role; more than one writes one\n"
     << "  immutable shard, training configuration and printed argument line per\n"
-    << "  Provider identity, and prepare --steps fixes that layout's step table\n";
+    << "  Provider identity, and prepare --steps fixes that layout's step table;\n"
+    << "  --mode fedavg writes one whole shard per role and --rounds rounds\n";
 }
 
 } // namespace
@@ -1979,6 +2591,8 @@ main(int argc, char** argv)
         else if (option == "--requester-identity") options.requesterIdentity = value();
         else if (option == "--provider-identity") options.providerIdentities.push_back(value());
         else if (option == "--steps") options.steps = std::stoull(value());
+        else if (option == "--mode") options.mode = value();
+        else if (option == "--rounds") options.rounds = std::stoull(value());
         else throw std::invalid_argument("unknown option " + option);
       }
       if (options.workRoot.empty()) {
@@ -2000,14 +2614,32 @@ main(int argc, char** argv)
         else if (option == "--requester-config") options.requesterConfig = value();
         else if (option == "--steps") options.steps = std::stoull(value());
         else if (option == "--replicas") options.replicas = std::stoull(value());
+        else if (option == "--mode") options.mode = value();
+        else if (option == "--rounds") options.rounds = std::stoull(value());
         else throw std::invalid_argument("unknown option " + option);
       }
       if (options.workRoot.empty() || options.requesterConfig.empty()) {
         std::cerr << "di-training-probe: --work-root and --requester-config are required\n";
         return 2;
       }
-      if (std::find(kSupportedSteps.begin(), kSupportedSteps.end(), options.steps) ==
-          kSupportedSteps.end()) {
+      if (options.mode != "sync-dp" && options.mode != "fedavg") {
+        std::cerr << "di-training-probe: --mode must be sync-dp or fedavg\n";
+        return 2;
+      }
+      if (options.mode == "fedavg") {
+        if (std::find(kSupportedRounds.begin(), kSupportedRounds.end(), options.rounds) ==
+            kSupportedRounds.end()) {
+          std::cerr << "di-training-probe: --rounds must be one of 1, 2 or 3\n";
+          return 2;
+        }
+        if (options.replicas < 2 || options.replicas > kMaxReplicas) {
+          std::cerr << "di-training-probe: a FedAvg plan needs --replicas between 2 and "
+                    << kMaxReplicas << "\n";
+          return 2;
+        }
+      }
+      else if (std::find(kSupportedSteps.begin(), kSupportedSteps.end(), options.steps) ==
+               kSupportedSteps.end()) {
         std::cerr << "di-training-probe: --steps must be one of 1, 2 or 4\n";
         return 2;
       }

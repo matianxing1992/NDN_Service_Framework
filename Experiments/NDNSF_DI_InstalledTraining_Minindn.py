@@ -248,6 +248,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--namespace", default="/example/hello")
     parser.add_argument("--service", default=PROBE_SERVICE)
     parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--mode", choices=("sync-dp", "fedavg"), default="sync-dp",
+                        help="training replica mode of the sealed plan the probe submits")
+    parser.add_argument("--rounds", type=int, default=2,
+                        help="FedAvg round count; ignored for --mode sync-dp")
     parser.add_argument("--providers", type=int, default=1,
                         help="number of installed Providers (logical training roles) to start; "
                              "each gets its own identity, credentials and training configuration")
@@ -294,6 +298,8 @@ def main(argv: list[str] | None = None) -> int:
     if not 1 <= args.providers <= 4:
         raise SystemExit("--providers must be between 1 and 4 (the star topology has four "
                          "Provider nodes)")
+    if args.mode == "fedavg" and args.providers < 2:
+        raise SystemExit("--mode fedavg needs at least two Providers (one per federated role)")
     # One identity per logical training role. A single Provider keeps the
     # original identity, directory and node names unchanged.
     providers = [provider] if args.providers == 1 else [f"{provider}{index}"
@@ -319,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
                     "prefix": str(prefix), "work_root": str(work),
                     "topology": str(topology), "topology_sha256": digest_bytes(topology.read_bytes()),
                     "namespace": namespace, "service": service, "steps": args.steps,
+                    "mode": args.mode, "rounds": args.rounds,
                     "providers": args.providers,
                     "identities": {"controller": controller, "authority": authority,
                                    "requester": user, "provider": provider,
@@ -332,7 +339,9 @@ def main(argv: list[str] | None = None) -> int:
                        "--requester-identity", user]
     for identity in providers:
         prepare_command += ["--provider-identity", identity]
-    if args.providers > 1:
+    if args.mode == "fedavg":
+        prepare_command += ["--mode", "fedavg", "--rounds", str(args.rounds)]
+    elif args.providers > 1:
         prepare_command += ["--steps", str(args.steps)]
     prepared = run(prepare_command, cwd=work, timeout=300)
     prepare_text = prepared.stdout.decode(errors="replace")
@@ -346,7 +355,8 @@ def main(argv: list[str] | None = None) -> int:
                                       "FROZEN_BASE_DIGEST", "TRAINING_SOURCE_DIGEST",
                                       "TRAINING_GRAPH_DIGEST", "PREDICTION_SOURCE_DIGEST",
                                       "PREDICTION_GRAPH_DIGEST", "SHARD", "SUPPORTED_STEPS",
-                                      "REPLICAS", "LAYOUT_STEPS",
+                                      "REPLICAS", "LAYOUT_STEPS", "MODE", "LAYOUT_ROUNDS",
+                                      "SUPPORTED_ROUNDS",
                                       "PROVIDER_ARG", "PROVIDER_ROLE", "PROVIDER_NOTE",
                                       "CONTROLLER_GRANT_SERVICE",
                                       "CONTROLLER_NOTE", "VERIFY_COMMAND"))],
@@ -791,8 +801,11 @@ def main(argv: list[str] | None = None) -> int:
 
         # 6. Probe verify on the requester node, outside the source checkout.
         verify_command = [str(probe), "verify", "--work-root", str(probe_root),
-                          "--requester-config", str(requester_config_path),
-                          "--steps", str(args.steps)]
+                          "--requester-config", str(requester_config_path)]
+        if args.mode == "fedavg":
+            verify_command += ["--mode", "fedavg", "--rounds", str(args.rounds)]
+        else:
+            verify_command += ["--steps", str(args.steps)]
         if args.providers > 1:
             verify_command += ["--replicas", str(args.providers)]
         verify_env = node_env("requester", homes["requester"], log=args.actor_log)
