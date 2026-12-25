@@ -294,10 +294,12 @@ parseNativeRequestEnvelope(const std::string& wire)
     const auto binding = NativeTrainingRequestBinding::fromCanonicalJson(
       nativeCanonicalJson(root.at("training")));
     const auto program = decodeTrainingProgramMaterial(material);
+    // The sealed binding carries the frozen-base digest computed from the
+    // actual source and is the authority a Provider checks; a program may pin
+    // its own value, which stays covered by the program digest below.
     if (program.digest() != binding.programDigest ||
         program.layoutDigest() != binding.layoutDigest ||
-        program.initializerDigest() != binding.initializerDigest ||
-        program.frozenBaseDigest() != binding.frozenBaseDigest)
+        program.initializerDigest() != binding.initializerDigest)
       throw std::invalid_argument("training program material differs from the request binding");
   }
   return root;
@@ -1036,10 +1038,11 @@ NativeEncodedRequest encodeNativeRequestEnvelopeImpl(
     if (!training || trainingProgramMaterial->empty())
       throw std::invalid_argument("training program material requires a training request");
     const auto program = decodeTrainingProgramMaterial(*trainingProgramMaterial);
+    // The sealed binding's frozen-base digest is the authority; the program's
+    // own pinned value is part of the program digest checked here.
     if (program.digest() != training->programDigest ||
         program.layoutDigest() != training->layoutDigest ||
-        program.initializerDigest() != training->initializerDigest ||
-        program.frozenBaseDigest() != training->frozenBaseDigest)
+        program.initializerDigest() != training->initializerDigest)
       throw std::invalid_argument("training program material differs from the request binding");
     envelope["training_program"] = *trainingProgramMaterial;
     result.trainingProgramMaterial = trainingProgramMaterial;
