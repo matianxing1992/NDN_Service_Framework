@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-state-store.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-local.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -141,6 +142,87 @@ TrainingStateStore::commit(TrainingDecisionRecord decision,
   m_version = decision.version;
   m_lastDecision = decision;
   return decision;
+}
+
+namespace {
+
+/** Validate one committed state's own consistency against the layout. */
+void
+requireConsistentCommittedState(const TrainingLayout& layout,
+                                const TrainingCommittedState& state)
+{
+  if (state.version == 0)
+    throw std::invalid_argument("training committed state holds no version");
+  if (state.parameters.size() != static_cast<std::size_t>(layout.parameterCount()))
+    throw std::invalid_argument("training committed state differs from the layout parameter count");
+  if (state.updates < state.version)
+    throw std::invalid_argument("training committed state update count precedes its version");
+  if (state.decisions.empty())
+    throw std::invalid_argument("training committed state carries no applied decision");
+  for (std::size_t index = 0; index < state.decisions.size(); ++index) {
+    const auto& decision = state.decisions[index];
+    if (decision.version == 0 || decision.attemptEpoch == 0)
+      throw std::invalid_argument("training committed state decision lacks an attempt or version");
+    if (decision.members.empty() ||
+        !std::is_sorted(decision.members.begin(), decision.members.end()) ||
+        std::adjacent_find(decision.members.begin(), decision.members.end()) !=
+          decision.members.end()) {
+      throw std::invalid_argument("training committed state decision member set is invalid");
+    }
+    if (index != 0 && decision.version <= state.decisions[index - 1].version)
+      throw std::invalid_argument("training committed state decisions are not ascending");
+  }
+  const auto& last = state.decisions.back();
+  if (last.version != state.version)
+    throw std::invalid_argument("training committed state decision does not describe its version");
+  if (last.parameterDigest != nativeTrainingParameterDigest(layout, state.parameters))
+    throw std::invalid_argument(
+      "training committed state decision does not describe its parameters");
+  // Reuse the executor's own moment rules: sizes, finiteness and the step
+  // counter must agree with the completed updates.
+  TrainingLocalState local;
+  local.parameters = state.parameters;
+  local.adam = state.adam;
+  local.updates = state.updates;
+  local.validate(state.parameters.size());
+}
+
+} // namespace
+
+TrainingCommittedState
+TrainingStateStore::saveCheckpoint(TrainingCommittedState committedState) const
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (committedState.version != m_version)
+    throw std::invalid_argument("training committed state differs from the committed version");
+  if (committedState.parameters != m_parameters)
+    throw std::invalid_argument("training committed state differs from the committed parameters");
+  requireConsistentCommittedState(m_layout, committedState);
+  if (m_lastDecision) {
+    const auto& last = committedState.decisions.back();
+    if (last.planDigest != m_lastDecision->planDigest ||
+        last.requestId != m_lastDecision->requestId ||
+        last.attemptEpoch != m_lastDecision->attemptEpoch ||
+        last.version != m_lastDecision->version ||
+        last.members != m_lastDecision->members ||
+        last.parameterDigest != m_lastDecision->parameterDigest) {
+      throw std::invalid_argument(
+        "training committed state decision differs from the committed decision");
+    }
+  }
+  return committedState;
+}
+
+void
+TrainingStateStore::restoreCommittedState(TrainingCommittedState state)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (m_version != 0 || m_lastDecision)
+    throw std::logic_error("training state store restores only into a fresh store");
+  requireConsistentCommittedState(m_layout, state);
+  m_parameters = std::move(state.parameters);
+  m_version = state.version;
+  m_lastDecision = std::move(state.decisions.back());
 }
 
 } // namespace ndnsf::di

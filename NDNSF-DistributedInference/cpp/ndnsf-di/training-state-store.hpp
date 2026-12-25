@@ -2,6 +2,7 @@
 #define NDNSF_DISTRIBUTED_INFERENCE_TRAINING_STATE_STORE_HPP
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-optimizer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program.hpp"
 
 #include <cstdint>
@@ -45,6 +46,23 @@ std::string
 nativeTrainingParameterDigest(const TrainingLayout& layout,
                               const std::vector<float>& parameters);
 
+/** Committed state one snapshot saves: the committed parameters of one
+ *  version, the optimizer moments and step number that version holds, and the
+ *  credentials of the decisions applied up to it. */
+struct TrainingCommittedState
+{
+  /** Committed global version; at least one. */
+  std::uint64_t version = 0;
+  /** Committed parameters in layout order. */
+  std::vector<float> parameters;
+  /** Optimizer moments of the committed version. */
+  AdamWState adam;
+  /** Completed optimizer updates; at least `version`. */
+  std::uint64_t updates = 0;
+  /** Applied decision credentials, in ascending version order. */
+  std::vector<TrainingDecisionRecord> decisions;
+};
+
 /**
  * Minimal local decision record plus one atomic parameter switch.
  *
@@ -55,7 +73,9 @@ nativeTrainingParameterDigest(const TrainingLayout& layout,
  * member set and a parameter digest that does not describe the candidate are
  * all rejected with the committed version and parameters unchanged.
  *
- * The snapshot option is deliberately not opened here.
+ * The store itself never persists anything: it validates the committed state
+ * a snapshot may save and installs a verified restored state, while the
+ * snapshot file and its protected reference are owned by the checkpoint store.
  */
 class TrainingStateStore
 {
@@ -93,6 +113,33 @@ public:
    */
   TrainingDecisionRecord commit(TrainingDecisionRecord decision,
                                 const std::vector<float>& candidate);
+
+  /**
+   * Validate the committed state a snapshot may save.
+   *
+   * The store stays the only authority on what is committed: `committedState`
+   * must carry exactly the committed parameters and version, a moment and
+   * update count consistent with that version, and applied decision credentials
+   * whose last entry describes the committed version. Nothing is persisted
+   * here; the caller writes the returned state.
+   *
+   * @throws std::invalid_argument when the state does not describe the
+   *         committed version.
+   */
+  TrainingCommittedState
+  saveCheckpoint(TrainingCommittedState committedState) const;
+
+  /**
+   * Install one verified committed state as this store's committed state.
+   *
+   * Only a fresh store may be restored, so a restored snapshot can never
+   * overwrite or replay a version this store already committed.
+   *
+   * @throws std::logic_error when this store already committed a version, and
+   *         std::invalid_argument when the state is not self-consistent.
+   */
+  void
+  restoreCommittedState(TrainingCommittedState state);
 
 private:
   const std::string m_planDigest;

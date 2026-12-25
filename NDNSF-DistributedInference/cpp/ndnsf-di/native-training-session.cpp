@@ -106,10 +106,33 @@ NativeTrainingSession::NativeTrainingSession(Admission admission)
     throw std::invalid_argument("training program geometry differs from the sealed plan");
   }
 
-  // The snapshot option is not open: a plan that needs it must not start a
-  // session.
+  // The snapshot option is admitted only with the ports that own it. With no
+  // save configuration nothing may persist parameters, moments or samples, so
+  // a snapshot store or publisher is refused outright.
+  const auto& checkpointing = m_admission.checkpointing;
+  const bool coordinator = m_admission.binding.roleIndex == 0;
+  if (plan.spec.checkpointEvery != 0) {
+    if (!coordinator && (checkpointing.store || checkpointing.publisher)) {
+      throw std::invalid_argument("only the training coordinator may save a snapshot");
+    }
+    if (coordinator && (!checkpointing.store || !checkpointing.publisher ||
+                        checkpointing.saverIdentity.empty() ||
+                        checkpointing.producerPrefix.empty())) {
+      throw std::invalid_argument(
+        "training snapshot saving requires a store, a publisher and a Producer identity");
+    }
+  }
+  else if (checkpointing.store || checkpointing.publisher) {
+    throw std::invalid_argument(
+      "training session admits no snapshot store without a save interval");
+  }
+  if (!plan.spec.restoreReference.empty() &&
+      (!checkpointing.source || !checkpointing.originalAttemptActive)) {
+    throw std::invalid_argument(
+      "training restore requires an authorized snapshot source and an original attempt check");
+  }
   if (plan.spec.checkpointEvery != 0 || !plan.spec.restoreReference.empty())
-    throw std::invalid_argument("training session does not admit the snapshot option");
+    m_contract = TrainingCheckpointContract::fromPlan(plan);
   if (plan.spec.replicas == 1) {
     // A single-replica plan carries no edge and keeps the local path.
     if (!plan.edges.empty())
@@ -150,6 +173,8 @@ NativeTrainingSession::start()
                                                  m_admission.attemptEpoch,
                                                  m_admission.program.layout(),
                                                  m_state.parameters);
+  if (!plan.spec.restoreReference.empty())
+    loadCheckpoint(plan.spec.restoreReference, *m_contract);
   m_started = true;
   report("start");
 }
@@ -219,7 +244,7 @@ NativeTrainingSession::report(const std::string& phase, const std::string& failu
     {"local_batch", m_localBatches},
     {"local_valid_samples", m_localValidSamples},
     {"loss_basis", m_coordinator ? "global" : "local"},
-    {"latest_snapshot_digest", std::string{}},
+    {"latest_snapshot_digest", m_latestSnapshotReference},
     {"failure_boundary", failureBoundary},
     {"sequence", sequence}};
   NativeTrainingProgressReport entry;
@@ -286,14 +311,231 @@ NativeTrainingSession::releaseTrainingState()
 }
 
 void
+NativeTrainingSession::requireWaitNotExpired()
+{
+  if (!m_admission.waitDeadline)
+    return;
+  if (std::chrono::steady_clock::now() >= m_admission.waitDeadline()) {
+    // A timeout says nothing about any other node: no rollback, reselection or
+    // resume is implied, and no state changes here.
+    throw std::runtime_error(
+      "training wait deadline expired; no peer state is implied by this timeout");
+  }
+}
+
+std::shared_future<void>
+NativeTrainingSession::boundedWait(std::shared_future<void> token)
+{
+  if (!m_admission.waitDeadline)
+    return token;
+  const auto deadline = m_admission.waitDeadline();
+  // The parked wait becomes ready at the earliest of its own completion and the
+  // deadline; the observer never submits work to the Face.
+  return std::async(std::launch::async, [token, deadline] {
+    token.wait_until(deadline);
+  }).share();
+}
+
+void
+NativeTrainingSession::requireNoRecordedDecisions()
+{
+  const auto& log = m_admission.checkpointing.decisions;
+  if (!log)
+    return;
+  switch (log->scan(m_planDigest, m_admission.requestId, m_admission.attemptEpoch)) {
+    case TrainingDecisionScan::None:
+      return;
+    case TrainingDecisionScan::Decided:
+      throw std::runtime_error(
+        "training attempt already holds committed decisions; its terminal response must be "
+        "refetched instead of re-executed");
+    case TrainingDecisionScan::ReadFailure:
+      throw std::runtime_error(
+        "training attempt decision history cannot be read; its state is unknown");
+  }
+  throw std::logic_error("training decision scan returned no outcome");
+}
+
+bool
+NativeTrainingSession::commitDecision(TrainingDecisionRecord decision,
+                                      const std::vector<float>& candidate)
+{
+  const auto& log = m_admission.checkpointing.decisions;
+  if (!log) {
+    m_store->commit(decision, candidate);
+    return true;
+  }
+  // Every role of one attempt keeps its own restricted decision log, so a slot
+  // of this attempt is only ever written by this session.
+  const TrainingDecisionKey key{decision.planDigest, decision.requestId, decision.attemptEpoch,
+                                decision.version};
+  TrainingDecisionRecord recorded;
+  const auto state = log->lookup(key, &recorded);
+  if (state == TrainingDecisionLookup::ReadFailure)
+    throw std::runtime_error("training decision slot exists but cannot be read");
+  if (state == TrainingDecisionLookup::Decided) {
+    // Only an identical decision may reuse the slot, and the package it
+    // describes is already published: it is never republished under its
+    // original name.
+    if (nativeTrainingDecisionRecordCanonical(recorded) !=
+        nativeTrainingDecisionRecordCanonical(decision)) {
+      throw std::invalid_argument("training decision slot already holds a different decision");
+    }
+    if (m_committedVersion != decision.version) {
+      throw std::runtime_error(
+        "training decision was already published by another attempt; it is not re-executed");
+    }
+    return false;
+  }
+  m_store->commit(decision, candidate);
+  // The decision is recorded before its package is published, so a crash never
+  // leaves a published decision without a record.
+  log->record(decision);
+  return true;
+}
+
+void
+NativeTrainingSession::loadCheckpoint(const std::string& reference,
+                                      const TrainingCheckpointContract& contract)
+{
+  const auto& checkpointing = m_admission.checkpointing;
+  if (!checkpointing.source || !checkpointing.originalAttemptActive)
+    throw std::logic_error("training restore requires an authorized snapshot source");
+  if (checkpointing.originalAttemptActive()) {
+    throw std::runtime_error(
+      "the original attempt of this snapshot may still continue; restore is refused");
+  }
+  const auto wire = checkpointing.source->recover(reference);
+  if (nativeTrainingCheckpointReference(wire) != reference)
+    throw std::invalid_argument("recovered training snapshot differs from the named reference");
+  const auto snapshot = decodeTrainingCheckpoint(wire, contract);
+  // A restore is an explicit new branch: it names the reference with a new
+  // request and a new attempt, and it never claims the original attempt's work.
+  if (snapshot.originalRequestId == m_admission.requestId ||
+      snapshot.originalAttemptEpoch == m_admission.attemptEpoch) {
+    throw std::invalid_argument("training restore requires a new request and a new attempt");
+  }
+  const auto& layout = m_admission.program.layout();
+  if (nativeTrainingParameterDigest(layout, snapshot.parameters) != snapshot.parameterDigest)
+    throw std::invalid_argument("training snapshot parameters differ from this program layout");
+  const auto expectedRanges = trainingNextRanges(*m_admission.plan, snapshot.completedVersion);
+  if (snapshot.nextRanges.size() != expectedRanges.size()) {
+    throw std::invalid_argument("training snapshot next ranges differ from the sealed plan");
+  }
+  for (std::size_t index = 0; index < expectedRanges.size(); ++index) {
+    const auto& actual = snapshot.nextRanges[index];
+    const auto& expected = expectedRanges[index];
+    if (actual.id != expected.id || actual.version != expected.version ||
+        actual.digest != expected.digest || actual.begin != expected.begin ||
+        actual.count != expected.count || actual.batchRows != expected.batchRows) {
+      throw std::invalid_argument("training snapshot next ranges differ from the sealed plan");
+    }
+  }
+
+  TrainingCommittedState state;
+  state.version = snapshot.completedVersion;
+  state.parameters = snapshot.parameters;
+  state.adam = snapshot.adam;
+  state.updates = snapshot.updates;
+  state.decisions = snapshot.decisions;
+  m_store->restoreCommittedState(std::move(state));
+  m_state.parameters = snapshot.parameters;
+  m_state.adam = snapshot.adam;
+  m_state.updates = snapshot.updates;
+  m_committedVersion = snapshot.completedVersion;
+  m_localSteps = snapshot.completedVersion;
+  m_latestSnapshotReference = reference;
+}
+
+void
+NativeTrainingSession::saveCommittedCheckpoint()
+{
+  const auto& plan = *m_admission.plan;
+  const auto& checkpointing = m_admission.checkpointing;
+  if (plan.spec.checkpointEvery == 0 || !m_coordinator || !m_contract)
+    return;
+  if (m_committedVersion == 0 || m_committedVersion % plan.spec.checkpointEvery != 0 ||
+      m_savedVersion == m_committedVersion) {
+    return;
+  }
+
+  TrainingCommittedState state;
+  state.version = m_committedVersion;
+  state.parameters = m_state.parameters;
+  state.adam = m_state.adam;
+  state.updates = m_state.updates;
+  if (checkpointing.decisions) {
+    std::vector<TrainingDecisionRecord> records;
+    const auto scan = checkpointing.decisions->scan(m_planDigest, m_admission.requestId,
+                                                    m_admission.attemptEpoch, &records);
+    if (scan != TrainingDecisionScan::Decided)
+      throw std::runtime_error("training snapshot has no complete decision credentials");
+    state.decisions = std::move(records);
+  }
+  else {
+    const auto last = m_store->lastDecision();
+    if (!last)
+      throw std::logic_error("training snapshot has no committed decision");
+    state.decisions = {*last};
+  }
+  state = m_store->saveCheckpoint(std::move(state));
+
+  TrainingCheckpointSnapshot snapshot;
+  snapshot.contract = *m_contract;
+  snapshot.completedVersion = state.version;
+  snapshot.parentVersion = state.version - 1;
+  snapshot.parameters = state.parameters;
+  snapshot.parameterDigest = state.decisions.back().parameterDigest;
+  snapshot.adam = state.adam;
+  snapshot.updates = state.updates;
+  snapshot.nextRanges = trainingNextRanges(plan, state.version);
+  snapshot.decisions = state.decisions;
+  snapshot.originalRequestId = m_admission.requestId;
+  snapshot.originalAttemptEpoch = m_admission.attemptEpoch;
+  snapshot.saverIdentity = checkpointing.saverIdentity;
+
+  // The store writes the file and publishes its immutable Producer-owned
+  // reference only once that file is complete.
+  TrainingCheckpointPublication publication;
+  publication.publisher = checkpointing.publisher;
+  publication.saverIdentity = checkpointing.saverIdentity;
+  publication.producerPrefix = checkpointing.producerPrefix;
+  const auto file = checkpointing.store->saveCheckpoint(std::move(snapshot), publication);
+  m_latestSnapshotReference = file.reference;
+  m_savedVersion = state.version;
+}
+
+void
 NativeTrainingSession::release()
 {
-  // Stop producing first: an outstanding read is cancelled before any retained
-  // object is dropped. The invocation owner drains the transport afterwards.
+  // The owner released this session itself, so a later advance reports the
+  // terminal state instead of the failure that may have ended it.
+  m_ownerReleased = true;
+  teardown();
+}
+
+void
+NativeTrainingSession::teardown()
+{
+  // Teardown is idempotent: a second call must not cancel and drain the
+  // transport again or re-drop state another path already released.
+  if (m_released) return;
+  // Stop producing first: a released session never advances again.
+  m_released = true;
+  // Cancel and drain outstanding I/O before any retained object is dropped.
   if (m_transport) {
     auto* cancellable = dynamic_cast<PromptCancellableDependencyIo*>(m_transport->io.get());
-    if (cancellable != nullptr) cancellable->cancelPendingPrefetches();
+    if (cancellable != nullptr) {
+      try { cancellable->cancelPendingPrefetches(); }
+      catch (const std::exception& error) { m_releaseFailure = error.what(); }
+      try { cancellable->drainPendingPrefetches(); }
+      catch (const std::exception& error) {
+        if (m_releaseFailure.empty())
+          m_releaseFailure = error.what();
+      }
+    }
   }
+  // Then release the working copies and the cache references.
   clearRound();
   m_transport.reset();
   m_wake.reset();
@@ -304,7 +546,9 @@ NativeTrainingSession::release()
   m_admission.executionGuard = {};
   m_admission.progressSink = {};
   m_admission.program = TrainingProgram{};
-  m_released = true;
+  m_admission.checkpointing = NativeTrainingCheckpointing{};
+  // Leases are owned by the invocation owner and are released after this
+  // session reports its terminal state.
 }
 
 const std::vector<std::uint8_t>&
@@ -439,6 +683,7 @@ NativeTrainingSession::startObjectFetch(const DependencyEdge& edge)
 {
   ObjectFetch fetch;
   fetch.edge = edge;
+  fetch.generation = m_generation;
   const auto wake = m_wake;
   auto* cancellable = dynamic_cast<PromptCancellableDependencyIo*>(m_transport->io.get());
   std::optional<PromptCancellableDependencyIo::PrefetchOperation> operation;
@@ -556,6 +801,14 @@ NativeTrainingSession::requireSealedSampleCount(const std::string& writer,
 std::optional<NativeTrainingAdvanceResult>
 NativeTrainingSession::awaitObjects(const std::vector<ObjectRequest>& requests)
 {
+  // A late package of an earlier round can never revive a work item: its read
+  // is dropped and the current round starts its own.
+  for (auto entry = m_fetches.begin(); entry != m_fetches.end();) {
+    if (entry->second.generation != m_generation)
+      entry = m_fetches.erase(entry);
+    else
+      ++entry;
+  }
   for (const auto& request : requests) {
     if (m_fetches.count(request.key) != 0 || m_admitted.count(request.key) != 0) continue;
     const auto edge = deriveTrainingObjectEdge(sealedInputEdge(request.kind, request.writer),
@@ -571,7 +824,7 @@ NativeTrainingSession::awaitObjects(const std::vector<ObjectRequest>& requests)
     if (entry == m_fetches.end())
       throw std::logic_error("training object read disappeared");
     if (entry->second.result.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-      return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait, token};
+      return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait, boundedWait(token)};
   }
 
   bool refetched = false;
@@ -601,7 +854,7 @@ NativeTrainingSession::awaitObjects(const std::vector<ObjectRequest>& requests)
     m_fetches.erase(entry);
   }
   if (refetched)
-    return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait, m_wake->arm()};
+    return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait, boundedWait(m_wake->arm())};
   return std::nullopt;
 }
 
@@ -932,6 +1185,9 @@ NativeTrainingSession::verifyCandidate()
 void
 NativeTrainingSession::clearRound()
 {
+  // Every outstanding read of this round belongs to an earlier generation and
+  // can no longer be admitted.
+  ++m_generation;
   m_fetches.clear();
   m_admitted.clear();
   m_retained.clear();
@@ -1009,7 +1265,8 @@ NativeTrainingSession::advanceMulti()
             throw std::runtime_error(
               "training shard source returned no reader and no pending load");
           }
-          return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait, step.load.pending};
+          return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait,
+                                             boundedWait(step.load.pending)};
         }
         if (m_admission.executionGuard) m_admission.executionGuard();
         report("computing");
@@ -1159,16 +1416,30 @@ NativeTrainingSession::advanceMulti()
         decision.version = m_roundVersion + 1;
         decision.members = m_memberNames;
         decision.parameterDigest = m_candidateDigest;
-        m_store->commit(decision, m_candidate.parameters);
-        m_state = m_candidate;
-        m_committedVersion = decision.version;
+        const bool publish = commitDecision(decision, m_candidate.parameters);
+        if (publish) {
+          m_state = m_candidate;
+          m_committedVersion = decision.version;
+        }
         auto facts = baseFacts("DECISION", 0);
         facts.version = decision.version;
         facts.decision = "commit";
         facts.candidateDigest = m_candidateDigest;
         facts.members = m_roles;
         facts.totalValidSamples = m_roundSamples;
-        publishObject("DECISION", 0, facts, {});
+        // An already recorded decision keeps its published package; it is never
+        // republished under its original name. An unknown outcome of the
+        // publication itself is resolved from the record on the next advance,
+        // so it does not end the attempt.
+        if (publish) {
+          try {
+            publishObject("DECISION", 0, facts, {});
+          }
+          catch (const std::exception&) {
+            m_publishOutcomeUnknown = true;
+            throw;
+          }
+        }
         report("applied");
         m_phase = RoundPhase::Applied;
         break;
@@ -1191,15 +1462,19 @@ NativeTrainingSession::advanceMulti()
         decision.version = facts.version;
         decision.members = m_memberNames;
         decision.parameterDigest = m_candidateDigest;
-        m_store->commit(decision, m_candidate.parameters);
-        m_state = m_candidate;
-        m_committedVersion = decision.version;
-        ++m_localSteps;
+        const bool publish = commitDecision(decision, m_candidate.parameters);
+        if (publish) {
+          m_state = m_candidate;
+          m_committedVersion = decision.version;
+          ++m_localSteps;
+        }
         report("applied");
-        auto applied = baseFacts("APPLIED", 0);
-        applied.version = decision.version;
-        applied.candidateDigest = m_candidateDigest;
-        publishObject("APPLIED", 0, applied, {});
+        if (publish) {
+          auto applied = baseFacts("APPLIED", 0);
+          applied.version = decision.version;
+          applied.candidateDigest = m_candidateDigest;
+          publishObject("APPLIED", 0, applied, {});
+        }
         m_phase = RoundPhase::Advance;
         break;
       }
@@ -1212,6 +1487,9 @@ NativeTrainingSession::advanceMulti()
             throw std::runtime_error("training Applied does not describe the decided version");
         }
         const auto finalStep = m_committedVersion >= m_totalSteps;
+        // Every member has Applied, so the replicas are identical at this global
+        // boundary and one snapshot may be saved.
+        saveCommittedCheckpoint();
         auto facts = baseFacts("ADVANCE", 0);
         facts.version = m_committedVersion;
         facts.candidateDigest = m_candidateDigest;
@@ -1276,11 +1554,27 @@ NativeTrainingSession::advanceMulti()
 NativeTrainingAdvanceResult
 NativeTrainingSession::advance()
 {
-  // A released session stays terminal: the worker must be able to observe the
-  // terminal state after release without resurrecting any retained state.
-  if (m_released || m_terminal)
+  if (m_terminal)
     return NativeTrainingAdvanceResult{NativeTrainingAdvance::Terminal, {}};
+  if (m_released) {
+    // A released session stays terminal: the worker must be able to observe the
+    // terminal state after release without resurrecting any retained state. An
+    // attempt that failed keeps reporting that failure instead, so an ended
+    // attempt is never read as a completed one.
+    if (!m_ownerReleased && m_failure)
+      std::rethrow_exception(m_failure);
+    return NativeTrainingAdvanceResult{NativeTrainingAdvance::Terminal, {}};
+  }
+  // An attempt whose decisions already survived a restart is never re-executed
+  // from an empty state; its original terminal response must be refetched
+  // instead. The refusal precedes every other step and repeats on every
+  // advance, because nothing of the attempt may run.
+  if (!m_started)
+    requireNoRecordedDecisions();
+  // A stale marker must never turn a later failure into a retryable one.
+  m_publishOutcomeUnknown = false;
   try {
+    requireWaitNotExpired();
     if (m_admission.executionGuard) m_admission.executionGuard();
     if (!m_executor) start();
     // A multi-replica plan drives the sealed edge classes; the local path below
@@ -1297,7 +1591,8 @@ NativeTrainingSession::advance()
         throw std::runtime_error("training shard source returned no reader and no pending load");
       // Park the caller: the worker returns its thread and resumes through its
       // own wait/ready queues once the shard becomes readable.
-      return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait, step.load.pending};
+      return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait,
+                                         boundedWait(step.load.pending)};
     }
 
     if (m_admission.executionGuard) m_admission.executionGuard();
@@ -1327,20 +1622,34 @@ NativeTrainingSession::advance()
     decision.members = {m_admission.role};
     decision.parameterDigest = nativeTrainingParameterDigest(
       m_admission.program.layout(), next.parameters);
-    m_store->commit(decision, next.parameters);
-    m_state = std::move(next);
-    m_committedVersion = decision.version;
-    ++m_localSteps;
+    const bool publish = commitDecision(decision, next.parameters);
+    if (publish) {
+      m_state = std::move(next);
+      m_committedVersion = decision.version;
+      ++m_localSteps;
+    }
     report("applied");
+    saveCommittedCheckpoint();
     if (m_committedVersion < m_totalSteps) report("advance");
     return NativeTrainingAdvanceResult{NativeTrainingAdvance::LocalExecution, {}};
   }
   catch (const std::exception& error) {
+    if (m_publishOutcomeUnknown) {
+      // The decision is already recorded, so the next advance resolves the
+      // unknown publish outcome from that record; the attempt is not ended and
+      // nothing is released here.
+      m_publishOutcomeUnknown = false;
+      throw;
+    }
     // Cancellation, an expired attempt and every admission failure release the
-    // retained objects and leave no terminal result behind.
+    // retained objects and leave no terminal result behind. The failure
+    // boundary is recorded separately from any release failure, and every
+    // later advance reports the same failure.
+    m_failureBoundary = error.what();
+    m_failure = std::current_exception();
     try { report("failed", error.what()); }
     catch (...) { }
-    release();
+    teardown();
     throw;
   }
 }

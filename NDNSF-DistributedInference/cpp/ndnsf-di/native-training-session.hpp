@@ -2,12 +2,16 @@
 #define NDNSF_DISTRIBUTED_INFERENCE_NATIVE_TRAINING_SESSION_HPP
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-checkpoint.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-decision-log.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-local.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-object-delivery.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-state-store.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <future>
 #include <map>
@@ -98,6 +102,32 @@ struct NativeTrainingTransport
 };
 
 /**
+ * Fault-boundary and on-demand snapshot ports of one admitted training role.
+ *
+ * Every port is empty unless the sealed plan saves or restores. The session
+ * itself never persists parameters, gradients, moments or samples: with no save
+ * configuration no snapshot store may be attached at all.
+ */
+struct NativeTrainingCheckpointing
+{
+  /** Restricted snapshot directory of the coordinator saver. */
+  std::shared_ptr<TrainingCheckpointStore> store;
+  /** Producer-identity publication of one complete snapshot. */
+  std::shared_ptr<TrainingCheckpointPublisher> publisher;
+  /** Authorized read of an explicitly named snapshot from its original saver. */
+  std::shared_ptr<TrainingCheckpointSource> source;
+  /** Restart-surviving record of applied decisions; small digests only. */
+  std::shared_ptr<TrainingDecisionLog> decisions;
+  /** Producer identity of this saver. */
+  std::string saverIdentity;
+  /** Producer-owned name prefix of this saver's immutable snapshots. */
+  std::string producerPrefix;
+  /** Returns true while the original attempt of a restored reference may still
+   *  continue. Required whenever the plan restores. */
+  std::function<bool()> originalAttemptActive;
+};
+
+/**
  * Request-scoped Provider training session.
  *
  * The session owns the current global step, local computation through the T001
@@ -108,7 +138,7 @@ struct NativeTrainingTransport
  *
  * Weights, gradients, cursors and optimizer state live only inside the session
  * and are destroyed with it; a later request starts again from the sealed
- * initial values.
+ * initial values, unless it explicitly names a saved snapshot to restore.
  */
 class NativeTrainingSession
 {
@@ -132,6 +162,12 @@ public:
     std::function<void()> executionGuard;
     /** Receives one canonical progress report per phase change. */
     std::function<void(const NativeTrainingProgressReport&)> progressSink;
+    /** Earliest of the request, lease and local resource deadlines. Every wait
+     *  of the session is bounded by it; a timeout implies nothing about any
+     *  other node. An empty deadline leaves the waits unbounded. */
+    std::function<std::chrono::steady_clock::time_point()> waitDeadline;
+    /** Fault-boundary and on-demand snapshot ports. */
+    NativeTrainingCheckpointing checkpointing;
   };
 
   /** Validate the admitted role against its sealed plan and program. No sample
@@ -186,6 +222,16 @@ public:
   /** Destroy every retained object, including the encoded result. */
   void release();
 
+  /** Boundary of the failure that ended this session, or empty. */
+  const std::string& failureBoundary() const noexcept { return m_failureBoundary; }
+
+  /** Failure met while releasing this session, or empty. It is recorded
+   *  separately from the failure boundary that ended the attempt. */
+  const std::string& releaseFailure() const noexcept { return m_releaseFailure; }
+
+  /** Reference of the snapshot this session saved or restored, or empty. */
+  const std::string& latestSnapshotReference() const noexcept { return m_latestSnapshotReference; }
+
 private:
   /** One global step's authorized range and its local shard load. */
   struct StepShard
@@ -215,6 +261,9 @@ private:
     /** Present only for a transport without a completion notification; it
      *  observes the settled read off the worker pool. */
     std::shared_future<void> waiter;
+    /** Round generation this read belongs to. A late package of an earlier
+     *  generation can never be admitted into a later round. */
+    std::uint64_t generation = 0;
   };
 
   /** Phases of one multi-replica global step, in sealed edge order. */
@@ -270,6 +319,42 @@ private:
 
   void
   releaseTrainingState();
+
+  /** Reject a wait that outlived the earliest request, lease and local
+   *  resource deadline. The timeout implies nothing about any other node. */
+  void
+  requireWaitNotExpired();
+
+  /** Bound one parked wait by the earliest deadline. */
+  std::shared_future<void>
+  boundedWait(std::shared_future<void> token);
+
+  /** Commit one decision and record it. Returns true when the decision's
+   *  package still has to be published; false when an identical decision was
+   *  already recorded and its published package is reused. */
+  bool
+  commitDecision(TrainingDecisionRecord decision, const std::vector<float>& candidate);
+
+  /** Refuse to re-execute an attempt whose decisions already survived a
+   *  restart. The original terminal response must be refetched instead. The
+   *  refusal happens before anything of the attempt runs and is repeated by
+   *  every later advance. */
+  void
+  requireNoRecordedDecisions();
+
+  /** Restore the committed state of one explicitly named snapshot. */
+  void
+  loadCheckpoint(const std::string& reference, const TrainingCheckpointContract& contract);
+
+  /** Save the committed state as the most recent complete snapshot and publish
+   *  its immutable Producer-owned reference once the file is complete. */
+  void
+  saveCommittedCheckpoint();
+
+  /** Drop every retained object of this session. The idempotent body of
+   *  release(); a failure ends the attempt through the same teardown. */
+  void
+  teardown();
 
   /** Multi-replica advance: one phase transition, one wait, or the terminal
    *  state. */
@@ -371,6 +456,14 @@ private:
   bool m_started = false;
   bool m_terminal = false;
   bool m_released = false;
+  /** True once the invocation owner released this session itself. */
+  bool m_ownerReleased = false;
+  /** The failure that ended this attempt; every later advance rethrows it. */
+  std::exception_ptr m_failure;
+  /** Set while an unknown publish outcome of an already recorded decision is
+   *  propagated: such an outcome is resolved from the record, so it does not
+   *  end the attempt. */
+  bool m_publishOutcomeUnknown = false;
   std::vector<std::uint8_t> m_result;
 
   /** Multi-replica state. Empty for a single-replica session. */
@@ -417,6 +510,19 @@ private:
   std::mutex m_decisionMutex;
   /** Wake token of the current multi-replica wait. */
   std::shared_ptr<Wake> m_wake;
+  /** Stable computation contract of this session's plan; built only when the
+   *  plan saves or restores. */
+  std::optional<TrainingCheckpointContract> m_contract;
+  /** Reference of the snapshot this session saved or restored. */
+  std::string m_latestSnapshotReference;
+  /** Last committed version this session already saved. */
+  std::uint64_t m_savedVersion = 0;
+  /** Round generation; a late package of an earlier generation is dropped. */
+  std::uint64_t m_generation = 0;
+  /** Boundary of the failure that ended this session. */
+  std::string m_failureBoundary;
+  /** Failure met while releasing this session. */
+  std::string m_releaseFailure;
 };
 
 /** Return the training session a runner carries, or null when the runner is

@@ -2138,9 +2138,9 @@ BOOST_AUTO_TEST_CASE(CancellingASessionCancelsDrainsAndReleasesTheRound)
   BOOST_REQUIRE(hub->pendingCount() > 0U);
   const auto readsBefore = hub->readOrder().size();
 
+  // release() itself cancels and then drains the outstanding reads.
   role.session->release();
   BOOST_CHECK_EQUAL(hub->cancels(), 1U);
-  role.io->drainPendingPrefetches();
   BOOST_CHECK_EQUAL(hub->drains(), 1U);
   BOOST_CHECK_EQUAL(hub->drainedPending(), 0U);
   BOOST_CHECK_EQUAL(hub->pendingCount(), 0U);

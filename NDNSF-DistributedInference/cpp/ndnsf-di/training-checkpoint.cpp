@@ -1,0 +1,633 @@
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-checkpoint.hpp"
+
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-private-checkpoint-file.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-decision-log.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <limits>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+
+namespace ndnsf::di {
+
+namespace {
+
+constexpr char SNAPSHOT_FILE_NAME[] = "latest-snapshot.json";
+
+std::uint64_t
+defaultNowMs()
+{
+  return static_cast<std::uint64_t>(
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+bool
+isDigest(const std::string& value)
+{
+  return value.size() == 71 && value.compare(0, 7, "sha256:") == 0 &&
+    std::all_of(value.begin() + 7, value.end(), [] (char c) {
+      return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+void
+require(bool condition, const char* message)
+{
+  if (!condition)
+    throw std::invalid_argument(message);
+}
+
+void
+requireObject(const NativeJson& value, const std::set<std::string>& keys, const char* what)
+{
+  require(value.is_object() && value.size() == keys.size(), what);
+  for (const auto& key : keys)
+    require(value.contains(key), what);
+}
+
+const std::set<std::string> RANGE_KEYS{"id", "version", "digest", "begin", "count", "batch_rows"};
+
+NativeJson
+rangeJson(const TrainingShardRange& range)
+{
+  return NativeJson{{"id", range.id}, {"version", range.version}, {"digest", range.digest},
+                    {"begin", range.begin}, {"count", range.count},
+                    {"batch_rows", range.batchRows}};
+}
+
+TrainingShardRange
+rangeFromJson(const NativeJson& value)
+{
+  requireObject(value, RANGE_KEYS, "training snapshot shard range is invalid");
+  TrainingShardRange range;
+  range.id = value.at("id").get<std::string>();
+  range.version = value.at("version").get<std::string>();
+  range.digest = value.at("digest").get<std::string>();
+  range.begin = value.at("begin").get<std::uint64_t>();
+  range.count = value.at("count").get<std::uint64_t>();
+  range.batchRows = value.at("batch_rows").get<std::uint64_t>();
+  return range;
+}
+
+NativeJson
+valuesJson(const std::vector<float>& values)
+{
+  NativeJson array = NativeJson::array();
+  for (const auto value : values)
+    array.push_back(static_cast<double>(value));
+  return array;
+}
+
+std::vector<float>
+valuesFromJson(const NativeJson& value, const char* what)
+{
+  require(value.is_array(), what);
+  std::vector<float> values;
+  values.reserve(value.size());
+  for (const auto& entry : value) {
+    require(entry.is_number(), what);
+    const auto number = entry.get<double>();
+    require(std::isfinite(number), what);
+    values.push_back(static_cast<float>(number));
+  }
+  return values;
+}
+
+NativeJson
+decisionJson(const TrainingDecisionRecord& decision)
+{
+  return NativeJson{{"plan_digest", decision.planDigest},
+                    {"request_id", decision.requestId},
+                    {"attempt_epoch", decision.attemptEpoch},
+                    {"version", decision.version},
+                    {"members", decision.members},
+                    {"parameter_digest", decision.parameterDigest}};
+}
+
+TrainingDecisionRecord
+decisionFromJson(const NativeJson& value)
+{
+  requireObject(value, {"plan_digest", "request_id", "attempt_epoch", "version", "members",
+                        "parameter_digest"},
+                "training snapshot decision credential is invalid");
+  TrainingDecisionRecord decision;
+  decision.planDigest = value.at("plan_digest").get<std::string>();
+  decision.requestId = value.at("request_id").get<std::string>();
+  decision.attemptEpoch = value.at("attempt_epoch").get<std::uint64_t>();
+  decision.version = value.at("version").get<std::uint64_t>();
+  decision.members = value.at("members").get<std::vector<std::string>>();
+  decision.parameterDigest = value.at("parameter_digest").get<std::string>();
+  return decision;
+}
+
+NativeJson
+contractJson(const TrainingCheckpointContract& contract)
+{
+  NativeJson roles = NativeJson::array();
+  for (const auto& role : contract.roles) {
+    roles.push_back(NativeJson{{"role_index", role.roleIndex}, {"shard", rangeJson(role.shard)}});
+  }
+  NativeJson steps = NativeJson::array();
+  for (const auto& step : contract.steps) {
+    NativeJson ranges = NativeJson::array();
+    for (const auto& entry : step.ranges) {
+      ranges.push_back(NativeJson{{"role_index", entry.roleIndex},
+                                  {"range", rangeJson(entry.range)}});
+    }
+    steps.push_back(NativeJson{{"step_index", step.stepIndex}, {"ranges", std::move(ranges)}});
+  }
+  return NativeJson{
+    {"schema", TRAINING_CHECKPOINT_CONTRACT_SCHEMA_V1},
+    {"program_digest", contract.programDigest},
+    {"layout_digest", contract.layoutDigest},
+    {"initializer_digest", contract.initializerDigest},
+    {"frozen_base_digest", contract.frozenBaseDigest},
+    {"training_source_digest", contract.trainingSourceDigest},
+    {"training_graph_digest", contract.trainingGraphDigest},
+    {"mode", contract.mode},
+    {"replicas", contract.replicas},
+    {"accumulation", contract.accumulation},
+    {"total_steps", contract.totalSteps},
+    {"geometry", NativeJson{{"parameter_count", contract.geometry.parameterCount},
+                            {"sample_capacity", contract.geometry.sampleCapacity},
+                            {"feature_width", contract.geometry.featureWidth},
+                            {"label_width", contract.geometry.labelWidth}}},
+    {"role_order", contract.roleOrder},
+    {"roles", std::move(roles)},
+    {"steps", std::move(steps)},
+    {"optimizer", NativeJson{
+      {"kind", contract.optimizer.kind == TrainingOptimizerKind::Sgd ? "SGD" : "AdamW"},
+      {"learning_rate", contract.optimizer.learningRate},
+      {"beta1", contract.optimizer.beta1},
+      {"beta2", contract.optimizer.beta2},
+      {"epsilon", contract.optimizer.epsilon},
+      {"weight_decay", contract.optimizer.weightDecay}}}};
+}
+
+TrainingCheckpointContract
+contractFromJson(const NativeJson& value)
+{
+  requireObject(value, {"schema", "program_digest", "layout_digest", "initializer_digest",
+                        "frozen_base_digest", "training_source_digest", "training_graph_digest",
+                        "mode", "replicas", "accumulation", "total_steps", "geometry",
+                        "role_order", "roles", "steps", "optimizer"},
+                "training snapshot contract is invalid");
+  require(value.at("schema").get<std::string>() == TRAINING_CHECKPOINT_CONTRACT_SCHEMA_V1,
+          "training snapshot contract schema is invalid");
+  TrainingCheckpointContract contract;
+  contract.programDigest = value.at("program_digest").get<std::string>();
+  contract.layoutDigest = value.at("layout_digest").get<std::string>();
+  contract.initializerDigest = value.at("initializer_digest").get<std::string>();
+  contract.frozenBaseDigest = value.at("frozen_base_digest").get<std::string>();
+  contract.trainingSourceDigest = value.at("training_source_digest").get<std::string>();
+  contract.trainingGraphDigest = value.at("training_graph_digest").get<std::string>();
+  contract.mode = value.at("mode").get<std::string>();
+  contract.replicas = value.at("replicas").get<std::uint64_t>();
+  contract.accumulation = value.at("accumulation").get<std::uint64_t>();
+  contract.totalSteps = value.at("total_steps").get<std::uint64_t>();
+  const auto& geometry = value.at("geometry");
+  requireObject(geometry, {"parameter_count", "sample_capacity", "feature_width", "label_width"},
+                "training snapshot geometry is invalid");
+  contract.geometry.parameterCount = geometry.at("parameter_count").get<std::uint64_t>();
+  contract.geometry.sampleCapacity = geometry.at("sample_capacity").get<std::uint64_t>();
+  contract.geometry.featureWidth = geometry.at("feature_width").get<std::uint64_t>();
+  contract.geometry.labelWidth = geometry.at("label_width").get<std::uint64_t>();
+  contract.roleOrder = value.at("role_order").get<std::vector<std::string>>();
+  for (const auto& entry : value.at("roles")) {
+    requireObject(entry, {"role_index", "shard"}, "training snapshot role entry is invalid");
+    TrainingRoleAssignment role;
+    role.roleIndex = entry.at("role_index").get<std::uint64_t>();
+    role.shard = rangeFromJson(entry.at("shard"));
+    contract.roles.push_back(std::move(role));
+  }
+  for (const auto& entry : value.at("steps")) {
+    requireObject(entry, {"step_index", "ranges"}, "training snapshot step entry is invalid");
+    TrainingStepAssignment step;
+    step.stepIndex = entry.at("step_index").get<std::uint64_t>();
+    for (const auto& range : entry.at("ranges")) {
+      requireObject(range, {"role_index", "range"}, "training snapshot step range is invalid");
+      TrainingStepRoleRange entryRange;
+      entryRange.roleIndex = range.at("role_index").get<std::uint64_t>();
+      entryRange.range = rangeFromJson(range.at("range"));
+      step.ranges.push_back(std::move(entryRange));
+    }
+    contract.steps.push_back(std::move(step));
+  }
+  const auto& optimizer = value.at("optimizer");
+  requireObject(optimizer, {"kind", "learning_rate", "beta1", "beta2", "epsilon", "weight_decay"},
+                "training snapshot optimizer is invalid");
+  const auto kind = optimizer.at("kind").get<std::string>();
+  require(kind == "SGD" || kind == "AdamW", "training snapshot optimizer kind is invalid");
+  contract.optimizer.kind = kind == "SGD" ? TrainingOptimizerKind::Sgd
+                                          : TrainingOptimizerKind::AdamW;
+  contract.optimizer.learningRate = optimizer.at("learning_rate").get<double>();
+  contract.optimizer.beta1 = optimizer.at("beta1").get<double>();
+  contract.optimizer.beta2 = optimizer.at("beta2").get<double>();
+  contract.optimizer.epsilon = optimizer.at("epsilon").get<double>();
+  contract.optimizer.weightDecay = optimizer.at("weight_decay").get<double>();
+  contract.validate();
+  return contract;
+}
+
+const std::set<std::string> BODY_KEYS{
+  "schema", "contract", "contract_digest", "completed_version", "parent_version", "parameters",
+  "parameter_digest", "adam_m", "adam_v", "adam_step", "updates", "next_ranges", "decisions",
+  "original_request_id", "original_attempt_epoch", "saver_identity", "created_at_ms",
+  "valid_until_ms"};
+
+} // namespace
+
+void
+TrainingCheckpointContract::validate() const
+{
+  require(isDigest(programDigest) && isDigest(layoutDigest) && isDigest(initializerDigest) &&
+          isDigest(frozenBaseDigest) && isDigest(trainingSourceDigest) &&
+          isDigest(trainingGraphDigest),
+          "training snapshot contract lacks a sealed program identity");
+  require(mode == "sync-dp" || mode == "fedavg", "training snapshot contract mode is invalid");
+  require(replicas >= 1 && roleOrder.size() == replicas && roles.size() == replicas,
+          "training snapshot contract role table differs from the replica count");
+  require(totalSteps >= 1, "training snapshot contract has no step");
+  require(accumulation >= 1, "training snapshot contract accumulation is invalid");
+  geometry.validate();
+  optimizer.validate();
+  for (std::size_t index = 0; index < roles.size(); ++index) {
+    require(roles[index].roleIndex == index, "training snapshot contract role order is invalid");
+    require(!roles[index].shard.id.empty() && !roles[index].shard.version.empty() &&
+            isDigest(roles[index].shard.digest),
+            "training snapshot contract shard identity is invalid");
+  }
+  for (std::size_t index = 0; index < steps.size(); ++index) {
+    require(steps[index].stepIndex == index, "training snapshot contract step order is invalid");
+    require(!steps[index].ranges.empty(), "training snapshot contract step has no range");
+  }
+}
+
+NativeJson
+TrainingCheckpointContract::canonicalJson() const
+{
+  return contractJson(*this);
+}
+
+std::string
+TrainingCheckpointContract::digest() const
+{
+  return nativePlanningDigest(nativeCanonicalJson(canonicalJson()));
+}
+
+TrainingCheckpointContract
+TrainingCheckpointContract::fromPlan(const NativeTrainingPlanV1& plan)
+{
+  TrainingCheckpointContract contract;
+  contract.programDigest = plan.programDigest;
+  contract.layoutDigest = plan.layoutDigest;
+  contract.initializerDigest = plan.initializerDigest;
+  contract.frozenBaseDigest = plan.frozenBaseDigest;
+  contract.trainingSourceDigest = plan.trainingSourceDigest;
+  contract.trainingGraphDigest = plan.trainingGraphDigest;
+  contract.mode = plan.spec.mode == TrainingReplicaMode::SyncDp ? "sync-dp" : "fedavg";
+  contract.replicas = plan.spec.replicas;
+  contract.accumulation = plan.spec.accumulation;
+  contract.totalSteps = plan.totalSteps();
+  contract.geometry = plan.geometry;
+  contract.roleOrder = plan.roles();
+  contract.roles = plan.spec.roles;
+  contract.steps = plan.spec.steps;
+  contract.optimizer = plan.spec.optimizer;
+  std::sort(contract.roles.begin(), contract.roles.end(),
+            [] (const TrainingRoleAssignment& left, const TrainingRoleAssignment& right) {
+              return left.roleIndex < right.roleIndex;
+            });
+  contract.validate();
+  return contract;
+}
+
+std::vector<TrainingShardRange>
+trainingNextRanges(const NativeTrainingPlanV1& plan, std::uint64_t completedVersion)
+{
+  std::vector<TrainingShardRange> ranges;
+  if (plan.spec.mode == TrainingReplicaMode::SyncDp) {
+    if (completedVersion >= plan.spec.steps.size())
+      return ranges;
+    const auto& step = plan.spec.steps[static_cast<std::size_t>(completedVersion)];
+    std::vector<TrainingShardRange> ordered(plan.spec.replicas);
+    std::vector<bool> present(static_cast<std::size_t>(plan.spec.replicas), false);
+    for (const auto& entry : step.ranges) {
+      if (entry.roleIndex >= plan.spec.replicas)
+        throw std::invalid_argument("training step table names an unknown role");
+      ordered[static_cast<std::size_t>(entry.roleIndex)] = entry.range;
+      present[static_cast<std::size_t>(entry.roleIndex)] = true;
+    }
+    for (const auto seen : present) {
+      if (!seen)
+        throw std::invalid_argument("training step table has no range for a role");
+    }
+    return ordered;
+  }
+  std::vector<TrainingShardRange> ordered(plan.spec.replicas);
+  std::vector<bool> present(static_cast<std::size_t>(plan.spec.replicas), false);
+  for (const auto& role : plan.spec.roles) {
+    if (role.roleIndex >= plan.spec.replicas)
+      throw std::invalid_argument("training role table names an unknown role");
+    ordered[static_cast<std::size_t>(role.roleIndex)] = role.shard;
+    present[static_cast<std::size_t>(role.roleIndex)] = true;
+  }
+  for (const auto seen : present) {
+    if (!seen)
+      throw std::invalid_argument("training role table has no shard for a role");
+  }
+  return ordered;
+}
+
+void
+TrainingCheckpointSnapshot::validate() const
+{
+  contract.validate();
+  require(completedVersion >= 1, "training snapshot holds no committed version");
+  require(parentVersion == completedVersion - 1,
+          "training snapshot parent version does not precede its completed version");
+  require(completedVersion <= contract.totalSteps,
+          "training snapshot completed version exceeds the contract");
+  require(parameters.size() == static_cast<std::size_t>(contract.geometry.parameterCount),
+          "training snapshot parameter count differs from the contract layout");
+  for (const auto value : parameters) {
+    require(std::isfinite(value), "training snapshot holds a non-finite parameter");
+  }
+  require(isDigest(parameterDigest), "training snapshot parameter digest is invalid");
+  // One committed version applies at least one optimizer update; a federated
+  // local epoch may apply several.
+  require(updates >= completedVersion,
+          "training snapshot update count precedes its completed version");
+  const bool adamw = contract.optimizer.kind == TrainingOptimizerKind::AdamW;
+  if (adamw) {
+    require(adam.m.size() == parameters.size() && adam.v.size() == parameters.size(),
+            "training snapshot AdamW moments differ from the parameter count");
+    for (const auto value : adam.m)
+      require(std::isfinite(value), "training snapshot AdamW first moment is non-finite");
+    for (const auto value : adam.v)
+      require(std::isfinite(value), "training snapshot AdamW second moment is non-finite");
+    require(adam.step == updates, "training snapshot AdamW step differs from its update count");
+  }
+  else {
+    require(adam.m.empty() && adam.v.empty() && adam.step == 0,
+            "training snapshot carries AdamW moments for an SGD contract");
+  }
+  if (completedVersion < contract.totalSteps) {
+    require(nextRanges.size() == contract.replicas,
+            "training snapshot next ranges differ from the logical role count");
+  }
+  for (const auto& range : nextRanges) {
+    require(!range.id.empty() && !range.version.empty() && isDigest(range.digest),
+            "training snapshot next range identity is invalid");
+  }
+  require(!decisions.empty(), "training snapshot carries no applied decision credential");
+  for (std::size_t index = 0; index < decisions.size(); ++index) {
+    const auto& decision = decisions[index];
+    require(!decision.planDigest.empty() && !decision.requestId.empty() &&
+            isDigest(decision.parameterDigest),
+            "training snapshot decision credential is invalid");
+    require(decision.attemptEpoch != 0 && decision.version != 0,
+            "training snapshot decision credential lacks an attempt or version");
+    require(!decision.members.empty() &&
+            std::is_sorted(decision.members.begin(), decision.members.end()) &&
+            std::adjacent_find(decision.members.begin(), decision.members.end()) ==
+              decision.members.end(),
+            "training snapshot decision member set is not sorted and unique");
+    if (index != 0)
+      require(decision.version > decisions[index - 1].version,
+              "training snapshot decision credentials are not in ascending version order");
+  }
+  require(decisions.back().version == completedVersion,
+          "training snapshot decision credential does not describe its completed version");
+  require(decisions.back().parameterDigest == parameterDigest,
+          "training snapshot decision credential does not describe its parameters");
+  require(!originalRequestId.empty() && originalAttemptEpoch != 0,
+          "training snapshot lacks its original request or attempt");
+  require(!saverIdentity.empty(), "training snapshot lacks its saver identity");
+  require(validUntilMs >= createdAtMs, "training snapshot validity precedes its creation");
+}
+
+NativeJson
+TrainingCheckpointSnapshot::canonicalJson() const
+{
+  NativeJson ranges = NativeJson::array();
+  for (const auto& range : nextRanges)
+    ranges.push_back(rangeJson(range));
+  NativeJson credentials = NativeJson::array();
+  for (const auto& decision : decisions)
+    credentials.push_back(decisionJson(decision));
+  return NativeJson{
+    {"schema", TRAINING_CHECKPOINT_SCHEMA_V1},
+    {"contract", contract.canonicalJson()},
+    {"contract_digest", contract.digest()},
+    {"completed_version", completedVersion},
+    {"parent_version", parentVersion},
+    {"parameters", valuesJson(parameters)},
+    {"parameter_digest", parameterDigest},
+    {"adam_m", valuesJson(adam.m)},
+    {"adam_v", valuesJson(adam.v)},
+    {"adam_step", adam.step},
+    {"updates", updates},
+    {"next_ranges", std::move(ranges)},
+    {"decisions", std::move(credentials)},
+    {"original_request_id", originalRequestId},
+    {"original_attempt_epoch", originalAttemptEpoch},
+    {"saver_identity", saverIdentity},
+    {"created_at_ms", createdAtMs},
+    {"valid_until_ms", validUntilMs}};
+}
+
+std::vector<std::uint8_t>
+encodeTrainingCheckpoint(const TrainingCheckpointSnapshot& snapshot)
+{
+  snapshot.validate();
+  const auto body = snapshot.canonicalJson();
+  const auto wire = nativeCanonicalJson(NativeJson{
+    {"schema", TRAINING_CHECKPOINT_ENVELOPE_SCHEMA_V1},
+    {"body_digest", nativePlanningDigest(nativeCanonicalJson(body))},
+    {"body", body}});
+  return std::vector<std::uint8_t>(wire.begin(), wire.end());
+}
+
+std::string
+nativeTrainingCheckpointReference(const std::vector<std::uint8_t>& wire)
+{
+  return nativePlanningDigest(wire.data(), wire.size());
+}
+
+TrainingCheckpointSnapshot
+decodeTrainingCheckpoint(const std::vector<std::uint8_t>& wire,
+                         const TrainingCheckpointContract& expectedContract)
+{
+  require(!wire.empty(), "training snapshot wire is empty");
+  expectedContract.validate();
+  const auto text = std::string(wire.begin(), wire.end());
+  const auto envelope = nativeParseJson(text);
+  requireObject(envelope, {"schema", "body_digest", "body"},
+                "training snapshot envelope is invalid");
+  require(envelope.at("schema").get<std::string>() == TRAINING_CHECKPOINT_ENVELOPE_SCHEMA_V1,
+          "training snapshot envelope schema is invalid");
+  const auto& body = envelope.at("body");
+  // The checksum covers the exact body bytes, so a half-written or truncated
+  // file is rejected before any field is trusted.
+  require(envelope.at("body_digest").get<std::string>() ==
+          nativePlanningDigest(nativeCanonicalJson(body)),
+          "training snapshot body differs from its checksum");
+  requireObject(body, BODY_KEYS, "training snapshot body is invalid");
+  require(body.at("schema").get<std::string>() == TRAINING_CHECKPOINT_SCHEMA_V1,
+          "training snapshot schema is invalid");
+
+  TrainingCheckpointSnapshot snapshot;
+  snapshot.contract = contractFromJson(body.at("contract"));
+  require(body.at("contract_digest").get<std::string>() == snapshot.contract.digest(),
+          "training snapshot contract differs from its digest");
+  require(snapshot.contract.digest() == expectedContract.digest(),
+          "training snapshot contract differs from the restore contract");
+  snapshot.completedVersion = body.at("completed_version").get<std::uint64_t>();
+  snapshot.parentVersion = body.at("parent_version").get<std::uint64_t>();
+  snapshot.parameters = valuesFromJson(body.at("parameters"),
+                                       "training snapshot parameters are invalid");
+  snapshot.parameterDigest = body.at("parameter_digest").get<std::string>();
+  snapshot.adam.m = valuesFromJson(body.at("adam_m"),
+                                    "training snapshot AdamW moments are invalid");
+  snapshot.adam.v = valuesFromJson(body.at("adam_v"),
+                                    "training snapshot AdamW moments are invalid");
+  snapshot.adam.step = body.at("adam_step").get<std::uint64_t>();
+  snapshot.updates = body.at("updates").get<std::uint64_t>();
+  for (const auto& range : body.at("next_ranges"))
+    snapshot.nextRanges.push_back(rangeFromJson(range));
+  for (const auto& decision : body.at("decisions"))
+    snapshot.decisions.push_back(decisionFromJson(decision));
+  snapshot.originalRequestId = body.at("original_request_id").get<std::string>();
+  snapshot.originalAttemptEpoch = body.at("original_attempt_epoch").get<std::uint64_t>();
+  snapshot.saverIdentity = body.at("saver_identity").get<std::string>();
+  snapshot.createdAtMs = body.at("created_at_ms").get<std::uint64_t>();
+  snapshot.validUntilMs = body.at("valid_until_ms").get<std::uint64_t>();
+  snapshot.validate();
+  return snapshot;
+}
+
+void
+TrainingCheckpointReference::validate() const
+{
+  require(!saverIdentity.empty(), "training snapshot reference lacks its Producer identity");
+  require(!producerPrefix.empty(), "training snapshot reference lacks its Producer prefix");
+  require(isDigest(reference), "training snapshot reference is not a content digest");
+  require(wireBytes != 0, "training snapshot reference carries no wire extent");
+}
+
+std::string
+TrainingCheckpointReference::objectName() const
+{
+  validate();
+  // The immutable object lives under its own Producer's prefix; the content
+  // digest is its identity, so a changed snapshot never reuses a name.
+  return producerPrefix + "/training-checkpoint/" + reference.substr(7);
+}
+
+TrainingCheckpointStore::TrainingCheckpointStore(Options options)
+  : m_options(std::move(options))
+{
+  if (m_options.quotaBytes == 0)
+    throw std::invalid_argument("training checkpoint store requires a reserved quota");
+  if (m_options.validityMs == 0)
+    throw std::invalid_argument("training checkpoint store requires a snapshot validity");
+  if (!m_options.nowMs)
+    m_options.nowMs = defaultNowMs;
+  nativeTrainingRequireRestrictedDirectory(m_options.directory);
+}
+
+TrainingCheckpointFile
+TrainingCheckpointStore::saveCheckpoint(TrainingCheckpointSnapshot snapshot,
+                                        const TrainingCheckpointPublication& publication)
+{
+  if (snapshot.createdAtMs != 0 || snapshot.validUntilMs != 0)
+    throw std::invalid_argument("training snapshot timestamps are stamped by the store");
+  if (publication.publisher &&
+      (publication.saverIdentity.empty() || publication.producerPrefix.empty())) {
+    // A snapshot that cannot be published under its saver's own Producer
+    // identity is refused before anything is written.
+    throw std::invalid_argument(
+      "training snapshot publication requires a Producer identity and prefix");
+  }
+  const auto now = m_options.nowMs();
+  if (now > std::numeric_limits<std::uint64_t>::max() - m_options.validityMs)
+    throw std::overflow_error("training snapshot validity deadline overflows");
+  snapshot.createdAtMs = now;
+  snapshot.validUntilMs = now + m_options.validityMs;
+  auto wire = encodeTrainingCheckpoint(snapshot);
+
+  const auto path = m_options.directory / SNAPSHOT_FILE_NAME;
+  // The replaced snapshot and the new temporary file coexist during the atomic
+  // replace, so both count against the reserved quota.
+  std::uint64_t retained = 0;
+  std::error_code error;
+  const auto existing = std::filesystem::file_size(path, error);
+  if (!error)
+    retained = static_cast<std::uint64_t>(existing);
+  if (wire.size() > m_options.quotaBytes ||
+      retained > m_options.quotaBytes - wire.size()) {
+    throw std::runtime_error("training snapshot exceeds the reserved checkpoint quota");
+  }
+
+  detail::writePrivateCheckpointBytes(path,
+                                      std::string_view(reinterpret_cast<const char*>(wire.data()),
+                                                       wire.size()));
+  TrainingCheckpointFile file;
+  file.reference = nativeTrainingCheckpointReference(wire);
+  file.path = path;
+  file.wire = std::move(wire);
+  file.validUntilMs = snapshot.validUntilMs;
+  if (publication.publisher) {
+    // The file is complete and atomically in place, so this is the first moment
+    // a reference to it may exist.
+    TrainingCheckpointReference reference;
+    reference.saverIdentity = publication.saverIdentity;
+    reference.producerPrefix = publication.producerPrefix;
+    reference.reference = file.reference;
+    reference.wireBytes = file.wire.size();
+    reference.validUntilMs = file.validUntilMs;
+    reference.validate();
+    publication.publisher->publish(reference);
+  }
+  return file;
+}
+
+TrainingCheckpointSnapshot
+TrainingCheckpointStore::loadCheckpoint(const std::string& reference,
+                                        const TrainingCheckpointContract& expectedContract) const
+{
+  require(isDigest(reference), "training snapshot reference is not a content digest");
+  const auto path = m_options.directory / SNAPSHOT_FILE_NAME;
+  struct stat existing{};
+  if (::lstat(path.c_str(), &existing) != 0)
+    throw std::runtime_error("training snapshot is not retained by this store");
+  if (!S_ISREG(existing.st_mode) || existing.st_uid != ::geteuid())
+    throw std::runtime_error("training snapshot file is not an owned regular file");
+  if (static_cast<std::uint64_t>(existing.st_size) > m_options.quotaBytes)
+    throw std::runtime_error("training snapshot file exceeds the reserved checkpoint quota");
+  std::ifstream input(path, std::ios::binary);
+  if (!input)
+    throw std::runtime_error("training snapshot file cannot be read");
+  std::ostringstream buffer;
+  buffer << input.rdbuf();
+  const auto text = buffer.str();
+  const std::vector<std::uint8_t> wire(text.begin(), text.end());
+  if (nativeTrainingCheckpointReference(wire) != reference)
+    throw std::invalid_argument("retained training snapshot differs from the named reference");
+  auto snapshot = decodeTrainingCheckpoint(wire, expectedContract);
+  if (m_options.nowMs() > snapshot.validUntilMs)
+    throw std::runtime_error("training snapshot validity has ended");
+  return snapshot;
+}
+
+} // namespace ndnsf::di
