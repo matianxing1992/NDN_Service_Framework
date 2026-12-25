@@ -844,6 +844,7 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
                       spec.trainingBinding->predictionModelKey.size() +
                       spec.trainingBinding->predictionSourceDigest.size() +
                       spec.trainingBinding->predictionGraphDigest.size() +
+                      spec.trainingBinding->programCanonicalJson.size() +
                       sizeof(TrainingPreparedBinding));
     for (const auto& values : spec.trainingBinding->initialValues)
       addSize(retained, values.size() * sizeof(float));

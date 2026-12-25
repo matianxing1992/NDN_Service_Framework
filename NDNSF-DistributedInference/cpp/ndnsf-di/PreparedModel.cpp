@@ -2,11 +2,14 @@
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-generation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModelPackage.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceClient.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Runtime.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/api.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "ndn-service-framework/OperationState.hpp"
 
@@ -14,8 +17,11 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <ndn-cxx/name.hpp>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -256,6 +262,7 @@ bool Result::matchesFloat32TensorRows(const std::string& tensorName,
   }
 }
 
+
 namespace {
 
 bool isDigest(const std::string& value)
@@ -393,9 +400,11 @@ std::exception_ptr mapPublicWaitCallbackError(std::exception_ptr source)
   }
 }
 
-Result publicResult(const NativeInferenceResult& value, const std::string& requestId)
+Result publicResult(const NativeInferenceResult& value, const std::string& requestId,
+                    std::shared_ptr<const TrainingResultExpectation> expectation = {})
 {
-  return Result{value.payload, requestId, value.modelDigest, value.planDigest};
+  return Result{value.payload, requestId, value.modelDigest, value.planDigest,
+                std::move(expectation)};
 }
 
 Event publicEvent(const NativeInferenceEvent& value)
@@ -436,7 +445,357 @@ std::string verifiedGenerationDefaults(const PreparedModelPackage& package)
   }
 }
 
+// ---------------------------------------------------------------------------
+// Training request and result boundaries.
+// ---------------------------------------------------------------------------
+
+/** Encoded result bound of a request description; also bounds TrainingResult::load. */
+constexpr std::uint64_t MAX_TRAINING_RESULT_BYTES = 64ULL << 20;
+
+std::uint64_t
+checkedShapeElements(const std::vector<std::int64_t>& shape, const std::string& label)
+{
+  if (shape.empty())
+    throw DiError("INVALID_TRAINING_GEOMETRY", "local", "training-request",
+                  label + " has an empty shape");
+  std::uint64_t elements = 1;
+  for (const auto dimension : shape) {
+    if (dimension <= 0)
+      throw DiError("INVALID_TRAINING_GEOMETRY", "local", "training-request",
+                    label + " has a non-positive fixed dimension");
+    const auto value = static_cast<std::uint64_t>(dimension);
+    if (elements > std::numeric_limits<std::uint64_t>::max() / value)
+      throw DiError("INVALID_TRAINING_GEOMETRY", "local", "training-request",
+                    label + " element count overflows");
+    elements *= value;
+  }
+  return elements;
+}
+
+/** Read one prepared FULL-role port contract. Every dimension must be a fixed
+ * numeric dimension; a symbolic dimension cannot describe training geometry. */
+std::vector<std::int64_t>
+trainingPortShape(const std::vector<NativeAssemblyTensorContractV3>& ports,
+                  const std::string& name)
+{
+  const auto found = std::find_if(ports.begin(), ports.end(),
+                                  [&name] (const auto& port) { return port.name == name; });
+  if (found == ports.end())
+    throw DiError("INVALID_TRAINING_MODEL", "local", "training-request",
+                  "prepared training package has no source port " + name);
+  std::vector<std::int64_t> shape;
+  shape.reserve(found->shape.size());
+  for (const auto& dimension : found->shape) {
+    const auto* numeric = std::get_if<std::int64_t>(&dimension);
+    if (numeric == nullptr)
+      throw DiError("INVALID_TRAINING_GEOMETRY", "local", "training-request",
+                    "training port " + name + " has a symbolic dimension");
+    shape.push_back(*numeric);
+  }
+  return shape;
+}
+
+/** Trailing sample width of one fixed-shape training graph input. A rank-one
+ * input is a single scalar per row. */
+std::uint64_t
+trainingPortWidth(const std::vector<std::int64_t>& shape, const std::string& label)
+{
+  if (shape.empty())
+    throw DiError("INVALID_TRAINING_GEOMETRY", "local", "training-request",
+                  label + " shape is empty");
+  if (shape.size() == 1)
+    return 1;
+  std::vector<std::int64_t> trailing(shape.begin() + 1, shape.end());
+  return checkedShapeElements(trailing, label + " width");
+}
+
+/** Parse and structurally validate one encoded training result. This checks
+ * only what the wire itself can state; every identity and geometry comparison
+ * against the sealed plan happens in validateTrainingResult. */
+TrainingResult
+parseTrainingResultWire(const std::vector<std::uint8_t>& payload)
+{
+  if (payload.empty())
+    throw DiError("INVALID_TRAINING_RESULT", "local", "result", "training result payload is empty");
+  NativeJson root;
+  try {
+    root = nativeParseJson(std::string(payload.begin(), payload.end()));
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                  std::string("training result is not canonical JSON: ") + error.what());
+  }
+  if (!root.is_object() || root.value("schema", std::string{}) != TrainingResult::SCHEMA)
+    throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                  "training result schema is not supported");
+  const auto requireString = [&root] (const char* field) {
+    if (!root.contains(field) || !root.at(field).is_string())
+      throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                    std::string("training result field ") + field + " is missing");
+    return root.at(field).get<std::string>();
+  };
+  const auto requireUnsigned = [&root] (const char* field) {
+    if (!root.contains(field) || !root.at(field).is_number_unsigned())
+      throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                    std::string("training result field ") + field + " is missing");
+    return root.at(field).get<std::uint64_t>();
+  };
+  TrainingResult result;
+  result.requestId = requireString("request_id");
+  result.planDigest = requireString("plan_digest");
+  result.programDigest = requireString("program_digest");
+  result.layoutDigest = requireString("layout_digest");
+  result.initializerDigest = requireString("initializer_digest");
+  result.frozenBaseDigest = requireString("frozen_base_digest");
+  result.parameterDigest = requireString("parameter_digest");
+  result.finalVersion = requireUnsigned("final_version");
+  result.memberCount = requireUnsigned("member_count");
+  if (!isDigest(result.parameterDigest))
+    throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                  "training result parameter digest is not canonical");
+  if (result.finalVersion == 0 || result.memberCount == 0)
+    throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                  "training result reports no committed version or member");
+  if (!root.contains("parameters") || !root.at("parameters").is_array())
+    throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                  "training result parameter table is missing");
+  std::set<std::string> names;
+  for (const auto& entry : root.at("parameters")) {
+    if (!entry.is_object() || !entry.contains("name") || !entry.at("name").is_string() ||
+        !entry.contains("dtype") || !entry.at("dtype").is_string() ||
+        !entry.contains("shape") || !entry.at("shape").is_array() ||
+        !entry.contains("values") || !entry.at("values").is_array())
+      throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                    "training result parameter entry is incomplete");
+    TrainingResultParameter parameter;
+    parameter.name = entry.at("name").get<std::string>();
+    parameter.dtype = entry.at("dtype").get<std::string>();
+    if (parameter.name.empty() || !names.insert(parameter.name).second)
+      throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                    "training result repeats or empties a parameter name");
+    if (parameter.dtype != "float32")
+      throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                    "training result parameter " + parameter.name + " is not float32");
+    for (const auto& dimension : entry.at("shape")) {
+      if (!dimension.is_number_integer())
+        throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                      "training result parameter " + parameter.name +
+                      " has a non-numeric dimension");
+      parameter.shape.push_back(dimension.get<std::int64_t>());
+    }
+    const auto elements = checkedShapeElements(parameter.shape,
+                                               "training result parameter " + parameter.name);
+    if (entry.at("values").size() != elements)
+      throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                    "training result parameter " + parameter.name +
+                    " value count differs from its shape");
+    parameter.values.reserve(elements);
+    for (const auto& value : entry.at("values")) {
+      if (!value.is_number())
+        throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                      "training result parameter " + parameter.name +
+                      " carries a non-numeric value");
+      const auto element = value.get<double>();
+      if (!std::isfinite(element))
+        throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                      "training result parameter " + parameter.name +
+                      " carries a non-finite value");
+      parameter.values.push_back(static_cast<float>(element));
+    }
+    result.parameters.push_back(std::move(parameter));
+  }
+  if (result.parameters.empty())
+    throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                  "training result parameter table is empty");
+  return result;
+}
+
+/** Validate one parsed result against the requester's sealed expectation.
+ * An empty expected request id or sealed training plan digest is not pinned;
+ * every other value must agree exactly. */
+void
+validateTrainingResult(const TrainingResult& result, const std::string& expectedRequestId,
+                       const TrainingResultExpectation& expectation)
+{
+  const auto mismatch = [] (const char* code, const std::string& message) {
+    throw DiError(code, "local", "result", message);
+  };
+  if (!expectedRequestId.empty() && result.requestId != expectedRequestId)
+    mismatch("TRAINING_RESULT_REQUEST_MISMATCH", "training result request id differs");
+  // The Provider seals the training template and reports that digest. The DI
+  // execution-plan digest is a different identity and must not be compared here.
+  if (!expectation.trainingPlanDigest.empty() &&
+      result.planDigest != expectation.trainingPlanDigest)
+    mismatch("TRAINING_RESULT_PLAN_MISMATCH", "training result plan digest differs");
+  if (result.programDigest != expectation.programDigest)
+    mismatch("TRAINING_RESULT_PROGRAM_MISMATCH", "training result program digest differs");
+  if (result.layoutDigest != expectation.layoutDigest)
+    mismatch("TRAINING_RESULT_LAYOUT_MISMATCH", "training result layout digest differs");
+  if (result.initializerDigest != expectation.initializerDigest)
+    mismatch("TRAINING_RESULT_INITIALIZER_MISMATCH",
+             "training result initializer digest differs");
+  if (result.frozenBaseDigest != expectation.frozenBaseDigest)
+    mismatch("TRAINING_RESULT_FROZEN_BASE_MISMATCH",
+             "training result frozen-base digest differs");
+  if (expectation.totalSteps != 0 && result.finalVersion != expectation.totalSteps)
+    mismatch("TRAINING_RESULT_VERSION_MISMATCH",
+             "training result final version differs from the plan's total steps");
+  if (expectation.memberCount != 0 && result.memberCount != expectation.memberCount)
+    mismatch("TRAINING_RESULT_MEMBER_MISMATCH",
+             "training result member count differs from the plan's replicas");
+  if (result.parameters.size() != expectation.parameters.size())
+    mismatch("TRAINING_RESULT_PARAMETER_MISMATCH",
+             "training result parameter table differs from the layout");
+  std::uint64_t expectedBytes = 0;
+  std::uint64_t actualBytes = 0;
+  for (std::size_t index = 0; index < expectation.parameters.size(); ++index) {
+    const auto& expected = expectation.parameters[index];
+    const auto& actual = result.parameters[index];
+    if (actual.name != expected.name)
+      mismatch("TRAINING_RESULT_PARAMETER_MISMATCH",
+               "training result parameter order or name differs from the layout");
+    if (actual.shape != expected.shape)
+      mismatch("TRAINING_RESULT_PARAMETER_MISMATCH",
+               "training result parameter " + expected.name + " shape differs from the layout");
+    expectedBytes += checkedShapeElements(expected.shape, expected.name) * sizeof(float);
+    actualBytes += checkedShapeElements(actual.shape, actual.name) * sizeof(float);
+  }
+  if (actualBytes != expectedBytes)
+    mismatch("TRAINING_RESULT_PARAMETER_MISMATCH",
+             "training result parameter bytes differ from the layout");
+}
+
+/** Build the expectation a loaded result can be validated against. The program
+ * pins every identity and the parameter table; the sealed plan's step and
+ * replica counts are not part of a program and stay unpinned here. */
+TrainingResultExpectation
+trainingExpectationForProgram(const TrainingProgram& program)
+{
+  TrainingResultExpectation expectation;
+  expectation.programDigest = program.digest();
+  expectation.layoutDigest = program.layoutDigest();
+  expectation.initializerDigest = program.initializerDigest();
+  expectation.frozenBaseDigest = program.frozenBaseDigest();
+  expectation.maxResultBytes = MAX_TRAINING_RESULT_BYTES;
+  for (const auto& parameter : program.layout().parameters) {
+    expectation.parameters.push_back({parameter.name, parameter.shape});
+  }
+  return expectation;
+}
+
 } // namespace
+
+TrainingResult
+Result::training() const
+{
+  if (!trainingExpectation)
+    throw DiError("INVALID_TRAINING_RESULT", "local", "result",
+                  "result does not belong to a training request");
+  if (payload.size() > trainingExpectation->maxResultBytes)
+    throw DiError("TRAINING_RESULT_TOO_LARGE", "local", "result",
+                  "encoded training result exceeds the request's result bound");
+  auto result = parseTrainingResultWire(payload);
+  validateTrainingResult(result, requestId, *trainingExpectation);
+  return result;
+}
+
+Input
+TrainingResult::predictionInput(const PreparedModel& predictionModel, const Input& features) const
+{
+  if (features.m_kind != Input::Kind::InlineBytes || features.m_payload.empty())
+    throw DiError("INVALID_TRAINING_PREDICTION_INPUT", "local", "prediction",
+                  "feature samples must be inline named tensors");
+  std::vector<NamedTensor> merged;
+  try {
+    merged = decodeTensorBundle(features.m_payload);
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_PREDICTION_INPUT", "local", "prediction",
+                  std::string("feature samples are not a tensor bundle: ") + error.what());
+  }
+  if (merged.empty())
+    throw DiError("INVALID_TRAINING_PREDICTION_INPUT", "local", "prediction",
+                  "feature samples carry no named tensor");
+  std::set<std::string> names;
+  for (const auto& parameter : parameters) {
+    if (parameter.name.empty() || !names.insert(parameter.name).second)
+      throw DiError("INVALID_TRAINING_RESULT", "local", "prediction",
+                    "training result repeats or empties a parameter name");
+  }
+  // Name collisions are rejected before anything is merged, so a feature
+  // tensor can never silently replace a trained parameter.
+  for (const auto& tensor : merged) {
+    if (names.count(tensor.name) != 0)
+      throw DiError("TRAINING_PREDICTION_NAME_COLLISION", "local", "prediction",
+                    "feature tensor " + tensor.name + " collides with a trained parameter");
+  }
+  for (const auto& parameter : parameters) {
+    if (parameter.values.size() != checkedShapeElements(parameter.shape, parameter.name))
+      throw DiError("INVALID_TRAINING_RESULT", "local", "prediction",
+                    "training result parameter " + parameter.name +
+                    " value count differs from its shape");
+    NamedTensor tensor;
+    tensor.name = parameter.name;
+    tensor.elementType = TensorElementType::Float32;
+    tensor.shape = parameter.shape;
+    tensor.payload.resize(parameter.values.size() * sizeof(float));
+    if (!tensor.payload.empty())
+      std::memcpy(tensor.payload.data(), parameter.values.data(), tensor.payload.size());
+    merged.push_back(std::move(tensor));
+  }
+  std::vector<std::uint8_t> encoded;
+  try {
+    encoded = encodeTensorBundle(merged);
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_PREDICTION_INPUT", "local", "prediction",
+                  std::string("merged prediction input cannot be encoded: ") + error.what());
+  }
+  if (encoded.size() > predictionModel.maxPayloadBytes())
+    throw DiError("INVALID_TRAINING_PREDICTION_INPUT", "local", "prediction",
+                  "merged prediction input exceeds the verified adapter bound");
+  return Input::inlineBytes(std::move(encoded), features.m_applicationOptions);
+}
+
+TrainingResult
+TrainingResult::load(const std::filesystem::path& path, const TrainingProgram& program,
+                     const std::string& expectedDigest)
+{
+  if (!isDigest(expectedDigest))
+    throw DiError("INVALID_TRAINING_RESULT_DIGEST", "local", "load",
+                  "expected training result digest is not canonical");
+  std::vector<std::uint8_t> bytes;
+  try {
+    if (!std::filesystem::is_regular_file(path))
+      throw DiError("INVALID_TRAINING_RESULT", "local", "load",
+                    "training result path is not a regular file");
+    const auto size = std::filesystem::file_size(path);
+    if (size == 0 || size > MAX_TRAINING_RESULT_BYTES)
+      throw DiError("TRAINING_RESULT_TOO_LARGE", "local", "load",
+                    "training result file is empty or exceeds its bound");
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream)
+      throw DiError("INVALID_TRAINING_RESULT", "local", "load",
+                    "training result file cannot be opened");
+    bytes.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+  }
+  catch (const DiError&) {
+    throw;
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_RESULT", "local", "load",
+                  std::string("training result file cannot be read: ") + error.what());
+  }
+  // The caller's independently kept digest decides. A digest reported inside
+  // the file is never used as the expectation.
+  if (nativePlanningDigest(bytes.data(), bytes.size()) != expectedDigest)
+    throw DiError("TRAINING_RESULT_DIGEST_MISMATCH", "local", "load",
+                  "training result bytes differ from the expected digest");
+  auto result = parseTrainingResultWire(bytes);
+  validateTrainingResult(result, {}, trainingExpectationForProgram(program));
+  return result;
+}
+
 
 DataRef DataRef::fromPublishedMetadata(const std::string& wire)
 {
@@ -1198,18 +1557,40 @@ NativeRequestOptions PreparedModel::projectOptions(const RequestOptions& options
 
 RequestHandle PreparedModel::requestInternal(Input input, const RequestOptions& options) const
 {
-  return requestInternal(std::move(input), options, std::nullopt);
+  return requestInternal(std::move(input), options, std::nullopt, std::nullopt);
 }
 
 RequestHandle PreparedModel::requestInternal(
   Input input, const RequestOptions& options,
   std::optional<NativeConversationContinuation> continuation) const
 {
+  return requestInternal(std::move(input), options, std::move(continuation), std::nullopt);
+}
+
+RequestHandle PreparedModel::requestInternal(
+  Input input, const RequestOptions& options,
+  std::optional<NativeConversationContinuation> continuation,
+  std::optional<TrainingSubmission> training) const
+{
   if (!m_package || !m_clientFactory)
     throw DiError("RUNTIME_CLOSED", "local", "request",
                   "prepared model is not bound to a native Runtime client");
   auto nativeInput = encodeInput(input);
   auto nativeOptions = projectOptions(options);
+  if (training) {
+    // A training request never streams, generates or continues a conversation.
+    // The projected options are reused for the shared request validation, then
+    // the training-specific binding replaces every delivery decision.
+    if (nativeOptions.stream || nativeOptions.generation || nativeOptions.conversation ||
+        continuation)
+      throw DiError("INVALID_TRAINING_OPTIONS", "local", "training-request",
+                    "training requests do not accept generation, conversation or streaming");
+    nativeOptions.stream.reset();
+    nativeOptions.outputMode = "FULL";
+    nativeOptions.training = training->binding;
+    nativeOptions.trainingProgramMaterial = training->programMaterial;
+    nativeOptions.enableRemoteCancellation = true;
+  }
   if (continuation) {
     nativeOptions.conversation = *continuation;
     if (!nativeOptions.stream)
@@ -1224,7 +1605,7 @@ RequestHandle PreparedModel::requestInternal(
         std::stoul(continuation->generationId.substr(i * 2, 2), nullptr, 16));
     }
   }
-  if (nativeInput.options.empty() && m_package->registration) {
+  if (!training && nativeInput.options.empty() && m_package->registration) {
     const auto defaults = verifiedGenerationDefaults(*m_package);
     if (!defaults.empty())
       nativeInput.options.assign(defaults.begin(), defaults.end());
@@ -1311,6 +1692,10 @@ RequestHandle PreparedModel::requestInternal(
   if (!splitter || !placement)
     throw DiError("UNSUPPORTED_CAPABILITY", "local", "request",
                   "verified package has no cooperative strategy binding");
+  // A training request is planned by the bounded full-replica strategy. The
+  // native client installs it from the bound training binding and the prepared
+  // FULL template, so this package splitter is only a placeholder that the
+  // training path replaces before planning.
   try {
     auto nativeHandle = client->requestCooperative(
       model, nativeInput, std::move(splitter), std::move(placement), nativeOptions);
@@ -1336,10 +1721,12 @@ RequestHandle PreparedModel::requestInternal(
       }
       return RequestStatus::Failed;
     };
-    state->result = [native](std::chrono::milliseconds timeout) {
+    const auto expectation = training ? training->expectation
+                                      : std::shared_ptr<const TrainingResultExpectation>{};
+    state->result = [native, expectation](std::chrono::milliseconds timeout) {
       auto value = native->result(timeout);
       return Result{std::move(value.payload), native->requestId(),
-                    std::move(value.modelDigest), std::move(value.planDigest)};
+                    std::move(value.modelDigest), std::move(value.planDigest), expectation};
     };
     state->cancel = [native] { native->cancel(); };
     state->waitForCleanup = [native](std::chrono::milliseconds timeout) {
@@ -1357,16 +1744,16 @@ RequestHandle PreparedModel::requestInternal(
       const auto value = native->diagnostics();
       return RequestDiagnostics{value.observationDropped, value.leaseDrainConfirmed};
     };
-    state->onCompletion = [native](
+    state->onCompletion = [native, expectation](
       std::function<void(std::exception_ptr, std::optional<Result>)> callback) {
       return native->onCompletion(
-        [native, callback = std::move(callback)](std::exception_ptr error,
+        [native, expectation, callback = std::move(callback)](std::exception_ptr error,
                                           std::optional<NativeInferenceResult> value) mutable {
           std::optional<Result> result;
           std::exception_ptr publicError = mapPublicWaitCallbackError(std::move(error));
           try {
             if (value)
-              result = publicResult(*value, native->requestId());
+              result = publicResult(*value, native->requestId(), expectation);
           }
           catch (...) {
             result.reset();
@@ -1375,16 +1762,17 @@ RequestHandle PreparedModel::requestInternal(
           callback(std::move(publicError), std::move(result));
         });
     };
-    state->resultAsync = [native](std::chrono::milliseconds timeout,
+    state->resultAsync = [native, expectation](std::chrono::milliseconds timeout,
       std::function<void(std::exception_ptr, std::optional<Result>)> callback) {
       return native->resultAsync(timeout,
-        [native, callback = std::move(callback)](std::optional<NativeInferenceResult> value,
+        [native, expectation, callback = std::move(callback)](
+                                          std::optional<NativeInferenceResult> value,
                                           std::exception_ptr error) mutable {
           std::optional<Result> result;
           std::exception_ptr publicError = mapPublicWaitCallbackError(std::move(error));
           try {
             if (value)
-              result = publicResult(*value, native->requestId());
+              result = publicResult(*value, native->requestId(), expectation);
           }
           catch (...) {
             result.reset();
@@ -1407,6 +1795,156 @@ RequestHandle PreparedModel::requestInternal(
   catch (const std::exception& error) {
     throw mapPublicRequestError(error);
   }
+}
+
+RequestHandle
+PreparedModel::requestTrainingInternal(const TrainingSpec& spec,
+                                       const NativeRequestOptions& options) const
+{
+  if (!m_package || !m_clientFactory)
+    throw DiError("RUNTIME_CLOSED", "local", "training-request",
+                  "prepared model is not bound to a native Runtime client");
+  const auto& prepared = m_package->trainingBinding;
+  if (!prepared)
+    throw DiError("INVALID_TRAINING_MODEL", "local", "training-request",
+                  "prepared model is not a prepared training model");
+  const auto& planningCache = m_package->catalog.planningCache;
+  if (!planningCache || planningCache->candidates.size() != 1 ||
+      planningCache->candidates.front().roles.size() != 1)
+    throw DiError("INVALID_TRAINING_MODEL", "local", "training-request",
+                  "prepared training package has no single FULL source role");
+  const auto& ports = planningCache->candidates.front().roles.front().expectedInputs;
+
+  // The prepared package owns the graph geometry. Feature and label widths are
+  // the trailing dimensions of the fixed-shape X and Y inputs; a rank-one input
+  // is one scalar per row. Sample capacity is the leading X dimension.
+  const auto featureShape = trainingPortShape(ports, TRAINING_FEATURES_INPUT);
+  const auto labelShape = trainingPortShape(ports, TRAINING_LABELS_INPUT);
+  if (featureShape.empty() || featureShape.front() <= 0)
+    throw DiError("INVALID_TRAINING_GEOMETRY", "local", "training-request",
+                  "training feature input has no fixed sample capacity");
+  NativeTrainingGeometryV1 geometry;
+  geometry.sampleCapacity = static_cast<std::uint64_t>(featureShape.front());
+  geometry.featureWidth = trainingPortWidth(featureShape, "training feature");
+  geometry.labelWidth = trainingPortWidth(labelShape, "training label");
+
+  // The trainable parameter table is every prepared graph input that is not a
+  // canonical sample input, in the prepared package's own port order.
+  std::vector<std::uint64_t> parameterByteSizes;
+  auto expectation = std::make_shared<TrainingResultExpectation>();
+  std::uint64_t parameterCount = 0;
+  for (const auto& name : prepared->inputPorts) {
+    if (name == TRAINING_FEATURES_INPUT || name == TRAINING_LABELS_INPUT ||
+        name == TRAINING_MASK_INPUT)
+      continue;
+    const auto shape = trainingPortShape(ports, name);
+    const auto elements = checkedShapeElements(shape, "training parameter " + name);
+    if (elements > std::numeric_limits<std::uint64_t>::max() / sizeof(float) ||
+        parameterCount > std::numeric_limits<std::uint64_t>::max() - elements)
+      throw DiError("INVALID_TRAINING_GEOMETRY", "local", "training-request",
+                    "training parameter table overflows");
+    parameterCount += elements;
+    parameterByteSizes.push_back(elements * sizeof(float));
+    expectation->parameters.push_back({name, shape});
+  }
+  if (parameterByteSizes.empty())
+    throw DiError("INVALID_TRAINING_MODEL", "local", "training-request",
+                  "prepared training package declares no trainable parameter");
+  if (parameterByteSizes.size() != prepared->initialValues.size())
+    throw DiError("INVALID_TRAINING_MODEL", "local", "training-request",
+                  "prepared training package parameter table differs from its initial values");
+  for (std::size_t index = 0; index < parameterByteSizes.size(); ++index) {
+    if (prepared->initialValues[index].size() * sizeof(float) != parameterByteSizes[index])
+      throw DiError("INVALID_TRAINING_MODEL", "local", "training-request",
+                    "prepared training package initial values differ from its parameter table");
+  }
+  geometry.parameterCount = parameterCount;
+  try {
+    geometry.validate();
+    spec.validate();
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_SPEC", "local", "training-request", error.what());
+  }
+  if (spec.maxResultBytes < nativeTrainingResultBytes(geometry))
+    throw DiError("INVALID_TRAINING_SPEC", "local", "training-request",
+                  "training result bound is below the encoded result lower bound");
+
+  // Every material identity comes from the prepared package. The requester
+  // identity is authenticated by the request envelope and is bound by the
+  // native client, so this structure cannot supply it.
+  auto binding = std::make_shared<NativeTrainingRequestBinding>();
+  binding->programDigest = prepared->programDigest;
+  binding->layoutDigest = prepared->layoutDigest;
+  binding->initializerDigest = prepared->initializerDigest;
+  binding->frozenBaseDigest = prepared->frozenBaseDigest;
+  binding->trainingSourceDigest = prepared->trainingSourceDigest;
+  binding->trainingGraphDigest = prepared->trainingGraphDigest;
+  binding->spec = spec;
+  binding->geometry = geometry;
+  binding->parameterByteSizes = std::move(parameterByteSizes);
+
+  // The Provider seals exactly this template and reports its digest in the
+  // result, so the requester pins the same value from the same binding facts.
+  try {
+    const auto plan = buildNativeTrainingPlanV1(binding->spec, binding->geometry,
+      binding->programDigest, binding->layoutDigest, binding->initializerDigest,
+      binding->frozenBaseDigest, binding->trainingSourceDigest,
+      binding->trainingGraphDigest, binding->parameterByteSizes);
+    expectation->trainingPlanDigest =
+      nativePlanningDigest(nativeCanonicalJson(plan.canonicalJson()));
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_SPEC", "local", "training-request", error.what());
+  }
+
+  expectation->programDigest = prepared->programDigest;
+  expectation->layoutDigest = prepared->layoutDigest;
+  expectation->initializerDigest = prepared->initializerDigest;
+  expectation->frozenBaseDigest = prepared->frozenBaseDigest;
+  expectation->totalSteps = spec.totalSteps();
+  expectation->memberCount = spec.replicas;
+  expectation->maxResultBytes = spec.maxResultBytes;
+
+  // The training description travels as structured application input; the
+  // sealed binding in the request envelope remains the authority.
+  const auto description = nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-training-request-input-v1"},
+    {"program_digest", prepared->programDigest},
+    {"layout_digest", prepared->layoutDigest},
+    {"spec_digest", spec.digest()}});
+  auto input = Input::inlineBytes(std::vector<std::uint8_t>(description.begin(), description.end()));
+
+  // Reuse the shared option projection for the request window, application
+  // request id, Provider names and placement binding. Delivery options that a
+  // training request must not carry are rejected by the request path.
+  RequestOptions projected;
+  projected.timeout = std::chrono::milliseconds(options.timeoutMs);
+  projected.ackTimeout = std::chrono::milliseconds(options.ackTimeoutMs);
+  projected.applicationRequestId = options.applicationRequestId;
+  projected.outputMode = "FULL";
+  projected.workStatistics = options.workStatistics;
+  projected.maxInlineInputBytes = options.maxInlineInputBytes;
+  projected.requireTensorSegmentManifests = options.requireTensorSegmentManifests;
+  projected.preferredProvidersByRole = options.preferredProvidersByRole;
+  projected.enableRemoteCancellation = true;
+  for (const auto& provider : options.providerNames)
+    projected.providerNames.push_back(provider.toUri());
+
+  // The request delivers the program material itself; the Provider rebuilds
+  // the program from it and re-verifies every digest against the sealed plan.
+  std::optional<std::string> programMaterial;
+  try {
+    programMaterial = encodeTrainingProgramMaterial(
+      TrainingProgram::fromCanonicalJson(prepared->programCanonicalJson));
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_MODEL", "local", "training-request", error.what());
+  }
+
+  return requestInternal(std::move(input), projected, std::nullopt,
+                         TrainingSubmission{std::move(binding), std::move(expectation),
+                                            std::move(programMaterial)});
 }
 
 } // namespace ndnsf::di

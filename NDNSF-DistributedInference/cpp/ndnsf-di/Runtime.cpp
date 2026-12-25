@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Runtime.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/api.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-catalog.hpp"
@@ -1582,6 +1583,28 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
   runtime.conflictAdmission = registration->second.conflictAdmission;
   runtime.chatCacheHints = registration->second.chatCacheHints;
   runtime.conversationOwner = state->conversations;
+  // A training request seals its group capability with the requester's own
+  // ECDSA certificate. Resolve that signer from the Runtime-owned KeyChain
+  // that created the Core signing certificate. When no usable ECDSA signer
+  // exists for this requester identity the sealer stays unbound, so the
+  // training path fails with a clear error before planning instead of
+  // planning a request it cannot seal.
+  if (state->coreOwner->keyChain &&
+      !state->coreOwner->requesterSigningCertificate.getName().empty() &&
+      state->coreOwner->requesterSigningCertificate.getIdentity() ==
+        ndn::Name(runtime.requesterIdentity)) {
+    try {
+      const auto& certificate = state->coreOwner->requesterSigningCertificate;
+      if (ndn_service_framework::getCertificateKeyType(certificate) == ndn::KeyType::EC &&
+          state->coreOwner->keyChain->getTpm().hasKey(certificate.getKeyName())) {
+        runtime.trainingSealerCertificateName = certificate.getName().toUri();
+        runtime.trainingSealerKeyChain = state->coreOwner->keyChain.get();
+      }
+    }
+    catch (const std::exception&) {
+      // Leave the sealer unbound; the training path rejects the request.
+    }
+  }
   if (state->conversations && state->coreOwner->keyChain &&
       !state->coreOwner->requesterEncryptionCertificate.getName().empty())
     runtime.kvOwnerKeys = makeKvOwnerKeyOperations(state->coreOwner);
@@ -1948,6 +1971,52 @@ RequestHandle User::request(const PreparedModel& model, const Input& input,
 {
   requirePreparedModel(model, "request");
   return model.requestInternal(input, options);
+}
+
+RequestHandle
+User::request(TrainingRequest training) const
+{
+  // Model ownership and cross-Runtime reuse are checked by the same boundary
+  // every other User operation uses.
+  requirePreparedModel(training.model, "training-request");
+  if (!training.model.trainingBinding())
+    throw DiError("INVALID_TRAINING_MODEL", "local", "training-request",
+                  "prepared model is not a prepared training model");
+  // A training request never mixes token generation, conversation state or
+  // token streaming; the native planner would reject it later, so reject it
+  // here before anything is sent.
+  if (training.options.generation)
+    throw DiError("INVALID_TRAINING_OPTIONS", "local", "training-request",
+                  "training requests do not accept generation options");
+  if (training.options.conversation)
+    throw DiError("INVALID_TRAINING_OPTIONS", "local", "training-request",
+                  "training requests do not accept conversation options");
+  if (training.options.stream)
+    throw DiError("INVALID_TRAINING_OPTIONS", "local", "training-request",
+                  "training requests do not accept streaming options");
+  if (training.options.outputMode != "FULL")
+    throw DiError("INVALID_TRAINING_OPTIONS", "local", "training-request",
+                  "training requests require the FULL output mode");
+  // An unbounded or otherwise invalid description is rejected before the
+  // requester plans, publishes or sends anything.
+  try {
+    training.spec.validate();
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_SPEC", "local", "training-request", error.what());
+  }
+  // The request budget must cover the ACK window and a bounded execution
+  // window; a request that expires before a Provider can commit is refused
+  // instead of being sent and abandoned.
+  constexpr std::uint64_t minimumTrainingExecutionMs = 1000;
+  if (training.options.timeoutMs == 0 || training.options.ackTimeoutMs == 0 ||
+      training.options.ackTimeoutMs >= training.options.timeoutMs ||
+      training.options.timeoutMs > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+      training.options.timeoutMs - training.options.ackTimeoutMs < minimumTrainingExecutionMs)
+    throw DiError("INVALID_TRAINING_TIMEOUT", "local", "training-request",
+                  "training request timeout must exceed the ACK window by the minimum "
+                  "execution budget");
+  return training.model.requestTrainingInternal(training.spec, training.options);
 }
 
 RequestHandle
@@ -2879,9 +2948,11 @@ User::prepareTraining(const TrainingProgram& program, const PrepareOptions& opti
   binding.predictionOutputPorts = program.layout().predictionOutputNames;
   binding.initialValues = program.initialValues();
   binding.frozenInitializers = program.layout().frozenInitializers;
+  binding.programCanonicalJson = program.canonicalJson();
   const auto bindingDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
     {"schema", "ndnsf-di-training-binding-v1"},
     {"program_digest", binding.programDigest}, {"layout_digest", binding.layoutDigest},
+    {"program_canonical_json_digest", nativePlanningDigest(binding.programCanonicalJson)},
     {"initializer_digest", binding.initializerDigest},
     {"frozen_base_digest", binding.frozenBaseDigest},
     {"training_model_key", binding.trainingModelKey},

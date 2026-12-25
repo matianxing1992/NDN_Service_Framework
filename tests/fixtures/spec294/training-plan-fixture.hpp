@@ -10,6 +10,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeOfferAdmission.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
 
 #include <ndn-cxx/security/certificate.hpp>
@@ -284,17 +286,82 @@ makeTrainingSealer(const std::string& requesterIdentity)
 }
 
 /** Deterministic training request binding with valid sha256 digests. */
+
+/** Training layout whose geometry and parameter table match a request binding. */
+inline TrainingLayout
+makeFixtureTrainingLayout(const NativeTrainingGeometryV1& geometry,
+                          const std::vector<std::uint64_t>& parameterByteSizes)
+{
+  TrainingLayout layout;
+  layout.inputs = {
+    {TRAINING_FEATURES_INPUT, "float32",
+     {static_cast<std::int64_t>(geometry.sampleCapacity),
+      static_cast<std::int64_t>(geometry.featureWidth)}},
+    {TRAINING_LABELS_INPUT, "float32",
+     {static_cast<std::int64_t>(geometry.sampleCapacity),
+      static_cast<std::int64_t>(geometry.labelWidth)}},
+    {TRAINING_MASK_INPUT, "float32",
+     {static_cast<std::int64_t>(geometry.sampleCapacity), std::int64_t{1}}}};
+  layout.lossOutput = "lossSum";
+  layout.outputNames.push_back(layout.lossOutput);
+  std::uint64_t offset = 0;
+  for (std::size_t index = 0; index < parameterByteSizes.size(); ++index) {
+    if (parameterByteSizes[index] == 0 || parameterByteSizes[index] % sizeof(float) != 0)
+      throw std::invalid_argument("fixture parameter byte size is not a whole FP32 tensor");
+    const auto elements = parameterByteSizes[index] / sizeof(float);
+    TrainingParameterPort port;
+    port.name = "w" + std::to_string(index);
+    port.gradientOutput = "gradSum" + std::to_string(index);
+    port.dtype = "float32";
+    port.shape = {static_cast<std::int64_t>(elements)};
+    port.offset = offset;
+    offset += elements;
+    layout.parameters.push_back(port);
+    layout.outputNames.push_back(port.gradientOutput);
+  }
+  layout.predictionInputs = {layout.inputs.front()};
+  layout.predictionOutputNames = {"logits"};
+  layout.sampleCapacity = geometry.sampleCapacity;
+  layout.validate();
+  return layout;
+}
+
+/** Program whose digests a request binding and its delivered material share. */
+inline TrainingProgram
+makeFixtureTrainingProgram(const NativeTrainingGeometryV1& geometry,
+                           const std::vector<std::uint64_t>& parameterByteSizes)
+{
+  const auto layout = makeFixtureTrainingLayout(geometry, parameterByteSizes);
+  std::vector<std::vector<float>> values;
+  values.reserve(parameterByteSizes.size());
+  for (const auto bytes : parameterByteSizes)
+    values.emplace_back(bytes / sizeof(float), 0.125f);
+  return TrainingProgram("train", "predict", layout, std::move(values),
+                         nativePlanningDigest("spec294-training-frozen-base"));
+}
+
+/** Encoded program material a training request delivers to its Providers. */
+inline std::string
+makeTrainingProgramMaterial(const NativeTrainingGeometryV1& geometry,
+                            const std::vector<std::uint64_t>& parameterByteSizes)
+{
+  return encodeTrainingProgramMaterial(makeFixtureTrainingProgram(geometry, parameterByteSizes));
+}
+
 inline NativeTrainingRequestBinding
 makeTrainingBinding(const std::string& requesterIdentity, const TrainingSpec& spec,
                     const NativeTrainingGeometryV1& geometry,
                     const std::vector<std::uint64_t>& parameterByteSizes)
 {
+  // The binding commits to a real program, so the request can deliver the
+  // matching material and a Provider can reconstruct and re-verify it.
+  const auto program = makeFixtureTrainingProgram(geometry, parameterByteSizes);
   NativeTrainingRequestBinding binding;
   binding.requesterIdentity = requesterIdentity;
-  binding.programDigest = nativePlanningDigest("spec294-training-program");
-  binding.layoutDigest = nativePlanningDigest("spec294-training-layout");
-  binding.initializerDigest = nativePlanningDigest("spec294-training-initializer");
-  binding.frozenBaseDigest = nativePlanningDigest("spec294-training-frozen-base");
+  binding.programDigest = program.digest();
+  binding.layoutDigest = program.layoutDigest();
+  binding.initializerDigest = program.initializerDigest();
+  binding.frozenBaseDigest = program.frozenBaseDigest();
   binding.trainingSourceDigest = nativePlanningDigest("spec294-training-source");
   binding.trainingGraphDigest = nativePlanningDigest("spec294-training-graph");
   binding.spec = spec;

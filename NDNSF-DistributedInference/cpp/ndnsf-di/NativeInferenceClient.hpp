@@ -86,6 +86,10 @@ struct NativeRequestOptions
   std::map<std::string, std::string> preferredProvidersByRole;
   bool enableRemoteCancellation = false;
   std::shared_ptr<const NativeTrainingRequestBinding> training;
+  /** Encoded training program material delivered with a training request. The
+   *  Provider reconstructs the program from it and verifies every digest
+   *  against the sealed role binding. Never part of a discovery payload. */
+  std::optional<std::string> trainingProgramMaterial;
 };
 
 /** Pinned service/task metadata supplied by the application's catalog owner.

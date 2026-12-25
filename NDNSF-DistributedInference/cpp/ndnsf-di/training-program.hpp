@@ -95,6 +95,10 @@ struct TrainingPreparedBinding
   std::vector<std::vector<float>> initialValues;
   /** Frozen initializer names declared by the training layout. */
   std::vector<std::string> frozenInitializers;
+  /** Canonical program encoding. A training request delivers this material to
+   *  the Provider, which reconstructs the program and re-verifies every digest
+   *  against the sealed role binding before reading a sample. */
+  std::string programCanonicalJson;
 };
 
 /** Reject any registration catalog that is not the maintained ONNX_SOURCE

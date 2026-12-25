@@ -364,6 +364,13 @@ public:
   RequestHandle request(const PreparedModel& model, const Input& input,
                         const RequestOptions& options = {}) const;
 
+  /** Submit one training request on behalf of this User. The model must be a
+   * prepared training model of this Runtime; the spec must be bounded and
+   * valid; generation, conversation and stream options are rejected and remote
+   * cancellation is always enabled. Every rejection happens before anything is
+   * sent. */
+  RequestHandle request(TrainingRequest training) const;
+
   /** Submit one complete video with a single result and cancellation handle. */
   RequestHandle request(wan::VideoRequest video) const;
 

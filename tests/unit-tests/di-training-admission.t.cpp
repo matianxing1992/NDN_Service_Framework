@@ -93,7 +93,10 @@ encodeRequest(const std::optional<NativeTrainingRequestBinding>& training)
   input.payload = {1};
   return detail::encodeNativeRequestEnvelopeForRuntime(model, input, contract, REQUEST_ID, 1,
     10000, std::nullopt, {}, std::nullopt, std::nullopt, REQUESTER, "INLINE", {},
-    std::nullopt, training);
+    std::nullopt, training,
+    training ? std::optional<std::string>(makeTrainingProgramMaterial(makeTrainingGeometry(8, 64),
+                                                                      makeParameterByteSizes(8)))
+             : std::nullopt);
 }
 
 std::string

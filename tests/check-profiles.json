@@ -882,6 +882,7 @@
     "tests/unit-tests/di-training-lease.t.cpp": "di",
     "tests/unit-tests/di-training-numerics.t.cpp": "di",
     "tests/unit-tests/di-training-plan.t.cpp": "di",
+    "tests/unit-tests/di-training-session.t.cpp": "di",
     "tests/unit-tests/di-training-program.t.cpp": "di",
     "tests/unit-tests/di-whole-region-stateful.t.cpp": "di",
     "tests/unit-tests/distributed-execution-consistency.t.cpp": "di",

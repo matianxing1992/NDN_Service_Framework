@@ -1,0 +1,168 @@
+#ifndef NDNSF_DISTRIBUTED_INFERENCE_TRAINING_PROVIDER_SESSION_HPP
+#define NDNSF_DISTRIBUTED_INFERENCE_TRAINING_PROVIDER_SESSION_HPP
+
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <future>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace ndnsf::di {
+
+/** Canonical schema of one Provider-local read-only training shard. */
+inline constexpr char TRAINING_PROVIDER_SHARD_SCHEMA_V1[] =
+  "ndnsf-di-training-shard-v1";
+
+/**
+ * One open Provider-local admission of a shard identity.
+ *
+ * While an admission is open the shard source returns a pending load, so the
+ * session parks instead of reading. Settling the admission exactly once makes
+ * the next load read the shard normally.
+ */
+class NativeTrainingShardAdmission
+{
+public:
+  explicit NativeTrainingShardAdmission(std::string shardId);
+
+  NativeTrainingShardAdmission(const NativeTrainingShardAdmission&) = delete;
+  NativeTrainingShardAdmission& operator=(const NativeTrainingShardAdmission&) = delete;
+
+  const std::string& shardId() const noexcept { return m_shardId; }
+  std::shared_future<void> ready() const noexcept { return m_ready; }
+  bool settled() const noexcept { return m_settled.load(); }
+  /** Settle the admission; later calls are ignored. */
+  void settle();
+
+private:
+  std::string m_shardId;
+  std::promise<void> m_promise;
+  std::shared_future<void> m_ready;
+  std::atomic<bool> m_settled{false};
+};
+
+/**
+ * Provider-local shard source backed by one configured read-only root.
+ *
+ * A shard identity resolves to `<root>/<id>/<version>.shard`, a canonical JSON
+ * document whose digest must equal the admitted shard digest. Only the shard
+ * identities this source was authorized for can be read, and the version, the
+ * declared widths and the full-shard digest are verified before a reader is
+ * built, so no sample of a stale or substituted shard is ever read.
+ */
+class NativeTrainingDirectoryShardSource final : public NativeTrainingShardSource
+{
+public:
+  /** Bounds of one admitted shard. Both must be positive. */
+  struct Limits
+  {
+    std::uint64_t maxSamples = 0;
+    std::uint64_t maxShardBytes = 0;
+  };
+
+  NativeTrainingDirectoryShardSource(std::filesystem::path root,
+                                     std::vector<NativeTrainingShardIdentityV1> authorized,
+                                     NativeTrainingGeometryV1 geometry, Limits limits);
+
+  /** Settle every open admission so no waiter is left behind. */
+  ~NativeTrainingDirectoryShardSource() override;
+
+  /** Open an admission for one authorized shard id. */
+  std::shared_ptr<NativeTrainingShardAdmission> openAdmission(const std::string& shardId);
+  /** Settle one open admission; unknown ids are ignored. */
+  void settleAdmission(const std::string& shardId);
+
+  NativeTrainingShardLoad
+  load(const NativeTrainingShardIdentityV1& shard) const override;
+
+private:
+  std::filesystem::path m_root;
+  std::vector<NativeTrainingShardIdentityV1> m_authorized;
+  NativeTrainingGeometryV1 m_geometry;
+  Limits m_limits;
+  mutable std::mutex m_mutex;
+  std::map<std::string, std::shared_ptr<NativeTrainingShardAdmission>> m_admissions;
+};
+
+/** Provider-local configuration of the training session owner. */
+struct NativeTrainingProviderConfig
+{
+  /** Read-only Provider-local root holding the admitted training shards. */
+  std::filesystem::path shardRoot;
+  /** Local shard permissions. A role may read only identities one of these
+   *  grants allows for the role's program. */
+  std::vector<NativeTrainingOfferGrantV1> shardPermissions;
+  /** Bounds of one admitted shard and of one delivered program material. */
+  std::uint64_t maxShardSamples = 0;
+  std::uint64_t maxShardBytes = 0;
+  std::uint64_t maxProgramMaterialBytes = 0;
+  /** Provider-local source of encoded program material by program digest. It is
+   *  consulted only when the admitted request carries no material block, and the
+   *  reconstructed program is still verified against the sealed role binding. */
+  std::function<std::string(const std::string&)> programMaterialSource;
+};
+
+/** Everything the Provider-local owner needs to admit one training role. */
+struct NativeTrainingRoleAdmission
+{
+  std::shared_ptr<const NativeTrainingPlanV1> plan;
+  NativeTrainingRoleBindingV1 binding;
+  /** Logical role name `trainer-N`. */
+  std::string role;
+  std::string requestId;
+  std::uint64_t attemptEpoch = 0;
+  /** Adapter identity the prepared training graph was prepared for. */
+  std::string adapterId;
+  /** Encoded program material delivered by the admitted request. */
+  std::string programMaterial;
+  /** Prepared training-graph runner of this role. */
+  std::shared_ptr<NativeModelRunner> trainingRunner;
+  std::shared_ptr<NativeTrainingShardSource> shards;
+  /** Cancellation and attempt-expiry fence; must throw when not current. */
+  std::function<void()> executionGuard;
+  /** Receives one canonical progress report per phase change. */
+  std::function<void(const NativeTrainingProgressReport&)> progressSink;
+  /** Whether this role claims to return the terminal training result. */
+  bool answers = false;
+};
+
+/**
+ * Build the Provider-local shard source of one admitted role.
+ *
+ * A shard identity is readable only when the role binding authorizes it and a
+ * local grant for the role's program permits it.
+ *
+ * @throws std::invalid_argument when the configuration is incomplete or the
+ *         role binding authorizes a shard no local grant permits.
+ */
+std::shared_ptr<NativeTrainingDirectoryShardSource>
+makeNativeTrainingShardSource(const NativeTrainingProviderConfig& config,
+                              const NativeTrainingRoleBindingV1& binding);
+
+/**
+ * Build the bound session runner of one admitted training role.
+ *
+ * The role binding must be exactly the binding the sealed plan seals for this
+ * role position, the reconstructed program must match that binding's program,
+ * layout, initializer and frozen-base digests, every shard the plan assigns to
+ * this role must be authorized by the binding, and only the sealed terminal
+ * owner may claim to answer. No sample is read here.
+ *
+ * @throws std::invalid_argument on any disagreement.
+ */
+std::shared_ptr<NativeTrainingSessionRunner>
+makeNativeTrainingSessionRunner(NativeTrainingRoleAdmission admission);
+
+} // namespace ndnsf::di
+
+#endif // NDNSF_DISTRIBUTED_INFERENCE_TRAINING_PROVIDER_SESSION_HPP

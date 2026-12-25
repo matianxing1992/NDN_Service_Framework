@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "ndn-service-framework/NDNSFMessages.hpp"
 #include <openssl/evp.h>
@@ -270,7 +271,8 @@ parseNativeRequestEnvelope(const std::string& wire)
     return std::nullopt;
   }
   (void)nativeRequestAutomaticShapeSeed(root);
-  if (root.contains("training")) {
+  const bool trainingRequest = root.contains("training");
+  if (trainingRequest) {
     const auto binding = NativeTrainingRequestBinding::fromCanonicalJson(
       nativeCanonicalJson(root.at("training")));
     (void)binding;
@@ -278,6 +280,25 @@ parseNativeRequestEnvelope(const std::string& wire)
         root.at("task").value("placement_profile", NativeJson{}) != "DI_PLACEMENT_V3" ||
         root.contains("automatic_shape_seed"))
       throw std::invalid_argument("training request must use the V3 placement profile");
+  }
+  // The program material is protected request input: it exists only in the
+  // complete envelope of a training request, and its own digests must agree
+  // with the binding the request already commits to.
+  const bool materialPresent = root.contains("training_program");
+  if (materialPresent != trainingRequest)
+    throw std::invalid_argument("training program material requires a training request");
+  if (materialPresent) {
+    if (!root.at("training_program").is_string())
+      throw std::invalid_argument("training program material must be a canonical string");
+    const auto material = root.at("training_program").get<std::string>();
+    const auto binding = NativeTrainingRequestBinding::fromCanonicalJson(
+      nativeCanonicalJson(root.at("training")));
+    const auto program = decodeTrainingProgramMaterial(material);
+    if (program.digest() != binding.programDigest ||
+        program.layoutDigest() != binding.layoutDigest ||
+        program.initializerDigest() != binding.initializerDigest ||
+        program.frozenBaseDigest() != binding.frozenBaseDigest)
+      throw std::invalid_argument("training program material differs from the request binding");
   }
   return root;
 }
@@ -321,6 +342,8 @@ parseNativeRequestOffer(const std::string& wire)
     for (const auto* key : PLACEMENT_DISCOVERY_KEYS)
       keys.emplace(key);
   }
+  if (value.contains("training_program"))
+    throw std::invalid_argument("native discovery must not carry training program material");
   if (value.contains("training")) {
     if (!compact || v4)
       throw std::invalid_argument("invalid native training discovery placement");
@@ -377,6 +400,15 @@ matchesNativeRequestDiscovery(const std::string& wire, const std::string& discov
     }
   }
   return expected == *offer;
+}
+
+std::optional<std::string>
+nativeRequestTrainingProgramMaterial(const NativeJson& envelope)
+{
+  if (!envelope.is_object() || !envelope.contains("training_program") ||
+      !envelope.at("training_program").is_string())
+    return std::nullopt;
+  return envelope.at("training_program").get<std::string>();
 }
 
 void
@@ -737,7 +769,8 @@ NativeEncodedRequest encodeNativeRequestEnvelopeImpl(
   const std::shared_ptr<NativeWorkStatistics>& statistics = {},
   const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed = std::nullopt,
   const std::optional<NativeTrainingRequestBinding>& training = std::nullopt,
-  bool prepareLegacyDiscovery = false)
+  bool prepareLegacyDiscovery = false,
+  const std::optional<std::string>& trainingProgramMaterial = std::nullopt)
 {
   NativeWorkScope encodingWork(statistics, "request-envelope-encode", NativeWorkKind::LOCAL);
   if (selectionGenerationOptions && contract.generationMode != "TOKEN_STREAMING")
@@ -997,6 +1030,23 @@ NativeEncodedRequest encodeNativeRequestEnvelopeImpl(
     result.training = training;
     result.trainingDiscovery = nativeTrainingDiscoveryFor(*training);
   }
+  if (trainingProgramMaterial) {
+    // The material is delivered only with a training request, and only after
+    // its own digests agree with the binding the request commits to.
+    if (!training || trainingProgramMaterial->empty())
+      throw std::invalid_argument("training program material requires a training request");
+    const auto program = decodeTrainingProgramMaterial(*trainingProgramMaterial);
+    if (program.digest() != training->programDigest ||
+        program.layoutDigest() != training->layoutDigest ||
+        program.initializerDigest() != training->initializerDigest ||
+        program.frozenBaseDigest() != training->frozenBaseDigest)
+      throw std::invalid_argument("training program material differs from the request binding");
+    envelope["training_program"] = *trainingProgramMaterial;
+    result.trainingProgramMaterial = trainingProgramMaterial;
+  }
+  else if (training) {
+    throw std::invalid_argument("training request requires its program material");
+  }
   const auto encodeDiscovery = [&](const std::string& wire) {
     if (automaticShapeSeed)
       return nativeCanonicalJson(automaticDiscoverySummary(envelope, nativePlanningDigest(wire)));
@@ -1065,11 +1115,13 @@ NativeEncodedRequest encodeNativeRequestEnvelope(
   const std::optional<NativePlacementProbeAllowlistV4>& probeAllowlist,
   std::string requesterIdentity,
   const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed,
-  const std::optional<NativeTrainingRequestBinding>& training)
+  const std::optional<NativeTrainingRequestBinding>& training,
+  const std::optional<std::string>& trainingProgramMaterial)
 {
   return encodeNativeRequestEnvelopeImpl(model, input, contract, requestId, attempt,
     deadlineMs, recovery, candidateProviders, candidateArtifactInventory,
-    probeAllowlist, std::move(requesterIdentity), false, {}, automaticShapeSeed, training);
+    probeAllowlist, std::move(requesterIdentity), false, {}, automaticShapeSeed, training,
+    false, trainingProgramMaterial);
 }
 
 namespace detail {
@@ -1104,14 +1156,15 @@ NativeEncodedRequest encodeNativeRequestEnvelopeForRuntime(
   std::string requesterIdentity, const std::string& optionsTransport,
   const std::shared_ptr<NativeWorkStatistics>& statistics,
   const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed,
-  const std::optional<NativeTrainingRequestBinding>& training)
+  const std::optional<NativeTrainingRequestBinding>& training,
+  const std::optional<std::string>& trainingProgramMaterial)
 {
   if (optionsTransport != "INLINE" && optionsTransport != "SELECTION_GENERATION_V1")
     throw std::invalid_argument("unsupported native request options transport");
   return encodeNativeRequestEnvelopeImpl(model, input, contract, requestId, attempt,
     deadlineMs, recovery, candidateProviders, candidateArtifactInventory,
     probeAllowlist, std::move(requesterIdentity), optionsTransport != "INLINE", statistics,
-    automaticShapeSeed, training, true);
+    automaticShapeSeed, training, true, trainingProgramMaterial);
 }
 
 bool requiresSelectionGenerationOptions(const std::string& requestWire,

@@ -293,6 +293,9 @@ struct Options
   std::uint32_t onnxCpuThreads = 1;
   bool requireExecutionLease = false;
   std::string conflictLeasePolicyPath;
+  // Provider-local training configuration. Empty means this Provider serves no
+  // training role and advertises no training capability.
+  std::string trainingConfigPath;
   std::string executionPolicy;
   int admissionLeaseTtlMs = 60000;
   std::string selectionOfferKeyFile;
@@ -1062,6 +1065,9 @@ parseArgs(int argc, char** argv)
     else if (arg == "--conflict-lease-policy") {
       options.conflictLeasePolicyPath = readValue();
     }
+    else if (arg == "--training-config") {
+      options.trainingConfigPath = readValue();
+    }
     else if (arg == "--selection-provisioned") {
       options.selectionProvisioned = true;
     }
@@ -1150,6 +1156,9 @@ parseArgs(int argc, char** argv)
   }
   if (!options.conflictLeasePolicyPath.empty() && !options.selectionProvisioned) {
     throw std::invalid_argument("--conflict-lease-policy requires --selection-provisioned");
+  }
+  if (!options.trainingConfigPath.empty() && !options.selectionProvisioned) {
+    throw std::invalid_argument("--training-config requires --selection-provisioned");
   }
   if (!options.selectionProvisioned && options.manifestPath.empty()) {
     throw std::invalid_argument("--manifest is required");
@@ -1310,6 +1319,95 @@ loadLocalProviderConfig(const std::string& path)
       throw std::runtime_error("cannot configure local Provider process environment");
   }
   return options;
+}
+
+/**
+ * Read the Provider-local training configuration.
+ *
+ * An empty path means this Provider serves no training role and advertises no
+ * training capability. The file is bounded canonical JSON with a fixed schema.
+ */
+std::optional<NativeTrainingProviderConfig>
+loadTrainingProviderConfig(const std::string& path)
+{
+  if (path.empty()) return std::nullopt;
+  constexpr std::size_t MaxConfigBytes = 256 * 1024;
+  if (!std::filesystem::is_regular_file(path))
+    throw std::invalid_argument("training config must be a regular file");
+  std::ifstream input(path, std::ios::binary);
+  std::string wire(MaxConfigBytes + 1, '\0');
+  input.read(wire.data(), static_cast<std::streamsize>(wire.size()));
+  const auto length = static_cast<std::size_t>(input.gcount());
+  if (!input.eof() || input.bad() || length == 0 || length > MaxConfigBytes)
+    throw std::invalid_argument("training config is unavailable or exceeds its size limit");
+  wire.resize(length);
+  const auto config = nativeParseJson(wire, 8);
+  if (!config.is_object() || config.size() != 8 ||
+      config.value("schema", std::string{}) != "ndnsf-di-local-training-config-v1")
+    throw std::invalid_argument("invalid training config schema");
+
+  const auto readString = [&config] (const char* key) {
+    if (!config.contains(key) || !config.at(key).is_string())
+      throw std::invalid_argument(std::string("training config requires ") + key);
+    const auto value = config.at(key).get<std::string>();
+    if (value.empty() || value.find('\0') != std::string::npos)
+      throw std::invalid_argument(std::string("invalid training config field ") + key);
+    return value;
+  };
+  const auto readCount = [&config] (const char* key) {
+    if (!config.contains(key) || !config.at(key).is_number_unsigned() ||
+        config.at(key).get<std::uint64_t>() == 0)
+      throw std::invalid_argument(std::string("training config requires a positive ") + key);
+    return config.at(key).get<std::uint64_t>();
+  };
+  const auto readDirectory = [&readString] (const char* key) {
+    const std::filesystem::path value(readString(key));
+    if (!value.is_absolute() || !std::filesystem::is_directory(value))
+      throw std::invalid_argument(std::string("invalid training config directory ") + key);
+    return value;
+  };
+
+  NativeTrainingProviderConfig training;
+  training.shardRoot = readDirectory("shard_root");
+  // The save directory is reserved for committed training state; the snapshot
+  // option is not open, so this slice only requires it to exist.
+  const auto saveDir = readDirectory("save_dir");
+  training.maxShardSamples = readCount("max_shard_samples");
+  training.maxShardBytes = readCount("max_shard_bytes");
+  training.maxProgramMaterialBytes = readCount("max_program_material_bytes");
+  if (!config.contains("shard_permissions") || !config.at("shard_permissions").is_array() ||
+      config.at("shard_permissions").empty())
+    throw std::invalid_argument("training config requires shard_permissions");
+  for (const auto& entry : config.at("shard_permissions")) {
+    training.shardPermissions.push_back(
+      NativeTrainingOfferGrantV1::fromCanonicalJson(nativeCanonicalJson(entry)));
+  }
+  const auto materialDir = readDirectory("program_material_dir");
+  const auto materialLimit = training.maxProgramMaterialBytes;
+  training.programMaterialSource = [materialDir, materialLimit]
+    (const std::string& programDigest) {
+    // The digest is validated by the caller; it names one immutable material.
+    const std::filesystem::path file = materialDir / (programDigest + ".json");
+    std::error_code error;
+    const auto size = std::filesystem::file_size(file, error);
+    if (error || size == 0 || size > materialLimit)
+      throw std::invalid_argument("training program material is not staged locally or too large");
+    std::ifstream material(file, std::ios::binary);
+    std::string wire(static_cast<std::size_t>(size), '\0');
+    material.read(wire.data(), static_cast<std::streamsize>(size));
+    if (material.gcount() != static_cast<std::streamsize>(size))
+      throw std::invalid_argument("training program material read is incomplete");
+    return wire;
+  };
+  {
+    std::ostringstream record;
+    record << "NDNSF_DI_NATIVE_PROVIDER_TRAINING_CONFIG_READY"
+           << " shardRoot=" << training.shardRoot.string()
+           << " saveDir=" << saveDir.string()
+           << " grants=" << training.shardPermissions.size();
+    logRuntimeEvidence(record.str());
+  }
+  return training;
 }
 
 NativeExecutionPlan
@@ -1573,6 +1671,7 @@ printUsage(const char* program)
     << "[--tracer-deterministic-runner] [--enable-admission-lease] [--disable-segment-manifest] "
     << "[--allow-preassembled-diagnostic] [--allow-selection-generation-options] "
     << "[--require-execution-lease] [--conflict-lease-policy <provider-local-json>] "
+    << "[--training-config <provider-local-json>] "
     << "[--execution-policy DATA_DRIVEN_V2|LEGACY_READY_SET_V1] "
     << "[--admission-lease-ttl-ms <ms>] "
     << "[--selection-offer-key-file <ed25519.pem>] "
@@ -1781,6 +1880,9 @@ main(int argc, char** argv)
     const auto allowedRoles = allowedRolesForOptions(plan, options);
     const auto conflictLeasePolicy = options.conflictLeasePolicyPath.empty()
       ? nullptr : ndnsf::di::detail::loadConflictLeasePolicy(options.conflictLeasePolicyPath);
+    // With no local training configuration this Provider serves no training
+    // role and advertises no training capability.
+    const auto trainingConfig = loadTrainingProviderConfig(options.trainingConfigPath);
     if (conflictLeasePolicy && conflictLeasePolicy->advertiseResourceProof &&
         options.selectionOfferKeyFile.empty())
       throw std::invalid_argument("conflict resource proof requires a Provider offer signing key");
@@ -1843,6 +1945,12 @@ main(int argc, char** argv)
       config.capabilities.emplace_back(ndnsf::di::detail::NATIVE_EXACT_RETENTION_SCOPE);
       if (options.offerBackend == "onnxruntime-cuda" && options.offerDevices.size() == 1)
         config.capabilities.push_back(NATIVE_RESIDENT_CONVERSATION_CUDA_V1);
+      // Training is advertised only by a Provider that has a complete local
+      // training configuration.
+      if (trainingConfig) {
+        config.capabilities.emplace_back(NATIVE_TRAINING_CAPABILITY_V1);
+        config.capabilities.emplace_back("tensor-ecdsa-manifest-v1");
+      }
       config.signDigest = std::move(signer.sign);
       nativeOfferConfig = std::move(config);
       {
@@ -3003,6 +3111,18 @@ main(int argc, char** argv)
               config.spec180YnMutation = mutation;
             }
             config.executionPolicy = plan.executionPolicy;
+            if (trainingConfig) {
+              // The Provider-local owner builds the bound training session
+              // runner; the handler keeps its own binding checks.
+              config.training = trainingConfig;
+              config.trainingSessionPreparationFactory =
+                [trainingConfig] (NativeTrainingRoleAdmission admission)
+                  -> std::shared_ptr<NativeModelRunner> {
+                  admission.shards =
+                    makeNativeTrainingShardSource(*trainingConfig, admission.binding);
+                  return makeNativeTrainingSessionRunner(std::move(admission));
+                };
+            }
             // The executable option is the deployment-owned budget for
             // authenticated inter-Provider dependency reads. It must not
             // extend the independent readiness/control deadlines.
