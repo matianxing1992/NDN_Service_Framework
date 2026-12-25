@@ -297,13 +297,15 @@ nativeTrainingDiscoveryFor(const NativeTrainingRequestBinding& binding);
 std::optional<NativeTrainingOfferBlockV1>
 nativeTrainingOfferBlockFor(const std::vector<NativeTrainingOfferGrantV1>& permissions,
                             const std::string& requesterIdentity,
-                            const NativeTrainingRequestBinding& binding);
+                            const NativeTrainingRequestBinding& binding,
+                            std::string* diagnostic = nullptr);
 
 /** Match local permissions against a discovery projection. */
 std::optional<NativeTrainingOfferBlockV1>
 nativeTrainingOfferBlockFor(const std::vector<NativeTrainingOfferGrantV1>& permissions,
                             const std::string& requesterIdentity,
-                            const NativeTrainingDiscoveryV1& discovery);
+                            const NativeTrainingDiscoveryV1& discovery,
+                            std::string* diagnostic = nullptr);
 
 /** Sealed training resource increment beyond the baseline material charge. */
 struct NativeTrainingChargeV1

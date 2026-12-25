@@ -1095,7 +1095,8 @@ makeTrainingOfferBlock(const NativeTrainingOfferGrantV1& grant,
 std::optional<NativeTrainingOfferBlockV1>
 nativeTrainingOfferBlockFor(const std::vector<NativeTrainingOfferGrantV1>& permissions,
                             const std::string& requesterIdentity,
-                            const NativeTrainingRequestBinding& binding)
+                            const NativeTrainingRequestBinding& binding,
+                            std::string* diagnostic)
 {
   binding.validate();
   validateRequesterIdentity(requesterIdentity, "training offer matching");
@@ -1105,13 +1106,22 @@ nativeTrainingOfferBlockFor(const std::vector<NativeTrainingOfferGrantV1>& permi
   for (const auto& item : identitySet)
     for (const auto& shard : item.second)
       requested.emplace(shard.id, shard);
+  std::string mismatch;
+  const auto note = [&mismatch] (const char* reason) {
+    if (mismatch.empty()) mismatch = reason;
+  };
   for (const auto& grant : permissions) {
     grant.validate();
-    if (grant.requesterIdentity != requesterIdentity ||
-        grant.programDigest != discovery.programDigest ||
-        grant.trainingSourceDigest != discovery.trainingSourceDigest ||
-        grant.trainingGraphDigest != discovery.trainingGraphDigest)
+    if (grant.requesterIdentity != requesterIdentity) { note("requesterIdentity"); continue; }
+    if (grant.programDigest != discovery.programDigest) { note("programDigest"); continue; }
+    if (grant.trainingSourceDigest != discovery.trainingSourceDigest) {
+      note("trainingSourceDigest");
       continue;
+    }
+    if (grant.trainingGraphDigest != discovery.trainingGraphDigest) {
+      note("trainingGraphDigest");
+      continue;
+    }
     std::vector<NativeTrainingShardIdentityV1> values;
     for (const auto& grantShard : grant.shards) {
       const auto found = requested.find(grantShard.id);
@@ -1121,43 +1131,63 @@ nativeTrainingOfferBlockFor(const std::vector<NativeTrainingOfferGrantV1>& permi
     // A grant that authorizes none of the requested shards discloses nothing
     // for this request. Skip it instead of building an empty block, which is
     // not a valid signed permission view.
-    if (values.empty())
+    if (values.empty()) {
+      note("shardIdentity");
       continue;
+    }
     return makeTrainingOfferBlock(grant, requesterIdentity,
       discovery.programDigest, discovery.trainingSourceDigest,
       discovery.trainingGraphDigest, values);
   }
+  if (diagnostic != nullptr)
+    *diagnostic = mismatch.empty() ? "no training grant configured" : mismatch;
   return std::nullopt;
 }
 
 std::optional<NativeTrainingOfferBlockV1>
 nativeTrainingOfferBlockFor(const std::vector<NativeTrainingOfferGrantV1>& permissions,
                             const std::string& requesterIdentity,
-                            const NativeTrainingDiscoveryV1& discovery)
+                            const NativeTrainingDiscoveryV1& discovery,
+                            std::string* diagnostic)
 {
   discovery.validate();
   validateRequesterIdentity(requesterIdentity, "training offer matching");
-  if (requesterIdentity != discovery.requesterIdentity)
+  if (requesterIdentity != discovery.requesterIdentity) {
+    if (diagnostic != nullptr) *diagnostic = "requesterIdentity differs from the discovery";
     return std::nullopt;
+  }
   std::set<NativeTrainingShardIdentityV1> requested;
   for (const auto& role : discovery.roles)
     for (const auto& shard : role.shards) requested.insert(shard);
+  std::string mismatch;
+  const auto note = [&mismatch] (const char* reason) {
+    if (mismatch.empty()) mismatch = reason;
+  };
   for (const auto& grant : permissions) {
     grant.validate();
-    if (grant.requesterIdentity != requesterIdentity ||
-        grant.programDigest != discovery.programDigest ||
-        grant.trainingSourceDigest != discovery.trainingSourceDigest ||
-        grant.trainingGraphDigest != discovery.trainingGraphDigest)
+    if (grant.requesterIdentity != requesterIdentity) { note("requesterIdentity"); continue; }
+    if (grant.programDigest != discovery.programDigest) { note("programDigest"); continue; }
+    if (grant.trainingSourceDigest != discovery.trainingSourceDigest) {
+      note("trainingSourceDigest");
       continue;
+    }
+    if (grant.trainingGraphDigest != discovery.trainingGraphDigest) {
+      note("trainingGraphDigest");
+      continue;
+    }
     std::vector<NativeTrainingShardIdentityV1> values;
     for (const auto& grantShard : grant.shards)
       if (requested.count(grantShard) != 0) values.push_back(grantShard);
-    if (values.empty())
+    if (values.empty()) {
+      note("shardIdentity");
       continue;
+    }
     return makeTrainingOfferBlock(grant, requesterIdentity,
       discovery.programDigest, discovery.trainingSourceDigest,
       discovery.trainingGraphDigest, values);
   }
+  if (diagnostic != nullptr)
+    *diagnostic = mismatch.empty() ? "no training grant configured" : mismatch;
   return std::nullopt;
 }
 

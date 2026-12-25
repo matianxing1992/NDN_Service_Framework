@@ -2,6 +2,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
+
+#include <iostream>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-backend-variant.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
@@ -200,8 +202,20 @@ struct ProviderResourceUsage
        std::string* firstShortfall = nullptr) const
   {
     const auto charge = roleCharge(role, backend);
-    if (!charge || !fitsNic(role, offer))
+    if (!charge || !fitsNic(role, offer)) {
+      if (role.trainingBinding) {
+        std::cerr << "NDNSF_DI_TRAINING_ROLE_FIT_REJECTED role=" << role.role
+                  << " backend=" << backend
+                  << " charge=" << (charge ? "present" : "missing")
+                  << " roleNicBytesPerSecond=" << role.nicBytesPerSecond
+                  << " offerFacts=" << (offer == nullptr ? "none" : "present")
+                  << " maxSourceBytes=" << role.maxSourceBytes
+                  << " maxAssembledBytes=" << role.maxAssembledBytes
+                  << " requiredDeviceMemoryMb=" << role.requiredDeviceMemoryMb
+                  << std::endl;
+      }
       return false;
+    }
     const auto host = charge->first;
 
     // A legacy offer may omit a dimension. Even there, reject addition overflow.
@@ -555,23 +569,37 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
 {
   std::vector<Cost> choices;
   if (control) control->requireActive();
+  // A rejected training candidate records why, so a placement failure can be
+  // diagnosed without guessing which condition disagreed.
+  const auto reject = [&] (const std::string& reason) {
+    if (role.trainingBinding) {
+      std::cerr << "NDNSF_DI_TRAINING_CANDIDATE_REJECTED role=" << role.role
+                << " provider=" << offer.provider
+                << " roleBackend=" << role.backend
+                << " offerBackends=" << nativeCanonicalJson(NativeJson(offer.backends))
+                << " requiredCapabilities=" << nativeCanonicalJson(
+                     NativeJson(context.requiredExecutionCapabilities))
+                << " reason=" << reason << std::endl;
+    }
+    return choices;
+  };
   if (context.requireTensorRecipient && offer.tensorRecipientV1.empty())
-    return choices;
+    return reject("tensor recipient required but the offer has none");
   if (!role.tensorShardV1.empty() && !contains(offer.capabilities, NATIVE_TENSOR_SHARD_CAPABILITY_V1))
-    return choices;
+    return reject("tensor shard capability missing");
   if (role.trainingBinding) {
     if (!trainingShardsAuthorized(role, offer))
-      return choices;
+      return reject("offer does not authorize every training shard of this role");
     // The assignment is unknown here: a writer role only needs a non-empty
     // receiver list. The reader identities are checked against the assignment.
     if (context.trainingPlan && roleWritesTrainingEdge(*context.trainingPlan, role.role) &&
         offer.training->updateReceivers.empty())
-      return choices;
+      return reject("role writes a training edge but the offer lists no update receiver");
   }
   const auto& requiredCapabilities = context.requiredExecutionCapabilities;
   if (!std::all_of(requiredCapabilities.begin(), requiredCapabilities.end(),
         [&offer] (const auto& capability) { return contains(offer.capabilities, capability); }))
-    return choices;
+    return reject("offer lacks a required execution capability");
       const auto offersVariant = [&] (const std::string& variant) {
         return matchesNativeBackendVariant(role.backend, variant) &&
                contains(offer.backends, variant);
@@ -579,8 +607,10 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
       const bool offersCpuVariant = offersVariant("onnxruntime-cpu");
       const bool offersCudaVariant = offersVariant("onnxruntime-cuda");
       const bool offersExactBackend = contains(offer.backends, role.backend);
-      if (!nativeProviderAcceptsRole(offer.acceptedRoles, offer.capabilities, role.role) ||
-          (!offersExactBackend && !offersCpuVariant && !offersCudaVariant)) return choices;
+      if (!nativeProviderAcceptsRole(offer.acceptedRoles, offer.capabilities, role.role))
+        return reject("offer does not accept this role");
+      if (!offersExactBackend && !offersCpuVariant && !offersCudaVariant)
+        return reject("offer backend does not match the role backend");
       auto devices = offer.devices;
       const bool cpu = cpuBackend(role.backend) || offersCpuVariant;
       if (devices.empty() && cpu) devices.push_back("cpu");

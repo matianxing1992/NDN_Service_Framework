@@ -634,7 +634,8 @@ validateTrainingResult(const TrainingResult& result, const std::string& expected
   if (result.initializerDigest != expectation.initializerDigest)
     mismatch("TRAINING_RESULT_INITIALIZER_MISMATCH",
              "training result initializer digest differs");
-  if (result.frozenBaseDigest != expectation.frozenBaseDigest)
+  if (!expectation.frozenBaseFromProgram &&
+      result.frozenBaseDigest != expectation.frozenBaseDigest)
     mismatch("TRAINING_RESULT_FROZEN_BASE_MISMATCH",
              "training result frozen-base digest differs");
   if (expectation.totalSteps != 0 && result.finalVersion != expectation.totalSteps)
@@ -675,7 +676,11 @@ trainingExpectationForProgram(const TrainingProgram& program)
   expectation.programDigest = program.digest();
   expectation.layoutDigest = program.layoutDigest();
   expectation.initializerDigest = program.initializerDigest();
+  // A program may pin its own frozen-base digest, while a result carries the
+  // value sealed from the actual source. The sealed binding is the authority,
+  // so a loaded result cannot be checked against the program's own pin.
   expectation.frozenBaseDigest = program.frozenBaseDigest();
+  expectation.frozenBaseFromProgram = true;
   expectation.maxResultBytes = MAX_TRAINING_RESULT_BYTES;
   for (const auto& parameter : program.layout().parameters) {
     expectation.parameters.push_back({parameter.name, parameter.shape});

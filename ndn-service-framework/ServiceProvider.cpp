@@ -25462,8 +25462,16 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                 return;
             const auto key = makeRequestNameV2(*actor, selectionV2->serviceName, selectionV2->requestId);
             std::lock_guard lock(m_pendingRequestMutex);
-            if (!pendingRequests.count(key))
-                return;
+            if (!pendingRequests.count(key)) {
+              // A Selection that arrives after its pending request expired is
+              // dropped; without this record the requester only observes a
+              // timeout and cannot tell an expired window from a lost packet.
+              NDN_LOG_WARN("NDNSF_SELECTION_DROPPED reason=pending-request-expired-or-unknown"
+                           << " provider=" << identity.toUri()
+                           << " service=" << selectionV2->serviceName.toUri()
+                           << " requestId=" << selectionV2->requestId.toUri());
+              return;
+            }
         }
         else {
             std::set<ndn::Name> registeredServices;

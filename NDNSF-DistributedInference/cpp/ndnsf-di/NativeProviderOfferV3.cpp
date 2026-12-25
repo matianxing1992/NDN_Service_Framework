@@ -1,4 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.hpp"
+
+#include <iostream>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
@@ -381,10 +383,19 @@ issueNativeProviderOfferV3(const std::vector<std::uint8_t>& requestPayload,
       discovery = NativeTrainingDiscoveryV1::fromCanonicalJson(
         nativeCanonicalJson(request->at("training")));
     }
+    std::string trainingMismatch;
     trainingBlock = nativeTrainingOfferBlockFor(config.trainingPermissions,
-      discovery.requesterIdentity, discovery);
-    if (!trainingBlock)
+      discovery.requesterIdentity, discovery, &trainingMismatch);
+    if (!trainingBlock) {
+      // The rejection itself stays opaque on the wire; record which granted
+      // fact disagreed so a deployment can be diagnosed without guessing.
+      std::cerr << "NDNSF_DI_NATIVE_PROVIDER_TRAINING_NOT_AUTHORIZED requester="
+                << discovery.requesterIdentity << " program=" << discovery.programDigest
+                << " source=" << discovery.trainingSourceDigest
+                << " graph=" << discovery.trainingGraphDigest
+                << " firstMismatch=" << trainingMismatch << std::endl;
       return reject("DI_TRAINING_NOT_AUTHORIZED");
+    }
     const auto hasCapability = [&config] (const char* capability) {
       return std::find(config.capabilities.begin(), config.capabilities.end(), capability) !=
         config.capabilities.end();

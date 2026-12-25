@@ -633,7 +633,7 @@ probeAdapter()
   adapter.abi = "onnxruntime-abi-v1";
   adapter.modelFormats = {"onnx"};
   adapter.tasks = {"task"};
-  adapter.backends = {"onnxruntime"};
+  adapter.backends = {"onnxruntime-cpu"};
   adapter.precisions = {"float32"};
   adapter.inputSchemaDigest = nativePlanningDigest("spec294-probe-input-schema");
   adapter.optionsSchemaDigest = nativePlanningDigest("spec294-probe-options-schema");
@@ -695,7 +695,7 @@ writeSourceCatalog(const std::filesystem::path& directory, const std::string& st
                 {"canonical_graph_digest", identity.graphDigest}}},
     {"recipe", {{"artifact_profile_digest", nativePlanningDigest(stem + "-profile")},
                 {"assembler_descriptor_digest", nativePlanningDigest(stem + "-assembler")},
-                {"backend_abi", "onnxruntime"}, {"precision", "float32"},
+                {"backend_abi", "onnxruntime-cpu-v1"}, {"precision", "float32"},
                 {"quantization", "none"}, {"layout", "native"}, {"padding", "none"},
                 {"protection_epoch", "epoch-1"},
                 {"max_source_bytes", 8U << 20}, {"max_assembled_bytes", 8U << 20},
@@ -1012,7 +1012,7 @@ runPrepare(const PrepareArguments& options)
   std::cout << "PROVIDER_ARG --selection-offer-key-file <orchestration-supplied ed25519.pem>\n";
   std::cout << "PROVIDER_ARG --training-config " << trainingConfigPath.string() << "\n";
   std::cout << "PROVIDER_ARG --artifact-cache-dir " << providerCache.string() << "\n";
-  std::cout << "PROVIDER_ARG --offer-backend onnxruntime\n";
+  std::cout << "PROVIDER_ARG --offer-backend onnxruntime-cpu\n";
   std::cout << "PROVIDER_ARG --tensor-auth ecdsa-manifest\n";
   std::cout << "PROVIDER_NOTE --selection-provisioned implies --serve, provisioning and the "
                "execution lease; --training-config requires it\n";
@@ -1109,6 +1109,9 @@ runVerify(const VerifyArguments& options)
   const auto manifest = nativeParseJson(readFile(root / "probe-manifest.json"));
   if (manifest.value("schema", std::string{}) != kManifestSchema)
     throw std::runtime_error("probe manifest schema is not " + std::string(kManifestSchema));
+  const auto providerIdentity = manifest.value("provider_identity", std::string{});
+  if (providerIdentity.empty())
+    throw std::runtime_error("probe manifest carries no provider identity");
 
   const auto program = TrainingProgram::fromCanonicalJson(
     manifest.at("program_canonical_json").get<std::string>());
@@ -1157,7 +1160,11 @@ runVerify(const VerifyArguments& options)
   config.nativeConfigPath = primaryConfig.string();
   config.models.push_back({kTrainingModelKey, trainingConfig.string()});
   config.models.push_back({kPredictionModelKey, predictionConfig.string()});
-  config.maxPreparedBytes = 32U * 1024U * 1024U;
+  // Each generated catalog declares 8 MiB source and 8 MiB assembled material,
+  // and the training package stays retained after its request, so the
+  // preparation cache has to hold both packages plus the retained training
+  // material. The earlier 32 MiB budget contradicted the probe's own catalogs.
+  config.maxPreparedBytes = 128U * 1024U * 1024U;
   config.preparationJobTimeout = std::chrono::seconds(120);
 
   auto runtime = Runtime::open(std::move(config));
@@ -1204,6 +1211,11 @@ runVerify(const VerifyArguments& options)
   request.options.timeoutMs = 600000;
   request.options.ackTimeoutMs = 30000;
   request.options.outputMode = "FULL";
+  // Declaring the expected Provider lets the client close the ACK stage as
+  // soon as that Provider has answered, so the Selection is published well
+  // inside the Provider's pending-request window instead of after the full
+  // ACK timeout.
+  request.options.providerNames = {ndn::Name(providerIdentity)};
 
   const auto handle = user.request(std::move(request));
   const auto result = handle.result(std::chrono::milliseconds(600000));
@@ -1321,6 +1333,7 @@ runVerify(const VerifyArguments& options)
   predictionOptions.timeout = std::chrono::milliseconds(120000);
   predictionOptions.ackTimeout = std::chrono::milliseconds(30000);
   predictionOptions.outputMode = "FULL";
+  predictionOptions.providerNames = {providerIdentity};
   const auto predictionHandle = user.request(predictionModel, predictionInput, predictionOptions);
   const auto predictionResult = predictionHandle.result(std::chrono::milliseconds(120000));
 

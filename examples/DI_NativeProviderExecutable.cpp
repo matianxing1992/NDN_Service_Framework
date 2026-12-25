@@ -2010,7 +2010,14 @@ main(int argc, char** argv)
       // training configuration.
       if (trainingConfig) {
         config.capabilities.emplace_back(NATIVE_TRAINING_CAPABILITY_V1);
-        config.capabilities.emplace_back("tensor-ecdsa-manifest-v1");
+        // The manifest capability may already come from --tensor-auth, and the
+        // offer validator rejects a duplicate list value.
+        if (std::find(config.capabilities.begin(), config.capabilities.end(),
+                      std::string("tensor-ecdsa-manifest-v1")) == config.capabilities.end())
+          config.capabilities.emplace_back("tensor-ecdsa-manifest-v1");
+        // The offer carries the same local training permissions the session and
+        // shard source use; without them no training request can be admitted.
+        config.trainingPermissions = trainingConfig->shardPermissions;
       }
       config.signDigest = std::move(signer.sign);
       nativeOfferConfig = std::move(config);
@@ -2664,8 +2671,20 @@ main(int argc, char** argv)
               return decision;
             };
           }
-          auto decision = provisioningState->makeAckDecision(
-            rolesText, providerName, serviceName, acceptedPayload);
+          ndn_service_framework::ServiceProvider::AckDecision decision;
+          try {
+            decision = provisioningState->makeAckDecision(
+              rolesText, providerName, serviceName, acceptedPayload);
+          }
+          catch (const std::exception& error) {
+            // Core turns an exception here into a negative decision and sends no
+            // ACK for an invocation-V3 request, so without this record the
+            // requester only sees a timeout.
+            std::cerr << "NDNSF_DI_NATIVE_PROVIDER_ACK_DECISION_FAILED service="
+                      << serviceName << " provider=" << providerName
+                      << " what=" << error.what() << std::endl;
+            throw;
+          }
           // Update NDNSD meta with live capacity from this ACK decision
           if (decision.status) {
             auto payloadText = bufferText(decision.payload);

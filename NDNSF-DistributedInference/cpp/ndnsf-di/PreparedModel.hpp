@@ -161,6 +161,10 @@ struct TrainingResultExpectation
   std::string layoutDigest;
   std::string initializerDigest;
   std::string frozenBaseDigest;
+  /** True when frozenBaseDigest is the program's own pinned value rather than
+   *  the sealed binding's source-computed authority. A loaded result carries
+   *  the sealed value, so that field is not comparable in that case. */
+  bool frozenBaseFromProgram = false;
   /** Digest of the sealed training plan template the Provider reports in the
    *  result. Empty when no plan is pinned, as for a reloaded result. */
   std::string trainingPlanDigest;

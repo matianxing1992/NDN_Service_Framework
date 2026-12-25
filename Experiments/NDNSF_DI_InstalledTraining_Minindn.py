@@ -250,8 +250,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep-work-root", action="store_true")
     parser.add_argument("--actor-log", default="*=NONE",
                         help="NDN_LOG for the Provider and the probe (diagnostics only)")
+    parser.add_argument("--actor-env", action="append", default=[], metavar="NAME=VALUE",
+                        help="extra environment variable for every started node "
+                             "(diagnostics only, e.g. NDNSF_TIMELINE_TRACE=1)")
     parser.add_argument("--no-hide-source-tree", action="store_true")
     args = parser.parse_args(argv)
+    actor_env: dict[str, str] = {}
+    for item in args.actor_env:
+        name, separator, value = item.partition("=")
+        if not separator or not name:
+            raise SystemExit(f"--actor-env expects NAME=VALUE, got: {item}")
+        actor_env[name] = value
 
     if os.geteuid() != 0:
         raise SystemExit("MiniNDN requires root; run this launcher with sudo -E")
@@ -296,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
                     "identities": {"controller": controller, "authority": authority,
                                    "requester": user, "provider": provider, "group": group},
                     "phases": {}}
+    record["diagnostics"] = {"actor_log": args.actor_log, "actor_env": dict(actor_env)}
 
     # 1. Probe material (no actors required; its digests bind the deployment configuration).
     started = time.monotonic()
@@ -432,6 +442,18 @@ def main(argv: list[str] | None = None) -> int:
             "requester_public_key_file": str(requester_public),
             "content_key_file": str(content_key),
             "allowed_model_manifests": manifest_digests,
+            # The Authority authorizes the published source of every manifest it
+            # admits; the requester publishes one canonical model manifest per
+            # probe catalog and the issuer matches it field by field.
+            "publication_sources": {
+                catalog["source"]["model_manifest_digest"]: {
+                    "model_name": catalog["model"]["model_name"],
+                    "model_content_digest": catalog["model"]["content_digest"],
+                    "canonical_source_digest": catalog["source"]["digest"],
+                    "artifact_profile_digest": catalog["recipe"]["artifact_profile_digest"],
+                }
+                for catalog in (train_catalog, predict_catalog)
+            },
             "recipient_public_key_files": {provider: str(recipient_public)},
         },
     }
@@ -488,6 +510,30 @@ def main(argv: list[str] | None = None) -> int:
     requester_config_path = requester_dir / "requester.json"
     write_json(requester_config_path, requester_config, 0o600)
 
+    # The installed Provider resolves its protected-grant credentials from a
+    # trust-root registry that sits beside the authority public-key hint, and it
+    # reads the referenced key relative to the registry's grandparent directory.
+    provider_authority_hint = provider_dir / "authority-public.pem"
+    shutil.copyfile(authority_public, provider_authority_hint)
+    registry_key = work / "authority-public.pem"
+    shutil.copyfile(authority_public, registry_key)
+    write_json(provider_dir / "trust-root-registry-v1.json", {
+        "schemaVersion": 1,
+        "status": "CONFIGURED",
+        "artifactPolicyAuthority": {
+            "acceptedModelFamilies": [train_catalog["model"]["model_name"],
+                                      predict_catalog["model"]["model_name"]],
+            "authorityId": authority,
+            "grantSchema": "ndnsf-di-key-grant-v1",
+            "keyId": "installed-training-probe-artifact-policy-ed25519",
+            "protectionEpochs": [PROTECTION_EPOCH],
+            "publicKeyAlgorithm": "ed25519",
+            "publicKeyPath": registry_key.name,
+            "publicKeySha256": digest_bytes(registry_key.read_bytes()),
+            "signatureAlgorithm": "ed25519",
+        },
+    }, 0o600)
+
     recipient_map = provider_dir / "recipient-key-map.json"
     write_json(recipient_map, {provider: str(recipient_private)}, 0o600)
     controller_certificate = work / "certs" / "controller-certificate.cert"
@@ -505,7 +551,7 @@ def main(argv: list[str] | None = None) -> int:
         "credential_home": str(homes["provider0"]),
         "client_transport": "unix:///run/nfd/provider0.sock",
         "controller_certificate_file": str(controller_certificate),
-        "grant_authority_public_key_file": str(authority_public),
+        "grant_authority_public_key_file": str(provider_authority_hint),
         "recipient_key_map_file": str(recipient_map),
         "arguments": local_provider_arguments,
     }
@@ -539,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
     def node_env(node: str, home: Path, log: str = "*=NONE") -> dict:
         env = pib_env(home, node)
         env["NDN_LOG"] = log
+        env.update(actor_env)
         env["NDN_CLIENT_CONF"] = str(home / ".ndn" / "client.conf")
         env["NDNSF_CONTROLLER_CERT_FILE"] = str(controller_certificate)
         env["NDNSF_ARTIFACT_CACHE_DIR"] = str(work / "artifact-cache" / node)
