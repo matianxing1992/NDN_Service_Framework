@@ -52,6 +52,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
@@ -1753,6 +1754,9 @@ struct VerifyArguments
   std::string mode = "sync-dp";
   /** FedAvg round count. Ignored for a DP plan. */
   std::uint64_t rounds = 2;
+  /** "dynamic" (default) lets the planner assign Providers; "fixed" pins each
+   *  role to its own Provider identity through NativeFixedProviderPlacement. */
+  std::string placement = "dynamic";
 };
 
 /** One logical role of the plan this verify run submits. */
@@ -1992,6 +1996,17 @@ runVerify(const VerifyArguments& options)
   // material. The earlier 32 MiB budget contradicted the probe's own catalogs.
   config.maxPreparedBytes = 128U * 1024U * 1024U;
   config.preparationJobTimeout = std::chrono::seconds(120);
+  // Fixed placement is an operator control: pin every logical role to the
+  // Provider identity this work root prepared for it, and let the fixed
+  // strategy validate that map instead of searching for an assignment.
+  if (options.placement == "fixed") {
+    std::map<std::string, std::string> providerByRole;
+    for (std::size_t index = 0; index < roles.size(); ++index)
+      providerByRole.emplace("trainer-" + std::to_string(index),
+                             roles[index].providerIdentity);
+    config.fixedPlacementStrategy =
+      std::make_shared<NativeFixedProviderPlacement>(std::move(providerByRole));
+  }
 
   auto runtime = Runtime::open(std::move(config));
   auto user = runtime->user();
@@ -2041,7 +2056,7 @@ runVerify(const VerifyArguments& options)
     spec.accumulation = accumulation;
   }
 
-  TrainingRequest request{prepared, spec, NativeRequestOptions{}};
+  TrainingRequest request{prepared, spec, NativeRequestOptions{}, nullptr};
   request.options.timeoutMs = 600000;
   request.options.ackTimeoutMs = 30000;
   request.options.outputMode = "FULL";
@@ -2051,6 +2066,13 @@ runVerify(const VerifyArguments& options)
   // ACK timeout.
   for (const auto& role : roles)
     request.options.providerNames.push_back(ndn::Name(role.providerIdentity));
+  if (options.placement == "fixed") {
+    request.placement = runtime->placementStrategy("native-fixed-provider-map");
+    report.check("fixed-placement-strategy", request.placement != nullptr,
+                 "the fixed placement strategy was not registered");
+    report.note("fixed-placement roles=" + std::to_string(roles.size()) +
+                " strategy=native-fixed-provider-map");
+  }
 
   const auto handle = user.request(std::move(request));
   const auto result = handle.result(std::chrono::milliseconds(600000));
@@ -2561,6 +2583,7 @@ printUsage()
     << "       di-training-probe verify --work-root DIR --requester-config DEPLOYMENT.json\n"
     << "                                 [--steps N] [--replicas N]\n"
     << "                                 [--mode sync-dp|fedavg] [--rounds N]\n"
+    << "                                 [--placement dynamic|fixed]\n"
     << "  one --provider-identity per logical role; more than one writes one\n"
     << "  immutable shard, training configuration and printed argument line per\n"
     << "  Provider identity, and prepare --steps fixes that layout's step table;\n"
@@ -2618,7 +2641,12 @@ main(int argc, char** argv)
         else if (option == "--replicas") options.replicas = std::stoull(value());
         else if (option == "--mode") options.mode = value();
         else if (option == "--rounds") options.rounds = std::stoull(value());
+        else if (option == "--placement") options.placement = value();
         else throw std::invalid_argument("unknown option " + option);
+      }
+      if (options.placement != "dynamic" && options.placement != "fixed") {
+        std::cerr << "di-training-probe: --placement must be dynamic or fixed\n";
+        return 2;
       }
       if (options.workRoot.empty() || options.requesterConfig.empty()) {
         std::cerr << "di-training-probe: --work-root and --requester-config are required\n";

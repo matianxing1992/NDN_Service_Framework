@@ -2016,7 +2016,8 @@ User::request(TrainingRequest training) const
     throw DiError("INVALID_TRAINING_TIMEOUT", "local", "training-request",
                   "training request timeout must exceed the ACK window by the minimum "
                   "execution budget");
-  return training.model.requestTrainingInternal(training.spec, training.options);
+  return training.model.requestTrainingInternal(training.spec, training.options,
+                                                std::move(training.placement));
 }
 
 RequestHandle

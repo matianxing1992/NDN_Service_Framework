@@ -255,6 +255,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--providers", type=int, default=1,
                         help="number of installed Providers (logical training roles) to start; "
                              "each gets its own identity, credentials and training configuration")
+    parser.add_argument("--placement", choices=("dynamic", "fixed"), default="dynamic",
+                        help="training placement control: dynamic lets the planner search; "
+                             "fixed pins each logical role to its own Provider identity")
     parser.add_argument("--run-for-ms", type=int, default=900000)
     parser.add_argument("--startup-timeout", type=float, default=120.0)
     parser.add_argument("--verify-timeout", type=float, default=900.0)
@@ -326,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:
                     "topology": str(topology), "topology_sha256": digest_bytes(topology.read_bytes()),
                     "namespace": namespace, "service": service, "steps": args.steps,
                     "mode": args.mode, "rounds": args.rounds,
-                    "providers": args.providers,
+                    "providers": args.providers, "placement": args.placement,
                     "identities": {"controller": controller, "authority": authority,
                                    "requester": user, "provider": provider,
                                    "providers": providers, "group": group},
@@ -808,6 +811,8 @@ def main(argv: list[str] | None = None) -> int:
             verify_command += ["--steps", str(args.steps)]
         if args.providers > 1:
             verify_command += ["--replicas", str(args.providers)]
+        if args.placement == "fixed":
+            verify_command += ["--placement", "fixed"]
         verify_env = node_env("requester", homes["requester"], log=args.actor_log)
         inner = ("cd " + shlex.quote(str(work)) + " && exec " +
                  " ".join(shlex.quote(item) for item in verify_command))

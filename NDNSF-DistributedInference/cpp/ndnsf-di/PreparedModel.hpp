@@ -390,7 +390,8 @@ private:
                                 std::optional<TrainingSubmission> training) const;
   /** Submit one training request through the maintained native request path. */
   RequestHandle requestTrainingInternal(const TrainingSpec& spec,
-                                        const NativeRequestOptions& options) const;
+                                        const NativeRequestOptions& options,
+                                        std::shared_ptr<const PlacementStrategy> placement = {}) const;
   Conversation openConversationInternal(const ConversationOptions& options) const;
 
   std::shared_ptr<const PreparedModelPackage> m_package;

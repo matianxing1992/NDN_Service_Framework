@@ -1804,7 +1804,8 @@ RequestHandle PreparedModel::requestInternal(
 
 RequestHandle
 PreparedModel::requestTrainingInternal(const TrainingSpec& spec,
-                                       const NativeRequestOptions& options) const
+                                       const NativeRequestOptions& options,
+                                       std::shared_ptr<const PlacementStrategy> placement) const
 {
   if (!m_package || !m_clientFactory)
     throw DiError("RUNTIME_CLOSED", "local", "training-request",
@@ -1933,6 +1934,7 @@ PreparedModel::requestTrainingInternal(const TrainingSpec& spec,
   projected.requireTensorSegmentManifests = options.requireTensorSegmentManifests;
   projected.preferredProvidersByRole = options.preferredProvidersByRole;
   projected.enableRemoteCancellation = true;
+  projected.placement = std::move(placement);
   for (const auto& provider : options.providerNames)
     projected.providerNames.push_back(provider.toUri());
 

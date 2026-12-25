@@ -54,6 +54,10 @@ struct TrainingRequest
   /** Native request options. Generation, conversation and stream options are
    * rejected, and remote cancellation is always enabled for training. */
   NativeRequestOptions options;
+  /** Optional operator placement strategy, for example a fixed role-to-Provider
+   * map registered through RuntimeConfig::fixedPlacementStrategy. Empty keeps
+   * the prepared package's default placement. */
+  std::shared_ptr<const PlacementStrategy> placement;
 };
 
 /** One trained parameter of a committed training result. */

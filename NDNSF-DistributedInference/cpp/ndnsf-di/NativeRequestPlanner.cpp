@@ -2880,6 +2880,16 @@ NativePlannedRequest planNativeRequestImpl(
         " strategy=" + proposal.strategy.name +
         " decisionJson=" + nativeCanonicalJson(*proposal.placementDecisionV4));
     }
+    else {
+      // Fixed and other non-V4 strategies seal their identity into the plan core
+      // digest; record which strategy and role map was accepted as evidence.
+      logRuntimeEvidence(
+        "NDNSF_DI_NATIVE_PLACEMENT_SELECTED requestId=" + control.requestId +
+        " strategy=" + proposal.strategy.name +
+        " version=" + proposal.strategy.version +
+        " state=" + proposal.strategy.configurationDigest +
+        " providerByRoleJson=" + nativeCanonicalJson(proposal.providerByRole));
+    }
     logPlanPhase(control.requestId, "placement_evidence_render", evidenceRenderTiming);
     std::optional<NativeGrantLeaseScope> grantLeaseScope;
     std::optional<NativeGrantLease> grantLease;

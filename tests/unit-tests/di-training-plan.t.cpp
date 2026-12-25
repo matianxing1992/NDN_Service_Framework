@@ -1230,6 +1230,60 @@ BOOST_AUTO_TEST_CASE(PlacementFailsWhenNoDistinctAssignmentExists)
     });
 }
 
+BOOST_AUTO_TEST_CASE(PlacementAppliesFixedRoleToProviderMap)
+{
+  const auto placement = makePlacementWorld(2);
+  const auto roles = placement.candidate.executionPlan.training->roles();
+  const auto admission = trainingAdmissionFor({PROVIDER_JIA, PROVIDER_YI});
+  const std::vector<std::string> receivers{PROVIDER_JIA, PROVIDER_YI};
+  const auto block = trainingBlock(placement.binding, {0, 1}, receivers);
+  const auto jia = admitTrainingOffer(admission, PROVIDER_JIA, placement.context, block, roles);
+  const auto yi = admitTrainingOffer(admission, PROVIDER_YI, placement.context, block, roles);
+
+  // The fixed map is authoritative: the reverse of the dynamic order is kept
+  // instead of being re-optimised, and the identity binds the exact map.
+  const std::map<std::string, std::string> fixedAssignment{
+    {"trainer-0", PROVIDER_YI}, {"trainer-1", PROVIDER_JIA}};
+  NativeFixedProviderPlacement fixed(fixedAssignment);
+  BOOST_CHECK_EQUAL(fixed.identity().name, "native-fixed-provider-map");
+  BOOST_CHECK_EQUAL(fixed.identity().version, "1");
+  BOOST_CHECK(fixed.identity().configurationDigest.rfind("sha256:", 0) == 0);
+  ExtensionControl control;
+  const auto proposal = fixed.proposeRoles(placement.context, digestOf("spec294-ack-closed"),
+                                           placement.roles, {jia, yi}, NOW_MS, control);
+  BOOST_CHECK(proposal.providerByRole == fixedAssignment);
+  BOOST_CHECK_EQUAL(proposal.strategy.name, "native-fixed-provider-map");
+  BOOST_CHECK_EQUAL(proposal.roles.size(), 2U);
+  BOOST_CHECK_NO_THROW(validateNativeRolePlacement(proposal, placement.roles, {jia, yi}, NOW_MS));
+
+  // The same map is rejected when a Provider does not authorize the role's shard.
+  // Only the second Provider authorizes shard 1, so the role that must read it
+  // cannot be pinned to the first Provider.
+  const auto partial = trainingBlock(placement.binding, {0}, receivers);
+  const auto yiPartial = admitTrainingOffer(admission, PROVIDER_YI, placement.context,
+                                            partial, roles);
+  const std::map<std::string, std::string> deniedAssignment{
+    {"trainer-0", PROVIDER_JIA}, {"trainer-1", PROVIDER_YI}};
+  NativeFixedProviderPlacement denied(deniedAssignment);
+  BOOST_CHECK_EXCEPTION(denied.proposeRoles(placement.context, digestOf("spec294-ack-closed"),
+                                            placement.roles, {jia, yiPartial}, NOW_MS, control),
+    NativeNoFeasiblePlacement, [] (const NativeNoFeasiblePlacement& error) {
+      return std::string(error.what()) ==
+        "fixed placement Provider /provider-yi does not authorize every training shard of role "
+        "trainer-1";
+    });
+
+  // A missing role key fails explicitly instead of falling back to a search.
+  const std::map<std::string, std::string> partialAssignment{{"trainer-0", PROVIDER_JIA}};
+  NativeFixedProviderPlacement incomplete(partialAssignment);
+  BOOST_CHECK_EXCEPTION(incomplete.proposeRoles(placement.context,
+                                                digestOf("spec294-ack-closed"),
+                                                placement.roles, {jia, yi}, NOW_MS, control),
+    NativeNoFeasiblePlacement, [] (const NativeNoFeasiblePlacement& error) {
+      return std::string(error.what()) == "fixed placement has no Provider for role trainer-1";
+    });
+}
+
 BOOST_AUTO_TEST_CASE(TrainingChargeAgreesAcrossPlacementLeaseAndIncrement)
 {
   const auto placement = makePlacementWorld(2);
