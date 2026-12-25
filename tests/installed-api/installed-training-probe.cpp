@@ -27,6 +27,7 @@
 // rule, the DP division and the SGD update in plain double loops.
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/api.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
@@ -1015,10 +1016,19 @@ runPrepare(const PrepareArguments& options)
   std::cout << "PROVIDER_ARG --tensor-auth ecdsa-manifest\n";
   std::cout << "PROVIDER_NOTE --selection-provisioned implies --serve, provisioning and the "
                "execution lease; --training-config requires it\n";
-  std::cout << "PROVIDER_NOTE the Provider must reach the requester over NDN and read the "
-               "generated graphs from its own artifact cache; no Repo is configured\n";
+  std::cout << "PROVIDER_NOTE in that mode the Provider starts with no startup model roles: it "
+               "answers the capability hint with hasModel=true and canProvision=false only "
+               "after its readiness gate passes, and role assembly is deferred until the "
+               "authenticated Selection\n";
+  std::cout << "PROVIDER_NOTE that readiness gate requires Controller provider permission for "
+               "the served service and for " << EXECUTION_LEASE_SERVICE_NAME
+            << ", plus NAC request-decryption readiness; it reads no pre-populated artifact "
+               "cache and consumes no sealed asset manifest\n";
   std::cout << "PROVIDER_NOTE the deployment must supply --config and "
                "--selection-offer-key-file; this probe creates no Provider credentials\n";
+  std::cout << "CONTROLLER_GRANT_SERVICE " << EXECUTION_LEASE_SERVICE_NAME << "\n";
+  std::cout << "CONTROLLER_NOTE the Controller policy must grant this service to the Provider "
+               "identity and to the requester identity, in addition to the served service\n";
 
   std::cout << "VERIFY_COMMAND di-training-probe verify --work-root " << root.string()
             << " --requester-config <deployment requester.json> --steps 4\n";
