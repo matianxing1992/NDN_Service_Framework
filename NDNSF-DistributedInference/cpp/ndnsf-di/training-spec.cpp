@@ -1,0 +1,1208 @@
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+
+#include <ndn-cxx/name.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <set>
+#include <stdexcept>
+#include <tuple>
+
+namespace ndnsf::di {
+namespace {
+
+bool
+isDigest(const std::string& value)
+{
+  return value.size() == 71 && value.compare(0, 7, "sha256:") == 0 &&
+    std::all_of(value.begin() + 7, value.end(), [](char c) {
+      return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+void
+requireFinite(double value, const char* name)
+{
+  if (!std::isfinite(value))
+    throw std::invalid_argument(std::string("training optimizer ") + name + " is not finite");
+}
+
+std::uint64_t
+addChecked(std::uint64_t left, std::uint64_t right, const char* what)
+{
+  if (left > std::numeric_limits<std::uint64_t>::max() - right)
+    throw std::overflow_error(std::string("training resource ") + what + " overflows uint64");
+  return left + right;
+}
+
+std::uint64_t
+mulChecked(std::uint64_t left, std::uint64_t right, const char* what)
+{
+  if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
+    throw std::overflow_error(std::string("training resource ") + what + " overflows uint64");
+  return left * right;
+}
+
+/** Deterministic training increment from the sealed fields the formula reads.
+ *
+ * A sealed role binding carries mode, replica count, optimizer kind and
+ * checkpoint interval without the full role table, so the recomputation shared
+ * by binding validation, placement, lease charge and Provider recheck must not
+ * require a complete TrainingSpec. Every caller still validates its own inputs.
+ */
+TrainingResourceIncrement
+trainingResourceIncrementFromSealedFields(TrainingReplicaMode mode, std::uint64_t replicas,
+                                          TrainingOptimizerKind optimizer,
+                                          std::uint64_t checkpointEvery,
+                                          std::size_t parameterCount, std::size_t sampleCapacity,
+                                          std::size_t featureWidth, std::size_t labelWidth)
+{
+  if (replicas == 0 || replicas > 64)
+    throw std::invalid_argument("training replica count is out of range");
+  if (parameterCount == 0 || sampleCapacity == 0)
+    throw std::invalid_argument("training resource geometry is empty");
+  const auto parameterBytes = mulChecked(static_cast<std::uint64_t>(parameterCount), 4,
+                                         "parameter bytes");
+  const auto elements = addChecked(static_cast<std::uint64_t>(featureWidth),
+                                   static_cast<std::uint64_t>(labelWidth), "sample width");
+  const auto rowBytes = mulChecked(addChecked(elements, 1, "sample mask"), 4, "sample row bytes");
+  const auto sampleBytes = mulChecked(static_cast<std::uint64_t>(sampleCapacity), rowBytes,
+                                      "sample bytes");
+  const bool adamw = optimizer == TrainingOptimizerKind::AdamW;
+  const bool fedavg = mode == TrainingReplicaMode::FedAvg;
+  const bool multi = replicas > 1;
+  std::uint64_t host = 0;
+  host = addChecked(host, mulChecked(4, parameterBytes, "parameter buffers"), "host bytes");
+  if (adamw)
+    host = addChecked(host, mulChecked(2, parameterBytes, "AdamW moments"), "host bytes");
+  host = addChecked(host, sampleBytes, "host bytes");
+  if (fedavg)
+    host = addChecked(host, parameterBytes, "federated work copy");
+  if (multi)
+    host = addChecked(host, mulChecked(2, parameterBytes, "aggregation buffers"), "host bytes");
+  // Every training request stages at least its bounded control and decision
+  // objects, including a single-replica plan that publishes no network object.
+  // A zero staging increment would make the sealed resource view incomplete.
+  std::uint64_t staging = addChecked(0, 4096, "staging bytes");
+  if (checkpointEvery > 0) {
+    std::uint64_t snapshot = mulChecked(parameterBytes, adamw ? 3 : 1, "snapshot bytes");
+    staging = addChecked(staging, addChecked(snapshot, 4096, "snapshot bounds"), "staging bytes");
+  }
+  // C3: the lease proof keeps host >= staging. The baseline host charge
+  // already covers the small-model staging allowance; parameter-sized
+  // staging is always below the matching host buffers.
+  if (fedavg && multi)
+    staging = addChecked(staging, parameterBytes, "staging bytes");
+  // The execution lease proof requires host >= staging. A tiny program's
+  // staging control cost can exceed its host buffers, so charge the staging
+  // peak as the host floor; for larger programs the host bound already covers
+  // it and neither value is inflated.
+  if (staging > host)
+    host = staging;
+  return {host, staging};
+}
+
+NativeJson
+shardJson(const TrainingShardRange& shard)
+{
+  return NativeJson{{"id", shard.id}, {"version", shard.version}, {"digest", shard.digest},
+                    {"begin", shard.begin}, {"count", shard.count},
+                    {"batch_rows", shard.batchRows}};
+}
+
+TrainingShardRange
+shardFromJson(const NativeJson& value)
+{
+  if (!value.is_object())
+    throw std::invalid_argument("training shard range is not an object");
+  std::set<std::string> keys{"id", "version", "digest", "begin", "count", "batch_rows"};
+  if (value.size() != keys.size())
+    throw std::invalid_argument("training shard range field cover is invalid");
+  for (const auto& key : keys)
+    if (!value.contains(key))
+      throw std::invalid_argument("training shard range omits a field");
+  TrainingShardRange shard;
+  shard.id = value.at("id").get<std::string>();
+  shard.version = value.at("version").get<std::string>();
+  shard.digest = value.at("digest").get<std::string>();
+  shard.begin = value.at("begin").get<std::uint64_t>();
+  shard.count = value.at("count").get<std::uint64_t>();
+  shard.batchRows = value.at("batch_rows").get<std::uint64_t>();
+  return shard;
+}
+
+void
+validateShard(const TrainingShardRange& shard, const char* context)
+{
+  if (shard.id.empty() || shard.version.empty() || !isDigest(shard.digest) ||
+      shard.count == 0 || shard.batchRows == 0)
+    throw std::invalid_argument(std::string(context) + " shard range is incomplete");
+  if (shard.id.find('/') != std::string::npos || shard.id.find('\\') != std::string::npos ||
+      shard.id.find('\0') != std::string::npos || shard.id.size() > 256)
+    throw std::invalid_argument(std::string(context) + " shard id is not an opaque identifier");
+  if (shard.version.size() > 256)
+    throw std::invalid_argument(std::string(context) + " shard version exceeds bound");
+  if (shard.begin > std::numeric_limits<std::uint64_t>::max() - shard.count)
+    throw std::overflow_error(std::string(context) + " shard range overflows uint64");
+}
+
+bool
+sameShardIdentity(const TrainingShardRange& left, const TrainingShardRange& right)
+{
+  return left.id == right.id && left.version == right.version && left.digest == right.digest;
+}
+
+
+bool
+isCanonicalRequesterIdentity(const std::string& value)
+{
+  if (value.empty() || value.front() != '/' || value.size() > 1024)
+    return false;
+  try {
+    const ndn::Name name(value);
+    return !name.empty() && name.toUri() == value;
+  }
+  catch (const std::exception&) {
+    return false;
+  }
+}
+
+void
+validateRequesterIdentity(const std::string& value, const char* context)
+{
+  if (!isCanonicalRequesterIdentity(value))
+    throw std::invalid_argument(std::string(context) + " requester identity is not canonical");
+}
+
+void
+validateReceiverList(const std::vector<std::string>& receivers, const char* context)
+{
+  std::set<std::string> ordered;
+  for (const auto& receiver : receivers) {
+    if (!isCanonicalRequesterIdentity(receiver))
+      throw std::invalid_argument(std::string(context) + " update receiver is not canonical");
+    if (!ordered.insert(receiver).second)
+      throw std::invalid_argument(std::string(context) + " repeats an update receiver");
+  }
+  if (!std::is_sorted(receivers.begin(), receivers.end()))
+    throw std::invalid_argument(std::string(context) + " update receivers are not sorted");
+}
+
+std::vector<std::string>
+parseReceiverList(const NativeJson& value)
+{
+  if (!value.is_array())
+    throw std::invalid_argument("training update receiver list is not an array");
+  std::vector<std::string> result;
+  for (const auto& entry : value) {
+    if (!entry.is_string())
+      throw std::invalid_argument("training update receiver entry is not a string");
+    result.push_back(entry.get<std::string>());
+  }
+  validateReceiverList(result, "training update receiver list");
+  return result;
+}
+
+void
+validateGeometry(const NativeTrainingGeometryV1& geometry)
+{
+  geometry.validate();
+}
+
+NativeJson
+geometryJson(const NativeTrainingGeometryV1& geometry)
+{
+  return NativeJson{{"parameter_count", geometry.parameterCount},
+                    {"sample_capacity", geometry.sampleCapacity},
+                    {"feature_width", geometry.featureWidth},
+                    {"label_width", geometry.labelWidth}};
+}
+
+NativeTrainingGeometryV1
+parseGeometry(const NativeJson& value)
+{
+  if (!value.is_object() || value.size() != 4 || !value.contains("parameter_count") ||
+      !value.contains("sample_capacity") || !value.contains("feature_width") ||
+      !value.contains("label_width"))
+    throw std::invalid_argument("training discovery geometry is invalid");
+  NativeTrainingGeometryV1 geometry;
+  geometry.parameterCount = value.at("parameter_count").get<std::uint64_t>();
+  geometry.sampleCapacity = value.at("sample_capacity").get<std::uint64_t>();
+  geometry.featureWidth = value.at("feature_width").get<std::uint64_t>();
+  geometry.labelWidth = value.at("label_width").get<std::uint64_t>();
+  geometry.validate();
+  return geometry;
+}
+
+} // namespace
+
+std::uint64_t
+TrainingSpec::totalSteps() const
+{
+  return mode == TrainingReplicaMode::SyncDp ? steps.size() : rounds;
+}
+
+std::map<std::uint64_t, std::vector<std::string>>
+TrainingSpec::roleShardIds() const
+{
+  std::map<std::uint64_t, std::vector<std::string>> result;
+  for (const auto& role : roles) {
+    auto& ids = result[role.roleIndex];
+    if (std::find(ids.begin(), ids.end(), role.shard.id) == ids.end())
+      ids.push_back(role.shard.id);
+  }
+  for (const auto& step : steps)
+    for (const auto& range : step.ranges) {
+      auto& ids = result[range.roleIndex];
+      if (std::find(ids.begin(), ids.end(), range.range.id) == ids.end())
+        ids.push_back(range.range.id);
+    }
+  for (auto& [role, ids] : result)
+    std::sort(ids.begin(), ids.end());
+  return result;
+}
+
+void
+TrainingSpec::validate() const
+{
+  if (replicas == 0 || replicas > 64)
+    throw std::invalid_argument("training replica count is out of range");
+  if (roles.size() != replicas)
+    throw std::invalid_argument("training role table does not match the replica count");
+  for (std::size_t index = 0; index < roles.size(); ++index) {
+    const auto& role = roles[index];
+    if (role.roleIndex != index)
+      throw std::invalid_argument("training role indexes are not contiguous and ascending");
+    validateShard(role.shard, "training role");
+    if (role.shard.count > 1ULL << 32)
+      throw std::invalid_argument("training role sample count exceeds bound");
+  }
+  if (maxResultBytes == 0 || maxResultBytes > (64ULL << 20))
+    throw std::invalid_argument("training result bound is out of range");
+  if (!restoreReference.empty() && !isDigest(restoreReference))
+    throw std::invalid_argument("training restore reference is not a digest");
+  if (accumulation == 0 || accumulation > 4096)
+    throw std::invalid_argument("training accumulation is out of range");
+  optimizer.validate();
+  for (const auto& value : {optimizer.learningRate, optimizer.beta1, optimizer.beta2,
+                            optimizer.epsilon, optimizer.weightDecay})
+    requireFinite(value, "hyperparameter");
+  if (optimizer.learningRate <= 0.0 || optimizer.epsilon <= 0.0)
+    throw std::invalid_argument("training optimizer learning rate and epsilon must be positive");
+  if (optimizer.beta1 < 0.0 || optimizer.beta1 >= 1.0 ||
+      optimizer.beta2 < 0.0 || optimizer.beta2 >= 1.0)
+    throw std::invalid_argument("training optimizer betas must lie in [0, 1)");
+  if (optimizer.weightDecay < 0.0)
+    throw std::invalid_argument("training optimizer weight decay must be non-negative");
+
+  if (mode == TrainingReplicaMode::SyncDp) {
+    if (rounds != 0)
+      throw std::invalid_argument("synchronous DP training does not take rounds");
+    if (steps.empty() || steps.size() > 100000)
+      throw std::invalid_argument("synchronous DP training requires bounded steps");
+    std::vector<std::vector<TrainingShardRange>> perRole(roles.size());
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+      const auto& step = steps[index];
+      if (step.stepIndex != index || step.ranges.size() != replicas)
+        throw std::invalid_argument("training step table is incomplete");
+      for (std::size_t role = 0; role < step.ranges.size(); ++role) {
+        const auto& range = step.ranges[role].range;
+        if (step.ranges[role].roleIndex != role)
+          throw std::invalid_argument("training step role ranges are not ascending");
+        validateShard(range, "training step");
+        if (!sameShardIdentity(range, roles[role].shard))
+          throw std::invalid_argument("training step range differs from the role's shard identity");
+        if (range.begin < roles[role].shard.begin ||
+            range.begin + range.count > roles[role].shard.begin + roles[role].shard.count)
+          throw std::invalid_argument("training step range exceeds its role's owned range");
+        const auto batches = (range.count + range.batchRows - 1) / range.batchRows;
+        if (batches > accumulation)
+          throw std::invalid_argument("training step batch count exceeds accumulation");
+        perRole[role].push_back(range);
+      }
+      for (std::size_t left = 0; left < replicas; ++left)
+        for (std::size_t right = left + 1; right < replicas; ++right) {
+          const auto& a = step.ranges[left].range;
+          const auto& b = step.ranges[right].range;
+          if (!sameShardIdentity(a, b)) continue;
+          if (a.begin < b.begin + b.count && b.begin < a.begin + a.count)
+            throw std::invalid_argument("training step assigns an overlapping sample range");
+        }
+    }
+    for (std::size_t role = 0; role < roles.size(); ++role) {
+      auto ranges = perRole[role];
+      std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.begin, a.count) < std::tie(b.begin, b.count);
+      });
+      std::uint64_t covered = 0;
+      for (const auto& range : ranges) {
+        if (covered > range.begin)
+          throw std::invalid_argument("training step ranges overlap within a role");
+        covered = range.begin + range.count;
+      }
+      if (covered != roles[role].shard.begin + roles[role].shard.count ||
+          covered - roles[role].shard.begin != roles[role].shard.count ||
+          ranges.front().begin != roles[role].shard.begin)
+        throw std::invalid_argument("training step ranges do not cover the role's owned range");
+    }
+  }
+  else {
+    if (mode != TrainingReplicaMode::FedAvg)
+      throw std::invalid_argument("training replica mode is unsupported");
+    if (!steps.empty())
+      throw std::invalid_argument("federated training does not carry per-step ranges");
+    if (rounds == 0 || rounds > 100000)
+      throw std::invalid_argument("federated training requires bounded rounds");
+    if (accumulation != 1)
+      throw std::invalid_argument("federated training does not accumulate gradients");
+    if (optimizer.kind != TrainingOptimizerKind::Sgd || optimizer.weightDecay != 0.0)
+      throw std::invalid_argument("federated training requires no-momentum local SGD without decay");
+    for (std::size_t left = 0; left < roles.size(); ++left)
+      for (std::size_t right = left + 1; right < roles.size(); ++right)
+        if (sameShardIdentity(roles[left].shard, roles[right].shard))
+          throw std::invalid_argument("federated training roles must own distinct local shards");
+  }
+  if (checkpointEvery > totalSteps())
+    throw std::invalid_argument("training checkpoint interval exceeds the total steps");
+}
+
+std::string
+TrainingSpec::canonicalJson() const
+{
+  NativeJson roleRows = NativeJson::array();
+  for (const auto& role : roles)
+    roleRows.push_back(NativeJson{{"role_index", role.roleIndex}, {"shard", shardJson(role.shard)}});
+  NativeJson stepRows = NativeJson::array();
+  for (const auto& step : steps) {
+    NativeJson ranges = NativeJson::array();
+    for (const auto& range : step.ranges)
+      ranges.push_back(NativeJson{{"role_index", range.roleIndex},
+                                  {"shard", shardJson(range.range)}});
+    stepRows.push_back(NativeJson{{"step_index", step.stepIndex}, {"ranges", std::move(ranges)}});
+  }
+  return nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-training-spec-v1"},
+    {"mode", mode == TrainingReplicaMode::SyncDp ? "sync-dp" : "fedavg"},
+    {"replicas", replicas},
+    {"roles", std::move(roleRows)},
+    {"steps", std::move(stepRows)},
+    {"rounds", rounds},
+    {"accumulation", accumulation},
+    {"optimizer", NativeJson{{"kind", optimizer.kind == TrainingOptimizerKind::Sgd ? "SGD" : "AdamW"},
+      {"learning_rate", optimizer.learningRate}, {"beta1", optimizer.beta1},
+      {"beta2", optimizer.beta2}, {"epsilon", optimizer.epsilon},
+      {"weight_decay", optimizer.weightDecay}}},
+    {"checkpoint_every", checkpointEvery},
+    {"restore_reference", restoreReference},
+    {"max_result_bytes", maxResultBytes}});
+}
+
+std::string
+TrainingSpec::digest() const
+{
+  return nativePlanningDigest(canonicalJson());
+}
+
+TrainingSpec
+TrainingSpec::fromCanonicalJson(const std::string& json)
+{
+  const auto root = nativeParseJson(json);
+  if (!root.is_object() || root.value("schema", std::string{}) != "ndnsf-di-training-spec-v1")
+    throw std::invalid_argument("training spec schema is unsupported");
+  std::set<std::string> keys{"schema", "mode", "replicas", "roles", "steps", "rounds",
+    "accumulation", "optimizer", "checkpoint_every", "restore_reference", "max_result_bytes"};
+  if (root.size() != keys.size())
+    throw std::invalid_argument("training spec field cover is invalid");
+  for (const auto& key : keys)
+    if (!root.contains(key))
+      throw std::invalid_argument("training spec omits a field");
+  if (nativeCanonicalJson(root) != json)
+    throw std::invalid_argument("training spec is not canonically encoded");
+  TrainingSpec spec;
+  const auto& mode = root.at("mode").get<std::string>();
+  if (mode == "sync-dp") spec.mode = TrainingReplicaMode::SyncDp;
+  else if (mode == "fedavg") spec.mode = TrainingReplicaMode::FedAvg;
+  else throw std::invalid_argument("training spec mode is unsupported");
+  spec.replicas = root.at("replicas").get<std::uint64_t>();
+  for (const auto& entry : root.at("roles")) {
+    if (!entry.is_object() || entry.size() != 2 || !entry.contains("role_index") ||
+        !entry.contains("shard"))
+      throw std::invalid_argument("training role entry is invalid");
+    spec.roles.push_back({entry.at("role_index").get<std::uint64_t>(),
+                          shardFromJson(entry.at("shard"))});
+  }
+  for (const auto& entry : root.at("steps")) {
+    if (!entry.is_object() || entry.size() != 2 || !entry.contains("step_index") ||
+        !entry.contains("ranges"))
+      throw std::invalid_argument("training step entry is invalid");
+    TrainingStepAssignment step;
+    step.stepIndex = entry.at("step_index").get<std::uint64_t>();
+    for (const auto& item : entry.at("ranges")) {
+      if (!item.is_object() || item.size() != 2 || !item.contains("role_index") ||
+          !item.contains("shard"))
+        throw std::invalid_argument("training step range entry is invalid");
+      step.ranges.push_back({item.at("role_index").get<std::uint64_t>(),
+                             shardFromJson(item.at("shard"))});
+    }
+    spec.steps.push_back(std::move(step));
+  }
+  spec.rounds = root.at("rounds").get<std::uint64_t>();
+  spec.accumulation = root.at("accumulation").get<std::uint64_t>();
+  const auto& optimizer = root.at("optimizer");
+  std::set<std::string> optimizerKeys{"kind", "learning_rate", "beta1", "beta2", "epsilon",
+                                      "weight_decay"};
+  if (!optimizer.is_object() || optimizer.size() != optimizerKeys.size())
+    throw std::invalid_argument("training optimizer entry is invalid");
+  for (const auto& key : optimizerKeys)
+    if (!optimizer.contains(key))
+      throw std::invalid_argument("training optimizer omits a field");
+  const auto kind = optimizer.at("kind").get<std::string>();
+  if (kind == "SGD") spec.optimizer.kind = TrainingOptimizerKind::Sgd;
+  else if (kind == "AdamW") spec.optimizer.kind = TrainingOptimizerKind::AdamW;
+  else throw std::invalid_argument("training optimizer kind is unsupported");
+  spec.optimizer.learningRate = optimizer.at("learning_rate").get<double>();
+  spec.optimizer.beta1 = optimizer.at("beta1").get<double>();
+  spec.optimizer.beta2 = optimizer.at("beta2").get<double>();
+  spec.optimizer.epsilon = optimizer.at("epsilon").get<double>();
+  spec.optimizer.weightDecay = optimizer.at("weight_decay").get<double>();
+  spec.checkpointEvery = root.at("checkpoint_every").get<std::uint64_t>();
+  spec.restoreReference = root.at("restore_reference").get<std::string>();
+  spec.maxResultBytes = root.at("max_result_bytes").get<std::uint64_t>();
+  spec.validate();
+  return spec;
+}
+
+void
+NativeTrainingShardIdentityV1::validate() const
+{
+  if (id.empty() || version.empty() || !isDigest(digest))
+    throw std::invalid_argument("training shard identity is incomplete");
+  if (id.find('/') != std::string::npos || id.find('\\') != std::string::npos ||
+      id.find('\0') != std::string::npos || id.size() > 256)
+    throw std::invalid_argument("training shard identity id is not an opaque identifier");
+  if (version.size() > 256)
+    throw std::invalid_argument("training shard identity version exceeds bound");
+}
+
+void
+NativeTrainingGeometryV1::validate() const
+{
+  if (parameterCount == 0 || sampleCapacity == 0 || featureWidth == 0 || labelWidth == 0)
+    throw std::invalid_argument("training resource geometry is empty");
+}
+
+std::uint64_t
+nativeTrainingResultBytes(const NativeTrainingGeometryV1& geometry)
+{
+  geometry.validate();
+  const auto parameterBytes = mulChecked(geometry.parameterCount, 4, "result parameter bytes");
+  return addChecked(parameterBytes, 4096, "result control bytes");
+}
+
+NativeTrainingGeometryV1
+nativeTrainingGeometryFromLayout(const TrainingLayout& layout)
+{
+  layout.validate();
+  const auto width = [] (const TrainingInputPort& input, const char* label) {
+    if (input.shape.empty())
+      throw std::invalid_argument(std::string("training ") + label + " shape is empty");
+    std::uint64_t result = 1;
+    // A rank-one input is one scalar per row; larger ranks carry trailing
+    // feature/label dimensions after the leading row/batch dimension.
+    for (std::size_t index = input.shape.size() > 1 ? 1 : 0; index < input.shape.size(); ++index) {
+      const auto dimension = input.shape[index];
+      if (dimension <= 0)
+        throw std::invalid_argument(std::string("training ") + label +
+                                    " width is not a positive fixed dimension");
+      result = mulChecked(result, static_cast<std::uint64_t>(dimension), "sample width");
+    }
+    return result;
+  };
+  NativeTrainingGeometryV1 geometry;
+  geometry.parameterCount = layout.parameterCount();
+  geometry.sampleCapacity = layout.sampleCapacity;
+  geometry.featureWidth = width(layout.input(TRAINING_FEATURES_INPUT), "feature");
+  geometry.labelWidth = width(layout.input(TRAINING_LABELS_INPUT), "label");
+  geometry.validate();
+  return geometry;
+}
+
+TrainingResourceIncrement
+trainingResourceIncrement(const TrainingSpec& spec, const NativeTrainingGeometryV1& geometry)
+{
+  return trainingResourceIncrement(spec, geometry.parameterCount, geometry.sampleCapacity,
+                                   geometry.featureWidth, geometry.labelWidth);
+}
+
+void
+NativeTrainingRoleBindingV1::validate() const
+{
+  for (const auto* value : {&programDigest, &layoutDigest, &initializerDigest, &frozenBaseDigest,
+                            &trainingSourceDigest, &trainingGraphDigest, &specDigest,
+                            &planDigest})
+    if (!isDigest(*value))
+      throw std::invalid_argument("training role binding identity digest is invalid");
+  if (replicas == 0 || replicas > 64 || roleIndex >= replicas)
+    throw std::invalid_argument("training role binding role position is out of range");
+  if (mode != "sync-dp" && mode != "fedavg")
+    throw std::invalid_argument("training role binding mode is unsupported");
+  if (optimizer != "SGD" && optimizer != "AdamW")
+    throw std::invalid_argument("training role binding optimizer is unsupported");
+  if (accumulation == 0 || accumulation > 4096)
+    throw std::invalid_argument("training role binding accumulation is out of range");
+  if (shards.empty())
+    throw std::invalid_argument("training role binding has no data shard");
+  std::set<NativeTrainingShardIdentityV1> ordered;
+  for (const auto& shard : shards) {
+    shard.validate();
+    if (!ordered.insert(shard).second)
+      throw std::invalid_argument("training role binding repeats a shard identity");
+  }
+  geometry.validate();
+  const auto expected = trainingResourceIncrementFromSealedFields(
+    mode == "sync-dp" ? TrainingReplicaMode::SyncDp : TrainingReplicaMode::FedAvg,
+    replicas, optimizer == "SGD" ? TrainingOptimizerKind::Sgd : TrainingOptimizerKind::AdamW,
+    checkpointEvery, geometry.parameterCount, geometry.sampleCapacity,
+    geometry.featureWidth, geometry.labelWidth);
+  if (trainingHostBytes != expected.trainingHostBytes ||
+      trainingStagingBytes != expected.trainingStagingBytes)
+    throw std::invalid_argument("training role resource increment differs from its computation table");
+}
+
+std::string
+NativeTrainingRoleBindingV1::canonicalJson() const
+{
+  validate();
+  NativeJson shardRows = NativeJson::array();
+  for (const auto& shard : shards)
+    shardRows.push_back(NativeJson{{"id", shard.id}, {"version", shard.version},
+                                   {"digest", shard.digest}});
+  return nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-training-role-v1"},
+    {"program_digest", programDigest}, {"layout_digest", layoutDigest},
+    {"initializer_digest", initializerDigest}, {"frozen_base_digest", frozenBaseDigest},
+    {"training_source_digest", trainingSourceDigest},
+    {"training_graph_digest", trainingGraphDigest},
+    {"spec_digest", specDigest}, {"plan_digest", planDigest},
+    {"role_index", roleIndex}, {"replicas", replicas}, {"mode", mode},
+    {"accumulation", accumulation}, {"optimizer", optimizer},
+    {"checkpoint_every", checkpointEvery}, {"shards", std::move(shardRows)},
+    {"geometry", NativeJson{{"parameter_count", geometry.parameterCount},
+      {"sample_capacity", geometry.sampleCapacity},
+      {"feature_width", geometry.featureWidth}, {"label_width", geometry.labelWidth}}},
+    {"training_host_bytes", trainingHostBytes},
+    {"training_staging_bytes", trainingStagingBytes}});
+}
+
+NativeTrainingRoleBindingV1
+NativeTrainingRoleBindingV1::fromCanonicalJson(const std::string& json)
+{
+  const auto root = nativeParseJson(json);
+  if (!root.is_object() || root.value("schema", std::string{}) != "ndnsf-di-training-role-v1")
+    throw std::invalid_argument("training role binding schema is unsupported");
+  std::set<std::string> keys{"schema", "program_digest", "layout_digest", "initializer_digest",
+    "frozen_base_digest", "training_source_digest", "training_graph_digest",
+    "spec_digest", "plan_digest", "role_index",
+    "replicas", "mode", "accumulation", "optimizer", "checkpoint_every", "shards",
+    "geometry", "training_host_bytes", "training_staging_bytes"};
+  if (root.size() != keys.size())
+    throw std::invalid_argument("training role binding field cover is invalid");
+  for (const auto& key : keys)
+    if (!root.contains(key))
+      throw std::invalid_argument("training role binding omits a field");
+  if (nativeCanonicalJson(root) != json)
+    throw std::invalid_argument("training role binding is not canonically encoded");
+  NativeTrainingRoleBindingV1 binding;
+  binding.programDigest = root.at("program_digest").get<std::string>();
+  binding.layoutDigest = root.at("layout_digest").get<std::string>();
+  binding.initializerDigest = root.at("initializer_digest").get<std::string>();
+  binding.frozenBaseDigest = root.at("frozen_base_digest").get<std::string>();
+  binding.trainingSourceDigest = root.at("training_source_digest").get<std::string>();
+  binding.trainingGraphDigest = root.at("training_graph_digest").get<std::string>();
+  binding.specDigest = root.at("spec_digest").get<std::string>();
+  binding.planDigest = root.at("plan_digest").get<std::string>();
+  binding.roleIndex = root.at("role_index").get<std::uint64_t>();
+  binding.replicas = root.at("replicas").get<std::uint64_t>();
+  binding.mode = root.at("mode").get<std::string>();
+  binding.accumulation = root.at("accumulation").get<std::uint64_t>();
+  binding.optimizer = root.at("optimizer").get<std::string>();
+  binding.checkpointEvery = root.at("checkpoint_every").get<std::uint64_t>();
+  const auto& shards = root.at("shards");
+  if (!shards.is_array())
+    throw std::invalid_argument("training role binding shards are not an array");
+  for (const auto& entry : shards) {
+    if (!entry.is_object() || entry.size() != 3 || !entry.contains("id") ||
+        !entry.contains("version") || !entry.contains("digest"))
+      throw std::invalid_argument("training role binding shard entry is invalid");
+    binding.shards.push_back({entry.at("id").get<std::string>(),
+                             entry.at("version").get<std::string>(),
+                             entry.at("digest").get<std::string>()});
+  }
+  const auto& geometry = root.at("geometry");
+  if (!geometry.is_object() || geometry.size() != 4)
+    throw std::invalid_argument("training role binding geometry is invalid");
+  binding.geometry.parameterCount = geometry.at("parameter_count").get<std::uint64_t>();
+  binding.geometry.sampleCapacity = geometry.at("sample_capacity").get<std::uint64_t>();
+  binding.geometry.featureWidth = geometry.at("feature_width").get<std::uint64_t>();
+  binding.geometry.labelWidth = geometry.at("label_width").get<std::uint64_t>();
+  binding.trainingHostBytes = root.at("training_host_bytes").get<std::uint64_t>();
+  binding.trainingStagingBytes = root.at("training_staging_bytes").get<std::uint64_t>();
+  binding.validate();
+  return binding;
+}
+
+namespace {
+
+NativeJson
+shardIdentityJson(const NativeTrainingShardIdentityV1& shard)
+{
+  return NativeJson{{"id", shard.id}, {"version", shard.version}, {"digest", shard.digest}};
+}
+
+void
+validateShardIdentityList(const std::vector<NativeTrainingShardIdentityV1>& shards,
+                          bool allowEmpty)
+{
+  if (shards.empty() && !allowEmpty)
+    throw std::invalid_argument("training grant has no authorized data shard");
+  std::set<NativeTrainingShardIdentityV1> ordered;
+  for (const auto& shard : shards) {
+    shard.validate();
+    if (!ordered.insert(shard).second)
+      throw std::invalid_argument("training grant repeats a shard identity");
+  }
+}
+
+std::vector<NativeTrainingShardIdentityV1>
+parseShardIdentityList(const NativeJson& values, bool allowEmpty)
+{
+  if (!values.is_array())
+    throw std::invalid_argument("training shard identity list is not an array");
+  std::vector<NativeTrainingShardIdentityV1> shards;
+  for (const auto& entry : values) {
+    if (!entry.is_object() || entry.size() != 3 || !entry.contains("id") ||
+        !entry.contains("version") || !entry.contains("digest"))
+      throw std::invalid_argument("training shard identity entry is invalid");
+    shards.push_back({entry.at("id").get<std::string>(),
+                      entry.at("version").get<std::string>(),
+                      entry.at("digest").get<std::string>()});
+  }
+  validateShardIdentityList(shards, allowEmpty);
+  return shards;
+}
+
+NativeJson
+shardIdentityRows(const std::vector<NativeTrainingShardIdentityV1>& shards)
+{
+  NativeJson rows = NativeJson::array();
+  for (const auto& shard : shards)
+    rows.push_back(shardIdentityJson(shard));
+  return rows;
+}
+
+} // namespace
+
+void
+NativeTrainingOfferGrantV1::validate() const
+{
+  validateRequesterIdentity(requesterIdentity, "training offer grant");
+  for (const auto* value : {&programDigest, &trainingSourceDigest, &trainingGraphDigest})
+    if (!isDigest(*value))
+      throw std::invalid_argument("training offer grant identity digest is invalid");
+  validateShardIdentityList(shards, false);
+  validateReceiverList(updateReceivers, "training offer grant");
+}
+
+std::string
+NativeTrainingOfferGrantV1::canonicalJson() const
+{
+  validate();
+  return nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-training-grant-v1"},
+    {"requester_identity", requesterIdentity},
+    {"program_digest", programDigest},
+    {"training_source_digest", trainingSourceDigest},
+    {"training_graph_digest", trainingGraphDigest},
+    {"shards", shardIdentityRows(shards)},
+    {"update_receivers", updateReceivers}});
+}
+
+NativeTrainingOfferGrantV1
+NativeTrainingOfferGrantV1::fromCanonicalJson(const std::string& json)
+{
+  const auto root = nativeParseJson(json);
+  if (!root.is_object() || root.value("schema", std::string{}) != "ndnsf-di-training-grant-v1" ||
+      root.size() != 7 || !root.contains("requester_identity") ||
+      !root.contains("program_digest") ||
+      !root.contains("training_source_digest") || !root.contains("training_graph_digest") ||
+      !root.contains("shards") || !root.contains("update_receivers") ||
+      nativeCanonicalJson(root) != json)
+    throw std::invalid_argument("training offer grant schema is unsupported");
+  NativeTrainingOfferGrantV1 grant;
+  grant.requesterIdentity = root.at("requester_identity").get<std::string>();
+  grant.programDigest = root.at("program_digest").get<std::string>();
+  grant.trainingSourceDigest = root.at("training_source_digest").get<std::string>();
+  grant.trainingGraphDigest = root.at("training_graph_digest").get<std::string>();
+  grant.shards = parseShardIdentityList(root.at("shards"), false);
+  grant.updateReceivers = parseReceiverList(root.at("update_receivers"));
+  grant.validate();
+  return grant;
+}
+
+void
+NativeTrainingOfferBlockV1::validate() const
+{
+  if (schema != NATIVE_TRAINING_OFFER_SCHEMA_V1)
+    throw std::invalid_argument("training offer block schema is unsupported");
+  validateRequesterIdentity(requesterIdentity, "training offer block");
+  for (const auto* value : {&programDigest, &trainingSourceDigest, &trainingGraphDigest})
+    if (!isDigest(*value))
+      throw std::invalid_argument("training offer block identity digest is invalid");
+  validateShardIdentityList(shards, false);
+  validateReceiverList(updateReceivers, "training offer block");
+}
+
+std::string
+NativeTrainingOfferBlockV1::canonicalJson() const
+{
+  validate();
+  return nativeCanonicalJson(NativeJson{
+    {"schema", schema}, {"requester_identity", requesterIdentity},
+    {"program_digest", programDigest},
+    {"training_source_digest", trainingSourceDigest},
+    {"training_graph_digest", trainingGraphDigest},
+    {"shards", shardIdentityRows(shards)},
+    {"update_receivers", updateReceivers}});
+}
+
+NativeTrainingOfferBlockV1
+NativeTrainingOfferBlockV1::fromCanonicalJson(const std::string& json)
+{
+  const auto root = nativeParseJson(json);
+  if (!root.is_object() || root.size() != 7 || !root.contains("schema") ||
+      !root.contains("requester_identity") ||
+      !root.contains("program_digest") || !root.contains("training_source_digest") ||
+      !root.contains("training_graph_digest") || !root.contains("shards") ||
+      !root.contains("update_receivers") ||
+      nativeCanonicalJson(root) != json)
+    throw std::invalid_argument("training offer block field cover is invalid");
+  NativeTrainingOfferBlockV1 block;
+  block.schema = root.at("schema").get<std::string>();
+  block.requesterIdentity = root.at("requester_identity").get<std::string>();
+  block.programDigest = root.at("program_digest").get<std::string>();
+  block.trainingSourceDigest = root.at("training_source_digest").get<std::string>();
+  block.trainingGraphDigest = root.at("training_graph_digest").get<std::string>();
+  block.shards = parseShardIdentityList(root.at("shards"), false);
+  block.updateReceivers = parseReceiverList(root.at("update_receivers"));
+  block.validate();
+  return block;
+}
+
+void
+NativeTrainingRequestBinding::validate() const
+{
+  validateRequesterIdentity(requesterIdentity, "training request binding");
+  for (const auto* value : {&programDigest, &layoutDigest, &initializerDigest, &frozenBaseDigest,
+                            &trainingSourceDigest, &trainingGraphDigest})
+    if (!isDigest(*value))
+      throw std::invalid_argument("training request binding identity digest is invalid");
+  geometry.validate();
+  spec.validate();
+  if (spec.maxResultBytes < nativeTrainingResultBytes(geometry))
+    throw std::invalid_argument("training request result bound is below the encoded result lower bound");
+  if (parameterByteSizes.empty())
+    throw std::invalid_argument("training request binding parameter table is empty");
+  std::uint64_t total = 0;
+  for (const auto size : parameterByteSizes) {
+    if (size == 0 || size > std::numeric_limits<std::uint64_t>::max() - total)
+      throw std::invalid_argument("training request binding parameter byte size is invalid");
+    total += size;
+  }
+  if (total != geometry.parameterCount * 4)
+    throw std::invalid_argument("training request binding parameter bytes differ from its geometry");
+}
+
+std::string
+NativeTrainingRequestBinding::canonicalJson() const
+{
+  validate();
+  return nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-training-request-v1"},
+    {"requester_identity", requesterIdentity},
+    {"program_digest", programDigest}, {"layout_digest", layoutDigest},
+    {"initializer_digest", initializerDigest}, {"frozen_base_digest", frozenBaseDigest},
+    {"training_source_digest", trainingSourceDigest},
+    {"training_graph_digest", trainingGraphDigest},
+    {"geometry", NativeJson{{"parameter_count", geometry.parameterCount},
+      {"sample_capacity", geometry.sampleCapacity},
+      {"feature_width", geometry.featureWidth}, {"label_width", geometry.labelWidth}}},
+    {"parameter_byte_sizes", parameterByteSizes},
+    {"spec", nativeParseJson(spec.canonicalJson())}});
+}
+
+NativeTrainingRequestBinding
+NativeTrainingRequestBinding::fromCanonicalJson(const std::string& json)
+{
+  const auto root = nativeParseJson(json);
+  if (!root.is_object() || root.value("schema", std::string{}) != "ndnsf-di-training-request-v1" ||
+      root.size() != 11 || !root.contains("requester_identity") ||
+      !root.contains("program_digest") || !root.contains("layout_digest") ||
+      !root.contains("initializer_digest") || !root.contains("frozen_base_digest") ||
+      !root.contains("training_source_digest") || !root.contains("training_graph_digest") ||
+      !root.contains("geometry") || !root.contains("parameter_byte_sizes") ||
+      !root.contains("spec") ||
+      nativeCanonicalJson(root) != json)
+    throw std::invalid_argument("training request binding field cover is invalid");
+  NativeTrainingRequestBinding binding;
+  binding.requesterIdentity = root.at("requester_identity").get<std::string>();
+  binding.programDigest = root.at("program_digest").get<std::string>();
+  binding.layoutDigest = root.at("layout_digest").get<std::string>();
+  binding.initializerDigest = root.at("initializer_digest").get<std::string>();
+  binding.frozenBaseDigest = root.at("frozen_base_digest").get<std::string>();
+  binding.trainingSourceDigest = root.at("training_source_digest").get<std::string>();
+  binding.trainingGraphDigest = root.at("training_graph_digest").get<std::string>();
+  const auto& geometry = root.at("geometry");
+  if (!geometry.is_object() || geometry.size() != 4)
+    throw std::invalid_argument("training request binding geometry is invalid");
+  binding.geometry.parameterCount = geometry.at("parameter_count").get<std::uint64_t>();
+  binding.geometry.sampleCapacity = geometry.at("sample_capacity").get<std::uint64_t>();
+  binding.geometry.featureWidth = geometry.at("feature_width").get<std::uint64_t>();
+  binding.geometry.labelWidth = geometry.at("label_width").get<std::uint64_t>();
+  const auto& sizes = root.at("parameter_byte_sizes");
+  if (!sizes.is_array())
+    throw std::invalid_argument("training request binding parameter table is not an array");
+  for (const auto& entry : sizes) {
+    if (!entry.is_number_unsigned())
+      throw std::invalid_argument("training request binding parameter byte size is invalid");
+    binding.parameterByteSizes.push_back(entry.get<std::uint64_t>());
+  }
+  binding.spec = TrainingSpec::fromCanonicalJson(nativeCanonicalJson(root.at("spec")));
+  binding.validate();
+  return binding;
+}
+
+TrainingResourceIncrement
+trainingResourceIncrement(const TrainingSpec& spec, std::size_t parameterCount,
+                          std::size_t sampleCapacity, std::size_t featureWidth,
+                          std::size_t labelWidth)
+{
+  spec.validate();
+  return trainingResourceIncrementFromSealedFields(spec.mode, spec.replicas,
+                                                   spec.optimizer.kind, spec.checkpointEvery,
+                                                   parameterCount, sampleCapacity,
+                                                   featureWidth, labelWidth);
+}
+
+
+std::map<std::uint64_t, std::vector<NativeTrainingShardIdentityV1>>
+nativeTrainingRoleShardIdentities(const TrainingSpec& spec)
+{
+  spec.validate();
+  std::map<std::uint64_t, std::vector<NativeTrainingShardIdentityV1>> result;
+  const auto bind = [&](std::uint64_t roleIndex, const TrainingShardRange& shard) {
+    NativeTrainingShardIdentityV1 identity{shard.id, shard.version, shard.digest};
+    identity.validate();
+    auto& list = result[roleIndex];
+    const auto found = std::find_if(list.begin(), list.end(), [&](const auto& value) {
+      return value.id == identity.id;
+    });
+    if (found == list.end()) list.push_back(std::move(identity));
+    else if (!(*found == identity))
+      throw std::invalid_argument("training shard id carries inconsistent version or digest");
+  };
+  for (const auto& role : spec.roles) bind(role.roleIndex, role.shard);
+  for (const auto& step : spec.steps)
+    for (const auto& range : step.ranges) bind(range.roleIndex, range.range);
+  for (auto& item : result) {
+    std::sort(item.second.begin(), item.second.end());
+    if (item.second.empty())
+      throw std::invalid_argument("training role has no authorized data shard");
+  }
+  return result;
+}
+
+void
+NativeTrainingRoleShardsV1::validate() const
+{
+  if (shards.empty())
+    throw std::invalid_argument("training role shard view is empty");
+  std::set<NativeTrainingShardIdentityV1> ordered;
+  for (const auto& shard : shards) {
+    shard.validate();
+    if (!ordered.insert(shard).second)
+      throw std::invalid_argument("training role shard view repeats a shard identity");
+  }
+}
+
+void
+NativeTrainingDiscoveryV1::validate() const
+{
+  if (schema != NATIVE_TRAINING_DISCOVERY_SCHEMA_V1)
+    throw std::invalid_argument("training discovery schema is unsupported");
+  validateRequesterIdentity(requesterIdentity, "training discovery");
+  for (const auto* value : {&specDigest, &programDigest, &trainingSourceDigest,
+                            &trainingGraphDigest})
+    if (!isDigest(*value))
+      throw std::invalid_argument("training discovery identity digest is invalid");
+  if (mode != "sync-dp" && mode != "fedavg")
+    throw std::invalid_argument("training discovery mode is unsupported");
+  if (replicas == 0 || replicas > 64 || roles.size() != replicas)
+    throw std::invalid_argument("training discovery role cover is incomplete");
+  geometry.validate();
+  std::set<std::uint64_t> seen;
+  for (const auto& role : roles) {
+    if (role.roleIndex >= replicas || !seen.insert(role.roleIndex).second)
+      throw std::invalid_argument("training discovery role is duplicated or out of range");
+    role.validate();
+    if (!std::is_sorted(role.shards.begin(), role.shards.end()))
+      throw std::invalid_argument("training discovery role shards are not sorted");
+  }
+  if (seen.size() != replicas)
+    throw std::invalid_argument("training discovery role cover is incomplete");
+  if (trainingHostBytes == 0 || trainingStagingBytes == 0 ||
+      trainingStagingBytes > trainingHostBytes)
+    throw std::invalid_argument("training discovery resource increment is incomplete");
+}
+
+std::string
+NativeTrainingDiscoveryV1::canonicalJson() const
+{
+  validate();
+  auto roleRows = NativeJson::array();
+  for (const auto& role : roles)
+    roleRows.push_back(NativeJson{{"role_index", role.roleIndex},
+                                  {"shards", shardIdentityRows(role.shards)}});
+  return nativeCanonicalJson(NativeJson{
+    {"schema", schema}, {"requester_identity", requesterIdentity},
+    {"spec_digest", specDigest}, {"mode", mode},
+    {"program_digest", programDigest},
+    {"training_source_digest", trainingSourceDigest},
+    {"training_graph_digest", trainingGraphDigest},
+    {"replicas", replicas}, {"geometry", geometryJson(geometry)},
+    {"roles", std::move(roleRows)},
+    {"training_host_bytes", trainingHostBytes},
+    {"training_staging_bytes", trainingStagingBytes}});
+}
+
+NativeTrainingDiscoveryV1
+NativeTrainingDiscoveryV1::fromCanonicalJson(const std::string& json)
+{
+  const auto root = nativeParseJson(json);
+  std::set<std::string> keys{"schema", "requester_identity", "spec_digest", "mode",
+    "program_digest", "training_source_digest", "training_graph_digest", "replicas",
+    "geometry", "roles", "training_host_bytes", "training_staging_bytes"};
+  if (!root.is_object() || root.size() != keys.size())
+    throw std::invalid_argument("training discovery field cover is invalid");
+  for (const auto& key : keys)
+    if (!root.contains(key))
+      throw std::invalid_argument("training discovery omits a field");
+  if (nativeCanonicalJson(root) != json)
+    throw std::invalid_argument("training discovery is not canonically encoded");
+  NativeTrainingDiscoveryV1 discovery;
+  discovery.schema = root.at("schema").get<std::string>();
+  discovery.requesterIdentity = root.at("requester_identity").get<std::string>();
+  discovery.specDigest = root.at("spec_digest").get<std::string>();
+  discovery.mode = root.at("mode").get<std::string>();
+  discovery.programDigest = root.at("program_digest").get<std::string>();
+  discovery.trainingSourceDigest = root.at("training_source_digest").get<std::string>();
+  discovery.trainingGraphDigest = root.at("training_graph_digest").get<std::string>();
+  discovery.replicas = root.at("replicas").get<std::uint64_t>();
+  discovery.geometry = parseGeometry(root.at("geometry"));
+  discovery.trainingHostBytes = root.at("training_host_bytes").get<std::uint64_t>();
+  discovery.trainingStagingBytes = root.at("training_staging_bytes").get<std::uint64_t>();
+  const auto& roles = root.at("roles");
+  if (!roles.is_array())
+    throw std::invalid_argument("training discovery roles are not an array");
+  for (const auto& entry : roles) {
+    if (!entry.is_object() || entry.size() != 2 || !entry.contains("role_index") ||
+        !entry.contains("shards"))
+      throw std::invalid_argument("training discovery role entry is invalid");
+    NativeTrainingRoleShardsV1 role;
+    role.roleIndex = entry.at("role_index").get<std::uint64_t>();
+    role.shards = parseShardIdentityList(entry.at("shards"), false);
+    discovery.roles.push_back(std::move(role));
+  }
+  discovery.validate();
+  return discovery;
+}
+
+NativeTrainingDiscoveryV1
+nativeTrainingDiscoveryFor(const NativeTrainingRequestBinding& binding)
+{
+  binding.validate();
+  const auto identities = nativeTrainingRoleShardIdentities(binding.spec);
+  const auto increment = trainingResourceIncrement(binding.spec, binding.geometry);
+  NativeTrainingDiscoveryV1 discovery;
+  discovery.requesterIdentity = binding.requesterIdentity;
+  discovery.specDigest = binding.spec.digest();
+  discovery.mode = binding.spec.mode == TrainingReplicaMode::SyncDp ? "sync-dp" : "fedavg";
+  discovery.programDigest = binding.programDigest;
+  discovery.trainingSourceDigest = binding.trainingSourceDigest;
+  discovery.trainingGraphDigest = binding.trainingGraphDigest;
+  discovery.replicas = binding.spec.replicas;
+  discovery.geometry = binding.geometry;
+  for (std::uint64_t roleIndex = 0; roleIndex < binding.spec.replicas; ++roleIndex) {
+    const auto found = identities.find(roleIndex);
+    if (found == identities.end())
+      throw std::invalid_argument("training role has no authorized data shard");
+    discovery.roles.push_back({roleIndex, found->second});
+  }
+  discovery.trainingHostBytes = increment.trainingHostBytes;
+  discovery.trainingStagingBytes = increment.trainingStagingBytes;
+  discovery.validate();
+  return discovery;
+}
+
+namespace {
+
+bool
+matchesTrainingShard(const NativeTrainingOfferGrantV1& grant,
+                     const std::string& id, const std::string& version,
+                     const std::string& digest)
+{
+  return std::any_of(grant.shards.begin(), grant.shards.end(), [&](const auto& shard) {
+    return shard.id == id && shard.version == version && shard.digest == digest;
+  });
+}
+
+NativeTrainingOfferBlockV1
+makeTrainingOfferBlock(const NativeTrainingOfferGrantV1& grant,
+                       const std::string& requesterIdentity,
+                       const std::string& programDigest,
+                       const std::string& trainingSourceDigest,
+                       const std::string& trainingGraphDigest,
+                       const std::vector<NativeTrainingShardIdentityV1>& requested)
+{
+  NativeTrainingOfferBlockV1 block;
+  block.requesterIdentity = requesterIdentity;
+  block.programDigest = programDigest;
+  block.trainingSourceDigest = trainingSourceDigest;
+  block.trainingGraphDigest = trainingGraphDigest;
+  for (const auto& shard : requested)
+    if (matchesTrainingShard(grant, shard.id, shard.version, shard.digest))
+      block.shards.push_back(shard);
+  std::sort(block.shards.begin(), block.shards.end());
+  block.updateReceivers = grant.updateReceivers;
+  block.validate();
+  return block;
+}
+
+} // namespace
+
+std::optional<NativeTrainingOfferBlockV1>
+nativeTrainingOfferBlockFor(const std::vector<NativeTrainingOfferGrantV1>& permissions,
+                            const std::string& requesterIdentity,
+                            const NativeTrainingRequestBinding& binding)
+{
+  binding.validate();
+  validateRequesterIdentity(requesterIdentity, "training offer matching");
+  const auto discovery = nativeTrainingDiscoveryFor(binding);
+  const auto identitySet = nativeTrainingRoleShardIdentities(binding.spec);
+  std::map<std::string, NativeTrainingShardIdentityV1> requested;
+  for (const auto& item : identitySet)
+    for (const auto& shard : item.second)
+      requested.emplace(shard.id, shard);
+  for (const auto& grant : permissions) {
+    grant.validate();
+    if (grant.requesterIdentity != requesterIdentity ||
+        grant.programDigest != discovery.programDigest ||
+        grant.trainingSourceDigest != discovery.trainingSourceDigest ||
+        grant.trainingGraphDigest != discovery.trainingGraphDigest)
+      continue;
+    std::vector<NativeTrainingShardIdentityV1> values;
+    for (const auto& grantShard : grant.shards) {
+      const auto found = requested.find(grantShard.id);
+      if (found != requested.end() && found->second == grantShard)
+        values.push_back(grantShard);
+    }
+    // A grant that authorizes none of the requested shards discloses nothing
+    // for this request. Skip it instead of building an empty block, which is
+    // not a valid signed permission view.
+    if (values.empty())
+      continue;
+    return makeTrainingOfferBlock(grant, requesterIdentity,
+      discovery.programDigest, discovery.trainingSourceDigest,
+      discovery.trainingGraphDigest, values);
+  }
+  return std::nullopt;
+}
+
+std::optional<NativeTrainingOfferBlockV1>
+nativeTrainingOfferBlockFor(const std::vector<NativeTrainingOfferGrantV1>& permissions,
+                            const std::string& requesterIdentity,
+                            const NativeTrainingDiscoveryV1& discovery)
+{
+  discovery.validate();
+  validateRequesterIdentity(requesterIdentity, "training offer matching");
+  if (requesterIdentity != discovery.requesterIdentity)
+    return std::nullopt;
+  std::set<NativeTrainingShardIdentityV1> requested;
+  for (const auto& role : discovery.roles)
+    for (const auto& shard : role.shards) requested.insert(shard);
+  for (const auto& grant : permissions) {
+    grant.validate();
+    if (grant.requesterIdentity != requesterIdentity ||
+        grant.programDigest != discovery.programDigest ||
+        grant.trainingSourceDigest != discovery.trainingSourceDigest ||
+        grant.trainingGraphDigest != discovery.trainingGraphDigest)
+      continue;
+    std::vector<NativeTrainingShardIdentityV1> values;
+    for (const auto& grantShard : grant.shards)
+      if (requested.count(grantShard) != 0) values.push_back(grantShard);
+    if (values.empty())
+      continue;
+    return makeTrainingOfferBlock(grant, requesterIdentity,
+      discovery.programDigest, discovery.trainingSourceDigest,
+      discovery.trainingGraphDigest, values);
+  }
+  return std::nullopt;
+}
+
+std::vector<std::uint64_t>
+nativeTrainingReaderRoleIndexes(const NativeTrainingDiscoveryV1& discovery,
+                                std::uint64_t writerRoleIndex)
+{
+  discovery.validate();
+  if (writerRoleIndex >= discovery.replicas)
+    throw std::invalid_argument("training writer role is out of range");
+  std::vector<std::uint64_t> result;
+  if (discovery.replicas == 1)
+    return result;
+  if (discovery.mode == "sync-dp") {
+    for (std::uint64_t roleIndex = 0; roleIndex < discovery.replicas; ++roleIndex)
+      if (roleIndex != writerRoleIndex) result.push_back(roleIndex);
+    // The coordinator's control objects (DECISION/ADVANCE) are read by every
+    // non-coordinator; its START object is read by the whole group. A
+    // non-coordinator's DP gradient is read by every other member.
+    return result;
+  }
+  // FedAvg: every member's DELTA and every control object is read only by the
+  // coordinator, except the coordinator's own CANDIDATE/START which is read by
+  // all non-coordinators. A member never reads another member's DELTA.
+  if (writerRoleIndex == 0) {
+    for (std::uint64_t roleIndex = 1; roleIndex < discovery.replicas; ++roleIndex)
+      result.push_back(roleIndex);
+  }
+  else {
+    result.push_back(0);
+  }
+  return result;
+}
+
+TrainingResourceIncrement
+trainingResourceIncrementForRole(const NativeTrainingRoleBindingV1& binding)
+{
+  binding.validate();
+  return trainingResourceIncrementFromSealedFields(
+    binding.mode == "sync-dp" ? TrainingReplicaMode::SyncDp : TrainingReplicaMode::FedAvg,
+    binding.replicas,
+    binding.optimizer == "SGD" ? TrainingOptimizerKind::Sgd : TrainingOptimizerKind::AdamW,
+    binding.checkpointEvery, binding.geometry.parameterCount,
+    binding.geometry.sampleCapacity, binding.geometry.featureWidth,
+    binding.geometry.labelWidth);
+}
+
+} // namespace ndnsf::di

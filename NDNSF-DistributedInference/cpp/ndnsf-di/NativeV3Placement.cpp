@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "ndn-service-framework/NetworkProbeRate.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
@@ -15,6 +16,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <locale>
 #include <map>
@@ -173,15 +175,34 @@ struct ProviderResourceUsage
     return nicBytesPerSecond <= capacity && role.nicBytesPerSecond <= capacity - nicBytesPerSecond;
   }
 
+  /** Host/staging charge of one role. A training role charges the sealed
+   * training total through the function shared with the lease proof and the
+   * Provider recheck; every other role keeps its baseline material charge. */
+  static std::optional<std::pair<std::uint64_t, std::uint64_t>>
+  roleCharge(const NativeSelectionRoleV3& role, std::string_view backend)
+  {
+    if (role.trainingBinding) {
+      const auto charge = nativeTrainingRoleTotalCharge(role, backend);
+      if (!charge)
+        return std::nullopt;
+      return std::make_pair(charge->hostBytes, charge->stagingBytes);
+    }
+    const auto host = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
+                                                  backend, role.requiredDeviceMemoryMb);
+    if (!host)
+      return std::nullopt;
+    return std::make_pair(*host, role.maxAssembledBytes);
+  }
+
   bool
   fits(const NativeSelectionRoleV3& role, std::string_view backend, const NativeJson* offer,
        bool requireEvidence, std::uint64_t residentBytes, std::uint32_t threads,
        std::string* firstShortfall = nullptr) const
   {
-    const auto host = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
-                                                  backend, role.requiredDeviceMemoryMb);
-    if (!host || !fitsNic(role, offer))
+    const auto charge = roleCharge(role, backend);
+    if (!charge || !fitsNic(role, offer))
       return false;
+    const auto host = charge->first;
 
     // A legacy offer may omit a dimension. Even there, reject addition overflow.
     const auto fitsLimit = [&](const char* dimension, std::uint64_t used, std::uint64_t requested,
@@ -203,12 +224,12 @@ struct ProviderResourceUsage
       return false;
     };
     const auto cpu = detail::roleCpuMillicores(backend, threads);
-    if (requireEvidence && (!offer || *host == 0 || cpu == 0))
+    if (requireEvidence && (!offer || host == 0 || cpu == 0))
       return false;
-    return fitsLimit("host_bytes", hostBytes, *host,
+    return fitsLimit("host_bytes", hostBytes, host,
                      offer ? detail::advertisedHostMemoryBytes(*offer, residentBytes)
                            : std::nullopt) &&
-           fitsLimit("staging_bytes", stagingBytes, role.maxAssembledBytes,
+           fitsLimit("staging_bytes", stagingBytes, charge->second,
                      offer ? detail::advertisedDiskBytes(*offer) : std::nullopt) &&
            fitsLimit("cpu_millicores", cpuMillicores, cpu,
                      offer ? detail::advertisedCpuMillicores(*offer) : std::nullopt);
@@ -217,9 +238,21 @@ struct ProviderResourceUsage
   void
   add(const NativeSelectionRoleV3& role, std::string_view backend, std::uint32_t threads)
   {
-    hostBytes += detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
-                                              backend, role.requiredDeviceMemoryMb).value();
-    stagingBytes += role.maxAssembledBytes;
+    if (role.trainingBinding) {
+      const auto charge = roleCharge(role, backend);
+      if (!charge)
+        throw std::invalid_argument("training role requires a bounded host memory charge");
+      if (hostBytes > std::numeric_limits<std::uint64_t>::max() - charge->first ||
+          stagingBytes > std::numeric_limits<std::uint64_t>::max() - charge->second)
+        throw std::overflow_error("V3 Provider training resource usage overflows uint64");
+      hostBytes += charge->first;
+      stagingBytes += charge->second;
+    }
+    else {
+      hostBytes += detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
+                                                backend, role.requiredDeviceMemoryMb).value();
+      stagingBytes += role.maxAssembledBytes;
+    }
     cpuMillicores += detail::roleCpuMillicores(backend, threads);
     nicBytesPerSecond += role.nicBytesPerSecond;
   }
@@ -488,6 +521,32 @@ chargedDeviceMemoryMb(const NativeSelectionRoleV3& role, const NativeObservedPro
   return role.requiredDeviceMemoryMb - credit;
 }
 
+/** Spec 294: a training role may only read shards its Provider's signed block
+ * authorizes. Every shard identity of the sealed role binding must appear in the
+ * offer's training block with the same id, version and digest. */
+bool
+trainingShardsAuthorized(const NativeSelectionRoleV3& role,
+                        const NativeObservedProviderOfferV3& offer)
+{
+  if (!role.trainingBinding)
+    return true;
+  if (!offer.training)
+    return false;
+  const auto& authorized = offer.training->shards;
+  return std::all_of(role.trainingBinding->shards.begin(), role.trainingBinding->shards.end(),
+    [&authorized] (const auto& shard) {
+      return std::find(authorized.begin(), authorized.end(), shard) != authorized.end();
+    });
+}
+
+/** Whether a logical role writes at least one sealed training edge. */
+bool
+roleWritesTrainingEdge(const NativeTrainingPlanV1& plan, const std::string& role)
+{
+  return std::any_of(plan.edges.begin(), plan.edges.end(),
+    [&role] (const auto& edge) { return contains(edge.writers, role); });
+}
+
 std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
   const NativeObservedProviderOfferV3& offer,
   const NativeOfferBindingContext& context, std::uint64_t nowMs,
@@ -500,6 +559,15 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
     return choices;
   if (!role.tensorShardV1.empty() && !contains(offer.capabilities, NATIVE_TENSOR_SHARD_CAPABILITY_V1))
     return choices;
+  if (role.trainingBinding) {
+    if (!trainingShardsAuthorized(role, offer))
+      return choices;
+    // The assignment is unknown here: a writer role only needs a non-empty
+    // receiver list. The reader identities are checked against the assignment.
+    if (context.trainingPlan && roleWritesTrainingEdge(*context.trainingPlan, role.role) &&
+        offer.training->updateReceivers.empty())
+      return choices;
+  }
   const auto& requiredCapabilities = context.requiredExecutionCapabilities;
   if (!std::all_of(requiredCapabilities.begin(), requiredCapabilities.end(),
         [&offer] (const auto& capability) { return contains(offer.capabilities, capability); }))
@@ -575,6 +643,63 @@ RoleReferences roleReferences(const std::vector<NativeSelectionRoleV3>& roles)
   result.reserve(roles.size());
   for (const auto& role : roles) result.push_back(&role);
   return result;
+}
+
+/** Provider of every prepared role of a completed assignment, keyed by logical
+ * role name; a sealed training plan names its edges by logical role. */
+std::map<std::string, std::string>
+assignedProvidersByLogicalRole(const std::map<std::string, std::set<std::uint64_t>>& ranks,
+                               const RoleReferences& roles,
+                               const std::map<std::string, std::string>& providerByRole)
+{
+  std::map<std::string, std::string> result;
+  for (const auto* role : roles) {
+    const auto rankSet = ranks.find(role->role);
+    const auto key = rankSet == ranks.end() || rankSet->second.size() == 1 ?
+      role->role : role->role + "#" + std::to_string(role->rank);
+    const auto assigned = providerByRole.find(key);
+    if (assigned != providerByRole.end())
+      result.emplace(role->role, assigned->second);
+  }
+  return result;
+}
+
+/** Spec 294 reader permission: for every sealed edge the writer role's Provider
+ * must authorize the Provider of every reader role in its signed
+ * updateReceivers. Returns an empty string when the assignment is authorized. */
+std::string
+trainingUpdateReceiverViolation(const NativeOfferBindingContext& context,
+                                const std::map<std::string, std::string>& providerByLogicalRole,
+                                const std::vector<NativeAdmittedOfferV3>& offers)
+{
+  if (!context.trainingPlan)
+    return {};
+  for (const auto& edge : context.trainingPlan->edges) {
+    if (edge.writers.size() != 1)
+      continue;
+    const auto writer = providerByLogicalRole.find(edge.writers.front());
+    if (writer == providerByLogicalRole.end())
+      continue;
+    const auto admitted = std::find_if(offers.begin(), offers.end(), [&writer] (const auto& item) {
+      return item.observation().provider == writer->second;
+    });
+    if (admitted == offers.end())
+      return "training writer role " + edge.writers.front() +
+        " has no admitted Provider " + writer->second;
+    const auto& training = admitted->observation().training;
+    if (!training)
+      return "Provider " + writer->second + " publishes no training block for writer role " +
+        edge.writers.front();
+    for (const auto& reader : edge.readers) {
+      const auto found = providerByLogicalRole.find(reader);
+      if (found == providerByLogicalRole.end())
+        continue;
+      if (!contains(training->updateReceivers, found->second))
+        return "Provider " + writer->second + " does not authorize reader role " + reader +
+          " on Provider " + found->second + " for training edge " + edge.operationKind;
+    }
+  }
+  return {};
 }
 
 std::map<std::string, std::set<std::uint64_t>> validateSnapshotReferences(
@@ -692,12 +817,20 @@ NativeFixedProviderPlacement::proposeRolesImpl(
           const auto match = m_providerByRole.find(peer);
           return match == m_providerByRole.end() ? std::string{} : match->second;
         }))
-      throw NativeNoFeasiblePlacement("fixed placement puts tensor peers on the same Provider");
+      throw NativeNoFeasiblePlacement(context.trainingPlan ?
+        "fixed placement puts training replicas of role " + key + " and its peer on the same "
+        "Provider " + fixed->second :
+        "fixed placement puts tensor peers on the same Provider");
     const auto admitted = std::find_if(offers.begin(), offers.end(), [&fixed] (const auto& item) {
       return item.observation().provider == fixed->second;
     });
     if (admitted == offers.end())
       throw NativeNoFeasiblePlacement("fixed placement Provider was not admitted: " + fixed->second);
+    // Spec 294: the fixed Provider must authorize every training shard the role
+    // must read; the fixed strategy validates and never reassigns.
+    if (!trainingShardsAuthorized(role, admitted->observation()))
+      throw NativeNoFeasiblePlacement("fixed placement Provider " + fixed->second +
+        " does not authorize every training shard of role " + key);
     const auto choices = feasibleChoices(role, admitted->observation(),
       context, nowMs, control, nullptr, &context);
     if (choices.empty())
@@ -715,6 +848,13 @@ NativeFixedProviderPlacement::proposeRolesImpl(
                                          admitted->observation().offerDigest);
     result.roles.push_back(std::move(role));
   }
+  // Spec 294: the fixed assignment is complete here, so the sealed training
+  // update receivers can be checked exactly. The strategy validates only.
+  const auto receiverViolation = trainingUpdateReceiverViolation(context,
+    assignedProvidersByLogicalRole(ranks, roleReferences(ordered), m_providerByRole), offers);
+  if (!receiverViolation.empty())
+    throw NativeNoFeasiblePlacement("fixed placement violates the sealed training update "
+                                    "receivers: " + receiverViolation);
   // NativeRequestPlanner validates every strategy result at the injection
   // boundary.  Do not repeat that full canonical/feasibility walk here: the
   // fixed strategy has already validated each selected assembly while
@@ -762,7 +902,154 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
   // Spec 236 D2: roles that share one Provider must fit its advertised host
   // budget together, not one at a time. Unknown budgets stay compatible.
   std::map<std::string, ProviderResourceUsage> resourceUsageByProvider;
+  // Spec 294: a training replica plan needs every role on a distinct Provider
+  // that authorizes the shards the role reads and the Providers of the roles
+  // that read its updates. Roles are searched in increasing eligible-Provider
+  // order, so a role whose shards only one Provider authorizes takes it and the
+  // roles with alternatives yield; a Provider already taken displaces its owner
+  // back into the search. Candidate order depends only on the cost tuple and
+  // the Provider identity, never on offer arrival order.
+  std::vector<const NativeSelectionRoleV3*> trainingRoles;
+  for (const auto& role : ordered) {
+    if (role.trainingBinding)
+      trainingRoles.push_back(&role);
+  }
+  if (!trainingRoles.empty()) {
+    struct TrainingCandidate
+    {
+      std::string provider;
+      Cost choice;
+    };
+    std::map<std::string, std::vector<TrainingCandidate>> candidatesByKey;
+    std::map<std::string, std::string> roleNameByKey;
+    std::string trainingShortfall;
+    for (const auto* rolePointer : trainingRoles) {
+      const auto& role = *rolePointer;
+      const auto key = ranks.at(role.role).size() == 1 ? role.role :
+        role.role + "#" + std::to_string(role.rank);
+      roleNameByKey.emplace(key, role.role);
+      // Every replica owns its Provider alone, so the Provider budget is
+      // checked against this role only; keep the best choice per Provider.
+      std::map<std::string, Cost> bestByProvider;
+      for (const auto& admitted : offers) {
+        if (control) control->requireActive();
+        const auto& offer = admitted.observation();
+        const auto v4Offer = v4OfferByProvider.find(offer.provider);
+        const auto* facts = v4Offer == v4OfferByProvider.end() ? nullptr : v4Offer->second;
+        const auto eligible = feasibleChoices(role, offer, context, nowMs, control,
+          v4ProviderOffers ? facts : nullptr);
+        for (const auto& choice : eligible) {
+          if (control) control->requireActive();
+          const auto resident = residentSourceBytes(role, offer, std::get<9>(choice),
+                                                    std::get<10>(choice), nowMs, roles.size());
+          if (!ProviderResourceUsage{}.fits(role, std::get<10>(choice), facts,
+                                            context.requireResourceEvidence, resident,
+                                            offer.onnxCpuThreads, &trainingShortfall))
+            continue;
+          const auto found = bestByProvider.find(offer.provider);
+          if (found == bestByProvider.end() || choice < found->second)
+            bestByProvider[offer.provider] = choice;
+        }
+      }
+      auto& candidates = candidatesByKey[key];
+      for (const auto& [provider, choice] : bestByProvider)
+        candidates.push_back({provider, choice});
+      std::sort(candidates.begin(), candidates.end(),
+        [] (const auto& left, const auto& right) { return left.choice < right.choice; });
+    }
+    std::vector<std::string> searchOrder;
+    for (const auto& item : candidatesByKey)
+      searchOrder.push_back(item.first);
+    std::sort(searchOrder.begin(), searchOrder.end(), [&] (const auto& left, const auto& right) {
+      return std::make_tuple(candidatesByKey.at(left).size(), left) <
+             std::make_tuple(candidatesByKey.at(right).size(), right);
+    });
+    std::map<std::string, std::string> assignedByKey;
+    std::map<std::string, std::string> ownerByProvider;
+    std::map<std::string, std::string> providerByLogicalRole;
+    const std::function<bool(std::size_t)> search = [&] (std::size_t index) -> bool {
+      if (index == searchOrder.size())
+        return true;
+      const auto& key = searchOrder[index];
+      const auto& roleName = roleNameByKey.at(key);
+      for (const auto& candidate : candidatesByKey.at(key)) {
+        if (control) control->requireActive();
+        if (ownerByProvider.count(candidate.provider))
+          continue;
+        auto trial = providerByLogicalRole;
+        trial[roleName] = candidate.provider;
+        if (!trainingUpdateReceiverViolation(context, trial, offers).empty())
+          continue;
+        const auto previous = providerByLogicalRole.find(roleName);
+        const std::optional<std::string> previousProvider =
+          previous == providerByLogicalRole.end() ? std::nullopt :
+            std::optional<std::string>(previous->second);
+        assignedByKey[key] = candidate.provider;
+        ownerByProvider[candidate.provider] = key;
+        providerByLogicalRole = trial;
+        if (search(index + 1))
+          return true;
+        assignedByKey.erase(key);
+        ownerByProvider.erase(candidate.provider);
+        if (previousProvider)
+          providerByLogicalRole[roleName] = *previousProvider;
+        else
+          providerByLogicalRole.erase(roleName);
+      }
+      return false;
+    };
+    if (!search(0))
+      throw NativeNoFeasiblePlacement("no distinct training Provider assignment authorizes every "
+        "training shard and update receiver for " + std::to_string(searchOrder.size()) +
+        " training replicas" + trainingShortfall);
+    for (const auto* rolePointer : trainingRoles) {
+      const auto& original = *rolePointer;
+      const auto key = ranks.at(original.role).size() == 1 ? original.role :
+        original.role + "#" + std::to_string(original.rank);
+      const auto assigned = assignedByKey.find(key);
+      if (assigned == assignedByKey.end())
+        throw std::invalid_argument("selected Provider disappeared during placement");
+      const auto& candidates = candidatesByKey.at(key);
+      const auto candidate = std::find_if(candidates.begin(), candidates.end(),
+        [&assigned] (const auto& item) { return item.provider == assigned->second; });
+      const auto selected = std::find_if(offers.begin(), offers.end(),
+        [&assigned] (const auto& item) {
+          return item.observation().provider == assigned->second;
+        });
+      if (candidate == candidates.end() || selected == offers.end())
+        throw std::invalid_argument("selected Provider disappeared during placement");
+      const auto device = std::get<9>(candidate->choice);
+      auto role = original;
+      role.selectedRole = key;
+      role.backend = std::get<10>(candidate->choice);
+      role.deviceSet = device == "cpu" ? std::vector<std::string>{} :
+        std::vector<std::string>{device};
+      validateNativeAssembly(role);
+      if (!result.providerByRole.emplace(key, assigned->second).second)
+        throw std::invalid_argument("ambiguous V3 role assignment key");
+      used.insert(assigned->second);
+      resourceUsageByProvider[assigned->second].add(original, role.backend,
+                                                    std::get<11>(candidate->choice));
+      if (device != "cpu") {
+        const auto memory = chargedDeviceMemoryMb(original, selected->observation(), device,
+                                                  role.backend, nowMs, &context);
+        if (memory != 0) {
+          const auto reservationKey = std::make_pair(assigned->second, device);
+          const auto reserved = reservedMemory.find(reservationKey);
+          const auto alreadyReserved = reserved == reservedMemory.end() ? 0 : reserved->second;
+          if (alreadyReserved > std::numeric_limits<std::uint64_t>::max() - memory)
+            throw std::overflow_error("V3 Provider device reservation overflows uint64");
+          reservedMemory[reservationKey] = alreadyReserved + memory;
+        }
+        usedDevices.insert(std::make_pair(assigned->second, device));
+      }
+      result.roles.push_back(std::move(role));
+      result.offerDigestByProvider.emplace(assigned->second, selected->observation().offerDigest);
+    }
+  }
   for (auto role : ordered) {
+    if (role.trainingBinding)
+      continue;
     if (control) control->requireActive();
     const auto key = ranks.at(role.role).size() == 1 ? role.role : role.role + "#" + std::to_string(role.rank);
     const auto preferred = context.preferredProvidersByRole.find(key);
@@ -912,7 +1199,11 @@ void validateRolePlacementReferences(
     const auto b = proposal.providerByRole.find(second);
     if (a == proposal.providerByRole.end() || b == proposal.providerByRole.end() ||
         a->second == b->second)
-      throw std::invalid_argument("placement does not separate the required tensor peers");
+      throw std::invalid_argument(proposal.context.trainingPlan ?
+        "training replicas of roles " + first + " and " + second +
+          " must not share Provider " + (a == proposal.providerByRole.end() ? std::string{} :
+                                          a->second) :
+        "placement does not separate the required tensor peers");
   }
   std::set<std::string> seenRoles;
   std::set<std::pair<std::string, std::string>> usedDevices;
@@ -936,6 +1227,11 @@ void validateRolePlacementReferences(
       return o.observation().provider == assignment->second;
     });
     if (admitted == offers.end()) throw std::invalid_argument("V3 proposal Provider was not admitted");
+    // Spec 294: the assigned Provider must authorize every shard this training
+    // role must read. Name the role and the Provider so the failure is exact.
+    if (!trainingShardsAuthorized(**original, admitted->observation()))
+      throw std::invalid_argument("training role " + (*original)->role + " is assigned to Provider " +
+        assignment->second + ", which does not authorize every training shard the role must read");
     const auto choices = feasibleChoices(**original, admitted->observation(),
       proposal.context, nowMs, nullptr, nullptr, &proposal.context);
     const auto device = role.deviceSet.empty() ? "cpu" : role.deviceSet.front();
@@ -1018,6 +1314,13 @@ void validateRolePlacementReferences(
     }
     offerDigests.emplace(assignment->second, admitted->observation().offerDigest);
   }
+  // Spec 294: with the complete assignment known, every sealed training edge
+  // must have its writer Provider authorizing the Providers of its readers.
+  const auto receiverViolation = trainingUpdateReceiverViolation(proposal.context,
+    assignedProvidersByLogicalRole(ranks, preparedRoles, proposal.providerByRole), offers);
+  if (!receiverViolation.empty())
+    throw std::invalid_argument("training placement violates the sealed update receivers: " +
+                                receiverViolation);
   if (offerDigests != proposal.offerDigestByProvider)
     throw std::invalid_argument("V3 proposal offer identities differ from admitted observations");
 
@@ -2937,6 +3240,14 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
       result.offerDigestByProvider.emplace(choice.provider,
         admitted->observation().offerDigest);
     }
+    // Spec 294: the complete assignment exists here, so the sealed training
+    // update receivers can be checked exactly.
+    const auto receiverViolation = trainingUpdateReceiverViolation(context,
+      assignedProvidersByLogicalRole(ranks, roleReferences(roleOrder), result.providerByRole),
+      offers);
+    if (!receiverViolation.empty())
+      throw NativeNoFeasiblePlacement("V4 training placement violates the sealed update "
+                                      "receivers: " + receiverViolation);
     result.placementDecisionV4 = makeV4Decision(
       context.placementObservationSnapshotDigest,
       evaluation.scoreable ? "SCORED" : "BASELINE_FALLBACK",

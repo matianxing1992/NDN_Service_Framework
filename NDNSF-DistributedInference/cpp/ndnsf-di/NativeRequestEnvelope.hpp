@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceClient.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-automatic-shape-seed.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training.hpp"
 
 namespace ndnsf::di {
 
@@ -82,6 +83,8 @@ struct NativeEncodedRequest
   std::optional<NativeGenerationRecovery> recovery;
   std::optional<NativeAutomaticShapeSeed> automaticShapeSeed;
   std::optional<std::vector<std::uint8_t>> discoveryPayload;
+  std::optional<NativeTrainingRequestBinding> training;
+  std::optional<NativeTrainingDiscoveryV1> trainingDiscovery;
 };
 
 /** Classify native requests before any legacy fallback. Invalid or unsupported
@@ -152,6 +155,23 @@ NativeEncodedRequest encodeNativeRequestEnvelope(
   const std::optional<NativeCandidateArtifactInventoryV4>& candidateArtifactInventory = std::nullopt,
   const std::optional<NativePlacementProbeAllowlistV4>& probeAllowlist = std::nullopt,
   std::string requesterIdentity = {},
-  const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed = std::nullopt);
+  const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed = std::nullopt,
+  const std::optional<NativeTrainingRequestBinding>& training = std::nullopt);
+
+namespace detail {
+/** Runtime encoder variant carrying an optional authenticated training binding. */
+NativeEncodedRequest encodeNativeRequestEnvelopeForRuntime(
+  const NativeModelDescriptor& model, const NativeApplicationInput& input,
+  const NativeRequestContract& contract, const std::string& requestId,
+  std::uint64_t attempt, std::uint64_t deadlineMs,
+  const std::optional<NativeGenerationRecovery>& recovery,
+  const std::vector<std::string>& candidateProviders,
+  const std::optional<NativeCandidateArtifactInventoryV4>& candidateArtifactInventory,
+  const std::optional<NativePlacementProbeAllowlistV4>& probeAllowlist,
+  std::string requesterIdentity, const std::string& optionsTransport,
+  const std::shared_ptr<NativeWorkStatistics>& statistics,
+  const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed,
+  const std::optional<NativeTrainingRequestBinding>& training);
+} // namespace detail
 
 } // namespace ndnsf::di

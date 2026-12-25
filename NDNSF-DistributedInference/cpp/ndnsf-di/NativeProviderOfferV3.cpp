@@ -118,6 +118,14 @@ validateConfig(const NativeProviderOfferV3Config& config)
       throw std::invalid_argument("native V3 Provider offer contains invalid list values");
     }
   }
+  if (!config.trainingPermissions.empty() && !config.acceptedRoles.empty())
+    throw std::invalid_argument("training permissions require prepared training roles");
+  std::set<std::string> grants;
+  for (const auto& grant : config.trainingPermissions) {
+    grant.validate();
+    if (!grants.insert(grant.canonicalJson()).second)
+      throw std::invalid_argument("native V3 Provider offer repeats a training permission");
+  }
 }
 
 NativeProviderOfferV3Decision
@@ -226,6 +234,7 @@ canonicalOffer(const NativeProviderOfferV3Config& config,
                std::uint64_t capturedAtMs,
                std::uint64_t expiresAtMs,
                const std::string& tensorRecipientV1,
+               const std::optional<NativeTrainingOfferBlockV1>& training,
                const std::optional<std::string>& signature)
 {
   std::ostringstream output;
@@ -279,7 +288,10 @@ canonicalOffer(const NativeProviderOfferV3Config& config,
     if (config.tensorRetentionBytes)
       output << ",\"tensor_retention_bytes\":" << config.tensorRetentionBytes;
   }
-  output << ",\"topology\":" << topology << '}';
+  output << ",\"topology\":" << topology;
+  if (training)
+    output << ",\"training\":" << training->canonicalJson();
+  output << '}';
   return output.str();
 }
 
@@ -307,12 +319,14 @@ issueNativeProviderOfferV3(const std::vector<std::uint8_t>& requestPayload,
   NativeWorkScope parseWork(work, "ack-offer-parse", NativeWorkKind::LOCAL);
   validateConfig(config);
   const std::string wire(requestPayload.begin(), requestPayload.end());
+  std::optional<NativeJson> request;
   try {
-    if (!parseNativeRequestOffer(wire)) return std::nullopt;
+    request = parseNativeRequestOffer(wire);
   }
   catch (const std::exception&) {
     return reject("DI_V3_REQUEST_REJECTED");
   }
+  if (!request) return std::nullopt;
   boost::property_tree::ptree root;
   try {
     std::istringstream input(wire);
@@ -352,6 +366,32 @@ issueNativeProviderOfferV3(const std::vector<std::uint8_t>& requestPayload,
   }
   if (!isDigest(graphDigest)) {
     graphDigest = UNBOUND_GRAPH_DIGEST;
+  }
+
+  std::optional<NativeTrainingOfferBlockV1> trainingBlock;
+  if (request->contains("training")) {
+    NativeTrainingDiscoveryV1 discovery;
+    const auto& schema = request->at("schema").get_ref<const std::string&>();
+    if (schema.rfind("ndnsf-di-request-envelope-", 0) == 0) {
+      const auto binding = NativeTrainingRequestBinding::fromCanonicalJson(
+        nativeCanonicalJson(request->at("training")));
+      discovery = nativeTrainingDiscoveryFor(binding);
+    }
+    else {
+      discovery = NativeTrainingDiscoveryV1::fromCanonicalJson(
+        nativeCanonicalJson(request->at("training")));
+    }
+    trainingBlock = nativeTrainingOfferBlockFor(config.trainingPermissions,
+      discovery.requesterIdentity, discovery);
+    if (!trainingBlock)
+      return reject("DI_TRAINING_NOT_AUTHORIZED");
+    const auto hasCapability = [&config] (const char* capability) {
+      return std::find(config.capabilities.begin(), config.capabilities.end(), capability) !=
+        config.capabilities.end();
+    };
+    if (!hasCapability(NATIVE_TRAINING_CAPABILITY_V1) ||
+        !hasCapability("tensor-ecdsa-manifest-v1"))
+      return reject("DI_TRAINING_CAPABILITY_MISSING");
   }
 
   std::vector<NativeDeviceResourceObservationV3> resources;
@@ -394,7 +434,7 @@ issueNativeProviderOfferV3(const std::vector<std::uint8_t>& requestPayload,
     config, resources, graphDigest, modelContentDigest, topology, nowMs, deadlineMs);
   const auto unsignedOffer = canonicalOffer(
     config, resources, topology, residency, requestId, attempt, modelDigest, graphDigest,
-    nowMs, deadlineMs, tensorRecipientV1, std::nullopt);
+    nowMs, deadlineMs, tensorRecipientV1, trainingBlock, std::nullopt);
   NativeWorkScope signingWork(work, "ack-offer-sign", NativeWorkKind::UNCLASSIFIED);
   const auto signature = config.signDigest(sha256Digest(unsignedOffer));
   signingWork.finish();
@@ -406,7 +446,7 @@ issueNativeProviderOfferV3(const std::vector<std::uint8_t>& requestPayload,
   result.message = "DI_PLACEMENT_V3_OFFER";
   result.payload = canonicalOffer(
     config, resources, topology, residency, requestId, attempt, modelDigest, graphDigest,
-    nowMs, deadlineMs, tensorRecipientV1, signature);
+    nowMs, deadlineMs, tensorRecipientV1, trainingBlock, signature);
   result.pendingStateTtlMs = deadlineMs - nowMs;
   if (work) {
     work->addCount("ack.v3OfferRepresentationBytes", result.payload.size());

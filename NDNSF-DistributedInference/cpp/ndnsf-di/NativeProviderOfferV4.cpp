@@ -1562,7 +1562,10 @@ decodeNativeProviderOfferV4(const std::string& wire)
     "boot_epoch", "captured_at_ms", "expires_at_ms", "resources_state", "resources",
     "capacity_state", "capacity", "queue_depth", "estimated_wait_ms",
     "estimated_wait_bound_ms", "residency_state",
-    "residency", "observations_truncated", "link_observations", "signer_key_id", "signature"});
+    "residency", "observations_truncated", "link_observations", "signer_key_id", "signature",
+    "training"});
+  if (value.contains("training"))
+    throw std::invalid_argument("V4 Provider offer cannot carry a training block");
   if (required<std::string>(value, "schema") != "DI_PLACEMENT_V4" ||
       required<std::uint64_t>(value, "schema_version") != 4 ||
       !required<bool>(value, "status"))

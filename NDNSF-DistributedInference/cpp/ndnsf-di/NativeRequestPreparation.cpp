@@ -1,5 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-backend-variant.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
@@ -449,6 +450,92 @@ void NativeRequestPreparation::validateRoleBindingsForCheckedCandidate(
   const NativeInspectedModel& model, const NativeSplitCandidate& candidate,
   const std::vector<NativeSelectionRoleV3>& roles)
 {
+  if (const auto& training = candidate.executionPlan.training) {
+    // A training candidate has no step template and no inference egress: every role is
+    // one rank-zero full replica of the same canonical graph, bound to the sealed
+    // training template. Only the shared identity, material and resource checks apply.
+    const auto planRoles = training->roles();
+    if (roles.size() != planRoles.size())
+      throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+    const auto sameContracts = [] (const auto& left, const auto& right) {
+      return left.size() == right.size() &&
+        std::equal(left.begin(), left.end(), right.begin(),
+          [] (const auto& a, const auto& b) {
+            return a.name == b.name && a.dtype == b.dtype && a.shape == b.shape;
+          });
+    };
+    constexpr std::uint64_t mib = 1024 * 1024;
+    std::set<std::string> seen;
+    const NativeSelectionRoleV3* reference = nullptr;
+    for (const auto& role : roles) {
+      if (role.rank != 0 || !seen.insert(role.role).second ||
+          role.role != role.selectedRole || role.roleKind != "COMPONENT_SET" ||
+          role.layerBegin != 0 || role.layerEnd != 0 ||
+          std::find(planRoles.begin(), planRoles.end(), role.role) == planRoles.end())
+        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+      if (!role.trainingBinding)
+        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+      try {
+        validateNativeTrainingRoleBinding(*training, *role.trainingBinding, role.role);
+      }
+      catch (const std::invalid_argument&) {
+        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+      }
+      // No inference-only projection may reach a training replica.
+      if (!role.mergeKind.empty() || !role.postprocessIdentity.empty() ||
+          !role.postprocessOutputName.empty() || role.postprocessConfidenceThreshold != 0.0 ||
+          !role.postprocessSort.empty() || !role.automaticContractDigest.empty() ||
+          !role.tensorShardV1.empty() || role.tensorParallelDegree != 0 ||
+          role.tensorParallelRank != 0 || !role.sourceTransformV1.empty() ||
+          !role.ggufMaterialIndexDigest.empty())
+        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+      if (role.graphDigest != model.canonicalGraphDigest ||
+          role.modelManifestDigest != model.modelManifestDigest ||
+          role.adapterId != model.descriptor.adapterId ||
+          role.adapterVersion != model.descriptor.adapterVersion ||
+          !digest(role.recipeDigest) || !digest(role.artifactProfileDigest) ||
+          !digest(role.adapterDescriptorDigest) || role.protectionEpoch.empty() ||
+          !digest(role.canonicalInitializerDigest) || !digest(role.assemblerDescriptorDigest) ||
+          role.backendAbi.empty() || role.precision.empty() || !role.maxSourceBytes ||
+          !role.maxAssembledBytes || !role.maxNodes)
+        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+      // The declared cover must be the whole canonical node set: dense ordinals from
+      // zero. The absolute source node count is owned by the role preparer, which
+      // checks the declared cover against the frozen canonical graph.
+      if (role.nodeIndices.empty() || role.expectedInputs.empty() || role.expectedOutputs.empty())
+        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+      for (std::size_t index = 0; index < role.nodeIndices.size(); ++index) {
+        if (role.nodeIndices[index] != index || role.nodeIndices[index] >= role.maxNodes)
+          throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+      }
+      if (!reference) {
+        reference = &role;
+      }
+      else if (!sameContracts(role.expectedInputs, reference->expectedInputs) ||
+               !sameContracts(role.expectedOutputs, reference->expectedOutputs) ||
+               role.nodeIndices != reference->nodeIndices) {
+        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+      }
+      const auto artifacts = candidate.artifactsByRole.find(role.role);
+      if (artifacts == candidate.artifactsByRole.end() || artifacts->second.empty() ||
+          role.artifactDigest != artifacts->second.front())
+        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+      const auto requirement = candidate.requirementsByRole.find(role.role);
+      if (requirement == candidate.requirementsByRole.end())
+        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+      const auto peak = requirement->second.estimatedPeakGpuMemoryBytes();
+      if (!peak) throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH: unknown runtime peak");
+      const auto requiredMb = *peak / mib + (*peak % mib != 0);
+      if (role.requiredDeviceMemoryMb < requiredMb)
+        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+      const auto& backends = requirement->second.backends;
+      if (std::none_of(backends.begin(), backends.end(), [&] (const auto& backend) {
+            return matchesNativeBackendVariant(backend, role.backend);
+          }))
+        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+    }
+    return;
+  }
   const bool gguf = isGgufPipelineModel(model.descriptor);
   if (gguf && (candidate.executionPlan.modelFormat != "gguf" ||
                model.canonicalGraphDigest != model.graph.graphDigest)) {

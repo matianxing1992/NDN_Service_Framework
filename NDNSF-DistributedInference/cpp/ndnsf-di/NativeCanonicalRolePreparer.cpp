@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalRolePreparer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
@@ -479,6 +480,120 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
   candidate.validate(m_model.graph);
   const auto& metadata = *m_graphMetadata;
   const auto initializers = metadata.at("initializers").get<std::vector<std::string>>();
+  // A training candidate has no step template: every role is a full replica of the
+  // same canonical source graph, so its recipe is the whole owned node set plus the
+  // sealed training role binding. No inference-only field is projected at all.
+  if (const auto& training = candidate.executionPlan.training) {
+    const auto planRoles = training->roles();
+    if (candidate.executionPlan.roles != planRoles)
+      throw std::invalid_argument("training role preparation has a foreign role order");
+    if (candidate.resultEgressRole != training->coordinatorRole())
+      throw std::invalid_argument("training coordinator is not the terminal response owner");
+    const auto samePorts = [] (const auto& left, const auto& right) {
+      return left.size() == right.size() &&
+        std::equal(left.begin(), left.end(), right.begin(),
+          [] (const auto& a, const auto& b) {
+            return a.name == b.name && a.dtype == b.dtype && a.shape == b.shape;
+          });
+    };
+    std::vector<NativeSelectionRoleV3> trainingRoles;
+    for (std::size_t index = 0; index < planRoles.size(); ++index) {
+      control.requireActive();
+      const auto& name = planRoles[index];
+      const auto declared = candidate.roleNodeIdsByRole.find(name);
+      if (declared == candidate.roleNodeIdsByRole.end())
+        throw std::invalid_argument("training replica declares no node cover");
+      const std::set<std::string> cover(declared->second.begin(), declared->second.end());
+      if (cover.size() != declared->second.size() || cover.size() != m_mapping.size() ||
+          std::any_of(m_mapping.begin(), m_mapping.end(),
+            [&cover] (const auto& item) { return cover.count(item.first) == 0; }))
+        throw std::invalid_argument("training replica does not cover the whole planning graph");
+      std::vector<std::uint64_t> planningIndices;
+      std::set<std::uint64_t> owned;
+      for (std::size_t i = 0; i < m_model.graph.topologicalOrder.size(); ++i) {
+        control.requireActive();
+        const auto& id = m_model.graph.topologicalOrder[i];
+        if (cover.count(id) == 0) continue;
+        planningIndices.push_back(i);
+        const auto& indices = m_mapping.at(id);
+        owned.insert(indices.begin(), indices.end());
+      }
+      if (planningIndices.size() != cover.size() ||
+          owned.size() != m_sourceGraph.graph.nodes.size())
+        throw std::invalid_argument("training replica does not cover the canonical source graph");
+      const auto boundary = inspectNativeSourceBoundary(m_sourceGraph.graph, metadata, owned, {},
+                                                        [&] { control.requireActive(); });
+      const auto& requirement = candidate.requirementsByRole.at(name);
+      // A replica holds the whole initializer set, so the resident weight bound is
+      // the full canonical source weight, not one rank's slice of it.
+      std::uint64_t consumedBytes = 0;
+      for (const auto& initializer : initializers) {
+        const auto consumers = m_sourceGraph.initializerConsumers.find(initializer);
+        if (consumers == m_sourceGraph.initializerConsumers.end())
+          continue;
+        if (std::none_of(consumers->second.begin(), consumers->second.end(),
+                         [&owned] (auto node) { return owned.count(node) != 0; }))
+          continue;
+        const auto& bytes = metadata.at("tensors").at(initializer).at("sizeBytes");
+        if (!bytes.is_number_unsigned())
+          throw std::invalid_argument("training role initializer memory is unknown");
+        const auto count = bytes.get<std::uint64_t>();
+        if (count > std::numeric_limits<std::uint64_t>::max() - consumedBytes)
+          throw std::overflow_error("training role initializer memory exceeds uint64");
+        consumedBytes += count;
+      }
+      if (!requirement.weightBytes || *requirement.weightBytes < consumedBytes)
+        throw std::invalid_argument(
+          "training role weight budget is below its consumed initializers");
+      const auto peak = requirement.estimatedPeakGpuMemoryBytes();
+      if (!peak) throw std::invalid_argument("training role requires a known runtime memory bound");
+      NativeSelectionRoleV3 role;
+      role.role = name; role.selectedRole = name; role.rank = 0;
+      role.roleKind = "COMPONENT_SET"; role.layerBegin = 0; role.layerEnd = 0;
+      role.backend = requirement.backends.front();
+      role.requiredDeviceMemoryMb = *peak / 1048576 + (*peak % 1048576 != 0);
+      role.nicBytesPerSecond = requirement.nicBytesPerSecond;
+      role.customOpDomains = candidate.customOpDomains;
+      const auto& artifacts = candidate.artifactsByRole.at(name);
+      if (artifacts.empty()) throw std::invalid_argument("training replica has no artifact digest");
+      role.artifactDigest = artifacts.front();
+      role.adapterId = model.descriptor.adapterId;
+      role.adapterVersion = model.descriptor.adapterVersion;
+      role.modelManifestDigest = model.modelManifestDigest;
+      role.artifactProfileDigest = m_profile.artifactProfileDigest;
+      role.graphDigest = model.canonicalGraphDigest;
+      role.adapterDescriptorDigest = model.descriptor.adapter.descriptorDigest();
+      role.protectionEpoch = m_profile.protectionEpoch;
+      for (const auto& item : boundary.inputs) role.expectedInputs.push_back(item.second);
+      for (const auto& item : boundary.outputs) role.expectedOutputs.push_back(item.second);
+      role.nodeIndices.assign(owned.begin(), owned.end());
+      role.canonicalInitializerDigest = m_sourceGraph.canonicalIdentity.initializerDigest;
+      role.assemblerDescriptorDigest = m_profile.assemblerDescriptorDigest;
+      role.backendAbi = m_profile.backendAbi; role.precision = m_profile.precision;
+      role.quantization = m_profile.quantization; role.layout = m_profile.layout;
+      role.padding = m_profile.padding; role.maxSourceBytes = m_profile.maxSourceBytes;
+      role.maxAssembledBytes = m_profile.maxAssembledBytes; role.maxNodes = m_profile.maxNodes;
+      role.artifactCoordinate = assembledArtifactCoordinate(candidate, role, planningIndices,
+                                                            {}, true, std::nullopt);
+      role.trainingBinding = nativeTrainingRoleBindingFor(*training, index);
+      // The recipe digest covers the finished role contract, so it is computed only
+      // after the sealed training binding is attached.
+      role.recipeDigest = nativePlanningDigest(canonicalNativeOnnxRecipeJson(role));
+      trainingRoles.push_back(std::move(role));
+    }
+    if (trainingRoles.empty())
+      throw std::invalid_argument("training plan declares no replica role");
+    const auto& first = trainingRoles.front();
+    for (const auto& role : trainingRoles) {
+      if (role.nodeIndices != first.nodeIndices ||
+          !samePorts(role.expectedInputs, first.expectedInputs) ||
+          !samePorts(role.expectedOutputs, first.expectedOutputs))
+        throw std::invalid_argument("training replicas declare different source graphs or ports");
+    }
+    control.requireActive();
+    NativeRequestPreparation::validateRoles(m_model, candidate, trainingRoles);
+    return trainingRoles;
+  }
   const auto postprocessing = nativeParseJson(candidate.postprocessingJson);
   const std::regex layerPattern("layer-([0-9]+)");
   std::map<std::string, std::vector<const NativeExecutionStepSpec*>> callsByRole;

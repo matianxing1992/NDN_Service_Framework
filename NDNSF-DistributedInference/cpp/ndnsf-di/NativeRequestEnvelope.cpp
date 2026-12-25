@@ -83,6 +83,10 @@ compactPlacementDiscovery(const NativeJson& envelope, const std::string& request
   summary["task"] = {{"adapter", task.at("adapter")},
                      {"placement_profile", task.at("placement_profile")}};
   if (task.at("placement_profile") == "DI_PLACEMENT_V3") {
+    if (envelope.contains("training"))
+      summary["training"] = nativeParseJson(
+        nativeTrainingDiscoveryFor(NativeTrainingRequestBinding::fromCanonicalJson(
+          nativeCanonicalJson(envelope.at("training")))).canonicalJson());
     return summary;
   }
   for (const auto* key : PLACEMENT_DISCOVERY_KEYS)
@@ -266,6 +270,15 @@ parseNativeRequestEnvelope(const std::string& wire)
     return std::nullopt;
   }
   (void)nativeRequestAutomaticShapeSeed(root);
+  if (root.contains("training")) {
+    const auto binding = NativeTrainingRequestBinding::fromCanonicalJson(
+      nativeCanonicalJson(root.at("training")));
+    (void)binding;
+    if (!root.contains("task") || !root.at("task").is_object() ||
+        root.at("task").value("placement_profile", NativeJson{}) != "DI_PLACEMENT_V3" ||
+        root.contains("automatic_shape_seed"))
+      throw std::invalid_argument("training request must use the V3 placement profile");
+  }
   return root;
 }
 
@@ -307,6 +320,13 @@ parseNativeRequestOffer(const std::string& wire)
   if (v4) {
     for (const auto* key : PLACEMENT_DISCOVERY_KEYS)
       keys.emplace(key);
+  }
+  if (value.contains("training")) {
+    if (!compact || v4)
+      throw std::invalid_argument("invalid native training discovery placement");
+    (void)NativeTrainingDiscoveryV1::fromCanonicalJson(
+      nativeCanonicalJson(value.at("training")));
+    keys.emplace("training");
   }
   if (value.size() != keys.size())
     throw std::invalid_argument("invalid native discovery field cover");
@@ -716,6 +736,7 @@ NativeEncodedRequest encodeNativeRequestEnvelopeImpl(
   std::string requesterIdentity, bool selectionGenerationOptions,
   const std::shared_ptr<NativeWorkStatistics>& statistics = {},
   const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed = std::nullopt,
+  const std::optional<NativeTrainingRequestBinding>& training = std::nullopt,
   bool prepareLegacyDiscovery = false)
 {
   NativeWorkScope encodingWork(statistics, "request-envelope-encode", NativeWorkKind::LOCAL);
@@ -966,6 +987,16 @@ NativeEncodedRequest encodeNativeRequestEnvelopeImpl(
       {"committed_prefix_digest", nativePlanningDigest(prefix)}};
     result.recovery = value;
   }
+  if (training) {
+    training->validate();
+    if ((!requesterIdentity.empty() &&
+         training->requesterIdentity != requesterIdentity) || automaticShapeSeed ||
+        envelope.at("task").at("placement_profile") != "DI_PLACEMENT_V3")
+      throw std::invalid_argument("invalid native training request binding");
+    envelope["training"] = nativeParseJson(training->canonicalJson());
+    result.training = training;
+    result.trainingDiscovery = nativeTrainingDiscoveryFor(*training);
+  }
   const auto encodeDiscovery = [&](const std::string& wire) {
     if (automaticShapeSeed)
       return nativeCanonicalJson(automaticDiscoverySummary(envelope, nativePlanningDigest(wire)));
@@ -1033,11 +1064,12 @@ NativeEncodedRequest encodeNativeRequestEnvelope(
   const std::optional<NativeCandidateArtifactInventoryV4>& candidateArtifactInventory,
   const std::optional<NativePlacementProbeAllowlistV4>& probeAllowlist,
   std::string requesterIdentity,
-  const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed)
+  const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed,
+  const std::optional<NativeTrainingRequestBinding>& training)
 {
   return encodeNativeRequestEnvelopeImpl(model, input, contract, requestId, attempt,
     deadlineMs, recovery, candidateProviders, candidateArtifactInventory,
-    probeAllowlist, std::move(requesterIdentity), false, {}, automaticShapeSeed);
+    probeAllowlist, std::move(requesterIdentity), false, {}, automaticShapeSeed, training);
 }
 
 namespace detail {
@@ -1058,7 +1090,28 @@ NativeEncodedRequest encodeNativeRequestEnvelopeForRuntime(
   return encodeNativeRequestEnvelopeImpl(model, input, contract, requestId, attempt,
     deadlineMs, recovery, candidateProviders, candidateArtifactInventory,
     probeAllowlist, std::move(requesterIdentity), optionsTransport != "INLINE", statistics,
-    automaticShapeSeed, true);
+    automaticShapeSeed, {}, true);
+}
+
+NativeEncodedRequest encodeNativeRequestEnvelopeForRuntime(
+  const NativeModelDescriptor& model, const NativeApplicationInput& input,
+  const NativeRequestContract& contract, const std::string& requestId,
+  std::uint64_t attempt, std::uint64_t deadlineMs,
+  const std::optional<NativeGenerationRecovery>& recovery,
+  const std::vector<std::string>& candidateProviders,
+  const std::optional<NativeCandidateArtifactInventoryV4>& candidateArtifactInventory,
+  const std::optional<NativePlacementProbeAllowlistV4>& probeAllowlist,
+  std::string requesterIdentity, const std::string& optionsTransport,
+  const std::shared_ptr<NativeWorkStatistics>& statistics,
+  const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed,
+  const std::optional<NativeTrainingRequestBinding>& training)
+{
+  if (optionsTransport != "INLINE" && optionsTransport != "SELECTION_GENERATION_V1")
+    throw std::invalid_argument("unsupported native request options transport");
+  return encodeNativeRequestEnvelopeImpl(model, input, contract, requestId, attempt,
+    deadlineMs, recovery, candidateProviders, candidateArtifactInventory,
+    probeAllowlist, std::move(requesterIdentity), optionsTransport != "INLINE", statistics,
+    automaticShapeSeed, training, true);
 }
 
 bool requiresSelectionGenerationOptions(const std::string& requestWire,

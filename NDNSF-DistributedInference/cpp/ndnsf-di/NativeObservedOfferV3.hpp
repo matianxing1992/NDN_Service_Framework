@@ -1,7 +1,10 @@
 #pragma once
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training.hpp"
+
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -125,6 +128,8 @@ struct NativeObservedProviderOfferV3
   std::string tensorRecipientV1;
   std::uint64_t tensorRetentionBytes = 0;
   std::uint32_t onnxCpuThreads = 1;
+  /** Authenticated training permission block; retained in the signed digest. */
+  std::optional<NativeTrainingOfferBlockV1> training;
 };
 
 NativeObservedProviderOfferV3 decodeNativeProviderOfferV3(const std::string& wire);

@@ -176,6 +176,35 @@ bool residencyMatchesCandidateV4(const NativeJson& row,
   }
   return false;
 }
+void
+validateTrainingOffer(const NativeOfferBindingContext& context,
+                      const NativeObservedProviderOfferV3& offer)
+{
+  if (!context.trainingDiscovery)
+    return;
+  const auto& discovery = *context.trainingDiscovery;
+  discovery.validate();
+  require(offer.training.has_value(), "DI_TRAINING_OFFER_MISSING");
+  const auto& block = *offer.training;
+  block.validate();
+  require(block.requesterIdentity == discovery.requesterIdentity &&
+          block.programDigest == discovery.programDigest &&
+          block.trainingSourceDigest == discovery.trainingSourceDigest &&
+          block.trainingGraphDigest == discovery.trainingGraphDigest,
+          "DI_TRAINING_OFFER_MISMATCH");
+  std::set<NativeTrainingShardIdentityV1> authorized;
+  for (const auto& role : discovery.roles)
+    authorized.insert(role.shards.begin(), role.shards.end());
+  std::set<NativeTrainingShardIdentityV1> disclosed;
+  for (const auto& shard : block.shards) {
+    require(authorized.count(shard) != 0, "DI_TRAINING_OFFER_SHARD_UNAUTHORIZED");
+    require(disclosed.insert(shard).second, "DI_TRAINING_OFFER_SHARD_UNAUTHORIZED");
+  }
+  if (context.trainingPlan) {
+    context.trainingPlan->validate();
+    require(!block.updateReceivers.empty(), "DI_TRAINING_UPDATE_RECEIVER_MISSING");
+  }
+}
 std::array<unsigned char, 64> signature(const std::string& encoded)
 {
   // Ed25519 signatures are exactly 64 bytes (88 base64 bytes ending with ==).
@@ -250,6 +279,7 @@ NativeAdmittedOfferV3 NativeOfferAdmission::verify(
     "DI_NATIVE_OFFER_REJECTED_UNAUTHENTICATED");
   const auto bytes = ack.ack.getAckMetaData();
   const auto offer = decodeNativeProviderOfferV3(std::string(bytes.begin(), bytes.end()));
+  validateTrainingOffer(context, offer);
   const auto entry = m_entries.find({offer.provider, offer.service});
   require(entry != m_entries.end());
   require(auth.signerIdentity == offer.provider && ack.providerName == ndn::Name(offer.provider));
@@ -341,6 +371,8 @@ std::optional<std::vector<NativeAdmittedOfferV4>> NativeOfferAdmission::tryVerif
     if (unavailableReason) *unavailableReason = reason;
     return std::nullopt;
   };
+  if (context.trainingDiscovery)
+    return reject("DI_TRAINING_V4_UNSUPPORTED");
   try {
     if (acks.empty()) return reject("PROVIDER_V4_OFFER_REJECTED");
     // Owned immutable data: no proof survives this batch or aliases mutable
@@ -369,6 +401,7 @@ NativeAdmittedOfferV4 NativeOfferAdmission::verifyV4Impl(
   const NativeOfferBindingContext& context, std::uint64_t nowMs,
   V4ContextChecks* checks, NativeOfferDecodeCache* decodeCache) const
 {
+  require(!context.trainingDiscovery, "DI_TRAINING_V4_UNSUPPORTED");
   require(canonicalName(context.requesterIdentity));
   const auto& auth = ack.authenticationEvidence;
   require(auth.trustSchemaValidated && !auth.signerIdentity.empty() &&

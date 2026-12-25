@@ -2,13 +2,19 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
+#include <ndn-cxx/data.hpp>
 #include <ndn-cxx/name.hpp>
+#include <ndn-cxx/security/certificate.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
+#include <ndn-cxx/security/verification-helpers.hpp>
 #include <openssl/sha.h>
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace ndnsf::di {
 namespace {
@@ -30,6 +36,81 @@ std::string digest(const std::string& bytes)
     out += "0123456789abcdef"[c >> 4]; out += "0123456789abcdef"[c & 15];
   }
   return out;
+}
+
+// Tensor protection for a training plan is ecdsa-manifest only: a group MAC can
+// never authenticate a training update.
+bool requiresManifestAuthentication(const NativeExecutionPlan& plan)
+{
+  if (!plan.training)
+    return false;
+  for (const auto& edge : plan.training->edges) {
+    if (!edge.readers.empty() && edge.protection != "ecdsa-manifest")
+      throw std::runtime_error("DI_TRAINING_TENSOR_AUTH_PROFILE_REQUIRED");
+  }
+  return true;
+}
+
+ndn::security::Certificate
+resolveCertificate(ndn::KeyChain& keyChain, const ndn::Name& certificateName)
+{
+  return keyChain.getPib()
+    .getIdentity(ndn::security::extractIdentityFromCertName(certificateName))
+    .getKey(ndn::security::extractKeyNameFromCertName(certificateName))
+    .getCertificate(certificateName);
+}
+
+/** One ECDSA receipt under the actual Producer's own prefix. The wire bytes of
+ * the signed Data carry the signature, so the verifier checks the producer's
+ * certificate rather than a group secret. */
+ProviderGroupBytes
+signGroupReceipt(ndn::KeyChain& keyChain, const ndn::security::Certificate& certificate,
+                 const ndn::Name& producer, const std::string& category,
+                 const ProviderGroupBytes& bytes)
+{
+  ndn::Data receipt(ndn::Name(producer).append(category)
+    .append(digest(std::string(bytes.begin(), bytes.end()))));
+  receipt.setContent(ndn::span<const std::uint8_t>(bytes.data(), bytes.size()));
+  keyChain.sign(receipt, ndn::security::signingByCertificate(certificate));
+  const auto& wire = receipt.wireEncode();
+  return ProviderGroupBytes(wire.begin(), wire.end());
+}
+
+/** Resolve the signer certificate from the local KeyChain, never from the
+ * wire, and require it to be one of the accepted producer identities whose
+ * identity owns the receipt name. A signature from another member or from the
+ * wrong producer therefore cannot pass. */
+bool
+verifyGroupReceipt(ndn::KeyChain& keyChain, const std::string& category,
+                   const std::vector<ndn::Name>& acceptedProducers,
+                   const ProviderGroupBytes& bytes, const ProviderGroupBytes& signature)
+{
+  try {
+    const ndn::Data receipt{
+      ndn::Block(ndn::span<const std::uint8_t>(signature.data(), signature.size()))};
+    if (receipt.wireEncode().size() != signature.size() ||
+        receipt.getSignatureType() != ndn::tlv::SignatureSha256WithEcdsa)
+      return false;
+    const auto& content = receipt.getContent();
+    if (content.value_size() != bytes.size() ||
+        std::memcmp(content.value(), bytes.data(), bytes.size()) != 0)
+      return false;
+    const auto& info = receipt.getSignatureInfo();
+    if (!info.hasKeyLocator() || info.getKeyLocator().getType() != ndn::tlv::Name)
+      return false;
+    const auto certificate = resolveCertificate(keyChain, info.getKeyLocator().getName());
+    const auto identity = certificate.getIdentity();
+    if (std::find(acceptedProducers.begin(), acceptedProducers.end(), identity) ==
+        acceptedProducers.end())
+      return false;
+    if (receipt.getName() != ndn::Name(identity).append(category)
+          .append(digest(std::string(bytes.begin(), bytes.end()))))
+      return false;
+    return ndn::security::verifySignature(receipt, certificate);
+  }
+  catch (const std::exception&) {
+    return false;
+  }
 }
 
 void bindGroupMetadataFromSelection(
@@ -92,8 +173,11 @@ void installNativeProviderGroupCoordinatorFactory(
     [] (const NativeDependencySpec& dependency) {
       return dependency.useNdnsfDataV1;
     });
+  const bool manifestAuthentication = requiresManifestAuthentication(config.plan);
+  if (manifestAuthentication && (keyChain == nullptr || providerCertificateName.empty()))
+    throw std::runtime_error("DI_TRAINING_MANIFEST_SIGNER_REQUIRED");
   config.groupCoordinatorFactory =
-    [requiresGroupCapability, localProvider,
+    [requiresGroupCapability, manifestAuthentication, localProvider,
      providerCertName = ndn::Name(providerCertificateName),
      expectedPlanDigest = config.planDigest, keyChain] (
         ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
@@ -133,6 +217,46 @@ void installNativeProviderGroupCoordinatorFactory(
       ProviderGroupCoordinatorOptions groupOptions;
       groupOptions.workStatistics = statistics;
       groupOptions.localProvider = localProvider;
+      if (manifestAuthentication) {
+        // A manifest-authenticated capability never authenticates with a group
+        // MAC, and this Provider must own an ECDSA signer for its own manifests.
+        if (capability.groupMac)
+          throw std::runtime_error("DI_TRAINING_GROUP_MAC_FORBIDDEN");
+        if (keyChain == nullptr)
+          throw std::runtime_error("DI_TRAINING_MANIFEST_SIGNER_REQUIRED");
+        const auto certificate = resolveCertificate(*keyChain, providerCertName);
+        if (certificate.getIdentity() != ndn::Name(localProvider) ||
+            ndn_service_framework::getCertificateKeyType(certificate) != ndn::KeyType::EC)
+          throw std::runtime_error("DI_TRAINING_MANIFEST_SIGNER_REQUIRED");
+        std::vector<ndn::Name> members;
+        for (const auto& member : capability.orderedMembers)
+          members.push_back(ndn::Name(member.provider));
+        // Only the authenticated requester may seal this capability; a group
+        // member signature cannot replace the sealer's.
+        const std::vector<ndn::Name> sealer{ctx.requesterName()};
+        groupOptions.signManifest =
+          [keyChain, certificate, localProvider] (const ProviderGroupBytes& bytes) {
+            return signGroupReceipt(*keyChain, certificate, ndn::Name(localProvider),
+              "DI-TRAINING-MANIFEST", bytes);
+          };
+        groupOptions.verifyManifest =
+          [keyChain, members] (const ProviderGroupBytes& bytes,
+                               const ProviderGroupBytes& signature) {
+            return verifyGroupReceipt(*keyChain, "DI-TRAINING-MANIFEST", members,
+                                      bytes, signature);
+          };
+        groupOptions.signCapability =
+          [keyChain, certificate, localProvider] (const ProviderGroupBytes& bytes) {
+            return signGroupReceipt(*keyChain, certificate, ndn::Name(localProvider),
+              "DI-TRAINING-CAPABILITY", bytes);
+          };
+        groupOptions.verifyCapability =
+          [keyChain, sealer] (const ProviderGroupBytes& bytes,
+                              const ProviderGroupBytes& signature) {
+            return verifyGroupReceipt(*keyChain, "DI-TRAINING-CAPABILITY", sealer,
+                                      bytes, signature);
+          };
+      }
       groupOptions.unwrapEpochKey =
         [keyChain, providerCertName, localProvider] (
             const std::string& providerName,

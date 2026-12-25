@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/FixedAssignmentWork.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-step-template-json.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp"
 
@@ -68,6 +69,11 @@ std::string canonicalCore(const NativePlacementPlanCore& core)
     {"generation_contract", core.generationContract.enabled ? nativeGenerationJson(core.generationContract) : NativeJson(nullptr)}};
   if (core.executionPlan.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2)
     value["step_template_v2"] = nativeV2StepTemplateJson(core.executionPlan);
+  if (core.executionPlan.training) {
+    // Optional and omitted for inference, so legacy core digests stay identical.
+    // `canonicalJson()` already returns the typed template object.
+    value["training_template"] = core.executionPlan.training->canonicalJson();
+  }
   if (!core.placementObservationSnapshotDigest.empty()) {
     value["placement_observation_snapshot_digest"] = core.placementObservationSnapshotDigest;
   }
@@ -219,6 +225,22 @@ void validateCoreFields(const NativePlacementPlanCore& core, bool validateAssemb
     if (validateAssemblies && !core.fixedCoreOwner) {
       validateNativeAssembly(assembly->second);
       validateNativeOnnxEntrySelection(core.executionPlan, assembly->second);
+    }
+  }
+  if (const auto& training = core.executionPlan.training) {
+    // A training core seals the bounded training template in place of a step
+    // template, a token generation contract and an automatic shape seed.
+    if (core.generationContract.enabled || !core.executionPlan.steps.empty() ||
+        !core.executionPlan.stepPlanVersion.empty() || core.automaticShapeSeed) {
+      throw std::invalid_argument("training plan core cannot declare a step template, "
+                                  "generation contract or automatic shape seed");
+    }
+    for (const auto& role : core.executionPlan.roles) {
+      const auto contract = core.roleContracts().find(role);
+      if (contract == core.roleContracts().end() || !contract->second.trainingBinding) {
+        throw std::invalid_argument("training plan core role has no training binding: role=" + role);
+      }
+      validateNativeTrainingRoleBinding(*training, *contract->second.trainingBinding, role);
     }
   }
   if (core.automaticShapeSeed) {

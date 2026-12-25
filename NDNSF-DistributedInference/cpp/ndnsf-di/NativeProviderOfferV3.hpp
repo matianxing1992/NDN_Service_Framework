@@ -1,6 +1,7 @@
 #pragma once
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeObservedOfferV3.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -27,6 +28,8 @@ struct NativeProviderOfferV3Config
   // offer byte-identical to a legacy Provider and therefore accepts only the
   // whole-role path.
   std::vector<std::string> capabilities;
+  /** Local training data permissions; never emitted without a matching request. */
+  std::vector<NativeTrainingOfferGrantV1> trainingPermissions;
   bool canProvision = true;
   bool hasModel = false;
   // Required for GPU offers: one native memory observation per visible device,

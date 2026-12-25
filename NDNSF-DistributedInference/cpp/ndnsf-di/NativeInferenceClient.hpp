@@ -26,6 +26,7 @@ namespace ndnsf::di {
 
 struct NativeOperationRegistry;
 struct NativeIoCleanupState;
+struct NativeTrainingRequestBinding;
 
 class Runtime;
 class Conversation;
@@ -84,6 +85,7 @@ struct NativeRequestOptions
   bool requireTensorSegmentManifests = false;
   std::map<std::string, std::string> preferredProvidersByRole;
   bool enableRemoteCancellation = false;
+  std::shared_ptr<const NativeTrainingRequestBinding> training;
 };
 
 /** Pinned service/task metadata supplied by the application's catalog owner.

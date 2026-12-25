@@ -684,6 +684,9 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
       if (consumed.count(role) == 0) return role;
     return std::string{};
   }();
+  // A training plan carries no step template, so its sealed edges bind the single
+  // logical training object id instead of role port names.
+  const bool training = core.executionPlan.training.has_value();
   std::set<std::size_t> consumedBindings;
   for (std::size_t index = 0; index < core.executionPlan.dependencies.size(); ++index) {
     const auto& dependency = core.executionPlan.dependencies[index];
@@ -1122,10 +1125,17 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
           e.targetLayoutDigest = ports.second->layoutDigest;
         }
         else {
-          for (const auto& output : producerAssembly.expectedOutputs)
-            appendIfShared(output);
-          for (const auto& input : producerAssembly.expectedInputs)
-            appendIfShared(input);
+          if (training) {
+            // The sealed training edge names its own logical object; a replica role
+            // exposes no boundary ports this edge could be derived from.
+            e.bundleTensorNames = dependency.tensors;
+          }
+          else {
+            for (const auto& output : producerAssembly.expectedOutputs)
+              appendIfShared(output);
+            for (const auto& input : producerAssembly.expectedInputs)
+              appendIfShared(input);
+          }
           e.layoutDigest = transfer.sourceLayoutDigest;
           e.targetLayoutDigest = transfer.targetLayoutDigest;
         }
@@ -1174,6 +1184,7 @@ void NativePlanProjectionBuilder::certify(std::map<std::string, NativeRoleProjec
 {
   NativeWorkScope certifyWork(statistics, "projection-certify", NativeWorkKind::LOCAL);
   const auto& core = sealed.core;
+  const bool training = core.executionPlan.training.has_value();
   std::vector<NativeSelectionProjectionV3> validation;
   for (auto& item : result) {
     auto& dataflow = item.second.dataflow;
@@ -1190,7 +1201,9 @@ void NativePlanProjectionBuilder::certify(std::map<std::string, NativeRoleProjec
     for (auto& e : dataflow.mayPublish) certify(e);
     for (auto& e : dataflow.mustFetch) certify(e);
     dataflow.waitFor.clear();
-    if (!dataflow.mustFetch.empty()) {
+    // A training role must not block at startup on this round's Decision/Advance
+    // objects; the sealed training template owns readiness instead.
+    if (!training && !dataflow.mustFetch.empty()) {
       NativeReadinessPredicateV3 wait; wait.mode = "ALL";
       for (const auto& e : dataflow.mustFetch) {
         // Readiness is for prefill, not future decode/finalization objects.
@@ -1230,7 +1243,9 @@ void NativePlanProjectionBuilder::certify(std::map<std::string, NativeRoleProjec
     // Only a step template needs to travel. A pipeline projection keeps the plan empty, which
     // is the contract the rest of this path already relies on; attaching a plan to it changed
     // what downstream role derivation saw and stopped the second pipeline role from starting.
-    if (!sealed.core.executionPlan.steps.empty())
+    // A training projection has no step template, so the sealed training template is what
+    // the validator must see; it travels with the projection like a step template does.
+    if (!sealed.core.executionPlan.steps.empty() || training)
       value.plan = sealed.core.executionPlan;
     validation.push_back(std::move(value));
   }

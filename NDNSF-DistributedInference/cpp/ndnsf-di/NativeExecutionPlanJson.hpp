@@ -104,6 +104,9 @@ struct NativeSelectionRoleV3
   std::string ggufMaterialIndexDigest;
   /** NIC reservation in bytes per second, sealed with the placed role. */
   std::uint64_t nicBytesPerSecond = 0;
+  /** Training role view, present only for a native training plan role. It is
+   * appended to the role wire as `training_binding` and bound by plan/spec digest. */
+  std::optional<NativeTrainingRoleBindingV1> trainingBinding;
 };
 
 struct NativeGenerationExecutionContractV1

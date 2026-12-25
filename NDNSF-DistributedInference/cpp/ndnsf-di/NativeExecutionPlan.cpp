@@ -1383,7 +1383,53 @@ NativeExecutionPlan::validateSteps() const
     if (!stageLayout.empty()) {
       throw std::invalid_argument("execution plan stage layout requires a step plan version");
     }
+    if (training) {
+      // A training template owns its own bounded edge classes. It cannot share
+      // a plan with a step template, a generation contract or state values,
+      // because those would describe a second, conflicting execution model.
+      training->validate();
+      if (roles != training->roles()) {
+        throw std::invalid_argument(
+          "training execution plan roles differ from the sealed training template");
+      }
+      // A training plan carries no step template, no stage layout and no
+      // generation contract state; only its sealed edge classes describe the
+      // execution graph.
+      if (!steps.empty() || !stageLayout.empty() || tensorDegree != 1) {
+        throw std::invalid_argument(
+          "training execution plan cannot declare a step template or stage layout");
+      }
+      if (!stateInitialValues.empty()) {
+        throw std::invalid_argument(
+          "training execution plan cannot declare generation state initial values");
+      }
+      const auto expected = training->edges;
+      if (dependencies.size() != expected.size()) {
+        throw std::invalid_argument(
+          "training execution plan dependencies differ from its sealed template");
+      }
+      for (std::size_t index = 0; index < expected.size(); ++index) {
+        const auto& edge = expected[index];
+        const auto& dependency = dependencies[index];
+        if (dependency.operationKind != edge.operationKind ||
+            dependency.producers != edge.writers ||
+            dependency.consumers != edge.readers ||
+            !dependency.useNdnsfDataV1 || dependency.tensors.empty() ||
+            !dependency.redistributions.empty() || !dependency.dependencyId.empty() ||
+            !dependency.producerStepId.empty() || !dependency.consumerStepId.empty() ||
+            !dependency.producerSlotId.empty() || !dependency.consumerSlotId.empty() ||
+            dependency.keyScope.empty() || dependency.topicPrefix.empty() ||
+            dependency.objectNameTemplate.empty()) {
+          throw std::invalid_argument(
+            "training execution plan dependency differs from its sealed edge class");
+        }
+      }
+    }
     return;
+  }
+  if (training) {
+    throw std::invalid_argument(
+      "execution plan cannot combine a step template with a training template");
   }
   const bool stepPlanV2 = stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2;
   if (!stepPlanV2 && stepPlanVersion != NATIVE_STEP_PLAN_VERSION_V1) {

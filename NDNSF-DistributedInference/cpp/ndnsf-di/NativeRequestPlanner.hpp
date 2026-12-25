@@ -9,6 +9,12 @@
 #include <string>
 #include <vector>
 
+namespace ndn {
+namespace security {
+class KeyChain;
+}
+} // namespace ndn
+
 namespace ndnsf::di {
 
 struct NativeConversationTurn;
@@ -16,6 +22,7 @@ struct NativeKvOwnerKeyOperations;
 class NativeConversationCoordinator;
 class LlamaChatCacheKey;
 struct NativeRecipientKeyMaterialV1;
+struct NativeTrainingRequestBinding;
 
 namespace detail {
 struct ConflictAdmissionConfig;
@@ -80,6 +87,13 @@ struct NativeRequestRuntime
     const NativeRequestControl&)> automaticShapeSeedFactory;
   /** Trusted publication receipt for residency only. Prepared roles retain package identity. */
   std::string residencyManifestDigest;
+  /** Operator-owned training request binding. When set, the bound request must
+   * carry exactly this binding and be planned by the training replica strategy. */
+  std::shared_ptr<const NativeTrainingRequestBinding> training;
+  /** Requester ECDSA sealer for a manifest-authenticated training capability.
+   * Required by a training request; ordinary inference ignores both fields. */
+  std::string trainingSealerCertificateName;
+  ndn::security::KeyChain* trainingSealerKeyChain = nullptr;
 };
 
 std::shared_ptr<const ndn_service_framework::ParticipantSelectionPolicy>
