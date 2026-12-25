@@ -57,7 +57,8 @@ NativeTrainingSession::NativeTrainingSession(Admission admission)
   requireSameDigest(program.digest(), plan.programDigest, "program digest");
   requireSameDigest(program.layoutDigest(), plan.layoutDigest, "layout digest");
   requireSameDigest(program.initializerDigest(), plan.initializerDigest, "initializer digest");
-  requireSameDigest(program.frozenBaseDigest(), plan.frozenBaseDigest, "frozen base digest");
+  // The sealed plan carries the authoritative frozen-base digest; a program may
+  // pin its own value, which stays covered by the program digest above.
   if (program.layout().parameterCount() != plan.geometry.parameterCount ||
       program.layout().sampleCapacity != plan.geometry.sampleCapacity) {
     throw std::invalid_argument("training program geometry differs from the sealed plan");

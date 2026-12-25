@@ -124,8 +124,9 @@ reconstructTrainingProgram(const std::string& material,
   requireSameDigest(program.layoutDigest(), binding.layoutDigest, "layout digest");
   requireSameDigest(program.initializerDigest(), binding.initializerDigest,
                     "initializer digest");
-  requireSameDigest(program.frozenBaseDigest(), binding.frozenBaseDigest,
-                    "frozen base digest");
+  // The sealed role binding carries the frozen-base digest computed from the
+  // actual source and is the authority a Provider checks. A program may pin its
+  // own value, which stays covered by the program digest above.
   if (program.layout().parameterCount() != binding.geometry.parameterCount ||
       program.layout().sampleCapacity != binding.geometry.sampleCapacity)
     throw std::invalid_argument("training program material geometry differs from the sealed binding");

@@ -2925,6 +2925,9 @@ User::prepareTraining(const TrainingProgram& program, const PrepareOptions& opti
   // Bind the program, initial values and layout into the immutable package and
   // its cache identity.  Changing initial values, target layer, scaling or ports
   // therefore cannot hit a stale training package.
+  // The sealed frozen-base digest is computed from the actual source and is the
+  // authority a Provider checks; the program's own pinned value stays part of
+  // the program identity, which the binding keeps exactly as the caller built it.
   TrainingPreparedBinding binding;
   binding.programDigest = program.digest();
   binding.layoutDigest = program.layoutDigest();
@@ -2949,6 +2952,22 @@ User::prepareTraining(const TrainingProgram& program, const PrepareOptions& opti
   binding.initialValues = program.initialValues();
   binding.frozenInitializers = program.layout().frozenInitializers;
   binding.programCanonicalJson = program.canonicalJson();
+  // A training request delivers this encoding and the Provider rebuilds the
+  // program from it, so a non-round-tripping program must fail at preparation
+  // instead of at the first request.
+  try {
+    const auto rebuilt = TrainingProgram::fromCanonicalJson(binding.programCanonicalJson);
+    if (rebuilt.digest() != binding.programDigest)
+      throw std::invalid_argument("training program encoding does not round-trip its digest");
+    if (rebuilt.layoutDigest() != binding.layoutDigest)
+      throw std::invalid_argument("training program encoding does not round-trip its layout digest");
+    if (rebuilt.initializerDigest() != binding.initializerDigest)
+      throw std::invalid_argument("training program encoding does not round-trip its initializer digest");
+
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_PROGRAM", "local", "preparation", error.what());
+  }
   const auto bindingDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
     {"schema", "ndnsf-di-training-binding-v1"},
     {"program_digest", binding.programDigest}, {"layout_digest", binding.layoutDigest},
