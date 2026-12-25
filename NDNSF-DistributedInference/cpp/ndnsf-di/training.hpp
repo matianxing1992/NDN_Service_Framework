@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -56,6 +57,61 @@ struct TrainingStepAssignment
   std::vector<TrainingStepRoleRange> ranges;
 };
 
+/**
+ * Structured reference of one explicitly restored training snapshot.
+ *
+ * It names the immutable Producer-owned protected object a restore reads: the
+ * saver that owns it, the Producer prefix it was published under, the owner
+ * encryption certificate, the exact protected wire and its key envelope. It
+ * also names the original request and attempt that produced the snapshot, which
+ * is what lets a Provider prove that attempt has ended, and the content digest
+ * of the canonical snapshot wire the restore continues from.
+ *
+ * The key envelope is the protected object's public ciphertext-key metadata; it
+ * is never a plaintext key, and a restore still requires the original saver to
+ * authorize the read.
+ */
+struct TrainingRestoreReferenceV1
+{
+  /** Producer identity that saved and owns the protected object. */
+  std::string saverIdentity;
+  /** Producer-owned name prefix of the immutable protected object. */
+  std::string producerPrefix;
+  /** Owner encryption certificate of the protected object and its digest. */
+  std::string ownerCertificateName;
+  std::string ownerCertificateDigest;
+  /** Digest of the protected checkpoint identity the key envelope belongs to. */
+  std::string checkpointIdentityDigest;
+  /** Content digest and extent of the exact protected wire. */
+  std::string protectedWireDigest;
+  std::uint64_t protectedWireBytes = 0;
+  /** Canonical ciphertext-key metadata of the protected object. */
+  std::string keyEnvelope;
+  /** Content digest of the canonical snapshot wire the restore continues from. */
+  std::string snapshotDigest;
+  /** Request and attempt that produced the snapshot; a restore must differ. */
+  std::string originalRequestId;
+  std::uint64_t originalAttemptEpoch = 0;
+
+  /** Reject an empty, non-canonical or escaping component. */
+  void validate() const;
+  std::string canonicalJson() const;
+  static TrainingRestoreReferenceV1 fromCanonicalJson(const std::string& json);
+};
+
+/**
+ * Validate one sealed restore reference against the existing protected
+ * checkpoint envelope rules and bind it to the snapshot it names.
+ *
+ * It reuses the protected KV envelope validator; it grants nothing and unwraps
+ * no key.
+ *
+ * @throws std::invalid_argument when the reference does not describe one
+ *         protected object whose plaintext is exactly the named snapshot.
+ */
+void
+nativeValidateTrainingRestoreReference(const TrainingRestoreReferenceV1& reference);
+
 /** Complete training request description. Every field is part of the
  * canonical contract digest; changing any computation field changes it. */
 struct TrainingSpec
@@ -74,6 +130,9 @@ struct TrainingSpec
   std::uint64_t checkpointEvery = 0;
   /** Empty, or content digest of an explicitly restored snapshot. */
   std::string restoreReference;
+  /** Structured restore reference of `restoreReference`; empty for a sealed
+   *  plan that restores nothing. */
+  std::optional<TrainingRestoreReferenceV1> restore;
   std::uint64_t maxResultBytes = 0;
 
   /** Reject zero members, overlapping work, incompatible optimizers,

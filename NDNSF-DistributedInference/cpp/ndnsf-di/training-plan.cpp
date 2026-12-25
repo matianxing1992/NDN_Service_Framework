@@ -126,6 +126,11 @@ NativeTrainingPlanV1::validate() const
     throw std::invalid_argument("training plan result bound is below the encoded result lower bound");
   if (spec.checkpointEvery > spec.totalSteps())
     throw std::invalid_argument("training plan checkpoint interval exceeds total steps");
+  // A sealed restore names an immutable protected object of an earlier attempt.
+  // The sealed plan re-checks that reference at its own boundary, against the
+  // protected envelope rules the object was published with.
+  if (spec.restore)
+    nativeValidateTrainingRestoreReference(*spec.restore);
   if (bucketBytes.empty())
     throw std::invalid_argument("training plan bucket table is incomplete");
   std::uint64_t bucketTotal = 0;

@@ -5376,10 +5376,11 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         }
         // An attempt that is not an explicit restore is the original attempt of
         // its own snapshots and reports itself live while it stays
-        // authoritative. The sealed plan of a restore names only a content
-        // digest, so this Provider can neither identify the original attempt of
-        // that snapshot nor prove it has ended; a restore is therefore refused
-        // while the original attempt may still continue.
+        // authoritative. A restore is refused while the original attempt of the
+        // named snapshot may still continue: this Provider's attempt authority
+        // is in-process, so an original attempt it does not currently hold is
+        // unknown, not terminated, and no authenticated termination statement
+        // from the original saver exists to prove otherwise.
         const auto trainingRestores =
           roleSpec.training && !roleSpec.training->spec.restoreReference.empty();
         const auto trainingOriginalAttemptActive =

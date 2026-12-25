@@ -2,6 +2,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-private-checkpoint-file.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/protected-kv-checkpoint.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-decision-log.hpp"
 
 #include <algorithm>
@@ -245,6 +246,33 @@ const std::set<std::string> BODY_KEYS{
   "valid_until_ms"};
 
 } // namespace
+
+void
+nativeValidateTrainingRestoreReference(const TrainingRestoreReferenceV1& reference)
+{
+  reference.validate();
+  // The sealed reference must describe one protected object of the existing
+  // protected KV path; the envelope rules are not restated here.
+  NativeProtectedKvCheckpointReferenceV1 protectedReference;
+  protectedReference.ownerIdentity = ndn::Name(reference.saverIdentity);
+  protectedReference.producerPrefix = ndn::Name(reference.producerPrefix);
+  protectedReference.ownerCertificateName = ndn::Name(reference.ownerCertificateName);
+  protectedReference.ownerCertificateDigest = reference.ownerCertificateDigest;
+  protectedReference.checkpointIdentityDigest = reference.checkpointIdentityDigest;
+  protectedReference.wireDigest = reference.protectedWireDigest;
+  protectedReference.wireBytes = reference.protectedWireBytes;
+  protectedReference.keyEnvelope = reference.keyEnvelope;
+  nativeValidateProtectedKvKeyEnvelope(protectedReference);
+  // The protected object must hold exactly the snapshot this restore names, so
+  // an authorized read of the object cannot yield a different snapshot.
+  const auto metadata = nativeParseJson(reference.keyEnvelope);
+  if (!metadata.is_object() || !metadata.contains("plaintextDigest") ||
+      !metadata.at("plaintextDigest").is_string() ||
+      metadata.at("plaintextDigest").get<std::string>() != reference.snapshotDigest) {
+    throw std::invalid_argument(
+      "training restore reference does not protect the snapshot it names");
+  }
+}
 
 void
 TrainingCheckpointContract::validate() const

@@ -177,6 +177,29 @@ validateRequesterIdentity(const std::string& value, const char* context)
     throw std::invalid_argument(std::string(context) + " requester identity is not canonical");
 }
 
+/** Reject a name that is not a canonical NDN name or that carries a traversal
+ *  component, so a sealed restore reference can never name a foreign prefix. */
+bool
+isCanonicalRestoreName(const std::string& value)
+{
+  if (value.empty() || value.size() > 4096)
+    return false;
+  try {
+    const ndn::Name name(value);
+    if (name.empty() || name.toUri() != value)
+      return false;
+    for (const auto& component : name) {
+      const auto text = component.toUri();
+      if (text == "." || text == "..")
+        return false;
+    }
+    return true;
+  }
+  catch (const std::exception&) {
+    return false;
+  }
+}
+
 void
 validateReceiverList(const std::vector<std::string>& receivers, const char* context)
 {
@@ -239,6 +262,90 @@ parseGeometry(const NativeJson& value)
 
 } // namespace
 
+void
+TrainingRestoreReferenceV1::validate() const
+{
+  for (const auto* value : {&saverIdentity, &producerPrefix, &ownerCertificateName,
+                            &originalRequestId}) {
+    if (!isCanonicalRestoreName(*value))
+      throw std::invalid_argument("training restore reference name is not canonical");
+  }
+  const ndn::Name saver(saverIdentity);
+  const ndn::Name prefix(producerPrefix);
+  const ndn::Name certificate(ownerCertificateName);
+  // The immutable object is published under its own saver's prefix, and the
+  // owner certificate belongs to that same saver.
+  if (!saver.isPrefixOf(prefix))
+    throw std::invalid_argument("training restore reference prefix escapes its saver identity");
+  if (!saver.isPrefixOf(certificate) || certificate.size() <= saver.size()) {
+    throw std::invalid_argument(
+      "training restore reference certificate escapes its saver identity");
+  }
+  for (const auto* value : {&ownerCertificateDigest, &checkpointIdentityDigest,
+                            &protectedWireDigest, &snapshotDigest}) {
+    if (!isDigest(*value))
+      throw std::invalid_argument("training restore reference digest is invalid");
+  }
+  if (protectedWireBytes == 0)
+    throw std::invalid_argument("training restore reference carries no protected wire extent");
+  if (keyEnvelope.empty() || keyEnvelope.size() > 16384)
+    throw std::invalid_argument("training restore reference key envelope is out of range");
+  if (originalAttemptEpoch == 0)
+    throw std::invalid_argument("training restore reference lacks its original attempt");
+  // The published object is protected; it is never the plaintext snapshot wire.
+  if (protectedWireDigest == snapshotDigest)
+    throw std::invalid_argument("training restore reference names an unprotected snapshot wire");
+}
+
+std::string
+TrainingRestoreReferenceV1::canonicalJson() const
+{
+  validate();
+  return nativeCanonicalJson(NativeJson{
+    {"saver_identity", saverIdentity},
+    {"producer_prefix", producerPrefix},
+    {"owner_certificate_name", ownerCertificateName},
+    {"owner_certificate_digest", ownerCertificateDigest},
+    {"checkpoint_identity_digest", checkpointIdentityDigest},
+    {"protected_wire_digest", protectedWireDigest},
+    {"protected_wire_bytes", protectedWireBytes},
+    {"key_envelope", keyEnvelope},
+    {"snapshot_digest", snapshotDigest},
+    {"original_request_id", originalRequestId},
+    {"original_attempt_epoch", originalAttemptEpoch}});
+}
+
+TrainingRestoreReferenceV1
+TrainingRestoreReferenceV1::fromCanonicalJson(const std::string& json)
+{
+  const auto root = nativeParseJson(json);
+  const std::set<std::string> keys{"saver_identity", "producer_prefix",
+    "owner_certificate_name", "owner_certificate_digest", "checkpoint_identity_digest",
+    "protected_wire_digest", "protected_wire_bytes", "key_envelope", "snapshot_digest",
+    "original_request_id", "original_attempt_epoch"};
+  if (!root.is_object() || root.size() != keys.size())
+    throw std::invalid_argument("training restore reference field cover is invalid");
+  for (const auto& key : keys)
+    if (!root.contains(key))
+      throw std::invalid_argument("training restore reference omits a field");
+  if (nativeCanonicalJson(root) != json)
+    throw std::invalid_argument("training restore reference is not canonically encoded");
+  TrainingRestoreReferenceV1 reference;
+  reference.saverIdentity = root.at("saver_identity").get<std::string>();
+  reference.producerPrefix = root.at("producer_prefix").get<std::string>();
+  reference.ownerCertificateName = root.at("owner_certificate_name").get<std::string>();
+  reference.ownerCertificateDigest = root.at("owner_certificate_digest").get<std::string>();
+  reference.checkpointIdentityDigest = root.at("checkpoint_identity_digest").get<std::string>();
+  reference.protectedWireDigest = root.at("protected_wire_digest").get<std::string>();
+  reference.protectedWireBytes = root.at("protected_wire_bytes").get<std::uint64_t>();
+  reference.keyEnvelope = root.at("key_envelope").get<std::string>();
+  reference.snapshotDigest = root.at("snapshot_digest").get<std::string>();
+  reference.originalRequestId = root.at("original_request_id").get<std::string>();
+  reference.originalAttemptEpoch = root.at("original_attempt_epoch").get<std::uint64_t>();
+  reference.validate();
+  return reference;
+}
+
 std::uint64_t
 TrainingSpec::totalSteps() const
 {
@@ -284,6 +391,15 @@ TrainingSpec::validate() const
     throw std::invalid_argument("training result bound is out of range");
   if (!restoreReference.empty() && !isDigest(restoreReference))
     throw std::invalid_argument("training restore reference is not a digest");
+  if (restore) {
+    restore->validate();
+    // The digest a restore reads and the snapshot its structured reference
+    // names must be the same object.
+    if (restore->snapshotDigest != restoreReference) {
+      throw std::invalid_argument(
+        "training restore reference digest differs from its structured reference");
+    }
+  }
   if (accumulation == 0 || accumulation > 4096)
     throw std::invalid_argument("training accumulation is out of range");
   optimizer.validate();
@@ -383,7 +499,7 @@ TrainingSpec::canonicalJson() const
                                   {"shard", shardJson(range.range)}});
     stepRows.push_back(NativeJson{{"step_index", step.stepIndex}, {"ranges", std::move(ranges)}});
   }
-  return nativeCanonicalJson(NativeJson{
+  NativeJson spec{
     {"schema", "ndnsf-di-training-spec-v1"},
     {"mode", mode == TrainingReplicaMode::SyncDp ? "sync-dp" : "fedavg"},
     {"replicas", replicas},
@@ -397,7 +513,12 @@ TrainingSpec::canonicalJson() const
       {"weight_decay", optimizer.weightDecay}}},
     {"checkpoint_every", checkpointEvery},
     {"restore_reference", restoreReference},
-    {"max_result_bytes", maxResultBytes}});
+    {"max_result_bytes", maxResultBytes}};
+  // The structured reference is sealed only by a request that restores; every
+  // other spec keeps its exact previous encoding.
+  if (restore)
+    spec["restore_object"] = nativeParseJson(restore->canonicalJson());
+  return nativeCanonicalJson(spec);
 }
 
 std::string
@@ -414,6 +535,8 @@ TrainingSpec::fromCanonicalJson(const std::string& json)
     throw std::invalid_argument("training spec schema is unsupported");
   std::set<std::string> keys{"schema", "mode", "replicas", "roles", "steps", "rounds",
     "accumulation", "optimizer", "checkpoint_every", "restore_reference", "max_result_bytes"};
+  if (root.contains("restore_object"))
+    keys.insert("restore_object");
   if (root.size() != keys.size())
     throw std::invalid_argument("training spec field cover is invalid");
   for (const auto& key : keys)
@@ -470,6 +593,10 @@ TrainingSpec::fromCanonicalJson(const std::string& json)
   spec.optimizer.weightDecay = optimizer.at("weight_decay").get<double>();
   spec.checkpointEvery = root.at("checkpoint_every").get<std::uint64_t>();
   spec.restoreReference = root.at("restore_reference").get<std::string>();
+  if (root.contains("restore_object")) {
+    spec.restore = TrainingRestoreReferenceV1::fromCanonicalJson(
+      nativeCanonicalJson(root.at("restore_object")));
+  }
   spec.maxResultBytes = root.at("max_result_bytes").get<std::uint64_t>();
   spec.validate();
   return spec;
