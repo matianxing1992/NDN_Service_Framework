@@ -1722,7 +1722,7 @@ redistributionIdentity(const RedistributionSpec& spec)
 }
 
 NativeDependencySpec
-dependencyFromV3Json(const boost::property_tree::ptree& dep)
+dependencyFromV3Json(const boost::property_tree::ptree& dep, bool trainingEdge = false)
 {
   NativeDependencySpec spec;
   spec.producers = stringArrayFromJson(dep, "producers");
@@ -1793,8 +1793,12 @@ dependencyFromV3Json(const boost::property_tree::ptree& dep)
         "V3 redistribution does not bind the dependency rank/layout contract");
     }
   }
+  // A training edge is a broadcast: the writer publishes one immutable object
+  // per bucket and every sealed reader fetches that same object, so a fan-out
+  // needs no redistribution. A training plan cannot carry one either, so the
+  // degree rule does not apply to it.
   const bool degreeChanges = spec.producers.size() != spec.consumers.size() &&
-                             !isSharedTensorPartial(spec);
+                             !isSharedTensorPartial(spec) && !trainingEdge;
   const bool layoutChanges =
     !spec.collectiveSourceLayoutDigest.empty() &&
     !spec.collectiveTargetLayoutDigest.empty() &&
@@ -2535,7 +2539,8 @@ NativeSelectionProjectionV3 decodeSelectionProjectionV3(
   }
   else if (const auto dependencies = root.get_child_optional("dependencies")) {
     for (const auto& item : *dependencies) {
-      auto dependency = dependencyFromV3Json(item.second);
+      auto dependency = dependencyFromV3Json(item.second,
+                                             projection.plan.training.has_value());
       for (const auto& role : dependency.producers) {
         appendRole(role);
       }
@@ -3514,7 +3519,8 @@ NativeFixedExecutionTemplateV1 normalizeExecutionTemplate(NativeFixedExecutionTe
   return value;
 }
 
-NativeFixedExecutionTemplateV1 fixedTemplateFromJson(const NativeJson& value)
+NativeFixedExecutionTemplateV1 fixedTemplateFromJson(const NativeJson& value,
+                                                    bool trainingTemplate = false)
 {
   NativeFixedExecutionTemplateV1 result;
   const bool withSteps = value.is_object() && value.contains("steps");
@@ -3551,7 +3557,7 @@ NativeFixedExecutionTemplateV1 fixedTemplateFromJson(const NativeJson& value)
     }
   }
   for (const auto& item : value.at("dependencies")) {
-    auto dependency = dependencyFromV3Json(legacyTreeFromValue(item));
+    auto dependency = dependencyFromV3Json(legacyTreeFromValue(item), trainingTemplate);
     const auto& naming = item.at("segment_naming");
     dependency.segmentNaming.mode = naming.at("mode").get<std::string>();
     dependency.segmentNaming.staticSegmentCount = naming.at("static_segment_count").get<std::size_t>();
@@ -4471,8 +4477,11 @@ nativeFixedRoleAssignmentV1FromWire(std::string_view payload)
   // Compare canonical wire identity, retaining numeric versus symbolic types.
   if (nativeCanonicalJson(jsonValue(role)) != nativeCanonicalJson(roleJson))
     throw std::invalid_argument("fixed role source contains a noncanonical role contract");
+  // The training flag is known from the role's sealed binding; the template's
+  // dependency decoder needs it so a fan-out training edge needs no
+  // redistribution.
   auto executionTemplate = std::make_shared<const NativeFixedExecutionTemplateV1>(
-    fixedTemplateFromJson(root.at("execution_template")));
+    fixedTemplateFromJson(root.at("execution_template"), role.trainingBinding.has_value()));
   if (packed && !hasCanonicalOnnxEntries(*executionTemplate))
     throw std::invalid_argument("packed fixed role source requires canonical ONNX entries");
   NativeExecutionPlan plan;

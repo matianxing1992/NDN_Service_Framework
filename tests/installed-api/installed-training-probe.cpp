@@ -100,8 +100,10 @@ constexpr double kAlphaOverRank = kLoraAlpha / kLoraRank;
 constexpr double kLearningRate = 0.05;
 
 /** Rows written into the Provider-local shard. Every step count in
- * kSupportedSteps divides this row count exactly. */
-constexpr std::uint64_t kShardRows = 16;
+ * kSupportedSteps divides this row count exactly. Twenty rows keep a DP-4
+ * layout distinguishable from a per-role mean: four steps of five rows split
+ * 1/1/1/2 across the roles, so the roles' sample counts differ. */
+constexpr std::uint64_t kShardRows = 20;
 constexpr std::uint64_t kBatchRows = 4;
 
 const std::vector<std::uint64_t> kSupportedSteps{1, 2, 4};
