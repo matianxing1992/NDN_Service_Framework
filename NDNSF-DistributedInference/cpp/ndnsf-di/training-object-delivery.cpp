@@ -186,6 +186,34 @@ stringArrayField(const NativeJson& control, const char* key)
   return result;
 }
 
+std::vector<std::uint64_t>
+unsignedArrayField(const NativeJson& control, const char* key)
+{
+  requireField(control, key);
+  const auto& value = control.at(key);
+  if (!value.is_array()) {
+    throw std::invalid_argument(std::string("training object control ") + key +
+                                " is not an array");
+  }
+  std::vector<std::uint64_t> result;
+  result.reserve(value.size());
+  for (const auto& item : value) {
+    if (!item.is_number_unsigned()) {
+      throw std::invalid_argument(std::string("training object control ") + key +
+                                  " holds a non-unsigned member");
+    }
+    result.push_back(item.get<std::uint64_t>());
+  }
+  return result;
+}
+
+/** Whether one kind carries exactly one float32 value tensor. */
+bool
+kindCarriesValues(const std::string& kind)
+{
+  return kind == "GRADIENT" || kind == "DELTA" || kind == "CANDIDATE";
+}
+
 /** The exact field set of one kind. An unknown or extra field is refused. */
 const std::set<std::string>&
 kindFields(const std::string& kind)
@@ -197,6 +225,11 @@ kindFields(const std::string& kind)
     {"START", {"state_digest", "parameter_count", "members"}},
     {"GRADIENT", {"element_offset", "element_count", "contribution_digest", "bucket_digest",
                   "valid_samples", "loss_sum"}},
+    {"DELTA", {"element_offset", "element_count", "contribution_digest", "bucket_digest",
+               "valid_samples", "loss_sum"}},
+    {"CANDIDATE", {"element_offset", "element_count", "bucket_digest", "candidate_digest",
+                   "parameter_count", "contribution_digests", "contribution_samples",
+                   "total_valid_samples"}},
     {"READY", {"candidate_digest", "contribution_digest", "valid_samples", "loss_sum",
                "previous_advance_digest"}},
     {"DECISION", {"version", "decision", "candidate_digest", "members", "total_valid_samples"}},
@@ -355,6 +388,8 @@ encodeTrainingObjectFacts(const TrainingObjectFacts& facts)
     control["loss_sum"] = facts.lossSum;
   }
   if (has("candidate_digest")) control["candidate_digest"] = facts.candidateDigest;
+  if (has("contribution_digests")) control["contribution_digests"] = facts.contributionDigests;
+  if (has("contribution_samples")) control["contribution_samples"] = facts.contributionSamples;
   if (has("version")) control["version"] = facts.version;
   if (has("decision")) control["decision"] = facts.decision;
   if (has("total_valid_samples")) control["total_valid_samples"] = facts.totalValidSamples;
@@ -401,13 +436,23 @@ decodeTrainingObjectFacts(const NativeJson& control, const std::string& expected
     facts.parameterCount = unsignedField(control, "parameter_count");
     facts.members = stringArrayField(control, "members");
   }
-  else if (expectedKind == "GRADIENT") {
+  else if (expectedKind == "GRADIENT" || expectedKind == "DELTA") {
     facts.elementOffset = unsignedField(control, "element_offset");
     facts.elementCount = unsignedField(control, "element_count");
     facts.contributionDigest = stringField(control, "contribution_digest");
     facts.bucketDigest = stringField(control, "bucket_digest");
     facts.validSamples = unsignedField(control, "valid_samples");
     facts.lossSum = numberField(control, "loss_sum");
+  }
+  else if (expectedKind == "CANDIDATE") {
+    facts.elementOffset = unsignedField(control, "element_offset");
+    facts.elementCount = unsignedField(control, "element_count");
+    facts.bucketDigest = stringField(control, "bucket_digest");
+    facts.candidateDigest = stringField(control, "candidate_digest");
+    facts.parameterCount = unsignedField(control, "parameter_count");
+    facts.contributionDigests = stringArrayField(control, "contribution_digests");
+    facts.contributionSamples = unsignedArrayField(control, "contribution_samples");
+    facts.totalValidSamples = unsignedField(control, "total_valid_samples");
   }
   else if (expectedKind == "READY") {
     facts.candidateDigest = stringField(control, "candidate_digest");
@@ -484,6 +529,9 @@ encodeTrainingObject(const std::string& bundleName, const TrainingObjectFacts& f
   else if (facts.kind == "GRADIENT") {
     throw std::invalid_argument("training gradient object requires its values");
   }
+  else if (kindCarriesValues(facts.kind)) {
+    throw std::invalid_argument("training value object requires its values");
+  }
   NamedTensor control;
   control.name = trainingObjectControlTensorName(bundleName);
   control.elementType = TensorElementType::UInt8;
@@ -507,7 +555,7 @@ admitTrainingObject(const TensorBundle& bundle, const std::string& expectedKind)
   const auto tensors = decodeTensorBundleViews(bundle);
   const auto controlName = trainingObjectControlTensorName(bundle.name);
   const auto valueName = trainingObjectValueTensorName(bundle.name);
-  const auto expectTensors = expectedKind == "GRADIENT" ? 2U : 1U;
+  const auto expectTensors = kindCarriesValues(expectedKind) ? 2U : 1U;
   if (tensors.size() != expectTensors) {
     throw std::invalid_argument("training object tensor count differs from its kind");
   }
@@ -533,12 +581,14 @@ admitTrainingObject(const TensorBundle& bundle, const std::string& expectedKind)
   const std::string wire(reinterpret_cast<const char*>(control->payload.data()),
                          control->payload.size());
   admission.facts = decodeTrainingObjectFacts(nativeParseJson(wire), expectedKind);
-  if (expectedKind == "GRADIENT") {
+  if (kindCarriesValues(expectedKind)) {
     if (values == nullptr || values->elementType != TensorElementType::Float32 ||
         values->shape.size() != 1 || values->shape.front() < 0 ||
         static_cast<std::uint64_t>(values->shape.front()) != admission.facts.elementCount ||
         values->payload.size() != admission.facts.elementCount * FLOAT32_BYTES) {
-      throw std::invalid_argument("training gradient values differ from its control");
+      throw std::invalid_argument(expectedKind == "GRADIENT"
+        ? "training gradient values differ from its control"
+        : "training object values differ from its control");
     }
   }
   return admission;

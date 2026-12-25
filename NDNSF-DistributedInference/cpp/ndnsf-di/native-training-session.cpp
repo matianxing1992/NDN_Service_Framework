@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -115,11 +116,14 @@ NativeTrainingSession::NativeTrainingSession(Admission admission)
       throw std::invalid_argument("single-replica training plan cannot carry network edges");
   }
   else {
-    // Multi-replica training drives the sealed synchronous-DP edge classes.
-    // The plan already sealed and validated the complete edge graph.
-    if (plan.spec.mode != TrainingReplicaMode::SyncDp)
+    // Multi-replica training drives the sealed edge classes. The plan already
+    // sealed and validated the complete edge graph.
+    if (plan.spec.mode != TrainingReplicaMode::SyncDp &&
+        plan.spec.mode != TrainingReplicaMode::FedAvg) {
       throw std::invalid_argument(
-        "training session admits a multi-replica synchronous DP plan only");
+        "training session admits a multi-replica synchronous DP or FedAvg plan only");
+    }
+    m_fedAvg = plan.spec.mode == TrainingReplicaMode::FedAvg;
     m_roles = roles;
     m_memberNames = roles;
     std::sort(m_memberNames.begin(), m_memberNames.end());
@@ -492,12 +496,17 @@ NativeTrainingSession::admitObject(const ObjectRequest& request, const TensorBun
   requireRoundFacts(facts, request.kind, request.writer);
   if (facts.bucket != request.bucket)
     throw std::invalid_argument("training object bucket differs from its sealed instance");
-  if (request.kind != "GRADIENT") return admission;
+  if (request.kind != "GRADIENT" && request.kind != "DELTA" && request.kind != "CANDIDATE")
+    return admission;
 
+  const auto candidate = request.kind == "CANDIDATE";
   const auto offset = m_buckets.offsets[static_cast<std::size_t>(request.bucket)];
   const auto count = m_buckets.counts[static_cast<std::size_t>(request.bucket)];
-  if (facts.elementOffset != offset || facts.elementCount != count)
-    throw std::invalid_argument("training contribution carries the wrong sealed slice");
+  if (facts.elementOffset != offset || facts.elementCount != count) {
+    throw std::invalid_argument(candidate
+      ? "training candidate carries the wrong sealed slice"
+      : "training contribution carries the wrong sealed slice");
+  }
   const auto valueName = trainingObjectValueTensorName(bundle.name);
   const NamedTensorView* values = nullptr;
   for (const auto& tensor : admission.tensors) {
@@ -505,8 +514,15 @@ NativeTrainingSession::admitObject(const ObjectRequest& request, const TensorBun
   }
   if (values == nullptr ||
       facts.bucketDigest != sha256TensorBytesView(values->payload)) {
-    throw std::invalid_argument("training contribution payload differs from its digest");
+    throw std::invalid_argument(candidate
+      ? "training candidate payload differs from its digest"
+      : "training contribution payload differs from its digest");
   }
+  if (candidate) return admission;
+
+  // A federated contribution may not misreport its sample count: it must be
+  // exactly the count the sealed plan assigns to that writer's shard.
+  if (m_fedAvg) requireSealedSampleCount(request.writer, facts.validSamples);
   // Every bucket of one writer carries the same contribution identity, so the
   // counts of a contribution are added exactly once and a conflicting duplicate
   // is refused before any value enters the sum.
@@ -519,6 +535,22 @@ NativeTrainingSession::admitObject(const ObjectRequest& request, const TensorBun
     }
   }
   return admission;
+}
+
+void
+NativeTrainingSession::requireSealedSampleCount(const std::string& writer,
+                                               std::uint64_t samples) const
+{
+  const auto position = std::find(m_roles.begin(), m_roles.end(), writer);
+  if (position == m_roles.end())
+    throw std::invalid_argument("training contribution names an unknown sealed role");
+  const auto index = static_cast<std::uint64_t>(std::distance(m_roles.begin(), position));
+  const auto& assignments = m_admission.plan->spec.roles;
+  const auto found = std::find_if(assignments.begin(), assignments.end(),
+    [index] (const TrainingRoleAssignment& entry) { return entry.roleIndex == index; });
+  if (found == assignments.end() || found->shard.count != samples) {
+    throw std::invalid_argument("training contribution count differs from the sealed shard");
+  }
 }
 
 std::optional<NativeTrainingAdvanceResult>
@@ -587,6 +619,24 @@ NativeTrainingSession::publishObject(const std::string& kind, std::uint64_t buck
 void
 NativeTrainingSession::publishOwnContribution()
 {
+  const std::string kind = m_fedAvg ? "DELTA" : "GRADIENT";
+  const auto& source = m_fedAvg ? m_localDelta : m_localGradient;
+  // The federated coordinator owns no sealed Delta edge: its own contribution
+  // stays inside this session and never travels over the network.
+  const bool publish = !(m_fedAvg && m_coordinator);
+  // The federated coordinator owns no sealed Delta output edge. Its own
+  // contribution is encoded under the sealed Delta tensor name its peers
+  // publish, so the ordered summation reads one value tensor name.
+  std::string localBundleName;
+  if (!publish) {
+    for (const auto& role : m_roles) {
+      if (role == m_admission.role) continue;
+      localBundleName = sealedInputEdge(kind, role).tensors.front();
+      break;
+    }
+    if (localBundleName.empty())
+      throw std::logic_error("training role has no sealed Delta edge to name its contribution");
+  }
   const auto bucketCount = m_buckets.bucketCount();
   std::vector<std::vector<float>> slices;
   std::vector<std::string> bucketDigests;
@@ -596,10 +646,9 @@ NativeTrainingSession::publishOwnContribution()
     const auto index = static_cast<std::size_t>(bucket);
     const auto offset = static_cast<std::size_t>(m_buckets.offsets[index]);
     const auto count = static_cast<std::size_t>(m_buckets.counts[index]);
-    if (offset + count > m_localGradient.size())
-      throw std::logic_error("training contribution exceeds the local gradient");
-    std::vector<float> slice(m_localGradient.begin() + offset,
-                             m_localGradient.begin() + offset + count);
+    if (offset + count > source.size())
+      throw std::logic_error("training contribution exceeds the local contribution");
+    std::vector<float> slice(source.begin() + offset, source.begin() + offset + count);
     bucketDigests.push_back(trainingValueDigest(slice));
     slices.push_back(std::move(slice));
   }
@@ -613,26 +662,30 @@ NativeTrainingSession::publishOwnContribution()
     {"buckets", bucketDigests}}));
 
   for (std::uint64_t bucket = 0; bucket < bucketCount; ++bucket) {
-    auto facts = baseFacts("GRADIENT", bucket);
+    auto facts = baseFacts(kind, bucket);
     facts.elementOffset = m_buckets.offsets[static_cast<std::size_t>(bucket)];
     facts.elementCount = m_buckets.counts[static_cast<std::size_t>(bucket)];
     facts.contributionDigest = m_localContributionDigest;
     facts.bucketDigest = bucketDigests[static_cast<std::size_t>(bucket)];
     facts.validSamples = m_localRoundSamples;
     facts.lossSum = m_localLossSum;
-    const auto edge = deriveTrainingObjectEdge(sealedOutputEdge("GRADIENT"), m_roundVersion,
-                                               bucket);
-    auto bundle = encodeTrainingObject(edge.tensors.front(), facts,
+    std::optional<DependencyEdge> edge;
+    if (publish) {
+      edge = deriveTrainingObjectEdge(sealedOutputEdge(kind), m_roundVersion, bucket);
+    }
+    const auto bundleName = edge ? edge->tensors.front() : localBundleName;
+    auto bundle = encodeTrainingObject(bundleName, facts,
                                        slices[static_cast<std::size_t>(bucket)]);
-    const auto key = objectKey("GRADIENT", m_admission.role, bucket);
+    const auto key = objectKey(kind, m_admission.role, bucket);
     auto slot = m_retained.emplace(key, std::move(bundle));
     if (!slot.second)
       throw std::logic_error("training role published one bucket twice");
     // The own contribution goes through the same layout and numeric admission
     // as a remote one; it never travels back over the network.
-    const ObjectRequest request{key, "GRADIENT", m_admission.role, bucket, false};
+    const ObjectRequest request{key, kind, m_admission.role, bucket, false};
     m_admitted.emplace(key, admitObject(request, slot.first->second));
-    m_transport->io->publishOutput(m_transport->sessionId, edge, slot.first->second);
+    if (edge) m_transport->io->publishOutput(m_transport->sessionId, *edge,
+                                             slot.first->second);
   }
 }
 
@@ -701,6 +754,182 @@ NativeTrainingSession::aggregateContributions()
 }
 
 void
+NativeTrainingSession::aggregateDeltas()
+{
+  const auto bucketCount = m_buckets.bucketCount();
+  // Every sealed role must have contributed exactly one object per bucket; a
+  // missing member aborts the round before any denominator is formed.
+  for (const auto& role : m_roles) {
+    if (m_contributions.count(role) == 0)
+      throw std::runtime_error("training round aborted: a member contribution is missing");
+    for (std::uint64_t bucket = 0; bucket < bucketCount; ++bucket) {
+      if (m_admitted.count(objectKey("DELTA", role, bucket)) == 0)
+        throw std::runtime_error("training round aborted: a member bucket is missing");
+    }
+  }
+  if (m_state.parameters.size() != static_cast<std::size_t>(m_buckets.parameterCount))
+    throw std::logic_error("training state does not match the sealed bucket table");
+
+  // Each contribution's count is added exactly once, in sealed role order.
+  std::uint64_t samples = 0;
+  double lossSum = 0.0;
+  m_candidateContributionDigests.clear();
+  m_candidateContributionSamples.clear();
+  for (const auto& role : m_roles) {
+    const auto& facts = m_contributions.at(role);
+    samples += facts.validSamples;
+    lossSum += facts.lossSum;
+    m_candidateContributionDigests.push_back(facts.contributionDigest);
+    m_candidateContributionSamples.push_back(facts.validSamples);
+  }
+  if (samples == 0)
+    throw std::runtime_error("training round has no valid sample");
+
+  // theta' = theta_t + sum(n_i * delta_i) / sum(n_i). Every rank is weighted and
+  // summed in sealed role order and divided exactly once by the total sample
+  // count. The flat parameter deltas average a LoRA A delta and a LoRA B delta
+  // separately; the composed BA of two members is never averaged.
+  std::vector<double> total(m_state.parameters.size(), 0.0);
+  for (std::uint64_t bucket = 0; bucket < bucketCount; ++bucket) {
+    const auto index = static_cast<std::size_t>(bucket);
+    std::vector<TrainingObjectAdmission> ordered;
+    ordered.reserve(m_roles.size());
+    for (const auto& role : m_roles)
+      ordered.push_back(m_admitted.at(objectKey("DELTA", role, bucket)));
+    const auto& first = m_retained.at(objectKey("DELTA", m_roles.front(), bucket));
+    const auto contributions = trainingValueContributions(
+      ordered, trainingObjectValueTensorName(first.name));
+    const auto count = static_cast<std::size_t>(m_buckets.counts[index]);
+    const auto offset = static_cast<std::size_t>(m_buckets.offsets[index]);
+    for (std::size_t role = 0; role < contributions.size(); ++role) {
+      const auto weight =
+        static_cast<double>(m_contributions.at(m_roles[role]).validSamples);
+      const auto& payload = contributions[role].front().payload;
+      for (std::size_t element = 0; element < count; ++element) {
+        float value = 0.0f;
+        std::memcpy(&value, payload.data() + element * sizeof(float), sizeof(float));
+        total[offset + element] += weight * static_cast<double>(value);
+      }
+    }
+  }
+
+  m_candidate = m_state;
+  m_candidate.adam = {};
+  m_candidate.updates = m_state.updates + 1;
+  for (std::size_t index = 0; index < total.size(); ++index) {
+    const auto value = static_cast<double>(m_state.parameters[index]) +
+                       total[index] / static_cast<double>(samples);
+    if (!std::isfinite(value))
+      throw std::runtime_error("aggregated training candidate is non-finite");
+    m_candidate.parameters[index] = static_cast<float>(value);
+  }
+  const auto loss = lossSum / static_cast<double>(samples);
+  if (!std::isfinite(loss))
+    throw std::runtime_error("normalized training loss is non-finite");
+
+  m_roundSamples = samples;
+  m_roundLossSum = loss;
+  m_candidateDigest = nativeTrainingParameterDigest(m_admission.program.layout(),
+                                                    m_candidate.parameters);
+}
+
+void
+NativeTrainingSession::publishCandidate()
+{
+  const auto bucketCount = m_buckets.bucketCount();
+  for (std::uint64_t bucket = 0; bucket < bucketCount; ++bucket) {
+    const auto index = static_cast<std::size_t>(bucket);
+    const auto offset = static_cast<std::size_t>(m_buckets.offsets[index]);
+    const auto count = static_cast<std::size_t>(m_buckets.counts[index]);
+    if (offset + count > m_candidate.parameters.size())
+      throw std::logic_error("training candidate exceeds the aggregated parameters");
+    const std::vector<float> slice(m_candidate.parameters.begin() + offset,
+                                   m_candidate.parameters.begin() + offset + count);
+    auto facts = baseFacts("CANDIDATE", bucket);
+    facts.elementOffset = m_buckets.offsets[index];
+    facts.elementCount = m_buckets.counts[index];
+    facts.bucketDigest = trainingValueDigest(slice);
+    facts.candidateDigest = m_candidateDigest;
+    facts.parameterCount = m_admission.program.layout().parameterCount();
+    facts.contributionDigests = m_candidateContributionDigests;
+    facts.contributionSamples = m_candidateContributionSamples;
+    facts.totalValidSamples = m_roundSamples;
+    publishObject("CANDIDATE", bucket, facts, slice);
+  }
+}
+
+void
+NativeTrainingSession::verifyCandidate()
+{
+  const auto coordinator = m_admission.plan->coordinatorRole();
+  const auto bucketCount = m_buckets.bucketCount();
+  const auto parameterCount = static_cast<std::size_t>(m_buckets.parameterCount);
+  const auto& layout = m_admission.program.layout();
+  const auto& first = m_admitted.at(objectKey("CANDIDATE", coordinator, 0)).facts;
+  if (first.parameterCount != layout.parameterCount())
+    throw std::invalid_argument("training candidate parameter count differs from the layout");
+  if (first.contributionDigests.size() != m_roles.size() ||
+      first.contributionSamples.size() != m_roles.size()) {
+    throw std::invalid_argument("training candidate member count differs from the sealed roles");
+  }
+  std::uint64_t total = 0;
+  for (const auto count : first.contributionSamples) {
+    if (count > std::numeric_limits<std::uint64_t>::max() - total)
+      throw std::overflow_error("training candidate sample total overflows uint64");
+    total += count;
+  }
+  if (total != first.totalValidSamples)
+    throw std::invalid_argument("training candidate sample total is inconsistent");
+  const auto position = std::find(m_roles.begin(), m_roles.end(), m_admission.role);
+  if (position == m_roles.end())
+    throw std::logic_error("training role is outside the sealed roles");
+  const auto own = static_cast<std::size_t>(std::distance(m_roles.begin(), position));
+  if (first.contributionDigests[own] != m_localContributionDigest ||
+      first.contributionSamples[own] != m_localRoundSamples) {
+    throw std::invalid_argument("training candidate misreports this member's contribution");
+  }
+
+  std::vector<float> parameters(parameterCount, 0.0f);
+  for (std::uint64_t bucket = 0; bucket < bucketCount; ++bucket) {
+    const auto index = static_cast<std::size_t>(bucket);
+    const auto key = objectKey("CANDIDATE", coordinator, bucket);
+    const auto& facts = m_admitted.at(key).facts;
+    if (facts.candidateDigest != first.candidateDigest ||
+        facts.contributionDigests != first.contributionDigests ||
+        facts.contributionSamples != first.contributionSamples ||
+        facts.totalValidSamples != first.totalValidSamples ||
+        facts.parameterCount != first.parameterCount) {
+      throw std::invalid_argument("training candidate buckets disagree");
+    }
+    const auto valueName = trainingObjectValueTensorName(m_retained.at(key).name);
+    const NamedTensorView* values = nullptr;
+    for (const auto& tensor : m_admitted.at(key).tensors) {
+      if (tensor.name == valueName) values = &tensor;
+    }
+    const auto count = static_cast<std::size_t>(m_buckets.counts[index]);
+    if (values == nullptr || values->payload.size() != count * sizeof(float))
+      throw std::invalid_argument("training candidate carries no admitted values");
+    const auto offset = static_cast<std::size_t>(m_buckets.offsets[index]);
+    for (std::size_t element = 0; element < count; ++element) {
+      float value = 0.0f;
+      std::memcpy(&value, values->payload.data() + element * sizeof(float), sizeof(float));
+      if (!std::isfinite(value))
+        throw std::invalid_argument("training candidate holds a non-finite value");
+      parameters[offset + element] = value;
+    }
+  }
+  if (nativeTrainingParameterDigest(layout, parameters) != first.candidateDigest)
+    throw std::invalid_argument("training candidate differs from its recomputed digest");
+
+  m_candidate = m_state;
+  m_candidate.adam = {};
+  m_candidate.updates = m_state.updates + 1;
+  m_candidate.parameters = std::move(parameters);
+  m_candidateDigest = first.candidateDigest;
+  m_roundSamples = first.totalValidSamples;
+}
+
+void
 NativeTrainingSession::clearRound()
 {
   m_fetches.clear();
@@ -708,11 +937,14 @@ NativeTrainingSession::clearRound()
   m_retained.clear();
   m_contributions.clear();
   m_localGradient.clear();
+  m_localDelta.clear();
   m_localLossSum = 0.0;
   m_localRoundSamples = 0;
   m_localContributionDigest.clear();
   m_candidate = TrainingLocalState{};
   m_candidateDigest.clear();
+  m_candidateContributionDigests.clear();
+  m_candidateContributionSamples.clear();
   m_roundSamples = 0;
   m_roundLossSum = 0.0;
   m_advanceDigest.clear();
@@ -782,6 +1014,37 @@ NativeTrainingSession::advanceMulti()
         if (m_admission.executionGuard) m_admission.executionGuard();
         report("computing");
         const auto& range = step.range;
+        if (m_fedAvg) {
+          // One full local traversal from the committed theta_t on this role's
+          // own working copy: a per-batch mean gradient over the actual valid
+          // samples, applied immediately by plain SGD without momentum. No
+          // gradient leaves this role between batches or between members.
+          if (range.begin != 0 ||
+              range.count != static_cast<std::uint64_t>(step.load.reader->sampleCount())) {
+            throw std::invalid_argument(
+              "training federated shard range does not cover its admitted shard");
+          }
+          TrainingStepStats stats;
+          const auto local = m_executor->runFedAvgEpoch(
+            m_state, *step.load.reader, static_cast<std::size_t>(range.batchRows), &stats);
+          if (local.parameters.size() != m_state.parameters.size())
+            throw std::logic_error("training local epoch changed the parameter count");
+          // Delta_i = theta_i,local - theta_t, computed once and never exchanged.
+          m_localDelta.resize(m_state.parameters.size());
+          for (std::size_t index = 0; index < m_localDelta.size(); ++index) {
+            const auto delta = static_cast<double>(local.parameters[index]) -
+                               static_cast<double>(m_state.parameters[index]);
+            if (!std::isfinite(delta))
+              throw std::runtime_error("training local delta is non-finite");
+            m_localDelta[index] = static_cast<float>(delta);
+          }
+          m_localLossSum = stats.lossSum;
+          m_localRoundSamples = stats.validSamples;
+          m_localBatches += stats.batches;
+          m_localValidSamples += stats.validSamples;
+          m_phase = RoundPhase::Publish;
+          break;
+        }
         const auto stats = m_executor->computeDpRange(m_state, *step.load.reader,
           static_cast<std::size_t>(range.begin), static_cast<std::size_t>(range.count),
           static_cast<std::size_t>(range.batchRows));
@@ -800,6 +1063,26 @@ NativeTrainingSession::advanceMulti()
         break;
       }
       case RoundPhase::Collect: {
+        if (m_fedAvg) {
+          if (!m_coordinator) {
+            // A member never reads another member's Delta; it waits for the
+            // coordinator's Candidate instead.
+            m_phase = RoundPhase::Candidate;
+            break;
+          }
+          std::vector<ObjectRequest> requests;
+          for (const auto& role : m_roles) {
+            if (role == m_admission.role) continue;
+            for (std::uint64_t bucket = 0; bucket < m_buckets.bucketCount(); ++bucket) {
+              requests.push_back(ObjectRequest{objectKey("DELTA", role, bucket), "DELTA",
+                                               role, bucket, false});
+            }
+          }
+          if (const auto wait = awaitObjects(requests)) return *wait;
+          aggregateDeltas();
+          m_phase = RoundPhase::Candidate;
+          break;
+        }
         std::vector<ObjectRequest> requests;
         for (const auto& role : m_roles) {
           if (role == m_admission.role) continue;
@@ -810,6 +1093,24 @@ NativeTrainingSession::advanceMulti()
         }
         if (const auto wait = awaitObjects(requests)) return *wait;
         aggregateContributions();
+        report("ready");
+        m_phase = RoundPhase::Ready;
+        break;
+      }
+      case RoundPhase::Candidate: {
+        if (m_coordinator) {
+          publishCandidate();
+          report("ready");
+          m_phase = RoundPhase::Ready;
+          break;
+        }
+        std::vector<ObjectRequest> requests;
+        for (std::uint64_t bucket = 0; bucket < m_buckets.bucketCount(); ++bucket) {
+          requests.push_back(ObjectRequest{objectKey("CANDIDATE", coordinator, bucket),
+                                           "CANDIDATE", coordinator, bucket, false});
+        }
+        if (const auto wait = awaitObjects(requests)) return *wait;
+        verifyCandidate();
         report("ready");
         m_phase = RoundPhase::Ready;
         break;

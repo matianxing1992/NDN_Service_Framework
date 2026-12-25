@@ -68,7 +68,8 @@ deriveTrainingObjectEdge(const DependencyEdge& sealed, std::uint64_t step,
 /** Facts one protected training object carries in its control tensor. */
 struct TrainingObjectFacts
 {
-  /** START, GRADIENT, READY, DECISION, APPLIED, ADVANCE or COMPLETE. */
+  /** START, GRADIENT, DELTA, CANDIDATE, READY, DECISION, APPLIED, ADVANCE or
+   *  COMPLETE. */
   std::string kind;
   std::string planDigest;
   std::string requestId;
@@ -79,7 +80,7 @@ struct TrainingObjectFacts
   std::string writer;
   std::uint64_t bucket = 0;
   std::uint64_t bucketCount = 0;
-  // GRADIENT
+  // GRADIENT, DELTA
   std::uint64_t elementOffset = 0;
   std::uint64_t elementCount = 0;
   /** Digest over the writer's complete contribution; identical in every
@@ -93,6 +94,13 @@ struct TrainingObjectFacts
   std::string stateDigest;
   std::uint64_t parameterCount = 0;
   std::vector<std::string> members;
+  // CANDIDATE reuses elementOffset, elementCount, bucketDigest, candidateDigest
+  // and parameterCount above; it adds the per-contribution identity in sealed
+  // role order.
+  /** One contribution digest per sealed role, in sealed role order. */
+  std::vector<std::string> contributionDigests;
+  /** One valid sample count per sealed role, in sealed role order. */
+  std::vector<std::uint64_t> contributionSamples;
   // READY, DECISION, APPLIED, ADVANCE, COMPLETE
   std::string candidateDigest;
   std::uint64_t version = 0;
@@ -139,8 +147,9 @@ struct TrainingObjectAdmission
 /**
  * Admit one fetched training object for its exact kind.
  *
- * The bundle must carry exactly the control tensor of the kind and, for a
- * GRADIENT object, exactly one float32 value tensor of the sealed element count.
+ * The bundle must carry exactly the control tensor of the kind and, for a value
+ * carrying kind (GRADIENT, DELTA or CANDIDATE), exactly one float32 value tensor
+ * of the sealed element count.
  *
  * @throws std::invalid_argument on any disagreement.
  */

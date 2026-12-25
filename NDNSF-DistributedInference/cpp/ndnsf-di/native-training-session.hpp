@@ -149,6 +149,11 @@ public:
   const std::string& planDigest() const noexcept { return m_planDigest; }
   /** Committed global version; zero before the first commit. */
   std::uint64_t committedVersion() const noexcept { return m_committedVersion; }
+  /** Sample-weighted global loss of the version this round aggregated from, as
+   *  held by the role that aggregated the round. It is never written into a
+   *  member-local loss field and never travels on a Delta, Ready, Candidate or
+   *  Decision object; zero before this role aggregated a round. */
+  double globalRoundLoss() const noexcept { return m_roundLossSum; }
   bool terminal() const noexcept { return m_terminal; }
   /** Whether the first local step has already started. */
   bool started() const noexcept { return m_started; }
@@ -219,6 +224,9 @@ private:
     Compute,
     Publish,
     Collect,
+    /** FedAvg only: the coordinator publishes CANDIDATE and a member verifies
+     *  it before it publishes Ready. */
+    Candidate,
     Ready,
     Decide,
     Decision,
@@ -317,6 +325,26 @@ private:
   void
   aggregateContributions();
 
+  /** FedAvg: aggregate every admitted Delta, including this role's own, as
+   *  theta' = theta_t + sum(n_i * delta_i) / sum(n_i) in sealed role order with
+   *  a single division. */
+  void
+  aggregateDeltas();
+
+  /** FedAvg: publish the aggregated candidate, one object per sealed bucket. */
+  void
+  publishCandidate();
+
+  /** FedAvg: verify every admitted Candidate bucket of this round and install
+   *  the candidate a member commits after its Ready. */
+  void
+  verifyCandidate();
+
+  /** FedAvg: require one contribution's valid sample count to be exactly the
+   *  sample count the sealed plan assigns to that writer's shard. */
+  void
+  requireSealedSampleCount(const std::string& writer, std::uint64_t samples) const;
+
   /** Encode the object key of one read. */
   static std::string
   objectKey(const std::string& kind, const std::string& writer, std::uint64_t bucket);
@@ -330,6 +358,8 @@ private:
   std::string m_planDigest;
   std::uint64_t m_totalSteps = 0;
   bool m_coordinator = false;
+  /** Multi-replica federated averaging; false for DP and single-replica. */
+  bool m_fedAvg = false;
   std::unique_ptr<TrainingLocalExecutor> m_executor;
   std::unique_ptr<TrainingStateStore> m_store;
   TrainingLocalState m_state;
@@ -363,12 +393,18 @@ private:
   std::map<std::string, TrainingObjectFacts> m_contributions;
   /** This role's own accumulated gradient sum, loss sum and valid samples. */
   std::vector<float> m_localGradient;
+  /** FedAvg: this role's own delta theta_local - theta_t, in parameter order. */
+  std::vector<float> m_localDelta;
   double m_localLossSum = 0.0;
   std::uint64_t m_localRoundSamples = 0;
   std::string m_localContributionDigest;
   /** Candidate of this round and its canonical parameter digest. */
   TrainingLocalState m_candidate;
   std::string m_candidateDigest;
+  /** FedAvg: per-contribution identity of the aggregated candidate, in sealed
+   *  role order; every Candidate bucket carries it. */
+  std::vector<std::string> m_candidateContributionDigests;
+  std::vector<std::uint64_t> m_candidateContributionSamples;
   /** Total valid samples of the aggregated round; divided exactly once. */
   std::uint64_t m_roundSamples = 0;
   double m_roundLossSum = 0.0;
