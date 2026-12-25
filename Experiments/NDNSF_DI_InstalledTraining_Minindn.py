@@ -210,7 +210,7 @@ def wait_for_provider_ready(process, log: Path, statistics: Path, timeout: float
     raise RuntimeError(f"timeout waiting for provider readiness: {log}")
 
 
-def policy_text(controller: str, authority: str, user: str, provider: str, service: str,
+def policy_text(controller: str, authority: str, user: str, providers: list[str], service: str,
                 grant_services: tuple[str, ...] = ()) -> str:
     """Controller policy for this deployment.
 
@@ -219,16 +219,20 @@ def policy_text(controller: str, authority: str, user: str, provider: str, servi
     for the served service *and* for the execution-lease service once it runs
     `--selection-provisioned`, and the requester reaches that lease service
     through the same policy; the maintained native deployment preparation
-    (`Experiments/prepare-native-deployment.py`) grants it the same way.
+    (`Experiments/prepare-native-deployment.py`) grants it the same way.  Every
+    Provider identity of a multi-Provider run gets its own provider policy.
     """
     provider_services = "\n  ".join([service, PROBE_SERVICE_PROBE, *grant_services])
     user_services = "\n  ".join([service, PROBE_SERVICE_PROBE, AUTHORITY_SERVICE,
                                  *grant_services])
+    provider_policies = "".join(
+        f" provider-policy\n {{\n  for {provider}\n  allow {{ {provider_services} }}\n }}\n"
+        for provider in providers)
     return (
         f"name {controller}/NDNSF/ControllerPolicy/v1\n\n"
         "provider-policies\n{\n"
         f" provider-policy\n {{\n  for {authority}\n  allow {{ {AUTHORITY_SERVICE} }}\n }}\n"
-        f" provider-policy\n {{\n  for {provider}\n  allow {{ {provider_services} }}\n }}\n"
+        f"{provider_policies}"
         "}\n\n"
         "user-policies\n{\n"
         f" user-policy\n {{\n  for {user}\n  allow {{ {user_services} }}\n }}\n"
@@ -244,6 +248,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--namespace", default="/example/hello")
     parser.add_argument("--service", default=PROBE_SERVICE)
     parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--providers", type=int, default=1,
+                        help="number of installed Providers (logical training roles) to start; "
+                             "each gets its own identity, credentials and training configuration")
     parser.add_argument("--run-for-ms", type=int, default=900000)
     parser.add_argument("--startup-timeout", type=float, default=120.0)
     parser.add_argument("--verify-timeout", type=float, default=900.0)
@@ -284,6 +291,14 @@ def main(argv: list[str] | None = None) -> int:
     provider = namespace + "/provider"
     group = namespace + "/group"
     service = args.service
+    if not 1 <= args.providers <= 4:
+        raise SystemExit("--providers must be between 1 and 4 (the star topology has four "
+                         "Provider nodes)")
+    # One identity per logical training role. A single Provider keeps the
+    # original identity, directory and node names unchanged.
+    providers = [provider] if args.providers == 1 else [f"{provider}{index}"
+                                                        for index in range(args.providers)]
+    provider_nodes = [f"provider{index}" for index in range(args.providers)]
 
     work = args.work_root.resolve()
     work.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -293,36 +308,47 @@ def main(argv: list[str] | None = None) -> int:
     bootstrap = work / "bootstrap"
     authority_dir = work / "authority"
     requester_dir = work / "requester"
-    provider_dir = work / "provider"
-    for directory in (authority_dir, requester_dir, provider_dir):
+    provider_dirs = ([work / "provider"] if args.providers == 1
+                     else [work / f"provider{index}" for index in range(args.providers)])
+    for directory in (authority_dir, requester_dir, *provider_dirs):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    homes = {node: work / "homes" / node for node in ("router", "requester", "provider0")}
+    homes = {node: work / "homes" / node
+             for node in ("router", "requester", *provider_nodes)}
 
     record: dict = {"schema": "ndnsf-di-installed-training-minindn-v1",
                     "prefix": str(prefix), "work_root": str(work),
                     "topology": str(topology), "topology_sha256": digest_bytes(topology.read_bytes()),
                     "namespace": namespace, "service": service, "steps": args.steps,
+                    "providers": args.providers,
                     "identities": {"controller": controller, "authority": authority,
-                                   "requester": user, "provider": provider, "group": group},
+                                   "requester": user, "provider": provider,
+                                   "providers": providers, "group": group},
                     "phases": {}}
     record["diagnostics"] = {"actor_log": args.actor_log, "actor_env": dict(actor_env)}
 
     # 1. Probe material (no actors required; its digests bind the deployment configuration).
     started = time.monotonic()
-    prepared = run([str(probe), "prepare", "--work-root", str(probe_root),
-                    "--requester-identity", user, "--provider-identity", provider],
-                   cwd=work, timeout=300)
+    prepare_command = [str(probe), "prepare", "--work-root", str(probe_root),
+                       "--requester-identity", user]
+    for identity in providers:
+        prepare_command += ["--provider-identity", identity]
+    if args.providers > 1:
+        prepare_command += ["--steps", str(args.steps)]
+    prepared = run(prepare_command, cwd=work, timeout=300)
     prepare_text = prepared.stdout.decode(errors="replace")
     (evidence / "probe-prepare.log").write_text(prepare_text, encoding="utf-8")
     record["phases"]["prepare"] = {
         "seconds": round(time.monotonic() - started, 3),
         "exit": prepared.returncode,
+        "command": prepare_command,
         "lines": [line for line in prepare_text.splitlines()
                   if line.startswith(("PROGRAM_DIGEST", "LAYOUT_DIGEST", "INITIALIZER_DIGEST",
                                       "FROZEN_BASE_DIGEST", "TRAINING_SOURCE_DIGEST",
                                       "TRAINING_GRAPH_DIGEST", "PREDICTION_SOURCE_DIGEST",
                                       "PREDICTION_GRAPH_DIGEST", "SHARD", "SUPPORTED_STEPS",
-                                      "PROVIDER_ARG", "PROVIDER_NOTE", "CONTROLLER_GRANT_SERVICE",
+                                      "REPLICAS", "LAYOUT_STEPS",
+                                      "PROVIDER_ARG", "PROVIDER_ROLE", "PROVIDER_NOTE",
+                                      "CONTROLLER_GRANT_SERVICE",
                                       "CONTROLLER_NOTE", "VERIFY_COMMAND"))],
     }
     if prepared.returncode != 0:
@@ -338,9 +364,21 @@ def main(argv: list[str] | None = None) -> int:
             if name and name not in grant_services:
                 grant_services.append(name)
 
-    provider_arguments: list[str] = []
-    skip_next = False
+    # The probe prints the Provider arguments it knows the training path needs:
+    # shared flags once, and one line per Provider identity when a work root
+    # serves several roles.
+    shared_provider_arguments: list[str] = []
+    role_provider_arguments: dict[int, list[str]] = {}
+    role_provider_identities: dict[int, str] = {}
     for line in prepare_text.splitlines():
+        if line.startswith("PROVIDER_ARG_ROLE "):
+            tokens = shlex.split(line[len("PROVIDER_ARG_ROLE "):])
+            if len(tokens) < 3:
+                raise SystemExit(f"malformed PROVIDER_ARG_ROLE line: {line}")
+            role = int(tokens[0])
+            role_provider_identities[role] = tokens[1]
+            role_provider_arguments.setdefault(role, []).extend(tokens[2:])
+            continue
         if not line.startswith("PROVIDER_ARG "):
             continue
         tokens = shlex.split(line[len("PROVIDER_ARG "):])
@@ -351,9 +389,21 @@ def main(argv: list[str] | None = None) -> int:
             continue  # --config selects this mode; it already implies serve + provisioned
         if option == "--selection-offer-key-file":
             continue  # deployment-owned credential, supplied below
-        provider_arguments.append(option)
+        shared_provider_arguments.append(option)
         if len(tokens) > 1:
-            provider_arguments.append(tokens[1])
+            shared_provider_arguments.append(tokens[1])
+    if role_provider_arguments:
+        for role, identity in role_provider_identities.items():
+            if identity != providers[role]:
+                raise SystemExit(f"probe printed role {role} for {identity}, expected "
+                                 f"{providers[role]}")
+        if sorted(role_provider_arguments) != list(range(args.providers)):
+            raise SystemExit("probe printed one argument line per role: "
+                             f"{sorted(role_provider_arguments)}")
+        per_role_arguments = {role: shared_provider_arguments + role_provider_arguments[role]
+                              for role in role_provider_arguments}
+    else:
+        per_role_arguments = {0: list(shared_provider_arguments)}
     manifest = json.loads((probe_root / "probe-manifest.json").read_text())
     train_catalog = json.loads(Path(manifest["training_catalog"]).read_text())
     predict_catalog = json.loads(Path(manifest["prediction_catalog"]).read_text())
@@ -366,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
                               for catalog in (train_catalog, predict_catalog))
 
     # 2. Credentials and configuration files.
-    identities = [controller, authority, user, provider]
+    identities = [controller, authority, user, *providers]
     certificates = provision_identities(bootstrap, namespace, identities, ndnsec)
     cert_files: dict[str, dict[str, Path]] = {}
     for identity, pair in certificates.items():
@@ -377,8 +427,11 @@ def main(argv: list[str] | None = None) -> int:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(certificate)
             cert_files[identity][kind] = path
-    owner = {"router": {controller, authority}, "requester": {user}, "provider0": {provider}}
-    default_identity = {"router": controller, "requester": user, "provider0": provider}
+    owner = {"router": {controller, authority}, "requester": {user}}
+    default_identity = {"router": controller, "requester": user}
+    for node, identity in zip(provider_nodes, providers):
+        owner[node] = {identity}
+        default_identity[node] = identity
     record["homes"] = [clone_home(bootstrap, homes[node], owner[node], ndnsec,
                                   default_identity[node]) for node in sorted(homes)]
     for node, home in homes.items():
@@ -386,8 +439,12 @@ def main(argv: list[str] | None = None) -> int:
 
     authority_private, authority_public = ed25519_keypair(authority_dir, "authority")
     requester_private, requester_public = ed25519_keypair(requester_dir, "requester")
-    recipient_private, recipient_public = ed25519_keypair(provider_dir, "recipient")
-    offer_private, offer_public = ed25519_keypair(provider_dir, "offer")
+    # Every Provider owns its own recipient (NAC decryption) and offer-signing key.
+    recipient_keys: dict[str, tuple[Path, Path]] = {}
+    offer_keys: dict[str, tuple[Path, Path]] = {}
+    for identity, directory in zip(providers, provider_dirs):
+        recipient_keys[identity] = ed25519_keypair(directory, "recipient")
+        offer_keys[identity] = ed25519_keypair(directory, "offer")
     content_key = authority_dir / "content.key"
     content_key.write_bytes(os.urandom(32))
     content_key.chmod(0o600)
@@ -399,15 +456,25 @@ def main(argv: list[str] | None = None) -> int:
     write_text(trust_schema, render_anchored_probe_validation_schema(
         namespace, anchors, sync_prefix=group))
     policy = work / "controller-policy.conf"
-    write_text(policy, policy_text(controller, authority, user, provider, service,
+    write_text(policy, policy_text(controller, authority, user, providers, service,
                                    tuple(grant_services)))
 
-    provider_signing_key = provider + "/KEY/" + ECDSA_SIGNING_KEY_ID
-    provider_certificate, provider_key_prefix = certificate_names(
-        bootstrap, provider_signing_key, ndnsec)
-    if provider_key_prefix != provider_signing_key:
-        raise SystemExit(f"provider signing key prefix mismatch: {provider_key_prefix}")
-    offer_key_id = public_key_id(offer_public)
+    offer_entries = []
+    offer_key_files: dict[str, str] = {}
+    for identity in providers:
+        signing_key = identity + "/KEY/" + ECDSA_SIGNING_KEY_ID
+        certificate, key_prefix = certificate_names(bootstrap, signing_key, ndnsec)
+        if key_prefix != signing_key:
+            raise SystemExit(f"provider signing key prefix mismatch: {key_prefix}")
+        offer_key_id = public_key_id(offer_keys[identity][1])
+        offer_key_files[offer_key_id] = str(offer_keys[identity][1])
+        offer_entries.append({
+            "provider": identity,
+            "service": service,
+            "keyLocatorPrefix": key_prefix,
+            "signerKeyId": offer_key_id,
+            "certificateName": certificate,
+        })
     candidate_id = hashlib.sha256(f"installed-training-probe:{work}".encode()).hexdigest()
     candidate_digest = "sha256:" + candidate_id
     offer_policy = {
@@ -415,13 +482,7 @@ def main(argv: list[str] | None = None) -> int:
         "candidateId": candidate_id,
         "candidateDigest": candidate_digest,
         "trustSchema": group + "/trust",
-        "entries": [{
-            "provider": provider,
-            "service": service,
-            "keyLocatorPrefix": provider_key_prefix,
-            "signerKeyId": offer_key_id,
-            "certificateName": provider_certificate,
-        }],
+        "entries": offer_entries,
     }
 
     authority_config = {
@@ -454,7 +515,8 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 for catalog in (train_catalog, predict_catalog)
             },
-            "recipient_public_key_files": {provider: str(recipient_public)},
+            "recipient_public_key_files": {identity: str(recipient_keys[identity][1])
+                                           for identity in providers},
         },
     }
     authority_config_path = authority_dir / "authority.json"
@@ -477,7 +539,7 @@ def main(argv: list[str] | None = None) -> int:
         },
         "offer_admission": {
             "policy": offer_policy,
-            "public_key_files": {offer_key_id: str(offer_public)},
+            "public_key_files": offer_key_files,
             "candidate_digest": candidate_digest,
         },
         "limits": {
@@ -504,7 +566,7 @@ def main(argv: list[str] | None = None) -> int:
             "max_reentries": 1,
             "no_progress_ms": 120000,
             "max_segments": 4096,
-            "provider_names": [provider],
+            "provider_names": list(providers),
         },
     }
     requester_config_path = requester_dir / "requester.json"
@@ -513,57 +575,77 @@ def main(argv: list[str] | None = None) -> int:
     # The installed Provider resolves its protected-grant credentials from a
     # trust-root registry that sits beside the authority public-key hint, and it
     # reads the referenced key relative to the registry's grandparent directory.
-    provider_authority_hint = provider_dir / "authority-public.pem"
-    shutil.copyfile(authority_public, provider_authority_hint)
+    # Every Provider gets its own registry, recipient key map, local
+    # configuration and statistics file.
     registry_key = work / "authority-public.pem"
     shutil.copyfile(authority_public, registry_key)
-    write_json(provider_dir / "trust-root-registry-v1.json", {
-        "schemaVersion": 1,
-        "status": "CONFIGURED",
-        "artifactPolicyAuthority": {
-            "acceptedModelFamilies": [train_catalog["model"]["model_name"],
-                                      predict_catalog["model"]["model_name"]],
-            "authorityId": authority,
-            "grantSchema": "ndnsf-di-key-grant-v1",
-            "keyId": "installed-training-probe-artifact-policy-ed25519",
-            "protectionEpochs": [PROTECTION_EPOCH],
-            "publicKeyAlgorithm": "ed25519",
-            "publicKeyPath": registry_key.name,
-            "publicKeySha256": digest_bytes(registry_key.read_bytes()),
-            "signatureAlgorithm": "ed25519",
-        },
-    }, 0o600)
-
-    recipient_map = provider_dir / "recipient-key-map.json"
-    write_json(recipient_map, {provider: str(recipient_private)}, 0o600)
     controller_certificate = work / "certs" / "controller-certificate.cert"
     shutil.copyfile(cert_files[controller]["rsa"], controller_certificate)
-    statistics_path = evidence / "provider-statistics.jsonl"
-    local_provider_arguments = [
-        "--provider", provider, "--service", service, "--group", group,
-        "--controller", controller, "--trust-schema", str(trust_schema),
-        "--selection-offer-key-file", str(offer_private),
-        "--statistics-file", str(statistics_path),
-        "--run-for-ms", str(args.run_for_ms),
-    ] + provider_arguments
-    local_provider_config = {
-        "schema": "ndnsf-di-local-provider-v1",
-        "credential_home": str(homes["provider0"]),
-        "client_transport": "unix:///run/nfd/provider0.sock",
-        "controller_certificate_file": str(controller_certificate),
-        "grant_authority_public_key_file": str(provider_authority_hint),
-        "recipient_key_map_file": str(recipient_map),
-        "arguments": local_provider_arguments,
-    }
-    local_provider_path = provider_dir / "local-provider.json"
-    write_json(local_provider_path, local_provider_config, 0o600)
-    record["provider_arguments"] = local_provider_arguments
+    provider_configurations: list[dict] = []
+    for role, (identity, directory, node) in enumerate(zip(providers, provider_dirs,
+                                                           provider_nodes)):
+        provider_authority_hint = directory / "authority-public.pem"
+        shutil.copyfile(authority_public, provider_authority_hint)
+        write_json(directory / "trust-root-registry-v1.json", {
+            "schemaVersion": 1,
+            "status": "CONFIGURED",
+            "artifactPolicyAuthority": {
+                "acceptedModelFamilies": [train_catalog["model"]["model_name"],
+                                          predict_catalog["model"]["model_name"]],
+                "authorityId": authority,
+                "grantSchema": "ndnsf-di-key-grant-v1",
+                "keyId": "installed-training-probe-artifact-policy-ed25519",
+                "protectionEpochs": [PROTECTION_EPOCH],
+                "publicKeyAlgorithm": "ed25519",
+                "publicKeyPath": registry_key.name,
+                "publicKeySha256": digest_bytes(registry_key.read_bytes()),
+                "signatureAlgorithm": "ed25519",
+            },
+        }, 0o600)
+        recipient_map = directory / "recipient-key-map.json"
+        write_json(recipient_map, {identity: str(recipient_keys[identity][0])}, 0o600)
+        statistics_path = evidence / ("provider-statistics.jsonl" if args.providers == 1
+                                      else f"provider-statistics-{node}.jsonl")
+        local_provider_arguments = [
+            "--provider", identity, "--service", service, "--group", group,
+            "--controller", controller, "--trust-schema", str(trust_schema),
+            "--selection-offer-key-file", str(offer_keys[identity][0]),
+            "--statistics-file", str(statistics_path),
+            "--run-for-ms", str(args.run_for_ms),
+        ] + per_role_arguments[role]
+        local_provider_config = {
+            "schema": "ndnsf-di-local-provider-v1",
+            "credential_home": str(homes[node]),
+            "client_transport": f"unix:///run/nfd/{node}.sock",
+            "controller_certificate_file": str(controller_certificate),
+            "grant_authority_public_key_file": str(provider_authority_hint),
+            "recipient_key_map_file": str(recipient_map),
+            "arguments": local_provider_arguments,
+        }
+        local_provider_path = directory / "local-provider.json"
+        write_json(local_provider_path, local_provider_config, 0o600)
+        provider_configurations.append({
+            "role": role, "identity": identity, "node": node,
+            "config": str(local_provider_path), "arguments": local_provider_arguments,
+            "statistics": str(statistics_path),
+            "training_config": next((value for index, value in
+                                     enumerate(local_provider_arguments)
+                                     if index > 0 and
+                                     local_provider_arguments[index - 1] == "--training-config"),
+                                    None),
+        })
+    record["provider_arguments"] = (provider_configurations[0]["arguments"]
+                                    if args.providers == 1
+                                    else {str(item["role"]): item["arguments"]
+                                          for item in provider_configurations})
     record["controller_grant_services"] = grant_services
     record["configuration"] = {
         "authority": str(authority_config_path), "requester": str(requester_config_path),
-        "local_provider": str(local_provider_path), "policy": str(policy),
+        "local_provider": (provider_configurations[0]["config"] if args.providers == 1
+                           else [item["config"] for item in provider_configurations]),
+        "policy": str(policy),
         "trust_schema": str(trust_schema), "model_manifest_digests": manifest_digests,
-        "offer_key_id": offer_key_id, "candidate_digest": candidate_digest,
+        "offer_key_ids": sorted(offer_key_files), "candidate_digest": candidate_digest,
         "max_source_bytes": max_source_bytes, "max_assembled_bytes": max_assembled_bytes,
     }
 
@@ -648,11 +730,13 @@ def main(argv: list[str] | None = None) -> int:
         routing.addOrigin([ndn.net["router"]], [controller, controller + "/KEY",
                                                 authority, authority + "/KEY"])
         routing.addOrigin([ndn.net["requester"]], [user, user + "/KEY"])
-        routing.addOrigin([ndn.net["provider0"]], [provider, provider + "/KEY"])
-        routing.addOrigin([ndn.net["requester"], ndn.net["provider0"]], [group])
+        for node, identity in zip(provider_nodes, providers):
+            routing.addOrigin([ndn.net[node]], [identity, identity + "/KEY"])
+        routing.addOrigin([ndn.net["requester"], *[ndn.net[node] for node in provider_nodes]],
+                          [group])
         routing.calculateRoutes()
         time.sleep(2.0)
-        configure_prefix_roles(ndn, actors=[controller, authority, user, provider],
+        configure_prefix_roles(ndn, actors=[controller, authority, user, *providers],
                                groups=[group], data_roots=[namespace],
                                receipt=evidence / "prefix-role-strategies.json")
         record["phases"]["topology"] = {"started": True, "nodes": record["topology_nodes"]}
@@ -670,7 +754,7 @@ def main(argv: list[str] | None = None) -> int:
             f"exec {shlex.quote(str(controller_binary))} "
             f"--controller-prefix {shlex.quote(controller)} --policy-file {shlex.quote(str(policy))} "
             f"--trust-schema {shlex.quote(str(trust_schema))} "
-            f"--ensure-identities {shlex.quote(','.join([authority, provider, user]))} "
+            f"--ensure-identities {shlex.quote(','.join([authority, *providers, user]))} "
             f"--no-serve-certificates --run-for-ms {args.run_for_ms}")
         controller_process, controller_log = start("router", "controller", controller_command,
                                                    controller_env)
@@ -686,21 +770,31 @@ def main(argv: list[str] | None = None) -> int:
         record["phases"]["control"] = {"controller": str(controller_log),
                                        "authority": str(authority_log)}
 
-        # 5. Installed Provider with the arguments the probe printed.
-        provider_command = (f"exec {shlex.quote(str(provider_binary))} "
-                            f"--config {shlex.quote(str(local_provider_path))}")
-        provider_process, provider_log = start("provider0", "provider", provider_command,
-                                               node_env("provider0", homes["provider0"],
-                                                        log=args.actor_log))
-        ready = wait_for_provider_ready(provider_process, provider_log, statistics_path,
-                                        args.startup_timeout)
-        record["phases"]["provider"] = {"log": str(provider_log), "ready": ready,
-                                        "statistics": str(statistics_path)}
+        # 5. Installed Providers with the arguments the probe printed, one per
+        # logical training role, each on its own star leaf.
+        record["phases"]["providers"] = []
+        for item in provider_configurations:
+            node = item["node"]
+            label = "provider" if args.providers == 1 else f"provider-{item['role']}"
+            provider_command = (f"exec {shlex.quote(str(provider_binary))} "
+                                f"--config {shlex.quote(item['config'])}")
+            provider_process, provider_log = start(node, label, provider_command,
+                                                   node_env(node, homes[node],
+                                                            log=args.actor_log))
+            ready = wait_for_provider_ready(provider_process, provider_log,
+                                            Path(item["statistics"]), args.startup_timeout)
+            record["phases"]["providers"].append({
+                "role": item["role"], "identity": item["identity"], "node": node,
+                "log": str(provider_log), "ready": ready,
+                "statistics": item["statistics"]})
+        record["phases"]["provider"] = record["phases"]["providers"][0]
 
         # 6. Probe verify on the requester node, outside the source checkout.
         verify_command = [str(probe), "verify", "--work-root", str(probe_root),
                           "--requester-config", str(requester_config_path),
                           "--steps", str(args.steps)]
+        if args.providers > 1:
+            verify_command += ["--replicas", str(args.providers)]
         verify_env = node_env("requester", homes["requester"], log=args.actor_log)
         inner = ("cd " + shlex.quote(str(work)) + " && exec " +
                  " ".join(shlex.quote(item) for item in verify_command))

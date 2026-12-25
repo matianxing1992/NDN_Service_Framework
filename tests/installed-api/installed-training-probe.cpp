@@ -3,9 +3,10 @@
 // Two phases, and this program never spawns a Provider:
 //
 //   di-training-probe prepare --work-root DIR [--shard-id ID] [--shard-version V]
-//                             [--requester-identity NAME] [--provider-identity NAME]
-//   di-training-probe verify  --work-root DIR --requester-config DEPLOYMENT.json
+//                             [--requester-identity NAME] [--provider-identity NAME]...
 //                             [--steps N]
+//   di-training-probe verify  --work-root DIR --requester-config DEPLOYMENT.json
+//                             [--steps N] [--replicas N]
 //
 // `prepare` writes every piece of material under the explicit work root: the
 // training and prediction ONNX graphs, their FULL ONNX_SOURCE catalogs, the
@@ -14,13 +15,25 @@
 // the digests and every Provider startup argument the orchestration must pass
 // to the installed `di-native-provider`.
 //
+// One `--provider-identity` per logical role turns the same work root into a
+// multi-Provider work root: one immutable shard file per role, one training
+// configuration and grant per Provider (authorizing exactly that Provider's
+// shard and the update receivers its sealed edges need) and one printed
+// argument line per Provider identity.  A single identity keeps the
+// single-replica material, manifest and printed lines exactly as before.
+//
 // `verify` opens a Runtime on a deployment-provided requester configuration
 // whose `catalog` it replaces with the generated one, so requester identity,
-// certificates and trust come from the deployment.  It runs one single-replica
-// training request through the public API, saves the encoded result with an
-// independently kept digest, reloads it with TrainingResult::load, predicts
-// through the ordinary inference path and compares every value against the
-// independent reference with the Spec 294 tolerances.
+// certificates and trust come from the deployment.  It runs one synchronous DP
+// training request over the prepared training model through the public API,
+// saves the encoded result with an independently kept digest, reloads it with
+// TrainingResult::load, predicts through the ordinary inference path and
+// compares every value against the independent reference with the Spec 294
+// tolerances.  With `--replicas N` it runs the sealed multi-replica plan and
+// additionally checks the DP properties: the sealed plan digest, the sealed
+// role/edge table, per-role shard isolation, and two discriminating FP64
+// alternatives (mean of the per-role means, and every role delivering role 0's
+// shard rows) that the delivered result must NOT match.
 //
 // The FP64 reference below never calls the product aggregator, optimizer or
 // any ONNX gradient output: it recomputes forward, backward, the LoRA chain
@@ -32,7 +45,9 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-provider-session.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-state-store.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
 
 #include <onnx/onnx_pb.h>
@@ -49,6 +64,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -80,6 +96,10 @@ constexpr std::uint64_t kShardRows = 16;
 constexpr std::uint64_t kBatchRows = 4;
 
 const std::vector<std::uint64_t> kSupportedSteps{1, 2, 4};
+
+/** Highest replica count this fixture lays out; the maintained star topology
+ * carries at most four Provider nodes. */
+constexpr std::uint64_t kMaxReplicas = 4;
 
 // Spec 294 numerical bounds: FP32 against the reference for one step uses
 // (1e-5, 1e-4); accumulated steps and predictions use (5e-5, 5e-4).
@@ -800,7 +820,11 @@ struct PrepareArguments
   std::string shardId = "probe-shard";
   std::string shardVersion = "v1";
   std::string requesterIdentity = "/ndnsf-di-training/requester";
-  std::string providerIdentity = "/ndnsf-di-training/provider";
+  /** One Provider identity per logical role, in role order. Empty means the
+   *  single-replica default identity. */
+  std::vector<std::string> providerIdentities;
+  /** Step count of a multi-replica layout. Ignored for one role. */
+  std::uint64_t steps = 4;
 };
 
 std::filesystem::path
@@ -809,19 +833,235 @@ absolutePath(const std::filesystem::path& path)
   return std::filesystem::absolute(path).lexically_normal();
 }
 
+// ---------------------------------------------------------------------------
+// Multi-replica layout of the same global sample set.
+// ---------------------------------------------------------------------------
+
+/** Global rows of every role and step, and the role-local ranges inside each
+ * role's own immutable shard. The global per-step sample set is identical for
+ * every replica degree, so one centralized reference serves them all. */
+struct ReplicaLayout
+{
+  std::uint64_t replicas = 1;
+  std::uint64_t steps = 0;
+  std::uint64_t rowsPerStep = 0;
+  /** Per role, per step, the global rows that role owns. */
+  std::vector<std::vector<std::vector<std::size_t>>> roleStepRows;
+  /** Per role, per step, the role-local {begin, count} inside its own shard. */
+  std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> roleStepRanges;
+  /** Per role, the row count of its own shard. */
+  std::vector<std::uint64_t> roleRows;
+};
+
+/** Rows of one global step given to each role. Every role but the last takes a
+ * quarter share (at least one row) and the last role takes the remainder, so
+ * the per-role sample counts differ and "sum in sealed role order, divide
+ * once" stays distinguishable from "mean of the per-role means". */
+std::vector<std::uint64_t>
+splitStepRows(std::uint64_t rows, std::uint64_t replicas)
+{
+  if (replicas == 0 || replicas > kMaxReplicas)
+    throw std::runtime_error("replica count is out of this probe's range");
+  if (replicas == 1)
+    return {rows};
+  std::vector<std::uint64_t> counts(replicas, 0);
+  std::uint64_t assigned = 0;
+  for (std::uint64_t role = 0; role + 1 < replicas; ++role) {
+    counts[role] = std::max<std::uint64_t>(1, rows / (2 * replicas));
+    assigned += counts[role];
+  }
+  if (assigned >= rows)
+    throw std::runtime_error("the step has too few rows to give every role one");
+  counts[replicas - 1] = rows - assigned;
+  return counts;
+}
+
+ReplicaLayout
+buildReplicaLayout(std::uint64_t replicas, std::uint64_t steps)
+{
+  if (steps == 0 || kShardRows % steps != 0)
+    throw std::runtime_error("the global row count is not divisible by the step count");
+  ReplicaLayout layout;
+  layout.replicas = replicas;
+  layout.steps = steps;
+  layout.rowsPerStep = kShardRows / steps;
+  layout.roleStepRows.assign(replicas, {});
+  layout.roleStepRanges.assign(replicas, {});
+  layout.roleRows.assign(replicas, 0);
+  const auto counts = splitStepRows(layout.rowsPerStep, replicas);
+  for (std::uint64_t role = 0; role < replicas; ++role) {
+    std::uint64_t offset = 0;
+    for (std::uint64_t before = 0; before < role; ++before)
+      offset += counts[before];
+    std::uint64_t cursor = 0;
+    for (std::uint64_t step = 0; step < steps; ++step) {
+      std::vector<std::size_t> rows;
+      for (std::uint64_t index = 0; index < counts[role]; ++index)
+        rows.push_back(static_cast<std::size_t>(step * layout.rowsPerStep + offset + index));
+      layout.roleStepRows[role].push_back(std::move(rows));
+      layout.roleStepRanges[role].push_back({cursor, counts[role]});
+      cursor += counts[role];
+    }
+    layout.roleRows[role] = cursor;
+  }
+  return layout;
+}
+
+/** Shard identifier of one role. A single role keeps the caller's identifier
+ *  so the single-replica material stays byte-identical. */
+std::string
+roleShardId(const PrepareArguments& options, std::uint64_t replicas, std::uint64_t role)
+{
+  if (replicas == 1)
+    return options.shardId;
+  return options.shardId + "-role" + std::to_string(role);
+}
+
+FactorState
+zeroFactorState()
+{
+  FactorState state;
+  state.a1.assign(static_cast<std::size_t>(kFeatureWidth), 0.0);
+  state.b1.assign(static_cast<std::size_t>(kHiddenWidth), 0.0);
+  state.a2.assign(static_cast<std::size_t>(kHiddenWidth), 0.0);
+  state.b2.assign(static_cast<std::size_t>(kLabelWidth), 0.0);
+  return state;
+}
+
+void
+addScaled(FactorState& accumulator, const FactorState& gradient, double scale)
+{
+  for (std::size_t i = 0; i < accumulator.a1.size(); ++i)
+    accumulator.a1[i] += scale * gradient.a1[i];
+  for (std::size_t i = 0; i < accumulator.b1.size(); ++i)
+    accumulator.b1[i] += scale * gradient.b1[i];
+  for (std::size_t i = 0; i < accumulator.a2.size(); ++i)
+    accumulator.a2[i] += scale * gradient.a2[i];
+  for (std::size_t i = 0; i < accumulator.b2.size(); ++i)
+    accumulator.b2[i] += scale * gradient.b2[i];
+}
+
+void
+applySgd(FactorState& state, const FactorState& gradient, double scale)
+{
+  for (std::size_t i = 0; i < state.a1.size(); ++i) state.a1[i] -= scale * gradient.a1[i];
+  for (std::size_t i = 0; i < state.b1.size(); ++i) state.b1[i] -= scale * gradient.b1[i];
+  for (std::size_t i = 0; i < state.a2.size(); ++i) state.a2[i] -= scale * gradient.a2[i];
+  for (std::size_t i = 0; i < state.b2.size(); ++i) state.b2[i] -= scale * gradient.b2[i];
+}
+
+void
+gatherRows(const std::vector<double>& features, const std::vector<double>& labels,
+           const std::vector<std::size_t>& rows, std::vector<double>& rowFeatures,
+           std::vector<double>& rowLabels)
+{
+  rowFeatures.clear();
+  rowLabels.clear();
+  for (const auto row : rows) {
+    rowFeatures.insert(rowFeatures.end(),
+      features.begin() + static_cast<std::ptrdiff_t>(row * static_cast<std::size_t>(kFeatureWidth)),
+      features.begin() +
+        static_cast<std::ptrdiff_t>((row + 1) * static_cast<std::size_t>(kFeatureWidth)));
+    rowLabels.insert(rowLabels.end(),
+      labels.begin() + static_cast<std::ptrdiff_t>(row * static_cast<std::size_t>(kLabelWidth)),
+      labels.begin() +
+        static_cast<std::ptrdiff_t>((row + 1) * static_cast<std::size_t>(kLabelWidth)));
+  }
+}
+
+/** Summed factor gradient of `rows` contiguous rows at one fixed state, with
+ * no division and no update. */
+FactorState
+referenceGradient(const FactorState& state, const std::vector<double>& features,
+                  const std::vector<double>& labels, std::size_t rows)
+{
+  const auto weights = effectiveWeights(state);
+  return factorGradient(effectiveGradient(weights, features, labels, rows), state);
+}
+
+/** Wrong aggregation A: the mean of the per-role means instead of one
+ * division by the total valid sample count. */
+FactorState
+referencePerRoleMean(const ReplicaLayout& layout, const std::vector<double>& features,
+                     const std::vector<double>& labels)
+{
+  FactorState state = initialFactorState();
+  std::vector<double> rowFeatures;
+  std::vector<double> rowLabels;
+  for (std::uint64_t step = 0; step < layout.steps; ++step) {
+    FactorState accumulated = zeroFactorState();
+    for (std::uint64_t role = 0; role < layout.replicas; ++role) {
+      const auto& rows = layout.roleStepRows[role][step];
+      gatherRows(features, labels, rows, rowFeatures, rowLabels);
+      addScaled(accumulated, referenceGradient(state, rowFeatures, rowLabels, rows.size()),
+                1.0 / static_cast<double>(rows.size()));
+    }
+    applySgd(state, accumulated, kLearningRate / static_cast<double>(layout.replicas));
+  }
+  return state;
+}
+
+/** Wrong delivery B: every role delivers role 0's shard rows for the same
+ * step, so the step's sample set is role 0's rows counted once per role. */
+FactorState
+referenceForeignShard(const ReplicaLayout& layout, const std::vector<double>& features,
+                      const std::vector<double>& labels)
+{
+  FactorState state = initialFactorState();
+  std::vector<double> rowFeatures;
+  std::vector<double> rowLabels;
+  for (std::uint64_t step = 0; step < layout.steps; ++step) {
+    const auto& rows = layout.roleStepRows[0][step];
+    gatherRows(features, labels, rows, rowFeatures, rowLabels);
+    const auto gradient = referenceGradient(state, rowFeatures, rowLabels, rows.size());
+    FactorState accumulated = zeroFactorState();
+    for (std::uint64_t role = 0; role < layout.replicas; ++role)
+      addScaled(accumulated, gradient, 1.0);
+    applySgd(state, accumulated,
+             kLearningRate / (static_cast<double>(layout.replicas) *
+                              static_cast<double>(rows.size())));
+  }
+  return state;
+}
+
+NativeJson
+parameterTableJson(const FactorState& state)
+{
+  NativeJson parameters = NativeJson::array();
+  const std::vector<std::pair<std::string, const std::vector<double>*>> ordered{
+    {"A1", &state.a1}, {"B1", &state.b1}, {"A2", &state.a2}, {"B2", &state.b2}};
+  for (const auto& [name, values] : ordered) {
+    NativeJson row = NativeJson::array();
+    for (const auto value : *values)
+      row.push_back(value);
+    parameters.push_back(NativeJson{{"name", name}, {"values", row}});
+  }
+  return parameters;
+}
+
 int
 runPrepare(const PrepareArguments& options)
 {
   const auto root = absolutePath(options.workRoot);
+  const std::vector<std::string> providerIdentities = options.providerIdentities.empty()
+    ? std::vector<std::string>{"/ndnsf-di-training/provider"}
+    : options.providerIdentities;
+  const auto replicas = static_cast<std::uint64_t>(providerIdentities.size());
+  if (replicas > kMaxReplicas)
+    throw std::runtime_error("this probe lays out at most " + std::to_string(kMaxReplicas) +
+                             " Provider roles");
+  if (std::set<std::string>(providerIdentities.begin(), providerIdentities.end()).size() !=
+      providerIdentities.size())
+    throw std::runtime_error("every Provider identity of one work root must be distinct");
+  if (replicas > 1 && std::find(kSupportedSteps.begin(), kSupportedSteps.end(), options.steps) ==
+      kSupportedSteps.end())
+    throw std::runtime_error("a multi-Provider layout needs --steps 1, 2 or 4");
+
   const auto modelsDirectory = root / "models";
   const auto catalogDirectory = root / "catalog";
   const auto shardRoot = root / "shards";
   const auto materialDirectory = root / "program-material";
-  const auto saveDirectory = root / "provider-save";
-  const auto providerCache = root / "provider-artifact-cache";
-  const std::vector<std::filesystem::path> directories{modelsDirectory, catalogDirectory,
-    shardRoot, materialDirectory, saveDirectory, providerCache};
-  for (const auto& directory : directories)
+  for (const auto& directory : {modelsDirectory, catalogDirectory, shardRoot, materialDirectory})
     std::filesystem::create_directories(directory);
 
   // Graphs and catalogs.
@@ -845,58 +1085,108 @@ runPrepare(const PrepareArguments& options)
   const auto materialPath = materialDirectory / (program.digest() + ".json");
   writeFile(materialPath, material);
 
-  // Provider-local shard document.
-  NativeJson shardDocument{
-    {"schema", TRAINING_PROVIDER_SHARD_SCHEMA_V1},
-    {"id", options.shardId},
-    {"version", options.shardVersion},
-    {"feature_width", static_cast<std::uint64_t>(kFeatureWidth)},
-    {"label_width", static_cast<std::uint64_t>(kLabelWidth)},
-    {"samples", NativeJson::array()}};
+  // One immutable Provider-local shard document per role. A single role keeps
+  // the caller's shard identity and the whole global sample set in file order,
+  // so its material stays exactly what the single-replica path wrote.
+  const auto layout = buildReplicaLayout(replicas, replicas == 1 ? 4 : options.steps);
   const auto features = shardFeatures();
   const auto labels = shardLabels();
-  for (std::uint64_t row = 0; row < kShardRows; ++row) {
-    NativeJson featureRow = NativeJson::array();
-    NativeJson labelRow = NativeJson::array();
-    for (std::int64_t column = 0; column < kFeatureWidth; ++column)
-      featureRow.push_back(static_cast<double>(
-        features[row * static_cast<std::uint64_t>(kFeatureWidth) + column]));
-    for (std::int64_t column = 0; column < kLabelWidth; ++column)
-      labelRow.push_back(static_cast<double>(
-        labels[row * static_cast<std::uint64_t>(kLabelWidth) + column]));
-    shardDocument["samples"].push_back(
-      NativeJson{{"features", featureRow}, {"labels", labelRow}});
+  struct RoleShard
+  {
+    std::string id;
+    std::string digest;
+    std::filesystem::path path;
+    std::uint64_t rows = 0;
+  };
+  std::vector<RoleShard> roleShards;
+  for (std::uint64_t role = 0; role < replicas; ++role) {
+    const auto id = roleShardId(options, replicas, role);
+    NativeJson shardDocument{
+      {"schema", TRAINING_PROVIDER_SHARD_SCHEMA_V1},
+      {"id", id},
+      {"version", options.shardVersion},
+      {"feature_width", static_cast<std::uint64_t>(kFeatureWidth)},
+      {"label_width", static_cast<std::uint64_t>(kLabelWidth)},
+      {"samples", NativeJson::array()}};
+    for (const auto& stepRows : layout.roleStepRows[role]) {
+      for (const auto row : stepRows) {
+        NativeJson featureRow = NativeJson::array();
+        NativeJson labelRow = NativeJson::array();
+        for (std::int64_t column = 0; column < kFeatureWidth; ++column)
+          featureRow.push_back(static_cast<double>(
+            features[static_cast<std::size_t>(row) * static_cast<std::size_t>(kFeatureWidth) +
+                     static_cast<std::size_t>(column)]));
+        for (std::int64_t column = 0; column < kLabelWidth; ++column)
+          labelRow.push_back(static_cast<double>(
+            labels[static_cast<std::size_t>(row) * static_cast<std::size_t>(kLabelWidth) +
+                    static_cast<std::size_t>(column)]));
+        shardDocument["samples"].push_back(
+          NativeJson{{"features", featureRow}, {"labels", labelRow}});
+      }
+    }
+    const auto shardWire = nativeCanonicalJson(shardDocument);
+    const auto shardDigest = nativePlanningDigest(shardWire);
+    const auto shardPath = shardRoot / id / (options.shardVersion + ".shard");
+    writeFile(shardPath, shardWire);
+    roleShards.push_back({id, shardDigest, shardPath, layout.roleRows[role]});
   }
-  const auto shardWire = nativeCanonicalJson(shardDocument);
-  const auto shardDigest = nativePlanningDigest(shardWire);
-  const auto shardPath = shardRoot / options.shardId / (options.shardVersion + ".shard");
-  writeFile(shardPath, shardWire);
 
-  // Provider-local training configuration: exactly the eight schema fields.
-  NativeTrainingOfferGrantV1 grant;
-  grant.requesterIdentity = options.requesterIdentity;
-  grant.programDigest = program.digest();
-  grant.trainingSourceDigest = training.sourceDigest;
-  grant.trainingGraphDigest = training.graphDigest;
-  grant.shards = {{options.shardId, options.shardVersion, shardDigest}};
-  // A single-replica plan publishes no update object, so it authorizes no
-  // update receiver.
-  grant.updateReceivers = {};
-  NativeJson permissions = NativeJson::array();
-  permissions.push_back(nativeParseJson(grant.canonicalJson()));
-  NativeJson trainingConfig = NativeJson::object();
-  trainingConfig["schema"] = "ndnsf-di-local-training-config-v1";
-  trainingConfig["shard_root"] = shardRoot.string();
-  trainingConfig["save_dir"] = saveDirectory.string();
-  trainingConfig["max_shard_samples"] = kShardRows;
-  trainingConfig["max_shard_bytes"] = static_cast<std::uint64_t>(1U << 20);
-  trainingConfig["max_program_material_bytes"] = static_cast<std::uint64_t>(1U << 20);
-  trainingConfig["shard_permissions"] = permissions;
-  trainingConfig["program_material_dir"] = materialDirectory.string();
-  const auto trainingConfigPath = root / "provider-training.json";
-  writeFile(trainingConfigPath, nativeCanonicalJson(trainingConfig));
+  // One Provider-local training configuration per role: exactly the eight
+  // schema fields, authorizing that Provider's own shard and the update
+  // receivers its sealed edges need. A single-replica plan publishes no
+  // update object, so it authorizes no update receiver.
+  std::vector<std::filesystem::path> trainingConfigPaths;
+  std::vector<std::filesystem::path> saveDirectories;
+  std::vector<std::filesystem::path> cacheDirectories;
+  std::vector<std::vector<std::string>> roleReceivers;
+  for (std::uint64_t role = 0; role < replicas; ++role) {
+    const auto saveDirectory = replicas == 1
+      ? root / "provider-save"
+      : root / ("provider-save-" + std::to_string(role));
+    const auto providerCache = replicas == 1
+      ? root / "provider-artifact-cache"
+      : root / ("provider-artifact-cache-" + std::to_string(role));
+    std::filesystem::create_directories(saveDirectory);
+    std::filesystem::create_directories(providerCache);
 
-  // Independent FP64 reference for every supported step count.
+    std::vector<std::string> receivers;
+    for (std::uint64_t other = 0; other < replicas; ++other)
+      if (other != role)
+        receivers.push_back(providerIdentities[other]);
+    std::sort(receivers.begin(), receivers.end());
+
+    NativeTrainingOfferGrantV1 grant;
+    grant.requesterIdentity = options.requesterIdentity;
+    grant.programDigest = program.digest();
+    grant.trainingSourceDigest = training.sourceDigest;
+    grant.trainingGraphDigest = training.graphDigest;
+    grant.shards = {{roleShards[role].id, options.shardVersion, roleShards[role].digest}};
+    grant.updateReceivers = receivers;
+    NativeJson permissions = NativeJson::array();
+    permissions.push_back(nativeParseJson(grant.canonicalJson()));
+    NativeJson trainingConfig = NativeJson::object();
+    trainingConfig["schema"] = "ndnsf-di-local-training-config-v1";
+    trainingConfig["shard_root"] = shardRoot.string();
+    trainingConfig["save_dir"] = saveDirectory.string();
+    trainingConfig["max_shard_samples"] = roleShards[role].rows;
+    trainingConfig["max_shard_bytes"] = static_cast<std::uint64_t>(1U << 20);
+    trainingConfig["max_program_material_bytes"] = static_cast<std::uint64_t>(1U << 20);
+    trainingConfig["shard_permissions"] = permissions;
+    trainingConfig["program_material_dir"] = materialDirectory.string();
+    const auto trainingConfigPath = replicas == 1
+      ? root / "provider-training.json"
+      : root / ("provider-training-" + std::to_string(role) + ".json");
+    writeFile(trainingConfigPath, nativeCanonicalJson(trainingConfig));
+
+    trainingConfigPaths.push_back(trainingConfigPath);
+    saveDirectories.push_back(saveDirectory);
+    cacheDirectories.push_back(providerCache);
+    roleReceivers.push_back(std::move(receivers));
+  }
+
+  // Independent FP64 reference for every supported step count. The global
+  // per-step sample set does not depend on the replica degree, so one
+  // centralized reference serves every degree.
   const auto referenceFeatures = toDouble(features);
   const auto referenceLabels = toDouble(labels);
   const auto evaluation = toDouble(predictionFeatures());
@@ -918,20 +1208,25 @@ runPrepare(const PrepareArguments& options)
                                       forwardHidden(effectiveWeights(state), evaluation,
                                                     static_cast<std::size_t>(kSampleCapacity)),
                                       static_cast<std::size_t>(kSampleCapacity));
-    NativeJson parameters = NativeJson::array();
-    const std::vector<std::pair<std::string, const std::vector<double>*>> ordered{
-      {"A1", &state.a1}, {"B1", &state.b1}, {"A2", &state.a2}, {"B2", &state.b2}};
-    for (const auto& [name, values] : ordered) {
-      NativeJson row = NativeJson::array();
-      for (const auto value : *values)
-        row.push_back(value);
-      parameters.push_back(NativeJson{{"name", name}, {"values", row}});
-    }
     NativeJson expectedLogits = NativeJson::array();
     for (const auto value : logits)
       expectedLogits.push_back(value);
-    scenarios.push_back(NativeJson{{"steps", steps}, {"parameters", parameters},
+    scenarios.push_back(NativeJson{{"steps", steps},
+                                   {"parameters", parameterTableJson(state)},
                                    {"logits", expectedLogits}});
+  }
+  // Discriminating alternatives of a multi-replica layout. They are computed
+  // by the same independent FP64 loops and must never match a delivered
+  // result: the mean of the per-role means, and every role delivering role 0's
+  // shard rows.
+  NativeJson alternatives = NativeJson::object();
+  if (replicas > 1) {
+    alternatives = NativeJson{
+      {"steps", layout.steps},
+      {"per_role_mean", parameterTableJson(referencePerRoleMean(layout, referenceFeatures,
+                                                               referenceLabels))},
+      {"foreign_shard", parameterTableJson(referenceForeignShard(layout, referenceFeatures,
+                                                                 referenceLabels))}};
   }
   const NativeJson reference{
     {"schema", kReferenceSchema},
@@ -941,9 +1236,32 @@ runPrepare(const PrepareArguments& options)
          row.push_back(static_cast<double>(value));
        return row;
      }()},
-    {"scenarios", scenarios}};
+    {"scenarios", scenarios},
+    {"alternatives", alternatives}};
   const auto referencePath = root / "reference.json";
   writeFile(referencePath, nativeCanonicalJson(reference));
+
+  NativeJson roleRows = NativeJson::array();
+  for (std::uint64_t role = 0; role < replicas; ++role) {
+    NativeJson stepRanges = NativeJson::array();
+    if (replicas > 1)
+      for (const auto& range : layout.roleStepRanges[role])
+        stepRanges.push_back(NativeJson{{"begin", range.first}, {"count", range.second}});
+    NativeJson receivers = NativeJson::array();
+    for (const auto& receiver : roleReceivers[role])
+      receivers.push_back(receiver);
+    roleRows.push_back(NativeJson{
+      {"role_index", role},
+      {"provider_identity", providerIdentities[role]},
+      {"shard", {{"id", roleShards[role].id}, {"version", options.shardVersion},
+                 {"digest", roleShards[role].digest}, {"rows", roleShards[role].rows},
+                 {"path", roleShards[role].path.string()}}},
+      {"training_config", trainingConfigPaths[role].string()},
+      {"save_dir", saveDirectories[role].string()},
+      {"artifact_cache_dir", cacheDirectories[role].string()},
+      {"update_receivers", receivers},
+      {"step_ranges", stepRanges}});
+  }
 
   const NativeJson manifest{
     {"schema", kManifestSchema},
@@ -964,15 +1282,19 @@ runPrepare(const PrepareArguments& options)
     {"prediction_model_file", (modelsDirectory / "probe-predict.onnx").string()},
     {"program_material", materialPath.string()},
     {"reference", referencePath.string()},
-    {"provider_training_config", trainingConfigPath.string()},
-    {"shard", {{"id", options.shardId}, {"version", options.shardVersion},
-               {"digest", shardDigest}, {"rows", kShardRows}, {"path", shardPath.string()}}},
+    {"provider_training_config", trainingConfigPaths.front().string()},
+    {"shard", {{"id", roleShards.front().id}, {"version", options.shardVersion},
+               {"digest", roleShards.front().digest}, {"rows", roleShards.front().rows},
+               {"path", roleShards.front().path.string()}}},
     {"geometry", {{"feature_width", static_cast<std::uint64_t>(kFeatureWidth)},
                   {"label_width", static_cast<std::uint64_t>(kLabelWidth)},
                   {"sample_capacity", static_cast<std::uint64_t>(kSampleCapacity)},
                   {"batch_rows", kBatchRows}}},
     {"requester_identity", options.requesterIdentity},
-    {"provider_identity", options.providerIdentity},
+    {"provider_identity", providerIdentities.front()},
+    {"replicas", replicas},
+    {"layout_steps", layout.steps},
+    {"roles", roleRows},
     {"supported_steps", [&] {
        NativeJson row = NativeJson::array();
        for (const auto steps : kSupportedSteps)
@@ -992,10 +1314,13 @@ runPrepare(const PrepareArguments& options)
   std::cout << "TRAINING_GRAPH_DIGEST " << training.graphDigest << "\n";
   std::cout << "PREDICTION_SOURCE_DIGEST " << prediction.sourceDigest << "\n";
   std::cout << "PREDICTION_GRAPH_DIGEST " << prediction.graphDigest << "\n";
-  std::cout << "SHARD id=" << options.shardId << " version=" << options.shardVersion
-            << " rows=" << kShardRows << " digest=" << shardDigest << "\n";
+  std::cout << "SHARD id=" << roleShards.front().id << " version=" << options.shardVersion
+            << " rows=" << roleShards.front().rows << " digest=" << roleShards.front().digest
+            << "\n";
   std::cout << "REQUESTER_IDENTITY " << options.requesterIdentity << "\n";
-  std::cout << "PROVIDER_IDENTITY " << options.providerIdentity << "\n";
+  std::cout << "PROVIDER_IDENTITY " << providerIdentities.front() << "\n";
+  std::cout << "REPLICAS " << replicas << "\n";
+  std::cout << "LAYOUT_STEPS " << layout.steps << "\n";
   std::cout << "MANIFEST " << manifestPath.string() << "\n";
   std::cout << "REFERENCE " << referencePath.string() << "\n";
   std::cout << "SUPPORTED_STEPS";
@@ -1010,10 +1335,42 @@ runPrepare(const PrepareArguments& options)
   std::cout << "PROVIDER_ARG --serve\n";
   std::cout << "PROVIDER_ARG --selection-provisioned\n";
   std::cout << "PROVIDER_ARG --selection-offer-key-file <orchestration-supplied ed25519.pem>\n";
-  std::cout << "PROVIDER_ARG --training-config " << trainingConfigPath.string() << "\n";
-  std::cout << "PROVIDER_ARG --artifact-cache-dir " << providerCache.string() << "\n";
+  if (replicas == 1) {
+    std::cout << "PROVIDER_ARG --training-config " << trainingConfigPaths.front().string()
+              << "\n";
+    std::cout << "PROVIDER_ARG --artifact-cache-dir " << cacheDirectories.front().string()
+              << "\n";
+  }
   std::cout << "PROVIDER_ARG --offer-backend onnxruntime-cpu\n";
   std::cout << "PROVIDER_ARG --tensor-auth ecdsa-manifest\n";
+  if (replicas > 1) {
+    // One line per Provider identity: the per-Provider training configuration
+    // and artifact cache this role must start with.
+    for (std::uint64_t role = 0; role < replicas; ++role) {
+      std::string receivers;
+      for (const auto& receiver : roleReceivers[role]) {
+        if (!receivers.empty()) receivers += ",";
+        receivers += receiver;
+      }
+      if (receivers.empty()) receivers = "none";
+      std::cout << "PROVIDER_ROLE role=" << role
+                << " identity=" << providerIdentities[role]
+                << " shard_id=" << roleShards[role].id
+                << " shard_version=" << options.shardVersion
+                << " shard_digest=" << roleShards[role].digest
+                << " rows=" << roleShards[role].rows
+                << " update_receivers=" << receivers
+                << " training_config=" << trainingConfigPaths[role].string()
+                << " save_dir=" << saveDirectories[role].string()
+                << " artifact_cache_dir=" << cacheDirectories[role].string() << "\n";
+      std::cout << "PROVIDER_ARG_ROLE " << role << " " << providerIdentities[role]
+                << " --training-config " << trainingConfigPaths[role].string()
+                << " --artifact-cache-dir " << cacheDirectories[role].string() << "\n";
+      std::cout << "SHARD_ROLE role=" << role << " id=" << roleShards[role].id
+                << " version=" << options.shardVersion << " rows=" << roleShards[role].rows
+                << " digest=" << roleShards[role].digest << "\n";
+    }
+  }
   std::cout << "PROVIDER_NOTE --selection-provisioned implies --serve, provisioning and the "
                "execution lease; --training-config requires it\n";
   std::cout << "PROVIDER_NOTE in that mode the Provider starts with no startup model roles: it "
@@ -1026,12 +1383,20 @@ runPrepare(const PrepareArguments& options)
                "cache and consumes no sealed asset manifest\n";
   std::cout << "PROVIDER_NOTE the deployment must supply --config and "
                "--selection-offer-key-file; this probe creates no Provider credentials\n";
+  if (replicas > 1) {
+    std::cout << "PROVIDER_NOTE every Provider identity needs its own --config, credential home, "
+                 "offer key and recipient key; the probe prints only the training arguments\n";
+  }
   std::cout << "CONTROLLER_GRANT_SERVICE " << EXECUTION_LEASE_SERVICE_NAME << "\n";
   std::cout << "CONTROLLER_NOTE the Controller policy must grant this service to the Provider "
                "identity and to the requester identity, in addition to the served service\n";
 
   std::cout << "VERIFY_COMMAND di-training-probe verify --work-root " << root.string()
-            << " --requester-config <deployment requester.json> --steps 4\n";
+            << " --requester-config <deployment requester.json> --steps "
+            << (replicas == 1 ? 4 : layout.steps);
+  if (replicas > 1)
+    std::cout << " --replicas " << replicas;
+  std::cout << "\n";
   std::cout << "PHASE prepare DONE\n";
   return 0;
 }
@@ -1045,7 +1410,73 @@ struct VerifyArguments
   std::filesystem::path workRoot;
   std::filesystem::path requesterConfig;
   std::uint64_t steps = 1;
+  std::uint64_t replicas = 1;
 };
+
+/** One logical role of the plan this verify run submits. */
+struct VerifyRole
+{
+  std::string providerIdentity;
+  std::string shardId;
+  std::string shardVersion;
+  std::string shardDigest;
+  std::uint64_t rows = 0;
+  /** Per-step {begin, count} inside the role's own shard. */
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> stepRanges;
+};
+
+/** Resolve the roles of the requested replica degree from the probe manifest.
+ *  A single role keeps the original derivation from `--steps`; a multi-role
+ *  work root carries the exact per-role step table `prepare` wrote. */
+std::vector<VerifyRole>
+manifestRoles(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t steps)
+{
+  std::vector<VerifyRole> roles;
+  if (replicas == 1) {
+    VerifyRole role;
+    role.providerIdentity = manifest.value("provider_identity", std::string{});
+    const auto& shard = manifest.at("shard");
+    role.shardId = shard.at("id").get<std::string>();
+    role.shardVersion = shard.at("version").get<std::string>();
+    role.shardDigest = shard.at("digest").get<std::string>();
+    role.rows = shard.at("rows").get<std::uint64_t>();
+    const auto rowsPerStep = role.rows / steps;
+    if (rowsPerStep == 0 || rowsPerStep * steps != role.rows)
+      throw std::runtime_error("the shard row count is not divisible by --steps");
+    for (std::uint64_t step = 0; step < steps; ++step)
+      role.stepRanges.push_back({step * rowsPerStep, rowsPerStep});
+    roles.push_back(std::move(role));
+    return roles;
+  }
+  const auto& rows = manifest.at("roles");
+  if (!rows.is_array() || rows.size() != replicas)
+    throw std::runtime_error("this work root does not carry one role per requested replica; "
+                             "re-run prepare with one --provider-identity per role");
+  if (manifest.at("layout_steps").get<std::uint64_t>() != steps)
+    throw std::runtime_error("this work root was laid out for " +
+                             std::to_string(manifest.at("layout_steps").get<std::uint64_t>()) +
+                             " steps; re-run prepare with --steps " + std::to_string(steps));
+  for (const auto& row : rows) {
+    if (row.at("role_index").get<std::uint64_t>() != roles.size())
+      throw std::runtime_error("probe manifest roles are not ascending");
+    VerifyRole role;
+    role.providerIdentity = row.at("provider_identity").get<std::string>();
+    const auto& shard = row.at("shard");
+    role.shardId = shard.at("id").get<std::string>();
+    role.shardVersion = shard.at("version").get<std::string>();
+    role.shardDigest = shard.at("digest").get<std::string>();
+    role.rows = shard.at("rows").get<std::uint64_t>();
+    const auto& ranges = row.at("step_ranges");
+    if (!ranges.is_array() || ranges.size() != steps)
+      throw std::runtime_error("probe manifest role has no step table for --steps " +
+                               std::to_string(steps));
+    for (const auto& range : ranges)
+      role.stepRanges.push_back({range.at("begin").get<std::uint64_t>(),
+                                 range.at("count").get<std::uint64_t>()});
+    roles.push_back(std::move(role));
+  }
+  return roles;
+}
 
 const std::vector<std::string> kRelativeFileKeys{
   "trust_schema_file", "requester_private_key_file", "authority_public_key_file",
@@ -1112,6 +1543,7 @@ runVerify(const VerifyArguments& options)
   const auto providerIdentity = manifest.value("provider_identity", std::string{});
   if (providerIdentity.empty())
     throw std::runtime_error("probe manifest carries no provider identity");
+  const auto roles = manifestRoles(manifest, options.replicas, options.steps);
 
   const auto program = TrainingProgram::fromCanonicalJson(
     manifest.at("program_canonical_json").get<std::string>());
@@ -1170,52 +1602,53 @@ runVerify(const VerifyArguments& options)
   auto runtime = Runtime::open(std::move(config));
   auto user = runtime->user();
 
-  // One single-replica synchronous DP request over the prepared training model.
+  // One synchronous DP request over the prepared training model. A
+  // multi-replica plan gives every role its own shard and its own per-step
+  // range; the global per-step sample set is the same for every degree.
   const auto prepared = user.prepareTraining(program, PrepareOptions{});
   report.check("prepare-training", prepared.trainingBinding().has_value(),
                "prepared model carries no training binding");
 
-  const auto shardId = manifest.at("shard").at("id").get<std::string>();
-  const auto shardVersion = manifest.at("shard").at("version").get<std::string>();
-  const auto shardDigest = manifest.at("shard").at("digest").get<std::string>();
-  const auto shardRows = manifest.at("shard").at("rows").get<std::uint64_t>();
-  const auto rowsPerStep = shardRows / options.steps;
-  if (rowsPerStep == 0 || rowsPerStep * options.steps != shardRows)
-    throw std::runtime_error("the shard row count is not divisible by --steps");
-
   TrainingSpec spec;
   spec.mode = TrainingReplicaMode::SyncDp;
-  spec.replicas = 1;
-  spec.accumulation = (rowsPerStep + kBatchRows - 1) / kBatchRows;
+  spec.replicas = static_cast<std::uint64_t>(roles.size());
   spec.optimizer.kind = TrainingOptimizerKind::Sgd;
   spec.optimizer.learningRate = kLearningRate;
   spec.maxResultBytes = 1U << 20;
-  {
+  std::uint64_t accumulation = 1;
+  for (std::size_t index = 0; index < roles.size(); ++index) {
     TrainingRoleAssignment role;
-    role.roleIndex = 0;
-    role.shard = {shardId, shardVersion, shardDigest, 0, shardRows, kBatchRows};
+    role.roleIndex = index;
+    role.shard = {roles[index].shardId, roles[index].shardVersion, roles[index].shardDigest,
+                  0, roles[index].rows, kBatchRows};
     spec.roles.push_back(role);
-    for (std::uint64_t step = 0; step < options.steps; ++step) {
-      TrainingStepAssignment assignment;
-      assignment.stepIndex = step;
-      TrainingStepRoleRange range;
-      range.roleIndex = 0;
-      range.range = {shardId, shardVersion, shardDigest, step * rowsPerStep, rowsPerStep,
-                     kBatchRows};
-      assignment.ranges.push_back(range);
-      spec.steps.push_back(assignment);
-    }
   }
+  for (std::uint64_t step = 0; step < options.steps; ++step) {
+    TrainingStepAssignment assignment;
+    assignment.stepIndex = step;
+    for (std::size_t index = 0; index < roles.size(); ++index) {
+      const auto& range = roles[index].stepRanges[step];
+      TrainingStepRoleRange entry;
+      entry.roleIndex = index;
+      entry.range = {roles[index].shardId, roles[index].shardVersion,
+                     roles[index].shardDigest, range.first, range.second, kBatchRows};
+      assignment.ranges.push_back(entry);
+      accumulation = std::max(accumulation, (range.second + kBatchRows - 1) / kBatchRows);
+    }
+    spec.steps.push_back(assignment);
+  }
+  spec.accumulation = accumulation;
 
   TrainingRequest request{prepared, spec, NativeRequestOptions{}};
   request.options.timeoutMs = 600000;
   request.options.ackTimeoutMs = 30000;
   request.options.outputMode = "FULL";
-  // Declaring the expected Provider lets the client close the ACK stage as
-  // soon as that Provider has answered, so the Selection is published well
-  // inside the Provider's pending-request window instead of after the full
+  // Declaring the expected Providers lets the client close the ACK stage as
+  // soon as every one of them has answered, so the Selection is published well
+  // inside each Provider's pending-request window instead of after the full
   // ACK timeout.
-  request.options.providerNames = {ndn::Name(providerIdentity)};
+  for (const auto& role : roles)
+    request.options.providerNames.push_back(ndn::Name(role.providerIdentity));
 
   const auto handle = user.request(std::move(request));
   const auto result = handle.result(std::chrono::milliseconds(600000));
@@ -1224,8 +1657,9 @@ runVerify(const VerifyArguments& options)
   report.check("committed-steps", trained.finalVersion == options.steps,
                "final version " + std::to_string(trained.finalVersion) + " differs from " +
                std::to_string(options.steps));
-  report.check("member-count", trained.memberCount == 1,
-               "member count " + std::to_string(trained.memberCount) + " differs from 1");
+  report.check("member-count", trained.memberCount == roles.size(),
+               "member count " + std::to_string(trained.memberCount) + " differs from " +
+               std::to_string(roles.size()));
 
   // The encoded result and its independently kept digest.
   const auto resultPath = temporary / "training-result.bin";
@@ -1283,6 +1717,136 @@ runVerify(const VerifyArguments& options)
                  "no A factor moved although B was non-zero after the first step");
   }
 
+  // DP-specific properties of a multi-replica plan.
+  if (roles.size() > 1) {
+    // The sealed training template the Providers executed is rebuilt here from
+    // this request's own facts; the result reports the digest of the template
+    // it committed, so an equal digest ties the executed plan to this spec.
+    const auto& binding = *prepared.trainingBinding();
+    std::vector<std::uint64_t> parameterByteSizes;
+    for (const auto& name : binding.inputPorts) {
+      if (name == TRAINING_FEATURES_INPUT || name == TRAINING_LABELS_INPUT ||
+          name == TRAINING_MASK_INPUT)
+        continue;
+      const auto found = std::find_if(program.layout().parameters.begin(),
+        program.layout().parameters.end(),
+        [&name] (const TrainingParameterPort& port) { return port.name == name; });
+      if (found == program.layout().parameters.end())
+        throw std::runtime_error("prepared training port " + name +
+                                 " is not a trainable layout parameter");
+      std::uint64_t elements = 1;
+      for (const auto dimension : found->shape)
+        elements *= static_cast<std::uint64_t>(dimension);
+      parameterByteSizes.push_back(elements * sizeof(float));
+    }
+    const auto plan = buildNativeTrainingPlanV1(spec,
+      nativeTrainingGeometryFromLayout(program.layout()), binding.programDigest,
+      binding.layoutDigest, binding.initializerDigest, binding.frozenBaseDigest,
+      binding.trainingSourceDigest, binding.trainingGraphDigest, parameterByteSizes);
+    const auto expectedPlanDigest =
+      nativePlanningDigest(nativeCanonicalJson(plan.canonicalJson()));
+    report.check("dp-sealed-plan", trained.planDigest == expectedPlanDigest,
+                 "result plan digest " + trained.planDigest +
+                 " differs from the plan this request sealed " + expectedPlanDigest);
+
+    const auto planRoles = plan.roles();
+    bool roleNamesMatch = planRoles.size() == roles.size();
+    for (std::size_t index = 0; roleNamesMatch && index < planRoles.size(); ++index)
+      roleNamesMatch = planRoles[index] == "trainer-" + std::to_string(index);
+    report.check("dp-sealed-roles", roleNamesMatch,
+                 "sealed role names are not trainer-0..trainer-N-1");
+
+    const auto edgeFor = [&plan] (const std::string& kind, const std::string& writer)
+      -> const NativeTrainingPlanEdgeV1* {
+      for (const auto& edge : plan.edges)
+        if (edge.operationKind == kind && edge.writers.size() == 1 &&
+            edge.writers.front() == writer)
+          return &edge;
+      return nullptr;
+    };
+    std::string edgeBoundary;
+    for (std::size_t index = 0; index < planRoles.size() && edgeBoundary.empty(); ++index) {
+      std::vector<std::string> readers;
+      for (std::size_t other = 0; other < planRoles.size(); ++other)
+        if (other != index)
+          readers.push_back(planRoles[other]);
+      const auto* gradient = edgeFor("GRADIENT", planRoles[index]);
+      if (gradient == nullptr)
+        edgeBoundary = "role " + planRoles[index] + " writes no GRADIENT edge";
+      else if (gradient->readers != readers)
+        edgeBoundary = "the GRADIENT edge of " + planRoles[index] +
+                       " does not name every other role as reader";
+    }
+    for (const auto& kind : {std::string("START"), std::string("DECISION"),
+                             std::string("ADVANCE")}) {
+      if (!edgeBoundary.empty())
+        break;
+      const std::vector<std::string> readers(planRoles.begin() + 1, planRoles.end());
+      const auto* edge = edgeFor(kind, planRoles.front());
+      if (edge == nullptr)
+        edgeBoundary = "the coordinator writes no " + kind + " edge";
+      else if (edge->readers != readers)
+        edgeBoundary = "the " + kind + " edge readers are not the non-coordinator roles";
+    }
+    report.check("dp-sealed-edges", edgeBoundary.empty(), edgeBoundary);
+
+    std::string isolationBoundary;
+    for (std::size_t index = 0; index < roles.size() && isolationBoundary.empty(); ++index) {
+      const auto roleBinding = nativeTrainingRoleBindingFor(plan, index);
+      const std::vector<NativeTrainingShardIdentityV1> expected{
+        {roles[index].shardId, roles[index].shardVersion, roles[index].shardDigest}};
+      if (roleBinding.shards != expected)
+        isolationBoundary = "role " + std::to_string(index) + " is authorized for " +
+          std::to_string(roleBinding.shards.size()) +
+          " shard identities instead of exactly its own";
+    }
+    report.check("dp-role-own-shard", isolationBoundary.empty(), isolationBoundary);
+
+    std::vector<float> committed;
+    for (const auto& parameter : reloaded.parameters)
+      committed.insert(committed.end(), parameter.values.begin(), parameter.values.end());
+    const auto recomputed = nativeTrainingParameterDigest(program.layout(), committed);
+    report.check("dp-committed-candidate", reloaded.parameterDigest == recomputed,
+                 "delivered candidate digest " + reloaded.parameterDigest +
+                 " does not describe the delivered parameters " + recomputed);
+    report.note("dp-role-agreement the sealed plan requires every member's Ready credential to "
+                "carry the same candidate digest and version; this probe observes the committed "
+                "version, the member count, the sealed plan and the delivered candidate table, "
+                "not the per-role credentials");
+
+    // Discriminating alternatives: the delivered result must be outside the
+    // same tolerance of both wrong computations.
+    const auto& alternatives = reference.at("alternatives");
+    if (!alternatives.is_object() ||
+        alternatives.value("steps", std::uint64_t{0}) != options.steps)
+      throw std::runtime_error(
+        "the probe reference carries no discriminating alternatives for this layout");
+    const std::vector<std::pair<std::string, std::string>> discriminators{
+      {"dp-not-per-role-mean", "per_role_mean"}, {"dp-not-foreign-shard", "foreign_shard"}};
+    for (const auto& [name, key] : discriminators) {
+      std::map<std::string, std::vector<double>> alternative;
+      for (const auto& parameter : alternatives.at(key))
+        alternative[parameter.at("name").get<std::string>()] =
+          parameter.at("values").get<std::vector<double>>();
+      std::string divergence;
+      for (const auto& parameter : reloaded.parameters) {
+        const auto found = alternative.find(parameter.name);
+        if (found == alternative.end())
+          continue;
+        const auto violation = firstViolation(parameter.values, found->second, parameterAtol,
+                                              parameterRtol, parameter.name);
+        if (violation) {
+          divergence = *violation;
+          break;
+        }
+      }
+      report.check(name, !divergence.empty(),
+                   "the delivered result is indistinguishable from the " + key + " alternative");
+      if (!divergence.empty())
+        report.note(name + " first-divergence=" + divergence);
+    }
+  }
+
   // Negative cases: a tampered file and a wrong expected digest are rejected.
   {
     const auto tamperedPath = temporary / "training-result-tampered.bin";
@@ -1333,7 +1897,7 @@ runVerify(const VerifyArguments& options)
   predictionOptions.timeout = std::chrono::milliseconds(120000);
   predictionOptions.ackTimeout = std::chrono::milliseconds(30000);
   predictionOptions.outputMode = "FULL";
-  predictionOptions.providerNames = {providerIdentity};
+  predictionOptions.providerNames = {roles.front().providerIdentity};
   const auto predictionHandle = user.request(predictionModel, predictionInput, predictionOptions);
   const auto predictionResult = predictionHandle.result(std::chrono::milliseconds(120000));
 
@@ -1381,9 +1945,12 @@ printUsage()
   std::cerr
     << "usage: di-training-probe prepare --work-root DIR [--shard-id ID]\n"
     << "                                  [--shard-version V] [--requester-identity NAME]\n"
-    << "                                  [--provider-identity NAME]\n"
+    << "                                  [--provider-identity NAME]... [--steps N]\n"
     << "       di-training-probe verify --work-root DIR --requester-config DEPLOYMENT.json\n"
-    << "                                 [--steps N]\n";
+    << "                                 [--steps N] [--replicas N]\n"
+    << "  one --provider-identity per logical role; more than one writes one\n"
+    << "  immutable shard, training configuration and printed argument line per\n"
+    << "  Provider identity, and prepare --steps fixes that layout's step table\n";
 }
 
 } // namespace
@@ -1410,7 +1977,8 @@ main(int argc, char** argv)
         else if (option == "--shard-id") options.shardId = value();
         else if (option == "--shard-version") options.shardVersion = value();
         else if (option == "--requester-identity") options.requesterIdentity = value();
-        else if (option == "--provider-identity") options.providerIdentity = value();
+        else if (option == "--provider-identity") options.providerIdentities.push_back(value());
+        else if (option == "--steps") options.steps = std::stoull(value());
         else throw std::invalid_argument("unknown option " + option);
       }
       if (options.workRoot.empty()) {
@@ -1431,6 +1999,7 @@ main(int argc, char** argv)
         if (option == "--work-root") options.workRoot = value();
         else if (option == "--requester-config") options.requesterConfig = value();
         else if (option == "--steps") options.steps = std::stoull(value());
+        else if (option == "--replicas") options.replicas = std::stoull(value());
         else throw std::invalid_argument("unknown option " + option);
       }
       if (options.workRoot.empty() || options.requesterConfig.empty()) {
@@ -1440,6 +2009,11 @@ main(int argc, char** argv)
       if (std::find(kSupportedSteps.begin(), kSupportedSteps.end(), options.steps) ==
           kSupportedSteps.end()) {
         std::cerr << "di-training-probe: --steps must be one of 1, 2 or 4\n";
+        return 2;
+      }
+      if (options.replicas == 0 || options.replicas > kMaxReplicas) {
+        std::cerr << "di-training-probe: --replicas must be between 1 and " << kMaxReplicas
+                  << "\n";
         return 2;
       }
       return runVerify(options);
