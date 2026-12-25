@@ -26,6 +26,14 @@ def build(bld):
                         'PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME',
                     cxxflags=['-std=c++17', '-O0', '-g0'], rpath=[bld.env.LIBDIR],
                     install_path='${PREFIX}/libexec/ndnsf-tests')
+        bld.program(target='../di-training-probe',
+                    name='di-training-probe',
+                    source=['installed-api/installed-training-probe.cpp'],
+                    includes=['..', '../ndn-service-framework'],
+                    use='ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '
+                        'PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME',
+                    cxxflags=['-std=c++17', '-O0', '-g0'], rpath=[bld.env.LIBDIR],
+                    install_path='${PREFIX}/libexec/ndnsf-tests')
         bld.program(target='../onnx-source', name='onnx-source',
                     source=['main.cpp', 'unit-tests/onnx-source.t.cpp',
                             'unit-tests/automatic-shapes.t.cpp',

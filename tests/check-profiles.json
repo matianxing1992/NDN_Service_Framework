@@ -726,6 +726,7 @@
     "tests/installed-api/extension-header-consumer.cpp": "di",
     "tests/installed-api/installed-ack-probe.cpp": "di",
     "tests/installed-api/installed-automatic-catalog-probe.cpp": "di",
+    "tests/installed-api/installed-training-probe.cpp": "di",
     "tests/installed-api/installed-automatic-source-probe.cpp": "di",
     "tests/installed-api/installed-credentials-consumer.cpp": "core",
     "tests/installed-api/installed-identity-consumer.cpp": "core",
