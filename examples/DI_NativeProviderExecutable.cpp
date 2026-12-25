@@ -3012,7 +3012,8 @@ main(int argc, char** argv)
          signalServeCompleted,
          signalProvisioningDone,
          &face,
-         &keyChain] () mutable {
+         &keyChain,
+         trainingConfig] () mutable {
           try {
             provisioningState->markInstalling(
               "waiting for authenticated post-Selection role assembly");
