@@ -103,6 +103,10 @@ def verify_installed_files(prefix, roster, profiles):
                     if component in roster['configuredComponents'])
     if 'di' in roster['configuredComponents']:
         required.add(prefix / 'libexec/ndnsf-di/DI_NativeOnnxAssemblyWorker')
+        if any(row['target'] == 'spec273-oracle-compare' or
+               (profile == 'unit' and row['target'] == 'unit-tests')
+               for profile in profiles for row in roster['profiles'][profile]['targets']):
+            required.add(prefix / 'bin/ndnsf-di-gguf-compare')
         required.update(prefix / 'libexec/ndnsf-tests' / ('worker-tool-' + role)
                         for role in ('block', 'sigkill', 'silent0', 'silent7', 'garbage'))
     if not roster.get('fixtureFiles'):
@@ -195,6 +199,10 @@ QUALIFICATION_ONLY_INPUTS = frozenset({
 
 def target_environment(target, environ, prefix, build_root, routine=False, components=()):
     result = environ.copy()
+    if prefix is None:
+        result.pop('NDNSF_TEST_RUNTIME_PREFIX', None)
+    else:
+        result['NDNSF_TEST_RUNTIME_PREFIX'] = str(prefix)
     if routine:
         for name in QUALIFICATION_ONLY_INPUTS:
             result.pop(name, None)
@@ -799,7 +807,6 @@ def main(argv=None):
         environ['PYTHONPATH'] = str(prefix / 'libexec/ndnsf-tests/python')
         environ['NDNSF_TEST_PYTHON'] = '/usr/bin/python3'
         environ['NDNSF_TEST_SUPPORT_ROOT'] = str(prefix / 'share/ndnsf')
-        environ['NDNSF_TEST_RUNTIME_PREFIX'] = str(prefix)
         environ.pop('SPEC185_REPO_ROOT', None)
         environ['SPEC185_BUILD_DIR'] = str(prefix / 'libexec/ndnsf-tests')
         environ['SPEC185_EXTERNAL_BUILD_DIR'] = str(prefix / 'libexec/ndnsf-tests')

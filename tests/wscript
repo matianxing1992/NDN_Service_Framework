@@ -1572,6 +1572,12 @@ def build(bld):
                 linkflags=['-Wl,--no-relax'],
                 rpath=[bld.bldnode.abspath()], install_path=None)
 
+    # The native comparator cases launch the CLI as a child, not a link dependency.
+    selected = set((bld.targets or '').split(','))
+    if ('di' in bld.env.NDNSF_COMPONENTS and
+            selected.intersection({'spec273-oracle-compare', 'unit-tests'}) and
+            'ndnsf-di-gguf-compare' not in selected):
+        bld.targets += ',ndnsf-di-gguf-compare'
     bld.program(target='../spec273-oracle-compare',
                 name='spec273-oracle-compare',
                 source=[bld.path.parent.find_node('tests/main.cpp'),

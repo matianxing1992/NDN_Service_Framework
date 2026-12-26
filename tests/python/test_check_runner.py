@@ -161,6 +161,10 @@ class ConfiguredRosterContractTest(unittest.TestCase):
             manifest = prefix / 'share/ndnsf/stack-install-manifest.json'
             manifest.write_text(json.dumps({'schema': 1, 'files': records}))
             self.assertEqual(checks.verify_installed_files(prefix, roster, ['unit']), 6)
+            di = dict(roster, configuredComponents=['core', 'di'], driverFiles=['driver.py'])
+            with self.assertRaisesRegex(ValueError, 'INSTALL_MANIFEST_ENTRY_MISSING: .*'
+                                                    '/bin/ndnsf-di-gguf-compare'):
+                checks.verify_installed_files(prefix, di, ['unit'])
             for name in ['share/ndnsf/tests/fixtures/sample.txt',
                          'lib/libndn-service-framework.so']:
                 path = prefix / name
@@ -373,7 +377,8 @@ class CheckRunner(unittest.TestCase):
 
     def test_routine_profile_uses_declared_worker_paths(self):
         poisoned = {'NDNSF_DI_WORKER_BINARY': '/host/worker',
-                    'NDNSF_SPEC182_BIN_DIR': '/host/helpers'}
+                    'NDNSF_SPEC182_BIN_DIR': '/host/helpers',
+                    'NDNSF_TEST_RUNTIME_PREFIX': '/host/installation'}
         for prefix, workers, helpers in (
                 (None, '/test/build', '/test/build'),
                 (Path('/test/prefix'), '/test/prefix/libexec/ndnsf-di',
@@ -384,6 +389,8 @@ class CheckRunner(unittest.TestCase):
             self.assertEqual(selected['NDNSF_DI_WORKER_BINARY'],
                              workers + '/DI_NativeOnnxAssemblyWorker')
             self.assertEqual(selected['NDNSF_SPEC182_BIN_DIR'], helpers)
+            self.assertEqual(selected.get('NDNSF_TEST_RUNTIME_PREFIX'),
+                             str(prefix) if prefix is not None else None)
 
     def test_passed_case_with_no_assertions_is_not_a_pass(self):
         # Both the combined run and the single-case confirmation report zero assertions.

@@ -7,12 +7,24 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-oracle-manifest.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-oracle.hpp"
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeEpochCoordinator.hpp"
+#include "tests/fixtures/owned-test-process.hpp"
+#include "tests/fixtures/test-resource-paths.hpp"
+
 #include <boost/test/unit_test.hpp>
 
+#include <chrono>
 #include <cmath>
-#include <functional>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace ndnsf::di::deepseek;
@@ -37,6 +49,239 @@ policy()
   value.stateAbsoluteTolerance = 1e-4f;
   return value;
 }
+
+// Each row encodes its absolute position, so repeated prefix rows cannot be
+// mistaken for a single decode row. These records exercise the comparator only.
+class PrefixCaptures
+{
+public:
+  using Json = ndnsf::di::NativeJson;
+  using Path = std::filesystem::path;
+
+  PrefixCaptures()
+  {
+    auto pattern = ndnsf::test::makeTestScratchTemplate("gguf-prefix");
+    if (!::mkdtemp(pattern.data()))
+      throw std::runtime_error("cannot create prefix capture directory");
+    root = pattern;
+  }
+
+  ~PrefixCaptures()
+  {
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+  }
+
+  PrefixCaptures(const PrefixCaptures&) = delete;
+  PrefixCaptures& operator=(const PrefixCaptures&) = delete;
+
+  void
+  save(const Path& name, const Json& value) const
+  {
+    std::filesystem::create_directories((root / name).parent_path());
+    std::ofstream out(root / name);
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out << value;
+    out.close();
+  }
+
+  void
+  prepare(std::size_t length, bool full)
+  {
+    const std::vector<std::int64_t> prompt(length, 0);
+    const std::vector<std::int64_t> generated{1, 0, 2};
+    const auto digest = "sha256:" + std::string(64, 'a');
+    const std::string revision(40, 'd');
+    const Json workload{{"cut", 1}, {"context", 256}, {"promptTokens", prompt},
+                        {"eosToken", 2}, {"maxNewTokens", 3}};
+    auto frozen = workload;
+    frozen.update(Json{
+      {"schema", "ndnsf-di-gguf-pp-oracle-v1"}, {"vocabularySize", 3},
+      {"hiddenSize", 2}, {"layerCount", 2}, {"minNewTokens", 3}, {"modelDigest", digest},
+      {"sourceRevision", revision}, {"tokenizerDigest", digest},
+      {"stateAbsoluteTolerance", 1e-3}, {"logitsAbsoluteTolerance", 1e-3},
+      {"participants", {{{"provider", "/A"}, {"artifactDigest", digest}},
+                        {{"provider", "/B"}, {"artifactDigest", digest}}}},
+      {"layerOracle", {{"expertCount", 2}, {"topK", 1}, {"engramHeads", 1},
+                       {"engramHeadWidth", 1}, {"engramLayers", {0}}, {"engramRowCount", 512},
+                       {"routeWeightAbsoluteTolerance", 1e-4},
+                       {"sharedExpertAbsoluteTolerance", 1e-4},
+                       {"engramRowsAbsoluteTolerance", 1e-4},
+                       {"engramOutputAbsoluteTolerance", 1e-4}}}});
+    if (full)
+      frozen["referenceMode"] = "full-prefix";
+    save("policy", frozen);
+    save("final", {{"schema", "NDNSF-DI-FINAL-V1"}, {"finishReason", "eos"},
+                   {"tokenIds", generated}});
+    auto prefix = prompt;
+    for (std::size_t epoch = 0; epoch < generated.size(); ++epoch) {
+      const auto token = generated[epoch];
+      const auto rows = epoch == 0 ? length : 1;
+      const auto refRows = full ? prefix.size() : rows;
+      const auto refEpoch = full ? 0 : epoch;
+      const auto file = "epoch-" + std::to_string(refEpoch) + ".json";
+      const auto ref = full ? Path("ref") / ("prefix-" + std::to_string(epoch)) : Path("ref");
+      auto completion = workload;
+      completion["generatedTokens"] = generated;
+      if (full) {
+        completion["promptTokens"] = prefix;
+        completion["generatedTokens"] = {token};
+        completion["maxNewTokens"] = 1;
+      }
+      if (full || epoch == 0)
+        save(ref / "complete.json", completion);
+
+      std::vector<float> scores(3);
+      scores[token] = 1;
+      if (epoch == 2)
+        scores[0] = 0.9995f;
+      Json ids, states, cuts = Json::array(), layers;
+      const auto values = [&](std::size_t n, std::size_t width) {
+        std::vector<int> result;
+        for (auto i = prefix.size() - n; i < prefix.size(); ++i)
+          result.insert(result.end(), width, i);
+        return result;
+      };
+      for (const auto hidden : {true, false}) {
+        const auto name = hidden ? "h.1" : "pre_mix.1";
+        const auto width = hidden ? 8 : 4;
+        const auto shape = [hidden](std::size_t n) {
+          return hidden ? Json{n, 4, 2} : Json{n, 4};
+        };
+        ids[name] = {{"role", "Stage0"}, {"rank", 0}, {"epoch", refEpoch},
+                     {"dtype", "float32"}, {"shape", shape(refRows)}};
+        states[name] = values(refRows, width);
+        cuts.push_back({{"inputName", name}, {"elementType", "float32"},
+                        {"shape", shape(rows)}, {"values", values(rows, width)}});
+      }
+      save(ref / file, {{"schema", "ndnsf-di-deepseek-v41-oracle-capture-v3"},
+                        {"modelDigest", digest}, {"sourceRevision", revision},
+                        {"stateIdentities", ids},
+                        {"rounds", {{{"tokens", {token}}, {"logits", scores},
+                                     {"states", states}}}}});
+      for (int stage : {0, 1}) {
+        Json local;
+        const auto add = [&](std::string name, Json shape, std::size_t stride,
+                             const char* type, bool route = false) {
+          const auto make = [&](std::size_t n) {
+            shape[0] = n;
+            auto data = values(n, stride);
+            if (route) {
+              for (auto& id : data)
+                id %= 2;
+            }
+            return Json{{"dtype", type}, {"shape", shape}, {"values", data}};
+          };
+          local[name] = make(rows);
+          layers[name] = make(refRows);
+        };
+        const auto suffix = "-" + std::to_string(stage);
+        add("ffn_moe_topk" + suffix, {0, 1}, 1, "int32", true);
+        add("ffn_moe_weights_scaled" + suffix, {0, 1}, 1, "float32");
+        add("ffn_shexp" + suffix, {0, 2}, 2, "float32");
+        if (stage == 0) {
+          add("engram_ids-0", {0, 1}, 1, "int32");
+          add("engram_rows-0", {0, 1, 1}, 1, "float32");
+          add("engram_out-0", {0, 4, 2}, 8, "float32");
+        }
+        Json gguf{{"modelDigest", digest}, {"tokenizerDigest", digest},
+                  {"artifactDigest", digest}, {"layerBegin", stage}, {"layerEnd", stage + 1},
+                  {"layerTensors", local}};
+        gguf[stage ? "receivedDataName" : "publishedDataName"] = "/A/cut/" + std::to_string(epoch);
+        if (stage)
+          gguf["sampledToken"] = token;
+        const Json logits = {{{"inputName", "logits"}, {"elementType", "float32"},
+                              {"shape", {1, 1, 3}}, {"values", scores}}};
+        Json record{{"requestId", "/R"}, {"role", stage ? "Stage1" : "Stage0"},
+                    {"attemptEpoch", 1}, {"inferenceEpoch", epoch}, {"planDigest", digest},
+                    {"generationId", "generation"}, {"streamEpoch", 1}, {"positionDigest", digest},
+                    {"providerBootId", stage ? "boot-b" : "boot-a"},
+                    {"transitionKind", epoch ? "DECODE" : "PREFILL"},
+                    {"logicalPrefixTokenCount", prefix.size()}, {"logicalPrefixDigest",
+                      ndnsf::di::nativeGenerationStatePrefixDigest(prefix, length, digest)},
+                    {"gguf", gguf}, {"logits", stage ? logits : cuts}};
+        save(Path(stage ? "right" : "left") / (std::to_string(epoch) + ".json"),
+             {{"schema", "ndnsf-di-kv-complete-v1"}, {"provider", stage ? "/B" : "/A"},
+              {"record", record}});
+      }
+      save(ref / "layers" / file, {{"schema", "ndnsf-di-gguf-layer-oracle-v1"},
+                                   {"modelDigest", digest}, {"sourceRevision", revision},
+                                   {"epoch", refEpoch}, {"tensors", layers}});
+      prefix.push_back(token);
+    }
+  }
+
+  void
+  check(const std::string& label, bool valid, int matched = -1,
+        const std::string& reason = {}) const
+  {
+    const auto* prefix = std::getenv("NDNSF_TEST_RUNTIME_PREFIX");
+    const auto exe = prefix ? Path(prefix) / "bin/ndnsf-di-gguf-compare"
+                            : ndnsf::test::testBinaryPath("ndnsf-di-gguf-compare");
+    BOOST_REQUIRE(exe.is_absolute());
+    const auto output = root / label;
+    const auto status = ndn_service_framework::test::runOwnedTestProcess(exe,
+      {exe, root / "policy", root / "ref", root / "left", root / "right", root / "final", "/R"},
+      {}, std::chrono::seconds(10), output);
+    std::ifstream in(output);
+    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    BOOST_TEST_MESSAGE(label << " exit=" << status << " " << text);
+    BOOST_REQUIRE_EQUAL(status, valid ? 0 : 1);
+    if (!reason.empty())
+      BOOST_CHECK_MESSAGE(text.find(reason) != text.npos, text);
+    if (matched >= 0) {
+      const auto result = Json::parse(text);
+      BOOST_CHECK(result.at("matched") == valid);
+      BOOST_CHECK(result.at("matchedEpochs") == matched);
+    }
+  }
+
+  void
+  checkPrefixInventory() const
+  {
+    const auto middle = root / "ref/prefix-1";
+    const auto moved = root / "missing";
+    std::filesystem::rename(middle, moved);
+    check("missing-prefix", false, -1, "expected a regular reference directory");
+    std::filesystem::create_directory_symlink(moved, middle);
+    check("redirected-prefix", false, -1, "expected a regular reference directory");
+    std::filesystem::remove(middle);
+    std::filesystem::rename(moved, middle);
+    save("ref/extra.json", Json::object());
+    check("extra-entry", false, -1, "unexpected reference entry");
+    std::filesystem::remove(root / "ref/extra.json");
+
+    std::filesystem::rename(root / "left/2.json", root / "left-last");
+    std::filesystem::rename(root / "right/2.json", root / "right-last");
+    reject("early-delivery", "final", "/tokenIds", {1, 0}, 2, "Requester stopped before");
+    std::filesystem::rename(root / "left-last", root / "left/2.json");
+    std::filesystem::rename(root / "right-last", root / "right/2.json");
+
+    // A single EOS with no later prefixes must fail the three-round coverage check.
+    std::filesystem::rename(middle, moved);
+    std::filesystem::rename(root / "ref/prefix-2", root / "last");
+    reject("early-eos", "ref/prefix-0/complete.json", "/generatedTokens", {2},
+           -1, "reference did not cover the required decode epochs");
+    std::filesystem::rename(moved, middle);
+    std::filesystem::rename(root / "last", root / "ref/prefix-2");
+  }
+
+  void
+  reject(const std::string& label, const Path& path, const std::string& field, const Json& value,
+         int matched = -1, const std::string& reason = {}) const
+  {
+    std::ifstream in(root / path);
+    const auto original = Json::parse(in);
+    auto edited = original;
+    edited.at(Json::json_pointer(field)) = value;
+    save(path, edited);
+    check(label, false, matched, reason);
+    save(path, original);
+  }
+
+private:
+  Path root;
+};
 
 } // namespace
 
@@ -411,6 +656,77 @@ BOOST_AUTO_TEST_CASE(CaptureBindsToTheFrozenManifestIdentity)
   BOOST_CHECK_THROW(nativeBindOracleCaptureToManifest(unbound,
                       "sha256:1111111111111111111111111111111111111111111111111111111111111111",
                       "deepseek-v41-flash-1017-r1"), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(PromptLengthAndDecodeRoundsHaveSeparateBounds)
+{
+  for (const auto n : {1, 32, 33, 127, 128, 129, 254}) {
+    PrefixCaptures capture;
+    capture.prepare(n, false);
+    capture.check("incremental-" + std::to_string(n), true, 3);
+  }
+  PrefixCaptures overflow;
+  overflow.prepare(255, false);
+  overflow.check("context-overflow", false, -1, "oracle workload exceeds context");
+}
+
+BOOST_AUTO_TEST_CASE(FullPrefixRechecksEarlierAndNewRowsOnBothStages)
+{
+  PrefixCaptures capture;
+  capture.prepare(127, true);
+  capture.check("full-127-128-129", true, 3);
+  const auto layer = "ref/prefix-2/layers/epoch-0.json";
+  const auto state = "ref/prefix-2/epoch-0.json";
+  capture.reject("first-expert", layer, "/tensors/ffn_moe_topk-0/values/0", 1, 2);
+  capture.reject("middle-weight", layer, "/tensors/ffn_moe_weights_scaled-1/values/63", 0, 2);
+  capture.reject("previous-shared", layer, "/tensors/ffn_shexp-1/values/255", 1, 2);
+  capture.reject("last-index", layer, "/tensors/engram_ids-0/values/128", 0, 2);
+  capture.reject("middle-table", layer, "/tensors/engram_rows-0/values/66", 0, 2);
+  capture.reject("first-engram", layer, "/tensors/engram_out-0/values/0", 1, 2);
+  capture.reject("early-hidden", state, "/rounds/0/states/h.1/0", 1, 2);
+  capture.reject("previous-mix", state, "/rounds/0/states/pre_mix.1/511", 0, 2);
+  capture.reject("last-hidden", state, "/rounds/0/states/h.1/1031", 0, 2);
+  capture.reject("nonwinning-score", state, "/rounds/0/logits/1", 0.01, 2);
+  capture.reject("incomplete-layer", layer, "/tensors/ffn_shexp-1/values", {0, 1});
+  capture.reject("wrong-row-count", layer, "/tensors/ffn_moe_topk-0/shape/0", 128);
+  capture.reject("wrong-prefill", "ref/prefix-1/complete.json", "/promptTokens/0", 1);
+  capture.reject("wrong-suffix", "ref/prefix-2/complete.json", "/promptTokens/127", 0);
+  capture.reject("wrong-epoch", state, "/stateIdentities/h.1/epoch", 2, 2);
+  capture.reject("fractional-epoch", state, "/stateIdentities/h.1/epoch", 0.5,
+                 2, "invalid state rank or epoch");
+  capture.reject("fractional-rank", state, "/stateIdentities/h.1/rank", 0.5,
+                 2, "invalid state rank or epoch");
+  capture.reject("wrong-lineage", "left/1.json", "/record/logicalPrefixTokenCount",
+                 127, 1, "cross-role lineage differs");
+  capture.reject("wrong-stage", "right/2.json", "/record/gguf/layerBegin",
+                 0, 2, "stage boundary differs");
+  capture.reject("fractional-layer", "policy", "/layerOracle/engramLayers/0", 0.5,
+                 0, "invalid engram layer index");
+  capture.reject("unknown-mode", "policy", "/referenceMode", "incomplete");
+  capture.reject("decode-overflow", "policy", "/maxNewTokens", 33,
+                 -1, "invalid frozen value: maxNewTokens");
+  // A tie within tolerance still changes the greedy choice from 2 to 0.
+  capture.reject("reference-tie", state, "/rounds/0/logits", {1.0, 0.0, 1.0},
+                 2, "reference greedy token");
+  capture.reject("candidate-tie", "right/2.json", "/record/logits/0/values",
+                 {1.0, 0.0, 1.0}, 2, "candidate greedy token");
+  capture.reject("wrong-finish", "final", "/finishReason", "max_tokens",
+                 3, "Requester stopping condition");
+  capture.checkPrefixInventory();
+  capture.check("original-after-rejections", true, 3);
+}
+
+BOOST_AUTO_TEST_CASE(LaterRequesterDisagreementDoesNotHideAnEarlierDifference)
+{
+  PrefixCaptures capture;
+  capture.prepare(127, true);
+  capture.save("final", {{"schema", "NDNSF-DI-FINAL-V1"}, {"finishReason", "max_tokens"},
+                         {"tokenIds", {1, 0, 0}}});
+  capture.check("last-delivery", false, 2, "Requester token differs");
+  capture.reject("earlier-score", "right/0.json", "/record/logits/0/values/2",
+                 0.01, 0, "logit 2 is outside tolerance");
+  capture.reject("earlier-stage", "right/1.json", "/record/gguf/layerBegin",
+                 0, 1, "stage boundary differs");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

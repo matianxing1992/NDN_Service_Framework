@@ -158,6 +158,8 @@ parseStateIdentities(const NativeJson& value)
     const auto& entry = item.value();
     if (!entry.is_object() || entry.size() != 5)
       throw std::invalid_argument("deepseek v41 typed capture: malformed state identity");
+    if (!entry.at("rank").is_number_unsigned() || !entry.at("epoch").is_number_unsigned())
+      throw std::invalid_argument("deepseek v41 typed capture: invalid state rank or epoch");
     DeepSeekV41OracleStateIdentity identity;
     identity.role = entry.at("role").get<std::string>();
     identity.rank = entry.at("rank").get<std::uint64_t>();

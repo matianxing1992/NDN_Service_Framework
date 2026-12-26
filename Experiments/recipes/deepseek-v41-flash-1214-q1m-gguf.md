@@ -63,3 +63,25 @@ as identity history.
 - The Q1_S quant preset is not a supported fallback for this path. UD-IQ1_M tensors do include `IQ1_S`/`IQ2_S` block types, and the native CPU expert path maps them (see `evidence/q1m-tensor-census.json`). Q2/Q4 are not success or fallback paths for Spec 291.
 - The workload is a functional MiniNDN CPU PP-2 check, not a production
   quality/throughput benchmark. Use the official tokenizer identity above.
+
+## Comparing saved predictions
+
+Run `ndnsf-di-gguf-compare POLICY REFERENCE_DIR INGRESS_DIR TERMINAL_DIR REQUESTER_FINAL REQUEST_ID`.
+The default comparison uses one incremental reference run. To check each prediction
+against a fresh computation, set `"referenceMode": "full-prefix"` in the v1 policy
+and supply its `layerOracle` settings. For prediction `i` starting at zero, start
+a separate reference process with the initial prompt followed by the first `i`
+reference tokens. Generate one token. Keep only `complete.json`, `epoch-0.json`
+and `layers/epoch-0.json` in `REFERENCE_DIR/prefix-i/` (for example, `prefix-0/`).
+Use the same two incremental stage directories and final result for both comparisons.
+
+Each full reference covers every position so far. The comparator checks those rows
+against the initial batch and each subsequent single row. With complete inputs,
+`matchedEpochs` counts predictions that matched before a discrepancy. A stop reason
+can disagree even when every token matches. Save stderr for incomplete inputs.
+
+The comparator accepts up to 32 predictions and requires the prompt length plus
+the prediction count limit minus one to fit the context (up to 512 positions).
+The current reference program limits captures to 32 prompt tokens. A 127-token
+1214 capture also exceeds the stage and file size limits. The full-prefix format
+alone cannot run that workload.
