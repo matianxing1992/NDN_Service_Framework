@@ -24,6 +24,10 @@ parser.add_argument('--run-root', type=Path, default=None,
                     help='retain the raw run under this directory')
 parser.add_argument('--four-stage', action='store_true',
                     help='prepare the canonical four-stage source on four CPU Providers')
+parser.add_argument('--stage-tcp', action='store_true',
+                    help='connect stage 1 by TCP in a loopback-only test namespace')
+parser.add_argument('--two-stage', action='store_true',
+                    help='prepare the canonical source on two pipeline roles and three Providers')
 parser.add_argument('--repository-input', action='store_true',
                     help='publish application input through the native Runtime User')
 parser.add_argument('--host-requester', action='store_true',
@@ -55,6 +59,27 @@ parser.add_argument('--memory-a-mib', type=int, choices=(1,64), default=64,
 parser.add_argument('--memory-b-mib', type=int, choices=(1,64), default=64,
                     help='host memory limit for Provider B in placement control')
 args=parser.parse_args()
+if args.stage_tcp:
+ if not args.two_stage:
+  parser.error('--stage-tcp requires --two-stage')
+ links=json.loads(subprocess.check_output(['ip','-j','link'],timeout=5))
+ if [link['ifname'] for link in links] != ['lo'] or 'UP' not in links[0]['flags']:
+  parser.error('--stage-tcp requires an isolated namespace with only loopback up')
+if args.two_stage:
+ if args.four_stage:
+  parser.error('--two-stage cannot be combined with --four-stage')
+ if args.placement_control not in ('fixed','adaptive'):
+  parser.error('--two-stage requires --placement-control fixed or adaptive')
+ if args.memory_b_mib != 64:
+  parser.error('--two-stage requires --memory-b-mib 64')
+ if args.pause_provider_a_before_request:
+  parser.error('--two-stage cannot pause Provider A before the request')
+ if (args.conversation or args.recovery or args.replacement or
+     args.replacement_no_backup or args.replacement_after_first_event or
+     args.disable_replacement_after_first_event or args.stored_model_reuse or
+     args.request_time_model_preparation or args.repository_input or
+     args.host_requester or args.host_cancel_after_event):
+  parser.error('--two-stage cannot be combined with unrelated modes')
 if args.host_requester and not args.four_stage:
  parser.error('--host-requester requires --four-stage')
 if args.host_cancel_after_event and not args.host_requester:
@@ -119,9 +144,12 @@ CONTROLLER=b.native_program(BUILD, 'App_ServiceController'); AUTHORITY=b.native_
 provider_a=('/example/hello/provider-a' if args.replacement or args.placement_control
             else '/example/hello/provider')
 provider_b='/example/hello/provider-b'
+provider_c='/example/hello/provider-c'
 provider_names=[provider_a]
 if args.four_stage:
  provider_names += ['/example/hello/provider-'+str(index) for index in range(1,4)]
+elif args.two_stage:
+ provider_names += [provider_c, provider_b]
 repo_provider='/example/hello/repo-provider'
 repo_node='/example/hello/repo-node'
 repo_service='/Repo/Spec222'
@@ -132,7 +160,8 @@ repo_suffixes=('USER_STORAGE_GRANT','USER_STORAGE_USAGE','USER_STORAGE_LIST',
               'INSERT','STORE_MANIFEST','FETCH','FETCH_RANGE','MANIFEST','DATA_RECEIPT',
               'DATA_LOCATION','INVENTORY','CAPABILITY','CACHE_STATUS','STATUS',
               'CATALOG_STATUS','CATALOG_SNAPSHOT')
-if (args.replacement and not args.replacement_no_backup) or args.placement_control:
+if not args.two_stage and ((args.replacement and not args.replacement_no_backup) or
+                           args.placement_control):
  provider_names.append(provider_b)
 # make descriptor/catalog.  These helpers are deliberately pure Python fixture
 # metadata; the process driver must not import the native Python wrapper when
@@ -162,7 +191,7 @@ if args.placement_control:
  catalog['splitter']['resources_by_role'][stream_role]['workspace_bytes']=2 << 20
 stream_roles=[stream_role]
 source_identity=None
-if args.four_stage:
+if args.four_stage or args.two_stage:
  binding=json.loads(fixture_path('spec175/tiny-causal-lm-v1/standalone/four-role/source.json').read_text())
  source_path=fixture_path('spec175/tiny-causal-lm-v1/'+binding['source']['path'])
  src=source_path.read_bytes(); src_digest='sha256:'+hashlib.sha256(src).hexdigest()
@@ -174,8 +203,13 @@ if args.four_stage:
  inspector=b.native_program(BUILD,'native-source-inspect',source_subdir='',installed_subdir='libexec/ndnsf-tests')
  source_identity=json.loads(subprocess.run([str(inspector),str(source_path)],check=True,
                                          capture_output=True,text=True,timeout=30).stdout)
- stream_roles=['/LLM/Pipeline/Stage/'+str(index) for index in range(4)]
- layer_ranges=[[index,index+1] for index in range(4)]
+ stage_roles=['/LLM/Pipeline/Stage/'+str(index) for index in range(4)]
+ if args.four_stage:
+  stream_roles=stage_roles
+  layer_ranges=[[index,index+1] for index in range(4)]
+ else:
+  stream_roles=stage_roles[:2]
+  layer_ranges=[[0,2],[2,4]]
  graph_nodes=['embedding']+['layer-%02d'%index for index in range(4)]+['final-norm-head']
  graph_edges=['hidden-embedding-to-layer-00']+['hidden-layer-%d-to-%d'%(i,i+1) for i in range(3)]+['hidden-layer-3-to-final']
  model['graph_digest']=digest({'model':model['model_name'],'revision':model['source_revision'],
@@ -190,21 +224,41 @@ if args.four_stage:
                           canonical_graph_digest=source_identity['canonical_graph_digest'])
  catalog['publication']['package_manifest_digest']=package
  catalog['recipe']['max_nodes']=128
- # Four-stage material receipts need 8*manifest + 16*receipt parser workspace;
+ # Canonical material receipts need 8*manifest + 16*receipt parser workspace;
  # the frozen 82-node source needs about 1.18 MB, above the one-stage budget.
  catalog['recipe']['max_assembled_bytes']=2 << 20
  catalog['node_mapping']=binding['node_mapping']
- catalog['state_inputs']=binding['state_inputs']; catalog['state_outputs']=binding['state_outputs']
+ if args.four_stage:
+  catalog['state_inputs']=binding['state_inputs']; catalog['state_outputs']=binding['state_outputs']
+ else:
+  # Each two-stage role owns two source stages, so its state contract is the
+  # ordered union of both stages' per-family ports.
+  state_families=('attention_kv','recurrent_state','convolution_state')
+  groups=(stage_roles[:2],stage_roles[2:])
+  catalog['state_inputs']={role:{family+'_in':[name for stage in stages
+   for name in binding['state_inputs'][stage][family+'_in']] for family in state_families}
+   for role,stages in zip(stream_roles,groups)}
+  catalog['state_outputs']={role:{family+'_out':[name for stage in stages
+   for name in binding['state_outputs'][stage][family+'_out']] for family in state_families}
+   for role,stages in zip(stream_roles,groups)}
  resource=dict(catalog['splitter']['resources_by_role'][stream_role],workspace_bytes=2 << 20)
  artifacts={role:digest({'source':src_digest,'role':role,'profile':profile}) for role in stream_roles}
- catalog['splitter'].update(layer_ranges=layer_ranges,roles=stream_roles,tensor_degrees=[1]*4,
+ catalog['splitter'].update(layer_ranges=layer_ranges,roles=stream_roles,
+  tensor_degrees=[1]*len(stream_roles),
   artifact_digests_by_role=artifacts,weight_bytes_by_role={role:len(src) for role in stream_roles},
   resources_by_role={role:dict(resource) for role in stream_roles},result_egress_role=stream_roles[-1])
  plan['services'][0]['roles']=stream_roles
 # provider plan and manifest files generated later
 
+def provider_role(name):
+ if args.two_stage:
+  return stream_roles[1] if name == provider_b else stream_roles[0]
+ if args.four_stage:
+  return stream_roles[provider_names.index(name)]
+ return stream_role
+
 def policy_text():
- providers=''.join(' provider-policy\n {\n  for '+name+'\n  allow { /Inference/NativeStream\n  /Inference/NativeStream/ROLE'+(stream_roles[index] if args.four_stage else stream_role)+' }\n }\n' for index,name in enumerate(provider_names))
+ providers=''.join(' provider-policy\n {\n  for '+name+'\n  allow { /Inference/NativeStream\n  /Inference/NativeStream/ROLE'+provider_role(name)+' }\n }\n' for name in provider_names)
  users=' user-policy\n {\n  for /example/hello/user\n  allow { /Inference/NativeStream\n  /HELLO }\n }\n'
  if args.stored_model_reuse:
   services='\n'.join(repo_service+'/'+suffix for suffix in repo_suffixes)
@@ -224,12 +278,22 @@ run_root.chmod(0o700)
 provider_dirs=[('provider', provider_a)]
 if args.four_stage:
  provider_dirs += [('provider-'+str(index),name) for index,name in enumerate(provider_names[1:],1)]
-if (args.replacement and not args.replacement_no_backup) or args.placement_control:
+elif args.two_stage:
+ provider_dirs += [('provider-c', provider_c), ('provider-b', provider_b)]
+if not args.two_stage and ((args.replacement and not args.replacement_no_backup) or
+                           args.placement_control):
  provider_dirs.append(('provider-b', provider_b))
 extra_dirs=['repo']+list(consumer_ids) if args.stored_model_reuse else []
 for n in ['shared','bootstrap-store','authority','requester']+[d for d,_ in provider_dirs]+extra_dirs:(run_root/n).mkdir(mode=0o700)
 (run_root/'shared/home').mkdir(); (run_root/'bootstrap-store/home').mkdir()
 nfd_socket=b.bounded_nfd_socket(run_root); nfdconf=run_root/'nfd.conf'; b.nfd_config(nfdconf,nfd_socket); policy=run_root/'hello.policies'; b.write(policy,policy_text(),0o600)
+if args.stage_tcp:
+ # Only B uses IP. Other actors retain their private Unix socket.
+ stanza='  tcp\n  {\n    listen yes\n    port 6363\n    enable_v6 no\n  }\n'
+ config=nfdconf.read_text()
+ if config.count('face_system\n{\n') != 1:
+  raise RuntimeError('missing private face system')
+ b.write(nfdconf,config.replace('face_system\n{\n','face_system\n{\n'+stanza),0o600)
 # bootstrap identities
 bootenv=os.environ.copy(); bootenv.update({'HOME':str(run_root/'bootstrap-store/home'),'NDN_CLIENT_PIB':'pib-sqlite3:'+str(run_root/'bootstrap-store/pib'),'NDN_CLIENT_TPM':'tpm-file:'+str(run_root/'bootstrap-store/tpm'),'PATH':'/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin'})
 extra_identities=[repo_provider]+list(consumer_ids.values()) if args.stored_model_reuse else []
@@ -240,7 +304,9 @@ fixture_schema=b.actor_trust_schema(actor_identities)
 for directory in ['authority','requester']+[name for name,_ in provider_dirs]:
  (run_root/directory/'root.cert').write_bytes(root_certificate)
 store_dirs=[('controller-store',['/example/hello/controller']),('authority-store',['/example/hello/authority']),('provider-store',[provider_a]),('requester-store',['/example/hello/user'])]
-if (args.replacement and not args.replacement_no_backup) or args.placement_control:
+if args.two_stage:
+ store_dirs.extend([('provider-c-store',[provider_c]),('provider-b-store',[provider_b])])
+elif (args.replacement and not args.replacement_no_backup) or args.placement_control:
  store_dirs.insert(3,('provider-b-store',[provider_b]))
 if args.four_stage:
  store_dirs.extend((directory+'-store',[name]) for directory,name in provider_dirs[1:])
@@ -306,7 +372,7 @@ for index,name in enumerate(provider_names):
 op={"schema":"spec180-provider-offer-trust-v1","candidateId":"b2","candidateDigest":offer_policy,"trustSchema":"/example/hello/trust","entries":offer_entries}
 # requester config
 rc={"schema":"ndnsf-di-native-requester-v1","catalog":dict(catalog,source=dict(catalog['source'],file='model.onnx')),"core":{"requester_identity":"/example/hello/user","authority_identity":"/example/hello/controller","group":"/example/hello/group","trust_schema_file":"trust-schema.conf"},"grant":{"authority_identity":"/example/hello/authority","authority_service":"/HELLO","authority_public_key_file":"authority-public.pem","requester_private_key_file":"requester-private.pem","protection_epoch":"epoch-1"},"offer_admission":{"policy":op,"public_key_files":public_key_files,"candidate_digest":offer_policy},"limits":{"bootstrap_ms":30000,"max_source_bytes":1000000,"max_assembled_bytes":1000000},"request":{"service":"/Inference/NativeStream","task":"task","adapter_composition_digest":adapter_digest,"task_descriptor_digest":dg('task'),"generation_mode":"TOKEN_STREAMING","tokenizer_digest":"sha256:bf0f0fa65dc5aafe690ee497b4c8e2abe408fb4788c5ef035964dc94f15ca5a6","input_layout_digest":dg('input-layout'),"security_policy_digest":dg('security'),"max_candidates":1,"max_policy_ms":1000,"provider_names":provider_names,"max_reentries":1,"no_progress_ms":5000,"timeout_ms":30000,"ack_timeout_ms":5000}}
-if args.four_stage:
+if args.four_stage or args.two_stage:
  rc['limits']['max_assembled_bytes']=2 << 20
 if args.replacement:
  rc['request']['allow_replacement']=not args.disable_replacement_after_first_event
@@ -314,21 +380,33 @@ if args.replacement:
 if args.placement_control:
  rc['request']['allow_replacement']=False
  rc['request']['max_replacements']=0
- if args.placement_control == 'fixed':
+ if args.two_stage:
+  if args.placement_control == 'fixed':
+   rc['fixed_placement']={'role_providers':{stream_roles[0]:provider_a,
+                                            stream_roles[1]:provider_b}}
+  else:
+   rc['request']['placement_strategy']='native-observation-aware-v4'
+ elif args.placement_control == 'fixed':
   rc['fixed_placement']={'role_providers':{stream_role:provider_a}}
  elif args.placement_control == 'fixed-b':
   rc['fixed_placement']={'role_providers':{stream_role:provider_b}}
  else:
   rc['request']['placement_strategy']='native-observation-aware-v4'
 options={"useCache":True,"outputMode":"TOKEN_STREAMING","generationId":"0123456789abcdef0123456789abcdef","maxNewTokens":8,"tokenizerDigest":"sha256:bf0f0fa65dc5aafe690ee497b4c8e2abe408fb4788c5ef035964dc94f15ca5a6","eosTokenIds":[2],"sampling":{"mode":"Greedy","temperature":0.0,"topK":1,"topP":1.0,"repetitionPenalty":1.0,"seed":1750001},"stopStrings":[],"tokenInputName":"input_ids","stateInputNames":["attention_kv_in","recurrent_state_in","convolution_state_in"],"stateOutputNames":["attention_kv_out","recurrent_state_out","convolution_state_out"]}
-if args.four_stage:
+if args.four_stage or args.two_stage:
  options['stateInputNames']=[value for role in stream_roles for values in
   catalog['state_inputs'][role].values() for value in values]
  options['stateOutputNames']=[value for role in stream_roles for values in
   catalog['state_outputs'][role].values() for value in values]
- options['stateSuccessorMap']=','.join(
-  catalog['state_inputs'][role][family+'_in'][0]+'='+catalog['state_outputs'][role][family+'_out'][0]
-  for role in stream_roles for family in ('attention_kv','recurrent_state','convolution_state'))
+ if args.four_stage:
+  options['stateSuccessorMap']=','.join(
+   catalog['state_inputs'][role][family+'_in'][0]+'='+catalog['state_outputs'][role][family+'_out'][0]
+   for role in stream_roles for family in ('attention_kv','recurrent_state','convolution_state'))
+ else:
+  # The canonical successor contract pairs every grouped state input with its
+  # corresponding output in the same role.
+  options['stateSuccessorMap']=','.join(left+'='+right for left,right in
+   zip(options['stateInputNames'],options['stateOutputNames']))
  prepared=subprocess.run([str(inspector),'--preflight',str(run_root/'requester/catalog.json'),
                           str(run_root/'requester/model.onnx')],check=True,
                          capture_output=True,text=True,timeout=30)
@@ -336,7 +414,8 @@ if args.four_stage:
  (run_root/'source-preflight.json').write_text(prepared.stdout)
  prepared_roles={row['role']:row for row in json.loads(prepared.stdout)['roles']}
  if set(prepared_roles)!=set(stream_roles):
-  raise RuntimeError('native source preparation omitted a four-stage role')
+  raise RuntimeError('native source preparation omitted a '
+                     +('two-stage' if args.two_stage else 'four-stage')+' role')
  artifact_template=manifest['services'][0]['artifacts'][0]
  role_artifacts=[]
  for index,role in enumerate(stream_roles):
@@ -424,7 +503,7 @@ if args.stored_model_reuse:
 base=os.environ.copy(); base.update({'NDN_CLIENT_TRANSPORT':'unix://'+str(nfd_socket),'PATH':'/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin','NDNSF_CONTROLLER_GENERATION_STATE':str(run_root/'shared/controller-generation.state'),'NDN_LOG':'ndn_service_framework.*=TRACE:ndnsf.di.NativeRequester=WARN','NDNSF_DI_RUNTIME_TIMING':'1'})
 # Qualification oracles consume the native evidence component explicitly;
 # ordinary runtime logging remains controlled by its application configuration.
-base['NDN_LOG']+=':ndnsf.di.RuntimeEvidence='+('TRACE' if args.four_stage else 'WARN')
+base['NDN_LOG']+=':ndnsf.di.RuntimeEvidence='+('TRACE' if args.four_stage or args.two_stage else 'WARN')
 if args.stored_model_reuse:
  base['NDN_LOG']=base['NDN_LOG'].replace('ndn_service_framework.*=TRACE',
                                       'ndn_service_framework.*=WARN')
@@ -442,10 +521,19 @@ if args.four_stage:
 if args.replacement:
  measurements['scope']='native tiny causal-LM stream replacement process qualification'
 if args.placement_control:
- measurements['scope']='native tiny causal-LM stream placement-control process qualification'
+ measurements['scope']=('native canonical two-stage placement-control process qualification'
+                        if args.two_stage else
+                        'native tiny causal-LM stream placement-control process qualification')
  measurements['placement_control']=args.placement_control
  measurements['placement_target']=rc.get('fixed_placement',{}).get('role_providers',{}).get(stream_role)
  measurements['pause_provider_a_before_request']=args.pause_provider_a_before_request
+ if args.two_stage:
+  measurements['placement_targets']=rc.get('fixed_placement',{}).get('role_providers',{})
+  measurements['placement_strategy']=rc['request'].get('placement_strategy')
+  measurements['stage_transport']='tcp4://127.0.0.1:6363' if args.stage_tcp else 'unix'
+  measurements['memory_mib']={name:(args.memory_a_mib if name==provider_a else 64)
+                              for name in provider_names}
+  measurements['provider_roles']={name:provider_role(name) for name in provider_names}
 def wait_phase(process,timeout=60,require_success=True):
  name,started=starts[process.pid]
  try:
@@ -561,14 +649,17 @@ try:
  def provider_command(name):
   data=provider_keys[name]; provider_dir=run_root/data['dir']
   shutil.copy2(data['offer_private'],provider_dir/'offer-private.pem')
-  role=stream_roles[provider_names.index(name)] if args.four_stage else stream_role
+  role=provider_role(name)
   return [str(PROVIDER),'--plan',str(provider_dir/'plan.json'),'--manifest',str(provider_dir/'manifest.json'),'--service','/Inference/NativeStream','--provider',name,'--group','/example/hello/group','--controller','/example/hello/controller','--trust-schema',str(provider_dir/'trust-schema.conf'),'--roles',role,'--serve','--run-for-ms','60000','--artifact-cache-dir',str(provider_dir/'cache'),'--tokenizer-json',str(fixture_path('spec175/tiny-causal-lm-v1/standalone/tokenizer.json')),'--selection-offer-key-file',str(provider_dir/'offer-private.pem'),'--offer-backend','onnxruntime-cpu','--offer-can-provision','--offer-has-model']
  provider_processes={}
  provider_envs={}
  for index,name in enumerate(provider_names):
   data=provider_keys[name]; provider_dir=run_root/data['dir']; store=run_root/(data['dir']+'-store')
   pe=penv(store); pe['SPEC181_GRANT_AUTHORITY_PUBLIC_KEY']=str(provider_dir/'authority-public.pem'); pe['SPEC181_PROVIDER_RECIPIENT_KEY_MAP']=str(provider_dir/'recipient-key-map.json'); pe['NDNSF_DI_WORKER_BINARY']=str(WORKER)
-  provider_log=data['dir'] if args.four_stage else ('provider' if index == 0 else 'provider-b')
+  provider_log=(data['dir'] if args.four_stage or args.two_stage else
+                ('provider' if index == 0 else 'provider-b'))
+  if args.stage_tcp and name == provider_b:
+   pe['NDN_CLIENT_TRANSPORT']='tcp4://127.0.0.1:6363'
   command=provider_command(name)
   if args.replacement_after_first_event or args.placement_control:
    command+=['--statistics-file',str(provider_dir/'statistics.jsonl')]
@@ -580,6 +671,12 @@ try:
   process=launch(command,pe,provider_log); children.append(process); wait_ready(process,run_root/(provider_log+'.log'),'NDNSF_DI_NATIVE_PROVIDER_READY',45)
   provider_processes[name]=process; provider_envs[name]=pe
  p=provider_processes[provider_a]; pe=provider_envs[provider_a]; pm=provider_command(provider_a)
+ if args.stage_tcp:
+  sockets=run_command(['ss','-Htnp','dst','127.0.0.1:6363'],check=True,timeout=5,
+                      capture_output=True,text=True).stdout
+  if 'pid='+str(provider_processes[provider_b].pid)+',' not in sockets:
+   raise RuntimeError('stage 1 TCP connection not observed')
+  measurements['stage_socket']=sockets.strip()
  # requester direct first (and, when requested, a second process using the
  # native journal checkpoint produced by the first process).
  requester_dir=run_root/('consumer-b' if args.stored_model_reuse else 'requester')
