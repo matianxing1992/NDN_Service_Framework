@@ -149,6 +149,7 @@ def parse_verify(text: str) -> dict:
     failure = None
     notes = []
     cancellation = None
+    cancellation_receipts = []
     first_rejections = []
     for line in text.splitlines():
         if line.startswith("SCENARIO "):
@@ -179,12 +180,14 @@ def parse_verify(text: str) -> dict:
                 }
         if "NDNSF_DI_NATIVE_CANCELLATION_RECEIPT" in line:
             fields = dict(part.split("=", 1) for part in line.split() if "=" in part)
-            cancellation = {
+            receipt = {
                 "requestId": fields.get("requestId"),
                 "expected": int(fields.get("expected", 0)),
                 "fenced": int(fields.get("fenced", 0)),
                 "drained": int(fields.get("drained", 0)),
             }
+            cancellation_receipts.append(receipt)
+            cancellation = receipt
         if ("NDNSF_DI_PLACEMENT_CANDIDATE_REJECTED" in line or
                 "NDNSF_DI_TRAINING_CANDIDATE_REJECTED" in line or
                 "NDNSF_DI_NATIVE_PROVIDER_TRAINING_NOT_AUTHORIZED" in line):
@@ -231,7 +234,9 @@ def parse_verify(text: str) -> dict:
     return {"checks": checks, "report": report, "lifecycle": lifecycle,
             "scenario": scenario, "failure": failure, "notes": notes,
             "digests": digests,
-            "cancellationReceipt": cancellation, "firstRejections": first_rejections}
+            "cancellationReceipt": cancellation,
+            "cancellationReceipts": cancellation_receipts,
+            "firstRejections": first_rejections}
 
 
 def lifecycle_deltas(lifecycle: dict) -> dict:
@@ -662,8 +667,11 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             (item["parentPeakRssBytesMax"] or 0 for item in worker_summary.values()),
             default=0),
     }
+    scenario_name = verify.get("scenario") or record.get("scenario") or "normal"
+    # C4 counts completed training objects; a failed or cancelled scenario stops
+    # before any contribution is published, so it has no C4 expectation.
     expected = c4_expectation(mode, replicas, steps, rounds) if replicas and (
-        steps or rounds) else None
+        steps or rounds) and scenario_name == "normal" else None
     round_count = len(round_entries) if round_entries else 1
     if expected is not None and round_count > 1:
         # The cumulative statistics cover every repeated round; scale the
@@ -786,6 +794,7 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
         "scenario": (verify.get("scenario") or record.get("scenario") or "normal"),
         "failure": verify.get("failure"),
         "cancellationReceipt": verify.get("cancellationReceipt"),
+        "cancellationReceipts": verify.get("cancellationReceipts") or [],
         "firstRejections": verify.get("firstRejections") or [],
         "lifecycleMs": lifecycle_deltas(verify["lifecycle"]),
         "requests": trainer_rows,
@@ -834,6 +843,10 @@ def render_table(result: dict) -> str:
         if cancellation:
             lines.append(f"- cancellation receipt: expected={cancellation['expected']} "
                          f"fenced={cancellation['fenced']} drained={cancellation['drained']}")
+    for receipt in result.get("cancellationReceipts") or []:
+        lines.append(f"- cancellation receipt: requestId={receipt.get('requestId')} "
+                     f"expected={receipt['expected']} fenced={receipt['fenced']} "
+                     f"drained={receipt['drained']}")
     rejections = result.get("firstRejections") or []
     if rejections:
         # A successful plan may also log rejected candidate trials; only a
@@ -947,6 +960,9 @@ def render_table(result: dict) -> str:
                  f"{fmt(totals['workerCpuMsSum'])} |")
     lines.append("")
     c4 = result.get("c4")
+    if c4 is None and result.get("scenario") not in (None, "normal"):
+        lines.append("- C4: not applicable (the training request failed or was cancelled "
+                     "before any contribution object was published)")
     if c4:
         lines.append(f"- C4 predicted: versions={c4['versions']} total_pub={c4['total_pub']} "
                      f"total_recv={c4['total_recv']} remote_contributions="
