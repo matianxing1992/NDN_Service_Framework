@@ -3045,6 +3045,101 @@ def test_gradient_trace_separates_site_readers_from_named_data(tmp_path, monkeyp
         check(lines)
 
 
+def test_hierarchical_gradient_trace_requires_each_edge_and_only_group_crossings(tmp_path,
+                                                                              monkeypatch):
+    verify = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))['verify_gradients']
+    faces = {('router', peer): (face, []) for face, peer in
+             [('1', 'provider0'), ('2', 'provider1'), ('3', 'router2')]}
+    monkeypatch.setitem(verify.__globals__, 'check_snapshot', lambda *_: faces)
+    providers = [f'/test/p{i}' for i in range(4)]
+    request = '/requester/r1'
+    record = dict(sites='constrained', hierarchical=True, steps=1, identities=dict(providers=providers),
+                  phases=dict(rounds=[dict(training_request_id=request, exit=0,
+                                           evaluate=dict(exit=0))]))
+    logs = [[] for _ in providers]
+    names = {}
+    lines = []
+    for writer, reader, stage in [(1, 0, 'UP'), (3, 2, 'UP'), (0, 2, 'GROUP'),
+                                  (2, 0, 'GROUP'), (0, 1, 'DOWN'), (2, 3, 'DOWN')]:
+        op = 'GRADIENT_' + stage
+        role = f'trainer-{writer}'
+        name = (providers[writer] + '/NDNSF-DI/tensor/request/r1/attempt/1/round/0/phase/execute/'
+                f'role/{role}/step/role-execution/layers/none/none/op/{op}/rank/{writer}/'
+                f'batch/0/port/role-execution%2Fstep%2F0/rep/test{writer}')
+        names[writer, reader] = name
+        envelope = dict(operation=op, dataName=name, requestId=request, role=role,
+                        segments=1, inlineFirstSegment=False, segmentManifest=False,
+                        publishedDataPackets=2)
+        logs[writer].append('NDNSF_DI_TENSOR_ENVELOPE ' + json.dumps(envelope))
+        receipt = (f'NDNSF_DI_DEPENDENCY_OBJECT planned_name={name} session={request} '
+                   f'status=ok producer={role} consumer=trainer-{reader} direction=')
+        logs[writer].append(receipt + 'publish-exact-ndn')
+        logs[reader].append(receipt + 'fetch-exact-ndn')
+        if writer >= 2 and reader >= 2:
+            continue
+        source, target = (min(i + 1, 3) for i in (writer, reader))
+        for suffix in ('/MANIFEST', '/DATA/seg=0'):
+            packet = name + suffix
+            lines.extend([f'onIncomingInterest in={target} interest={packet} nonce=01',
+                          f'onOutgoingInterest out={source} interest={packet} nonce=01',
+                          f'onIncomingData in={source} data={packet}',
+                          f'onOutgoingData out={target} data={packet}'])
+
+    def check(trace):
+        for i, log in enumerate(logs):
+            (tmp_path / f'provider-{i}.log').write_text('\n'.join(log))
+        data = '\n'.join(trace).encode()
+        (tmp_path / 'nfd.router.log').write_bytes(data)
+        record['gradientTrace'] = dict(complete=True, bytes=len(data), maxBytes=1 << 20,
+                                       sha256='sha256:' + hashlib.sha256(data).hexdigest(),
+                                       routerCs='on')
+        return verify(tmp_path, {}, {}, record)
+
+    result = check(lines)
+    assert result['publications'] == result['fetches'] == 6
+    for direction in ('router/router2', 'router2/router'):
+        assert result['siteTraffic'][direction] == dict(
+            objects=1, logicalReads=1, manifest=dict(names=1, dataPackets=1),
+            segments=dict(names=1, dataPackets=1))
+    assert result['totals']['segments']['names'] == 4
+    for edge in ((2, 3), (3, 2)):
+        obj = result['objects'][names[edge]]
+        assert obj['observation'] == 'provider-receipts-only' and obj['packets'] == {}
+    with pytest.raises(ValueError, match='B-local gradient'):
+        check(lines + [f'onIncomingData in=3 data={names[2, 3]}/MANIFEST'])
+    with pytest.raises(ValueError, match='A-local gradient'):
+        check(lines + [f'onOutgoingData out=3 data={names[1, 0]}/MANIFEST'])
+    with pytest.raises(ValueError, match='incomplete inter-site gradient'):
+        check([line for line in lines if names[2, 0] not in line])
+    with pytest.raises(ValueError, match='incomplete gradient'):
+        check(lines[:-1])
+    record['hierarchical'] = False
+    with pytest.raises(ValueError, match='unexpected gradient writer'):
+        check(lines)
+    record['hierarchical'] = True
+    # Move a B-local fetch receipt to another role, keeping all packet names intact.
+    receipt = logs[3].pop()
+    logs[1].append(receipt.replace('consumer=trainer-3', 'consumer=trainer-1'))
+    with pytest.raises(ValueError, match='gradient reader cover'):
+        check(lines)
+
+
+def test_training_objects_include_both_leaders_and_one_final_confirmation_per_member():
+    import runpy
+    estimate = runpy.run_path(
+        str(ROOT / 'Experiments/recipes/summarize-spec294-accounting.py'))['c4_expectation']
+    flat = estimate('sync-dp', 4, 32, 0)
+    assert (flat['total_pub'], flat['total_recv']) == (419, 867)
+    tree = estimate('sync-dp', 4, 32, 0, hierarchical=True)
+    assert (tree['total_pub'], tree['total_recv']) == (483, 675)
+    assert (tree['coordinator_pub'], tree['coordinator_recv']) == (160, 259)
+    assert (tree['leader_pub'], tree['leader_recv']) == (129, 160)
+    assert (tree['member_pub'], tree['member_recv']) == (97, 128)
+    for mode, count in [('fedavg', 4), ('sync-dp', 2)]:
+        with pytest.raises(ValueError):
+            estimate(mode, count, 32, 0, hierarchical=True)
+
+
 def test_gradient_packet_counts_distinct_readers_per_arrival():
     packet = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))['gradient_packet']
     owner, first, second, last = (f'provider{i}' for i in range(4))

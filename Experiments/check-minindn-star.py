@@ -446,7 +446,7 @@ def gradient_events(lines, peers, expected):
     packets = defaultdict(list)
     qualified = {}
     for line in lines:
-        if '/op/GRADIENT/' not in line or ' reaching-producer-region' in line:
+        if '/op/GRADIENT' not in line or ' reaching-producer-region' in line:
             continue
         match = event.search(line)
         if not match:
@@ -552,7 +552,7 @@ def gradient_packet(events, owner, readers, site_event=None):
 
 
 def verify_gradients(directory, config, before, record):
-    """Use actual segment counts and verify all three remote reads of each gradient."""
+    """Verify each numerical edge against its receipts and observable router faces."""
     trace = record['gradientTrace']
     log = directory / 'nfd.router.log'
     require(trace['complete'] and log.stat().st_size == trace['bytes'] < trace['maxBytes'],
@@ -565,6 +565,16 @@ def verify_gradients(directory, config, before, record):
             request['evaluate']['exit'] == 0, 'four successful training roles required')
     sites = record.get('sites')
     nodes = {f'provider{i}' for i in range(4)}
+    hierarchical = record.get('hierarchical', False)
+    require(type(hierarchical) is bool, 'gradient reduction strategy')
+    if hierarchical:
+        routes = {(f'provider{writer}', kind): {f'provider{reader}'}
+                  for kind, writer, reader in (
+                      ('GRADIENT_UP', 1, 0), ('GRADIENT_UP', 3, 2),
+                      ('GRADIENT_GROUP', 0, 2), ('GRADIENT_GROUP', 2, 0),
+                      ('GRADIENT_DOWN', 0, 1), ('GRADIENT_DOWN', 2, 3))}
+    else:
+        routes = {(node, 'GRADIENT'): nodes - {node} for node in nodes}
     # Router A sees the two B-side Providers through a single face. Traffic
     # between them stays on B and only their application receipts attest it.
     hop = {node: node for node in nodes}
@@ -586,7 +596,7 @@ def verify_gradients(directory, config, before, record):
                 if 'NDNSF_DI_DEPENDENCY_OBJECT ' in line:
                     fields = dict(re.findall(r'(\w+)=(\S+)', line))
                     name = fields['planned_name'].replace('/8=', '/')
-                    if '/op/GRADIENT/' not in name:
+                    if '/op/GRADIENT' not in name:
                         continue
                     require(fields['session'] == request_id and fields['status'] == 'ok' and
                             '/role/' + fields['producer'] + '/' in name, 'gradient receipt ' + name)
@@ -601,19 +611,21 @@ def verify_gradients(directory, config, before, record):
                 if 'NDNSF_DI_TENSOR_ENVELOPE ' not in line:
                     continue
                 envelope = json.loads(line.split('NDNSF_DI_TENSOR_ENVELOPE ', 1)[1])
-                if envelope['operation'] != 'GRADIENT':
+                operation = envelope['operation']
+                if not operation.startswith('GRADIENT'):
                     continue
+                require((node, operation) in routes, 'unexpected gradient writer or operation')
                 name = envelope['dataName'].replace('/8=', '/')
                 prefix = (producer + '/NDNSF-DI/tensor/request/' + request_id.rsplit('/', 1)[1] +
                           '/attempt/1/round/0/phase/execute/role/' + role + '/step/role-execution/')
                 step = re.fullmatch(re.escape(prefix) +
-                                    f'layers/none/none/op/GRADIENT/rank/{i}/batch/0/'
+                                    f'layers/none/none/op/{operation}/rank/{i}/batch/0/'
                                     r'port/role-execution%2Fstep%2F(0|[1-9]\d*)/rep/[^/]+', name)
                 require(step and envelope['requestId'] == request_id and envelope['role'] == role
                         and not envelope['segmentManifest'], 'gradient binding ' + name)
                 version = int(step[1])
-                require(version not in versions, 'repeated gradient publication')
-                versions.add(version)
+                require((operation, version) not in versions, 'repeated gradient publication')
+                versions.add((operation, version))
                 count = envelope['segments']
                 inline = envelope['inlineFirstSegment']
                 require(type(count) is int and count > 0 and type(inline) is bool and
@@ -621,9 +633,12 @@ def verify_gradients(directory, config, before, record):
                         'gradient publication packet count')
                 suffixes = ['/MANIFEST'] + ['/DATA/seg=' + str(j) for j in range(int(inline), count)]
                 expected.update(name + suffix for suffix in suffixes)
-                objects[name] = dict(owner=node, version=version, segments=count, inline=inline,
+                objects[name] = dict(owner=node, operation=operation, version=version, bucket=0,
+                                     segments=count, inline=inline,
                                      packets=dict.fromkeys(suffixes))
-        require(versions == set(range(steps)), 'incomplete gradient publication cover ' + node)
+        required = {(kind, step) for writer, kind in routes if writer == node
+                    for step in range(steps)}
+        require(versions == required, 'incomplete gradient publication cover ' + node)
     require(set(reads) == publications == set(objects), 'gradient names differ across receipts')
     digest = hashlib.sha256()
     with log.open('rb') as stream:
@@ -636,30 +651,47 @@ def verify_gradients(directory, config, before, record):
     totals = {}
     site_traffic = {}
     for name, obj in objects.items():
-        readers = nodes - {obj['owner']}
+        readers = routes[obj['owner'], obj['operation']]
         require(sorted(reads[name]) == sorted(readers), 'gradient reader cover ' + name)
+        if hierarchical:
+            obj['readers'] = reads[name]
         owner = hop[obj['owner']]
         reader_faces = {hop[node] for node in readers} - {owner}
         site_event = None
         if sites:
             from_b = owner == 'router2'
+            remote = sorted(node for node in reads[name] if (hop[node] == 'router2') != from_b)
+            obj['remoteReaders'] = remote
+            if not remote and from_b:
+                # B-local UP/DOWN packets never traverse the monitored router.
+                require(not any(name + suffix in events for suffix in obj['packets']),
+                        'B-local gradient observed on router A ' + name)
+                obj['packets'] = {}
+                obj['observation'] = 'provider-receipts-only'
+                continue
+        if sites and remote:
             direction = 'router2/router' if from_b else 'router/router2'
             site_event = 'IncomingData' if from_b else 'OutgoingData'
-            remote = sorted(node for node in reads[name] if (hop[node] == 'router2') != from_b)
-            obj.update(operation='GRADIENT', bucket=0, siteDirection=direction, remoteReaders=remote)
+            obj['siteDirection'] = direction
             traffic = site_traffic.setdefault(direction, dict(logicalReads=0, objects=0))
             traffic['logicalReads'] += len(remote)
             traffic['objects'] += 1
         for suffix in obj['packets']:
-            row = gradient_packet(events.get(name + suffix, []), owner, reader_faces, site_event)
+            packet = events.get(name + suffix, [])
+            if sites and not site_event:
+                require(all(peer != 'router2' for _, peer, _ in packet),
+                        'A-local gradient on inter-site face ' + name + suffix)
+            row = gradient_packet(packet, owner, reader_faces, site_event)
             obj['packets'][suffix] = row
             group = 'manifest' if suffix == '/MANIFEST' else 'segments'
-            if sites:
+            if site_event:
                 require(row['complete'] and row['siteData'] > 0,
                         'incomplete inter-site gradient ' + name + suffix)
                 counts = traffic.setdefault(group, dict(names=0, dataPackets=0))
                 counts['names'] += 1
                 counts['dataPackets'] += row['siteData']
+            elif hierarchical:
+                require(row['complete'], 'incomplete gradient ' + name + suffix)
             total = totals.setdefault(group, defaultdict(int))
             total['names'] += 1
             total['incomplete'] += not row['complete']

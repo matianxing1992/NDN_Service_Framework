@@ -4552,19 +4552,21 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         failInvocation("DI_SELECTION_GROUP_MAC_UNSUPPORTED");
         return;
       }
-      if (executionPlan.training && executionPlan.training->spec.mode == TrainingReplicaMode::FedAvg) {
+      if (executionPlan.training) {
         const auto& keys = ctx.assignment().scopeKeys;
         for (std::size_t i = 0; i < executionPlan.dependencies.size(); ++i) {
           const auto& edge = executionPlan.dependencies[i];
-          if (edge.operationKind != "DELTA") continue;
+          if (!ProviderGroupCoordinator::usesTrainingEdgeKey(edge.operationKind))
+            continue;
           const bool participates = edge.producers.front() == role || edge.consumers.front() == role;
           const auto key = keys.find(edge.keyScope);
           if (!groupCoordinator || participates != (key != keys.end())) {
-            failInvocation("DI_TRAINING_DELTA_SCOPE_MISMATCH");
+            failInvocation(edge.operationKind == "DELTA" ? "DI_TRAINING_DELTA_SCOPE_MISMATCH"
+                                                         : "DI_TRAINING_GRADIENT_SCOPE_MISMATCH");
             return;
           }
           if (participates)
-            groupCoordinator->installTrainingDeltaKey(i, key->second);
+            groupCoordinator->installTrainingEdgeKey(i, key->second);
         }
       }
       logProviderBoundaryStdout("POST_PROTECTED_GRANT_DONE", stageRequestId,
@@ -4995,6 +4997,16 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             !config.training || !config.trainingSessionPreparationFactory) {
           completeExecutionLease();
           failInvocation("DI_TRAINING_ADAPTER_MISSING");
+          return;
+        }
+        // The Requester checked the signed offers during placement. Independently
+        // enforce this Provider's permission before preparing a runner or opening a shard.
+        const auto& owners = selectionProjection->grantLeaseScope
+          ? selectionProjection->grantLeaseScope->providerByRole : assignment.providerByRole;
+        if (!config.training->authorizesRole(ctx.requesterName().toUri(), *trainingBinding,
+                                             owners)) {
+          completeExecutionLease();
+          failInvocation("DI_TRAINING_ROLE_NOT_AUTHORIZED");
           return;
         }
         // The program material is protected request input. It is read from the

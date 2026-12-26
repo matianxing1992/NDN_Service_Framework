@@ -1000,6 +1000,61 @@ BOOST_AUTO_TEST_CASE(ShardShorterThanTheSealedRangeIsRefused)
 // makeNativeTrainingShardSource
 // ---------------------------------------------------------------------------
 
+BOOST_AUTO_TEST_CASE(HierarchicalRoleNeedsOneLocalGrantCoveringEverySealedReader)
+{
+  auto spec = makeSyncDpSpec(4, 1, 1);
+  spec.hierarchical = true;
+  const auto sealed = sealRole(scalarProgram(1, 0.5f, "pairs"), spec, "pairs");
+  const std::map<std::string, std::string> providers{
+    {"trainer-0", "/site/a"}, {"trainer-1", "/site/b"},
+    {"trainer-2", "/site/c"}, {"trainer-3", "/site/d"}};
+  // This includes the coordinator's controls and each pair's numerical edges.
+  const std::vector<std::vector<std::string>> readers{
+    {"/site/b", "/site/c", "/site/d"}, {"/site/a"},
+    {"/site/a", "/site/d"}, {"/site/a", "/site/c"}};
+  NativeTrainingProviderConfig config;
+  for (std::size_t index = 0; index < readers.size(); ++index) {
+    const auto binding = nativeTrainingRoleBindingFor(*sealed.plan, index);
+    auto grant = localGrant(binding, binding.shards);
+    grant.updateReceivers = readers[index];
+    grant.validate();
+    config.shardPermissions = {grant};
+    BOOST_CHECK(config.authorizesRole(grant.requesterIdentity, binding, providers));
+    config.shardPermissions.front().updateReceivers.pop_back();
+    BOOST_CHECK(!config.authorizesRole(grant.requesterIdentity, binding, providers));
+  }
+
+  const auto binding = nativeTrainingRoleBindingFor(*sealed.plan, 2);
+  auto grant = localGrant(binding, binding.shards);
+  grant.updateReceivers = readers[2];
+  config.shardPermissions = {grant};
+  auto missing = providers;
+  missing.erase("trainer-3");
+  BOOST_CHECK(!config.authorizesRole(grant.requesterIdentity, binding, missing));
+  BOOST_CHECK(!config.authorizesRole("/other/requester", binding, providers));
+
+  const auto reject = [&] (auto change) {
+    auto altered = grant;
+    change(altered);
+    altered.validate();
+    config.shardPermissions = {altered};
+    BOOST_CHECK(!config.authorizesRole(grant.requesterIdentity, binding, providers));
+  };
+  reject([] (auto& g) { g.updateReceivers.back() = "/site/b"; });
+  reject([] (auto& g) { g.programDigest = nativePlanningDigest("other program"); });
+  reject([] (auto& g) { g.trainingSourceDigest = nativePlanningDigest("other source"); });
+  reject([] (auto& g) { g.trainingGraphDigest = nativePlanningDigest("other graph"); });
+  reject([] (auto& g) { g.shards.front().digest = nativePlanningDigest("other shard"); });
+  reject([] (auto& g) { g.shards.front().version = "v2"; });
+
+  config.shardPermissions = {grant, grant};
+  config.shardPermissions[0].updateReceivers = {"/site/a"};
+  config.shardPermissions[1].updateReceivers = {"/site/d"};
+  BOOST_CHECK(!config.authorizesRole(grant.requesterIdentity, binding, providers));
+  config.shardPermissions.push_back(grant);
+  BOOST_CHECK(config.authorizesRole(grant.requesterIdentity, binding, providers));
+}
+
 BOOST_AUTO_TEST_CASE(ShardSourceNeedsBothTheBindingAndALocalGrant)
 {
   const TempDirectory fixture;

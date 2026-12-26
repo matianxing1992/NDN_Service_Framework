@@ -219,7 +219,7 @@ contractJson(const TrainingCheckpointContract& contract)
     }
     steps.push_back(NativeJson{{"step_index", step.stepIndex}, {"ranges", std::move(ranges)}});
   }
-  return NativeJson{
+  NativeJson value{
     {"schema", TRAINING_CHECKPOINT_CONTRACT_SCHEMA_V1},
     {"program_digest", contract.programDigest},
     {"layout_digest", contract.layoutDigest},
@@ -245,19 +245,28 @@ contractJson(const TrainingCheckpointContract& contract)
       {"beta2", contract.optimizer.beta2},
       {"epsilon", contract.optimizer.epsilon},
       {"weight_decay", contract.optimizer.weightDecay}}}};
+  if (contract.hierarchical)
+    value["hierarchical"] = true;
+  return value;
 }
 
 TrainingCheckpointContract
 contractFromJson(const NativeJson& value)
 {
-  requireObject(value, {"schema", "program_digest", "layout_digest", "initializer_digest",
-                        "frozen_base_digest", "training_source_digest", "training_graph_digest",
-                        "mode", "replicas", "accumulation", "total_steps", "geometry",
-                        "role_order", "roles", "steps", "optimizer"},
-                "training snapshot contract is invalid");
+  std::set<std::string> keys{
+    "schema", "program_digest", "layout_digest", "initializer_digest", "frozen_base_digest",
+    "training_source_digest", "training_graph_digest", "mode", "replicas", "accumulation",
+    "total_steps", "geometry", "role_order", "roles", "steps", "optimizer"};
+  TrainingCheckpointContract contract;
+  if (value.contains("hierarchical")) {
+    require(value.at("hierarchical").is_boolean() && value.at("hierarchical").get<bool>(),
+            "training snapshot hierarchical flag must be true when present");
+    keys.insert("hierarchical");
+    contract.hierarchical = true;
+  }
+  requireObject(value, keys, "training snapshot contract is invalid");
   require(value.at("schema").get<std::string>() == TRAINING_CHECKPOINT_CONTRACT_SCHEMA_V1,
           "training snapshot contract schema is invalid");
-  TrainingCheckpointContract contract;
   contract.programDigest = value.at("program_digest").get<std::string>();
   contract.layoutDigest = value.at("layout_digest").get<std::string>();
   contract.initializerDigest = value.at("initializer_digest").get<std::string>();
@@ -361,6 +370,8 @@ TrainingCheckpointContract::validate() const
           isDigest(trainingGraphDigest),
           "training snapshot contract lacks a sealed program identity");
   require(mode == "sync-dp" || mode == "fedavg", "training snapshot contract mode is invalid");
+  require(!hierarchical || (mode == "sync-dp" && replicas == 4),
+          "hierarchical training requires four synchronous replicas");
   require(replicas >= 1 && roleOrder.size() == replicas && roles.size() == replicas,
           "training snapshot contract role table differs from the replica count");
   require(totalSteps >= 1, "training snapshot contract has no step");
@@ -402,6 +413,7 @@ TrainingCheckpointContract::fromPlan(const NativeTrainingPlanV1& plan)
   contract.trainingSourceDigest = plan.trainingSourceDigest;
   contract.trainingGraphDigest = plan.trainingGraphDigest;
   contract.mode = plan.spec.mode == TrainingReplicaMode::SyncDp ? "sync-dp" : "fedavg";
+  contract.hierarchical = plan.spec.hierarchical;
   contract.replicas = plan.spec.replicas;
   contract.accumulation = plan.spec.accumulation;
   contract.totalSteps = plan.totalSteps();

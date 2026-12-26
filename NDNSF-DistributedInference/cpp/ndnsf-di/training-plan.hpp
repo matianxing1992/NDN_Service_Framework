@@ -17,7 +17,8 @@ struct NativeDependencySpec;
 /** One sealed training dependency class and its exact writer/reader roles. */
 struct NativeTrainingPlanEdgeV1
 {
-  /** START, GRADIENT, DELTA, CANDIDATE, READY, DECISION, APPLIED, ADVANCE, COMPLETE. */
+  /** START, GRADIENT or GRADIENT_{UP,GROUP,DOWN}, DELTA, CANDIDATE,
+   * READY, DECISION, APPLIED, ADVANCE, COMPLETE. */
   std::string operationKind;
   /** Exactly one logical writer role. */
   std::vector<std::string> writers;

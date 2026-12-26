@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -20,6 +21,21 @@ isDigest(const std::string& value)
 }
 
 constexpr std::uint64_t TRAINING_BUCKET_MAX_BYTES = 65536;
+
+// The order also fixes the dependency projection. Discovery, sealing and
+// admission use the same writer/reader relation for each numerical object.
+struct GradientTransfer
+{
+  const char* kind;
+  std::uint64_t writer;
+  std::uint64_t reader;
+};
+
+constexpr std::array<GradientTransfer, 6> HIERARCHICAL_TRANSFERS{{
+  {"GRADIENT_UP", 1, 0}, {"GRADIENT_UP", 3, 2},
+  {"GRADIENT_GROUP", 0, 2}, {"GRADIENT_GROUP", 2, 0},
+  {"GRADIENT_DOWN", 0, 1}, {"GRADIENT_DOWN", 2, 3},
+}};
 
 NativeJson
 edgeJson(const NativeTrainingPlanEdgeV1& edge)
@@ -89,6 +105,37 @@ geometryFromJson(const NativeJson& value)
 }
 
 } // namespace
+
+std::vector<std::uint64_t>
+nativeTrainingReaderRoleIndexes(TrainingReplicaMode mode, std::uint64_t replicas,
+                                bool hierarchical, std::uint64_t writerRoleIndex)
+{
+  if (mode != TrainingReplicaMode::SyncDp && mode != TrainingReplicaMode::FedAvg)
+    throw std::invalid_argument("training reader mode is unsupported");
+  if (replicas == 0 || replicas > 64 || writerRoleIndex >= replicas)
+    throw std::invalid_argument("training writer role is out of range");
+  if (hierarchical && (mode != TrainingReplicaMode::SyncDp || replicas != 4))
+    throw std::invalid_argument("hierarchical training requires four synchronous replicas");
+
+  // The coordinator sends controls to all members. Ordinary synchronous DP
+  // also sends each gradient to every other role.
+  if (writerRoleIndex == 0 || (mode == TrainingReplicaMode::SyncDp && !hierarchical)) {
+    std::vector<std::uint64_t> readers;
+    for (std::uint64_t i = 0; i < replicas; ++i)
+      if (i != writerRoleIndex)
+        readers.push_back(i);
+    return readers;
+  }
+  // Every member sends controls to the coordinator. In FedAvg that is also
+  // the only reader of its delta. A hierarchical member may have a second peer.
+  std::set<std::uint64_t> readers{0};
+  if (hierarchical) {
+    for (const auto& transfer : HIERARCHICAL_TRANSFERS)
+      if (transfer.writer == writerRoleIndex)
+        readers.insert(transfer.reader);
+  }
+  return {readers.begin(), readers.end()};
+}
 
 std::vector<std::string>
 NativeTrainingPlanV1::roles() const
@@ -185,8 +232,12 @@ NativeTrainingPlanV1::validate() const
                                   kind);
     return found->second;
   };
-  for (const auto& [kind, list] : byKind) {
-    (void)list;
+  for (const auto& entry : byKind) {
+    const auto& kind = entry.first;
+    if (spec.hierarchical &&
+        std::any_of(HIERARCHICAL_TRANSFERS.begin(), HIERARCHICAL_TRANSFERS.end(),
+                    [&kind](const auto& transfer) { return kind == transfer.kind; }))
+      continue;
     if (kind != "START" && kind != "GRADIENT" && kind != "DELTA" && kind != "CANDIDATE" &&
         kind != "READY" && kind != "DECISION" && kind != "APPLIED" && kind != "ADVANCE" &&
         kind != "COMPLETE")
@@ -204,7 +255,20 @@ NativeTrainingPlanV1::validate() const
   if (advance.front()->writers.front() != coordinator ||
       advance.front()->readers != nonCoordinator)
     throw std::invalid_argument("training plan ADVANCE edge has the wrong endpoints");
-  if (spec.mode == TrainingReplicaMode::SyncDp) {
+  if (spec.hierarchical) {
+    if (byKind.count("GRADIENT") || byKind.count("DELTA") || byKind.count("CANDIDATE"))
+      throw std::invalid_argument("hierarchical training plan carries other numerical edges");
+    for (const auto& transfer : HIERARCHICAL_TRANSFERS) {
+      const auto& candidates = expect(transfer.kind, 2);
+      const auto found = std::find_if(candidates.begin(), candidates.end(), [&](const auto* edge) {
+        return edge->writers.front() == names[transfer.writer] && edge->readers.size() == 1 &&
+               edge->readers.front() == names[transfer.reader];
+      });
+      if (found == candidates.end())
+        throw std::invalid_argument("hierarchical gradient edge has the wrong endpoints");
+    }
+  }
+  else if (spec.mode == TrainingReplicaMode::SyncDp) {
     if (byKind.count("DELTA") != 0 || byKind.count("CANDIDATE") != 0)
       throw std::invalid_argument("synchronous DP training plan carries federated edges");
     const auto& gradients = expect("GRADIENT", spec.replicas);
@@ -371,7 +435,11 @@ buildNativeTrainingPlanV1(const TrainingSpec& spec,
     const auto coordinator = plan.coordinatorRole();
     const auto nonCoordinator = allExcept(names, coordinator);
     appendEdge(plan, "START", coordinator, nonCoordinator);
-    if (spec.mode == TrainingReplicaMode::SyncDp) {
+    if (spec.hierarchical) {
+      for (const auto& transfer : HIERARCHICAL_TRANSFERS)
+        appendEdge(plan, transfer.kind, names[transfer.writer], {names[transfer.reader]});
+    }
+    else if (spec.mode == TrainingReplicaMode::SyncDp) {
       for (const auto& role : names)
         appendEdge(plan, "GRADIENT", role, allExcept(names, role));
     }
@@ -415,6 +483,7 @@ nativeTrainingRoleBindingFor(const NativeTrainingPlanV1& plan, std::uint64_t rol
   binding.planDigest = nativePlanningDigest(nativeCanonicalJson(plan.canonicalJson()));
   binding.roleIndex = roleIndex;
   binding.replicas = plan.spec.replicas;
+  binding.hierarchical = plan.spec.hierarchical;
   binding.mode = plan.spec.mode == TrainingReplicaMode::SyncDp ? "sync-dp" : "fedavg";
   binding.accumulation = plan.spec.accumulation;
   binding.optimizer = plan.spec.optimizer.kind == TrainingOptimizerKind::Sgd ? "SGD" : "AdamW";

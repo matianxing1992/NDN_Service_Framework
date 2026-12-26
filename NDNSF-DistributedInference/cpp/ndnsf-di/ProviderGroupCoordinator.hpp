@@ -224,7 +224,14 @@ public:
                     ProviderGroupBytes epochKey,
                     bool verifySignature = true);
 
-  /** Bind the Selection scope key shared only by a Delta writer and its coordinator. */
+  /** These operations use a Selection key shared only by the two sealed endpoints. */
+  static bool
+  usesTrainingEdgeKey(std::string_view kind) noexcept;
+
+  void
+  installTrainingEdgeKey(std::uint64_t operationIndex, const ndn::Buffer& key);
+
+  /** Original FedAvg entry point. */
   void
   installTrainingDeltaKey(std::uint64_t operationIndex, const ndn::Buffer& key);
 
@@ -630,7 +637,7 @@ private:
   GroupCapabilityV1 m_capability;
   std::unique_ptr<OperationLookupIndex> m_operationIndex;
   ProviderGroupBytes m_epochKey;
-  std::map<std::uint64_t, ProviderGroupBytes> m_trainingDeltaKeys;
+  std::map<std::uint64_t, ProviderGroupBytes> m_trainingEdgeKeys;
   bool m_hasCapability = false;
   mutable ProviderGroupBytes m_edgeSaltCache;
   std::atomic<bool> m_cancelled{false};

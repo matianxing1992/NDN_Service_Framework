@@ -909,3 +909,20 @@ model traffic, control, retries and link headers across the entire verify proces
 They exclude the subsequent evaluation. Use a fresh diagnostic run with
 `--gradient-trace on --actor-log '*=INFO' --check-progress` and the checker above
 to compare named gradient Data on the inter-router face with logical reader counts.
+
+### Compare flat and hierarchical reduction
+
+Run the constrained profile twice with fresh work roots and `--verify-repeat 4`.
+For the second deployment also pass `--hierarchical`. This selects four synchronous
+replicas with ordered pairs (0, 1) and (2, 3). Each member sends its gradient sum to
+its leader. The leaders exchange pair sums, add them in the same order and send the
+global sum to their local members. Each replica divides by the global valid sample
+count and runs its own optimizer. The leaders perform trusted arithmetic. Per-edge
+keys limit each gradient transfer to the two named roles.
+
+Compare warm medians separately from the first request. For each profile also run
+one diagnostic request as above. The first router can observe both directions of
+the inter-site link. Local transfers at the second site have Provider receipts only.
+Use the same export command for either strategy. For a short installed smoke test,
+use `--dataset synthetic --providers 4 --steps 2 --hierarchical --verify-repeat 2`
+on the default star.

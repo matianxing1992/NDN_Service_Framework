@@ -890,6 +890,8 @@ trainingBindingFromLegacyTree(const boost::property_tree::ptree& node)
     "geometry", "training_host_bytes", "training_staging_bytes"};
   if (node.get_child_optional("restore_bytes"))
     keys.insert("restore_bytes");
+  if (node.get_child_optional("hierarchical"))
+    keys.insert("hierarchical");
   if (node.size() != keys.size())
     throw std::invalid_argument("training role binding field cover is invalid");
   // `shards` and `geometry` are the only structured members; every other field
@@ -972,6 +974,11 @@ trainingBindingFromLegacyTree(const boost::property_tree::ptree& node)
     {"training_staging_bytes", number("training_staging_bytes")}};
   if (keys.count("restore_bytes"))
     value["restore_bytes"] = number("restore_bytes");
+  if (keys.count("hierarchical")) {
+    if (text("hierarchical") != "true")
+      throw std::invalid_argument("invalid training hierarchy flag");
+    value["hierarchical"] = true;
+  }
   return NativeTrainingRoleBindingV1::fromCanonicalJson(nativeCanonicalJson(value));
 }
 

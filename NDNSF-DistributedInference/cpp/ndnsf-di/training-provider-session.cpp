@@ -305,6 +305,35 @@ NativeTrainingProviderConfig::validate() const
   }
 }
 
+bool
+NativeTrainingProviderConfig::authorizesRole(
+  const std::string& requester, const NativeTrainingRoleBindingV1& binding,
+  const std::map<std::string, std::string>& providerByRole) const
+{
+  const auto mode = binding.mode == "sync-dp" ? TrainingReplicaMode::SyncDp :
+                                               TrainingReplicaMode::FedAvg;
+  const auto readers = nativeTrainingReaderRoleIndexes(mode, binding.replicas,
+                                                       binding.hierarchical, binding.roleIndex);
+  for (const auto& grant : shardPermissions) {
+    if (grant.requesterIdentity != requester || grant.programDigest != binding.programDigest ||
+        grant.trainingSourceDigest != binding.trainingSourceDigest ||
+        grant.trainingGraphDigest != binding.trainingGraphDigest)
+      continue;
+    if (!std::all_of(binding.shards.begin(), binding.shards.end(), [&](const auto& shard) {
+          return std::find(grant.shards.begin(), grant.shards.end(), shard) != grant.shards.end();
+        }))
+      continue;
+    if (std::all_of(readers.begin(), readers.end(), [&](auto index) {
+          const auto peer = providerByRole.find("trainer-" + std::to_string(index));
+          return peer != providerByRole.end() &&
+                 std::binary_search(grant.updateReceivers.begin(), grant.updateReceivers.end(),
+                                    peer->second);
+        }))
+      return true;
+  }
+  return false;
+}
+
 std::shared_ptr<NativeTrainingDirectoryShardSource>
 makeNativeTrainingShardSource(const NativeTrainingProviderConfig& config,
                               const NativeTrainingRoleBindingV1& binding)

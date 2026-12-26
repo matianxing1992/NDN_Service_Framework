@@ -249,6 +249,8 @@ struct DpShape
   /** Microbatch cap K of the sealed plan. */
   std::uint64_t accumulation = 1;
   double learningRate = 0.05;
+  bool hierarchical = false;
+  TrainingOptimizerKind optimizer = TrainingOptimizerKind::Sgd;
 };
 
 std::uint64_t
@@ -390,10 +392,11 @@ makeDpFixture(const FixtureDirectory& fixture, const std::string& stem,
   // One immutable shard per role, covered exactly by that role's step ranges.
   TrainingSpec spec;
   spec.mode = TrainingReplicaMode::SyncDp;
+  spec.hierarchical = shape.hierarchical;
   spec.replicas = shape.replicas;
   spec.accumulation = shape.accumulation;
   spec.maxResultBytes = 64ULL << 20;
-  spec.optimizer.kind = TrainingOptimizerKind::Sgd;
+  spec.optimizer.kind = shape.optimizer;
   spec.optimizer.learningRate = shape.learningRate;
   for (std::uint64_t role = 0; role < shape.replicas; ++role) {
     const auto index = static_cast<std::size_t>(role);
@@ -1643,9 +1646,237 @@ BOOST_AUTO_TEST_CASE(AggregationSumsInSealedRoleOrderAndDividesOnce)
   BOOST_CHECK_EQUAL(decision.totalValidSamples, samples);
 }
 
+BOOST_AUTO_TEST_CASE(HierarchicalSumsMatchTheCentralGradientAndAdamWAcrossSteps)
+{
+  FixtureDirectory directory;
+  const DpShape shape{4, 3, {1, 2, 3, 4}, 2, 2, 0.001, true, TrainingOptimizerKind::AdamW};
+  const auto batch = globalBatch(shape);
+  const auto global = mlpGlobalSamples(batch * shape.steps);
+  const auto fixture = makeFullMlpFixture(directory, "paired-sums", shape, global);
+  const auto roles = fixture.plan->roles();
+  DpSessions owner;
+  makeSessions(fixture, owner);
+  const auto complete = derivedObjectName(sealedInputEdge(fixture, roles[0], "COMPLETE",
+                                                           roles[3]), shape.steps - 1, 0);
+  owner.io->failOnce(complete);
+  const auto drive = driveSessions(owner.sessions);
+  BOOST_REQUIRE_MESSAGE(drive.completed, "hierarchical run failed: " + drive.failure);
+  BOOST_CHECK_EQUAL(owner.io->fetches(complete), 2U);
+  BOOST_CHECK_EQUAL(owner.io->publishes(complete), 1U);
+  BOOST_CHECK(!owner.io->publishedAny("GRADIENT"));
+
+  // Each object must be a raw sum over the indicated contiguous rows. The
+  // groups have 3 and 7 samples, so averaging their means would be incorrect.
+  auto theta = flattenInitial(mlpInitialValues(false));
+  AdamWReferenceState adam;
+  for (std::size_t step = 0; step < shape.steps; ++step) {
+    const auto model = fullMlpReference(theta);
+    const auto gradient = [&] (std::size_t first, std::size_t count) {
+      const auto rows = oracleBatch(global, step * batch + first, count);
+      return flattenMlpGradient(mlpGradient(model, rows.features, rows.labels, rows.mask,
+                                             rows.rows));
+    };
+    const auto checkSum = [&] (const std::string& kind, std::size_t writer,
+                                const std::vector<double>& expected) {
+      std::vector<float> values;
+      for (std::size_t bucket = 0; bucket < 4; ++bucket) {
+        const auto objects = owner.io->publishedOf(kind, roles.at(writer), bucket);
+        BOOST_REQUIRE_EQUAL(objects.size(), shape.steps);
+        const auto& object = objects.at(step);
+        BOOST_CHECK_EQUAL(owner.io->fetches(object.name), 1U);
+        BOOST_CHECK_EQUAL(owner.io->publishes(object.name), 1U);
+        const auto facts = publishedFacts(object);
+        BOOST_CHECK_EQUAL(facts.parentVersion, step);
+        BOOST_CHECK_EQUAL(facts.elementOffset, values.size());
+        const auto slice = publishedValues(object);
+        values.insert(values.end(), slice.begin(), slice.end());
+      }
+      BOOST_CHECK_SMALL(maxViolation(values, expected, 5e-5, 5e-4), 1e-9);
+    };
+    checkSum("GRADIENT_UP", 1, gradient(1, 2));
+    checkSum("GRADIENT_UP", 3, gradient(6, 4));
+    checkSum("GRADIENT_GROUP", 0, gradient(0, 3));
+    checkSum("GRADIENT_GROUP", 2, gradient(3, 7));
+    auto total = gradient(0, batch);
+    checkSum("GRADIENT_DOWN", 0, total);
+    checkSum("GRADIENT_DOWN", 2, total);
+    const auto down = publishedFacts(owner.io->publishedOf("GRADIENT_DOWN", roles[0]).at(step));
+    BOOST_CHECK(down.members == roles);
+    BOOST_CHECK(down.contributionSamples == shape.roleStepCounts);
+    const auto decision = publishedFacts(owner.io->publishedOf("DECISION", roles[0]).at(step));
+    BOOST_CHECK_EQUAL(decision.totalValidSamples, batch);
+    for (std::size_t i = 1; i < roles.size(); ++i) {
+      const auto ready = publishedFacts(owner.io->publishedOf("READY", roles[i]).at(step));
+      BOOST_CHECK_EQUAL(ready.gradientDigest, down.contributionDigest);
+      BOOST_CHECK_EQUAL(ready.contributionDigest, down.contributionDigests.at(i));
+      BOOST_CHECK_EQUAL(ready.lossSum, down.contributionLosses.at(i));
+      BOOST_CHECK_EQUAL(ready.candidateDigest, decision.candidateDigest);
+      BOOST_CHECK(!ready.optimizerDigest.empty());
+    }
+    for (auto& component : total)
+      component /= static_cast<double>(batch);
+    theta = adamwUpdate(theta, total, shape.learningRate, 0.9, 0.999, 1e-8, 0.0, adam);
+  }
+  const auto finalReady = publishedFacts(owner.io->publishedOf("READY", roles[3]).back());
+  for (const auto& session : owner.sessions) {
+    BOOST_CHECK_EQUAL(session->committedVersion(), shape.steps);
+    BOOST_CHECK_SMALL(maxViolation(resultParameters(*session), theta, 5e-5, 5e-4), 1e-9);
+    const auto result = resultJson(*session);
+    BOOST_CHECK_EQUAL(result.at("parameter_digest").get<std::string>(), finalReady.candidateDigest);
+    BOOST_CHECK_EQUAL(result.at("optimizer_digest").get<std::string>(), finalReady.optimizerDigest);
+    BOOST_CHECK(session->advance().state == NativeTrainingAdvance::Terminal);
+  }
+  BOOST_CHECK_EQUAL(owner.io->publishedOf("DECISION", roles[0]).size(), shape.steps);
+}
+
 // ---------------------------------------------------------------------------
 // Rejections before commit
 // ---------------------------------------------------------------------------
+
+BOOST_AUTO_TEST_CASE(HierarchicalReductionRejectsMissingAndConflictingContributions)
+{
+  FixtureDirectory directory;
+  const DpShape shape{4, 1, {1, 2, 3, 4}, 2, 2, 0.05, true};
+  const auto fixture = makeFullMlpFixture(directory, "paired-faults", shape, mlpGlobalSamples(10));
+  const auto roles = fixture.plan->roles();
+  using Edit = std::function<void(TrainingObjectFacts&, std::vector<float>&)>;
+  const auto reject = [&] (const std::string& kind, std::size_t writer,
+                            const std::string& reason, const Edit& edit, bool rehash = true) {
+    DpSessions owner;
+    makeSessions(fixture, owner);
+    const auto& reader = sealedPlanEdge(fixture, kind, roles.at(writer)).readers.front();
+    const auto edge = sealedInputEdge(fixture, reader, kind, roles.at(writer));
+    const auto count = kind == "READY" ? 1U : 4U;
+    if (!edit) {
+      owner.io->drop(derivedObjectName(edge, 0, count - 1));
+    }
+    else {
+      // Withhold only this hop until the real writer has published every
+      // bucket. Rebuild the whole commitment to isolate membership and local
+      // contribution checks from stale-digest rejection.
+      for (unsigned i = 0; i < count; ++i)
+        owner.io->hold(derivedObjectName(edge, 0, i));
+      const auto waiting = driveSessions(owner.sessions, 16);
+      BOOST_REQUIRE_MESSAGE(!waiting.failed && !waiting.completed, waiting.failure);
+      std::vector<TrainingObjectFacts> facts;
+      std::vector<std::vector<float>> values;
+      std::vector<std::string> digests;
+      for (unsigned i = 0; i < count; ++i) {
+        const auto object = owner.io->publishedObject(kind, roles.at(writer), i);
+        facts.push_back(publishedFacts(object));
+        values.push_back(publishedValues(object));
+        edit(facts.back(), values.back());
+        if (!values.back().empty()) {
+          facts.back().bucketDigest = trainingValueDigest(values.back());
+          digests.push_back(facts.back().bucketDigest);
+        }
+      }
+      for (unsigned i = 0; i < count; ++i) {
+        const auto name = derivedObjectName(edge, 0, i);
+        if (rehash && !digests.empty())
+          facts[i].contributionDigest = trainingContributionDigest(facts[i], digests);
+        owner.io->rewrite(name, reader, [fact = facts[i], value = values[i]] (const auto& input) {
+          return encodeTrainingObject(input.name, fact, value);
+        });
+        owner.io->release(name);
+      }
+    }
+    const auto drive = driveSessions(owner.sessions);
+    BOOST_REQUIRE_MESSAGE(drive.failed, kind + " unexpectedly accepted: " + reason);
+    BOOST_CHECK_EQUAL(drive.failedRole, reader);
+    BOOST_CHECK_MESSAGE(contains(drive.failure, reason), kind + ": " + drive.failure);
+    BOOST_CHECK(!owner.io->publishedAny("DECISION"));
+    for (const auto& session : owner.sessions)
+      BOOST_CHECK_EQUAL(session->committedVersion(), 0U);
+  };
+
+  reject("GRADIENT_UP", 1, "source differs", [] (auto& f, auto&) { f.writer = "trainer-3"; });
+  reject("GRADIENT_GROUP", 2, "not available", {});
+  reject("GRADIENT_GROUP", 2, "gradient members", [] (auto& f, auto&) {
+    f.members[1] = "trainer-1";
+  });
+  reject("GRADIENT_GROUP", 0, "gradient members", [] (auto& f, auto&) {
+    f.members[1] = f.members[0];
+  });
+  reject("GRADIENT_DOWN", 2, "gradient members", [] (auto& f, auto&) {
+    f.contributionDigests.pop_back();
+  });
+  reject("GRADIENT_DOWN", 0, "count differs", [] (auto& f, auto&) {
+    ++f.contributionSamples[0];
+  });
+  reject("GRADIENT_DOWN", 2, "differs from local input", [] (auto& f, auto&) {
+    f.contributionDigests[3] = nativePlanningDigest("another local gradient");
+  });
+  reject("GRADIENT_GROUP", 2, "gradient buckets", [] (auto& f, auto&) {
+    if (f.bucket == 1)
+      f.contributionLosses[1] += 1;
+  }, false);
+  reject("GRADIENT_DOWN", 0, "gradient digest", [] (auto& f, auto& values) {
+    if (f.bucket == 2)
+      values[0] += 1;
+  }, false);
+  reject("GRADIENT_GROUP", 0, "non-finite", [] (auto&, auto& values) {
+    values[0] = std::numeric_limits<float>::infinity();
+  });
+  reject("READY", 3, "training READY", [] (auto& f, auto&) {
+    f.optimizerDigest = nativePlanningDigest("different moments");
+  });
+  reject("READY", 2, "training READY", [] (auto& f, auto&) {
+    f.gradientDigest = nativePlanningDigest("different global sum");
+  });
+  reject("READY", 1, "training READY", [] (auto& f, auto&) {
+    f.gradientDigest.clear();
+    f.optimizerDigest.clear();
+  });
+}
+
+BOOST_AUTO_TEST_CASE(HierarchicalGroupReplayAndCancellationCannotAdvanceTheRound)
+{
+  FixtureDirectory directory;
+  const DpShape shape{4, 2, {1, 2, 3, 4}, 2, 2, 0.05, true};
+  const auto fixture = makeFullMlpFixture(directory, "paired-replay", shape, mlpGlobalSamples(20));
+  const auto roles = fixture.plan->roles();
+  const auto edge = sealedInputEdge(fixture, roles[0], "GRADIENT_GROUP", roles[2]);
+  const auto name = derivedObjectName(edge, 1, 1);
+  for (bool cancel : {false, true}) {
+    DpSessions owner;
+    makeSessions(fixture, owner);
+    bool cancelled = false;
+    owner.sessions[0]->setExecutionGuard([&] {
+      if (cancelled)
+        throw std::runtime_error("cancelled during group exchange");
+    });
+    owner.io->hold(name);
+    const auto waiting = driveSessions(owner.sessions, 32);
+    BOOST_REQUIRE_MESSAGE(!waiting.failed && !waiting.completed, waiting.failure);
+    BOOST_REQUIRE_EQUAL(owner.io->fetches(name), 1U);
+    BOOST_REQUIRE_EQUAL(owner.io->publishes(name), 1U);
+    if (cancel) {
+      // Cancellation wins even if the held read settles before the next wake.
+      cancelled = true;
+    }
+    else {
+      const auto old = owner.io->publishedOf("GRADIENT_GROUP", roles[2], 1).at(0);
+      owner.io->rewrite(name, roles[0], [old] (const TensorBundle&) { return old.bundle; });
+    }
+    owner.io->release(name);
+    const auto drive = driveSessions(owner.sessions);
+    BOOST_REQUIRE(drive.failed);
+    BOOST_CHECK_EQUAL(drive.failedRole, roles[0]);
+    BOOST_CHECK_MESSAGE(contains(drive.failure, cancel ? "cancelled during" : "parent version"),
+                        drive.failure);
+    const auto& coordinator = owner.sessions[0];
+    BOOST_CHECK_THROW(coordinator->advance(), std::exception);
+    coordinator->release();
+    BOOST_CHECK(coordinator->releaseFailure().empty());
+    BOOST_CHECK(coordinator->advance().state == NativeTrainingAdvance::Terminal);
+    BOOST_CHECK_THROW(coordinator->terminalResult(), std::logic_error);
+    BOOST_CHECK_EQUAL(owner.io->publishedOf("DECISION", roles[0]).size(), 1U);
+    BOOST_CHECK_EQUAL(owner.io->publishedOf("GRADIENT_DOWN", roles[0]).size(), 1U);
+    for (const auto& session : owner.sessions)
+      BOOST_CHECK_EQUAL(session->committedVersion(), 1U);
+  }
+}
 
 BOOST_AUTO_TEST_CASE(WrongParentVersionIsRejectedBeforeCommit)
 {

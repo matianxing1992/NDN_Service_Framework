@@ -389,7 +389,8 @@ def parse_provider_log(text: str) -> dict:
     }
 
 
-def c4_expectation(mode: str, replicas: int, steps: int, rounds: int) -> dict:
+def c4_expectation(mode: str, replicas: int, steps: int, rounds: int,
+                   hierarchical: bool = False) -> dict:
     """Logical publications and remote consumptions predicted by the C4 contract.
 
     DP: N roles x B buckets per step, each member's GRADIENT read by the other
@@ -399,6 +400,20 @@ def c4_expectation(mode: str, replicas: int, steps: int, rounds: int) -> dict:
     those same N-1 roles.
     """
     n = replicas
+    if hierarchical:
+        if mode != "sync-dp" or n != 4 or steps < 1:
+            raise ValueError("expected four synchronous training roles for hierarchical reduction")
+        # Two single-reader gradient edges in each phase. The coordinator
+        # also broadcasts three controls and receives two from each peer.
+        # Each non-coordinator sends one final COMPLETE.
+        per_version = dict(coordinator_pub=5, coordinator_recv=8, leader_pub=4,
+                           leader_recv=5, member_pub=3, member_recv=4)
+        totals = {key: count * steps for key, count in per_version.items()}
+        totals["member_pub"] += 1
+        totals["leader_pub"] += 1
+        totals["coordinator_recv"] += 3
+        return dict(versions=steps, total_pub=15 * steps + 3, total_recv=21 * steps + 3,
+                    remote_contributions=6 * steps, per_version=per_version, **totals)
     if n == 1:
         # A single-replica plan seals no edges: no contribution leaves the only
         # Provider, so there is nothing to publish or receive on the wire.
@@ -743,7 +758,8 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
     # Each request has its own final COMPLETE, including the independent resume.
     expected = None
     if replicas and (steps or rounds) and scenario_name == "normal":
-        attempts = {"verify": c4_expectation(mode, replicas, steps, rounds)}
+        hierarchical = record.get("hierarchical", False)
+        attempts = {"verify": c4_expectation(mode, replicas, steps, rounds, hierarchical)}
         if recovery:
             resumed = c4_expectation(mode, replicas, steps - 2, 0)
             # The saver sends one extra START(0) carrying the protected state
@@ -762,6 +778,9 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
         for key in ("versions", "coordinator_pub", "member_pub", "coordinator_recv",
                     "member_recv", "total_pub", "total_recv", "remote_contributions"):
             expected[key] = round_count * sum(attempt[key] for attempt in attempts.values())
+        if hierarchical:
+            for key in ("leader_pub", "leader_recv"):
+                expected[key] = round_count * attempts["verify"][key]
         expected["observedTotalPub"] = totals["publicationObjects"]
         expected["observedTotalRecv"] = totals["receiveObjects"]
 
@@ -776,6 +795,8 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
                     continue
                 for role_index in range(replicas):
                     prefix = "coordinator" if role_index == 0 else "member"
+                    if hierarchical and role_index == 2:
+                        prefix = "leader"
                     assignments[(request_id, f"trainer-{role_index}")] = (
                         entry["round"], kind, target[prefix + "_pub"], target[prefix + "_recv"],
                         run.get("selection") or {})
@@ -902,6 +923,7 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             "topology": record.get("topology"),
             "topologySha256": record.get("topology_sha256"),
             "sites": record.get("sites"),
+            "hierarchical": record.get("hierarchical", False),
             "service": record.get("service"),
             "namespace": record.get("namespace"),
         },

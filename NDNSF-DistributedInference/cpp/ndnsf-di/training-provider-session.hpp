@@ -156,6 +156,12 @@ struct NativeTrainingProviderConfig
   /** Reserved number of retained decision records. */
   std::uint64_t decisionMaxRecords = 0;
 
+  /** Check the authenticated Selection against one complete local permission.
+   *  The role binding has already been validated against the sealed plan. */
+  bool
+  authorizesRole(const std::string& requester, const NativeTrainingRoleBindingV1& binding,
+                 const std::map<std::string, std::string>& providerByRole) const;
+
   /** Reject an incomplete or internally inconsistent port configuration.
    *  @throws std::invalid_argument on any disagreement. */
   void validate() const;

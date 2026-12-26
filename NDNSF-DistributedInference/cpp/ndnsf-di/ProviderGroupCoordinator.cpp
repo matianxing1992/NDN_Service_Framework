@@ -1105,25 +1105,40 @@ ProviderGroupCoordinator::RuntimeKeySnapshot::~RuntimeKeySnapshot()
   cleanse(key);
 }
 
+bool
+ProviderGroupCoordinator::usesTrainingEdgeKey(std::string_view kind) noexcept
+{
+  return kind == "DELTA" || kind == "GRADIENT_UP" || kind == "GRADIENT_GROUP" ||
+         kind == "GRADIENT_DOWN";
+}
+
 void
 ProviderGroupCoordinator::installTrainingDeltaKey(std::uint64_t operationIndex,
-                                                   const ndn::Buffer& key)
+                                                  const ndn::Buffer& key)
+{
+  installTrainingEdgeKey(operationIndex, key);
+}
+
+void
+ProviderGroupCoordinator::installTrainingEdgeKey(std::uint64_t operationIndex,
+                                                const ndn::Buffer& key)
 {
   std::lock_guard<std::mutex> lock(m_stateMutex);
   if (!m_hasCapability || terminal() || m_capability.groupMac || key.size() != KEY_BYTES)
-    throw std::invalid_argument("invalid training Delta key or capability");
+    throw std::invalid_argument("invalid training edge key or capability");
   const auto& op = findOperationBorrowed(operationIndex);
   const auto local = std::find_if(m_capability.orderedMembers.begin(),
     m_capability.orderedMembers.end(), [this] (const auto& member) {
       return member.provider == m_options.localProvider;
     });
-  if (op.kind != "DELTA" || op.producerRanks.size() != 1 || op.consumerRanks.size() != 1 ||
+  if (!usesTrainingEdgeKey(op.kind) || op.producerRanks.size() != 1 ||
+      op.consumerRanks.size() != 1 ||
       op.producerRanks == op.consumerRanks || local == m_capability.orderedMembers.end() ||
       (std::to_string(local->rank) != op.producerRanks.front() &&
        std::to_string(local->rank) != op.consumerRanks.front()))
-    throw std::invalid_argument("training Delta key is outside this Provider's sealed scope");
-  if (!m_trainingDeltaKeys.try_emplace(operationIndex, key.begin(), key.end()).second)
-    throw std::invalid_argument("training Delta key already installed");
+    throw std::invalid_argument("training edge key is outside this Provider's sealed scope");
+  if (!m_trainingEdgeKeys.try_emplace(operationIndex, key.begin(), key.end()).second)
+    throw std::invalid_argument("training edge key already installed");
 }
 
 ProviderGroupCoordinator::RuntimeKeySnapshot
@@ -1133,12 +1148,12 @@ ProviderGroupCoordinator::captureRuntimeKey(std::string_view kind,
   std::lock_guard<std::mutex> lock(m_stateMutex);
   if (!m_hasCapability || terminal())
     throw std::runtime_error("NDNSF_DATA_V1 group is terminal");
-  // All selected members have the epoch key. A FedAvg contribution must
-  // instead use the exact dependency secret delivered in the role Selection.
-  if (kind == "DELTA") {
-    const auto found = m_trainingDeltaKeys.find(operationIndex);
-    if (found == m_trainingDeltaKeys.end())
-      throw std::runtime_error("training Delta scope key unavailable");
+  // Every member knows the epoch key. Pairwise contributions require the
+  // dependency secret delivered to the writer and reader in their Selections.
+  if (usesTrainingEdgeKey(kind)) {
+    const auto found = m_trainingEdgeKeys.find(operationIndex);
+    if (found == m_trainingEdgeKeys.end())
+      throw std::runtime_error("training edge scope key unavailable");
     return RuntimeKeySnapshot(found->second, m_keyGeneration);
   }
   return RuntimeKeySnapshot(m_epochKey, m_keyGeneration);
@@ -2875,9 +2890,9 @@ ProviderGroupCoordinator::clearEpochKeyLocked() noexcept
 {
   ++m_keyGeneration;
   cleanse(m_epochKey);
-  for (auto& entry : m_trainingDeltaKeys)
+  for (auto& entry : m_trainingEdgeKeys)
     cleanse(entry.second);
-  m_trainingDeltaKeys.clear();
+  m_trainingEdgeKeys.clear();
   cleanse(m_edgeSaltCache);
   m_serialExpertInput.reset();
   m_replayWindows.clear();

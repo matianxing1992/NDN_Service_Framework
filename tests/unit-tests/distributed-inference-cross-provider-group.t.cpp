@@ -931,6 +931,60 @@ BOOST_AUTO_TEST_CASE(TrainingDeltaRequiresItsWriterAndCoordinatorScopeKey)
   BOOST_CHECK_THROW(open(coordinator), std::runtime_error);
 }
 
+BOOST_AUTO_TEST_CASE(TrainingGradientKeysRestrictBothDirectionsToTheSealedPair)
+{
+  const std::vector<GroupOperationV1> edges{
+    {0, "GRADIENT_UP", {"1"}, {"0"}, "layout", 16, 4},
+    {1, "GRADIENT_GROUP", {"0"}, {"2"}, "layout", 16, 4},
+    {2, "GRADIENT_DOWN", {"2"}, {"3"}, "layout", 16, 4}};
+  ProviderGroupCoordinator issuer(makeCoordinatorOptions());
+  const auto capability = issuer.createCapability(
+    "/request/pairs", "attempt-1", "sha256:plan", "group-1", 1,
+    {{"/P0", 0, "a", "/P0/t"}, {"/P1", 1, "b", "/P1/t"},
+     {"/P2", 2, "c", "/P2/t"}, {"/P3", 3, "d", "/P3/t"}}, edges, 32, 100, 500);
+  const ProviderGroupBytes epochKey(32, 0x5a);
+  const ProviderGroupBytes plaintext{'a', 'b', 'c'};
+  const auto optionsFor = [] (const std::string& rank) {
+    auto options = makeCoordinatorOptions();
+    options.localProvider = "/P" + rank;
+    return options;
+  };
+  for (const auto& edge : edges) {
+    const auto& src = edge.producerRanks.front();
+    const auto& dst = edge.consumerRanks.front();
+    ProviderGroupCoordinator writer(optionsFor(src));
+    writer.installCapability(capability.projectForProvider("/P" + src), epochKey);
+    const auto seal = [&] {
+      return sealCryptoFixture(writer, edge, src, "src", "dst", "gradient", {plaintext}, 10);
+    };
+    BOOST_CHECK_THROW(seal(), std::runtime_error);
+    ndn::Buffer key(32);
+    std::fill(key.begin(), key.end(), 0x31 + edge.operationIndex);
+    writer.installTrainingEdgeKey(edge.operationIndex, key);
+    const auto sealed = seal();
+    const auto& segment = sealed.segments.at(0);
+    for (const auto& member : capability.orderedMembers) {
+      const auto rank = std::to_string(member.rank);
+      if (rank == src)
+        continue;
+      ProviderGroupCoordinator reader(optionsFor(rank));
+      reader.installCapability(capability.projectForProvider(member.provider), epochKey);
+      const auto open = [&] {
+        return reader.openSegment(sealed.manifest, segment, segment.dataName);
+      };
+      BOOST_CHECK_THROW(open(), std::runtime_error);
+      if (rank == dst) {
+        reader.installTrainingEdgeKey(edge.operationIndex, key);
+        BOOST_CHECK(open() == plaintext);
+      }
+      else {
+        BOOST_CHECK_THROW(reader.installTrainingEdgeKey(edge.operationIndex, key),
+                          std::invalid_argument);
+      }
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(TrainingDeltaKeyRejectsAmbiguousEndpointsAndGroupMac)
 {
   auto options = makeCoordinatorOptions();

@@ -374,6 +374,7 @@ struct RecoveryOptions
   std::optional<TrainingRestoreReferenceV1> protectedRestore;
   bool fedAvg = false;
   bool checkpointOnce = false;
+  bool hierarchical = false;
 };
 
 /** Everything one case needs to admit and drive every sealed role. */
@@ -479,6 +480,7 @@ makeRecoveryFixture(const FixtureDirectory& fixture, const std::string& stem,
   TrainingSpec spec;
   spec.mode = options.fedAvg ? TrainingReplicaMode::FedAvg : TrainingReplicaMode::SyncDp;
   spec.replicas = shape.replicas;
+  spec.hierarchical = options.hierarchical;
   spec.rounds = options.fedAvg ? shape.steps : 0;
   spec.accumulation = shape.accumulation;
   spec.maxResultBytes = 64ULL << 20;
@@ -2085,6 +2087,39 @@ BOOST_AUTO_TEST_CASE(CheckpointStoreRefusesASaveBeyondTheReservedQuota)
   BOOST_CHECK_EQUAL(again.reference, first.reference);
   BOOST_CHECK_EQUAL(directoryEntries(storeDirectory).size(), 1U);
   BOOST_CHECK_EQUAL(fileBytes(again.path), retained);
+}
+
+BOOST_AUTO_TEST_CASE(CheckpointCannotCrossSynchronousReductionStrategies)
+{
+  FixtureDirectory directory;
+  RecoveryOptions options;
+  options.hierarchical = true;
+  const DpShape shape{4, 2, {1, 2, 3, 4}, 2, 2, 0.001};
+  const auto fixture = makeFullMlpFixture(directory, "checkpoint-pairs", shape,
+                                         mlpGlobalSamples(20), options);
+  auto snapshot = makeSnapshot(fixture, 1, initialParameters(fixture),
+                               zeroMoments(fixture.parameterCount, 1));
+  snapshot.decisions.front().members = fixture.plan->roles();
+  const auto paired = snapshot.contract;
+  BOOST_REQUIRE(paired.hierarchical);
+  const auto pairedWire = encodeTrainingCheckpoint(snapshot);
+  BOOST_CHECK(decodeTrainingCheckpoint(pairedWire, paired).contract.hierarchical);
+
+  // Keep all model, optimizer, member and shard identities identical.
+  snapshot.contract.hierarchical = false;
+  const auto& flat = snapshot.contract;
+  BOOST_CHECK(!flat.canonicalJson().contains("hierarchical"));
+  BOOST_CHECK_NE(flat.digest(), paired.digest());
+  const auto flatWire = encodeTrainingCheckpoint(snapshot);
+  BOOST_CHECK(!decodeTrainingCheckpoint(flatWire, flat).contract.hierarchical);
+  const auto wrongStrategy = [] (const std::invalid_argument& error) {
+    return std::string(error.what()) ==
+      "training snapshot contract differs from the restore contract";
+  };
+  BOOST_CHECK_EXCEPTION(decodeTrainingCheckpoint(pairedWire, flat), std::invalid_argument,
+                        wrongStrategy);
+  BOOST_CHECK_EXCEPTION(decodeTrainingCheckpoint(flatWire, paired), std::invalid_argument,
+                        wrongStrategy);
 }
 
 BOOST_AUTO_TEST_CASE(CheckpointWireRejectsHalfWrittenWrongLayoutAndWrongMoments)

@@ -136,6 +136,8 @@ struct TrainingSpec
   std::uint64_t maxResultBytes = 0;
   /** Keep the first scheduled snapshot for an explicit branch from that step. */
   bool checkpointOnce = false;
+  /** Reduce synchronous gradients in pairs (0,1) and (2,3) with leaders 0 and 2. */
+  bool hierarchical = false;
 
   /** Reject zero members, overlapping work, incompatible optimizers,
    * non-finite hyperparameters and integer overflow. */
@@ -239,6 +241,8 @@ struct NativeTrainingRoleBindingV1
 
   /** Sealed upper bound on the snapshot each role receives during restore. */
   std::uint64_t restoreBytes = 0;
+  /** Include the hierarchical reduction buffers in this role's charge. */
+  bool hierarchical = false;
 
   void validate() const;
   std::string canonicalJson() const;
@@ -334,7 +338,7 @@ struct NativeTrainingDiscoveryV1
   std::string schema = NATIVE_TRAINING_DISCOVERY_SCHEMA_V1;
   std::string requesterIdentity;
   std::string specDigest;
-  /** "sync-dp" or "fedavg"; together with replicas this fixes the edge classes. */
+  /** "sync-dp" or "fedavg". */
   std::string mode;
   std::string programDigest;
   std::string trainingSourceDigest;
@@ -344,6 +348,8 @@ struct NativeTrainingDiscoveryV1
   std::vector<NativeTrainingRoleShardsV1> roles;
   std::uint64_t trainingHostBytes = 0;
   std::uint64_t trainingStagingBytes = 0;
+  /** The reduction strategy determines the authorized update readers. */
+  bool hierarchical = false;
 
   void validate() const;
   std::string canonicalJson() const;
@@ -396,10 +402,13 @@ nativeTrainingRoleTotalCharge(const struct NativeSelectionRoleV3& role,
 TrainingResourceIncrement
 trainingResourceIncrementForRole(const NativeTrainingRoleBindingV1& binding);
 
-/** Logical reader role indexes a training writer's published objects must be
- * authorized to read: every other member for the DP coordinator and for every
- * synchronously exchanged gradient writer; only the coordinator for a FedAvg
- * member's delta/control objects. Empty for a single-member plan. */
+/** Sorted union of the writer's authorized numerical and control readers.
+ * Empty for a single-member plan. */
+std::vector<std::uint64_t>
+nativeTrainingReaderRoleIndexes(TrainingReplicaMode mode, std::uint64_t replicas,
+                                bool hierarchical, std::uint64_t writerRoleIndex);
+
+/** Validate the full discovery contract before selecting update readers. */
 std::vector<std::uint64_t>
 nativeTrainingReaderRoleIndexes(const NativeTrainingDiscoveryV1& discovery,
                                 std::uint64_t writerRoleIndex);

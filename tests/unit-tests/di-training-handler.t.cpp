@@ -328,6 +328,7 @@ struct Options
   std::uint64_t replicas = 1;
   bool deliverMaterial = true;
   bool withTrainingConfig = true;
+  std::string grantRequester = REQUESTER;
   bool withSessionFactory = true;
   bool withStepTemplate = false;
   bool foreignPlanBinding = false;
@@ -565,6 +566,9 @@ public:
       };
     if (options.withTrainingConfig) {
       NativeTrainingProviderConfig training;
+      training.shardPermissions.push_back({options.grantRequester, roleBinding.programDigest,
+        roleBinding.trainingSourceDigest, roleBinding.trainingGraphDigest, roleBinding.shards, {}});
+      training.shardPermissions.front().validate();
       training.maxProgramMaterialBytes = options.maxProgramMaterialBytes;
       training.decisionLogDirectory = m_root / "decisions";
       training.decisionRequestValidityMs = 120000;
@@ -915,6 +919,21 @@ BOOST_AUTO_TEST_CASE(MissingSessionFactoryIsRejectedBeforeAnyRunner)
   BOOST_CHECK_EQUAL(outcome.preparationCalls, 0U);
   BOOST_CHECK_EQUAL(outcome.sessionFactoryCalls, 0U);
   BOOST_CHECK_EQUAL(outcome.shardLoads, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(ForeignTrainingGrantIsRejectedBeforeAnyRunnerOrShard)
+{
+  HandlerHarness harness;
+  Options options;
+  options.grantRequester = "/handler-test/other-requester";
+  const auto outcome = harness.run(options);
+  BOOST_REQUIRE(outcome.statisticsObserved);
+  BOOST_CHECK_EQUAL(outcome.failureReason, "DI_TRAINING_ROLE_NOT_AUTHORIZED");
+  BOOST_CHECK_EQUAL(outcome.preparationCalls, 0U);
+  BOOST_CHECK_EQUAL(outcome.runnerCreations, 0U);
+  BOOST_CHECK_EQUAL(outcome.sessionFactoryCalls, 0U);
+  BOOST_CHECK_EQUAL(outcome.shardLoads, 0U);
+  BOOST_CHECK(!outcome.durableDecision);
 }
 
 BOOST_AUTO_TEST_CASE(MissingProgramMaterialIsRejectedBeforeAnyRunner)

@@ -68,8 +68,7 @@ deriveTrainingObjectEdge(const DependencyEdge& sealed, std::uint64_t step,
 /** Facts one protected training object carries in its control tensor. */
 struct TrainingObjectFacts
 {
-  /** START, GRADIENT, DELTA, CANDIDATE, READY, DECISION, APPLIED, ADVANCE or
-   *  COMPLETE. */
+  /** Sealed training operation, including the three hierarchical gradient stages. */
   std::string kind;
   std::string planDigest;
   std::string requestId;
@@ -112,6 +111,12 @@ struct TrainingObjectFacts
    *  carries it so the coordinator releases that Advance only after every
    *  member confirmed it; empty before the first round. */
   std::string previousAdvanceDigest;
+  /** Group and global sums bind each original loss alongside members, digests
+   *  and sample counts in sealed order. */
+  std::vector<double> contributionLosses;
+  /** Hierarchical READY confirms the complete global sum and optimizer state. */
+  std::string gradientDigest;
+  std::string optimizerDigest;
 };
 
 /** Canonical control payload of one training object. */
@@ -150,7 +155,7 @@ struct TrainingObjectAdmission
  * Admit one fetched training object for its exact kind.
  *
  * The bundle must carry exactly the control tensor of the kind and, for a value
- * carrying kind (GRADIENT, DELTA or CANDIDATE), exactly one float32 value tensor
+ * carrying kind (gradient, delta or candidate), exactly one float32 value tensor
  * of the sealed element count.
  *
  * @throws std::invalid_argument on any disagreement.
@@ -170,6 +175,11 @@ trainingObjectControlTensorName(const std::string& bundleName);
 /** Digest over one float32 slice payload, as carried by a bucket object. */
 std::string
 trainingValueDigest(const std::vector<float>& values);
+
+/** Commit to one contribution or gradient sum, with bucket digests in sealed order. */
+std::string
+trainingContributionDigest(const TrainingObjectFacts& facts,
+                           const std::vector<std::string>& buckets);
 
 /**
  * Select the single value tensor of every admitted contribution, in the given

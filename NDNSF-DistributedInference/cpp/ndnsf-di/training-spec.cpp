@@ -46,6 +46,24 @@ mulChecked(std::uint64_t left, std::uint64_t right, const char* what)
   return left * right;
 }
 
+bool
+readHierarchical(const NativeJson& root, std::set<std::string>& keys)
+{
+  if (!root.contains("hierarchical"))
+    return false;
+  if (!root.at("hierarchical").is_boolean() || !root.at("hierarchical").get<bool>())
+    throw std::invalid_argument("training hierarchical flag must be true when present");
+  keys.insert("hierarchical");
+  return true;
+}
+
+void
+validateHierarchy(bool hierarchical, bool syncDp, std::uint64_t replicas)
+{
+  if (hierarchical && (!syncDp || replicas != 4))
+    throw std::invalid_argument("hierarchical training requires four synchronous replicas");
+}
+
 /** Deterministic training increment from the sealed fields the formula reads.
  *
  * A sealed role binding carries mode, replica count, optimizer kind and
@@ -55,6 +73,7 @@ mulChecked(std::uint64_t left, std::uint64_t right, const char* what)
  */
 TrainingResourceIncrement
 trainingResourceIncrementFromSealedFields(TrainingReplicaMode mode, std::uint64_t replicas,
+                                          bool hierarchical,
                                           TrainingOptimizerKind optimizer,
                                           std::uint64_t checkpointEvery,
                                           std::uint64_t restoreBytes,
@@ -88,6 +107,12 @@ trainingResourceIncrementFromSealedFields(TrainingReplicaMode mode, std::uint64_
   // objects, including a single-replica plan that publishes no network object.
   // A zero staging increment would make the sealed resource view incomplete.
   std::uint64_t staging = addChecked(0, 4096, "staging bytes");
+  if (hierarchical) {
+    // Discovery reserves the leader peak on each eligible Provider. The group
+    // and global sums can coexist while the second publication is staged.
+    host = addChecked(host, mulChecked(2, parameterBytes, "hierarchical sums"), "host bytes");
+    staging = addChecked(staging, parameterBytes, "hierarchical publication");
+  }
   if (checkpointEvery > 0) {
     // JSON encodes each FP32 as a decimal with a delimiter. Allow 32 bytes
     // per number and space for the envelope, credentials and completion proof.
@@ -384,6 +409,7 @@ TrainingSpec::roleShardIds() const
 void
 TrainingSpec::validate() const
 {
+  validateHierarchy(hierarchical, mode == TrainingReplicaMode::SyncDp, replicas);
   if (replicas == 0 || replicas > 64)
     throw std::invalid_argument("training replica count is out of range");
   if (roles.size() != replicas)
@@ -528,8 +554,9 @@ TrainingSpec::canonicalJson() const
     {"checkpoint_every", checkpointEvery},
     {"restore_reference", restoreReference},
     {"max_result_bytes", maxResultBytes}};
-  // The structured reference is sealed only by a request that restores; every
-  // other spec keeps its exact previous encoding.
+  // Absent options retain their original canonical bytes and digest.
+  if (hierarchical)
+    spec["hierarchical"] = true;
   if (checkpointOnce)
     spec["checkpoint_once"] = true;
   if (restore)
@@ -551,6 +578,8 @@ TrainingSpec::fromCanonicalJson(const std::string& json)
     throw std::invalid_argument("training spec schema is unsupported");
   std::set<std::string> keys{"schema", "mode", "replicas", "roles", "steps", "rounds",
     "accumulation", "optimizer", "checkpoint_every", "restore_reference", "max_result_bytes"};
+  TrainingSpec spec;
+  spec.hierarchical = readHierarchical(root, keys);
   if (root.contains("checkpoint_once"))
     keys.insert("checkpoint_once");
   if (root.contains("restore_object"))
@@ -562,7 +591,6 @@ TrainingSpec::fromCanonicalJson(const std::string& json)
       throw std::invalid_argument("training spec omits a field");
   if (nativeCanonicalJson(root) != json)
     throw std::invalid_argument("training spec is not canonically encoded");
-  TrainingSpec spec;
   const auto& mode = root.at("mode").get<std::string>();
   if (mode == "sync-dp") spec.mode = TrainingReplicaMode::SyncDp;
   else if (mode == "fedavg") spec.mode = TrainingReplicaMode::FedAvg;
@@ -690,6 +718,7 @@ trainingResourceIncrement(const TrainingSpec& spec, const NativeTrainingGeometry
 void
 NativeTrainingRoleBindingV1::validate() const
 {
+  validateHierarchy(hierarchical, mode == "sync-dp", replicas);
   for (const auto* value : {&programDigest, &layoutDigest, &initializerDigest, &frozenBaseDigest,
                             &trainingSourceDigest, &trainingGraphDigest, &specDigest,
                             &planDigest})
@@ -714,7 +743,8 @@ NativeTrainingRoleBindingV1::validate() const
   geometry.validate();
   auto expected = trainingResourceIncrementFromSealedFields(
     mode == "sync-dp" ? TrainingReplicaMode::SyncDp : TrainingReplicaMode::FedAvg,
-    replicas, optimizer == "SGD" ? TrainingOptimizerKind::Sgd : TrainingOptimizerKind::AdamW,
+    replicas, hierarchical,
+    optimizer == "SGD" ? TrainingOptimizerKind::Sgd : TrainingOptimizerKind::AdamW,
     checkpointEvery, restoreBytes, geometry.parameterCount, geometry.sampleCapacity,
     geometry.featureWidth, geometry.labelWidth);
   // A role alone has the geometry and a digest of the step table. Validate
@@ -754,6 +784,8 @@ NativeTrainingRoleBindingV1::canonicalJson() const
     {"training_staging_bytes", trainingStagingBytes}};
   if (restoreBytes)
     role["restore_bytes"] = restoreBytes;
+  if (hierarchical)
+    role["hierarchical"] = true;
   return nativeCanonicalJson(role);
 }
 
@@ -768,6 +800,8 @@ NativeTrainingRoleBindingV1::fromCanonicalJson(const std::string& json)
     "spec_digest", "plan_digest", "role_index",
     "replicas", "mode", "accumulation", "optimizer", "checkpoint_every", "shards",
     "geometry", "training_host_bytes", "training_staging_bytes"};
+  NativeTrainingRoleBindingV1 binding;
+  binding.hierarchical = readHierarchical(root, keys);
   if (root.contains("restore_bytes"))
     keys.insert("restore_bytes");
   if (root.size() != keys.size())
@@ -777,7 +811,6 @@ NativeTrainingRoleBindingV1::fromCanonicalJson(const std::string& json)
       throw std::invalid_argument("training role binding omits a field");
   if (nativeCanonicalJson(root) != json)
     throw std::invalid_argument("training role binding is not canonically encoded");
-  NativeTrainingRoleBindingV1 binding;
   binding.programDigest = root.at("program_digest").get<std::string>();
   binding.layoutDigest = root.at("layout_digest").get<std::string>();
   binding.initializerDigest = root.at("initializer_digest").get<std::string>();
@@ -1058,7 +1091,7 @@ trainingResourceIncrement(const TrainingSpec& spec, std::size_t parameterCount,
 {
   spec.validate();
   auto charge = trainingResourceIncrementFromSealedFields(
-    spec.mode, spec.replicas, spec.optimizer.kind, spec.checkpointEvery,
+    spec.mode, spec.replicas, spec.hierarchical, spec.optimizer.kind, spec.checkpointEvery,
     spec.restore ? spec.restore->protectedWireBytes : 0, parameterCount, sampleCapacity,
     featureWidth, labelWidth);
   if (spec.checkpointEvery) {
@@ -1119,6 +1152,7 @@ NativeTrainingRoleShardsV1::validate() const
 void
 NativeTrainingDiscoveryV1::validate() const
 {
+  validateHierarchy(hierarchical, mode == "sync-dp", replicas);
   if (schema != NATIVE_TRAINING_DISCOVERY_SCHEMA_V1)
     throw std::invalid_argument("training discovery schema is unsupported");
   validateRequesterIdentity(requesterIdentity, "training discovery");
@@ -1154,7 +1188,7 @@ NativeTrainingDiscoveryV1::canonicalJson() const
   for (const auto& role : roles)
     roleRows.push_back(NativeJson{{"role_index", role.roleIndex},
                                   {"shards", shardIdentityRows(role.shards)}});
-  return nativeCanonicalJson(NativeJson{
+  NativeJson discovery{
     {"schema", schema}, {"requester_identity", requesterIdentity},
     {"spec_digest", specDigest}, {"mode", mode},
     {"program_digest", programDigest},
@@ -1163,7 +1197,10 @@ NativeTrainingDiscoveryV1::canonicalJson() const
     {"replicas", replicas}, {"geometry", geometryJson(geometry)},
     {"roles", std::move(roleRows)},
     {"training_host_bytes", trainingHostBytes},
-    {"training_staging_bytes", trainingStagingBytes}});
+    {"training_staging_bytes", trainingStagingBytes}};
+  if (hierarchical)
+    discovery["hierarchical"] = true;
+  return nativeCanonicalJson(discovery);
 }
 
 NativeTrainingDiscoveryV1
@@ -1173,6 +1210,8 @@ NativeTrainingDiscoveryV1::fromCanonicalJson(const std::string& json)
   std::set<std::string> keys{"schema", "requester_identity", "spec_digest", "mode",
     "program_digest", "training_source_digest", "training_graph_digest", "replicas",
     "geometry", "roles", "training_host_bytes", "training_staging_bytes"};
+  NativeTrainingDiscoveryV1 discovery;
+  discovery.hierarchical = readHierarchical(root, keys);
   if (!root.is_object() || root.size() != keys.size())
     throw std::invalid_argument("training discovery field cover is invalid");
   for (const auto& key : keys)
@@ -1180,7 +1219,6 @@ NativeTrainingDiscoveryV1::fromCanonicalJson(const std::string& json)
       throw std::invalid_argument("training discovery omits a field");
   if (nativeCanonicalJson(root) != json)
     throw std::invalid_argument("training discovery is not canonically encoded");
-  NativeTrainingDiscoveryV1 discovery;
   discovery.schema = root.at("schema").get<std::string>();
   discovery.requesterIdentity = root.at("requester_identity").get<std::string>();
   discovery.specDigest = root.at("spec_digest").get<std::string>();
@@ -1217,6 +1255,7 @@ nativeTrainingDiscoveryFor(const NativeTrainingRequestBinding& binding)
   NativeTrainingDiscoveryV1 discovery;
   discovery.requesterIdentity = binding.requesterIdentity;
   discovery.specDigest = binding.spec.digest();
+  discovery.hierarchical = binding.spec.hierarchical;
   discovery.mode = binding.spec.mode == TrainingReplicaMode::SyncDp ? "sync-dp" : "fedavg";
   discovery.programDigest = binding.programDigest;
   discovery.trainingSourceDigest = binding.trainingSourceDigest;
@@ -1375,30 +1414,10 @@ nativeTrainingReaderRoleIndexes(const NativeTrainingDiscoveryV1& discovery,
                                 std::uint64_t writerRoleIndex)
 {
   discovery.validate();
-  if (writerRoleIndex >= discovery.replicas)
-    throw std::invalid_argument("training writer role is out of range");
-  std::vector<std::uint64_t> result;
-  if (discovery.replicas == 1)
-    return result;
-  if (discovery.mode == "sync-dp") {
-    for (std::uint64_t roleIndex = 0; roleIndex < discovery.replicas; ++roleIndex)
-      if (roleIndex != writerRoleIndex) result.push_back(roleIndex);
-    // The coordinator's control objects (DECISION/ADVANCE) are read by every
-    // non-coordinator; its START object is read by the whole group. A
-    // non-coordinator's DP gradient is read by every other member.
-    return result;
-  }
-  // FedAvg: every member's DELTA and every control object is read only by the
-  // coordinator, except the coordinator's own CANDIDATE/START which is read by
-  // all non-coordinators. A member never reads another member's DELTA.
-  if (writerRoleIndex == 0) {
-    for (std::uint64_t roleIndex = 1; roleIndex < discovery.replicas; ++roleIndex)
-      result.push_back(roleIndex);
-  }
-  else {
-    result.push_back(0);
-  }
-  return result;
+  const auto mode = discovery.mode == "sync-dp" ? TrainingReplicaMode::SyncDp :
+                                                 TrainingReplicaMode::FedAvg;
+  return nativeTrainingReaderRoleIndexes(mode, discovery.replicas, discovery.hierarchical,
+                                         writerRoleIndex);
 }
 
 TrainingResourceIncrement

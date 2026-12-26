@@ -524,6 +524,85 @@ BOOST_AUTO_TEST_CASE(PlanEdgesCoverEveryReplicaMode)
   }
 }
 
+BOOST_AUTO_TEST_CASE(HierarchicalPlanSealsTwoPairsAndPreservesTheDefaultDigest)
+{
+  const auto flat = buildSyncDpPlan(4);
+  BOOST_CHECK(!flat.spec.hierarchical);
+  BOOST_CHECK(!nativeParseJson(flat.spec.canonicalJson()).contains("hierarchical"));
+  // SHA-256 of the four-role, one-step canonical fixture before C11.
+  BOOST_CHECK_EQUAL(flat.specDigest,
+    "sha256:95e563261e782943bf348e912472771f0873f47441cfc802941796e0a88e1d54");
+  auto spec = flat.spec;
+  spec.hierarchical = true;
+  const auto plan = buildPlan(spec, flat.geometry, makeParameterByteSizes(PARAMETER_COUNT));
+  BOOST_CHECK_NE(plan.specDigest, flat.specDigest);
+  const auto decoded = nativeTrainingPlanFromJson(nativeTrainingPlanJson(plan));
+  BOOST_CHECK(decoded.spec.hierarchical);
+  BOOST_CHECK_EQUAL(planDigestOf(decoded), planDigestOf(plan));
+  BOOST_CHECK_EQUAL(plan.edges.size(), flat.edges.size() + 2);
+
+  std::map<std::string, std::string> expected{
+    {"GRADIENT_UP/trainer-1", "trainer-0"}, {"GRADIENT_UP/trainer-3", "trainer-2"},
+    {"GRADIENT_GROUP/trainer-0", "trainer-2"}, {"GRADIENT_GROUP/trainer-2", "trainer-0"},
+    {"GRADIENT_DOWN/trainer-0", "trainer-1"}, {"GRADIENT_DOWN/trainer-2", "trainer-3"}};
+  for (const auto& edge : plan.edges) {
+    if (edge.operationKind.find("GRADIENT") != 0)
+      continue;
+    BOOST_REQUIRE_EQUAL(edge.writers.size(), 1U);
+    BOOST_REQUIRE_EQUAL(edge.readers.size(), 1U);
+    const auto key = edge.operationKind + "/" + edge.writers.front();
+    BOOST_REQUIRE_EQUAL(expected.count(key), 1U);
+    BOOST_CHECK_EQUAL(edge.readers.front(), expected.at(key));
+    expected.erase(key);
+  }
+  BOOST_CHECK(expected.empty());
+  auto wrong = plan;
+  for (auto& edge : wrong.edges) {
+    if (edge.operationKind == "GRADIENT_UP" && edge.writers.front() == "trainer-1")
+      edge.readers = {"trainer-2"};
+  }
+  BOOST_CHECK_THROW(wrong.validate(), std::invalid_argument);
+  wrong.edges = flat.edges;
+  BOOST_CHECK_THROW(wrong.validate(), std::invalid_argument);
+
+  for (auto invalid : {makeSyncDpSpec(2, 1, 1), makeFedAvgSpec(4, 1)}) {
+    invalid.hierarchical = true;
+    BOOST_CHECK_THROW(invalid.validate(), std::invalid_argument);
+  }
+  auto nonCanonical = nativeParseJson(spec.canonicalJson());
+  nonCanonical["hierarchical"] = false;
+  BOOST_CHECK_THROW(TrainingSpec::fromCanonicalJson(nativeCanonicalJson(nonCanonical)),
+                    std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(HierarchicalDiscoveryAndBindingsAgreeOnReadersAndResourceCharges)
+{
+  auto binding = makeSyncDpBinding(4);
+  const auto flat = nativeTrainingDiscoveryFor(binding);
+  BOOST_CHECK(!nativeParseJson(flat.canonicalJson()).contains("hierarchical"));
+  binding.spec.hierarchical = true;
+  const auto plan = buildPlan(binding.spec, binding.geometry, binding.parameterByteSizes);
+  const auto discovery = NativeTrainingDiscoveryV1::fromCanonicalJson(
+    nativeTrainingDiscoveryFor(binding).canonicalJson());
+  BOOST_CHECK(discovery.hierarchical);
+  BOOST_CHECK_EQUAL(discovery.specDigest, plan.specDigest);
+  BOOST_CHECK_GT(discovery.trainingHostBytes, flat.trainingHostBytes);
+  BOOST_CHECK_GT(discovery.trainingStagingBytes, flat.trainingStagingBytes);
+  // Includes the control objects from and to the single coordinator.
+  const std::vector<std::vector<std::uint64_t>> readers{{1, 2, 3}, {0}, {0, 3}, {0, 2}};
+  for (std::size_t index = 0; index < readers.size(); ++index) {
+    BOOST_CHECK(nativeTrainingReaderRoleIndexes(discovery, index) == readers[index]);
+    auto role = NativeTrainingRoleBindingV1::fromCanonicalJson(
+      nativeTrainingRoleBindingFor(plan, index).canonicalJson());
+    BOOST_CHECK(role.hierarchical);
+    BOOST_CHECK_EQUAL(role.trainingHostBytes, discovery.trainingHostBytes);
+    BOOST_CHECK_EQUAL(role.trainingStagingBytes, discovery.trainingStagingBytes);
+    role.hierarchical = false;
+    BOOST_CHECK_THROW(validateNativeTrainingRoleBinding(plan, role, plan.roles().at(index)),
+                      std::invalid_argument);
+  }
+}
+
 BOOST_AUTO_TEST_CASE(PlanBucketTableCoversParameterBytes)
 {
   const auto plan = buildSyncDpPlan(2);

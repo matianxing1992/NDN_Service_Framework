@@ -879,6 +879,7 @@ struct PrepareArguments
   std::uint64_t steps = 4;
   /** "sync-dp" (default) or "fedavg". */
   std::string mode = "sync-dp";
+  bool hierarchical = false;
   /** FedAvg round count. Ignored for a DP work root. */
   std::uint64_t rounds = 3;
   bool adamwResume = false;
@@ -1383,6 +1384,8 @@ runPrepare(const PrepareArguments& options)
   if (isQwen && (options.dataDirectory.empty() || !qwen_probe::supportsReplicas(replicas) ||
                  options.mode != "sync-dp" || options.adamwResume))
     throw std::invalid_argument("Qwen requires --data-dir and 1, 2 or 4 sync-dp Providers");
+  if (options.hierarchical && replicas != 4)
+    throw std::invalid_argument("--hierarchical requires four Providers");
   if (!isQwen && replicas > 1 &&
       std::find(kSupportedSteps.begin(), kSupportedSteps.end(), options.steps) == kSupportedSteps.end())
     throw std::runtime_error("a multi-Provider layout needs --steps 1, 2 or 4");
@@ -1536,24 +1539,9 @@ runPrepare(const PrepareArguments& options)
     std::filesystem::create_directories(providerCache);
 
     std::vector<std::string> receivers;
-    if (fedAvg) {
-      // The sealed FedAvg edges decide the receivers: a member's DELTA and its
-      // member-to-coordinator credentials are read by the coordinator only,
-      // while the coordinator's START, CANDIDATE, DECISION and ADVANCE are read
-      // by every non-coordinator.
-      if (role == 0) {
-        for (std::uint64_t other = 1; other < replicas; ++other)
-          receivers.push_back(providerIdentities[other]);
-      }
-      else {
-        receivers.push_back(providerIdentities[0]);
-      }
-    }
-    else {
-      for (std::uint64_t other = 0; other < replicas; ++other)
-        if (other != role)
-          receivers.push_back(providerIdentities[other]);
-    }
+    const auto mode = fedAvg ? TrainingReplicaMode::FedAvg : TrainingReplicaMode::SyncDp;
+    for (auto other : nativeTrainingReaderRoleIndexes(mode, replicas, options.hierarchical, role))
+      receivers.push_back(providerIdentities.at(other));
     std::sort(receivers.begin(), receivers.end());
 
     NativeTrainingOfferGrantV1 grant;
@@ -1768,6 +1756,8 @@ runPrepare(const PrepareArguments& options)
     {"layout_rounds", fedAvg ? fedAvgLayout.rounds : std::uint64_t{0}},
     {"roles", roleRows},
     {"supported_steps", supportedSteps}, {"supported_rounds", supportedRounds}};
+  if (options.hierarchical)
+    manifest["hierarchical"] = true;
   if (isQwen) {
     const auto heldout = nativeCanonicalJson(recipe->holdout);
     const auto heldoutPath = root / "heldout.json";
@@ -1889,6 +1879,8 @@ runPrepare(const PrepareArguments& options)
     std::cout << " --steps " << layout.steps;
   if (replicas > 1)
     std::cout << " --replicas " << replicas;
+  if (options.hierarchical)
+    std::cout << " --hierarchical";
   if (options.adamwResume)
     std::cout << " --adamw-resume";
   if (isQwen)
@@ -1910,6 +1902,7 @@ struct VerifyArguments
   std::uint64_t replicas = 1;
   /** "sync-dp" (default) or "fedavg". */
   std::string mode = "sync-dp";
+  bool hierarchical = false;
   /** FedAvg round count. Ignored for a DP plan. */
   std::uint64_t rounds = 3;
   bool adamwResume = false;
@@ -2319,6 +2312,9 @@ runVerify(const VerifyArguments& options)
   const bool fedAvg = options.mode == "fedavg";
   if (options.mode != "sync-dp" && !fedAvg)
     throw std::runtime_error("--mode must be sync-dp or fedavg");
+  if (manifest.value("hierarchical", false) != options.hierarchical ||
+      (options.hierarchical && options.replicas != 4))
+    throw std::runtime_error("incompatible --hierarchical layout");
   if (manifest.value("adamw_resume", false) != options.adamwResume)
     throw std::runtime_error("prepare and verify disagree about --adamw-resume");
   if (fedAvg && options.replicas < 2)
@@ -2429,6 +2425,7 @@ runVerify(const VerifyArguments& options)
                "prepared model carries no training binding");
 
   TrainingSpec spec;
+  spec.hierarchical = options.hierarchical;
   spec.mode = fedAvg ? TrainingReplicaMode::FedAvg : TrainingReplicaMode::SyncDp;
   spec.replicas = static_cast<std::uint64_t>(roles.size());
   spec.optimizer.kind = TrainingOptimizerKind::Sgd;
@@ -2765,6 +2762,19 @@ runVerify(const VerifyArguments& options)
       };
       std::string edgeBoundary;
       for (std::size_t index = 0; index < planRoles.size() && edgeBoundary.empty(); ++index) {
+        if (options.hierarchical) {
+          const auto reaches = [&] (const char* kind, std::size_t target) {
+            const auto* edge = edgeFor(kind, planRoles[index]);
+            return edge && edge->readers == std::vector<std::string>{planRoles.at(target)};
+          };
+          const bool leader = (index % 2 == 0);
+          if (edgeFor("GRADIENT", planRoles[index]) ||
+              (leader && (!reaches("GRADIENT_GROUP", 2 - index) ||
+                          !reaches("GRADIENT_DOWN", index + 1))) ||
+              (!leader && !reaches("GRADIENT_UP", index - 1)))
+            edgeBoundary = "incorrect hierarchical gradient edges for " + planRoles[index];
+          continue;
+        }
         std::vector<std::string> readers;
         for (std::size_t other = 0; other < planRoles.size(); ++other)
           if (other != index)
@@ -3248,12 +3258,12 @@ printUsage()
     << "usage: di-training-probe prepare --work-root DIR [--shard-id ID]\n"
     << "                                  [--shard-version V] [--requester-identity NAME]\n"
     << "                                  [--provider-identity NAME]... [--steps N]\n"
-    << "                                  [--mode sync-dp|fedavg] [--rounds N]\n"
+    << "                                  [--mode sync-dp|fedavg] [--rounds N] [--hierarchical]\n"
     << "                                  [--adamw-resume]\n"
     << "                                  [--dataset synthetic|digits|qwen] [--data-dir DIR]\n"
     << "       di-training-probe verify --work-root DIR --requester-config DEPLOYMENT.json\n"
     << "                                 [--steps N] [--replicas N]\n"
-    << "                                 [--mode sync-dp|fedavg] [--rounds N]\n"
+    << "                                 [--mode sync-dp|fedavg] [--rounds N] [--hierarchical]\n"
     << "                                 [--placement dynamic|fixed]\n"
     << "                                 [--adamw-resume [--restore DIGEST]] [--check-cli]\n"
     << "                                 [--dataset synthetic|digits|qwen] [--check-progress]\n"
@@ -3299,6 +3309,7 @@ main(int argc, char** argv)
         else if (option == "--adamw-resume") options.adamwResume = true;
         else if (option == "--steps") options.steps = std::stoull(value());
         else if (option == "--mode") options.mode = value();
+        else if (option == "--hierarchical") options.hierarchical = true;
         else if (option == "--rounds") options.rounds = std::stoull(value());
         else if (option == "--dataset") options.dataset = value();
         else if (option == "--data-dir") options.dataDirectory = value();
@@ -3313,6 +3324,8 @@ main(int argc, char** argv)
         std::cerr << "di-training-probe: --work-root is required\n";
         return 2;
       }
+      if (options.hierarchical && (options.dataset == "digits" || options.mode != "sync-dp"))
+        throw std::invalid_argument("--hierarchical requires synthetic or Qwen synchronous DP");
       if (options.dataset == "digits") {
         if (options.adamwResume)
           throw std::invalid_argument("--adamw-resume requires the synthetic fixture");
@@ -3349,6 +3362,7 @@ main(int argc, char** argv)
         else if (option == "--restore") options.restoreDigest = value();
         else if (option == "--check-cli") options.checkCli = true;
         else if (option == "--mode") options.mode = value();
+        else if (option == "--hierarchical") options.hierarchical = true;
         else if (option == "--rounds") options.rounds = std::stoull(value());
         else if (option == "--placement") options.placement = value();
         else if (option == "--dataset") options.dataset = value();
@@ -3404,6 +3418,8 @@ main(int argc, char** argv)
         std::cerr << "di-training-probe: --mode must be sync-dp or fedavg\n";
         return 2;
       }
+      if (options.hierarchical && (options.dataset == "digits" || options.mode != "sync-dp"))
+        throw std::invalid_argument("--hierarchical requires synthetic or Qwen synchronous DP");
       if (options.dataset == "digits") {
         digits_probe::DigitsVerifyOptions digits;
         digits.workRoot = options.workRoot;

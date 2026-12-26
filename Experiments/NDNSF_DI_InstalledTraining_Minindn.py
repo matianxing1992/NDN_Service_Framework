@@ -401,6 +401,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--service", default=PROBE_SERVICE)
     parser.add_argument("--steps", type=int,
                         help="DP updates (synthetic default 4, Qwen reads recipe.json)")
+    parser.add_argument("--hierarchical", action="store_true",
+                        help="sum the two local pairs before exchanging gradients between leaders")
     parser.add_argument("--mode", choices=("sync-dp", "fedavg"), default="sync-dp",
                         help="training replica mode of the sealed plan the probe submits")
     parser.add_argument("--rounds", type=int, default=3,
@@ -452,6 +454,9 @@ def main(argv: list[str] | None = None) -> int:
                              "work root: round 1 is the cold round and later rounds are warm "
                              "rounds that reuse read-only material with fresh requests")
     args = parser.parse_args(argv)
+    if args.hierarchical and (args.mode != "sync-dp" or args.providers != 4 or
+                              args.dataset == "digits" or args.scenario != "normal"):
+        raise SystemExit("--hierarchical requires four synchronous synthetic or Qwen Providers")
     if args.sites:
         if args.dataset != "qwen" or args.providers != 4 or args.placement == "dynamic":
             raise SystemExit("--sites requires --dataset qwen --providers 4 and fixed placement")
@@ -622,6 +627,8 @@ def main(argv: list[str] | None = None) -> int:
                     "phases": {}}
     if args.sites:
         record["sites"] = args.sites
+    if args.hierarchical:
+        record["hierarchical"] = True
     record["diagnostics"] = {"actor_log": args.actor_log, "actor_env": dict(actor_env)}
     artifacts = binaries + [prefix / "lib" / name for name in
                             ("libndnsf-distributed-inference.so", "libndn-service-framework.so")]
@@ -642,6 +649,8 @@ def main(argv: list[str] | None = None) -> int:
         prepare_command += ["--adamw-resume"]
     if raw_inputs is not None:
         prepare_command += ["--dataset", args.dataset, "--data-dir", str(raw_inputs)]
+    if args.hierarchical:
+        prepare_command += ["--hierarchical"]
     prepared = run(prepare_command, cwd=work, timeout=600)
     prepare_text = prepared.stdout.decode(errors="replace")
     (evidence / "probe-prepare.log").write_text(prepare_text, encoding="utf-8")
@@ -716,6 +725,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         per_role_arguments = {0: list(shared_provider_arguments)}
     manifest = json.loads((probe_root / "probe-manifest.json").read_text())
+    if manifest.get("hierarchical", False) is not args.hierarchical:
+        raise SystemExit("prepared aggregation differs from requested layout")
     if args.dataset == "qwen" and (manifest.get("dataset") != "qwen" or
                                    manifest.get("replicas") != args.providers or
                                    manifest.get("layout_steps") != args.steps or
@@ -1287,6 +1298,8 @@ def main(argv: list[str] | None = None) -> int:
             verify_base += ["--steps", str(args.steps)]
         if args.providers > 1:
             verify_base += ["--replicas", str(args.providers)]
+        if args.hierarchical:
+            verify_base += ["--hierarchical"]
         if args.placement == "fixed":
             verify_base += ["--placement", "fixed"]
         if args.adamw_resume:

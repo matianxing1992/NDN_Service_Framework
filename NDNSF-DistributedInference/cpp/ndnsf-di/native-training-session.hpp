@@ -294,6 +294,8 @@ private:
     Compute,
     Publish,
     Collect,
+    /** Both group leaders have published their local sum before reading the other. */
+    Exchange,
     /** FedAvg only: the coordinator publishes CANDIDATE and a member verifies
      *  it before it publishes Ready. */
     Candidate,
@@ -423,13 +425,22 @@ private:
   TrainingObjectFacts
   baseFacts(const std::string& kind, std::uint64_t bucket) const;
 
-  /** Publish this role's own contribution: one object per sealed bucket. */
-  void
-  publishOwnContribution();
+  /** Publish one contribution or sum, returning its digest over every bucket. */
+  std::string
+  publishBuckets(const std::string& kind, const std::vector<float>& source,
+                 const std::vector<std::string>& members = {});
+
+  /** Read one complete hierarchical gradient and verify its sealed member table. */
+  std::optional<NativeTrainingAdvanceResult>
+  awaitGradient(const std::string& kind, std::size_t writerIndex);
+
+  /** Sum the admitted buckets in the specified sealed writer order. */
+  std::vector<float>
+  sumGradients(const std::string& kind, const std::vector<std::string>& writers);
 
   /** Sum every admitted contribution in sealed role order and divide once. */
   void
-  aggregateContributions();
+  aggregateContributions(const std::string& kind, const std::vector<std::string>& writers);
 
   /** FedAvg: aggregate every admitted Delta, including this role's own, as
    *  theta' = theta_t + sum(n_i * delta_i) / sum(n_i) in sealed role order with
@@ -446,7 +457,7 @@ private:
   void
   verifyCandidate();
 
-  /** FedAvg: require one contribution's valid sample count to be exactly the
+  /** Require one contribution's valid sample count to be exactly the
    *  sample count the sealed plan assigns to that writer's shard. */
   void
   requireSealedSampleCount(const std::string& writer, std::uint64_t samples) const;
@@ -510,6 +521,9 @@ private:
   double m_localLossSum = 0.0;
   std::uint64_t m_localRoundSamples = 0;
   std::string m_localContributionDigest;
+  /** The same global sum and optimizer state must be confirmed by every Ready. */
+  std::string m_gradientDigest;
+  std::string m_optimizerDigest;
   /** Candidate of this round and its canonical parameter digest. */
   TrainingLocalState m_candidate;
   std::string m_candidateDigest;

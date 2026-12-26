@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-object-delivery.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
 
@@ -207,16 +208,22 @@ unsignedArrayField(const NativeJson& control, const char* key)
   return result;
 }
 
-/** Whether one kind carries exactly one float32 value tensor. */
+bool
+isGradientSum(const std::string& kind)
+{
+  return kind == "GRADIENT_GROUP" || kind == "GRADIENT_DOWN";
+}
+
 bool
 kindCarriesValues(const std::string& kind)
 {
-  return kind == "GRADIENT" || kind == "DELTA" || kind == "CANDIDATE";
+  return kind == "GRADIENT" || kind == "GRADIENT_UP" || isGradientSum(kind) ||
+         kind == "DELTA" || kind == "CANDIDATE";
 }
 
 /** The exact field set of one kind. An unknown or extra field is refused. */
 const std::set<std::string>&
-kindFields(const std::string& kind)
+kindFields(const std::string& kind, bool hierarchicalReady)
 {
   static const std::set<std::string> common{
     "schema", "kind", "plan_digest", "request_id", "attempt_epoch", "parent_version",
@@ -238,10 +245,23 @@ kindFields(const std::string& kind)
     {"COMPLETE", {"version", "advance_digest"}}};
   static const auto fields = [] {
     auto result = extra;
+    result["GRADIENT_UP"] = result.at("GRADIENT");
+    result["GRADIENT_GROUP"] = {"element_offset", "element_count", "bucket_digest",
+                                "contribution_digest", "members", "contribution_digests",
+                                "contribution_samples", "contribution_losses"};
+    result["GRADIENT_DOWN"] = result.at("GRADIENT_GROUP");
     for (auto& entry : result)
       entry.second.insert(common.begin(), common.end());
     return result;
   }();
+  if (hierarchicalReady) {
+    static const auto ready = [] {
+      auto result = fields.at("READY");
+      result.insert({"gradient_digest", "optimizer_digest"});
+      return result;
+    }();
+    return ready;
+  }
   const auto found = fields.find(kind);
   if (found == fields.end())
     throw std::invalid_argument("training object kind is unsupported: " + kind);
@@ -358,7 +378,9 @@ deriveTrainingObjectEdge(const DependencyEdge& sealed, std::uint64_t step,
 NativeJson
 encodeTrainingObjectFacts(const TrainingObjectFacts& facts)
 {
-  const auto& fields = kindFields(facts.kind);
+  const bool hierarchicalReady = facts.kind == "READY" &&
+    (!facts.gradientDigest.empty() || !facts.optimizerDigest.empty());
+  const auto& fields = kindFields(facts.kind, hierarchicalReady);
   NativeJson control{
     {"schema", TRAINING_OBJECT_SCHEMA_V1},
     {"kind", facts.kind},
@@ -388,6 +410,19 @@ encodeTrainingObjectFacts(const TrainingObjectFacts& facts)
   if (has("candidate_digest")) control["candidate_digest"] = facts.candidateDigest;
   if (has("contribution_digests")) control["contribution_digests"] = facts.contributionDigests;
   if (has("contribution_samples")) control["contribution_samples"] = facts.contributionSamples;
+  if (has("contribution_losses")) {
+    for (double loss : facts.contributionLosses) {
+      if (!std::isfinite(loss))
+        throw std::invalid_argument("training gradient contribution loss is not finite");
+    }
+    control["contribution_losses"] = facts.contributionLosses;
+  }
+  if (hierarchicalReady) {
+    if (facts.gradientDigest.empty() || facts.optimizerDigest.empty())
+      throw std::invalid_argument("training READY is missing a gradient or optimizer digest");
+    control["gradient_digest"] = facts.gradientDigest;
+    control["optimizer_digest"] = facts.optimizerDigest;
+  }
   if (has("version")) control["version"] = facts.version;
   if (has("decision")) control["decision"] = facts.decision;
   if (has("total_valid_samples")) control["total_valid_samples"] = facts.totalValidSamples;
@@ -405,7 +440,8 @@ decodeTrainingObjectFacts(const NativeJson& control, const std::string& expected
   if (!control.is_object()) {
     throw std::invalid_argument("training object control is not an object");
   }
-  const auto& fields = kindFields(expectedKind);
+  const bool hierarchicalReady = expectedKind == "READY" && control.contains("gradient_digest");
+  const auto& fields = kindFields(expectedKind, hierarchicalReady);
   std::set<std::string> present;
   for (const auto& item : control.items()) {
     present.insert(item.key());
@@ -434,23 +470,36 @@ decodeTrainingObjectFacts(const NativeJson& control, const std::string& expected
     facts.parameterCount = unsignedField(control, "parameter_count");
     facts.members = stringArrayField(control, "members");
   }
-  else if (expectedKind == "GRADIENT" || expectedKind == "DELTA") {
-    facts.elementOffset = unsignedField(control, "element_offset");
-    facts.elementCount = unsignedField(control, "element_count");
-    facts.contributionDigest = stringField(control, "contribution_digest");
-    facts.bucketDigest = stringField(control, "bucket_digest");
-    facts.validSamples = unsignedField(control, "valid_samples");
-    facts.lossSum = numberField(control, "loss_sum");
-  }
-  else if (expectedKind == "CANDIDATE") {
+  else if (kindCarriesValues(expectedKind)) {
     facts.elementOffset = unsignedField(control, "element_offset");
     facts.elementCount = unsignedField(control, "element_count");
     facts.bucketDigest = stringField(control, "bucket_digest");
-    facts.candidateDigest = stringField(control, "candidate_digest");
-    facts.parameterCount = unsignedField(control, "parameter_count");
-    facts.contributionDigests = stringArrayField(control, "contribution_digests");
-    facts.contributionSamples = unsignedArrayField(control, "contribution_samples");
-    facts.totalValidSamples = unsignedField(control, "total_valid_samples");
+    if (expectedKind != "CANDIDATE")
+      facts.contributionDigest = stringField(control, "contribution_digest");
+    if (expectedKind == "CANDIDATE" || isGradientSum(expectedKind)) {
+      facts.contributionDigests = stringArrayField(control, "contribution_digests");
+      facts.contributionSamples = unsignedArrayField(control, "contribution_samples");
+    }
+    if (isGradientSum(expectedKind)) {
+      facts.members = stringArrayField(control, "members");
+      const auto& losses = control.at("contribution_losses");
+      if (!losses.is_array())
+        throw std::invalid_argument("training gradient contribution losses are not an array");
+      for (const auto& loss : losses) {
+        if (!loss.is_number() || !std::isfinite(loss.get<double>()))
+          throw std::invalid_argument("training gradient contribution loss is not finite");
+        facts.contributionLosses.push_back(loss.get<double>());
+      }
+    }
+    else if (expectedKind == "CANDIDATE") {
+      facts.candidateDigest = stringField(control, "candidate_digest");
+      facts.parameterCount = unsignedField(control, "parameter_count");
+      facts.totalValidSamples = unsignedField(control, "total_valid_samples");
+    }
+    else {
+      facts.validSamples = unsignedField(control, "valid_samples");
+      facts.lossSum = numberField(control, "loss_sum");
+    }
   }
   else if (expectedKind == "READY") {
     facts.candidateDigest = stringField(control, "candidate_digest");
@@ -458,6 +507,12 @@ decodeTrainingObjectFacts(const NativeJson& control, const std::string& expected
     facts.validSamples = unsignedField(control, "valid_samples");
     facts.lossSum = numberField(control, "loss_sum");
     facts.previousAdvanceDigest = stringField(control, "previous_advance_digest");
+    if (hierarchicalReady) {
+      facts.gradientDigest = stringField(control, "gradient_digest");
+      facts.optimizerDigest = stringField(control, "optimizer_digest");
+      if (facts.gradientDigest.empty() || facts.optimizerDigest.empty())
+        throw std::invalid_argument("training READY lacks a gradient or optimizer digest");
+    }
   }
   else if (expectedKind == "DECISION") {
     facts.version = unsignedField(control, "version");
@@ -495,6 +550,29 @@ std::string
 trainingObjectControlTensorName(const std::string& bundleName)
 {
   return bundleName + "/control";
+}
+
+std::string
+trainingContributionDigest(const TrainingObjectFacts& facts,
+                           const std::vector<std::string>& buckets)
+{
+  NativeJson commitment{{"parent_version", facts.parentVersion}, {"buckets", buckets}};
+  if (facts.members.empty()) {
+    commitment["writer"] = facts.writer;
+    commitment["valid_samples"] = facts.validSamples;
+    commitment["loss_sum"] = facts.lossSum;
+  }
+  else {
+    // The two leaders publish distinct Producer-owned objects for the same
+    // global sum. Its commitment covers the ordered inputs, independently of
+    // the leader who sent this copy.
+    commitment["kind"] = facts.kind;
+    commitment["members"] = facts.members;
+    commitment["contribution_digests"] = facts.contributionDigests;
+    commitment["contribution_samples"] = facts.contributionSamples;
+    commitment["contribution_losses"] = facts.contributionLosses;
+  }
+  return nativePlanningDigest(nativeCanonicalJson(commitment));
 }
 
 std::string

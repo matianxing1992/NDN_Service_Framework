@@ -54,6 +54,8 @@ struct TrainingCheckpointContract
   /** Ordered global steps; empty for a federated plan. */
   std::vector<TrainingStepAssignment> steps;
   TrainingOptimizerConfig optimizer;
+  /** Preserve the gradient reduction order across restores. */
+  bool hierarchical = false;
 
   /** Reject an incomplete or internally inconsistent contract. */
   void validate() const;
