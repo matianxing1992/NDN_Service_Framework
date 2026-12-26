@@ -26,6 +26,7 @@ CORPUS = HERE / "qwen-lora-routing.json"
 PAIRS = HERE / "qwen-lora-pairs.json"
 TRAIN_PAIRS = HERE / "qwen-lora-pairs-train.json"
 TEST_PAIRS = HERE / "qwen-lora-pairs-test.json"
+AUDIT_PAIRS = HERE / "qwen-lora-pairs-audit.json"
 TARGET = "model.layers.27.mlp.down_proj"
 CODES = "ABCD"
 SERVICES = ["翻译", "摘要", "文字识别", "目标检测"]
@@ -87,7 +88,8 @@ def paired_examples(path, seen):
 
 def pair_splits():
     seen = {normalized(text) for split in corpus().values() for text, _ in split}
-    return {path: paired_examples(path, seen) for path in (PAIRS, TRAIN_PAIRS, TEST_PAIRS)}
+    return {path: paired_examples(path, seen)
+            for path in (PAIRS, TRAIN_PAIRS, TEST_PAIRS, AUDIT_PAIRS)}
 
 
 def forward(args, examples, *, features=False, adapter=None, prompt=PROMPT):
@@ -176,19 +178,36 @@ def factors(parameters):
     return {name: value.ravel().tolist() for name, value in zip("AB", parameters)}
 
 
+def grouped_schedule(rng, labels):
+    """Alternate one original batch and one batch of intact AB and CD scenes per step."""
+    original = labels[:len(labels) // 2]
+    by_class = [rng.permutation(np.flatnonzero(original == i)) for i in range(4)]
+    singles = np.stack(by_class, axis=1)
+    scenes = np.arange(len(original), len(labels)).reshape(2, -1, 2)
+    pairs = np.concatenate([rng.permutation(group) for group in scenes], axis=1)
+    if not np.all(labels[pairs] == np.arange(4)):
+        raise ValueError("paired training rows must be ordered AB then CD by scene")
+    batches = np.stack([singles, pairs], axis=1)
+    batches[1::2] = batches[1::2, ::-1].copy()
+    return batches
+
+
 def select(oracle, size, paired):
     """Use the original validation sweep or replay its fixed update budget on paired data."""
     rng = np.random.default_rng(294)
     scale = 3072**-0.5
     initial = (rng.uniform(-scale, scale, (2, 3072)).astype(np.float32).astype(np.float64),
                np.zeros((1024, 2)))
-    # Split each class once between providers. Shuffle within each shard per epoch.
-    classes = [rng.permutation(np.where(oracle.y[:size] == i)[0]).reshape(2, -1)
-               for i in range(4)]
-    epochs = 1 if paired else 3
+    if paired == "grouped":
+        schedule = grouped_schedule(rng, oracle.y[:size])
+    else:
+        # Split each class once between Providers. Shuffle within each shard per epoch.
+        classes = [rng.permutation(np.where(oracle.y[:size] == i)[0]).reshape(2, -1)
+                   for i in range(4)]
+        epochs = 1 if paired else 3
+        schedule = np.concatenate([np.stack([rng.permuted(part, axis=1) for part in classes],
+                                            axis=2).transpose(1, 0, 2) for _ in range(epochs)])
     rates = (0.01,) if paired else (0.001, 0.003, 0.01, 0.03)
-    schedule = np.concatenate([np.stack([rng.permuted(part, axis=1) for part in classes],
-                                        axis=2).transpose(1, 0, 2) for _ in range(epochs)])
     valid = slice(size, None)
     y = oracle.y[valid]
     base = oracle.base[valid]
@@ -235,6 +254,7 @@ def prepare(args):
     summary.update(corpus_sha256=file_digest(CORPUS), prompt=PROMPT)
     if args.paired:
         summary["training_pairs_sha256"] = file_digest(TRAIN_PAIRS)
+        summary["pair_schedule"] = args.paired
     save(root / "selection.json", summary)
     print(json.dumps(summary, ensure_ascii=False), flush=True)
 
@@ -383,18 +403,23 @@ def benchmark(args):
     receipt = validate_adapter(args.adapter)
     if args.output.exists():
         raise FileExistsError(args.output)
-    path = TEST_PAIRS if args.fresh else PAIRS
+    path = args.scenes
     examples = pair_splits()[path]
-    models = [("base", None), ("lora", args.adapter)]
-    contrasts = [("base_private", "lora_private"), ("base_mapped", "lora_mapped"),
-                 ("base_mapped", "lora_private")]
-    baseline = None
-    if args.baseline_adapter:
-        baseline = validate_adapter(args.baseline_adapter)
-        models.insert(1, ("previous", args.baseline_adapter))
-        contrasts.extend([("previous_private", "lora_private"), ("previous_mapped", "lora_mapped")])
+    models = [("base", None)]
+    baselines = {}
+    for i, directory in enumerate(args.baseline_adapter, 1):
+        key = "previous" if i == 1 else f"previous{i}"
+        baselines[key] = validate_adapter(directory)["weights_sha256"]
+        models.append((key, directory))
+    models.append(("lora", args.adapter))
     y = np.asarray([label for _, label in examples])
-    prompts = {"private": PROMPT, "mapped": MAPPED_PROMPT}
+    prompts = {"private": PROMPT}
+    if not args.private_only:
+        prompts["mapped"] = MAPPED_PROMPT
+    contrasts = [(f"{model}_{name}", f"lora_{name}")
+                 for model, _ in models[:-1] for name in prompts]
+    if "mapped" in prompts:
+        contrasts.append(("base_mapped", "lora_private"))
     conditions = {}
     hits = {}
     for name, prompt in prompts.items():
@@ -423,7 +448,8 @@ def benchmark(args):
                                 first_only=int(sum(a & ~b)), second_only=int(sum(~a & b)),
                                 both_wrong=int(sum(~a & ~b))))
     save(args.output, dict(pairs_sha256=file_digest(path), corpus_sha256=file_digest(CORPUS),
-                           previous_weights_sha256=baseline["weights_sha256"] if baseline else None,
+                           previous_weights_sha256=baselines.get("previous"),
+                           baseline_weights=baselines,
                            base_sha256=receipt["base_sha256"],
                            result_digest=receipt["result_digest"],
                            weights_sha256=receipt["weights_sha256"],
@@ -437,17 +463,26 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     prepare_cli = modes.add_parser("prepare")
     prepare_cli.add_argument("--data-dir", type=Path, required=True)
-    prepare_cli.add_argument("--paired", action="store_true",
-                             help="train once on 128 original and 128 paired requests")
+    schedules = prepare_cli.add_mutually_exclusive_group()
+    schedules.add_argument("--paired", action="store_const", const="independent",
+                           help="shuffle 128 original and 128 paired requests by class")
+    schedules.add_argument("--group-pairs", dest="paired", action="store_const", const="grouped",
+                           help="keep each scene in one microbatch for the same 32 updates")
     export_cli = modes.add_parser("export")
     export_cli.add_argument("--data-dir", type=Path, required=True)
     export_cli.add_argument("--probe-root", type=Path, required=True)
     export_cli.add_argument("--adapter", type=Path, required=True)
     bench = modes.add_parser("benchmark")
     bench.add_argument("--adapter", type=Path, required=True)
-    bench.add_argument("--baseline-adapter", type=Path,
-                       help="also score a previously exported adapter on the same requests")
-    bench.add_argument("--fresh", action="store_true", help="use independent T010 scenes")
+    bench.add_argument("--baseline-adapter", type=Path, action="append", default=[],
+                       help="compare an earlier export, repeat for additional baselines")
+    scenes = bench.add_mutually_exclusive_group()
+    bench.set_defaults(scenes=PAIRS)
+    scenes.add_argument("--fresh", dest="scenes", action="store_const", const=TEST_PAIRS,
+                        help="use independent T010 scenes")
+    scenes.add_argument("--audit", dest="scenes", action="store_const", const=AUDIT_PAIRS,
+                        help="use independent T011 scenes")
+    bench.add_argument("--private-only", action="store_true", help="score only the training prompt")
     bench.add_argument("--output", type=Path, required=True)
     predict = modes.add_parser("predict")
     predict.add_argument("--adapter", type=Path, required=True)

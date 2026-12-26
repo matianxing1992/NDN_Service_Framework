@@ -836,3 +836,20 @@ qwen_routing benchmark --adapter "$ADAPTER" --baseline-adapter "$PREVIOUS" \
   --fresh --output "$HOST/fresh.json"
 qwen_routing benchmark --adapter "$ADAPTER" --output "$HOST/regression.json"
 ```
+
+The `--paired` control shuffles the four classes independently. To keep both requests
+from each scene in one microbatch, use `--group-pairs` in a new preparation directory.
+At each step one Provider processes a translation/summary pair and a recognition/detection
+pair. The other takes one original example per class. They alternate every step.
+The two schedules have the same 256 training examples and 32 updates.
+
+Save the independently shuffled export as `SHUFFLED`. After training and exporting the
+grouped recipe to `GROUPED`, compare the three adapters on the [audit scenes](qwen-lora-pairs-audit.json).
+The report uses `previous` and `previous2` in the order of the baseline arguments.
+
+```sh
+qwen_routing prepare --group-pairs --data-dir "$HOST/grouped"
+# Train with DATA="$HOST/grouped" and export to GROUPED using the commands above.
+qwen_routing benchmark --private-only --audit --adapter "$GROUPED" \
+  --baseline-adapter "$PREVIOUS" --baseline-adapter "$SHUFFLED" --output "$HOST/audit.json"
+```
