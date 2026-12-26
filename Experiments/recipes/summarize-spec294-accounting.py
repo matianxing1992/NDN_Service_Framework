@@ -478,6 +478,15 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
     verify_text = read_text(evidence / "probe-verify.log")
     prepare = parse_prepare(prepare_text)
     verify = parse_verify(verify_text)
+    # A repeated run may keep only numbered round logs.  Fall back to the last
+    # round for the top-level configuration and lifecycle summary, and do not
+    # double-count that round when rendering the per-round list.
+    round_discovery = discover_rounds(evidence)
+    if not verify_text and round_discovery:
+        last_verify = round_discovery[-1].get("verify")
+        if last_verify is not None:
+            verify_text = read_text(last_verify)
+            verify = parse_verify(verify_text)
     mode = record.get("mode") or prepare.get("mode") or "sync-dp"
     replicas = int(record.get("providers") or prepare.get("replicas") or 1)
     steps = int(record.get("steps") or prepare.get("layout_steps") or 0)
@@ -485,7 +494,7 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
     evaluate_text = read_text(evidence / "probe-evaluate.log")
     evaluate = parse_evaluate(evaluate_text) if evaluate_text else None
     round_entries = []
-    for item in discover_rounds(evidence):
+    for item in round_discovery:
         entry = {"round": item["round"], "warm": item["round"] > 1,
                  "verifyLog": item.get("verify").name if item.get("verify") else None,
                  "evaluateLog": item.get("evaluate").name if item.get("evaluate") else None}
@@ -516,6 +525,13 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
 
     effective_samples = sum(item["rows"] for item in prepare["shards"])
     verify_seconds = (record.get("phases", {}).get("verify", {}) or {}).get("seconds")
+    if verify_seconds is None and round_entries:
+        rounds_phase = record.get("phases", {}).get("rounds") or []
+        if rounds_phase:
+            first_round = rounds_phase[0] or {}
+            verify_seconds = first_round.get("verify_seconds")
+        if verify_seconds is None:
+            verify_seconds = (round_entries[0].get("verify") or {}).get("seconds")
     worker_summary = {}
     provider_logs = sorted(evidence.glob("provider-*.log"))
     if (evidence / "provider.log").is_file():
