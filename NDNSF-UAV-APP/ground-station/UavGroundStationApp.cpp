@@ -298,7 +298,29 @@ runGroundStationApp(int argc, char** argv, bool& gtkInitialized)
       return success ? 0 : 1;
     }
     if (autoPatrolTest) {
-      const bool ok = runtime->runAutoPatrolCompensationDemo(std::chrono::seconds(30));
+      const bool autoPatrolRouteTest = getConfigBool(
+        argc, argv, appConfig, "--auto-patrol-route-test", "auto-patrol-route-test", false);
+      bool ok = false;
+      if (autoPatrolRouteTest) {
+        std::cout << "GS_PATROL_TRACE case=auto-patrol-route-test"
+                  << " waypoints=2 simulate_first_part_missing=false" << std::endl;
+        // Exercise the same patrol path after a dashboard-style telemetry poll.
+        for (const auto& droneId : patrolDroneIds) {
+          const auto sample = runtime->requestTelemetryStatusForDroneSync(
+            droneId, std::chrono::milliseconds(900));
+          std::cout << "GS_PATROL_POLL drone=" << droneId
+                    << " received=" << (sample.empty() ? "false" : "true") << std::endl;
+        }
+        const std::vector<std::pair<double, double>> routeWaypoints = {
+          {35.11890, -89.93750},
+          {35.11860, -89.93710},
+        };
+        ok = runtime->runPatrolCompensationTask(
+          std::chrono::seconds(30), 35.1186, -89.9375, 140.0, false, routeWaypoints);
+      }
+      else {
+        ok = runtime->runAutoPatrolCompensationDemo(std::chrono::seconds(30));
+      }
       std::cout << "GS_PATROL_EXIT ok=" << (ok ? "true" : "false") << std::endl;
       return ok ? 0 : 2;
     }
