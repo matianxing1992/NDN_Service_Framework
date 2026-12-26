@@ -212,6 +212,29 @@ def lifecycle_deltas(lifecycle: dict) -> dict:
     }
 
 
+ROUND_VERIFY_RE = re.compile(r"^probe-verify-(\d+)\.log$")
+ROUND_EVALUATE_RE = re.compile(r"^probe-evaluate-(\d+)\.log$")
+
+
+def discover_rounds(evidence: Path) -> list[dict]:
+    """Per-round verify/evaluate evidence written by --verify-repeat.
+
+    The single-round layout keeps the historical `probe-verify.log` and
+    `probe-evaluate.log` names.  A repeated run writes one numbered pair per
+    round; round 1 is the cold round and every later round is warm.
+    """
+    rounds: dict[int, dict] = {}
+    for path in sorted(evidence.glob("probe-verify-*.log")):
+        match = ROUND_VERIFY_RE.match(path.name)
+        if match:
+            rounds.setdefault(int(match.group(1)), {})["verify"] = path
+    for path in sorted(evidence.glob("probe-evaluate-*.log")):
+        match = ROUND_EVALUATE_RE.match(path.name)
+        if match:
+            rounds.setdefault(int(match.group(1)), {})["evaluate"] = path
+    return [{"round": index, **rounds[index]} for index in sorted(rounds)]
+
+
 def parse_evaluate(text: str) -> dict | None:
     checks = []
     report = None
@@ -461,6 +484,27 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
     rounds = int(record.get("rounds") or prepare.get("layout_rounds") or 0)
     evaluate_text = read_text(evidence / "probe-evaluate.log")
     evaluate = parse_evaluate(evaluate_text) if evaluate_text else None
+    round_entries = []
+    for item in discover_rounds(evidence):
+        entry = {"round": item["round"], "warm": item["round"] > 1,
+                 "verifyLog": item.get("verify").name if item.get("verify") else None,
+                 "evaluateLog": item.get("evaluate").name if item.get("evaluate") else None}
+        if item.get("verify"):
+            parsed = parse_verify(read_text(item["verify"]))
+            entry["verify"] = {
+                "report": parsed["report"],
+                "scenario": parsed["scenario"],
+                "failure": parsed["failure"],
+                "lifecycleMs": lifecycle_deltas(parsed["lifecycle"]),
+                "failedChecks": [c for c in parsed["checks"] if not c["passed"]],
+            }
+        if item.get("evaluate"):
+            parsed_eval = parse_evaluate(read_text(item["evaluate"]))
+            entry["evaluate"] = {
+                "report": (parsed_eval or {}).get("report"),
+                "failedChecks": [c for c in (parsed_eval or {}).get("checks", []) if not c["passed"]],
+            }
+        round_entries.append(entry)
     prefix = Path(record.get("prefix", "")) if record.get("prefix") else None
     binaries = {}
     if prefix is not None:
@@ -588,6 +632,7 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             "verifySeconds": verify_seconds,
         },
         "evaluate": evaluate,
+        "rounds": round_entries,
         "scenario": verify.get("scenario") or ("normal" if verify.get("failure") is None
                                                else "unknown"),
         "failure": verify.get("failure"),
@@ -646,6 +691,22 @@ def render_table(result: dict) -> str:
         lines.append(f"- evaluate (separate process): REPORT total={er.get('total')} "
                      f"passed={er.get('passed')} failed={er.get('failed')} "
                      f"first_failure={er.get('first_failure')}")
+    for entry in result.get("rounds") or []:
+        verify_report = (entry.get("verify") or {}).get("report") or {}
+        parts = [f"round={entry['round']} ({'warm' if entry['warm'] else 'cold'})"]
+        if verify_report:
+            parts.append(f"verify total={verify_report.get('total')} "
+                         f"passed={verify_report.get('passed')} "
+                         f"failed={verify_report.get('failed')}")
+        evaluate_report = (entry.get("evaluate") or {}).get("report") or {}
+        if evaluate_report:
+            parts.append(f"evaluate total={evaluate_report.get('total')} "
+                         f"passed={evaluate_report.get('passed')} "
+                         f"failed={evaluate_report.get('failed')}")
+        lifecycle = (entry.get("verify") or {}).get("lifecycleMs") or {}
+        if lifecycle.get("request_begin_to_response_ms") is not None:
+            parts.append(f"submit->response={fmt(lifecycle['request_begin_to_response_ms'])}ms")
+        lines.append("- " + " ".join(parts))
     life = result["lifecycleMs"]
     lines.append("- probe lifecycle: submit->ACK_CLOSED="
                  f"{fmt(life['submit_to_ack_closed_ms'])}ms ACK_CLOSED->SELECTION_COMMITTED="
