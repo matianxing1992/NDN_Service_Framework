@@ -21,6 +21,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import threading
 import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -274,6 +275,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", type=Path, default=None,
                         help="directory holding optdigits.tra and optdigits.tes for "
                              "--dataset digits")
+    parser.add_argument("--scenario",
+                        choices=("normal", "cancel", "missing-member",
+                                 "unauthorized-shard", "inference-only-provider"),
+                        default="normal",
+                        help="failure scenario: normal runs the full acceptance checks; "
+                             "the others inject one failure or cancellation and then check "
+                             "that ordinary inference still succeeds (synthetic fixture)")
+    parser.add_argument("--cancel-after-ms", type=int, default=1000,
+                        help="delay between submitting the training request and cancelling "
+                             "it in the cancel scenario")
+    parser.add_argument("--verify-repeat", type=int, default=1,
+                        help="run the verifier this many times on the same deployment and "
+                             "work root: round 1 is the cold round and later rounds are warm "
+                             "rounds that reuse read-only material with fresh requests")
     args = parser.parse_args(argv)
     actor_env: dict[str, str] = {}
     for item in args.actor_env:
@@ -319,6 +334,28 @@ def main(argv: list[str] | None = None) -> int:
         # synthetic defaults so the evidence names the actual workload.
         args.steps = 30
         args.rounds = 3
+    if args.verify_repeat < 1:
+        raise SystemExit("--verify-repeat must be at least 1")
+    if args.cancel_after_ms <= 0:
+        raise SystemExit("--cancel-after-ms must be positive")
+    if args.scenario != "normal":
+        if args.dataset != "synthetic":
+            raise SystemExit("--scenario is only supported for --dataset synthetic")
+        if args.verify_repeat != 1:
+            raise SystemExit("--scenario and --verify-repeat are mutually exclusive")
+        if args.scenario == "missing-member":
+            if args.mode != "fedavg" or args.providers < 2:
+                raise SystemExit("--scenario missing-member needs --mode fedavg with at least "
+                                 "two Providers")
+        if args.scenario == "unauthorized-shard":
+            if args.providers < 2:
+                raise SystemExit("--scenario unauthorized-shard needs at least two Providers")
+            args.placement = "fixed"
+        if args.scenario == "inference-only-provider":
+            if args.providers < 2:
+                raise SystemExit("--scenario inference-only-provider needs at least two "
+                                 "Providers")
+            args.placement = "fixed"
     # One identity per logical training role. A single Provider keeps the
     # original identity, directory and node names unchanged.
     providers = [provider] if args.providers == 1 else [f"{provider}{index}"
@@ -348,6 +385,9 @@ def main(argv: list[str] | None = None) -> int:
                     "providers": args.providers, "placement": args.placement,
                     "dataset": args.dataset,
                     "data_dir": str(args.data_dir.resolve()) if args.data_dir else None,
+                    "scenario": args.scenario,
+                    "cancel_after_ms": args.cancel_after_ms,
+                    "verify_repeat": args.verify_repeat,
                     "identities": {"controller": controller, "authority": authority,
                                    "requester": user, "provider": provider,
                                    "providers": providers, "group": group},
@@ -447,6 +487,25 @@ def main(argv: list[str] | None = None) -> int:
                            for catalog in (train_catalog, predict_catalog))
     max_assembled_bytes = max(catalog["recipe"]["max_assembled_bytes"]
                               for catalog in (train_catalog, predict_catalog))
+
+    # The unauthorized-shard scenario rewrites the second Provider's local
+    # training grant so it authorizes role 0's shard identity instead of its own.
+    # Its offer is still a valid training offer, but it does not authorize the
+    # shard the sealed plan assigns to trainer-1.
+    if args.scenario == "unauthorized-shard":
+        role0_config = json.loads((probe_root / "provider-training-0.json").read_text())
+        role1_config_path = probe_root / "provider-training-1.json"
+        role1_config = json.loads(role1_config_path.read_text())
+        role0_shards = role0_config["shard_permissions"][0]["shards"]
+        original = role1_config["shard_permissions"][0]["shards"]
+        role1_config["shard_permissions"][0]["shards"] = role0_shards
+        role1_config_path.write_text(json.dumps(role1_config, sort_keys=True, indent=2) + "\n")
+        record["unauthorized_shard"] = {
+            "config": str(role1_config_path),
+            "original_shards": original,
+            "rewritten_shards": role0_shards,
+            "rewritten_sha256": digest_bytes(role1_config_path.read_bytes()),
+        }
 
     # 2. Credentials and configuration files.
     identities = [controller, authority, user, *providers]
@@ -639,13 +698,28 @@ def main(argv: list[str] | None = None) -> int:
         write_json(recipient_map, {identity: str(recipient_keys[identity][0])}, 0o600)
         statistics_path = evidence / ("provider-statistics.jsonl" if args.providers == 1
                                       else f"provider-statistics-{node}.jsonl")
+        role_arguments = list(per_role_arguments[role])
+        if args.scenario == "inference-only-provider" and role == 1:
+            # Keep the inference-only Provider: drop its local training grant
+            # and training artifact cache so it advertises no training capability.
+            stripped: list[str] = []
+            skip_next = False
+            for index, token in enumerate(role_arguments):
+                if skip_next:
+                    skip_next = False
+                    continue
+                if token in ("--training-config", "--artifact-cache-dir"):
+                    skip_next = True
+                    continue
+                stripped.append(token)
+            role_arguments = stripped
         local_provider_arguments = [
             "--provider", identity, "--service", service, "--group", group,
             "--controller", controller, "--trust-schema", str(trust_schema),
             "--selection-offer-key-file", str(offer_keys[identity][0]),
             "--statistics-file", str(statistics_path),
             "--run-for-ms", str(args.run_for_ms),
-        ] + per_role_arguments[role]
+        ] + role_arguments
         local_provider_config = {
             "schema": "ndnsf-di-local-provider-v1",
             "credential_home": str(homes[node]),
@@ -809,6 +883,13 @@ def main(argv: list[str] | None = None) -> int:
         for item in provider_configurations:
             node = item["node"]
             label = "provider" if args.providers == 1 else f"provider-{item['role']}"
+            if args.scenario == "missing-member" and item["role"] == 1:
+                # The missing-member scenario deliberately leaves the second
+                # Provider down; its identity, route and grant still exist.
+                record["phases"]["providers"].append({
+                    "role": item["role"], "identity": item["identity"], "node": node,
+                    "skipped": "missing-member", "training_config": item["training_config"]})
+                continue
             provider_command = (f"exec {shlex.quote(str(provider_binary))} "
                                 f"--config {shlex.quote(item['config'])}")
             provider_process, provider_log = start(node, label, provider_command,
@@ -816,108 +897,353 @@ def main(argv: list[str] | None = None) -> int:
                                                             log=args.actor_log))
             ready = wait_for_provider_ready(provider_process, provider_log,
                                             Path(item["statistics"]), args.startup_timeout)
+            provider_pid = provider_process.pid
+            # The Provider command is `exec`-ed through the Mininet shell; the
+            # statistics file names the Provider identity, and the PID is the
+            # process that actually binds it. Prefer the shell PID (same PID
+            # after exec) and fall back to a /proc scan for the Provider binary.
+            try:
+                cmdline = Path(f"/proc/{provider_pid}/cmdline").read_bytes()
+                if b"di-native-provider" not in cmdline:
+                    for entry in Path("/proc").iterdir():
+                        if not entry.name.isdigit():
+                            continue
+                        try:
+                            if b"di-native-provider" in (entry / "cmdline").read_bytes() and \
+                               item["identity"].encode() in (entry / "cmdline").read_bytes():
+                                provider_pid = int(entry.name)
+                                break
+                        except OSError:
+                            continue
+            except OSError:
+                pass
             record["phases"]["providers"].append({
                 "role": item["role"], "identity": item["identity"], "node": node,
+                "pid": provider_pid,
                 "log": str(provider_log), "ready": ready,
                 "statistics": item["statistics"]})
         record["phases"]["provider"] = record["phases"]["providers"][0]
 
         # 6. Probe verify on the requester node, outside the source checkout.
-        verify_command = [str(probe), "verify", "--work-root", str(probe_root),
-                          "--requester-config", str(requester_config_path)]
+        # `--verify-repeat N` runs the verifier N times on the same deployment
+        # and work root: round 1 is the cold round (the Providers have no
+        # session or material cache yet) and later rounds are warm rounds that
+        # reuse read-only material with fresh requests and fresh initial state.
+        verify_base = [str(probe), "verify", "--work-root", str(probe_root),
+                       "--requester-config", str(requester_config_path)]
         if args.mode == "fedavg":
-            verify_command += ["--mode", "fedavg", "--rounds", str(args.rounds)]
+            verify_base += ["--mode", "fedavg", "--rounds", str(args.rounds)]
         else:
-            verify_command += ["--steps", str(args.steps)]
+            verify_base += ["--steps", str(args.steps)]
         if args.providers > 1:
-            verify_command += ["--replicas", str(args.providers)]
+            verify_base += ["--replicas", str(args.providers)]
         if args.placement == "fixed":
-            verify_command += ["--placement", "fixed"]
+            verify_base += ["--placement", "fixed"]
         if args.dataset == "digits":
             # The verifier reads heldout.json only; the training tables stay
             # with prepare and the Provider shards.
-            verify_command += ["--dataset", "digits"]
+            verify_base += ["--dataset", "digits"]
+        if args.scenario != "normal":
+            verify_base += ["--scenario", args.scenario,
+                            "--cancel-after-ms", str(args.cancel_after_ms)]
+        if args.verify_repeat > 1:
+            verify_base += ["--print-result-digest"]
         verify_env = node_env("requester", homes["requester"], log=args.actor_log)
-        inner = ("cd " + shlex.quote(str(work)) + " && exec " +
-                 " ".join(shlex.quote(item) for item in verify_command))
-        if not args.no_hide_source_tree:
-            inner = ("mount -t tmpfs tmpfs " + shlex.quote(str(ROOT)) + " && " + inner)
-            verify_command = ["unshare", "--mount", "--propagation", "private", "bash", "-c", inner]
-        else:
-            verify_command = ["bash", "-c", inner]
-        verify_started = time.monotonic()
-        verify = getPopen(ndn.net["requester"], verify_command, envDict=verify_env,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        try:
-            output, _ = verify.communicate(timeout=args.verify_timeout)
-        except subprocess.TimeoutExpired:
-            verify.kill()
-            output, _ = verify.communicate()
-            record["phases"]["verify"] = {"timeout": True}
-        verify_text = output.decode(errors="replace")
-        (evidence / "probe-verify.log").write_text(verify_text, encoding="utf-8")
-        record["phases"].setdefault("verify", {})
-        record["phases"]["verify"].update({
-            "seconds": round(time.monotonic() - verify_started, 3),
-            "exit": verify.returncode,
-            "checks": [line for line in verify_text.splitlines()
-                       if line.startswith(("CHECK ", "REPORT", "NOTE "))],
-            "source_tree_hidden": not args.no_hide_source_tree,
-        })
 
-        # 7. For the handwritten-digit task the reloaded-adapter evaluation is a
-        # separate process, started only after the training verifier exited and
-        # released its Runtime and NDN Face. It reloads the saved result with
-        # TrainingResult::load against the caller-kept digest and evaluates the
-        # frozen base and the adapter over the held-out rows only.
-        evaluate_ok = True
-        if args.dataset == "digits" and verify.returncode == 0:
-            evaluate_command = [str(probe), "evaluate", "--work-root", str(probe_root),
-                                "--requester-config", str(requester_config_path)]
-            evaluate_inner = ("cd " + shlex.quote(str(work)) + " && exec " +
-                              " ".join(shlex.quote(item) for item in evaluate_command))
+        def wrap_hidden(command: list[str]) -> list[str]:
+            inner = ("cd " + shlex.quote(str(work)) + " && exec " +
+                     " ".join(shlex.quote(item) for item in command))
             if not args.no_hide_source_tree:
-                evaluate_inner = ("mount -t tmpfs tmpfs " + shlex.quote(str(ROOT)) + " && " +
-                                  evaluate_inner)
-                evaluate_command = ["unshare", "--mount", "--propagation", "private",
-                                    "bash", "-c", evaluate_inner]
-            else:
-                evaluate_command = ["bash", "-c", evaluate_inner]
-            evaluate_started = time.monotonic()
-            evaluate = getPopen(ndn.net["requester"], evaluate_command, envDict=verify_env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                inner = ("mount -t tmpfs tmpfs " + shlex.quote(str(ROOT)) + " && " + inner)
+                return ["unshare", "--mount", "--propagation", "private", "bash", "-c", inner]
+            return ["bash", "-c", inner]
+
+        def process_table() -> dict[int, dict]:
+            """Snapshot /proc: ppid, VmHWM, VmRSS and CPU ticks per process."""
+            table: dict[int, dict] = {}
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                try:
+                    stat = (entry / "stat").read_text()
+                    status = (entry / "status").read_text()
+                except OSError:
+                    continue
+                record_pid = {"ppid": 0, "cpuTicks": 0}
+                try:
+                    fields = stat.rsplit(")", 1)[1].split()
+                    record_pid["ppid"] = int(fields[1])
+                    record_pid["cpuTicks"] = int(fields[11]) + int(fields[12])
+                except (IndexError, ValueError):
+                    continue
+                for line in status.splitlines():
+                    if line.startswith("VmHWM:"):
+                        record_pid["vmHwmBytes"] = int(line.split()[1]) * 1024
+                    elif line.startswith("VmRSS:"):
+                        record_pid["vmRssBytes"] = int(line.split()[1]) * 1024
+                table[pid] = record_pid
+            return table
+
+        def sample_tree(root_pid: int) -> dict:
+            """Aggregate RSS/CPU over a process and all its descendants, so a
+            wrapper (unshare/bash) is not mistaken for the measured program."""
+            table = process_table()
+            members = {root_pid}
+            changed = True
+            while changed:
+                changed = False
+                for pid, item in table.items():
+                    if pid not in members and item["ppid"] in members:
+                        members.add(pid)
+                        changed = True
+            sample = {"vmHwmBytes": 0, "vmRssBytes": 0, "cpuTicks": 0, "pids": len(members)}
+            for pid in members:
+                item = table.get(pid)
+                if not item:
+                    continue
+                sample["vmHwmBytes"] = max(sample["vmHwmBytes"], item.get("vmHwmBytes", 0))
+                sample["vmRssBytes"] += item.get("vmRssBytes", 0)
+                sample["cpuTicks"] += item.get("cpuTicks", 0)
+            return sample
+
+        def start_sampler(pid: int, stop: threading.Event, samples: list[dict]) -> None:
+            def run() -> None:
+                while not stop.is_set():
+                    sample = sample_tree(pid)
+                    if sample["pids"]:
+                        samples.append(sample)
+                    stop.wait(0.1)
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+
+        def summarize_samples(samples: list[dict]) -> dict:
+            if not samples:
+                return {}
+            return {
+                "vmHwmBytes": max((item.get("vmHwmBytes", 0) for item in samples), default=0),
+                "vmRssMaxBytes": max((item.get("vmRssBytes", 0) for item in samples), default=0),
+                "cpuTicks": max((item.get("cpuTicks", 0) for item in samples), default=0)
+                            - min((item.get("cpuTicks", 0) for item in samples), default=0),
+                "samples": len(samples),
+            }
+
+        # Provider resource sampling covers the whole verify phase; the PID is
+        # the installed Provider process (the launcher shell execs into it).
+        provider_samples: dict[str, list[dict]] = {}
+        provider_sampler_stop = threading.Event()
+        provider_sampler_threads: list[threading.Thread] = []
+        for item in record["phases"]["providers"]:
+            if item.get("skipped"):
+                continue
+            pid = item.get("pid")
+            if pid is None:
+                continue
+            samples: list[dict] = []
+            provider_samples[item["identity"]] = samples
+            thread = threading.Thread(target=start_sampler,
+                                      args=(pid, provider_sampler_stop, samples),
+                                      daemon=True)
+            thread.start()
+            provider_sampler_threads.append(thread)
+
+        statistics_paths = [Path(item["statistics"]) for item in provider_configurations
+                            if item.get("statistics")]
+        round_results: list[dict] = []
+        evaluate_ok = True
+        verify_ok = True
+        for round_index in range(1, args.verify_repeat + 1):
+            suffix = "" if args.verify_repeat == 1 else f"-{round_index}"
+            verify_command = wrap_hidden(verify_base)
+            verify_started = time.monotonic()
+            requester_samples: list[dict] = []
+            sampler_stop = threading.Event()
+            verify = getPopen(ndn.net["requester"], verify_command, envDict=verify_env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            sampler = threading.Thread(target=start_sampler,
+                                       args=(verify.pid, sampler_stop, requester_samples),
+                                       daemon=True)
+            sampler.start()
+            timed_out = False
             try:
-                evaluate_output, _ = evaluate.communicate(timeout=args.verify_timeout)
+                output, _ = verify.communicate(timeout=args.verify_timeout)
             except subprocess.TimeoutExpired:
-                evaluate.kill()
-                evaluate_output, _ = evaluate.communicate()
-            evaluate_text = evaluate_output.decode(errors="replace")
-            (evidence / "probe-evaluate.log").write_text(evaluate_text, encoding="utf-8")
-            evaluate_lines = [line for line in evaluate_text.splitlines()
-                              if line.startswith(("CHECK ", "REPORT", "NOTE "))]
-            evaluate_report = next((line for line in reversed(evaluate_lines)
-                                    if line.startswith("REPORT ")), "REPORT total=0 passed=0 failed=1")
-            record["phases"]["evaluate"] = {
-                "seconds": round(time.monotonic() - evaluate_started, 3),
-                "exit": evaluate.returncode,
-                "checks": evaluate_lines,
-                "report": evaluate_report,
+                verify.kill()
+                output, _ = verify.communicate()
+                timed_out = True
+            sampler_stop.set()
+            sampler.join(timeout=2)
+            verify_text = output.decode(errors="replace")
+            (evidence / f"probe-verify{suffix}.log").write_text(verify_text, encoding="utf-8")
+            verify_lines = [line for line in verify_text.splitlines()
+                            if line.startswith(("CHECK ", "REPORT", "NOTE ", "FAILURE ",
+                                                "SCENARIO "))]
+            # A cancelled training request logs its remote cancellation receipt
+            # from the client; record and require it for the cancel scenario.
+            cancellation_receipts = [
+                line for line in verify_text.splitlines()
+                if "NDNSF_DI_NATIVE_CANCELLATION_RECEIPT" in line]
+            round_record = {
+                "round": round_index,
+                "cold": round_index == 1,
+                "seconds": round(time.monotonic() - verify_started, 3),
+                "exit": verify.returncode,
+                "timeout": timed_out,
+                "checks": verify_lines,
+                "requester": summarize_samples(requester_samples),
                 "source_tree_hidden": not args.no_hide_source_tree,
             }
-            evaluate_ok = evaluate.returncode == 0
-            # Fold the separate process's report into the verifier summary so a
-            # reader sees one combined outcome for the whole installed run.
-            record["phases"]["verify"]["checks"] += evaluate_lines
-            record["phases"]["verify"]["evaluation_exit"] = evaluate.returncode
-            record["phases"]["verify"]["evaluation_seconds"] = round(
-                time.monotonic() - evaluate_started, 3)
-            evaluate_ok = evaluate.returncode == 0
+            # Each failure scenario has its own first boundary in the verifier
+            # log; record and require the distinguishing line so the injected
+            # condition is not confused with an unrelated placement failure.
+            if args.scenario == "missing-member":
+                boundary_ok = any("no distinct training Provider assignment" in line
+                                  for line in verify_text.splitlines())
+                round_record["scenarioBoundary"] = {
+                    "required": "no distinct training Provider assignment",
+                    "matched": boundary_ok}
+                verify_ok = verify_ok and boundary_ok
+            elif args.scenario == "unauthorized-shard":
+                boundary_ok = any(
+                    "does not authorize every training shard of role trainer-1" in line
+                    for line in verify_text.splitlines())
+                round_record["scenarioBoundary"] = {
+                    "required": "does not authorize every training shard of role trainer-1",
+                    "matched": boundary_ok}
+                verify_ok = verify_ok and boundary_ok
+            elif args.scenario == "inference-only-provider":
+                boundary_ok = any(
+                    "fixed placement Provider was not admitted" in line
+                    for line in verify_text.splitlines())
+                round_record["scenarioBoundary"] = {
+                    "required": "fixed placement Provider was not admitted",
+                    "matched": boundary_ok}
+                verify_ok = verify_ok and boundary_ok
+            # Cold/warm rounds must train to the same parameters: the encoded
+            # result differs only by its fresh request id, while the parameter
+            # digest proves the fresh initial state and data cursor.
+            for tag in ("result-digest", "parameter-digest"):
+                marker = f"NOTE {tag}="
+                for line in verify_text.splitlines():
+                    if line.startswith(marker):
+                        round_record[tag.replace("-", "_")] = line[len(marker):].strip()
+            if args.scenario == "cancel":
+                round_record["cancellationReceipts"] = cancellation_receipts
+                expected_roles = args.providers
+                receipt_ok = any(
+                    f"expected={expected_roles}" in line and
+                    f"fenced={expected_roles}" in line and
+                    f"drained={expected_roles}" in line
+                    for line in cancellation_receipts)
+                if not receipt_ok:
+                    verify_ok = False
+                round_record["cancellationReceiptOk"] = receipt_ok
+            round_results.append(round_record)
+            verify_ok = verify_ok and verify.returncode == 0
+            if round_index == 1:
+                record["phases"]["verify"] = dict(round_record)
+            # Snapshot the cumulative Provider statistics per round so the
+            # accounting summarizer can split cold and warm rounds.
+            round_directory = evidence / f"round-{round_index}"
+            round_directory.mkdir(exist_ok=True)
+            for statistics in statistics_paths:
+                if statistics.exists():
+                    target = round_directory / statistics.name
+                    target.write_bytes(statistics.read_bytes())
+                    round_record.setdefault("providerStatistics", {})[statistics.name] = {
+                        "bytes": target.stat().st_size,
+                        "sha256": digest_bytes(target.read_bytes())}
+
+            # 7. For the handwritten-digit task the reloaded-adapter evaluation
+            # is a separate process, started only after the training verifier
+            # exited and released its Runtime and NDN Face.
+            if args.dataset == "digits" and verify.returncode == 0:
+                evaluate_command = wrap_hidden(
+                    [str(probe), "evaluate", "--work-root", str(probe_root),
+                     "--requester-config", str(requester_config_path)])
+                evaluate_started = time.monotonic()
+                evaluate = getPopen(ndn.net["requester"], evaluate_command, envDict=verify_env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                try:
+                    evaluate_output, _ = evaluate.communicate(timeout=args.verify_timeout)
+                except subprocess.TimeoutExpired:
+                    evaluate.kill()
+                    evaluate_output, _ = evaluate.communicate()
+                evaluate_text = evaluate_output.decode(errors="replace")
+                (evidence / f"probe-evaluate{suffix}.log").write_text(evaluate_text,
+                                                                      encoding="utf-8")
+                evaluate_lines = [line for line in evaluate_text.splitlines()
+                                  if line.startswith(("CHECK ", "REPORT", "NOTE "))]
+                evaluate_report = next((line for line in reversed(evaluate_lines)
+                                        if line.startswith("REPORT ")),
+                                       "REPORT total=0 passed=0 failed=1")
+                evaluate_record = {
+                    "seconds": round(time.monotonic() - evaluate_started, 3),
+                    "exit": evaluate.returncode,
+                    "checks": evaluate_lines,
+                    "report": evaluate_report,
+                    "source_tree_hidden": not args.no_hide_source_tree,
+                }
+                round_record["evaluate"] = evaluate_record
+                evaluate_ok = evaluate_ok and evaluate.returncode == 0
+                if round_index == 1:
+                    record["phases"]["evaluate"] = evaluate_record
+            write_json(evidence / "record.json", record)
+
+        provider_sampler_stop.set()
+        for thread in provider_sampler_threads:
+            thread.join(timeout=2)
+        record["resources"] = {
+            "providers": {identity: summarize_samples(samples)
+                          for identity, samples in provider_samples.items()},
+        }
+        if args.verify_repeat > 1:
+            parameter_digests = {item.get("parameter_digest") for item in round_results}
+            result_digests = {item.get("result_digest") for item in round_results}
+            cold_warm_ok = (len(parameter_digests) == 1 and
+                            None not in parameter_digests and
+                            all(parameter_digests))
+            record["phases"]["coldWarm"] = {
+                "rounds": len(round_results),
+                "parameterDigest": next(iter(parameter_digests))
+                    if len(parameter_digests) == 1 else None,
+                "parameterDigestStable": cold_warm_ok,
+                "distinctResultDigests": len(result_digests),
+                "note": "every round carries a fresh request id, so encoded result "
+                        "digests differ; equal parameter digests prove the same "
+                        "trained parameters from a fresh initial state and cursor",
+            }
+            if not cold_warm_ok:
+                verify_ok = False
+        record["phases"]["rounds"] = round_results
+        if args.verify_repeat > 1:
+            # Keep the first round's flat summary keys for existing readers.
+            record["phases"]["verify"]["checks"] = [
+                line for item in round_results for line in item["checks"]]
+            if args.dataset == "digits":
+                record["phases"]["verify"]["checks"] += [
+                    line for item in round_results
+                    for line in item.get("evaluate", {}).get("checks", [])]
+                record["phases"]["verify"]["evaluation_exit"] = (
+                    0 if all(item.get("evaluate", {}).get("exit") == 0
+                             for item in round_results) else 1)
+                record["phases"]["verify"]["evaluation_seconds"] = round(sum(
+                    item.get("evaluate", {}).get("seconds", 0.0) for item in round_results), 3)
+            record["phases"]["verify"]["rounds"] = len(round_results)
         forwarding_snapshot("after")
         write_json(evidence / "record.json", record)
-        print(json.dumps(record["phases"]["verify"], indent=2, sort_keys=True))
-        if args.dataset == "digits":
-            print(json.dumps(record["phases"].get("evaluate", {}), indent=2, sort_keys=True))
-        return 0 if verify.returncode == 0 and evaluate_ok else 1
+        for item in round_results:
+            summary = {key: item[key] for key in ("round", "cold", "seconds", "exit", "timeout",
+                                                  "requester") if key in item}
+            summary["checks"] = [line for line in item["checks"]
+                                 if line.startswith(("REPORT", "FAILURE"))]
+            print(json.dumps(summary, indent=2, sort_keys=True))
+            if "evaluate" in item:
+                print(json.dumps({"round": item["round"],
+                                  "evaluate": {key: item["evaluate"][key]
+                                               for key in ("seconds", "exit", "report")}},
+                                 indent=2, sort_keys=True))
+        return 0 if (verify_ok and evaluate_ok) else 1
     except BaseException:
         record["error"] = traceback.format_exc()
         record["log_tails"] = {

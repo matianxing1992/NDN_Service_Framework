@@ -83,6 +83,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1771,6 +1772,14 @@ struct VerifyArguments
   std::string dataset = "synthetic";
   /** Directory holding optdigits.tra and optdigits.tes for --dataset digits. */
   std::filesystem::path dataDirectory;
+  /** "normal" (default) runs the full acceptance checks. The other scenarios
+   *  inject one failure or cancellation and then check that an ordinary
+   *  inference request still succeeds. */
+  std::string scenario = "normal";
+  /** Delay between submitting the training request and cancelling it. */
+  std::uint64_t cancelAfterMs = 1000;
+  /** Print the encoded result digest so repeated runs can be compared. */
+  bool printResultDigest = false;
 };
 
 /** One logical role of the plan this verify run submits. */
@@ -1921,6 +1930,220 @@ writeDerivedRequesterConfig(const std::filesystem::path& deployment, const Nativ
   root["catalog"] = catalog;
   writeFile(destination, nativeCanonicalJson(root));
   return destination;
+}
+
+
+// ---------------------------------------------------------------------------
+// Failure and cancellation scenarios (synthetic fixture only)
+// ---------------------------------------------------------------------------
+
+/** One ordinary prediction request through the installed inference path, with
+ *  the initial (zero-B) adapter that reproduces the frozen base. It checks the
+ *  logits against the independent FP64 reference. */
+bool
+ordinaryInferenceAfterFailure(User& user, const std::string& providerIdentity,
+                              const std::string& label, Report& report)
+{
+  const auto predictionModel = user.prepare(kPredictionModelKey, PrepareOptions{});
+  NamedTensor features;
+  features.name = "X";
+  features.elementType = TensorElementType::Float32;
+  features.shape = {kSampleCapacity, kFeatureWidth};
+  const auto evaluation = predictionFeatures();
+  features.payload.resize(evaluation.size() * sizeof(float));
+  std::copy(evaluation.begin(), evaluation.end(), reinterpret_cast<float*>(features.payload.data()));
+  std::vector<NamedTensor> tensors;
+  tensors.push_back(features);
+  const auto append = [&tensors] (const std::string& name,
+                                  std::initializer_list<std::int64_t> shape,
+                                  const std::vector<float>& values) {
+    NamedTensor tensor;
+    tensor.name = name;
+    tensor.elementType = TensorElementType::Float32;
+    tensor.shape.assign(shape.begin(), shape.end());
+    tensor.payload.resize(values.size() * sizeof(float));
+    std::copy(values.begin(), values.end(), reinterpret_cast<float*>(tensor.payload.data()));
+    tensors.push_back(std::move(tensor));
+  };
+  append("A1", {1, kFeatureWidth}, initialA1());
+  append("B1", {kHiddenWidth, 1}, std::vector<float>(static_cast<std::size_t>(kHiddenWidth), 0.0f));
+  append("A2", {1, kHiddenWidth}, initialA2());
+  append("B2", {kLabelWidth, 1}, std::vector<float>(static_cast<std::size_t>(kLabelWidth), 0.0f));
+  const auto input = Input::inlineBytes(encodeTensorBundle(tensors));
+  RequestOptions options;
+  options.timeout = std::chrono::milliseconds(120000);
+  options.ackTimeout = std::chrono::milliseconds(30000);
+  options.outputMode = "FULL";
+  options.providerNames = {providerIdentity};
+  try {
+    const auto handle = user.request(predictionModel, input, options);
+    const auto result = handle.result(std::chrono::milliseconds(120000));
+    const auto bundle = decodeTensorBundle(result.payload);
+    const NamedTensor* logits = nullptr;
+    for (const auto& tensor : bundle)
+      if (tensor.name == "logits")
+        logits = &tensor;
+    if (logits == nullptr) {
+      report.check("scenario-ordinary-inference-" + label, false,
+                   "prediction result carries no logits tensor");
+      return false;
+    }
+    std::vector<float> values(logits->payload.size() / sizeof(float));
+    std::copy(logits->payload.begin(), logits->payload.end(),
+              reinterpret_cast<std::uint8_t*>(values.data()));
+    const auto weights = effectiveWeights(initialFactorState());
+    const auto expected = forwardLogits(weights,
+      forwardHidden(weights, toDouble(evaluation), static_cast<std::size_t>(kSampleCapacity)),
+      static_cast<std::size_t>(kSampleCapacity));
+    const auto violation = firstViolation(values, expected, kAccumulatedAtol, kAccumulatedRtol,
+                                          "logits");
+    report.check("scenario-ordinary-inference-" + label, true, "");
+    report.check("scenario-ordinary-reference-" + label, !violation.has_value(),
+                 violation.value_or(""));
+    return !violation.has_value();
+  }
+  catch (const std::exception& error) {
+    report.check("scenario-ordinary-inference-" + label, false, describe(error));
+    report.check("scenario-ordinary-reference-" + label, false,
+                 "ordinary inference did not return logits");
+    return false;
+  }
+}
+
+/** Run one non-normal scenario: submit the training request, inject the
+ *  failure or cancellation, check that no successful training result exists and
+ *  that cleanup settled, then send an ordinary inference request to a surviving
+ *  Provider and check its logits against the independent frozen-base reference. */
+int
+runSyntheticScenario(const VerifyArguments& options, Report& report, User& user,
+                     std::shared_ptr<Runtime>& runtime, TrainingRequest& request,
+                     const std::vector<VerifyRole>& roles,
+                     const std::string& inferenceProvider)
+{
+  report.note("scenario=" + options.scenario + " cancelAfterMs=" +
+              std::to_string(options.cancelAfterMs));
+  RequestStatus finalStatus = RequestStatus::Pending;
+  std::optional<Result> successResult;
+  std::string failureCode;
+  std::string failureDomain;
+  std::string failureBoundary;
+  std::string failureWhat;
+  RequestDiagnostics diagnostics;
+  bool cleanupSettled = false;
+  bool cancelIssued = false;
+  bool statusWasPendingAtCancel = false;
+  RequestProgress finalProgress;
+
+  if (options.scenario == "cancel") {
+    const auto handle = user.request(std::move(request));
+    const auto start = std::chrono::steady_clock::now();
+    bool cancelled = false;
+    while (std::chrono::steady_clock::now() - start <
+           std::chrono::milliseconds(options.cancelAfterMs)) {
+      if (handle.status() != RequestStatus::Pending)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    statusWasPendingAtCancel = handle.status() == RequestStatus::Pending;
+    if (statusWasPendingAtCancel) {
+      handle.cancel();
+      cancelled = true;
+      cancelIssued = true;
+    }
+    try {
+      successResult = handle.result(std::chrono::milliseconds(120000));
+    }
+    catch (const DiError& error) {
+      failureCode = error.code();
+      failureDomain = error.domain();
+      failureBoundary = error.boundary();
+      failureWhat = error.what();
+    }
+    catch (const std::exception& error) {
+      failureWhat = error.what();
+    }
+    finalStatus = handle.status();
+    diagnostics = handle.diagnostics();
+    finalProgress = handle.progress();
+    cleanupSettled = handle.waitForCleanup(std::chrono::milliseconds(15000));
+    report.check("scenario-cancel-issued", cancelIssued && statusWasPendingAtCancel,
+                 "the training request settled before the cancel could be issued");
+    report.check("scenario-cancel-status", finalStatus == RequestStatus::Cancelled,
+                 "final status is not Cancelled");
+    report.check("scenario-cancel-error", failureCode == "CANCELLED",
+                 "cancel error code=" + failureCode + " what=" + failureWhat);
+    // The public diagnostics expose the lease drain receipt; the remote
+    // cancellation receipt (expected/fenced/drained roles) is logged by the
+    // client as NDNSF_DI_NATIVE_CANCELLATION_RECEIPT and checked from the
+    // verifier log by the host orchestration.
+    report.note("leaseDrainConfirmed=" +
+                (diagnostics.leaseDrainConfirmed.has_value()
+                  ? std::to_string(*diagnostics.leaseDrainConfirmed) : std::string("none")) +
+                " observationDropped=" + std::to_string(diagnostics.observationDropped));
+    report.check("scenario-cancel-progress", finalProgress.phase == RequestPhase::CANCELLED,
+                 "progress phase is not CANCELLED");
+    report.note("cancel finalPhase=" + std::to_string(static_cast<int>(finalProgress.phase)) +
+                " failureCode=" + failureCode + " boundary=" + failureBoundary);
+  }
+  else {
+    const auto handle = user.request(std::move(request));
+    try {
+      successResult = handle.result(std::chrono::milliseconds(120000));
+    }
+    catch (const DiError& error) {
+      failureCode = error.code();
+      failureDomain = error.domain();
+      failureBoundary = error.boundary();
+      failureWhat = error.what();
+    }
+    catch (const std::exception& error) {
+      failureWhat = error.what();
+    }
+    finalStatus = handle.status();
+    diagnostics = handle.diagnostics();
+    finalProgress = handle.progress();
+    cleanupSettled = handle.waitForCleanup(std::chrono::milliseconds(15000));
+    // The first failure boundary must be the injected condition, not a timeout
+    // or an unrelated protocol error.
+    std::vector<std::string> accepted;
+    if (options.scenario == "missing-member")
+      accepted = {"DI_NATIVE_NO_FEASIBLE_CANDIDATE",
+                  "no distinct training Provider assignment"};
+    else if (options.scenario == "unauthorized-shard")
+      // The public error is the generic no-feasible-candidate wrapper; the
+      // distinguishing reason is the placement rejection logged by the client
+      // (fixed placement Provider ... does not authorize every training shard
+      // of role trainer-1), which the host checks in the verifier log.
+      accepted = {"DI_NATIVE_NO_FEASIBLE_CANDIDATE", "does not authorize every training shard",
+                  "training shard"};
+    else if (options.scenario == "inference-only-provider")
+      accepted = {"was not admitted", "DI_TRAINING_NOT_AUTHORIZED", "not authorized",
+                  "DI_NATIVE_NO_FEASIBLE_CANDIDATE"};
+    bool matched = false;
+    for (const auto& marker : accepted)
+      if (failureWhat.find(marker) != std::string::npos ||
+          failureBoundary.find(marker) != std::string::npos ||
+          failureCode.find(marker) != std::string::npos)
+        matched = true;
+    report.check("scenario-expected-failure", matched && !failureCode.empty(),
+                 "failure code=" + failureCode + " boundary=" + failureBoundary +
+                 " what=" + failureWhat);
+    report.note("failure code=" + failureCode + " domain=" + failureDomain +
+                " boundary=" + failureBoundary + " what=" + failureWhat);
+  }
+
+  report.check("scenario-no-success-result", !successResult.has_value(),
+               "the training request produced a successful result");
+  report.check("scenario-cleanup-settled", cleanupSettled,
+               "request-owned cleanup did not settle");
+
+  // After the failure or cancellation an ordinary inference request to a
+  // surviving Provider must still succeed with unchanged logits.
+  ordinaryInferenceAfterFailure(user, inferenceProvider, "after-" + options.scenario, report);
+
+  runtime->close();
+  runtime->drain(std::chrono::milliseconds(30000));
+  return report.finish();
 }
 
 // The real handwritten-digit task branch. Included inside this anonymous
@@ -2077,7 +2300,9 @@ runVerify(const VerifyArguments& options)
 
   TrainingRequest request{prepared, spec, NativeRequestOptions{}, nullptr};
   request.options.timeoutMs = 600000;
-  request.options.ackTimeoutMs = 30000;
+  // A failing scenario may miss a Provider or its training grant; a shorter ACK
+  // window keeps the injected failure prompt instead of waiting the full default.
+  request.options.ackTimeoutMs = options.scenario == "normal" ? 30000 : 6000;
   request.options.outputMode = "FULL";
   // Declaring the expected Providers lets the client close the ACK stage as
   // soon as every one of them has answered, so the Selection is published well
@@ -2091,6 +2316,15 @@ runVerify(const VerifyArguments& options)
                  "the fixed placement strategy was not registered");
     report.note("fixed-placement roles=" + std::to_string(roles.size()) +
                 " strategy=native-fixed-provider-map");
+  }
+
+  if (options.scenario != "normal") {
+    // A missing member leaves only the first Provider; an inference-only
+    // Provider is the one that must still serve ordinary inference.
+    const auto inferenceProvider = options.scenario == "inference-only-provider"
+      ? roles.back().providerIdentity : roles.front().providerIdentity;
+    return runSyntheticScenario(options, report, user, runtime, request, roles,
+                                inferenceProvider);
   }
 
   const auto handle = user.request(std::move(request));
@@ -2111,8 +2345,13 @@ runVerify(const VerifyArguments& options)
   writeFile(resultPath, std::string(result.payload.begin(), result.payload.end()));
   const auto expectedDigest =
     nativePlanningDigest(result.payload.data(), result.payload.size());
-
   const auto reloaded = TrainingResult::load(resultPath, program, expectedDigest);
+  if (options.printResultDigest) {
+    // The encoded result carries a fresh request id every round; the parameter
+    // digest proves the trained weights and the reset initial state match.
+    report.note("result-digest=" + expectedDigest);
+    report.note("parameter-digest=" + reloaded.parameterDigest);
+  }
   report.check("result-reload", true, "");
 
   // A FedAvg round already carries several local steps and one aggregation, so
@@ -2689,7 +2928,25 @@ main(int argc, char** argv)
         else if (option == "--placement") options.placement = value();
         else if (option == "--dataset") options.dataset = value();
         else if (option == "--data-dir") options.dataDirectory = value();
+        else if (option == "--scenario") options.scenario = value();
+        else if (option == "--cancel-after-ms") options.cancelAfterMs = std::stoull(value());
+        else if (option == "--print-result-digest") options.printResultDigest = true;
         else throw std::invalid_argument("unknown option " + option);
+      }
+      if (options.scenario != "normal" && options.scenario != "cancel" &&
+          options.scenario != "missing-member" &&
+          options.scenario != "unauthorized-shard" &&
+          options.scenario != "inference-only-provider") {
+        std::cerr << "di-training-probe: unknown --scenario " << options.scenario << "\n";
+        return 2;
+      }
+      if (options.scenario != "normal" && options.dataset != "synthetic") {
+        std::cerr << "di-training-probe: --scenario is only supported for --dataset synthetic\n";
+        return 2;
+      }
+      if (options.cancelAfterMs == 0) {
+        std::cerr << "di-training-probe: --cancel-after-ms must be positive\n";
+        return 2;
       }
       if (options.dataset != "synthetic" && options.dataset != "digits") {
         std::cerr << "di-training-probe: --dataset must be synthetic or digits\n";
