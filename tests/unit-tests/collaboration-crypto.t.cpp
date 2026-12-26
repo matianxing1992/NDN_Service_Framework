@@ -92,11 +92,13 @@ BOOST_AUTO_TEST_CASE(ActualProviderPublicationAndUserDecryptionKeepCanonicalKeyB
   BOOST_REQUIRE(envelope.WireDecode(ndn::Block(message.getPayload())));
   BOOST_CHECK_EQUAL(envelope.getKeyId(), hybridCompactKeyId(
     "collab|" + request.toUri(ndn::name::UriFormat::CANONICAL) + "|" + scope));
+  // Each independent publication has its own SVS sequence number.
+  uint64_t sequence = 0;
   const auto receive = [&](const ndn::Name& advertisedName, const ndn::Name& advertisedNode,
                            const std::optional<ndn::Data>& original) {
     const auto& content = original->getContent();
     user.OnCollaborationData({advertisedName,
-      ndn::span<const uint8_t>(content.value(), content.value_size()), advertisedNode, 1, original});
+      ndn::span<const uint8_t>(content.value(), content.value_size()), advertisedNode, ++sequence, original});
     return user.waitForVerifiedCollaborationData(request, scope, topic, 1, 5, true);
   };
   auto records = receive(name, node, packet);

@@ -82,6 +82,9 @@ class BuildComponentContractTest(unittest.TestCase):
         self.assertIn(migration['selector']['include'][0],
                       selected['profiles']['integration']['targets'][0]['selector']['excludeSuites'])
         self.assertEqual(len(selected['profiles']['model']['targets']), 1)
+        self.assertEqual(roster['sourceComponents']['tests/unit-tests/live-turns.t.cpp'], 'di')
+        self.assertIn('Spec190LiveTurns/ParentPipeReadsLiveEventsBeforeTerminal',
+                      selected['profiles']['qualification']['targets'][0]['selector']['include'])
 
 
 if __name__ == '__main__':

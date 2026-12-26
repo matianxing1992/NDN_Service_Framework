@@ -16,6 +16,7 @@
 #include <ndn-cxx/util/string-helper.hpp>
 
 #include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/post.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -1003,7 +1004,7 @@ NdnsfIntegrationEnvironment::deliverInterest(ndn::DummyClientFace& destination,
   // destination face and its io_context are owned by this environment; any
   // queued callback is either drained by pumpFaces while the environment is
   // alive or discarded by io_context teardown.
-  destination.getIoContext().post(
+  boost::asio::post(destination.getIoContext(),
       [&destination, packet = interest] { destination.receive(packet); });
 }
 
@@ -1015,7 +1016,7 @@ NdnsfIntegrationEnvironment::deliverData(ndn::DummyClientFace& destination,
     destination.receive(data);
     return;
   }
-  destination.getIoContext().post(
+  boost::asio::post(destination.getIoContext(),
       [&destination, packet = data] { destination.receive(packet); });
 }
 

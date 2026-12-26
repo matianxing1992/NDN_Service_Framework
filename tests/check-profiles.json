@@ -924,7 +924,7 @@
     "tests/unit-tests/invocation-stream-lifecycle.t.cpp": "core",
     "tests/unit-tests/invocation-stream-message.t.cpp": "core",
     "tests/unit-tests/invocation-wire.t.cpp": "core",
-    "tests/unit-tests/live-turns.t.cpp": "core",
+    "tests/unit-tests/live-turns.t.cpp": "di",
     "tests/unit-tests/logits-dtype.t.cpp": "di",
     "tests/unit-tests/materialized-role.t.cpp": "di",
     "tests/unit-tests/message-validator-trust.t.cpp": "core",
