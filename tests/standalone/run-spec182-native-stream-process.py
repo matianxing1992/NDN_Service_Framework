@@ -40,6 +40,8 @@ parser.add_argument('--replacement-no-backup', action='store_true',
                     help='fail the only Provider and require one terminal native failure')
 parser.add_argument('--replacement-after-first-event', action='store_true',
                     help='pause the primary after the requester emits its first token')
+parser.add_argument('--disable-replacement-after-first-event', action='store_true',
+                    help='disable replacement after the first event and require terminal failure')
 parser.add_argument('--stored-model-reuse', action='store_true',
                     help='A publishes to real Repo, then independent B/C use the stored model')
 parser.add_argument('--request-time-model-preparation', action='store_true',
@@ -61,6 +63,9 @@ if args.replacement_no_backup and not args.replacement:
  parser.error('--replacement-no-backup requires --replacement')
 if args.replacement_after_first_event and (not args.replacement or args.replacement_no_backup):
  parser.error('--replacement-after-first-event requires replacement with a backup')
+if args.disable_replacement_after_first_event and not args.replacement_after_first_event:
+ parser.error('--disable-replacement-after-first-event requires --replacement --replacement-after-first-event')
+expected_requester_exit = int(args.replacement_no_backup or args.disable_replacement_after_first_event)
 if args.replacement and args.conversation:
  parser.error('--replacement cannot be combined with --conversation')
 if args.stored_model_reuse and (args.conversation or args.recovery or args.replacement):
@@ -272,7 +277,8 @@ rc={"schema":"ndnsf-di-native-requester-v1","catalog":dict(catalog,source=dict(c
 if args.four_stage:
  rc['limits']['max_assembled_bytes']=2 << 20
 if args.replacement:
- rc['request']['allow_replacement']=True; rc['request']['max_replacements']=1
+ rc['request']['allow_replacement']=not args.disable_replacement_after_first_event
+ rc['request']['max_replacements']=0 if args.disable_replacement_after_first_event else 1
 options={"useCache":True,"outputMode":"TOKEN_STREAMING","generationId":"0123456789abcdef0123456789abcdef","maxNewTokens":8,"tokenizerDigest":"sha256:bf0f0fa65dc5aafe690ee497b4c8e2abe408fb4788c5ef035964dc94f15ca5a6","eosTokenIds":[2],"sampling":{"mode":"Greedy","temperature":0.0,"topK":1,"topP":1.0,"repetitionPenalty":1.0,"seed":1750001},"stopStrings":[],"tokenInputName":"input_ids","stateInputNames":["attention_kv_in","recurrent_state_in","convolution_state_in"],"stateOutputNames":["attention_kv_out","recurrent_state_out","convolution_state_out"]}
 if args.four_stage:
  options['stateInputNames']=[value for role in stream_roles for values in
@@ -569,7 +575,7 @@ try:
  else:
   rq.wait()
  print('requester rc',rq.returncode)
- if args.replacement and rq.returncode != int(args.replacement_no_backup):
+ if args.replacement and rq.returncode != expected_requester_exit:
   raise RuntimeError('unexpected native requester exit; see requester.log')
  if args.conversation and (run_root/'requester/conversation-state.json').is_file():
   state_path=run_root/'requester/conversation-state.json'
@@ -643,7 +649,7 @@ finally:
      measurements['cleanup_errors'].append(name+' exited '+str(code))
   if args.replacement:
    for name,code in measurements['actor_exit_codes'].items():
-    expected = int(name == 'requester' and args.replacement_no_backup)
+    expected = expected_requester_exit if name == "requester" else 0
     if code != expected:
      measurements['cleanup_errors'].append(name+' exited '+str(code))
   measurements['live_processes']=[p.pid for p in children if p.poll() is None]
