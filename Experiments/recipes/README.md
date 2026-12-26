@@ -812,6 +812,22 @@ Compare the median warm `training_us` in the verify records. Each request starts
 fresh weights. Evaluation runs between requests and falls outside this interval.
 Reserve `--check-progress` and detailed actor logging for separate diagnostic runs.
 
+To trace gradient sharing, run the four-Provider launcher once per fresh work root
+with `--verify-repeat 1 --actor-log '*=INFO' --check-progress --keep-work-root`.
+Add `--gradient-trace on` for the first run and `--gradient-trace off` for the second.
+Only the central NFD changes cache admission and serving. Both runs keep the leaf
+caches enabled and record the actual settings before and after the workload.
+Run `sudo python3 Experiments/check-minindn-star.py "$RUN/evidence" --trace` on
+each root before removing it. The `gradients` section joins published names and
+reader receipts to router faces. It counts manifest packets separately from Data
+segments. A segment embedded in a manifest contributes no separate segment fetch.
+Check `incomplete` before interpreting `pitSaved` and `csSaved`. These count extra
+readers served by a pending Interest or by a later cache hit, respectively.
+For complete names, `netSaved` subtracts all upstream Data arrivals from distinct
+reader deliveries. This accounts for late returns even if NFD dropped them.
+`retries` counts repeated Interests on the same reader face. `refetches` counts
+subsequent upstream Data that served another pending group.
+
 Run the following command on the two-Provider export. It starts a fresh full-model
 process for each combination of weights and prompt. The mapped prompt adds the four
 service definitions. The [32 paired scenes](qwen-lora-pairs.json) stay outside model

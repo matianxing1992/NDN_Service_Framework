@@ -3,6 +3,7 @@
 
 import argparse
 from collections import defaultdict
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -341,12 +342,218 @@ def verify_tensor(directory, config, before):
     return dict(first, **evidence)
 
 
+def gradient_events(lines, peers, expected):
+    """Join router events to the exact packet names declared by the Producers."""
+    event = re.compile(r'on(IncomingInterest|OutgoingInterest|IncomingData|OutgoingData|'
+                       r'ContentStoreHit|InterestFinalize|DataUnsolicited) '
+                       r'(?:(?:in|out)=(?:\((\d+)[^)]*\)|(\d+)) )?'
+                       r'(interest|data|matching)=(\S+)(?: nonce=(\S+))?')
+    packets = defaultdict(list)
+    qualified = {}
+    for line in lines:
+        if '/op/GRADIENT/' not in line or ' reaching-producer-region' in line:
+            continue
+        match = event.search(line)
+        if not match:
+            continue
+        kind, endpoint, face, field, name, nonce = match.groups()
+        if field == 'matching':
+            kind = 'PitMatch'
+        # The implicit packet digest is printed on the Interest only. Never
+        # combine Interests for conflicting wire packets under the same name.
+        if kind == 'DataUnsolicited':
+            require(' decision=drop' in line, 'unexpected unsolicited Data policy')
+        elif kind not in ('IncomingData', 'OutgoingData'):
+            base = re.sub(r'/sha256digest=[0-9a-f]{64}$', '', name)
+            require(qualified.setdefault(base, name) == name, 'conflicting gradient Interests')
+            name = base
+        require(name in expected, 'unexpected gradient name ' + name)
+        peer = None if not (endpoint or face) else peers.get(endpoint or face)
+        packets[name].append((kind, peer, nonce))
+    return packets
+
+
+def gradient_packet(events, owner, readers):
+    """Count distinct first deliveries, with one response per CS hit or upstream Data."""
+    waiting = {}
+    delivered = set()
+    pending = set()
+    seen = set()
+    forwarded = False
+    response = None
+    extra = False
+    valid = True
+    arrivals = upstream = retries = pit = cs = hits = 0
+    duplicates = discarded = redundant = repeated = 0
+    for kind, peer, nonce in events:
+        # A second upstream Interest can return after the PIT was satisfied.
+        # NFD either drops it or matches the satisfied PIT before expiry.
+        if extra or kind in ('PitMatch', 'DataUnsolicited'):
+            if kind == 'DataUnsolicited':
+                valid &= extra and peer == owner
+                discarded += 1
+            else:
+                valid &= kind == 'PitMatch' and (extra or bool(pending))
+            extra = False
+            continue
+        if kind == 'IncomingInterest':
+            valid &= peer in readers and not pending and nonce is not None
+            retries += peer in seen
+            seen.add(peer)
+            waiting[peer] = nonce
+        elif kind == 'OutgoingInterest':
+            valid &= peer == owner and nonce is not None and nonce in waiting.values()
+            upstream += 1
+            forwarded = True
+        elif kind == 'IncomingData':
+            arrivals += 1
+            valid &= peer == owner and not pending and arrivals <= upstream
+            if not waiting:
+                valid &= bool(delivered)
+                redundant += 1
+                extra = True
+                continue
+            valid &= forwarded
+            pending = set(waiting)
+            repeated += pending <= delivered
+            waiting.clear()
+            forwarded = False
+            response = 'first'
+        elif kind == 'ContentStoreHit':
+            hits += 1
+            valid &= (bool(delivered) and not forwarded and not pending and
+                      len(waiting) == 1 and nonce is not None and nonce in waiting.values())
+            pending = set(waiting)
+            waiting.clear()
+            response = 'cache'
+        elif kind == 'OutgoingData':
+            valid &= peer in pending
+            pending.discard(peer)
+            if peer in delivered:
+                duplicates += 1
+            elif response == 'first':
+                response = 'multicast'
+            elif response == 'cache':
+                cs += 1
+            elif response == 'multicast':
+                pit += 1
+            if peer in readers:
+                delivered.add(peer)
+        elif kind == 'InterestFinalize':
+            valid &= not waiting and not pending and not forwarded
+    complete = (valid and not extra and delivered == set(readers) and not pending and
+                not waiting and not forwarded and arrivals > 0)
+    return dict(complete=complete, arrivals=arrivals, upstream=upstream, retries=retries,
+                readers=sorted(delivered), duplicates=duplicates, hits=hits,
+                redundant=redundant, discarded=discarded, repeated=repeated,
+                pitSaved=pit if complete else 0, csSaved=cs if complete else 0)
+
+
+def verify_gradients(directory, config, before, record):
+    """Use actual segment counts and verify all three remote reads of each gradient."""
+    trace = record['gradientTrace']
+    log = directory / 'nfd.router.log'
+    require(trace['complete'] and log.stat().st_size == trace['bytes'] < trace['maxBytes'],
+            'incomplete router log')
+    request, = record['phases']['rounds']
+    request_id = request['training_request_id']
+    providers = record['identities']['providers']
+    steps = record['steps']
+    require(len(providers) == 4 and steps > 0 and request['exit'] == 0 and
+            request['evaluate']['exit'] == 0, 'four successful training roles required')
+    peers = {face: peer for (node, peer), (face, _) in check_snapshot(config, before).items()
+             if node == 'router' and peer.startswith('provider')}
+    nodes = set(peers.values())
+    objects = {}
+    publications = set()
+    reads = defaultdict(list)
+    expected = set()
+    for i, producer in enumerate(providers):
+        node = 'provider' + str(i)
+        role = 'trainer-' + str(i)
+        versions = set()
+        with (directory / f'provider-{i}.log').open() as stream:
+            for line in stream:
+                if 'NDNSF_DI_DEPENDENCY_OBJECT ' in line:
+                    fields = dict(re.findall(r'(\w+)=(\S+)', line))
+                    name = fields['planned_name'].replace('/8=', '/')
+                    if '/op/GRADIENT/' not in name:
+                        continue
+                    require(fields['session'] == request_id and fields['status'] == 'ok' and
+                            '/role/' + fields['producer'] + '/' in name, 'gradient receipt ' + name)
+                    if fields['direction'] == 'publish-exact-ndn':
+                        require(fields['producer'] == role and name not in publications,
+                                'gradient Producer ' + name)
+                        publications.add(name)
+                    else:
+                        require(fields['direction'] == 'fetch-exact-ndn' and fields['consumer'] == role,
+                                'gradient consumer ' + name)
+                        reads[name].append(node)
+                if 'NDNSF_DI_TENSOR_ENVELOPE ' not in line:
+                    continue
+                envelope = json.loads(line.split('NDNSF_DI_TENSOR_ENVELOPE ', 1)[1])
+                if envelope['operation'] != 'GRADIENT':
+                    continue
+                name = envelope['dataName'].replace('/8=', '/')
+                prefix = (producer + '/NDNSF-DI/tensor/request/' + request_id.rsplit('/', 1)[1] +
+                          '/attempt/1/round/0/phase/execute/role/' + role + '/step/role-execution/')
+                step = re.fullmatch(re.escape(prefix) +
+                                    r'layers/[^/]+/[^/]+/op/GRADIENT/rank/\d+/batch/0/'
+                                    r'port/role-execution%2Fstep%2F(\d+)/rep/[^/]+', name)
+                require(step and envelope['requestId'] == request_id and envelope['role'] == role
+                        and not envelope['segmentManifest'], 'gradient binding ' + name)
+                version = int(step[1])
+                require(version not in versions, 'repeated gradient publication')
+                versions.add(version)
+                count = envelope['segments']
+                inline = envelope['inlineFirstSegment']
+                require(count > 0 and envelope['publishedDataPackets'] == count + 1 - int(inline),
+                        'gradient publication packet count')
+                suffixes = ['/MANIFEST'] + ['/DATA/seg=' + str(j) for j in range(int(inline), count)]
+                expected.update(name + suffix for suffix in suffixes)
+                objects[name] = dict(owner=node, version=version, segments=count, inline=inline,
+                                     packets=dict.fromkeys(suffixes))
+        require(versions == set(range(steps)), 'incomplete gradient publication cover ' + node)
+    require(set(reads) == publications == set(objects), 'gradient names differ across receipts')
+    digest = hashlib.sha256()
+    with log.open('rb') as stream:
+        def lines():
+            for line in stream:
+                digest.update(line)
+                yield line.decode()
+        events = gradient_events(lines(), peers, expected)
+    require('sha256:' + digest.hexdigest() == trace['sha256'], 'router trace digest')
+    totals = {}
+    for name, obj in objects.items():
+        readers = nodes - {obj['owner']}
+        require(sorted(reads[name]) == sorted(readers), 'gradient reader cover ' + name)
+        for suffix in obj['packets']:
+            row = gradient_packet(events.get(name + suffix, []), obj['owner'], readers)
+            obj['packets'][suffix] = row
+            group = 'manifest' if suffix == '/MANIFEST' else 'segments'
+            total = totals.setdefault(group, defaultdict(int))
+            total['names'] += 1
+            total['incomplete'] += not row['complete']
+            total['distinctReaders'] += len(row['readers'])
+            if row['complete']:
+                total['netSaved'] += len(readers) - row['arrivals']
+                total['refetches'] += row['arrivals'] - row['redundant'] - 1
+            for key in ('arrivals', 'upstream', 'retries', 'duplicates', 'redundant', 'discarded',
+                        'repeated', 'hits', 'pitSaved', 'csSaved'):
+                total[key] += row[key]
+    require(trace['routerCs'] == 'on' or not any(t['hits'] for t in totals.values()),
+            'CS hit with serving disabled')
+    return dict(request=request_id, faces=peers, publications=len(objects),
+                fetches=sum(map(len, reads.values())), totals=totals, objects=objects)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--trace', action='store_true', help='check a diagnostic NFD debug trace')
     args = parser.parse_args()
     directory = args.directory
+    record = {}
     def load(name):
         return json.loads((directory / (name + '.json')).read_text())
     if (directory / 'configuration.json').exists():
@@ -354,7 +561,8 @@ if __name__ == '__main__':
     elif (directory / 'result.json').exists():
         config = load('result')['deployment']
     else:
-        config = training_config(load('record'))
+        record = load('record')
+        config = training_config(record)
     before = load('forwarding-before')
     after = load('forwarding-after')
     result = check(config, before, after)
@@ -363,6 +571,8 @@ if __name__ == '__main__':
         result['cs'] = cs
     if any('fast_tensor_port' in node for node in config['nodes']):
         result['fast'] = verify_fast(directory, config, before, args.trace)
+    elif args.trace and config.get('training') and record.get('gradientTrace'):
+        result['gradients'] = verify_gradients(directory, config, before, record)
     elif args.trace:
         result['tensor'] = verify_tensor(directory, config, before)
     print(json.dumps(result))

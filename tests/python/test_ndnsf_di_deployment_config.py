@@ -2816,6 +2816,95 @@ def test_tensor_cs_trace_requires_another_consumer_without_refetch(tmp_path, mon
         assert result['cs']['consumers'] == ['p3']
 
 
+def test_gradient_events_keep_segments_and_cs_nonces_separate():
+    star = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))
+    peers = {str(i + 1): f'provider{i}' for i in range(4)}
+    name = '/provider0/NDNSF-DI/tensor/request/r1/op/GRADIENT/rank/0/DATA/seg=0'
+    other = name.replace('seg=0', 'seg=1')
+    control = name.replace('/GRADIENT/', '/DECISION/')
+    interest = name + '/sha256digest=' + 'a' * 64
+    lines = [f'onIncomingInterest in=(2, 10.0.0.2:6363) interest={interest} nonce=abcd0001',
+             f'onOutgoingInterest out=1 interest={interest} nonce=abcd0001',
+             f'onIncomingInterest in=3 interest={interest} nonce=abcd0002',
+             f'onIncomingData in=1 data={control}',
+             f'onIncomingData in=1 data={name}',
+             f'onOutgoingData out=2 data={name}',
+             f'onOutgoingData out=3 data={name}',
+             f'onIncomingInterest in=4 interest={interest} nonce=abcd0003',
+             f'onContentStoreHit interest={interest} nonce=abcd0003',
+             f'onOutgoingData out=4 data={name}']
+
+    def parse(expected):
+        trace = (f'1700000000.123456 DEBUG: [nfd.Forwarder] {line}\n' for line in lines)
+        return star['gradient_events'](trace, peers, expected)
+
+    events = parse({name, other})
+    assert set(events) == {name}
+    assert events[name][-2] == ('ContentStoreHit', None, 'abcd0003')
+    readers = {'provider1', 'provider2', 'provider3'}
+    result = star['gradient_packet'](events[name], 'provider0', readers)
+    assert result['complete'] and result['arrivals'] == 1 and result['retries'] == 0
+    assert result['pitSaved'] == 1 and result['csSaved'] == 1
+
+    lines[-1] = f'onOutgoingData out=4 data={other}'
+    with pytest.raises(ValueError):
+        parse({name})
+    split = parse({name, other})
+    assert split[other] == [('OutgoingData', 'provider3', None)]
+    assert not star['gradient_packet'](split[name], 'provider0', readers)['complete']
+    lines[2] = lines[2].replace('a' * 64, 'b' * 64)
+    with pytest.raises(ValueError):
+        parse({name, other})
+
+
+def test_gradient_packet_counts_distinct_readers_per_arrival():
+    packet = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))['gradient_packet']
+    owner, first, second, last = (f'provider{i}' for i in range(4))
+
+    def measure(events):
+        return packet(events, owner, {first, second, last})
+
+    pending = [('IncomingInterest', first, 'abcd0001'), ('OutgoingInterest', owner, 'abcd0001'),
+               ('IncomingInterest', second, 'abcd0002')]
+    delivery = [('IncomingData', owner, None), ('OutgoingData', first, None),
+                ('OutgoingData', second, None)]
+    late = [('IncomingInterest', last, 'abcd0003')]
+    sent = [('OutgoingData', last, None)]
+    refetch = [('OutgoingInterest', owner, 'abcd0003'), ('IncomingData', owner, None)]
+    result = measure(pending + delivery + late + refetch + sent)
+    assert result['complete'] and result['arrivals'] == 2
+    assert result['pitSaved'] == 1 and result['csSaved'] == 0
+
+    hit = [('ContentStoreHit', None, 'abcd0003')]
+    retry = [('IncomingInterest', first, 'abcd0004')]
+    repeated = measure(pending + retry + delivery + late + hit + sent)
+    assert repeated['complete'] and repeated['retries'] == 1
+    assert repeated['pitSaved'] == 1 and repeated['csSaved'] == 1
+    cached = late + hit + sent
+    reissued = retry + [('OutgoingInterest', owner, 'abcd0004')] + delivery[:2]
+    row = measure(pending + delivery + reissued + cached)
+    assert row['complete'] and row['arrivals'] == 2 and row['repeated'] == 1
+    assert row['duplicates'] == row['pitSaved'] == row['csSaved'] == 1
+    overlap = pending + [('OutgoingInterest', owner, 'abcd0002')] + delivery + cached
+    extra = overlap + [('IncomingData', owner, None)]
+    assert not measure(extra)['complete']
+    for receipt in [('DataUnsolicited', owner, None), ('PitMatch', None, None)]:
+        row = measure(extra + [receipt])
+        assert row['complete'] and row['arrivals'] == 2 and row['redundant'] == 1
+        assert row['discarded'] == int(receipt[0] == 'DataUnsolicited')
+        assert row['pitSaved'] == row['csSaved'] == 1
+    for invalid in (pending[:1] + pending[2:] + delivery + cached,
+                    pending[:1] + [('OutgoingInterest', owner, 'bad')] + pending[2:] + delivery + cached,
+                    pending + [('IncomingData', second, None)] + delivery[1:] + cached,
+                    pending + delivery[:2] + delivery[1:] + cached,
+                    pending + delivery + late + [('ContentStoreHit', None, 'abcd0002')] + sent,
+                    pending + delivery + late + sent,
+                    cached + pending + delivery):
+        result = measure(invalid)
+        assert not result['complete'], invalid
+        assert result['pitSaved'] == result['csSaved'] == 0
+
+
 @pytest.mark.parametrize('port', [True, 0, 65536, '6364', 6364])
 def test_minindn_fast_port_requires_a_dedicated_router(ops, minindn_deployment, port):
     parser, _ = ops

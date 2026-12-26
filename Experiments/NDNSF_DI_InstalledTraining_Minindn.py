@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import runpy
 import shlex
 import shutil
@@ -367,6 +368,19 @@ def check_qwen_round(probe_root: Path, training: dict, evaluation: dict) -> None
     training["optimizer_digest"] = result["optimizer_digest"]
 
 
+def finish_gradient_trace(trace: dict, path: Path) -> None:
+    """Require a bounded Forwarder log through the router's normal shutdown."""
+    size = path.stat().st_size
+    trace.update(bytes=size, sha256=file_digest(path))
+    with path.open("rb") as stream:
+        forwarding = any(b"onIncomingInterest in=" in line for line in stream)
+        stream.seek(max(0, size - 65536))
+        tail = stream.read()
+    trace["complete"] = (trace["exit"] == 0 and not trace["forced"] and
+                         size < trace["maxBytes"] and forwarding and
+                         b"Caught signal 15 " in tail and tail.endswith(b"\n"))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path, default=Path("/usr/local"))
@@ -398,6 +412,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep-work-root", action="store_true")
     parser.add_argument("--actor-log", default="*=NONE",
                         help="NDN_LOG for the Provider and the probe (diagnostics only)")
+    parser.add_argument("--gradient-trace", choices=("on", "off"),
+                        help="trace one four-Provider Qwen run with router CS on or off "
+                             "(use --actor-log '*=INFO' and --keep-work-root to retain evidence)")
     parser.add_argument("--actor-env", action="append", default=[], metavar="NAME=VALUE",
                         help="extra environment variable for every started node "
                              "(diagnostics only, e.g. NDNSF_TIMELINE_TRACE=1)")
@@ -431,6 +448,16 @@ def main(argv: list[str] | None = None) -> int:
         if not separator or not name:
             raise SystemExit(f"--actor-env expects NAME=VALUE, got: {item}")
         actor_env[name] = value
+
+    if args.gradient_trace:
+        if args.dataset != "qwen" or args.providers != 4 or args.verify_repeat != 1:
+            raise SystemExit("--gradient-trace requires --dataset qwen --providers 4 --verify-repeat 1")
+        if (actor_env.setdefault("NDNSF_DI_RUNTIME_TIMING", "1") != "1" or
+                args.actor_log == "*=NONE" or actor_env.get("NDN_LOG") == "*=NONE"):
+            raise SystemExit("--gradient-trace needs --actor-log '*=INFO' and NDNSF_DI_RUNTIME_TIMING=1")
+        for tool in ("infoedit", "prlimit"):
+            if not shutil.which(tool):
+                raise SystemExit(f"--gradient-trace requires {tool} on PATH")
 
     if os.geteuid() != 0:
         raise SystemExit("MiniNDN requires root; run this launcher with sudo -E")
@@ -1091,12 +1118,43 @@ def main(argv: list[str] | None = None) -> int:
         write_json(evidence / f"forwarding-{phase}.json", snapshot)
         return snapshot
 
+    def read_cs(phase: str) -> None:
+        readings = trace[phase] = {}
+        for node in record["topology_nodes"]:
+            readings[node] = inspect_node(node, "nfdc", "cs", "info")
+            info = dict(re.findall(r"(\w+)\s*=\s*(\w+)", readings[node]))
+            expected = args.gradient_trace if node == "router" else "on"
+            if (info.get("capacity") != "1000" or info.get("admit") != expected or
+                    info.get("serve") != expected):
+                raise RuntimeError(f"unexpected CS configuration on {node} during {phase}")
+
     provider_sampler_stop = threading.Event()
     provider_sampler_threads: list[threading.Thread] = []
     try:
         ndn.start()
         ndn_started = True
-        nfds = AppManager(ndn, ndn.net.hosts, Nfd, csSize=1000, logLevel="INFO")
+        hosts = [host for host in ndn.net.hosts if not args.gradient_trace or host.name != "router"]
+        manager = AppManager(ndn, hosts, Nfd, csSize=1000, logLevel="INFO")
+        nfds = {app.node.name: app for app in manager}
+        if args.gradient_trace:
+            from minindn.apps.application import Application
+
+            trace = record["gradientTrace"] = {
+                "routerCs": args.gradient_trace, "log": "nfd.router.log",
+                "maxBytes": 512 << 20, "complete": False,
+            }
+            # Keep MiniNDN's generated node configuration and namespace. Give the
+            # router to the actor drain below so SIGTERM flushes its final records.
+            router = nfds["router"] = Nfd(ndn.net["router"], csSize=1000, logLevel="INFO")
+            run(["infoedit", "-f", router.confFile, "-s", "log.Forwarder", "-v", "DEBUG"])
+            router.logDir = str(evidence)
+            Application.start(router, ["prlimit", f"--fsize={trace['maxBytes']}", "--",
+                                       "nfd", "--config", router.confFile], logfile=trace["log"])
+            processes.append((router.process, router.logfile, evidence / trace["log"], "nfd.router"))
+            Minindn.sleep(0.5)
+            trace["csConfig"] = inspect_node("router", "nfdc", "cs", "config", "capacity", "1000",
+                                             "admit", args.gradient_trace, "serve", args.gradient_trace)
+            read_cs("csBefore")
         # The installed NdnRoutingHelper parses a link's routing cost with int(),
         # which rejects the maintained 0.05ms star delay. Normalize only that
         # cost input; the created links keep the topology's netem delay.
@@ -1508,8 +1566,7 @@ def main(argv: list[str] | None = None) -> int:
                 evaluate_ok = evaluate_ok and evaluate_record["exit"] == 0
                 if round_index == 1:
                     record["phases"]["evaluate"] = evaluate_record
-                if (args.dataset == "qwen" and args.verify_repeat > 1 and
-                        evaluate_record["exit"] == 0):
+                if args.dataset == "qwen" and evaluate_record["exit"] == 0:
                     check_qwen_round(probe_root, round_record, evaluate_record)
             write_json(evidence / "record.json", record)
 
@@ -1561,6 +1618,8 @@ def main(argv: list[str] | None = None) -> int:
                 record["phases"]["verify"]["evaluation_seconds"] = round(sum(
                     item.get("evaluate", {}).get("seconds", 0.0) for item in round_results), 3)
             record["phases"]["verify"]["rounds"] = len(round_results)
+        if args.gradient_trace:
+            read_cs("csAfter")
         after = forwarding_snapshot("after")
         record["phases"]["topology"]["links"] = star["check"](star_config, before, after)
         write_json(evidence / "record.json", record)
@@ -1588,7 +1647,7 @@ def main(argv: list[str] | None = None) -> int:
         record["error"] = traceback.format_exc()
         record["log_tails"] = {
             log.name: "\n".join(log.read_text(errors="replace").splitlines()[-40:])
-            for _process, _handle, log, _label in processes if log.exists()}
+            for _process, _handle, log, label in processes if label != "nfd.router" and log.exists()}
         print(record["error"], file=sys.stderr)
         raise
     finally:
@@ -1610,6 +1669,12 @@ def main(argv: list[str] | None = None) -> int:
             handle.close()
             cleanup["processes"].append({"label": label, "pid": process.pid,
                                          "forced": forced, "exit": status, "log": str(log)})
+            if label == "nfd.router":
+                trace.update(exit=status, forced=forced)
+                try:
+                    finish_gradient_trace(trace, log)
+                except OSError as error:
+                    trace["error"] = str(error)
         if ndn_started:
             try:
                 ndn.stop()
@@ -1649,6 +1714,8 @@ def main(argv: list[str] | None = None) -> int:
         cleanup_failed = any(cleanup.get(key) for key in ("cleanup_error", "stop_error",
                                                          "remaining_sockets", "nfd_processes",
                                                          "leftover_processes"))
+        if not failed and args.gradient_trace and not trace["complete"]:
+            raise RuntimeError("incomplete router Forwarder log, see evidence/record.json")
         if not failed and (cleanup_failed or any(item["forced"] or item["exit"] != 0
                                                  for item in cleanup["processes"])):
             raise RuntimeError("installed training cleanup failed, see evidence/record.json")
