@@ -224,7 +224,10 @@ struct TrainingAdmission
   NativeOfferAdmission
   make(const std::string& service) const
   {
-    for (const auto& entry : nativeParseJson(policyJson).at("entries")) {
+    // Keep the parsed document alive across the loop: binding a range-for
+    // reference to a subobject of a temporary does not extend its lifetime.
+    const auto parsed = nativeParseJson(policyJson);
+    for (const auto& entry : parsed.at("entries")) {
       if (entry.at("service").get<std::string>() != service)
         throw std::invalid_argument("training admission policy is bound to another service");
     }

@@ -631,12 +631,22 @@ BOOST_AUTO_TEST_CASE(MlpLoraFirstStepUpdatesOnlyBAndFrozenBaseStaysFixed)
   // must differ from the product gradient beyond tolerance; this proves the
   // LoRA chain check would catch a stale-base defect.
   {
-    MlpReference frozenW2Ref = effective0;
+    // Use the state after three updates: at the initial state B is zero, so
+    // the effective and frozen W2 coincide and the check would be vacuous.
+    const auto ra1 = std::vector<double>(ref.begin(), ref.begin() + 4);
+    const auto rb1 = std::vector<double>(ref.begin() + 4, ref.begin() + 10);
+    const auto ra2 = std::vector<double>(ref.begin() + 10, ref.begin() + 16);
+    const auto rb2 = std::vector<double>(ref.begin() + 16, ref.begin() + 19);
+    const auto effectiveFinal = mlpLoraReference(ra1, rb1, ra2, rb2, 2.0);
+    MlpReference frozenW2Ref = effectiveFinal;
     frozenW2Ref.w2 = frozenOnly.w2;
     const auto wrong = mlpGradient(frozenW2Ref, features, labels, mask, 4);
+    // Compare the raw effective-weight gradients: `gradient0` holds the
+    // chained factor gradients (A2 is six values), not the 18-element W2 one.
+    const auto product = mlpGradient(effectiveFinal, features, labels, mask, 4);
     bool differs = false;
     for (std::size_t i = 0; i < wrong.w2.size(); ++i)
-      if (std::abs(wrong.w2[i] - gradient0.w2[i]) > 1e-5 + 1e-4 * std::abs(gradient0.w2[i]))
+      if (std::abs(wrong.w2[i] - product.w2[i]) > 1e-5 + 1e-4 * std::abs(product.w2[i]))
         differs = true;
     BOOST_CHECK(differs);
   }
