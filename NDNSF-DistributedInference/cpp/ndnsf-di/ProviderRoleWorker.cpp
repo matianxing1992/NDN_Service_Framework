@@ -11,9 +11,12 @@
 #endif
 
 #include <ndn-cxx/name.hpp>
+#include <ndn-cxx/util/scope.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <future>
@@ -1857,7 +1860,7 @@ ProviderRoleWorker::execute(WorkItem& item)
       const auto workerStartedAt = collectDiagnostics ? std::chrono::steady_clock::now() :
         std::chrono::steady_clock::time_point{};
       while (true) {
-        const auto advance = session->advance();
+        auto advance = session->advance();
         if (advance.state == NativeTrainingAdvance::LocalExecution) continue;
         if (advance.state == NativeTrainingAdvance::Terminal) {
           ProviderRoleResult result;
@@ -1894,11 +1897,11 @@ ProviderRoleWorker::execute(WorkItem& item)
         struct TrainingWaitState
         {
           WorkItem item;
-          std::shared_future<void> resume;
+          NativeTrainingAdvanceResult advance;
           std::shared_ptr<NativeTrainingSession> session;
         };
         auto state = std::make_shared<TrainingWaitState>(
-          TrainingWaitState{std::move(item), advance.resume, session});
+          TrainingWaitState{std::move(item), std::move(advance), session});
         item = {};
         const auto waitId = state->item.sessionId + "|" + state->item.role.role +
           "|training|" + std::to_string(m_nextDependencyWaitId.fetch_add(1));
@@ -1906,13 +1909,28 @@ ProviderRoleWorker::execute(WorkItem& item)
           waitId,
           stepInputDeadline(state->item),
           [state] (const DependencyWaitControl& control) {
-            NativeWorkScope waitScope(state->item.role.workStatistics,
-                                      "role-training-wait", NativeWorkKind::WAIT);
+            const auto& stats = state->item.role.workStatistics;
+            NativeWorkScope waitScope(stats, "role-training-wait", NativeWorkKind::WAIT);
+            // A nested phase would subtract the wait from the existing exclusive total.
+            const auto started = std::chrono::steady_clock::now();
+            const auto countWait = ndn::make_scope_exit([&] {
+              if (!stats) return;
+              const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - started).count();
+              waitScope.finish();
+              // Only fixed training kinds reach this point. Avoid throwing on key allocation.
+              char key[96];
+              const auto* kind = state->advance.waitKind.c_str();
+              std::snprintf(key, sizeof(key), "training-wait-%s-calls", kind);
+              stats->addCount(key, 1);
+              std::snprintf(key, sizeof(key), "training-wait-%s-ns", kind);
+              stats->addCount(key, elapsed);
+            });
             while (true) {
               if (control.isCancelled()) return DependencyWaitStatus::Cancelled;
               if (control.deadlineExpired()) return DependencyWaitStatus::DeadlineExpired;
               if (state->item.executionGuard) state->item.executionGuard();
-              if (state->resume.wait_for(DEPENDENCY_GUARD_INTERVAL) ==
+              if (state->advance.resume.wait_for(DEPENDENCY_GUARD_INTERVAL) ==
                   std::future_status::ready) {
                 return DependencyWaitStatus::Completed;
               }

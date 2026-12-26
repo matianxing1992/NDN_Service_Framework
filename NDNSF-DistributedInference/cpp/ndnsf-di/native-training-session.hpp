@@ -94,6 +94,8 @@ struct NativeTrainingAdvanceResult
 {
   NativeTrainingAdvance state = NativeTrainingAdvance::Wait;
   std::shared_future<void> resume;
+  /** Sealed object kind or SHARD for a wait, empty on local and terminal returns. */
+  std::string waitKind = {};
 };
 
 /**

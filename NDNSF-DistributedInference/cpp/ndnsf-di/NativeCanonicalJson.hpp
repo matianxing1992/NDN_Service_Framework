@@ -78,6 +78,70 @@ inline bool appendUnescapedAsciiString(std::string& output, const std::string& t
   return true;
 }
 
+inline std::string formatDecimal(double value, const std::string& digits, int exponent)
+{
+  std::string result;
+  if (exponent < -4 || exponent >= 16) {
+    result = digits.substr(0, 1);
+    if (digits.size() > 1) result += "." + digits.substr(1);
+    result += exponent < 0 ? "e-" : "e+";
+    const auto power = std::to_string(std::abs(exponent));
+    result += (power.size() == 1 ? "0" : "") + power;
+  }
+  else if (exponent < 0) {
+    result = "0." + std::string(-exponent - 1, '0') + digits;
+  }
+  else {
+    const auto point = static_cast<std::size_t>(exponent + 1);
+    if (point >= digits.size()) result = digits + std::string(point - digits.size(), '0') + ".0";
+    else result = digits.substr(0, point) + "." + digits.substr(point);
+  }
+  return std::signbit(value) ? "-" + result : result;
+}
+
+#if defined(__SIZEOF_INT128__)
+// An exact binary32 significand promoted to binary64 has 29 trailing zero
+// bits. Away from powers of two its rounding interval is symmetric and both
+// midpoints round to it. Search the same decimal grids as the stream path.
+inline std::string formatPromotedFraction(double value, double fraction, int binaryExponent)
+{
+  const double scaled = fraction * 0x1p24;
+  const auto significand = static_cast<std::uint32_t>(scaled);
+  if (scaled != significand)
+    return {};
+
+  // With frexp exponent e in [-63, 0], x * 10^k = M * 5^k / 2^(24-e-k).
+  // Start at k=17, then normalize to 17 significant digits. At most k=36
+  // is needed, so the numerator and every decimal step fit in 128 bits.
+  using Wide = __uint128_t;
+  Wide fives = 762939453125ULL; // 5^17
+  Wide step = Wide{1} << (24 - binaryExponent - 17);
+  Wide numerator = significand * fives;
+  int exponent = -1;
+  while (numerator < step * 10000000000000000ULL) {
+    numerator *= 5;
+    fives *= 5;
+    step >>= 1;
+    --exponent;
+  }
+
+  // Half a binary64 ulp in numerator units is 5^k / 2^30. Each distance
+  // is integral. Round the original rational at every precision to avoid
+  // double rounding. Once a grid misses, all coarser grids miss as well.
+  const Wide tolerance = fives >> 30;
+  std::uint64_t best = 0;
+  for (int precision = 17; precision > 0; --precision, step *= 10) {
+    const auto lower = static_cast<std::uint64_t>(numerator / step);
+    const Wide remainder = numerator - lower * step;
+    const Wide gap = step - remainder;
+    if (std::min(remainder, gap) > tolerance)
+      break;
+    best = lower + (gap < remainder || (gap == remainder && (lower & 1)));
+  }
+  return formatDecimal(value, std::to_string(best), exponent);
+}
+#endif
+
 inline std::string floatingUncached(double value)
 {
   if (!std::isfinite(value)) throw std::invalid_argument("canonical JSON requires finite numbers");
@@ -87,23 +151,32 @@ inline std::string floatingUncached(double value)
   // and larger/scientific values on their original paths.
   if (std::abs(value) < 9007199254740992.0 && std::trunc(value) == value)
     return std::to_string(static_cast<std::int64_t>(value)) + ".0";
-  // Select the shortest round-tripping, nearest decimal at each precision.
-  // Classic locale prevents process locale from changing the identity bytes.
-  std::ostringstream stream;
-  stream.imbue(std::locale::classic());
-  std::istringstream input;
-  input.imbue(std::locale::classic());
   const auto magnitude = std::abs(value);
   // Decimal grids are nested. Under round-to-nearest, increasing precision
   // cannot move the nearest decimal farther away. Thus a successful round trip
   // stays successful when the binary rounding interval is symmetric. Retain
   // the ascending search at powers of two and near the limits of double.
   int binaryExponent = 0;
+  const double fraction = std::frexp(magnitude, &binaryExponent);
   const bool monotone = std::numeric_limits<double>::is_iec559 &&
                         std::fegetround() == FE_TONEAREST &&
                         magnitude >= 2 * std::numeric_limits<double>::min() &&
                         magnitude <= std::numeric_limits<double>::max() / 2 &&
-                        std::frexp(magnitude, &binaryExponent) != 0.5;
+                        fraction != 0.5;
+#if defined(__SIZEOF_INT128__)
+  if (monotone && std::numeric_limits<double>::digits == 53 &&
+      binaryExponent >= -63 && binaryExponent <= 0) {
+    auto result = formatPromotedFraction(value, fraction, binaryExponent);
+    if (!result.empty())
+      return result;
+  }
+#endif
+  // Select the shortest round-tripping, nearest decimal at each precision.
+  // Classic locale prevents process locale from changing the identity bytes.
+  std::ostringstream stream;
+  stream.imbue(std::locale::classic());
+  std::istringstream input;
+  input.imbue(std::locale::classic());
   std::string shortest;
   int low = 1;
   int high = 17;
@@ -131,23 +204,7 @@ inline std::string floatingUncached(double value)
   auto digits = shortest.substr(0, e);
   digits.erase(std::remove(digits.begin(), digits.end(), '.'), digits.end());
   const int exponent = std::stoi(shortest.substr(e + 1));
-  std::string result;
-  if (exponent < -4 || exponent >= 16) {
-    result = digits.substr(0, 1);
-    if (digits.size() > 1) result += "." + digits.substr(1);
-    result += exponent < 0 ? "e-" : "e+";
-    const auto power = std::to_string(std::abs(exponent));
-    result += (power.size() == 1 ? "0" : "") + power;
-  }
-  else if (exponent < 0) {
-    result = "0." + std::string(-exponent - 1, '0') + digits;
-  }
-  else {
-    const auto point = static_cast<std::size_t>(exponent + 1);
-    if (point >= digits.size()) result = digits + std::string(point - digits.size(), '0') + ".0";
-    else result = digits.substr(0, point) + "." + digits.substr(point);
-  }
-  return std::signbit(value) ? "-" + result : result;
+  return formatDecimal(value, digits, exponent);
 }
 
 inline std::string floating(double value)

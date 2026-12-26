@@ -3243,6 +3243,54 @@ def test_training_accounting_keeps_ready_and_final_optimizer_digests_separate(tm
     assert split['training-result-optimizer-digest'] == (None if binary is None else 4.1)
 
 
+def test_training_wait_counts_require_complete_kinds_and_preserve_legacy_totals():
+    script = ROOT / 'Experiments/recipes/summarize-spec294-accounting.py'
+    wait = runpy.run_path(str(script))['summarize_training_wait']
+    work = dict(phaseComplete=True, phases={'role-training': dict(calls=4)})
+    assert wait({})['calls'] is None
+    assert wait(work)['calls'] == 0 and wait(work)['byKind'] == {}
+    work['phases']['role-training-wait'] = dict(calls=3, exclusiveWallNs=110)
+    legacy = wait(work)
+    assert legacy['calls'] == 3 and legacy['byKind'] is None and legacy['coverageMatches'] is None
+    work['counts'] = {'training-wait-GRADIENT_DOWN-calls': 2, 'training-wait-GRADIENT_DOWN-ns': 70,
+                      'training-wait-READY-calls': 1, 'training-wait-READY-ns': 32}
+    result = wait(work)
+    assert result['coverageMatches'] and result['scopeMinusClassifiedNs'] == 8
+    assert result['byKind']['GRADIENT_DOWN'] == {'calls': 2, 'ns': 70}
+    work['counts']['training-wait-READY-calls'] = 2
+    assert wait(work)['coverageMatches'] is False
+    work['counts']['training-wait-READY-calls'] = 1
+    del work['counts']['training-wait-READY-ns']
+    assert wait(work)['coverageMatches'] is False
+
+
+def test_training_accounting_uses_matching_trainer_zero_interval_once_per_round(tmp_path):
+    summarize = runpy.run_path(
+        str(ROOT / 'Experiments/recipes/summarize-spec294-accounting.py'))['summarize_work_root']
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+    (evidence / 'record.json').write_text(json.dumps(dict(verify_repeat=2)))
+    history = ''
+    for index, span in enumerate((7, 11), 1):
+        (evidence / f'probe-verify-{index}.log').write_text(
+            f'NOTE training-request-id=req{index}\nNOTE training-us=20000\n')
+        directory = evidence / f'round-{index}'
+        directory.mkdir()
+        for role, request, duration in [('trainer-0', f'req{index}', span),
+                                        ('trainer-1', f'req{index}', 13),
+                                        ('trainer-0', f'other{index}', 17)]:
+            phases = {'role-training': dict(firstStartedSteadyNs=10, exclusiveWallNs=300,
+                                            lastFinishedSteadyNs=10 + duration * 1000000),
+                      'role-training-wait': dict(calls=1, exclusiveWallNs=5000000)}
+            history += json.dumps(dict(type='request', role=role, requestId=request,
+                                       workStatistics=dict(phases=phases))) + '\n'
+        (directory / 'provider-statistics.jsonl').write_text(history)
+    rounds = summarize(tmp_path)['rounds']
+    assert [(r['verify']['trainer0SpanMs'], r['verify']['outsideTrainer0Ms'])
+            for r in rounds] == [(7, 13), (11, 9)]
+    assert rounds[-1]['providerRequests'][-1]['trainingWait']['calls'] == 1
+
+
 def test_training_objects_include_both_leaders_and_one_final_confirmation_per_member():
     import runpy
     estimate = runpy.run_path(

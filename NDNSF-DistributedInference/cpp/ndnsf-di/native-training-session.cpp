@@ -5,6 +5,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderRoleWorker.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
+#include <ndn-cxx/util/scope.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -516,6 +518,15 @@ NativeTrainingSession::commitDecision(TrainingDecisionRecord decision,
   m_store->commit(decision, candidate);
   // Recheck the slot under the cross-process lock. An identical record written
   // since lookup() belongs to another publisher and cannot authorize a new packet.
+  const auto started = std::chrono::steady_clock::now();
+  const auto countRecord = ndn::make_scope_exit([&] {
+    if (!m_statistics) return;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - started).count();
+    work.finish();
+    m_statistics->addCount("training-decision-record-calls", 1);
+    m_statistics->addCount("training-decision-record-ns", elapsed);
+  });
   log->record(decision, true);
   return true;
 }
@@ -963,10 +974,11 @@ NativeTrainingSession::awaitObjects(const std::vector<ObjectRequest>& requests)
     if (entry == m_fetches.end())
       throw std::logic_error("training object read disappeared");
     if (entry->second.result.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-      return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait, boundedWait(token)};
+      return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait, boundedWait(token),
+                                         request.kind};
   }
 
-  bool refetched = false;
+  const ObjectRequest* refetched = nullptr;
   for (const auto& request : requests) {
     if (m_admitted.count(request.key) != 0) continue;
     const auto entry = m_fetches.find(request.key);
@@ -982,7 +994,7 @@ NativeTrainingSession::awaitObjects(const std::vector<ObjectRequest>& requests)
       auto retry = startObjectFetch(entry->second.edge);
       retry.refetched = true;
       entry->second = std::move(retry);
-      refetched = true;
+      refetched = &request;
       continue;
     }
     validateAdmittedTensorBundleForEdge(entry->second.edge, bundle);
@@ -993,7 +1005,8 @@ NativeTrainingSession::awaitObjects(const std::vector<ObjectRequest>& requests)
     m_fetches.erase(entry);
   }
   if (refetched)
-    return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait, boundedWait(token)};
+    return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait, boundedWait(token),
+                                       refetched->kind};
   return std::nullopt;
 }
 
@@ -1506,7 +1519,7 @@ NativeTrainingSession::advanceMulti()
               "training shard source returned no reader and no pending load");
           }
           return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait,
-                                             boundedWait(step.load.pending)};
+                                             boundedWait(step.load.pending), "SHARD"};
         }
         if (m_admission.executionGuard) m_admission.executionGuard();
         report("computing");
@@ -1865,7 +1878,7 @@ NativeTrainingSession::advance()
       // Park the caller: the worker returns its thread and resumes through its
       // own wait/ready queues once the shard becomes readable.
       return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait,
-                                         boundedWait(step.load.pending)};
+                                         boundedWait(step.load.pending), "SHARD"};
     }
 
     if (m_admission.executionGuard) m_admission.executionGuard();

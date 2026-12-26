@@ -31,6 +31,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModel.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/api.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-local.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
@@ -1255,7 +1256,9 @@ BOOST_AUTO_TEST_CASE(TwoRequestsThroughOneWorkerBothTerminate)
   const auto admission = parked.directoryShards->openAdmission(SHARD_ID);
   BOOST_REQUIRE(admission != nullptr);
 
-  auto futureA = runtime.submitRole(parked.sessionId, trainingRole(parked), ioA,
+  auto role = trainingRole(parked);
+  role.workStatistics = std::make_shared<NativeWorkStatistics>();
+  auto futureA = runtime.submitRole(parked.sessionId, role, ioA,
                                     trainingPreparation(parked, handleA, progressA->sink()));
   // Bounded pump until the first request is parked on its shard admission.
   bool parkedObserved = false;
@@ -1281,6 +1284,15 @@ BOOST_AUTO_TEST_CASE(TwoRequestsThroughOneWorkerBothTerminate)
   const auto resultA = settle(futureA);
   BOOST_REQUIRE_EQUAL(resultA.outputsByScope.size(), 1U);
   BOOST_CHECK_EQUAL(progressA->countOfPhase("complete"), 1U);
+
+  // One admission parks the role only once. All subsequent steps use the reader.
+  const auto work = role.workStatistics->snapshot();
+  const auto& wait = work.phases.at("role-training-wait");
+  BOOST_CHECK_EQUAL(wait.calls, 1U);
+  BOOST_CHECK_EQUAL(work.counts.at("training-wait-SHARD-calls"), wait.calls);
+  const auto elapsed = work.counts.at("training-wait-SHARD-ns");
+  BOOST_CHECK_GT(elapsed, 0U);
+  BOOST_CHECK_LE(elapsed, wait.exclusiveWallNs);
 
   const auto sessionA = sessionOf(handleA);
   const auto sessionB = sessionOf(handleB);

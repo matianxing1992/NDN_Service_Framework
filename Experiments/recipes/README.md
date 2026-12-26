@@ -927,6 +927,15 @@ Compare `training-shard-read` across all steps and sum `training-shard-parse`,
 `training-shard-canonical` and `training-shard-rows` for first-load processing.
 Each new request admits its own shards, even when the actors stay warm.
 
+Use `summarize-spec294-accounting.py` to inspect synchronization. Each trainer's
+`trainingWait.byKind` groups parked waits by the requested object or shard
+admission. Check `coverageMatches` against the total wait count. A batch of
+reads can wake a worker several times. The per-kind timers run just inside
+`role-training-wait`. The decision log timer (`training-decision-record-ns`)
+likewise runs inside `training-commit`. Compare `trainer0SpanMs` (first entry
+through last exit, including suspension) with `outsideTrainer0Ms` (the rest of
+the SDK training interval). Adding the waits to that span would count them twice.
+
 ### Measure communication between two emulated sites
 
 Use the four-Provider command with the same joint recipe. Run once with `--sites fast`

@@ -1187,6 +1187,11 @@ BOOST_AUTO_TEST_CASE(TrainingRoleRunnerIsNeverPublishedToTheReuseCache)
     BOOST_REQUIRE_MESSAGE(outcome.work.phases.count(phase), "missing phase " << phase);
     BOOST_CHECK_GT(outcome.work.phases.at(phase).calls, 0U);
   }
+  const auto& commit = outcome.work.phases.at("training-commit");
+  BOOST_CHECK_EQUAL(outcome.work.counts.at("training-decision-record-calls"), commit.calls);
+  const auto elapsed = outcome.work.counts.at("training-decision-record-ns");
+  BOOST_CHECK_GT(elapsed, 0U);
+  BOOST_CHECK_LE(elapsed, commit.exclusiveWallNs);
 
   // A member status is keyed by (role, operation id) and only the newest
   // status per key is retained. The retained report is therefore the

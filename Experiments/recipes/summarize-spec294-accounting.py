@@ -534,6 +534,48 @@ def summarize_round_statistics(evidence: Path, round_entries: list[dict], round_
         entry["newRequestProcessCpuMs"] = round(sum(row["processCpuMs"] or 0 for row in new_rows), 3)
         entry["newPublicationObjects"] = sum(row["publication"]["objects"] for row in new_rows)
         entry["newReceiveObjects"] = sum(row["receive"]["objects"] for row in new_rows)
+        if "verify" in entry:
+            verify = entry["verify"]
+            # The first-to-last span already includes waits on other threads. Match only the
+            # SDK request, excluding cumulative history, independent resumes and CLI requests.
+            matches = [row["phases"].get("role-training") or {} for row in new_rows
+                       if row["role"] == "trainer-0" and row["requestId"] and
+                       row["requestId"] == verify.get("requestId")]
+            phase = matches[0] if len(matches) == 1 else {}
+            start, end = phase.get("firstStartedSteadyNs"), phase.get("lastFinishedSteadyNs")
+            span = (end - start if type(start) is int and type(end) is int and 0 <= start <= end
+                    else None)
+            elapsed = verify.get("trainingUs")
+            verify["trainer0SpanMs"] = round(span / 1e6, 3) if span is not None else None
+            verify["outsideTrainer0Ms"] = (round((elapsed * 1000 - span) / 1e6, 3)
+                                           if span is not None and elapsed is not None else None)
+
+
+def summarize_training_wait(work: dict) -> dict:
+    """Keep old unclassified waits distinct from an observed request without waits."""
+    phases = work.get("phases") or {}
+    wait = phases.get("role-training-wait") or {}
+    calls = wait.get("calls")
+    if ("role-training-wait" not in phases and work.get("phaseComplete") is True and
+            (phases.get("role-training") or {}).get("calls")):
+        # The native recorder creates the phase on its first call.
+        calls = 0
+    groups = {}
+    for key, value in (work.get("counts") or {}).items():
+        match = re.fullmatch(r"training-wait-([A-Z_]+)-(calls|ns)", key)
+        if match:
+            groups.setdefault(match[1], {"calls": None, "ns": None})[match[2]] = value
+    coverage = None
+    delta = None
+    if (groups or calls == 0) and work.get("phaseComplete") is not False:
+        coverage = (all(type(v) is int and v >= 0 for pair in groups.values()
+                        for v in pair.values()) and
+                    sum(pair["calls"] for pair in groups.values()) == calls)
+        # The per-kind clock samples are just inside the original wait scope.
+        if coverage and wait.get("exclusiveWallNs") is not None:
+            delta = wait["exclusiveWallNs"] - sum(pair["ns"] for pair in groups.values())
+    return {"calls": calls, "byKind": groups if groups or calls == 0 else None,
+            "coverageMatches": coverage, "scopeMinusClassifiedNs": delta}
 
 
 def summarize_statistics(path: Path) -> list[dict]:
@@ -584,6 +626,8 @@ def summarize_statistics(path: Path) -> list[dict]:
             "phases": work.get("phases") or {},
             "counts": counts,
         })
+        if str(row.get("role", "")).startswith("trainer-"):
+            rows[-1]["trainingWait"] = summarize_training_wait(work)
     return rows
 
 
@@ -1045,6 +1089,10 @@ def render_table(result: dict) -> str:
                 parts.append(f"{kind} samples={fmt(run['effectiveSamples'])} "
                              f"training-us={fmt(run['trainingUs'])} "
                              f"samples/s={fmt(run['samplesPerSecond'])}")
+        measured = entry.get("verify") or {}
+        if measured.get("trainer0SpanMs") is not None:
+            parts.append(f"trainer-0-span-ms={fmt(measured['trainer0SpanMs'], 3)} "
+                         f"outside-trainer-0-ms={fmt(measured['outsideTrainer0Ms'], 3)}")
         if "resume" in entry:
             parts.append(f"restored-version={fmt(entry['resume']['restoredVersion'])} "
                          f"recovery-matches={entry['recoveryMatches']}")
@@ -1158,6 +1206,19 @@ def render_table(result: dict) -> str:
         parts = " ".join(f"{name}={fmt(value)}" for name, value in split.items()
                          if value is not None)
         lines.append(f"  - {role}: {parts}")
+    lines.append("")
+    lines.append("| trainer | wait calls | coverage | scope minus classified ns | kind calls/ns |")
+    lines.append("|---|---|---|---|---|")
+    for row in result["requests"]:
+        wait = row.get("trainingWait") or {}
+        groups = wait.get("byKind")
+        details = " ".join(f"{name} {fmt(pair['calls'])}/{fmt(pair['ns'])}"
+                           for name, pair in sorted((groups or {}).items()))
+        role = f"{row['trainingRun']}/{row['role']}" if row.get("trainingRun") else row["role"]
+        lines.append(f"| {role} | {fmt(wait.get('calls'))} | {fmt(wait.get('coverageMatches'))} | "
+                     f"{fmt(wait.get('scopeMinusClassifiedNs'))} | "
+                     f"{details or ('none' if groups == {} else 'n/a')} |")
+    lines.append("")
     for role, worker in result["workerUsage"].items():
         reuse = worker["runnerReuse"]
         lines.append(f"- provider{role}: workerCount={worker['workerCount']} "

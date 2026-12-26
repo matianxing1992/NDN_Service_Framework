@@ -865,6 +865,7 @@ struct DpDrive
   bool failed = false;
   std::string failure;
   std::string failedRole;
+  std::map<std::string, std::string> lastWaitKind;
   unsigned advances = 0;
 };
 
@@ -882,6 +883,8 @@ driveSessions(std::vector<std::shared_ptr<NativeTrainingSession>>& sessions,
       try {
         const auto result = sessions[index]->advance();
         ++drive.advances;
+        if (result.state == NativeTrainingAdvance::Wait)
+          drive.lastWaitKind[sessions[index]->role()] = result.waitKind;
         if (result.state == NativeTrainingAdvance::Terminal) {
           done[index] = true;
           continue;
@@ -1850,6 +1853,7 @@ BOOST_AUTO_TEST_CASE(HierarchicalReductionRejectsMissingAndConflictingContributi
         owner.io->hold(derivedObjectName(edge, 0, i));
       const auto waiting = driveSessions(owner.sessions, 16);
       BOOST_REQUIRE_MESSAGE(!waiting.failed && !waiting.completed, waiting.failure);
+      BOOST_CHECK_EQUAL(waiting.lastWaitKind.at(reader), kind);
       std::vector<TrainingObjectFacts> facts;
       std::vector<std::vector<float>> values;
       std::vector<std::string> digests;
@@ -2232,6 +2236,7 @@ BOOST_AUTO_TEST_CASE(OutOfOrderBucketDeliveryAdmitsEveryBucketOnce)
   for (unsigned attempt = 0; attempt < 16 && !parked; ++attempt) {
     const auto result = owner.sessions.front()->advance();
     parked = result.state == NativeTrainingAdvance::Wait;
+    if (parked) BOOST_CHECK_EQUAL(result.waitKind, "GRADIENT");
   }
   BOOST_REQUIRE(parked);
   BOOST_CHECK_EQUAL(owner.sessions.front()->committedVersion(), 0U);
@@ -2295,6 +2300,7 @@ BOOST_AUTO_TEST_CASE(LostAdvanceIsRefetchedUnderTheSameObjectName)
       const auto result = session->advance();
       if (session->role() == member && result.state == NativeTrainingAdvance::Wait &&
           owner.io->fetches(advanceName) == 2) {
+        BOOST_CHECK_EQUAL(result.waitKind, "ADVANCE");
         parked = true;
         break;
       }
@@ -2346,6 +2352,7 @@ BOOST_AUTO_TEST_CASE(LostFinalAcknowledgementIsRefetchedUnderTheSameObjectName)
       const auto result = session->advance();
       if (session->role() == coordinator && result.state == NativeTrainingAdvance::Wait &&
           owner.io->fetches(completeName) == 2) {
+        BOOST_CHECK_EQUAL(result.waitKind, "COMPLETE");
         parked = true;
         break;
       }

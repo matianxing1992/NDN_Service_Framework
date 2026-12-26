@@ -55,6 +55,23 @@ referenceFloating(double value)
   throw std::invalid_argument("canonical float cannot round trip");
 }
 
+void
+checkFloating(double value)
+{
+  BOOST_TEST_CONTEXT("mode=" << std::fegetround() << " value=" << std::hexfloat << value) {
+    std::string expected;
+    try {
+      expected = referenceFloating(value);
+    }
+    catch (const std::invalid_argument& reference) {
+      BOOST_CHECK_EXCEPTION(nativeCanonicalJson(NativeJson(value)), std::invalid_argument,
+        [&](const auto& error) { return std::string(error.what()) == reference.what(); });
+      return;
+    }
+    BOOST_CHECK_EQUAL(nativeCanonicalJson(NativeJson(value)), expected);
+  }
+}
+
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec182CanonicalJson)
@@ -146,18 +163,43 @@ BOOST_AUTO_TEST_CASE(FloatingBytesAndErrorsMatchAscendingPrecisionSearch)
   }
   for (int mode : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
     BOOST_REQUIRE_EQUAL(std::fesetround(mode), 0);
-    for (double value : values) {
-      BOOST_TEST_CONTEXT("mode=" << mode << " value=" << std::hexfloat << value) {
-        std::string expected;
-        try {
-          expected = referenceFloating(value);
+    for (double value : values)
+      checkFloating(value);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(PromotedFloat32FractionsMatchAscendingPrecisionSearch)
+{
+  RestoreRounding restore;
+  BOOST_REQUIRE_EQUAL(std::fesetround(FE_TONEAREST), 0);
+  std::mt19937 random(29423);
+  for (int exponent = -64; exponent < 0; ++exponent) {
+    for (int i = 0; i < 128; ++i) {
+      const auto significand = static_cast<float>(0x800000U | (random() & 0x7fffffU));
+      const double value = std::ldexp(significand, exponent - 23);
+      checkFloating(value);
+      checkFloating(-value);
+    }
+  }
+
+  // Generate centers once under nearest rounding. The two dyadic fractions
+  // are exact decimal halfway cases with even and odd lower digits at precision 16.
+  std::vector<float> centers{std::ldexp(65537.0f, -17), std::ldexp(65539.0f, -17)};
+  for (int exponent = -64; exponent <= 0; ++exponent)
+    centers.push_back(std::ldexp(1.0f, exponent));
+  // Include the fixed/scientific transition and every change of decimal scale.
+  for (int exponent = -20; exponent < 0; ++exponent)
+    centers.push_back(static_cast<float>(std::pow(10.0, exponent)));
+  for (const auto mode : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
+    BOOST_REQUIRE_EQUAL(std::fesetround(mode), 0);
+    for (const float center : centers) {
+      for (const double value : {std::nextafter(center, 0.0f), center,
+                                 std::nextafter(center, 2.0f)}) {
+        // An adjacent FP64 value must never be rounded to its nearest FP32 input.
+        for (double x : {std::nextafter(value, 0.0), value, std::nextafter(value, 2.0)}) {
+          checkFloating(x);
+          checkFloating(-x);
         }
-        catch (const std::invalid_argument& reference) {
-          BOOST_CHECK_EXCEPTION(nativeCanonicalJson(NativeJson(value)), std::invalid_argument,
-            [&](const auto& error) { return std::string(error.what()) == reference.what(); });
-          continue;
-        }
-        BOOST_CHECK_EQUAL(nativeCanonicalJson(NativeJson(value)), expected);
       }
     }
   }
