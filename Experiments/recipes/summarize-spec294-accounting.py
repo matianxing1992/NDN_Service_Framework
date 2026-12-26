@@ -86,8 +86,17 @@ def parse_prepare(text: str) -> dict:
     replicas = None
     mode = None
     rounds = None
+    single_shard = None
     for line in text.splitlines():
-        if line.startswith("SHARD_ROLE "):
+        if line.startswith("SHARD "):
+            fields = dict(part.split("=", 1) for part in line.split()[1:] if "=" in part)
+            single_shard = {
+                "id": fields.get("id"),
+                "version": fields.get("version"),
+                "rows": int(fields.get("rows", 0)),
+                "digest": fields.get("digest"),
+            }
+        elif line.startswith("SHARD_ROLE "):
             fields = dict(part.split("=", 1) for part in line.split()[1:] if "=" in part)
             shards.append({
                 "role": int(fields["role"]),
@@ -105,6 +114,8 @@ def parse_prepare(text: str) -> dict:
         elif line.startswith("LAYOUT_ROUNDS "):
             rounds = int(line.split()[1])
     shards.sort(key=lambda item: item["role"])
+    if not shards and single_shard is not None:
+        shards.append({"role": 0, **single_shard})
     return {
         "shards": shards,
         "layout_steps": layout_steps,
@@ -177,6 +188,31 @@ def lifecycle_deltas(lifecycle: dict) -> dict:
         "request_begin_to_response_ms": delta("core_timer_ts", "response_audit_ts"),
         "first_to_last_log_ms": delta("first_log_ts", "last_log_ts"),
     }
+
+
+def parse_evaluate(text: str) -> dict | None:
+    checks = []
+    report = None
+    notes = []
+    for line in text.splitlines():
+        if line.startswith("CHECK "):
+            tokens = line.split()
+            passed = len(tokens) > 2 and tokens[2] == "PASS"
+            boundary = line.split("boundary=", 1)[1] if (not passed and "boundary=" in line) else ""
+            checks.append({"name": tokens[1], "passed": passed, "boundary": boundary})
+        elif line.startswith("REPORT "):
+            fields = dict(part.split("=", 1) for part in line.split()[1:] if "=" in part)
+            report = {
+                "total": int(fields.get("total", 0)),
+                "passed": int(fields.get("passed", 0)),
+                "failed": int(fields.get("failed", 0)),
+                "first_failure": fields.get("first_failure", ""),
+            }
+        elif line.startswith("NOTE "):
+            notes.append(line[len("NOTE "):])
+    if report is None and not checks:
+        return None
+    return {"checks": checks, "report": report, "notes": notes}
 
 
 def parse_provider_log(text: str) -> dict:
@@ -262,6 +298,21 @@ def c4_expectation(mode: str, replicas: int, steps: int, rounds: int) -> dict:
     those same N-1 roles.
     """
     n = replicas
+    if n == 1:
+        # A single-replica plan seals no edges: no contribution leaves the only
+        # Provider, so there is nothing to publish or receive on the wire.
+        return {
+            "versions": steps if mode != "fedavg" else rounds,
+            "coordinator_pub": 0,
+            "member_pub": 0,
+            "coordinator_recv": 0,
+            "member_recv": 0,
+            "total_pub": 0,
+            "total_recv": 0,
+            "remote_contributions": 0,
+            "per_version": {"coordinator_pub": 0, "member_pub": 0,
+                            "coordinator_recv": 0, "member_recv": 0},
+        }
     if mode == "fedavg":
         versions = rounds
         coordinator_pub = 4 * versions
@@ -386,6 +437,8 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
     replicas = int(record.get("providers") or prepare.get("replicas") or 1)
     steps = int(record.get("steps") or prepare.get("layout_steps") or 0)
     rounds = int(record.get("rounds") or prepare.get("layout_rounds") or 0)
+    evaluate_text = read_text(evidence / "probe-evaluate.log")
+    evaluate = parse_evaluate(evaluate_text) if evaluate_text else None
     prefix = Path(record.get("prefix", "")) if record.get("prefix") else None
     binaries = {}
     if prefix is not None:
@@ -399,12 +452,19 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
     verify_seconds = (record.get("phases", {}).get("verify", {}) or {}).get("seconds")
     worker_summary = {}
     provider_logs = sorted(evidence.glob("provider-*.log"))
+    if (evidence / "provider.log").is_file():
+        provider_logs.append(evidence / "provider.log")
     for log in provider_logs:
         suffix = log.stem[len("provider"):].lstrip("-")
         worker_summary[suffix if suffix else "0"] = parse_provider_log(read_text(log))
     requests = []
-    for stats in sorted(evidence.glob("provider-statistics-*.jsonl")):
-        provider_label = stats.stem.replace("provider-statistics-", "")
+    stats_files = sorted(evidence.glob("provider-statistics-*.jsonl"))
+    if (evidence / "provider-statistics.jsonl").is_file():
+        stats_files.append(evidence / "provider-statistics.jsonl")
+    for stats in stats_files:
+        provider_label = stats.stem.replace("provider-statistics-", "").lstrip("-")
+        if not provider_label:
+            provider_label = "0"
         for row in summarize_statistics(stats):
             row["statisticsFile"] = stats.name
             row["providerLabel"] = provider_label
@@ -505,6 +565,7 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             "samplesPerSecond": samples_per_second,
             "verifySeconds": verify_seconds,
         },
+        "evaluate": evaluate,
         "lifecycleMs": lifecycle_deltas(verify["lifecycle"]),
         "requests": trainer_rows,
         "allRequests": requests,
@@ -547,6 +608,12 @@ def render_table(result: dict) -> str:
     rows = " ".join(f"role{item['role']}={item['rows']}" for item in samples["shards"])
     lines.append(f"- effective samples={samples['effectiveSamples']} ({rows}); "
                  f"samples/sec={fmt(samples['samplesPerSecond'], 2)}")
+    evaluate = result.get("evaluate")
+    if evaluate and evaluate.get("report"):
+        er = evaluate["report"]
+        lines.append(f"- evaluate (separate process): REPORT total={er.get('total')} "
+                     f"passed={er.get('passed')} failed={er.get('failed')} "
+                     f"first_failure={er.get('first_failure')}")
     life = result["lifecycleMs"]
     lines.append("- probe lifecycle: submit->ACK_CLOSED="
                  f"{fmt(life['submit_to_ack_closed_ms'])}ms ACK_CLOSED->SELECTION_COMMITTED="
@@ -584,8 +651,9 @@ def render_table(result: dict) -> str:
         lines.append(f"- C4 predicted: versions={c4['versions']} total_pub={c4['total_pub']} "
                      f"total_recv={c4['total_recv']} remote_contributions="
                      f"{c4['remote_contributions']}; observed "
-                     f"total_pub={c4['observedTotalPub']} total_recv={c4['observedTotalRecv']} "
-                     f"matches={c4['observedMatches']}")
+                     f"total_pub={c4.get('observedTotalPub', 'n/a')} "
+                     f"total_recv={c4.get('observedTotalRecv', 'n/a')} "
+                     f"matches={c4.get('observedMatches', 'n/a')}")
     lines.append("- phase split (ms, exclusive wall; status reporting is every 1000 ms):")
     for role, split in result["phaseSplitMs"].items():
         parts = " ".join(f"{name}={fmt(value)}" for name, value in split.items()
