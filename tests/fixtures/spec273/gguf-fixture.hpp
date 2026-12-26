@@ -3,6 +3,7 @@
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -280,6 +281,13 @@ enum class GgufStageEdgePacking
   Q8_0,
 };
 
+/** Which analytical signal the stage fixture exercises. */
+enum class GgufStageSignal
+{
+  Residual,
+  WindowMarker,
+};
+
 inline void
 writeGgufStageEdgeRows(
   std::vector<std::uint8_t>& bytes, std::size_t base,
@@ -310,14 +318,23 @@ writeGgufStageEdgeRows(
   }
 }
 
-/** Write a three-layer model closed at layer 2 and return the output shard bytes. */
+/**
+ * Write a three-layer model closed at layer 2 and return the output shard bytes.
+ *
+ * The window marker signal uses attention in the last layer. This option
+ * is available only for F32 edge packing.
+ */
 inline std::vector<std::uint8_t>
 writeGgufStageFixture(const std::filesystem::path& metadata,
                       const std::filesystem::path& weights,
                       const std::filesystem::path& output,
-                      GgufStageEdgePacking packing = GgufStageEdgePacking::F32)
+                      GgufStageEdgePacking packing = GgufStageEdgePacking::F32,
+                      GgufStageSignal signal = GgufStageSignal::Residual)
 {
   constexpr auto WIDTH = GGUF_STAGE_FIXTURE_WIDTH;
+  if (signal == GgufStageSignal::WindowMarker &&
+      packing != GgufStageEdgePacking::F32)
+    throw std::invalid_argument("GGUF window marker fixture requires F32 edge packing");
   writeFile(metadata, makePipelineMetadata({2, 2, 0}, {0}, {0}, -1, {}, true, true, true, true));
   const auto edgeType = packing == GgufStageEdgePacking::Q8_0
     ? ndnsf::di::deepseek::GgufTensorType::Q8_0
@@ -387,6 +404,32 @@ writeGgufStageFixture(const std::filesystem::path& metadata,
   embeddingRows[2][0] = 1.0f;
   embeddingRows[2][1] = -1.0f;
   writeGgufStageEdgeRows(weightBytes, embedding, embeddingRows, packing);
+  if (signal == GgufStageSignal::WindowMarker) {
+    const auto markerOffset = [&](const std::string& name, std::uint64_t element) {
+      for (const auto& tensor : tensors) {
+        if (tensor.name != name)
+          continue;
+        if (tensor.type != static_cast<std::uint32_t>(
+                              ndnsf::di::deepseek::GgufTensorType::F32))
+          throw std::invalid_argument("GGUF window marker tensor is not F32: " + name);
+        const auto elements = std::accumulate(tensor.shape.begin(), tensor.shape.end(),
+                                              std::uint64_t{1}, std::multiplies<>{});
+        if (element >= elements)
+          throw std::invalid_argument("GGUF window marker element is out of range: " + name);
+        const auto relative = tensor.offset + element * sizeof(float);
+        if (relative + sizeof(float) > dataBytes)
+          throw std::invalid_argument("GGUF window marker offset is out of range: " + name);
+        return static_cast<std::size_t>(weightBytes.size() - dataBytes + relative);
+      }
+      throw std::invalid_argument("GGUF window marker tensor is missing: " + name);
+    };
+    store(weightBytes, markerOffset("blk.2.attn_norm.weight", 1), 1.0f);
+    for (std::size_t row = 0; row < WIDTH; ++row)
+      store(weightBytes, markerOffset("blk.2.attn_kv.weight", WIDTH * row + 1), 1.0f);
+    store(weightBytes, markerOffset("blk.2.attn_kv_a_norm.weight", 0), 1.0f);
+    store(weightBytes, markerOffset("blk.2.attn_output_a.weight", 0), 1.0f);
+    store(weightBytes, markerOffset("blk.2.attn_output_b.weight", 16), 1.0f);
+  }
   writeFile(weights, weightBytes);
   const auto headRowBytes = packing == GgufStageEdgePacking::Q8_0
     ? ndnsf::di::deepseek::nativeGgufTypeBlockBytes(edgeType)
@@ -404,7 +447,9 @@ writeGgufStageFixture(const std::filesystem::path& metadata,
   std::array<std::array<float, WIDTH>, 3> headRows{};
   headRows[0][0] = 1.0f;
   headRows[1][1] = 1.0f;
-  headRows[2][0] = -1.0f;
+  headRows[2][0] = signal == GgufStageSignal::WindowMarker
+    ? 1.0f + 1.0f / 256.0f
+    : -1.0f;
   headRows[2][1] = 1.0f;
   writeGgufStageEdgeRows(headBytes, headBase, headRows, packing);
   for (std::size_t i = 0; i < WIDTH; ++i)
@@ -419,6 +464,29 @@ ggufStageFixtureLogits()
 {
   const auto root = std::sqrt(32.0f);
   return {root, 0, -root, 0, root, root, 4, -4, -8};
+}
+
+/**
+ * Analytical window-marker logits for a zero-based row within the token stream.
+ *
+ * The window is the last min(row + 1, 128) tokens ending at row.  The extra
+ * denominator entry is a zero-valued attention sink.
+ */
+inline std::array<float, 3>
+ggufWindowMarkerLogits(const std::vector<std::uint32_t>& tokens, std::size_t row)
+{
+  if (row >= tokens.size())
+    throw std::invalid_argument("GGUF window marker row is out of range");
+  const auto window = std::min<std::size_t>(row + 1, 128);
+  std::size_t matches = 0;
+  for (std::size_t index = row + 1 - window; index <= row; ++index)
+    if (tokens[index] == 2)
+      ++matches;
+  const double y = -(tokens[row] == 2 ? 1.0 : 0.0) -
+                   static_cast<double>(matches) / static_cast<double>(window + 1);
+  const double scale = std::sqrt(32.0 / (1.0 + y * y));
+  return {static_cast<float>(scale), static_cast<float>(scale * y),
+          static_cast<float>(scale * (1.0 + 1.0 / 256.0 + y))};
 }
 
 } // namespace ndnsf::test::deepseek
