@@ -557,6 +557,9 @@ def summarize_statistics(path: Path) -> list[dict]:
             "fixedSourceFetchedObjects": counts.get("fixedSource.fetchedObjects", 0),
             "fixedSourceFetchedPlaintextBytes": counts.get("fixedSource.fetchedPlaintextBytes", 0),
             "artifactCacheMisses": counts.get("core.artifactRetrievedObjects", 0),
+            "phaseComplete": work.get("phaseComplete"),
+            "activeSpans": work.get("activeSpans"),
+            "droppedSpans": work.get("droppedSpans"),
             "phases": work.get("phases") or {},
             "counts": counts,
         })
@@ -837,9 +840,11 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
                    "fixed-source-decode", "dependency-prefetch-worker",
                    "tensor-output-publication", "tensor-manifest-readiness-wait",
                    "role-training", "role-training-wait", "training-compute",
-                   "training-update", "training-aggregate", "training-commit",
+                   "training-update", "training-aggregate", "training-reduce",
+                   "training-parameter-digest", "training-commit",
                    "training-save", "training-restore", "training-release",
-                   "training-shard", "training-publish"]
+                   "training-shard", "training-shard-read", "training-shard-parse",
+                   "training-shard-canonical", "training-shard-rows", "training-publish"]
     phase_split = {}
     for row in trainer_rows:
         role = str(row["role"])

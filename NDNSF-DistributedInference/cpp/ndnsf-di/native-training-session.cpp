@@ -240,7 +240,7 @@ NativeTrainingSession::loadStepShard(std::uint64_t stepIndex) const
 
   StepShard step;
   step.range = range;
-  step.load = m_admission.shards->load(identity);
+  step.load = m_admission.shards->loadObserved(identity, m_statistics);
   if (step.load.reader) {
     if (step.load.reader->version() != identity.version ||
         step.load.reader->digest() != identity.digest) {
@@ -1063,6 +1063,7 @@ NativeTrainingSession::aggregateContributions()
     }
   }
 
+  NativeWorkScope reduceWork(m_statistics, "training-reduce", NativeWorkKind::LOCAL);
   std::vector<float> total(static_cast<std::size_t>(m_buckets.parameterCount), 0.0f);
   for (std::uint64_t bucket = 0; bucket < bucketCount; ++bucket) {
     const auto index = static_cast<std::size_t>(bucket);
@@ -1107,7 +1108,9 @@ NativeTrainingSession::aggregateContributions()
 
   m_roundSamples = samples;
   m_roundLossSum = loss;
+  reduceWork.finish();
   m_candidate = m_executor->applyUpdate(m_state, gradient);
+  NativeWorkScope digestWork(m_statistics, "training-parameter-digest", NativeWorkKind::LOCAL);
   m_candidateDigest = m_store->parameterDigest(m_candidate.parameters);
 }
 
@@ -1751,7 +1754,9 @@ NativeTrainingSession::advance()
     decision.attemptEpoch = m_admission.attemptEpoch;
     decision.version = m_committedVersion + 1;
     decision.members = {m_admission.role};
+    NativeWorkScope digestWork(m_statistics, "training-parameter-digest", NativeWorkKind::LOCAL);
     decision.parameterDigest = m_store->parameterDigest(next.parameters);
+    digestWork.finish();
     const bool publish = commitDecision(decision, next.parameters);
     if (publish) {
       m_state = std::move(next);

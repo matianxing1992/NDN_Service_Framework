@@ -14,6 +14,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program.hpp"
@@ -766,13 +767,55 @@ BOOST_AUTO_TEST_CASE(TamperedShardFileIsRefused)
   const auto identity = writeShard(fixture.root(), document);
   const auto path = fixture.root() / identity.id / (identity.version + ".shard");
   const auto source = makeSource(fixture.root(), {identity});
-  BOOST_REQUIRE(source->load(identity).reader.has_value());
 
-  // One sample value changed on disk, still a well-formed canonical document.
+  // Each non-overlapping scope consumes one clock tick, including on rejection.
+  std::int64_t tick = 0;
+  const auto statistics = std::make_shared<NativeWorkStatistics>([&] {
+    ++tick;
+    return NativeWorkClock{2 * tick, tick};
+  });
+  const auto checkPhases = [&](std::uint64_t reads, std::uint64_t parses) {
+    const auto work = statistics->snapshot();
+    BOOST_CHECK_EQUAL(work.activeSpans, 0U);
+    BOOST_REQUIRE(work.complete);
+    BOOST_REQUIRE_EQUAL(work.phases.size(), 4U);
+    std::int64_t previousEnd = -1;
+    const auto check = [&](const char* name, std::uint64_t calls) {
+      BOOST_TEST_CONTEXT(name) {
+        const auto& phase = work.phases.at(name);
+        BOOST_CHECK_EQUAL(phase.calls, calls);
+        BOOST_CHECK_EQUAL(phase.exclusiveWallNs, 2 * calls);
+        BOOST_REQUIRE(phase.exclusiveThreadCpuNs.has_value());
+        BOOST_CHECK_EQUAL(*phase.exclusiveThreadCpuNs, calls);
+        // Only the first load has one interval per phase.
+        if (reads == 1) {
+          BOOST_REQUIRE(phase.firstStartedSteadyNs && phase.lastFinishedSteadyNs);
+          BOOST_CHECK_GT(*phase.firstStartedSteadyNs, previousEnd);
+          previousEnd = *phase.lastFinishedSteadyNs;
+        }
+      }
+    };
+    check("training-shard-read", reads);
+    check("training-shard-parse", parses);
+    check("training-shard-canonical", parses);
+    check("training-shard-rows", 1);
+  };
+  BOOST_REQUIRE(source->loadObserved(identity, statistics).reader.has_value());
+  checkPhases(1, 1);
+  const auto cached = source->loadObserved(identity, statistics);
+  BOOST_REQUIRE(cached.reader.has_value());
+  BOOST_CHECK_EQUAL(cached.reader->read(0, 1).features.front(), 1.0f);
+  checkPhases(2, 1);
+
+  // A same-size change must invalidate the hit before constructing another reader.
   auto tampered = document;
-  tampered.samples.front().features.front() = 42.0f;
-  writeFile(path, shardWire(tampered));
-  BOOST_CHECK(contains(rejectionOf([&] { source->load(identity); }), "digest differs"));
+  tampered.samples.front().features.front() = 9.0f;
+  const auto replacement = shardWire(tampered);
+  BOOST_REQUIRE_EQUAL(replacement.size(), std::filesystem::file_size(path));
+  writeFile(path, replacement);
+  const auto mismatch = rejectionOf([&] { source->loadObserved(identity, statistics); });
+  BOOST_CHECK(contains(mismatch, "digest differs"));
+  checkPhases(3, 2);
 
   // Bytes that are no longer a shard document at all.
   writeFile(path, "not a shard document");
@@ -860,7 +903,8 @@ BOOST_AUTO_TEST_CASE(OpenAdmissionParksTheLoadUntilItSettles)
   const TempDirectory fixture;
   ShardDocument document;
   document.samples = deterministicSamples(4);
-  const auto identity = writeShard(fixture.root(), document);
+  const auto wire = shardWire(document);
+  const NativeTrainingShardIdentityV1 identity{document.id, document.version, shardDigestOf(wire)};
   const auto source = makeSource(fixture.root(), {identity});
 
   const auto admission = source->openAdmission(identity.id);
@@ -869,11 +913,16 @@ BOOST_AUTO_TEST_CASE(OpenAdmissionParksTheLoadUntilItSettles)
   BOOST_CHECK(!admission->settled());
   BOOST_CHECK(admission->ready().valid());
 
-  // While the admission is open the source parks instead of reading.
-  const auto pending = source->load(identity);
+  // The file does not exist until admission settles. Even an early size check would fail.
+  const auto statistics = std::make_shared<NativeWorkStatistics>();
+  const auto pending = source->loadObserved(identity, statistics);
   BOOST_CHECK(!pending.reader.has_value());
   BOOST_REQUIRE(pending.pending.valid());
   BOOST_CHECK(pending.pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready);
+  const auto parked = statistics->snapshot();
+  BOOST_CHECK(parked.complete);
+  BOOST_CHECK_EQUAL(parked.activeSpans, 0U);
+  BOOST_CHECK(parked.phases.empty());
 
   // A second open admission of the same shard is refused.
   BOOST_CHECK(contains(rejectionOf([&] { source->openAdmission(identity.id); }),
@@ -882,6 +931,7 @@ BOOST_AUTO_TEST_CASE(OpenAdmissionParksTheLoadUntilItSettles)
   BOOST_CHECK(contains(rejectionOf([&] { source->openAdmission("shard-9"); }),
                        "unauthorized shard"));
 
+  writeFile(fixture.root() / identity.id / (identity.version + ".shard"), wire);
   source->settleAdmission(identity.id);
   BOOST_CHECK(admission->settled());
   BOOST_CHECK(admission->ready().wait_for(std::chrono::seconds(0)) == std::future_status::ready);

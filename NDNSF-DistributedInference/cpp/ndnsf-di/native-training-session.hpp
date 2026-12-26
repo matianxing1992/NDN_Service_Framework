@@ -53,6 +53,14 @@ public:
    *  returned reader's version and digest before it reads a single sample. */
   virtual NativeTrainingShardLoad
   load(const NativeTrainingShardIdentityV1& shard) const = 0;
+
+  /** Sources without internal stages are already timed by the caller. */
+  virtual NativeTrainingShardLoad
+  loadObserved(const NativeTrainingShardIdentityV1& shard,
+               const std::shared_ptr<NativeWorkStatistics>&) const
+  {
+    return load(shard);
+  }
 };
 
 /** One progress report: the canonical details payload plus the counters the

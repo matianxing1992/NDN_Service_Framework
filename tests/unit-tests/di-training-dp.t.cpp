@@ -20,6 +20,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-local.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-object-delivery.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
@@ -1298,9 +1299,20 @@ checkGlobalBatchAcrossReplicas(bool lora)
   for (const auto* fixture : {&dp1, &dp2, &dp4}) {
     DpSessions owner;
     makeSessions(*fixture, owner);
+    const auto statistics = std::make_shared<NativeWorkStatistics>();
+    owner.sessions.front()->setWorkStatistics(statistics);
     const auto drive = driveSessions(owner.sessions);
     BOOST_REQUIRE_MESSAGE(!drive.failed, "unexpected rejection: " + drive.failure);
     BOOST_REQUIRE(drive.completed);
+    const auto snapshot = statistics->snapshot();
+    BOOST_REQUIRE(snapshot.phaseComplete);
+    BOOST_CHECK_EQUAL(snapshot.activeSpans, 0U);
+    for (const auto* name : {"training-shard", "training-update", "training-parameter-digest"})
+      BOOST_CHECK_EQUAL(snapshot.phases.at(name).calls, 4U);
+    if (owner.sessions.size() == 1)
+      BOOST_CHECK_EQUAL(snapshot.phases.count("training-reduce"), 0U);
+    else
+      BOOST_CHECK_EQUAL(snapshot.phases.at("training-reduce").calls, 4U);
     for (const auto& session : owner.sessions) {
       BOOST_CHECK(session->terminal());
       BOOST_CHECK_EQUAL(session->committedVersion(), 4U);

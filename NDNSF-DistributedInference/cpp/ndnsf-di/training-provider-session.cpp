@@ -2,6 +2,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-checkpoint.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-decision-log.hpp"
 
@@ -173,6 +174,14 @@ NativeTrainingDirectoryShardSource::settleAdmission(const std::string& shardId)
 NativeTrainingShardLoad
 NativeTrainingDirectoryShardSource::load(const NativeTrainingShardIdentityV1& shard) const
 {
+  return loadObserved(shard, nullptr);
+}
+
+NativeTrainingShardLoad
+NativeTrainingDirectoryShardSource::loadObserved(
+  const NativeTrainingShardIdentityV1& shard,
+  const std::shared_ptr<NativeWorkStatistics>& statistics) const
+{
   shard.validate();
   if (std::find(m_authorized.begin(), m_authorized.end(), shard) == m_authorized.end())
     throw std::invalid_argument("training shard is not authorized for this Provider");
@@ -187,6 +196,7 @@ NativeTrainingDirectoryShardSource::load(const NativeTrainingShardIdentityV1& sh
     }
   }
 
+  NativeWorkScope readWork(statistics, "training-shard-read", NativeWorkKind::LOCAL);
   const auto path = m_root / shard.id / (shard.version + ".shard");
   if (!staysInsideRoot(m_root, path))
     throw std::invalid_argument("training shard path escapes the configured root");
@@ -210,6 +220,8 @@ NativeTrainingDirectoryShardSource::load(const NativeTrainingShardIdentityV1& sh
       return NativeTrainingShardLoad{m_last->second, {}};
   }
 
+  readWork.finish();
+  NativeWorkScope parseWork(statistics, "training-shard-parse", NativeWorkKind::LOCAL);
   const auto document = nativeParseJson(wire, SHARD_MAX_DEPTH);
   if (!document.is_object() || document.size() != 6 ||
       !document.contains("schema") || !document.contains("id") ||
@@ -227,11 +239,15 @@ NativeTrainingDirectoryShardSource::load(const NativeTrainingShardIdentityV1& sh
   const auto& rows = document.at("samples");
   if (rows.empty() || rows.size() > m_limits.maxSamples)
     throw std::invalid_argument("training shard sample count exceeds its bound");
+  parseWork.finish();
 
   // The full-shard digest is verified before a single sample becomes readable.
+  NativeWorkScope digestWork(statistics, "training-shard-canonical", NativeWorkKind::LOCAL);
   if (nativePlanningDigest(nativeCanonicalJson(document)) != shard.digest)
     throw std::invalid_argument("training shard digest differs from the admitted identity");
+  digestWork.finish();
 
+  NativeWorkScope rowWork(statistics, "training-shard-rows", NativeWorkKind::LOCAL);
   std::vector<TrainingSample> samples;
   samples.reserve(rows.size());
   for (const auto& row : rows) {

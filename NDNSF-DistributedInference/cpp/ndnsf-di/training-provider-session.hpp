@@ -89,6 +89,10 @@ public:
   NativeTrainingShardLoad
   load(const NativeTrainingShardIdentityV1& shard) const override;
 
+  NativeTrainingShardLoad
+  loadObserved(const NativeTrainingShardIdentityV1& shard,
+               const std::shared_ptr<NativeWorkStatistics>& statistics) const override;
+
 private:
   std::filesystem::path m_root;
   std::vector<NativeTrainingShardIdentityV1> m_authorized;
