@@ -337,6 +337,24 @@ BOOST_AUTO_TEST_CASE(ExpiredSelectionAndRetainedDecisionsPermitExplicitRecovery)
   BOOST_CHECK(ports.source->recover(ref.snapshotDigest) == expected);
 }
 
+BOOST_AUTO_TEST_CASE(RestoringMemberBudgetsOnlyNewDecisions)
+{
+  auto role = admission(save(true));
+  role.binding = nativeTrainingRoleBindingFor(*role.plan, 1);
+  role.role = role.plan->roles().at(1);
+  role.answers = false;
+  role.requestDeadlineMs = static_cast<std::uint64_t>(
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count()) + 60000;
+  // The new member has no decision records from the original coordinator.
+  config.decisionLogDirectory = root / "member-decisions";
+  config.decisionMaxRecords = 2;
+  const auto ports = makeNativeTrainingCheckpointing(role, config);
+  BOOST_REQUIRE(ports.decisions != nullptr);
+  BOOST_CHECK(!ports.store);
+  BOOST_CHECK(!ports.publisher);
+}
+
 BOOST_AUTO_TEST_CASE(RejectSubstitutionEvenForAnotherAuthorizedRequester)
 {
   auto ref = save(true);

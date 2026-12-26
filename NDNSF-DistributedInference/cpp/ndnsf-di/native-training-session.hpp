@@ -63,12 +63,17 @@ struct NativeTrainingProgressReport
   std::string phase;
   std::uint64_t completed = 0;
   std::uint64_t total = 0;
+
+  /** Validate the V1 payload against the authenticated role and the sealed plan. */
+  static bool
+  matchesPlan(const NativeJson& details, const std::string& role,
+              const NativeTrainingPlanV1& plan);
 };
 
 /** The three states one advance() call can move to. */
 enum class NativeTrainingAdvance
 {
-  /** One local execution completed and committed; call advance() again. */
+  /** Local work is ready to continue. Call advance() again. */
   LocalExecution,
   /** The session needs data it does not have yet; park and resume later. */
   Wait,
@@ -458,7 +463,8 @@ private:
   std::unique_ptr<TrainingStateStore> m_store;
   TrainingLocalState m_state;
   std::uint64_t m_committedVersion = 0;
-  std::uint64_t m_localSteps = 0;
+  /** Applied locally for a member, confirmed by all roles for the coordinator. */
+  std::uint64_t m_completedSteps = 0;
   std::uint64_t m_localBatches = 0;
   std::uint64_t m_localValidSamples = 0;
   std::uint64_t m_sequence = 0;
@@ -469,10 +475,6 @@ private:
   bool m_ownerReleased = false;
   /** The failure that ended this attempt; every later advance rethrows it. */
   std::exception_ptr m_failure;
-  /** Set while an unknown publish outcome of an already recorded decision is
-   *  propagated: such an outcome is resolved from the record, so it does not
-   *  end the attempt. */
-  bool m_publishOutcomeUnknown = false;
   std::vector<std::uint8_t> m_result;
 
   /** Multi-replica state. Empty for a single-replica session. */

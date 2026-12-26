@@ -1025,6 +1025,36 @@ BOOST_AUTO_TEST_CASE(ShardSourceRefusesAShardTheBindingDoesNotAuthorize)
 // makeNativeTrainingSessionRunner
 // ---------------------------------------------------------------------------
 
+BOOST_AUTO_TEST_CASE(SelectionRequiresDecisionCoverageBeforeReadingAnyShard)
+{
+  const TempDirectory fixture;
+  const auto harness = makeProviderHarness(fixture, "durable", 128, 2);
+  const auto counting = std::make_shared<CountingShardSource>(harness.source);
+  auto admission = roleAdmission(harness.sealed, "trainer-0", counting);
+  admission.requestDeadlineMs = static_cast<std::uint64_t>(
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count()) + 60000;
+  auto config = providerConfig(harness.root, {localGrant(admission.binding, {harness.shard})});
+  const auto prepare = [&] { return makeNativeTrainingSessionRunner(admission, config); };
+  BOOST_CHECK(contains(rejectionOf(prepare), "requires a durable decision log"));
+
+  config.decisionLogDirectory = harness.root / "decisions";
+  config.decisionMaxRecords = 2;
+  config.decisionRequestValidityMs = 1;
+  config.decisionReplayWindowMs = 60000;
+  // The replay window starts after expiry. It cannot cover the active request.
+  BOOST_CHECK(contains(rejectionOf(prepare), "does not cover the Selection lifetime"));
+  config.decisionRequestValidityMs = 60000;
+  config.decisionMaxRecords = 1;
+  BOOST_CHECK(contains(rejectionOf(prepare), "capacity is smaller than the plan"));
+  BOOST_CHECK(!std::filesystem::exists(config.decisionLogDirectory));
+
+  config.decisionMaxRecords = 2;
+  BOOST_CHECK_NO_THROW(prepare());
+  BOOST_CHECK(std::filesystem::is_directory(config.decisionLogDirectory));
+  BOOST_CHECK_EQUAL(counting->loads(), 0U);
+}
+
 BOOST_AUTO_TEST_CASE(MatchingAdmissionProducesTheBoundSessionRunner)
 {
   const TempDirectory fixture;

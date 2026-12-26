@@ -1345,9 +1345,7 @@ loadTrainingProviderConfig(const std::string& path)
   if (!config.is_object() ||
       config.value("schema", std::string{}) != "ndnsf-di-local-training-config-v1")
     throw std::invalid_argument("invalid training config schema");
-  // Every field is one of the eight original fields or one of the optional
-  // snapshot and decision-record fields; an unknown field is refused instead of
-  // being ignored.
+  // Only the snapshot fields are optional. Reject unknown fields.
   {
     static const std::array<const char*, 16> knownFields = {
       "schema", "shard_root", "save_dir", "max_shard_samples", "max_shard_bytes",
@@ -1426,23 +1424,11 @@ loadTrainingProviderConfig(const std::string& path)
       training.producerPrefix = readString("producer_prefix");
     }
   }
-  // Optional decision-record port. It is also all-or-none, and it keeps only
-  // small digests and dedup markers for the request validity plus the replay
-  // window.
-  {
-    const std::vector<const char*> decisionKeys = {
-      "decision_log_dir", "decision_request_validity_ms", "decision_replay_window_ms",
-      "decision_max_records"};
-    const auto present = countPresent(decisionKeys);
-    if (present != 0 && present != decisionKeys.size())
-      throw std::invalid_argument("training config decision record fields are incomplete");
-    if (present != 0) {
-      training.decisionLogDirectory = readDirectory("decision_log_dir");
-      training.decisionRequestValidityMs = readCount("decision_request_validity_ms");
-      training.decisionReplayWindowMs = readUnsigned("decision_replay_window_ms");
-      training.decisionMaxRecords = readCount("decision_max_records");
-    }
-  }
+  // Every training role retains its decisions even when no snapshot is requested.
+  training.decisionLogDirectory = readDirectory("decision_log_dir");
+  training.decisionRequestValidityMs = readCount("decision_request_validity_ms");
+  training.decisionReplayWindowMs = readUnsigned("decision_replay_window_ms");
+  training.decisionMaxRecords = readCount("decision_max_records");
   training.validate();
   training.programMaterialSource = [materialDir, materialLimit]
     (const std::string& programDigest) {

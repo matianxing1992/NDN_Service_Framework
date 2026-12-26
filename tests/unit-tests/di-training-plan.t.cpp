@@ -719,6 +719,38 @@ BOOST_AUTO_TEST_CASE(SpecRejectsZeroMembersDuplicateWorkAndOversizedBatch)
     });
 }
 
+BOOST_AUTO_TEST_CASE(ShardOwnershipCoversEachAssignedSampleExactlyOnce)
+{
+  auto gap = makeSyncDpSpec(1, 2, 1);
+  --gap.steps[0].ranges[0].range.count;
+  BOOST_CHECK_EXCEPTION(gap.validate(), std::invalid_argument, [] (const auto& error) {
+    return std::string(error.what()) == "training step ranges leave a gap within a role";
+  });
+
+  // Each step is disjoint, but the two roles exchange halves on the next step.
+  auto dp = makeSyncDpSpec(2, 2, 1);
+  dp.roles[1].shard = dp.roles[0].shard;
+  dp.steps[0].ranges[1].range = dp.steps[1].ranges[0].range;
+  dp.steps[1].ranges[1].range = dp.steps[0].ranges[0].range;
+  BOOST_CHECK_EXCEPTION(dp.validate(), std::invalid_argument, [] (const auto& error) {
+    return std::string(error.what()) == "training step assigns an overlapping sample range";
+  });
+
+  // Adjacent ownership on the same shard is valid, including reverse step order.
+  dp.roles[1].shard.begin += dp.roles[0].shard.count;
+  for (auto& step : dp.steps)
+    step.ranges[1].range.begin += dp.roles[0].shard.count;
+  BOOST_CHECK_NO_THROW(dp.validate());
+
+  // FedAvg always reads the whole shard, even if the declared ranges are disjoint.
+  auto fed = makeFedAvgSpec(2, 1);
+  fed.roles[1].shard = fed.roles[0].shard;
+  fed.roles[1].shard.begin += fed.roles[0].shard.count;
+  BOOST_CHECK_EXCEPTION(fed.validate(), std::invalid_argument, [] (const auto& error) {
+    return std::string(error.what()) == "federated training roles must own distinct local shards";
+  });
+}
+
 BOOST_AUTO_TEST_CASE(PlanRejectsAlteredEdgeKindReaderAndWriter)
 {
   // Sealed edge order: START, GRADIENT x4, READY x3, DECISION, APPLIED x3,

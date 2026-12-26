@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <cfenv>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -1152,6 +1153,42 @@ BOOST_AUTO_TEST_CASE(RangeOutsideTheSealedTableIsRejectedBeforeAnySampleIsRead)
   }
 }
 
+BOOST_AUTO_TEST_CASE(SingleReplicaFedAvgRequiresTheEntireAdmittedShard)
+{
+  FixtureDirectory fixture;
+  auto harness = makeHarness(fixture, "fedavg", 1, 0.5f, 1);
+  auto spec = makeFedAvgSpec(1, 1);
+  auto& shard = spec.roles.front().shard;
+  shard.digest = harness.shardDigest;
+  shard.count = SAMPLES_PER_STEP - 1;
+  for (const auto begin : {0U, 1U}) {
+    shard.begin = begin;
+    harness.sealed = makeSessionPlan(harness.layout, {{0.5f}}, "fedavg", spec);
+    NativeTrainingSession session(makeAdmission(harness));
+    collectReports(harness, session);
+    BOOST_CHECK_EXCEPTION(session.advance(), std::invalid_argument, [] (const auto& error) {
+      return std::string(error.what()) ==
+             "training federated shard range does not cover its admitted shard";
+    });
+    BOOST_CHECK_EQUAL(session.committedVersion(), 0U);
+    BOOST_CHECK_THROW(session.terminalResult(), std::logic_error);
+    for (const auto& report : *harness.reports)
+      BOOST_CHECK(report.phase != "computing");
+    harness.reports->clear();
+  }
+
+  shard.begin = 0;
+  shard.count = SAMPLES_PER_STEP;
+  harness.sealed = makeSessionPlan(harness.layout, {{0.5f}}, "fedavg", spec);
+  NativeTrainingSession session(makeAdmission(harness));
+  collectReports(harness, session);
+  driveToTerminal(session);
+  BOOST_CHECK_EQUAL(session.committedVersion(), 1U);
+  BOOST_REQUIRE(!harness.reports->empty());
+  const auto progress = nativeParseJson(harness.reports->back().details);
+  BOOST_CHECK_EQUAL(progress.at("local_valid_samples").get<std::uint64_t>(), shard.count);
+}
+
 BOOST_AUTO_TEST_CASE(ExecutionGuardFailureRejectsWithoutCommittingOrSettling)
 {
   FixtureDirectory fixture;
@@ -1241,8 +1278,56 @@ BOOST_AUTO_TEST_CASE(TwoSessionsOnOneGraphStartFromTheirOwnSealedInitialValues)
 }
 
 // ---------------------------------------------------------------------------
-// Result bound
+// Commit, completion and result bounds
 // ---------------------------------------------------------------------------
+
+BOOST_AUTO_TEST_CASE(ReadyDoesNotAuthorizeCommitAfterCancellationOrExpiry)
+{
+  FixtureDirectory fixture;
+  for (const bool expire : {false, true}) {
+    const auto harness = makeHarness(fixture, expire ? "expiry" : "cancel", 1, 0.5f, 1);
+    auto admission = makeAdmission(harness);
+    bool ready = false;
+    admission.progressSink = [&] (const NativeTrainingProgressReport& report) {
+      if (report.phase == "ready")
+        ready = true;
+      BOOST_CHECK_EQUAL(report.completed, 0U);
+    };
+    admission.executionGuard = [&] {
+      if (ready && !expire)
+        throw std::runtime_error("cancelled after ready");
+    };
+    admission.waitDeadline = [&] {
+      using Clock = std::chrono::steady_clock;
+      return ready && expire ? Clock::time_point::min() : Clock::time_point::max();
+    };
+    NativeTrainingSession session(std::move(admission));
+    const auto message = rejectionOf([&] { session.advance(); });
+    BOOST_CHECK(ready);
+    BOOST_CHECK_MESSAGE(contains(message, expire ? "deadline expired" : "cancelled"), message);
+    BOOST_CHECK_EQUAL(session.committedVersion(), 0U);
+    BOOST_CHECK_THROW(session.advance(), std::runtime_error);
+    BOOST_CHECK_THROW(session.terminalResult(), std::logic_error);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(FailedCompletionReportCannotTurnIntoSuccessOnRepeatedAdvance)
+{
+  FixtureDirectory fixture;
+  const auto harness = makeHarness(fixture, "complete", 1, 0.5f, 1);
+  NativeTrainingSession session(makeAdmission(harness));
+  session.setProgressSink([] (const NativeTrainingProgressReport& report) {
+    if (report.phase == "complete")
+      throw std::runtime_error("completion report failed");
+  });
+  BOOST_REQUIRE(session.advance().state == NativeTrainingAdvance::LocalExecution);
+  for (unsigned i = 0; i < 2; ++i) {
+    BOOST_CHECK_EQUAL(rejectionOf([&] { session.advance(); }), "completion report failed");
+    BOOST_CHECK(!session.terminal());
+    BOOST_CHECK_THROW(session.terminalResult(), std::logic_error);
+  }
+  BOOST_CHECK_EQUAL(session.committedVersion(), 1U);
+}
 
 BOOST_AUTO_TEST_CASE(ResultLargerThanTheSealedBoundIsRejected)
 {

@@ -26,6 +26,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-decision-log.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-provider-session.hpp"
@@ -278,6 +279,7 @@ struct Outcome
   unsigned sessionFactoryCalls = 0;
   unsigned shardLoads = 0;
   unsigned reusePublications = 0;
+  bool durableDecision = false;
   std::vector<ndn_service_framework::CollaborationMemberStatus> trainingStatuses;
   /** Newest training report the Provider retained for this key after the
    *  invocation. A member status is keyed by (role, operation id) and only the
@@ -564,6 +566,10 @@ public:
     if (options.withTrainingConfig) {
       NativeTrainingProviderConfig training;
       training.maxProgramMaterialBytes = options.maxProgramMaterialBytes;
+      training.decisionLogDirectory = m_root / "decisions";
+      training.decisionRequestValidityMs = 120000;
+      training.decisionReplayWindowMs = 1000;
+      training.decisionMaxRecords = spec.steps.size();
       config.training = training;
     }
     if (options.withSessionFactory) {
@@ -576,7 +582,8 @@ public:
         requestBinding.initializerDigest, requestBinding.frozenBaseDigest,
         requestBinding.trainingSourceDigest, digestOf("handler-foreign-graph"), sizes);
       config.trainingSessionPreparationFactory =
-        [sessionCalls, shardSource, material, otherPlan, foreignPlan, options]
+        [sessionCalls, shardSource, material, otherPlan, foreignPlan, options,
+         training = config.training]
         (NativeTrainingRoleAdmission admission) -> std::shared_ptr<NativeModelRunner> {
           sessionCalls->fetch_add(1);
           if (options.session == Options::Session::Null) {
@@ -587,7 +594,7 @@ public:
           }
           if (options.session == Options::Session::Production) {
             admission.shards = shardSource;
-            return makeNativeTrainingSessionRunner(std::move(admission));
+            return makeNativeTrainingSessionRunner(std::move(admission), training.value());
           }
           // Every mismatch case builds its own session so that exactly one
           // sealed binding field differs from the handler's expectation.
@@ -716,6 +723,14 @@ public:
     outcome.sessionFactoryCalls = sessionCalls->load();
     outcome.shardLoads = shardSource->loads();
     outcome.reusePublications = reusePublications->load();
+    if (std::filesystem::exists(m_root / "decisions")) {
+      TrainingDecisionLog::Options log;
+      log.directory = m_root / "decisions";
+      log.maxRecords = plan.totalSteps();
+      const TrainingDecisionLog reopened(std::move(log));
+      outcome.durableDecision = reopened.lookup({roleBinding.planDigest, REQUEST_ID, 1, 1}) ==
+                                TrainingDecisionLookup::Decided;
+    }
     if (const auto status = provider.getSelectionExecutionStatus(assignment.selectionDigest)) {
       for (const auto& member : status->memberStatuses) {
         if (member.operation != "training") continue;
@@ -1147,6 +1162,7 @@ BOOST_AUTO_TEST_CASE(TrainingRoleRunnerIsNeverPublishedToTheReuseCache)
   BOOST_REQUIRE(outcome.statisticsObserved);
   BOOST_CHECK_EQUAL(outcome.sessionFactoryCalls, 1U);
   BOOST_CHECK_EQUAL(outcome.shardLoads, 1U);
+  BOOST_CHECK(outcome.durableDecision);
   for (const auto* phase : {"training-shard", "training-compute", "training-update",
                             "training-commit", "training-release"}) {
     BOOST_REQUIRE_MESSAGE(outcome.work.phases.count(phase), "missing phase " << phase);

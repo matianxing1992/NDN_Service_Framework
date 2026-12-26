@@ -142,10 +142,10 @@ struct NativeTrainingProviderConfig
     std::string tpmLocator;
   };
   std::optional<CheckpointKeys> checkpointKeys;
-  /** Restricted directory of the restart-surviving decision records. Empty
-   *  means this Provider keeps no decision record. */
+  /** Restricted directory for durable decisions. Required for every Selection,
+   *  including roles that save no snapshot. */
   std::filesystem::path decisionLogDirectory;
-  /** Validity of the request a decision record belongs to. */
+  /** Must cover the remaining Selection lifetime before the replay window. */
   std::uint64_t decisionRequestValidityMs = 0;
   /** Replay window that follows the request validity. */
   std::uint64_t decisionReplayWindowMs = 0;
@@ -223,9 +223,9 @@ makeNativeTrainingCheckpointing(const NativeTrainingRoleAdmission& admission,
  * role position, the reconstructed program must match that binding's program,
  * layout, initializer and frozen-base digests, every shard the plan assigns to
  * this role must be authorized by the binding, and only the sealed terminal
- * owner may claim to answer. The configured decision log of this attempt and
- * the earliest admitted deadline are attached here; an omitted configuration
- * attaches no port at all. No sample is read here.
+ * owner may claim to answer. A Selection requires a decision log covering
+ * its lifetime and plan. A local role without a Selection deadline can run
+ * in memory. No sample is read here.
  *
  * @throws std::invalid_argument on any disagreement.
  */

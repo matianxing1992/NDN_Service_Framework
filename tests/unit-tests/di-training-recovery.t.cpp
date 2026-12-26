@@ -23,6 +23,9 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModel.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/Runtime.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/api.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-checkpoint.hpp"
@@ -88,12 +91,6 @@ constexpr char SAVER_IDENTITY[] = "/provider-trainer-0";
 constexpr char SAVER_PREFIX[] = "/provider-trainer-0";
 /** Validity every case gives one saved snapshot. */
 constexpr std::uint64_t SNAPSHOT_VALIDITY_MS = 60000;
-
-/** One publish whose outcome the caller cannot know. */
-struct InjectedPublishFault : std::runtime_error
-{
-  using std::runtime_error::runtime_error;
-};
 
 /** Injectable wall clock in milliseconds. */
 struct TestClock
@@ -779,9 +776,6 @@ public:
       fulfill(name);
     if (publicationFault)
       publicationFault(edge.operationKind, m_objects.at(name), true);
-    // The object is stored and delivered, but the writer cannot know that.
-    if (m_failPublishAfterStore.erase(edge.operationKind) != 0)
-      throw InjectedPublishFault("training object publish outcome is unknown: " + name);
   }
 
   bool
@@ -844,14 +838,6 @@ public:
   {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_drop.insert(name);
-  }
-
-  /** Store the next object of one kind and then report an unknown outcome. */
-  void
-  failPublishAfterStoreOnce(const std::string& kind)
-  {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_failPublishAfterStore.insert(kind);
   }
 
   /** Settle every outstanding read with an error; no reader may stay parked. */
@@ -1010,7 +996,6 @@ private:
   std::set<std::string> m_hold;
   std::set<std::string> m_drop;
   std::set<std::string> m_failOnce;
-  std::set<std::string> m_failPublishAfterStore;
   std::vector<std::string> m_teardown;
   std::vector<PublishedObject> m_published;
 };
@@ -1102,15 +1087,12 @@ struct Drive
   std::string failure;
   std::string failedRole;
   unsigned advances = 0;
-  /** Injected publish faults the drive continued over. */
-  unsigned injectedFaults = 0;
   bool stopped = false;
 };
 
 /**
  * Advance every role until all of them are terminal, one of them fails, or
- * `stop` holds.  An injected publish fault is continued over, because the
- * session must resolve an unknown publish outcome from its own record.
+ * `stop` holds. As in the Provider worker, an exception ends the attempt.
  */
 Drive
 driveSessions(std::vector<std::shared_ptr<NativeTrainingSession>>& sessions,
@@ -1131,10 +1113,6 @@ driveSessions(std::vector<std::shared_ptr<NativeTrainingSession>>& sessions,
           done[index] = true;
           continue;
         }
-        pending = true;
-      }
-      catch (const InjectedPublishFault&) {
-        ++drive.injectedFaults;
         pending = true;
       }
       catch (const std::exception& error) {
@@ -2277,11 +2255,15 @@ BOOST_AUTO_TEST_CASE(CoordinatorReusesThePublishedDecisionPackageWithinOneAttemp
 
   // The first decision package is stored and delivered, but the coordinator
   // cannot know that its publication succeeded.
-  owner.io->failPublishAfterStoreOnce("DECISION");
+  unsigned attempts = 0;
+  owner.io->publicationFault = [&] (const auto& kind, const TensorBundle&, bool sent) {
+    if (kind == "DECISION" && sent && ++attempts == 1)
+      throw std::runtime_error("training object publish outcome is unknown");
+  };
   const auto drive = driveSessions(owner.sessions);
   BOOST_REQUIRE_MESSAGE(!drive.failed, "unexpected rejection: " + drive.failure);
   BOOST_CHECK(drive.completed);
-  BOOST_CHECK_EQUAL(drive.injectedFaults, 1U);
+  BOOST_CHECK_EQUAL(attempts, 2U);
 
   // The already published package is reused; it is never republished under its
   // original name, and the attempt still reaches its plan's end.
@@ -2576,8 +2558,27 @@ BOOST_AUTO_TEST_CASE(RestoreContinuesFromTheSnapshotAndMatchesContinuousExecutio
     BOOST_CHECK_EQUAL(reports.front().total, 4U);
     BOOST_CHECK_EQUAL(reports.back().phase, std::string("complete"));
     BOOST_CHECK_EQUAL(reports.back().completed, 4U);
-    for (const auto& report : reports)
+    const auto matches = [&] (const NativeJson& details) {
+      return NativeTrainingProgressReport::matchesPlan(details, session.role(), *branch.plan);
+    };
+    for (const auto& report : reports) {
       BOOST_CHECK_GE(report.completed, 2U);
+      BOOST_CHECK(matches(nativeParseJson(report.details)));
+    }
+    const auto complete = nativeParseJson(reports.back().details);
+    const auto reject = [&] (const auto& key, const auto& value) {
+      auto invalid = complete;
+      invalid[key] = value;
+      BOOST_CHECK(!matches(invalid));
+    };
+    reject("loss_basis", index == 0 ? "local" : "global");
+    reject("role", index == 0 ? "trainer-1" : "trainer-0");
+    reject("total", 5U);
+    reject("completed", 5U);
+    reject("completed", 3U);
+    reject("sequence", 0U);
+    reject("schema", 1U);
+    reject("failure_boundary", false);
   }
   BOOST_CHECK_EQUAL(branchOwner.sessions.front()->latestSnapshotReference().empty(), false);
 
@@ -2680,12 +2681,56 @@ BOOST_AUTO_TEST_CASE(FedAvgLoraRestoresRoundTwoOverStartAndMatchesContinuousExec
   BOOST_REQUIRE_EQUAL(result.at("final_version").get<std::uint64_t>(), 4U);
   BOOST_REQUIRE(!result.contains("optimizer_digest"));
   BOOST_REQUIRE(parameters != initialParameters(original));
+
+  // Exercise the requester with a real protected reference. Vary the restore
+  // point and save interval independently of the four-round session below.
+  const auto checkReference = [&] (std::uint64_t restored, std::uint64_t interval, bool due) {
+    const auto& plan = *original.plan;
+    auto expected = std::make_shared<TrainingResultExpectation>();
+    expected->programDigest = plan.programDigest;
+    expected->layoutDigest = plan.layoutDigest;
+    expected->initializerDigest = plan.initializerDigest;
+    expected->frozenBaseDigest = plan.frozenBaseDigest;
+    expected->totalSteps = plan.totalSteps();
+    expected->memberCount = plan.spec.replicas;
+    expected->maxResultBytes = plan.spec.maxResultBytes;
+    expected->expectsRestore = restored != 0;
+    expected->checkpointEvery = interval;
+    for (const auto& parameter : original.layout.parameters)
+      expected->parameters.push_back({parameter.name, parameter.shape});
+    const auto validate = [&] (bool includeReference) {
+      auto row = result;
+      if (restored != 0)
+        row["restored_version"] = restored;
+      if (!includeReference)
+        row.erase("checkpoint");
+      const auto wire = nativeCanonicalJson(row);
+      Result reply;
+      reply.requestId = original.requestId;
+      reply.trainingExpectation = expected;
+      reply.payload.assign(wire.begin(), wire.end());
+      reply.training();
+    };
+    BOOST_TEST_CONTEXT("restored=" << restored << " interval=" << interval) {
+      BOOST_CHECK_NO_THROW(validate(due));
+      BOOST_CHECK_EXCEPTION(validate(!due), DiError, [] (const DiError& error) {
+        return error.code() == "TRAINING_RESULT_STATE_MISMATCH";
+      });
+    }
+  };
+  checkReference(0, 2, true);  // checkpointOnce keeps the round-two reference.
+  checkReference(4, 2, false); // Restoring the final round performs no new commits.
+  checkReference(3, 3, false); // The only save point belongs to the old request.
+  checkReference(2, 3, true);  // Round three saved before the final round.
+  checkReference(2, 2, true);  // Round four itself is a save point.
+  checkReference(2, 0, false);
+
   for (const auto& session : continuous.sessions)
     session->release();
 
   options.requestSuffix = "-branch";
   options.attemptEpoch = RESTORE_ATTEMPT_EPOCH;
-  options.checkpointEvery = 0;
+  options.checkpointEvery = shape.steps;
   options.checkpointOnce = false;
   options.protectedRestore = TrainingRestoreReferenceV1::fromCanonicalJson(
     nativeCanonicalJson(result.at("checkpoint")));
@@ -2741,6 +2786,52 @@ BOOST_AUTO_TEST_CASE(FedAvgLoraRestoresRoundTwoOverStartAndMatchesContinuousExec
                                           probe, 4);
   BOOST_CHECK_SMALL(maxDifference(actual, productPredictions(original, parameters, probe, 4)),
                     1e-6);
+
+  // Restore the final checkpoint under another request. No update remains,
+  // but the coordinator still needs every member to confirm the restore START.
+  const auto saved = resultJson(*resumed.sessions.front());
+  BOOST_REQUIRE(saved.contains("checkpoint"));
+  for (const auto& session : resumed.sessions)
+    session->release();
+  options.requestSuffix = "-terminal";
+  ++options.attemptEpoch;
+  options.protectedRestore = TrainingRestoreReferenceV1::fromCanonicalJson(
+    nativeCanonicalJson(saved.at("checkpoint")));
+  options.restoreReference = options.protectedRestore->snapshotDigest;
+  const auto endpoint = makeLoraMlpFixture(directory, "fedavg-lora", shape, samples, options);
+  RecoverySessions restored;
+  makeSessions(endpoint, restored, [&] (std::uint64_t role) {
+    SessionPorts ports;
+    if (role == 0)
+      ports.checkpointing = coordinator(endpoint);
+    return ports;
+  });
+  restored.io->publicationFault = [&] (const auto& kind, const TensorBundle& bundle, bool sent) {
+    if (sent && kind == "COMPLETE") {
+      const auto facts = admitTrainingObject(bundle, kind).facts;
+      BOOST_CHECK_EQUAL(facts.parentVersion, 0U);
+      BOOST_CHECK_EQUAL(facts.version, shape.steps);
+      BOOST_CHECK_EQUAL(facts.advanceDigest, options.restoreReference);
+    }
+  };
+  const auto& leader = restored.sessions.front();
+  BOOST_REQUIRE(leader->advance().state == NativeTrainingAdvance::Wait);
+  BOOST_CHECK_THROW(leader->terminalResult(), std::logic_error);
+  BOOST_CHECK(!restored.io->publishedAny("COMPLETE"));
+  const auto finalDrive = driveSessions(restored.sessions);
+  BOOST_REQUIRE_MESSAGE(finalDrive.completed, finalDrive.failure);
+  BOOST_CHECK_EQUAL(restored.io->publishesOfKind("START"), 1U);
+  BOOST_CHECK_EQUAL(restored.io->publishesOfKind("COMPLETE"), shape.replicas - 1);
+  BOOST_CHECK(!restored.io->publishedAny("DECISION"));
+  BOOST_CHECK(!restored.io->publishedAny("ADVANCE"));
+  BOOST_CHECK_EQUAL(endpoint.shards->loads(), 0U);
+  for (const auto& session : restored.sessions) {
+    const auto final = resultJson(*session);
+    BOOST_CHECK_EQUAL(final.at("restored_version").get<std::uint64_t>(), shape.steps);
+    BOOST_CHECK_EQUAL(final.at("final_version").get<std::uint64_t>(), shape.steps);
+    BOOST_CHECK(final.at("parameters") == result.at("parameters"));
+    BOOST_CHECK(!final.contains("checkpoint"));
+  }
 }
 
 BOOST_AUTO_TEST_CASE(RestoreRequiresANewRequestANewAttemptAndATerminatedOriginal)
@@ -3118,10 +3209,11 @@ runFaultChild(const std::filesystem::path& root, const std::string& fault)
     }
     auto ports = faultSessionPorts(fixture, role, root, clock,
                                    std::make_shared<TrainingDecisionLog>(std::move(log)));
-    if (role == 0 && (fault == "lease" || fault == "lost-applied")) {
+    if (role == 0 && (fault == "lease" || fault == "lost-applied" || fault == "lost-decision")) {
       ports.waitDeadline = [&] {
         const auto now = std::chrono::steady_clock::now();
-        const auto expired = fault == "lease" ? owner.io->publishedAny("READY") :
+        const bool expired = fault == "lease" ? owner.io->publishedAny("READY") :
+          fault == "lost-decision" ? owner.io->fetches(applied) > 0 :
           owner.io->fetches(applied) >= 2 && owner.io->publishedAny("APPLIED");
         return earliestDeadline(now + std::chrono::hours(1),
           now + std::chrono::milliseconds(expired ? -1 : 10), now + std::chrono::minutes(1))();
@@ -3129,6 +3221,7 @@ runFaultChild(const std::filesystem::path& root, const std::string& fault)
     }
     return ports;
   });
+  unsigned decisionAttempts = 0;
   owner.io->publicationFault = [&] (const auto& kind, const TensorBundle& bundle, bool sent) {
     if (kind == "READY" && !sent && fault == "before-ready")
       ::_exit(41);
@@ -3138,6 +3231,10 @@ runFaultChild(const std::filesystem::path& root, const std::string& fault)
     }
     if (kind == "DECISION" && !sent && fault == "after-record")
       ::_exit(44);
+    if (kind == "DECISION" && !sent && fault == "lost-decision") {
+      ++decisionAttempts;
+      throw std::runtime_error("training decision never reached the transport");
+    }
   };
   if (fault == "cancel") {
     owner.sessions.front()->setExecutionGuard([&] {
@@ -3168,10 +3265,24 @@ runFaultChild(const std::filesystem::path& root, const std::string& fault)
   BOOST_CHECK_MESSAGE(contains(drive.failure, expectedFailure), drive.failure);
   BOOST_CHECK(!coordinator.terminal());
   BOOST_CHECK_THROW(coordinator.terminalResult(), std::logic_error);
-  const auto committed = fault == "lost-applied" || fault == "save-quota" ? 1U : 0U;
+  const auto committed =
+    fault == "lost-applied" || fault == "lost-decision" || fault == "save-quota" ? 1U : 0U;
   BOOST_CHECK_EQUAL(coordinator.committedVersion(), committed);
-  BOOST_CHECK_EQUAL(owner.io->publishesOfKind("DECISION"), committed);
+  const auto delivered = fault == "lost-decision" ? 0U : committed;
+  BOOST_CHECK_EQUAL(owner.io->publishesOfKind("DECISION"), delivered);
   BOOST_CHECK(!owner.io->publishedAny("ADVANCE"));
+  if (fault == "lost-decision") {
+    BOOST_CHECK_EQUAL(decisionAttempts, 1U);
+    BOOST_CHECK_EQUAL(owner.sessions.back()->committedVersion(), 0U);
+    BOOST_CHECK(!owner.io->publishedAny("APPLIED"));
+  }
+  if (fault == "lost-decision" || fault == "lost-applied") {
+    BOOST_REQUIRE(!owner.reports->front().empty());
+    for (const auto& report : owner.reports->front()) {
+      BOOST_CHECK_EQUAL(report.completed, 0U);
+      BOOST_CHECK_NE(report.phase, "applied");
+    }
+  }
   if (fault == "save-quota") {
     BOOST_CHECK_EQUAL(owner.io->publishes(applied), 1U);
     BOOST_CHECK_EQUAL(owner.sessions.back()->committedVersion(), 1U);
@@ -3216,6 +3327,7 @@ BOOST_AUTO_TEST_CASE(ProcessFaultsPreserveCommittedBoundaries)
     {"before-ready", 41, 0, 0}, {"after-ready", 42, 0, 0},
     {"before-record", 43, 0, 0}, {"after-record", 44, 1, 0},
     {"cancel", 0, 0, 0}, {"lease", 0, 0, 0},
+    {"lost-decision", 0, 1, 0},
     {"lost-applied", 0, 1, 1}, {"retry-applied", 0, 4, 4}, {"save-quota", 0, 1, 1}
   };
   for (const auto& scenario : cases) {

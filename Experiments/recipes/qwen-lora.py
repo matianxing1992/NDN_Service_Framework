@@ -373,6 +373,14 @@ def export(args):
         raise FileExistsError(args.adapter)
     with tempfile.TemporaryDirectory(dir=args.adapter.parent) as temporary:
         stage = Path(temporary)
+        native = stage / "native"
+        native.mkdir()
+        (native / "program.json").write_bytes(manifest["program_canonical_json"].encode("utf-8"))
+        (native / "training-result.bin").write_bytes(path.read_bytes())
+        if ("sha256:" + file_digest(native / "program.json") != result["program_digest"] or
+                "sha256:" + file_digest(native / "training-result.bin") != digest):
+            raise ValueError("native reload files differ from the installed training receipt")
+        (native / "expected-digest.txt").write_text(digest + "\n", encoding="ascii")
         write_peft(stage, result["parameters"])
         metrics = evaluate(args, stage, recipe)
         receipt = dict(result_digest=digest, parameter_digest=result["parameter_digest"],

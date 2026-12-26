@@ -669,10 +669,15 @@ validateTrainingResult(const TrainingResult& result, const std::string& expected
   if (expectation.memberCount != 0 && result.memberCount != expectation.memberCount)
     mismatch("TRAINING_RESULT_MEMBER_MISMATCH",
              "training result member count differs from the plan's replicas");
+  // Only commits after restore can publish a checkpoint for this request.
+  // checkpointOnce keeps the first such reference instead of the last.
+  const auto interval = expectation.checkpointEvery;
+  const bool checkpointDue = interval != 0 &&
+                             result.finalVersion / interval > result.restoredVersion / interval;
   if (expectation.totalSteps != 0 &&
       (expectation.expectsRestore != (result.restoredVersion != 0) ||
        expectation.expectsAdamW != !result.optimizerDigest.empty() ||
-       expectation.expectsCheckpoint != result.checkpoint.has_value()))
+       checkpointDue != result.checkpoint.has_value()))
     mismatch("TRAINING_RESULT_STATE_MISMATCH",
              "training result state differs from the requested optimizer or checkpoint policy");
   if (result.parameters.size() != expectation.parameters.size())
@@ -1942,7 +1947,7 @@ PreparedModel::requestTrainingInternal(const TrainingSpec& spec,
   expectation->totalSteps = spec.totalSteps();
   expectation->memberCount = spec.replicas;
   expectation->expectsAdamW = spec.optimizer.kind == TrainingOptimizerKind::AdamW;
-  expectation->expectsCheckpoint = spec.checkpointEvery != 0;
+  expectation->checkpointEvery = spec.checkpointEvery;
   expectation->expectsRestore = spec.restore.has_value();
   expectation->maxResultBytes = spec.maxResultBytes;
 

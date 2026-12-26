@@ -977,6 +977,22 @@ makeNativeTrainingCheckpointing(const NativeTrainingRoleAdmission& admission,
                                 const NativeTrainingProviderConfig& config)
 {
   NativeTrainingCheckpointing ports;
+  const auto& plan = *admission.plan;
+  if (admission.requestDeadlineMs != 0) {
+    require(!config.decisionLogDirectory.empty(),
+            "training Selection requires a durable decision log");
+    const auto now = defaultNowMs();
+    const auto remaining =
+      admission.requestDeadlineMs > now ? admission.requestDeadlineMs - now : 0;
+    require(config.decisionRequestValidityMs >= remaining,
+            "training decision validity does not cover the Selection lifetime");
+    // A restore reference does not expose the cursor. record() enforces the
+    // actual remaining quota under the cross-process lock on every write.
+    if (plan.spec.restoreReference.empty()) {
+      require(config.decisionMaxRecords >= plan.totalSteps(),
+              "training decision log capacity is smaller than the plan");
+    }
+  }
   if (!config.decisionLogDirectory.empty()) {
     TrainingDecisionLog::Options options;
     options.directory = config.decisionLogDirectory;
@@ -985,7 +1001,6 @@ makeNativeTrainingCheckpointing(const NativeTrainingRoleAdmission& admission,
     options.maxRecords = config.decisionMaxRecords;
     ports.decisions = std::make_shared<TrainingDecisionLog>(std::move(options));
   }
-  const auto& plan = *admission.plan;
   const auto& spec = plan.spec;
   if (admission.role != plan.coordinatorRole() ||
       (spec.checkpointEvery == 0 && spec.restoreReference.empty()))

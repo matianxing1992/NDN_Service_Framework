@@ -448,29 +448,22 @@ TrainingSpec::validate() const
           throw std::invalid_argument("training step batch count exceeds accumulation");
         perRole[role].push_back(range);
       }
-      for (std::size_t left = 0; left < replicas; ++left)
-        for (std::size_t right = left + 1; right < replicas; ++right) {
-          const auto& a = step.ranges[left].range;
-          const auto& b = step.ranges[right].range;
-          if (!sameShardIdentity(a, b)) continue;
-          if (a.begin < b.begin + b.count && b.begin < a.begin + a.count)
-            throw std::invalid_argument("training step assigns an overlapping sample range");
-        }
     }
     for (std::size_t role = 0; role < roles.size(); ++role) {
-      auto ranges = perRole[role];
+      const auto& owned = roles[role].shard;
+      auto& ranges = perRole[role];
       std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
         return std::tie(a.begin, a.count) < std::tie(b.begin, b.count);
       });
-      std::uint64_t covered = 0;
+      auto next = owned.begin;
       for (const auto& range : ranges) {
-        if (covered > range.begin)
+        if (range.begin < next)
           throw std::invalid_argument("training step ranges overlap within a role");
-        covered = range.begin + range.count;
+        if (range.begin > next)
+          throw std::invalid_argument("training step ranges leave a gap within a role");
+        next = range.begin + range.count;
       }
-      if (covered != roles[role].shard.begin + roles[role].shard.count ||
-          covered - roles[role].shard.begin != roles[role].shard.count ||
-          ranges.front().begin != roles[role].shard.begin)
+      if (next != owned.begin + owned.count)
         throw std::invalid_argument("training step ranges do not cover the role's owned range");
     }
   }
@@ -485,10 +478,20 @@ TrainingSpec::validate() const
       throw std::invalid_argument("federated training does not accumulate gradients");
     if (optimizer.kind != TrainingOptimizerKind::Sgd || optimizer.weightDecay != 0.0)
       throw std::invalid_argument("federated training requires no-momentum local SGD without decay");
-    for (std::size_t left = 0; left < roles.size(); ++left)
-      for (std::size_t right = left + 1; right < roles.size(); ++right)
-        if (sameShardIdentity(roles[left].shard, roles[right].shard))
-          throw std::invalid_argument("federated training roles must own distinct local shards");
+  }
+  // Compare ownership across the whole plan. Two roles can revisit the same
+  // sample in different steps even when each individual step is disjoint.
+  for (std::size_t left = 0; left < roles.size(); ++left) {
+    const auto& a = roles[left].shard;
+    for (std::size_t right = left + 1; right < roles.size(); ++right) {
+      const auto& b = roles[right].shard;
+      if (!sameShardIdentity(a, b))
+        continue;
+      if (mode == TrainingReplicaMode::FedAvg)
+        throw std::invalid_argument("federated training roles must own distinct local shards");
+      if (a.begin < b.begin + b.count && b.begin < a.begin + a.count)
+        throw std::invalid_argument("training step assigns an overlapping sample range");
+    }
   }
   if (checkpointOnce && checkpointEvery == 0)
     throw std::invalid_argument("training single checkpoint requires a save interval");

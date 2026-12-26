@@ -172,8 +172,9 @@ struct TrainingResultExpectation
   std::uint64_t totalSteps = 0;
   /** Replica count of the sealed plan. */
   std::uint64_t memberCount = 0;
+  /** Save interval for newly committed versions. Zero disables saving. */
+  std::uint64_t checkpointEvery = 0;
   bool expectsAdamW = false;
-  bool expectsCheckpoint = false;
   bool expectsRestore = false;
   /** Encoded result bound of the request description. */
   std::uint64_t maxResultBytes = 0;

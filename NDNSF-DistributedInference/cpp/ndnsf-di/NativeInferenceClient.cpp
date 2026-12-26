@@ -13,6 +13,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-cancellation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-replica-strategy.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/DecodeStateIdentity.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
@@ -938,14 +939,10 @@ struct NativeInferenceHandle::Operation
   /** One member's last accepted training progress sample. */
   struct TrainingProgressRole
   {
-    bool known = false;
-    bool expired = false;
+    std::uint64_t expiresAtMs = 0;
     std::uint64_t sequence = 0;
     std::uint64_t completed = 0;
-    std::uint64_t total = 0;
     std::string phase;
-    std::string lossBasis;
-    std::string latestSnapshotDigest;
     std::string failureBoundary;
   };
 
@@ -962,13 +959,6 @@ struct NativeInferenceHandle::Operation
     /** Providers with one outstanding QuerySelectionStatus. */
     std::set<std::string> queriesInFlight;
     bool queriesDisabled = false;
-    /** Monotone global counters reported by the coordinator. */
-    bool completedKnown = false;
-    std::uint64_t completed = 0;
-    bool totalKnown = false;
-    std::uint64_t total = 0;
-    std::string phase;
-    std::string failureBoundary;
   } trainingProgress;
   std::function<void()> cancelTrainingProgressRefresh;
 
@@ -1179,29 +1169,8 @@ makeTerminalEvent(const NativeInferenceHandle::Operation& operation)
 // Training progress consumption.
 // ---------------------------------------------------------------------------
 
-constexpr char NATIVE_TRAINING_PROGRESS_SCHEMA[] = "ndnsf-di-training-progress-v1";
 constexpr std::chrono::milliseconds NATIVE_TRAINING_PROGRESS_INTERVAL{1000};
 constexpr int NATIVE_TRAINING_PROGRESS_QUERY_TIMEOUT_MS = 500;
-
-bool
-nativeTrainingPhaseKnown(const std::string& phase)
-{
-  return phase == "start" || phase == "restored" || phase == "computing" || phase == "ready" ||
-         phase == "applied" || phase == "advance" || phase == "complete" ||
-         phase == "failed";
-}
-
-/** Monotone ordering of the reported phases; a later sample never lowers it. */
-std::uint64_t
-nativeTrainingPhaseRank(const std::string& phase)
-{
-  if (phase == "computing") return 1;
-  if (phase == "ready") return 2;
-  if (phase == "applied") return 3;
-  if (phase == "advance") return 4;
-  if (phase == "complete" || phase == "failed") return 5;
-  return 0;
-}
 
 std::uint64_t
 nativeWallClockMs()
@@ -1221,26 +1190,12 @@ consumeTrainingProgressStatus(const std::shared_ptr<NativeInferenceHandle::Opera
                               std::uint64_t attempt)
 {
   std::string coreRequestId;
-  std::string trainingPlanDigest;
   {
     std::lock_guard<std::mutex> lock(operation->mutex);
     if (operation->cancelled->load() || operation->attempt != attempt ||
         operation->phase == DiRequestPhase::Terminal || !operation->planned)
       return;
     coreRequestId = operation->coreRequestId;
-    // A training progress report carries the sealed training-template digest
-    // (NativeTrainingRoleBindingV1::planDigest), which is a different identity
-    // from the DI execution-plan digest and must not be compared here. Every
-    // sealed role of one training plan binds the same template, so read it from
-    // the committed role contracts.
-    for (const auto& [role, contract] : operation->planned->sealed.core.roleContracts()) {
-      if (contract.trainingBinding && !contract.trainingBinding->planDigest.empty()) {
-        trainingPlanDigest = contract.trainingBinding->planDigest;
-        break;
-      }
-    }
-    if (trainingPlanDigest.empty())
-      return;
   }
   if (status.requestId.toUri() != coreRequestId)
     return;
@@ -1272,7 +1227,9 @@ consumeTrainingProgressStatus(const std::shared_ptr<NativeInferenceHandle::Opera
     if (!member.providerName.equals(status.providerName) ||
         member.requestId.toUri() != coreRequestId ||
         member.selectionDigest != status.selectionDigest || member.attempt != attempt ||
-        member.detailsSchema != NATIVE_TRAINING_PROGRESS_SCHEMA || member.detailsPayload.empty())
+        member.operation != "training" ||
+        member.detailsSchema != NATIVE_TRAINING_PROGRESS_SCHEMA_V1 ||
+        member.detailsPayload.empty() || member.expiresAtMs <= nowMs)
       continue;
     NativeJson details;
     try {
@@ -1282,67 +1239,33 @@ consumeTrainingProgressStatus(const std::shared_ptr<NativeInferenceHandle::Opera
     catch (const std::exception&) {
       continue;
     }
-    if (!details.is_object() || details.value("schema", std::string{}) !=
-        NATIVE_TRAINING_PROGRESS_SCHEMA)
-      continue;
-    if (!details.contains("role") || !details.at("role").is_string() ||
-        !details.contains("request_id") || !details.at("request_id").is_string() ||
-        !details.contains("plan_digest") || !details.at("plan_digest").is_string() ||
-        !details.contains("phase") || !details.at("phase").is_string() ||
-        !details.contains("loss_basis") || !details.at("loss_basis").is_string() ||
-        !details.contains("completed") || !details.at("completed").is_number_unsigned() ||
-        !details.contains("total") || !details.at("total").is_number_unsigned() ||
-        !details.contains("sequence") || !details.at("sequence").is_number_unsigned())
-      continue;
-    const auto role = details.at("role").get<std::string>();
-    const auto phase = details.at("phase").get<std::string>();
-    const auto lossBasis = details.at("loss_basis").get<std::string>();
-    if (details.at("request_id").get<std::string>() != coreRequestId ||
-        details.at("plan_digest").get<std::string>() != trainingPlanDigest ||
-        !nativeTrainingPhaseKnown(phase) || (lossBasis != "local" && lossBasis != "global"))
-      continue;
-    const auto completed = details.at("completed").get<std::uint64_t>();
-    const auto total = details.at("total").get<std::uint64_t>();
-    const auto sequence = details.at("sequence").get<std::uint64_t>();
-    const auto expired = member.expiresAtMs != 0 && member.expiresAtMs <= nowMs;
     std::lock_guard<std::mutex> lock(operation->mutex);
+    if (operation->cancelled->load() || operation->attempt != attempt ||
+        operation->phase == DiRequestPhase::Terminal || !operation->planned)
+      return;
+    const auto& core = operation->planned->sealed.core;
+    const auto& plan = core.executionPlan.training;
+    const auto& role = member.role;
     auto& progress = operation->trainingProgress;
     const auto owner = progress.providerByRole.find(role);
-    if (owner == progress.providerByRole.end() || owner->second != provider)
+    const auto contract = core.roleContracts().find(role);
+    if (!plan || owner == progress.providerByRole.end() || owner->second != provider ||
+        contract == core.roleContracts().end() || !contract->second.trainingBinding ||
+        !NativeTrainingProgressReport::matchesPlan(details, role, *plan) ||
+        details.at("request_id") != coreRequestId ||
+        details.at("plan_digest") != contract->second.trainingBinding->planDigest ||
+        details.at("sequence") != member.sequence)
       continue;
+
+    const auto completed = details.at("completed").get<std::uint64_t>();
     auto& entry = progress.roles[role];
-    if (expired) {
-      // An expired sample is unknown, never a stale value.
-      entry.known = false;
-      entry.expired = true;
+    if (member.sequence <= entry.sequence || completed < entry.completed)
       continue;
-    }
-    if (entry.known && sequence <= entry.sequence)
-      continue;
-    entry.known = true;
-    entry.expired = false;
-    entry.sequence = sequence;
+    entry.expiresAtMs = member.expiresAtMs;
+    entry.sequence = member.sequence;
     entry.completed = completed;
-    entry.total = total;
-    entry.phase = phase;
-    entry.lossBasis = lossBasis;
-    entry.latestSnapshotDigest = details.value("latest_snapshot_digest", std::string{});
-    entry.failureBoundary = details.value("failure_boundary", std::string{});
-    if (lossBasis != "global")
-      continue;
-    // The coordinator reports global progress; it never decreases.
-    if (!progress.completedKnown || completed >= progress.completed) {
-      progress.completed = completed;
-      progress.completedKnown = true;
-    }
-    if (!progress.totalKnown) {
-      progress.total = total;
-      progress.totalKnown = true;
-    }
-    if (nativeTrainingPhaseRank(phase) >= nativeTrainingPhaseRank(progress.phase))
-      progress.phase = phase;
-    if (phase == "failed")
-      progress.failureBoundary = entry.failureBoundary;
+    entry.phase = details.at("phase").get<std::string>();
+    entry.failureBoundary = details.at("failure_boundary").get<std::string>();
   }
 }
 
@@ -1386,7 +1309,7 @@ refreshTrainingProgress(const std::shared_ptr<NativeInferenceHandle::Operation>&
       if (digest == progress.selectionDigestByProvider.end() || digest->second.empty())
         continue;
       const auto entry = progress.roles.find(role);
-      if (entry != progress.roles.end() && entry->second.known && !entry->second.expired)
+      if (entry != progress.roles.end() && entry->second.expiresAtMs > nativeWallClockMs())
         continue;
       pending.emplace_back(provider, digest->second);
       progress.queriesInFlight.insert(provider);
@@ -1482,42 +1405,27 @@ applyTrainingProgress(const std::shared_ptr<NativeInferenceHandle::Operation>& o
                       RequestProgress& snapshot)
 {
   std::lock_guard<std::mutex> lock(operation->mutex);
-  if (!operation->options.training)
+  if (!operation->options.training || !operation->planned)
     return;
-  const auto& progress = operation->trainingProgress;
-  // The last validated counters stay visible at a terminal phase: progress
-  // reports the completed global work and the known total alongside the
-  // terminal state. A terminal snapshot never changes phase or failure from a
-  // Provider observation.
-  if (progress.completedKnown)
-    snapshot.completed = progress.completed;
-  if (progress.totalKnown)
-    snapshot.total = progress.total;
+  const auto& plan = operation->planned->sealed.core.executionPlan.training;
+  if (!plan)
+    return;
+  snapshot.total = plan->totalSteps();
   if (snapshot.phase == RequestPhase::SUCCEEDED) {
-    // A committed result means every sealed global update is complete, so a
-    // terminal success reports the full total as its completed work. The
-    // sealed training plan is the authority for that total when no Provider
-    // sample arrived before the request finished; the counters are derived
-    // from the committed plan, never from a status observation.
-    std::uint64_t total = 0;
-    if (progress.totalKnown) {
-      total = progress.total;
-    }
-    else if (operation->planned &&
-             operation->planned->sealed.core.executionPlan.training) {
-      total = operation->planned->sealed.core.executionPlan.training->totalSteps();
-    }
-    if (total != 0) {
-      snapshot.total = total;
-      snapshot.completed = total;
-    }
+    snapshot.completed = snapshot.total;
     return;
   }
+  // Only the coordinator can report an all-member Applied boundary. Keep
+  // sequence numbers after expiry to reject stale observations.
+  const auto& roles = operation->trainingProgress.roles;
+  const auto found = roles.find(plan->coordinatorRole());
+  if (found == roles.end() || found->second.expiresAtMs <= nativeWallClockMs())
+    return;
+  const auto& progress = found->second;
+  snapshot.completed = progress.completed;
   if (snapshot.phase == RequestPhase::FAILED || snapshot.phase == RequestPhase::CANCELLED)
     return;
-  if (!progress.phase.empty() && progress.phase != "start" &&
-      (snapshot.phase == RequestPhase::AWAITING_EXECUTION ||
-       snapshot.phase == RequestPhase::EXECUTING))
+  if (progress.phase != "start" && snapshot.phase == RequestPhase::AWAITING_EXECUTION)
     snapshot.phase = RequestPhase::EXECUTING;
   if (progress.phase == "failed" && snapshot.failureCode.empty()) {
     snapshot.failureCode = "NATIVE_TRAINING_MEMBER_FAILED";

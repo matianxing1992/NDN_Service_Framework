@@ -793,9 +793,9 @@ shards. Each step takes four examples from each shard, one per class. A starts u
 the FP64 AdamW reference at 16, 32 or 48 steps and rates 0.001, 0.003, 0.01 or 0.03.
 The independent reference uses the original quantized projection output. Only the
 parameters read from the distributed result go into the PEFT files. Keep
-`adapter_config.json`, `adapter_model.safetensors` and `routing.json` together. Preserve
-the separate result digest and training program for native SDK reload. Archive statistics
-before retiring the run credentials, temporary shards and activation files.
+`adapter_config.json`, `adapter_model.safetensors` and `routing.json` together. The export
+also saves the exact program, result and expected digest under `native/` for SDK reload.
+Archive statistics before retiring the run credentials, temporary shards and activation files.
 
 ### Compare training layouts and routing prompts
 
@@ -824,7 +824,7 @@ uses the 128 original training examples and [64 new pairs](qwen-lora-pairs-train
 once each. It fixes the original update budget of 32 steps at learning rate 0.01 and
 reports validation metrics for that single setting. Each pair asks for different
 operations on the same material. Preparation checks for duplicate requests across
-the original corpus and all three sets of pairs after Unicode normalization.
+the original corpus and all four sets of pairs after Unicode normalization.
 
 Run the same two-Provider launcher and export steps above with fresh paths. Keep the
 original export as `PREVIOUS`. Set `ADAPTER` to the new export. The following commands
@@ -850,6 +850,6 @@ The report uses `previous` and `previous2` in the order of the baseline argument
 ```sh
 qwen_routing prepare --group-pairs --data-dir "$HOST/grouped"
 # Train with DATA="$HOST/grouped" and export to GROUPED using the commands above.
-qwen_routing benchmark --private-only --audit --adapter "$GROUPED" \
+qwen_routing benchmark --audit --adapter "$GROUPED" \
   --baseline-adapter "$PREVIOUS" --baseline-adapter "$SHUFFLED" --output "$HOST/audit.json"
 ```

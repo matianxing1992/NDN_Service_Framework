@@ -248,14 +248,48 @@ NativeTrainingSession::loadStepShard(std::uint64_t stepIndex) const
     }
     if (range.begin + range.count > step.load.reader->sampleCount())
       throw std::out_of_range("training step range exceeds the admitted shard");
+    // A local FedAvg epoch always traverses every row, even with one replica.
+    if (spec.mode == TrainingReplicaMode::FedAvg &&
+        (range.begin != 0 || range.count != step.load.reader->sampleCount())) {
+      throw std::invalid_argument(
+        "training federated shard range does not cover its admitted shard");
+    }
   }
   return step;
+}
+
+bool
+NativeTrainingProgressReport::matchesPlan(const NativeJson& details, const std::string& role,
+                                          const NativeTrainingPlanV1& plan)
+{
+  const auto hasString = [&] (const char* field) {
+    return details.contains(field) && details.at(field).is_string();
+  };
+  if (!hasString("schema") || details.at("schema") != NATIVE_TRAINING_PROGRESS_SCHEMA_V1 ||
+      !hasString("role") || details.at("role") != role ||
+      !hasString("request_id") || !hasString("plan_digest") || !hasString("phase") ||
+      !hasString("loss_basis") || !hasString("latest_snapshot_digest") ||
+      !hasString("failure_boundary"))
+    return false;
+  for (const auto* field : {"completed", "total", "sequence"}) {
+    if (!details.contains(field) || !details.at(field).is_number_unsigned())
+      return false;
+  }
+  const auto completed = details.at("completed").get<std::uint64_t>();
+  const auto total = plan.totalSteps();
+  const auto* basis = role == plan.coordinatorRole() ? "global" : "local";
+  if (details.at("loss_basis") != basis || details.at("total") != total ||
+      completed > total || details.at("sequence") == 0)
+    return false;
+  const auto& phase = details.at("phase");
+  return phase == "start" || phase == "restored" || phase == "computing" || phase == "ready" ||
+         phase == "applied" || phase == "advance" || phase == "failed" ||
+         (phase == "complete" && completed == total);
 }
 
 void
 NativeTrainingSession::report(const std::string& phase, const std::string& failureBoundary)
 {
-  const auto completed = m_coordinator ? m_committedVersion : m_localSteps;
   const auto sequence = ++m_sequence;
   if (!m_admission.progressSink) return;
   const NativeJson details{
@@ -263,7 +297,7 @@ NativeTrainingSession::report(const std::string& phase, const std::string& failu
     {"request_id", m_admission.requestId},
     {"plan_digest", m_planDigest},
     {"role", m_admission.role},
-    {"completed", completed},
+    {"completed", m_completedSteps},
     {"total", m_totalSteps},
     {"phase", phase},
     {"local_batch", m_localBatches},
@@ -275,7 +309,7 @@ NativeTrainingSession::report(const std::string& phase, const std::string& failu
   NativeTrainingProgressReport entry;
   entry.details = nativeCanonicalJson(details);
   entry.phase = phase;
-  entry.completed = completed;
+  entry.completed = m_completedSteps;
   entry.total = m_totalSteps;
   m_admission.progressSink(entry);
 }
@@ -348,11 +382,11 @@ NativeTrainingSession::finish()
   m_result.assign(wire.begin(), wire.end());
   if (m_coordinator && checkpointing.markCompleted)
     checkpointing.markCompleted();
-  m_terminal = true;
   // Weights, gradients, cursors and optimizer state do not outlive the last
   // committed version; only the encoded result is retained.
   releaseTrainingState();
   report("complete");
+  m_terminal = true;
 }
 
 void
@@ -417,6 +451,8 @@ NativeTrainingSession::commitDecision(TrainingDecisionRecord decision,
                                       const std::vector<float>& candidate)
 {
   NativeWorkScope work(m_statistics, "training-commit", NativeWorkKind::LOCAL);
+  if (m_admission.executionGuard) m_admission.executionGuard();
+  requireWaitNotExpired();
   const auto& log = m_admission.checkpointing.decisions;
   if (!log) {
     m_store->commit(decision, candidate);
@@ -443,6 +479,8 @@ NativeTrainingSession::commitDecision(TrainingDecisionRecord decision,
     }
     return false;
   }
+  if (decision.version <= m_committedVersion)
+    throw std::runtime_error("training decision record disappeared after commit");
   m_store->commit(decision, candidate);
   // Recheck the slot under the cross-process lock. An identical record written
   // since lookup() belongs to another publisher and cannot authorize a new packet.
@@ -505,7 +543,7 @@ NativeTrainingSession::restoreCheckpoint(const std::vector<std::uint8_t>& wire)
   m_state.adam = snapshot.adam;
   m_state.updates = snapshot.updates;
   m_committedVersion = snapshot.completedVersion;
-  m_localSteps = snapshot.completedVersion;
+  m_completedSteps = snapshot.completedVersion;
   m_restoredVersion = snapshot.completedVersion;
   m_latestSnapshotReference = reference;
 }
@@ -1320,11 +1358,13 @@ NativeTrainingSession::advanceMulti()
         break;
       }
       case RoundPhase::Start: {
-        m_roundVersion = m_committedVersion;
-        if (m_roundVersion >= m_totalSteps) {
-          m_phase = RoundPhase::Finished;
+        if (m_committedVersion == m_totalSteps) {
+          // A terminal restore has no update round. Keep the parent version
+          // of the restore START until all roles confirm the snapshot.
+          m_phase = RoundPhase::Complete;
           break;
         }
+        m_roundVersion = m_committedVersion;
         if (m_coordinator) {
           auto facts = baseFacts("START", 0);
           facts.stateDigest = m_store->parameterDigest(m_state.parameters);
@@ -1367,11 +1407,6 @@ NativeTrainingSession::advanceMulti()
           // own working copy: a per-batch mean gradient over the actual valid
           // samples, applied immediately by plain SGD without momentum. No
           // gradient leaves this role between batches or between members.
-          if (range.begin != 0 ||
-              range.count != static_cast<std::uint64_t>(step.load.reader->sampleCount())) {
-            throw std::invalid_argument(
-              "training federated shard range does not cover its admitted shard");
-          }
           TrainingStepStats stats;
           const auto local = m_executor->runFedAvgEpoch(
             m_state, *step.load.reader, static_cast<std::size_t>(range.batchRows), &stats);
@@ -1499,7 +1534,6 @@ NativeTrainingSession::advanceMulti()
         // its publication happen together, and the decision is recorded before
         // it is published.
         std::lock_guard<std::mutex> lock(m_decisionMutex);
-        if (m_admission.executionGuard) m_admission.executionGuard();
         TrainingDecisionRecord decision;
         decision.planDigest = m_planDigest;
         decision.requestId = m_admission.requestId;
@@ -1527,11 +1561,13 @@ NativeTrainingSession::advanceMulti()
             publishObject("DECISION", 0, facts, {});
           }
           catch (const std::exception&) {
-            m_publishOutcomeUnknown = true;
-            throw;
+            if (!m_admission.checkpointing.decisions)
+              throw;
+            // The worker treats exceptions as terminal. Re-enter Decide once
+            // to verify the durable record, then wait for every Applied.
+            return NativeTrainingAdvanceResult{NativeTrainingAdvance::LocalExecution, {}};
           }
         }
-        report("applied");
         m_phase = RoundPhase::Applied;
         break;
       }
@@ -1557,7 +1593,7 @@ NativeTrainingSession::advanceMulti()
         if (publish) {
           m_state = m_candidate;
           m_committedVersion = decision.version;
-          ++m_localSteps;
+          m_completedSteps = decision.version;
         }
         report("applied");
         if (publish) {
@@ -1580,6 +1616,8 @@ NativeTrainingSession::advanceMulti()
         const auto finalStep = m_committedVersion >= m_totalSteps;
         // Every member has Applied, so the replicas are identical at this global
         // boundary and one snapshot may be saved.
+        m_completedSteps = m_committedVersion;
+        report("applied");
         saveCommittedCheckpoint();
         auto facts = baseFacts("ADVANCE", 0);
         facts.version = m_committedVersion;
@@ -1611,12 +1649,7 @@ NativeTrainingSession::advanceMulti()
           nativeCanonicalJson(encodeTrainingObjectFacts(facts)));
         m_previousAdvanceDigest = m_advanceDigest;
         if (finalStep) {
-          auto complete = baseFacts("COMPLETE", 0);
-          complete.version = m_committedVersion;
-          complete.advanceDigest = m_advanceDigest;
-          publishObject("COMPLETE", 0, complete, {});
-          clearRound();
-          m_phase = RoundPhase::Finished;
+          m_phase = RoundPhase::Complete;
           break;
         }
         report("advance");
@@ -1625,15 +1658,24 @@ NativeTrainingSession::advanceMulti()
         return NativeTrainingAdvanceResult{NativeTrainingAdvance::LocalExecution, {}};
       }
       case RoundPhase::Complete: {
-        // A lost final acknowledgement is refetched under the same object name;
-        // the coordinator answers only after every member confirmed the final
-        // Advance.
+        const auto& digest = m_restoredVersion == m_totalSteps
+          ? m_admission.plan->spec.restoreReference : m_advanceDigest;
+        if (!m_coordinator) {
+          auto complete = baseFacts("COMPLETE", 0);
+          complete.version = m_committedVersion;
+          complete.advanceDigest = digest;
+          publishObject("COMPLETE", 0, complete, {});
+          clearRound();
+          m_phase = RoundPhase::Finished;
+          break;
+        }
+        // Refetch lost confirmations under the same object name.
         const auto requests = memberRequests("COMPLETE", true);
         if (const auto wait = awaitObjects(requests)) return *wait;
         for (const auto& request : requests) {
           const auto& facts = m_admitted.at(request.key).facts;
-          if (facts.version != m_committedVersion || facts.advanceDigest != m_advanceDigest)
-            throw std::runtime_error("training completion does not confirm the final Advance");
+          if (facts.version != m_committedVersion || facts.advanceDigest != digest)
+            throw std::runtime_error("training completion does not confirm the final state");
         }
         m_phase = RoundPhase::Finished;
         break;
@@ -1662,8 +1704,6 @@ NativeTrainingSession::advance()
   // advance, because nothing of the attempt may run.
   if (!m_started)
     requireNoRecordedDecisions();
-  // A stale marker must never turn a later failure into a retryable one.
-  m_publishOutcomeUnknown = false;
   try {
     requireWaitNotExpired();
     if (m_admission.executionGuard) m_admission.executionGuard();
@@ -1716,7 +1756,7 @@ NativeTrainingSession::advance()
     if (publish) {
       m_state = std::move(next);
       m_committedVersion = decision.version;
-      ++m_localSteps;
+      m_completedSteps = decision.version;
     }
     report("applied");
     saveCommittedCheckpoint();
@@ -1724,13 +1764,6 @@ NativeTrainingSession::advance()
     return NativeTrainingAdvanceResult{NativeTrainingAdvance::LocalExecution, {}};
   }
   catch (const std::exception& error) {
-    if (m_publishOutcomeUnknown) {
-      // The decision is already recorded, so the next advance resolves the
-      // unknown publish outcome from that record; the attempt is not ended and
-      // nothing is released here.
-      m_publishOutcomeUnknown = false;
-      throw;
-    }
     // Cancellation, an expired attempt and every admission failure release the
     // retained objects and leave no terminal result behind. The failure
     // boundary is recorded separately from any release failure, and every
