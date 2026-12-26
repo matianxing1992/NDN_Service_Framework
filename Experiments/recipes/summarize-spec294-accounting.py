@@ -870,7 +870,8 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
                    "tensor-output-publication", "tensor-manifest-readiness-wait",
                    "role-training", "role-training-wait", "training-compute",
                    "training-update", "training-aggregate", "training-reduce",
-                   "training-parameter-digest", "training-commit",
+                   "training-parameter-digest", "training-ready-optimizer-digest",
+                   "training-result-optimizer-digest", "training-commit",
                    "training-save", "training-restore", "training-release",
                    "training-shard", "training-shard-read", "training-shard-parse",
                    "training-shard-canonical", "training-shard-rows", "training-publish"]
@@ -924,6 +925,8 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             "topologySha256": record.get("topology_sha256"),
             "sites": record.get("sites"),
             "hierarchical": record.get("hierarchical", False),
+            "binaryOptimizerDigest": record.get("configuration", {}).get(
+                "binaryOptimizerDigest", False),
             "service": record.get("service"),
             "namespace": record.get("namespace"),
         },
@@ -988,6 +991,8 @@ def render_table(result: dict) -> str:
     lines.append(f"- candidate={result.get('candidate') or 'unrecorded'} prefix={result['prefix']}")
     lines.append(f"- config: mode={cfg['mode']} replicas={cfg['replicas']} steps={cfg['steps']} "
                  f"rounds={cfg['rounds']} placement={cfg['placement']} dataset={cfg['dataset']}")
+    if cfg.get("hierarchical"):
+        lines.append(f"- binaryOptimizerDigest={cfg.get('binaryOptimizerDigest', False)}")
     report = result["verify"]["report"] or {}
     lines.append(f"- scenario={result.get('scenario') or 'normal'}")
     failure = result.get("failure")

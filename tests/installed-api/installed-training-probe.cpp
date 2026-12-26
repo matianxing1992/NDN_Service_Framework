@@ -1903,6 +1903,7 @@ struct VerifyArguments
   /** "sync-dp" (default) or "fedavg". */
   std::string mode = "sync-dp";
   bool hierarchical = false;
+  bool binaryOptimizerDigest = false;
   /** FedAvg round count. Ignored for a DP plan. */
   std::uint64_t rounds = 3;
   bool adamwResume = false;
@@ -2426,6 +2427,7 @@ runVerify(const VerifyArguments& options)
 
   TrainingSpec spec;
   spec.hierarchical = options.hierarchical;
+  spec.binaryOptimizerDigest = options.binaryOptimizerDigest;
   spec.mode = fedAvg ? TrainingReplicaMode::FedAvg : TrainingReplicaMode::SyncDp;
   spec.replicas = static_cast<std::uint64_t>(roles.size());
   spec.optimizer.kind = TrainingOptimizerKind::Sgd;
@@ -3264,6 +3266,7 @@ printUsage()
     << "       di-training-probe verify --work-root DIR --requester-config DEPLOYMENT.json\n"
     << "                                 [--steps N] [--replicas N]\n"
     << "                                 [--mode sync-dp|fedavg] [--rounds N] [--hierarchical]\n"
+    << "                                 [--binary-optimizer-digest]\n"
     << "                                 [--placement dynamic|fixed]\n"
     << "                                 [--adamw-resume [--restore DIGEST]] [--check-cli]\n"
     << "                                 [--dataset synthetic|digits|qwen] [--check-progress]\n"
@@ -3278,6 +3281,7 @@ printUsage()
     << "  fixture. --adamw-resume requires synthetic DP-2 with four steps.\n"
     << "  --dataset qwen prepares recipe.json, train.onnx and predict.onnx from\n"
     << "  --data-dir for DP-1, DP-2 or DP-4. Verify with the prepared step count.\n"
+    << "  --binary-optimizer-digest requires --dataset qwen --hierarchical during verify.\n"
     << "  Pass the continuous run's restore-digest to --restore in a new process.\n";
 }
 
@@ -3361,6 +3365,7 @@ main(int argc, char** argv)
         else if (option == "--adamw-resume") options.adamwResume = true;
         else if (option == "--restore") options.restoreDigest = value();
         else if (option == "--check-cli") options.checkCli = true;
+        else if (option == "--binary-optimizer-digest") options.binaryOptimizerDigest = true;
         else if (option == "--mode") options.mode = value();
         else if (option == "--hierarchical") options.hierarchical = true;
         else if (option == "--rounds") options.rounds = std::stoull(value());
@@ -3373,6 +3378,11 @@ main(int argc, char** argv)
         else if (option == "--check-progress") options.checkProgress = true;
         else throw std::invalid_argument("unknown option " + option);
       }
+      if (options.binaryOptimizerDigest &&
+          (options.dataset != "qwen" || !options.hierarchical || options.replicas != 4 ||
+           options.mode != "sync-dp"))
+        throw std::invalid_argument(
+          "--binary-optimizer-digest requires --dataset qwen --hierarchical and four replicas");
       if (options.scenario != "normal" && options.scenario != "cancel" &&
           options.scenario != "missing-member" &&
           options.scenario != "unauthorized-shard" &&

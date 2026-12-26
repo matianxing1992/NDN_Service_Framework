@@ -3124,6 +3124,46 @@ def test_hierarchical_gradient_trace_requires_each_edge_and_only_group_crossings
         check(lines)
 
 
+@pytest.mark.parametrize('options, reason', [
+    (['--dataset', 'qwen'], '--binary-optimizer-digest requires'),
+    (['--hierarchical'], '--binary-optimizer-digest requires'),
+    (['--dataset', 'qwen', '--hierarchical', '--providers', '2'], '--hierarchical requires'),
+    (['--dataset', 'qwen', '--hierarchical', '--mode', 'fedavg'], '--hierarchical requires'),
+])
+def test_binary_optimizer_digest_rejects_incompatible_launcher_options(tmp_path, monkeypatch,
+                                                                     options, reason):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    launch = runpy.run_path(str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['main']
+    work = tmp_path / 'run'
+    with pytest.raises(SystemExit, match=reason):
+        launch(['--work-root', str(work), '--providers', '4', '--binary-optimizer-digest', *options])
+    assert not work.exists()
+
+
+@pytest.mark.parametrize('binary', [None, False, True])
+def test_training_accounting_keeps_ready_and_final_optimizer_digests_separate(tmp_path, binary):
+    summarize = runpy.run_path(
+        str(ROOT / 'Experiments/recipes/summarize-spec294-accounting.py'))['summarize_work_root']
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+    record = dict(mode='sync-dp', providers=4, dataset='qwen', hierarchical=True)
+    phases = {'training-parameter-digest': dict(exclusiveWallNs=1100000, wallNs=9900000)}
+    if binary is not None:
+        record['configuration'] = dict(binaryOptimizerDigest=binary)
+        phases['training-ready-optimizer-digest'] = dict(exclusiveWallNs=2300000)
+        phases['training-result-optimizer-digest'] = dict(exclusiveWallNs=4100000)
+    (evidence / 'record.json').write_text(json.dumps(record))
+    row = dict(type='request', role='trainer-0', provider='/test/provider0',
+               workStatistics=dict(phases=phases))
+    (evidence / 'provider-statistics-provider0.jsonl').write_text(json.dumps(row) + '\n')
+    summary = summarize(tmp_path)
+    assert summary['configuration']['binaryOptimizerDigest'] is (binary is True)
+    split = summary['phaseSplitMs']['trainer-0']
+    assert split['training-parameter-digest'] == 1.1
+    assert split['training-ready-optimizer-digest'] == (None if binary is None else 2.3)
+    assert split['training-result-optimizer-digest'] == (None if binary is None else 4.1)
+
+
 def test_training_objects_include_both_leaders_and_one_final_confirmation_per_member():
     import runpy
     estimate = runpy.run_path(

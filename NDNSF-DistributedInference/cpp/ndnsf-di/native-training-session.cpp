@@ -42,6 +42,31 @@ optimizerDigest(const AdamWState& adam)
     {"step", adam.step}, {"m", adam.m}, {"v", adam.v}}));
 }
 
+std::string
+momentDigest(const std::vector<float>& values)
+{
+  static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(values.data());
+  const auto size = values.size() * sizeof(float);
+  const std::uint32_t one = 1;
+  if (*reinterpret_cast<const unsigned char*>(&one) == 1)
+    return nativePlanningDigest(bytes, size);
+
+  std::vector<std::uint8_t> littleEndian(size);
+  for (std::size_t i = 0; i < size; i += sizeof(float))
+    std::reverse_copy(bytes + i, bytes + i + sizeof(float), littleEndian.data() + i);
+  return nativePlanningDigest(littleEndian.data(), size);
+}
+
+// applyTrainingAdamW has already validated equal lengths and finite moments.
+std::string
+binaryReadyOptimizerDigest(const AdamWState& adam)
+{
+  return nativePlanningDigest(nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-ready-adamw-f32le-v1"}, {"step", adam.step},
+    {"count", adam.m.size()}, {"m", momentDigest(adam.m)}, {"v", momentDigest(adam.v)}}));
+}
+
 /** One re-armable wake token: the wait the worker parks on becomes ready as
  *  soon as any outstanding object read settles. The observer only fulfills a
  *  promise, so the Face delivers events and never submits to the worker pool. */
@@ -367,8 +392,10 @@ NativeTrainingSession::finish()
     {"member_count", plan.spec.replicas},
     {"parameters", std::move(table)},
     {"parameter_digest", parameterDigest}};
-  if (plan.spec.optimizer.kind == TrainingOptimizerKind::AdamW)
+  if (plan.spec.optimizer.kind == TrainingOptimizerKind::AdamW) {
+    NativeWorkScope work(m_statistics, "training-result-optimizer-digest", NativeWorkKind::LOCAL);
     result["optimizer_digest"] = optimizerDigest(m_state.adam);
+  }
   if (m_restoredVersion != 0)
     result["restored_version"] = m_restoredVersion;
   const auto& checkpointing = m_admission.checkpointing;
@@ -1180,8 +1207,13 @@ NativeTrainingSession::aggregateContributions(const std::string& kind,
   m_candidate = m_executor->applyUpdate(m_state, gradient);
   NativeWorkScope digestWork(m_statistics, "training-parameter-digest", NativeWorkKind::LOCAL);
   m_candidateDigest = m_store->parameterDigest(m_candidate.parameters);
-  if (m_admission.plan->spec.hierarchical)
-    m_optimizerDigest = optimizerDigest(m_candidate.adam);
+  digestWork.finish();
+  const auto& spec = m_admission.plan->spec;
+  if (spec.hierarchical) {
+    NativeWorkScope ready(m_statistics, "training-ready-optimizer-digest", NativeWorkKind::LOCAL);
+    m_optimizerDigest = spec.binaryOptimizerDigest ? binaryReadyOptimizerDigest(m_candidate.adam)
+                                                  : optimizerDigest(m_candidate.adam);
+  }
 }
 
 void

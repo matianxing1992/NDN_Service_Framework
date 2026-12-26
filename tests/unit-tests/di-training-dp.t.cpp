@@ -251,6 +251,7 @@ struct DpShape
   double learningRate = 0.05;
   bool hierarchical = false;
   TrainingOptimizerKind optimizer = TrainingOptimizerKind::Sgd;
+  bool binaryOptimizerDigest = false;
 };
 
 std::uint64_t
@@ -393,6 +394,7 @@ makeDpFixture(const FixtureDirectory& fixture, const std::string& stem,
   TrainingSpec spec;
   spec.mode = TrainingReplicaMode::SyncDp;
   spec.hierarchical = shape.hierarchical;
+  spec.binaryOptimizerDigest = shape.binaryOptimizerDigest;
   spec.replicas = shape.replicas;
   spec.accumulation = shape.accumulation;
   spec.maxResultBytes = 64ULL << 20;
@@ -1312,6 +1314,8 @@ checkGlobalBatchAcrossReplicas(bool lora)
     BOOST_CHECK_EQUAL(snapshot.activeSpans, 0U);
     for (const auto* name : {"training-shard", "training-update", "training-parameter-digest"})
       BOOST_CHECK_EQUAL(snapshot.phases.at(name).calls, 4U);
+    BOOST_CHECK_EQUAL(snapshot.phases.count("training-ready-optimizer-digest"), 0U);
+    BOOST_CHECK_EQUAL(snapshot.phases.count("training-result-optimizer-digest"), 0U);
     if (owner.sessions.size() == 1)
       BOOST_CHECK_EQUAL(snapshot.phases.count("training-reduce"), 0U);
     else
@@ -1646,16 +1650,43 @@ BOOST_AUTO_TEST_CASE(AggregationSumsInSealedRoleOrderAndDividesOnce)
   BOOST_CHECK_EQUAL(decision.totalValidSamples, samples);
 }
 
-BOOST_AUTO_TEST_CASE(HierarchicalSumsMatchTheCentralGradientAndAdamWAcrossSteps)
+/** Pack individual binary32 words explicitly, independent of the host's byte order. */
+static std::string
+momentDigest(const std::vector<double>& moments)
+{
+  std::vector<std::uint8_t> bytes;
+  for (double moment : moments) {
+    const auto value = static_cast<float>(moment);
+    std::uint32_t bits;
+    static_assert(sizeof(bits) == sizeof(value));
+    std::memcpy(&bits, &value, sizeof(bits));
+    for (unsigned shift = 0; shift < 32; shift += 8)
+      bytes.push_back(static_cast<std::uint8_t>(bits >> shift));
+  }
+  return nativePlanningDigest(bytes.data(), bytes.size());
+}
+
+static std::pair<std::vector<std::string>, std::string>
+checkHierarchicalAdamW(bool binary)
 {
   FixtureDirectory directory;
-  const DpShape shape{4, 3, {1, 2, 3, 4}, 2, 2, 0.001, true, TrainingOptimizerKind::AdamW};
+  const DpShape shape{4, 3, {1, 2, 3, 4}, 2, 2, 0.001, true, TrainingOptimizerKind::AdamW,
+                      binary};
   const auto batch = globalBatch(shape);
   const auto global = mlpGlobalSamples(batch * shape.steps);
   const auto fixture = makeFullMlpFixture(directory, "paired-sums", shape, global);
   const auto roles = fixture.plan->roles();
   DpSessions owner;
   makeSessions(fixture, owner);
+  std::vector<std::shared_ptr<NativeWorkStatistics>> statistics;
+  for (const auto& session : owner.sessions) {
+    auto clock = [tick = std::int64_t{0}] () mutable {
+      ++tick;
+      return NativeWorkClock{2 * tick, tick};
+    };
+    statistics.push_back(std::make_shared<NativeWorkStatistics>(clock));
+    session->setWorkStatistics(statistics.back());
+  }
   const auto complete = derivedObjectName(sealedInputEdge(fixture, roles[0], "COMPLETE",
                                                            roles[3]), shape.steps - 1, 0);
   owner.io->failOnce(complete);
@@ -1664,11 +1695,28 @@ BOOST_AUTO_TEST_CASE(HierarchicalSumsMatchTheCentralGradientAndAdamWAcrossSteps)
   BOOST_CHECK_EQUAL(owner.io->fetches(complete), 2U);
   BOOST_CHECK_EQUAL(owner.io->publishes(complete), 1U);
   BOOST_CHECK(!owner.io->publishedAny("GRADIENT"));
+  for (const auto& stats : statistics) {
+    const auto work = stats->snapshot();
+    BOOST_REQUIRE(work.phaseComplete);
+    BOOST_CHECK_EQUAL(work.activeSpans, 0U);
+    BOOST_CHECK_EQUAL(work.droppedSpans, 0U);
+    for (const auto* name : {"training-parameter-digest", "training-ready-optimizer-digest",
+                             "training-result-optimizer-digest"}) {
+      const auto calls = std::string(name) == "training-result-optimizer-digest" ? 1 : shape.steps;
+      const auto& phase = work.phases.at(name);
+      BOOST_CHECK_EQUAL(phase.calls, calls);
+      BOOST_CHECK_EQUAL(phase.exclusiveWallNs, 2 * calls);
+      BOOST_REQUIRE(phase.exclusiveThreadCpuNs.has_value());
+      BOOST_CHECK_EQUAL(*phase.exclusiveThreadCpuNs, calls);
+    }
+  }
 
   // Each object must be a raw sum over the indicated contiguous rows. The
   // groups have 3 and 7 samples, so averaging their means would be incorrect.
   auto theta = flattenInitial(mlpInitialValues(false));
-  AdamWReferenceState adam;
+  AdamWReferenceState adam, stored;
+  std::vector<std::string> decisions;
+  std::string publicDigest, firstPublicDigest;
   for (std::size_t step = 0; step < shape.steps; ++step) {
     const auto model = fullMlpReference(theta);
     const auto gradient = [&] (std::size_t first, std::size_t count) {
@@ -1692,18 +1740,36 @@ BOOST_AUTO_TEST_CASE(HierarchicalSumsMatchTheCentralGradientAndAdamWAcrossSteps)
         values.insert(values.end(), slice.begin(), slice.end());
       }
       BOOST_CHECK_SMALL(maxViolation(values, expected, 5e-5, 5e-4), 1e-9);
+      return values;
     };
     checkSum("GRADIENT_UP", 1, gradient(1, 2));
     checkSum("GRADIENT_UP", 3, gradient(6, 4));
     checkSum("GRADIENT_GROUP", 0, gradient(0, 3));
     checkSum("GRADIENT_GROUP", 2, gradient(3, 7));
     auto total = gradient(0, batch);
-    checkSum("GRADIENT_DOWN", 0, total);
-    checkSum("GRADIENT_DOWN", 2, total);
+    const auto sum = checkSum("GRADIENT_DOWN", 0, total);
+    BOOST_CHECK(checkSum("GRADIENT_DOWN", 2, total) == sum);
+    // The central FP64 oracle checks the math. For exact state bytes use the
+    // published FP32 sum and round the input and stored moments at each step.
+    std::vector<double> mean;
+    for (float value : sum)
+      mean.push_back(static_cast<float>(static_cast<double>(value) / static_cast<double>(batch)));
+    adamwUpdate(theta, mean, shape.learningRate, 0.9, 0.999, 1e-8, 0.0, stored);
+    for (auto* moments : {&stored.m, &stored.v})
+      for (double& value : *moments)
+        value = static_cast<float>(value);
+    publicDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+      {"step", stored.step}, {"m", stored.m}, {"v", stored.v}}));
+    if (step == 0)
+      firstPublicDigest = publicDigest;
+    const auto expectedDigest = binary ? nativePlanningDigest(nativeCanonicalJson(NativeJson{
+      {"schema", "ndnsf-di-ready-adamw-f32le-v1"}, {"step", stored.step}, {"count", sum.size()},
+      {"m", momentDigest(stored.m)}, {"v", momentDigest(stored.v)}})) : publicDigest;
     const auto down = publishedFacts(owner.io->publishedOf("GRADIENT_DOWN", roles[0]).at(step));
     BOOST_CHECK(down.members == roles);
     BOOST_CHECK(down.contributionSamples == shape.roleStepCounts);
     const auto decision = publishedFacts(owner.io->publishedOf("DECISION", roles[0]).at(step));
+    decisions.push_back(decision.candidateDigest);
     BOOST_CHECK_EQUAL(decision.totalValidSamples, batch);
     for (std::size_t i = 1; i < roles.size(); ++i) {
       const auto ready = publishedFacts(owner.io->publishedOf("READY", roles[i]).at(step));
@@ -1711,7 +1777,7 @@ BOOST_AUTO_TEST_CASE(HierarchicalSumsMatchTheCentralGradientAndAdamWAcrossSteps)
       BOOST_CHECK_EQUAL(ready.contributionDigest, down.contributionDigests.at(i));
       BOOST_CHECK_EQUAL(ready.lossSum, down.contributionLosses.at(i));
       BOOST_CHECK_EQUAL(ready.candidateDigest, decision.candidateDigest);
-      BOOST_CHECK(!ready.optimizerDigest.empty());
+      BOOST_CHECK_EQUAL(ready.optimizerDigest, expectedDigest);
     }
     for (auto& component : total)
       component /= static_cast<double>(batch);
@@ -1723,10 +1789,36 @@ BOOST_AUTO_TEST_CASE(HierarchicalSumsMatchTheCentralGradientAndAdamWAcrossSteps)
     BOOST_CHECK_SMALL(maxViolation(resultParameters(*session), theta, 5e-5, 5e-4), 1e-9);
     const auto result = resultJson(*session);
     BOOST_CHECK_EQUAL(result.at("parameter_digest").get<std::string>(), finalReady.candidateDigest);
-    BOOST_CHECK_EQUAL(result.at("optimizer_digest").get<std::string>(), finalReady.optimizerDigest);
+    BOOST_CHECK_EQUAL(result.at("optimizer_digest").get<std::string>(), publicDigest);
     BOOST_CHECK(session->advance().state == NativeTrainingAdvance::Terminal);
   }
   BOOST_CHECK_EQUAL(owner.io->publishedOf("DECISION", roles[0]).size(), shape.steps);
+  if (binary) {
+    // A correct legacy digest for the exact same moments must not downgrade READY.
+    DpSessions mixed;
+    makeSessions(fixture, mixed);
+    const auto edge = sealedInputEdge(fixture, roles[0], "READY", roles[1]);
+    mixed.io->rewrite(derivedObjectName(edge, 0, 0), roles[0],
+      [firstPublicDigest] (const TensorBundle& bundle) {
+        return rewriteTrainingObject(bundle, "READY", [&] (TrainingObjectFacts& facts) {
+          facts.optimizerDigest = firstPublicDigest;
+        });
+      });
+    const auto failed = driveSessions(mixed.sessions);
+    BOOST_REQUIRE(failed.failed);
+    BOOST_CHECK_EQUAL(failed.failedRole, roles[0]);
+    BOOST_CHECK_MESSAGE(contains(failed.failure, "training READY"), failed.failure);
+    BOOST_CHECK(!mixed.io->publishedAny("DECISION"));
+  }
+  return {decisions, publicDigest};
+}
+
+BOOST_AUTO_TEST_CASE(HierarchicalSumsMatchTheCentralGradientAndAdamWAcrossSteps)
+{
+  const auto legacy = checkHierarchicalAdamW(false);
+  const auto binary = checkHierarchicalAdamW(true);
+  BOOST_CHECK(binary.first == legacy.first);
+  BOOST_CHECK_EQUAL(binary.second, legacy.second);
 }
 
 // ---------------------------------------------------------------------------

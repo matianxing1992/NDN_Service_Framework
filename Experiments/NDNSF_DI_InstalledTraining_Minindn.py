@@ -403,6 +403,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="DP updates (synthetic default 4, Qwen reads recipe.json)")
     parser.add_argument("--hierarchical", action="store_true",
                         help="sum the two local pairs before exchanging gradients between leaders")
+    parser.add_argument("--binary-optimizer-digest", action="store_true",
+                        help="use FP32 moment digests for hierarchical Qwen READY messages")
     parser.add_argument("--mode", choices=("sync-dp", "fedavg"), default="sync-dp",
                         help="training replica mode of the sealed plan the probe submits")
     parser.add_argument("--rounds", type=int, default=3,
@@ -454,6 +456,8 @@ def main(argv: list[str] | None = None) -> int:
                              "work root: round 1 is the cold round and later rounds are warm "
                              "rounds that reuse read-only material with fresh requests")
     args = parser.parse_args(argv)
+    if args.binary_optimizer_digest and (args.dataset != "qwen" or not args.hierarchical):
+        raise SystemExit("--binary-optimizer-digest requires --dataset qwen --hierarchical")
     if args.hierarchical and (args.mode != "sync-dp" or args.providers != 4 or
                               args.dataset == "digits" or args.scenario != "normal"):
         raise SystemExit("--hierarchical requires four synchronous synthetic or Qwen Providers")
@@ -1012,6 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
                                           for item in provider_configurations})
     record["controller_grant_services"] = grant_services
     record["configuration"] = {
+        "binaryOptimizerDigest": args.binary_optimizer_digest,
         "authority": str(authority_config_path), "requester": str(requester_config_path),
         "local_provider": (provider_configurations[0]["config"] if args.providers == 1
                            else [item["config"] for item in provider_configurations]),
@@ -1300,6 +1305,8 @@ def main(argv: list[str] | None = None) -> int:
             verify_base += ["--replicas", str(args.providers)]
         if args.hierarchical:
             verify_base += ["--hierarchical"]
+        if args.binary_optimizer_digest:
+            verify_base += ["--binary-optimizer-digest"]
         if args.placement == "fixed":
             verify_base += ["--placement", "fixed"]
         if args.adamw_resume:

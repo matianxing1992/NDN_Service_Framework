@@ -926,3 +926,19 @@ the inter-site link. Local transfers at the second site have Provider receipts o
 Use the same export command for either strategy. For a short installed smoke test,
 use `--dataset synthetic --providers 4 --steps 2 --hierarchical --verify-repeat 2`
 on the default star.
+
+### Measure the AdamW state check
+
+Repeat the hierarchical Qwen deployment with `--binary-optimizer-digest`.
+The launcher passes this option to verification. Both runs use the same
+prepared data and weights. The default READY digest hashes the canonical JSON
+state. The opt-in digest binds the step, length and separate hashes of both
+ordered FP32 moment vectors in little-endian byte order. Every participant must
+agree on the sealed plan. Public results and checkpoints keep their original
+encoding.
+
+For each trainer and request, compare `training-ready-optimizer-digest` with
+`training-parameter-digest` and the single `training-result-optimizer-digest`.
+The first two phases were previously combined under the parameter phase.
+Use per-request observations for warm repeats and verify each committed
+parameter version and the final optimizer digest before comparing costs.

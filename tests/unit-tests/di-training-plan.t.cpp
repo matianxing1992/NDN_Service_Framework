@@ -16,6 +16,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-checkpoint.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-replica-strategy.hpp"
 
@@ -601,6 +602,45 @@ BOOST_AUTO_TEST_CASE(HierarchicalDiscoveryAndBindingsAgreeOnReadersAndResourceCh
     BOOST_CHECK_THROW(validateNativeTrainingRoleBinding(plan, role, plan.roles().at(index)),
                       std::invalid_argument);
   }
+}
+
+BOOST_AUTO_TEST_CASE(BinaryOptimizerDigestIsSealedOnlyForHierarchicalAdamW)
+{
+  auto binding = makeSyncDpBinding(4);
+  auto& spec = binding.spec;
+  spec.hierarchical = true;
+  spec.optimizer.kind = TrainingOptimizerKind::AdamW;
+  const auto original = buildPlan(spec, binding.geometry, binding.parameterByteSizes);
+  BOOST_CHECK(!nativeParseJson(spec.canonicalJson()).contains("binary_optimizer_digest"));
+
+  spec.binaryOptimizerDigest = true;
+  auto wire = nativeParseJson(spec.canonicalJson());
+  BOOST_CHECK(wire.at("binary_optimizer_digest") == true);
+  wire.erase("binary_optimizer_digest");
+  BOOST_CHECK_EQUAL(nativeCanonicalJson(wire), original.spec.canonicalJson());
+  const auto request = NativeTrainingRequestBinding::fromCanonicalJson(binding.canonicalJson());
+  BOOST_CHECK(request.spec.binaryOptimizerDigest);
+  const auto plan = buildPlan(request.spec, request.geometry, request.parameterByteSizes);
+  const auto decoded = nativeTrainingPlanFromJson(nativeTrainingPlanJson(plan));
+  BOOST_CHECK(decoded.spec.binaryOptimizerDigest);
+  BOOST_CHECK_NE(decoded.specDigest, original.specDigest);
+  BOOST_CHECK_EQUAL(nativeTrainingDiscoveryFor(request).specDigest, decoded.specDigest);
+  BOOST_CHECK_NE(planDigestOf(decoded), planDigestOf(original));
+  BOOST_CHECK_THROW(validateNativeTrainingRoleBinding(decoded,
+    nativeTrainingRoleBindingFor(original, 0), decoded.roles().front()), std::invalid_argument);
+  BOOST_CHECK_EQUAL(TrainingCheckpointContract::fromPlan(original).digest(),
+                    TrainingCheckpointContract::fromPlan(decoded).digest());
+
+  for (const auto& invalid : {NativeJson(false), NativeJson(1), NativeJson("true")}) {
+    wire["binary_optimizer_digest"] = invalid;
+    BOOST_CHECK_THROW(TrainingSpec::fromCanonicalJson(nativeCanonicalJson(wire)),
+                      std::invalid_argument);
+  }
+  spec.hierarchical = false;
+  BOOST_CHECK_THROW(spec.validate(), std::invalid_argument);
+  spec.hierarchical = true;
+  spec.optimizer.kind = TrainingOptimizerKind::Sgd;
+  BOOST_CHECK_THROW(spec.validate(), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(PlanBucketTableCoversParameterBytes)

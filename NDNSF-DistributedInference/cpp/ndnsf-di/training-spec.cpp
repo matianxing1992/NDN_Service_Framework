@@ -47,13 +47,13 @@ mulChecked(std::uint64_t left, std::uint64_t right, const char* what)
 }
 
 bool
-readHierarchical(const NativeJson& root, std::set<std::string>& keys)
+readEnabledFlag(const NativeJson& root, std::set<std::string>& keys, const std::string& name)
 {
-  if (!root.contains("hierarchical"))
+  if (!root.contains(name))
     return false;
-  if (!root.at("hierarchical").is_boolean() || !root.at("hierarchical").get<bool>())
-    throw std::invalid_argument("training hierarchical flag must be true when present");
-  keys.insert("hierarchical");
+  if (!root.at(name).is_boolean() || !root.at(name).get<bool>())
+    throw std::invalid_argument("training " + name + " flag must be true when present");
+  keys.insert(name);
   return true;
 }
 
@@ -410,6 +410,8 @@ void
 TrainingSpec::validate() const
 {
   validateHierarchy(hierarchical, mode == TrainingReplicaMode::SyncDp, replicas);
+  if (binaryOptimizerDigest && (!hierarchical || optimizer.kind != TrainingOptimizerKind::AdamW))
+    throw std::invalid_argument("binary optimizer digest requires hierarchical AdamW");
   if (replicas == 0 || replicas > 64)
     throw std::invalid_argument("training replica count is out of range");
   if (roles.size() != replicas)
@@ -557,6 +559,8 @@ TrainingSpec::canonicalJson() const
   // Absent options retain their original canonical bytes and digest.
   if (hierarchical)
     spec["hierarchical"] = true;
+  if (binaryOptimizerDigest)
+    spec["binary_optimizer_digest"] = true;
   if (checkpointOnce)
     spec["checkpoint_once"] = true;
   if (restore)
@@ -579,7 +583,8 @@ TrainingSpec::fromCanonicalJson(const std::string& json)
   std::set<std::string> keys{"schema", "mode", "replicas", "roles", "steps", "rounds",
     "accumulation", "optimizer", "checkpoint_every", "restore_reference", "max_result_bytes"};
   TrainingSpec spec;
-  spec.hierarchical = readHierarchical(root, keys);
+  spec.hierarchical = readEnabledFlag(root, keys, "hierarchical");
+  spec.binaryOptimizerDigest = readEnabledFlag(root, keys, "binary_optimizer_digest");
   if (root.contains("checkpoint_once"))
     keys.insert("checkpoint_once");
   if (root.contains("restore_object"))
@@ -801,7 +806,7 @@ NativeTrainingRoleBindingV1::fromCanonicalJson(const std::string& json)
     "replicas", "mode", "accumulation", "optimizer", "checkpoint_every", "shards",
     "geometry", "training_host_bytes", "training_staging_bytes"};
   NativeTrainingRoleBindingV1 binding;
-  binding.hierarchical = readHierarchical(root, keys);
+  binding.hierarchical = readEnabledFlag(root, keys, "hierarchical");
   if (root.contains("restore_bytes"))
     keys.insert("restore_bytes");
   if (root.size() != keys.size())
@@ -1211,7 +1216,7 @@ NativeTrainingDiscoveryV1::fromCanonicalJson(const std::string& json)
     "program_digest", "training_source_digest", "training_graph_digest", "replicas",
     "geometry", "roles", "training_host_bytes", "training_staging_bytes"};
   NativeTrainingDiscoveryV1 discovery;
-  discovery.hierarchical = readHierarchical(root, keys);
+  discovery.hierarchical = readEnabledFlag(root, keys, "hierarchical");
   if (!root.is_object() || root.size() != keys.size())
     throw std::invalid_argument("training discovery field cover is invalid");
   for (const auto& key : keys)

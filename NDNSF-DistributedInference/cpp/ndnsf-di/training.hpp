@@ -138,6 +138,9 @@ struct TrainingSpec
   bool checkpointOnce = false;
   /** Reduce synchronous gradients in pairs (0,1) and (2,3) with leaders 0 and 2. */
   bool hierarchical = false;
+  /** Hash the ordered FP32 moments in hierarchical AdamW READY messages.
+   *  Checkpoints and the public result keep their canonical JSON encoding. */
+  bool binaryOptimizerDigest = false;
 
   /** Reject zero members, overlapping work, incompatible optimizers,
    * non-finite hyperparameters and integer overflow. */
