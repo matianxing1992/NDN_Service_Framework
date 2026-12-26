@@ -782,8 +782,13 @@ def render_table(result: dict) -> str:
         if cancellation:
             lines.append(f"- cancellation receipt: expected={cancellation['expected']} "
                          f"fenced={cancellation['fenced']} drained={cancellation['drained']}")
-    for rejection in result.get("firstRejections") or []:
-        lines.append(f"- first rejection [{rejection['marker']}]: {rejection['detail']}")
+    rejections = result.get("firstRejections") or []
+    if rejections:
+        # A successful plan may also log rejected candidate trials; only a
+        # failed scenario's first rejection is the failure boundary.
+        label = "first rejection" if failure else "candidate rejections"
+        for rejection in rejections:
+            lines.append(f"- {label} [{rejection['marker']}]: {rejection['detail']}")
     lines.append(f"- verify: seconds={fmt(result['verify']['seconds'], 3)} "
                  f"REPORT total={report.get('total')} passed={report.get('passed')} "
                  f"failed={report.get('failed')} first_failure={report.get('first_failure')}")
