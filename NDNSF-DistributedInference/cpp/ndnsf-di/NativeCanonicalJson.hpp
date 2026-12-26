@@ -87,32 +87,50 @@ inline std::string floatingUncached(double value)
   // and larger/scientific values on their original paths.
   if (std::abs(value) < 9007199254740992.0 && std::trunc(value) == value)
     return std::to_string(static_cast<std::int64_t>(value)) + ".0";
-  std::string digits;
-  int exponent = 0;
   // Select the shortest round-tripping, nearest decimal at each precision.
   // Classic locale prevents process locale from changing the identity bytes.
   std::ostringstream stream;
   stream.imbue(std::locale::classic());
   std::istringstream input;
   input.imbue(std::locale::classic());
-  for (int precision = 1; precision <= 17; ++precision) {
+  const auto magnitude = std::abs(value);
+  // Decimal grids are nested. Under round-to-nearest, increasing precision
+  // cannot move the nearest decimal farther away. Thus a successful round trip
+  // stays successful when the binary rounding interval is symmetric. Retain
+  // the ascending search at powers of two and near the limits of double.
+  int binaryExponent = 0;
+  const bool monotone = std::numeric_limits<double>::is_iec559 &&
+                        std::fegetround() == FE_TONEAREST &&
+                        magnitude >= 2 * std::numeric_limits<double>::min() &&
+                        magnitude <= std::numeric_limits<double>::max() / 2 &&
+                        std::frexp(magnitude, &binaryExponent) != 0.5;
+  std::string shortest;
+  int low = 1;
+  int high = 17;
+  while (low <= high) {
+    const int precision = monotone ? (low + high) / 2 : low;
     // Reuse only this call's streams; an earlier parse may leave eof/fail set.
     stream.str(std::string{});
     stream.clear();
-    stream << std::scientific << std::setprecision(precision - 1) << std::abs(value);
-    const auto candidate = stream.str();
+    stream << std::scientific << std::setprecision(precision - 1) << magnitude;
+    auto candidate = stream.str();
     input.str(candidate);
     input.clear();
     double parsed = 0;
     input >> parsed;
-    if (!input || parsed != std::abs(value)) continue;
-    const auto e = candidate.find('e');
-    digits = candidate.substr(0, e);
-    digits.erase(std::remove(digits.begin(), digits.end(), '.'), digits.end());
-    exponent = std::stoi(candidate.substr(e + 1));
-    break;
+    if (input && parsed == magnitude) {
+      shortest.swap(candidate);
+      high = precision - 1;
+    }
+    else {
+      low = precision + 1;
+    }
   }
-  if (digits.empty()) throw std::invalid_argument("canonical float cannot round trip");
+  if (shortest.empty()) throw std::invalid_argument("canonical float cannot round trip");
+  const auto e = shortest.find('e');
+  auto digits = shortest.substr(0, e);
+  digits.erase(std::remove(digits.begin(), digits.end(), '.'), digits.end());
+  const int exponent = std::stoi(shortest.substr(e + 1));
   std::string result;
   if (exponent < -4 || exponent >= 16) {
     result = digits.substr(0, 1);

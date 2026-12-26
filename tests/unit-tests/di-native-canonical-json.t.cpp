@@ -2,14 +2,60 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
 #include <boost/test/unit_test.hpp>
+#include <algorithm>
 #include <cfenv>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <future>
+#include <iomanip>
 #include <limits>
+#include <locale>
+#include <random>
+#include <sstream>
 #include <unordered_map>
 #include <vector>
 
 using namespace ndnsf::di;
+
+namespace {
+
+struct RestoreRounding
+{
+  int saved = std::fegetround();
+  ~RestoreRounding() { std::fesetround(saved); }
+};
+
+// Keep the original ascending search independent of the production formatter and cache.
+std::string
+referenceFloating(double value)
+{
+  if (!std::isfinite(value))
+    throw std::invalid_argument("canonical JSON requires finite numbers");
+  for (int digits = 1; digits <= std::numeric_limits<double>::max_digits10; ++digits) {
+    std::stringstream stream;
+    stream.imbue(std::locale::classic());
+    stream << std::scientific << std::setprecision(digits - 1) << std::abs(value);
+    double parsed = 0;
+    if (!(stream >> parsed) || parsed != std::abs(value))
+      continue;
+    const auto scientific = stream.str();
+    const int exponent = std::stoi(scientific.substr(scientific.find('e') + 1));
+    const std::string sign = std::signbit(value) ? "-" : "";
+    if (exponent < -4 || exponent >= 16)
+      return sign + scientific;
+    // Let the stream place the decimal point at the same precision in fixed notation.
+    stream.clear();
+    stream.str(std::string{});
+    stream << std::fixed << std::setprecision(std::max(1, digits - 1 - exponent))
+           << std::abs(value);
+    return sign + stream.str();
+  }
+  throw std::invalid_argument("canonical float cannot round trip");
+}
+
+} // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec182CanonicalJson)
 
@@ -44,10 +90,7 @@ BOOST_AUTO_TEST_CASE(ParseRejectsDuplicateKeysWithoutRejectingIndependentObjects
 
 BOOST_AUTO_TEST_CASE(IntegralFloatsRetainExactFixedIdentityAcrossRoundingModes)
 {
-  struct RestoreRounding {
-    int saved = std::fegetround();
-    ~RestoreRounding() { std::fesetround(saved); }
-  } restore;
+  RestoreRounding restore;
   for (const auto mode : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
     BOOST_REQUIRE_EQUAL(std::fesetround(mode), 0);
     for (const std::int64_t value : {std::int64_t{1}, std::int64_t{-1},
@@ -73,12 +116,56 @@ BOOST_AUTO_TEST_CASE(IntegralShortcutPreservesJsonTypesAndFractionalFallback)
   BOOST_CHECK_EQUAL(nativeCanonicalJson(NativeJson(1e-5)), "1e-05");
 }
 
+BOOST_AUTO_TEST_CASE(FloatingBytesAndErrorsMatchAscendingPrecisionSearch)
+{
+  RestoreRounding restore;
+  BOOST_REQUIRE_EQUAL(std::fesetround(FE_TONEAREST), 0);
+  using Limits = std::numeric_limits<double>;
+  std::vector<double> values{0.0, -0.0, Limits::quiet_NaN(), Limits::infinity(),
+                             -Limits::infinity(), Limits::max(), Limits::lowest()};
+  const auto addNeighbors = [&](double value) {
+    values.push_back(std::nextafter(value, 0.0));
+    values.push_back(value);
+    values.push_back(std::nextafter(value, Limits::infinity()));
+  };
+  for (double value : {Limits::denorm_min(), Limits::min(), 1e-5, 1e-4, 1e15, 1e16})
+    addNeighbors(value);
+  for (int power : {-1021, -126, -53, -24, -1, 0, 1, 23, 52, 53, 54, 127, 1023})
+    addNeighbors(std::ldexp(1.0, power));
+
+  std::mt19937_64 random(294);
+  for (unsigned i = 0; i < 512; ++i) {
+    const std::uint64_t wideBits = random();
+    const std::uint32_t narrowBits = static_cast<std::uint32_t>(random());
+    double wide;
+    float narrow;
+    std::memcpy(&wide, &wideBits, sizeof(wide));
+    std::memcpy(&narrow, &narrowBits, sizeof(narrow));
+    if (std::isfinite(wide)) values.push_back(wide);
+    if (std::isfinite(narrow)) values.push_back(static_cast<double>(narrow));
+  }
+  for (int mode : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
+    BOOST_REQUIRE_EQUAL(std::fesetround(mode), 0);
+    for (double value : values) {
+      BOOST_TEST_CONTEXT("mode=" << mode << " value=" << std::hexfloat << value) {
+        std::string expected;
+        try {
+          expected = referenceFloating(value);
+        }
+        catch (const std::invalid_argument& reference) {
+          BOOST_CHECK_EXCEPTION(nativeCanonicalJson(NativeJson(value)), std::invalid_argument,
+            [&](const auto& error) { return std::string(error.what()) == reference.what(); });
+          continue;
+        }
+        BOOST_CHECK_EQUAL(nativeCanonicalJson(NativeJson(value)), expected);
+      }
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(FloatingCachePreservesCollisionsSaturationAndRounding)
 {
-  struct RestoreRounding {
-    int saved = std::fegetround();
-    ~RestoreRounding() { std::fesetround(saved); }
-  } restore;
+  RestoreRounding restore;
   const auto check = [](double value) {
     std::string expected;
     try { expected = canonical_json_detail::floatingUncached(value); }
