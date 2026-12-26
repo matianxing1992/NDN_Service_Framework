@@ -162,9 +162,12 @@ class ConfiguredRosterContractTest(unittest.TestCase):
             manifest.write_text(json.dumps({'schema': 1, 'files': records}))
             self.assertEqual(checks.verify_installed_files(prefix, roster, ['unit']), 6)
             di = dict(roster, configuredComponents=['core', 'di'], driverFiles=['driver.py'])
-            with self.assertRaisesRegex(ValueError, 'INSTALL_MANIFEST_ENTRY_MISSING: .*'
-                                                    '/bin/ndnsf-di-gguf-compare'):
-                checks.verify_installed_files(prefix, di, ['unit'])
+            for profile, target in [('unit', 'unit-tests'), ('spec273', 'spec273-deepseek-gguf'),
+                                    ('spec273', 'spec273-oracle-compare')]:
+                di['profiles'] = {profile: {'targets': [{'target': target}]}}
+                with self.subTest(target=target), self.assertRaisesRegex(
+                        ValueError, 'INSTALL_MANIFEST_ENTRY_MISSING: .*/bin/ndnsf-di-gguf-compare'):
+                    checks.verify_installed_files(prefix, di, [profile])
             for name in ['share/ndnsf/tests/fixtures/sample.txt',
                          'lib/libndn-service-framework.so']:
                 path = prefix / name

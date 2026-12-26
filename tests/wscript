@@ -1575,7 +1575,8 @@ def build(bld):
     # The native comparator cases launch the CLI as a child, not a link dependency.
     selected = set((bld.targets or '').split(','))
     if ('di' in bld.env.NDNSF_COMPONENTS and
-            selected.intersection({'spec273-oracle-compare', 'unit-tests'}) and
+            (selected.intersection({'spec273-oracle-compare', 'unit-tests'}) or
+             ('spec273-deepseek-gguf' in selected and bld.env.HAVE_GGML_CPU_EXPERT)) and
             'ndnsf-di-gguf-compare' not in selected):
         bld.targets += ',ndnsf-di-gguf-compare'
     bld.program(target='../spec273-oracle-compare',

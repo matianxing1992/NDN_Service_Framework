@@ -13,6 +13,8 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
+#include "examples/onnx-kv-state-probe.hpp"
+#include "tests/fixtures/owned-test-process.hpp"
 #endif
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ModelPreparationCache.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeEpochCoordinator.hpp"
@@ -52,11 +54,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -3080,6 +3085,403 @@ BOOST_AUTO_TEST_CASE(CpuStageRunsQ8_0EdgesAgainstF32Fixture)
     BOOST_CHECK_SMALL(reference.logits[i] - expected[i], 1e-5f);
     BOOST_CHECK_SMALL(quantized.logits[i] - q8Expected[i], 1e-5);
   }
+}
+
+// This residual-only model has a closed form for every mandatory layer value.
+// Build each reference solely from the input IDs and the known fixture weights.
+void
+checkStagePrefixes(const TempDirectory& directory, std::vector<std::int64_t> prefix,
+                   const NativeJson& final, const std::string& request)
+{
+  const auto write = [](const auto& path, const NativeJson& doc) {
+    std::ofstream out(path);
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out << doc;
+    out.close();
+  };
+  const auto model = nativePlanningDigest("cpu-stage-model");
+  const auto revision = nativePlanningDigest("cpu-stage-fixture").substr(7, 40);
+  const auto ref = directory.path("reference");
+  const NativeJson frozen{{"context", 256}, {"eosToken", 1}, {"cut", 2}};
+  auto policy = frozen;
+  policy.update(NativeJson{
+    {"schema", "ndnsf-di-gguf-pp-oracle-v1"}, {"referenceMode", "full-prefix"},
+    {"modelDigest", model}, {"sourceRevision", revision},
+    {"tokenizerDigest", nativePlanningDigest("tokenizer")}, {"promptTokens", prefix},
+    {"maxNewTokens", 3}, {"minNewTokens", 3}, {"vocabularySize", 3},
+    {"hiddenSize", 32}, {"layerCount", 3}, {"stateAbsoluteTolerance", 1e-3},
+    {"logitsAbsoluteTolerance", 1e-3},
+    {"participants", {{{"provider", "/A"},
+                       {"artifactDigest", nativePlanningDigest("cpu-stage-Stage0")}},
+                      {{"provider", "/B"},
+                       {"artifactDigest", nativePlanningDigest("cpu-stage-Stage1")}}}},
+    {"layerOracle", {{"expertCount", 2}, {"topK", 2}, {"engramLayers", {0}},
+                     {"engramHeads", 1}, {"engramHeadWidth", 32}, {"engramRowCount", 7},
+                     {"routeWeightAbsoluteTolerance", 1e-4},
+                     {"sharedExpertAbsoluteTolerance", 1e-4},
+                     {"engramRowsAbsoluteTolerance", 1e-4},
+                     {"engramOutputAbsoluteTolerance", 1e-4}}}});
+  write(directory.path("policy"), policy);
+  write(directory.path("final"), final);
+  const auto expected = ndnsf::test::deepseek::ggufStageFixtureLogits();
+  for (std::size_t epoch = 0; epoch < 3; ++epoch) {
+    const auto rows = prefix.size();
+    const auto current = epoch == 0 ? rows : 1;
+    for (const bool left : {true, false}) {
+      const auto file = directory.path(left ? "left" : "right") /
+                        (std::to_string(epoch) + ".json");
+      std::ifstream input(file);
+      BOOST_REQUIRE_MESSAGE(input.good(), file);
+      const auto doc = NativeJson::parse(input);
+      const auto& record = doc.at("record");
+      BOOST_REQUIRE(record.at("inferenceEpoch") == epoch);
+      const auto& tensors = record.at("gguf").at("layerTensors");
+      BOOST_REQUIRE_EQUAL(tensors.size(), left ? 13u : 4u);
+      std::size_t count = 0;
+      for (const auto& tensor : tensors) {
+        BOOST_REQUIRE(tensor.at("shape").front() == current);
+        count += tensor.at("values").size();
+      }
+      BOOST_CHECK_EQUAL(count, current * (left ? 361 : 68));
+      std::size_t outputs = 0;
+      for (const auto& tensor : record.at("logits"))
+        outputs += tensor.at("values").size();
+      BOOST_CHECK_EQUAL(outputs, left ? current * 132 : 3);
+      BOOST_TEST_MESSAGE("captured " << record.at("role") << " epoch=" << epoch
+                         << " rows=" << current << " tensors=" << tensors.size()
+                         << " elements=" << count << " outputs=" << outputs
+                         << " bytes=" << std::filesystem::file_size(file));
+    }
+    const auto path = ref / ("prefix-" + std::to_string(epoch));
+    std::filesystem::create_directories(path / "layers");
+    auto complete = frozen;
+    complete.update(NativeJson{{"promptTokens", prefix}, {"maxNewTokens", 1},
+                               {"generatedTokens", {0}}});
+    write(path / "complete.json", complete);
+    std::vector<float> hidden(rows * 4 * 32);
+    std::vector<int> experts;
+    std::vector<int> table;
+    for (std::size_t i = 0; i < rows; ++i) {
+      for (int stream = 0; stream < 4; ++stream) {
+        const auto offset = (i * 4 + stream) * 32;
+        hidden[offset] = 1;
+        hidden[offset + 1] = prefix[i] == 2 ? -1 : 0;
+      }
+      experts.insert(experts.end(), {0, 1});
+      const auto previous = i ? prefix[i - 1] : 0;
+      table.push_back(((3 * prefix[i]) ^ (5 * previous)) % 7);
+    }
+    NativeJson layers = NativeJson::object();
+    const auto add = [&](const std::string& name, const char* type,
+                         NativeJson shape, const auto& values) {
+      layers[name] = {{"dtype", type}, {"shape", shape}, {"values", values}};
+    };
+    for (int layer = 0; layer < 3; ++layer) {
+      const auto suffix = "-" + std::to_string(layer);
+      add("ffn_moe_topk" + suffix, "int32", {rows, 2}, experts);
+      add("ffn_moe_weights_scaled" + suffix, "float32", {rows, 2},
+          std::vector<float>(rows * 2, 0.75f));
+      add("ffn_shexp" + suffix, "float32", {rows, 32}, std::vector<float>(rows * 32));
+    }
+    add("engram_ids-0", "int32", {rows, 1}, table);
+    add("engram_rows-0", "float32", {rows, 1, 32}, std::vector<float>(rows * 32));
+    add("engram_out-0", "float32", {rows, 4, 32}, hidden);
+    write(path / "layers/epoch-0.json",
+          {{"schema", "ndnsf-di-gguf-layer-oracle-v1"}, {"modelDigest", model},
+           {"sourceRevision", revision}, {"epoch", 0}, {"tensors", layers}});
+    NativeJson ids;
+    for (const auto& name : {"h.2", "pre_mix.2"}) {
+      NativeJson shape = {rows, 4};
+      if (name[0] == 'h')
+        shape.push_back(32);
+      ids[name] = {{"role", "Stage0"}, {"rank", 0}, {"epoch", 0},
+                   {"dtype", "float32"}, {"shape", shape}};
+    }
+    const auto start = expected.begin() + 3 * prefix.back();
+    const NativeJson states{{"h.2", hidden},
+                            {"pre_mix.2", std::vector<float>(rows * 4, 0.500001f)}};
+    write(path / "epoch-0.json", {{"schema", "ndnsf-di-deepseek-v41-oracle-capture-v3"},
+          {"modelDigest", model}, {"sourceRevision", revision}, {"stateIdentities", ids},
+          {"rounds", {{{"tokens", {0}}, {"logits", std::vector<float>(start, start + 3)},
+                       {"states", states}}}}});
+    prefix.push_back(0);
+  }
+
+  const auto* installed = std::getenv("NDNSF_TEST_RUNTIME_PREFIX");
+  const auto exe = installed ? std::filesystem::path(installed) / "bin/ndnsf-di-gguf-compare"
+                             : ndnsf::test::testBinaryPath("ndnsf-di-gguf-compare");
+  BOOST_REQUIRE(exe.is_absolute());
+  const auto compare = [&](const char* label, int matched, const std::string& reason) {
+    const auto out = directory.path(label);
+    const auto status = ndn_service_framework::test::runOwnedTestProcess(exe,
+      {exe, directory.path("policy"), ref, directory.path("left"), directory.path("right"),
+       directory.path("final"), request}, {}, std::chrono::seconds(15), out);
+    std::ifstream in(out);
+    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    BOOST_TEST_MESSAGE(label << " status=" << status << " " << text);
+    BOOST_REQUIRE_EQUAL(status, reason.empty() ? 0 : 1);
+    const auto result = NativeJson::parse(text);
+    BOOST_CHECK(result.at("matched") == reason.empty());
+    BOOST_CHECK(result.at("matchedEpochs") == matched);
+    BOOST_CHECK(result.at("reason").get<std::string>().find(reason) != std::string::npos);
+  };
+  compare("analytical", 3, {});
+  const auto last = ref / "prefix-2/layers/epoch-0.json";
+  std::ifstream input(last);
+  const auto original = NativeJson::parse(input);
+  auto changed = original;
+  auto& ids = changed["tensors"]["engram_ids-0"]["values"];
+  ids.at(0) = 0;
+  write(last, changed);
+  compare("early-index", 2, "layer integer differs: engram_ids-0 at 0");
+  ids.erase(ids.begin());
+  write(last, changed);
+  compare("missing-row", 2, "layer tensor values are incomplete: engram_ids-0");
+  write(last, original);
+  compare("restored", 3, {});
+}
+
+BOOST_AUTO_TEST_CASE(CpuStageCapturesFullPrefixAcrossWindow)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  const auto output = directory.path("output.gguf");
+  ndnsf::test::deepseek::writeGgufStageFixture(metadata, weights, output);
+  writeFile(metadata, makePipelineMetadata({2, 2, 0}, {0}, {0}, -1, {}, true, true, true,
+                                           true, 256, 128));
+  constexpr auto WIDTH = ndnsf::test::deepseek::GGUF_STAGE_FIXTURE_WIDTH;
+  const auto index = directory.path("index.json");
+  const auto inventory = nativeGgufMaterialIndexJson({metadata, weights, output});
+  std::ofstream(index) << inventory;
+  const auto pin = nativePlanningDigest(inventory);
+  const auto material = [&](std::uint64_t begin, std::uint64_t end) {
+    auto role = std::make_shared<NativeSelectionRoleV3>();
+    role->adapterId = "deepseek-v41";
+    role->layerBegin = begin;
+    role->layerEnd = end;
+    role->ggufMaterialIndexDigest = pin;
+    return std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+      role, nativeOpenPinnedGgufMaterialIndexFile(index, pin), {}, {}, {}});
+  };
+  GgufCpuStageLimits limits{256, 1U << 20, 1U << 20, 4U << 20, 4U << 20,
+                            4U << 20, 4U << 20, 4U << 20, 4U << 20, 2};
+  std::vector<std::int64_t> prompt(127);
+  for (std::size_t i = 0; i < prompt.size(); ++i)
+    prompt[i] = i % 2 == 0 ? 2 : 0;
+  std::vector<std::uint32_t> tokens(prompt.begin(), prompt.end());
+  // The padded raw and compressed keys need 512 slots per row in addition
+  // to 2 MiB for verified reads. Retain the short test's limit as a control.
+  GgufCpuStage shortBudget(material(0, 3), limits);
+  BOOST_CHECK_EXCEPTION(shortBudget.run(0, tokens, {}), std::runtime_error,
+    [](const auto& error) { return std::string(error.what()) == "GGUF_CPU_SWA_WORKSPACE"; });
+  limits.attentionWorkspaceBytes = 16U << 20;
+  const auto left = directory.path("left");
+  const auto right = directory.path("right");
+  const std::string leftProvider = "/A";
+  const std::string rightProvider = "/B";
+  OnnxKvStateProbe leftProbe(left, leftProvider, true, "h.2,pre_mix.2",
+                             MAX_COMPLETE_KV_CAPTURE_REQUEST_BYTES);
+  OnnxKvStateProbe rightProbe(right, rightProvider, true, "logits",
+                              MAX_COMPLETE_KV_CAPTURE_REQUEST_BYTES);
+
+  const auto modelDigest = nativePlanningDigest("cpu-stage-model");
+  const auto artifactDigest = [](const std::string& role) {
+    return nativePlanningDigest("cpu-stage-" + role);
+  };
+  const auto plan = nativePlanningDigest("full-prefix-plan");
+  RegistryNativeModelRunnerFactory factory;
+  registerMaintainedNativeProviderBackends(factory, nullptr);
+  factory.freeze();
+  const auto create = [&](std::uint64_t begin, std::uint64_t end,
+                          const std::string& roleName, const std::string& provider) {
+    const auto stored = material(begin, end);
+    auto role = std::make_shared<NativeSelectionRoleV3>(*stored->contract);
+    role->selectedRole = role->role = roleName;
+    role->backend = GGUF_CPU_STAGE_BACKEND;
+    role->backendAbi = GGUF_CPU_STAGE_ABI;
+    role->modelManifestDigest = modelDigest;
+    role->artifactDigest = artifactDigest(roleName);
+    const auto width = static_cast<std::int64_t>(WIDTH);
+    if (begin != 0)
+      role->expectedInputs = {{"h.2", "float32", {std::string("tokens"), 4L, width}}};
+    if (end == 3)
+      role->expectedOutputs = {{"logits", "float32", {1L, std::string("tokens"), 3L}}};
+    else
+      role->expectedOutputs = {{"h.2", "float32", {std::string("tokens"), 4L, width}}};
+    const auto [stateIn, stateOut] = ggufPipelineStatePorts(begin);
+    role->expectedInputs.push_back({stateIn.name, stateIn.dtype, stateIn.shape});
+    role->expectedOutputs.push_back({stateOut.name, stateOut.dtype, stateOut.shape});
+    NativeModelRunnerSpec spec;
+    spec.role = roleName;
+    spec.backend = role->backend;
+    spec.kind = "gguf";
+    spec.ggufPipelineMaterials = std::make_shared<const GgufPipelineMaterials>(
+      GgufPipelineMaterials{role, stored->shards, {}, {}, {}});
+    NativeSelectionProjectionV3 projection;
+    projection.planDigest = plan;
+    projection.assembly = *role;
+    bindNativeRunnerPreparationContext(spec, projection, {provider, "boot", 1, "/tmp"});
+    spec.metadata[GGUF_CPU_LIMITS_METADATA] = nativeCanonicalJson(NativeJson{
+      {"context_tokens", limits.contextTokens}, {"state_bytes", limits.stateBytes},
+      {"host_expert_cache_bytes", limits.hostExpertCacheBytes},
+      {"expert_workspace_bytes", limits.expertWorkspaceBytes},
+      {"layer_workspace_bytes", limits.layerWorkspaceBytes},
+      {"attention_workspace_bytes", limits.attentionWorkspaceBytes},
+      {"index_workspace_bytes", limits.indexWorkspaceBytes},
+      {"compressor_workspace_bytes", limits.compressorWorkspaceBytes},
+      {"edge_workspace_bytes", limits.edgeWorkspaceBytes},
+      {"threads", limits.threads}, {"expert_tier", "host"}});
+    auto runner = factory.create(spec);
+    BOOST_REQUIRE(runner);
+    return runner;
+  };
+  const auto leftRunner = create(0, 2, "Stage0", leftProvider);
+  const auto rightRunner = create(2, 3, "Stage1", rightProvider);
+
+  auto bus = std::make_shared<tests::PartialBus>();
+  auto io = std::make_shared<tests::CancellableBusDependencyIo>(bus);
+  NativeProviderRuntime leftRuntime(1);
+  NativeProviderRuntime rightRuntime(1);
+  NativeExecutionPlan pipeline;
+  pipeline.roles = {"Stage0", "Stage1"};
+  pipeline.dependencies.emplace_back(std::vector<std::string>{"Stage0"},
+    std::vector<std::string>{"Stage1"}, "gguf-stage-2", "/ndnsf-di",
+    "{producerProvider}/Stage/{sessionId}/{sequence}", 0, 0,
+    std::vector<std::string>{"h.2", "pre_mix.2", "position_ids.2", "input_ids.2"});
+  pipeline.dependencies.back().operationKind = "PIPELINE";
+  NativeProviderAssignment assignment{{{"Stage0", leftProvider}, {"Stage1", rightProvider}}};
+  bindNativeGenerationFeedback(pipeline, {"Stage1", {"Stage0"}}, "input_ids",
+                               "/gguf/full-prefix-request", 1,
+                               assignment.providerByRole);
+  const auto configure = [&](NativeProviderRuntime& runtime, const std::string& role,
+                             std::uint32_t begin, std::uint32_t end,
+                             const std::string& provider) {
+    NativeEpochCoordinatorConfig config{runtime, pipeline, assignment, io};
+    config.sessionId = "gguf-full-prefix-session";
+    config.requestId = "/gguf/full-prefix-request";
+    config.lineagePlanDigest = plan;
+    config.role = role;
+    config.localProvider = provider;
+    config.maxEpochs = 3;
+    config.eosTokenIds = {1};
+    config.executionDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    config.positionPolicyDigest = nativePlanningDigest("position");
+    config.samplingDigest = nativePlanningDigest("greedy");
+    const auto [stateIn, stateOut] = ggufPipelineStatePorts(begin);
+    config.stateInputNames = {stateIn.name};
+    config.stateOutputNames = {stateOut.name};
+    DecodeStateIdentityV1 binding;
+    binding.modelDigest = modelDigest;
+    binding.graphSemanticDigest = nativePlanningDigest("full-prefix-graph");
+    binding.artifactDigest = artifactDigest(role);
+    binding.adapterDigest = nativePlanningDigest("adapter");
+    binding.tokenizerDigest = nativePlanningDigest("tokenizer");
+    binding.runnerDigest = nativePlanningDigest("runner");
+    binding.roleName = role;
+    binding.roleSplitDigest = nativePlanningDigest(role);
+    binding.layerBegin = begin;
+    binding.layerEnd = end;
+    binding.prefixDigest = nativePlanningDigest("prefix");
+    binding.prefixTokenCount = 1;
+    binding.positionDigest = config.positionPolicyDigest;
+    binding.precision = "fp32";
+    binding.layoutDigest = nativePlanningDigest("layout");
+    binding.stateSchemaDigest = nativePlanningDigest("state");
+    binding.stateComponentDigests = {nativePlanningDigest(stateIn.name)};
+    binding.runtimeAbiDigest = nativePlanningDigest(GGUF_CPU_STAGE_ABI);
+    binding.securityDomainDigest = nativePlanningDigest("domain");
+    binding.providerIdentity = provider;
+    binding.providerBootId = "boot";
+    binding.cacheEpoch = 1;
+    binding.requestId = config.requestId;
+    binding.attemptEpoch = config.attemptEpoch;
+    binding.generationId = "full-prefix-generation";
+    binding.validate();
+    config.stateIdentityTemplate = std::move(binding);
+    return config;
+  };
+  auto leftConfig = configure(leftRuntime, "Stage0", 0, 2, leftProvider);
+  auto rightConfig = configure(rightRuntime, "Stage1", 2, 3, rightProvider);
+  leftConfig.prepareRunner = [leftRunner] { return leftRunner; };
+  rightConfig.prepareRunner = [rightRunner] { return rightRunner; };
+  std::exception_ptr leftObservationError;
+  std::exception_ptr rightObservationError;
+  const auto observe = [](OnnxKvStateProbe& probe, std::exception_ptr& failure) {
+    return [&](const RoleSpec& role, const ProviderRoleResult& result,
+               std::optional<std::int64_t> token) {
+      try {
+        probe.recordGgufEpoch(role, result, token);
+      }
+      catch (...) {
+        if (!failure)
+          failure = std::current_exception();
+      }
+    };
+  };
+  leftConfig.committedEpochObserver = observe(leftProbe, leftObservationError);
+  rightConfig.committedEpochObserver = observe(rightProbe, rightObservationError);
+  NamedTensor initial{"input_ids", TensorElementType::Int64,
+                      {1, static_cast<std::int64_t>(prompt.size())},
+                      std::vector<std::uint8_t>(prompt.size() * sizeof(std::int64_t))};
+  std::memcpy(initial.payload.data(), prompt.data(), prompt.size() * sizeof(std::int64_t));
+  leftConfig.initialInputs["prompt"] = makeEncodedTensorBundle("prompt", {std::move(initial)});
+  std::vector<NativeJson> events;
+  rightConfig.eventSink = [&](const auto& payload) {
+    events.push_back(nativeParseJson(std::string(payload.begin(), payload.end())));
+    return true;
+  };
+  const auto run = [bus](NativeEpochCoordinatorConfig config) {
+    try {
+      return runNativeEpochCoordinator(std::move(config));
+    }
+    catch (...) {
+      bus->cancel(std::current_exception());
+      throw;
+    }
+  };
+  auto leftFuture = std::async(std::launch::async, [&, config = std::move(leftConfig)]() mutable {
+    return run(std::move(config));
+  });
+  const auto rightResult = run(std::move(rightConfig));
+  const auto leftResult = leftFuture.get();
+  // The coordinator deliberately swallows observation faults after commit, so
+  // the test must retain and rethrow the probe's exception explicitly.
+  if (leftObservationError || rightObservationError)
+    std::rethrow_exception(leftObservationError ? leftObservationError
+                                                : rightObservationError);
+  BOOST_CHECK(leftResult.stoppedByUpstream);
+  BOOST_CHECK(!leftResult.finalPayload);
+  BOOST_CHECK_EQUAL(leftResult.epochsExecuted, 3u);
+  BOOST_REQUIRE(rightResult.finalPayload);
+  BOOST_CHECK_EQUAL(rightResult.epochsExecuted, 3u);
+  BOOST_REQUIRE_EQUAL(events.size(), 3u);
+  for (std::size_t epoch = 0; epoch < events.size(); ++epoch) {
+    BOOST_CHECK_EQUAL(events[epoch].at("tokenId").get<std::int64_t>(), 0);
+    BOOST_CHECK_EQUAL(events[epoch].at("tokenEpoch").get<std::size_t>(), epoch + 1);
+  }
+  const auto final = nativeParseJson(
+    std::string(rightResult.finalPayload->begin(), rightResult.finalPayload->end()));
+  BOOST_REQUIRE(final.at("tokenIds") == NativeJson::array({0, 0, 0}));
+  const auto expected = ndnsf::test::deepseek::ggufStageFixtureLogits();
+  for (std::size_t epoch = 0; epoch < events.size(); ++epoch) {
+    // Rebuild from the prompt and only the tokens actually delivered so far.
+    GgufCpuStage full(material(0, 3), limits);
+    const auto prediction = full.run(0, tokens, {});
+    BOOST_REQUIRE_EQUAL(prediction.logits.size(), tokens.size() * 3);
+    float maxError = 0;
+    for (std::size_t i = 0; i < prediction.logits.size(); ++i) {
+      const auto error = prediction.logits[i] - expected[tokens[i / 3] * 3 + i % 3];
+      BOOST_CHECK_SMALL(error, 1e-5f);
+      maxError = std::max(maxError, std::abs(error));
+    }
+    BOOST_TEST_MESSAGE("recomputed rows=" << tokens.size() << " scores="
+                       << prediction.logits.size() << " maxError=" << maxError);
+    tokens.push_back(events[epoch].at("tokenId").get<std::uint32_t>());
+  }
+  checkStagePrefixes(directory, prompt, final, "/gguf/full-prefix-request");
+  BOOST_CHECK(!leftRunner->stateHandleSnapshot("gguf-full-prefix-session"));
+  BOOST_CHECK(!rightRunner->stateHandleSnapshot("gguf-full-prefix-session"));
 }
 #endif
 

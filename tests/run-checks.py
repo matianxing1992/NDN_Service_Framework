@@ -103,7 +103,7 @@ def verify_installed_files(prefix, roster, profiles):
                     if component in roster['configuredComponents'])
     if 'di' in roster['configuredComponents']:
         required.add(prefix / 'libexec/ndnsf-di/DI_NativeOnnxAssemblyWorker')
-        if any(row['target'] == 'spec273-oracle-compare' or
+        if any(row['target'] in {'spec273-oracle-compare', 'spec273-deepseek-gguf'} or
                (profile == 'unit' and row['target'] == 'unit-tests')
                for profile in profiles for row in roster['profiles'][profile]['targets']):
             required.add(prefix / 'bin/ndnsf-di-gguf-compare')
