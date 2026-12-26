@@ -699,11 +699,17 @@ def run_locked(args, parser, root, output, lock, started):
             captures, providers = [], []
             provider_logs = []
             capture_peers = ("relay-any",) if comparison else ("gs", "drone1", "drone2")
+            # In a single-UID network namespace the launcher can lack permission
+            # to send SIGINT to tcpdump. Rotate once, outside the measured window.
+            privilege = tcpdump_privilege()
+            timed_capture = bool(privilege and args.availability_profile == "shortage")
+            rotation = ["-G", "85", "-W", "1"] if timed_capture else []
             for peer in capture_peers:
                 interface = ("any" if comparison else
                              ndn.net["relay"].connectionsTo(ndn.net[peer])[0][0].name)
                 capture, log = launch(ndn.net["relay"], label + "-capture-" + peer,
-                    ["tcpdump", "-n", "-U", "-s", "0", *tcpdump_privilege(), "-i", interface, "-w",
+                    ["tcpdump", "-n", "-U", "-s", "0", *privilege, *rotation,
+                     "-i", interface, "-w",
                      str(output / (label + "-" + peer + ".pcap")), "ip"])
                 wait_marker(capture, log, "listening on", seconds=5)
                 captures.append(capture)
@@ -782,7 +788,20 @@ def run_locked(args, parser, root, output, lock, started):
                 time.sleep(.25)
                 for peer, capture in zip(capture_peers, captures):
                     manifest["capture"][label + "-" + peer]["stopped_ns"] = time.monotonic_ns()
-                    exit_code=stop(capture)
+                    if timed_capture:
+                        # Rotation happens on the next packet. If the network is
+                        # idle, wake the relay capture on its own loopback only.
+                        if capture.poll() is not None:
+                            raise RuntimeError("timed capture ended before the closing guard")
+                        record = manifest["capture"][label + "-" + peer]
+                        remaining = record["started_ns"] + 86_000_000_000 - time.monotonic_ns()
+                        if remaining > 0:
+                            time.sleep(remaining / 1e9)
+                        if capture.poll() is None:
+                            ndn.net["relay"].cmd("ping -c 1 -W 1 127.0.0.1")
+                        exit_code = capture.wait(timeout=5)
+                    else:
+                        exit_code = stop(capture)
                     capture_log=(output / (label + "-capture-" + peer + ".log")).read_text(errors="replace")
                     drops=re.findall(r"(\d+) packets dropped by kernel",capture_log)
                     manifest["capture"][label + "-" + peer].update(
