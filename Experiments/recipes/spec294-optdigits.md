@@ -68,3 +68,40 @@ sudo -n python3 -u Experiments/NDNSF_DI_InstalledTraining_Minindn.py \
 For the federated row use `--mode fedavg --rounds 3` with `--providers 2`.
 `--dataset digits` is additive: the default `synthetic` path keeps the
 existing fixture material, references and check counts byte-for-byte.
+
+## Pre-install rehearsal harness
+
+`Experiments/recipes/rehearse-optdigits-training.cpp` is the offline
+pre-install rehearsal for the same task. It drives the production local chain
+(`TrainingProgram`, `TrainingShardReader`, `TrainingLocalExecutor` and real
+ONNX Runtime runners over the two digit graphs) step by step against the
+independent FP64 reference in `tests/fixtures/spec294/digits-task.hpp`:
+
+- DP-2: all 30 steps, role 0 `[24*step, +24)` and role 1 `[56*group + {0,19,38},
+  +{19,19,18})`, one division by the step's actual total, parameters/logits
+  compared under `(5e-5, 5e-4)`; records the first B update (step 1), the first
+  A update (step 2), the first divergence (none) and the wrong-variant counts.
+- FedAvg-2: all 3 rounds, per-role local epochs with batch cap 32, the
+  720:560 float-delta merge, parameter/logit/mask checks and the five
+  wrong-variant counts.
+- Final holdout prediction over the validation and test rows through the
+  prediction graph (zero adapter reproduces the frozen base) with CE, accuracy
+  and per-class correct/wrong counts against the FP64 reference.
+
+It is a pre-install rehearsal, not an installed-API check; the installed run is
+`tests/installed-api/installed-training-probe.cpp verify --dataset digits`.
+Build and run it from the checkout root against the maintained build tree:
+
+```sh
+g++ -std=c++17 -O1 -g0 -DONNX_ML=1 -DONNX_NAMESPACE=onnx \
+  -DNDNSF_DI_ENABLE_ONNXRUNTIME_CPP -I. -Indn-service-framework \
+  -I/opt/onnx-1.17.0/include -I/opt/onnxruntime-1.26.0/include -I/usr/local/include \
+  Experiments/recipes/rehearse-optdigits-training.cpp -o /tmp/rehearse-optdigits \
+  -Lbuild -Wl,-rpath,"$PWD/build" -lndnsf-distributed-inference -lndn-service-framework \
+  -L/opt/onnxruntime-1.26.0/lib -lonnxruntime -L/opt/onnx-1.17.0/lib -lonnx -lonnx_proto \
+  -lprotobuf -lcrypto -lssl -lz -ldl -lpthread -lsqlite3 -lboost_filesystem
+/tmp/rehearse-optdigits --data-dir /home/tma1/NDN/ndnsf-cache/spec294-digits
+```
+
+The harness prints `RESULT PASS` or `RESULT FAILED` and exits non-zero on any
+mismatch; the recorded run is in `results/spec294/T007-digits.md`.
