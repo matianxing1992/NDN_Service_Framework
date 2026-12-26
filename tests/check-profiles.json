@@ -886,6 +886,7 @@
     "tests/unit-tests/di-training-provider-session.t.cpp": "di",
     "tests/unit-tests/di-training-transport.t.cpp": "di",
     "tests/unit-tests/di-training-session.t.cpp": "di",
+    "tests/unit-tests/di-training-protected-checkpoint.t.cpp": "di",
     "tests/unit-tests/di-training-recovery.t.cpp": "di",
     "tests/unit-tests/di-training-fedavg.t.cpp": "di",
     "tests/unit-tests/di-training-handler.t.cpp": "di",

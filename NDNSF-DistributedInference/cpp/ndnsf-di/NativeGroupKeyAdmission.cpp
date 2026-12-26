@@ -201,17 +201,15 @@ ProviderGroupCoordinatorOptions NativeGroupKeyAdmission::options() const
   const auto certificate = resolveCertificate(*m_sealerKeyChain, m_sealerCertificateName);
   if (ndn_service_framework::getCertificateKeyType(certificate) != ndn::KeyType::EC)
     throw std::invalid_argument("DI_TRAINING_CAPABILITY_SIGNER_REQUIRED");
-  std::vector<ndn::Name> members;
-  for (const auto& entry : *m_entries)
-    members.push_back(ndn::Name(entry.first));
   const std::vector<ndn::Name> sealer{certificate.getIdentity()};
   auto* keyChain = m_sealerKeyChain;
   options.signManifest = [keyChain, certificate] (const ProviderGroupBytes& bytes) {
     return signReceipt(*keyChain, certificate, MANIFEST_CATEGORY, bytes);
   };
-  options.verifyManifest = [keyChain, members] (const ProviderGroupBytes& bytes,
-                                                const ProviderGroupBytes& signature) {
-    return verifyReceipt(*keyChain, MANIFEST_CATEGORY, members, bytes, signature);
+  options.verifyProducerManifest = [keyChain] (const std::string& writer,
+                                               const ProviderGroupBytes& bytes,
+                                               const ProviderGroupBytes& signature) {
+    return verifyReceipt(*keyChain, MANIFEST_CATEGORY, {ndn::Name(writer)}, bytes, signature);
   };
   options.signCapability = [keyChain, certificate] (const ProviderGroupBytes& bytes) {
     return signReceipt(*keyChain, certificate, CAPABILITY_CATEGORY, bytes);

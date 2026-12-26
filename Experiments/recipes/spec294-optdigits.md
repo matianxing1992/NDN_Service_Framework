@@ -54,54 +54,62 @@ Sample identity is `sha256:<file-digest>:line:<1-based original line>`; the
 split boundaries are recorded in the probe manifest and in the
 `results/spec294/T007-digits.md` evidence.
 
+## Pre-install rehearsal
+
+With the repository's test and ONNX Runtime targets configured, run the
+following from the checkout root.
+
+```sh
+scripts/build-safe.sh build --targets=rehearse-optdigits-training
+build/rehearse-optdigits-training --data-dir /home/tma1/NDN/ndnsf-cache/spec294-digits
+```
+
+By default the executable creates and removes its private temporary directory.
+To retain the two shards and the latest checkpoint for each strategy, pass
+`--work-root` with a fresh directory path. The fixture prints `RESULT PASS` or
+`RESULT FAILED` and exits nonzero on failure.
+
+The two production `NativeTrainingSession` instances use the Provider directory
+shard reader and ONNX Runtime. An in-memory test bus delivers their dependencies.
+For local observation only, the coordinator saves each applied version after
+both members have committed. The observer reads the complete checkpoint by
+reference. The installed run below uses the normal training request and
+compares the final result through the public API.
+
+- DP-2 uses 30 steps. One role processes 24 samples at each step and the other
+  processes 19, 19 and 18 samples in each group of three steps.
+- FedAvg-2 uses three rounds with 23 and 18 local batches per round, including
+  both 16-row tails. The reference weights the four factors by 720 and 560.
+- At every version the fixture checks both roles' batch and sample counts,
+  mean loss, 276 parameters and logits on the same 32 validation rows against
+  the independent FP64 loops in `tests/fixtures/spec294/digits-task.hpp`.
+  The absolute and relative tolerances are `(1e-5, 1e-4)` for the first
+  version and `(5e-5, 5e-4)` thereafter. The fixture reports the first
+  discrepancy and checks each layer's updates and the incorrect variants.
+- Final evaluation reports cross-entropy, accuracy and per-class counts over
+  the complete validation and test splits. An all-zero adapter reproduces
+  the frozen base.
+
 ## Installed run
 
-```sh
-sudo -n python3 -u Experiments/NDNSF_DI_InstalledTraining_Minindn.py \
-  --prefix /tmp/ndnsf-spec294-t007-prefix \
-  --work-root /var/lib/ndnsf-experiments/spec294-t007-digits-<name>-<n> \
-  --providers 2 --mode sync-dp --steps 30 --dataset digits \
-  --data-dir /home/tma1/NDN/ndnsf-cache/spec294-digits \
-  --keep-work-root --actor-log '*=INFO'
-```
-
-For the federated row use `--mode fedavg --rounds 3` with `--providers 2`.
-`--dataset digits` is additive: the default `synthetic` path keeps the
-existing fixture material, references and check counts byte-for-byte.
-
-## Pre-install rehearsal harness
-
-`Experiments/recipes/rehearse-optdigits-training.cpp` is the offline
-pre-install rehearsal for the same task. It drives the production local chain
-(`TrainingProgram`, `TrainingShardReader`, `TrainingLocalExecutor` and real
-ONNX Runtime runners over the two digit graphs) step by step against the
-independent FP64 reference in `tests/fixtures/spec294/digits-task.hpp`:
-
-- DP-2: all 30 steps, role 0 `[24*step, +24)` and role 1 `[56*group + {0,19,38},
-  +{19,19,18})`, one division by the step's actual total, parameters/logits
-  compared under `(5e-5, 5e-4)`; records the first B update (step 1), the first
-  A update (step 2), the first divergence (none) and the wrong-variant counts.
-- FedAvg-2: all 3 rounds, per-role local epochs with batch cap 32, the
-  720:560 float-delta merge, parameter/logit/mask checks and the five
-  wrong-variant counts.
-- Final holdout prediction over the validation and test rows through the
-  prediction graph (zero adapter reproduces the frozen base) with CE, accuracy
-  and per-class correct/wrong counts against the FP64 reference.
-
-It is a pre-install rehearsal, not an installed-API check; the installed run is
-`tests/installed-api/installed-training-probe.cpp verify --dataset digits`.
-Build and run it from the checkout root against the maintained build tree:
+After the local checks, run the installed probe on a fresh star deployment
+for each strategy. Supply the qualified installation tree in `PREFIX`.
 
 ```sh
-g++ -std=c++17 -O1 -g0 -DONNX_ML=1 -DONNX_NAMESPACE=onnx \
-  -DNDNSF_DI_ENABLE_ONNXRUNTIME_CPP -I. -Indn-service-framework \
-  -I/opt/onnx-1.17.0/include -I/opt/onnxruntime-1.26.0/include -I/usr/local/include \
-  Experiments/recipes/rehearse-optdigits-training.cpp -o /tmp/rehearse-optdigits \
-  -Lbuild -Wl,-rpath,"$PWD/build" -lndnsf-distributed-inference -lndn-service-framework \
-  -L/opt/onnxruntime-1.26.0/lib -lonnxruntime -L/opt/onnx-1.17.0/lib -lonnx -lonnx_proto \
-  -lprotobuf -lcrypto -lssl -lz -ldl -lpthread -lsqlite3 -lboost_filesystem
-/tmp/rehearse-optdigits --data-dir /home/tma1/NDN/ndnsf-cache/spec294-digits
+for mode in sync-dp fedavg; do
+  sudo -n python3 -u Experiments/NDNSF_DI_InstalledTraining_Minindn.py \
+    --prefix "${PREFIX:?set the installation prefix}" \
+    --work-root "/var/lib/ndnsf-experiments/spec294-t007-digits-${mode}-$(date +%s)" \
+    --providers 2 --mode "$mode" --dataset digits \
+    --data-dir /home/tma1/NDN/ndnsf-cache/spec294-digits \
+    --keep-work-root --actor-log '*=INFO' || exit 1
+done
 ```
 
-The harness prints `RESULT PASS` or `RESULT FAILED` and exits non-zero on any
-mismatch; the recorded run is in `results/spec294/T007-digits.md`.
+The launcher selects 30 DP steps or three FedAvg rounds. The `verify` and
+`evaluate` processes check the prepared holdout digest and ordered IDs without
+reading the training tables. The new evaluation process loads the saved result,
+submits ordinary prediction requests, and calculates metrics from the actual
+FP32 logits. Each model uses 10 validation and 57 test batches. Only five rows
+of the final test batch count. The independent FP64 logits and metrics provide
+the comparison values. Record measurements in `results/spec294/T007-digits.md`.

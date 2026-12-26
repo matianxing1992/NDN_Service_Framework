@@ -197,13 +197,41 @@ heldoutSamplesFromJson(const NativeJson& rows, const char* name)
   return samples;
 }
 
-inline NativeJson
-readHeldoutDocument(const std::filesystem::path& root)
+struct Holdout
 {
-  const auto document = nativeParseJson(readFile(root / "heldout.json"));
+  std::vector<df::DigitsSample> validation;
+  std::vector<df::DigitsSample> test;
+};
+
+inline Holdout
+readHoldout(const std::filesystem::path& root, const NativeJson& manifest,
+            const NativeJson& reference, Report& report)
+{
+  const auto wire = readFile(root / "heldout.json");
+  if (nativePlanningDigest(wire) != manifest.at("heldout_digest").get<std::string>())
+    throw std::runtime_error("heldout.json differs from the prepared evaluation data");
+  const auto document = nativeParseJson(wire);
   if (document.value("schema", std::string{}) != "ndnsf-di-training-heldout-v1")
     throw std::runtime_error("heldout.json schema is unsupported");
-  return document;
+  const auto& split = reference.at("split");
+  const auto checkedRows = [&] (const std::string& name, std::size_t count) {
+    auto samples = heldoutSamplesFromJson(document.at(name), name.c_str());
+    if (samples.size() != count || split.at(name + "_rows").get<std::size_t>() != count ||
+        split.at(name + "_ids_digest").get<std::string>() != idsDigest(samples))
+      throw std::runtime_error("the " + name + " split differs from the prepared reference");
+    report.check("holdout-ids-" + name, true, "");
+    return samples;
+  };
+  const auto checkSource = [&] (const std::string& kind, const char* digest) {
+    const auto key = kind + "_file_sha256";
+    if (document.at(key).get<std::string>() != digest ||
+        reference.at(key).get<std::string>() != digest)
+      throw std::runtime_error("unexpected " + kind + " table digest");
+    report.check(kind + "-file-sha256", true, "");
+  };
+  checkSource("training", df::kTrainingFileSha256);
+  checkSource("test", df::kTestFileSha256);
+  return {checkedRows("validation", df::kValidationRows), checkedRows("test", df::kTestFileRows)};
 }
 
 inline void
@@ -238,26 +266,20 @@ writeShardFile(const std::filesystem::path& path, const std::string& id,
 struct EvaluationOutcome
 {
   df::DigitsMetrics metrics;
-  std::string logitsBoundary;
+  std::vector<float> logits;
 };
 
 inline EvaluationOutcome
 evaluateHoldout(User& user, const PreparedModel& predictionModel,
                 const std::string& providerIdentity,
                 const std::vector<df::DigitsSample>& samples,
-                const std::vector<double>& expectedLogits,
-                const df::DigitsBase& base, const df::DigitsState& state,
-                bool useReloaded, const TrainingResult& reloaded,
+                const TrainingResult& reloaded,
                 bool baseAdapter)
 {
   EvaluationOutcome outcome;
   const auto rows = samples.size();
   const auto batchRows = static_cast<std::size_t>(df::kSampleCapacity);
-  std::vector<double> collectedLogits;
-  std::vector<double> collectedLabels;
-  collectedLogits.reserve(rows * static_cast<std::size_t>(df::kLabelWidth));
-  collectedLabels.reserve(rows * static_cast<std::size_t>(df::kLabelWidth));
-  const df::DigitsState zero = df::zeroState();
+  outcome.logits.reserve(rows * static_cast<std::size_t>(df::kLabelWidth));
   for (std::size_t begin = 0; begin < rows; begin += batchRows) {
     const auto count = std::min(batchRows, rows - begin);
     NamedTensor x;
@@ -309,44 +331,21 @@ evaluateHoldout(User& user, const PreparedModel& predictionModel,
       throw std::runtime_error("prediction result carries no logits tensor");
     const auto values = static_cast<std::size_t>(df::kSampleCapacity) *
                         static_cast<std::size_t>(df::kLabelWidth);
-    if (logits->payload.size() != values * sizeof(float))
-      throw std::runtime_error("prediction logits size differs from the fixed shape");
-    std::vector<float> actual(values);
-    std::memcpy(actual.data(), logits->payload.data(), logits->payload.size());
-    for (std::size_t row = 0; row < count; ++row) {
-      for (std::size_t label = 0; label < static_cast<std::size_t>(df::kLabelWidth); ++label) {
-        const auto value = actual[row * static_cast<std::size_t>(df::kLabelWidth) + label];
-        if (!std::isfinite(static_cast<double>(value))) {
-          outcome.logitsBoundary = "prediction logits are not finite at row " +
-                                   std::to_string(begin + row);
-          return outcome;
-        }
-      }
+    if (logits->elementType != TensorElementType::Float32 ||
+        logits->shape != Shape{df::kSampleCapacity, df::kLabelWidth} ||
+        logits->payload.size() != values * sizeof(float))
+      throw std::runtime_error("prediction output must be FP32 logits[32,10]");
+    const auto offset = outcome.logits.size();
+    const auto valid = count * static_cast<std::size_t>(df::kLabelWidth);
+    outcome.logits.resize(offset + valid);
+    std::memcpy(outcome.logits.data() + offset, logits->payload.data(), valid * sizeof(float));
+    for (std::size_t i = offset; i < outcome.logits.size(); ++i) {
+      if (!std::isfinite(outcome.logits[i]))
+        throw std::runtime_error("non-finite logit at index " + std::to_string(i));
     }
-    const std::vector<float> actualRows(actual.begin(),
-      actual.begin() + static_cast<std::ptrdiff_t>(count * static_cast<std::size_t>(df::kLabelWidth)));
-    const std::vector<double> expectedRows(
-      expectedLogits.begin() + static_cast<std::ptrdiff_t>(begin * static_cast<std::size_t>(df::kLabelWidth)),
-      expectedLogits.begin() + static_cast<std::ptrdiff_t>((begin + count) *
-                                                           static_cast<std::size_t>(df::kLabelWidth)));
-    const auto violation = firstViolation(actualRows, expectedRows, kAccumulatedAtol,
-                                          kAccumulatedRtol, "logits");
-    if (violation) {
-      outcome.logitsBoundary = *violation;
-      return outcome;
-    }
-    collectedLogits.insert(collectedLogits.end(), expectedRows.begin(), expectedRows.end());
-    const auto labels = df::holdoutLabels(samples);
-    collectedLabels.insert(collectedLabels.end(),
-      labels.begin() + static_cast<std::ptrdiff_t>(begin * static_cast<std::size_t>(df::kLabelWidth)),
-      labels.begin() + static_cast<std::ptrdiff_t>((begin + count) *
-                                                   static_cast<std::size_t>(df::kLabelWidth)));
   }
-  if (outcome.logitsBoundary.empty()) {
-    outcome.metrics = df::computeMetrics(collectedLogits, collectedLabels);
-    if (outcome.metrics.rows != rows)
-      outcome.logitsBoundary = "prediction row count differs from the holdout";
-  }
+  // This path never sees the oracle. All observed metrics use returned FP32 logits.
+  outcome.metrics = df::computeMetrics(toDouble(outcome.logits), df::holdoutLabels(samples));
   return outcome;
 }
 
@@ -487,6 +486,7 @@ runPrepare(const DigitsPrepareOptions& options)
     trainingConfig["max_program_material_bytes"] = static_cast<std::uint64_t>(1U << 20);
     trainingConfig["shard_permissions"] = permissions;
     trainingConfig["program_material_dir"] = materialDirectory.string();
+    configureDecisionLog(trainingConfig, root, role);
     const auto trainingConfigPath = root / ("provider-training-" + std::to_string(role) + ".json");
     writeFile(trainingConfigPath, nativeCanonicalJson(trainingConfig));
     trainingConfigPaths.push_back(trainingConfigPath);
@@ -571,7 +571,8 @@ runPrepare(const DigitsPrepareOptions& options)
     {"validation", heldoutSamplesJson(dataset.validation)},
     {"test", heldoutSamplesJson(dataset.test)}};
   const auto heldoutPath = root / "heldout.json";
-  writeFile(heldoutPath, nativeCanonicalJson(heldout));
+  const auto heldoutWire = nativeCanonicalJson(heldout);
+  writeFile(heldoutPath, heldoutWire);
 
   NativeJson roleRows = NativeJson::array();
   for (std::uint64_t role = 0; role < 2; ++role) {
@@ -614,6 +615,7 @@ runPrepare(const DigitsPrepareOptions& options)
     {"program_material", materialPath.string()},
     {"reference", referencePath.string()},
     {"heldout", heldoutPath.string()},
+    {"heldout_digest", nativePlanningDigest(heldoutWire)},
     {"provider_training_config", trainingConfigPaths.front().string()},
     {"shard", {{"id", roleShards.front().id}, {"version", options.shardVersion},
                {"digest", roleShards.front().digest}, {"rows", roleShards.front().rows},
@@ -741,10 +743,6 @@ runVerify(const DigitsVerifyOptions& options)
   // validation and test rows to heldout.json and the Provider shards hold the
   // training rows. Requester holds only references, the prepared model and
   // these evaluation samples.
-  const auto heldout = readHeldoutDocument(root);
-  const auto validationSamples = heldoutSamplesFromJson(heldout.at("validation"), "validation");
-  const auto testSamples = heldoutSamplesFromJson(heldout.at("test"), "test");
-
   const auto reference = nativeParseJson(readFile(manifest.at("reference").get<std::string>()));
   if (reference.value("schema", std::string{}) != kReferenceSchema)
     throw std::runtime_error("probe reference schema is not " + std::string(kReferenceSchema));
@@ -756,40 +754,13 @@ runVerify(const DigitsVerifyOptions& options)
       program.layout().parameterCount() != df::kTrainableParameters)
     throw std::runtime_error("the handwritten-digit program does not carry the 276 trainable factors");
 
-  // Held-out identity and row counts: the verifier re-derives the ID digests
-  // from the evaluation rows only and compares them with prepare's reference.
-  const auto& split = reference.at("split");
-  const auto splitCheck = [&] (const std::string& name, std::size_t rows,
-                               const std::string& idsDigest) {
-    report.check("holdout-ids-" + name,
-                 split.at(name + "_rows").get<std::size_t>() == rows &&
-                 split.at(name + "_ids_digest").get<std::string>() == idsDigest,
-                 "the " + name + " split differs from the prepared reference");
-  };
-  splitCheck("validation", validationSamples.size(), idsDigest(validationSamples));
-  splitCheck("test", testSamples.size(), idsDigest(testSamples));
-  report.check("heldout-row-counts",
-               validationSamples.size() == df::kValidationRows &&
-               testSamples.size() == df::kTestFileRows,
-               "the held-out row counts differ from the recipe");
-  report.check("training-file-sha256",
-               heldout.at("training_file_sha256").get<std::string>() ==
-               reference.at("training_file_sha256").get<std::string>(),
-               "the held-out document names another training table digest");
-  report.check("test-file-sha256",
-               heldout.at("test_file_sha256").get<std::string>() ==
-               reference.at("test_file_sha256").get<std::string>(),
-               "the held-out document names another test table digest");
+  readHoldout(root, manifest, reference, report);
 
   const auto base = df::DigitsBase{
     [&] { std::vector<float> w; for (const auto v : detail::vectorFromJson(
             reference.at("base").at("w1"))) w.push_back(static_cast<float>(v)); return w; }(),
     [&] { std::vector<float> w; for (const auto v : detail::vectorFromJson(
             reference.at("base").at("w2"))) w.push_back(static_cast<float>(v)); return w; }()};
-  const auto initialAdapterState = detail::stateFromJson(reference.at("adapter_initial"));
-  const auto expectedState = detail::stateFromJson(reference.at("parameters"));
-  const auto expectedBaseMetrics = reference.at("base_metrics");
-  const auto expectedMetrics = reference.at("metrics");
 
   const auto temporary = root / "verify-tmp";
   std::filesystem::remove_all(temporary);
@@ -882,6 +853,7 @@ runVerify(const DigitsVerifyOptions& options)
                  "the fixed placement strategy was not registered");
   }
 
+  const auto submittedAt = std::chrono::steady_clock::now();
   const auto handle = user.request(std::move(request));
   // Sample the public progress view while the 30-step or 3-round run executes.
   // The training progress overlay is refreshed on a bounded interval, so the
@@ -911,10 +883,23 @@ runVerify(const DigitsVerifyOptions& options)
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
   });
-  const auto result = handle.result(std::chrono::milliseconds(600000));
+  const auto result = [&] {
+    try {
+      return handle.result(std::chrono::milliseconds(600000));
+    }
+    catch (...) {
+      progressStop.store(true);
+      progressThread.join();
+      throw;
+    }
+  }();
+  const auto trainingUs = std::chrono::duration_cast<std::chrono::microseconds>(
+    std::chrono::steady_clock::now() - submittedAt).count();
   progressStop.store(true);
   progressThread.join();
   const auto trained = result.training();
+  report.note("training-us=" + std::to_string(trainingUs));
+  report.note("training-request-id=" + trained.requestId);
   {
     const auto terminal = handle.progress();
     std::ostringstream line;
@@ -976,8 +961,12 @@ runVerify(const DigitsVerifyOptions& options)
     resultNames.push_back(parameter.name);
   report.check("trainable-parameters-only", resultNames == layoutNames,
                "result parameters differ from the trainable layout");
-  report.check("trainable-bytes", trained.parameters.size() == 4,
-               "the result does not carry exactly the four LoRA factors");
+  std::size_t trainableBytes = 0;
+  for (const auto& parameter : reloaded.parameters)
+    trainableBytes += parameter.values.size() * sizeof(float);
+  report.check("trainable-bytes", trainableBytes == df::kTrainableBytes,
+               "the result does not carry exactly 1104 bytes of FP32 parameters");
+  report.note("trainable-bytes=" + std::to_string(trainableBytes));
 
   std::map<std::string, std::vector<double>> expectedParameters;
   for (const auto& parameter : reference.at("parameters"))
@@ -995,60 +984,38 @@ runVerify(const DigitsVerifyOptions& options)
                  violation.value_or(""));
   }
 
-  // Both factors moved: A starts non-zero and B starts at zero, so after 30
-  // steps or 3 rounds both must differ from the initial adapter.
-  {
-    std::map<std::string, std::vector<float>> initial;
-    initial["A1"] = initialAdapterState.a1.empty() ? std::vector<float>{}
-      : [&] { std::vector<float> v; for (const auto x : initialAdapterState.a1) v.push_back(static_cast<float>(x)); return v; }();
-    initial["B1"] = [&] { std::vector<float> v; for (const auto x : initialAdapterState.b1) v.push_back(static_cast<float>(x)); return v; }();
-    initial["A2"] = [&] { std::vector<float> v; for (const auto x : initialAdapterState.a2) v.push_back(static_cast<float>(x)); return v; }();
-    initial["B2"] = [&] { std::vector<float> v; for (const auto x : initialAdapterState.b2) v.push_back(static_cast<float>(x)); return v; }();
-    bool movedA = false;
-    bool movedB = false;
-    for (const auto& parameter : reloaded.parameters) {
-      const auto& start = initial.at(parameter.name);
-      for (std::size_t index = 0; index < parameter.values.size() && index < start.size(); ++index)
-        if (parameter.values[index] != start[index]) {
-          if (parameter.name == "A1" || parameter.name == "A2") movedA = true;
-          else movedB = true;
-        }
-    }
-    report.check("lora-a-moved", movedA, "no A factor moved from its initial value");
-    report.check("lora-b-moved", movedB, "no B factor moved from its zero initial value");
+  // Each layer must learn both factors.
+  for (const auto& entry : reference.at("adapter_initial")) {
+    const auto name = entry.at("name").get<std::string>();
+    const auto before = entry.at("values").get<std::vector<float>>();
+    const auto after = std::find_if(reloaded.parameters.begin(), reloaded.parameters.end(),
+      [&] (const auto& parameter) { return parameter.name == name; });
+    report.check("lora-moved-" + name,
+                 after != reloaded.parameters.end() && before != after->values,
+                 name + " did not move from its initial values");
   }
 
-  // Frozen base bytes: the graphs must still carry the prepared FP32 base
-  // initializers and the result must name that same frozen base digest.
+  // Both the training and prediction graphs must retain the exact FP32 base.
   {
-    bool baseBytesMatch = true;
-    std::string baseBoundary;
-    const auto graph = [&] {
-      onnx::ModelProto model;
-      const auto bytes = readFile(manifest.at("training_model_file").get<std::string>());
-      if (!model.ParseFromString(bytes))
-        throw std::runtime_error("the training graph cannot be parsed");
-      return model;
-    }();
-    const auto initializerValues = [&] (const std::string& name, std::vector<float>& out) {
-      for (const auto& initializer : graph.graph().initializer()) {
-        if (initializer.name() != name) continue;
-        out.assign(initializer.float_data().begin(), initializer.float_data().end());
-        return true;
-      }
-      return false;
-    };
-    std::vector<float> w1;
-    std::vector<float> w2;
-    if (!initializerValues("W0_1", w1) || w1 != base.w1) {
-      baseBytesMatch = false;
-      baseBoundary = "the training graph frozen W0_1 differs from the prepared FP32 base";
+    for (const std::string kind : {"training", "prediction"}) {
+      onnx::ModelProto graph;
+      const auto bytes = readFile(manifest.at(kind + "_model_file").get<std::string>());
+      if (!graph.ParseFromString(bytes))
+        throw std::runtime_error("cannot parse " + kind + " graph");
+      const auto matches = [&] (const std::string& name, const std::vector<float>& expected) {
+        for (const auto& initializer : graph.graph().initializer()) {
+          if (initializer.name() == name)
+            return static_cast<std::size_t>(initializer.float_data_size()) == expected.size() &&
+                   std::memcmp(initializer.float_data().data(), expected.data(),
+                               expected.size() * sizeof(float)) == 0;
+        }
+        return false;
+      };
+      report.check("frozen-base-bytes-" + kind,
+                   base.w1.size() + base.w2.size() == df::kBaseParameters &&
+                   matches("W0_1", base.w1) && matches("W0_2", base.w2),
+                   kind + " graph differs from the prepared FP32 base");
     }
-    else if (!initializerValues("W0_2", w2) || w2 != base.w2) {
-      baseBytesMatch = false;
-      baseBoundary = "the training graph frozen W0_2 differs from the prepared FP32 base";
-    }
-    report.check("frozen-base-bytes", baseBytesMatch, baseBoundary);
     report.check("frozen-base-digest",
                  trained.frozenBaseDigest == manifest.at("frozen_base_digest").get<std::string>(),
                  "result frozen base digest " + trained.frozenBaseDigest +
@@ -1220,9 +1187,7 @@ runEvaluate(const DigitsEvaluateOptions& options)
   if (providerIdentity.empty())
     throw std::runtime_error("probe manifest carries no provider identity");
   const auto reference = nativeParseJson(readFile(manifest.at("reference").get<std::string>()));
-  const auto heldout = readHeldoutDocument(root);
-  const auto validation = heldoutSamplesFromJson(heldout.at("validation"), "validation");
-  const auto test = heldoutSamplesFromJson(heldout.at("test"), "test");
+  const auto [validation, test] = readHoldout(root, manifest, reference, report);
   const auto program = TrainingProgram::fromCanonicalJson(
     manifest.at("program_canonical_json").get<std::string>());
   const auto base = df::DigitsBase{
@@ -1285,11 +1250,12 @@ runEvaluate(const DigitsEvaluateOptions& options)
                              const df::DigitsState& expectedStateForLogits,
                              EvaluationOutcome& outcome) {
     const auto expectedLogits = logitsForState(base, expectedStateForLogits, samples);
-    outcome = evaluateHoldout(user, predictionModel, providerIdentity,
-                              samples, expectedLogits, base, expectedStateForLogits,
-                              !baseAdapter, reloaded, baseAdapter);
+    outcome = evaluateHoldout(user, predictionModel, providerIdentity, samples,
+                              reloaded, baseAdapter);
+    const auto violation = firstViolation(outcome.logits, expectedLogits, kAccumulatedAtol,
+                                          kAccumulatedRtol, "logits");
     report.check("prediction-logits-" + splitName + (baseAdapter ? "-base" : "-adapter"),
-                 outcome.logitsBoundary.empty(), outcome.logitsBoundary);
+                 !violation, violation.value_or(""));
     const auto referenceCe = referenceMetrics.at("cross_entropy").get<double>();
     const auto referenceAccuracy = referenceMetrics.at("accuracy").get<double>();
     const auto ceOk = std::abs(outcome.metrics.crossEntropy - referenceCe) <= 1e-4;
@@ -1319,6 +1285,7 @@ runEvaluate(const DigitsEvaluateOptions& options)
 
   const auto reportMetrics = [&] (const std::string& label, const df::DigitsMetrics& metrics) {
     std::ostringstream line;
+    line.precision(17);
     line << label << " rows=" << metrics.rows << " ce=" << metrics.crossEntropy
          << " accuracy=" << metrics.accuracy << " correct=[";
     for (std::size_t label = 0; label < metrics.correct.size(); ++label)
@@ -1349,8 +1316,10 @@ runEvaluate(const DigitsEvaluateOptions& options)
                  (delta > 0.0) == (referenceDelta > 0.0),
                  "delta CE direction differs from the FP64 reference");
     std::ostringstream line;
+    line.precision(17);
     line << "delta-ce-" << splitName << " base=" << baseCe << " adapter=" << adapterCe
-         << " delta=" << delta << " reference_delta=" << referenceDelta;
+         << " delta=" << delta << " reference_delta=" << referenceDelta
+         << " delta_accuracy=" << adapterMetrics.accuracy - baseMetrics.accuracy;
     report.note(line.str());
   };
   deltaCe("validation", baseValidation.metrics, adapterValidation.metrics);

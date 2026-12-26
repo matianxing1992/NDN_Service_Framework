@@ -348,32 +348,11 @@ makeNativeTrainingSessionRunner(NativeTrainingRoleAdmission admission,
   sessionAdmission.requestId = admission.requestId;
   sessionAdmission.attemptEpoch = admission.attemptEpoch;
   sessionAdmission.adapterId = admission.adapterId;
+  sessionAdmission.checkpointing = makeNativeTrainingCheckpointing(admission, config);
   sessionAdmission.trainingRunner = std::move(admission.trainingRunner);
   sessionAdmission.shards = std::move(admission.shards);
   sessionAdmission.executionGuard = std::move(admission.executionGuard);
   sessionAdmission.progressSink = std::move(admission.progressSink);
-
-  // The decision log of this attempt is the Provider-local, restart-surviving
-  // record of applied decisions. Every role of one attempt keeps its own
-  // restricted log, so a slot of this attempt is only ever written here.
-  if (!config.decisionLogDirectory.empty()) {
-    TrainingDecisionLog::Options options;
-    options.directory = config.decisionLogDirectory;
-    options.retention.requestValidityMs = config.decisionRequestValidityMs;
-    options.retention.replayWindowMs = config.decisionReplayWindowMs;
-    options.maxRecords = config.decisionMaxRecords;
-    sessionAdmission.checkpointing.decisions =
-      std::make_shared<TrainingDecisionLog>(std::move(options));
-  }
-  sessionAdmission.checkpointing.saverIdentity = config.saverIdentity;
-  sessionAdmission.checkpointing.producerPrefix = config.producerPrefix;
-  sessionAdmission.checkpointing.originalAttemptActive =
-    std::move(admission.originalAttemptActive);
-  // A snapshot store is attached only together with the Producer-identity
-  // publication port it must publish through, and a restore source only when
-  // the sealed plan names a snapshot. The production Provider path can build
-  // neither port yet, so a saving or restoring plan keeps the session's own
-  // rejection instead of persisting or reading anything unprotected.
 
   // Every wait of the session is bounded by the earliest admitted deadline; a
   // timeout implies nothing about any other node.

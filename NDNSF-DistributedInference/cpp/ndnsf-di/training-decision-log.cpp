@@ -3,13 +3,15 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-private-checkpoint-file.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-object-delivery.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
-#include <fstream>
+#include <fcntl.h>
 #include <limits>
-#include <sstream>
 #include <stdexcept>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -21,6 +23,38 @@ namespace {
 constexpr char SLOT_SCHEMA_V1[] = "ndnsf-di-training-decision-slot-v1";
 constexpr char SLOT_PREFIX[] = "decision-";
 constexpr char SLOT_SUFFIX[] = ".json";
+
+/** Serialize the capacity check, slot lookup and publication across processes.
+ *  The snapshot saver can hold the directory lock for the entire session, so
+ *  use a separate, stable inode. Closing the fd also releases it on a crash. */
+class DecisionWriteLock
+{
+public:
+  explicit DecisionWriteLock(const std::filesystem::path& directory)
+  {
+    m_fd = ::open((directory / ".decision-log.lock").c_str(),
+                  O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    struct stat info{};
+    if (m_fd < 0 || ::fstat(m_fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_uid != ::geteuid() || info.st_nlink != 1 || info.st_size != 0 ||
+        (info.st_mode & 07777) != 0600 || ::flock(m_fd, LOCK_EX) != 0) {
+      if (m_fd >= 0)
+        ::close(m_fd);
+      throw std::runtime_error("training decision log lock unavailable");
+    }
+  }
+
+  DecisionWriteLock(const DecisionWriteLock&) = delete;
+  DecisionWriteLock& operator=(const DecisionWriteLock&) = delete;
+
+  ~DecisionWriteLock()
+  {
+    ::close(m_fd);
+  }
+
+private:
+  int m_fd;
+};
 
 std::uint64_t
 defaultNowMs()
@@ -96,21 +130,28 @@ TrainingDecisionLookup
 readSlot(const std::filesystem::path& path, const TrainingDecisionKey* key,
          TrainingDecisionRecord* record, std::uint64_t* expiresAtMs)
 {
-  std::error_code error;
-  if (!std::filesystem::exists(path, error)) {
-    if (error)
-      return TrainingDecisionLookup::ReadFailure;
-    return TrainingDecisionLookup::Undecided;
+  // Open the actual slot once. A dangling link must never look like an empty
+  // slot, and an unexpected FIFO must not block admission.
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) {
+    return errno == ENOENT ? TrainingDecisionLookup::Undecided :
+                            TrainingDecisionLookup::ReadFailure;
   }
-  std::ifstream input(path, std::ios::binary);
-  if (!input)
-    return TrainingDecisionLookup::ReadFailure;
-  std::ostringstream buffer;
-  buffer << input.rdbuf();
-  if (!input.good() && !input.eof())
+  struct stat info{};
+  char buffer[TRAINING_OBJECT_CONTROL_MAX_BYTES];
+  ssize_t size = -1;
+  if (::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == ::geteuid() &&
+      info.st_nlink == 1 && (info.st_mode & 07777) == 0600 && info.st_size > 0 &&
+      static_cast<std::uint64_t>(info.st_size) <= sizeof(buffer)) {
+    do {
+      size = ::read(fd, buffer, sizeof(buffer));
+    } while (size < 0 && errno == EINTR);
+  }
+  ::close(fd);
+  if (size <= 0 || size != info.st_size)
     return TrainingDecisionLookup::ReadFailure;
   try {
-    const auto slot = nativeParseJson(buffer.str());
+    const auto slot = nativeParseJson(std::string(buffer, static_cast<std::size_t>(size)), 4);
     if (!slot.is_object() || slot.size() != 4 ||
         slot.at("schema").get<std::string>() != SLOT_SCHEMA_V1) {
       return TrainingDecisionLookup::ReadFailure;
@@ -268,12 +309,13 @@ TrainingDecisionLog::lookup(const TrainingDecisionKey& key, TrainingDecisionReco
 }
 
 TrainingDecisionLookup
-TrainingDecisionLog::record(const TrainingDecisionRecord& decision)
+TrainingDecisionLog::record(const TrainingDecisionRecord& decision, bool requireNew)
 {
   const auto canonical = nativeTrainingDecisionRecordCanonical(decision);
   const TrainingDecisionKey key{decision.planDigest, decision.requestId, decision.attemptEpoch,
                                 decision.version};
   std::lock_guard<std::mutex> lock(m_mutex);
+  const DecisionWriteLock writer(m_options.directory);
   const auto path = slotPath(key);
   TrainingDecisionRecord existing;
   const auto state = readSlot(path, &key, &existing, nullptr);
@@ -283,6 +325,8 @@ TrainingDecisionLog::record(const TrainingDecisionRecord& decision)
     // Only a byte-identical replay is accepted; the slot is never rewritten.
     if (nativeTrainingDecisionRecordCanonical(existing) != canonical)
       throw std::invalid_argument("training decision slot already holds a different decision");
+    if (requireNew)
+      throw std::runtime_error("training decision publication already claimed");
     return TrainingDecisionLookup::Decided;
   }
 
@@ -298,12 +342,13 @@ TrainingDecisionLog::record(const TrainingDecisionRecord& decision)
       throw std::runtime_error("training decision log retention capacity is exhausted");
   }
   const auto wire = slotWire(decision, canonical, now + bound);
+  if (wire.size() > TRAINING_OBJECT_CONTROL_MAX_BYTES)
+    throw std::invalid_argument("training decision slot exceeds the control size limit");
   try {
     detail::writePrivateCheckpointBytes(path, wire);
   }
   catch (const std::exception&) {
-    // A concurrent writer may have taken the empty slot first; only an
-    // identical decision is then accepted.
+    // An uncertain write outcome is resolved from the exact slot.
     TrainingDecisionRecord raced;
     if (readSlot(path, &key, &raced, nullptr) == TrainingDecisionLookup::Decided &&
         nativeTrainingDecisionRecordCanonical(raced) == canonical) {
@@ -341,12 +386,11 @@ TrainingDecisionLog::scan(const std::string& planDigest, const std::string& requ
       continue;
     }
     const auto state = readSlot(path, &key, &decoded, nullptr);
-    if (state == TrainingDecisionLookup::ReadFailure) {
+    if (state != TrainingDecisionLookup::Decided || name != slotFileName(key)) {
       failed = true;
       continue;
     }
-    if (state == TrainingDecisionLookup::Decided)
-      found.push_back(std::move(decoded));
+    found.push_back(std::move(decoded));
   }
   std::sort(found.begin(), found.end(),
             [] (const TrainingDecisionRecord& left, const TrainingDecisionRecord& right) {
@@ -367,6 +411,7 @@ std::uint64_t
 TrainingDecisionLog::pruneExpired()
 {
   std::lock_guard<std::mutex> lock(m_mutex);
+  const DecisionWriteLock writer(m_options.directory);
   return pruneExpiredSlots(m_options.directory, m_options.nowMs());
 }
 

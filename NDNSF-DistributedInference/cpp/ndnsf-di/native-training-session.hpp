@@ -123,8 +123,10 @@ struct NativeTrainingCheckpointing
   /** Producer-owned name prefix of this saver's immutable snapshots. */
   std::string producerPrefix;
   /** Returns true while the original attempt of a restored reference may still
-   *  continue. Required whenever the plan restores. */
+   *  continue. Checked at the original saver before releasing a snapshot. */
   std::function<bool()> originalAttemptActive;
+  /** Record completion only after the last required acknowledgement. */
+  std::function<void()> markCompleted;
 };
 
 /**
@@ -199,6 +201,10 @@ public:
   void
   setExecutionGuard(std::function<void()> guard);
 
+  /** Attribute local work and publication to the owning request. */
+  void
+  setWorkStatistics(std::shared_ptr<NativeWorkStatistics> statistics);
+
   /** Install the progress sink before the first advance(). */
   void
   setProgressSink(std::function<void(const NativeTrainingProgressReport&)> sink);
@@ -248,7 +254,7 @@ private:
     std::string kind;
     std::string writer;
     std::uint64_t bucket = 0;
-    /** A lost Advance or final acknowledgement is refetched under the same
+    /** A lost Applied, Advance or final acknowledgement is refetched under the same
      *  object name; every other missing object fails the round. */
     bool refetchable = false;
   };
@@ -261,6 +267,7 @@ private:
     /** Present only for a transport without a completion notification; it
      *  observes the settled read off the worker pool. */
     std::shared_future<void> waiter;
+    bool refetched = false;
     /** Round generation this read belongs to. A late package of an earlier
      *  generation can never be admitted into a later round. */
     std::uint64_t generation = 0;
@@ -269,6 +276,7 @@ private:
   /** Phases of one multi-replica global step, in sealed edge order. */
   enum class RoundPhase
   {
+    Restore,
     Start,
     Compute,
     Publish,
@@ -344,7 +352,7 @@ private:
 
   /** Restore the committed state of one explicitly named snapshot. */
   void
-  loadCheckpoint(const std::string& reference, const TrainingCheckpointContract& contract);
+  restoreCheckpoint(const std::vector<std::uint8_t>& wire);
 
   /** Save the committed state as the most recent complete snapshot and publish
    *  its immutable Producer-owned reference once the file is complete. */
@@ -440,6 +448,7 @@ private:
   clearRound();
 
   Admission m_admission;
+  std::shared_ptr<NativeWorkStatistics> m_statistics;
   std::string m_planDigest;
   std::uint64_t m_totalSteps = 0;
   bool m_coordinator = false;
@@ -517,6 +526,7 @@ private:
   std::string m_latestSnapshotReference;
   /** Last committed version this session already saved. */
   std::uint64_t m_savedVersion = 0;
+  std::uint64_t m_restoredVersion = 0;
   /** Round generation; a late package of an earlier generation is dropped. */
   std::uint64_t m_generation = 0;
   /** Boundary of the failure that ended this session. */

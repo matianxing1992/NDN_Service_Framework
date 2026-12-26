@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -87,9 +88,14 @@ struct TrainingResult
   std::uint64_t memberCount = 0;
   /** Trained parameters in training layout order. */
   std::vector<TrainingResultParameter> parameters;
-  /** Digest the Provider reported over the canonical parameter table. It is
-   * recorded for diagnostics only and is never trusted as an expectation. */
+  /** Digest verified against the received parameter table. */
   std::string parameterDigest;
+  /** Protected reference returned by a successful coordinator save. */
+  std::optional<TrainingRestoreReferenceV1> checkpoint;
+  /** AdamW first and second moments and update count, as a single digest. */
+  std::string optimizerDigest;
+  /** Initial committed version of an explicit restore. Zero for fresh training. */
+  std::uint64_t restoredVersion = 0;
 
   /** Combine the trained named parameters with inline named feature samples
    * into an ordinary inference Input for `predictionModel`. */

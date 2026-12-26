@@ -7,6 +7,7 @@ under `<work-root>/evidence/`; it never launches actors or changes run state:
   record.json                    deployment, phases, checks, cleanup receipt
   probe-prepare.log              SHARD_ROLE rows (rows per role), mode, layout
   probe-verify.log               REPORT line, request lifecycle timestamps
+  probe-resume.log               restored version, request and optimizer digests
   provider-*.log                 NDNSF_DI_WORKER_USAGE, runner reuse, cache
   provider-statistics-*.jsonl    per-request wall/CPU and network transfers
 
@@ -14,9 +15,8 @@ For each work root it reports: candidate identity (prefix and binary digests),
 effective sample count, samples/second, per-end wall and process CPU, worker
 peak RSS, publication/receive logical object counts and data wire bytes, the
 per-version logical publication table predicted by the C4 contract, and the
-available phase split from the probe/Provider logs.  Timing that the production
-path does not instrument (per-step forward/backward/update/save) is reported
-explicitly as null instead of being invented.
+available phase split from the probe/Provider logs. Missing phase timings are
+null, including when an earlier build did not instrument a particular phase.
 
 Usage:
   summarize-spec294-accounting.py WORK_ROOT [WORK_ROOT ...]
@@ -29,22 +29,11 @@ that may read them (`sudo -n` for `/var/lib/ndnsf-experiments`).
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
-
-
-def sha256_file(path: Path) -> str | None:
-    try:
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1 << 20), b""):
-                digest.update(chunk)
-        return "sha256:" + digest.hexdigest()
-    except OSError:
-        return None
 
 
 def read_json(path: Path) -> dict | None:
@@ -71,13 +60,6 @@ def timestamped_lines(text: str) -> list[tuple[float, str]]:
         if match:
             points.append((float(match.group(1)), line))
     return points
-
-
-def first_ts(points: list[tuple[float, str]], marker: str) -> float | None:
-    for ts, line in points:
-        if marker in line:
-            return ts
-    return None
 
 
 def parse_prepare(text: str) -> dict:
@@ -125,7 +107,7 @@ def parse_prepare(text: str) -> dict:
     }
 
 
-def parse_verify(text: str) -> dict:
+def parse_verify(text: str, request_id: str | None = None) -> dict:
     checks = []
     report = None
     for line in text.splitlines():
@@ -148,7 +130,6 @@ def parse_verify(text: str) -> dict:
     scenario = None
     failure = None
     notes = []
-    cancellation = None
     cancellation_receipts = []
     first_rejections = []
     for line in text.splitlines():
@@ -168,11 +149,10 @@ def parse_verify(text: str) -> dict:
             notes.append(note)
             if note.startswith("scenario=") and scenario is None:
                 scenario = note.split()[0].split("=", 1)[1]
-            # probe NOTE: "failure code=... domain=... boundary=... what=..."
-            if note.startswith("failure code=") and failure is None:
+            if note.startswith(("failure code=", "cancel finalPhase=")) and failure is None:
                 fields = dict(part.split("=", 1) for part in note.split()[1:] if "=" in part)
                 failure = {
-                    "code": fields.get("code"),
+                    "code": fields.get("code") or fields.get("failureCode"),
                     "domain": fields.get("domain"),
                     "boundary": fields.get("boundary"),
                     "what": " ".join(note.split("what=", 1)[1].split()) if "what=" in note else None,
@@ -187,7 +167,6 @@ def parse_verify(text: str) -> dict:
                 "drained": int(fields.get("drained", 0)),
             }
             cancellation_receipts.append(receipt)
-            cancellation = receipt
         if ("NDNSF_DI_PLACEMENT_CANDIDATE_REJECTED" in line or
                 "NDNSF_DI_TRAINING_CANDIDATE_REJECTED" in line or
                 "NDNSF_DI_NATIVE_PROVIDER_TRAINING_NOT_AUTHORIZED" in line):
@@ -200,19 +179,45 @@ def parse_verify(text: str) -> dict:
                            "TRAINING_NOT_AUTHORIZED"),
                 "detail": (match.group(1).strip() if match else line.strip())[:400],
             })
-    if failure is not None and cancellation is not None:
-        failure["cancellationReceipt"] = cancellation
-    points = timestamped_lines(text)
-    marker = lambda name, after=None: first_ts(
-        [(ts, line) for ts, line in points
-         if (after is None or ts >= after)], name)
+    fields = dict(note.split("=", 1) for note in notes if "=" in note)
+    timer = re.search(r"NDNSF_DI_NATIVE_CORE_TIMER requestId=(\S+)", text)
+    request_id = request_id or fields.get("training-request-id") or (timer[1] if timer else None)
+    # Failed probes continue with ordinary inference. Match complete request IDs
+    # so its Selection and unrelated grant responses never time the training.
+    token = re.compile(r"(?<!\S)requestId=" + re.escape(request_id) + r"(?!\S)") if request_id else None
+    points = [(ts, line) for ts, line in timestamped_lines(text)
+              if token and request_id in line and token.search(line)]
+    cancellation_receipts = [r for r in cancellation_receipts
+                             if request_id and r["requestId"] == request_id]
+    cancellation = cancellation_receipts[-1] if cancellation_receipts else None
+    if failure is not None:
+        failure.setdefault("requestId", request_id)
+        if cancellation is not None:
+            failure["cancellationReceipt"] = cancellation
+
+    def marker(name, after=None):
+        return next((ts for ts, line in points
+                     if (after is None or ts >= after) and name in line), None)
+
+    selection = {}
+    providers = {}
+    for _, line in points:
+        if "NDNSF_COLLAB_ASSIGNMENT_SELECTED " in line:
+            assignment = dict(re.findall(r"\b(role|providerName)=(\S+)", line))
+            if assignment.get("role", "").startswith("trainer-"):
+                providers[assignment["role"]] = assignment.get("providerName")
+        elif "NDNSF_DI_NATIVE_SELECTION_COMMITTED " in line:
+            selection = dict(re.findall(r"\b(attemptEpoch|planDigest)=(\S+)",
+                                        line.partition(" selectedRolesJson=")[0]))
+    if providers:
+        selection["providerByRole"] = providers
     core_timer = marker("NDNSF_DI_NATIVE_CORE_TIMER")
     ack_closed = marker("NDNSF_DI_NATIVE_ACK_CLOSED", core_timer)
     selection_committed = marker("NDNSF_DI_NATIVE_SELECTION_COMMITTED", core_timer)
-    # The training terminal Response is the first user RESPONSE audit after the
-    # Selection was committed; earlier audits belong to model preparation.
-    response_audit = marker("NDNSF_PUBLICATION_AUDIT role=user type=RESPONSE",
-                            selection_committed)
+    response_audit = None
+    if selection_committed is not None:
+        response_audit = marker("NDNSF_PUBLICATION_AUDIT role=user type=RESPONSE validated=true ",
+                                selection_committed)
     lifecycle = {
         "first_log_ts": points[0][0] if points else None,
         "last_log_ts": points[-1][0] if points else None,
@@ -228,11 +233,18 @@ def parse_verify(text: str) -> dict:
     digests = {}
     for note in notes:
         for key, field in (("result-digest=", "resultDigest"),
-                           ("parameter-digest=", "parameterDigest")):
+                           ("parameter-digest=", "parameterDigest"),
+                           ("prediction-digest=", "predictionDigest"),
+                           ("restore-digest=", "restoreDigest"),
+                           ("optimizer-digest=", "optimizerDigest")):
             if note.startswith(key) and field not in digests:
                 digests[field] = note[len(key):].strip()
     return {"checks": checks, "report": report, "lifecycle": lifecycle,
             "scenario": scenario, "failure": failure, "notes": notes,
+            "requestId": request_id, "selection": selection,
+            "trainingUs": int(fields["training-us"]) if "training-us" in fields else None,
+            "restoredVersion": (int(fields["restored-version"])
+                                if "restored-version" in fields else None),
             "digests": digests,
             "cancellationReceipt": cancellation,
             "cancellationReceipts": cancellation_receipts,
@@ -254,30 +266,22 @@ def lifecycle_deltas(lifecycle: dict) -> dict:
         "selection_committed_to_response_ms": delta("selection_committed_ts",
                                                     "response_audit_ts"),
         "request_begin_to_response_ms": delta("core_timer_ts", "response_audit_ts"),
+        "request_begin_to_cancellation_receipt_ms": delta("core_timer_ts",
+                                                          "cancellation_receipt_ts"),
         "first_to_last_log_ms": delta("first_log_ts", "last_log_ts"),
     }
 
 
-ROUND_VERIFY_RE = re.compile(r"^probe-verify-(\d+)\.log$")
-ROUND_EVALUATE_RE = re.compile(r"^probe-evaluate-(\d+)\.log$")
+ROUND_LOG_RE = re.compile(r"^probe-(verify|resume|evaluate)(?:-(\d+))?\.log$")
 
 
 def discover_rounds(evidence: Path) -> list[dict]:
-    """Per-round verify/evaluate evidence written by --verify-repeat.
-
-    The single-round layout keeps the historical `probe-verify.log` and
-    `probe-evaluate.log` names.  A repeated run writes one numbered pair per
-    round; round 1 is the cold round and every later round is warm.
-    """
+    """Read one unnumbered run or numbered cold/warm runs, including restarts."""
     rounds: dict[int, dict] = {}
-    for path in sorted(evidence.glob("probe-verify-*.log")):
-        match = ROUND_VERIFY_RE.match(path.name)
+    for path in sorted(evidence.glob("probe-*.log")):
+        match = ROUND_LOG_RE.match(path.name)
         if match:
-            rounds.setdefault(int(match.group(1)), {})["verify"] = path
-    for path in sorted(evidence.glob("probe-evaluate-*.log")):
-        match = ROUND_EVALUATE_RE.match(path.name)
-        if match:
-            rounds.setdefault(int(match.group(1)), {})["evaluate"] = path
+            rounds.setdefault(int(match.group(2) or 1), {})[match.group(1)] = path
     return [{"round": index, **rounds[index]} for index in sorted(rounds)]
 
 
@@ -451,15 +455,15 @@ def c4_expectation(mode: str, replicas: int, steps: int, rounds: int) -> dict:
 
 
 def transfer_summary(transfers: list[dict]) -> dict:
-    result = {"publication": {"objects": 0, "dataWireBytes": 0, "tensorBytes": 0},
-              "receive": {"objects": 0, "dataWireBytes": 0, "tensorBytes": 0}}
+    metrics = ("dataWireBytes", "tensorBytes", "interestCount", "retryCount")
+    result = {kind: dict.fromkeys(("objects", *metrics), 0) for kind in ("publication", "receive")}
     for item in transfers:
         bucket = result.get(item.get("kind"))
         if bucket is None:
             continue
         bucket["objects"] += int(item.get("objects", 0))
-        bucket["dataWireBytes"] += int(item.get("dataWireBytes", {}).get("observedTotal", 0))
-        bucket["tensorBytes"] += int(item.get("tensorBytes", {}).get("observedTotal", 0))
+        for key in metrics:
+            bucket[key] += int(item.get(key, {}).get("observedTotal", 0))
     return result
 
 
@@ -472,16 +476,21 @@ def provider_suffix(identity: str) -> str:
     return match.group(1) if match.group(1) else "0"
 
 
-def summarize_round_statistics(evidence: Path, round_entries: list[dict]) -> None:
+def summarize_round_statistics(evidence: Path, round_entries: list[dict], round_count: int) -> None:
     """Attach cumulative and per-round Provider request rows.
 
     The launcher snapshots each round's cumulative `provider-statistics-*.jsonl`
-    under `evidence/round-<i>/`.  A request row belongs to the first round whose
-    snapshot mentions its requestId; rows new in round i are that round's work.
+    under `evidence/round-<i>/`. Count occurrences so repeated request/role
+    rows in one run stay visible to the per-round check.
     """
-    seen: set[tuple[str, str]] = set()
+    seen = Counter()
     for entry in round_entries:
+        counts = Counter()
         directory = evidence / f"round-{entry['round']}"
+        # Older single-request runs only have the final statistics. Do not
+        # infer missing snapshots for repeated cold and warm requests.
+        if not directory.is_dir() and round_count == 1 and entry["round"] == 1:
+            directory = evidence
         files = sorted(directory.glob("provider-statistics-*.jsonl"))
         if (directory / "provider-statistics.jsonl").is_file():
             files.append(directory / "provider-statistics.jsonl")
@@ -490,14 +499,15 @@ def summarize_round_statistics(evidence: Path, round_entries: list[dict]) -> Non
             label = stats.stem.replace("provider-statistics-", "").lstrip("-") or "0"
             for row in summarize_statistics(stats):
                 key = (row.get("requestId") or "", str(row.get("role") or ""))
-                row["statisticsFile"] = f"round-{entry['round']}/{stats.name}"
+                row["statisticsFile"] = str(stats.relative_to(evidence))
                 row["providerLabel"] = label
-                row["newInRound"] = key not in seen
-                if row["newInRound"]:
-                    seen.add(key)
+                counts[key] += 1
+                row["newInRound"] = counts[key] > seen[key]
                 requests.append(row)
+        seen |= counts
         entry["providerRequests"] = requests
-        new_rows = [row for row in requests if row["newInRound"]]
+        new_rows = [row for row in requests
+                    if row["newInRound"] and str(row["role"]).startswith("trainer-")]
         entry["newRequests"] = len(new_rows)
         entry["newRequestWallMs"] = round(sum(row["wallMs"] or 0 for row in new_rows), 3)
         entry["newRequestProcessCpuMs"] = round(sum(row["processCpuMs"] or 0 for row in new_rows), 3)
@@ -527,17 +537,18 @@ def summarize_statistics(path: Path) -> list[dict]:
         rows.append({
             "role": row.get("role"),
             "provider": row.get("provider"),
+            "providerIndex": provider_suffix(row.get("provider")),
             "requestId": row.get("requestId"),
             "attemptEpoch": row.get("attemptEpoch"),
+            "planDigest": row.get("planDigest"),
+            "completionAdmitted": row.get("completionAdmitted"),
             "wallMs": round((finished - started) / 1e6, 3)
                       if started is not None and finished is not None else None,
             "processCpuMs": round((cpu_finish - cpu_start) / 1e6, 3)
                             if cpu_start is not None and cpu_finish is not None else None,
             "publication": transfers["publication"],
             "receive": transfers["receive"],
-            "interestsReceived": sum(int(item.get("interestCount", {}).get("observedTotal", 0))
-                                     for item in (work.get("networkTransfers") or [])
-                                     if item.get("kind") == "receive"),
+            "interestsReceived": transfers["receive"]["interestCount"],
             "failureReason": row.get("failureReason"),
             "stoppedByUpstream": row.get("stoppedByUpstream"),
             "cacheObservations": row.get("cacheObservations") or [],
@@ -559,6 +570,37 @@ def phase_ms(phases: dict, name: str, field: str = "exclusiveWallNs") -> float |
     return round(entry[field] / 1e6, 3)
 
 
+def summarize_attempt(parsed: dict, phase: dict, samples: int | None) -> dict:
+    """Use the API request interval, excluding model preparation and the prediction oracle."""
+    report = parsed["report"] or {}
+    if (phase.get("exit") != 0 or phase.get("timeout") or not report.get("total") or
+            report.get("failed") or report.get("passed") != report.get("total")):
+        samples = None
+    elapsed = parsed["trainingUs"]
+    return {
+        "requestId": parsed["requestId"],
+        "selection": parsed["selection"],
+        "restoredVersion": parsed["restoredVersion"],
+        "report": parsed["report"],
+        "observations": [note for note in parsed["notes"]
+                         if note.startswith(("holdout-loss=", "initial-prediction=",
+                                             "reloaded-prediction=", "progress ",
+                                             "trainable-bytes=", "leaseDrainConfirmed="))],
+        "scenario": parsed["scenario"],
+        "failure": parsed["failure"],
+        "scenarioBoundary": phase.get("scenarioBoundary"),
+        "cancellationReceiptOk": phase.get("cancellationReceiptOk"),
+        "digests": parsed["digests"],
+        "lifecycleMs": lifecycle_deltas(parsed["lifecycle"]),
+        "failedChecks": [c for c in parsed["checks"] if not c["passed"]],
+        "exit": phase.get("exit"),
+        "seconds": phase.get("seconds"),
+        "trainingUs": elapsed,
+        "effectiveSamples": samples,
+        "samplesPerSecond": round(samples * 1e6 / elapsed, 3) if samples and elapsed else None,
+    }
+
+
 def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
     evidence = path / "evidence"
     record = read_json(evidence / "record.json") or {}
@@ -566,63 +608,87 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
     verify_text = read_text(evidence / "probe-verify.log")
     prepare = parse_prepare(prepare_text)
     verify = parse_verify(verify_text)
-    # A repeated run may keep only numbered round logs.  Fall back to the last
-    # round for the top-level configuration and lifecycle summary, and do not
-    # double-count that round when rendering the per-round list.
+    # The launcher's top-level verify receipt describes the first (cold) request.
     round_discovery = discover_rounds(evidence)
-    if not verify_text and round_discovery:
-        last_verify = round_discovery[-1].get("verify")
-        if last_verify is not None:
-            verify_text = read_text(last_verify)
-            verify = parse_verify(verify_text)
+    if not verify_text and round_discovery and round_discovery[0].get("verify"):
+        verify = parse_verify(read_text(round_discovery[0]["verify"]))
     mode = record.get("mode") or prepare.get("mode") or "sync-dp"
     replicas = int(record.get("providers") or prepare.get("replicas") or 1)
     steps = int(record.get("steps") or prepare.get("layout_steps") or 0)
     rounds = int(record.get("rounds") or prepare.get("layout_rounds") or 0)
+    scenario_name = verify.get("scenario") or record.get("scenario") or "normal"
+    recovery = bool(record.get("adamw_resume"))
+    phases = record.get("phases") or {}
+    phase_by_round = {item["round"]: item for item in phases.get("rounds", [])}
+    round_count = record.get("verify_repeat") or len(phase_by_round) or len(round_discovery) or 1
+    shard_rows = sum(item["rows"] for item in prepare["shards"])
+    # DP traverses all ranges once. FedAvg repeats each local epoch every round.
+    samples = shard_rows * (rounds if mode == "fedavg" else 1)
+    if scenario_name != "normal" or len(prepare["shards"]) != replicas:
+        samples = None
     evaluate_text = read_text(evidence / "probe-evaluate.log")
     evaluate = parse_evaluate(evaluate_text) if evaluate_text else None
     round_entries = []
     for item in round_discovery:
+        phase = phase_by_round.get(item["round"], phases.get("verify") or {})
         entry = {"round": item["round"], "warm": item["round"] > 1,
                  "verifyLog": item.get("verify").name if item.get("verify") else None,
                  "evaluateLog": item.get("evaluate").name if item.get("evaluate") else None}
         if item.get("verify"):
             parsed = parse_verify(read_text(item["verify"]))
-            entry["verify"] = {
-                "report": parsed["report"],
-                "scenario": parsed["scenario"],
-                "failure": parsed["failure"],
-                "digests": parsed.get("digests") or {},
-                "lifecycleMs": lifecycle_deltas(parsed["lifecycle"]),
-                "failedChecks": [c for c in parsed["checks"] if not c["passed"]],
-            }
+            entry["verify"] = summarize_attempt(parsed, phase, samples)
+        if phase.get("cli"):
+            cli = phase["cli"]
+            cli_text = read_text(evidence / "probe-cli.log")
+            reports = [json.loads(line.split(" ", 1)[1])
+                       for line in (cli_text.splitlines() or cli.get("checks", []))
+                       if line.startswith("NDNSF_DI_TRAINING_RESULT ")]
+            request_id = reports[0].get("requestId") if len(reports) == 1 else None
+            cli_probe = parse_verify(cli_text, request_id)
+            entry["cli"] = {"requestId": request_id, "selection": cli_probe["selection"],
+                            "lifecycleMs": lifecycle_deltas(cli_probe["lifecycle"]),
+                            "matchesSdk": cli.get("matchesSdk"), "exit": cli.get("exit"),
+                            "result": reports[0] if len(reports) == 1 else None}
+        if recovery:
+            resume_log = item.get("resume")
+            entry["resumeLog"] = resume_log.name if resume_log else None
+            restored = parse_verify(read_text(resume_log) if resume_log else "")
+            # The fixed AdamW workload saves version 2 of four equal global batches.
+            remaining = (samples // 2 if samples and steps == 4 and
+                         restored["restoredVersion"] == 2 else None)
+            entry["resume"] = summarize_attempt(restored, phase.get("resume") or {}, remaining)
+            full = entry.get("verify") or {}
+            resume = entry["resume"]
+            entry["recoveryMatches"] = bool(
+                full.get("effectiveSamples") and resume["effectiveSamples"] and
+                full.get("restoredVersion") == 0 and
+                phase.get("pid") and phase["resume"].get("pid") and
+                phase["pid"] != phase["resume"]["pid"] and
+                full.get("requestId") and resume["requestId"] and
+                full["requestId"] != resume["requestId"] and
+                all(full["digests"].get(k) and full["digests"][k] == resume["digests"].get(k)
+                    for k in ("parameterDigest", "optimizerDigest", "predictionDigest")))
         if item.get("evaluate"):
             parsed_eval = parse_evaluate(read_text(item["evaluate"]))
             entry["evaluate"] = {
                 "report": (parsed_eval or {}).get("report"),
+                "observations": (parsed_eval or {}).get("notes"),
                 "failedChecks": [c for c in (parsed_eval or {}).get("checks", []) if not c["passed"]],
             }
+        for name in ("verify", "resume", "cli", "evaluate"):
+            if name in entry:
+                measured = phase if name == "verify" else phase.get(name) or {}
+                entry[name].update({key: measured.get(key) for key in
+                                    ("seconds", "pid", "command", "exit", "timeout", "requester",
+                                     "routerBytes", "actors", "source_tree_hidden")})
         round_entries.append(entry)
     if round_entries:
-        summarize_round_statistics(evidence, round_entries)
-    prefix = Path(record.get("prefix", "")) if record.get("prefix") else None
-    binaries = {}
-    if prefix is not None:
-        binaries["di-training-probe"] = sha256_file(prefix / "libexec/ndnsf-tests/di-training-probe")
-        binaries["di-native-provider"] = sha256_file(prefix / "bin/di-native-provider")
-        binaries["App_ServiceController"] = sha256_file(prefix / "bin/App_ServiceController")
-        binaries["DI_NativeArtifactAuthority"] = sha256_file(
-            prefix / "bin/DI_NativeArtifactAuthority")
+        summarize_round_statistics(evidence, round_entries, round_count)
+    # A later installation at this path cannot identify an earlier run.
+    binaries = record.get("binaryDigests") or {}
 
-    effective_samples = sum(item["rows"] for item in prepare["shards"])
-    verify_seconds = (record.get("phases", {}).get("verify", {}) or {}).get("seconds")
-    if verify_seconds is None and round_entries:
-        rounds_phase = record.get("phases", {}).get("rounds") or []
-        if rounds_phase:
-            first_round = rounds_phase[0] or {}
-            verify_seconds = first_round.get("verify_seconds")
-        if verify_seconds is None:
-            verify_seconds = (round_entries[0].get("verify") or {}).get("seconds")
+    cold = (round_entries[0].get("verify") or {}) if round_entries else {}
+    verify_seconds = cold.get("seconds")
     worker_summary = {}
     provider_logs = sorted(evidence.glob("provider-*.log"))
     if (evidence / "provider.log").is_file():
@@ -644,10 +710,6 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             requests.append(row)
     trainer_rows = [row for row in requests if str(row.get("role", "")).startswith("trainer-")]
     trainer_rows.sort(key=lambda item: str(item["role"]))
-    for row in trainer_rows:
-        identity = str(row.get("provider") or "")
-        suffix = identity.rsplit("provider", 1)[-1] if "provider" in identity else ""
-        row["providerIndex"] = suffix if suffix.isdigit() else "0"
     totals = {
         "publicationObjects": sum(row["publication"]["objects"] for row in trainer_rows),
         "publicationDataWireBytes": sum(row["publication"]["dataWireBytes"]
@@ -667,107 +729,159 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             (item["parentPeakRssBytesMax"] or 0 for item in worker_summary.values()),
             default=0),
     }
-    scenario_name = verify.get("scenario") or record.get("scenario") or "normal"
-    # C4 counts completed training objects; a failed or cancelled scenario stops
-    # before any contribution is published, so it has no C4 expectation.
-    expected = c4_expectation(mode, replicas, steps, rounds) if replicas and (
-        steps or rounds) and scenario_name == "normal" else None
-    round_count = len(round_entries) if round_entries else 1
-    if expected is not None and round_count > 1:
-        # The cumulative statistics cover every repeated round; scale the
-        # single-request C4 prediction by the number of rounds.
-        for key in ("coordinator_pub", "member_pub", "coordinator_recv",
+    # Each request has its own final COMPLETE, including the independent resume.
+    expected = None
+    if replicas and (steps or rounds) and scenario_name == "normal":
+        attempts = {"verify": c4_expectation(mode, replicas, steps, rounds)}
+        if recovery:
+            resumed = c4_expectation(mode, replicas, steps - 2, 0)
+            # The saver sends one extra START(0) carrying the protected state
+            # to every member before the ordinary START(2) and START(3).
+            resumed["coordinator_pub"] += 1
+            resumed["total_pub"] += 1
+            resumed["member_recv"] += 1
+            resumed["total_recv"] += replicas - 1
+            attempts["resume"] = resumed
+        if record.get("check_cli"):
+            attempts["cli"] = attempts["verify"]
+        expected = {"singleRequest": attempts["verify"], "repeatedRounds": round_count,
+                    "per_version": attempts["verify"]["per_version"]}
+        if recovery:
+            expected["resumeRequest"] = attempts["resume"]
+        for key in ("versions", "coordinator_pub", "member_pub", "coordinator_recv",
                     "member_recv", "total_pub", "total_recv", "remote_contributions"):
-            expected[key] *= round_count
-        for key in expected["per_version"]:
-            expected["per_version"][key] *= round_count
-        expected["singleRequest"] = c4_expectation(mode, replicas, steps, rounds)
-        expected["repeatedRounds"] = round_count
-    if expected is not None and trainer_rows:
-        coordinator_role = str(trainer_rows[0]["role"])
-        expected_roles = {}
-        for row in trainer_rows:
-            role = str(row["role"])
-            if role == coordinator_role:
-                expected_roles[role] = {
-                    "publication": expected["coordinator_pub"],
-                    "receive": expected["coordinator_recv"],
-                }
-            else:
-                expected_roles[role] = {
-                    "publication": expected["member_pub"],
-                    "receive": expected["member_recv"],
-                }
-        # A repeated run has one request row per role per round; the per-row
-        # expected values belong to one request, so only the aggregated total
-        # is compared across rounds.
-        if round_count <= 1:
-            for row in trainer_rows:
-                want = expected_roles[str(row["role"])]
-                row["c4Expected"] = want
-                row["c4Matches"] = (row["publication"]["objects"] == want["publication"] and
-                                    row["receive"]["objects"] == want["receive"])
+            expected[key] = round_count * sum(attempt[key] for attempt in attempts.values())
         expected["observedTotalPub"] = totals["publicationObjects"]
         expected["observedTotalRecv"] = totals["receiveObjects"]
-        expected["observedMatches"] = (
-            totals["publicationObjects"] == expected["total_pub"] and
-            totals["receiveObjects"] == expected["total_recv"])
-    if expected is not None and round_entries:
-        single = expected.get("singleRequest") or expected
+
+        # The same trainer appears in both processes. Compare every role once per
+        # request and reject missing/duplicate rows even when global totals agree.
+        assignments = {}
         for entry in round_entries:
-            rows = [row for row in (entry.get("providerRequests") or [])
-                    if row.get("newInRound") and str(row.get("role", "")).startswith("trainer-")]
-            rows.sort(key=lambda item: str(item["role"]))
-            if not rows:
-                continue
-            coordinator_role = str(rows[0]["role"])
-            per_round = {"pub": 0, "recv": 0, "expectedPub": 0, "expectedRecv": 0,
-                         "match": True, "roles": {}}
+            for kind, target in attempts.items():
+                run = entry.get(kind) or {}
+                request_id = run.get("requestId")
+                if not request_id:
+                    continue
+                for role_index in range(replicas):
+                    prefix = "coordinator" if role_index == 0 else "member"
+                    assignments[(request_id, f"trainer-{role_index}")] = (
+                        entry["round"], kind, target[prefix + "_pub"], target[prefix + "_recv"],
+                        run.get("selection") or {})
+
+        def check_rows(rows, round_index=None, cumulative=False):
+            seen = set()
+            providers = set()
+            plans = {}
+            roles = {}
+            matched = True
             for row in rows:
-                role = str(row["role"])
-                if role == coordinator_role:
-                    want_pub, want_recv = single["coordinator_pub"], single["coordinator_recv"]
-                else:
-                    want_pub, want_recv = single["member_pub"], single["member_recv"]
+                key = (row.get("requestId"), row.get("role"))
+                if key not in assignments or key in seen:
+                    row["c4Matches"] = False
+                    matched = False
+                    continue
+                seen.add(key)
+                index, kind, want_pub, want_recv, selection = assignments[key]
                 got_pub, got_recv = row["publication"]["objects"], row["receive"]["objects"]
-                per_round["pub"] += got_pub
-                per_round["recv"] += got_recv
-                per_round["expectedPub"] += want_pub
-                per_round["expectedRecv"] += want_recv
-                per_round["roles"][role] = {"pub": got_pub, "recv": got_recv,
-                                            "expectedPub": want_pub,
-                                            "expectedRecv": want_recv,
-                                            "match": got_pub == want_pub and got_recv == want_recv}
-                per_round["match"] = per_round["match"] and got_pub == want_pub and got_recv == want_recv
-            entry["c4"] = per_round
-    samples_per_second = None
-    if effective_samples and verify_seconds:
-        samples_per_second = round(effective_samples / verify_seconds, 3)
-    # Best available phase split. Production stats do not instrument the
-    # per-step training forward/backward/update/commit/save boundaries; those
-    # stay inside provider-handler and are reported as absent rather than
-    # estimated.
+                row["trainingRun"] = f"{index}/{kind}"
+                row["c4Expected"] = {"publication": want_pub, "receive": want_recv}
+                provider = (row["requestId"], row["provider"])
+                plan = plans.setdefault(row["requestId"], row["planDigest"])
+                epoch = "2" if kind == "resume" else "1"
+                # Older or quiet logs can omit the Selection. Report missing
+                # fields separately while still rejecting any observed mismatch.
+                selected = selection.get("providerByRole") or {}
+                fields = ((selection.get("attemptEpoch"), epoch),
+                          (selection.get("planDigest"), plan),
+                          (selected.get(row["role"]), row["provider"]))
+                selection_ok = all(a == b for a, b in fields if a is not None)
+                if selected and (len(selected) != replicas or row["role"] not in selected):
+                    selection_ok = False
+                row["selectionMatches"] = (None if selection_ok and any(a is None for a, _ in fields)
+                                           else selection_ok)
+                row["completionMatches"] = (row["completionAdmitted"] is True and
+                                            row["stoppedByUpstream"] is False and
+                                            not row["failureReason"])
+                in_round = (round_index is None or index == round_index or
+                            (cumulative and index < round_index))
+                row["c4Matches"] = (in_round and str(row["attemptEpoch"]) == epoch and
+                                    selection_ok and row["completionMatches"] and
+                                    bool(plan) and row["planDigest"] == plan and
+                                    bool(row["provider"]) and provider not in providers and
+                                    got_pub == want_pub and got_recv == want_recv)
+                providers.add(provider)
+                matched = matched and row["c4Matches"]
+                label = row["role"] if kind == "verify" else f"{kind}/{row['role']}"
+                roles[label] = {"pub": got_pub, "recv": got_recv, "expectedPub": want_pub,
+                                "expectedRecv": want_recv, "match": row["c4Matches"]}
+            count = round_count if round_index is None else (round_index if cumulative else 1)
+            return {"pub": sum(row["publication"]["objects"] for row in rows),
+                    "recv": sum(row["receive"]["objects"] for row in rows),
+                    "expectedPub": expected["total_pub"] * count // round_count,
+                    "expectedRecv": expected["total_recv"] * count // round_count,
+                    "match": matched and len(seen) == replicas * len(attempts) * count,
+                    "roles": roles}
+
+        expected["observedMatches"] = check_rows(trainer_rows)["match"]
+        for entry in round_entries:
+            rows = [row for row in entry.get("providerRequests", [])
+                    if str(row["role"]).startswith("trainer-")]
+            snapshot = check_rows(rows, entry["round"], cumulative=True)
+            entry["c4"] = check_rows([row for row in rows if row["newInRound"]], entry["round"])
+            entry["c4"]["snapshotMatches"] = snapshot["match"]
+            entry["c4"]["match"] &= snapshot["match"]
+            expected["observedMatches"] &= entry["c4"]["match"]
+    # Use exclusive wall time so nested training work is counted only once.
     phase_names = ["provider-handler", "provider-role-join", "fixed-source-fetch",
                    "fixed-source-decode", "dependency-prefetch-worker",
-                   "tensor-output-publication", "tensor-manifest-readiness-wait"]
+                   "tensor-output-publication", "tensor-manifest-readiness-wait",
+                   "role-training", "role-training-wait", "training-compute",
+                   "training-update", "training-aggregate", "training-commit",
+                   "training-save", "training-restore", "training-release",
+                   "training-shard", "training-publish"]
     phase_split = {}
     for row in trainer_rows:
         role = str(row["role"])
+        if row.get("trainingRun"):
+            role = f"{row['trainingRun']}/{role}"
         phase_split[role] = {name: phase_ms(row["phases"], name) for name in phase_names}
     resources = record.get("resources") or {}
     provider_resources = {}
     for identity, sample in (resources.get("providers") or {}).items():
         provider_resources[provider_suffix(identity)] = sample
+    cleanup = record.get("cleanup") or {}
+    processes = cleanup.get("processes") or []
+    preparation = phases.get("prepare") or {}
+    ready = phases.get("readySeconds")
+    prepared = preparation.get("seconds")
     result = {
         "workRoot": str(path),
         "candidate": candidate,
         "prefix": record.get("prefix"),
         "binaries": binaries,
+        "preparationSeconds": prepared,
+        "prepareCommand": preparation.get("command"),
+        "prepareExit": preparation.get("exit"),
+        "prepareDigests": dict(line.split(None, 1) for line in preparation.get("lines", [])
+                               if re.match(r"^\w+_DIGEST\s+\S", line)),
+        "clockTicksPerSecond": record.get("clock_ticks_per_second"),
+        "readySeconds": ready,
+        "deploymentAfterPrepareSeconds": (round(ready - prepared, 3)
+                                          if ready is not None and prepared is not None else None),
+        "providers": [{key: item.get(key) for key in
+                       ("role", "node", "identity", "pid", "cpus", "ready", "skipped")}
+                      for item in phases.get("providers", [])],
+        "launcherError": (record.get("error") or "").strip().rpartition("\n")[-1] or None,
+        "links": (phases.get("topology") or {}).get("links"),
         "configuration": {
             "mode": mode,
             "replicas": replicas,
             "steps": steps,
             "rounds": rounds,
+            "adamwResume": recovery,
+            "checkCli": record.get("check_cli"),
+            "verifyRepeat": record.get("verify_repeat"),
             "placement": record.get("placement") or "dynamic",
             "dataset": record.get("dataset", "synthetic"),
             "topology": record.get("topology"),
@@ -784,9 +898,10 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             "digests": verify.get("digests") or {},
         },
         "samples": {
-            "effectiveSamples": effective_samples,
+            "effectiveSamples": cold.get("effectiveSamples"),
             "shards": prepare["shards"],
-            "samplesPerSecond": samples_per_second,
+            "samplesPerSecond": cold.get("samplesPerSecond"),
+            "trainingUs": cold.get("trainingUs"),
             "verifySeconds": verify_seconds,
         },
         "evaluate": evaluate,
@@ -805,12 +920,16 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
         "workerUsage": worker_summary,
         "providerResources": provider_resources,
         "cleanup": {
-            "leftoverProcesses": (record.get("cleanup", {}) or {}).get("leftover_processes"),
-            "nfdProcesses": (record.get("cleanup", {}) or {}).get("nfd_processes"),
-            "processExits": [{item.get("label"): item.get("exit")}
-                             for item in (record.get("cleanup", {}) or {}).get("processes", [])],
-            "removedSockets": (record.get("cleanup", {}) or {}).get("removed_sockets"),
-            "workRootRemoved": (record.get("cleanup", {}) or {}).get("work_root_removed"),
+            "leftoverProcesses": cleanup.get("leftover_processes"),
+            "nfdProcesses": cleanup.get("nfd_processes"),
+            "processExits": [{item.get("label"): item.get("exit")} for item in processes],
+            "processes": [{key: item.get(key) for key in ("label", "pid", "exit", "forced")}
+                          for item in processes],
+            "removedSockets": cleanup.get("removed_sockets"),
+            "remainingSockets": cleanup.get("remaining_sockets"),
+            "stopError": cleanup.get("stop_error"),
+            "cleanupError": cleanup.get("cleanup_error"),
+            "workRootRemoved": cleanup.get("work_root_removed"),
         },
     }
     return result
@@ -859,7 +978,7 @@ def render_table(result: dict) -> str:
                  f"failed={report.get('failed')} first_failure={report.get('first_failure')}")
     samples = result["samples"]
     rows = " ".join(f"role{item['role']}={item['rows']}" for item in samples["shards"])
-    lines.append(f"- effective samples={samples['effectiveSamples']} ({rows}); "
+    lines.append(f"- effective samples={fmt(samples['effectiveSamples'])} ({rows}); "
                  f"samples/sec={fmt(samples['samplesPerSecond'], 2)}")
     evaluate = result.get("evaluate")
     if evaluate and evaluate.get("report"):
@@ -874,6 +993,17 @@ def render_table(result: dict) -> str:
             parts.append(f"verify total={verify_report.get('total')} "
                          f"passed={verify_report.get('passed')} "
                          f"failed={verify_report.get('failed')}")
+        for kind in ("verify", "resume"):
+            run = entry.get(kind)
+            if run:
+                parts.append(f"{kind} samples={fmt(run['effectiveSamples'])} "
+                             f"training-us={fmt(run['trainingUs'])} "
+                             f"samples/s={fmt(run['samplesPerSecond'])}")
+        if "resume" in entry:
+            parts.append(f"restored-version={fmt(entry['resume']['restoredVersion'])} "
+                         f"recovery-matches={entry['recoveryMatches']}")
+        if "cli" in entry:
+            parts.append(f"CLI-matches-SDK={fmt(entry['cli']['matchesSdk'])}")
         evaluate_report = (entry.get("evaluate") or {}).get("report") or {}
         if evaluate_report:
             parts.append(f"evaluate total={evaluate_report.get('total')} "
@@ -906,25 +1036,22 @@ def render_table(result: dict) -> str:
             rows = [row for row in (entry.get("providerRequests") or [])
                     if row.get("newInRound") and str(row.get("role", "")).startswith("trainer-")]
             rows.sort(key=lambda item: str(item["role"]))
-            worker = {}
-            for identity, sample in (result.get("providerResources") or {}).items():
-                worker[str(identity)] = sample
             for row in rows:
                 role = str(row["role"])
-                c4_roles = (c4_round or {}).get("roles") or {}
-                got = c4_roles.get(role) or {}
-                provider_key = ""
-                match = re.search(r"provider(\d*)$", str(row.get("provider") or ""))
-                if match:
-                    provider_key = match.group(1) or "0"
-                sampled = worker.get(provider_key) or {}
+                if row.get("trainingRun"):
+                    role = f"{row['trainingRun']}/{role}"
+                want = row.get("c4Expected") or {}
+                kind = row.get("trainingRun", "1/verify").split("/")[-1]
+                actors = (entry.get(kind) or {}).get("actors") or {}
+                sampled = actors.get("provider" + row["providerIndex"]) or {}
+                hwm = sampled.get("vmHwmBytes")
                 lines.append(
                     f"| {role} | {fmt(row['wallMs'])} | {fmt(row['processCpuMs'])} | "
                     f"{row['publication']['objects']}/{row['publication']['dataWireBytes']} | "
                     f"{row['receive']['objects']}/{row['receive']['dataWireBytes']} | "
-                    f"{fmt(got.get('expectedPub')) + '/' + fmt(got.get('expectedRecv')) if got else 'n/a'} | "
-                    f"{fmt(got.get('match'))} | "
-                    f"{fmt(((sampled.get('vmHwmBytes') or 0) / 1048576), 2)} | "
+                    f"{str(want['publication']) + '/' + str(want['receive']) if want else 'n/a'} | "
+                    f"{fmt(row.get('c4Matches'))} | "
+                    f"{fmt(hwm / 1048576 if hwm is not None else None, 2)} | "
                     f"{fmt(sampled.get('cpuTicks'))} ticks |")
             if c4_round:
                 lines.append(f"| round total | {fmt(entry.get('newRequestWallMs'))} | "
@@ -939,6 +1066,8 @@ def render_table(result: dict) -> str:
     lines.append("|---|---|---|---|---|---|---|---|---|")
     for row in result["requests"]:
         role = str(row["role"])
+        if row.get("trainingRun"):
+            role = f"{row['trainingRun']}/{role}"
         worker = result["workerUsage"].get(str(row.get("providerIndex", "0"))) or {}
         c4 = row.get("c4Expected")
         lines.append(
@@ -961,8 +1090,7 @@ def render_table(result: dict) -> str:
     lines.append("")
     c4 = result.get("c4")
     if c4 is None and result.get("scenario") not in (None, "normal"):
-        lines.append("- C4: not applicable (the training request failed or was cancelled "
-                     "before any contribution object was published)")
+        lines.append("- C4: not applicable for injected failure or cancellation")
     if c4:
         lines.append(f"- C4 predicted: versions={c4['versions']} total_pub={c4['total_pub']} "
                      f"total_recv={c4['total_recv']} remote_contributions="

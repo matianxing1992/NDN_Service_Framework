@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import os
+import runpy
 import shlex
 import shutil
 import signal
@@ -40,6 +41,14 @@ PROTECTION_EPOCH = "epoch-1"
 
 def digest_bytes(value: bytes) -> str:
     return "sha256:" + hashlib.sha256(value).hexdigest()
+
+
+def file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return "sha256:" + digest.hexdigest()
 
 
 def canonical_bytes(value: object) -> bytes:
@@ -211,6 +220,21 @@ def wait_for_provider_ready(process, log: Path, statistics: Path, timeout: float
     raise RuntimeError(f"timeout waiting for provider readiness: {log}")
 
 
+def provider_cpu_sets(count: int) -> list[list[int]]:
+    """Select two distinct physical cores with two allowed threads each per Provider."""
+    siblings: dict[tuple[int, int], list[int]] = {}
+    for cpu in sorted(os.sched_getaffinity(0)):
+        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        core = (int((topology / "physical_package_id").read_text()),
+                int((topology / "core_id").read_text()))
+        siblings.setdefault(core, []).append(cpu)
+    cores = [group[:2] for group in siblings.values() if len(group) >= 2]
+    if len(cores) < 2 * count:
+        raise SystemExit(f"training requires {2 * count} physical cores with two allowed "
+                         f"threads each, found {len(cores)}")
+    return [sorted(cores[i] + cores[i + 1]) for i in range(0, 2 * count, 2)]
+
+
 def policy_text(controller: str, authority: str, user: str, providers: list[str], service: str,
                 grant_services: tuple[str, ...] = ()) -> str:
     """Controller policy for this deployment.
@@ -240,6 +264,58 @@ def policy_text(controller: str, authority: str, user: str, providers: list[str]
         "}\n")
 
 
+def distribute_shards(probe_root: Path, manifest: dict, providers: list[str],
+                      directories: list[Path], arguments: dict[int, list[str]]) -> list[Path]:
+    """Move the prepared files once, before any actor or fault injection starts."""
+    staging = probe_root / "shards"
+    roles = manifest["roles"]
+    if (len(roles) != len(providers) or set(arguments) != set(range(len(providers))) or
+            manifest["shard"] != roles[0]["shard"]):
+        raise SystemExit("prepared shard roles do not match the deployment")
+    assignments = []
+    for index, role in enumerate(roles):
+        args = arguments[index]
+        configs = [Path(value) for flag, value in zip(args, args[1:])
+                   if flag == "--training-config"]
+        config_path = Path(role["training_config"])
+        if (role["role_index"] != index or role["provider_identity"] != providers[index] or
+                configs != [config_path] or config_path.parent != probe_root or
+                config_path.resolve() != config_path):
+            raise SystemExit(f"unexpected training configuration for role {index}")
+        config = json.loads(config_path.read_text())
+        shard = role["shard"]
+        source = Path(shard["path"])
+        identity = {key: shard[key] for key in ("id", "version", "digest")}
+        permissions = config["shard_permissions"]
+        if (Path(config["shard_root"]) != staging or len(permissions) != 1 or
+                permissions[0]["shards"] != [identity] or source.parent.parent != staging or
+                source.parent.name != shard["id"] or source.name != shard["version"] + ".shard" or
+                source.resolve() != source or not source.is_file() or
+                file_digest(source) != shard["digest"]):
+            raise SystemExit(f"unexpected shard mapping for role {index}")
+        assignments.append((source, config_path, config))
+    files = {source for source, _, _ in assignments}
+    if (len(files) != len(roles) or len({p.parent for p in files}) != len(roles) or
+            set(staging.rglob("*")) != files | {p.parent for p in files}):
+        raise SystemExit("unassigned or duplicate training shard in the preparation directory")
+
+    local_files = []
+    for index, (source, config_path, config) in enumerate(assignments):
+        local_root = directories[index] / "shards"
+        local_root.mkdir(mode=0o700)
+        local = local_root / source.parent.name / source.name
+        source.parent.rename(local.parent)
+        local.chmod(0o400)
+        config["shard_root"] = str(local_root)
+        write_json(config_path, config, 0o600)
+        roles[index]["shard"]["path"] = str(local)
+        local_files.append(local)
+    staging.rmdir()
+    manifest["shard"] = roles[0]["shard"]
+    write_json(probe_root / "probe-manifest.json", manifest, 0o600)
+    return local_files
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path, default=Path("/usr/local"))
@@ -251,8 +327,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--mode", choices=("sync-dp", "fedavg"), default="sync-dp",
                         help="training replica mode of the sealed plan the probe submits")
-    parser.add_argument("--rounds", type=int, default=2,
+    parser.add_argument("--rounds", type=int, default=3,
                         help="FedAvg round count; ignored for --mode sync-dp")
+    parser.add_argument("--adamw-resume", action="store_true",
+                        help="run four full-parameter DP-2 AdamW steps and resume from "
+                             "step two in a separate Requester process in each round")
+    parser.add_argument("--check-cli", action="store_true",
+                        help="compare the installed DI_NativeRequester and SDK on DP-1")
     parser.add_argument("--providers", type=int, default=1,
                         help="number of installed Providers (logical training roles) to start; "
                              "each gets its own identity, credentials and training configuration")
@@ -308,7 +389,11 @@ def main(argv: list[str] | None = None) -> int:
     provider_binary = prefix / "bin/di-native-provider"
     controller_binary = prefix / "bin/App_ServiceController"
     authority_binary = prefix / "bin/DI_NativeArtifactAuthority"
-    for binary in (probe, provider_binary, controller_binary, authority_binary):
+    requester_binary = prefix / "bin/DI_NativeRequester"
+    binaries = [probe, provider_binary, controller_binary, authority_binary]
+    if args.check_cli:
+        binaries.append(requester_binary)
+    for binary in binaries:
         if not binary.is_file() or not os.access(binary, os.X_OK):
             raise SystemExit(f"installed executable missing: {binary}")
     ndnsec = Path("/usr/local/bin/ndnsec")
@@ -328,9 +413,24 @@ def main(argv: list[str] | None = None) -> int:
                          "Provider nodes)")
     if args.mode == "fedavg" and args.providers < 2:
         raise SystemExit("--mode fedavg needs at least two Providers (one per federated role)")
+    if args.adamw_resume or args.check_cli:
+        if args.dataset != "synthetic" or args.mode != "sync-dp" or args.scenario != "normal":
+            raise SystemExit("AdamW and CLI checks require normal synthetic sync-dp")
+        if args.adamw_resume and (args.providers != 2 or args.steps != 4):
+            raise SystemExit("--adamw-resume requires --providers 2 --steps 4")
+        if args.check_cli and (args.providers != 1 or args.verify_repeat != 1 or
+                               args.placement != "dynamic"):
+            raise SystemExit("--check-cli requires one dynamic DP-1 round")
+        args.check_progress = True
+    raw_tables = None
     if args.dataset == "digits":
         if args.data_dir is None or not args.data_dir.is_dir():
             raise SystemExit("--dataset digits requires --data-dir with the two UCI tables")
+        raw_tables = args.data_dir.resolve()
+        for name in ("optdigits.tra", "optdigits.tes"):
+            table = raw_tables / name
+            if not table.is_file() or table.resolve() != table:
+                raise SystemExit(f"expected a regular UCI table inside the cache: {table}")
         if args.providers != 2:
             raise SystemExit("--dataset digits fixes the DP-2 and FedAvg-2 layouts: --providers 2")
         # The recipe fixes the workload: DP-2 runs 30 global steps and FedAvg-2
@@ -365,8 +465,14 @@ def main(argv: list[str] | None = None) -> int:
     providers = [provider] if args.providers == 1 else [f"{provider}{index}"
                                                         for index in range(args.providers)]
     provider_nodes = [f"provider{index}" for index in range(args.providers)]
+    taskset = shutil.which("taskset")
+    if taskset is None:
+        raise SystemExit("training Provider CPU binding requires taskset from util-linux")
+    cpu_sets = provider_cpu_sets(args.providers)
 
     work = args.work_root.resolve()
+    if args.work_root.is_symlink() or (work.exists() and any(work.iterdir())):
+        raise SystemExit("training requires a fresh work root for isolated keys and cold caches")
     work.mkdir(parents=True, exist_ok=True, mode=0o700)
     probe_root = work / "probe"
     evidence = work / "evidence"
@@ -386,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
                     "topology": str(topology), "topology_sha256": digest_bytes(topology.read_bytes()),
                     "namespace": namespace, "service": service, "steps": args.steps,
                     "mode": args.mode, "rounds": args.rounds,
+                    "adamw_resume": args.adamw_resume, "check_cli": args.check_cli,
                     "providers": args.providers, "placement": args.placement,
                     "dataset": args.dataset,
                     "data_dir": str(args.data_dir.resolve()) if args.data_dir else None,
@@ -397,9 +504,13 @@ def main(argv: list[str] | None = None) -> int:
                                    "providers": providers, "group": group},
                     "phases": {}}
     record["diagnostics"] = {"actor_log": args.actor_log, "actor_env": dict(actor_env)}
+    artifacts = binaries + [prefix / "lib" / name for name in
+                            ("libndnsf-distributed-inference.so", "libndn-service-framework.so")]
+    record["binaryDigests"] = {item.name: file_digest(item) for item in artifacts}
 
     # 1. Probe material (no actors required; its digests bind the deployment configuration).
     started = time.monotonic()
+    deployment_started = started
     prepare_command = [str(probe), "prepare", "--work-root", str(probe_root),
                        "--requester-identity", user]
     for identity in providers:
@@ -408,6 +519,8 @@ def main(argv: list[str] | None = None) -> int:
         prepare_command += ["--mode", "fedavg", "--rounds", str(args.rounds)]
     elif args.providers > 1:
         prepare_command += ["--steps", str(args.steps)]
+    if args.adamw_resume:
+        prepare_command += ["--adamw-resume"]
     if args.dataset == "digits":
         prepare_command += ["--dataset", "digits", "--data-dir", str(args.data_dir.resolve())]
     prepared = run(prepare_command, cwd=work, timeout=600)
@@ -453,8 +566,10 @@ def main(argv: list[str] | None = None) -> int:
             if len(tokens) < 3:
                 raise SystemExit(f"malformed PROVIDER_ARG_ROLE line: {line}")
             role = int(tokens[0])
+            if role in role_provider_identities:
+                raise SystemExit(f"duplicate probe assignment for role {role}")
             role_provider_identities[role] = tokens[1]
-            role_provider_arguments.setdefault(role, []).extend(tokens[2:])
+            role_provider_arguments[role] = tokens[2:]
             continue
         if not line.startswith("PROVIDER_ARG "):
             continue
@@ -471,9 +586,8 @@ def main(argv: list[str] | None = None) -> int:
             shared_provider_arguments.append(tokens[1])
     if role_provider_arguments:
         for role, identity in role_provider_identities.items():
-            if identity != providers[role]:
-                raise SystemExit(f"probe printed role {role} for {identity}, expected "
-                                 f"{providers[role]}")
+            if not 0 <= role < len(providers) or identity != providers[role]:
+                raise SystemExit(f"unexpected probe role {role} for {identity}")
         if sorted(role_provider_arguments) != list(range(args.providers)):
             raise SystemExit("probe printed one argument line per role: "
                              f"{sorted(role_provider_arguments)}")
@@ -482,6 +596,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         per_role_arguments = {0: list(shared_provider_arguments)}
     manifest = json.loads((probe_root / "probe-manifest.json").read_text())
+    local_shards = distribute_shards(probe_root, manifest, providers, provider_dirs,
+                                     per_role_arguments)
+    record["shard_isolation"] = {
+        "provider_files": dict(zip(provider_nodes, map(str, local_shards))),
+        "hidden_raw_tables": str(raw_tables) if raw_tables else None,
+    }
     train_catalog = json.loads(Path(manifest["training_catalog"]).read_text())
     predict_catalog = json.loads(Path(manifest["prediction_catalog"]).read_text())
     manifest_digests = [train_catalog["source"]["model_manifest_digest"],
@@ -722,6 +842,7 @@ def main(argv: list[str] | None = None) -> int:
             "--controller", controller, "--trust-schema", str(trust_schema),
             "--selection-offer-key-file", str(offer_keys[identity][0]),
             "--statistics-file", str(statistics_path),
+            "--onnx-cpu-threads", str(len(cpu_sets[role])),
             "--run-for-ms", str(args.run_for_ms),
         ] + role_arguments
         local_provider_config = {
@@ -785,47 +906,115 @@ def main(argv: list[str] | None = None) -> int:
         env["NDNSF_REQUEST_LARGE_DATA_DIR"] = str(work / "large-data" / node)
         return env
 
-    def start(node: str, label: str, command: str, env: dict):
+    def isolated_command(command: str, node: str, visible_role: int | None = None) -> list[str]:
+        # MiniNDN shares the host filesystem. Hide foreign shards and the
+        # original UCI cache (including the archive) before executing each actor.
+        setup = []
+
+        def mask(directory: Path) -> None:
+            setup.append("mount -t tmpfs -o ro,nosuid,nodev,noexec,size=4k tmpfs " +
+                         shlex.quote(str(directory)))
+
+        for role, path in enumerate(local_shards):
+            if role == visible_role:
+                setup.append("test -r " + shlex.quote(str(path)))
+            else:
+                mask(path.parent.parent)
+                setup.append("test ! -e " + shlex.quote(str(path)))
+        if raw_tables is not None:
+            mask(raw_tables)
+            for name in ("optdigits.tra", "optdigits.tes", "download"):
+                setup.append("test ! -e " + shlex.quote(str(raw_tables / name)))
+        if node == "requester" and not args.no_hide_source_tree:
+            mask(ROOT)
+        visible = "none" if visible_role is None else str(visible_role)
+        setup.append(f"echo NDNSF_TRAINING_SHARD_VISIBILITY node={node} visible_role={visible} "
+                     f"hidden_roles={len(local_shards) - int(visible_role is not None)} "
+                     f"raw_tables_hidden={int(raw_tables is not None)} >&2")
+        setup.append(command)
+        return ["unshare", "--mount", "--propagation", "private", "bash", "-c",
+                " && ".join(setup)]
+
+    def start(node: str, label: str, command: str, env: dict,
+              visible_role: int | None = None):
         log = evidence / f"{label}.log"
         handle = log.open("wb")
-        process = getPopen(ndn.net[node], command, envDict=env, shell=True,
+        process = getPopen(ndn.net[node], isolated_command(command, node, visible_role), envDict=env,
                            stdout=handle, stderr=subprocess.STDOUT)
         processes.append((process, handle, log, label))
         return process, log
 
-    def nfdc(node: str, arguments: list[str]) -> str:
-        result = getPopen(ndn.net[node], ["nfdc", *arguments],
+    def inspect_node(node: str, *command: str) -> str:
+        result = getPopen(ndn.net[node], list(command),
                           envDict={"NDN_CLIENT_TRANSPORT": f"unix:///run/nfd/{node}.sock",
-                                   "PATH": "/usr/local/bin:/usr/bin:/bin"},
+                                   "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        stdout, stderr = result.communicate(timeout=30)
+        try:
+            stdout, stderr = result.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            result.kill()
+            result.communicate()
+            raise
         if result.returncode != 0:
-            raise RuntimeError(f"nfdc {' '.join(arguments)} failed on {node}: "
+            raise RuntimeError(f"{' '.join(command)} failed on {node}: "
                                f"{stderr.decode(errors='replace')}")
         return stdout.decode(errors="replace")
 
     def forwarding_snapshot(phase: str) -> dict:
         snapshot = {}
-        for node in sorted(host.name for host in ndn.net.hosts):
+        for node in record["topology_nodes"]:
+            app = nfds[node]
+            pid = app.process.pid
+            namespace_id = os.readlink(f"/proc/{pid}/ns/net")
+            if (app.process.poll() is not None or Path(f"/proc/{pid}/exe").resolve().name != "nfd"
+                    or namespace_id != os.readlink(f"/proc/{ndn.net[node].pid}/ns/net")):
+                raise RuntimeError(f"wrong NFD process or namespace on {node}")
+            interfaces = {item["ifname"]: item for item in
+                          json.loads(inspect_node(node, "ip", "-j", "-s", "addr", "show"))
+                          if item["ifname"] != "lo"}
+            links = []
+            for interface in ndn.net[node].intfList():
+                if not interface.link:
+                    continue
+                pair = interface.link
+                other = pair.intf2 if interface is pair.intf1 else pair.intf1
+                peer = other.node.name
+                info = interfaces.pop(interface.name)
+                address, = [a["local"] for a in info["addr_info"] if a["family"] == "inet"]
+                counters = info["stats64"]
+                links.append({
+                    "peer": peer, "ip": address, "peer_ip": other.IP(),
+                    "interface": interface.name, "mtu": info["mtu"],
+                    "rxBytes": counters["rx"]["bytes"], "txBytes": counters["tx"]["bytes"],
+                    "qdisc": inspect_node(node, "tc", "qdisc", "show", "dev", interface.name),
+                    "class": inspect_node(node, "tc", "class", "show", "dev", interface.name),
+                    **declared_links[frozenset((node, peer))],
+                })
+            if interfaces:
+                raise RuntimeError(f"unexpected interfaces on {node}: {sorted(interfaces)}")
             snapshot[node] = {
-                "face": nfdc(node, ["face", "list"]),
-                "route": nfdc(node, ["route", "list"]),
-                "fib": nfdc(node, ["fib", "list"]),
-                "strategy": nfdc(node, ["strategy", "list"]),
+                "host": node, "socket": app.sockFile, "pid": pid, "netns": namespace_id,
+                "status": inspect_node(node, "nfdc", "status", "show"), "links": links,
+                **{kind: inspect_node(node, "nfdc", kind, "list")
+                   for kind in ("face", "route", "fib", "strategy")},
             }
         write_json(evidence / f"forwarding-{phase}.json", snapshot)
         return snapshot
 
+    provider_sampler_stop = threading.Event()
+    provider_sampler_threads: list[threading.Thread] = []
     try:
         ndn.start()
         ndn_started = True
-        AppManager(ndn, ndn.net.hosts, Nfd, csSize=1000, logLevel="INFO")
+        nfds = AppManager(ndn, ndn.net.hosts, Nfd, csSize=1000, logLevel="INFO")
         # The installed NdnRoutingHelper parses a link's routing cost with int(),
         # which rejects the maintained 0.05ms star delay. Normalize only that
         # cost input; the created links keep the topology's netem delay.
         routing_costs = {}
+        declared_links = {}
         for source, destination, params in ndn.net.topo.links(withInfo=True):
             declared = str(params.get("delay", "1ms"))
+            declared_links[frozenset((source, destination))] = dict(delay=declared, bw=params["bw"])
             try:
                 int(declared.replace("ms", ""))
                 routing_costs[f"{source}-{destination}"] = declared
@@ -833,10 +1022,6 @@ def main(argv: list[str] | None = None) -> int:
                 params["delay"] = "1ms"
                 routing_costs[f"{source}-{destination}"] = f"{declared} -> 1ms (cost only)"
         record["routing_costs"] = routing_costs
-        record["link_qdisc"] = {
-            node: getPopen(ndn.net[node], ["tc", "qdisc", "show"], stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT).communicate(timeout=30)[0].decode(errors="replace")
-            for node in sorted(host.name for host in ndn.net.hosts)}
         routing = NdnRoutingHelper(ndn.net, Nfdc.PROTOCOL_UDP, "link-state")
         routing.addOrigin([ndn.net["router"]], [controller, controller + "/KEY",
                                                 authority, authority + "/KEY"])
@@ -851,7 +1036,10 @@ def main(argv: list[str] | None = None) -> int:
                                groups=[group], data_roots=[namespace],
                                receipt=evidence / "prefix-role-strategies.json")
         record["phases"]["topology"] = {"started": True, "nodes": record["topology_nodes"]}
-        forwarding_snapshot("before")
+        star = runpy.run_path(str(ROOT / "Experiments/check-minindn-star.py"))
+        star_config = star["training_config"](record)
+        before = forwarding_snapshot("before")
+        star["check_snapshot"](star_config, before)
 
         # 4. Installed Controller and ArtifactAuthority on the router node.
         controller_env = node_env("router", homes["router"])
@@ -894,39 +1082,29 @@ def main(argv: list[str] | None = None) -> int:
                     "role": item["role"], "identity": item["identity"], "node": node,
                     "skipped": "missing-member", "training_config": item["training_config"]})
                 continue
-            provider_command = (f"exec {shlex.quote(str(provider_binary))} "
+            cpus = cpu_sets[item["role"]]
+            provider_command = (f"exec {shlex.quote(taskset)} -c {','.join(map(str, cpus))} "
+                                f"{shlex.quote(str(provider_binary))} "
                                 f"--config {shlex.quote(item['config'])}")
-            provider_process, provider_log = start(node, label, provider_command,
-                                                   node_env(node, homes[node],
-                                                            log=args.actor_log))
+            provider_process, provider_log = start(
+                node, label, provider_command, node_env(node, homes[node], log=args.actor_log),
+                visible_role=item["role"] if item["training_config"] else None)
             ready = wait_for_provider_ready(provider_process, provider_log,
                                             Path(item["statistics"]), args.startup_timeout)
             provider_pid = provider_process.pid
-            # The Provider command is `exec`-ed through the Mininet shell; the
-            # statistics file names the Provider identity, and the PID is the
-            # process that actually binds it. Prefer the shell PID (same PID
-            # after exec) and fall back to a /proc scan for the Provider binary.
-            try:
-                cmdline = Path(f"/proc/{provider_pid}/cmdline").read_bytes()
-                if b"di-native-provider" not in cmdline:
-                    for entry in Path("/proc").iterdir():
-                        if not entry.name.isdigit():
-                            continue
-                        try:
-                            if b"di-native-provider" in (entry / "cmdline").read_bytes() and \
-                               item["identity"].encode() in (entry / "cmdline").read_bytes():
-                                provider_pid = int(entry.name)
-                                break
-                        except OSError:
-                            continue
-            except OSError:
-                pass
+            # mnexec, the shell and taskset all exec the next program in this PID.
+            if not Path(f"/proc/{provider_pid}/exe").samefile(provider_binary):
+                raise RuntimeError(f"{node} PID {provider_pid} is not the installed Provider")
+            actual_cpus = sorted(os.sched_getaffinity(provider_pid))
+            if actual_cpus != cpus:
+                raise RuntimeError(f"{node} CPU affinity {actual_cpus} differs from {cpus}")
             record["phases"]["providers"].append({
                 "role": item["role"], "identity": item["identity"], "node": node,
-                "pid": provider_pid,
+                "pid": provider_pid, "cpus": actual_cpus,
                 "log": str(provider_log), "ready": ready,
                 "statistics": item["statistics"]})
         record["phases"]["provider"] = record["phases"]["providers"][0]
+        record["phases"]["readySeconds"] = round(time.monotonic() - deployment_started, 3)
 
         # 6. Probe verify on the requester node, outside the source checkout.
         # `--verify-repeat N` runs the verifier N times on the same deployment
@@ -943,6 +1121,10 @@ def main(argv: list[str] | None = None) -> int:
             verify_base += ["--replicas", str(args.providers)]
         if args.placement == "fixed":
             verify_base += ["--placement", "fixed"]
+        if args.adamw_resume:
+            verify_base += ["--adamw-resume"]
+        if args.check_cli:
+            verify_base += ["--check-cli"]
         if args.dataset == "digits":
             # The verifier reads heldout.json only; the training tables stay
             # with prepare and the Provider shards.
@@ -959,10 +1141,7 @@ def main(argv: list[str] | None = None) -> int:
         def wrap_hidden(command: list[str]) -> list[str]:
             inner = ("cd " + shlex.quote(str(work)) + " && exec " +
                      " ".join(shlex.quote(item) for item in command))
-            if not args.no_hide_source_tree:
-                inner = ("mount -t tmpfs tmpfs " + shlex.quote(str(ROOT)) + " && " + inner)
-                return ["unshare", "--mount", "--propagation", "private", "bash", "-c", inner]
-            return ["bash", "-c", inner]
+            return isolated_command(inner, "requester")
 
         def process_table() -> dict[int, dict]:
             """Snapshot /proc: ppid, VmHWM, VmRSS and CPU ticks per process."""
@@ -1014,14 +1193,11 @@ def main(argv: list[str] | None = None) -> int:
             return sample
 
         def start_sampler(pid: int, stop: threading.Event, samples: list[dict]) -> None:
-            def run() -> None:
-                while not stop.is_set():
-                    sample = sample_tree(pid)
-                    if sample["pids"]:
-                        samples.append(sample)
-                    stop.wait(0.1)
-            thread = threading.Thread(target=run, daemon=True)
-            thread.start()
+            while not stop.is_set():
+                sample = sample_tree(pid)
+                if sample["pids"]:
+                    samples.append(sample)
+                stop.wait(0.1)
 
         def summarize_samples(samples: list[dict]) -> dict:
             if not samples:
@@ -1037,8 +1213,6 @@ def main(argv: list[str] | None = None) -> int:
         # Provider resource sampling covers the whole verify phase; the PID is
         # the installed Provider process (the launcher shell execs into it).
         provider_samples: dict[str, list[dict]] = {}
-        provider_sampler_stop = threading.Event()
-        provider_sampler_threads: list[threading.Thread] = []
         for item in record["phases"]["providers"]:
             if item.get("skipped"):
                 continue
@@ -1055,50 +1229,100 @@ def main(argv: list[str] | None = None) -> int:
 
         statistics_paths = [Path(item["statistics"]) for item in provider_configurations
                             if item.get("statistics")]
-        round_results: list[dict] = []
-        evaluate_ok = True
-        verify_ok = True
-        for round_index in range(1, args.verify_repeat + 1):
-            suffix = "" if args.verify_repeat == 1 else f"-{round_index}"
-            verify_command = wrap_hidden(verify_base)
-            verify_started = time.monotonic()
+
+        actor_pids = {"controller": controller_process.pid, "authority": authority_process.pid}
+        actor_pids.update({"nfd/" + node: state["pid"] for node, state in before.items()})
+        actor_pids.update({item["node"]: item["pid"] for item in record["phases"]["providers"]
+                           if not item.get("skipped")})
+        record["clock_ticks_per_second"] = os.sysconf("SC_CLK_TCK")
+
+        def router_octets() -> dict[str, int]:
+            """Count each star hop at the router, without counting its peer twice."""
+            rows = json.loads(inspect_node("router", "ip", "-j", "-s", "link", "show"))
+            return {row["ifname"] + "/" + direction: row["stats64"][direction]["bytes"]
+                    for row in rows if row["ifname"] != "lo" for direction in ("rx", "tx")}
+
+        def run_requester(command: list[str], label: str) -> tuple[dict, str]:
+            """Run and drain one isolated Requester before reusing its NDN identity."""
             requester_samples: list[dict] = []
             sampler_stop = threading.Event()
-            verify = getPopen(ndn.net["requester"], verify_command, envDict=verify_env,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            initial_usage = process_table()
+            initial_bytes = router_octets()
+            started_at = time.monotonic()
+            process = getPopen(ndn.net["requester"], wrap_hidden(command), envDict=verify_env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             sampler = threading.Thread(target=start_sampler,
-                                       args=(verify.pid, sampler_stop, requester_samples),
+                                       args=(process.pid, sampler_stop, requester_samples),
                                        daemon=True)
             sampler.start()
             timed_out = False
             try:
-                output, _ = verify.communicate(timeout=args.verify_timeout)
+                output, _ = process.communicate(timeout=args.verify_timeout)
             except subprocess.TimeoutExpired:
-                verify.kill()
-                output, _ = verify.communicate()
+                process.kill()
+                output, _ = process.communicate()
                 timed_out = True
-            sampler_stop.set()
-            sampler.join(timeout=2)
-            verify_text = output.decode(errors="replace")
-            (evidence / f"probe-verify{suffix}.log").write_text(verify_text, encoding="utf-8")
-            verify_lines = [line for line in verify_text.splitlines()
-                            if line.startswith(("CHECK ", "REPORT", "NOTE ", "FAILURE ",
-                                                "SCENARIO "))]
+            finally:
+                sampler_stop.set()
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
+                sampler.join(timeout=2)
+            elapsed = time.monotonic() - started_at
+            final_bytes = router_octets()
+            final_usage = process_table()
+            usage = {}
+            for actor, pid in actor_pids.items():
+                if pid not in initial_usage or pid not in final_usage:
+                    raise RuntimeError(f"{actor} disappeared during {label}")
+                usage[actor] = {
+                    "pid": pid,
+                    "cpuTicks": final_usage[pid]["cpuTicks"] - initial_usage[pid]["cpuTicks"],
+                    "vmHwmBytes": final_usage[pid].get("vmHwmBytes"),
+                }
+            if (initial_bytes.keys() != final_bytes.keys() or
+                    any(final_bytes[key] < value for key, value in initial_bytes.items())):
+                raise RuntimeError("router interface counters changed or reset during " + label)
+            log_text = output.decode(errors="replace")
+            (evidence / f"probe-{label}.log").write_text(log_text, encoding="utf-8")
+            checks = [line for line in log_text.splitlines()
+                      if line.startswith(("CHECK ", "REPORT", "NOTE ", "FAILURE ",
+                                          "SCENARIO ", "NDNSF_DI_TRAINING_RESULT "))]
+            receipt = {
+                "seconds": round(elapsed, 3),
+                "routerBytes": {key: final_bytes[key] - value
+                                for key, value in initial_bytes.items()},
+                "pid": process.pid, "command": command,
+                "actors": usage,
+                "exit": process.returncode, "timeout": timed_out, "checks": checks,
+                "requester": summarize_samples(requester_samples),
+                "source_tree_hidden": not args.no_hide_source_tree,
+            }
+            for tag in ("result-digest", "parameter-digest", "restore-digest",
+                        "optimizer-digest", "prediction-digest", "restored-version",
+                        "training-request-id", "training-us"):
+                marker = f"NOTE {tag}="
+                for line in checks:
+                    if line.startswith(marker):
+                        value = line[len(marker):].strip()
+                        receipt[tag.replace("-", "_")] = (
+                            int(value) if tag in ("training-us", "restored-version") else value)
+            return receipt, log_text
+
+        round_results: list[dict] = []
+        record["phases"]["rounds"] = round_results
+        evaluate_ok = True
+        verify_ok = True
+        for round_index in range(1, args.verify_repeat + 1):
+            suffix = "" if args.verify_repeat == 1 else f"-{round_index}"
+            round_record, verify_text = run_requester(verify_base, f"verify{suffix}")
+            round_record.update({"round": round_index, "cold": round_index == 1})
+            round_results.append(round_record)
             # A cancelled training request logs its remote cancellation receipt
             # from the client; record and require it for the cancel scenario.
             cancellation_receipts = [
                 line for line in verify_text.splitlines()
                 if "NDNSF_DI_NATIVE_CANCELLATION_RECEIPT" in line]
-            round_record = {
-                "round": round_index,
-                "cold": round_index == 1,
-                "seconds": round(time.monotonic() - verify_started, 3),
-                "exit": verify.returncode,
-                "timeout": timed_out,
-                "checks": verify_lines,
-                "requester": summarize_samples(requester_samples),
-                "source_tree_hidden": not args.no_hide_source_tree,
-            }
             # Each failure scenario has its own first boundary in the verifier
             # log; record and require the distinguishing line so the injected
             # condition is not confused with an unrelated placement failure.
@@ -1125,14 +1349,6 @@ def main(argv: list[str] | None = None) -> int:
                     "required": "fixed placement Provider was not admitted",
                     "matched": boundary_ok}
                 verify_ok = verify_ok and boundary_ok
-            # Cold/warm rounds must train to the same parameters: the encoded
-            # result differs only by its fresh request id, while the parameter
-            # digest proves the fresh initial state and data cursor.
-            for tag in ("result-digest", "parameter-digest"):
-                marker = f"NOTE {tag}="
-                for line in verify_text.splitlines():
-                    if line.startswith(marker):
-                        round_record[tag.replace("-", "_")] = line[len(marker):].strip()
             if args.scenario == "cancel":
                 round_record["cancellationReceipts"] = cancellation_receipts
                 expected_roles = args.providers
@@ -1144,10 +1360,39 @@ def main(argv: list[str] | None = None) -> int:
                 if not receipt_ok:
                     verify_ok = False
                 round_record["cancellationReceiptOk"] = receipt_ok
-            round_results.append(round_record)
-            verify_ok = verify_ok and verify.returncode == 0
+            verify_ok = verify_ok and round_record["exit"] == 0
             if round_index == 1:
                 record["phases"]["verify"] = dict(round_record)
+            if args.adamw_resume and round_record["exit"] == 0:
+                expected = round_record.get("restore_digest")
+                if not expected:
+                    raise RuntimeError("continuous training returned no restore receipt")
+                resume, _ = run_requester(verify_base + ["--restore", expected],
+                                          f"resume{suffix}")
+                round_record["resume"] = resume
+                verify_ok = (verify_ok and resume["exit"] == 0 and
+                             resume["pid"] != round_record["pid"] and
+                             resume.get("restored_version") == 2 and
+                             bool(resume.get("training_request_id")) and
+                             resume["training_request_id"] != round_record["training_request_id"])
+            if args.check_cli and round_record["exit"] == 0:
+                output_path = probe_root / "cli-output.bin"
+                command = [str(requester_binary), "--config", str(probe_root / "cli-requester.json"),
+                           "--train", str(probe_root / "cli-program.json"),
+                           "--spec", str(probe_root / "cli-spec.json"),
+                           "--prediction-config", str(probe_root / "cli-predict.json"),
+                           "--output", str(output_path)]
+                cli, _ = run_requester(command, "cli")
+                round_record["cli"] = cli
+                reports = [json.loads(line.split(" ", 1)[1]) for line in cli["checks"]
+                           if line.startswith("NDNSF_DI_TRAINING_RESULT ")]
+                cli["matchesSdk"] = (
+                    cli["exit"] == 0 and len(reports) == 1 and output_path.is_file() and
+                    reports[0]["resultDigest"] == digest_bytes(output_path.read_bytes()) and
+                    reports[0]["requestId"] != round_record["training_request_id"] and
+                    reports[0]["finalVersion"] == args.steps and reports[0]["memberCount"] == 1 and
+                    reports[0]["parameterDigest"] == round_record["parameter_digest"])
+                verify_ok = verify_ok and cli["matchesSdk"]
             # Snapshot the cumulative Provider statistics per round so the
             # accounting summarizer can split cold and warm rounds.
             round_directory = evidence / f"round-{round_index}"
@@ -1163,35 +1408,15 @@ def main(argv: list[str] | None = None) -> int:
             # 7. For the handwritten-digit task the reloaded-adapter evaluation
             # is a separate process, started only after the training verifier
             # exited and released its Runtime and NDN Face.
-            if args.dataset == "digits" and verify.returncode == 0:
-                evaluate_command = wrap_hidden(
+            if args.dataset == "digits" and round_record["exit"] == 0:
+                evaluate_record, _ = run_requester(
                     [str(probe), "evaluate", "--work-root", str(probe_root),
-                     "--requester-config", str(requester_config_path)])
-                evaluate_started = time.monotonic()
-                evaluate = getPopen(ndn.net["requester"], evaluate_command, envDict=verify_env,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                try:
-                    evaluate_output, _ = evaluate.communicate(timeout=args.verify_timeout)
-                except subprocess.TimeoutExpired:
-                    evaluate.kill()
-                    evaluate_output, _ = evaluate.communicate()
-                evaluate_text = evaluate_output.decode(errors="replace")
-                (evidence / f"probe-evaluate{suffix}.log").write_text(evaluate_text,
-                                                                      encoding="utf-8")
-                evaluate_lines = [line for line in evaluate_text.splitlines()
-                                  if line.startswith(("CHECK ", "REPORT", "NOTE "))]
-                evaluate_report = next((line for line in reversed(evaluate_lines)
-                                        if line.startswith("REPORT ")),
-                                       "REPORT total=0 passed=0 failed=1")
-                evaluate_record = {
-                    "seconds": round(time.monotonic() - evaluate_started, 3),
-                    "exit": evaluate.returncode,
-                    "checks": evaluate_lines,
-                    "report": evaluate_report,
-                    "source_tree_hidden": not args.no_hide_source_tree,
-                }
+                     "--requester-config", str(requester_config_path)], f"evaluate{suffix}")
+                evaluate_record["report"] = next(
+                    (line for line in reversed(evaluate_record["checks"])
+                     if line.startswith("REPORT ")), "REPORT total=0 passed=0 failed=1")
                 round_record["evaluate"] = evaluate_record
-                evaluate_ok = evaluate_ok and evaluate.returncode == 0
+                evaluate_ok = evaluate_ok and evaluate_record["exit"] == 0
                 if round_index == 1:
                     record["phases"]["evaluate"] = evaluate_record
             write_json(evidence / "record.json", record)
@@ -1206,23 +1431,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.verify_repeat > 1:
             parameter_digests = {item.get("parameter_digest") for item in round_results}
             result_digests = {item.get("result_digest") for item in round_results}
-            cold_warm_ok = (len(parameter_digests) == 1 and
-                            None not in parameter_digests and
-                            all(parameter_digests))
+            stable = len(parameter_digests) == 1 and all(parameter_digests)
+            fresh = len(result_digests) == args.verify_repeat and all(result_digests)
             record["phases"]["coldWarm"] = {
                 "rounds": len(round_results),
                 "parameterDigest": next(iter(parameter_digests))
                     if len(parameter_digests) == 1 else None,
-                "parameterDigestStable": cold_warm_ok,
+                "parameterDigestStable": stable,
                 "distinctResultDigests": len(result_digests),
                 "note": "every round carries a fresh request id, so encoded result "
                         "digests differ; equal parameter digests prove the same "
                         "trained parameters from a fresh initial state and cursor",
             }
-            if not cold_warm_ok:
+            if not stable or not fresh:
                 verify_ok = False
-        record["phases"]["rounds"] = round_results
-        if args.verify_repeat > 1:
             # Keep the first round's flat summary keys for existing readers.
             record["phases"]["verify"]["checks"] = [
                 line for item in round_results for line in item["checks"]]
@@ -1236,13 +1458,22 @@ def main(argv: list[str] | None = None) -> int:
                 record["phases"]["verify"]["evaluation_seconds"] = round(sum(
                     item.get("evaluate", {}).get("seconds", 0.0) for item in round_results), 3)
             record["phases"]["verify"]["rounds"] = len(round_results)
-        forwarding_snapshot("after")
+        after = forwarding_snapshot("after")
+        record["phases"]["topology"]["links"] = star["check"](star_config, before, after)
         write_json(evidence / "record.json", record)
         for item in round_results:
             summary = {key: item[key] for key in ("round", "cold", "seconds", "exit", "timeout",
                                                   "requester") if key in item}
             summary["checks"] = [line for line in item["checks"]
                                  if line.startswith(("REPORT", "FAILURE"))]
+            for phase in ("resume", "cli"):
+                if phase in item:
+                    follow_up = item[phase]
+                    summary[phase] = {key: follow_up[key] for key in (
+                        "pid", "exit", "seconds", "restored_version", "matchesSdk")
+                        if key in follow_up}
+                    summary[phase]["checks"] = [line for line in follow_up["checks"]
+                                               if line.startswith(("REPORT", "FAILURE"))]
             print(json.dumps(summary, indent=2, sort_keys=True))
             if "evaluate" in item:
                 print(json.dumps({"round": item["round"],
@@ -1258,18 +1489,24 @@ def main(argv: list[str] | None = None) -> int:
         print(record["error"], file=sys.stderr)
         raise
     finally:
+        provider_sampler_stop.set()
+        for thread in provider_sampler_threads:
+            thread.join(timeout=2)
         cleanup = {"processes": []}
         for process, handle, log, label in reversed(processes):
             status = process.poll()
+            forced = False
             if status is None:
                 process.terminate()
                 try:
                     status = process.wait(timeout=10)
                 except subprocess.TimeoutExpired:
+                    forced = True
                     process.kill()
                     status = process.wait(timeout=5)
             handle.close()
-            cleanup["processes"].append({"label": label, "exit": status, "log": str(log)})
+            cleanup["processes"].append({"label": label, "pid": process.pid,
+                                         "forced": forced, "exit": status, "log": str(log)})
         if ndn_started:
             try:
                 ndn.stop()
@@ -1288,18 +1525,30 @@ def main(argv: list[str] | None = None) -> int:
                 socket.unlink()
                 removed_sockets.append(str(socket))
         cleanup["removed_sockets"] = removed_sockets
+        cleanup["remaining_sockets"] = [node for node in record["topology_nodes"]
+                                        if (Path("/run/nfd") / f"{node}.sock").exists()]
         cleanup["leftover_processes"] = subprocess.run(
-            ["pgrep", "-af", "di-native-provider|App_ServiceController|DI_NativeArtifactAuthority|"
-                              "di-training-probe|minindn"], stdout=subprocess.PIPE,
+            ["pgrep", "-af", "^([^ ]*/)?(di-native-provider|App_ServiceController|"
+                              "DI_NativeArtifactAuthority|DI_NativeRequester|"
+                              "di-training-probe)( |$)"], stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL).stdout.decode(errors="replace").splitlines()
         cleanup["nfd_processes"] = subprocess.run(
-            ["pgrep", "-af", "nfd"], stdout=subprocess.PIPE,
+            ["pgrep", "-ax", "nfd"], stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL).stdout.decode(errors="replace").splitlines()
         record["cleanup"] = cleanup
+        failed = sys.exc_info()[0] is not None
         try:
             write_json(evidence / "record.json", record)
-        except Exception:
-            pass
+        except OSError as error:
+            if not failed:
+                raise
+            print(f"could not record cleanup: {error}", file=sys.stderr)
+        cleanup_failed = any(cleanup.get(key) for key in ("cleanup_error", "stop_error",
+                                                         "remaining_sockets", "nfd_processes",
+                                                         "leftover_processes"))
+        if not failed and (cleanup_failed or any(item["forced"] or item["exit"] != 0
+                                                 for item in cleanup["processes"])):
+            raise RuntimeError("installed training cleanup failed, see evidence/record.json")
         if not args.keep_work_root:
             shutil.rmtree(work, ignore_errors=True)
             record["cleanup"]["work_root_removed"] = not work.exists()

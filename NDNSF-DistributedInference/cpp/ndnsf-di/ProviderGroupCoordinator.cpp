@@ -1105,12 +1105,42 @@ ProviderGroupCoordinator::RuntimeKeySnapshot::~RuntimeKeySnapshot()
   cleanse(key);
 }
 
+void
+ProviderGroupCoordinator::installTrainingDeltaKey(std::uint64_t operationIndex,
+                                                   const ndn::Buffer& key)
+{
+  std::lock_guard<std::mutex> lock(m_stateMutex);
+  if (!m_hasCapability || terminal() || m_capability.groupMac || key.size() != KEY_BYTES)
+    throw std::invalid_argument("invalid training Delta key or capability");
+  const auto& op = findOperationBorrowed(operationIndex);
+  const auto local = std::find_if(m_capability.orderedMembers.begin(),
+    m_capability.orderedMembers.end(), [this] (const auto& member) {
+      return member.provider == m_options.localProvider;
+    });
+  if (op.kind != "DELTA" || op.producerRanks.size() != 1 || op.consumerRanks.size() != 1 ||
+      op.producerRanks == op.consumerRanks || local == m_capability.orderedMembers.end() ||
+      (std::to_string(local->rank) != op.producerRanks.front() &&
+       std::to_string(local->rank) != op.consumerRanks.front()))
+    throw std::invalid_argument("training Delta key is outside this Provider's sealed scope");
+  if (!m_trainingDeltaKeys.try_emplace(operationIndex, key.begin(), key.end()).second)
+    throw std::invalid_argument("training Delta key already installed");
+}
+
 ProviderGroupCoordinator::RuntimeKeySnapshot
-ProviderGroupCoordinator::captureRuntimeKey() const
+ProviderGroupCoordinator::captureRuntimeKey(std::string_view kind,
+                                            std::uint64_t operationIndex) const
 {
   std::lock_guard<std::mutex> lock(m_stateMutex);
   if (!m_hasCapability || terminal())
     throw std::runtime_error("NDNSF_DATA_V1 group is terminal");
+  // All selected members have the epoch key. A FedAvg contribution must
+  // instead use the exact dependency secret delivered in the role Selection.
+  if (kind == "DELTA") {
+    const auto found = m_trainingDeltaKeys.find(operationIndex);
+    if (found == m_trainingDeltaKeys.end())
+      throw std::runtime_error("training Delta scope key unavailable");
+    return RuntimeKeySnapshot(found->second, m_keyGeneration);
+  }
   return RuntimeKeySnapshot(m_epochKey, m_keyGeneration);
 }
 
@@ -1926,7 +1956,7 @@ ProviderGroupCoordinator::sealOperationWithNamesImpl(
         throw std::invalid_argument("member tensor Data names repeat a segment");
     }
   }
-  const auto snapshot = captureRuntimeKey();
+  const auto snapshot = captureRuntimeKey(operation.kind, operation.operationIndex);
   contextWork.finish();
   NativeWorkScope manifestWork(statistics, "tensor-collective-manifest", NativeWorkKind::LOCAL);
   SealedCollectiveOperationV1 result;
@@ -2083,7 +2113,7 @@ ProviderGroupCoordinator::signTensorObjectManifest(
 bool
 ProviderGroupCoordinator::verifyTensorObjectManifest(
   const ProviderGroupBytes& signingBytes,
-  const ProviderGroupBytes& signature) const
+  const ProviderGroupBytes& signature, std::string_view producerRank) const
 {
   NativeWorkScope verifyWork(m_options.workStatistics.lock(), "tensor-manifest-auth-verify",
                              NativeWorkKind::LOCAL);
@@ -2092,6 +2122,12 @@ ProviderGroupCoordinator::verifyTensorObjectManifest(
     return false;
   }
   const auto snapshot = captureRuntimeKey();
+  if (m_options.verifyProducerManifest) {
+    const auto producer = findMemberBinding(producerRank);
+    return producer && m_options.verifyProducerManifest(producer->member.provider,
+                                                        signingBytes, signature) &&
+           runtimeKeyActive(snapshot);
+  }
   const auto verified = m_options.verifyManifest
     ? m_options.verifyManifest(signingBytes, signature)
     : [&] {
@@ -2479,7 +2515,8 @@ ProviderGroupCoordinator::validateManifestAgainstCapability(
   // digest; the segment AEAD/HMAC still binds this operation manifest digest.
   if (!manifest.externalSegmentDigests) {
     const auto manifestBytes = manifest.canonicalBytes(false);
-    const auto verified = verifyTensorObjectManifest(manifestBytes, manifest.producerSignature);
+    const auto verified = verifyTensorObjectManifest(
+      manifestBytes, manifest.producerSignature, manifest.producerRank);
     if (!verified) {
       throw std::runtime_error("manifest authenticator verification failed");
     }
@@ -2498,7 +2535,7 @@ ProviderGroupCoordinator::openSegment(
   if (!member)
     throw std::invalid_argument("explicit member tensor Data name is required");
   const auto expectedName = canonicalExactMemberDataName(member->name, ndn::Name(expectedDataName));
-  const auto snapshot = captureRuntimeKey();
+  const auto snapshot = captureRuntimeKey(manifest.operationKind, manifest.operationIndex);
   return openBoundSegment(
     manifest, segment,
     ndn::span<const std::uint8_t>(segment.ciphertext.data(),
@@ -2682,7 +2719,7 @@ ProviderGroupCoordinator::acceptAndOpenBoundSegment(
   ndn::span<const std::uint8_t> ciphertext,
   const std::string& canonicalName, SegmentBatch* batch)
 {
-  const auto snapshot = captureRuntimeKey();
+  const auto snapshot = captureRuntimeKey(manifest.operationKind, manifest.operationIndex);
   bool serial;
   {
     std::lock_guard<std::mutex> lock(m_stateMutex);
@@ -2838,6 +2875,9 @@ ProviderGroupCoordinator::clearEpochKeyLocked() noexcept
 {
   ++m_keyGeneration;
   cleanse(m_epochKey);
+  for (auto& entry : m_trainingDeltaKeys)
+    cleanse(entry.second);
+  m_trainingDeltaKeys.clear();
   cleanse(m_edgeSaltCache);
   m_serialExpertInput.reset();
   m_replayWindows.clear();

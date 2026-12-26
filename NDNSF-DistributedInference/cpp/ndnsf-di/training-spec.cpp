@@ -57,6 +57,7 @@ TrainingResourceIncrement
 trainingResourceIncrementFromSealedFields(TrainingReplicaMode mode, std::uint64_t replicas,
                                           TrainingOptimizerKind optimizer,
                                           std::uint64_t checkpointEvery,
+                                          std::uint64_t restoreBytes,
                                           std::size_t parameterCount, std::size_t sampleCapacity,
                                           std::size_t featureWidth, std::size_t labelWidth)
 {
@@ -88,12 +89,20 @@ trainingResourceIncrementFromSealedFields(TrainingReplicaMode mode, std::uint64_
   // A zero staging increment would make the sealed resource view incomplete.
   std::uint64_t staging = addChecked(0, 4096, "staging bytes");
   if (checkpointEvery > 0) {
-    std::uint64_t snapshot = mulChecked(parameterBytes, adamw ? 3 : 1, "snapshot bytes");
-    staging = addChecked(staging, addChecked(snapshot, 4096, "snapshot bounds"), "staging bytes");
+    // JSON encodes each FP32 as a decimal with a delimiter. Allow 32 bytes
+    // per number and space for the envelope, credentials and completion proof.
+    // The previous ciphertext, new plaintext and new ciphertext can coexist.
+    const auto numbers = mulChecked(parameterCount, adamw ? 3 : 1, "snapshot values");
+    const auto extent = addChecked(mulChecked(numbers, 32, "snapshot decimals"), 8192,
+                                   "snapshot envelope");
+    staging = addChecked(staging, mulChecked(extent, 3, "snapshot files"), "staging bytes");
   }
-  // C3: the lease proof keeps host >= staging. The baseline host charge
-  // already covers the small-model staging allowance; parameter-sized
-  // staging is always below the matching host buffers.
+  // Restore retains the admitted bundle while decoding the snapshot.
+  if (restoreBytes != 0) {
+    staging = addChecked(staging, mulChecked(2, restoreBytes, "restore files"),
+                         "restore staging");
+    host = addChecked(host, mulChecked(2, restoreBytes, "restore buffers"), "host bytes");
+  }
   if (fedavg && multi)
     staging = addChecked(staging, parameterBytes, "staging bytes");
   // The execution lease proof requires host >= staging. A tiny program's
@@ -481,6 +490,8 @@ TrainingSpec::validate() const
         if (sameShardIdentity(roles[left].shard, roles[right].shard))
           throw std::invalid_argument("federated training roles must own distinct local shards");
   }
+  if (checkpointOnce && checkpointEvery == 0)
+    throw std::invalid_argument("training single checkpoint requires a save interval");
   if (checkpointEvery > totalSteps())
     throw std::invalid_argument("training checkpoint interval exceeds the total steps");
 }
@@ -516,6 +527,8 @@ TrainingSpec::canonicalJson() const
     {"max_result_bytes", maxResultBytes}};
   // The structured reference is sealed only by a request that restores; every
   // other spec keeps its exact previous encoding.
+  if (checkpointOnce)
+    spec["checkpoint_once"] = true;
   if (restore)
     spec["restore_object"] = nativeParseJson(restore->canonicalJson());
   return nativeCanonicalJson(spec);
@@ -535,6 +548,8 @@ TrainingSpec::fromCanonicalJson(const std::string& json)
     throw std::invalid_argument("training spec schema is unsupported");
   std::set<std::string> keys{"schema", "mode", "replicas", "roles", "steps", "rounds",
     "accumulation", "optimizer", "checkpoint_every", "restore_reference", "max_result_bytes"};
+  if (root.contains("checkpoint_once"))
+    keys.insert("checkpoint_once");
   if (root.contains("restore_object"))
     keys.insert("restore_object");
   if (root.size() != keys.size())
@@ -592,6 +607,11 @@ TrainingSpec::fromCanonicalJson(const std::string& json)
   spec.optimizer.epsilon = optimizer.at("epsilon").get<double>();
   spec.optimizer.weightDecay = optimizer.at("weight_decay").get<double>();
   spec.checkpointEvery = root.at("checkpoint_every").get<std::uint64_t>();
+  if (root.contains("checkpoint_once")) {
+    if (!root.at("checkpoint_once").is_boolean() || !root.at("checkpoint_once").get<bool>())
+      throw std::invalid_argument("training single checkpoint flag must be true when present");
+    spec.checkpointOnce = true;
+  }
   spec.restoreReference = root.at("restore_reference").get<std::string>();
   if (root.contains("restore_object")) {
     spec.restore = TrainingRestoreReferenceV1::fromCanonicalJson(
@@ -689,11 +709,18 @@ NativeTrainingRoleBindingV1::validate() const
       throw std::invalid_argument("training role binding repeats a shard identity");
   }
   geometry.validate();
-  const auto expected = trainingResourceIncrementFromSealedFields(
+  auto expected = trainingResourceIncrementFromSealedFields(
     mode == "sync-dp" ? TrainingReplicaMode::SyncDp : TrainingReplicaMode::FedAvg,
     replicas, optimizer == "SGD" ? TrainingOptimizerKind::Sgd : TrainingOptimizerKind::AdamW,
-    checkpointEvery, geometry.parameterCount, geometry.sampleCapacity,
+    checkpointEvery, restoreBytes, geometry.parameterCount, geometry.sampleCapacity,
     geometry.featureWidth, geometry.labelWidth);
+  // A role alone has the geometry and a digest of the step table. Validate
+  // its floor here. validateNativeTrainingRoleBinding recomputes the exact
+  // variable-length contract and decision reservation from the full plan.
+  if (checkpointEvery && trainingStagingBytes > expected.trainingStagingBytes) {
+    expected.trainingStagingBytes = trainingStagingBytes;
+    expected.trainingHostBytes = std::max(expected.trainingHostBytes, trainingStagingBytes);
+  }
   if (trainingHostBytes != expected.trainingHostBytes ||
       trainingStagingBytes != expected.trainingStagingBytes)
     throw std::invalid_argument("training role resource increment differs from its computation table");
@@ -707,7 +734,7 @@ NativeTrainingRoleBindingV1::canonicalJson() const
   for (const auto& shard : shards)
     shardRows.push_back(NativeJson{{"id", shard.id}, {"version", shard.version},
                                    {"digest", shard.digest}});
-  return nativeCanonicalJson(NativeJson{
+  NativeJson role{
     {"schema", "ndnsf-di-training-role-v1"},
     {"program_digest", programDigest}, {"layout_digest", layoutDigest},
     {"initializer_digest", initializerDigest}, {"frozen_base_digest", frozenBaseDigest},
@@ -721,7 +748,10 @@ NativeTrainingRoleBindingV1::canonicalJson() const
       {"sample_capacity", geometry.sampleCapacity},
       {"feature_width", geometry.featureWidth}, {"label_width", geometry.labelWidth}}},
     {"training_host_bytes", trainingHostBytes},
-    {"training_staging_bytes", trainingStagingBytes}});
+    {"training_staging_bytes", trainingStagingBytes}};
+  if (restoreBytes)
+    role["restore_bytes"] = restoreBytes;
+  return nativeCanonicalJson(role);
 }
 
 NativeTrainingRoleBindingV1
@@ -735,6 +765,8 @@ NativeTrainingRoleBindingV1::fromCanonicalJson(const std::string& json)
     "spec_digest", "plan_digest", "role_index",
     "replicas", "mode", "accumulation", "optimizer", "checkpoint_every", "shards",
     "geometry", "training_host_bytes", "training_staging_bytes"};
+  if (root.contains("restore_bytes"))
+    keys.insert("restore_bytes");
   if (root.size() != keys.size())
     throw std::invalid_argument("training role binding field cover is invalid");
   for (const auto& key : keys)
@@ -757,6 +789,11 @@ NativeTrainingRoleBindingV1::fromCanonicalJson(const std::string& json)
   binding.accumulation = root.at("accumulation").get<std::uint64_t>();
   binding.optimizer = root.at("optimizer").get<std::string>();
   binding.checkpointEvery = root.at("checkpoint_every").get<std::uint64_t>();
+  if (root.contains("restore_bytes")) {
+    if (!root.at("restore_bytes").is_number_unsigned() || root.at("restore_bytes") == 0)
+      throw std::invalid_argument("training restore extent must be positive");
+    binding.restoreBytes = root.at("restore_bytes").get<std::uint64_t>();
+  }
   const auto& shards = root.at("shards");
   if (!shards.is_array())
     throw std::invalid_argument("training role binding shards are not an array");
@@ -1017,10 +1054,22 @@ trainingResourceIncrement(const TrainingSpec& spec, std::size_t parameterCount,
                           std::size_t labelWidth)
 {
   spec.validate();
-  return trainingResourceIncrementFromSealedFields(spec.mode, spec.replicas,
-                                                   spec.optimizer.kind, spec.checkpointEvery,
-                                                   parameterCount, sampleCapacity,
-                                                   featureWidth, labelWidth);
+  auto charge = trainingResourceIncrementFromSealedFields(
+    spec.mode, spec.replicas, spec.optimizer.kind, spec.checkpointEvery,
+    spec.restore ? spec.restore->protectedWireBytes : 0, parameterCount, sampleCapacity,
+    featureWidth, labelWidth);
+  if (spec.checkpointEvery) {
+    // The serialized contract repeats the ranges and escapes their JSON.
+    // Each committed decision includes fixed digests and the trainer role list.
+    const auto ranges = mulChecked(3, spec.canonicalJson().size(), "snapshot ranges");
+    const auto perDecision = addChecked(1024, 16 * spec.replicas, "snapshot decision");
+    const auto history = mulChecked(spec.totalSteps(), perDecision, "decision history");
+    const auto metadata = addChecked(ranges, history, "snapshot metadata");
+    charge.trainingStagingBytes = addChecked(charge.trainingStagingBytes,
+      mulChecked(3, metadata, "snapshot files"), "staging bytes");
+    charge.trainingHostBytes = std::max(charge.trainingHostBytes, charge.trainingStagingBytes);
+  }
+  return charge;
 }
 
 
@@ -1353,13 +1402,7 @@ TrainingResourceIncrement
 trainingResourceIncrementForRole(const NativeTrainingRoleBindingV1& binding)
 {
   binding.validate();
-  return trainingResourceIncrementFromSealedFields(
-    binding.mode == "sync-dp" ? TrainingReplicaMode::SyncDp : TrainingReplicaMode::FedAvg,
-    binding.replicas,
-    binding.optimizer == "SGD" ? TrainingOptimizerKind::Sgd : TrainingOptimizerKind::AdamW,
-    binding.checkpointEvery, binding.geometry.parameterCount,
-    binding.geometry.sampleCapacity, binding.geometry.featureWidth,
-    binding.geometry.labelWidth);
+  return {binding.trainingHostBytes, binding.trainingStagingBytes};
 }
 
 } // namespace ndnsf::di

@@ -1403,7 +1403,8 @@ NativeExecutionPlan::validateSteps() const
         throw std::invalid_argument(
           "training execution plan cannot declare generation state initial values");
       }
-      const auto expected = training->edges;
+      const auto& expected = training->edges;
+      std::set<std::string> trainingScopes;
       if (dependencies.size() != expected.size()) {
         throw std::invalid_argument(
           "training execution plan dependencies differ from its sealed template");
@@ -1418,7 +1419,8 @@ NativeExecutionPlan::validateSteps() const
             !dependency.redistributions.empty() || !dependency.dependencyId.empty() ||
             !dependency.producerStepId.empty() || !dependency.consumerStepId.empty() ||
             !dependency.producerSlotId.empty() || !dependency.consumerSlotId.empty() ||
-            dependency.keyScope.empty() || dependency.topicPrefix.empty() ||
+            dependency.keyScope.empty() || !trainingScopes.insert(dependency.keyScope).second ||
+            dependency.topicPrefix.empty() ||
             dependency.objectNameTemplate.empty()) {
           throw std::invalid_argument(
             "training execution plan dependency differs from its sealed edge class");

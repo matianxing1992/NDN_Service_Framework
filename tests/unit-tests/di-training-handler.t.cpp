@@ -25,6 +25,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-provider-session.hpp"
@@ -270,6 +271,7 @@ private:
 struct Outcome
 {
   bool statisticsObserved = false;
+  NativeWorkStatisticsSnapshot work;
   std::string failureReason;
   unsigned preparationCalls = 0;
   unsigned runnerCreations = 0;
@@ -634,6 +636,8 @@ public:
       std::make_shared<std::function<void(const NativeRequestStatistics&)>>(
         [&outcome] (const NativeRequestStatistics& statistics) {
           outcome.statisticsObserved = true;
+          if (statistics.workStatistics)
+            outcome.work = statistics.workStatistics->snapshot();
           outcome.failureReason = statistics.failureReason;
         });
 
@@ -1143,6 +1147,11 @@ BOOST_AUTO_TEST_CASE(TrainingRoleRunnerIsNeverPublishedToTheReuseCache)
   BOOST_REQUIRE(outcome.statisticsObserved);
   BOOST_CHECK_EQUAL(outcome.sessionFactoryCalls, 1U);
   BOOST_CHECK_EQUAL(outcome.shardLoads, 1U);
+  for (const auto* phase : {"training-shard", "training-compute", "training-update",
+                            "training-commit", "training-release"}) {
+    BOOST_REQUIRE_MESSAGE(outcome.work.phases.count(phase), "missing phase " << phase);
+    BOOST_CHECK_GT(outcome.work.phases.at(phase).calls, 0U);
+  }
 
   // A member status is keyed by (role, operation id) and only the newest
   // status per key is retained. The retained report is therefore the

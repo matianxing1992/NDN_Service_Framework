@@ -9,6 +9,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-private-checkpoint-file.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/runtime-logging.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/statistics-file.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-statistics-json.hpp"
@@ -1471,10 +1472,14 @@ run(int argc, char** argv, bool& drainFailed)
   if (argc == 2 && std::string(argv[1]) == "--help") {
     std::cout << "Usage: DI_NativeRequester --config FILE "
                  "[--prepare-only | --input FILE --output FILE]\n"
+                 "       DI_NativeRequester --config TRAIN_CONFIG --train PROGRAM_JSON "
+                 "--spec SPEC_JSON --prediction-config PREDICT_CONFIG --output FILE\n"
                  "       DI_NativeRequester --derive-qwen-layouts FILE\n"
                  "       DI_NativeRequester --import-legacy-handle SOURCE DEST ROOT WIRE_DIGEST\n"
                  "       DI_NativeRequester --config FILE --import-legacy-journal PREFIX\n"
                  "Config schema: ndnsf-di-native-requester-v1\n"
+                 "Training uses canonical TrainingProgram and TrainingSpec JSON. "
+                 "Keep resultDigest separately for TrainingResult::load.\n"
                  "Optional statistics_file writes one JSONL timing row per turn.\n"
                  "A config with a turns array runs every turn in one native Conversation, or\n"
                  "exactly two independent requests when request.independent_requests is true.\n"
@@ -1483,14 +1488,18 @@ run(int argc, char** argv, bool& drainFailed)
   }
   const bool legacyArgs = argc == 7 && std::string(argv[1]) == "--config" &&
     std::string(argv[3]) == "--input" && std::string(argv[5]) == "--output";
+  const bool trainingArgs = argc == 11 && std::string(argv[1]) == "--config" &&
+    std::string(argv[3]) == "--train" && std::string(argv[5]) == "--spec" &&
+    std::string(argv[7]) == "--prediction-config" && std::string(argv[9]) == "--output";
   const bool turnsArgs = argc == 3 && std::string(argv[1]) == "--config";
   const bool importLegacyJournal = argc == 5 && std::string(argv[1]) == "--config" &&
     std::string(argv[3]) == "--import-legacy-journal";
   const bool prepareOnly = importLegacyJournal ||
     (argc == 4 && std::string(argv[1]) == "--config" && std::string(argv[3]) == "--prepare-only");
-  if (!legacyArgs && !turnsArgs && !prepareOnly) {
+  if (!legacyArgs && !turnsArgs && !prepareOnly && !trainingArgs) {
     std::cerr << "Usage: DI_NativeRequester --config FILE "
-                 "[--prepare-only | --input FILE --output FILE]\n";
+                 "[--prepare-only | --input FILE --output FILE | "
+                 "--train PROGRAM_JSON --spec SPEC_JSON --prediction-config FILE --output FILE]\n";
     return 2;
   }
 
@@ -1502,6 +1511,37 @@ run(int argc, char** argv, bool& drainFailed)
     throw std::invalid_argument("unsupported requester configuration schema");
   const auto modelInput = config.get_child_optional("model_input");
   const auto wanConfig = config.get_child_optional("wan_generation");
+  std::optional<TrainingProgram> trainingProgram;
+  TrainingSpec trainingSpec;
+  if (trainingArgs) {
+    if (modelInput || wanConfig || config.get_child_optional("model_repository") ||
+        config.get_child_optional("turns") || config.get_child_optional("conversation") ||
+        config.get_child_optional("kv_handoff") || config.get_child_optional("stream_oracle") ||
+        config.get_child_optional("request.workload") ||
+        config.get<bool>("request.independent_requests", false) ||
+        config.get<std::string>("request.input_transport", "INLINE") != "INLINE" ||
+        config.get<std::string>("request.generation_mode", "TOKEN_DIAGNOSTIC") !=
+          "TOKEN_DIAGNOSTIC" || config.get<std::string>("request.output_mode", "FULL") != "FULL")
+      throw std::invalid_argument("training requires one source-model request with full output");
+    const auto output = std::filesystem::absolute(argv[10]).lexically_normal();
+    if (output.filename().empty() || !std::filesystem::is_directory(output.parent_path()) ||
+        std::filesystem::is_symlink(output))
+      throw std::invalid_argument("training output path is invalid");
+    if (std::filesystem::exists(output)) {
+      for (const int input : {2, 4, 6, 8}) {
+        if (std::filesystem::equivalent(output, argv[input]))
+          throw std::invalid_argument("training output cannot replace a request input");
+      }
+    }
+    const auto readCanonical = [] (const char* path) {
+      const auto bytes = readBytes(path, MAX_NATIVE_INPUT_BYTES);
+      return std::string(bytes.begin(), bytes.end());
+    };
+    trainingProgram = TrainingProgram::fromCanonicalJson(readCanonical(argv[4]));
+    trainingSpec = TrainingSpec::fromCanonicalJson(readCanonical(argv[6]));
+    std::signal(SIGINT, onSignal);
+    std::signal(SIGTERM, onSignal);
+  }
   const bool localWanCache = wanConfig && !modelInput &&
     config.get<bool>("cache_compatibility.enabled", false) &&
     !config.get<std::string>("cache_compatibility.source_directory", "").empty();
@@ -1562,7 +1602,8 @@ run(int argc, char** argv, bool& drainFailed)
   std::filesystem::path storedPrivateHandle;
   if (!cachePrepare &&
       (modelInputMode == "publish-stored" ||
-       (modelInputMode == "source" && !legacyArgs && !localWanCache && !localGguf))) {
+       (modelInputMode == "source" && !legacyArgs && !trainingArgs && !localWanCache &&
+        !localGguf))) {
     if ((modelInputMode == "publish-stored" && !prepareOnly) || modelRepository ||
         config.get_child_optional("encrypted_repository") ||
         config.get_child_optional("cache_compatibility"))
@@ -1648,7 +1689,8 @@ run(int argc, char** argv, bool& drainFailed)
        request.get<std::string>("output_mode", "FULL") != "FULL" ||
        !request.get<std::string>("application_request_id", {}).empty()))
     throw std::invalid_argument("request.workload requires independent inline full-result turns");
-  const auto turns = prepareOnly || wanConfig ? std::vector<TurnSpec>{} : readTurnSpecs(
+  const auto turns = prepareOnly || wanConfig || trainingArgs
+    ? std::vector<TurnSpec>{} : readTurnSpecs(
     config, base,
     legacyArgs ? std::optional<std::filesystem::path>(
       std::filesystem::absolute(argv[4]).lexically_normal()) : std::nullopt,
@@ -1693,6 +1735,15 @@ run(int argc, char** argv, bool& drainFailed)
 
   RuntimeConfig runtimeConfig;
   runtimeConfig.nativeConfigPath = configPath.string();
+  if (trainingProgram) {
+    const auto predictionPath = std::filesystem::absolute(argv[8]).lexically_normal().string();
+    if (trainingProgram->trainingModelKey() != "default")
+      runtimeConfig.models.push_back({trainingProgram->trainingModelKey(), configPath.string()});
+    if (trainingProgram->predictionModelKey() == "default")
+      runtimeConfig.nativeConfigPath = predictionPath;
+    else
+      runtimeConfig.models.push_back({trainingProgram->predictionModelKey(), predictionPath});
+  }
   std::map<std::string, std::filesystem::path> wanComponentConfigs;
   if (wanConfig) {
     std::signal(SIGINT, onSignal);
@@ -1921,6 +1972,8 @@ run(int argc, char** argv, bool& drainFailed)
   logSpec220PreparationStage("user-prepare.begin");
   std::optional<PreparedModel> preparedView;
   const auto prepareMainModel = [&] {
+    if (trainingProgram)
+      return user.prepareTraining(*trainingProgram, prepareOptions);
     if (modelInputMode == "stored") {
       if (!storedModelRepository)
         throw std::logic_error("stored model Repo target was not configured");
@@ -1935,13 +1988,15 @@ run(int argc, char** argv, bool& drainFailed)
     }
     return user.prepare("default", prepareOptions);
   };
-  if (wanConfig) {
+  if (wanConfig || trainingArgs) {
     const auto deadline = std::chrono::steady_clock::now() + prepareOptions.timeout;
+    const auto boundary = trainingArgs ? "training-prepare" : "wan-prepare";
     preparedView.emplace(ndnsf::examples::runInterruptiblePreparation(prepareMainModel, [&] {
       if (interrupted)
-        throw DiError("WAN_GENERATION_CANCELLED", "local", "wan-prepare", "interrupted");
+        throw DiError(trainingArgs ? "TRAINING_CANCELLED" : "WAN_GENERATION_CANCELLED",
+                      "local", boundary, "interrupted");
       if (std::chrono::steady_clock::now() >= deadline)
-        throw DiError("PREPARATION_TIMEOUT", "local", "wan-prepare", "preparation expired");
+        throw DiError("PREPARATION_TIMEOUT", "local", boundary, "preparation expired");
     }, [&runtime] { runtime->close(); }));
   }
   else {
@@ -2035,6 +2090,48 @@ run(int argc, char** argv, bool& drainFailed)
       options.ackTimeout >= options.timeout) {
     throw std::invalid_argument(
       "request ACK window must be positive and smaller than the request deadline");
+  }
+  if (trainingArgs) {
+    TrainingRequest training{prepared, std::move(trainingSpec), {}, options.placement};
+    training.options.timeoutMs = options.timeout.count();
+    training.options.ackTimeoutMs = options.ackTimeout.count();
+    training.options.applicationRequestId = options.applicationRequestId;
+    training.options.preferredProvidersByRole = std::move(options.preferredProvidersByRole);
+    for (const auto& name : options.providerNames)
+      training.options.providerNames.emplace_back(name);
+    const auto handle = user.request(std::move(training));
+    std::optional<RequestProgress> previous;
+    while (handle.status() == RequestStatus::Pending) {
+      if (interrupted) {
+        handle.cancel();
+        if (!handle.waitForCleanup(std::chrono::seconds(6)))
+          throw std::runtime_error("NATIVE_TRAINING_CLEANUP_TIMEOUT");
+        logRequestProgress(handle, "training-cancel");
+        throw DiError("TRAINING_CANCELLED", "local", "training-request", "interrupted");
+      }
+      const auto progress = handle.progress();
+      if (!previous || previous->phase != progress.phase ||
+          previous->completed != progress.completed || previous->total != progress.total) {
+        logRequestProgress(handle.id(), progress, "training");
+        previous = progress;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    logRequestProgress(handle, "training-terminal");
+    const auto result = handle.result();
+    const auto trained = result.training();
+    if (!runtimeGuard.close(std::chrono::seconds(5)))
+      throw std::runtime_error("NATIVE_RUNTIME_DRAIN_INCOMPLETE");
+    const std::string_view wire(reinterpret_cast<const char*>(result.payload.data()),
+                                result.payload.size());
+    detail::writePrivateCheckpointBytes(argv[10], wire);
+    std::cout << "NDNSF_DI_TRAINING_RESULT " << nativeCanonicalJson(NativeJson{
+      {"requestId", trained.requestId}, {"finalVersion", trained.finalVersion},
+      {"memberCount", trained.memberCount}, {"parameterDigest", trained.parameterDigest},
+      {"optimizerDigest", trained.optimizerDigest}, {"restoredVersion", trained.restoredVersion},
+      {"resultDigest", nativePlanningDigest(result.payload.data(), result.payload.size())}
+    }) << std::endl;
+    return 0;
   }
   if (diagnosticOutputEnabled())
     std::cout << "SPEC190_ACK_WINDOW_NATIVE {\"ackTimeoutMs\":"

@@ -1,30 +1,36 @@
 // Spec 294 T007 pre-install rehearsal for the real handwritten-digit task.
 //
-// This offline recipe harness drives the production local training chain
-// (TrainingProgram, TrainingShardReader, TrainingLocalExecutor and real ONNX
-// Runtime runners) over the digits training/prediction graphs and aligns every
-// DP step and FedAvg round against the independent FP64 reference in
-// tests/fixtures/spec294/digits-task.hpp.  It is not an installed-API check;
-// the installed run lives in tests/installed-api/installed-training-probe.cpp.
+// Drive production NativeTrainingSession instances over a local test bus and
+// real ONNX Runtime graphs. Compare each decision against the independent
+// FP64 reference in tests/fixtures/spec294/digits-task.hpp. The installed
+// network experiment uses tests/installed-api/installed-training-probe.cpp.
 //
 // Build and run commands are in Experiments/recipes/spec294-optdigits.md.
 
-#include "tests/fixtures/spec294/digits-task.hpp"
-
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-local.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-checkpoint.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program.hpp"
-#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-shard-reader.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-provider-session.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-state-store.hpp"
+#include "tests/fixtures/native-dependency-bus.hpp"
+#include "tests/fixtures/spec294/digits-task.hpp"
+#include "tests/fixtures/spec294/training-session-transport.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -97,22 +103,194 @@ flattenDouble(const DigitsState& state)
   return out;
 }
 
-/** Factors recovered from a flat FP32 product state in layout order. */
-DigitsState
-stateFromFlat(const std::vector<float>& flat)
+/** Write the installed provider's canonical shard format, preserving row order. */
+TrainingRoleAssignment
+prepareShard(const std::filesystem::path& root, std::uint64_t role,
+             const std::vector<DigitsSample>& samples)
 {
-  const auto take = [&] (std::size_t offset, std::size_t count) {
-    std::vector<double> values(count);
-    for (std::size_t i = 0; i < count; ++i)
-      values[i] = static_cast<double>(flat[offset + i]);
-    return values;
-  };
-  DigitsState state;
-  state.a1 = take(0, 128);
-  state.b1 = take(128, 64);
-  state.a2 = take(192, 64);
-  state.b2 = take(256, 20);
-  return state;
+  const auto id = "digits-role" + std::to_string(role);
+  NativeJson rows = NativeJson::array();
+  for (const auto& sample : samples)
+    rows.push_back(NativeJson{{"features", sample.features}, {"labels", sample.labels}});
+  const auto wire = nativeCanonicalJson(NativeJson{
+    {"schema", TRAINING_PROVIDER_SHARD_SCHEMA_V1}, {"id", id}, {"version", "v1"},
+    {"feature_width", kFeatureWidth}, {"label_width", kLabelWidth}, {"samples", std::move(rows)}});
+  std::filesystem::create_directories(root / id);
+  std::ofstream file(root / id / "v1.shard", std::ios::binary);
+  file.write(wire.data(), static_cast<std::streamsize>(wire.size()));
+  file.close();
+  if (!file)
+    throw std::runtime_error("failed to write " + id);
+  return {role, {id, "v1", nativePlanningDigest(wire), 0, samples.size(), kBatchRows}};
+}
+
+struct Commit
+{
+  TrainingLocalState state;
+  double meanLoss = 0.0;
+};
+
+/** Capture each complete state before the next version replaces it. */
+class CommitObserver final : public TrainingCheckpointPublisher
+{
+public:
+  CommitObserver(const NativeTrainingPlanV1& plan, const std::filesystem::path& root)
+    : contract(TrainingCheckpointContract::fromPlan(plan))
+  {
+    TrainingCheckpointStore::Options options;
+    options.directory = root;
+    options.quotaBytes = 4U << 20;
+    options.validityMs = 1800000;
+    std::filesystem::create_directories(root);
+    std::filesystem::permissions(root, std::filesystem::perms::owner_all);
+    store = std::make_shared<TrainingCheckpointStore>(std::move(options));
+  }
+
+  void
+  publish(const TrainingCheckpointReference& reference) override
+  {
+    auto snapshot = store->loadCheckpoint(reference.reference, contract);
+    if (snapshot.parentVersion != commits.size() || snapshot.completedVersion != commits.size() + 1 ||
+        snapshot.updates != snapshot.completedVersion ||
+        snapshot.parameters.size() != kTrainableParameters || !std::isfinite(meanLoss))
+      throw std::runtime_error("inconsistent checkpoint at " + std::to_string(commits.size() + 1));
+    Commit commit;
+    commit.meanLoss = meanLoss;
+    commit.state.updates = snapshot.updates;
+    commit.state.parameters = std::move(snapshot.parameters);
+    commits.push_back(std::move(commit));
+    meanLoss = std::numeric_limits<double>::quiet_NaN();
+  }
+
+  TrainingCheckpointContract contract;
+  std::shared_ptr<TrainingCheckpointStore> store;
+  std::vector<Commit> commits;
+  double meanLoss = std::numeric_limits<double>::quiet_NaN();
+};
+
+/** Both production sessions must reach the last observed decision. */
+std::vector<Commit>
+collectCommits(const TrainingProgram& program, const std::shared_ptr<NativeModelRunner>& runner,
+               const std::filesystem::path& root, const std::string& frozenDigest,
+               const std::string& trainingDigest, const std::string& graphDigest,
+               const std::vector<TrainingRoleAssignment>& roles,
+               bool fedAvg)
+{
+  namespace sf = training_session_fixture;
+  TrainingSpec spec;
+  spec.mode = fedAvg ? TrainingReplicaMode::FedAvg : TrainingReplicaMode::SyncDp;
+  spec.replicas = 2;
+  spec.roles = roles;
+  spec.optimizer = {TrainingOptimizerKind::Sgd, kLearningRate};
+  spec.maxResultBytes = 1U << 20;
+  spec.checkpointEvery = 1;
+  if (fedAvg) {
+    spec.rounds = kFedAvgRounds;
+  }
+  else {
+    std::uint64_t cursor = 0;
+    for (std::uint64_t step = 0; step < kDpSteps; ++step) {
+      auto left = roles.at(0).shard;
+      auto right = roles.at(1).shard;
+      left.begin = 24 * step;
+      left.count = 24;
+      right.begin = cursor;
+      right.count = kRole1GroupCounts[step % 3];
+      cursor += right.count;
+      spec.steps.push_back({step, {{0, left}, {1, right}}});
+    }
+  }
+  const auto plan = std::make_shared<const NativeTrainingPlanV1>(buildNativeTrainingPlanV1(
+    spec, nativeTrainingGeometryFromLayout(program.layout()), program.digest(),
+    program.layoutDigest(), program.initializerDigest(), frozenDigest, trainingDigest,
+    graphDigest, sf::parameterByteSizes(program.layout())));
+  if (plan->bucketBytes != std::vector<std::uint64_t>{kTrainableBytes})
+    throw std::runtime_error("expected one 1104-byte trainable bucket");
+  const auto bus = std::make_shared<tests::PartialBus>();
+  // Like DiTrainingDp, the local bus delivers the complete encoded object
+  // as one segment. V3 admission verifies this metadata on each peer read.
+  const auto io = std::make_shared<tests::CancellableBusDependencyIo>(
+    bus, [] (const DependencyEdge&, TensorBundle& bundle) {
+      bundle.expectedSegments = 1;
+      bundle.expectedBytes = bundle.payload.size();
+      return true;
+    });
+  const auto observer = std::make_shared<CommitObserver>(
+    *plan, root.parent_path() / (fedAvg ? "fedavg-checkpoints" : "dp-checkpoints"));
+  struct Sessions
+  {
+    std::vector<std::unique_ptr<NativeTrainingSession>> all;
+    ~Sessions()
+    {
+      for (const auto& session : all)
+        session->release();
+    }
+  } sessions;
+  const std::string requestId = fedAvg ? "/digits-fedavg" : "/digits-dp";
+  for (const auto& role : roles) {
+    NativeTrainingSession::Admission admission;
+    admission.plan = plan;
+    admission.binding = nativeTrainingRoleBindingFor(*plan, role.roleIndex);
+    admission.program = program;
+    admission.role = plan->roles().at(role.roleIndex);
+    admission.requestId = requestId;
+    admission.attemptEpoch = sf::ATTEMPT_EPOCH;
+    admission.adapterId = "onnxruntime-cpu";
+    admission.trainingRunner = runner;
+    admission.shards = std::make_shared<NativeTrainingDirectoryShardSource>(
+      root, admission.binding.shards, plan->geometry,
+      NativeTrainingDirectoryShardSource::Limits{role.shard.count, 1U << 20});
+    const sf::Projection projection{*plan, requestId, admission.binding.planDigest};
+    auto transport = sf::makeTransport(projection, role.roleIndex, io, requestId);
+    if (role.roleIndex == 0) {
+      auto& ports = admission.checkpointing;
+      ports.store = observer->store;
+      ports.publisher = observer;
+      ports.saverIdentity = "/provider-" + admission.role;
+      ports.producerPrefix = ports.saverIdentity + "/training";
+    }
+    auto session = std::make_unique<NativeTrainingSession>(std::move(admission));
+    session->attachTransport(std::move(transport));
+    session->setProgressSink([observer, role, fedAvg, current = session.get()]
+                             (const NativeTrainingProgressReport& progress) {
+      if (progress.phase != "applied")
+        return;
+      const auto step = progress.completed;
+      const auto data = nativeParseJson(progress.details);
+      const auto expectedRows = fedAvg ? role.shard.count * step :
+        role.roleIndex == 0 ? 24 * step : (step / 3) * 56 + (step % 3) * 19;
+      const auto expectedBatches = fedAvg ? (role.roleIndex == 0 ? 23 : 18) * step : step;
+      if (step != observer->commits.size() + 1 || current->committedVersion() != step ||
+          data.at("local_valid_samples") != expectedRows || data.at("local_batch") != expectedBatches)
+        throw std::runtime_error("unexpected training progress for " + current->role() +
+                                 " at version " + std::to_string(step));
+      if (role.roleIndex == 0)
+        observer->meanLoss = current->globalRoundLoss();
+    });
+    sessions.all.push_back(std::move(session));
+  }
+  for (std::size_t pass = 0; pass < 4096; ++pass) {
+    bool complete = true;
+    for (const auto& session : sessions.all) {
+      if (!session->terminal())
+        session->advance();
+      complete = complete && session->terminal();
+    }
+    if (complete)
+      break;
+  }
+  auto& commits = observer->commits;
+  if (commits.size() != spec.totalSteps())
+    throw std::runtime_error("missing a production commit in " + requestId);
+  const auto digest = nativeTrainingParameterDigest(program.layout(), commits.back().state.parameters);
+  for (const auto& session : sessions.all) {
+    const auto& bytes = session->terminalResult();
+    const auto result = nativeParseJson(std::string(bytes.begin(), bytes.end()));
+    if (result.at("parameter_digest") != digest || result.at("final_version") != spec.totalSteps() ||
+        result.at("frozen_base_digest") != frozenDigest)
+      throw std::runtime_error("session result differs from last commit in " + requestId);
+  }
+  return std::move(commits);
 }
 
 /** Comparison of one flat FP32 product vector with the FP64 reference under
@@ -139,7 +317,7 @@ compareValues(const std::vector<float>& actual, const std::vector<double>& expec
     const double allowed = atol + rtol * std::fabs(expected[i]);
     result.maxAbsDiff = std::max(result.maxAbsDiff, diff);
     result.maxExcess = std::max(result.maxExcess, diff - allowed);
-    if (diff > allowed) {
+    if (!std::isfinite(diff) || diff > allowed) {
       ++result.outside;
       if (!result.firstFound) {
         result.firstFound = true;
@@ -182,60 +360,47 @@ paddedFeatures(const std::vector<DigitsSample>& samples, std::size_t begin, std:
   return padded;
 }
 
-/** Compare one prediction batch against the independent FP64 effective weights.
- *  Returns the max violation; `first` identifies the first out-of-tolerance
- *  row and label when one exists. */
-struct LogitCheck
+/** Check every committed version, including its pre-update mean loss and a
+ *  fixed validation batch. Fail on the first divergent layer or logit. */
+void
+checkCommit(const std::string& mode, const Commit& commit, double referenceLoss,
+            const DigitsState& reference, const TrainingLocalExecutor& executor,
+            const DigitsBase& base, const std::vector<DigitsSample>& validation)
 {
-  ToleranceReport tolerance;
-  bool failed = false;
-  std::size_t row = 0;
-  std::size_t label = 0;
-};
+  const auto version = commit.state.updates;
+  const auto atol = version == 1 ? kSingleStepAtol : kAccumulatedAtol;
+  const auto rtol = version == 1 ? kSingleStepRtol : kAccumulatedRtol;
+  const auto tag = mode + " version=" + std::to_string(version);
+  const auto lossError = std::fabs(commit.meanLoss - referenceLoss);
+  if (!std::isfinite(lossError) || lossError > atol + rtol * std::fabs(referenceLoss))
+    throw std::runtime_error(tag + " loss=" + std::to_string(commit.meanLoss) +
+                             " reference=" + std::to_string(referenceLoss));
 
-LogitCheck
-checkLogits(const std::vector<float>& actual, const std::vector<double>& expected,
-            std::size_t rows)
-{
-  LogitCheck result;
-  for (std::size_t row = 0; row < rows; ++row)
-    for (std::size_t label = 0; label < kLabelWidth; ++label) {
-      const auto index = row * static_cast<std::size_t>(kLabelWidth) + label;
-      const double diff = std::fabs(static_cast<double>(actual[index]) - expected[index]);
-      const double allowed =
-        kAccumulatedAtol + kAccumulatedRtol * std::fabs(expected[index]);
-      result.tolerance.maxAbsDiff =
-        std::max(result.tolerance.maxAbsDiff, diff);
-      result.tolerance.maxExcess =
-        std::max(result.tolerance.maxExcess, diff - allowed);
-      if (diff > allowed) {
-        ++result.tolerance.outside;
-        if (!result.failed) {
-          result.failed = true;
-          result.row = row;
-          result.label = label;
-        }
-      }
-    }
-  return result;
-}
-
-/** Predict one fixed-shape batch through the prediction graph and compare with
- *  the FP64 reference over the same valid rows. */
-LogitCheck
-predictAndCheck(const TrainingLocalExecutor& executor, const TrainingLocalState& state,
-                const DigitsBase& base, const DigitsState& reference,
-                const std::vector<DigitsSample>& samples, std::size_t begin,
-                std::size_t rows)
-{
-  const auto padded = paddedFeatures(samples, begin, rows);
-  const auto actual = executor.predict(state, padded, kSampleCapacity);
+  const auto params = compareValues(commit.state.parameters, flattenDouble(reference), atol, rtol);
+  if (params.outside != 0) {
+    const auto i = params.first;
+    const auto offset = i < 128 ? 0 : i < 192 ? 128 : i < 256 ? 192 : 256;
+    const auto factor = i < 128 ? "A1" : i < 192 ? "B1" : i < 256 ? "A2" : "B2";
+    throw std::runtime_error(tag + " " + factor + "[" + std::to_string(i - offset) +
+                             "] actual=" + std::to_string(commit.state.parameters.at(i)) +
+                             " reference=" + std::to_string(flattenDouble(reference).at(i)));
+  }
+  const auto batch = rowsOf(validation, 0, kSampleCapacity);
   std::vector<double> w1;
   std::vector<double> w2;
   effectiveWeights(base, reference, w1, w2);
-  const auto rowsReference = rowsOf(samples, begin, rows);
-  const auto expected = forwardLogits(w1, w2, rowsReference.features, rows);
-  return checkLogits(actual, expected, rows);
+  const auto logits = executor.predict(commit.state, paddedFeatures(validation, 0, kSampleCapacity),
+                                       kSampleCapacity);
+  const auto expected = forwardLogits(w1, w2, batch.features, batch.rows);
+  const auto prediction = compareValues(logits, expected, atol, rtol);
+  if (prediction.outside != 0) {
+    const auto i = prediction.first;
+    throw std::runtime_error(tag + " logits row=" + std::to_string(i / kLabelWidth) +
+                             " class=" + std::to_string(i % kLabelWidth));
+  }
+  std::printf("%s loss=%.12g ref=%.12g loss_abs_diff=%.6g param_max_abs_diff=%.6g "
+              "logit_max_abs_diff=%.6g\n", tag.c_str(), commit.meanLoss, referenceLoss,
+              lossError, params.maxAbsDiff, prediction.maxAbsDiff);
 }
 
 /** Sum of FP64 per-row cross entropies over a DP step's rows at `state`. */
@@ -306,7 +471,7 @@ factorMoved(const std::vector<float>& current, const std::vector<double>& initia
 } // namespace
 
 int
-main(int argc, char** argv)
+main(int argc, char** argv) try
 {
   std::filesystem::path dataDirectory = "/home/tma1/NDN/ndnsf-cache/spec294-digits";
   std::filesystem::path workRoot;
@@ -319,9 +484,12 @@ main(int argc, char** argv)
       return 2;
     }
   }
-  if (workRoot.empty())
+  const bool temporaryRoot = workRoot.empty();
+  if (temporaryRoot)
     workRoot = std::filesystem::path("/tmp/digits-rehearsal-" + std::to_string(::getpid()));
-  std::filesystem::create_directories(workRoot);
+  if (!std::filesystem::create_directories(workRoot))
+    throw std::runtime_error("use a fresh rehearsal work directory");
+  std::filesystem::permissions(workRoot, std::filesystem::perms::owner_all);
   struct WorkRootGuard
   {
     std::filesystem::path path;
@@ -333,7 +501,7 @@ main(int argc, char** argv)
         std::filesystem::remove_all(path, error);
       }
     }
-  } guard{workRoot, workRoot.string().rfind("/tmp/digits-rehearsal-", 0) == 0};
+  } guard{workRoot, temporaryRoot};
 
   bool failed = false;
   const auto require = [&failed] (bool condition, const std::string& message) {
@@ -413,16 +581,17 @@ main(int argc, char** argv)
   TrainingLocalExecutor executor(program, trainRunner,
     TrainingOptimizerConfig{TrainingOptimizerKind::Sgd, kLearningRate}, predictRunner);
 
-  std::vector<TrainingSample> role0Samples;
-  std::vector<TrainingSample> role1Samples;
-  for (const auto& sample : dataset.role0)
-    role0Samples.push_back({sample.features, sample.labels});
-  for (const auto& sample : dataset.role1)
-    role1Samples.push_back({sample.features, sample.labels});
-  TrainingShardReader shard0(role0Samples, kFeatureWidth, kLabelWidth, kSampleCapacity,
-                             "v1", "sha256:" + std::string(64, 'a'));
-  TrainingShardReader shard1(role1Samples, kFeatureWidth, kLabelWidth, kSampleCapacity,
-                             "v1", "sha256:" + std::string(64, 'b'));
+  const auto shardRoot = workRoot / "shards";
+  const std::vector<TrainingRoleAssignment> roles{
+    prepareShard(shardRoot, 0, dataset.role0), prepareShard(shardRoot, 1, dataset.role1)};
+  const auto trainingDigest = nativePlanningDigest(trainWire);
+  NativeCanonicalSource source;
+  source.modelBytes = trainBytes;
+  const NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(60),
+                                      [] {}, 8U << 20, 8U << 20};
+  const auto graphDigest = canonicalOnnxSourceIdentity(source, control).graphDigest;
+  std::printf("INPUT program=%s training=%s role0=%s role1=%s\n", program.digest().c_str(),
+              trainingDigest.c_str(), roles[0].shard.digest.c_str(), roles[1].shard.digest.c_str());
 
   const auto initialProduct = executor.initialState();
   const auto referenceInitial = initialState(adapter);
@@ -436,133 +605,26 @@ main(int argc, char** argv)
   require(initialReport.outside == 0,
           "initial parameters differ from the FP64 initial adapter");
 
-  // Per-step alignment batch: validation rows [0, 32).
-  const auto probeBegin = std::size_t{0};
-  const auto probeRows = static_cast<std::size_t>(kSampleCapacity);
-
-  // --- DP-2: 30 fixed steps ----------------------------------------------------
-  std::printf("DP2 steps=30 roles=2\n");
-  auto product = initialProduct;
+  const auto dp = collectCommits(program, trainRunner, shardRoot, frozenBaseDigest,
+                                 trainingDigest, graphDigest, roles, false);
   auto reference = referenceInitial;
-  double dpWorstParamAbs = 0.0;
-  double dpWorstParamExcess = -1e300;
-  std::size_t dpWorstParamOutside = 0;
-  double dpWorstLogitAbs = 0.0;
-  double dpWorstLogitExcess = -1e300;
-  std::size_t dpWorstLogitOutside = 0;
-  double dpWorstLoss = 0.0;
-  std::size_t dpFirstParamStep = 0;
-  std::size_t dpFirstLogitStep = 0;
-  std::size_t dpFirstBStep = 0;
-  std::size_t dpFirstAStep = 0;
   for (std::size_t step = 0; step < kDpSteps; ++step) {
-    const auto group = step / 3;
-    const auto position = step % 3;
-    const auto role1Begin = group * 56 + (position == 0 ? 0 : position == 1 ? 19 : 38);
-    const auto role1Count = position == 2 ? std::size_t{18} : std::size_t{19};
-    // One fixed-shape batch per role and step; batchRows is the row count.
-    const auto range0 = executor.computeDpRange(product, shard0, 24 * step, 24,
-                                                kBatchRows);
-    const auto range1 = executor.computeDpRange(product, shard1, role1Begin, role1Count,
-                                                kBatchRows);
-    require(range0.validSamples == 24 && range1.validSamples == role1Count,
-            "DP-2 range valid sample count differs from its range");
-    const auto totalRows = static_cast<double>(range0.validSamples + range1.validSamples);
-    std::vector<float> gradient(product.parameters.size());
-    for (std::size_t i = 0; i < gradient.size(); ++i) {
-      // The coordinator sums the per-role gradient buckets in float, then
-      // divides once by the step's total valid sample count and casts to float.
-      const auto sum = range0.gradients[i] + range1.gradients[i];
-      gradient[i] = static_cast<float>(static_cast<double>(sum) / totalRows);
-    }
-    product = executor.applyUpdate(product, gradient);
-
-    // Independent FP64 reference for this step, from the same state.
-    const auto stepStart = reference;
+    const auto samples = 24 + kRole1GroupCounts[step % 3];
+    const auto loss = referenceDpLoss(base, reference, dataset.role0, dataset.role1, step);
     applyDpStep(reference, base, dataset.role0, dataset.role1, step, DpVariant::Exact);
-    const auto lossReference = referenceDpLoss(base, stepStart, dataset.role0,
-                                               dataset.role1, step);
-    const auto lossProduct = range0.lossSum + range1.lossSum;
-    dpWorstLoss = std::max(dpWorstLoss, std::fabs(lossProduct - lossReference));
-
-    const auto paramReport = compareValues(product.parameters, flattenDouble(reference),
-                                           kAccumulatedAtol, kAccumulatedRtol);
-    const auto logitCheck = predictAndCheck(executor, product, base, reference,
-                                            dataset.validation, probeBegin, probeRows);
-    dpWorstParamAbs = std::max(dpWorstParamAbs, paramReport.maxAbsDiff);
-    dpWorstParamExcess = std::max(dpWorstParamExcess, paramReport.maxExcess);
-    dpWorstParamOutside = std::max(dpWorstParamOutside, paramReport.outside);
-    dpWorstLogitAbs = std::max(dpWorstLogitAbs, logitCheck.tolerance.maxAbsDiff);
-    dpWorstLogitExcess = std::max(dpWorstLogitExcess, logitCheck.tolerance.maxExcess);
-    dpWorstLogitOutside = std::max(dpWorstLogitOutside, logitCheck.tolerance.outside);
-    if (dpFirstParamStep == 0 && paramReport.outside != 0) dpFirstParamStep = step + 1;
-    if (dpFirstLogitStep == 0 && logitCheck.failed) dpFirstLogitStep = step + 1;
-
-    // First step at which each factor family moves from its initial values.
-    if (dpFirstBStep == 0 &&
-        (factorMoved(product.parameters, initialFlat, 128, 192) ||
-         factorMoved(product.parameters, initialFlat, 256, 276)))
-      dpFirstBStep = step + 1;
-    if (dpFirstAStep == 0 &&
-        (factorMoved(product.parameters, initialFlat, 0, 128) ||
-         factorMoved(product.parameters, initialFlat, 192, 256)))
-      dpFirstAStep = step + 1;
-
-    if (step < 3 || step == kDpSteps - 1) {
-      std::printf("DP2 step=%zu role0[%zu,+24) role1[%zu,+%zu) loss_sum=%.7f ref=%.7f "
-                  "param_max_abs_diff=%.6g param_outside=%zu logit_max_abs_diff=%.6g "
-                  "logit_outside=%zu A1[1]=%.9f A2[0]=%.9f B1[0]=%.9f B2[0]=%.9f\n",
-                  step + 1, 24 * step, role1Begin, role1Count, lossProduct,
-                  lossReference, paramReport.maxAbsDiff, paramReport.outside,
-                  logitCheck.tolerance.maxAbsDiff, logitCheck.tolerance.outside,
-                  product.parameters[1], product.parameters[192],
-                  product.parameters[128], product.parameters[256]);
-    }
+    checkCommit("DP2", dp.at(step), loss / static_cast<double>(samples), reference,
+                executor, base, dataset.validation);
   }
-  const auto dpFinal = dpReference(base, adapter, dataset.role0, dataset.role1);
-  const auto dpFinalReport = compareValues(product.parameters, flattenDouble(dpFinal),
-                                           kAccumulatedAtol, kAccumulatedRtol);
-  std::printf("DP2 SUMMARY worst_param_abs_diff=%.6g worst_param_excess=%.6g "
-              "worst_param_outside=%zu worst_logit_abs_diff=%.6g "
-              "worst_logit_excess=%.6g worst_logit_outside=%zu worst_loss_abs_diff=%.6g "
-              "first_param_violation_step=%zu first_logit_violation_step=%zu "
-              "first_B_step=%zu first_A_step=%zu final_param_outside=%zu "
-              "final_param_max_abs_diff=%.6g\n",
-              dpWorstParamAbs, dpWorstParamExcess, dpWorstParamOutside,
-              dpWorstLogitAbs, dpWorstLogitExcess, dpWorstLogitOutside, dpWorstLoss,
-              dpFirstParamStep, dpFirstLogitStep, dpFirstBStep, dpFirstAStep,
-              dpFinalReport.outside, dpFinalReport.maxAbsDiff);
-  require(dpFirstBStep == 1, "DP-2 B did not move on the first step");
-  require(dpFirstAStep >= 2, "DP-2 A moved on the first step instead of a later step");
-  require(dpWorstParamOutside == 0 && dpWorstLogitOutside == 0,
-          "DP-2 product state left the accumulated tolerance of the FP64 reference");
-  require(dpFirstParamStep == 0 && dpFirstLogitStep == 0,
-          "DP-2 has a parameter or logit divergence");
-  require(dpFinalReport.outside == 0,
-          "DP-2 final parameters differ from the independent FP64 reference");
-  {
-    // Step 1 factor detail: B updates, A stays exactly at its initial values.
-    auto stepOne = initialProduct;
-    const auto range0 = executor.computeDpRange(stepOne, shard0, 0, 24, kBatchRows);
-    const auto range1 = executor.computeDpRange(stepOne, shard1, 0, 19, kBatchRows);
-    std::vector<float> gradient(stepOne.parameters.size());
-    for (std::size_t i = 0; i < gradient.size(); ++i) {
-      const auto sum = range0.gradients[i] + range1.gradients[i];
-      gradient[i] = static_cast<float>(static_cast<double>(sum) / 43.0);
-    }
-    stepOne = executor.applyUpdate(stepOne, gradient);
-    double maxA = 0.0;
-    double maxB = 0.0;
-    for (std::size_t i = 0; i < 128; ++i)
-      maxA = std::max(maxA, static_cast<double>(std::fabs(stepOne.parameters[i] - initialProduct.parameters[i])));
-    for (std::size_t i = 192; i < 256; ++i)
-      maxA = std::max(maxA, static_cast<double>(std::fabs(stepOne.parameters[i] - initialProduct.parameters[i])));
-    for (std::size_t i = 128; i < 192; ++i)
-      maxB = std::max(maxB, static_cast<double>(std::fabs(stepOne.parameters[i] - initialProduct.parameters[i])));
-    for (std::size_t i = 256; i < 276; ++i)
-      maxB = std::max(maxB, static_cast<double>(std::fabs(stepOne.parameters[i] - initialProduct.parameters[i])));
-    std::printf("DP2 STEP1 factor_delta max_A=%.6g max_B=%.6g\n", maxA, maxB);
-    require(maxA == 0.0 && maxB > 0.0, "DP-2 step 1 did not update only B");
+  const auto& product = dp.back().state;
+  const auto& dpFinal = reference;
+  for (const auto& port : layout.parameters) {
+    const auto begin = static_cast<std::size_t>(port.offset);
+    const auto end = begin + static_cast<std::size_t>(port.shape[0] * port.shape[1]);
+    const bool first = factorMoved(dp[0].state.parameters, initialFlat, begin, end);
+    const bool second = factorMoved(dp[1].state.parameters, initialFlat, begin, end);
+    require(first == (port.loraFactor == "B") && second,
+            "unexpected first movement for DP-2 " + port.name);
+    std::printf("DP2 %s moved_at_1=%d moved_at_2=%d\n", port.name.c_str(), first, second);
   }
   {
     const auto outside = [&] (const DigitsState& alternative) {
@@ -583,47 +645,13 @@ main(int argc, char** argv)
             "DP-2 result is indistinguishable from a wrong variant");
   }
 
-  // --- FedAvg-2: 3 rounds ------------------------------------------------------
-  std::printf("FEDAVG2 rounds=3 roles=2\n");
-  auto fedProduct = initialProduct;
+  const auto fed = collectCommits(program, trainRunner, shardRoot, frozenBaseDigest,
+                                  trainingDigest, graphDigest, roles, true);
   auto fedReference = referenceInitial;
-  double fedWorstParamAbs = 0.0;
-  double fedWorstParamExcess = -1e300;
-  std::size_t fedWorstParamOutside = 0;
-  double fedWorstLogitAbs = 0.0;
-  double fedWorstLogitExcess = -1e300;
-  std::size_t fedWorstLogitOutside = 0;
-  double fedWorstLoss = 0.0;
-  std::size_t fedFirstParamRound = 0;
-  std::size_t fedFirstLogitRound = 0;
-  std::size_t fedFirstBStep = 0;
-  std::size_t fedFirstAStep = 0;
   const double weight0 = static_cast<double>(dataset.role0.size());
   const double weight1 = static_cast<double>(dataset.role1.size());
   const double totalWeight = weight0 + weight1;
   for (std::size_t round = 0; round < kFedAvgRounds; ++round) {
-    const auto committed = fedProduct;
-    TrainingStepStats stats0;
-    TrainingStepStats stats1;
-    const auto local0 = executor.runFedAvgEpoch(committed, shard0, kBatchRows, &stats0);
-    const auto local1 = executor.runFedAvgEpoch(committed, shard1, kBatchRows, &stats1);
-    // Product aggregateDeltas: each local delta is a float difference from the
-    // committed parameter; the weighted sum and the division happen in double,
-    // then the candidate is cast to float.
-    std::vector<float> merged(committed.parameters.size());
-    for (std::size_t i = 0; i < merged.size(); ++i) {
-      const auto baseValue = static_cast<double>(committed.parameters[i]);
-      const auto delta0 = static_cast<float>(
-        static_cast<double>(local0.parameters[i]) - baseValue);
-      const auto delta1 = static_cast<float>(
-        static_cast<double>(local1.parameters[i]) - baseValue);
-      const double total = static_cast<double>(weight0) * static_cast<double>(delta0) +
-                           static_cast<double>(weight1) * static_cast<double>(delta1);
-      merged[i] = static_cast<float>(baseValue + total / totalWeight);
-    }
-    fedProduct.parameters = merged;
-    fedProduct.updates = committed.updates + 1;
-
     // Independent FP64 reference for this round.
     const auto before = fedReference;
     const auto epoch0 = referenceFedAvgEpoch(base, before, dataset.role0);
@@ -645,60 +673,17 @@ main(int argc, char** argv)
     fedReference = next;
 
     const auto lossReference = epoch0.lossSum + epoch1.lossSum;
-    const auto lossProduct = stats0.lossSum + stats1.lossSum;
-    fedWorstLoss = std::max(fedWorstLoss, std::fabs(lossProduct - lossReference));
-    const auto paramReport = compareValues(fedProduct.parameters, flattenDouble(fedReference),
-                                           kAccumulatedAtol, kAccumulatedRtol);
-    const auto logitCheck = predictAndCheck(executor, fedProduct, base, fedReference,
-                                            dataset.validation, probeBegin, probeRows);
-    fedWorstParamAbs = std::max(fedWorstParamAbs, paramReport.maxAbsDiff);
-    fedWorstParamExcess = std::max(fedWorstParamExcess, paramReport.maxExcess);
-    fedWorstParamOutside = std::max(fedWorstParamOutside, paramReport.outside);
-    fedWorstLogitAbs = std::max(fedWorstLogitAbs, logitCheck.tolerance.maxAbsDiff);
-    fedWorstLogitExcess = std::max(fedWorstLogitExcess, logitCheck.tolerance.maxExcess);
-    fedWorstLogitOutside = std::max(fedWorstLogitOutside, logitCheck.tolerance.outside);
-    if (fedFirstParamRound == 0 && paramReport.outside != 0) fedFirstParamRound = round + 1;
-    if (fedFirstLogitRound == 0 && logitCheck.failed) fedFirstLogitRound = round + 1;
-
-    if (fedFirstBStep == 0 &&
-        (factorMoved(fedProduct.parameters, initialFlat, 128, 192) ||
-         factorMoved(fedProduct.parameters, initialFlat, 256, 276)))
-      fedFirstBStep = round + 1;
-    if (fedFirstAStep == 0 &&
-        (factorMoved(fedProduct.parameters, initialFlat, 0, 128) ||
-         factorMoved(fedProduct.parameters, initialFlat, 192, 256)))
-      fedFirstAStep = round + 1;
-
-    std::printf("FEDAVG2 round=%zu loss_sum_both_roles=%.7f ref=%.7f "
-                "param_max_abs_diff=%.6g param_outside=%zu logit_max_abs_diff=%.6g "
-                "logit_outside=%zu A1[1]=%.9f A2[0]=%.9f B1[0]=%.9f B2[0]=%.9f\n",
-                round + 1, lossProduct, lossReference, paramReport.maxAbsDiff,
-                paramReport.outside, logitCheck.tolerance.maxAbsDiff,
-                logitCheck.tolerance.outside, fedProduct.parameters[1],
-                fedProduct.parameters[192], fedProduct.parameters[128],
-                fedProduct.parameters[256]);
+    checkCommit("FEDAVG2", fed.at(round), lossReference / totalWeight, fedReference,
+                executor, base, dataset.validation);
   }
-  const auto fedFinal = fedAvgReference(base, adapter, dataset.role0, dataset.role1);
-  const auto fedFinalReport = compareValues(fedProduct.parameters, flattenDouble(fedFinal),
-                                            kAccumulatedAtol, kAccumulatedRtol);
-  std::printf("FEDAVG2 SUMMARY worst_param_abs_diff=%.6g worst_param_excess=%.6g "
-              "worst_param_outside=%zu worst_logit_abs_diff=%.6g "
-              "worst_logit_excess=%.6g worst_logit_outside=%zu worst_loss_abs_diff=%.6g "
-              "first_param_violation_round=%zu first_logit_violation_round=%zu "
-              "first_B_round=%zu first_A_round=%zu final_param_outside=%zu "
-              "final_param_max_abs_diff=%.6g\n",
-              fedWorstParamAbs, fedWorstParamExcess, fedWorstParamOutside,
-              fedWorstLogitAbs, fedWorstLogitExcess, fedWorstLogitOutside,
-              fedWorstLoss, fedFirstParamRound, fedFirstLogitRound, fedFirstBStep,
-              fedFirstAStep, fedFinalReport.outside, fedFinalReport.maxAbsDiff);
-  require(fedFirstBStep == 1, "FedAvg-2 B did not move in the first round");
-  require(fedFirstAStep >= 1, "FedAvg-2 A never moved");
-  require(fedWorstParamOutside == 0 && fedWorstLogitOutside == 0,
-          "FedAvg-2 product state left the accumulated tolerance of the FP64 reference");
-  require(fedFirstParamRound == 0 && fedFirstLogitRound == 0,
-          "FedAvg-2 has a parameter or logit divergence");
-  require(fedFinalReport.outside == 0,
-          "FedAvg-2 final parameters differ from the independent FP64 reference");
+  const auto& fedProduct = fed.back().state;
+  const auto& fedFinal = fedReference;
+  for (const auto& port : layout.parameters) {
+    const auto begin = static_cast<std::size_t>(port.offset);
+    const auto end = begin + static_cast<std::size_t>(port.shape[0] * port.shape[1]);
+    require(factorMoved(fed.front().state.parameters, initialFlat, begin, end),
+            "first full FedAvg epoch did not update " + port.name);
+  }
   {
     const auto outside = [&] (const DigitsState& alternative) {
       return outsideCount(fedProduct.parameters, alternative);
@@ -806,6 +791,15 @@ main(int argc, char** argv)
   require(dpDeltaVal > 0.0 && dpDeltaTest > 0.0 && fedDeltaVal > 0.0 &&
           fedDeltaTest > 0.0, "one of the four delta CE values is not positive");
 
+  require(baseValCe.second > dpValCe.second && baseTestCe.second > dpTestCe.second &&
+          baseValCe.second > fedValCe.second && baseTestCe.second > fedTestCe.second,
+          "FP64 holdout loss did not improve");
+  require(readRawFile(trainPath) == trainWire && readRawFile(predictPath) == predictWire,
+          "a frozen graph changed during training");
   std::printf("RESULT %s\n", failed ? "FAILED" : "PASS");
   return failed ? 1 : 0;
+}
+catch (const std::exception& error) {
+  std::cerr << "RESULT FAILED " << error.what() << '\n';
+  return 1;
 }

@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -91,6 +92,8 @@ struct TrainingCheckpointSnapshot
   /** Request and attempt that produced this snapshot; a restore must differ. */
   std::string originalRequestId;
   std::uint64_t originalAttemptEpoch = 0;
+  /** Authenticated Selection expiry, if supplied by the saving Provider. */
+  std::uint64_t originalRequestDeadlineMs = 0;
   /** Producer identity that saved and published this snapshot. */
   std::string saverIdentity;
   std::uint64_t createdAtMs = 0;
@@ -187,6 +190,7 @@ public:
     std::uint64_t validityMs = 0;
     /** Wall clock in milliseconds; defaults to the system clock. */
     std::function<std::uint64_t()> nowMs;
+    std::uint64_t requestDeadlineMs = 0;
   };
 
   explicit TrainingCheckpointStore(Options options);
@@ -212,7 +216,8 @@ public:
 
   /**
    * Read back the retained snapshot by reference and verify it against
-   * `expectedContract`.
+   * `expectedContract`. When requested, return the verified wire unchanged for
+   * delivery to the other admitted members.
    *
    * @throws std::invalid_argument when the retained file is not exactly
    *         `reference` or does not match the contract, and
@@ -220,7 +225,8 @@ public:
    */
   TrainingCheckpointSnapshot
   loadCheckpoint(const std::string& reference,
-                 const TrainingCheckpointContract& expectedContract) const;
+                 const TrainingCheckpointContract& expectedContract,
+                 std::vector<std::uint8_t>* verifiedWire = nullptr) const;
 
   const std::filesystem::path& directory() const noexcept { return m_options.directory; }
 
@@ -238,6 +244,13 @@ public:
 
   virtual void
   publish(const TrainingCheckpointReference& reference) = 0;
+
+  /** Protected reference returned to the caller in the coordinator's Response. */
+  virtual std::optional<TrainingRestoreReferenceV1>
+  publishedReference() const
+  {
+    return std::nullopt;
+  }
 };
 
 /** Authorized read port of one immutable snapshot. The implementation must

@@ -1186,7 +1186,7 @@ constexpr int NATIVE_TRAINING_PROGRESS_QUERY_TIMEOUT_MS = 500;
 bool
 nativeTrainingPhaseKnown(const std::string& phase)
 {
-  return phase == "start" || phase == "computing" || phase == "ready" ||
+  return phase == "start" || phase == "restored" || phase == "computing" || phase == "ready" ||
          phase == "applied" || phase == "advance" || phase == "complete" ||
          phase == "failed";
 }
@@ -5158,6 +5158,12 @@ NativeInferenceClient::requestCooperative(
         m_runtime->trainingSealerKeyChain == nullptr)
       throw NativeDiError("DI_TRAINING_SEALER_REQUIRED", "local", "request",
                           "training requires this requester's ECDSA sealer certificate and key chain");
+    const auto& spec = options.training->spec;
+    if ((!spec.restoreReference.empty() && !spec.restore) ||
+        (spec.restore &&
+         spec.restore->originalAttemptEpoch == std::numeric_limits<std::uint64_t>::max()))
+      throw NativeDiError("DI_TRAINING_RESTORE_INVALID", "local", "request",
+                          "restore requires a protected reference and a fresh attempt epoch");
     auto binding = *options.training;
     binding.requesterIdentity = m_runtime->requesterIdentity;
     try {
@@ -5300,7 +5306,8 @@ NativeInferenceClient::requestCooperative(
       std::to_string(NEXT_REQUEST_ID.fetch_add(1));
     operation->requestId = ndn::Name("/NDNSF/DI/REQUEST").append(operation->publicRequestId).toUri();
     operation->coreRequestId = operation->requestId;
-    operation->attempt = 1;
+    operation->attempt = options.training && options.training->spec.restore
+      ? options.training->spec.restore->originalAttemptEpoch + 1 : 1;
     // Compute both deadlines at submission. Waits and cancels never re-arm them.
     const auto submittedAt = m_now();
     // Freeze the wire wall-clock expiry at the same submission boundary.

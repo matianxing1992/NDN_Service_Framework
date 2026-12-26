@@ -4,15 +4,20 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-private-checkpoint-file.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/protected-kv-checkpoint.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-decision-log.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-provider-session.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <set>
-#include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -22,6 +27,74 @@ namespace ndnsf::di {
 namespace {
 
 constexpr char SNAPSHOT_FILE_NAME[] = "latest-snapshot.json";
+constexpr char PROTECTED_FILE_NAME[] = "latest-snapshot.ndkve";
+constexpr char COMPLETION_FILE_NAME[] = "latest-snapshot.completed";
+
+/** The private writer creates <destination>.tmp-<pid>-<sequence>. */
+bool
+isCheckpointStagingName(std::string_view name)
+{
+  if (name == SNAPSHOT_FILE_NAME)
+    return true;
+  for (std::string_view base : {SNAPSHOT_FILE_NAME, PROTECTED_FILE_NAME, COMPLETION_FILE_NAME}) {
+    if (name.substr(0, base.size()) != base || name.substr(base.size(), 5) != ".tmp-")
+      continue;
+    name.remove_prefix(base.size() + 5);
+    const auto end = name.data() + name.size();
+    pid_t pid = 0;
+    const auto first = std::from_chars(name.data(), end, pid);
+    if (first.ec != std::errc{} || pid <= 0 || name.front() == '0' ||
+        first.ptr == end || *first.ptr != '-')
+      return false;
+    const auto start = first.ptr + 1;
+    unsigned long sequence = 0;
+    const auto last = std::from_chars(start, end, sequence);
+    return last.ec == std::errc{} && last.ptr == end && (*start != '0' || start + 1 == end);
+  }
+  return false;
+}
+
+/** Only the exclusive saver may discard an interrupted private write. */
+void
+discardInterruptedCheckpoints(const std::filesystem::path& directory, int lock)
+{
+  bool removed = false;
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    const auto name = entry.path().filename().string();
+    if (!isCheckpointStagingName(name))
+      continue;
+    struct stat info{};
+    if (::fstatat(lock, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_nlink != 1 ||
+        (info.st_mode & 07777) != 0600)
+      throw std::runtime_error("unsafe interrupted training checkpoint");
+    if (::unlinkat(lock, name.c_str(), 0) != 0)
+      throw std::runtime_error("cannot remove interrupted training checkpoint");
+    removed = true;
+  }
+  if (removed && ::fsync(lock) != 0)
+    throw std::runtime_error("cannot sync training checkpoint cleanup");
+}
+
+/** Account for every live file, including the prior checkpoint while the
+ *  replacement is being staged. Refuse links and non-private files. */
+std::uint64_t
+availableCheckpointBytes(const std::filesystem::path& directory, std::uint64_t quota)
+{
+  for (const auto* name : {SNAPSHOT_FILE_NAME, PROTECTED_FILE_NAME, COMPLETION_FILE_NAME}) {
+    struct stat info{};
+    if (::lstat((directory / name).c_str(), &info) != 0) {
+      if (errno == ENOENT)
+        continue;
+      throw std::runtime_error("training checkpoint file cannot be inspected");
+    }
+    if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_nlink != 1 ||
+        (info.st_mode & 077) != 0 || static_cast<std::uint64_t>(info.st_size) > quota)
+      throw std::runtime_error("training checkpoint file is unsafe or exceeds its quota");
+    quota -= static_cast<std::uint64_t>(info.st_size);
+  }
+  return quota;
+}
 
 std::uint64_t
 defaultNowMs()
@@ -247,8 +320,8 @@ const std::set<std::string> BODY_KEYS{
 
 } // namespace
 
-void
-nativeValidateTrainingRestoreReference(const TrainingRestoreReferenceV1& reference)
+static NativeProtectedKvCheckpointReferenceV1
+protectedReferenceOf(const TrainingRestoreReferenceV1& reference)
 {
   reference.validate();
   // The sealed reference must describe one protected object of the existing
@@ -262,7 +335,13 @@ nativeValidateTrainingRestoreReference(const TrainingRestoreReferenceV1& referen
   protectedReference.wireDigest = reference.protectedWireDigest;
   protectedReference.wireBytes = reference.protectedWireBytes;
   protectedReference.keyEnvelope = reference.keyEnvelope;
-  nativeValidateProtectedKvKeyEnvelope(protectedReference);
+  return protectedReference;
+}
+
+void
+nativeValidateTrainingRestoreReference(const TrainingRestoreReferenceV1& reference)
+{
+  nativeValidateProtectedKvKeyEnvelope(protectedReferenceOf(reference));
   // The protected object must hold exactly the snapshot this restore names, so
   // an authorized read of the object cannot yield a different snapshot.
   const auto metadata = nativeParseJson(reference.keyEnvelope);
@@ -453,7 +532,7 @@ TrainingCheckpointSnapshot::canonicalJson() const
   NativeJson credentials = NativeJson::array();
   for (const auto& decision : decisions)
     credentials.push_back(decisionJson(decision));
-  return NativeJson{
+  NativeJson body{
     {"schema", TRAINING_CHECKPOINT_SCHEMA_V1},
     {"contract", contract.canonicalJson()},
     {"contract_digest", contract.digest()},
@@ -472,6 +551,9 @@ TrainingCheckpointSnapshot::canonicalJson() const
     {"saver_identity", saverIdentity},
     {"created_at_ms", createdAtMs},
     {"valid_until_ms", validUntilMs}};
+  if (originalRequestDeadlineMs != 0)
+    body["original_request_deadline_ms"] = originalRequestDeadlineMs;
+  return body;
 }
 
 std::vector<std::uint8_t>
@@ -510,7 +592,10 @@ decodeTrainingCheckpoint(const std::vector<std::uint8_t>& wire,
   require(envelope.at("body_digest").get<std::string>() ==
           nativePlanningDigest(nativeCanonicalJson(body)),
           "training snapshot body differs from its checksum");
-  requireObject(body, BODY_KEYS, "training snapshot body is invalid");
+  auto keys = BODY_KEYS;
+  if (body.contains("original_request_deadline_ms"))
+    keys.emplace("original_request_deadline_ms");
+  requireObject(body, keys, "training snapshot body is invalid");
   require(body.at("schema").get<std::string>() == TRAINING_CHECKPOINT_SCHEMA_V1,
           "training snapshot schema is invalid");
 
@@ -537,6 +622,7 @@ decodeTrainingCheckpoint(const std::vector<std::uint8_t>& wire,
     snapshot.decisions.push_back(decisionFromJson(decision));
   snapshot.originalRequestId = body.at("original_request_id").get<std::string>();
   snapshot.originalAttemptEpoch = body.at("original_attempt_epoch").get<std::uint64_t>();
+  snapshot.originalRequestDeadlineMs = body.value("original_request_deadline_ms", std::uint64_t{0});
   snapshot.saverIdentity = body.at("saver_identity").get<std::string>();
   snapshot.createdAtMs = body.at("created_at_ms").get<std::uint64_t>();
   snapshot.validUntilMs = body.at("valid_until_ms").get<std::uint64_t>();
@@ -592,18 +678,13 @@ TrainingCheckpointStore::saveCheckpoint(TrainingCheckpointSnapshot snapshot,
     throw std::overflow_error("training snapshot validity deadline overflows");
   snapshot.createdAtMs = now;
   snapshot.validUntilMs = now + m_options.validityMs;
+  snapshot.originalRequestDeadlineMs = m_options.requestDeadlineMs;
   auto wire = encodeTrainingCheckpoint(snapshot);
 
   const auto path = m_options.directory / SNAPSHOT_FILE_NAME;
   // The replaced snapshot and the new temporary file coexist during the atomic
   // replace, so both count against the reserved quota.
-  std::uint64_t retained = 0;
-  std::error_code error;
-  const auto existing = std::filesystem::file_size(path, error);
-  if (!error)
-    retained = static_cast<std::uint64_t>(existing);
-  if (wire.size() > m_options.quotaBytes ||
-      retained > m_options.quotaBytes - wire.size()) {
+  if (wire.size() > availableCheckpointBytes(m_options.directory, m_options.quotaBytes)) {
     throw std::runtime_error("training snapshot exceeds the reserved checkpoint quota");
   }
 
@@ -632,7 +713,8 @@ TrainingCheckpointStore::saveCheckpoint(TrainingCheckpointSnapshot snapshot,
 
 TrainingCheckpointSnapshot
 TrainingCheckpointStore::loadCheckpoint(const std::string& reference,
-                                        const TrainingCheckpointContract& expectedContract) const
+                                        const TrainingCheckpointContract& expectedContract,
+                                        std::vector<std::uint8_t>* verifiedWire) const
 {
   require(isDigest(reference), "training snapshot reference is not a content digest");
   const auto path = m_options.directory / SNAPSHOT_FILE_NAME;
@@ -646,16 +728,307 @@ TrainingCheckpointStore::loadCheckpoint(const std::string& reference,
   std::ifstream input(path, std::ios::binary);
   if (!input)
     throw std::runtime_error("training snapshot file cannot be read");
-  std::ostringstream buffer;
-  buffer << input.rdbuf();
-  const auto text = buffer.str();
-  const std::vector<std::uint8_t> wire(text.begin(), text.end());
+  std::vector<std::uint8_t> wire(static_cast<std::size_t>(existing.st_size));
+  if (!input.read(reinterpret_cast<char*>(wire.data()), existing.st_size) ||
+      input.peek() != std::char_traits<char>::eof())
+    throw std::runtime_error("training snapshot file extent changed");
   if (nativeTrainingCheckpointReference(wire) != reference)
     throw std::invalid_argument("retained training snapshot differs from the named reference");
   auto snapshot = decodeTrainingCheckpoint(wire, expectedContract);
   if (m_options.nowMs() > snapshot.validUntilMs)
     throw std::runtime_error("training snapshot validity has ended");
+  if (verifiedWire)
+    *verifiedWire = std::move(wire);
   return snapshot;
+}
+
+namespace {
+
+/** Only the ciphertext survives a successful publication or recovery. */
+struct StagedSnapshot
+{
+  std::filesystem::path path;
+
+  ~StagedSnapshot()
+  {
+    ::unlink(path.c_str());
+  }
+};
+
+std::string
+checkpointIdentity(const std::string& requester, const std::string& requestId,
+                   std::uint64_t attempt, const std::string& snapshotDigest)
+{
+  return nativePlanningDigest(nativeCanonicalJson(NativeJson{
+    {"schema", TRAINING_CHECKPOINT_SCHEMA_V1}, {"requester", requester},
+    {"request_id", requestId}, {"attempt", attempt}, {"snapshot_digest", snapshotDigest}}));
+}
+
+/** One online coordinator owns the directory until the session drains. A
+ *  restarted Provider requires its own key and the original decision evidence
+ *  before it can release a snapshot to a newly admitted group. */
+class ProtectedTrainingCheckpoint final : public TrainingCheckpointPublisher,
+                                          public TrainingCheckpointSource
+{
+public:
+  ProtectedTrainingCheckpoint(const NativeTrainingRoleAdmission& admission,
+                              const NativeTrainingProviderConfig& config,
+                              std::shared_ptr<TrainingDecisionLog> decisions,
+                              std::shared_ptr<TrainingCheckpointStore> store)
+    : m_directory(config.checkpointDirectory)
+    , m_quota(admission.binding.trainingStagingBytes)
+    , m_keys(*config.checkpointKeys)
+    , m_prefix(config.producerPrefix)
+    , m_requester(admission.requesterIdentity)
+    , m_requestId(admission.requestId)
+    , m_attempt(admission.attemptEpoch)
+    , m_planDigest(admission.binding.planDigest)
+    , m_contract(TrainingCheckpointContract::fromPlan(*admission.plan))
+    , m_restore(admission.plan->spec.restore)
+    , m_decisions(std::move(decisions))
+    , m_store(std::move(store))
+    , m_guard(admission.executionGuard)
+  {
+    if (m_restore) {
+      const auto& ref = *m_restore;
+      nativeValidateTrainingRestoreReference(ref);
+      require(ref.saverIdentity == config.saverIdentity && ref.producerPrefix == m_prefix &&
+              ref.ownerCertificateName == m_keys.certificate.getName().toUri() &&
+              ref.originalRequestId != m_requestId && ref.originalAttemptEpoch < m_attempt &&
+              ref.checkpointIdentityDigest == checkpointIdentity(m_requester,
+                ref.originalRequestId, ref.originalAttemptEpoch, ref.snapshotDigest),
+              "training restore does not belong to this requester, saver or attempt");
+    }
+    m_lock = ::open(m_directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (m_lock < 0 || ::flock(m_lock, LOCK_EX | LOCK_NB) < 0) {
+      if (m_lock >= 0)
+        ::close(m_lock);
+      throw std::runtime_error("training snapshot directory unavailable or in use");
+    }
+    try {
+      discardInterruptedCheckpoints(m_directory, m_lock);
+    }
+    catch (...) {
+      ::close(m_lock);
+      throw;
+    }
+  }
+
+  ~ProtectedTrainingCheckpoint() override
+  {
+    ::close(m_lock);
+  }
+
+  void
+  publish(const TrainingCheckpointReference& reference) override
+  {
+    const StagedSnapshot plain{m_directory / SNAPSHOT_FILE_NAME};
+    require(reference.saverIdentity == m_keys.certificate.getIdentity().toUri() &&
+            reference.producerPrefix == m_prefix && reference.validUntilMs > defaultNowMs(),
+            "training snapshot publication does not match its online saver");
+    const auto identity = checkpointIdentity(m_requester, m_requestId, m_attempt,
+                                             reference.reference);
+    const auto available = availableCheckpointBytes(m_directory, m_quota);
+    const auto protectedRef = nativeProtectPortableKvCheckpoint(
+      plain.path, m_directory / PROTECTED_FILE_NAME, m_keys.certificate, ndn::Name(m_prefix),
+      identity, limits(reference.wireBytes, available));
+    TrainingRestoreReferenceV1 result;
+    result.saverIdentity = reference.saverIdentity;
+    result.producerPrefix = m_prefix;
+    result.ownerCertificateName = protectedRef.ownerCertificateName.toUri();
+    result.ownerCertificateDigest = protectedRef.ownerCertificateDigest;
+    result.checkpointIdentityDigest = identity;
+    result.protectedWireDigest = protectedRef.wireDigest;
+    result.protectedWireBytes = protectedRef.wireBytes;
+    result.keyEnvelope = protectedRef.keyEnvelope;
+    result.snapshotDigest = reference.reference;
+    result.originalRequestId = m_requestId;
+    result.originalAttemptEpoch = m_attempt;
+    nativeValidateTrainingRestoreReference(result);
+    m_published = std::move(result);
+  }
+
+  std::optional<TrainingRestoreReferenceV1>
+  publishedReference() const override
+  {
+    return m_published;
+  }
+
+  void
+  markCompleted() const
+  {
+    if (!m_published)
+      return;
+    if (m_guard)
+      m_guard();
+    const auto proof = completionProof(*m_published, m_planDigest);
+    if (proof.size() > availableCheckpointBytes(m_directory, m_quota))
+      throw std::runtime_error("training completion record exceeds its quota");
+    detail::writePrivateCheckpointBytes(m_directory / COMPLETION_FILE_NAME, proof);
+  }
+
+  bool
+  originalAttemptActive()
+  {
+    if (!m_restore)
+      throw std::logic_error("training restore requires a sealed protected reference");
+    const auto& ref = *m_restore;
+    const auto available = availableCheckpointBytes(m_directory, m_quota);
+    ndn::security::KeyChain keys(m_keys.pibLocator, m_keys.tpmLocator);
+    const auto path = m_directory / SNAPSHOT_FILE_NAME;
+    nativeRecoverProtectedPortableKvCheckpoint(
+      m_directory / PROTECTED_FILE_NAME, path, protectedReferenceOf(ref), m_keys.certificate,
+      keys, limits(available, ref.protectedWireBytes));
+    const StagedSnapshot plain{path};
+    std::vector<std::uint8_t> wire;
+    const auto snapshot = m_store->loadCheckpoint(ref.snapshotDigest, m_contract, &wire);
+    require(snapshot.originalRequestId == ref.originalRequestId &&
+            snapshot.originalAttemptEpoch == ref.originalAttemptEpoch &&
+            snapshot.saverIdentity == ref.saverIdentity,
+            "training snapshot differs from its original attempt");
+    const auto& last = snapshot.decisions.back();
+    TrainingDecisionRecord saved;
+    require(last.requestId == ref.originalRequestId &&
+            last.attemptEpoch == ref.originalAttemptEpoch &&
+            m_decisions->lookup({last.planDigest, last.requestId, last.attemptEpoch,
+                                 last.version}, &saved) == TrainingDecisionLookup::Decided &&
+            nativeTrainingDecisionRecordCanonical(saved) ==
+              nativeTrainingDecisionRecordCanonical(last),
+            "training snapshot lacks its durable decision");
+
+    // A final commit alone says nothing about Applied or COMPLETE. Only the
+    // exact post-confirmation marker or the old Selection's authenticated
+    // expiry proves the old attempt cannot advance.
+    if (snapshot.originalRequestDeadlineMs == 0 ||
+        defaultNowMs() < snapshot.originalRequestDeadlineMs) {
+      std::ifstream marker(m_directory / COMPLETION_FILE_NAME, std::ios::binary);
+      if (!marker)
+        return true;
+      const auto proof = completionProof(ref, last.planDigest);
+      std::string actual(proof.size(), '\0');
+      if (!marker.read(actual.data(), static_cast<std::streamsize>(actual.size())) ||
+          actual != proof || marker.peek() != std::char_traits<char>::eof())
+        return true;
+    }
+    m_validUntilMs = snapshot.validUntilMs;
+    m_recovered = std::move(wire);
+    return false;
+  }
+
+  std::vector<std::uint8_t>
+  recover(const std::string& reference) override
+  {
+    if (!m_restore || reference != m_restore->snapshotDigest ||
+        (m_recovered.empty() && originalAttemptActive()) || defaultNowMs() >= m_validUntilMs)
+      throw std::runtime_error("training snapshot is unauthorized, active or expired");
+    if (m_guard)
+      m_guard();
+    return std::exchange(m_recovered, {});
+  }
+
+private:
+  NativeProtectedKvCheckpointLimitsV1
+  limits(std::uint64_t plain, std::uint64_t wire) const
+  {
+    constexpr std::uint64_t MAX_PROTECTED_BYTES = 1'000'000'000;
+    return {std::min(plain, MAX_PROTECTED_BYTES), std::min(wire, MAX_PROTECTED_BYTES),
+            [this] {
+              if (m_guard)
+                m_guard();
+              return false;
+            }};
+  }
+
+  std::string
+  completionProof(const TrainingRestoreReferenceV1& ref, const std::string& planDigest) const
+  {
+    TrainingDecisionRecord terminal;
+    const TrainingDecisionKey key{planDigest, ref.originalRequestId, ref.originalAttemptEpoch,
+                                  m_contract.totalSteps};
+    require(m_decisions->lookup(key, &terminal) == TrainingDecisionLookup::Decided,
+            "training completion lacks the final durable decision");
+    return nativePlanningDigest(ref.canonicalJson() +
+                                nativeTrainingDecisionRecordCanonical(terminal));
+  }
+
+  std::filesystem::path m_directory;
+  std::uint64_t m_quota;
+  NativeTrainingProviderConfig::CheckpointKeys m_keys;
+  std::string m_prefix;
+  std::string m_requester;
+  std::string m_requestId;
+  std::uint64_t m_attempt;
+  std::string m_planDigest;
+  TrainingCheckpointContract m_contract;
+  std::optional<TrainingRestoreReferenceV1> m_restore;
+  std::shared_ptr<TrainingDecisionLog> m_decisions;
+  std::shared_ptr<TrainingCheckpointStore> m_store;
+  std::function<void()> m_guard;
+  int m_lock = -1;
+  std::optional<TrainingRestoreReferenceV1> m_published;
+  std::vector<std::uint8_t> m_recovered;
+  std::uint64_t m_validUntilMs = 0;
+};
+
+} // namespace
+
+NativeTrainingCheckpointing
+makeNativeTrainingCheckpointing(const NativeTrainingRoleAdmission& admission,
+                                const NativeTrainingProviderConfig& config)
+{
+  NativeTrainingCheckpointing ports;
+  if (!config.decisionLogDirectory.empty()) {
+    TrainingDecisionLog::Options options;
+    options.directory = config.decisionLogDirectory;
+    options.retention.requestValidityMs = config.decisionRequestValidityMs;
+    options.retention.replayWindowMs = config.decisionReplayWindowMs;
+    options.maxRecords = config.decisionMaxRecords;
+    ports.decisions = std::make_shared<TrainingDecisionLog>(std::move(options));
+  }
+  const auto& plan = *admission.plan;
+  const auto& spec = plan.spec;
+  if (admission.role != plan.coordinatorRole() ||
+      (spec.checkpointEvery == 0 && spec.restoreReference.empty()))
+    return ports;
+  require(config.checkpointKeys && !config.checkpointDirectory.empty() && ports.decisions &&
+          config.checkpointKeys->certificate.getIdentity().toUri() == config.saverIdentity &&
+          config.checkpointKeys->certificate.isValid() &&
+          !config.checkpointKeys->pibLocator.empty() && !config.checkpointKeys->tpmLocator.empty(),
+          "training checkpoint requires the serving Provider's RSA identity and decision log");
+  require(spec.restoreReference.empty() || spec.restore.has_value(),
+          "training restore requires a protected reference");
+  require(std::any_of(config.shardPermissions.begin(), config.shardPermissions.end(),
+    [&] (const NativeTrainingOfferGrantV1& grant) {
+      return grant.requesterIdentity == admission.requesterIdentity &&
+             grant.programDigest == plan.programDigest &&
+             grant.trainingSourceDigest == plan.trainingSourceDigest &&
+             grant.trainingGraphDigest == plan.trainingGraphDigest &&
+             std::includes(grant.shards.begin(), grant.shards.end(),
+                           admission.binding.shards.begin(), admission.binding.shards.end());
+    }), "training checkpoint requires the current requester's shard authorization");
+
+  TrainingCheckpointStore::Options options;
+  options.directory = config.checkpointDirectory;
+  require(config.checkpointQuotaBytes >= admission.binding.trainingStagingBytes,
+          "training checkpoint exceeds the local staging quota");
+  options.quotaBytes = admission.binding.trainingStagingBytes;
+  options.validityMs = config.checkpointValidityMs;
+  options.requestDeadlineMs = admission.requestDeadlineMs;
+  auto store = std::make_shared<TrainingCheckpointStore>(std::move(options));
+  const auto owner = std::make_shared<ProtectedTrainingCheckpoint>(
+    admission, config, ports.decisions, store);
+  if (spec.checkpointEvery != 0) {
+    ports.store = std::move(store);
+    ports.publisher = owner;
+    ports.saverIdentity = config.saverIdentity;
+    ports.producerPrefix = config.producerPrefix;
+    ports.markCompleted = [owner] { owner->markCompleted(); };
+  }
+  if (spec.restore) {
+    ports.source = owner;
+    ports.originalAttemptActive = [owner] { return owner->originalAttemptActive(); };
+  }
+  return ports;
 }
 
 } // namespace ndnsf::di

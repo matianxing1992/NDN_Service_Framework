@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderRoleWorker.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -126,7 +127,7 @@ NativeTrainingSession::NativeTrainingSession(Admission admission)
     throw std::invalid_argument(
       "training session admits no snapshot store without a save interval");
   }
-  if (!plan.spec.restoreReference.empty() &&
+  if (!plan.spec.restoreReference.empty() && (coordinator || !plan.spec.restore) &&
       (!checkpointing.source || !checkpointing.originalAttemptActive)) {
     throw std::invalid_argument(
       "training restore requires an authorized snapshot source and an original attempt check");
@@ -165,7 +166,7 @@ NativeTrainingSession::start()
   const auto& plan = *m_admission.plan;
   m_executor = std::make_unique<TrainingLocalExecutor>(m_admission.program,
                                                        m_admission.trainingRunner,
-                                                       plan.spec.optimizer);
+                                                       plan.spec.optimizer, nullptr, m_statistics);
   // A warm round starts from the sealed initial values: the state is built here
   // from the immutable program and never from a previous request.
   m_state = m_executor->initialState();
@@ -173,8 +174,31 @@ NativeTrainingSession::start()
                                                  m_admission.attemptEpoch,
                                                  m_admission.program.layout(),
                                                  m_state.parameters);
-  if (!plan.spec.restoreReference.empty())
-    loadCheckpoint(plan.spec.restoreReference, *m_contract);
+  if (plan.spec.restore && !m_coordinator) {
+    // Only the original saver may open the protected file. Members receive
+    // the verified state over their sealed coordinator-to-member START edge.
+    m_phase = RoundPhase::Restore;
+  }
+  else if (!plan.spec.restoreReference.empty()) {
+    NativeWorkScope work(m_statistics, "training-restore", NativeWorkKind::LOCAL);
+    const auto& checkpointing = m_admission.checkpointing;
+    if (checkpointing.originalAttemptActive())
+      throw std::runtime_error(
+        "the original attempt of this snapshot may still continue; restore is refused");
+    const auto wire = checkpointing.source->recover(plan.spec.restoreReference);
+    restoreCheckpoint(wire);
+    if (plan.spec.restore && plan.spec.replicas > 1) {
+      if (!m_transport)
+        throw std::logic_error("training restore requires the sealed START transport");
+      const auto edge = deriveTrainingObjectEdge(sealedOutputEdge("START"), 0, 0);
+      auto facts = baseFacts("START", 0);
+      facts.stateDigest = plan.spec.restoreReference;
+      facts.parameterCount = plan.geometry.parameterCount;
+      facts.members = m_roles;
+      const auto bundle = encodeTrainingObject(edge.tensors.front(), facts, {}, {}, wire);
+      m_transport->io->publishOutput(m_transport->sessionId, edge, bundle);
+    }
+  }
   m_started = true;
   report("start");
 }
@@ -182,6 +206,7 @@ NativeTrainingSession::start()
 NativeTrainingSession::StepShard
 NativeTrainingSession::loadStepShard(std::uint64_t stepIndex) const
 {
+  NativeWorkScope work(m_statistics, "training-shard", NativeWorkKind::LOCAL);
   const auto& spec = m_admission.plan->spec;
   const auto roleIndex = m_admission.binding.roleIndex;
   TrainingShardRange range;
@@ -264,6 +289,14 @@ NativeTrainingSession::setExecutionGuard(std::function<void()> guard)
 }
 
 void
+NativeTrainingSession::setWorkStatistics(std::shared_ptr<NativeWorkStatistics> statistics)
+{
+  if (m_started || m_released)
+    throw std::logic_error("training statistics cannot change after the session starts");
+  m_statistics = std::move(statistics);
+}
+
+void
 NativeTrainingSession::setProgressSink(
   std::function<void(const NativeTrainingProgressReport&)> sink)
 {
@@ -280,7 +313,7 @@ NativeTrainingSession::finish()
   const auto parameters = m_store->committedParameters();
   const auto table = nativeTrainingParameterTableJson(layout, parameters);
   const auto parameterDigest = nativeTrainingParameterDigest(layout, parameters);
-  const auto wire = nativeCanonicalJson(NativeJson{
+  NativeJson result{
     {"schema", NATIVE_TRAINING_RESULT_SCHEMA_V1},
     {"request_id", m_admission.requestId},
     {"plan_digest", m_planDigest},
@@ -291,10 +324,30 @@ NativeTrainingSession::finish()
     {"final_version", m_committedVersion},
     {"member_count", plan.spec.replicas},
     {"parameters", std::move(table)},
-    {"parameter_digest", parameterDigest}});
+    {"parameter_digest", parameterDigest}};
+  if (plan.spec.optimizer.kind == TrainingOptimizerKind::AdamW) {
+    const auto& adam = m_state.adam;
+    result["optimizer_digest"] = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+      {"step", adam.step}, {"m", adam.m}, {"v", adam.v}}));
+  }
+  if (m_restoredVersion != 0)
+    result["restored_version"] = m_restoredVersion;
+  const auto& checkpointing = m_admission.checkpointing;
+  if (m_coordinator && checkpointing.publisher) {
+    if (const auto ref = checkpointing.publisher->publishedReference()) {
+      if (ref->snapshotDigest != m_latestSnapshotReference ||
+          ref->originalRequestId != m_admission.requestId ||
+          ref->originalAttemptEpoch != m_admission.attemptEpoch)
+        throw std::runtime_error("training checkpoint publication differs from this attempt");
+      result["checkpoint"] = nativeParseJson(ref->canonicalJson());
+    }
+  }
+  const auto wire = nativeCanonicalJson(result);
   if (wire.size() > plan.spec.maxResultBytes)
     throw std::runtime_error("training result exceeds the sealed result bound");
   m_result.assign(wire.begin(), wire.end());
+  if (m_coordinator && checkpointing.markCompleted)
+    checkpointing.markCompleted();
   m_terminal = true;
   // Weights, gradients, cursors and optimizer state do not outlive the last
   // committed version; only the encoded result is retained.
@@ -305,9 +358,12 @@ NativeTrainingSession::finish()
 void
 NativeTrainingSession::releaseTrainingState()
 {
+  if (!m_executor && !m_store) return;
+  NativeWorkScope work(m_statistics, "training-release", NativeWorkKind::LOCAL);
   m_executor.reset();
   m_store.reset();
   m_state = TrainingLocalState{};
+  m_admission.checkpointing = NativeTrainingCheckpointing{};
 }
 
 void
@@ -360,13 +416,13 @@ bool
 NativeTrainingSession::commitDecision(TrainingDecisionRecord decision,
                                       const std::vector<float>& candidate)
 {
+  NativeWorkScope work(m_statistics, "training-commit", NativeWorkKind::LOCAL);
   const auto& log = m_admission.checkpointing.decisions;
   if (!log) {
     m_store->commit(decision, candidate);
     return true;
   }
-  // Every role of one attempt keeps its own restricted decision log, so a slot
-  // of this attempt is only ever written by this session.
+  // Only a replay by the session that applied the decision may reuse it.
   const TrainingDecisionKey key{decision.planDigest, decision.requestId, decision.attemptEpoch,
                                 decision.version};
   TrainingDecisionRecord recorded;
@@ -388,27 +444,33 @@ NativeTrainingSession::commitDecision(TrainingDecisionRecord decision,
     return false;
   }
   m_store->commit(decision, candidate);
-  // The decision is recorded before its package is published, so a crash never
-  // leaves a published decision without a record.
-  log->record(decision);
+  // Recheck the slot under the cross-process lock. An identical record written
+  // since lookup() belongs to another publisher and cannot authorize a new packet.
+  log->record(decision, true);
   return true;
 }
 
 void
-NativeTrainingSession::loadCheckpoint(const std::string& reference,
-                                      const TrainingCheckpointContract& contract)
+NativeTrainingSession::restoreCheckpoint(const std::vector<std::uint8_t>& wire)
 {
-  const auto& checkpointing = m_admission.checkpointing;
-  if (!checkpointing.source || !checkpointing.originalAttemptActive)
-    throw std::logic_error("training restore requires an authorized snapshot source");
-  if (checkpointing.originalAttemptActive()) {
-    throw std::runtime_error(
-      "the original attempt of this snapshot may still continue; restore is refused");
-  }
-  const auto wire = checkpointing.source->recover(reference);
+  const auto& spec = m_admission.plan->spec;
+  const auto& reference = spec.restoreReference;
   if (nativeTrainingCheckpointReference(wire) != reference)
     throw std::invalid_argument("recovered training snapshot differs from the named reference");
-  const auto snapshot = decodeTrainingCheckpoint(wire, contract);
+  const auto snapshot = decodeTrainingCheckpoint(wire, *m_contract);
+  if (spec.restore) {
+    const auto& sealed = *spec.restore;
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+    if (wire.size() > sealed.protectedWireBytes ||
+        snapshot.saverIdentity != sealed.saverIdentity ||
+        snapshot.originalRequestId != sealed.originalRequestId ||
+        snapshot.originalAttemptEpoch != sealed.originalAttemptEpoch ||
+        m_admission.attemptEpoch <= sealed.originalAttemptEpoch ||
+        now < 0 || static_cast<std::uint64_t>(now) < snapshot.createdAtMs ||
+        static_cast<std::uint64_t>(now) >= snapshot.validUntilMs)
+      throw std::invalid_argument("training snapshot violates its sealed origin or lifetime");
+  }
   // A restore is an explicit new branch: it names the reference with a new
   // request and a new attempt, and it never claims the original attempt's work.
   if (snapshot.originalRequestId == m_admission.requestId ||
@@ -444,6 +506,7 @@ NativeTrainingSession::loadCheckpoint(const std::string& reference,
   m_state.updates = snapshot.updates;
   m_committedVersion = snapshot.completedVersion;
   m_localSteps = snapshot.completedVersion;
+  m_restoredVersion = snapshot.completedVersion;
   m_latestSnapshotReference = reference;
 }
 
@@ -455,10 +518,11 @@ NativeTrainingSession::saveCommittedCheckpoint()
   if (plan.spec.checkpointEvery == 0 || !m_coordinator || !m_contract)
     return;
   if (m_committedVersion == 0 || m_committedVersion % plan.spec.checkpointEvery != 0 ||
-      m_savedVersion == m_committedVersion) {
+      m_savedVersion == m_committedVersion || (plan.spec.checkpointOnce && m_savedVersion)) {
     return;
   }
 
+  NativeWorkScope work(m_statistics, "training-save", NativeWorkKind::LOCAL);
   TrainingCommittedState state;
   state.version = m_committedVersion;
   state.parameters = m_state.parameters;
@@ -546,7 +610,8 @@ NativeTrainingSession::teardown()
   m_admission.executionGuard = {};
   m_admission.progressSink = {};
   m_admission.program = TrainingProgram{};
-  m_admission.checkpointing = NativeTrainingCheckpointing{};
+  m_admission.checkpointing = {};
+  m_statistics.reset();
   // Leases are owned by the invocation owner and are released after this
   // session reports its terminal state.
 }
@@ -736,7 +801,8 @@ NativeTrainingSession::requireRoundFacts(const TrainingObjectFacts& facts,
 TrainingObjectAdmission
 NativeTrainingSession::admitObject(const ObjectRequest& request, const TensorBundle& bundle)
 {
-  auto admission = admitTrainingObject(bundle, request.kind);
+  const auto bound = m_phase == RoundPhase::Restore ? m_admission.binding.restoreBytes : 0;
+  auto admission = admitTrainingObject(bundle, request.kind, bound);
   const auto& facts = admission.facts;
   requireRoundFacts(facts, request.kind, request.writer);
   if (facts.bucket != request.bucket)
@@ -765,9 +831,6 @@ NativeTrainingSession::admitObject(const ObjectRequest& request, const TensorBun
   }
   if (candidate) return admission;
 
-  // A federated contribution may not misreport its sample count: it must be
-  // exactly the count the sealed plan assigns to that writer's shard.
-  if (m_fedAvg) requireSealedSampleCount(request.writer, facts.validSamples);
   // Every bucket of one writer carries the same contribution identity, so the
   // counts of a contribution are added exactly once and a conflicting duplicate
   // is refused before any value enters the sum.
@@ -779,6 +842,9 @@ NativeTrainingSession::admitObject(const ObjectRequest& request, const TensorBun
       throw std::invalid_argument("training contribution conflicts with an admitted bucket");
     }
   }
+  else {
+    requireSealedSampleCount(request.writer, facts.validSamples);
+  }
   return admission;
 }
 
@@ -789,13 +855,12 @@ NativeTrainingSession::requireSealedSampleCount(const std::string& writer,
   const auto position = std::find(m_roles.begin(), m_roles.end(), writer);
   if (position == m_roles.end())
     throw std::invalid_argument("training contribution names an unknown sealed role");
-  const auto index = static_cast<std::uint64_t>(std::distance(m_roles.begin(), position));
-  const auto& assignments = m_admission.plan->spec.roles;
-  const auto found = std::find_if(assignments.begin(), assignments.end(),
-    [index] (const TrainingRoleAssignment& entry) { return entry.roleIndex == index; });
-  if (found == assignments.end() || found->shard.count != samples) {
+  const auto index = static_cast<std::size_t>(std::distance(m_roles.begin(), position));
+  const auto& spec = m_admission.plan->spec;
+  const auto expected = m_fedAvg ? spec.roles.at(index).shard.count
+                                : spec.steps.at(m_roundVersion).ranges.at(index).range.count;
+  if (samples != expected)
     throw std::invalid_argument("training contribution count differs from the sealed shard");
-  }
 }
 
 std::optional<NativeTrainingAdvanceResult>
@@ -836,13 +901,13 @@ NativeTrainingSession::awaitObjects(const std::vector<ObjectRequest>& requests)
       bundle = entry->second.result.get();
     }
     catch (...) {
-      if (!request.refetchable) throw;
-      // A lost Advance or final acknowledgement is refetched under the same
+      if (!request.refetchable || entry->second.refetched) throw;
+      // A lost Applied, Advance or final acknowledgement is refetched under the same
       // object name: the round stays open and no success is reported.
-      m_fetches.erase(entry);
-      const auto edge = deriveTrainingObjectEdge(sealedInputEdge(request.kind, request.writer),
-                                                 m_roundVersion, request.bucket);
-      m_fetches.emplace(request.key, startObjectFetch(edge));
+      // Permit one additional read after the transport has exhausted its retries.
+      auto retry = startObjectFetch(entry->second.edge);
+      retry.refetched = true;
+      entry->second = std::move(retry);
       refetched = true;
       continue;
     }
@@ -854,7 +919,7 @@ NativeTrainingSession::awaitObjects(const std::vector<ObjectRequest>& requests)
     m_fetches.erase(entry);
   }
   if (refetched)
-    return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait, boundedWait(m_wake->arm())};
+    return NativeTrainingAdvanceResult{NativeTrainingAdvance::Wait, boundedWait(token)};
   return std::nullopt;
 }
 
@@ -863,6 +928,7 @@ NativeTrainingSession::publishObject(const std::string& kind, std::uint64_t buck
                                      const TrainingObjectFacts& facts,
                                      const std::vector<float>& values)
 {
+  NativeWorkScope work(m_statistics, "training-publish", NativeWorkKind::LOCAL);
   const auto edge = deriveTrainingObjectEdge(sealedOutputEdge(kind), m_roundVersion, bucket);
   const auto bundle = encodeTrainingObject(edge.tensors.front(), facts, values);
   m_transport->io->publishOutput(m_transport->sessionId, edge, bundle);
@@ -872,6 +938,7 @@ NativeTrainingSession::publishObject(const std::string& kind, std::uint64_t buck
 void
 NativeTrainingSession::publishOwnContribution()
 {
+  NativeWorkScope work(m_statistics, "training-publish", NativeWorkKind::LOCAL);
   const std::string kind = m_fedAvg ? "DELTA" : "GRADIENT";
   const auto& source = m_fedAvg ? m_localDelta : m_localGradient;
   // The federated coordinator owns no sealed Delta edge: its own contribution
@@ -945,6 +1012,7 @@ NativeTrainingSession::publishOwnContribution()
 void
 NativeTrainingSession::aggregateContributions()
 {
+  NativeWorkScope work(m_statistics, "training-aggregate", NativeWorkKind::LOCAL);
   const auto bucketCount = m_buckets.bucketCount();
   // Every sealed role must have contributed exactly one object per bucket; a
   // missing member aborts the round before any denominator is formed.
@@ -1009,6 +1077,7 @@ NativeTrainingSession::aggregateContributions()
 void
 NativeTrainingSession::aggregateDeltas()
 {
+  NativeWorkScope work(m_statistics, "training-aggregate", NativeWorkKind::LOCAL);
   const auto bucketCount = m_buckets.bucketCount();
   // Every sealed role must have contributed exactly one object per bucket; a
   // missing member aborts the round before any denominator is formed.
@@ -1142,6 +1211,9 @@ NativeTrainingSession::verifyCandidate()
     throw std::invalid_argument("training candidate misreports this member's contribution");
   }
 
+  for (std::size_t index = 0; index < m_roles.size(); ++index)
+    requireSealedSampleCount(m_roles[index], first.contributionSamples[index]);
+
   std::vector<float> parameters(parameterCount, 0.0f);
   for (std::uint64_t bucket = 0; bucket < bucketCount; ++bucket) {
     const auto index = static_cast<std::size_t>(bucket);
@@ -1227,6 +1299,27 @@ NativeTrainingSession::advanceMulti()
       case RoundPhase::Finished: {
         finish();
         return NativeTrainingAdvanceResult{NativeTrainingAdvance::Terminal, {}};
+      }
+      case RoundPhase::Restore: {
+        const ObjectRequest request{objectKey("START", coordinator, 0), "START", coordinator};
+        if (const auto wait = awaitObjects({request})) return *wait;
+        NativeWorkScope work(m_statistics, "training-restore", NativeWorkKind::LOCAL);
+        const auto& admitted = m_admitted.at(request.key);
+        const auto& facts = admitted.facts;
+        if (facts.stateDigest != m_admission.plan->spec.restoreReference ||
+            facts.members != m_roles || facts.parameterCount != layout.parameterCount())
+          throw std::invalid_argument("training restore START differs from the sealed plan");
+        const auto name = trainingObjectValueTensorName(m_retained.at(request.key).name);
+        const auto value = std::find_if(admitted.tensors.begin(), admitted.tensors.end(),
+          [&name] (const auto& tensor) { return tensor.name == name; });
+        if (value == admitted.tensors.end())
+          throw std::invalid_argument("training restore START lacks its snapshot");
+        const auto& bytes = value->payload;
+        restoreCheckpoint({bytes.data(), bytes.data() + bytes.size()});
+        clearRound();
+        report("restored");
+        m_phase = RoundPhase::Start;
+        break;
       }
       case RoundPhase::Start: {
         m_roundVersion = m_committedVersion;
@@ -1479,7 +1572,7 @@ NativeTrainingSession::advanceMulti()
         break;
       }
       case RoundPhase::Applied: {
-        const auto requests = memberRequests("APPLIED", false);
+        const auto requests = memberRequests("APPLIED", true);
         if (const auto wait = awaitObjects(requests)) return *wait;
         for (const auto& request : requests) {
           const auto& facts = m_admitted.at(request.key).facts;

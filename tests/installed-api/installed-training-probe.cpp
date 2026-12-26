@@ -46,7 +46,10 @@
 //
 // The FP64 reference below never calls the product aggregator, optimizer or
 // any ONNX gradient output: it recomputes forward, backward, the LoRA chain
-// rule, the DP division and the SGD update in plain double loops.
+// rule, the DP division and the SGD or AdamW update in plain double loops.
+// With --adamw-resume, run verify once to save step two and finish all four
+// updates, then run verify --restore DIGEST under the same identity in a fresh process.
+// Only the protected reference and comparison digests cross that boundary.
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/api.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
@@ -54,6 +57,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-decision-log.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-provider-session.hpp"
@@ -66,8 +70,13 @@
 // and therefore stays outside the probe's anonymous namespace; the digits branch
 // header included inside that namespace reuses these helpers.
 #include "tests/fixtures/spec294/digits-task.hpp"
+#include "tests/fixtures/spec294/training-layouts.hpp"
+#include "tests/fixtures/spec294/training-models.hpp"
+#include "tests/fixtures/spec294/training-oracle.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -106,12 +115,10 @@ constexpr double kLoraRank = 1.0;
 constexpr double kAlphaOverRank = kLoraAlpha / kLoraRank;
 constexpr double kLearningRate = 0.05;
 
-/** Rows written into the Provider-local shard. Every step count in
- * kSupportedSteps divides this row count exactly. Twenty rows keep a DP-4
- * layout distinguishable from a per-role mean: four steps of five rows split
- * 1/1/1/2 across the roles, so the roles' sample counts differ. */
-constexpr std::uint64_t kShardRows = 20;
-constexpr std::uint64_t kBatchRows = 4;
+// Each of the four global steps spans four adjacent ranges of 1, 2, 3 and 4 rows.
+constexpr std::uint64_t SHARD_ROWS = 40;
+constexpr std::uint64_t BATCH_ROWS = 2;
+constexpr std::uint64_t CHECKPOINT_STEP = 2;
 
 const std::vector<std::uint64_t> kSupportedSteps{1, 2, 4};
 
@@ -462,7 +469,7 @@ shardFeaturesFor(std::uint64_t rows)
 std::vector<float>
 shardFeatures()
 {
-  return shardFeaturesFor(kShardRows);
+  return shardFeaturesFor(SHARD_ROWS);
 }
 
 std::vector<float>
@@ -480,7 +487,7 @@ shardLabelsFor(std::uint64_t rows)
 std::vector<float>
 shardLabels()
 {
-  return shardLabelsFor(kShardRows);
+  return shardLabelsFor(SHARD_ROWS);
 }
 
 /** Held-out evaluation rows; they are not part of any training shard. */
@@ -861,7 +868,8 @@ struct PrepareArguments
   /** "sync-dp" (default) or "fedavg". */
   std::string mode = "sync-dp";
   /** FedAvg round count. Ignored for a DP work root. */
-  std::uint64_t rounds = 2;
+  std::uint64_t rounds = 3;
+  bool adamwResume = false;
   /** "synthetic" (default) keeps the original fixed fixture; "digits" selects
    *  the real UCI handwritten-digit task prepared from --data-dir. */
   std::string dataset = "synthetic";
@@ -895,38 +903,29 @@ struct ReplicaLayout
   std::vector<std::uint64_t> roleRows;
 };
 
-/** Rows of one global step given to each role. Every role but the last takes a
- * quarter share (at least one row) and the last role takes the remainder, so
- * the per-role sample counts differ and "sum in sealed role order, divide
- * once" stays distinguishable from "mean of the per-role means". */
+/** Merge adjacent logical ranges without changing the global batch order. */
 std::vector<std::uint64_t>
 splitStepRows(std::uint64_t rows, std::uint64_t replicas)
 {
   if (replicas == 0 || replicas > kMaxReplicas)
     throw std::runtime_error("replica count is out of this probe's range");
-  if (replicas == 1)
-    return {rows};
+  if (rows % 10 != 0)
+    throw std::runtime_error("the global step cannot cover all four logical ranges");
   std::vector<std::uint64_t> counts(replicas, 0);
-  std::uint64_t assigned = 0;
-  for (std::uint64_t role = 0; role + 1 < replicas; ++role) {
-    counts[role] = std::max<std::uint64_t>(1, rows / (2 * replicas));
-    assigned += counts[role];
-  }
-  if (assigned >= rows)
-    throw std::runtime_error("the step has too few rows to give every role one");
-  counts[replicas - 1] = rows - assigned;
+  for (std::uint64_t range = 0; range < 4; ++range)
+    counts[range * replicas / 4] += (range + 1) * (rows / 10);
   return counts;
 }
 
 ReplicaLayout
 buildReplicaLayout(std::uint64_t replicas, std::uint64_t steps)
 {
-  if (steps == 0 || kShardRows % steps != 0)
+  if (steps == 0 || SHARD_ROWS % steps != 0)
     throw std::runtime_error("the global row count is not divisible by the step count");
   ReplicaLayout layout;
   layout.replicas = replicas;
   layout.steps = steps;
-  layout.rowsPerStep = kShardRows / steps;
+  layout.rowsPerStep = SHARD_ROWS / steps;
   layout.roleStepRows.assign(replicas, {});
   layout.roleStepRanges.assign(replicas, {});
   layout.roleRows.assign(replicas, 0);
@@ -1070,7 +1069,7 @@ referenceForeignShard(const ReplicaLayout& layout, const std::vector<double>& fe
 // FedAvg layout and its independent FP64 reference.
 // ---------------------------------------------------------------------------
 
-/** Sample counts of one FedAvg role. Every role owns at least two local
+/** Sample counts of one FedAvg role. Every role owns at least three local
  *  batches and a tail batch that is not a full batch, and no two roles own the
  *  same count, so weighting by sample count stays distinguishable from the mean
  *  of the per-role deltas and a dropped tail changes the result. */
@@ -1081,12 +1080,8 @@ fedAvgRoleCounts(std::uint64_t replicas)
     throw std::runtime_error("a FedAvg layout needs between two and " +
                              std::to_string(kMaxReplicas) + " Provider roles");
   std::vector<std::uint64_t> counts;
-  for (std::uint64_t role = 0; role < replicas; ++role) {
-    std::uint64_t count = 5 + role;
-    if (count % kBatchRows == 0)
-      ++count;
-    counts.push_back(count);
-  }
+  for (std::uint64_t role = 0; role < replicas; ++role)
+    counts.push_back(5 + 2 * role);
   return counts;
 }
 
@@ -1153,9 +1148,9 @@ fedAvgLocalEpoch(const FactorState& start, const std::vector<double>& features,
   std::uint64_t used = 0;
   std::size_t offset = 0;
   while (offset < rows.size()) {
-    const auto count = std::min<std::size_t>(static_cast<std::size_t>(kBatchRows),
+    const auto count = std::min<std::size_t>(static_cast<std::size_t>(BATCH_ROWS),
                                              rows.size() - offset);
-    if (!keepTail && count < static_cast<std::size_t>(kBatchRows))
+    if (!keepTail && count < static_cast<std::size_t>(BATCH_ROWS))
       break;
     const std::vector<std::size_t> batch(rows.begin() + static_cast<std::ptrdiff_t>(offset),
                                          rows.begin() + static_cast<std::ptrdiff_t>(offset + count));
@@ -1287,6 +1282,72 @@ parameterTableJson(const FactorState& state)
   return parameters;
 }
 
+enum class AdamWVariant
+{
+  CENTRALIZED,
+  PER_ROLE_MEAN,
+  FOREIGN_SHARD,
+  RESET_MOMENTS
+};
+
+/** Independent FP64 run over the original global sequence. Weighting the rows in
+ * the loss mask also gives discriminators for two incorrect DP reductions. */
+NativeJson
+referenceAdamW(const std::vector<double>& features, const std::vector<double>& labels,
+               const std::vector<double>& evaluation, AdamWVariant variant)
+{
+  const auto initial = training_fixture::mlpInitialValues(false);
+  training_fixture::MlpReference state{toDouble(initial[0]), toDouble(initial[1]),
+                                       toDouble(initial[2]), toDouble(initial[3])};
+  std::array<training_fixture::AdamWReferenceState, 4> moments;
+  for (std::size_t step = 0; step < 4; ++step) {
+    if (variant == AdamWVariant::RESET_MOMENTS && step == CHECKPOINT_STEP)
+      moments = {};
+    const auto x = features.begin() + step * 10 * kFeatureWidth;
+    const auto y = labels.begin() + step * 10 * kLabelWidth;
+    std::vector<double> mask(10, 1.0 / 10);
+    if (variant == AdamWVariant::PER_ROLE_MEAN || variant == AdamWVariant::FOREIGN_SHARD) {
+      const bool equal = variant == AdamWVariant::PER_ROLE_MEAN;
+      std::fill_n(mask.begin(), 3, equal ? 0.5 / 3 : 1.0 / 3);
+      std::fill(mask.begin() + 3, mask.end(), equal ? 0.5 / 7 : 0.0);
+    }
+    const auto gradient = training_fixture::mlpGradient(
+      state, {x, x + 10 * kFeatureWidth}, {y, y + 10 * kLabelWidth}, mask, 10);
+    const auto update = [&moments] (std::size_t index, std::vector<double>& values,
+                                   const std::vector<double>& gradients) {
+      values = training_fixture::adamwUpdate(values, gradients, 0.001, 0.9, 0.999,
+                                             1e-8, 0.01, moments[index]);
+    };
+    update(0, state.w1, gradient.w1);
+    update(1, state.b1, gradient.b1);
+    update(2, state.w2, gradient.w2);
+    update(3, state.b2, gradient.b2);
+  }
+  const auto prediction = training_fixture::mlpForward(
+    state, evaluation, std::vector<double>(kSampleCapacity * kLabelWidth),
+    std::vector<double>(kSampleCapacity, 1.0), kSampleCapacity);
+  return NativeJson{
+    {"steps", 4},
+    {"parameters", NativeJson::array({
+      NativeJson{{"name", "W1"}, {"values", state.w1}},
+      NativeJson{{"name", "b1"}, {"values", state.b1}},
+      NativeJson{{"name", "W2"}, {"values", state.w2}},
+      NativeJson{{"name", "b2"}, {"values", state.b2}}})},
+    {"logits", prediction.logits}};
+}
+
+// Retain a bounded decision history on every role, including runs with no snapshots.
+void
+configureDecisionLog(NativeJson& config, const std::filesystem::path& root, std::size_t role)
+{
+  const auto decisions = root / ("provider-decisions-" + std::to_string(role));
+  nativeTrainingRequireRestrictedDirectory(decisions);
+  config["decision_log_dir"] = decisions.string();
+  config["decision_request_validity_ms"] = 1800000;
+  config["decision_replay_window_ms"] = 60000;
+  config["decision_max_records"] = 256;
+}
+
 int
 runPrepare(const PrepareArguments& options)
 {
@@ -1307,6 +1368,8 @@ runPrepare(const PrepareArguments& options)
   const bool fedAvg = options.mode == "fedavg";
   if (options.mode != "sync-dp" && !fedAvg)
     throw std::runtime_error("--mode must be sync-dp or fedavg");
+  if (options.adamwResume && (fedAvg || replicas != 2 || options.steps != 4))
+    throw std::runtime_error("--adamw-resume needs two sync-dp Providers and four steps");
   if (fedAvg) {
     if (replicas < 2)
       throw std::runtime_error("a FedAvg work root needs one --provider-identity per role");
@@ -1323,21 +1386,28 @@ runPrepare(const PrepareArguments& options)
     std::filesystem::create_directories(directory);
 
   // Graphs and catalogs.
-  const auto training = writeSourceCatalog(modelsDirectory, "probe-train",
-                                           "/ndnsf-di-training/probe/train", trainingModel());
-  const auto prediction = writeSourceCatalog(modelsDirectory, "probe-predict",
-                                             "/ndnsf-di-training/probe/predict",
-                                             predictionModel());
+  const std::string stem = options.adamwResume ? "probe-adamw" : "probe";
+  const auto dataPrefix = options.requesterIdentity + "/training/" + stem;
+  const auto training = writeSourceCatalog(
+    modelsDirectory, stem + "-train", dataPrefix + "/train",
+    options.adamwResume ? training_fixture::mlpTrainingModel(false) : trainingModel());
+  const auto prediction = writeSourceCatalog(
+    modelsDirectory, stem + "-predict", dataPrefix + "/predict",
+    options.adamwResume ? training_fixture::mlpPredictionModel(false) : predictionModel());
   const auto trainingCatalogPath = catalogDirectory / "train-catalog.json";
   const auto predictionCatalogPath = catalogDirectory / "predict-catalog.json";
   writeFile(trainingCatalogPath, nativeCanonicalJson(training.catalog));
   writeFile(predictionCatalogPath, nativeCanonicalJson(prediction.catalog));
 
   // Program, sealed frozen-base digest and encoded program material.
-  const TrainingProgram program(kTrainingModelKey, kPredictionModelKey, probeLayout(),
-                                probeInitialValues());
-  const auto trainingBytes = toBytes(readFile(modelsDirectory / "probe-train.onnx"));
-  const auto predictionBytes = toBytes(readFile(modelsDirectory / "probe-predict.onnx"));
+  const TrainingProgram program(
+    kTrainingModelKey, kPredictionModelKey,
+    options.adamwResume ? training_fixture::mlpLayout(false) : probeLayout(),
+    options.adamwResume ? training_fixture::mlpInitialValues(false) : probeInitialValues());
+  const auto trainingFile = modelsDirectory / (stem + "-train.onnx");
+  const auto predictionFile = modelsDirectory / (stem + "-predict.onnx");
+  const auto trainingBytes = toBytes(readFile(trainingFile));
+  const auto predictionBytes = toBytes(readFile(predictionFile));
   const auto frozenBaseDigest = program.validateSource(trainingBytes, &predictionBytes);
   const auto material = encodeTrainingProgramMaterial(program);
   const auto materialPath = materialDirectory / (program.digest() + ".json");
@@ -1402,8 +1472,7 @@ runPrepare(const PrepareArguments& options)
                           static_cast<std::uint64_t>(roleShardRows[role].size())});
   }
 
-  // One Provider-local training configuration per role: exactly the eight
-  // schema fields, authorizing that Provider's own shard and the update
+  // One Provider-local training configuration per role, authorizing its own shard and the update
   // receivers its sealed edges need. A single-replica plan publishes no
   // update object, so it authorizes no update receiver.
   std::vector<std::filesystem::path> trainingConfigPaths;
@@ -1417,7 +1486,10 @@ runPrepare(const PrepareArguments& options)
     const auto providerCache = replicas == 1
       ? root / "provider-artifact-cache"
       : root / ("provider-artifact-cache-" + std::to_string(role));
-    std::filesystem::create_directories(saveDirectory);
+    if (options.adamwResume)
+      nativeTrainingRequireRestrictedDirectory(saveDirectory);
+    else
+      std::filesystem::create_directories(saveDirectory);
     std::filesystem::create_directories(providerCache);
 
     std::vector<std::string> receivers;
@@ -1459,6 +1531,13 @@ runPrepare(const PrepareArguments& options)
     trainingConfig["max_program_material_bytes"] = static_cast<std::uint64_t>(1U << 20);
     trainingConfig["shard_permissions"] = permissions;
     trainingConfig["program_material_dir"] = materialDirectory.string();
+    configureDecisionLog(trainingConfig, root, role);
+    if (options.adamwResume && role == 0) {
+      trainingConfig["save_quota_bytes"] = 4U << 20;
+      trainingConfig["save_validity_ms"] = 1800000;
+      trainingConfig["saver_identity"] = providerIdentities[role];
+      trainingConfig["producer_prefix"] = providerIdentities[role] + "/training";
+    }
     const auto trainingConfigPath = replicas == 1
       ? root / "provider-training.json"
       : root / ("provider-training-" + std::to_string(role) + ".json");
@@ -1477,9 +1556,21 @@ runPrepare(const PrepareArguments& options)
   const auto referenceLabels = toDouble(labels);
   const auto evaluation = toDouble(predictionFeatures());
   NativeJson scenarios = NativeJson::array();
-  if (!fedAvg) {
+  NativeJson alternatives = NativeJson::object();
+  if (options.adamwResume) {
+    const auto run = [&] (AdamWVariant variant) {
+      return referenceAdamW(referenceFeatures, referenceLabels, evaluation, variant);
+    };
+    scenarios.push_back(run(AdamWVariant::CENTRALIZED));
+    alternatives = NativeJson{
+      {"steps", 4},
+      {"per_role_mean", run(AdamWVariant::PER_ROLE_MEAN).at("parameters")},
+      {"foreign_shard", run(AdamWVariant::FOREIGN_SHARD).at("parameters")},
+      {"reset_moments", run(AdamWVariant::RESET_MOMENTS).at("parameters")}};
+  }
+  else if (!fedAvg) {
     for (const auto steps : kSupportedSteps) {
-      const auto rowsPerStep = static_cast<std::size_t>(kShardRows / steps);
+      const auto rowsPerStep = static_cast<std::size_t>(SHARD_ROWS / steps);
       FactorState state = initialFactorState();
       for (std::uint64_t step = 0; step < steps; ++step) {
         const auto begin = static_cast<std::size_t>(step * rowsPerStep);
@@ -1507,8 +1598,7 @@ runPrepare(const PrepareArguments& options)
   // by the same independent FP64 loops and must never match a delivered
   // result: the mean of the per-role means, and every role delivering role 0's
   // shard rows.
-  NativeJson alternatives = NativeJson::object();
-  if (replicas > 1 && !fedAvg) {
+  if (replicas > 1 && !fedAvg && !options.adamwResume) {
     alternatives = NativeJson{
       {"steps", layout.steps},
       {"per_role_mean", parameterTableJson(referencePerRoleMean(layout, referenceFeatures,
@@ -1611,8 +1701,8 @@ runPrepare(const PrepareArguments& options)
     {"prediction_graph_digest", prediction.graphDigest},
     {"training_catalog", trainingCatalogPath.string()},
     {"prediction_catalog", predictionCatalogPath.string()},
-    {"training_model_file", (modelsDirectory / "probe-train.onnx").string()},
-    {"prediction_model_file", (modelsDirectory / "probe-predict.onnx").string()},
+    {"training_model_file", trainingFile.string()},
+    {"prediction_model_file", predictionFile.string()},
     {"program_material", materialPath.string()},
     {"reference", referencePath.string()},
     {"provider_training_config", trainingConfigPaths.front().string()},
@@ -1622,7 +1712,8 @@ runPrepare(const PrepareArguments& options)
     {"geometry", {{"feature_width", static_cast<std::uint64_t>(kFeatureWidth)},
                   {"label_width", static_cast<std::uint64_t>(kLabelWidth)},
                   {"sample_capacity", static_cast<std::uint64_t>(kSampleCapacity)},
-                  {"batch_rows", kBatchRows}}},
+                  {"batch_rows", BATCH_ROWS}}},
+    {"adamw_resume", options.adamwResume},
     {"requester_identity", options.requesterIdentity},
     {"provider_identity", providerIdentities.front()},
     {"replicas", replicas},
@@ -1746,6 +1837,8 @@ runPrepare(const PrepareArguments& options)
     std::cout << " --steps " << (replicas == 1 ? 4 : layout.steps);
   if (replicas > 1)
     std::cout << " --replicas " << replicas;
+  if (options.adamwResume)
+    std::cout << " --adamw-resume";
   std::cout << "\n";
   std::cout << "PHASE prepare DONE\n";
   return 0;
@@ -1764,7 +1857,10 @@ struct VerifyArguments
   /** "sync-dp" (default) or "fedavg". */
   std::string mode = "sync-dp";
   /** FedAvg round count. Ignored for a DP plan. */
-  std::uint64_t rounds = 2;
+  std::uint64_t rounds = 3;
+  bool adamwResume = false;
+  std::optional<std::string> restoreDigest;
+  bool checkCli = false;
   /** "dynamic" (default) lets the planner assign Providers; "fixed" pins each
    *  role to its own Provider identity through NativeFixedProviderPlacement. */
   std::string placement = "dynamic";
@@ -2168,10 +2264,20 @@ runVerify(const VerifyArguments& options)
   const bool fedAvg = options.mode == "fedavg";
   if (options.mode != "sync-dp" && !fedAvg)
     throw std::runtime_error("--mode must be sync-dp or fedavg");
+  if (manifest.value("adamw_resume", false) != options.adamwResume)
+    throw std::runtime_error("prepare and verify disagree about --adamw-resume");
   if (fedAvg && options.replicas < 2)
     throw std::runtime_error("a FedAvg plan needs at least two Provider roles");
   const auto roles = fedAvg ? manifestFedAvgRoles(manifest, options.replicas, options.rounds)
                             : manifestRoles(manifest, options.replicas, options.steps);
+  const auto baselinePath = root / "adamw-continuous.json";
+  NativeJson baseline;
+  if (options.restoreDigest) {
+    const auto wire = readFile(baselinePath);
+    if (nativePlanningDigest(wire) != *options.restoreDigest)
+      throw std::runtime_error("restore input differs from the continuous process's receipt");
+    baseline = nativeParseJson(wire);
+  }
 
   const auto program = TrainingProgram::fromCanonicalJson(
     manifest.at("program_canonical_json").get<std::string>());
@@ -2268,13 +2374,24 @@ runVerify(const VerifyArguments& options)
   spec.replicas = static_cast<std::uint64_t>(roles.size());
   spec.optimizer.kind = TrainingOptimizerKind::Sgd;
   spec.optimizer.learningRate = kLearningRate;
+  if (options.adamwResume) {
+    spec.optimizer = {TrainingOptimizerKind::AdamW, 0.001, 0.9, 0.999, 1e-8, 0.01};
+    if (options.restoreDigest) {
+      spec.restore = TrainingRestoreReferenceV1::fromCanonicalJson(
+        baseline.at("checkpoint").get<std::string>());
+      spec.restoreReference = spec.restore->snapshotDigest;
+    }
+    else {
+      spec.checkpointEvery = CHECKPOINT_STEP;
+      spec.checkpointOnce = true;
+    }
+  }
   spec.maxResultBytes = 1U << 20;
-  std::uint64_t accumulation = 1;
   for (std::size_t index = 0; index < roles.size(); ++index) {
     TrainingRoleAssignment role;
     role.roleIndex = index;
     role.shard = {roles[index].shardId, roles[index].shardVersion, roles[index].shardDigest,
-                  0, roles[index].rows, kBatchRows};
+                  0, roles[index].rows, BATCH_ROWS};
     spec.roles.push_back(role);
   }
   if (fedAvg) {
@@ -2292,13 +2409,21 @@ runVerify(const VerifyArguments& options)
         TrainingStepRoleRange entry;
         entry.roleIndex = index;
         entry.range = {roles[index].shardId, roles[index].shardVersion,
-                       roles[index].shardDigest, range.first, range.second, kBatchRows};
+                       roles[index].shardDigest, range.first, range.second, BATCH_ROWS};
         assignment.ranges.push_back(entry);
-        accumulation = std::max(accumulation, (range.second + kBatchRows - 1) / kBatchRows);
       }
       spec.steps.push_back(assignment);
     }
-    spec.accumulation = accumulation;
+    // Use one cap across replica degrees (K=5 on the four-step workload).
+    spec.accumulation = SHARD_ROWS / options.steps / BATCH_ROWS;
+  }
+  if (options.checkCli) {
+    writeDerivedRequesterConfig(options.requesterConfig, trainingCatalog,
+                                root / "cli-requester.json");
+    writeDerivedRequesterConfig(options.requesterConfig, predictionCatalog,
+                                root / "cli-predict.json");
+    writeFile(root / "cli-program.json", program.canonicalJson());
+    writeFile(root / "cli-spec.json", spec.canonicalJson());
   }
 
   TrainingRequest request{prepared, spec, NativeRequestOptions{}, nullptr};
@@ -2330,6 +2455,7 @@ runVerify(const VerifyArguments& options)
                                 inferenceProvider);
   }
 
+  const auto submittedAt = std::chrono::steady_clock::now();
   const auto handle = user.request(std::move(request));
   // Sample the public progress view while the request runs. The training
   // progress overlay is refreshed on a bounded interval, so fast runs may
@@ -2367,11 +2493,26 @@ runVerify(const VerifyArguments& options)
       }
     });
   }
-  const auto result = handle.result(std::chrono::milliseconds(600000));
-  progressStop.store(true);
-  if (progressThread.joinable())
-    progressThread.join();
+  const auto stopProgress = [&] {
+    progressStop.store(true);
+    if (progressThread.joinable())
+      progressThread.join();
+  };
+  const auto result = [&] {
+    try {
+      return handle.result(std::chrono::milliseconds(600000));
+    }
+    catch (...) {
+      stopProgress();
+      throw;
+    }
+  }();
+  const auto trainingUs = std::chrono::duration_cast<std::chrono::microseconds>(
+    std::chrono::steady_clock::now() - submittedAt).count();
+  stopProgress();
   const auto trained = result.training();
+  report.note("training-us=" + std::to_string(trainingUs));
+  report.note("training-request-id=" + trained.requestId);
 
   const auto expectedVersion = fedAvg ? options.rounds : options.steps;
   report.check(fedAvg ? "committed-rounds" : "committed-steps",
@@ -2454,7 +2595,7 @@ runVerify(const VerifyArguments& options)
   }
 
   // The first step moves only B because B starts at zero; later steps move A.
-  if (expectedVersion >= 2) {
+  if (!options.adamwResume && expectedVersion >= 2) {
     // The first step leaves A untouched because B starts at zero; a later step
     // must move A. The initial values come from the program, not the result.
     const auto& layout = program.layout();
@@ -2586,8 +2727,10 @@ runVerify(const VerifyArguments& options)
         alternatives.value("steps", std::uint64_t{0}) != options.steps)
       throw std::runtime_error(
         "the probe reference carries no discriminating alternatives for this layout");
-    const std::vector<std::pair<std::string, std::string>> discriminators{
+    std::vector<std::pair<std::string, std::string>> discriminators{
       {"dp-not-per-role-mean", "per_role_mean"}, {"dp-not-foreign-shard", "foreign_shard"}};
+    if (options.adamwResume)
+      discriminators.emplace_back("adamw-not-reset-at-checkpoint", "reset_moments");
     for (const auto& [name, key] : discriminators) {
       std::map<std::string, std::vector<double>> alternative;
       for (const auto& parameter : alternatives.at(key))
@@ -2716,10 +2859,10 @@ runVerify(const VerifyArguments& options)
     std::string localBoundary;
     for (std::size_t index = 0; index < roles.size() && localBoundary.empty(); ++index) {
       const auto rows = roles[index].rows;
-      if (rows <= kBatchRows)
+      if (rows <= 2 * BATCH_ROWS)
         localBoundary = "role " + std::to_string(index) + " owns " + std::to_string(rows) +
-                        " rows, fewer than two local batches of " + std::to_string(kBatchRows);
-      else if (rows % kBatchRows == 0)
+                        " rows, fewer than three local batches of " + std::to_string(BATCH_ROWS);
+      else if (rows % BATCH_ROWS == 0)
         localBoundary = "role " + std::to_string(index) + " owns " + std::to_string(rows) +
                         " rows and has no tail batch";
     }
@@ -2864,34 +3007,111 @@ runVerify(const VerifyArguments& options)
   const auto predictionHandle = user.request(predictionModel, predictionInput, predictionOptions);
   const auto predictionResult = predictionHandle.result(std::chrono::milliseconds(120000));
 
-  const auto logitsMatch = predictionResult.matchesFloat32Tensor(
-    "logits", [&] {
-      std::vector<float> values(expectedLogits.begin(), expectedLogits.end());
-      return values;
-    }(), {kSampleCapacity, kLabelWidth}, kAccumulatedAtol, kAccumulatedRtol);
+  // The full model and the zero-B LoRA model have the same initial weights.
+  // Re-run the identical held-out features with the sealed initial parameters.
+  std::vector<NamedTensor> initialInputs{features};
+  for (std::size_t index = 0; index < program.layout().parameters.size(); ++index) {
+    const auto& port = program.layout().parameters[index];
+    const auto& values = program.initialValues().at(index);
+    NamedTensor tensor;
+    tensor.name = port.name;
+    tensor.shape = port.shape;
+    tensor.elementType = TensorElementType::Float32;
+    tensor.payload.resize(values.size() * sizeof(float));
+    std::memcpy(tensor.payload.data(), values.data(), tensor.payload.size());
+    initialInputs.push_back(std::move(tensor));
+  }
+  const auto initialInput = Input::inlineBytes(encodeTensorBundle(initialInputs));
+  const auto initialHandle = user.request(predictionModel, initialInput, predictionOptions);
+  const auto initialResult = initialHandle.result(std::chrono::milliseconds(120000));
+  const auto weights = effectiveWeights(initialFactorState());
+  const auto initialLogits = forwardLogits(weights,
+    forwardHidden(weights, toDouble(evaluation), kSampleCapacity), kSampleCapacity);
 
-  std::string logitsBoundary;
-  if (!logitsMatch) {
-    logitsBoundary = "logits differ from the independent reference";
-    try {
-      const auto bundle = decodeTensorBundle(predictionResult.payload);
-      for (const auto& tensor : bundle) {
-        if (tensor.name != "logits")
-          continue;
-        std::vector<float> values(tensor.payload.size() / sizeof(float));
-        std::copy(tensor.payload.begin(), tensor.payload.end(),
-                  reinterpret_cast<std::uint8_t*>(values.data()));
-        const auto violation = firstViolation(values, expectedLogits, kAccumulatedAtol,
-                                              kAccumulatedRtol, "logits");
-        if (violation)
-          logitsBoundary = *violation;
-      }
+  // The synthetic target sequence cycles over all 17 equally spaced values
+  // in [-0.5,0.5] in each column. Its population mean is zero. Use that fixed
+  // regression target on every held-out row, independent of the trained model.
+  const auto loss = [] (const auto& logits) {
+    double sum = 0.0;
+    for (const double value : logits)
+      sum += 0.5 * value * value;
+    return sum / kSampleCapacity;
+  };
+  const auto checkPrediction = [&] (const auto& response, const std::vector<double>& expected,
+                                   const std::string& name) {
+    const auto bundle = decodeTensorBundle(response.payload);
+    for (const auto& tensor : bundle) {
+      if (tensor.name != "logits")
+        continue;
+      if (tensor.elementType != TensorElementType::Float32 ||
+          tensor.shape != Shape{kSampleCapacity, kLabelWidth} ||
+          tensor.payload.size() != kSampleCapacity * kLabelWidth * sizeof(float))
+        throw std::runtime_error("expected FP32 logits[4,3]");
+      std::vector<float> values(kSampleCapacity * kLabelWidth);
+      std::memcpy(values.data(), tensor.payload.data(), tensor.payload.size());
+      const auto violation = firstViolation(values, expected, kAccumulatedAtol,
+                                            kAccumulatedRtol, "logits");
+      report.check(name, !violation, violation.value_or(""));
+      report.note(name + "=" + nativeCanonicalJson(NativeJson(values)));
+      return loss(values);
     }
-    catch (const std::exception& error) {
-      logitsBoundary += " (payload is not a tensor bundle: " + std::string(error.what()) + ")";
+    throw std::runtime_error(name + " response has no logits");
+  };
+  const auto before = checkPrediction(initialResult, initialLogits, "initial-prediction");
+  const auto after = checkPrediction(predictionResult, expectedLogits, "reloaded-prediction");
+  report.note("holdout-loss=" + nativeCanonicalJson(NativeJson{
+    {"initial", before}, {"final", after}, {"reference_initial", loss(initialLogits)},
+    {"reference_final", loss(expectedLogits)}}));
+  report.check("holdout-loss-decreased", after < before && loss(expectedLogits) < loss(initialLogits),
+               "synthetic held-out mean half-squared loss did not decrease");
+
+  if (options.adamwResume) {
+    const auto tensors = decodeTensorBundle(predictionResult.payload);
+    const auto logits = std::find_if(tensors.begin(), tensors.end(),
+      [] (const auto& tensor) { return tensor.name == "logits"; });
+    if (logits == tensors.end() || logits->payload.empty())
+      throw std::runtime_error("AdamW prediction has no logits");
+    const auto predictionDigest =
+      nativePlanningDigest(logits->payload.data(), logits->payload.size());
+    report.note("prediction-digest=" + predictionDigest);
+    report.note("optimizer-digest=" + trained.optimizerDigest);
+    report.note("restored-version=" + std::to_string(trained.restoredVersion));
+    report.check("adamw-result-state",
+                 !trained.optimizerDigest.empty() &&
+                 reloaded.optimizerDigest == trained.optimizerDigest &&
+                 reloaded.restoredVersion == trained.restoredVersion,
+                 "missing or inconsistent optimizer or restoration evidence");
+    if (options.restoreDigest) {
+      report.check("adamw-new-request", trained.requestId != spec.restore->originalRequestId,
+                   "restore reused the original request");
+      report.check("adamw-restore-step-two",
+                   trained.restoredVersion == CHECKPOINT_STEP && !trained.checkpoint,
+                   "restore did not resume at step two or unexpectedly saved another checkpoint");
+      report.check("adamw-moments-and-step", trained.optimizerDigest == baseline.at("optimizer"),
+                   "optimizer state differs from the uninterrupted run");
+      report.check("adamw-parameters", trained.parameterDigest == baseline.at("parameters"),
+                   "parameters differ from the uninterrupted run");
+      report.check("adamw-prediction", predictionDigest == baseline.at("prediction"),
+                   "logits differ from the uninterrupted run");
+    }
+    else {
+      if (!trained.checkpoint || !reloaded.checkpoint)
+        throw std::runtime_error("continuous run returned no protected training checkpoint");
+      const auto& saved = *trained.checkpoint;
+      nativeValidateTrainingRestoreReference(saved);
+      report.check("adamw-checkpoint",
+                   trained.restoredVersion == 0 && saved.originalRequestId == trained.requestId &&
+                   saved.saverIdentity == providerIdentity &&
+                   saved.producerPrefix == providerIdentity + "/training" &&
+                   saved.canonicalJson() == reloaded.checkpoint->canonicalJson(),
+                   "checkpoint differs from its saver, request or reloaded reference");
+      const auto wire = nativeCanonicalJson(NativeJson{
+        {"checkpoint", saved.canonicalJson()}, {"optimizer", trained.optimizerDigest},
+        {"parameters", trained.parameterDigest}, {"prediction", predictionDigest}});
+      writeFile(baselinePath, wire);
+      report.note("restore-digest=" + nativePlanningDigest(wire));
     }
   }
-  report.check("reloaded-prediction", logitsMatch, logitsBoundary);
 
   runtime->close();
   runtime->drain(std::chrono::milliseconds(30000));
@@ -2910,11 +3130,13 @@ printUsage()
     << "                                  [--shard-version V] [--requester-identity NAME]\n"
     << "                                  [--provider-identity NAME]... [--steps N]\n"
     << "                                  [--mode sync-dp|fedavg] [--rounds N]\n"
+    << "                                  [--adamw-resume]\n"
     << "                                  [--dataset synthetic|digits] [--data-dir DIR]\n"
     << "       di-training-probe verify --work-root DIR --requester-config DEPLOYMENT.json\n"
     << "                                 [--steps N] [--replicas N]\n"
     << "                                 [--mode sync-dp|fedavg] [--rounds N]\n"
     << "                                 [--placement dynamic|fixed]\n"
+    << "                                 [--adamw-resume [--restore DIGEST]] [--check-cli]\n"
     << "                                 [--dataset synthetic|digits] [--data-dir DIR]\n"
     << "  one --provider-identity per logical role; more than one writes one\n"
     << "  immutable shard, training configuration and printed argument line per\n"
@@ -2922,7 +3144,8 @@ printUsage()
     << "  --mode fedavg writes one whole shard per role and --rounds rounds;\n"
     << "  --dataset digits selects the fixed UCI handwritten-digit task from\n"
     << "  --data-dir (DP-2 30 steps or FedAvg-2 3 rounds) instead of the synthetic\n"
-    << "  fixture; the default synthetic path is unchanged\n";
+    << "  fixture. --adamw-resume requires synthetic DP-2 with four steps.\n"
+    << "  Pass the continuous run's restore-digest to --restore in a new process.\n";
 }
 
 } // namespace
@@ -2950,6 +3173,7 @@ main(int argc, char** argv)
         else if (option == "--shard-version") options.shardVersion = value();
         else if (option == "--requester-identity") options.requesterIdentity = value();
         else if (option == "--provider-identity") options.providerIdentities.push_back(value());
+        else if (option == "--adamw-resume") options.adamwResume = true;
         else if (option == "--steps") options.steps = std::stoull(value());
         else if (option == "--mode") options.mode = value();
         else if (option == "--rounds") options.rounds = std::stoull(value());
@@ -2966,6 +3190,8 @@ main(int argc, char** argv)
         return 2;
       }
       if (options.dataset == "digits") {
+        if (options.adamwResume)
+          throw std::invalid_argument("--adamw-resume requires the synthetic fixture");
         if (options.dataDirectory.empty()) {
           std::cerr << "di-training-probe: --dataset digits requires --data-dir\n";
           return 2;
@@ -2995,6 +3221,9 @@ main(int argc, char** argv)
         else if (option == "--requester-config") options.requesterConfig = value();
         else if (option == "--steps") options.steps = std::stoull(value());
         else if (option == "--replicas") options.replicas = std::stoull(value());
+        else if (option == "--adamw-resume") options.adamwResume = true;
+        else if (option == "--restore") options.restoreDigest = value();
+        else if (option == "--check-cli") options.checkCli = true;
         else if (option == "--mode") options.mode = value();
         else if (option == "--rounds") options.rounds = std::stoull(value());
         else if (option == "--placement") options.placement = value();
@@ -3016,6 +3245,19 @@ main(int argc, char** argv)
       if (options.scenario != "normal" && options.dataset != "synthetic") {
         std::cerr << "di-training-probe: --scenario is only supported for --dataset synthetic\n";
         return 2;
+      }
+      if (options.restoreDigest && !options.adamwResume)
+        throw std::invalid_argument("--restore requires --adamw-resume");
+      if (options.adamwResume || options.checkCli) {
+        if (options.dataset != "synthetic" || options.mode != "sync-dp" ||
+            options.scenario != "normal")
+          throw std::invalid_argument("AdamW and CLI checks require normal synthetic sync-dp");
+        if (options.adamwResume && (options.replicas != 2 || options.steps != 4))
+          throw std::invalid_argument("--adamw-resume requires two replicas and four steps");
+        if (options.checkCli && options.replicas != 1)
+          throw std::invalid_argument("--check-cli requires one replica");
+        options.printResultDigest = true;
+        options.checkProgress = true;
       }
       if (options.cancelAfterMs == 0) {
         std::cerr << "di-training-probe: --cancel-after-ms must be positive\n";

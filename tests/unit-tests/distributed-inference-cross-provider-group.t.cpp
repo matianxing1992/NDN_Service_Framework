@@ -9,8 +9,12 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <ndn-cxx/data.hpp>
+#include <ndn-cxx/encoding/buffer.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/key-params.hpp>
+#include <ndn-cxx/security/signing-helpers.hpp>
+#include <ndn-cxx/security/verification-helpers.hpp>
 #include <ndn-cxx/util/span.hpp>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
@@ -853,6 +857,103 @@ BOOST_AUTO_TEST_CASE(EdgeSaltFollowsTheInstalledCapability)
   BOOST_CHECK(receiver.terminal());
 }
 
+BOOST_AUTO_TEST_CASE(TrainingDeltaRequiresItsWriterAndCoordinatorScopeKey)
+{
+  const GroupOperationV1 delta{1, "DELTA", {"1"}, {"0"}, "layout", 16, 4};
+  const GroupOperationV1 otherDelta{2, "DELTA", {"2"}, {"0"}, "layout", 16, 4};
+  const GroupOperationV1 candidate{3, "CANDIDATE", {"0"}, {"1", "2"}, "layout", 16, 4};
+  ProviderGroupCoordinator issuer(makeCoordinatorOptions());
+  const auto capability = issuer.createCapabilityFromRuns(
+    "/request/fedavg", "attempt-1", "sha256:plan", "group-1", 1,
+    {{"/P0", 0, "a", "/P0/t"}, {"/P1", 1, "b", "/P1/t"}, {"/P2", 2, "c", "/P2/t"}},
+    {{delta}, {otherDelta}, {candidate}}, 32, 100, 500);
+  // Every member really has the same epoch key. Only /P0 and /P1 share the
+  // Selection-delivered key for the first DELTA operation.
+  const ProviderGroupBytes epochKey(32, 0x5a);
+  const auto optionsFor = [] (const std::string& provider) {
+    auto options = makeCoordinatorOptions();
+    options.localProvider = provider;
+    return options;
+  };
+  ProviderGroupCoordinator writer(optionsFor("/P1"));
+  ProviderGroupCoordinator coordinator(optionsFor("/P0"));
+  ProviderGroupCoordinator peer(optionsFor("/P2"));
+  ndn::Buffer key(32);
+  std::fill(key.begin(), key.end(), 0x31);
+  auto otherKey = key;
+  otherKey.front() ^= 1;
+  BOOST_CHECK_THROW(writer.installTrainingDeltaKey(1, key), std::invalid_argument);
+  BOOST_CHECK_THROW(issuer.installTrainingDeltaKey(1, key), std::invalid_argument);
+  writer.installCapability(capability.projectForProvider("/P1"), epochKey);
+  coordinator.installCapability(capability.projectForProvider("/P0"), epochKey);
+  peer.installCapability(capability.projectForProvider("/P2"), epochKey);
+  const ProviderGroupBytes plaintext{'a', 'b', 'c'};
+  const auto publish = [&] {
+    return sealCryptoFixture(writer, delta, "1", "src", "dst", "delta", {plaintext}, 10);
+  };
+  BOOST_CHECK_THROW(publish(), std::runtime_error);
+  BOOST_CHECK_THROW(writer.installTrainingDeltaKey(1, ndn::Buffer(31)), std::invalid_argument);
+  BOOST_CHECK_THROW(peer.installTrainingDeltaKey(1, key), std::invalid_argument);
+  BOOST_CHECK_THROW(coordinator.installTrainingDeltaKey(3, key), std::invalid_argument);
+  BOOST_CHECK_THROW(coordinator.installTrainingDeltaKey(4, key), std::invalid_argument);
+  writer.installTrainingDeltaKey(1, key);
+  BOOST_CHECK_THROW(writer.installTrainingDeltaKey(1, otherKey), std::invalid_argument);
+  peer.installTrainingDeltaKey(2, otherKey);
+  coordinator.installTrainingDeltaKey(2, otherKey);
+  const auto sealed = publish();
+  const auto& segment = sealed.segments.at(0);
+  const auto open = [&] (ProviderGroupCoordinator& group) {
+    return group.openSegment(sealed.manifest, segment, segment.dataName);
+  };
+  BOOST_CHECK_THROW(open(peer), std::runtime_error);
+  BOOST_CHECK_THROW(open(coordinator), std::runtime_error);
+  BOOST_CHECK_THROW(peer.acceptSegment(sealed.manifest, segment, segment.dataName),
+                    std::runtime_error);
+  coordinator.installTrainingDeltaKey(1, key);
+  BOOST_CHECK(open(coordinator) == plaintext);
+  const auto accepted =
+    coordinator.acceptAndOpenSegment(sealed.manifest, segment, segment.dataName);
+  BOOST_CHECK(accepted.first == DataSegmentReplayWindow::Result::Accepted);
+  BOOST_CHECK(accepted.second == plaintext);
+
+  // Ordinary broadcasts still work for both readers without a per-operation key.
+  const auto broadcast = sealCryptoFixture(coordinator, candidate, "0", "src", "dst",
+                                           "candidate", {plaintext}, 11);
+  const auto& data = broadcast.segments.at(0);
+  BOOST_CHECK(peer.openSegment(broadcast.manifest, data, data.dataName) == plaintext);
+  BOOST_CHECK(writer.openSegment(broadcast.manifest, data, data.dataName) == plaintext);
+
+  // A fresh installation drops the previous scope keys. A wrong scope key
+  // must fail authentication even for the designated reader with the epoch key.
+  coordinator.installCapability(capability.projectForProvider("/P0"), epochKey);
+  BOOST_CHECK_THROW(open(coordinator), std::runtime_error);
+  coordinator.installTrainingDeltaKey(1, otherKey);
+  BOOST_CHECK_THROW(open(coordinator), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(TrainingDeltaKeyRejectsAmbiguousEndpointsAndGroupMac)
+{
+  auto options = makeCoordinatorOptions();
+  options.localProvider = "/P0";
+  const std::vector<GroupMemberV1> members{
+    {"/P0", 0, "a", "/P0/t", true}, {"/P1", 1, "b", "/P1/t", true},
+    {"/P2", 2, "c", "/P2/t", true}};
+  const ndn::Buffer key(32);
+  ProviderGroupCoordinator group(options);
+  group.createCapability("/request/fedavg", "attempt-1", "plan", "group-1", 1, members,
+    {{1, "DELTA", {"1", "2"}, {"0"}, "layout", 16, 4},
+     {2, "DELTA", {"1"}, {"0", "2"}, "layout", 16, 4},
+     {3, "DELTA", {"0"}, {"0"}, "layout", 16, 4}}, 32, 100, 500);
+  BOOST_CHECK_THROW(group.installTrainingDeltaKey(1, key), std::invalid_argument);
+  BOOST_CHECK_THROW(group.installTrainingDeltaKey(2, key), std::invalid_argument);
+  BOOST_CHECK_THROW(group.installTrainingDeltaKey(3, key), std::invalid_argument);
+  options.groupMac = true;
+  ProviderGroupCoordinator macGroup(options);
+  macGroup.createCapability("/request/fedavg", "attempt-2", "plan", "group-2", 2, members,
+    {{1, "DELTA", {"1"}, {"0"}, "layout", 16, 4}}, 32, 100, 500);
+  BOOST_CHECK_THROW(macGroup.installTrainingDeltaKey(1, key), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(CoordinatorSealsAndVerifiesBoundedOperation)
 {
   auto options = makeCoordinatorOptions();
@@ -1485,6 +1586,60 @@ BOOST_AUTO_TEST_CASE(CoordinatorBindsPlanDeclaredExactNamesAndManifestAuthentica
     sealed.manifest, sealed.segments[0], names[0]));
   BOOST_CHECK_THROW(consumer.openSegment(
     sealed.manifest, sealed.segments[0], names[1]), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(ManifestReceiptMustBelongToTheDeclaredProducer)
+{
+  ndn::security::KeyChain keys("pib-memory:manifest", "tpm-memory:manifest");
+  const auto certificate = [&] (const char* provider) {
+    return keys.createIdentity(ndn::Name(provider), ndn::EcKeyParams(256))
+      .getDefaultKey().getDefaultCertificate();
+  };
+  const auto writer = certificate("/provider/P0");
+  const auto peer = certificate("/provider/P1");
+  const auto sign = [&] (const auto& signer, const ProviderGroupBytes& bytes) {
+    ndn::Data receipt(ndn::Name(signer.getIdentity()).append("DI-TRAINING-MANIFEST")
+                      .append(sha256TensorBytes(bytes)));
+    receipt.setContent(ndn::span<const std::uint8_t>(bytes.data(), bytes.size()));
+    keys.sign(receipt, ndn::security::signingByCertificate(signer));
+    const auto& wire = receipt.wireEncode();
+    return ProviderGroupBytes(wire.begin(), wire.end());
+  };
+  auto options = makeCoordinatorOptions();
+  options.signManifest = [&] (const auto& bytes) { return sign(writer, bytes); };
+  ProviderGroupCoordinator producer(options);
+  const auto capability = producer.createCapability(
+    "/request/manifest", "attempt-1", "plan", "group-1", 1,
+    {{"/provider/P0", 0, "a", "/provider/P0/t"}, {"/provider/P1", 1, "b", "/provider/P1/t"}},
+    {makeGroupOperation()}, 32, 100, 500);
+  const auto sealed = sealCryptoFixture(producer, makeGroupOperation(), "0", "src", "dst",
+                                        "tensor", {{'a', 'b'}}, 10);
+  // The weaker group-wide callback must never override a producer-specific rejection.
+  options.verifyManifest = [] (const auto&, const auto&) { return true; };
+  options.verifyProducerManifest = [&] (const std::string& provider,
+                                        const ProviderGroupBytes& bytes,
+                                        const ProviderGroupBytes& signature) {
+    const ndn::Data receipt{
+      ndn::Block(ndn::span<const std::uint8_t>(signature.data(), signature.size()))};
+    const auto& content = receipt.getContent();
+    const auto& expected = provider == writer.getIdentity().toUri() ? writer : peer;
+    return provider == expected.getIdentity().toUri() &&
+           std::equal(bytes.begin(), bytes.end(), content.value_begin(), content.value_end()) &&
+           ndn::security::verifySignature(receipt, expected);
+  };
+  ProviderGroupCoordinator reader(options);
+  reader.installCapability(capability, ProviderGroupBytes(32, 0x5a));
+  auto foreign = sealed.manifest;
+  const auto bytes = foreign.canonicalBytes(false);
+  foreign.producerSignature = sign(peer, bytes);
+  BOOST_REQUIRE(reader.verifyTensorObjectManifest(bytes, foreign.producerSignature, "1"));
+  BOOST_CHECK(!reader.verifyTensorObjectManifest(bytes, foreign.producerSignature, "0"));
+  BOOST_CHECK(!reader.verifyTensorObjectManifest(bytes, foreign.producerSignature));
+  BOOST_CHECK(!reader.verifyTensorObjectManifest(bytes, foreign.producerSignature, "9"));
+  const auto& segment = sealed.segments.at(0);
+  BOOST_CHECK_THROW(reader.openSegment(foreign, segment, segment.dataName), std::runtime_error);
+  BOOST_CHECK(reader.openSegment(sealed.manifest, segment, segment.dataName) ==
+              ProviderGroupBytes({'a', 'b'}));
 }
 
 BOOST_AUTO_TEST_CASE(CoordinatorUsesRsaWrappedEpochKeyAndWireBundle)

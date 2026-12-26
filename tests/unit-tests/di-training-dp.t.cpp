@@ -31,6 +31,7 @@
 #include "tests/fixtures/spec294/training-models.hpp"
 #include "tests/fixtures/spec294/training-oracle.hpp"
 #include "tests/fixtures/spec294/training-runtime-fixture.hpp"
+#include "tests/fixtures/spec294/training-session-transport.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -57,15 +58,12 @@ namespace {
 
 using namespace ndnsf::di::training_fixture;
 
-/** Current attempt every admitted session, edge and object is bound to. */
-constexpr std::uint64_t ATTEMPT_EPOCH = 1;
+using training_session_fixture::ATTEMPT_EPOCH;
+using training_session_fixture::parameterByteSizes;
+using training_session_fixture::roleIndexOf;
+
 /** Header of the fixture-owned shard file. */
 constexpr char SHARD_FILE_MAGIC[] = "ndnsf-di-training-shard-file-v1";
-/** Protected dependency profile every sealed training edge carries. */
-constexpr char TRAINING_SECURITY_PROFILE[] = "NDNSF_DATA_V1";
-/** Segment count sealed into every projected training endpoint. */
-constexpr std::size_t TRAINING_SEGMENT_COUNT = 8;
-
 // ---------------------------------------------------------------------------
 // Shard files owned by this suite
 // ---------------------------------------------------------------------------
@@ -285,19 +283,6 @@ portWidth(const TrainingInputPort& port)
   return port.shape.size() == 2 ? static_cast<std::size_t>(port.shape[1]) : std::size_t{1};
 }
 
-std::vector<std::uint64_t>
-parameterByteSizes(const TrainingLayout& layout)
-{
-  std::vector<std::uint64_t> sizes;
-  for (const auto& parameter : layout.parameters) {
-    std::uint64_t elements = 1;
-    for (const auto dimension : parameter.shape)
-      elements *= static_cast<std::uint64_t>(dimension);
-    sizes.push_back(elements * sizeof(float));
-  }
-  return sizes;
-}
-
 // ---------------------------------------------------------------------------
 // Sealed plan, program and projected sealed edges
 // ---------------------------------------------------------------------------
@@ -477,62 +462,10 @@ makeDpFixture(const FixtureDirectory& fixture, const std::string& stem,
   return result;
 }
 
-std::uint64_t
-roleIndexOf(const NativeTrainingPlanV1& plan, const std::string& role)
+training_session_fixture::Projection
+projection(const DpFixture& fixture)
 {
-  const auto roles = plan.roles();
-  const auto found = std::find(roles.begin(), roles.end(), role);
-  if (found == roles.end())
-    throw std::invalid_argument("training plan has no such role: " + role);
-  return static_cast<std::uint64_t>(found - roles.begin());
-}
-
-/**
- * Project one sealed training edge of the plan for one reader.
- *
- * Every fact the object name commits to comes from the sealed plan edge and the
- * writer's own role, so the writer's output projection and every reader's input
- * projection instantiate the identical sealed object name.
- */
-DependencyEdge
-makeSealedTrainingEdge(const DpFixture& fixture, const NativeTrainingPlanEdgeV1& sealed,
-                       const std::string& reader)
-{
-  const auto writer = sealed.writers.front();
-  NativeTensorEndpointV3 endpoint;
-  endpoint.producerNamespace = "/provider-" + writer;
-  endpoint.requester = "/requester";
-  endpoint.requestId = fixture.requestId;
-  endpoint.attempt = ATTEMPT_EPOCH;
-  endpoint.planDigest = fixture.bindings.front().planDigest;
-  endpoint.groupId = "training-group";
-  endpoint.groupEpoch = "epoch-1";
-  endpoint.dependencyId = "training/" + sealed.operationKind + "/" + writer;
-  endpoint.operation = sealed.operationKind;
-  endpoint.round = 0;
-  endpoint.sourceKind = "ROLE";
-  endpoint.producerRole = writer;
-  endpoint.producerRank = roleIndexOf(*fixture.plan, writer);
-  endpoint.consumerRole = reader;
-  endpoint.consumerRoles = sealed.readers;
-  endpoint.tensorId = "training/" + sealed.operationKind;
-  endpoint.bundleTensorNames = {"training/" + sealed.operationKind};
-  endpoint.tensorDigest = nativePlanningDigest("tensor-" + sealed.operationKind + "-" + writer);
-  endpoint.layoutDigest = fixture.program.layoutDigest();
-  endpoint.targetLayoutDigest = fixture.program.layoutDigest();
-  endpoint.microbatch = 0;
-  endpoint.segmentCount = TRAINING_SEGMENT_COUNT;
-  endpoint.manifestDigest = nativePlanningDigest("manifest-" + sealed.operationKind + "-" +
-                                                 writer);
-  endpoint.securityProfile = TRAINING_SECURITY_PROFILE;
-  endpoint.noProgressDeadlineMs = 30000;
-  endpoint.hardDeadlineMs = 60000;
-  endpoint.namingStepId = "training";
-  endpoint.namingPortId = "training/" + sealed.operationKind;
-  endpoint.endpointDigest = detail::tensorEndpointDigest(endpoint);
-  return projectTensorEndpoint(endpoint,
-    "training/" + sealed.operationKind + "/" + writer + "/" + reader,
-    endpoint.producerNamespace);
+  return {*fixture.plan, fixture.requestId, fixture.bindings.front().planDigest};
 }
 
 const NativeTrainingPlanEdgeV1&
@@ -549,7 +482,7 @@ DependencyEdge
 sealedOutputEdge(const DpFixture& fixture, const std::string& role, const std::string& kind)
 {
   const auto& sealed = sealedPlanEdge(fixture, kind, role);
-  return makeSealedTrainingEdge(fixture, sealed, sealed.readers.front());
+  return makeSealedTrainingEdge(projection(fixture), sealed, sealed.readers.front());
 }
 
 /** The sealed projected edge one role reads for one kind and writer. */
@@ -557,7 +490,7 @@ DependencyEdge
 sealedInputEdge(const DpFixture& fixture, const std::string& role, const std::string& kind,
                 const std::string& writer)
 {
-  return makeSealedTrainingEdge(fixture, sealedPlanEdge(fixture, kind, writer), role);
+  return makeSealedTrainingEdge(projection(fixture), sealedPlanEdge(fixture, kind, writer), role);
 }
 
 /** The sealed object name one reader instantiates for one step and bucket. */
@@ -565,27 +498,6 @@ std::string
 derivedObjectName(const DependencyEdge& sealed, std::uint64_t step, std::uint64_t bucket)
 {
   return deriveTrainingObjectEdge(sealed, step, bucket).plannedDataName;
-}
-
-NativeTrainingTransport
-makeTransport(const DpFixture& fixture, std::uint64_t roleIndex,
-              const std::shared_ptr<DependencyIo>& io)
-{
-  const auto role = fixture.plan->roles()[static_cast<std::size_t>(roleIndex)];
-  NativeTrainingTransport transport;
-  transport.io = io;
-  transport.sessionId = "dp-session-" + fixture.stem;
-  for (const auto& sealed : fixture.plan->edges) {
-    const auto writer = sealed.writers.front();
-    if (writer == role) {
-      transport.outputs.push_back(makeSealedTrainingEdge(fixture, sealed, sealed.readers.front()));
-    }
-    else if (std::find(sealed.readers.begin(), sealed.readers.end(), role) !=
-             sealed.readers.end()) {
-      transport.inputs.push_back(makeSealedTrainingEdge(fixture, sealed, role));
-    }
-  }
-  return transport;
 }
 
 // ---------------------------------------------------------------------------
@@ -926,7 +838,8 @@ makeSession(const DpFixture& fixture, std::uint64_t roleIndex, DpSessions& owner
     (*logs)[index].push_back(report);
   });
   if (fixture.plan->spec.replicas > 1)
-    session->attachTransport(makeTransport(fixture, roleIndex, owner.io));
+    session->attachTransport(makeTransport(projection(fixture), roleIndex, owner.io,
+                                           "dp-session-" + fixture.stem));
   return session;
 }
 
@@ -1135,6 +1048,8 @@ flattenMlpGradient(const MlpGradient& gradient)
   return result;
 }
 
+enum class UpdateVariant { EXACT, ONLY_B, SKIP_BATCH, APPLY_TWICE };
+
 /**
  * Centralized reference: one FP64 loop over the global sample set, one summed
  * gradient per global step, one division by the step's total valid samples and
@@ -1143,10 +1058,13 @@ flattenMlpGradient(const MlpGradient& gradient)
 std::vector<double>
 centralMlpReference(bool lora, const std::vector<TrainingSample>& global,
                     const std::vector<double>& initial, std::uint64_t steps,
-                    std::uint64_t batch, double learningRate)
+                    std::uint64_t batch, double learningRate,
+                    UpdateVariant variant = UpdateVariant::EXACT)
 {
   auto theta = initial;
   for (std::uint64_t step = 0; step < steps; ++step) {
+    if (variant == UpdateVariant::SKIP_BATCH && step == 1)
+      continue;
     const auto rows = oracleBatch(global, step * batch, batch);
     const auto reference = lora ? loraMlpReference(theta) : fullMlpReference(theta);
     const auto effective = mlpGradient(reference, rows.features, rows.labels, rows.mask, rows.rows);
@@ -1159,8 +1077,13 @@ centralMlpReference(bool lora, const std::vector<TrainingSample>& global,
     auto flat = flattenMlpGradient(gradient);
     for (auto& value : flat)
       value /= static_cast<double>(rows.rows);
-    for (std::size_t index = 0; index < theta.size(); ++index)
+    for (std::size_t index = 0; index < theta.size(); ++index) {
+      if (variant == UpdateVariant::ONLY_B && (index < 4 || (index >= 10 && index < 16)))
+        continue;
       theta[index] = sgdUpdate(theta[index], flat[index], learningRate);
+      if (variant == UpdateVariant::APPLY_TWICE && step == 1)
+        theta[index] = sgdUpdate(theta[index], flat[index], learningRate);
+    }
   }
   return theta;
 }
@@ -1340,31 +1263,35 @@ BOOST_AUTO_TEST_CASE(DpTwoRoleScalarExampleMatchesTheCentralizedReference)
 // Equal global batch across DP-1, DP-2 and DP-4
 // ---------------------------------------------------------------------------
 
-BOOST_AUTO_TEST_CASE(EqualGlobalBatchAcrossDpOneTwoAndFourMatchesTheCentralizedReference)
+static void
+checkGlobalBatchAcrossReplicas(bool lora)
 {
-  // One global sample set of 48 rows, four global steps of 12 rows.  Every
-  // degree reads exactly the same global rows per step; only the per-role split
-  // differs, and it is unequal with tail microbatches.
-  const auto global = mlpGlobalSamples(48);
-  const auto initial = flattenInitial(mlpInitialValues(false));
-  const auto reference = centralMlpReference(false, global, initial, 4, 12, 0.05);
-  const auto referencePredictions = mlpPredictions(false, reference, probeFeatures(global, 4), 4);
+  // Preserve the original 12-row full-parameter case. LoRA uses the installed
+  // matrix: four adjacent ranges of 1, 2, 3 and 4 rows, with K=5.
+  const std::uint64_t rows = lora ? 10 : 12;
+  const auto global = mlpGlobalSamples(4 * rows);
+  const auto initial = flattenInitial(mlpInitialValues(lora));
+  const auto reference = centralMlpReference(lora, global, initial, 4, rows, 0.05);
+  const auto referencePredictions = mlpPredictions(lora, reference, probeFeatures(global, 4), 4);
 
-  const auto makeShape = [] (std::uint64_t replicas, std::vector<std::uint64_t> counts) {
+  const auto makeShape = [lora] (std::uint64_t replicas, std::vector<std::uint64_t> counts) {
     DpShape shape;
     shape.replicas = replicas;
     shape.steps = 4;
     shape.roleStepCounts = std::move(counts);
     shape.batchRows = 2;
-    shape.accumulation = 6;
+    shape.accumulation = lora ? 5 : 6;
     shape.learningRate = 0.05;
     return shape;
   };
 
   FixtureDirectory directory;
-  const auto dp1 = makeFullMlpFixture(directory, "dp1", makeShape(1, {12}), global);
-  const auto dp2 = makeFullMlpFixture(directory, "dp2", makeShape(2, {7, 5}), global);
-  const auto dp4 = makeFullMlpFixture(directory, "dp4", makeShape(4, {5, 4, 2, 1}), global);
+  const auto makeFixture = lora ? makeLoraMlpFixture : makeFullMlpFixture;
+  const auto dp1 = makeFixture(directory, "dp1", makeShape(1, {rows}), global);
+  const auto dp2 = makeFixture(directory, "dp2", lora ? makeShape(2, {3, 7})
+                                                     : makeShape(2, {7, 5}), global);
+  const auto dp4 = makeFixture(directory, "dp4", lora ? makeShape(4, {1, 2, 3, 4})
+                                                     : makeShape(4, {5, 4, 2, 1}), global);
 
   std::vector<std::vector<float>> results;
   std::vector<std::vector<float>> predictions;
@@ -1421,6 +1348,38 @@ BOOST_AUTO_TEST_CASE(EqualGlobalBatchAcrossDpOneTwoAndFourMatchesTheCentralizedR
   // The update really moved the parameters away from the sealed initial values.
   const auto initialFlat = std::vector<float>(initial.begin(), initial.end());
   BOOST_CHECK(maxDifference(results[2], initialFlat) > 1e-3);
+  if (lora) {
+    // The short run's A updates are smaller than the accumulated FP32
+    // tolerance. Check that both A tensors actually moved, independently
+    // of the numerical bound, and reject a B-only run by that same check.
+    const auto movedBothA = [&initialFlat] (const auto& state) {
+      return !std::equal(initialFlat.begin(), initialFlat.begin() + 4, state.begin()) &&
+             !std::equal(initialFlat.begin() + 10, initialFlat.begin() + 16, state.begin() + 10);
+    };
+    const auto onlyB = centralMlpReference(true, global, initial, 4, rows, 0.05,
+                                           UpdateVariant::ONLY_B);
+    BOOST_CHECK(!movedBothA(onlyB));
+    for (const auto& actual : results)
+      BOOST_CHECK(movedBothA(actual));
+    for (const auto variant : {UpdateVariant::SKIP_BATCH, UpdateVariant::APPLY_TWICE}) {
+      const auto incorrect = centralMlpReference(true, global, initial, 4, rows, 0.05, variant);
+      for (const auto& actual : results)
+        BOOST_CHECK_GT(maxViolation(actual, incorrect, 5e-5, 5e-4), 1.0);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Full parameters and LoRA each match a central FP64 run across all degrees.
+
+BOOST_AUTO_TEST_CASE(EqualGlobalBatchAcrossDpOneTwoAndFourMatchesTheCentralizedReference)
+{
+  checkGlobalBatchAcrossReplicas(false);
+}
+
+BOOST_AUTO_TEST_CASE(LoraEqualGlobalBatchAcrossDpOneTwoAndFourMatchesTheCentralizedReference)
+{
+  checkGlobalBatchAcrossReplicas(true);
 }
 
 // ---------------------------------------------------------------------------

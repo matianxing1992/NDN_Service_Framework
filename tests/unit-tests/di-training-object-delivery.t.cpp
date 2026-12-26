@@ -1042,6 +1042,30 @@ BOOST_AUTO_TEST_CASE(GradientObjectCarriesControlAndExactlyOneValueTensor)
   }), "training gradient object requires its values");
 }
 
+BOOST_AUTO_TEST_CASE(OnlyAnExplicitRestoreAcceptsSnapshotBytesOnTheInitialStart)
+{
+  const std::string name = "training/START/step/0";
+  auto facts = startFacts();
+  facts.parentVersion = 0;
+  const std::vector<std::uint8_t> snapshot{1, 0, 255, 4};
+  const auto bundle = encodeTrainingObject(name, facts, {}, {}, snapshot);
+  const auto admission = admitTrainingObject(bundle, "START", snapshot.size());
+  BOOST_REQUIRE_EQUAL(admission.tensors.size(), 2U);
+  const auto& bytes = admission.tensors.front().payload;
+  BOOST_CHECK_EQUAL_COLLECTIONS(bytes.data(), bytes.data() + bytes.size(),
+                                snapshot.begin(), snapshot.end());
+  BOOST_CHECK_EQUAL(rejectionOf([&] {
+    admitTrainingObject(bundle, "START");
+  }), "training object tensor count differs from its kind");
+  BOOST_CHECK_EQUAL(rejectionOf([&] {
+    admitTrainingObject(bundle, "START", snapshot.size() - 1);
+  }), "training START snapshot exceeds its sealed extent or type");
+  facts.parentVersion = 2;
+  BOOST_CHECK_EQUAL(rejectionOf([&] {
+    encodeTrainingObject(name, facts, {}, {}, snapshot);
+  }), "only the initial training START can carry a snapshot");
+}
+
 BOOST_AUTO_TEST_CASE(ControlOnlyObjectCarriesNoValueTensor)
 {
   const std::string bundleName = "training/DECISION/step/0";

@@ -5,6 +5,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 
+#include <ndn-cxx/security/certificate.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -128,6 +130,15 @@ struct NativeTrainingProviderConfig
   /** Producer-owned name prefix of this Provider's immutable snapshots. It must
    *  lie under the saver identity. */
   std::string producerPrefix;
+  /** The serving Provider's encryption identity. Each restore opens its own
+   *  KeyChain on the worker, without borrowing the Face's KeyChain. */
+  struct CheckpointKeys
+  {
+    ndn::security::Certificate certificate;
+    std::string pibLocator;
+    std::string tpmLocator;
+  };
+  std::optional<CheckpointKeys> checkpointKeys;
   /** Restricted directory of the restart-surviving decision records. Empty
    *  means this Provider keeps no decision record. */
   std::filesystem::path decisionLogDirectory;
@@ -152,6 +163,9 @@ struct NativeTrainingRoleAdmission
   std::string role;
   std::string requestId;
   std::uint64_t attemptEpoch = 0;
+  /** Authenticated caller and absolute Selection expiry of this attempt. */
+  std::string requesterIdentity;
+  std::uint64_t requestDeadlineMs = 0;
   /** Adapter identity the prepared training graph was prepared for. */
   std::string adapterId;
   /** Encoded program material delivered by the admitted request. */
@@ -178,10 +192,6 @@ struct NativeTrainingRoleAdmission
     std::optional<std::chrono::steady_clock::time_point> local;
   };
   Deadlines deadlines;
-  /** Reports whether the original attempt of an explicitly restored snapshot
-   *  may still continue. A restore is refused while it returns true. Required
-   *  whenever the sealed plan names a snapshot to restore. */
-  std::function<bool()> originalAttemptActive;
 };
 
 /**
@@ -196,6 +206,12 @@ struct NativeTrainingRoleAdmission
 std::shared_ptr<NativeTrainingDirectoryShardSource>
 makeNativeTrainingShardSource(const NativeTrainingProviderConfig& config,
                               const NativeTrainingRoleBindingV1& binding);
+
+/** Bind the local decision log and, only at the admitted coordinator, the
+ *  online saver's protected checkpoint ports. */
+NativeTrainingCheckpointing
+makeNativeTrainingCheckpointing(const NativeTrainingRoleAdmission& admission,
+                                const NativeTrainingProviderConfig& config);
 
 /**
  * Build the bound session runner of one admitted training role.

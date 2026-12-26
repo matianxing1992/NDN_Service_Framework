@@ -170,6 +170,9 @@ struct ProviderGroupCoordinatorOptions
   std::weak_ptr<NativeWorkStatistics> workStatistics;
   /** Issuer only. Requires an affirmative offer from every group member. */
   bool groupMac = false;
+  /** Verify the receipt against the admitted writer of this specific object. */
+  std::function<bool(const std::string&, const ProviderGroupBytes&,
+                     const ProviderGroupBytes&)> verifyProducerManifest;
 };
 
 struct SealedCollectiveOperationV1
@@ -220,6 +223,10 @@ public:
   installCapability(GroupCapabilityV1 capability,
                     ProviderGroupBytes epochKey,
                     bool verifySignature = true);
+
+  /** Bind the Selection scope key shared only by a Delta writer and its coordinator. */
+  void
+  installTrainingDeltaKey(std::uint64_t operationIndex, const ndn::Buffer& key);
 
   const GroupCapabilityV1& capability() const;
   bool hasCapability() const noexcept;
@@ -331,7 +338,8 @@ public:
 
   bool
   verifyTensorObjectManifest(const ProviderGroupBytes& signingBytes,
-                             const ProviderGroupBytes& signature) const;
+                             const ProviderGroupBytes& signature,
+                             std::string_view producerRank = {}) const;
 
   /** EP3 compact envelope bytes excluding ciphertext. Verified by the codec. */
   static constexpr std::size_t EP_SEGMENT_OVERHEAD = 95;
@@ -574,7 +582,8 @@ private:
                     ndn::span<const std::uint8_t>* borrowedCiphertext,
                     bool directionMac = false);
 
-  RuntimeKeySnapshot captureRuntimeKey() const;
+  RuntimeKeySnapshot
+  captureRuntimeKey(std::string_view kind = {}, std::uint64_t operationIndex = 0) const;
   bool runtimeKeyActive(const RuntimeKeySnapshot& snapshot) const;
   bool runtimeKeyActiveLocked(const RuntimeKeySnapshot& snapshot) const;
   bool deadlineExpiredLocked(std::uint64_t nowMs) const;
@@ -621,6 +630,7 @@ private:
   GroupCapabilityV1 m_capability;
   std::unique_ptr<OperationLookupIndex> m_operationIndex;
   ProviderGroupBytes m_epochKey;
+  std::map<std::uint64_t, ProviderGroupBytes> m_trainingDeltaKeys;
   bool m_hasCapability = false;
   mutable ProviderGroupBytes m_edgeSaltCache;
   std::atomic<bool> m_cancelled{false};

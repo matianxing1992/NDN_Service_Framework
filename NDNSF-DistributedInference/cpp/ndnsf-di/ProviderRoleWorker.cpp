@@ -1838,6 +1838,7 @@ ProviderRoleWorker::execute(WorkItem& item)
       // fence the ordinary role path uses, before it reads any sample.
       if (!session->started()) {
         session->setExecutionGuard(item.executionGuard);
+        session->setWorkStatistics(item.role.workStatistics);
         if (item.role.training && item.role.training->spec.replicas > 1) {
           // A multi-replica role carries its sealed edges on the existing
           // protected dependency path. Only the sealed training edges travel;
@@ -1878,10 +1879,12 @@ ProviderRoleWorker::execute(WorkItem& item)
           terminal.payload = session->terminalResult();
           terminal.expectedBytes = terminal.payload.size();
           result.outputsByScope.emplace(NATIVE_TRAINING_RESULT_SCOPE, std::move(terminal));
-          promise->settle(std::move(result));
-          // Every retained object goes with the request: no weight, gradient,
-          // cursor or optimizer state can reach a later request.
+          // The finalizer and the waiting caller may use the returned runner
+          // immediately. Drain the session before either can observe completion.
           session->release();
+          if (!session->releaseFailure().empty())
+            throw std::runtime_error("training release failed: " + session->releaseFailure());
+          promise->settle(std::move(result));
           return;
         }
         // Wait: park this unit on the bounded dependency wait scheduler and

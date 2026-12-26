@@ -766,6 +766,21 @@ BOOST_AUTO_TEST_CASE(OneRequestRunsFourGlobalStepsAndSettlesOneValidatedResult)
   BOOST_CHECK(values == expectedParameters(operation));
   BOOST_CHECK_LE(terminal.payload.size(), plan.spec.maxResultBytes);
 
+  auto tampered = encoded;
+  tampered["parameter_digest"] = nativePlanningDigest("another parameter table");
+  const auto changed = nativeCanonicalJson(tampered);
+  requesterResult.payload.assign(changed.begin(), changed.end());
+  BOOST_CHECK_EXCEPTION(requesterResult.training(), DiError, [] (const DiError& error) {
+    return error.code() == "TRAINING_RESULT_PARAMETER_MISMATCH";
+  });
+  tampered = encoded;
+  tampered["restored_version"] = 2;
+  const auto forged = nativeCanonicalJson(tampered);
+  requesterResult.payload.assign(forged.begin(), forged.end());
+  BOOST_CHECK_EXCEPTION(requesterResult.training(), DiError, [] (const DiError& error) {
+    return error.code() == "TRAINING_RESULT_STATE_MISMATCH";
+  });
+
   // A training role reads no dependency edge and publishes none.
   BOOST_CHECK_EQUAL(io->prefetches(), 0U);
   BOOST_CHECK_EQUAL(io->publishes(), 0U);

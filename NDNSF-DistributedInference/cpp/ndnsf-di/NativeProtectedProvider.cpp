@@ -220,13 +220,10 @@ void installNativeProviderGroupCoordinatorFactory(
       ProviderGroupCoordinatorOptions groupOptions;
       groupOptions.workStatistics = statistics;
       groupOptions.localProvider = localProvider;
-      // A selection-provisioned Provider installs this factory with an empty
-      // startup plan, so the sealed plan's manifest requirement is only visible
-      // here. A capability that carries a sealer signature and no group MAC is
-      // manifest-authenticated: the requester sealed it with its own ECDSA
-      // receipt, which only the manifest verifier can check.
+      // Static and Selection-provisioned plans both specify the authentication
+      // profile. Ordinary TP capabilities also carry a nonempty sealer MAC.
       const bool manifestAuth = manifestAuthentication ||
-        (!capability.groupMac && !capability.sealerSignature.empty());
+        fields.count("trainingManifestAuthentication") != 0;
       if (manifestAuth) {
         // A manifest-authenticated capability never authenticates with a group
         // MAC, and this Provider must own an ECDSA signer for its own manifests.
@@ -240,9 +237,6 @@ void installNativeProviderGroupCoordinatorFactory(
         if (certificate.getIdentity() != ndn::Name(localProvider) ||
             ndn_service_framework::getCertificateKeyType(certificate) != ndn::KeyType::EC)
           throw std::runtime_error("DI_TRAINING_MANIFEST_SIGNER_REQUIRED");
-        std::vector<ndn::Name> members;
-        for (const auto& member : capability.orderedMembers)
-          members.push_back(ndn::Name(member.provider));
         // Only the authenticated requester may seal this capability; a group
         // member signature cannot replace the sealer's.
         const std::vector<ndn::Name> sealer{ctx.requesterName()};
@@ -251,11 +245,11 @@ void installNativeProviderGroupCoordinatorFactory(
             return signGroupReceipt(*keyChain, certificate, ndn::Name(localProvider),
               "DI-TRAINING-MANIFEST", bytes);
           };
-        groupOptions.verifyManifest =
-          [keyChain, members] (const ProviderGroupBytes& bytes,
-                               const ProviderGroupBytes& signature) {
-            return verifyGroupReceipt(*keyChain, "DI-TRAINING-MANIFEST", members,
-                                      bytes, signature);
+        groupOptions.verifyProducerManifest =
+          [keyChain] (const std::string& writer, const ProviderGroupBytes& bytes,
+                      const ProviderGroupBytes& signature) {
+            return verifyGroupReceipt(*keyChain, "DI-TRAINING-MANIFEST",
+                                      {ndn::Name(writer)}, bytes, signature);
           };
         groupOptions.signCapability =
           [keyChain, certificate, localProvider] (const ProviderGroupBytes& bytes) {

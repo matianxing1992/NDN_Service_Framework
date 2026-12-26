@@ -236,18 +236,16 @@ kindFields(const std::string& kind)
     {"APPLIED", {"version", "candidate_digest"}},
     {"ADVANCE", {"version", "candidate_digest", "final"}},
     {"COMPLETE", {"version", "advance_digest"}}};
-  static std::map<std::string, std::set<std::string>> cache;
-  const auto found = extra.find(kind);
-  if (found == extra.end()) {
+  static const auto fields = [] {
+    auto result = extra;
+    for (auto& entry : result)
+      entry.second.insert(common.begin(), common.end());
+    return result;
+  }();
+  const auto found = fields.find(kind);
+  if (found == fields.end())
     throw std::invalid_argument("training object kind is unsupported: " + kind);
-  }
-  const auto cached = cache.find(kind);
-  if (cached != cache.end()) {
-    return cached->second;
-  }
-  auto fields = common;
-  fields.insert(found->second.begin(), found->second.end());
-  return cache.emplace(kind, std::move(fields)).first->second;
+  return found->second;
 }
 
 } // namespace
@@ -508,14 +506,25 @@ trainingValueDigest(const std::vector<float>& values)
 TensorBundle
 encodeTrainingObject(const std::string& bundleName, const TrainingObjectFacts& facts,
                      const std::vector<float>& values,
-                     const std::shared_ptr<NativeWorkStatistics>& statistics)
+                     const std::shared_ptr<NativeWorkStatistics>& statistics,
+                     const std::vector<std::uint8_t>& snapshot)
 {
   const auto controlWire = nativeCanonicalJson(encodeTrainingObjectFacts(facts));
   if (controlWire.size() > TRAINING_OBJECT_CONTROL_MAX_BYTES) {
     throw std::invalid_argument("training object control exceeds its bound");
   }
   std::vector<NamedTensor> tensors;
-  if (!values.empty()) {
+  if (!snapshot.empty()) {
+    if (facts.kind != "START" || facts.parentVersion != 0 || !values.empty())
+      throw std::invalid_argument("only the initial training START can carry a snapshot");
+    NamedTensor value;
+    value.name = trainingObjectValueTensorName(bundleName);
+    value.elementType = TensorElementType::UInt8;
+    value.shape = {static_cast<std::int64_t>(snapshot.size())};
+    value.payload = snapshot;
+    tensors.push_back(std::move(value));
+  }
+  else if (!values.empty()) {
     if (values.size() != facts.elementCount) {
       throw std::invalid_argument("training object value count differs from its control");
     }
@@ -547,7 +556,8 @@ encodeTrainingObject(const std::string& bundleName, const TrainingObjectFacts& f
 }
 
 TrainingObjectAdmission
-admitTrainingObject(const TensorBundle& bundle, const std::string& expectedKind)
+admitTrainingObject(const TensorBundle& bundle, const std::string& expectedKind,
+                    std::uint64_t snapshotBound)
 {
   if (bundle.localTensors) {
     throw std::invalid_argument("training object must be admitted as its wire form");
@@ -555,7 +565,7 @@ admitTrainingObject(const TensorBundle& bundle, const std::string& expectedKind)
   const auto tensors = decodeTensorBundleViews(bundle);
   const auto controlName = trainingObjectControlTensorName(bundle.name);
   const auto valueName = trainingObjectValueTensorName(bundle.name);
-  const auto expectTensors = kindCarriesValues(expectedKind) ? 2U : 1U;
+  const auto expectTensors = (snapshotBound || kindCarriesValues(expectedKind)) ? 2U : 1U;
   if (tensors.size() != expectTensors) {
     throw std::invalid_argument("training object tensor count differs from its kind");
   }
@@ -581,7 +591,15 @@ admitTrainingObject(const TensorBundle& bundle, const std::string& expectedKind)
   const std::string wire(reinterpret_cast<const char*>(control->payload.data()),
                          control->payload.size());
   admission.facts = decodeTrainingObjectFacts(nativeParseJson(wire), expectedKind);
-  if (kindCarriesValues(expectedKind)) {
+  if (snapshotBound) {
+    if (expectedKind != "START" || admission.facts.parentVersion != 0 ||
+        values == nullptr || values->elementType != TensorElementType::UInt8 ||
+        values->shape.size() != 1 || values->shape.front() <= 0 ||
+        static_cast<std::uint64_t>(values->shape.front()) != values->payload.size() ||
+        values->payload.size() > snapshotBound)
+      throw std::invalid_argument("training START snapshot exceeds its sealed extent or type");
+  }
+  else if (kindCarriesValues(expectedKind)) {
     if (values == nullptr || values->elementType != TensorElementType::Float32 ||
         values->shape.size() != 1 || values->shape.front() < 0 ||
         static_cast<std::uint64_t>(values->shape.front()) != admission.facts.elementCount ||

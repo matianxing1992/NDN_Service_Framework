@@ -129,12 +129,14 @@ decodeTrainingObjectFacts(const NativeJson& control, const std::string& expected
 
 /**
  * Encode one training object: the canonical control tensor and, when `values`
- * is not empty, one float32 value tensor.
+ * is not empty, one float32 value tensor. An initial START may instead carry
+ * a UInt8 snapshot for the members of an explicit restore.
  */
 TensorBundle
 encodeTrainingObject(const std::string& bundleName, const TrainingObjectFacts& facts,
                      const std::vector<float>& values,
-                     const std::shared_ptr<NativeWorkStatistics>& statistics = {});
+                     const std::shared_ptr<NativeWorkStatistics>& statistics = {},
+                     const std::vector<std::uint8_t>& snapshot = {});
 
 /** One admitted training object. The views borrow the admitted bundle, which
  *  the caller keeps alive and unmoved until the values have been consumed. */
@@ -154,7 +156,8 @@ struct TrainingObjectAdmission
  * @throws std::invalid_argument on any disagreement.
  */
 TrainingObjectAdmission
-admitTrainingObject(const TensorBundle& bundle, const std::string& expectedKind);
+admitTrainingObject(const TensorBundle& bundle, const std::string& expectedKind,
+                    std::uint64_t snapshotBound = 0);
 
 /** Name of the value tensor of one training object bundle. */
 std::string

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a captured MiniNDN star before interpreting native inference timings."""
+"""Verify a captured MiniNDN star from a deployment or installed training evidence directory."""
 
 import argparse
 from collections import defaultdict
@@ -11,6 +11,22 @@ import re
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+def training_config(record):
+    """Use the installed training launcher's declared actors, including dormant leaves."""
+    require(record['schema'] == 'ndnsf-di-installed-training-minindn-v1', 'training record')
+    ids = record['identities']
+    require(len(ids['providers']) == record['providers'], 'training Provider cover')
+    actors = [dict(kind=kind, identity=ids[kind], node=node, external=False)
+              for kind, node in [('controller', 'router'), ('authority', 'router'),
+                                 ('requester', 'requester')]]
+    actors.extend(dict(kind='provider', identity=identity, node=f'provider{i}', external=False,
+                       skipped=record['scenario'] == 'missing-member' and i == 1)
+                  for i, identity in enumerate(ids['providers']))
+    nodes = [dict(id=name, host=name, nfd=dict(socket=f'/run/nfd/{name}.sock', port=6363))
+             for name in record['topology_nodes']]
+    return dict(nodes=nodes, actors=actors, network=dict(group=ids['group']), training=True)
 
 
 def check_snapshot(config, snapshot):
@@ -25,7 +41,8 @@ def check_snapshot(config, snapshot):
             endpoints <= leaves and all(not a['external'] for a in participants),
             'Requester and Providers require separate leaves')
     origins = defaultdict(set)
-    origins[group] = set(nodes)
+    training = config.get('training', False)
+    origins[group] = endpoints if training else set(nodes)
     for actor in config['actors']:
         if not actor['external']:
             for suffix in ('', '/KEY'):
@@ -33,6 +50,12 @@ def check_snapshot(config, snapshot):
     for route in config['network'].get('routes', []):
         origins[route['prefix']].add(route['to'])
     require(set(snapshot) == set(nodes) and router in nodes and len(leaves) >= 2, 'node cover')
+    if training:
+        fields = {'host', 'socket', 'pid', 'netns', 'status', 'links'}
+        require(all(fields <= row.keys() for row in snapshot.values()),
+                'training snapshot lacks NFD or interface evidence')
+        for key in ('pid', 'netns'):
+            require(len({row[key] for row in snapshot.values()}) == len(nodes), 'shared NFD ' + key)
     require(len({row['socket'] for row in snapshot.values()}) == len(nodes), 'shared socket')
     fast_port = nodes[router].get('fast_tensor_port')
     providers = {a['node']: a['identity'] + '/NDNSF-DI/tensor'
@@ -41,6 +64,9 @@ def check_snapshot(config, snapshot):
     for name, row in snapshot.items():
         require(row['socket'] == nodes[name]['nfd']['socket'] and
                 row['host'] == nodes[name]['host'], 'NFD binding ' + name)
+        if training:
+            require(row['pid'] > 0 and row['netns'] and row['status'].strip() and
+                    'local=unix://' + row['socket'] + ' ' in row['face'], 'NFD status ' + name)
         peers = leaves if name == router else {router}
         addresses = {}
         for link in row['links']:
@@ -90,16 +116,31 @@ def check_snapshot(config, snapshot):
             if uri.startswith(('unix://', 'internal://', 'null://', 'contentstore://', 'fd://')):
                 continue
             protocol, _, addr = uri.partition('://')
+            # Stock MiniNDN creates idle Ethernet and IP multicast faces on each link.
+            if training and 'multi-access' in line and re.fullmatch(
+                    r'ether://\[01:00:5e:00:17:aa\]|udp4://224\.0\.23\.170:56363|'
+                    r'udp6://\[ff02::1234%[^]]+\]:56363', uri):
+                require('in={0i 0d 0n 0B} out={0i 0d 0n 0B}' in line,
+                        'unexpected multicast traffic ' + name)
+                continue
             require(protocol == 'udp4' and addr in addresses, 'bypass face ' + name + ' ' + uri)
             peer = addresses[addr]
+            if training:
+                local = next(link['ip'] for link in row['links'] if link['peer'] == peer)
+                require(f'local=udp4://{local}:6363 ' in line, 'wrong local face ' + name)
             require(peer not in faces.values(), 'duplicate link face ' + name)
             faces[face] = peer
             pairs = re.findall(r'(?:in|out)=\{(\d+)i (\d+)d (\d+)n (\d+)B\}', line)
             require(len(pairs) == 2, 'face counters ' + name)
             traffic[name, peer] = (face, [int(v) for pair in pairs for v in pair])
         require(set(faces.values()) == peers, 'face cover ' + name)
-        require(any(line.startswith('prefix=' + group + ' strategy=/localhost/nfd/strategy/multicast')
+        sync = group + '/v=3' if training else group
+        require(any(line.startswith('prefix=' + sync + ' strategy=/localhost/nfd/strategy/multicast')
                     for line in row['strategy'].splitlines()), 'group strategy ' + name)
+        if training:
+            for prefix in [group] + [a['identity'] for a in config['actors']]:
+                require(f'prefix={prefix} strategy=/localhost/nfd/strategy/best-route/'
+                        in row['strategy'], f'Data strategy {name} {prefix}')
         rib, fib = defaultdict(set), defaultdict(set)
         for prefix, face in re.findall(r'prefix=(\S+)\s+nexthop=(\d+)', row['route']):
             if face in faces:
@@ -130,14 +171,31 @@ def check(config, before, after):
         keys = [direction + kind for direction in ('in', 'out')
                 for kind in ('Interests', 'Data', 'Nacks', 'Bytes')]
         delta['/'.join(edge)] = dict(zip(keys, increments))
+        if config.get('training'):
+            name, peer = edge
+            require(all(before[name][k] == after[name][k] for k in ('pid', 'netns')),
+                    'NFD changed ' + name)
+            start, end = [next(link for link in snap[name]['links'] if link['peer'] == peer)
+                          for snap in (before, after)]
+            require(all(start[k] == end[k] for k in ('interface', 'ip', 'peer_ip')),
+                    'link changed ' + str(edge))
+            for counter in ('rxBytes', 'txBytes'):
+                change = end[counter] - start[counter]
+                require(change >= 0, 'link counter reset ' + str(edge))
+                delta['/'.join(edge)][counter] = change
     for actor in config['actors']:
-        if actor['external'] or actor['node'] == 'router':
+        if actor['external'] or actor['node'] == 'router' or (config.get('training') and
+                                                              actor.get('skipped')):
             continue
         if actor['kind'] == 'provider' and (actor['node'], 'fast.router') in final:
             tensor = delta[actor['node'] + '/fast.router']
             require(tensor['outInterests'] + tensor['inInterests'] and
                     tensor['inData'] + tensor['outData'], 'missing Fast tensor traffic')
         counts = delta['router/' + actor['node']]
+        if config.get('training'):
+            for link in (counts, delta[actor['node'] + '/router']):
+                require(link['rxBytes'] and link['txBytes'] and link['inBytes'] and link['outBytes'],
+                        'missing link traffic ' + actor['node'])
         require(counts['inBytes'] and counts['outBytes'] and
                 counts['inInterests'] + counts['outInterests'] and
                 counts['inData'] + counts['outData'], 'missing relay traffic ' + actor['node'])
@@ -291,8 +349,12 @@ if __name__ == '__main__':
     directory = args.directory
     def load(name):
         return json.loads((directory / (name + '.json')).read_text())
-    config = (load('configuration') if (directory / 'configuration.json').exists()
-              else load('result')['deployment'])
+    if (directory / 'configuration.json').exists():
+        config = load('configuration')
+    elif (directory / 'result.json').exists():
+        config = load('result')['deployment']
+    else:
+        config = training_config(load('record'))
     before = load('forwarding-before')
     after = load('forwarding-after')
     result = check(config, before, after)

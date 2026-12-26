@@ -2415,7 +2415,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               manifest.hardDeadlineMs != edge.hardDeadlineMs ||
               (!manifest.compactContextRequired &&
                !m_groupCoordinator->verifyTensorObjectManifest(
-                 manifest.signingBytes(), manifest.producerSignature))) {
+                 manifest.signingBytes(), manifest.producerSignature, producerRank))) {
             throw std::runtime_error(
               "TensorObjectManifestV1 does not match mustFetch authority");
           }
@@ -2752,7 +2752,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           manifest.orderedSegmentDigests = std::move(collected.ciphertextDigests);
           const auto signingBytes = manifest.completeCompactContext();
           if (!m_groupCoordinator->verifyTensorObjectManifest(
-                signingBytes, manifest.producerSignature)) {
+                signingBytes, manifest.producerSignature, producerRank)) {
             throw std::runtime_error(
               "TensorObjectManifestV1 producer signature mismatch");
           }

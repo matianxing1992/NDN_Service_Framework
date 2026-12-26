@@ -2,7 +2,7 @@
 //
 // The cases drive the restart-surviving decision log, the restricted snapshot
 // store and real NativeTrainingSession instances of every sealed role of one
-// sealed synchronous-DP plan over a real ONNX Runtime training graph,
+// sealed DP or federated plan over a real ONNX Runtime training graph,
 // filesystem-backed shards and an in-memory DependencyIo double that carries
 // the sealed object names.  Expected values come from an independent FP64
 // AdamW loop over the same global sample set
@@ -11,10 +11,9 @@
 //
 // Scope boundary: the double replaces the NDNSF_DATA_V1 transport hop only.  It
 // enforces the sealed name and the sealed readers and models a lost, held,
-// late or already-published object.  It does not sign or verify packets.  A
-// cross-process restart is modelled by a fresh instance of the same store, log
-// or session over the same fixture-owned directory and the same plan, request
-// and attempt identity; no case forks a process.
+// late or already-published object. It does not sign or verify packets. The
+// fault matrix re-executes the C++ test binary and reopens each child's logs
+// from the parent. The other cases use fresh instances in the same process.
 //
 // Every directory is owned by FixtureDirectory and removed with it; nothing is
 // written into the checkout.
@@ -32,6 +31,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-object-delivery.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-provider-session.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-shard-reader.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-state-store.hpp"
 #include "tests/fixtures/spec294/training-constants.hpp"
@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -60,7 +61,9 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -111,6 +114,18 @@ directoryEntries(const std::filesystem::path& directory)
   for (const auto& entry : std::filesystem::directory_iterator(directory))
     names.push_back(entry.path().filename().string());
   std::sort(names.begin(), names.end());
+  return names;
+}
+
+std::vector<std::string>
+decisionEntries(const std::filesystem::path& directory)
+{
+  auto names = directoryEntries(directory);
+  const auto lock = std::find(names.begin(), names.end(), ".decision-log.lock");
+  if (lock != names.end()) {
+    BOOST_CHECK_EQUAL(std::filesystem::file_size(directory / *lock), 0U);
+    names.erase(lock);
+  }
   return names;
 }
 
@@ -359,6 +374,9 @@ struct RecoveryOptions
   std::uint64_t checkpointEvery = 0;
   /** Sealed restore reference; empty starts from the sealed initial values. */
   std::string restoreReference;
+  std::optional<TrainingRestoreReferenceV1> protectedRestore;
+  bool fedAvg = false;
+  bool checkpointOnce = false;
 };
 
 /** Everything one case needs to admit and drive every sealed role. */
@@ -462,12 +480,15 @@ makeRecoveryFixture(const FixtureDirectory& fixture, const std::string& stem,
   result.parameterCount = layout.parameterCount();
 
   TrainingSpec spec;
-  spec.mode = TrainingReplicaMode::SyncDp;
+  spec.mode = options.fedAvg ? TrainingReplicaMode::FedAvg : TrainingReplicaMode::SyncDp;
   spec.replicas = shape.replicas;
+  spec.rounds = options.fedAvg ? shape.steps : 0;
   spec.accumulation = shape.accumulation;
   spec.maxResultBytes = 64ULL << 20;
   spec.checkpointEvery = options.checkpointEvery;
+  spec.checkpointOnce = options.checkpointOnce;
   spec.restoreReference = options.restoreReference;
+  spec.restore = options.protectedRestore;
   spec.optimizer.kind = options.adamw ? TrainingOptimizerKind::AdamW
                                       : TrainingOptimizerKind::Sgd;
   spec.optimizer.learningRate = shape.learningRate;
@@ -484,7 +505,7 @@ makeRecoveryFixture(const FixtureDirectory& fixture, const std::string& stem,
     assignment.shard.batchRows = shape.batchRows;
     spec.roles.push_back(std::move(assignment));
   }
-  for (std::uint64_t step = 0; step < shape.steps; ++step) {
+  for (std::uint64_t step = 0; !options.fedAvg && step < shape.steps; ++step) {
     TrainingStepAssignment assignment;
     assignment.stepIndex = step;
     for (std::uint64_t role = 0; role < shape.replicas; ++role) {
@@ -708,6 +729,16 @@ struct PublishedObject
 class MemoryDependencyIo final : public DependencyIo, public PromptCancellableDependencyIo
 {
 public:
+  /** Inject a fault before or just after delivery to the waiting reader. */
+  std::function<void(const std::string&, TensorBundle&, bool)> publicationFault;
+
+  void
+  failFirstRead(const std::string& name)
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_failOnce.insert(name);
+  }
+
   std::future<TensorBundle>
   prefetchInput(const std::string&, const DependencyEdge& edge) override
   {
@@ -737,12 +768,17 @@ public:
   {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto name = edge.plannedDataName;
+    auto staged = bundle;
+    if (publicationFault)
+      publicationFault(edge.operationKind, staged, false);
     ++m_publishes[name];
-    m_objects[name] = bundle;
+    m_objects[name] = std::move(staged);
     m_published.push_back(PublishedObject{name, edge.operationKind, edge.producerRole,
                                           edge.microbatch, bundle});
     if (m_hold.count(name) == 0)
       fulfill(name);
+    if (publicationFault)
+      publicationFault(edge.operationKind, m_objects.at(name), true);
     // The object is stored and delivered, but the writer cannot know that.
     if (m_failPublishAfterStore.erase(edge.operationKind) != 0)
       throw InjectedPublishFault("training object publish outcome is unknown: " + name);
@@ -1594,6 +1630,65 @@ BOOST_AUTO_TEST_CASE(DecisionLogAcceptsOnlyAnEmptySlotOrAnIdenticalReplay)
   BOOST_CHECK_EQUAL(log.retainedRecords(), 1U);
 }
 
+BOOST_AUTO_TEST_CASE(ConcurrentProcessesCannotReplaceAnAlreadyClaimedDecisionSlot)
+{
+  FixtureDirectory directory;
+  const auto path = directory.root() / "decisions";
+  const auto clock = std::make_shared<TestClock>();
+  const auto options = decisionLogOptions(path, clock, 4);
+  TrainingDecisionLog competitor(options);
+  const auto first = makeDecision(1);
+  auto second = first;
+  second.parameterDigest = nativePlanningDigest("conflicting writer");
+  int ready[2];
+  BOOST_REQUIRE_EQUAL(::pipe(ready), 0);
+  const auto child = ::fork();
+  if (child == 0) {
+    ::close(ready[0]);
+    ::alarm(10);
+    try {
+      auto paused = options;
+      paused.nowMs = [&] {
+        // Pause after the empty-slot lookup. Without serialization a second
+        // writer can publish here and the first will replace its decision.
+        if (::write(ready[1], "1", 1) != 1)
+          ::_exit(91);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        return (*clock)();
+      };
+      TrainingDecisionLog writer(std::move(paused));
+      writer.record(first, true);
+      ::_exit(0);
+    }
+    catch (...) {
+      ::_exit(92);
+    }
+  }
+  ::close(ready[1]);
+  char byte = 0;
+  const auto count = ::read(ready[0], &byte, 1);
+  ::close(ready[0]);
+  BOOST_REQUIRE_GE(child, 0);
+  BOOST_CHECK_EQUAL(count, 1);
+  BOOST_CHECK_THROW(competitor.record(first, true), std::runtime_error);
+  BOOST_CHECK_THROW(competitor.record(second), std::invalid_argument);
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = ::waitpid(child, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  BOOST_REQUIRE_EQUAL(waited, child);
+  BOOST_REQUIRE(WIFEXITED(status));
+  BOOST_REQUIRE_EQUAL(WEXITSTATUS(status), 0);
+  TrainingDecisionLog reopened(options);
+  TrainingDecisionRecord stored;
+  BOOST_REQUIRE(reopened.lookup(keyOf(1), &stored) == TrainingDecisionLookup::Decided);
+  BOOST_CHECK_EQUAL(nativeTrainingDecisionRecordCanonical(stored),
+                    nativeTrainingDecisionRecordCanonical(first));
+  BOOST_CHECK(reopened.record(first) == TrainingDecisionLookup::Decided);
+  BOOST_CHECK_EQUAL(reopened.retainedRecords(), 1U);
+}
+
 BOOST_AUTO_TEST_CASE(DecisionLogLookupSeparatesUndecidedDecidedAndReadFailure)
 {
   FixtureDirectory directory;
@@ -1603,7 +1698,7 @@ BOOST_AUTO_TEST_CASE(DecisionLogLookupSeparatesUndecidedDecidedAndReadFailure)
   const auto decision = makeDecision(1);
   BOOST_REQUIRE(log.record(decision) == TrainingDecisionLookup::Decided);
 
-  const auto entries = directoryEntries(logDirectory);
+  const auto entries = decisionEntries(logDirectory);
   BOOST_REQUIRE_EQUAL(entries.size(), 1U);
   const auto slot = logDirectory / entries.front();
   const auto intact = fileBytes(slot);
@@ -1635,6 +1730,31 @@ BOOST_AUTO_TEST_CASE(DecisionLogLookupSeparatesUndecidedDecidedAndReadFailure)
   BOOST_CHECK(log.lookup(keyOf(2)) == TrainingDecisionLookup::Undecided);
 }
 
+BOOST_AUTO_TEST_CASE(ReopenedDecisionLogRejectsLinkedSlots)
+{
+  FixtureDirectory directory;
+  const auto clock = std::make_shared<TestClock>();
+  const auto options = decisionLogOptions(directory.root() / "decisions", clock, 4);
+  const auto decision = makeDecision(1);
+  BOOST_REQUIRE(TrainingDecisionLog(options).record(decision) == TrainingDecisionLookup::Decided);
+  const auto entries = decisionEntries(options.directory);
+  BOOST_REQUIRE_EQUAL(entries.size(), 1U);
+  const auto slot = options.directory / entries.front();
+  const auto outside = directory.root() / "outside";
+  std::filesystem::rename(slot, outside);
+  std::filesystem::create_symlink(outside, slot);
+  for (bool dangling : {false, true}) {
+    if (dangling)
+      std::filesystem::remove(outside);
+    TrainingDecisionLog reopened(options);
+    BOOST_CHECK(reopened.lookup(keyOf(1)) == TrainingDecisionLookup::ReadFailure);
+    BOOST_CHECK(reopened.scan(decision.planDigest, decision.requestId, decision.attemptEpoch) ==
+                TrainingDecisionScan::ReadFailure);
+    BOOST_CHECK_THROW(reopened.record(decision), std::runtime_error);
+    BOOST_CHECK(std::filesystem::is_symlink(slot));
+  }
+}
+
 BOOST_AUTO_TEST_CASE(DecisionLogScanReportsTheAttemptHistoryAndNeverSkipsAnUnreadableSlot)
 {
   FixtureDirectory directory;
@@ -1662,7 +1782,7 @@ BOOST_AUTO_TEST_CASE(DecisionLogScanReportsTheAttemptHistoryAndNeverSkipsAnUnrea
               TrainingDecisionScan::None);
 
   // One unreadable slot makes the attempt's history unknown; it is not skipped.
-  for (const auto& name : directoryEntries(logDirectory)) {
+  for (const auto& name : decisionEntries(logDirectory)) {
     if (contains(name, "-2.json"))
       writeBytes(logDirectory / name, "not-json");
   }
@@ -1730,7 +1850,7 @@ BOOST_AUTO_TEST_CASE(DecisionLogPersistsOnlySmallDigests)
   BOOST_CHECK(actual == keys);
   BOOST_CHECK_EQUAL(parsed.at("members").size(), 2U);
 
-  const auto entries = directoryEntries(logDirectory);
+  const auto entries = decisionEntries(logDirectory);
   BOOST_REQUIRE_EQUAL(entries.size(), 1U);
   const auto bytes = fileBytes(logDirectory / entries.front());
   BOOST_CHECK_LT(bytes.size(), 1024U);
@@ -2254,7 +2374,7 @@ BOOST_AUTO_TEST_CASE(RestartWithRecordedDecisionsRefusesToReExecuteTheAttempt)
   BOOST_CHECK_EQUAL(records.back().version, 2U);
 
   // An unreadable record is not an empty attempt: the state is unknown.
-  for (const auto& name : directoryEntries(logDirectory))
+  for (const auto& name : decisionEntries(logDirectory))
     writeBytes(logDirectory / name, "not-json");
   RecoverySessions unknown;
   unknown.reports->resize(2);
@@ -2492,10 +2612,135 @@ BOOST_AUTO_TEST_CASE(RestoreContinuesFromTheSnapshotAndMatchesContinuousExecutio
   const auto referenceTheta = centralMlpAdamWReference(
     global, flattenInitial(mlpInitialValues(false)), 4, globalBatch(shape),
     branch.plan->spec.optimizer, moments);
-  BOOST_CHECK_SMALL(maxViolation(restoredParameters, referenceTheta, 1e-4, 1e-3), 1e-9);
+  BOOST_CHECK_SMALL(maxViolation(restoredParameters, referenceTheta, 5e-5, 5e-4), 1e-9);
+  BOOST_CHECK_SMALL(maxViolation(branchFinal.adam.m, moments.m, 1e-5, 1e-4), 1e-9);
+  BOOST_CHECK_SMALL(maxViolation(branchFinal.adam.v, moments.v, 1e-5, 1e-4), 1e-9);
   const auto referencePredictions = mlpPredictions(referenceTheta, probeReference, 4);
-  BOOST_CHECK_SMALL(maxViolation(restoredPredictions, referencePredictions, 1e-4, 1e-3), 1e-9);
+  BOOST_CHECK_SMALL(maxViolation(restoredPredictions, referencePredictions, 5e-5, 5e-4), 1e-9);
   BOOST_CHECK_EQUAL(moments.step, 4U);
+}
+
+BOOST_AUTO_TEST_CASE(FedAvgLoraRestoresRoundTwoOverStartAndMatchesContinuousExecution)
+{
+  FixtureDirectory directory;
+  auto shape = twoRoleFourStepShape();
+  shape.accumulation = 1;
+  shape.roleStepCounts = {2, 4};
+  shape.batchRows = 3;
+  const auto samples = mlpGlobalSamples(globalBatch(shape) * shape.steps);
+  RecoveryOptions options;
+  options.fedAvg = true;
+  options.adamw = false;
+  options.checkpointEvery = 2;
+  options.checkpointOnce = true;
+  const auto original = makeLoraMlpFixture(directory, "fedavg-lora", shape, samples, options);
+
+  NativeTrainingProviderConfig config;
+  config.checkpointDirectory = directory.root() / "protected";
+  config.checkpointQuotaBytes = 1U << 20;
+  config.checkpointValidityMs = SNAPSHOT_VALIDITY_MS;
+  config.saverIdentity = SAVER_IDENTITY;
+  config.producerPrefix = SAVER_PREFIX;
+  config.decisionLogDirectory = directory.root() / "decisions";
+  config.decisionRequestValidityMs = SNAPSHOT_VALIDITY_MS;
+  config.decisionReplayWindowMs = 1000;
+  config.decisionMaxRecords = 16;
+  ndn::KeyChain keys("pib-sqlite3:" + directory.root().string(),
+                     "tpm-file:" + directory.root().string());
+  const auto certificate = keys.createIdentity(ndn::Name(config.saverIdentity),
+    ndn::RsaKeyParams(2048)).getDefaultKey().getDefaultCertificate();
+  config.checkpointKeys = NativeTrainingProviderConfig::CheckpointKeys{
+    certificate, keys.getPib().getPibLocator(), keys.getTpm().getTpmLocator()};
+  config.shardPermissions.push_back({"/requester", original.plan->programDigest,
+    original.plan->trainingSourceDigest, original.plan->trainingGraphDigest,
+    original.bindings.front().shards, {"/provider-trainer-1"}});
+  config.validate();
+  const auto coordinator = [&] (const RecoveryFixture& fixture) {
+    NativeTrainingRoleAdmission role;
+    role.plan = fixture.plan;
+    role.binding = fixture.bindings.front();
+    role.requesterIdentity = "/requester";
+    role.requestId = fixture.requestId;
+    role.attemptEpoch = fixture.attemptEpoch;
+    role.role = fixture.plan->coordinatorRole();
+    role.answers = true;
+    return makeNativeTrainingCheckpointing(role, config);
+  };
+  RecoverySessions continuous;
+  makeSessions(original, continuous, [&] (std::uint64_t role) {
+    SessionPorts ports;
+    if (role == 0)
+      ports.checkpointing = coordinator(original);
+    return ports;
+  });
+  const auto referenceDrive = driveSessions(continuous.sessions);
+  BOOST_REQUIRE_MESSAGE(referenceDrive.completed, referenceDrive.failure);
+  const auto result = resultJson(*continuous.sessions.front());
+  const auto parameters = resultParameters(*continuous.sessions.front());
+  BOOST_REQUIRE_EQUAL(result.at("final_version").get<std::uint64_t>(), 4U);
+  BOOST_REQUIRE(!result.contains("optimizer_digest"));
+  BOOST_REQUIRE(parameters != initialParameters(original));
+  for (const auto& session : continuous.sessions)
+    session->release();
+
+  options.requestSuffix = "-branch";
+  options.attemptEpoch = RESTORE_ATTEMPT_EPOCH;
+  options.checkpointEvery = 0;
+  options.checkpointOnce = false;
+  options.protectedRestore = TrainingRestoreReferenceV1::fromCanonicalJson(
+    nativeCanonicalJson(result.at("checkpoint")));
+  options.restoreReference = options.protectedRestore->snapshotDigest;
+  const auto branch = makeLoraMlpFixture(directory, "fedavg-lora", shape, samples, options);
+  {
+    const auto ports = coordinator(branch);
+    const auto wire = ports.source->recover(options.restoreReference);
+    const auto saved = decodeTrainingCheckpoint(wire,
+      TrainingCheckpointContract::fromPlan(*branch.plan));
+    BOOST_CHECK_EQUAL(saved.completedVersion, 2U);
+    BOOST_CHECK_EQUAL(saved.updates, 2U);
+    BOOST_CHECK_EQUAL(saved.contract.mode, "fedavg");
+    BOOST_CHECK(saved.adam.m.empty() && saved.adam.v.empty() && saved.adam.step == 0);
+    BOOST_REQUIRE_EQUAL(saved.nextRanges.size(), shape.replicas);
+    for (std::size_t role = 0; role < saved.nextRanges.size(); ++role) {
+      const auto& shard = original.plan->spec.roles[role].shard;
+      const auto& cursor = saved.nextRanges[role];
+      BOOST_CHECK_EQUAL(cursor.id, shard.id);
+      BOOST_CHECK_EQUAL(cursor.digest, shard.digest);
+      BOOST_CHECK_EQUAL(cursor.version, shard.version);
+      BOOST_CHECK_EQUAL(cursor.begin, 0U);
+      BOOST_CHECK_EQUAL(cursor.count, shard.count);
+      BOOST_CHECK_EQUAL(cursor.batchRows, shape.batchRows);
+    }
+  }
+  RecoverySessions resumed;
+  makeSessions(branch, resumed, [&] (std::uint64_t role) {
+    SessionPorts ports;
+    if (role == 0)
+      ports.checkpointing = coordinator(branch);
+    return ports;
+  });
+  const auto drive = driveSessions(resumed.sessions);
+  BOOST_REQUIRE_MESSAGE(drive.completed, drive.failure);
+  // One restore START plus the two ordinary rounds. Each role reads its full
+  // shard twice, never replaying the first two local epochs.
+  BOOST_CHECK_EQUAL(resumed.io->publishesOfKind("START"), 3U);
+  BOOST_CHECK_EQUAL(branch.shards->loads(), 4U);
+  BOOST_CHECK_EQUAL(resumed.io->publishesOfKind("DECISION"), 2U);
+  for (const auto& session : resumed.sessions) {
+    const auto final = resultJson(*session);
+    BOOST_CHECK_EQUAL(final.at("restored_version").get<std::uint64_t>(), 2U);
+    BOOST_CHECK_EQUAL(final.at("final_version").get<std::uint64_t>(), 4U);
+    BOOST_CHECK(!final.contains("optimizer_digest"));
+    BOOST_CHECK(final.at("parameter_digest") == result.at("parameter_digest"));
+    BOOST_CHECK(final.at("parameters") == result.at("parameters"));
+    BOOST_CHECK(final.at("frozen_base_digest") == result.at("frozen_base_digest"));
+  }
+  const auto features = mlpFeatures();
+  const std::vector<float> probe(features.begin(), features.end());
+  const auto actual = productPredictions(branch, resultParameters(*resumed.sessions.front()),
+                                          probe, 4);
+  BOOST_CHECK_SMALL(maxDifference(actual, productPredictions(original, parameters, probe, 4)),
+                    1e-6);
 }
 
 BOOST_AUTO_TEST_CASE(RestoreRequiresANewRequestANewAttemptAndATerminatedOriginal)
@@ -2823,6 +3068,238 @@ earliestDeadline(std::chrono::steady_clock::time_point request,
                  std::chrono::steady_clock::time_point resource)
 {
   return [=] { return std::min({request, lease, resource}); };
+}
+
+/** The parent must reopen the exact plan sealed by the child, including its save interval. */
+RecoveryFixture
+makeFaultFixture(const FixtureDirectory& directory, bool save)
+{
+  RecoveryOptions options;
+  options.checkpointEvery = save ? 1 : 0;
+  return makeFullMlpFixture(directory, save ? "fault-saving" : "fault", twoRoleFourStepShape(),
+                            mlpGlobalSamples(36), options);
+}
+
+SessionPorts
+faultSessionPorts(const RecoveryFixture& fixture, std::uint64_t role,
+                  const std::filesystem::path& root, const std::shared_ptr<TestClock>& clock,
+                  const std::shared_ptr<TrainingDecisionLog>& log)
+{
+  if (role == 0 && fixture.plan->spec.checkpointEvery) {
+    // A valid store with just one byte of space fails only after every member applied.
+    const auto path = root / "checkpoints";
+    const auto options = checkpointStoreOptions(path, clock, 1);
+    return saverPorts(std::make_shared<TrainingCheckpointStore>(options),
+                      std::make_shared<RecordingPublisher>(path), log);
+  }
+  SessionPorts ports;
+  ports.checkpointing.decisions = log;
+  return ports;
+}
+
+/** Executed in a fresh image so the child owns its ONNX threads and all session state. */
+void
+runFaultChild(const std::filesystem::path& root, const std::string& fault)
+{
+  // An abrupt exit skips destructors. Keep all child artifacts under the
+  // parent fixture's cleanup scope, including the fixture's own model files.
+  ScopedEnv tmp("TMPDIR", root.c_str());
+  FixtureDirectory directory;
+  const auto fixture = makeFaultFixture(directory, fault == "save-quota");
+  const auto applied = derivedObjectName(sealedOutputEdge(fixture, "trainer-1", "APPLIED"), 0, 0);
+  RecoverySessions owner;
+  const auto clock = std::make_shared<TestClock>();
+  makeSessions(fixture, owner, [&] (std::uint64_t role) {
+    auto log = decisionLogOptions(root / std::to_string(role), clock, 16);
+    if (role == 0 && fault == "before-record") {
+      // record() checks the empty slot, then reads the retention clock,
+      // before the first byte of the durable decision can be written.
+      log.nowMs = [] () -> std::uint64_t { ::_exit(43); };
+    }
+    auto ports = faultSessionPorts(fixture, role, root, clock,
+                                   std::make_shared<TrainingDecisionLog>(std::move(log)));
+    if (role == 0 && (fault == "lease" || fault == "lost-applied")) {
+      ports.waitDeadline = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        const auto expired = fault == "lease" ? owner.io->publishedAny("READY") :
+          owner.io->fetches(applied) >= 2 && owner.io->publishedAny("APPLIED");
+        return earliestDeadline(now + std::chrono::hours(1),
+          now + std::chrono::milliseconds(expired ? -1 : 10), now + std::chrono::minutes(1))();
+      };
+    }
+    return ports;
+  });
+  owner.io->publicationFault = [&] (const auto& kind, const TensorBundle& bundle, bool sent) {
+    if (kind == "READY" && !sent && fault == "before-ready")
+      ::_exit(41);
+    if (kind == "READY" && sent && fault == "after-ready") {
+      writeBytes(root / "ready.wire", std::string(bundle.payload.begin(), bundle.payload.end()));
+      ::_exit(42);
+    }
+    if (kind == "DECISION" && !sent && fault == "after-record")
+      ::_exit(44);
+  };
+  if (fault == "cancel") {
+    owner.sessions.front()->setExecutionGuard([&] {
+      if (owner.io->publishedAny("READY"))
+        throw std::runtime_error("training request cancelled");
+    });
+  }
+  if (fault == "lost-applied" || fault == "retry-applied")
+    owner.io->failFirstRead(applied);
+  if (fault == "lost-applied")
+    owner.io->hold(applied);
+
+  const auto drive = driveSessions(owner.sessions);
+  const auto& coordinator = *owner.sessions.front();
+  if (fault == "retry-applied") {
+    BOOST_REQUIRE_MESSAGE(drive.completed, drive.failure);
+    BOOST_CHECK_EQUAL(coordinator.committedVersion(), 4U);
+    BOOST_CHECK_EQUAL(owner.io->fetches(applied), 2U);
+    BOOST_CHECK_EQUAL(owner.io->publishes(applied), 1U);
+    BOOST_CHECK_EQUAL(owner.io->publishesOfKind("DECISION"), 4U);
+    return;
+  }
+  BOOST_REQUIRE_MESSAGE(drive.failed, "expected failure at " << fault);
+  BOOST_CHECK_EQUAL(drive.failedRole, coordinator.role());
+  const auto expectedFailure = fault == "save-quota"
+    ? "snapshot exceeds the reserved checkpoint quota"
+    : (fault == "cancel" ? "cancelled" : "wait deadline expired");
+  BOOST_CHECK_MESSAGE(contains(drive.failure, expectedFailure), drive.failure);
+  BOOST_CHECK(!coordinator.terminal());
+  BOOST_CHECK_THROW(coordinator.terminalResult(), std::logic_error);
+  const auto committed = fault == "lost-applied" || fault == "save-quota" ? 1U : 0U;
+  BOOST_CHECK_EQUAL(coordinator.committedVersion(), committed);
+  BOOST_CHECK_EQUAL(owner.io->publishesOfKind("DECISION"), committed);
+  BOOST_CHECK(!owner.io->publishedAny("ADVANCE"));
+  if (fault == "save-quota") {
+    BOOST_CHECK_EQUAL(owner.io->publishes(applied), 1U);
+    BOOST_CHECK_EQUAL(owner.sessions.back()->committedVersion(), 1U);
+    BOOST_CHECK_THROW(owner.sessions.back()->terminalResult(), std::logic_error);
+    BOOST_CHECK(coordinator.latestSnapshotReference().empty());
+    BOOST_CHECK_EQUAL(coordinator.failureBoundary(), drive.failure);
+    BOOST_REQUIRE(!owner.reports->front().empty());
+    const auto& last = owner.reports->front().back();
+    BOOST_CHECK_EQUAL(last.phase, "failed");
+    BOOST_CHECK_EQUAL(last.completed, 1U);
+    BOOST_CHECK(directoryEntries(root / "checkpoints").empty());
+  }
+  if (fault == "lost-applied") {
+    BOOST_CHECK_EQUAL(owner.io->fetches(applied), 2U);
+    BOOST_CHECK_EQUAL(owner.io->publishes(applied), 1U);
+    owner.io->release(applied);
+    BOOST_CHECK_THROW(owner.sessions.front()->advance(), std::runtime_error);
+    BOOST_CHECK(!owner.io->publishedAny("ADVANCE"));
+  }
+}
+
+BOOST_AUTO_TEST_CASE(ProcessFaultsPreserveCommittedBoundaries)
+{
+  const auto& args = boost::unit_test::framework::master_test_suite();
+  if (std::string(args.argv[0]) == "spec294-recovery-child") {
+    BOOST_REQUIRE_EQUAL(args.argc, 3);
+    runFaultChild(args.argv[1], args.argv[2]);
+    return;
+  }
+  FixtureDirectory directory;
+  const auto ordinary = makeFaultFixture(directory, false);
+  const auto saving = makeFaultFixture(directory, true);
+  const auto clock = std::make_shared<TestClock>();
+  struct Case
+  {
+    const char* name;
+    int exitCode;
+    std::uint64_t coordinator;
+    std::uint64_t member;
+  };
+  const Case cases[] = {
+    {"before-ready", 41, 0, 0}, {"after-ready", 42, 0, 0},
+    {"before-record", 43, 0, 0}, {"after-record", 44, 1, 0},
+    {"cancel", 0, 0, 0}, {"lease", 0, 0, 0},
+    {"lost-applied", 0, 1, 1}, {"retry-applied", 0, 4, 4}, {"save-quota", 0, 1, 1}
+  };
+  for (const auto& scenario : cases) {
+    BOOST_TEST_CONTEXT("child fault " << scenario.name) {
+      const auto& fixture = std::string(scenario.name) == "save-quota" ? saving : ordinary;
+      const auto root = directory.root() / scenario.name;
+      std::filesystem::create_directory(root);
+      const auto child = ::fork();
+      if (child == 0) {
+        ::alarm(30);
+        ::execl("/proc/self/exe", "spec294-recovery-child",
+                "--run_test=DiTrainingRecovery/ProcessFaultsPreserveCommittedBoundaries",
+                "--report_level=no", "--log_level=error", "--", root.c_str(), scenario.name,
+                static_cast<char*>(nullptr));
+        ::_exit(127);
+      }
+      BOOST_REQUIRE_GE(child, 0);
+      int status = 0;
+      pid_t waited;
+      do {
+        waited = ::waitpid(child, &status, 0);
+      } while (waited < 0 && errno == EINTR);
+      BOOST_REQUIRE_EQUAL(waited, child);
+      BOOST_REQUIRE(WIFEXITED(status));
+      BOOST_REQUIRE_EQUAL(WEXITSTATUS(status), scenario.exitCode);
+      for (const auto& entry : std::filesystem::recursive_directory_iterator(root))
+        BOOST_CHECK(entry.path().filename().string().find("latest-snapshot") != 0);
+
+      std::vector<std::string> decisions;
+      for (std::size_t role = 0; role < 2; ++role) {
+        const auto path = root / std::to_string(role);
+        BOOST_REQUIRE(std::filesystem::is_directory(path));
+        auto log = std::make_shared<TrainingDecisionLog>(decisionLogOptions(path, clock, 16));
+        const auto expected = role == 0 ? scenario.coordinator : scenario.member;
+        std::vector<TrainingDecisionRecord> history;
+        const auto state = log->scan(fixture.bindings[role].planDigest, fixture.requestId,
+                                     fixture.attemptEpoch, &history);
+        BOOST_CHECK(state == (expected ? TrainingDecisionScan::Decided : TrainingDecisionScan::None));
+        BOOST_REQUIRE_EQUAL(history.size(), expected);
+        BOOST_CHECK_EQUAL(decisionEntries(path).size(), expected);
+        for (std::size_t index = 0; index < history.size(); ++index) {
+          const auto& record = history[index];
+          BOOST_CHECK_EQUAL(record.version, index + 1);
+          if (role == 0)
+            decisions.push_back(nativeTrainingDecisionRecordCanonical(record));
+          else
+            BOOST_CHECK_EQUAL(nativeTrainingDecisionRecordCanonical(record), decisions.at(index));
+          BOOST_CHECK(log->record(record) == TrainingDecisionLookup::Decided);
+          auto changed = record;
+          changed.parameterDigest = nativePlanningDigest("conflicting replay");
+          BOOST_CHECK_THROW(log->record(changed), std::invalid_argument);
+        }
+        if (expected != 0) {
+          RecoverySessions reopened;
+          reopened.reports->resize(2);
+          const auto ports = faultSessionPorts(fixture, role, root, clock, log);
+          const auto session = makeSession(fixture, role, reopened, ports);
+          BOOST_CHECK_THROW(session->advance(), std::runtime_error);
+          BOOST_CHECK_THROW(session->terminalResult(), std::logic_error);
+          BOOST_CHECK(!session->started());
+          BOOST_CHECK_EQUAL(reopened.io->fetchCount(), 0U);
+          BOOST_CHECK_EQUAL(fixture.shards->loads(), 0U);
+        }
+      }
+    }
+  }
+
+  // Replay the exact Ready bytes from the interrupted child into the new
+  // attempt. Only the attempt changed. The new coordinator must reject them.
+  const auto late = fileBytes(directory.root() / "after-ready" / "ready.wire");
+  BOOST_REQUIRE(!late.empty());
+  auto next = ordinary;
+  next.attemptEpoch = RESTORE_ATTEMPT_EPOCH;
+  RecoverySessions resumed;
+  makeSessions(next, resumed);
+  resumed.io->publicationFault = [&] (const auto& kind, TensorBundle& bundle, bool sent) {
+    if (kind == "READY" && !sent)
+      bundle.payload.assign(late.begin(), late.end());
+  };
+  const auto drive = driveSessions(resumed.sessions);
+  BOOST_REQUIRE(drive.failed);
+  BOOST_CHECK_MESSAGE(contains(drive.failure, "attempt that is not current"), drive.failure);
+  BOOST_CHECK(!resumed.io->publishedAny("DECISION"));
+  BOOST_CHECK_THROW(resumed.sessions.front()->terminalResult(), std::logic_error);
 }
 
 BOOST_AUTO_TEST_CASE(ExpiredWaitDeadlineStopsTheAttemptWithoutImplyingAnyRollback)

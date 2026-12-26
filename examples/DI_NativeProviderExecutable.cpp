@@ -1395,8 +1395,7 @@ loadTrainingProviderConfig(const std::string& path)
 
   NativeTrainingProviderConfig training;
   training.shardRoot = readDirectory("shard_root");
-  // The save directory is reserved for committed training state; the snapshot
-  // option is not open, so this slice only requires it to exist.
+  // Only the optional save group enables this reserved directory.
   const auto saveDir = readDirectory("save_dir");
   training.maxShardSamples = readCount("max_shard_samples");
   training.maxShardBytes = readCount("max_shard_bytes");
@@ -1943,7 +1942,7 @@ main(int argc, char** argv)
       ? nullptr : ndnsf::di::detail::loadConflictLeasePolicy(options.conflictLeasePolicyPath);
     // With no local training configuration this Provider serves no training
     // role and advertises no training capability.
-    const auto trainingConfig = loadTrainingProviderConfig(options.trainingConfigPath);
+    auto trainingConfig = loadTrainingProviderConfig(options.trainingConfigPath);
     if (conflictLeasePolicy && conflictLeasePolicy->advertiseResourceProof &&
         options.selectionOfferKeyFile.empty())
       throw std::invalid_argument("conflict resource proof requires a Provider offer signing key");
@@ -2236,6 +2235,15 @@ main(int argc, char** argv)
       const auto tensorSegmentBytes = options.tensorSegmentBytes;
       const auto tensorRecipient =
         ndn_service_framework::getRsaEncryptionCertificateOrThrow(keyChain, providerCert);
+      if (trainingConfig && !trainingConfig->checkpointDirectory.empty()) {
+        if (trainingConfig->saverIdentity != providerIdentity.toUri() ||
+            tensorRecipient.getIdentity() != providerIdentity || !tensorRecipient.isValid() ||
+            !keyChain.getTpm().hasKey(tensorRecipient.getKeyName())) {
+          throw std::invalid_argument("training saver requires the serving Provider's RSA key");
+        }
+        trainingConfig->checkpointKeys = NativeTrainingProviderConfig::CheckpointKeys{
+          tensorRecipient, keyChain.getPib().getPibLocator(), keyChain.getTpm().getTpmLocator()};
+      }
       if (options.tensorAuth.signatureKeyType == ndn::KeyType::EC) {
         const auto signer = provider->getSigningCertificateName();
         const auto key = ndn::security::extractKeyNameFromCertName(signer);

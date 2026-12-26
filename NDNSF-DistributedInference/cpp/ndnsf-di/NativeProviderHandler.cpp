@@ -355,6 +355,8 @@ decodeNativeProviderAssignment(const ndn::Buffer& payload,
     assign("securityPolicySnapshotDigest",
            "security_policy_snapshot_digest");
     assign("groupCapabilityV1", "group_capability_v1");
+    if (projection.plan.training)
+      fields["trainingManifestAuthentication"] = "ecdsa-manifest";
     const auto attempt = root.get_optional<std::uint64_t>("attempt");
     if (attempt) {
       fields["executionAttemptEpoch"] = std::to_string(*attempt);
@@ -4550,6 +4552,21 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         failInvocation("DI_SELECTION_GROUP_MAC_UNSUPPORTED");
         return;
       }
+      if (executionPlan.training && executionPlan.training->spec.mode == TrainingReplicaMode::FedAvg) {
+        const auto& keys = ctx.assignment().scopeKeys;
+        for (std::size_t i = 0; i < executionPlan.dependencies.size(); ++i) {
+          const auto& edge = executionPlan.dependencies[i];
+          if (edge.operationKind != "DELTA") continue;
+          const bool participates = edge.producers.front() == role || edge.consumers.front() == role;
+          const auto key = keys.find(edge.keyScope);
+          if (!groupCoordinator || participates != (key != keys.end())) {
+            failInvocation("DI_TRAINING_DELTA_SCOPE_MISMATCH");
+            return;
+          }
+          if (participates)
+            groupCoordinator->installTrainingDeltaKey(i, key->second);
+        }
+      }
       logProviderBoundaryStdout("POST_PROTECTED_GRANT_DONE", stageRequestId,
                                 ctx.localProvider().toUri(), role);
       const bool collectWorkerDiagnostics =
@@ -5404,22 +5421,12 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           trainingRequestDeadline =
             trainingSteadyNow + std::chrono::milliseconds(trainingRemainingMs);
         }
-        // An attempt that is not an explicit restore is the original attempt of
-        // its own snapshots and reports itself live while it stays
-        // authoritative. A restore is refused while the original attempt of the
-        // named snapshot may still continue: this Provider's attempt authority
-        // is in-process, so an original attempt it does not currently hold is
-        // unknown, not terminated, and no authenticated termination statement
-        // from the original saver exists to prove otherwise.
-        const auto trainingRestores =
-          roleSpec.training && !roleSpec.training->spec.restoreReference.empty();
-        const auto trainingOriginalAttemptActive =
-          [attemptAuthority = state, admittedAttempt = roleExecutionAttempt, trainingRestores] {
-            if (trainingRestores)
-              return true;
-            return admittedAttempt &&
-              attemptAuthority->attemptAuthority.isAuthoritative(*admittedAttempt);
-          };
+        if (roleSpec.training && !roleSpec.training->spec.restoreReference.empty()) {
+          const auto& restore = roleSpec.training->spec.restore;
+          if (!restore || (role == roleSpec.training->coordinatorRole() &&
+                           restore->saverIdentity != ctx.localProvider().toUri()))
+            throw std::runtime_error("DI_TRAINING_RESTORE_SAVER_MISMATCH");
+        }
         const auto trainingStatus = [this, role, executionOperationId, trainingStatusSequence,
                                      trainingStatusAttempt, trainingPlanDigest]
           (const NativeTrainingProgressReport& entry) {
@@ -5465,7 +5472,8 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
                          trainingPlan = roleSpec.training, trainingBinding,
                          trainingProgramMaterial, trainingRoleAnswers, executionGuard,
                          trainingRequestDeadline, trainingLeaseDeadline,
-                         trainingOriginalAttemptActive]
+                         trainingRequester = ctx.requesterName().toUri(),
+                         trainingDeadlineMs = selectionProjection->deadlineMs]
           () -> NativePreparedRunner {
           auto prepared = trainingPreparation();
           if (!trainingPlan || !trainingBinding) {
@@ -5486,7 +5494,8 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           admission.answers = trainingRoleAnswers;
           admission.deadlines.request = trainingRequestDeadline;
           admission.deadlines.lease = trainingLeaseDeadline;
-          admission.originalAttemptActive = trainingOriginalAttemptActive;
+          admission.requesterIdentity = trainingRequester;
+          admission.requestDeadlineMs = trainingDeadlineMs;
           auto sessionRunner = trainingSessionFactory(std::move(admission));
           if (!sessionRunner) {
             throw std::runtime_error("DI_TRAINING_ADAPTER_MISMATCH");
@@ -6513,6 +6522,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             // dumping, keeps its counters and timings, and bounds its own wait
             // by the admitted work horizon.
             spec.captureBackendTensors = false;
+            spec.workStatistics = workStatistics;
             spec.executionDeadline = ctx.assignment().workDeadline;
           }
           if (selectionProjection && !authenticatedGeneration.enabled && !kvBinding &&

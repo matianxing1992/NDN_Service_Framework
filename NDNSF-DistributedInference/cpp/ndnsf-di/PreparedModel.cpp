@@ -550,6 +550,28 @@ parseTrainingResultWire(const std::vector<std::uint8_t>& payload)
   result.parameterDigest = requireString("parameter_digest");
   result.finalVersion = requireUnsigned("final_version");
   result.memberCount = requireUnsigned("member_count");
+  if (root.contains("optimizer_digest")) {
+    result.optimizerDigest = requireString("optimizer_digest");
+    if (!isDigest(result.optimizerDigest))
+      throw DiError("INVALID_TRAINING_RESULT", "local", "result", "invalid AdamW state digest");
+  }
+  if (root.contains("restored_version")) {
+    result.restoredVersion = requireUnsigned("restored_version");
+    if (!result.restoredVersion || result.restoredVersion > result.finalVersion)
+      throw DiError("INVALID_TRAINING_RESULT", "local", "result", "invalid restored version");
+  }
+  if (root.contains("checkpoint")) {
+    try {
+      result.checkpoint = TrainingRestoreReferenceV1::fromCanonicalJson(
+        nativeCanonicalJson(root.at("checkpoint")));
+      nativeValidateTrainingRestoreReference(*result.checkpoint);
+      if (result.checkpoint->originalRequestId != result.requestId)
+        throw std::invalid_argument("checkpoint names another training request");
+    }
+    catch (const std::exception& error) {
+      throw DiError("INVALID_TRAINING_RESULT", "local", "result", error.what());
+    }
+  }
   if (!isDigest(result.parameterDigest))
     throw DiError("INVALID_TRAINING_RESULT", "local", "result",
                   "training result parameter digest is not canonical");
@@ -596,7 +618,7 @@ parseTrainingResultWire(const std::vector<std::uint8_t>& payload)
                       "training result parameter " + parameter.name +
                       " carries a non-numeric value");
       const auto element = value.get<double>();
-      if (!std::isfinite(element))
+      if (!std::isfinite(element) || std::abs(element) > std::numeric_limits<float>::max())
         throw DiError("INVALID_TRAINING_RESULT", "local", "result",
                       "training result parameter " + parameter.name +
                       " carries a non-finite value");
@@ -607,6 +629,9 @@ parseTrainingResultWire(const std::vector<std::uint8_t>& payload)
   if (result.parameters.empty())
     throw DiError("INVALID_TRAINING_RESULT", "local", "result",
                   "training result parameter table is empty");
+  if (nativePlanningDigest(nativeCanonicalJson(root.at("parameters"))) != result.parameterDigest)
+    throw DiError("TRAINING_RESULT_PARAMETER_MISMATCH", "local", "result",
+                  "training parameter table differs from its digest");
   return result;
 }
 
@@ -644,6 +669,12 @@ validateTrainingResult(const TrainingResult& result, const std::string& expected
   if (expectation.memberCount != 0 && result.memberCount != expectation.memberCount)
     mismatch("TRAINING_RESULT_MEMBER_MISMATCH",
              "training result member count differs from the plan's replicas");
+  if (expectation.totalSteps != 0 &&
+      (expectation.expectsRestore != (result.restoredVersion != 0) ||
+       expectation.expectsAdamW != !result.optimizerDigest.empty() ||
+       expectation.expectsCheckpoint != result.checkpoint.has_value()))
+    mismatch("TRAINING_RESULT_STATE_MISMATCH",
+             "training result state differs from the requested optimizer or checkpoint policy");
   if (result.parameters.size() != expectation.parameters.size())
     mismatch("TRAINING_RESULT_PARAMETER_MISMATCH",
              "training result parameter table differs from the layout");
@@ -1910,6 +1941,9 @@ PreparedModel::requestTrainingInternal(const TrainingSpec& spec,
   expectation->frozenBaseDigest = prepared->frozenBaseDigest;
   expectation->totalSteps = spec.totalSteps();
   expectation->memberCount = spec.replicas;
+  expectation->expectsAdamW = spec.optimizer.kind == TrainingOptimizerKind::AdamW;
+  expectation->expectsCheckpoint = spec.checkpointEvery != 0;
+  expectation->expectsRestore = spec.restore.has_value();
   expectation->maxResultBytes = spec.maxResultBytes;
 
   // The training description travels as structured application input; the

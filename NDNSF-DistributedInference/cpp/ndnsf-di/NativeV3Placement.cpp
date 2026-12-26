@@ -588,6 +588,10 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
   if (!role.tensorShardV1.empty() && !contains(offer.capabilities, NATIVE_TENSOR_SHARD_CAPABILITY_V1))
     return reject("tensor shard capability missing");
   if (role.trainingBinding) {
+    if (context.trainingPlan && context.trainingPlan->spec.restore &&
+        role.role == context.trainingPlan->coordinatorRole() &&
+        offer.provider != context.trainingPlan->spec.restore->saverIdentity)
+      return reject("restore requires the original training saver as coordinator");
     if (!trainingShardsAuthorized(role, offer))
       return reject("offer does not authorize every training shard of this role");
     // The assignment is unknown here: a writer role only needs a non-empty

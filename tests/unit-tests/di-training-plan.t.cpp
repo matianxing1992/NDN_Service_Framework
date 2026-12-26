@@ -644,6 +644,41 @@ BOOST_AUTO_TEST_CASE(PlanRejectsResultBoundBelowEncodedResult)
   BOOST_CHECK_NO_THROW(buildPlan(spec, geometry, makeParameterByteSizes(PARAMETER_COUNT)));
 }
 
+BOOST_AUTO_TEST_CASE(CheckpointReservationIncludesAllRangesAndDecisionHistory)
+{
+  const auto geometry = makeTrainingGeometry(PARAMETER_COUNT, SAMPLE_CAPACITY);
+  auto shortSpec = makeSyncDpSpec(2, 2, 1);
+  auto fullSpec = makeSyncDpSpec(2, 4, 1);
+  shortSpec.checkpointEvery = fullSpec.checkpointEvery = 2;
+  const auto shortCharge = trainingResourceIncrement(shortSpec, geometry);
+  const auto full = buildPlan(fullSpec, geometry, makeParameterByteSizes(PARAMETER_COUNT));
+  const auto sealed = nativeTrainingRoleBindingFor(full, 0);
+  BOOST_CHECK_GT(sealed.trainingStagingBytes, shortCharge.trainingStagingBytes);
+  auto tampered = sealed;
+  tampered.trainingStagingBytes = shortCharge.trainingStagingBytes;
+  tampered.trainingHostBytes = shortCharge.trainingHostBytes;
+  BOOST_CHECK_THROW(validateNativeTrainingRoleBinding(full, tampered, full.roles().front()),
+                    std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(SingleCheckpointIsSealedAndRequiresAnInterval)
+{
+  auto spec = makeSyncDpSpec(2, 4, 1);
+  spec.checkpointEvery = 2;
+  const auto periodic = spec.digest();
+  BOOST_CHECK(!nativeParseJson(spec.canonicalJson()).contains("checkpoint_once"));
+  spec.checkpointOnce = true;
+  BOOST_CHECK_NE(spec.digest(), periodic);
+  const auto parsed = TrainingSpec::fromCanonicalJson(spec.canonicalJson());
+  BOOST_CHECK(parsed.checkpointOnce);
+  BOOST_CHECK_EQUAL(parsed.checkpointEvery, 2U);
+  spec.checkpointEvery = 0;
+  BOOST_CHECK_EXCEPTION(spec.validate(), std::invalid_argument,
+    [] (const auto& error) {
+      return std::string(error.what()) == "training single checkpoint requires a save interval";
+    });
+}
+
 BOOST_AUTO_TEST_CASE(SpecRejectsZeroMembersDuplicateWorkAndOversizedBatch)
 {
   // Zero members.
@@ -759,6 +794,10 @@ BOOST_AUTO_TEST_CASE(ExecutionPlanRejectsDependenciesThatDifferFromSealedEdges)
     }
     return false;
   };
+
+  auto sharedScope = candidate.executionPlan;
+  sharedScope.dependencies[1].keyScope = sharedScope.dependencies[0].keyScope;
+  BOOST_CHECK(rejects(sharedScope));
 
   // A rewritten producer is not the sealed writer.
   auto writer = candidate.executionPlan;
@@ -1404,6 +1443,21 @@ BOOST_AUTO_TEST_CASE(SelectionWireCarriesTrainingTemplateAndRoleBinding)
     BOOST_CHECK(decoded.nodeIndices == role.nodeIndices);
     BOOST_CHECK_EQUAL(decoded.expectedInputs.size(), role.expectedInputs.size());
     BOOST_CHECK_EQUAL(decoded.expectedOutputs.size(), role.expectedOutputs.size());
+
+    // The legacy Selection decoder must retain the two reserved restore buffers.
+    auto restoring = role;
+    auto& binding = *restoring.trainingBinding;
+    binding.restoreBytes = 4096;
+    binding.trainingHostBytes += 2 * binding.restoreBytes;
+    binding.trainingStagingBytes += 2 * binding.restoreBytes;
+    const auto restoreWire = nativeSelectionRoleV3ToJson(restoring);
+    const auto restored = nativeSelectionRoleV3FromJson(restoreWire, role.role);
+    BOOST_REQUIRE(restored.trainingBinding);
+    BOOST_CHECK_EQUAL(restored.trainingBinding->canonicalJson(), binding.canonicalJson());
+    auto invalid = nativeParseJson(restoreWire);
+    invalid["training_binding"]["restore_bytes"] = 0;
+    BOOST_CHECK_THROW(nativeSelectionRoleV3FromJson(nativeCanonicalJson(invalid), role.role),
+                      std::invalid_argument);
 
     // A role wire without the sealed binding decodes to an ordinary role.
     auto stripped = nativeParseJson(wire);

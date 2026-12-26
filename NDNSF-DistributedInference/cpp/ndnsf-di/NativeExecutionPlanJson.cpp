@@ -883,11 +883,13 @@ trainingBindingFromLegacyTree(const boost::property_tree::ptree& node)
 {
   // PropertyTree cannot retain scalar JSON types. Rebuild the exact typed
   // value from the fixed binding schema and then require canonical bytes.
-  const std::set<std::string> keys{"schema", "program_digest", "layout_digest",
+  std::set<std::string> keys{"schema", "program_digest", "layout_digest",
     "initializer_digest", "frozen_base_digest", "training_source_digest",
     "training_graph_digest", "spec_digest", "plan_digest", "role_index",
     "replicas", "mode", "accumulation", "optimizer", "checkpoint_every", "shards",
     "geometry", "training_host_bytes", "training_staging_bytes"};
+  if (node.get_child_optional("restore_bytes"))
+    keys.insert("restore_bytes");
   if (node.size() != keys.size())
     throw std::invalid_argument("training role binding field cover is invalid");
   // `shards` and `geometry` are the only structured members; every other field
@@ -951,7 +953,7 @@ trainingBindingFromLegacyTree(const boost::property_tree::ptree& node)
       throw std::invalid_argument("training role binding geometry integer is not canonical");
     return std::stoull(value);
   };
-  const auto value = NativeJson{{"schema", text("schema")},
+  auto value = NativeJson{{"schema", text("schema")},
     {"program_digest", text("program_digest")}, {"layout_digest", text("layout_digest")},
     {"initializer_digest", text("initializer_digest")},
     {"frozen_base_digest", text("frozen_base_digest")},
@@ -968,6 +970,8 @@ trainingBindingFromLegacyTree(const boost::property_tree::ptree& node)
       {"label_width", geometryNumber("label_width")}}},
     {"training_host_bytes", number("training_host_bytes")},
     {"training_staging_bytes", number("training_staging_bytes")}};
+  if (keys.count("restore_bytes"))
+    value["restore_bytes"] = number("restore_bytes");
   return NativeTrainingRoleBindingV1::fromCanonicalJson(nativeCanonicalJson(value));
 }
 

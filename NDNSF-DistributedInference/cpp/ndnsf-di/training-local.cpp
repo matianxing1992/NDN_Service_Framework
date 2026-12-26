@@ -2,6 +2,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -134,11 +135,13 @@ TrainingLocalState::validate(std::size_t expectedSize) const
 
 TrainingLocalExecutor::TrainingLocalExecutor(
   TrainingProgram program, std::shared_ptr<NativeModelRunner> trainingRunner,
-  TrainingOptimizerConfig optimizer, std::shared_ptr<NativeModelRunner> predictionRunner)
+  TrainingOptimizerConfig optimizer, std::shared_ptr<NativeModelRunner> predictionRunner,
+  std::shared_ptr<NativeWorkStatistics> statistics)
   : m_program(std::move(program))
   , m_trainingRunner(std::move(trainingRunner))
   , m_predictionRunner(std::move(predictionRunner))
   , m_optimizer(std::move(optimizer))
+  , m_statistics(std::move(statistics))
 {
   m_program.layout().validate();
   m_optimizer.validate();
@@ -212,6 +215,7 @@ TrainingStepStats
 TrainingLocalExecutor::computeBatch(const TrainingLocalState& state,
                                     const TrainingBatch& batch) const
 {
+  NativeWorkScope work(m_statistics, "training-compute", NativeWorkKind::BACKEND);
   const auto& layout = m_program.layout();
   state.validate(layout.parameterCount());
   const auto inputs = encodeBatchInputs(state, batch);
@@ -284,6 +288,7 @@ TrainingLocalExecutor::applyUpdate(const TrainingLocalState& state,
                                    const std::vector<float>& gradient,
                                    TrainingStepStats* stats) const
 {
+  NativeWorkScope work(m_statistics, "training-update", NativeWorkKind::LOCAL);
   const auto& layout = m_program.layout();
   state.validate(layout.parameterCount());
   TrainingLocalState next = state;
@@ -395,7 +400,8 @@ TrainingLocalExecutor::runFedAvgEpoch(const TrainingLocalState& state,
   TrainingOptimizerConfig localOptimizer = m_optimizer;
   localOptimizer.kind = TrainingOptimizerKind::Sgd;
   localOptimizer.weightDecay = 0.0;
-  TrainingLocalExecutor sgd(m_program, m_trainingRunner, localOptimizer, m_predictionRunner);
+  TrainingLocalExecutor sgd(m_program, m_trainingRunner, localOptimizer, m_predictionRunner,
+                            m_statistics);
   TrainingLocalState current = state;
   current.adam = {};
   TrainingStepStats total;

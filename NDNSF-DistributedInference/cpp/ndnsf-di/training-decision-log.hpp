@@ -99,18 +99,20 @@ public:
 
   /**
    * Record one decision in its slot.
+   * @param requireNew Refuse even an identical replay when claiming publication.
    *
    * @return Decided when the slot holds exactly this decision, either because
    *         it was just written or because it already held a byte-identical
    *         replay.
    * @throws std::invalid_argument when the slot already holds a different
    *         decision, or the decision itself is invalid.
-   * @throws std::runtime_error when the slot exists but cannot be read, when
+   * @throws std::runtime_error when a required new slot is already occupied,
+   *         when the slot exists but cannot be read, when
    *         the reserved capacity is exhausted, or when the slot cannot be
    *         written. In every case the slot keeps its previous content.
    */
   TrainingDecisionLookup
-  record(const TrainingDecisionRecord& decision);
+  record(const TrainingDecisionRecord& decision, bool requireNew = false);
 
   /** Collect the recorded decisions of one plan, request and attempt, in
    *  ascending version order. A read failure is reported, never skipped. */

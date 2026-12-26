@@ -419,6 +419,7 @@ nativeTrainingRoleBindingFor(const NativeTrainingPlanV1& plan, std::uint64_t rol
   binding.accumulation = plan.spec.accumulation;
   binding.optimizer = plan.spec.optimizer.kind == TrainingOptimizerKind::Sgd ? "SGD" : "AdamW";
   binding.checkpointEvery = plan.spec.checkpointEvery;
+  binding.restoreBytes = plan.spec.restore ? plan.spec.restore->protectedWireBytes : 0;
   binding.geometry = plan.geometry;
   // Bind each authorized shard id to the exact opaque version/digest the
   // spec assigns to that id. TrainingSpec::validate already binds every step

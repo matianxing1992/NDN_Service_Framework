@@ -134,6 +134,8 @@ struct TrainingSpec
    *  plan that restores nothing. */
   std::optional<TrainingRestoreReferenceV1> restore;
   std::uint64_t maxResultBytes = 0;
+  /** Keep the first scheduled snapshot for an explicit branch from that step. */
+  bool checkpointOnce = false;
 
   /** Reject zero members, overlapping work, incompatible optimizers,
    * non-finite hyperparameters and integer overflow. */
@@ -234,6 +236,9 @@ struct NativeTrainingRoleBindingV1
   NativeTrainingGeometryV1 geometry;
   std::uint64_t trainingHostBytes = 0;
   std::uint64_t trainingStagingBytes = 0;
+
+  /** Sealed upper bound on the snapshot each role receives during restore. */
+  std::uint64_t restoreBytes = 0;
 
   void validate() const;
   std::string canonicalJson() const;

@@ -17,6 +17,7 @@ namespace ndnsf::di {
 
 
 class NativeModelRunner;
+class NativeWorkStatistics;
 
 /** Optimizer hyperparameters bound to one local training executor. */
 struct TrainingOptimizerConfig
@@ -66,7 +67,8 @@ class TrainingLocalExecutor
 public:
   TrainingLocalExecutor(TrainingProgram program, std::shared_ptr<NativeModelRunner> trainingRunner,
                         TrainingOptimizerConfig optimizer = {},
-                        std::shared_ptr<NativeModelRunner> predictionRunner = {});
+                        std::shared_ptr<NativeModelRunner> predictionRunner = {},
+                        std::shared_ptr<NativeWorkStatistics> statistics = {});
 
   const TrainingProgram& program() const noexcept { return m_program; }
   const TrainingOptimizerConfig& optimizer() const noexcept { return m_optimizer; }
@@ -126,6 +128,7 @@ private:
   std::shared_ptr<NativeModelRunner> m_trainingRunner;
   std::shared_ptr<NativeModelRunner> m_predictionRunner;
   TrainingOptimizerConfig m_optimizer;
+  std::shared_ptr<NativeWorkStatistics> m_statistics;
 };
 
 } // namespace ndnsf::di

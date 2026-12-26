@@ -1987,6 +1987,7 @@ BOOST_AUTO_TEST_CASE(LosingAnyOtherObjectFailsTheRound)
     BOOST_CHECK(!rejectionOf([&role] { role.session->terminalResult(); }).empty());
     BOOST_CHECK_EQUAL(hub->publicationsOf("ADVANCE", world.role(0)).size(), 0U);
     if (kind == "APPLIED") {
+      BOOST_CHECK_EQUAL(hub->readCount(objects.front().name), 2U);
       BOOST_CHECK_EQUAL(role.session->committedVersion(), 1U);
       BOOST_CHECK_EQUAL(hub->publicationsOf("DECISION", world.role(0)).size(), 1U);
     }
@@ -2087,6 +2088,27 @@ BOOST_AUTO_TEST_CASE(AnObjectOfAnotherRequestOrAttemptDoesNotCommit)
     BOOST_CHECK(!role.session->terminal());
     BOOST_CHECK_EQUAL(hub->publicationsOf("DECISION", world.role(0)).size(), 0U);
   }
+}
+
+BOOST_AUTO_TEST_CASE(ConsistentButFalseDpSampleCountCannotChangeTheDivisor)
+{
+  Fixture fixture("false-count", 1);
+  const auto& world = fixture.world;
+  const auto parameterCount = static_cast<std::size_t>(world.layout.parameterCount());
+  const RoundOracle oracle(world, 0, {makePeerContribution(0, parameterCount,
+                                                           SAMPLES_PER_STEP)});
+  const auto hub = std::make_shared<TransportHub>();
+  const auto role = makeRoleSession(world, 0, hub);
+  PeerResponder responder(world, 0, 1, oracle);
+  responder.mutate = [] (const OwedObject& object, ObjectDraft& draft) {
+    if (object.kind == "GRADIENT")
+      ++draft.facts.validSamples;
+  };
+  const auto drive = driveSession(role, *hub, responder);
+  BOOST_CHECK_MESSAGE(contains(drive.error, "count differs from the sealed shard"), drive.error);
+  BOOST_CHECK_EQUAL(role.session->committedVersion(), 0U);
+  BOOST_CHECK(!role.session->terminal());
+  BOOST_CHECK(hub->publicationsOf("DECISION", world.role(0)).empty());
 }
 
 BOOST_AUTO_TEST_CASE(AConflictingDuplicateContributionDoesNotCommit)

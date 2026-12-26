@@ -3,6 +3,7 @@
 // training/prediction graphs; no numerical expectations live in this suite
 // beyond structural, binding and rejection contracts.
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-local.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-optimizer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-shard-reader.hpp"
@@ -143,12 +144,13 @@ BOOST_AUTO_TEST_CASE(SourceValidationAcceptsAllFixtureGraphsAndRejectsDrift)
   const auto scalarPred = writeModel("scalar-predict.onnx", scalarPredictionModel());
   const TrainingProgram scalar("train", "predict", scalarLayout(), {{0.0f}});
   const auto frozen = scalar.validateSource(scalarTrain, &scalarPred);
-  BOOST_CHECK(frozen.empty()); // full-parameter program has no frozen base
+  BOOST_CHECK(scalar.frozenBaseDigest().empty());
+  BOOST_CHECK_EQUAL(frozen, nativePlanningDigest("[]"));
 
   const auto mlpFullTrain = writeModel("mlp-train.onnx", mlpTrainingModel(false));
   const auto mlpFullPred = writeModel("mlp-predict.onnx", mlpPredictionModel(false));
   const TrainingProgram mlpFull("train", "predict", mlpLayout(false), mlpInitialValues(false));
-  BOOST_CHECK(mlpFull.validateSource(mlpFullTrain, &mlpFullPred).empty());
+  BOOST_CHECK_EQUAL(mlpFull.validateSource(mlpFullTrain, &mlpFullPred), frozen);
 
   const auto mlpLoraTrain = writeModel("mlp-lora-train.onnx", mlpTrainingModel(true));
   const auto mlpLoraPred = writeModel("mlp-lora-predict.onnx", mlpPredictionModel(true));
@@ -251,7 +253,7 @@ BOOST_AUTO_TEST_CASE(PrepareTrainingUsesOnnxSourceFullPathAndBindsImmutableMater
   const auto prediction = runtime->user().prepare("predict");
   BOOST_CHECK_EQUAL(prediction.manifest().modelName, "scalar-predict");
   const auto trainingFrozen = binding.frozenBaseDigest;
-  BOOST_CHECK(trainingFrozen.empty());
+  BOOST_CHECK_EQUAL(trainingFrozen, nativePlanningDigest("[]"));
 
   runtime->close();
   BOOST_CHECK(runtime->drain(std::chrono::seconds(5)));

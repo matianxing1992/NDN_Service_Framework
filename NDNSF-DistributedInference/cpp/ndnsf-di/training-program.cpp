@@ -151,8 +151,8 @@ frozenDigestFor(const std::vector<std::string>& names,
       throw std::invalid_argument("training graph is missing frozen initializer: " + name);
     array.push_back(NativeJson{{"contentDigest", found->second}, {"tensorName", name}});
   }
-  if (array.empty())
-    return {};
+  // Full-parameter programs seal the empty initializer list. An empty string
+  // only means the caller supplied no pin before inspecting the source.
   return nativePlanningDigest(nativeCanonicalJson(array));
 }
 
