@@ -62,6 +62,11 @@
 
 #include <onnx/onnx_pb.h>
 
+// Real handwritten-digit task fixture. It includes standard and OpenSSL headers
+// and therefore stays outside the probe's anonymous namespace; the digits branch
+// header included inside that namespace reuses these helpers.
+#include "tests/fixtures/spec294/digits-task.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -856,6 +861,11 @@ struct PrepareArguments
   std::string mode = "sync-dp";
   /** FedAvg round count. Ignored for a DP work root. */
   std::uint64_t rounds = 2;
+  /** "synthetic" (default) keeps the original fixed fixture; "digits" selects
+   *  the real UCI handwritten-digit task prepared from --data-dir. */
+  std::string dataset = "synthetic";
+  /** Directory holding optdigits.tra and optdigits.tes for --dataset digits. */
+  std::filesystem::path dataDirectory;
 };
 
 std::filesystem::path
@@ -1757,6 +1767,10 @@ struct VerifyArguments
   /** "dynamic" (default) lets the planner assign Providers; "fixed" pins each
    *  role to its own Provider identity through NativeFixedProviderPlacement. */
   std::string placement = "dynamic";
+  /** "synthetic" (default) or "digits"; selects the verifier branch. */
+  std::string dataset = "synthetic";
+  /** Directory holding optdigits.tra and optdigits.tes for --dataset digits. */
+  std::filesystem::path dataDirectory;
 };
 
 /** One logical role of the plan this verify run submits. */
@@ -1908,6 +1922,11 @@ writeDerivedRequesterConfig(const std::filesystem::path& deployment, const Nativ
   writeFile(destination, nativeCanonicalJson(root));
   return destination;
 }
+
+// The real handwritten-digit task branch. Included inside this anonymous
+// namespace so it reuses the probe's own Report, catalog writer and tensor
+// helpers without a second implementation of the deployment path.
+#include "tests/fixtures/spec294/digits-probe-branch.hpp"
 
 int
 runVerify(const VerifyArguments& options)
@@ -2580,14 +2599,19 @@ printUsage()
     << "                                  [--shard-version V] [--requester-identity NAME]\n"
     << "                                  [--provider-identity NAME]... [--steps N]\n"
     << "                                  [--mode sync-dp|fedavg] [--rounds N]\n"
+    << "                                  [--dataset synthetic|digits] [--data-dir DIR]\n"
     << "       di-training-probe verify --work-root DIR --requester-config DEPLOYMENT.json\n"
     << "                                 [--steps N] [--replicas N]\n"
     << "                                 [--mode sync-dp|fedavg] [--rounds N]\n"
     << "                                 [--placement dynamic|fixed]\n"
+    << "                                 [--dataset synthetic|digits] [--data-dir DIR]\n"
     << "  one --provider-identity per logical role; more than one writes one\n"
     << "  immutable shard, training configuration and printed argument line per\n"
     << "  Provider identity, and prepare --steps fixes that layout's step table;\n"
-    << "  --mode fedavg writes one whole shard per role and --rounds rounds\n";
+    << "  --mode fedavg writes one whole shard per role and --rounds rounds;\n"
+    << "  --dataset digits selects the fixed UCI handwritten-digit task from\n"
+    << "  --data-dir (DP-2 30 steps or FedAvg-2 3 rounds) instead of the synthetic\n"
+    << "  fixture; the default synthetic path is unchanged\n";
 }
 
 } // namespace
@@ -2618,11 +2642,32 @@ main(int argc, char** argv)
         else if (option == "--steps") options.steps = std::stoull(value());
         else if (option == "--mode") options.mode = value();
         else if (option == "--rounds") options.rounds = std::stoull(value());
+        else if (option == "--dataset") options.dataset = value();
+        else if (option == "--data-dir") options.dataDirectory = value();
         else throw std::invalid_argument("unknown option " + option);
+      }
+      if (options.dataset != "synthetic" && options.dataset != "digits") {
+        std::cerr << "di-training-probe: --dataset must be synthetic or digits\n";
+        return 2;
       }
       if (options.workRoot.empty()) {
         std::cerr << "di-training-probe: --work-root is required\n";
         return 2;
+      }
+      if (options.dataset == "digits") {
+        if (options.dataDirectory.empty()) {
+          std::cerr << "di-training-probe: --dataset digits requires --data-dir\n";
+          return 2;
+        }
+        digits_probe::DigitsPrepareOptions digits;
+        digits.workRoot = options.workRoot;
+        digits.dataDirectory = options.dataDirectory;
+        digits.shardId = options.shardId;
+        digits.shardVersion = options.shardVersion;
+        digits.requesterIdentity = options.requesterIdentity;
+        digits.providerIdentities = options.providerIdentities;
+        digits.mode = options.mode;
+        return digits_probe::runPrepare(digits);
       }
       return runPrepare(options);
     }
@@ -2642,7 +2687,13 @@ main(int argc, char** argv)
         else if (option == "--mode") options.mode = value();
         else if (option == "--rounds") options.rounds = std::stoull(value());
         else if (option == "--placement") options.placement = value();
+        else if (option == "--dataset") options.dataset = value();
+        else if (option == "--data-dir") options.dataDirectory = value();
         else throw std::invalid_argument("unknown option " + option);
+      }
+      if (options.dataset != "synthetic" && options.dataset != "digits") {
+        std::cerr << "di-training-probe: --dataset must be synthetic or digits\n";
+        return 2;
       }
       if (options.placement != "dynamic" && options.placement != "fixed") {
         std::cerr << "di-training-probe: --placement must be dynamic or fixed\n";
@@ -2655,6 +2706,18 @@ main(int argc, char** argv)
       if (options.mode != "sync-dp" && options.mode != "fedavg") {
         std::cerr << "di-training-probe: --mode must be sync-dp or fedavg\n";
         return 2;
+      }
+      if (options.dataset == "digits") {
+        digits_probe::DigitsVerifyOptions digits;
+        digits.workRoot = options.workRoot;
+        digits.requesterConfig = options.requesterConfig;
+        digits.dataDirectory = options.dataDirectory;
+        digits.mode = options.mode;
+        digits.replicas = options.replicas;
+        digits.steps = options.steps;
+        digits.rounds = options.rounds;
+        digits.placement = options.placement;
+        return digits_probe::runVerify(digits);
       }
       if (options.mode == "fedavg") {
         if (std::find(kSupportedRounds.begin(), kSupportedRounds.end(), options.rounds) ==

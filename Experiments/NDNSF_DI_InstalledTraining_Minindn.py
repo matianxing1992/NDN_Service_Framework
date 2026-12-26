@@ -268,6 +268,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="extra environment variable for every started node "
                              "(diagnostics only, e.g. NDNSF_TIMELINE_TRACE=1)")
     parser.add_argument("--no-hide-source-tree", action="store_true")
+    parser.add_argument("--dataset", choices=("synthetic", "digits"), default="synthetic",
+                        help="training task: the fixed synthetic fixture or the real UCI "
+                             "handwritten-digit task (requires --data-dir)")
+    parser.add_argument("--data-dir", type=Path, default=None,
+                        help="directory holding optdigits.tra and optdigits.tes for "
+                             "--dataset digits")
     args = parser.parse_args(argv)
     actor_env: dict[str, str] = {}
     for item in args.actor_env:
@@ -303,6 +309,16 @@ def main(argv: list[str] | None = None) -> int:
                          "Provider nodes)")
     if args.mode == "fedavg" and args.providers < 2:
         raise SystemExit("--mode fedavg needs at least two Providers (one per federated role)")
+    if args.dataset == "digits":
+        if args.data_dir is None or not args.data_dir.is_dir():
+            raise SystemExit("--dataset digits requires --data-dir with the two UCI tables")
+        if args.providers != 2:
+            raise SystemExit("--dataset digits fixes the DP-2 and FedAvg-2 layouts: --providers 2")
+        # The recipe fixes the workload: DP-2 runs 30 global steps and FedAvg-2
+        # runs 3 rounds. Pin the recorded values to the recipe rather than the
+        # synthetic defaults so the evidence names the actual workload.
+        args.steps = 30
+        args.rounds = 3
     # One identity per logical training role. A single Provider keeps the
     # original identity, directory and node names unchanged.
     providers = [provider] if args.providers == 1 else [f"{provider}{index}"
@@ -330,6 +346,8 @@ def main(argv: list[str] | None = None) -> int:
                     "namespace": namespace, "service": service, "steps": args.steps,
                     "mode": args.mode, "rounds": args.rounds,
                     "providers": args.providers, "placement": args.placement,
+                    "dataset": args.dataset,
+                    "data_dir": str(args.data_dir.resolve()) if args.data_dir else None,
                     "identities": {"controller": controller, "authority": authority,
                                    "requester": user, "provider": provider,
                                    "providers": providers, "group": group},
@@ -346,7 +364,9 @@ def main(argv: list[str] | None = None) -> int:
         prepare_command += ["--mode", "fedavg", "--rounds", str(args.rounds)]
     elif args.providers > 1:
         prepare_command += ["--steps", str(args.steps)]
-    prepared = run(prepare_command, cwd=work, timeout=300)
+    if args.dataset == "digits":
+        prepare_command += ["--dataset", "digits", "--data-dir", str(args.data_dir.resolve())]
+    prepared = run(prepare_command, cwd=work, timeout=600)
     prepare_text = prepared.stdout.decode(errors="replace")
     (evidence / "probe-prepare.log").write_text(prepare_text, encoding="utf-8")
     record["phases"]["prepare"] = {
@@ -813,6 +833,8 @@ def main(argv: list[str] | None = None) -> int:
             verify_command += ["--replicas", str(args.providers)]
         if args.placement == "fixed":
             verify_command += ["--placement", "fixed"]
+        if args.dataset == "digits":
+            verify_command += ["--dataset", "digits", "--data-dir", str(args.data_dir.resolve())]
         verify_env = node_env("requester", homes["requester"], log=args.actor_log)
         inner = ("cd " + shlex.quote(str(work)) + " && exec " +
                  " ".join(shlex.quote(item) for item in verify_command))
