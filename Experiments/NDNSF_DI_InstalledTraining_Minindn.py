@@ -291,7 +291,8 @@ def audit_qwen_batches(recipe: dict, paths: list[Path]) -> list[str]:
 
 
 def distribute_shards(probe_root: Path, manifest: dict, providers: list[str],
-                      directories: list[Path], arguments: dict[int, list[str]]) -> list[Path]:
+                      directories: list[Path], arguments: dict[int, list[str]],
+                      verify_repeat: int) -> list[Path]:
     """Move the prepared files once, before any actor or fault injection starts."""
     staging = probe_root / "shards"
     roles = manifest["roles"]
@@ -309,6 +310,9 @@ def distribute_shards(probe_root: Path, manifest: dict, providers: list[str],
                 config_path.resolve() != config_path):
             raise SystemExit(f"unexpected training configuration for role {index}")
         config = json.loads(config_path.read_text())
+        if (manifest.get("dataset") == "qwen" and
+                manifest["layout_steps"] * verify_repeat > config["decision_max_records"]):
+            raise SystemExit(f"Qwen updates exceed decision_max_records for role {index}")
         shard = role["shard"]
         source = Path(shard["path"])
         identity = {key: shard[key] for key in ("id", "version", "digest")}
@@ -340,6 +344,27 @@ def distribute_shards(probe_root: Path, manifest: dict, providers: list[str],
     manifest["shard"] = roles[0]["shard"]
     write_json(probe_root / "probe-manifest.json", manifest, 0o600)
     return local_files
+
+
+def check_qwen_round(probe_root: Path, training: dict, evaluation: dict) -> None:
+    """Bind both probe reports to this round before the next result replaces it."""
+    for receipt in (training, evaluation):
+        checks = [line for line in receipt["checks"] if line.startswith("CHECK ")]
+        reports = [line for line in receipt["checks"] if line.startswith("REPORT ")]
+        total = len(checks)
+        if (receipt["timeout"] or not total or not all(line.endswith(" PASS") for line in checks) or
+                reports != [f"REPORT total={total} passed={total} failed=0 first_failure=none"]):
+            raise RuntimeError(f"incomplete Qwen {receipt['command'][1]} report")
+    wire = (probe_root / "result/training-result.bin").read_bytes()
+    result = json.loads(wire)
+    if (not training.get("training_request_id") or not training.get("parameter_digest") or
+            training.get("training_us", 0) <= 0 or not result.get("optimizer_digest") or
+            result["request_id"] != training["training_request_id"] or
+            digest_bytes(wire) != training.get("result_digest") or
+            result["parameter_digest"] != training["parameter_digest"] or
+            result["parameter_digest"] != evaluation.get("parameter_digest")):
+        raise RuntimeError(f"Qwen result or evaluation mismatch in round {training['round']}")
+    training["optimizer_digest"] = result["optimizer_digest"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -471,9 +496,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.dataset == "qwen":
         if args.no_hide_source_tree:
             raise SystemExit("Qwen actors must not see the routing corpus in the source tree")
-        if (args.mode != "sync-dp" or args.providers not in (1, 2) or args.scenario != "normal" or
-                args.verify_repeat != 1):
-            raise SystemExit("--dataset qwen requires a normal sync-dp run with 1 or 2 Providers")
+        if args.mode != "sync-dp" or args.providers not in (1, 2, 4) or args.scenario != "normal":
+            raise SystemExit("--dataset qwen requires a normal sync-dp run with 1, 2 or 4 Providers")
         recipe_wire = (raw_inputs / "recipe.json").read_bytes()
         recipe_digest = digest_bytes(recipe_wire)
         recipe = json.loads(recipe_wire)
@@ -485,7 +509,6 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--steps differs from the prepared Qwen recipe")
         args.steps = steps
         args.rounds = 0
-        args.check_progress = True
     if args.verify_repeat < 1:
         raise SystemExit("--verify-repeat must be at least 1")
     if args.cancel_after_ms <= 0:
@@ -653,7 +676,7 @@ def main(argv: list[str] | None = None) -> int:
                                    manifest.get("recipe_digest") != recipe_digest):
         raise SystemExit("prepared Qwen manifest differs from recipe.json")
     local_shards = distribute_shards(probe_root, manifest, providers, provider_dirs,
-                                     per_role_arguments)
+                                     per_role_arguments, args.verify_repeat)
     if args.dataset == "qwen":
         record["phases"]["prepare"]["globalBatchDigests"] = audit_qwen_batches(recipe, local_shards)
         del recipe
@@ -1485,6 +1508,9 @@ def main(argv: list[str] | None = None) -> int:
                 evaluate_ok = evaluate_ok and evaluate_record["exit"] == 0
                 if round_index == 1:
                     record["phases"]["evaluate"] = evaluate_record
+                if (args.dataset == "qwen" and args.verify_repeat > 1 and
+                        evaluate_record["exit"] == 0):
+                    check_qwen_round(probe_root, round_record, evaluate_record)
             write_json(evidence / "record.json", record)
 
         provider_sampler_stop.set()
@@ -1509,12 +1535,23 @@ def main(argv: list[str] | None = None) -> int:
                         "digests differ; equal parameter digests prove the same "
                         "trained parameters from a fresh initial state and cursor",
             }
+            if args.dataset == "qwen":
+                request_ids = {item.get("training_request_id") for item in round_results}
+                optimizers = {item.get("optimizer_digest") for item in round_results}
+                same_optimizer = len(optimizers) == 1 and all(optimizers)
+                record["phases"]["coldWarm"].update({
+                    "distinctRequestIds": len(request_ids),
+                    "optimizerDigestStable": same_optimizer,
+                })
+                if (not same_optimizer or len(request_ids) != args.verify_repeat or
+                        not all(request_ids)):
+                    verify_ok = False
             if not stable or not fresh:
                 verify_ok = False
             # Keep the first round's flat summary keys for existing readers.
             record["phases"]["verify"]["checks"] = [
                 line for item in round_results for line in item["checks"]]
-            if args.dataset == "digits":
+            if args.dataset in ("digits", "qwen"):
                 record["phases"]["verify"]["checks"] += [
                     line for item in round_results
                     for line in item.get("evaluate", {}).get("checks", [])]

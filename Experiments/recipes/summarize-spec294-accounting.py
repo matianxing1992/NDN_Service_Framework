@@ -232,6 +232,12 @@ def parse_verify(text: str, request_id: str | None = None) -> dict:
     }
     digests = {}
     for note in notes:
+        if note.startswith("qwen-update "):
+            update = dict(re.findall(r"\b(plan|optimizer)=(\S+)", note))
+            if "optimizer" in update:
+                digests["optimizerDigest"] = update["optimizer"]
+            if "plan" in update:
+                digests["trainingPlanDigest"] = update["plan"]
         for key, field in (("result-digest=", "resultDigest"),
                            ("parameter-digest=", "parameterDigest"),
                            ("prediction-digest=", "predictionDigest"),

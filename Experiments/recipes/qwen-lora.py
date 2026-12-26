@@ -358,7 +358,7 @@ def export(args):
     result = read_json(path)
     bindings = ("program_digest", "layout_digest", "initializer_digest", "frozen_base_digest")
     members = manifest["replicas"]
-    if (type(members) is not int or members not in (1, 2) or len(manifest["roles"]) != members or
+    if (type(members) is not int or members not in (1, 2, 4) or len(manifest["roles"]) != members or
             result["schema"] != "ndnsf-di-training-result-v1" or result["member_count"] != members or
             result["final_version"] != recipe["steps"] or not result["optimizer_digest"] or
             any(manifest[key] != result[key] for key in bindings) or len(result["parameters"]) != 2):

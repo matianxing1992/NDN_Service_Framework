@@ -13,6 +13,12 @@ constexpr std::size_t B_ELEMENTS = 1024 * 2;
 constexpr char LAYER[] = "model.layers.27.mlp.down_proj";
 constexpr char BASE_SHA256[] = "d43d836fc5e240df9013733ccd214972c5d21bd9ec47e574e4f1e359cf90aed0";
 
+bool
+supportsReplicas(std::uint64_t replicas)
+{
+  return replicas == 1 || replicas == 2 || replicas == 4;
+}
+
 TrainingLayout
 trainingLayout()
 {
@@ -198,7 +204,7 @@ void
 checkLayout(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t steps)
 {
   const auto& roles = manifest.at("roles");
-  if ((replicas != 1 && replicas != 2) || !manifest.at("replicas").is_number_unsigned() ||
+  if (!supportsReplicas(replicas) || !manifest.at("replicas").is_number_unsigned() ||
       manifest.at("replicas") != replicas || !roles.is_array() || roles.size() != replicas)
     throw std::runtime_error("Qwen member count differs from the prepared layout");
   if (steps < 2 || steps > std::numeric_limits<std::uint64_t>::max() / GLOBAL_BATCH ||

@@ -799,12 +799,18 @@ Archive statistics before retiring the run credentials, temporary shards and act
 
 ### Compare training layouts and routing prompts
 
-For a single-Provider control, reuse the prepared directory, set `--providers 1` and
-choose fresh paths for the run, probe copy and exported adapter. The Provider accumulates
-both four-row microbatches before each update. With two Providers each handles one of
-those batches. Compare `phases.prepare.globalBatchDigests` in the two launcher records,
-then the parameter digest at each committed version, the final optimizer digest and
-the exported weights. The result envelopes bind different member counts.
+Reuse the prepared directory with `--providers 1`, `2` or `4` and fresh run, probe and
+export paths for each layout. One Provider accumulates both four-row microbatches.
+Two Providers each handle four rows. Four Providers each handle two consecutive rows
+and mask the other two slots. Compare `phases.prepare.globalBatchDigests` across layouts.
+Check each version, the final optimizer digest and the exported weights across repeats
+of one layout. Changing the reduction order can affect floating-point results. Compare
+parameters and logits with the FP64 reference and check predictions after full reload.
+
+Use `--verify-repeat 4` for one cold request and three warm requests per deployment.
+Compare the median warm `training_us` in the verify records. Each request starts with
+fresh weights. Evaluation runs between requests and falls outside this interval.
+Reserve `--check-progress` and detailed actor logging for separate diagnostic runs.
 
 Run the following command on the two-Provider export. It starts a fresh full-model
 process for each combination of weights and prompt. The mapped prompt adds the four

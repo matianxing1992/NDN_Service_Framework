@@ -1379,9 +1379,9 @@ runPrepare(const PrepareArguments& options)
       providerIdentities.size())
     throw std::runtime_error("every Provider identity of one work root must be distinct");
   const bool isQwen = options.dataset == "qwen";
-  if (isQwen && (options.dataDirectory.empty() || (replicas != 1 && replicas != 2) ||
+  if (isQwen && (options.dataDirectory.empty() || !qwen_probe::supportsReplicas(replicas) ||
                  options.mode != "sync-dp" || options.adamwResume))
-    throw std::invalid_argument("Qwen requires --data-dir and one or two sync-dp Providers");
+    throw std::invalid_argument("Qwen requires --data-dir and 1, 2 or 4 sync-dp Providers");
   if (!isQwen && replicas > 1 &&
       std::find(kSupportedSteps.begin(), kSupportedSteps.end(), options.steps) == kSupportedSteps.end())
     throw std::runtime_error("a multi-Provider layout needs --steps 1, 2 or 4");
@@ -2471,9 +2471,10 @@ runVerify(const VerifyArguments& options)
       }
       spec.steps.push_back(assignment);
     }
-    // Each Qwen role aggregates its own share of the fixed global batch.
-    spec.accumulation = isQwen ? qwen_probe::GLOBAL_BATCH / roles.size() / batchRows
-                               : SHARD_ROWS / options.steps / BATCH_ROWS;
+    // A partial microbatch still takes one masked graph execution.
+    spec.accumulation = isQwen
+      ? (qwen_probe::GLOBAL_BATCH / roles.size() + batchRows - 1) / batchRows
+      : SHARD_ROWS / options.steps / BATCH_ROWS;
   }
   if (options.checkCli) {
     writeDerivedRequesterConfig(options.requesterConfig, trainingCatalog,
@@ -2583,7 +2584,7 @@ runVerify(const VerifyArguments& options)
 
   // Progress view: the terminal snapshot must report SUCCEEDED and any
   // observed global update count must never exceed the committed version.
-  if (options.checkProgress) {
+  if (options.checkProgress || isQwen) {
     const auto terminal = handle.progress();
     report.check("progress-terminal-succeeded", terminal.phase == RequestPhase::SUCCEEDED,
                  "terminal progress phase is not SUCCEEDED");
@@ -3255,7 +3256,7 @@ printUsage()
     << "  --data-dir (DP-2 30 steps or FedAvg-2 3 rounds) instead of the synthetic\n"
     << "  fixture. --adamw-resume requires synthetic DP-2 with four steps.\n"
     << "  --dataset qwen prepares recipe.json, train.onnx and predict.onnx from\n"
-    << "  --data-dir for DP-1 or DP-2. Verify with the step count printed by prepare.\n"
+    << "  --data-dir for DP-1, DP-2 or DP-4. Verify with the prepared step count.\n"
     << "  Pass the continuous run's restore-digest to --restore in a new process.\n";
 }
 
@@ -3405,10 +3406,9 @@ main(int argc, char** argv)
         return digits_probe::runVerify(digits);
       }
       if (options.dataset == "qwen") {
-        if (options.mode != "sync-dp" || (options.replicas != 1 && options.replicas != 2) ||
+        if (options.mode != "sync-dp" || !qwen_probe::supportsReplicas(options.replicas) ||
             options.steps < 2)
-          throw std::invalid_argument("Qwen requires DP-1 or DP-2 and the prepared step count");
-        options.checkProgress = true;
+          throw std::invalid_argument("Qwen requires DP-1, DP-2 or DP-4 and the prepared steps");
         options.printResultDigest = true;
         return runVerify(options);
       }
