@@ -12,7 +12,7 @@ TrainingShardReader::TrainingShardReader(std::vector<TrainingSample> samples,
                                          std::size_t sampleCapacity,
                                          std::string version,
                                          std::string digest)
-  : m_samples(std::move(samples))
+  : m_samples(std::make_shared<const std::vector<TrainingSample>>(std::move(samples)))
   , m_featureWidth(featureWidth)
   , m_labelWidth(labelWidth)
   , m_sampleCapacity(sampleCapacity)
@@ -23,9 +23,9 @@ TrainingShardReader::TrainingShardReader(std::vector<TrainingSample> samples,
     throw std::invalid_argument("training shard feature and label widths must be positive");
   if (m_sampleCapacity == 0)
     throw std::invalid_argument("training shard graph capacity must be positive");
-  if (m_samples.empty())
+  if (m_samples->empty())
     throw std::invalid_argument("training shard has no samples");
-  for (const auto& sample : m_samples) {
+  for (const auto& sample : *m_samples) {
     if (sample.features.size() != m_featureWidth || sample.labels.size() != m_labelWidth)
       throw std::invalid_argument("training shard sample dimensions do not match its declared width");
     for (const auto value : sample.features)
@@ -50,7 +50,7 @@ TrainingShardReader::read(std::size_t begin, std::size_t count,
     throw std::invalid_argument("training shard read count must be positive");
   if (count > m_sampleCapacity)
     throw std::invalid_argument("training shard read exceeds the fixed graph row capacity");
-  if (begin >= m_samples.size() || count > m_samples.size() - begin)
+  if (begin >= sampleCount() || count > sampleCount() - begin)
     throw std::out_of_range("training shard read crosses the shard or begins after its last sample");
   const auto valid = count;
 
@@ -63,7 +63,7 @@ TrainingShardReader::read(std::size_t begin, std::size_t count,
   batch.labels.assign(batch.rows * m_labelWidth, 0.0f);
   batch.mask.assign(batch.rows, 0.0f);
   for (std::size_t row = 0; row < valid; ++row) {
-    const auto& sample = m_samples[begin + row];
+    const auto& sample = m_samples->at(begin + row);
     std::copy(sample.features.begin(), sample.features.end(),
               batch.features.begin() + static_cast<std::ptrdiff_t>(row * m_featureWidth));
     std::copy(sample.labels.begin(), sample.labels.end(),

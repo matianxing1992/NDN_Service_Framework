@@ -202,6 +202,14 @@ NativeTrainingDirectoryShardSource::load(const NativeTrainingShardIdentityV1& sh
   if (stream.gcount() != static_cast<std::streamsize>(size))
     throw std::invalid_argument("training shard read is incomplete");
 
+  // Re-read and hash the current file even on a hit. Only canonical bytes
+  // matching the previously validated identity can skip JSON decoding.
+  if (nativePlanningDigest(wire) == shard.digest) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_last && m_last->first == shard)
+      return NativeTrainingShardLoad{m_last->second, {}};
+  }
+
   const auto document = nativeParseJson(wire, SHARD_MAX_DEPTH);
   if (!document.is_object() || document.size() != 6 ||
       !document.contains("schema") || !document.contains("id") ||
@@ -235,13 +243,16 @@ NativeTrainingDirectoryShardSource::load(const NativeTrainingShardIdentityV1& sh
     sample.labels = readRow(row.at("labels"), "label row");
     samples.push_back(std::move(sample));
   }
-  return NativeTrainingShardLoad{
-    TrainingShardReader(std::move(samples),
-                        static_cast<std::size_t>(m_geometry.featureWidth),
-                        static_cast<std::size_t>(m_geometry.labelWidth),
-                        static_cast<std::size_t>(m_geometry.sampleCapacity),
-                        shard.version, shard.digest),
-    {}};
+  TrainingShardReader reader(std::move(samples),
+                             static_cast<std::size_t>(m_geometry.featureWidth),
+                             static_cast<std::size_t>(m_geometry.labelWidth),
+                             static_cast<std::size_t>(m_geometry.sampleCapacity),
+                             shard.version, shard.digest);
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_last.emplace(shard, reader);
+  }
+  return NativeTrainingShardLoad{std::move(reader), {}};
 }
 
 void

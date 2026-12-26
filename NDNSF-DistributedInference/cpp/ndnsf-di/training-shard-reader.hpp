@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -42,7 +43,7 @@ public:
 
   const std::string& version() const noexcept { return m_version; }
   const std::string& digest() const noexcept { return m_digest; }
-  std::size_t sampleCount() const noexcept { return m_samples.size(); }
+  std::size_t sampleCount() const noexcept { return m_samples->size(); }
   std::size_t featureWidth() const noexcept { return m_featureWidth; }
   std::size_t labelWidth() const noexcept { return m_labelWidth; }
   std::size_t sampleCapacity() const noexcept { return m_sampleCapacity; }
@@ -57,7 +58,8 @@ public:
                      const std::string& expectedDigest = {}) const;
 
 private:
-  std::vector<TrainingSample> m_samples;
+  // Each step owns a reader, but the validated rows are immutable across steps.
+  std::shared_ptr<const std::vector<TrainingSample>> m_samples;
   std::size_t m_featureWidth = 0;
   std::size_t m_labelWidth = 0;
   std::size_t m_sampleCapacity = 0;

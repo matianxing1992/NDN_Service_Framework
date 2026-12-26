@@ -324,7 +324,8 @@ def main(argv: list[str] | None = None) -> int:
                         default=ROOT / "Experiments/Topology/qwen-cpu-star.conf")
     parser.add_argument("--namespace", default="/example/hello")
     parser.add_argument("--service", default=PROBE_SERVICE)
-    parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--steps", type=int,
+                        help="DP updates (synthetic default 4, Qwen reads recipe.json)")
     parser.add_argument("--mode", choices=("sync-dp", "fedavg"), default="sync-dp",
                         help="training replica mode of the sealed plan the probe submits")
     parser.add_argument("--rounds", type=int, default=3,
@@ -350,12 +351,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="extra environment variable for every started node "
                              "(diagnostics only, e.g. NDNSF_TIMELINE_TRACE=1)")
     parser.add_argument("--no-hide-source-tree", action="store_true")
-    parser.add_argument("--dataset", choices=("synthetic", "digits"), default="synthetic",
-                        help="training task: the fixed synthetic fixture or the real UCI "
-                             "handwritten-digit task (requires --data-dir)")
+    parser.add_argument("--dataset", choices=("synthetic", "digits", "qwen"), default="synthetic",
+                        help="synthetic fixture, UCI digits or frozen Qwen3-0.6B-INT4 LoRA")
     parser.add_argument("--data-dir", type=Path, default=None,
-                        help="directory holding optdigits.tra and optdigits.tes for "
-                             "--dataset digits")
+                        help="UCI tables for digits or the prepared Qwen recipe, graphs and rows")
     parser.add_argument("--scenario",
                         choices=("normal", "cancel", "missing-member",
                                  "unauthorized-shard", "inference-only-provider"),
@@ -413,6 +412,8 @@ def main(argv: list[str] | None = None) -> int:
                          "Provider nodes)")
     if args.mode == "fedavg" and args.providers < 2:
         raise SystemExit("--mode fedavg needs at least two Providers (one per federated role)")
+    if args.steps is None and args.dataset != "qwen":
+        args.steps = 4
     if args.adamw_resume or args.check_cli:
         if args.dataset != "synthetic" or args.mode != "sync-dp" or args.scenario != "normal":
             raise SystemExit("AdamW and CLI checks require normal synthetic sync-dp")
@@ -422,15 +423,18 @@ def main(argv: list[str] | None = None) -> int:
                                args.placement != "dynamic"):
             raise SystemExit("--check-cli requires one dynamic DP-1 round")
         args.check_progress = True
-    raw_tables = None
-    if args.dataset == "digits":
+    raw_inputs = None
+    if args.dataset != "synthetic":
         if args.data_dir is None or not args.data_dir.is_dir():
-            raise SystemExit("--dataset digits requires --data-dir with the two UCI tables")
-        raw_tables = args.data_dir.resolve()
-        for name in ("optdigits.tra", "optdigits.tes"):
-            table = raw_tables / name
-            if not table.is_file() or table.resolve() != table:
-                raise SystemExit(f"expected a regular UCI table inside the cache: {table}")
+            raise SystemExit(f"--dataset {args.dataset} requires --data-dir")
+        raw_inputs = args.data_dir.resolve()
+        dataset_files = (("optdigits.tra", "optdigits.tes") if args.dataset == "digits" else
+                         ("recipe.json", "train.onnx", "predict.onnx"))
+        for name in dataset_files:
+            source = raw_inputs / name
+            if not source.is_file() or source.resolve() != source:
+                raise SystemExit(f"expected a regular file inside the dataset directory: {source}")
+    if args.dataset == "digits":
         if args.providers != 2:
             raise SystemExit("--dataset digits fixes the DP-2 and FedAvg-2 layouts: --providers 2")
         # The recipe fixes the workload: DP-2 runs 30 global steps and FedAvg-2
@@ -438,6 +442,24 @@ def main(argv: list[str] | None = None) -> int:
         # synthetic defaults so the evidence names the actual workload.
         args.steps = 30
         args.rounds = 3
+    elif args.dataset == "qwen":
+        if args.no_hide_source_tree:
+            raise SystemExit("Qwen actors must not see the routing corpus in the source tree")
+        if (args.mode != "sync-dp" or args.providers != 2 or args.scenario != "normal" or
+                args.verify_repeat != 1):
+            raise SystemExit("--dataset qwen requires one normal sync-dp run with --providers 2")
+        recipe_wire = (raw_inputs / "recipe.json").read_bytes()
+        recipe_digest = digest_bytes(recipe_wire)
+        recipe = json.loads(recipe_wire)
+        steps = recipe.get("steps") if isinstance(recipe, dict) else None
+        del recipe, recipe_wire
+        if type(steps) is not int or steps < 2:
+            raise SystemExit("Qwen recipe.json must specify at least two integer steps")
+        if args.steps is not None and args.steps != steps:
+            raise SystemExit("--steps differs from the prepared Qwen recipe")
+        args.steps = steps
+        args.rounds = 0
+        args.check_progress = True
     if args.verify_repeat < 1:
         raise SystemExit("--verify-repeat must be at least 1")
     if args.cancel_after_ms <= 0:
@@ -471,6 +493,8 @@ def main(argv: list[str] | None = None) -> int:
     cpu_sets = provider_cpu_sets(args.providers)
 
     work = args.work_root.resolve()
+    if raw_inputs is not None and (work == raw_inputs or raw_inputs in work.parents):
+        raise SystemExit("--work-root must be outside the dataset directory hidden from actors")
     if args.work_root.is_symlink() or (work.exists() and any(work.iterdir())):
         raise SystemExit("training requires a fresh work root for isolated keys and cold caches")
     work.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -521,8 +545,8 @@ def main(argv: list[str] | None = None) -> int:
         prepare_command += ["--steps", str(args.steps)]
     if args.adamw_resume:
         prepare_command += ["--adamw-resume"]
-    if args.dataset == "digits":
-        prepare_command += ["--dataset", "digits", "--data-dir", str(args.data_dir.resolve())]
+    if raw_inputs is not None:
+        prepare_command += ["--dataset", args.dataset, "--data-dir", str(raw_inputs)]
     prepared = run(prepare_command, cwd=work, timeout=600)
     prepare_text = prepared.stdout.decode(errors="replace")
     (evidence / "probe-prepare.log").write_text(prepare_text, encoding="utf-8")
@@ -531,7 +555,8 @@ def main(argv: list[str] | None = None) -> int:
         "exit": prepared.returncode,
         "command": prepare_command,
         "lines": [line for line in prepare_text.splitlines()
-                  if line.startswith(("PROGRAM_DIGEST", "LAYOUT_DIGEST", "INITIALIZER_DIGEST",
+                  if line.startswith(("RECIPE_DIGEST", "BASE_SHA256",
+                                      "PROGRAM_DIGEST", "LAYOUT_DIGEST", "INITIALIZER_DIGEST",
                                       "FROZEN_BASE_DIGEST", "TRAINING_SOURCE_DIGEST",
                                       "TRAINING_GRAPH_DIGEST", "PREDICTION_SOURCE_DIGEST",
                                       "PREDICTION_GRAPH_DIGEST", "SHARD", "SUPPORTED_STEPS",
@@ -596,11 +621,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
         per_role_arguments = {0: list(shared_provider_arguments)}
     manifest = json.loads((probe_root / "probe-manifest.json").read_text())
+    if args.dataset == "qwen" and (manifest.get("dataset") != "qwen" or
+                                   manifest.get("layout_steps") != args.steps or
+                                   manifest.get("recipe_digest") != recipe_digest):
+        raise SystemExit("prepared Qwen manifest differs from recipe.json")
     local_shards = distribute_shards(probe_root, manifest, providers, provider_dirs,
                                      per_role_arguments)
     record["shard_isolation"] = {
         "provider_files": dict(zip(provider_nodes, map(str, local_shards))),
-        "hidden_raw_tables": str(raw_tables) if raw_tables else None,
+        "hidden_raw_tables": str(raw_inputs) if raw_inputs else None,
     }
     train_catalog = json.loads(Path(manifest["training_catalog"]).read_text())
     predict_catalog = json.loads(Path(manifest["prediction_catalog"]).read_text())
@@ -907,8 +936,8 @@ def main(argv: list[str] | None = None) -> int:
         return env
 
     def isolated_command(command: str, node: str, visible_role: int | None = None) -> list[str]:
-        # MiniNDN shares the host filesystem. Hide foreign shards and the
-        # original UCI cache (including the archive) before executing each actor.
+        # MiniNDN shares the host filesystem. Mask all preparation inputs, including
+        # the UCI archive or intermediate Qwen activations, as well as foreign shards.
         setup = []
 
         def mask(directory: Path) -> None:
@@ -921,16 +950,24 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 mask(path.parent.parent)
                 setup.append("test ! -e " + shlex.quote(str(path)))
-        if raw_tables is not None:
-            mask(raw_tables)
-            for name in ("optdigits.tra", "optdigits.tes", "download"):
-                setup.append("test ! -e " + shlex.quote(str(raw_tables / name)))
-        if node == "requester" and not args.no_hide_source_tree:
+        if raw_inputs is not None:
+            mask(raw_inputs)
+            for name in dataset_files:
+                setup.append("test ! -e " + shlex.quote(str(raw_inputs / name)))
+            if args.dataset == "digits":
+                setup.append("test ! -e " + shlex.quote(str(raw_inputs / "download")))
+        if args.dataset == "qwen" or (node == "requester" and not args.no_hide_source_tree):
             mask(ROOT)
+        if args.dataset == "qwen":
+            setup.append("test ! -e " + shlex.quote(str(ROOT / "Experiments/recipes/qwen-lora-routing.json")))
+            if node != "requester":
+                for key in ("heldout", "reference"):
+                    path = shlex.quote(manifest[key])
+                    setup += [f"mount --bind /dev/null {path}", f"test -c {path}"]
         visible = "none" if visible_role is None else str(visible_role)
         setup.append(f"echo NDNSF_TRAINING_SHARD_VISIBILITY node={node} visible_role={visible} "
                      f"hidden_roles={len(local_shards) - int(visible_role is not None)} "
-                     f"raw_tables_hidden={int(raw_tables is not None)} >&2")
+                     f"raw_tables_hidden={int(raw_inputs is not None)} >&2")
         setup.append(command)
         return ["unshare", "--mount", "--propagation", "private", "bash", "-c",
                 " && ".join(setup)]
@@ -1125,10 +1162,8 @@ def main(argv: list[str] | None = None) -> int:
             verify_base += ["--adamw-resume"]
         if args.check_cli:
             verify_base += ["--check-cli"]
-        if args.dataset == "digits":
-            # The verifier reads heldout.json only; the training tables stay
-            # with prepare and the Provider shards.
-            verify_base += ["--dataset", "digits"]
+        if raw_inputs is not None:
+            verify_base += ["--dataset", args.dataset]
         if args.scenario != "normal":
             verify_base += ["--scenario", args.scenario,
                             "--cancel-after-ms", str(args.cancel_after_ms)]
@@ -1405,13 +1440,14 @@ def main(argv: list[str] | None = None) -> int:
                         "bytes": target.stat().st_size,
                         "sha256": digest_bytes(target.read_bytes())}
 
-            # 7. For the handwritten-digit task the reloaded-adapter evaluation
-            # is a separate process, started only after the training verifier
-            # exited and released its Runtime and NDN Face.
-            if args.dataset == "digits" and round_record["exit"] == 0:
-                evaluate_record, _ = run_requester(
-                    [str(probe), "evaluate", "--work-root", str(probe_root),
-                     "--requester-config", str(requester_config_path)], f"evaluate{suffix}")
+            # 7. Reload the adapter in a separate process after the training
+            # verifier has released its Runtime and NDN Face.
+            if raw_inputs is not None and round_record["exit"] == 0:
+                evaluate_command = [str(probe), "evaluate", "--work-root", str(probe_root),
+                                    "--requester-config", str(requester_config_path)]
+                if args.dataset == "qwen":
+                    evaluate_command += ["--dataset", "qwen"]
+                evaluate_record, _ = run_requester(evaluate_command, f"evaluate{suffix}")
                 evaluate_record["report"] = next(
                     (line for line in reversed(evaluate_record["checks"])
                      if line.startswith("REPORT ")), "REPORT total=0 passed=0 failed=1")

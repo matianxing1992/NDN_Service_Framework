@@ -1,0 +1,154 @@
+"""Prepare the fixed-shape ONNX tail for the frozen Qwen3-0.6B-INT4 export."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import onnx
+from onnx import TensorProto, helper, numpy_helper
+
+
+def _frozen_tensors(asset_root: Path, projection: bool) -> dict[str, np.ndarray]:
+    # prepare-model-assets.py verifies the complete sidecar. Pin the graph that
+    # defines its byte ranges and read just the tensors used by this tail.
+    recipe = Path(__file__).with_name("qwen3-0.6b-int4.json")
+    files = json.loads(recipe.read_text(encoding="utf-8"))["files"]
+    graph = asset_root / files["canonicalGraph"]["path"]
+    weights = asset_root / files["canonicalWeights"]["path"]
+    if (graph.stat().st_size != files["canonicalGraph"]["bytes"] or
+            weights.stat().st_size != files["canonicalWeights"]["bytes"]):
+        raise ValueError("Qwen canonical model size differs from the pinned recipe")
+    wire = graph.read_bytes()
+    if hashlib.sha256(wire).hexdigest() != files["canonicalGraph"]["sha256"]:
+        raise ValueError("Qwen canonical graph differs from the pinned recipe")
+    model = onnx.load_model_from_string(wire)
+    tensors = {tensor.name: tensor for tensor in model.graph.initializer}
+
+    with weights.open("rb") as stream:
+        def read(name: str, rows: slice = slice(None)) -> np.ndarray:
+            tensor = tensors[name]
+            source = {entry.key: entry.value for entry in tensor.external_data}
+            dtype = helper.tensor_dtype_to_np_dtype(tensor.data_type).newbyteorder("<")
+            width = int(np.prod(tensor.dims[1:])) * dtype.itemsize
+            size = width * tensor.dims[0]
+            offset = int(source["offset"])
+            if (source["location"] != weights.name or int(source["length"]) != size or
+                    offset < 0 or offset + size > files["canonicalWeights"]["bytes"]):
+                raise ValueError(f"invalid Qwen external tensor range for {name}")
+            begin, end, _ = rows.indices(tensor.dims[0])
+            stream.seek(offset + begin * width)
+            data = stream.read((end - begin) * width)
+            array = np.frombuffer(data, dtype).reshape(end - begin, *tensor.dims[1:])
+            if not np.isfinite(array).all():
+                raise ValueError(f"non-finite Qwen tensor {name}")
+            return array
+
+        result = {
+            "norm": read("model.layers.28.final_norm_layernorm.weight"),
+            # The LM head transposes the shared embedding. Tokens A..D are 32..35.
+            "head": read("model.embed_tokens.weight", slice(32, 36)),
+        }
+        if projection:
+            result["Wq"] = read("model.layers.27.mlp.down_proj.MatMul.weight_Q4")
+            result["scales"] = read("model.layers.27.mlp.down_proj.MatMul.weight_scales")
+        return result
+
+
+def load_head(asset_root: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Return the final RMSNorm weights [1024] and FP32 label embeddings [4, 1024]."""
+    frozen = _frozen_tensors(asset_root, projection=False)
+    return frozen["norm"], frozen["head"]
+
+
+def _tail(frozen: dict[str, np.ndarray], training: bool) -> onnx.ModelProto:
+    def port(name: str, *shape: int) -> onnx.ValueInfoProto:
+        return helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+
+    inputs = [port("X", 4, 4096)]
+    if training:
+        inputs.extend([port("Y", 4, 4), port("mask", 4, 1)])
+    inputs.extend([port("A", 2, 3072), port("B", 1024, 2)])
+    constants = {
+        **frozen,
+        "widths": np.array([3072, 1024], dtype=np.int64),
+        "alpha_over_rank": np.array([4 / 2], dtype=np.float32),
+        "epsilon": np.array([1e-6], dtype=np.float32),
+    }
+    nodes = [helper.make_node("Split", ["X", "widths"], ["u", "h"], name="split_X", axis=1)]
+
+    def op(kind: str, output: str, *args: str, **attrs) -> None:
+        nodes.append(helper.make_node(kind, args, [output], name=f"{kind}_{output}", **attrs))
+
+    # Add LoRA to the actual packed down projection before the residual skip.
+    op("MatMulNBits", "down", "u", "Wq", "scales", domain="com.microsoft",
+       K=3072, N=1024, bits=4, block_size=32)
+    op("Transpose", "AT", "A", perm=[1, 0])
+    op("Transpose", "BT", "B", perm=[1, 0])
+    op("MatMul", "low", "u", "AT")
+    op("MatMul", "delta", "low", "BT")
+    op("Mul", "scaled", "delta", "alpha_over_rank")
+    op("Add", "adapted", "down", "scaled")
+    op("Add", "z", "h", "adapted")
+    op("Mul", "squared", "z", "z")
+    op("ReduceMean", "mean_square", "squared", axes=[1], keepdims=1)
+    op("Add", "stabilized", "mean_square", "epsilon")
+    op("Sqrt", "rms", "stabilized")
+    op("Div", "unit", "z", "rms")
+    op("Mul", "hidden", "unit", "norm")
+    op("Transpose", "headT", "head", perm=[1, 0])
+    op("MatMul", "logits", "hidden", "headT")
+    outputs = [port("logits", 4, 4)]
+
+    if training:
+        constants["axis0"] = np.array([0], dtype=np.int64)
+        constants["axis1"] = np.array([1], dtype=np.int64)
+        op("LogSoftmax", "logp", "logits", axis=1)
+        op("Mul", "chosen", "Y", "logp")
+        op("Neg", "nll", "chosen")
+        op("ReduceSum", "row_loss", "nll", "axis1", keepdims=1)
+        op("Mul", "masked", "row_loss", "mask")
+        op("ReduceSum", "lossSum", "masked", "axis0", keepdims=0)
+
+        # One-hot CE derivative, summed over valid rows by the two factor products.
+        op("Softmax", "prob", "logits", axis=1)
+        op("Sub", "error", "prob", "Y")
+        op("Mul", "dLogits", "error", "mask")
+        op("MatMul", "dHidden", "dLogits", "head")
+        op("Mul", "dUnit", "dHidden", "norm")
+        # For unit = z / rms, dz = (dUnit - unit * mean(unit * dUnit)) / rms.
+        op("Mul", "product", "unit", "dUnit")
+        op("ReduceMean", "mean_product", "product", axes=[1], keepdims=1)
+        op("Mul", "correction", "unit", "mean_product")
+        op("Sub", "centered", "dUnit", "correction")
+        op("Div", "dZ", "centered", "rms")
+        op("Mul", "dDelta", "dZ", "alpha_over_rank")
+        op("Transpose", "dDeltaT", "dDelta", perm=[1, 0])
+        op("MatMul", "dB", "dDeltaT", "low")
+        op("MatMul", "dLow", "dDelta", "B")
+        op("Transpose", "dLowT", "dLow", perm=[1, 0])
+        op("MatMul", "dA", "dLowT", "u")
+        outputs = [port("lossSum", 1), port("dA", 2, 3072), port("dB", 1024, 2)]
+
+    graph = helper.make_graph(
+        nodes, "qwen3_lora_train" if training else "qwen3_lora_predict", inputs, outputs,
+        initializer=[numpy_helper.from_array(value, key) for key, value in constants.items()],
+        value_info=[port("down", 4, 1024)],
+    )
+    model = helper.make_model(graph, ir_version=7, opset_imports=[
+        helper.make_opsetid("", 14), helper.make_opsetid("com.microsoft", 1)])
+    onnx.checker.check_model(model, full_check=True)
+    return model
+
+
+def write_graphs(asset_root: Path, output: Path) -> None:
+    """Write paired, self-contained FULL ONNX_SOURCE graphs for the installed probe."""
+    frozen = _frozen_tensors(asset_root, projection=True)
+    output.mkdir(parents=True, exist_ok=True)
+    for filename, training in (("train.onnx", True), ("predict.onnx", False)):
+        model = _tail(frozen, training)
+        if model.ByteSize() >= 8 << 20:
+            raise ValueError(f"{filename} exceeds the training catalog size bound")
+        onnx.save_model(model, output / filename)

@@ -682,6 +682,36 @@ BOOST_AUTO_TEST_CASE(AuthorizedShardLoadsWithItsVerifiedVersionAndDigest)
                                       nativePlanningDigest("other")), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(RepeatedLoadsRespectIdentityAdmissionAndReaderLifetime)
+{
+  const TempDirectory fixture;
+  ShardDocument first;
+  first.samples = deterministicSamples(4);
+  auto second = first;
+  second.id = "shard-1";
+  second.samples[0].features[0] = 7.0f;
+  const auto a = writeShard(fixture.root(), first);
+  const auto b = writeShard(fixture.root(), second);
+  auto alias = a;
+  alias.id = "shard-alias";
+  writeFile(fixture.root() / alias.id / "v1.shard", shardWire(first));
+  auto source = makeSource(fixture.root(), {a, alias, b});
+  const auto original = source->load(a);
+  BOOST_REQUIRE(original.reader.has_value());
+  const auto gate = source->openAdmission(a.id);
+  BOOST_CHECK(!source->load(a).reader);
+  gate->settle();
+  const auto again = source->load(a);
+  BOOST_REQUIRE(again.reader.has_value());
+  BOOST_CHECK_EQUAL(again.reader->read(1, 1).features[0], 1.5f);
+  BOOST_CHECK_THROW(source->load(alias), std::invalid_argument);
+  const auto other = source->load(b);
+  BOOST_REQUIRE(other.reader.has_value());
+  BOOST_CHECK_EQUAL(other.reader->read(0, 1).features[0], 7.0f);
+  source.reset();
+  BOOST_CHECK_EQUAL(original.reader->read(0, 1).features[0], 1.0f);
+}
+
 BOOST_AUTO_TEST_CASE(UnauthorizedShardIdentityIsRefused)
 {
   const TempDirectory fixture;

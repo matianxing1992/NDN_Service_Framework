@@ -1,0 +1,340 @@
+#ifndef NDNSF_TESTS_FIXTURES_SPEC294_QWEN_PROBE_BRANCH_HPP
+#define NDNSF_TESTS_FIXTURES_SPEC294_QWEN_PROBE_BRANCH_HPP
+
+// Included in the installed probe's anonymous namespace.
+namespace qwen_probe {
+
+constexpr std::size_t FEATURES = 4096;
+constexpr std::size_t CLASSES = 4;
+constexpr std::size_t BATCH = 4;
+constexpr std::size_t A_ELEMENTS = 2 * 3072;
+constexpr std::size_t B_ELEMENTS = 1024 * 2;
+constexpr char LAYER[] = "model.layers.27.mlp.down_proj";
+constexpr char BASE_SHA256[] = "d43d836fc5e240df9013733ccd214972c5d21bd9ec47e574e4f1e359cf90aed0";
+
+TrainingLayout
+trainingLayout()
+{
+  TrainingLayout layout;
+  layout.inputs = {{"X", "float32", {BATCH, FEATURES}}, {"Y", "float32", {BATCH, CLASSES}},
+                   {"mask", "float32", {BATCH, 1}}};
+  layout.parameters = {
+    {"A", "dA", "float32", {2, 3072}, 0, "Wq", LAYER, "A", 2, 4.0},
+    {"B", "dB", "float32", {1024, 2}, A_ELEMENTS, "Wq", LAYER, "B", 2, 4.0}};
+  layout.lossOutput = "lossSum";
+  layout.outputNames = {"lossSum", "dA", "dB"};
+  layout.predictionInputs = {layout.inputs.front()};
+  layout.predictionOutputNames = {"logits"};
+  layout.frozenInitializers = {"Wq", "scales", "norm", "head"};
+  layout.sampleCapacity = BATCH;
+  return layout;
+}
+
+std::vector<float>
+readValues(const NativeJson& row, std::size_t width, const std::string& name)
+{
+  if (!row.is_array() || row.size() != width)
+    throw std::runtime_error("wrong Qwen tensor width for " + name);
+  auto values = row.get<std::vector<float>>();
+  for (const auto value : values)
+    if (!std::isfinite(value))
+      throw std::runtime_error("non-finite Qwen tensor value in " + name);
+  return values;
+}
+
+unsigned
+readLabel(const NativeJson& sample)
+{
+  const auto& label = sample.at("label");
+  if (!label.is_number_unsigned() || label.get<std::uint64_t>() >= CLASSES)
+    throw std::runtime_error("Qwen class index must be in [0,4)");
+  return label.get<unsigned>();
+}
+
+std::string
+readGraph(const std::filesystem::path& file, const std::string& sha256)
+{
+  if (std::filesystem::file_size(file) > (8U << 20))
+    throw std::runtime_error("Qwen tail graph exceeds the catalog source budget");
+  auto wire = readFile(file);
+  if (nativePlanningDigest(wire) != "sha256:" + sha256)
+    throw std::runtime_error("Qwen graph digest mismatch: " + file.string());
+  onnx::ModelProto model;
+  if (!model.ParseFromString(wire))
+    throw std::runtime_error("invalid Qwen ONNX tail");
+  unsigned projections = 0;
+  for (const auto& node : model.graph().node()) {
+    if (node.domain() != "com.microsoft" || node.op_type() != "MatMulNBits")
+      continue;
+    std::map<std::string, std::int64_t> attributes;
+    for (const auto& attribute : node.attribute())
+      attributes.emplace(attribute.name(), attribute.i());
+    if (node.input_size() < 3 || node.input(1) != "Wq" || node.input(2) != "scales" ||
+        attributes["bits"] != 4 || attributes["block_size"] != 32 ||
+        attributes["K"] != 3072 || attributes["N"] != 1024)
+      throw std::runtime_error("Qwen down projection differs from the INT4 model contract");
+    ++projections;
+  }
+  if (projections != 1)
+    throw std::runtime_error("Qwen tail requires the original quantized down projection");
+  return wire;
+}
+
+/** Only prepare can see the complete recipe. Persist no training rows in the
+ *  Requester's held-out file, numerical reference or manifest. */
+struct Recipe
+{
+  ReplicaLayout layout;
+  std::string digest;
+  std::string train;
+  std::string predict;
+  double learningRate = 0;
+  std::vector<std::vector<float>> initial;
+  std::vector<float> features;
+  std::vector<float> labels;
+  NativeJson holdout;
+  NativeJson reference;
+};
+
+Recipe
+readRecipe(const std::filesystem::path& directory)
+{
+  Recipe recipe;
+  const auto wire = readFile(directory / "recipe.json");
+  const auto document = nativeParseJson(wire, 12);
+  if (document.at("schema") != "qwen-down-lora-v1" ||
+      document.at("base_sha256") != BASE_SHA256)
+    throw std::runtime_error("Qwen recipe or source model digest differs from the pinned model");
+  recipe.digest = nativePlanningDigest(wire);
+  recipe.train = readGraph(directory / "train.onnx", document.at("train_sha256").get<std::string>());
+  recipe.predict = readGraph(directory / "predict.onnx",
+                             document.at("predict_sha256").get<std::string>());
+  recipe.learningRate = document.at("learning_rate").get<double>();
+  if (!std::isfinite(recipe.learningRate) || recipe.learningRate <= 0 ||
+      !document.at("steps").is_number_unsigned())
+    throw std::runtime_error("invalid Qwen optimizer settings");
+  const auto steps = document.at("steps").get<std::uint64_t>();
+  const auto& shards = document.at("shards");
+  if (!shards.is_array() || shards.size() != 2 || steps < 2 ||
+      steps > std::numeric_limits<std::uint64_t>::max() / BATCH)
+    throw std::runtime_error("Qwen LoRA needs two shards and at least two updates");
+  const auto& initial = document.at("initial");
+  recipe.initial = {readValues(initial.at("A"), A_ELEMENTS, "A"),
+                    readValues(initial.at("B"), B_ELEMENTS, "B")};
+  const auto nonzero = [] (float value) { return value != 0.0f; };
+  if (std::none_of(recipe.initial[0].begin(), recipe.initial[0].end(), nonzero) ||
+      std::any_of(recipe.initial[1].begin(), recipe.initial[1].end(), nonzero))
+    throw std::runtime_error("Qwen LoRA must start with nonzero A and zero B");
+
+  auto& layout = recipe.layout;
+  layout.replicas = 2;
+  layout.steps = steps;
+  layout.rowsPerStep = 2 * BATCH;
+  layout.roleStepRows.resize(2);
+  layout.roleStepRanges.resize(2);
+  layout.roleRows.assign(2, steps * BATCH);
+  for (std::size_t role = 0; role < 2; ++role) {
+    const auto& samples = shards.at(role);
+    if (!samples.is_array() || samples.size() != steps * BATCH)
+      throw std::runtime_error("Qwen shard does not have four rows per step");
+    for (std::size_t begin = 0; begin < samples.size(); begin += BATCH) {
+      layout.roleStepRanges[role].emplace_back(begin, BATCH);
+      auto& rows = layout.roleStepRows[role].emplace_back();
+      for (std::size_t index = begin; index < begin + BATCH; ++index) {
+        const auto x = readValues(samples.at(index).at("x"), FEATURES, "X");
+        const auto label = readLabel(samples.at(index));
+        rows.push_back(recipe.features.size() / FEATURES);
+        recipe.features.insert(recipe.features.end(), x.begin(), x.end());
+        for (std::size_t i = 0; i < CLASSES; ++i)
+          recipe.labels.push_back(i == label ? 1.0f : 0.0f);
+      }
+    }
+  }
+  const auto& expected = document.at("reference");
+  NativeJson parameters = NativeJson::array();
+  for (const std::string name : {"A", "B"}) {
+    readValues(expected.at(name), name == "A" ? A_ELEMENTS : B_ELEMENTS, "reference " + name);
+    parameters.push_back(NativeJson{{"name", name}, {"values", expected.at(name)}});
+  }
+  recipe.reference = NativeJson{
+    {"schema", kReferenceSchema},
+    {"scenarios", NativeJson::array({NativeJson{{"steps", steps}, {"parameters", parameters}}})}};
+  const auto& held = document.at("holdout");
+  if (!held.is_array() || held.empty())
+    throw std::runtime_error("Qwen requires an independent holdout");
+  recipe.holdout = NativeJson::array();
+  for (const auto& sample : held) {
+    const auto x = readValues(sample.at("x"), FEATURES, "holdout X");
+    recipe.holdout.push_back(NativeJson{{"x", x}, {"label", readLabel(sample)}});
+  }
+  for (const std::string name : {"base", "adapted"}) {
+    const auto& logits = expected.at(name);
+    if (!logits.is_array() || logits.size() != held.size())
+      throw std::runtime_error("Qwen holdout and reference lengths differ");
+    for (const auto& row : logits)
+      readValues(row, CLASSES, "reference logits");
+    recipe.reference[name] = logits;
+  }
+  return recipe;
+}
+
+NativeJson
+checkedJson(const NativeJson& manifest, const std::string& key)
+{
+  const auto wire = readFile(manifest.at(key).get<std::string>());
+  if (nativePlanningDigest(wire) != manifest.at(key + "_digest").get<std::string>())
+    throw std::runtime_error("Qwen " + key + " digest mismatch");
+  return nativeParseJson(wire);
+}
+
+void
+checkModel(const NativeJson& manifest, const TrainingProgram& program)
+{
+  if (manifest.at("schema") != kManifestSchema || manifest.at("dataset") != "qwen" ||
+      manifest.at("base_sha256") != BASE_SHA256 || manifest.at("program_digest") != program.digest() ||
+      manifest.at("frozen_base_digest") != program.frozenBaseDigest() ||
+      program.layout().parameters.size() != 2)
+    throw std::runtime_error("Qwen model and program identity mismatch");
+  const auto graph = [&manifest] (const std::string& kind) {
+    const auto bytes = readFile(manifest.at(kind + "_model_file").get<std::string>());
+    const auto digest = nativePlanningDigest(bytes);
+    const auto catalog = nativeParseJson(readFile(manifest.at(kind + "_catalog").get<std::string>()));
+    if (digest != manifest.at(kind + "_source_digest") ||
+        digest != catalog.at("source").at("digest") ||
+        catalog.at("source").at("file") != manifest.at(kind + "_model_file"))
+      throw std::runtime_error("Qwen " + kind + " graph identity mismatch");
+    return toBytes(bytes);
+  };
+  const auto train = graph("training");
+  const auto predict = graph("prediction");
+  if (program.validateSource(train, &predict) != program.frozenBaseDigest())
+    throw std::runtime_error("Qwen training and prediction frozen weights differ");
+}
+
+struct Metrics
+{
+  double crossEntropy = 0.0;
+  std::size_t correct = 0;
+};
+
+/** Run the frozen tail with the original zero-B state and with the saved adapter.
+ *  Both passes use the same ordered rows and the ordinary installed prediction API. */
+int
+runEvaluate(const std::filesystem::path& workRoot, const std::filesystem::path& requesterConfig)
+{
+  Report report;
+  const auto root = absolutePath(workRoot);
+  const auto manifest = nativeParseJson(readFile(root / "probe-manifest.json"));
+  const auto program = TrainingProgram::fromCanonicalJson(
+    manifest.at("program_canonical_json").get<std::string>());
+  checkModel(manifest, program);
+  const auto held = checkedJson(manifest, "heldout");
+  const auto reference = checkedJson(manifest, "reference");
+  const auto directory = root / "result";
+  auto expectedDigest = readFile(directory / "expected-digest.txt");
+  if (!expectedDigest.empty() && expectedDigest.back() == '\n')
+    expectedDigest.pop_back();
+  const auto result = TrainingResult::load(directory / "training-result.bin", program,
+                                           expectedDigest);
+  report.check("new-process-result-load",
+               result.frozenBaseDigest == program.frozenBaseDigest() &&
+               result.finalVersion == manifest.at("layout_steps").get<std::uint64_t>() &&
+               result.memberCount == 2 && result.parameters.size() == 2,
+               "saved result differs from the frozen model or DP plan");
+  report.note("parameter-digest=" + result.parameterDigest);
+
+  const auto catalog = nativeParseJson(readFile(manifest.at("prediction_catalog")));
+  const auto path = writeDerivedRequesterConfig(requesterConfig, catalog,
+                                                root / "requester-qwen-predict.json");
+  RuntimeConfig config;
+  config.nativeConfigPath = path.string();
+  config.models.push_back({kPredictionModelKey, path.string()});
+  config.maxPreparedBytes = 128U << 20;
+  config.preparationJobTimeout = std::chrono::seconds(120);
+  auto runtime = Runtime::open(std::move(config));
+  auto user = runtime->user();
+  const auto predictionModel = user.prepare(kPredictionModelKey, PrepareOptions{});
+  RequestOptions options;
+  options.timeout = std::chrono::milliseconds(120000);
+  options.ackTimeout = std::chrono::milliseconds(30000);
+  options.outputMode = "FULL";
+  options.providerNames = {manifest.at("provider_identity").get<std::string>()};
+  NativeJson predictions = NativeJson::object();
+  const auto evaluate = [&] (const std::string& name) {
+    Metrics metrics;
+    auto& rows = predictions[name] = NativeJson::array();
+    std::vector<double> expected;
+    std::vector<float> observed;
+    for (std::size_t begin = 0; begin < held.size(); begin += BATCH) {
+      const auto count = std::min(BATCH, held.size() - begin);
+      NamedTensor x{"X", TensorElementType::Float32, {BATCH, FEATURES}, {}};
+      x.payload.resize(BATCH * FEATURES * sizeof(float), 0);
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto values = readValues(held.at(begin + i).at("x"), FEATURES, "holdout X");
+        std::memcpy(x.payload.data() + i * FEATURES * sizeof(float), values.data(),
+                    FEATURES * sizeof(float));
+      }
+      std::vector<NamedTensor> tensors{std::move(x)};
+      if (name == "base") {
+        for (std::size_t i = 0; i < program.layout().parameters.size(); ++i) {
+          const auto& port = program.layout().parameters[i];
+          const auto& values = program.initialValues()[i];
+          NamedTensor tensor{port.name, TensorElementType::Float32, port.shape, {}};
+          tensor.payload.resize(values.size() * sizeof(float));
+          std::memcpy(tensor.payload.data(), values.data(), tensor.payload.size());
+          tensors.push_back(std::move(tensor));
+        }
+      }
+      auto input = Input::inlineBytes(encodeTensorBundle(tensors));
+      if (name == "adapted")
+        input = result.predictionInput(predictionModel, input);
+      const auto handle = user.request(predictionModel, input, options);
+      const auto bundle = decodeTensorBundle(handle.result(std::chrono::milliseconds(120000)).payload);
+      if (bundle.size() != 1 || bundle.front().name != "logits" ||
+          bundle.front().elementType != TensorElementType::Float32 ||
+          bundle.front().shape != Shape{BATCH, CLASSES} ||
+          bundle.front().payload.size() != BATCH * CLASSES * sizeof(float))
+        throw std::runtime_error("expected one FP32 logits[4,4] tensor");
+      for (std::size_t i = 0; i < count; ++i) {
+        std::array<float, CLASSES> row{};
+        std::memcpy(row.data(), bundle.front().payload.data() + i * sizeof(row), sizeof(row));
+        const auto target = readLabel(held.at(begin + i));
+        const auto best = std::max_element(row.begin(), row.end());
+        double sum = 0.0;
+        for (const auto value : row) {
+          if (!std::isfinite(value))
+            throw std::runtime_error("non-finite Qwen prediction");
+          sum += std::exp(static_cast<double>(value) - *best);
+        }
+        metrics.crossEntropy += std::log(sum) + *best - row.at(target);
+        metrics.correct += static_cast<unsigned>(best - row.begin()) == target;
+        rows.push_back(row);
+        observed.insert(observed.end(), row.begin(), row.end());
+        const auto oracle = reference.at(name).at(begin + i).get<std::vector<double>>();
+        expected.insert(expected.end(), oracle.begin(), oracle.end());
+      }
+    }
+    metrics.crossEntropy /= static_cast<double>(held.size());
+    const auto violation = firstViolation(observed, expected, 1e-3, 1e-3, name);
+    report.check(name + "-logits", !violation, violation.value_or(""));
+    report.note(name + " cross-entropy=" + std::to_string(metrics.crossEntropy) +
+                " correct=" + std::to_string(metrics.correct) + " rows=" +
+                std::to_string(held.size()));
+    return metrics;
+  };
+  const auto base = evaluate("base");
+  const auto adapted = evaluate("adapted");
+  writeFile(directory / "logits.json", nativeCanonicalJson(predictions));
+  report.check("holdout-loss-decreased", adapted.crossEntropy < base.crossEntropy,
+               "candidate cross entropy did not decrease");
+  report.check("holdout-accuracy-increased", adapted.correct > base.correct,
+               "candidate Top-1 accuracy did not increase");
+  runtime->close();
+  report.check("runtime-drained", runtime->drain(std::chrono::milliseconds(30000)),
+               "prediction runtime did not drain");
+  return report.finish();
+}
+
+} // namespace qwen_probe
+
+#endif // NDNSF_TESTS_FIXTURES_SPEC294_QWEN_PROBE_BRANCH_HPP

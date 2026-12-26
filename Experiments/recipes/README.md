@@ -729,3 +729,70 @@ The explicit text-only source is
 `download-deepseek-v41-flash-1017-gguf.sh`. It records the frozen HF revision,
 six `IQ2_XXS`/Engram file identities and the Tiger target path. It is not a
 default install input; full execution/staging must select this recipe explicitly.
+
+<a id="qwen-routing"></a>
+## Train and use the Qwen3-0.6B-INT4 routing adapter
+
+This recipe learns a private codebook from Chinese service requests. A means translation,
+B summarization, C text recognition and D object detection. The prompt lists the four
+letters without their meanings. A prediction selects one service by comparing the next-token
+scores for A through D. The test also measures the top token across the whole vocabulary.
+
+Prepare the pinned Qwen asset with the model-tools environment above. Use a CPU Waf tree with
+examples, tests, ONNX and ONNX Runtime enabled. Build the offline host tool and use the matching
+installed DI library, applications and test probe for MiniNDN. Keep the work root outside the
+source tree and the preparation directory. Use new paths for the preparation and export.
+
+```sh
+scripts/build-safe.sh build --targets=qwen-lora-forward
+PY=/path/to/model-tools/bin/python
+MODEL=/persistent/models/qwen3-0.6b-int4-v1
+PREFIX=/path/to/installed/prefix
+HOST=$(mktemp -d)
+DATA="$HOST/prepared"
+RUN=/var/lib/ndnsf-experiments/qwen-routing
+ADAPTER="$HOST/routing"
+umask 077
+qwen_routing() {
+  OPENBLAS_NUM_THREADS=1 LD_LIBRARY_PATH="$PWD/build" "$PY" -B Experiments/recipes/qwen-lora.py \
+    --asset-root "$MODEL" --forward "$PWD/build/qwen-lora-forward" "$@"
+}
+qwen_routing prepare --data-dir "$DATA"
+sudo python3 -B Experiments/NDNSF_DI_InstalledTraining_Minindn.py \
+  --prefix "$PREFIX" --providers 2 --dataset qwen --data-dir "$DATA" \
+  --actor-log '*=INFO' --work-root "$RUN" --keep-work-root
+```
+
+After both verification and evaluation pass, copy just the manifest and the three result
+files from the private run to the host. Export checks the training result against its
+receipt and runs two fresh CPU processes on the original INT4 model, first with its original
+weights and then with the saved adapter. To use an existing verified export, set
+`ADAPTER` to its directory and run only the prediction command after defining the function.
+
+```sh
+mkdir -p "$HOST/probe/result"
+for file in probe-manifest.json result/training-result.bin result/expected-digest.txt result/logits.json
+do
+  sudo cat "$RUN/probe/$file" > "$HOST/probe/$file"
+done
+qwen_routing export --data-dir "$DATA" --probe-root "$HOST/probe" --adapter "$ADAPTER"
+qwen_routing predict --adapter "$ADAPTER" --text '请把这份日程翻译成英文。'
+```
+
+The trainable weights are FP32 LoRA factors for `model.layers.27.mlp.down_proj` with rank 2
+and alpha 4. The offline tool extracts the two inputs to the last projection and residual
+from the full model at the final prompt token. Each Provider runs the packed 4-bit projection,
+LoRA, RMSNorm and four tied vocabulary rows. One synchronous request updates both factors.
+All other weights stay frozen. The shared origin of the prefix activations makes this a
+data-parallel experiment on prepared shards.
+
+The fixed [corpus](qwen-lora-routing.json) has 128 training, 24 validation and 32 test
+requests. With seed 294 the reference shuffles each class and splits it evenly between
+Providers. Each step uses four examples per Provider, one per class. A starts uniform in
+±1/√3072 and B starts at zero. Validation selects the lowest conditional cross-entropy from
+the FP64 AdamW reference at 16, 32 or 48 steps and rates 0.001, 0.003, 0.01 or 0.03.
+The independent reference uses the original quantized projection output. Only the
+parameters read from the distributed result go into the PEFT files. Keep
+`adapter_config.json`, `adapter_model.safetensors` and `routing.json` together. Preserve
+the separate result digest and training program for native SDK reload. Archive statistics
+before retiring the run credentials, temporary shards and activation files.

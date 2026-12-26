@@ -1,6 +1,7 @@
 // Spec 294 installed training probe.
 //
-// Two phases, and this program never spawns a Provider:
+// The probe never spawns a Provider. The digits and Qwen tasks also run a
+// separate evaluate phase to reload the committed adapter after verify exits.
 //
 //   di-training-probe prepare --work-root DIR [--shard-id ID] [--shard-version V]
 //                             [--requester-identity NAME] [--provider-identity NAME]...
@@ -80,6 +81,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -713,14 +715,12 @@ struct SourceIdentity
   NativeJson catalog;
 };
 
-/** Write one inline graph and return its maintained FULL ONNX_SOURCE catalog. */
+/** Preserve the original graph bytes and publish a FULL ONNX_SOURCE catalog. */
 SourceIdentity
 writeSourceCatalog(const std::filesystem::path& directory, const std::string& stem,
-                   const std::string& dataPrefix, const onnx::ModelProto& model)
+                   const std::string& dataPrefix, const std::string& wire,
+                   const std::string& quantization, std::size_t maxPayload)
 {
-  std::string wire;
-  if (!model.SerializeToString(&wire))
-    throw std::runtime_error("failed to serialize the probe ONNX model");
   const auto file = directory / (stem + ".onnx");
   writeFile(file, wire);
 
@@ -736,6 +736,7 @@ writeSourceCatalog(const std::filesystem::path& directory, const std::string& st
   descriptor.graphDigest = "sha256:" + std::string(64, '0');
   descriptor.modelFormat = "onnx";
   descriptor.precision = "float32";
+  descriptor.quantizationSubtype = quantization;
   descriptor.adapterId = "onnx";
   descriptor.adapterVersion = "1";
   descriptor.adapter = probeAdapter();
@@ -756,13 +757,13 @@ writeSourceCatalog(const std::filesystem::path& directory, const std::string& st
     {"recipe", {{"artifact_profile_digest", nativePlanningDigest(stem + "-profile")},
                 {"assembler_descriptor_digest", nativePlanningDigest(stem + "-assembler")},
                 {"backend_abi", "onnxruntime-cpu-v1"}, {"precision", "float32"},
-                {"quantization", "none"}, {"layout", "native"}, {"padding", "none"},
+                {"quantization", quantization}, {"layout", "native"}, {"padding", "none"},
                 {"protection_epoch", "epoch-1"},
                 {"max_source_bytes", 8U << 20}, {"max_assembled_bytes", 8U << 20},
                 {"max_nodes", 256}}},
     {"publication", {{"artifact_root", dataPrefix + "/artifacts"}}},
     {"input_format", "OPAQUE"},
-    {"max_payload_bytes", 65536},
+    {"max_payload_bytes", maxPayload},
     {"splitter", {{"kind", "ONNX_SOURCE"}, {"selection_mode", "full"},
                   {"roles", {"FullModel"}}, {"input_ingress_role", "FullModel"},
                   {"result_egress_role", "FullModel"},
@@ -773,6 +774,16 @@ writeSourceCatalog(const std::filesystem::path& directory, const std::string& st
   result.graphDigest = identity.graphDigest;
   result.catalog = catalog;
   return result;
+}
+
+SourceIdentity
+writeSourceCatalog(const std::filesystem::path& directory, const std::string& stem,
+                   const std::string& dataPrefix, const onnx::ModelProto& model)
+{
+  std::string wire;
+  if (!model.SerializeToString(&wire))
+    throw std::runtime_error("failed to serialize the probe ONNX model");
+  return writeSourceCatalog(directory, stem, dataPrefix, wire, "none", 65536);
 }
 
 // ---------------------------------------------------------------------------
@@ -870,10 +881,9 @@ struct PrepareArguments
   /** FedAvg round count. Ignored for a DP work root. */
   std::uint64_t rounds = 3;
   bool adamwResume = false;
-  /** "synthetic" (default) keeps the original fixed fixture; "digits" selects
-   *  the real UCI handwritten-digit task prepared from --data-dir. */
+  /** Select the synthetic fixture, UCI digits or the frozen Qwen tail. */
   std::string dataset = "synthetic";
-  /** Directory holding optdigits.tra and optdigits.tes for --dataset digits. */
+  /** Raw input directory, consumed by prepare only. */
   std::filesystem::path dataDirectory;
 };
 
@@ -1348,6 +1358,12 @@ configureDecisionLog(NativeJson& config, const std::filesystem::path& root, std:
   config["decision_max_records"] = 256;
 }
 
+std::filesystem::path
+writeDerivedRequesterConfig(const std::filesystem::path& deployment, const NativeJson& catalog,
+                            const std::filesystem::path& destination);
+
+#include "tests/fixtures/spec294/qwen-probe-branch.hpp"
+
 int
 runPrepare(const PrepareArguments& options)
 {
@@ -1362,8 +1378,12 @@ runPrepare(const PrepareArguments& options)
   if (std::set<std::string>(providerIdentities.begin(), providerIdentities.end()).size() !=
       providerIdentities.size())
     throw std::runtime_error("every Provider identity of one work root must be distinct");
-  if (replicas > 1 && std::find(kSupportedSteps.begin(), kSupportedSteps.end(), options.steps) ==
-      kSupportedSteps.end())
+  const bool isQwen = options.dataset == "qwen";
+  if (isQwen && (options.dataDirectory.empty() || replicas != 2 ||
+                 options.mode != "sync-dp" || options.adamwResume))
+    throw std::invalid_argument("Qwen requires --data-dir and two sync-dp Providers");
+  if (!isQwen && replicas > 1 &&
+      std::find(kSupportedSteps.begin(), kSupportedSteps.end(), options.steps) == kSupportedSteps.end())
     throw std::runtime_error("a multi-Provider layout needs --steps 1, 2 or 4");
   const bool fedAvg = options.mode == "fedavg";
   if (options.mode != "sync-dp" && !fedAvg)
@@ -1386,12 +1406,20 @@ runPrepare(const PrepareArguments& options)
     std::filesystem::create_directories(directory);
 
   // Graphs and catalogs.
-  const std::string stem = options.adamwResume ? "probe-adamw" : "probe";
+  std::optional<qwen_probe::Recipe> recipe;
+  if (isQwen)
+    recipe = qwen_probe::readRecipe(options.dataDirectory);
+  const std::string stem = isQwen ? "qwen-down-" + recipe->digest.substr(7) :
+                           options.adamwResume ? "probe-adamw" : "probe";
   const auto dataPrefix = options.requesterIdentity + "/training/" + stem;
-  const auto training = writeSourceCatalog(
+  const auto training = isQwen ? writeSourceCatalog(
+    modelsDirectory, stem + "-train", dataPrefix + "/train",
+    recipe->train, "weight_only_int4", 262144) : writeSourceCatalog(
     modelsDirectory, stem + "-train", dataPrefix + "/train",
     options.adamwResume ? training_fixture::mlpTrainingModel(false) : trainingModel());
-  const auto prediction = writeSourceCatalog(
+  const auto prediction = isQwen ? writeSourceCatalog(
+    modelsDirectory, stem + "-predict", dataPrefix + "/predict",
+    recipe->predict, "weight_only_int4", 262144) : writeSourceCatalog(
     modelsDirectory, stem + "-predict", dataPrefix + "/predict",
     options.adamwResume ? training_fixture::mlpPredictionModel(false) : predictionModel());
   const auto trainingCatalogPath = catalogDirectory / "train-catalog.json";
@@ -1400,26 +1428,38 @@ runPrepare(const PrepareArguments& options)
   writeFile(predictionCatalogPath, nativeCanonicalJson(prediction.catalog));
 
   // Program, sealed frozen-base digest and encoded program material.
-  const TrainingProgram program(
+  TrainingProgram program(
     kTrainingModelKey, kPredictionModelKey,
+    isQwen ? qwen_probe::trainingLayout() :
     options.adamwResume ? training_fixture::mlpLayout(false) : probeLayout(),
+    isQwen ? recipe->initial :
     options.adamwResume ? training_fixture::mlpInitialValues(false) : probeInitialValues());
   const auto trainingFile = modelsDirectory / (stem + "-train.onnx");
   const auto predictionFile = modelsDirectory / (stem + "-predict.onnx");
   const auto trainingBytes = toBytes(readFile(trainingFile));
   const auto predictionBytes = toBytes(readFile(predictionFile));
   const auto frozenBaseDigest = program.validateSource(trainingBytes, &predictionBytes);
+  if (isQwen)
+    program = TrainingProgram(kTrainingModelKey, kPredictionModelKey, program.layout(),
+                              program.initialValues(), frozenBaseDigest);
   const auto material = encodeTrainingProgramMaterial(program);
+  if (material.size() > (1U << 20))
+    throw std::runtime_error("program material exceeds the Provider budget");
   const auto materialPath = materialDirectory / (program.digest() + ".json");
   writeFile(materialPath, material);
 
   // One immutable Provider-local shard document per role. A single role keeps
   // the caller's shard identity and the whole global sample set in file order,
   // so its material stays exactly what the single-replica path wrote.
-  const auto layout = buildReplicaLayout(replicas, replicas == 1 ? 4 : options.steps);
+  const auto layout = isQwen ? std::move(recipe->layout)
+                             : buildReplicaLayout(replicas, replicas == 1 ? 4 : options.steps);
   const auto fedAvgLayout = fedAvg ? buildFedAvgLayout(replicas, options.rounds) : FedAvgLayout{};
-  const auto features = fedAvg ? shardFeaturesFor(fedAvgLayout.totalRows) : shardFeatures();
-  const auto labels = fedAvg ? shardLabelsFor(fedAvgLayout.totalRows) : shardLabels();
+  const auto features = isQwen ? std::move(recipe->features) :
+                        fedAvg ? shardFeaturesFor(fedAvgLayout.totalRows) : shardFeatures();
+  const auto labels = isQwen ? std::move(recipe->labels) :
+                      fedAvg ? shardLabelsFor(fedAvgLayout.totalRows) : shardLabels();
+  const auto geometry = nativeTrainingGeometryFromLayout(program.layout());
+  const auto maxShardBytes = isQwen ? 32U << 20 : 1U << 20;
   // Global rows of each role's own shard, in shard order. A FedAvg role owns
   // its whole shard; a DP role owns its per-step ranges in step order.
   std::vector<std::vector<std::size_t>> roleShardRows(replicas);
@@ -1445,26 +1485,24 @@ runPrepare(const PrepareArguments& options)
       {"schema", TRAINING_PROVIDER_SHARD_SCHEMA_V1},
       {"id", id},
       {"version", options.shardVersion},
-      {"feature_width", static_cast<std::uint64_t>(kFeatureWidth)},
-      {"label_width", static_cast<std::uint64_t>(kLabelWidth)},
+      {"feature_width", geometry.featureWidth},
+      {"label_width", geometry.labelWidth},
       {"samples", NativeJson::array()}};
     {
       for (const auto row : roleShardRows[role]) {
         NativeJson featureRow = NativeJson::array();
         NativeJson labelRow = NativeJson::array();
-        for (std::int64_t column = 0; column < kFeatureWidth; ++column)
-          featureRow.push_back(static_cast<double>(
-            features[static_cast<std::size_t>(row) * static_cast<std::size_t>(kFeatureWidth) +
-                     static_cast<std::size_t>(column)]));
-        for (std::int64_t column = 0; column < kLabelWidth; ++column)
-          labelRow.push_back(static_cast<double>(
-            labels[static_cast<std::size_t>(row) * static_cast<std::size_t>(kLabelWidth) +
-                    static_cast<std::size_t>(column)]));
+        for (std::size_t column = 0; column < geometry.featureWidth; ++column)
+          featureRow.push_back(static_cast<double>(features.at(row * geometry.featureWidth + column)));
+        for (std::size_t column = 0; column < geometry.labelWidth; ++column)
+          labelRow.push_back(static_cast<double>(labels.at(row * geometry.labelWidth + column)));
         shardDocument["samples"].push_back(
           NativeJson{{"features", featureRow}, {"labels", labelRow}});
       }
     }
     const auto shardWire = nativeCanonicalJson(shardDocument);
+    if (shardWire.size() > maxShardBytes)
+      throw std::runtime_error("training shard exceeds the Provider budget");
     const auto shardDigest = nativePlanningDigest(shardWire);
     const auto shardPath = shardRoot / id / (options.shardVersion + ".shard");
     writeFile(shardPath, shardWire);
@@ -1527,7 +1565,7 @@ runPrepare(const PrepareArguments& options)
     trainingConfig["shard_root"] = shardRoot.string();
     trainingConfig["save_dir"] = saveDirectory.string();
     trainingConfig["max_shard_samples"] = roleShards[role].rows;
-    trainingConfig["max_shard_bytes"] = static_cast<std::uint64_t>(1U << 20);
+    trainingConfig["max_shard_bytes"] = maxShardBytes;
     trainingConfig["max_program_material_bytes"] = static_cast<std::uint64_t>(1U << 20);
     trainingConfig["shard_permissions"] = permissions;
     trainingConfig["program_material_dir"] = materialDirectory.string();
@@ -1552,8 +1590,8 @@ runPrepare(const PrepareArguments& options)
   // Independent FP64 reference for every supported step count. The global
   // per-step sample set does not depend on the replica degree, so one
   // centralized reference serves every degree.
-  const auto referenceFeatures = toDouble(features);
-  const auto referenceLabels = toDouble(labels);
+  const auto referenceFeatures = isQwen ? std::vector<double>{} : toDouble(features);
+  const auto referenceLabels = isQwen ? std::vector<double>{} : toDouble(labels);
   const auto evaluation = toDouble(predictionFeatures());
   NativeJson scenarios = NativeJson::array();
   NativeJson alternatives = NativeJson::object();
@@ -1568,7 +1606,7 @@ runPrepare(const PrepareArguments& options)
       {"foreign_shard", run(AdamWVariant::FOREIGN_SHARD).at("parameters")},
       {"reset_moments", run(AdamWVariant::RESET_MOMENTS).at("parameters")}};
   }
-  else if (!fedAvg) {
+  else if (!fedAvg && !isQwen) {
     for (const auto steps : kSupportedSteps) {
       const auto rowsPerStep = static_cast<std::size_t>(SHARD_ROWS / steps);
       FactorState state = initialFactorState();
@@ -1598,7 +1636,7 @@ runPrepare(const PrepareArguments& options)
   // by the same independent FP64 loops and must never match a delivered
   // result: the mean of the per-role means, and every role delivering role 0's
   // shard rows.
-  if (replicas > 1 && !fedAvg && !options.adamwResume) {
+  if (replicas > 1 && !fedAvg && !options.adamwResume && !isQwen) {
     alternatives = NativeJson{
       {"steps", layout.steps},
       {"per_role_mean", parameterTableJson(referencePerRoleMean(layout, referenceFeatures,
@@ -1650,7 +1688,7 @@ runPrepare(const PrepareArguments& options)
           parameterTableJson(referenceFedAvg(fedAvgLayout, referenceFeatures, referenceLabels,
                                              FedAvgVariant::ProductSpace))}}}};
   }
-  const NativeJson reference{
+  const NativeJson reference = isQwen ? std::move(recipe->reference) : NativeJson{
     {"schema", kReferenceSchema},
     {"prediction_features", [&] {
        NativeJson row = NativeJson::array();
@@ -1662,7 +1700,8 @@ runPrepare(const PrepareArguments& options)
     {"alternatives", alternatives},
     {"fedavg", fedAvgReference}};
   const auto referencePath = root / "reference.json";
-  writeFile(referencePath, nativeCanonicalJson(reference));
+  const auto referenceWire = nativeCanonicalJson(reference);
+  writeFile(referencePath, referenceWire);
 
   NativeJson roleRows = NativeJson::array();
   for (std::uint64_t role = 0; role < replicas; ++role) {
@@ -1686,7 +1725,9 @@ runPrepare(const PrepareArguments& options)
       {"step_ranges", stepRanges}});
   }
 
-  const NativeJson manifest{
+  const auto supportedSteps = isQwen ? std::vector<std::uint64_t>{layout.steps} : kSupportedSteps;
+  const auto supportedRounds = isQwen ? std::vector<std::uint64_t>{} : kSupportedRounds;
+  NativeJson manifest{
     {"schema", kManifestSchema},
     {"training_model_key", kTrainingModelKey},
     {"prediction_model_key", kPredictionModelKey},
@@ -1709,10 +1750,10 @@ runPrepare(const PrepareArguments& options)
     {"shard", {{"id", roleShards.front().id}, {"version", options.shardVersion},
                {"digest", roleShards.front().digest}, {"rows", roleShards.front().rows},
                {"path", roleShards.front().path.string()}}},
-    {"geometry", {{"feature_width", static_cast<std::uint64_t>(kFeatureWidth)},
-                  {"label_width", static_cast<std::uint64_t>(kLabelWidth)},
-                  {"sample_capacity", static_cast<std::uint64_t>(kSampleCapacity)},
-                  {"batch_rows", BATCH_ROWS}}},
+    {"geometry", {{"feature_width", geometry.featureWidth},
+                  {"label_width", geometry.labelWidth},
+                  {"sample_capacity", geometry.sampleCapacity},
+                  {"batch_rows", isQwen ? qwen_probe::BATCH : BATCH_ROWS}}},
     {"adamw_resume", options.adamwResume},
     {"requester_identity", options.requesterIdentity},
     {"provider_identity", providerIdentities.front()},
@@ -1721,22 +1762,27 @@ runPrepare(const PrepareArguments& options)
     {"layout_steps", fedAvg ? std::uint64_t{0} : layout.steps},
     {"layout_rounds", fedAvg ? fedAvgLayout.rounds : std::uint64_t{0}},
     {"roles", roleRows},
-    {"supported_steps", [&] {
-       NativeJson row = NativeJson::array();
-       for (const auto steps : kSupportedSteps)
-         row.push_back(steps);
-       return row;
-     }()},
-    {"supported_rounds", [&] {
-       NativeJson row = NativeJson::array();
-       for (const auto rounds : kSupportedRounds)
-         row.push_back(rounds);
-       return row;
-     }()}};
+    {"supported_steps", supportedSteps}, {"supported_rounds", supportedRounds}};
+  if (isQwen) {
+    const auto heldout = nativeCanonicalJson(recipe->holdout);
+    const auto heldoutPath = root / "heldout.json";
+    writeFile(heldoutPath, heldout);
+    manifest["dataset"] = "qwen";
+    manifest["recipe_digest"] = recipe->digest;
+    manifest["base_sha256"] = qwen_probe::BASE_SHA256;
+    manifest["learning_rate"] = recipe->learningRate;
+    manifest["reference_digest"] = nativePlanningDigest(referenceWire);
+    manifest["heldout"] = heldoutPath.string();
+    manifest["heldout_digest"] = nativePlanningDigest(heldout);
+  }
   const auto manifestPath = root / "probe-manifest.json";
   writeFile(manifestPath, nativeCanonicalJson(manifest));
 
   std::cout << "PHASE prepare\n";
+  if (isQwen) {
+    std::cout << "DATASET qwen\nRECIPE_DIGEST " << recipe->digest
+              << "\nBASE_SHA256 " << qwen_probe::BASE_SHA256 << "\n";
+  }
   std::cout << "WORK_ROOT " << root.string() << "\n";
   std::cout << "PROGRAM_DIGEST " << program.digest() << "\n";
   std::cout << "LAYOUT_DIGEST " << program.layoutDigest() << "\n";
@@ -1758,11 +1804,11 @@ runPrepare(const PrepareArguments& options)
   std::cout << "MANIFEST " << manifestPath.string() << "\n";
   std::cout << "REFERENCE " << referencePath.string() << "\n";
   std::cout << "SUPPORTED_STEPS";
-  for (const auto steps : kSupportedSteps)
+  for (const auto steps : supportedSteps)
     std::cout << " " << steps;
   std::cout << "\n";
   std::cout << "SUPPORTED_ROUNDS";
-  for (const auto rounds : kSupportedRounds)
+  for (const auto rounds : supportedRounds)
     std::cout << " " << rounds;
   std::cout << "\n";
 
@@ -1839,6 +1885,8 @@ runPrepare(const PrepareArguments& options)
     std::cout << " --replicas " << replicas;
   if (options.adamwResume)
     std::cout << " --adamw-resume";
+  if (isQwen)
+    std::cout << " --dataset qwen --check-progress";
   std::cout << "\n";
   std::cout << "PHASE prepare DONE\n";
   return 0;
@@ -1864,7 +1912,7 @@ struct VerifyArguments
   /** "dynamic" (default) lets the planner assign Providers; "fixed" pins each
    *  role to its own Provider identity through NativeFixedProviderPlacement. */
   std::string placement = "dynamic";
-  /** "synthetic" (default) or "digits"; selects the verifier branch. */
+  /** Select the synthetic, digits or Qwen verification contract. */
   std::string dataset = "synthetic";
   /** Directory holding optdigits.tra and optdigits.tes for --dataset digits. */
   std::filesystem::path dataDirectory;
@@ -2258,6 +2306,9 @@ runVerify(const VerifyArguments& options)
   const auto manifest = nativeParseJson(readFile(root / "probe-manifest.json"));
   if (manifest.value("schema", std::string{}) != kManifestSchema)
     throw std::runtime_error("probe manifest schema is not " + std::string(kManifestSchema));
+  const bool isQwen = options.dataset == "qwen";
+  if (manifest.value("dataset", std::string{"synthetic"}) != options.dataset)
+    throw std::runtime_error("prepared work root and --dataset disagree");
   const auto providerIdentity = manifest.value("provider_identity", std::string{});
   if (providerIdentity.empty())
     throw std::runtime_error("probe manifest carries no provider identity");
@@ -2281,7 +2332,19 @@ runVerify(const VerifyArguments& options)
 
   const auto program = TrainingProgram::fromCanonicalJson(
     manifest.at("program_canonical_json").get<std::string>());
-  const auto reference = nativeParseJson(readFile(manifest.at("reference").get<std::string>()));
+  if (isQwen) {
+    qwen_probe::checkModel(manifest, program);
+    for (const auto& role : roles) {
+      if (role.rows != options.steps * qwen_probe::BATCH)
+        throw std::runtime_error("Qwen shard row count differs from the step table");
+      for (std::size_t step = 0; step < role.stepRanges.size(); ++step)
+        if (role.stepRanges[step].first != step * qwen_probe::BATCH ||
+            role.stepRanges[step].second != qwen_probe::BATCH)
+          throw std::runtime_error("Qwen step must consume four consecutive local rows");
+    }
+  }
+  const auto reference = isQwen ? qwen_probe::checkedJson(manifest, "reference") :
+    nativeParseJson(readFile(manifest.at("reference").get<std::string>()));
   if (reference.value("schema", std::string{}) != kReferenceSchema)
     throw std::runtime_error("probe reference schema is not " + std::string(kReferenceSchema));
 
@@ -2312,7 +2375,6 @@ runVerify(const VerifyArguments& options)
   for (const auto& parameter : scenario->at("parameters"))
     expectedParameters[parameter.at("name").get<std::string>()] =
       parameter.at("values").get<std::vector<double>>();
-  const auto expectedLogits = scenario->at("logits").get<std::vector<double>>();
 
   // Temporary files of this phase only; removed before exit.
   const auto temporary = root / "verify-tmp";
@@ -2374,6 +2436,9 @@ runVerify(const VerifyArguments& options)
   spec.replicas = static_cast<std::uint64_t>(roles.size());
   spec.optimizer.kind = TrainingOptimizerKind::Sgd;
   spec.optimizer.learningRate = kLearningRate;
+  if (isQwen)
+    spec.optimizer = {TrainingOptimizerKind::AdamW, manifest.at("learning_rate").get<double>(),
+                      0.9, 0.999, 1e-8, 0.0};
   if (options.adamwResume) {
     spec.optimizer = {TrainingOptimizerKind::AdamW, 0.001, 0.9, 0.999, 1e-8, 0.01};
     if (options.restoreDigest) {
@@ -2387,11 +2452,12 @@ runVerify(const VerifyArguments& options)
     }
   }
   spec.maxResultBytes = 1U << 20;
+  const auto batchRows = isQwen ? qwen_probe::BATCH : BATCH_ROWS;
   for (std::size_t index = 0; index < roles.size(); ++index) {
     TrainingRoleAssignment role;
     role.roleIndex = index;
     role.shard = {roles[index].shardId, roles[index].shardVersion, roles[index].shardDigest,
-                  0, roles[index].rows, BATCH_ROWS};
+                  0, roles[index].rows, batchRows};
     spec.roles.push_back(role);
   }
   if (fedAvg) {
@@ -2409,13 +2475,13 @@ runVerify(const VerifyArguments& options)
         TrainingStepRoleRange entry;
         entry.roleIndex = index;
         entry.range = {roles[index].shardId, roles[index].shardVersion,
-                       roles[index].shardDigest, range.first, range.second, BATCH_ROWS};
+                       roles[index].shardDigest, range.first, range.second, batchRows};
         assignment.ranges.push_back(entry);
       }
       spec.steps.push_back(assignment);
     }
     // Use one cap across replica degrees (K=5 on the four-step workload).
-    spec.accumulation = SHARD_ROWS / options.steps / BATCH_ROWS;
+    spec.accumulation = isQwen ? 1 : SHARD_ROWS / options.steps / BATCH_ROWS;
   }
   if (options.checkCli) {
     writeDerivedRequesterConfig(options.requesterConfig, trainingCatalog,
@@ -2570,8 +2636,8 @@ runVerify(const VerifyArguments& options)
   // A FedAvg round already carries several local steps and one aggregation, so
   // it always uses the accumulated Spec 294 bounds.
   const bool singleStep = !fedAvg && options.steps == 1;
-  const double parameterAtol = singleStep ? kSingleStepAtol : kAccumulatedAtol;
-  const double parameterRtol = singleStep ? kSingleStepRtol : kAccumulatedRtol;
+  const double parameterAtol = isQwen ? 5e-5 : singleStep ? kSingleStepAtol : kAccumulatedAtol;
+  const double parameterRtol = isQwen ? 5e-4 : singleStep ? kSingleStepRtol : kAccumulatedRtol;
 
   std::vector<std::string> layoutNames;
   for (const auto& parameter : program.layout().parameters)
@@ -2595,7 +2661,25 @@ runVerify(const VerifyArguments& options)
   }
 
   // The first step moves only B because B starts at zero; later steps move A.
-  if (!options.adamwResume && expectedVersion >= 2) {
+  if (isQwen) {
+    report.check("qwen-frozen-base",
+                 trained.frozenBaseDigest == program.frozenBaseDigest() &&
+                 reloaded.frozenBaseDigest == trained.frozenBaseDigest,
+                 "Qwen training result does not match the frozen base");
+    report.check("qwen-adamw-state",
+                 !trained.optimizerDigest.empty() && trained.optimizerDigest == reloaded.optimizerDigest,
+                 "AdamW state digest missing or different after reload");
+    for (std::size_t i = 0; i < reloaded.parameters.size(); ++i) {
+      const auto& parameter = reloaded.parameters[i];
+      const auto& initial = program.initialValues().at(i);
+      report.check("qwen-updated-" + parameter.name, parameter.values != initial,
+                   "factor did not change");
+    }
+    report.note("qwen-update layer=" + std::string(qwen_probe::LAYER) +
+                " plan=" + trained.planDigest + " optimizer=" + trained.optimizerDigest +
+                " frozen-base=" + trained.frozenBaseDigest);
+  }
+  else if (!options.adamwResume && expectedVersion >= 2) {
     // The first step leaves A untouched because B starts at zero; a later step
     // must move A. The initial values come from the program, not the result.
     const auto& layout = program.layout();
@@ -2719,7 +2803,9 @@ runVerify(const VerifyArguments& options)
                 "carry the same candidate digest and version; this probe observes the committed "
                 "version, the member count, the sealed plan and the delivered candidate table, "
                 "not the per-role credentials");
+  }
 
+  if (!fedAvg && roles.size() > 1 && !isQwen) {
     // Discriminating alternatives: the delivered result must be outside the
     // same tolerance of both wrong computations.
     const auto& alternatives = reference.at("alternatives");
@@ -2987,7 +3073,29 @@ runVerify(const VerifyArguments& options)
       report.note("reject-wrong-expected-digest boundary=" + boundary);
   }
 
+  if (isQwen) {
+    bool rejected = false;
+    try {
+      const TrainingProgram wrong(kTrainingModelKey, kPredictionModelKey, program.layout(),
+                                  program.initialValues(), nativePlanningDigest("wrong-base"));
+      TrainingResult::load(resultPath, wrong, expectedDigest);
+    }
+    catch (const DiError& error) {
+      rejected = error.code() == "TRAINING_RESULT_PROGRAM_MISMATCH";
+      report.note("reject-wrong-model boundary=" + describe(error));
+    }
+    report.check("reject-wrong-model", rejected, "result accepted with a different model pin");
+    const auto directory = root / "result";
+    writeFile(directory / "training-result.bin", readFile(resultPath));
+    writeFile(directory / "expected-digest.txt", expectedDigest + "\n");
+    runtime->close();
+    report.check("runtime-drained", runtime->drain(std::chrono::milliseconds(30000)),
+                 "training runtime did not drain");
+    return report.finish();
+  }
+
   // Reloaded parameters drive an ordinary prediction request.
+  const auto expectedLogits = scenario->at("logits").get<std::vector<double>>();
   const auto predictionModel = user.prepare(kPredictionModelKey, PrepareOptions{});
   NamedTensor features;
   features.name = "X";
@@ -3131,13 +3239,15 @@ printUsage()
     << "                                  [--provider-identity NAME]... [--steps N]\n"
     << "                                  [--mode sync-dp|fedavg] [--rounds N]\n"
     << "                                  [--adamw-resume]\n"
-    << "                                  [--dataset synthetic|digits] [--data-dir DIR]\n"
+    << "                                  [--dataset synthetic|digits|qwen] [--data-dir DIR]\n"
     << "       di-training-probe verify --work-root DIR --requester-config DEPLOYMENT.json\n"
     << "                                 [--steps N] [--replicas N]\n"
     << "                                 [--mode sync-dp|fedavg] [--rounds N]\n"
     << "                                 [--placement dynamic|fixed]\n"
     << "                                 [--adamw-resume [--restore DIGEST]] [--check-cli]\n"
-    << "                                 [--dataset synthetic|digits] [--data-dir DIR]\n"
+    << "                                 [--dataset synthetic|digits|qwen] [--check-progress]\n"
+    << "       di-training-probe evaluate --work-root DIR --requester-config DEPLOYMENT.json\n"
+    << "                                   [--dataset digits|qwen]\n"
     << "  one --provider-identity per logical role; more than one writes one\n"
     << "  immutable shard, training configuration and printed argument line per\n"
     << "  Provider identity, and prepare --steps fixes that layout's step table;\n"
@@ -3145,6 +3255,8 @@ printUsage()
     << "  --dataset digits selects the fixed UCI handwritten-digit task from\n"
     << "  --data-dir (DP-2 30 steps or FedAvg-2 3 rounds) instead of the synthetic\n"
     << "  fixture. --adamw-resume requires synthetic DP-2 with four steps.\n"
+    << "  --dataset qwen prepares recipe.json, train.onnx and predict.onnx from\n"
+    << "  --data-dir for DP-2. Verify with the step count printed by prepare.\n"
     << "  Pass the continuous run's restore-digest to --restore in a new process.\n";
 }
 
@@ -3181,8 +3293,9 @@ main(int argc, char** argv)
         else if (option == "--data-dir") options.dataDirectory = value();
         else throw std::invalid_argument("unknown option " + option);
       }
-      if (options.dataset != "synthetic" && options.dataset != "digits") {
-        std::cerr << "di-training-probe: --dataset must be synthetic or digits\n";
+      if (options.dataset != "synthetic" && options.dataset != "digits" &&
+          options.dataset != "qwen") {
+        std::cerr << "di-training-probe: --dataset must be synthetic, digits or qwen\n";
         return 2;
       }
       if (options.workRoot.empty()) {
@@ -3263,8 +3376,9 @@ main(int argc, char** argv)
         std::cerr << "di-training-probe: --cancel-after-ms must be positive\n";
         return 2;
       }
-      if (options.dataset != "synthetic" && options.dataset != "digits") {
-        std::cerr << "di-training-probe: --dataset must be synthetic or digits\n";
+      if (options.dataset != "synthetic" && options.dataset != "digits" &&
+          options.dataset != "qwen") {
+        std::cerr << "di-training-probe: --dataset must be synthetic, digits or qwen\n";
         return 2;
       }
       if (options.placement != "dynamic" && options.placement != "fixed") {
@@ -3290,6 +3404,13 @@ main(int argc, char** argv)
         digits.rounds = options.rounds;
         digits.placement = options.placement;
         return digits_probe::runVerify(digits);
+      }
+      if (options.dataset == "qwen") {
+        if (options.mode != "sync-dp" || options.replicas != 2 || options.steps < 2)
+          throw std::invalid_argument("Qwen requires --replicas 2 and the prepared DP step count");
+        options.checkProgress = true;
+        options.printResultDigest = true;
+        return runVerify(options);
       }
       if (options.mode == "fedavg") {
         if (std::find(kSupportedRounds.begin(), kSupportedRounds.end(), options.rounds) ==
@@ -3317,6 +3438,7 @@ main(int argc, char** argv)
     }
     if (phase == "evaluate") {
       digits_probe::DigitsEvaluateOptions options;
+      std::string dataset = "digits";
       for (int index = 2; index < argc; ++index) {
         const std::string option = argv[index];
         const auto value = [&] () -> std::string {
@@ -3326,12 +3448,17 @@ main(int argc, char** argv)
         };
         if (option == "--work-root") options.workRoot = value();
         else if (option == "--requester-config") options.requesterConfig = value();
+        else if (option == "--dataset") dataset = value();
         else throw std::invalid_argument("unknown option " + option);
       }
       if (options.workRoot.empty() || options.requesterConfig.empty()) {
         std::cerr << "di-training-probe: evaluate requires --work-root and --requester-config\n";
         return 2;
       }
+      if (dataset == "qwen")
+        return qwen_probe::runEvaluate(options.workRoot, options.requesterConfig);
+      if (dataset != "digits")
+        throw std::invalid_argument("evaluate --dataset must be digits or qwen");
       return digits_probe::runEvaluate(options);
     }
     printUsage();

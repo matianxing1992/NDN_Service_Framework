@@ -34,6 +34,14 @@ def build(bld):
                         'PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME',
                     cxxflags=['-std=c++17', '-O0', '-g0'],
                     rpath=[bld.bldnode.abspath()], install_path=None)
+        bld.program(target='../qwen-lora-forward',
+                    name='qwen-lora-forward',
+                    source=['../Experiments/recipes/qwen-lora-forward.cpp'],
+                    includes=['..', '../ndn-service-framework'],
+                    use='ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '
+                        'PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME',
+                    cxxflags=['-std=c++17', '-O0', '-g0'],
+                    rpath=[bld.bldnode.abspath()], install_path=None)
         bld.program(target='../di-training-probe',
                     name='di-training-probe',
                     source=['installed-api/installed-training-probe.cpp'],

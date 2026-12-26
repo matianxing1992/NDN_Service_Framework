@@ -584,7 +584,7 @@ def summarize_attempt(parsed: dict, phase: dict, samples: int | None) -> dict:
         "report": parsed["report"],
         "observations": [note for note in parsed["notes"]
                          if note.startswith(("holdout-loss=", "initial-prediction=",
-                                             "reloaded-prediction=", "progress ",
+                                             "reloaded-prediction=", "progress ", "qwen-update",
                                              "trainable-bytes=", "leaseDrainConfirmed="))],
         "scenario": parsed["scenario"],
         "failure": parsed["failure"],
@@ -864,7 +864,7 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
         "prepareCommand": preparation.get("command"),
         "prepareExit": preparation.get("exit"),
         "prepareDigests": dict(line.split(None, 1) for line in preparation.get("lines", [])
-                               if re.match(r"^\w+_DIGEST\s+\S", line)),
+                               if re.match(r"^(?:\w+_DIGEST|BASE_SHA256)\s+\S", line)),
         "clockTicksPerSecond": record.get("clock_ticks_per_second"),
         "readySeconds": ready,
         "deploymentAfterPrepareSeconds": (round(ready - prepared, 3)

@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ndnsf::di {
@@ -95,6 +96,8 @@ private:
   Limits m_limits;
   mutable std::mutex m_mutex;
   std::map<std::string, std::shared_ptr<NativeTrainingShardAdmission>> m_admissions;
+  // One bounded reader per role session, released with its source.
+  mutable std::optional<std::pair<NativeTrainingShardIdentityV1, TrainingShardReader>> m_last;
 };
 
 /** Provider-local configuration of the training session owner. */
