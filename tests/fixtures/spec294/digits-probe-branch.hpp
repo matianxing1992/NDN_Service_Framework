@@ -36,6 +36,15 @@ struct DigitsVerifyOptions
   std::string placement;
 };
 
+/** New-process evaluation of a saved training result. The process loads the
+ *  result with TrainingResult::load and runs base and reloaded-adapter
+ *  prediction over the held-out rows only; it never reads a training table. */
+struct DigitsEvaluateOptions
+{
+  std::filesystem::path workRoot;
+  std::filesystem::path requesterConfig;
+};
+
 namespace detail {
 
 namespace df = digits_fixture;
@@ -141,6 +150,60 @@ holdoutRowsJson(const std::vector<df::DigitsSample>& samples)
   for (const auto& sample : samples)
     row.push_back(sample.id);
   return row;
+}
+
+/** Write the held-out evaluation samples (validation and test) so the
+ *  requester never reads the training tables: it receives only the frozen
+ *  base, the trained adapter and these evaluation rows. */
+inline NativeJson
+heldoutSamplesJson(const std::vector<df::DigitsSample>& samples)
+{
+  NativeJson rows = NativeJson::array();
+  for (const auto& sample : samples) {
+    NativeJson features = NativeJson::array();
+    NativeJson labels = NativeJson::array();
+    for (const auto value : sample.features)
+      features.push_back(static_cast<double>(value));
+    for (const auto value : sample.labels)
+      labels.push_back(static_cast<double>(value));
+    rows.push_back(NativeJson{{"id", sample.id}, {"label", sample.label},
+                              {"features", std::move(features)},
+                              {"labels", std::move(labels)}});
+  }
+  return rows;
+}
+
+inline std::vector<df::DigitsSample>
+heldoutSamplesFromJson(const NativeJson& rows, const char* name)
+{
+  if (!rows.is_array())
+    throw std::runtime_error(std::string("heldout ") + name + " is not an array");
+  std::vector<df::DigitsSample> samples;
+  samples.reserve(rows.size());
+  for (const auto& row : rows) {
+    df::DigitsSample sample;
+    sample.id = row.at("id").get<std::string>();
+    sample.label = row.at("label").get<int>();
+    for (const auto& value : row.at("features"))
+      sample.features.push_back(static_cast<float>(value.get<double>()));
+    for (const auto& value : row.at("labels"))
+      sample.labels.push_back(static_cast<float>(value.get<double>()));
+    if (sample.features.size() != static_cast<std::size_t>(df::kFeatureWidth) ||
+        sample.labels.size() != static_cast<std::size_t>(df::kLabelWidth))
+      throw std::runtime_error(std::string("heldout ") + name +
+                               " sample has the wrong shape: " + sample.id);
+    samples.push_back(std::move(sample));
+  }
+  return samples;
+}
+
+inline NativeJson
+readHeldoutDocument(const std::filesystem::path& root)
+{
+  const auto document = nativeParseJson(readFile(root / "heldout.json"));
+  if (document.value("schema", std::string{}) != "ndnsf-di-training-heldout-v1")
+    throw std::runtime_error("heldout.json schema is unsupported");
+  return document;
 }
 
 inline void
@@ -499,6 +562,17 @@ runPrepare(const DigitsPrepareOptions& options)
   const auto referencePath = root / "reference.json";
   writeFile(referencePath, nativeCanonicalJson(reference));
 
+  // Held-out evaluation rows for the requester: the verifier must not read the
+  // training tables. The training rows stay in the Provider shards only.
+  const NativeJson heldout{
+    {"schema", "ndnsf-di-training-heldout-v1"},
+    {"training_file_sha256", dataset.trainingSha256},
+    {"test_file_sha256", dataset.testSha256},
+    {"validation", heldoutSamplesJson(dataset.validation)},
+    {"test", heldoutSamplesJson(dataset.test)}};
+  const auto heldoutPath = root / "heldout.json";
+  writeFile(heldoutPath, nativeCanonicalJson(heldout));
+
   NativeJson roleRows = NativeJson::array();
   for (std::uint64_t role = 0; role < 2; ++role) {
     NativeJson ranges = NativeJson::array();
@@ -539,6 +613,7 @@ runPrepare(const DigitsPrepareOptions& options)
     {"prediction_model_file", (modelsDirectory / "digits-predict.onnx").string()},
     {"program_material", materialPath.string()},
     {"reference", referencePath.string()},
+    {"heldout", heldoutPath.string()},
     {"provider_training_config", trainingConfigPaths.front().string()},
     {"shard", {{"id", roleShards.front().id}, {"version", options.shardVersion},
                {"digest", roleShards.front().digest}, {"rows", roleShards.front().rows},
@@ -630,7 +705,7 @@ runPrepare(const DigitsPrepareOptions& options)
   std::cout << "VERIFY_COMMAND di-training-probe verify --work-root " << root.string()
             << " --requester-config <deployment requester.json>"
             << (fedAvg ? " --mode fedavg --rounds 3" : " --steps 30")
-            << " --replicas 2 --dataset digits --data-dir " << dataDirectory.string() << "\n";
+            << " --replicas 2 --dataset digits\n";
   std::cout << "PHASE prepare DONE\n";
   return 0;
 }
@@ -662,11 +737,13 @@ runVerify(const DigitsVerifyOptions& options)
     throw std::runtime_error("the handwritten-digit DP recipe fixes 30 steps");
   const auto roles = fedAvg ? manifestFedAvgRoles(manifest, 2, expectedVersion)
                             : manifestRoles(manifest, 2, expectedVersion);
-  const auto dataDirectory = options.dataDirectory.empty()
-    ? std::filesystem::path() : absolutePath(options.dataDirectory);
-  if (dataDirectory.empty())
-    throw std::runtime_error("--dataset digits verify requires --data-dir");
-  const auto dataset = df::buildDigitsDataset(dataDirectory);
+  // The verifier never reads the training tables: prepare wrote the held-out
+  // validation and test rows to heldout.json and the Provider shards hold the
+  // training rows. Requester holds only references, the prepared model and
+  // these evaluation samples.
+  const auto heldout = readHeldoutDocument(root);
+  const auto validationSamples = heldoutSamplesFromJson(heldout.at("validation"), "validation");
+  const auto testSamples = heldoutSamplesFromJson(heldout.at("test"), "test");
 
   const auto reference = nativeParseJson(readFile(manifest.at("reference").get<std::string>()));
   if (reference.value("schema", std::string{}) != kReferenceSchema)
@@ -679,8 +756,8 @@ runVerify(const DigitsVerifyOptions& options)
       program.layout().parameterCount() != df::kTrainableParameters)
     throw std::runtime_error("the handwritten-digit program does not carry the 276 trainable factors");
 
-  // Split identity and row counts: the raw files were re-read and re-hashed by
-  // df::buildDigitsDataset; compare the resulting sample identities with prepare.
+  // Held-out identity and row counts: the verifier re-derives the ID digests
+  // from the evaluation rows only and compares them with prepare's reference.
   const auto& split = reference.at("split");
   const auto splitCheck = [&] (const std::string& name, std::size_t rows,
                                const std::string& idsDigest) {
@@ -689,18 +766,20 @@ runVerify(const DigitsVerifyOptions& options)
                  split.at(name + "_ids_digest").get<std::string>() == idsDigest,
                  "the " + name + " split differs from the prepared reference");
   };
-  splitCheck("validation", dataset.validation.size(), idsDigest(dataset.validation));
-  splitCheck("test", dataset.test.size(), idsDigest(dataset.test));
-  report.check("split-train-groups",
-               dataset.base.size() == df::kBaseSamples && dataset.role0.size() == df::kRoleRows0 &&
-               dataset.role1.size() == df::kRoleRows1,
-               "the training split differs from the recipe");
+  splitCheck("validation", validationSamples.size(), idsDigest(validationSamples));
+  splitCheck("test", testSamples.size(), idsDigest(testSamples));
+  report.check("heldout-row-counts",
+               validationSamples.size() == df::kValidationRows &&
+               testSamples.size() == df::kTestFileRows,
+               "the held-out row counts differ from the recipe");
   report.check("training-file-sha256",
-               dataset.trainingSha256 == reference.at("training_file_sha256").get<std::string>(),
-               "the training table digest differs from the prepared reference");
+               heldout.at("training_file_sha256").get<std::string>() ==
+               reference.at("training_file_sha256").get<std::string>(),
+               "the held-out document names another training table digest");
   report.check("test-file-sha256",
-               dataset.testSha256 == reference.at("test_file_sha256").get<std::string>(),
-               "the test table digest differs from the prepared reference");
+               heldout.at("test_file_sha256").get<std::string>() ==
+               reference.at("test_file_sha256").get<std::string>(),
+               "the held-out document names another test table digest");
 
   const auto base = df::DigitsBase{
     [&] { std::vector<float> w; for (const auto v : detail::vectorFromJson(
@@ -996,19 +1075,149 @@ runVerify(const DigitsVerifyOptions& options)
     }
   }
 
-  // Reloaded Adapter evaluation: base (zero adapter) and the reloaded adapter
-  // over the validation (10 batches) and test (57 batches, tail 5 rows) sets,
-  // each batch an ordinary inference request through the prediction graph.
+  // Persist the encoded result for the new evaluation process. The expected
+  // digest is kept beside it by this process; the child never trusts a digest
+  // reported inside the file.
+  const auto resultDirectory = root / "result";
+  std::filesystem::remove_all(resultDirectory);
+  std::filesystem::create_directories(resultDirectory);
+  const auto savedResultPath = resultDirectory / "training-result.bin";
+  writeFile(savedResultPath, std::string(result.payload.begin(), result.payload.end()));
+  writeFile(resultDirectory / "expected-digest.txt", expectedDigest + "\n");
+
+  // Negative cases: a tampered file and a wrong expected digest are rejected.
+  {
+    const auto tamperedPath = temporary / "training-result-tampered.bin";
+    auto tampered = result.payload;
+    tampered[tampered.size() / 2] ^= 0x5a;
+    writeFile(tamperedPath, std::string(tampered.begin(), tampered.end()));
+    bool rejected = false;
+    std::string boundary;
+    try {
+      TrainingResult::load(tamperedPath, program, expectedDigest);
+    }
+    catch (const std::exception& error) {
+      rejected = true;
+      boundary = describe(error);
+    }
+    report.check("reject-tampered-result", rejected, boundary);
+    if (rejected)
+      report.note("reject-tampered-result boundary=" + boundary);
+  }
+  {
+    bool rejected = false;
+    std::string boundary;
+    try {
+      TrainingResult::load(resultPath, program, nativePlanningDigest("wrong-expected-digest"));
+    }
+    catch (const std::exception& error) {
+      rejected = true;
+      boundary = describe(error);
+    }
+    report.check("reject-wrong-expected-digest", rejected, boundary);
+    if (rejected)
+      report.note("reject-wrong-expected-digest boundary=" + boundary);
+  }
+
+  // Evaluation runs in a separate `evaluate` process started by the host
+  // orchestration after this verifier exits, so the training Runtime and its
+  // NDN Face are fully closed first and the evaluation process shares no
+  // inherited Face socket with it. This process only reports that the result
+  // and its expected digest were saved for that process.
+  runtime->close();
+  runtime->drain(std::chrono::milliseconds(30000));
+  report.note("evaluation deferred to a separate evaluate process; saved result=" +
+              savedResultPath.string() + " expected-digest=" + expectedDigest);
+  return report.finish();
+}
+
+/** New-process evaluation: TrainingResult::load against the caller-kept digest,
+ *  then base and reloaded-adapter prediction over validation and test. The
+ *  training tables are never read here; only heldout.json, the prepared graphs
+ *  and the saved result are. */
+inline int
+runEvaluate(const DigitsEvaluateOptions& options)
+{
+  using namespace detail;
+  Report report;
+  const auto root = absolutePath(options.workRoot);
+  const auto manifest = nativeParseJson(readFile(root / "probe-manifest.json"));
+  if (manifest.value("schema", std::string{}) != kManifestSchema)
+    throw std::runtime_error("probe manifest schema is not " + std::string(kManifestSchema));
+  if (manifest.value("dataset", std::string{}) != "digits")
+    throw std::runtime_error("this work root was not prepared for --dataset digits");
+  const auto providerIdentity = manifest.value("provider_identity", std::string{});
+  if (providerIdentity.empty())
+    throw std::runtime_error("probe manifest carries no provider identity");
+  const auto reference = nativeParseJson(readFile(manifest.at("reference").get<std::string>()));
+  const auto heldout = readHeldoutDocument(root);
+  const auto validation = heldoutSamplesFromJson(heldout.at("validation"), "validation");
+  const auto test = heldoutSamplesFromJson(heldout.at("test"), "test");
+  const auto program = TrainingProgram::fromCanonicalJson(
+    manifest.at("program_canonical_json").get<std::string>());
+  const auto base = df::DigitsBase{
+    [&] { std::vector<float> w; for (const auto v : vectorFromJson(
+            reference.at("base").at("w1"))) w.push_back(static_cast<float>(v)); return w; }(),
+    [&] { std::vector<float> w; for (const auto v : vectorFromJson(
+            reference.at("base").at("w2"))) w.push_back(static_cast<float>(v)); return w; }()};
+  const auto expectedState = stateFromJson(reference.at("parameters"));
+  const auto expectedBaseMetrics = reference.at("base_metrics");
+  const auto expectedMetrics = reference.at("metrics");
+
+  const auto resultDirectory = root / "result";
+  const auto savedResultPath = resultDirectory / "training-result.bin";
+  const auto expectedDigest =
+    readFile(resultDirectory / "expected-digest.txt");
+  std::string expectedTrimmed = expectedDigest;
+  while (!expectedTrimmed.empty() &&
+         (expectedTrimmed.back() == '\n' || expectedTrimmed.back() == '\r'))
+    expectedTrimmed.pop_back();
+  TrainingResult reloaded;
+  try {
+    reloaded = TrainingResult::load(savedResultPath, program, expectedTrimmed);
+  }
+  catch (const std::exception& error) {
+    report.check("new-process-result-load", false, describe(error));
+    return report.finish();
+  }
+  report.check("new-process-result-load", true, "");
+
+  const auto temporary = root / "evaluate-tmp";
+  std::filesystem::remove_all(temporary);
+  std::filesystem::create_directories(temporary);
+  struct TemporaryGuard
+  {
+    std::filesystem::path path;
+    ~TemporaryGuard()
+    {
+      std::error_code error;
+      std::filesystem::remove_all(path, error);
+    }
+  } guard{temporary};
+
+  const auto predictionCatalog = nativeParseJson(readFile(manifest.at("prediction_catalog")));
+  const auto predictionConfig = writeDerivedRequesterConfig(
+    options.requesterConfig, predictionCatalog, temporary / "requester-predict.json");
+  const auto primaryConfig = writeDerivedRequesterConfig(
+    options.requesterConfig, predictionCatalog, temporary / "requester-primary.json");
+  RuntimeConfig config;
+  config.nativeConfigPath = primaryConfig.string();
+  config.models.push_back({"predict", predictionConfig.string()});
+  config.maxPreparedBytes = 128U * 1024U * 1024U;
+  config.preparationJobTimeout = std::chrono::seconds(120);
+  auto runtime = Runtime::open(std::move(config));
+  auto user = runtime->user();
   const auto predictionModel = user.prepare("predict", PrepareOptions{});
+
   const auto evaluate = [&] (const std::string& splitName,
                              const std::vector<df::DigitsSample>& samples,
                              const NativeJson& referenceMetrics, bool baseAdapter,
                              const df::DigitsState& expectedStateForLogits,
                              EvaluationOutcome& outcome) {
-    const auto expectedLogits = detail::logitsForState(base, expectedStateForLogits, samples);
-    outcome = detail::evaluateHoldout(user, predictionModel, roles.front().providerIdentity,
-                                      samples, expectedLogits, base, expectedStateForLogits,
-                                      !baseAdapter, reloaded, baseAdapter);
+    const auto expectedLogits = logitsForState(base, expectedStateForLogits, samples);
+    outcome = evaluateHoldout(user, predictionModel, providerIdentity,
+                              samples, expectedLogits, base, expectedStateForLogits,
+                              !baseAdapter, reloaded, baseAdapter);
     report.check("prediction-logits-" + splitName + (baseAdapter ? "-base" : "-adapter"),
                  outcome.logitsBoundary.empty(), outcome.logitsBoundary);
     const auto referenceCe = referenceMetrics.at("cross_entropy").get<double>();
@@ -1024,18 +1233,18 @@ runVerify(const DigitsVerifyOptions& options)
                  std::to_string(outcome.metrics.accuracy) + " vs " +
                  std::to_string(referenceAccuracy));
   };
-  detail::EvaluationOutcome baseValidation;
-  detail::EvaluationOutcome baseTest;
-  detail::EvaluationOutcome adapterValidation;
-  detail::EvaluationOutcome adapterTest;
+  EvaluationOutcome baseValidation;
+  EvaluationOutcome baseTest;
+  EvaluationOutcome adapterValidation;
+  EvaluationOutcome adapterTest;
   const auto baseState = df::zeroState();
-  evaluate("validation", dataset.validation, expectedBaseMetrics.at("validation"), true,
+  evaluate("validation", validation, expectedBaseMetrics.at("validation"), true,
            baseState, baseValidation);
-  evaluate("test", dataset.test, expectedBaseMetrics.at("test"), true,
+  evaluate("test", test, expectedBaseMetrics.at("test"), true,
            baseState, baseTest);
-  evaluate("validation", dataset.validation, expectedMetrics.at("validation"), false,
+  evaluate("validation", validation, expectedMetrics.at("validation"), false,
            expectedState, adapterValidation);
-  evaluate("test", dataset.test, expectedMetrics.at("test"), false,
+  evaluate("test", test, expectedMetrics.at("test"), false,
            expectedState, adapterTest);
 
   const auto reportMetrics = [&] (const std::string& label, const df::DigitsMetrics& metrics) {
@@ -1076,40 +1285,6 @@ runVerify(const DigitsVerifyOptions& options)
   };
   deltaCe("validation", baseValidation.metrics, adapterValidation.metrics);
   deltaCe("test", baseTest.metrics, adapterTest.metrics);
-
-  // Negative cases: a tampered file and a wrong expected digest are rejected.
-  {
-    const auto tamperedPath = temporary / "training-result-tampered.bin";
-    auto tampered = result.payload;
-    tampered[tampered.size() / 2] ^= 0x5a;
-    writeFile(tamperedPath, std::string(tampered.begin(), tampered.end()));
-    bool rejected = false;
-    std::string boundary;
-    try {
-      TrainingResult::load(tamperedPath, program, expectedDigest);
-    }
-    catch (const std::exception& error) {
-      rejected = true;
-      boundary = describe(error);
-    }
-    report.check("reject-tampered-result", rejected, boundary);
-    if (rejected)
-      report.note("reject-tampered-result boundary=" + boundary);
-  }
-  {
-    bool rejected = false;
-    std::string boundary;
-    try {
-      TrainingResult::load(resultPath, program, nativePlanningDigest("wrong-expected-digest"));
-    }
-    catch (const std::exception& error) {
-      rejected = true;
-      boundary = describe(error);
-    }
-    report.check("reject-wrong-expected-digest", rejected, boundary);
-    if (rejected)
-      report.note("reject-wrong-expected-digest boundary=" + boundary);
-  }
 
   runtime->close();
   runtime->drain(std::chrono::milliseconds(30000));

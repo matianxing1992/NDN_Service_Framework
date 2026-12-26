@@ -834,7 +834,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.placement == "fixed":
             verify_command += ["--placement", "fixed"]
         if args.dataset == "digits":
-            verify_command += ["--dataset", "digits", "--data-dir", str(args.data_dir.resolve())]
+            # The verifier reads heldout.json only; the training tables stay
+            # with prepare and the Provider shards.
+            verify_command += ["--dataset", "digits"]
         verify_env = node_env("requester", homes["requester"], log=args.actor_log)
         inner = ("cd " + shlex.quote(str(work)) + " && exec " +
                  " ".join(shlex.quote(item) for item in verify_command))
@@ -862,10 +864,60 @@ def main(argv: list[str] | None = None) -> int:
                        if line.startswith(("CHECK ", "REPORT", "NOTE "))],
             "source_tree_hidden": not args.no_hide_source_tree,
         })
+
+        # 7. For the handwritten-digit task the reloaded-adapter evaluation is a
+        # separate process, started only after the training verifier exited and
+        # released its Runtime and NDN Face. It reloads the saved result with
+        # TrainingResult::load against the caller-kept digest and evaluates the
+        # frozen base and the adapter over the held-out rows only.
+        evaluate_ok = True
+        if args.dataset == "digits" and verify.returncode == 0:
+            evaluate_command = [str(probe), "evaluate", "--work-root", str(probe_root),
+                                "--requester-config", str(requester_config_path)]
+            evaluate_inner = ("cd " + shlex.quote(str(work)) + " && exec " +
+                              " ".join(shlex.quote(item) for item in evaluate_command))
+            if not args.no_hide_source_tree:
+                evaluate_inner = ("mount -t tmpfs tmpfs " + shlex.quote(str(ROOT)) + " && " +
+                                  evaluate_inner)
+                evaluate_command = ["unshare", "--mount", "--propagation", "private",
+                                    "bash", "-c", evaluate_inner]
+            else:
+                evaluate_command = ["bash", "-c", evaluate_inner]
+            evaluate_started = time.monotonic()
+            evaluate = getPopen(ndn.net["requester"], evaluate_command, envDict=verify_env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                evaluate_output, _ = evaluate.communicate(timeout=args.verify_timeout)
+            except subprocess.TimeoutExpired:
+                evaluate.kill()
+                evaluate_output, _ = evaluate.communicate()
+            evaluate_text = evaluate_output.decode(errors="replace")
+            (evidence / "probe-evaluate.log").write_text(evaluate_text, encoding="utf-8")
+            evaluate_lines = [line for line in evaluate_text.splitlines()
+                              if line.startswith(("CHECK ", "REPORT", "NOTE "))]
+            evaluate_report = next((line for line in reversed(evaluate_lines)
+                                    if line.startswith("REPORT ")), "REPORT total=0 passed=0 failed=1")
+            record["phases"]["evaluate"] = {
+                "seconds": round(time.monotonic() - evaluate_started, 3),
+                "exit": evaluate.returncode,
+                "checks": evaluate_lines,
+                "report": evaluate_report,
+                "source_tree_hidden": not args.no_hide_source_tree,
+            }
+            evaluate_ok = evaluate.returncode == 0
+            # Fold the separate process's report into the verifier summary so a
+            # reader sees one combined outcome for the whole installed run.
+            record["phases"]["verify"]["checks"] += evaluate_lines
+            record["phases"]["verify"]["evaluation_exit"] = evaluate.returncode
+            record["phases"]["verify"]["evaluation_seconds"] = round(
+                time.monotonic() - evaluate_started, 3)
+            evaluate_ok = evaluate.returncode == 0
         forwarding_snapshot("after")
         write_json(evidence / "record.json", record)
         print(json.dumps(record["phases"]["verify"], indent=2, sort_keys=True))
-        return 0 if verify.returncode == 0 else 1
+        if args.dataset == "digits":
+            print(json.dumps(record["phases"].get("evaluate", {}), indent=2, sort_keys=True))
+        return 0 if verify.returncode == 0 and evaluate_ok else 1
     except BaseException:
         record["error"] = traceback.format_exc()
         record["log_tails"] = {

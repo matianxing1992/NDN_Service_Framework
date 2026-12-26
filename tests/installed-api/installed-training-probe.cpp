@@ -2743,6 +2743,25 @@ main(int argc, char** argv)
       }
       return runVerify(options);
     }
+    if (phase == "evaluate") {
+      digits_probe::DigitsEvaluateOptions options;
+      for (int index = 2; index < argc; ++index) {
+        const std::string option = argv[index];
+        const auto value = [&] () -> std::string {
+          if (index + 1 >= argc)
+            throw std::invalid_argument("missing value for " + option);
+          return argv[++index];
+        };
+        if (option == "--work-root") options.workRoot = value();
+        else if (option == "--requester-config") options.requesterConfig = value();
+        else throw std::invalid_argument("unknown option " + option);
+      }
+      if (options.workRoot.empty() || options.requesterConfig.empty()) {
+        std::cerr << "di-training-probe: evaluate requires --work-root and --requester-config\n";
+        return 2;
+      }
+      return digits_probe::runEvaluate(options);
+    }
     printUsage();
     return 2;
   }
