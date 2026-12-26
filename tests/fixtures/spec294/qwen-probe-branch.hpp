@@ -6,6 +6,9 @@ namespace qwen_probe {
 
 constexpr char DOWN_SCHEMA[] = "qwen-down-lora-v1";
 constexpr char UP_DOWN_SCHEMA[] = "qwen-up-down-lora-v1";
+constexpr char TWO_BLOCK_SCHEMA[] = "qwen-two-block-lora-v1";
+constexpr std::int64_t SEQUENCE_WIDTH = 64 * 1024 + 1;
+constexpr double BLOCK_ADAM_EPSILON = 1e-4;
 constexpr std::size_t CLASSES = 4;
 constexpr std::size_t BATCH = 4;
 constexpr std::size_t GLOBAL_BATCH = 2 * BATCH;
@@ -13,7 +16,55 @@ constexpr std::size_t A_ELEMENTS = 2 * 3072;
 constexpr std::size_t B_ELEMENTS = 1024 * 2;
 constexpr char LAYER[] = "model.layers.27.mlp.down_proj";
 constexpr char UP_LAYER[] = "model.layers.27.mlp.up_proj";
+constexpr char PREV_LAYER[] = "model.layers.26.mlp.down_proj";
 constexpr char BASE_SHA256[] = "d43d836fc5e240df9013733ccd214972c5d21bd9ec47e574e4f1e359cf90aed0";
+
+struct Projection
+{
+  const char* weights;
+  const char* scales;
+  const char* input;
+  const char* output;
+  std::int64_t rows;
+  std::int64_t k;
+  std::int64_t n;
+};
+
+// The first one or two projections also describe the single-block recipes.
+constexpr std::array<Projection, 10> PROJECTIONS{{
+  {"Wq", "scales", "u", "down", 4, 3072, 1024},
+  {"upWq", "upScales", "x", "up", 4, 1024, 3072},
+  {"gateWq", "gateScales", "x", "gate", 4, 1024, 3072},
+  {"prevWq", "prevScales", "prevU", "prevDown", 256, 3072, 1024},
+  {"prevUpWq", "prevUpScales", "prevX", "prevUp", 256, 1024, 3072},
+  {"prevGateWq", "prevGateScales", "prevX", "prevGate", 256, 1024, 3072},
+  {"qWq", "qScales", "attnLast", "q", 4, 1024, 2048},
+  {"kWq", "kScales", "attnX", "k", 256, 1024, 1024},
+  {"vWq", "vScales", "attnX", "v", 256, 1024, 1024},
+  {"oWq", "oScales", "context", "o", 4, 2048, 1024},
+}};
+
+std::size_t
+projectionCount(const std::string& schema)
+{
+  if (schema == TWO_BLOCK_SCHEMA)
+    return PROJECTIONS.size();
+  if (schema == UP_DOWN_SCHEMA)
+    return 2;
+  if (schema == DOWN_SCHEMA)
+    return 1;
+  throw std::runtime_error("unsupported Qwen LoRA recipe schema");
+}
+
+CatalogLimits
+catalogLimits(const std::string& schema)
+{
+  // Assembly can hold the source, ModelProto and serialized graph together.
+  // The two-block graph exceeds 256 nodes. Prediction carries four rows plus LoRA.
+  if (schema == TWO_BLOCK_SCHEMA)
+    return {16U << 20, 48U << 20, 512, 2U << 20};
+  return {8U << 20, (schema == UP_DOWN_SCHEMA ? 12U : 8U) << 20, 256, 262144};
+}
 
 bool
 supportsReplicas(std::uint64_t replicas)
@@ -26,6 +77,8 @@ supportsReplicas(std::uint64_t replicas)
 const char*
 frozenDigest(const std::string& schema)
 {
+  if (schema == TWO_BLOCK_SCHEMA)
+    return "sha256:ac77bc57a1b4d523bac00b0fe4ab36f1b80836b77b29b297eca778aef04ca8cd";
   return schema == UP_DOWN_SCHEMA
     ? "sha256:ade967d8c7ce6f7b44a76e76c46ba04dd44dbe653d6a1ce60ce622149e70db2b"
     : "sha256:82bf01522fd0c57c570c316f9e2d5e23ae918c4bdbc5c5a481803917786b5885";
@@ -34,11 +87,11 @@ frozenDigest(const std::string& schema)
 TrainingLayout
 trainingLayout(const std::string& schema)
 {
+  const auto count = projectionCount(schema);
   const bool upDown = schema == UP_DOWN_SCHEMA;
-  if (!upDown && schema != DOWN_SCHEMA)
-    throw std::runtime_error("unsupported Qwen LoRA recipe schema");
+  const bool twoBlocks = schema == TWO_BLOCK_SCHEMA;
   TrainingLayout layout;
-  layout.inputs = {{"X", "float32", {BATCH, upDown ? 5120 : 4096}},
+  layout.inputs = {{"X", "float32", {BATCH, twoBlocks ? SEQUENCE_WIDTH : upDown ? 5120 : 4096}},
                    {"Y", "float32", {BATCH, CLASSES}},
                    {"mask", "float32", {BATCH, 1}}};
   layout.parameters = {
@@ -49,14 +102,26 @@ trainingLayout(const std::string& schema)
   layout.predictionInputs = {layout.inputs.front()};
   layout.predictionOutputNames = {"logits"};
   layout.frozenInitializers = {"Wq", "scales", "norm", "head"};
+  for (std::size_t i = 1; i < count; ++i) {
+    layout.frozenInitializers.push_back(PROJECTIONS[i].weights);
+    layout.frozenInitializers.push_back(PROJECTIONS[i].scales);
+  }
+  constexpr auto offset = A_ELEMENTS + B_ELEMENTS;
   if (upDown) {
-    constexpr auto offset = A_ELEMENTS + B_ELEMENTS;
     layout.parameters.push_back(
       {"upA", "dupA", "float32", {2, 1024}, offset, "upWq", UP_LAYER, "A", 2, 4.0});
     layout.parameters.push_back(
       {"upB", "dupB", "float32", {3072, 2}, offset + 2 * 1024, "upWq", UP_LAYER, "B", 2, 4.0});
     layout.outputNames.insert(layout.outputNames.end(), {"dupA", "dupB"});
-    layout.frozenInitializers.insert(layout.frozenInitializers.end(), {"upWq", "upScales"});
+  }
+  if (twoBlocks) {
+    layout.parameters.push_back(
+      {"prevA", "dprevA", "float32", {2, 3072}, offset, "prevWq", PREV_LAYER, "A", 2, 4.0});
+    layout.parameters.push_back({"prevB", "dprevB", "float32", {1024, 2}, offset + A_ELEMENTS,
+                                 "prevWq", PREV_LAYER, "B", 2, 4.0});
+    layout.outputNames.insert(layout.outputNames.end(), {"dprevA", "dprevB"});
+    layout.frozenInitializers.insert(layout.frozenInitializers.end(),
+      {"prevNorm", "inputNorm", "postNorm", "qNorm", "kNorm", "cos", "sin"});
   }
   layout.sampleCapacity = BATCH;
   return layout;
@@ -67,6 +132,14 @@ readValues(const NativeJson& row, std::size_t width, const std::string& name)
 {
   if (!row.is_array() || row.size() != width)
     throw std::runtime_error("wrong Qwen tensor width for " + name);
+  if (width == SEQUENCE_WIDTH) {
+    const auto length = row.back().get<double>();
+    if (!(length >= 1 && length <= 64 && std::floor(length) == length))
+      throw std::runtime_error("invalid Qwen sequence length in " + name);
+    for (std::size_t i = static_cast<std::size_t>(length) * 1024; i < width - 1; ++i)
+      if (row.at(i).get<double>() != 0.0)
+        throw std::runtime_error("nonzero Qwen sequence padding in " + name);
+  }
   auto values = row.get<std::vector<float>>();
   for (const auto value : values)
     if (!std::isfinite(value))
@@ -84,48 +157,78 @@ readLabel(const NativeJson& sample)
 }
 
 std::string
-readGraph(const std::filesystem::path& file, const std::string& sha256, bool upDown)
+readGraph(const std::filesystem::path& file, const std::string& digest, const std::string& schema)
 {
-  if (std::filesystem::file_size(file) > (8U << 20))
+  const auto limits = catalogLimits(schema);
+  if (std::filesystem::file_size(file) > limits.sourceBytes)
     throw std::runtime_error("Qwen tail graph exceeds the catalog source budget");
   auto wire = readFile(file);
-  if (nativePlanningDigest(wire) != "sha256:" + sha256)
+  if (nativePlanningDigest(wire) != digest)
     throw std::runtime_error("Qwen graph digest mismatch: " + file.string());
   onnx::ModelProto model;
-  if (!model.ParseFromString(wire))
+  if (!model.ParseFromString(wire) ||
+      static_cast<std::size_t>(model.graph().node_size()) > limits.nodes)
     throw std::runtime_error("invalid Qwen ONNX tail");
   // The frozen content digest binds bytes and names. Also pin their interpretation.
-  const std::map<std::string, Shape> shapes{
-    {"Wq", {1024, 96, 16}}, {"scales", {98304}}, {"norm", {1024}}, {"head", {4, 1024}},
-    {"upWq", {3072, 32, 16}}, {"upScales", {98304}}};
+  const auto count = projectionCount(schema);
+  std::map<std::string, const Projection*> required;
+  std::map<std::string, Shape> shapes{{"norm", {1024}}, {"head", {4, 1024}}};
+  std::map<std::string, Shape> outputs;
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto& p = PROJECTIONS[i];
+    required.emplace(p.weights, &p);
+    shapes[p.weights] = {p.n, p.k / 32, 16};
+    shapes[p.scales] = {p.n * p.k / 32};
+    if (schema == TWO_BLOCK_SCHEMA)
+      outputs[p.output] = {p.rows, p.n};
+  }
+  if (schema == TWO_BLOCK_SCHEMA) {
+    shapes.insert({{"prevNorm", {1024}}, {"inputNorm", {1024}}, {"postNorm", {1024}},
+                   {"qNorm", {128}}, {"kNorm", {128}}, {"cos", {64, 64}}, {"sin", {64, 64}}});
+  }
   for (const auto& tensor : model.graph().initializer()) {
     const auto expected = shapes.find(tensor.name());
     if (expected == shapes.end())
       continue;
-    const bool packed = tensor.name() == "Wq" || tensor.name() == "upWq";
+    const bool packed = required.count(tensor.name()) != 0;
     if (tensor.data_type() != (packed ? onnx::TensorProto::UINT8 : onnx::TensorProto::FLOAT) ||
         Shape(tensor.dims().begin(), tensor.dims().end()) != expected->second)
       throw std::runtime_error("Qwen frozen tensor type or shape mismatch: " + tensor.name());
   }
-  std::set<std::string> required{"Wq"};
-  if (upDown)
-    required.insert("upWq");
-  for (const auto& node : model.graph().node()) {
-    if (node.domain() != "com.microsoft" || node.op_type() != "MatMulNBits")
+  for (const auto& value : model.graph().value_info()) {
+    const auto found = outputs.find(value.name());
+    if (found == outputs.end())
       continue;
+    const auto& tensor = value.type().tensor_type();
+    const auto& shape = tensor.shape();
+    if (tensor.elem_type() != onnx::TensorProto::FLOAT || shape.dim_size() != 2 ||
+        shape.dim(0).dim_value() != found->second[0] ||
+        shape.dim(1).dim_value() != found->second[1])
+      throw std::runtime_error("Qwen projection output shape mismatch: " + value.name());
+    outputs.erase(found);
+  }
+  if (!outputs.empty())
+    throw std::runtime_error("missing Qwen projection output shape: " + outputs.begin()->first);
+  for (const auto& node : model.graph().node()) {
+    if (node.op_type() != "MatMulNBits")
+      continue;
+    if (node.domain() != "com.microsoft" || node.input_size() != 3 ||
+        required.count(node.input(1)) == 0)
+      throw std::runtime_error("unexpected or duplicate Qwen INT4 projection");
+    const auto& p = *required.at(node.input(1));
+    required.erase(node.input(1));
     std::map<std::string, std::int64_t> attributes;
     for (const auto& attribute : node.attribute())
       attributes.emplace(attribute.name(), attribute.i());
-    if (node.input_size() != 3 || required.erase(node.input(1)) != 1)
-      throw std::runtime_error("unexpected or duplicate Qwen INT4 projection");
-    const bool up = node.input(1) == "upWq";
-    if (node.input(0) != (up ? "x" : "u") || node.input(2) != (up ? "upScales" : "scales") ||
+    if (node.input(0) != p.input || node.input(2) != p.scales ||
+        (schema == TWO_BLOCK_SCHEMA && (node.output_size() != 1 || node.output(0) != p.output ||
+                                        node.attribute_size() != 4)) ||
         attributes["bits"] != 4 || attributes["block_size"] != 32 ||
-        attributes["K"] != (up ? 1024 : 3072) || attributes["N"] != (up ? 3072 : 1024))
+        attributes["K"] != p.k || attributes["N"] != p.n)
       throw std::runtime_error("Qwen projection differs from the INT4 model contract");
   }
   if (!required.empty())
-    throw std::runtime_error("missing Qwen INT4 projection: " + *required.begin());
+    throw std::runtime_error("missing Qwen INT4 projection: " + required.begin()->first);
   return wire;
 }
 
@@ -151,28 +254,36 @@ Recipe
 readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
 {
   Recipe recipe;
-  const auto wire = readFile(directory / "recipe.json");
-  const auto document = nativeParseJson(wire, 12);
+  NativeJson document;
+  {
+    const auto wire = readFile(directory / "recipe.json");
+    recipe.digest = nativePlanningDigest(wire);
+    document = nativeParseJson(wire, 12);
+  }
   recipe.schema = document.at("schema").get<std::string>();
   recipe.programLayout = trainingLayout(recipe.schema);
+  const bool twoBlocks = recipe.schema == TWO_BLOCK_SCHEMA;
+  if (twoBlocks && document.at("adam_epsilon") != BLOCK_ADAM_EPSILON)
+    throw std::runtime_error("Qwen two-block AdamW epsilon mismatch");
   const auto width = static_cast<std::size_t>(recipe.programLayout.inputs.front().shape.at(1));
   if (document.at("base_sha256") != BASE_SHA256)
     throw std::runtime_error("Qwen source model digest differs from the pinned model");
-  recipe.digest = nativePlanningDigest(wire);
-  const bool upDown = recipe.schema == UP_DOWN_SCHEMA;
   recipe.train = readGraph(directory / "train.onnx",
-                           document.at("train_sha256").get<std::string>(), upDown);
+                           "sha256:" + document.at("train_sha256").get<std::string>(), recipe.schema);
   recipe.predict = readGraph(directory / "predict.onnx",
-                             document.at("predict_sha256").get<std::string>(), upDown);
+                             "sha256:" + document.at("predict_sha256").get<std::string>(),
+                             recipe.schema);
   recipe.learningRate = document.at("learning_rate").get<double>();
   if (!std::isfinite(recipe.learningRate) || recipe.learningRate <= 0 ||
       !document.at("steps").is_number_unsigned())
     throw std::runtime_error("invalid Qwen optimizer settings");
   const auto steps = document.at("steps").get<std::uint64_t>();
-  const auto& shards = document.at("shards");
+  auto& shards = document.at("shards");
   if (!shards.is_array() || shards.size() != 2 || steps < 2 ||
       steps > std::numeric_limits<std::uint64_t>::max() / GLOBAL_BATCH)
     throw std::runtime_error("Qwen LoRA needs two shards and at least two updates");
+  if (twoBlocks && (steps > 32 || document.at("holdout").size() > 32))
+    throw std::runtime_error("Qwen two-block recipe exceeds 32 updates or 32 holdout rows");
   for (const auto& samples : shards) {
     if (!samples.is_array() || samples.size() != steps * BATCH)
       throw std::runtime_error("Qwen source shard must have four rows per step");
@@ -203,6 +314,7 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
   layout.roleStepRanges.resize(replicas);
   const auto localRows = GLOBAL_BATCH / replicas;
   layout.roleRows.assign(replicas, steps * localRows);
+  recipe.features.reserve(steps * GLOBAL_BATCH * width);
   // Each step visits source 0 then source 1. With one Provider both
   // microbatches are contiguous in its local shard and share one update.
   for (std::size_t role = 0; role < replicas; ++role) {
@@ -210,9 +322,11 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
       layout.roleStepRanges[role].emplace_back(step * localRows, localRows);
       auto& rows = layout.roleStepRows[role].emplace_back();
       for (std::size_t index = role * localRows; index < (role + 1) * localRows; ++index) {
-        const auto& sample = shards.at(index / BATCH).at(step * BATCH + index % BATCH);
+        auto& sample = shards.at(index / BATCH).at(step * BATCH + index % BATCH);
         const auto x = readValues(sample.at("x"), width, "X");
         const auto label = readLabel(sample);
+        // Each input row is consumed exactly once. Release its JSON array now.
+        sample = nullptr;
         rows.push_back(recipe.features.size() / width);
         recipe.features.insert(recipe.features.end(), x.begin(), x.end());
         for (std::size_t i = 0; i < CLASSES; ++i)
@@ -295,6 +409,8 @@ checkModel(const NativeJson& manifest, const TrainingProgram& program)
 {
   // Manifests prepared before the two-projection recipe used the down projection only.
   const auto schema = manifest.value("recipe_schema", std::string{DOWN_SCHEMA});
+  if (schema == TWO_BLOCK_SCHEMA && manifest.at("adam_epsilon") != BLOCK_ADAM_EPSILON)
+    throw std::runtime_error("Qwen two-block AdamW epsilon mismatch");
   const TrainingProgram expected(kTrainingModelKey, kPredictionModelKey, trainingLayout(schema),
                                  program.initialValues(), frozenDigest(schema));
   if (manifest.at("schema") != kManifestSchema || manifest.at("dataset") != "qwen" ||
@@ -304,12 +420,12 @@ checkModel(const NativeJson& manifest, const TrainingProgram& program)
       manifest.at("geometry").at("feature_width") != expected.layout().inputs.front().shape.at(1) ||
       program.layoutDigest() != expected.layoutDigest())
     throw std::runtime_error("Qwen model and program identity mismatch");
-  const auto graph = [&manifest] (const std::string& kind) {
-    const auto bytes = readFile(manifest.at(kind + "_model_file").get<std::string>());
-    const auto digest = nativePlanningDigest(bytes);
+  const auto graph = [&manifest, &schema] (const std::string& kind) {
+    const auto digest = manifest.at(kind + "_source_digest").get<std::string>();
+    const auto bytes = readGraph(manifest.at(kind + "_model_file").get<std::string>(),
+                                 digest, schema);
     const auto catalog = nativeParseJson(readFile(manifest.at(kind + "_catalog").get<std::string>()));
-    if (digest != manifest.at(kind + "_source_digest") ||
-        digest != catalog.at("source").at("digest") ||
+    if (digest != catalog.at("source").at("digest") ||
         catalog.at("source").at("file") != manifest.at(kind + "_model_file"))
       throw std::runtime_error("Qwen " + kind + " graph identity mismatch");
     return toBytes(bytes);

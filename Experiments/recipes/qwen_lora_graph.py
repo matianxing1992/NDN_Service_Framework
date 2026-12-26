@@ -10,8 +10,13 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
+BLOCK_TOKENS = 64
 
-def load_frozen(asset_root: Path, up_down: bool = False) -> dict[str, np.ndarray]:
+
+def load_frozen(asset_root: Path, up_down: bool = False,
+                two_blocks: bool = False) -> dict[str, np.ndarray]:
+    if up_down and two_blocks:
+        raise ValueError("choose one Qwen LoRA target layout")
     # prepare-model-assets.py verifies the complete sidecar. Pin the graph that
     # defines its byte ranges and read just the tensors used by this tail.
     recipe = Path(__file__).with_name("qwen3-0.6b-int4.json")
@@ -30,6 +35,12 @@ def load_frozen(asset_root: Path, up_down: bool = False) -> dict[str, np.ndarray
     with weights.open("rb") as stream:
         def read(name: str, rows: slice = slice(None)) -> np.ndarray:
             tensor = tensors[name]
+            if not tensor.external_data:
+                # The 128-element Q/K RMSNorm vectors are inline in the pinned graph.
+                array = numpy_helper.to_array(tensor)[rows]
+                if not np.isfinite(array).all():
+                    raise ValueError(f"non-finite Qwen tensor {name}")
+                return array
             source = {entry.key: entry.value for entry in tensor.external_data}
             dtype = helper.tensor_dtype_to_np_dtype(tensor.data_type).newbyteorder("<")
             width = int(np.prod(tensor.dims[1:])) * dtype.itemsize
@@ -53,9 +64,25 @@ def load_frozen(asset_root: Path, up_down: bool = False) -> dict[str, np.ndarray
         }
         result["Wq"] = read("model.layers.27.mlp.down_proj.MatMul.weight_Q4")
         result["scales"] = read("model.layers.27.mlp.down_proj.MatMul.weight_scales")
-        if up_down:
+        if up_down or two_blocks:
             result["upWq"] = read("model.layers.27.mlp.up_proj.MatMul.weight_Q4")
             result["upScales"] = read("model.layers.27.mlp.up_proj.MatMul.weight_scales")
+        if two_blocks:
+            for prefix, target in (("gate", "27.mlp.gate"), ("prev", "26.mlp.down"),
+                                   ("prevUp", "26.mlp.up"), ("prevGate", "26.mlp.gate"),
+                                   ("q", "27.attn.q"), ("k", "27.attn.k"),
+                                   ("v", "27.attn.v"), ("o", "27.attn.o")):
+                name = "model.layers." + target + "_proj.MatMul.weight_"
+                result[prefix + "Wq"] = read(name + "Q4")
+                result[prefix + "Scales"] = read(name + "scales")
+            for key, layer in (("prevNorm", "26.post_attention_layernorm"),
+                               ("inputNorm", "27.input_layernorm"),
+                               ("postNorm", "27.post_attention_layernorm"),
+                               ("qNorm", "27.attn.q_norm.layernorm"),
+                               ("kNorm", "27.attn.k_norm.layernorm")):
+                result[key] = read("model.layers." + layer + ".weight")
+            for key in ("cos", "sin"):
+                result[key] = read(key + "_cache", slice(BLOCK_TOKENS))
         return result
 
 
@@ -180,12 +207,15 @@ def _tail(frozen: dict[str, np.ndarray], training: bool) -> onnx.ModelProto:
     return model
 
 
-def write_graphs(asset_root: Path, output: Path, up_down: bool = False) -> None:
+def write_graphs(asset_root: Path, output: Path, up_down: bool = False,
+                 two_blocks: bool = False) -> None:
     """Write paired, self-contained FULL ONNX_SOURCE graphs for the installed probe."""
-    frozen = load_frozen(asset_root, up_down)
+    frozen = load_frozen(asset_root, up_down, two_blocks)
+    if two_blocks:
+        from qwen_lora_blocks import block_tail
     output.mkdir(parents=True, exist_ok=True)
     for filename, training in (("train.onnx", True), ("predict.onnx", False)):
-        model = _tail(frozen, training)
-        if model.ByteSize() >= 8 << 20:
+        model = block_tail(frozen, training, BLOCK_TOKENS) if two_blocks else _tail(frozen, training)
+        if model.ByteSize() >= (16 if two_blocks else 8) << 20:
             raise ValueError(f"{filename} exceeds the training catalog size bound")
         onnx.save_model(model, output / filename)

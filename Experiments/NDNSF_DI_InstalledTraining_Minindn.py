@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import runpy
@@ -268,13 +269,18 @@ def policy_text(controller: str, authority: str, user: str, providers: list[str]
 
 def audit_qwen_batches(recipe: dict, paths: list[Path]) -> list[str]:
     """Check each prepared global batch against the input recipe before starting actors."""
+    two_blocks = recipe["schema"] == "qwen-two-block-lora-v1"
+    features = {"qwen-down-lora-v1": 4096, "qwen-up-down-lora-v1": 5120,
+                "qwen-two-block-lora-v1": 64 * 1024 + 1}.get(recipe["schema"])
+    if features is None:
+        raise SystemExit("unknown Qwen batch layout")
+    if two_blocks and (len(recipe["shards"]) != 2 or
+                       any(len(rows) != 4 * recipe["steps"] for rows in recipe["shards"])):
+        raise SystemExit("invalid Qwen two-block source shards")
     shards = [json.loads(path.read_bytes())["samples"] for path in paths]
     local_rows = 8 // len(paths)
     if any(len(rows) != recipe["steps"] * local_rows for rows in shards):
         raise SystemExit("prepared Qwen shard length differs from the global batch schedule")
-    features = {"qwen-down-lora-v1": 4096, "qwen-up-down-lora-v1": 5120}.get(recipe["schema"])
-    if features is None:
-        raise SystemExit("unknown Qwen batch layout")
     wire = struct.Struct(f"<{features + 4}f")
     digests = []
     for step in range(recipe["steps"]):
@@ -288,6 +294,13 @@ def audit_qwen_batches(recipe: dict, paths: list[Path]) -> list[str]:
             if (len(sample["features"]) != features or len(source["x"]) != features or
                     len(sample["labels"]) != 4 or source["label"] not in range(4)):
                 raise SystemExit(f"invalid Qwen batch layout at step {step + 1}")
+            if two_blocks:
+                values = source["x"]
+                length = values[-1]
+                if (type(length) not in (int, float) or not 1 <= length <= 64 or
+                        int(length) != length or any(values[int(length) * 1024:-1]) or
+                        not all(map(math.isfinite, values))):
+                    raise SystemExit(f"invalid Qwen two-block feature at step {step + 1}")
             label = [int(i == source["label"]) for i in range(4)]
             packed = wire.pack(*sample["features"], *sample["labels"])
             if packed != wire.pack(*source["x"], *label):
@@ -989,6 +1002,10 @@ def main(argv: list[str] | None = None) -> int:
             "--onnx-cpu-threads", str(len(cpu_sets[role])),
             "--run-for-ms", str(args.run_for_ms),
         ] + role_arguments
+        if args.dataset == "qwen" and manifest.get("recipe_schema") == "qwen-two-block-lora-v1":
+            # DP-1 spent 75 s admitting the sequence shard before the first update.
+            # Budget for that check and all 32 steps on the same execution lease.
+            local_provider_arguments.extend(["--admission-lease-ttl-ms", "180000"])
         local_provider_config = {
             "schema": "ndnsf-di-local-provider-v1",
             "credential_home": str(homes[node]),

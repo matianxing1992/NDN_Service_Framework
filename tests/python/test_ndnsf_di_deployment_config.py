@@ -15,6 +15,7 @@ import shutil
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -3138,6 +3139,42 @@ def test_binary_optimizer_digest_rejects_incompatible_launcher_options(tmp_path,
     with pytest.raises(SystemExit, match=reason):
         launch(['--work-root', str(work), '--providers', '4', '--binary-optimizer-digest', *options])
     assert not work.exists()
+
+
+def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    audit = runpy.run_path(
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['audit_qwen_batches']
+    rows, prepared = [], []
+    digest = hashlib.sha256()
+    for i in range(8):
+        length = 1 if i < 4 else 64
+        values = [i + 1] + [0] * 65535 + [length]
+        labels = [int(j == i % 4) for j in range(4)]
+        rows.append(dict(x=values, label=i % 4))
+        prepared.append(dict(features=values, labels=labels))
+        digest.update(struct.pack('<f', i + 1) + bytes(4 * 65535) +
+                      struct.pack('<5f', length, *labels))
+    recipe = dict(schema='qwen-two-block-lora-v1', steps=1, shards=[rows[:4], rows[4:]])
+    for replicas in (1, 4):
+        count = 8 // replicas
+        paths = []
+        for start in range(0, 8, count):
+            path = tmp_path / f'{start}.shard'
+            path.write_text(json.dumps(dict(samples=prepared[start:start + count])))
+            paths.append(path)
+        assert audit(recipe, paths) == ['sha256:' + digest.hexdigest()]
+    with pytest.raises(SystemExit, match='differs from recipe'):
+        audit(recipe, paths[::-1])
+    for index, value in [(-1, 0), (-1, 1.5), (-1, 65), (1024, 1), (32, float('inf'))]:
+        original = rows[0]['x'][index]
+        rows[0]['x'][index] = value
+        with pytest.raises(SystemExit, match='invalid Qwen two-block feature'):
+            audit(recipe, paths)
+        rows[0]['x'][index] = original
+    rows[0]['x'].pop()
+    with pytest.raises(SystemExit, match='invalid Qwen batch layout'):
+        audit(recipe, paths)
 
 
 @pytest.mark.parametrize('binary', [None, False, True])

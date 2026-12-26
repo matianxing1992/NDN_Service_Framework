@@ -200,9 +200,16 @@ readFile(const std::filesystem::path& path)
   std::ifstream stream(path, std::ios::binary);
   if (!stream)
     throw std::runtime_error("cannot read " + path.string());
-  std::string wire((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
-  if (wire.empty())
+  const auto size = std::filesystem::file_size(path);
+  if (size == 0)
     throw std::runtime_error("file is empty: " + path.string());
+  if (size > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()))
+    throw std::runtime_error("file too large to read: " + path.string());
+  // The sequence recipe can hold hundreds of MiB. Read it into one allocation.
+  std::string wire(size, '\0');
+  if (!stream.read(wire.data(), static_cast<std::streamsize>(size)) ||
+      stream.peek() != std::char_traits<char>::eof())
+    throw std::runtime_error("file size changed during read: " + path.string());
   return wire;
 }
 
@@ -715,12 +722,19 @@ struct SourceIdentity
   NativeJson catalog;
 };
 
+struct CatalogLimits
+{
+  std::size_t sourceBytes = 8U << 20;
+  std::size_t assembledBytes = 8U << 20;
+  std::size_t nodes = 256;
+  std::size_t payloadBytes = 65536;
+};
+
 /** Preserve the original graph bytes and publish a FULL ONNX_SOURCE catalog. */
 SourceIdentity
 writeSourceCatalog(const std::filesystem::path& directory, const std::string& stem,
                    const std::string& dataPrefix, const std::string& wire,
-                   const std::string& quantization, std::size_t maxPayload,
-                   std::size_t maxAssembledBytes = 8U << 20)
+                   const std::string& quantization, const CatalogLimits& limits)
 {
   const auto file = directory / (stem + ".onnx");
   writeFile(file, wire);
@@ -728,7 +742,7 @@ writeSourceCatalog(const std::filesystem::path& directory, const std::string& st
   NativeCanonicalSource source;
   source.modelBytes = toBytes(wire);
   const NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(60),
-    [] {}, 8U << 20, 8U << 20};
+    [] {}, limits.sourceBytes, limits.assembledBytes};
 
   NativeModelDescriptor descriptor;
   descriptor.modelName = stem;
@@ -760,11 +774,11 @@ writeSourceCatalog(const std::filesystem::path& directory, const std::string& st
                 {"backend_abi", "onnxruntime-cpu-v1"}, {"precision", "float32"},
                 {"quantization", quantization}, {"layout", "native"}, {"padding", "none"},
                 {"protection_epoch", "epoch-1"},
-                {"max_source_bytes", 8U << 20}, {"max_assembled_bytes", maxAssembledBytes},
-                {"max_nodes", 256}}},
+                {"max_source_bytes", limits.sourceBytes},
+                {"max_assembled_bytes", limits.assembledBytes}, {"max_nodes", limits.nodes}}},
     {"publication", {{"artifact_root", dataPrefix + "/artifacts"}}},
     {"input_format", "OPAQUE"},
-    {"max_payload_bytes", maxPayload},
+    {"max_payload_bytes", limits.payloadBytes},
     {"splitter", {{"kind", "ONNX_SOURCE"}, {"selection_mode", "full"},
                   {"roles", {"FullModel"}}, {"input_ingress_role", "FullModel"},
                   {"result_egress_role", "FullModel"},
@@ -784,7 +798,7 @@ writeSourceCatalog(const std::filesystem::path& directory, const std::string& st
   std::string wire;
   if (!model.SerializeToString(&wire))
     throw std::runtime_error("failed to serialize the probe ONNX model");
-  return writeSourceCatalog(directory, stem, dataPrefix, wire, "none", 65536);
+  return writeSourceCatalog(directory, stem, dataPrefix, wire, "none", {});
 }
 
 // ---------------------------------------------------------------------------
@@ -1413,23 +1427,21 @@ runPrepare(const PrepareArguments& options)
   std::optional<qwen_probe::Recipe> recipe;
   if (isQwen)
     recipe = qwen_probe::readRecipe(options.dataDirectory, replicas);
+  const bool twoBlocks = recipe && recipe->schema == qwen_probe::TWO_BLOCK_SCHEMA;
   const std::string stem = isQwen
-    ? (recipe->schema == qwen_probe::UP_DOWN_SCHEMA ? "qwen-up-down-" : "qwen-down-") +
-      recipe->digest.substr(7)
+    ? (twoBlocks ? "qwen-two-block-" : recipe->schema == qwen_probe::UP_DOWN_SCHEMA
+       ? "qwen-up-down-" : "qwen-down-") + recipe->digest.substr(7)
     : options.adamwResume ? "probe-adamw" : "probe";
   const auto dataPrefix = options.requesterIdentity + "/training/" + stem;
-  // Serialization holds the source material, ModelProto and wire together.
-  // Both two-projection graphs need just under 12 MiB at that point.
-  const auto assemblyBytes = (recipe && recipe->schema == qwen_probe::UP_DOWN_SCHEMA
-                              ? 12U : 8U) << 20;
+  const auto limits = isQwen ? qwen_probe::catalogLimits(recipe->schema) : CatalogLimits{};
   const auto training = isQwen ? writeSourceCatalog(
     modelsDirectory, stem + "-train", dataPrefix + "/train",
-    recipe->train, "weight_only_int4", 262144, assemblyBytes) : writeSourceCatalog(
+    recipe->train, "weight_only_int4", limits) : writeSourceCatalog(
     modelsDirectory, stem + "-train", dataPrefix + "/train",
     options.adamwResume ? training_fixture::mlpTrainingModel(false) : trainingModel());
   const auto prediction = isQwen ? writeSourceCatalog(
     modelsDirectory, stem + "-predict", dataPrefix + "/predict",
-    recipe->predict, "weight_only_int4", 262144, assemblyBytes) : writeSourceCatalog(
+    recipe->predict, "weight_only_int4", limits) : writeSourceCatalog(
     modelsDirectory, stem + "-predict", dataPrefix + "/predict",
     options.adamwResume ? training_fixture::mlpPredictionModel(false) : predictionModel());
   const auto trainingCatalogPath = catalogDirectory / "train-catalog.json";
@@ -1467,7 +1479,9 @@ runPrepare(const PrepareArguments& options)
   const auto labels = isQwen ? std::move(recipe->labels) :
                       fedAvg ? shardLabelsFor(fedAvgLayout.totalRows) : shardLabels();
   const auto geometry = nativeTrainingGeometryFromLayout(program.layout());
-  const auto maxShardBytes = isQwen ? 32U << 20 : 1U << 20;
+  // Up to 256 sequence rows, each with 65,537 features encoded as JSON numbers.
+  const auto maxShardBytes = twoBlocks ? (384U << 20) / replicas :
+                             isQwen ? 32U << 20 : 1U << 20;
   // Global rows of each role's own shard, in shard order. A FedAvg role owns
   // its whole shard; a DP role owns its per-step ranges in step order.
   std::vector<std::vector<std::size_t>> roleShardRows(replicas);
@@ -1499,13 +1513,16 @@ runPrepare(const PrepareArguments& options)
     {
       for (const auto row : roleShardRows[role]) {
         NativeJson featureRow = NativeJson::array();
+        featureRow.get_ref<NativeJson::array_t&>().reserve(geometry.featureWidth);
         NativeJson labelRow = NativeJson::array();
         for (std::size_t column = 0; column < geometry.featureWidth; ++column)
           featureRow.push_back(static_cast<double>(features.at(row * geometry.featureWidth + column)));
         for (std::size_t column = 0; column < geometry.labelWidth; ++column)
           labelRow.push_back(static_cast<double>(labels.at(row * geometry.labelWidth + column)));
-        shardDocument["samples"].push_back(
-          NativeJson{{"features", featureRow}, {"labels", labelRow}});
+        NativeJson sample;
+        sample["features"] = std::move(featureRow);
+        sample["labels"] = std::move(labelRow);
+        shardDocument["samples"].push_back(std::move(sample));
       }
     }
     const auto shardWire = nativeCanonicalJson(shardDocument);
@@ -1767,6 +1784,8 @@ runPrepare(const PrepareArguments& options)
     manifest["recipe_digest"] = recipe->digest;
     manifest["base_sha256"] = qwen_probe::BASE_SHA256;
     manifest["learning_rate"] = recipe->learningRate;
+    if (twoBlocks)
+      manifest["adam_epsilon"] = qwen_probe::BLOCK_ADAM_EPSILON;
     manifest["reference_digest"] = nativePlanningDigest(referenceWire);
     manifest["heldout"] = heldoutPath.string();
     manifest["heldout_digest"] = nativePlanningDigest(heldout);
@@ -2397,11 +2416,10 @@ runVerify(const VerifyArguments& options)
   config.nativeConfigPath = primaryConfig.string();
   config.models.push_back({kTrainingModelKey, trainingConfig.string()});
   config.models.push_back({kPredictionModelKey, predictionConfig.string()});
-  // Each generated catalog declares 8 MiB source and 8 MiB assembled material,
-  // and the training package stays retained after its request, so the
-  // preparation cache has to hold both packages plus the retained training
-  // material. The earlier 32 MiB budget contradicted the probe's own catalogs.
-  config.maxPreparedBytes = 128U * 1024U * 1024U;
+  // Both packages plus retained training material must fit in the cache.
+  const bool twoBlocks = isQwen &&
+    manifest.value("recipe_schema", std::string{}) == qwen_probe::TWO_BLOCK_SCHEMA;
+  config.maxPreparedBytes = (twoBlocks ? 256U : 128U) << 20;
   config.preparationJobTimeout = std::chrono::seconds(120);
   // Fixed placement is an operator control: pin every logical role to the
   // Provider identity this work root prepared for it, and let the fixed
@@ -2434,7 +2452,7 @@ runVerify(const VerifyArguments& options)
   spec.optimizer.learningRate = kLearningRate;
   if (isQwen)
     spec.optimizer = {TrainingOptimizerKind::AdamW, manifest.at("learning_rate").get<double>(),
-                      0.9, 0.999, 1e-8, 0.0};
+                      0.9, 0.999, twoBlocks ? qwen_probe::BLOCK_ADAM_EPSILON : 1e-8, 0.0};
   if (options.adamwResume) {
     spec.optimizer = {TrainingOptimizerKind::AdamW, 0.001, 0.9, 0.999, 1e-8, 0.01};
     if (options.restoreDigest) {

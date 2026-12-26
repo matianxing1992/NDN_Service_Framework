@@ -892,6 +892,31 @@ layers in Transformer block 27. The other blocks remain frozen. Export runs both
 projections at every position in the original 28-block model and checks the final
 token against the installed prediction graph.
 
+### Train down projections in Transformer blocks 26 and 27
+
+Use `qwen_routing prepare --group-pairs --two-blocks --data-dir "$HOST/blocks"`.
+Use this directory for training and export. The two adapters share the previous
+recipe's rank, alpha, parameter count, grouped batches and 32-step budget.
+This recipe sets AdamW epsilon to 0.0001 to limit the effect of FP32 rounding
+on near-zero gradients. Both single-block recipes retain 1e-8.
+Preparation chooses the lowest validation cross-entropy among learning rates
+0.001, 0.003 and 0.01 before scoring the held-out prompts.
+
+Each training row contains the residual after block 26 attention at every token,
+right-padded to 64 tokens, followed by the actual length. Longer prompts fail
+preparation. The Provider recomputes block 26's MLP and block 27's last query
+over every valid key and value. Both adapters receive gradients from the same
+loss. The launcher sets a 180-second Provider lease for this recipe in all
+layouts. The single-Provider shard took 75 seconds to admit before the first
+update. The FP64 check measures the error caused by dropping gradients at earlier
+positions. Export loads the two down projections into the full 28-block model
+and checks the resulting logits for all 32 held-out prompts.
+
+For a single-Provider control use `--providers 1`. For both four-Provider runs
+use `--providers 4 --sites constrained --placement fixed`. Add
+`--hierarchical --binary-optimizer-digest` to the second four-Provider run.
+Use separate work roots and adapter directories for all three runs.
+
 ### Measure communication between two emulated sites
 
 Use the four-Provider command with the same joint recipe. Run once with `--sites fast`

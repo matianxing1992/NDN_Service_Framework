@@ -35,6 +35,10 @@ constexpr char TOKENIZER_DIGEST[] =
   "sha256:e7a95fce95bf5b0946d0ddb3f9d7caa030b7e850bbe92b0edb26bcf563e9f3d5";
 constexpr char DOWN_TARGET[] = "model.layers.27.mlp.down_proj";
 constexpr char UP_TARGET[] = "model.layers.27.mlp.up_proj";
+constexpr char PREV_TARGET[] = "model.layers.26.mlp.down_proj";
+constexpr char PREV_RESIDUAL[] = "/model/layers.26/post_attention_layernorm/output_3";
+constexpr char PREV_GATED[] = "/model/layers.26/mlp/Mul/output_0";
+constexpr char PREV_DOWN[] = "/model/layers.26/mlp/down_proj/MatMul/output_0";
 constexpr char UP_INPUT[] = "/model/layers.27/post_attention_layernorm/output_0";
 constexpr char UP[] = "/model/layers.27/mlp/up_proj/MatMul/output_0";
 constexpr char GATE[] = "/model/layers.27/mlp/act_fn/Mul/output_0";
@@ -48,6 +52,8 @@ struct Feature
 {
   const char* name;
   std::int64_t width;
+  // Zero selects the last token. Otherwise keep all positions and append the true length.
+  std::int64_t paddedLength = 0;
 };
 
 std::string
@@ -69,10 +75,20 @@ attachAdapter(onnx::GraphProto& graph, const fs::path& directory)
   const auto config = nativeParseJson(readFile(directory / "adapter_config.json", 65536), 8);
   const auto& targets = config.at("target_modules");
   const bool upDown = targets == NativeJson::array({DOWN_TARGET, UP_TARGET});
+  const bool twoBlocks = targets == NativeJson::array({"down_proj"});
+  if (twoBlocks) {
+    const auto& layers = config.at("layers_to_transform");
+    if (layers != NativeJson::array({26, 27}) || !layers.at(0).is_number_integer() ||
+        !layers.at(1).is_number_integer())
+      throw std::invalid_argument("expected Qwen down_proj adapters on layers 26 and 27");
+  }
+  else if (config.contains("layers_to_transform") && !config.at("layers_to_transform").is_null()) {
+    throw std::invalid_argument("unexpected layer filter on explicit Qwen LoRA targets");
+  }
   if (config.at("base_model_name_or_path") != "Qwen/Qwen3-0.6B" ||
       config.at("peft_type") != "LORA" || config.at("r") != 2 ||
       config.at("lora_alpha") != 4 || config.at("bias") != "none" ||
-      (!upDown && targets != NativeJson::array({DOWN_TARGET})) ||
+      (!twoBlocks && !upDown && targets != NativeJson::array({DOWN_TARGET})) ||
       config.value("use_rslora", false) || config.value("use_dora", false) ||
       config.value("fan_in_fan_out", false) || config.value("lora_bias", false) ||
       (config.contains("rank_pattern") && !config.at("rank_pattern").empty()) ||
@@ -91,7 +107,7 @@ attachAdapter(onnx::GraphProto& graph, const fs::path& directory)
   const wan::WanCheckpoint archive({{FILE_NAME, source}});
   std::uint64_t headerBytes = 0;
   std::memcpy(&headerBytes, wire.data(), sizeof(headerBytes));
-  const std::size_t projections = upDown ? 2 : 1;
+  const std::size_t projections = upDown || twoBlocks ? 2 : 1;
   if (archive.parameters().size() != 2 * projections || !archive.scales().empty() ||
       wire.size() - sizeof(headerBytes) - headerBytes !=
         projections * 2 * (3072 + 1024) * sizeof(float))
@@ -131,7 +147,7 @@ attachAdapter(onnx::GraphProto& graph, const fs::path& directory)
   scale->add_float_data(4.0f / 2.0f);
 
   // Apply each adapter to every position. Insert downstream first so that the
-  // earlier gate product keeps its original index in the pinned Q4 graph.
+  // earlier insertion point keeps its original index in the pinned Q4 graph.
   const auto adapt = [&] (int insert, const std::string& target, const char* input,
                           const char* output, int inputWidth, int outputWidth) {
     addTransposed(target + ".lora_A", 2, inputWidth);
@@ -168,6 +184,17 @@ attachAdapter(onnx::GraphProto& graph, const fs::path& directory)
         product.output_size() != 1 || product.output(0) != GATED)
       throw std::invalid_argument("unexpected Qwen up_proj gate product");
     adapt(productIndex, UP_TARGET, UP_INPUT, UP, 1024, 3072);
+  }
+  else if (twoBlocks) {
+    const auto& nodes = graph.node();
+    const auto next = std::find_if(nodes.begin(), nodes.end(), [] (const auto& node) {
+      return node.name() == "/model/layers.27/input_layernorm/SkipLayerNorm";
+    });
+    if (next == nodes.end() || next->op_type() != "SkipSimplifiedLayerNormalization" ||
+        next->input_size() != 3 || next->input(0) != PREV_RESIDUAL ||
+        next->input(1) != PREV_DOWN || next->input(2) != "model.layers.27.input_layernorm.weight")
+      throw std::invalid_argument("unexpected Qwen block 27 normalization inputs");
+    adapt(static_cast<int>(next - nodes.begin()), PREV_TARGET, PREV_GATED, PREV_DOWN, 3072, 1024);
   }
 }
 
@@ -211,6 +238,10 @@ prefill(Ort::Session& session, const qwen::NativeTokenizer& tokenizer,
   if (ids.empty() || ids.size() > 1024)
     throw std::invalid_argument("expected 1 to 1024 prompt tokens");
   const auto length = static_cast<std::int64_t>(ids.size());
+  for (const auto& feature : features) {
+    if (feature.paddedLength != 0 && length > feature.paddedLength)
+      throw std::invalid_argument("prompt exceeds Qwen two-block token capacity");
+  }
   const std::array<std::int64_t, 2> shape{1, length};
   std::vector<std::int64_t> mask(length, 1);
   std::vector<std::int64_t> positions(length);
@@ -239,17 +270,17 @@ prefill(Ort::Session& session, const qwen::NativeTokenizer& tokenizer,
     outputs.push_back(feature.name);
   const auto values = session.Run(Ort::RunOptions{nullptr}, inputNames.data(), inputs.data(),
                                   inputs.size(), outputs.data(), outputs.size());
-  const auto lastRow = [&] (std::size_t index, std::int64_t width) {
+  const auto lastRows = [&] (std::size_t index, std::int64_t width, std::int64_t count = 1) {
     const auto info = values.at(index).GetTensorTypeAndShapeInfo();
     if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
         info.GetShape() != std::vector<std::int64_t>{1, length, width})
       throw std::runtime_error("unexpected prefill shape or type: " + std::string(outputs[index]));
-    const auto* row = values[index].GetTensorData<float>() + (length - 1) * width;
-    if (!std::all_of(row, row + width, [] (float x) { return std::isfinite(x); }))
+    const auto* row = values[index].GetTensorData<float>() + (length - count) * width;
+    if (!std::all_of(row, row + count * width, [] (float x) { return std::isfinite(x); }))
       throw std::runtime_error("non-finite prefill output: " + std::string(outputs[index]));
     return row;
   };
-  const auto* logits = lastRow(0, VOCAB);
+  const auto* logits = lastRows(0, VOCAB);
   const auto* best = std::max_element(logits, logits + VOCAB);
   const std::int64_t top = best - logits;
   double sum = 0;
@@ -263,11 +294,17 @@ prefill(Ort::Session& session, const qwen::NativeTokenizer& tokenizer,
     // The final activation is a separate check of the frozen Q4 projection.
     std::vector<float> x;
     for (std::size_t i = 0; i + 1 < features.size(); ++i) {
-      const auto* part = lastRow(i + 1, features[i].width);
-      x.insert(x.end(), part, part + features[i].width);
+      const auto& feature = features[i];
+      const auto count = feature.paddedLength == 0 ? 1 : length;
+      const auto* part = lastRows(i + 1, feature.width, count);
+      x.insert(x.end(), part, part + count * feature.width);
+      if (feature.paddedLength != 0) {
+        x.insert(x.end(), (feature.paddedLength - length) * feature.width, 0.0f);
+        x.push_back(static_cast<float>(length));
+      }
     }
     row["x"] = std::move(x);
-    const auto* down = lastRow(features.size(), features.back().width);
+    const auto* down = lastRows(features.size(), features.back().width);
     row["down"] = std::vector<float>(down, down + features.back().width);
   }
   return row;
@@ -282,6 +319,7 @@ main(int argc, char** argv)
     std::map<std::string, fs::path> paths;
     bool extractFeatures = false;
     bool upDown = false;
+    bool twoBlocks = false;
     for (int i = 1; i < argc; ++i) {
       const std::string option(argv[i]);
       if (option == "--features" && !extractFeatures) {
@@ -292,6 +330,10 @@ main(int argc, char** argv)
         upDown = true;
         continue;
       }
+      if (option == "--two-blocks" && !twoBlocks) {
+        twoBlocks = true;
+        continue;
+      }
       if ((option != "--asset-root" && option != "--input" && option != "--output" &&
            option != "--adapter") || ++i >= argc || !*argv[i] ||
           !paths.emplace(option, argv[i]).second)
@@ -299,8 +341,12 @@ main(int argc, char** argv)
     }
     if (upDown && (!extractFeatures || paths.count("--adapter")))
       throw std::invalid_argument("--up-down requires --features on the frozen model");
+    if (twoBlocks && (!extractFeatures || paths.count("--adapter") || upDown))
+      throw std::invalid_argument("--two-blocks requires --features alone on the frozen model");
     std::vector<Feature> features;
-    if (upDown)
+    if (twoBlocks)
+      features = {{PREV_RESIDUAL, 1024, 64}, {DOWN, 1024}};
+    else if (upDown)
       features = {{UP_INPUT, 1024}, {GATE, 3072}, {RESIDUAL, 1024}, {DOWN, 1024}};
     else if (extractFeatures)
       features = {{GATED, 3072}, {RESIDUAL, 1024}, {DOWN, 1024}};
@@ -321,7 +367,7 @@ main(int argc, char** argv)
     Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "qwen-lora-forward");
     auto session = makeSession(environment, root, paths["--adapter"], features);
     std::set<std::string> ids;
-    NativeJson rows = NativeJson::array();
+    NativeJson result{{"token_ids", LABEL_IDS}, {"rows", NativeJson::array()}};
     for (const auto& item : input) {
       const auto id = item.at("id").get<std::string>();
       const auto prompt = item.at("prompt").get<std::string>();
@@ -329,12 +375,13 @@ main(int argc, char** argv)
         throw std::invalid_argument("empty or duplicate id, or oversized prompt");
       auto row = prefill(session, tokenizer, prompt, features);
       row["id"] = id;
-      rows.push_back(std::move(row));
+      result.at("rows").push_back(std::move(row));
     }
-    const NativeJson result{{"token_ids", LABEL_IDS}, {"rows", std::move(rows)}};
+    auto wire = result.dump();
+    wire.push_back('\n');
     if (fs::exists(fs::symlink_status(output)))
       throw std::runtime_error("output appeared during inference");
-    ndnsf::di::detail::writePrivateCheckpointBytes(output, result.dump() + "\n");
+    ndnsf::di::detail::writePrivateCheckpointBytes(output, wire);
   }
   catch (const std::exception& error) {
     std::cerr << "qwen-lora-forward: " << error.what() << '\n';
