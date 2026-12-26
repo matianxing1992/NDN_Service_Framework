@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -51,7 +52,8 @@ def capture_bytes(directory, manifest, run, window_ns):
         fields = line.split(",")
         require(len(fields) == 2 and fields[0] and fields[1],
                 "unreadable IP packet in relay capture")
-        wall_ns = round(float(fields[0]) * 1e9)
+        seconds, _, fraction = fields[0].partition(".")
+        wall_ns = int(seconds) * 10**9 + int(fraction[:9].ljust(9, "0"))
         monotonic_ns = anchor["mono_ns"] + wall_ns - anchor["wall_ns"]
         if first <= monotonic_ns < last:
             ip_bytes = int(fields[1])
@@ -181,17 +183,120 @@ def grpc_outcomes(directory, manifest, run, tasks, window_ms):
     return outcomes, health_checks, attempts
 
 
+def validate_feedback_archive(directory, manifest, tasks):
+    """Validate the whole block only after the runner has released its resources."""
+    from run_dynamic import FEEDBACK_ARMS, RETRY_POLICY, availability_traces, feedback_context
+
+    require(manifest["condition"] == "task-busy" and manifest["retry_policy"] == RETRY_POLICY
+            and manifest["post_selection_wait"] is True and manifest["recovery_condition"] == "prepared"
+            and manifest["record_oracle"]["qualified"] is True
+            and manifest["force_unavailable"] is False and not manifest.get("first_failure")
+            and manifest["topology"] == {"links": [["gs", "relay"], ["relay", "drone1"],
+                                                   ["relay", "drone2"]],
+                                        "mbps": 1000, "delay_ms": 10, "loss_percent": 0},
+            "wrong feedback treatment")
+    for key, value in (("window_ms", 60000), ("period_ms", 4700), ("handler_ms", 5),
+                       ("logical_deadline_ms", 2000), ("max_attempts", 3), ("dwell_ms", 0),
+                       ("attempt_ms", 600), ("ack_ms", 250), ("settling_idle_ms", 10000)):
+        require(manifest[key] == value, "feedback budget changed: " + key)
+    require(all(manifest.get(key) is True for key in
+                ("writer_released", "network_stopped", "workspace_unlocked")),
+            "incomplete feedback cleanup")
+    labels = ["controller", "gs-nfd", "relay-nfd", "drone1-nfd", "drone2-nfd"]
+    require(set(manifest["routing"]) == {name[:-4] + "-routing.txt" for name in labels[1:]},
+            "missing route evidence")
+    for field in ("configuration", "ndn_certificates", "routing"):
+        for filename, expected in manifest[field].items():
+            require(Path(filename).name == filename and digest(directory / filename) == expected,
+                    "changed " + field + " evidence")
+    require("root.cert" in manifest["ndn_certificates"] and
+            any(key.endswith("-ecdsa.cert") for key in manifest["ndn_certificates"]),
+            "missing public trust material")
+    seed = manifest["seed"]
+    require(len(tasks) == 13 and all(
+        task["class"] == ("compute", "compute", "memory", "memory")[(seed + i) % 4]
+        for i, task in enumerate(tasks)), "feedback task phase mismatch")
+    references = manifest["availability_trace"]
+    require(references["profile"] == "fast" and len(references["files"]) == 2,
+            "wrong feedback profile")
+    traces = availability_traces("fast", 60000, seed)
+    for i, trace in enumerate(traces):
+        path = directory / f"availability-{i}.json"
+        require(references["files"][i] == {"file": path.name, "producer": trace["producer"],
+                                           "sha256": digest(path)}
+                and json.loads(path.read_text()) == trace, "feedback trace mismatch")
+    require(manifest["commands"]["controller"][:3] == [
+        "/usr/local/bin/App_ServiceController", "--controller-prefix", "/example/hello/controller"],
+        "controller command changed")
+    last_end = manifest["started"]["mono_ns"]
+    for run in manifest["runs"]:
+        label, arm = run["id"], run["arm"]
+        require(arm in FEEDBACK_ARMS and label == f"b{seed}-d0-p4700-{arm}"
+                and run["user_exit"] == 0 and run["ack_all"] is (arm != "FEEDBACK")
+                and run["exclude_declined"] is True and run["filter_resources"] is (arm != "ACK_ALL"),
+                "feedback actor policy mismatch")
+        labels.extend(label + suffix for suffix in ("-user", "-drone1", "-drone2", "-capture-relay-any"))
+        capture = manifest["capture"][label + "-relay-any"]
+        require(last_end <= run["started"]["mono_ns"] <= capture["started_ns"] < run["origin_ns"]
+                and run["origin_ns"] + 60000000000 <= capture["stopped_ns"] <= run["ended"]["mono_ns"],
+                "overlapping or incomplete feedback windows")
+        last_end = run["ended"]["mono_ns"]
+        require(capture["pcap"] == label + "-relay-any.pcap" and
+                digest(directory / capture["pcap"]) == capture["sha256"], "capture changed")
+        for suffix in ("-user", "-drone1", "-drone2"):
+            command = manifest["commands"][label + suffix]
+            flags = dict(zip(command[1::2], command[2::2], strict=True))
+            role = "user" if suffix == "-user" else "provider"
+            require(len(flags) * 2 + 1 == len(command)
+                    and command[0] == "/usr/local/bin/ndnsf-dynamic-" + role
+                    and Path(flags["--records"]).name == label + suffix + ".jsonl"
+                    and flags["--window-ms"] == "60000"
+                    and flags["--mode"] == "SOLICIT" and flags["--session"] == run["session"]
+                    and flags["--group"] == run["group"], "actor invocation mismatch")
+            if suffix == "-user":
+                require(flags["--period-ms"] == "4700" and Path(flags["--task-plan"]).name == "task-plan.json"
+                        and flags["--participation-study"] == flags["--exclude-declined"] == "1"
+                        and flags["--filter-resources"] == str(int(run["filter_resources"])),
+                        "user flags mismatch")
+            else:
+                trace = traces[0 if suffix == "-drone1" else 1]
+                require(flags["--identity"] == trace["producer"]
+                        and flags["--recovery-condition"] == "prepared"
+                        and flags["--force-unavailable"] == flags["--dwell-ms"] == "0"
+                        and Path(flags["--availability-trace"]).name ==
+                        references["files"][0 if suffix == "-drone1" else 1]["file"]
+                        and flags["--ack-all"] == str(int(run["ack_all"])) and
+                        flags["--task-busy"] == "1" and flags["--handler-ms"] == "5",
+                        "provider flags mismatch")
+        receipt = run["record_oracle"]
+        inputs = ["task-plan.json", "availability-0.json", "availability-1.json"]
+        inputs.extend(label + suffix for suffix in ("-user.jsonl", "-drone1.jsonl", "-drone2.jsonl"))
+        require(receipt["context"] == feedback_context(manifest, run)
+                and receipt["inputs"] == {name: digest(directory / name) for name in inputs}
+                and receipt["exit"] == 0 and receipt["output"] == label + "-record-oracle.log"
+                and digest(directory / receipt["output"]) == receipt["output_sha256"]
+                and json.loads((directory / receipt["output"]).read_text()) == receipt["result"],
+                "feedback receipt or inputs changed")
+    require(last_end <= manifest["ended"]["mono_ns"] and
+            sorted(labels) == sorted(child["label"] for child in manifest["children"]),
+            "incomplete feedback child roster")
+    for field in ("session", "group"):
+        require(len({run[field] for run in manifest["runs"]}) == 3, "reused " + field)
+    return traces[0]["changes"]
+
+
 def analyze(directory, oracle, *, ndnsf_only=False):
     directory = Path(directory)
     manifest_path = directory / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     coarse = manifest["schema"] == "ndnsf-spec207-coarse-v1"
-    feedback = manifest["schema"] == "ndnsf-feedback-ablation-v1"
+    v2 = manifest["schema"] == "ndnsf-feedback-ablation-v2"
+    feedback = v2 or manifest["schema"] == "ndnsf-feedback-ablation-v1"
     require(not manifest.get("cleanup_errors") and manifest.get("children") and
             all(child["exit"] == 0 for child in manifest["children"]),
             "incomplete cleanup or abnormal process exit")
     require(manifest["schema"] in ("ndnsf-spec206-comparison-v1", "ndnsf-spec207-coarse-v1",
-                                   "ndnsf-feedback-ablation-v1") and
+                                   "ndnsf-feedback-ablation-v1", "ndnsf-feedback-ablation-v2") and
             manifest["status"] == ("RUN_COMPLETE" if feedback else "ACTORS_COMPLETE_UNQUALIFIED") and
             (manifest["condition"] in ("task-busy", "offline") if coarse else
              manifest["condition"] in ("offline", "busy", "stable", "task-busy")),
@@ -219,10 +324,15 @@ def analyze(directory, oracle, *, ndnsf_only=False):
             ["SOLICIT"] if ndnsf_only else ["SOLICIT", "NSC", "GRPC"])
     offset = manifest["seed"] % len(arms)
     expected = arms[offset:] + arms[:offset]
+    if v2:
+        from run_dynamic import feedback_order
+        expected = feedback_order(manifest["seed"])
     require(manifest["arm_order"] == expected and
             [run["arm"] for run in manifest["runs"]] == expected and
-            len({run["id"] for run in manifest["runs"]}) == len(arms),
+            len({run["id"] for run in manifest["runs"]}) == len(expected),
             "missing, duplicate or misordered comparison arms")
+    if v2:
+        changes = validate_feedback_archive(directory, manifest, tasks)
     runs = []
     for run in manifest["runs"]:
         if run["arm"] == "GRPC":
@@ -234,12 +344,17 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                     "native oracle differs from recorded binary")
             result = subprocess.run(
                 [str(oracle), "--manifest", str(manifest_path), "--run-id", run["id"]],
-                capture_output=True, text=True, timeout=30)
+                capture_output=True, text=True, timeout=30,
+                env=dict(os.environ, LD_LIBRARY_PATH="/usr/local/lib") if v2 else None)
             require(result.returncode == 0,
                     "native oracle rejected " + run["id"] + ": " + result.stderr.strip())
             native = json.loads(result.stdout)
             require(native["qualified"] is True and native["tasks"] == len(tasks),
                     "native oracle incomplete")
+            if v2:
+                require(native == run["record_oracle"]["result"] and native["run_id"] == run["id"]
+                        and digest(oracle) == run["record_oracle"]["binary_sha256"],
+                        "feedback native replay differs from original receipt")
             incorrect = set(native["incorrect_tasks"])
             require(all(1 <= task <= len(tasks) for task in incorrect),
                     "native incorrect task identity")
@@ -247,7 +362,7 @@ def analyze(directory, oracle, *, ndnsf_only=False):
             outcomes = []
             for row in records:
                 if row.get("event") == "terminal":
-                    task = (row["sequence"] if run["arm"] in ("SOLICIT", "FEEDBACK", "ACK_ALL") else
+                    task = (row["sequence"] if feedback or run["arm"] == "SOLICIT" else
                             int(row["command"][9:19]))
                     client_success = row["terminal"] == "success"
                     outcomes.append({"task": task,
@@ -258,11 +373,20 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                                                     tasks[task - 1]["arrival_ms"] * 1000000) / 1e6,
                                      "provider": row.get("success_provider", row.get("target"))})
             require(len(outcomes) == len(tasks), "native outcome count mismatch")
+            if v2:
+                require(sorted(row["task"] for row in outcomes) == list(range(1, 14)),
+                        "feedback outcome identity")
+                for row in outcomes:
+                    task = tasks[row["task"] - 1]
+                    full = next(c["available"] for c in reversed(changes)
+                                if c["offset_ms"] <= task["arrival_ms"])
+                    row.update({"class": task["class"],
+                                "a_eligible_at_arrival": task["class"] == "memory" or full})
             require(sum(row["success"] for row in outcomes) == native["successes"] and
                     sum(row["client_success"] for row in outcomes) == native["client_successes"],
                     "native corrected outcome mismatch")
             health_checks = None
-            if run["arm"] in ("SOLICIT", "ADS_COARSE", "FEEDBACK", "ACK_ALL"):
+            if feedback or run["arm"] in ("SOLICIT", "ADS_COARSE"):
                 attempts = sum(row.get("event") == "attempt_submitted" for row in records)
                 terminal_attempts = [row["attempts"] for row in records
                                      if row.get("event") == "terminal"]
@@ -323,6 +447,11 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                                              "selected" if row["selected"] else "empty"),
                                 "callback_ms": (None if row is None else
                                                 (row["mono_ns"] - begin) / 1e6)})
+                if v2:
+                    for src, dest in (("candidate_count", "candidates"),
+                                      ("resource_eligible", "resource_eligible"),
+                                      ("remaining", "remaining")):
+                        timings[-1][dest] = row[src] if row is not None else None
             diagnostics = {
                 "decisions": timings,
                 "coordination_ms": [r["callback_ms"] for r in timings
@@ -334,6 +463,16 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                     for node in ("drone1", "drone2")
                     for row in read_jsonl(directory / (run["id"] + "-" + node + ".jsonl"))),
             }
+            if v2:
+                diagnostics.update(
+                    explicit_declines=sum(row.get("event") == "attempt_settled" and
+                                          row["reason"] == "declined" for row in records),
+                    eligible_executions=sum(row.get("event") == "execution" and row["eligible"]
+                                            and row["begin_ns"] >= run["origin_ns"]
+                                            for node in ("drone1", "drone2")
+                                            for row in read_jsonl(directory / (run["id"] + "-" + node + ".jsonl"))),
+                    empty_selections=sum(row["decision"] == "empty" for row in timings),
+                    absent_selections=sum(row["decision"] == "absent" for row in timings))
         traffic = capture_bytes(directory, manifest, run, plan["window_ms"] * 1000000)
         runs.append({"arm": run["arm"], "condition": manifest["condition"],
                      "run_id": run["id"], "tasks": len(tasks),
@@ -348,7 +487,8 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                      "attempts": attempts,
                      "diagnostics": diagnostics,
                      "native_receipt": native, "traffic": traffic})
-    return {"schema": "ndnsf-feedback-reanalysis-v1" if feedback else
+    return {"schema": "ndnsf-feedback-reanalysis-v2" if v2 else
+            "ndnsf-feedback-reanalysis-v1" if feedback else
             "ndnsf-spec207-reanalysis-v1" if coarse else "ndnsf-spec206-reanalysis-v1",
             "scope": "record/capture consistency, not standalone signature re-verification",
             "purpose": "qualification" if plan["window_ms"] == 60000 else "wiring",

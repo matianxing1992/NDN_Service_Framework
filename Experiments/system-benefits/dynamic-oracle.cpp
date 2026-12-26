@@ -1,8 +1,10 @@
 #include "dynamic-common.hpp"
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <openssl/sha.h>
+#include <ndn-service-framework/utils.hpp>
 #include <set>
 
 namespace {
@@ -42,6 +44,17 @@ bindingNumber(const Json& row, const char* field)
   return result;
 }
 
+std::string
+sha256Hex(const std::string& bytes)
+{
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  SHA256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), digest);
+  std::ostringstream text;
+  for (auto value : digest)
+    text << std::hex << std::setw(2) << std::setfill('0') << unsigned(value);
+  return text.str();
+}
+
 void
 checkRecoveryRecords(const Json& manifest, const Json& run,
                      const std::vector<PlannedTask>& tasks,
@@ -78,6 +91,13 @@ checkRecoveryRecords(const Json& manifest, const Json& run,
     check(prepared.at("condition") == condition && before > 0
           && (condition == "prepared" ? after == before : after > before),
           "recovery generation transition");
+    if (manifest.value("schema",std::string{}) == "ndnsf-feedback-ablation-v2") {
+      const auto mode = unsignedField(warmExecutions.at(name),"request_mode");
+      check(mode == nsf::tlv::TargetedRequest || mode == nsf::tlv::TargetedBootstrapRequest,
+            "feedback-v2 targeted warmup mode");
+      check(unsignedField(response.at("response_binding"),"targeted.batchCount") > 0,
+            "feedback-v2 warmup batch");
+    }
     check(unsignedField(warmExecutions.at(name), "registration_generation") == before
           && bindingNumber(response, "targeted.registrationGeneration") == before,
           "warmup registration mismatch");
@@ -105,8 +125,9 @@ checkRecoveryRecords(const Json& manifest, const Json& run,
       check(unsignedField(row, "registration_generation") == after,
             "execution used wrong recovery generation");
       const auto mode = unsignedField(row, "request_mode");
-      check((run.at("arm") == "SOLICIT" || run.at("arm") == "FEEDBACK"
-             || run.at("arm") == "ACK_ALL") ? mode == nsf::tlv::NormalRequest
+      const bool normalArm = run.at("arm") == "SOLICIT" || run.at("arm") == "FEEDBACK"
+        || run.at("arm") == "ACK_ALL" || run.at("arm") == "ACK_ALL_USER_FILTER";
+      check(normalArm ? mode == nsf::tlv::NormalRequest
             : mode == nsf::tlv::TargetedRequest || mode == nsf::tlv::TargetedBootstrapRequest,
             "invalid actual request mode");
     }
@@ -130,6 +151,398 @@ checkRecoveryRecords(const Json& manifest, const Json& run,
   }
 }
 
+using TaskKey = std::pair<uint64_t,uint64_t>;
+
+struct FeedbackV2View
+{
+  const Json& manifest;
+  const Json& run;
+  const std::vector<PlannedTask>& tasks;
+  const std::map<uint64_t,Json>& terminals;
+  const std::map<TaskKey,Json>& attempts;
+  const std::map<TaskKey,Json>& selections;
+  const std::map<TaskKey,Json>& settlements;
+  const std::map<std::string,std::vector<Json>>& executions;
+  const std::map<std::string,TaskKey>& requestKeys;
+  const std::vector<Json>& responses;
+  const std::vector<Json>& acknowledgments;
+  const std::vector<Json>& users;
+  uint64_t origin;
+  std::function<int(const TaskDescription&,const std::string&,const Json&,uint64_t)> score;
+};
+
+// Independent replay of the v2 three-arm policy: it never calls the User
+// selector, and it derives every exclusion from a validated prior settlement.
+Json
+checkFeedbackV2(const FeedbackV2View& view)
+{
+  const auto arm = view.run.at("arm").get<std::string>();
+  check(arm == "FEEDBACK" || arm == "ACK_ALL_USER_FILTER" || arm == "ACK_ALL",
+        "feedback-v2 arm identity");
+  const bool ackAll = arm != "FEEDBACK";
+  const bool filterResources = arm != "ACK_ALL";
+  check(view.manifest.contains("retry_policy")
+        && view.manifest.at("retry_policy") == "exclude-confirmed-decline-v1",
+        "feedback-v2 retry policy");
+  check(view.manifest.contains("post_selection_wait")
+        && view.manifest.at("post_selection_wait") == true,
+        "feedback-v2 post-selection wait");
+  check(view.run.contains("ack_all") && view.run.at("ack_all").is_boolean()
+        && view.run.at("ack_all").get<bool>() == ackAll
+        && view.run.contains("filter_resources")
+        && view.run.at("filter_resources").is_boolean()
+        && view.run.at("filter_resources").get<bool>() == filterResources
+        && view.run.contains("exclude_declined")
+        && view.run.at("exclude_declined") == true,
+        "feedback-v2 arm configuration");
+
+  std::vector<Json> strategies;
+  for (const auto& row : view.users)
+    if (row.at("event") == "strategy") strategies.push_back(row);
+  check(strategies.size() == 1, "feedback-v2 startup strategy record");
+  const auto& strategy = strategies.front();
+  check(strategy.at("mode") == "SOLICIT" && strategy.at("participation_study") == true
+        && strategy.at("filter_resources") == filterResources
+        && strategy.at("exclude_declined") == true
+        && strategy.at("attempt_ms") == 600 && strategy.at("ack_ms") == 250
+        && strategy.at("max_attempts") == 3 && unsignedField(strategy,"mono_ns") < view.origin
+        && strategy.at("retry_policy") == "exclude-confirmed-decline-v1",
+        "feedback-v2 startup strategy");
+
+  check(!view.acknowledgments.empty(), "feedback-v2 missing Provider decisions");
+  std::set<std::string> decided;
+  for (const auto& ack : view.acknowledgments) {
+    check(ack.at("ack_all") == ackAll, "feedback-v2 Provider ack_all mismatch");
+    check(ack.at("decision_status").is_boolean(), "feedback-v2 Provider decision status");
+    check(ack.at("invocation_v3") == true, "feedback-v2 ack_handler invocation view");
+    const auto& state = ack.at("state");
+    check(state.contains("task") && state.contains("available")
+          && state.contains("compute_units") && state.contains("memory_units"),
+          "feedback-v2 Provider decision state");
+    const auto task = decodeTask(state.at("task").dump());
+    const auto observed = unsignedField(state,"observed_ns");
+    check(observed == unsignedField(ack,"mono_ns"), "feedback-v2 Provider clock");
+    if (task.warmup) {
+      check(observed < view.origin, "feedback-v2 warmup decision time");
+    }
+    else {
+      check(task.id <= view.tasks.size()
+            && taskJson(view.tasks.at(task.id - 1).description) == state.at("task")
+            && observed >= view.origin + view.tasks.at(task.id - 1).arrivalMs * 1000000,
+            "feedback-v2 Provider task");
+    }
+    const int score = view.score(task,ack.at("provider").get<std::string>(),state,
+                                 unsignedField(state,"observed_ns"));
+    check(ack.at("decision_status") == (ackAll || score > 0),
+          "feedback-v2 Provider decision contradicts resources");
+    decided.insert(ack.at("provider").get<std::string>());
+  }
+  check(decided.count("/example/hello/provider/A")
+        && decided.count("/example/hello/provider/B"),
+        "feedback-v2 Provider decision coverage");
+  for (const auto& entry : view.executions) {
+    for (const auto& execution : entry.second)
+      check(execution.value("invocation_v3",false), "feedback-v2 execution invocation view");
+  }
+
+  std::map<TaskKey,const Json*> responses;
+  for (const auto& response : view.responses) {
+    const TaskKey key{unsignedField(response,"sequence"),unsignedField(response,"attempt")};
+    check(responses.emplace(key,&response).second, "feedback-v2 duplicate response");
+    const auto id = unsignedField(response,"sequence");
+    check(id > 0 && id <= view.tasks.size(), "feedback-v2 response task");
+    check(response.contains("data_name") && response.at("data_name").is_string()
+          && response.contains("wire_digest") && response.at("wire_digest").is_string()
+          && response.contains("echo_sha256") && response.at("echo_sha256").is_string(),
+          "feedback-v2 response binding fields");
+    if (response.at("status") == true || response.at("error") == "task ineligible at admission") {
+      check(response.at("echo_verified") == true && response.at("echo_sha256")
+            == sha256Hex(taskInput(view.tasks.at(id - 1).description)),
+            "feedback-v2 response echo digest");
+      const ndn::Name data(response.at("data_name").get<std::string>());
+      check(view.selections.count(key), "feedback-v2 response without selection");
+      const auto selected = view.selections.at(key).at("selected").get<std::string>();
+      check(!selected.empty() && response.at("provider") == selected
+            && response.at("identity_verified") == true, "feedback-v2 response identity");
+      const auto logical = nsf::makeResponseNameV2(ndn::Name(selected),
+        ndn::Name("/example/hello/user"), ndn::Name("/HELLO"),
+        ndn::Name(view.attempts.at(key).at("request_id").get<std::string>()));
+      check(data == logical || (logical.isPrefixOf(data) && data.size() == logical.size() + 2
+            && data[-2].isVersion() && data[-1].isSegment()),
+            "feedback-v2 response data/wire binding");
+      const auto digest = response.at("wire_digest").get<std::string>();
+      check(digest.size() == 71 && digest.compare(0,7,"sha256:") == 0
+            && digest.find_first_not_of("0123456789abcdef",7) == std::string::npos,
+            "feedback-v2 response wire digest");
+    }
+  }
+  for (const auto& entry : view.settlements)
+    check(view.attempts.count(entry.first), "feedback-v2 unbound settlement");
+  std::set<const Json*> matched;
+  size_t confirmedDeclines = 0, emptySettlements = 0, successSettlements = 0;
+  size_t uncertainSettlements = 0, expiredSettlements = 0;
+  size_t ineligibleCandidates = 0, filteredCandidates = 0, excludedCandidates = 0;
+  Json taskResults = Json::array(), retryEdges = Json::array();
+  for (const auto& planned : view.tasks) {
+    const auto id = planned.description.id;
+    const auto arrival = view.origin + planned.arrivalMs * 1000000;
+    const auto deadline = arrival + 2000000000ULL;
+    const auto& terminal = view.terminals.at(id);
+    std::set<std::string> declined;
+    size_t attemptCount = 0;
+    for (const auto& entry : view.attempts)
+      if (entry.first.first == id) ++attemptCount;
+    if (attemptCount == 0) {
+      check(terminal.at("terminal") == "timeout" || terminal.at("terminal") == "rejected",
+            "feedback-v2 task without submission");
+      taskResults.push_back({{"sequence",id},{"attempts",0},{"declined",0},{"empty",0},
+        {"eligible_executions",0},{"late_executions",0},
+        {"success",false},{"terminal",terminal.at("terminal")},
+        {"terminal_ns",unsignedField(terminal,"terminal_ns")},
+        {"declined_providers",Json::array()}});
+      continue;
+    }
+    size_t emptyCount = 0, declinedCount = 0;
+    for (uint64_t number = 1; number <= attemptCount; ++number) {
+      const TaskKey key{id,number};
+      check(view.attempts.count(key), "feedback-v2 missing attempt");
+      const auto& attempt = view.attempts.at(key);
+      const auto begin = unsignedField(attempt,"begin_ns");
+      const auto request = attempt.at("request_id").get<std::string>();
+      const auto terminalNs = unsignedField(terminal,"terminal_ns");
+      check(request != "/" && !request.empty(), "feedback-v2 attempt request identity");
+      check(unsignedField(attempt,"deadline_ns") == std::min<uint64_t>(deadline,begin+600000000),
+            "feedback-v2 attempt deadline");
+      const bool timeout = number == attemptCount && terminal.at("terminal") == "timeout"
+                           && terminalNs >= deadline;
+      if (!view.selections.count(key)) {
+        check(timeout && !responses.count(key) && !view.executions.count(request),
+              "feedback-v2 missing selection");
+        if (view.settlements.count(key)) {
+          const auto& expiry = view.settlements.at(key);
+          check(expiry.at("request_id") == request && expiry.at("reason") == "expired"
+                && unsignedField(expiry,"settled_ns") >= deadline,
+                "feedback-v2 unresolved selection retried");
+          ++expiredSettlements;
+        }
+        continue;
+      }
+      const auto& selection = view.selections.at(key);
+      const auto decision = unsignedField(selection,"mono_ns");
+      check(selection.at("event") == "ack_selection", "feedback-v2 selection mechanism");
+      check(selection.at("filter_resources") == filterResources
+            && selection.at("exclude_declined") == true,
+            "feedback-v2 selection policy record");
+      check(decision >= begin && decision < deadline, "feedback-v2 selection time");
+      std::set<std::string> snapshot;
+      check(selection.contains("excluded") && selection.at("excluded").is_array(),
+            "feedback-v2 excluded snapshot");
+      for (const auto& excluded : selection.at("excluded")) {
+        check(excluded.is_string(), "feedback-v2 excluded snapshot");
+        check(snapshot.insert(excluded.get<std::string>()).second,
+              "feedback-v2 duplicate excluded snapshot");
+      }
+      check(snapshot == declined, "feedback-v2 excluded snapshot");
+
+      std::map<std::string,int> scores;
+      std::set<std::string> advertised;
+      std::string chosen;
+      size_t eligible = 0, excludedCount = 0, remaining = 0;
+      for (const auto& candidate : selection.at("candidates")) {
+        const auto name = candidate.at("provider").get<std::string>();
+        check(advertised.insert(name).second, "feedback-v2 duplicate candidate");
+        check(candidate.at("request_id") == request, "feedback-v2 ACK request binding");
+        check(candidate.at("service") == "/HELLO", "feedback-v2 ACK service binding");
+        check(candidate.at("authenticated") == true && candidate.at("signer") == name,
+              "feedback-v2 candidate trust");
+        const auto state = Json::parse(candidate.at("message").get<std::string>());
+        const auto observed = unsignedField(state,"observed_ns");
+        check(begin <= observed && observed <= decision, "feedback-v2 candidate time");
+        check(candidate.at("status") == true, "feedback-v2 ACK without positive status");
+        check(state.at("task") == taskJson(planned.description),
+              "feedback-v2 candidate task");
+        const int score = view.score(planned.description,name,state,observed);
+        if (!ackAll) check(score > 0, "feedback-v2 FEEDBACK admitted ineligible ACK");
+        const Json* match = nullptr;
+        for (const auto& ack : view.acknowledgments) {
+          if (ack.at("provider") != name || ack.at("state") != state
+              || ack.at("decision_status") != true) continue;
+          check(!match, "feedback-v2 ambiguous Provider decision");
+          match = &ack;
+        }
+        check(match && matched.insert(match).second, "feedback-v2 unbound Provider decision");
+        if (score > 0) ++eligible;
+        scores[name] = score;
+        const bool valid = decision - observed < TTL_NS;
+        if (score <= 0) ++ineligibleCandidates;
+        if (valid && filterResources && candidate.at("status") == true && score <= 0)
+          ++filteredCandidates;
+        if (declined.count(name)) ++excludedCount;
+        else if (valid && (!filterResources || score > 0)) {
+          ++remaining;
+          if (chosen.empty() || name < chosen) chosen = name;
+        }
+      }
+      excludedCandidates += excludedCount;
+      check(selection.at("candidate_count") == advertised.size()
+            && selection.at("resource_eligible") == eligible
+            && selection.at("excluded_count") == excludedCount
+            && selection.at("remaining") == remaining, "feedback-v2 candidate counts");
+      const auto actual = selection.at("selected").get<std::string>();
+      check(actual.empty() || advertised.count(actual),
+            "feedback-v2 selected unknown candidate");
+      if (filterResources && !actual.empty() && scores.at(actual) <= 0)
+        throw std::runtime_error(arm == "FEEDBACK"
+          ? "feedback-v2 FEEDBACK admitted ineligible ACK"
+          : "feedback-v2 ACK_ALL_USER_FILTER admitted ineligible ACK");
+      check(chosen == actual, "feedback-v2 selection differs from arm policy");
+
+      if (view.executions.count(request))
+        for (const auto& execution : view.executions.at(request))
+          check(execution.at("provider") == actual, "wrong Provider executed");
+      const auto found = responses.find(key);
+      const Json* response = found == responses.end() ? nullptr : found->second;
+      if (actual.empty() && response)
+        throw std::runtime_error("feedback-v2 empty settlement with response");
+      if (!view.settlements.count(key)) {
+        check(timeout && !response, "feedback-v2 missing settlement");
+        continue;
+      }
+      const auto& settlement = view.settlements.at(key);
+      const auto settled = unsignedField(settlement,"settled_ns");
+      const auto observed = response ? unsignedField(*response,"mono_ns") : 0;
+      const bool late = response && observed >= deadline;
+      check(!response || (decision <= observed && response->at("late") == late
+            && (late || observed <= settled)), "feedback-v2 response timing");
+      std::string expected;
+      if (settled >= deadline) expected = "expired";
+      else if (!response && actual.empty()) expected = "empty";
+      else if (response && !late && response->at("status") == true) expected = "success";
+      else if (response && !late && response->at("error") == "task ineligible at admission")
+        expected = "declined";
+      else {
+        check(response && !late, "feedback-v2 early unresolved settlement");
+        expected = "uncertain";
+      }
+      check(settlement.at("reason") == expected, "feedback-v2 settlement reason");
+      check(settlement.at("request_id") == request,
+            "feedback-v2 settlement request binding");
+      check(settled >= decision, "feedback-v2 settlement precedes selection");
+      check(expected == "expired" ? timeout : settled <= terminalNs,
+            "feedback-v2 settlement deadline");
+      if (expected == "declined") {
+        const auto evidence = view.executions.find(request);
+        check(evidence != view.executions.end(),
+              "feedback-v2 decline without execution evidence");
+        const Json* rejection = nullptr;
+        size_t effects = 0;
+        for (const auto& execution : evidence->second) {
+          if (execution.at("provider") != actual) continue;
+          if (execution.at("eligible") == true) { ++effects; continue; }
+          check(execution.at("payload_valid") == true,
+                "feedback-v2 decline without execution evidence");
+          check(rejection == nullptr, "feedback-v2 duplicate decline execution");
+          rejection = &execution;
+        }
+        check(rejection != nullptr && effects == 0,
+              "feedback-v2 decline without execution evidence");
+        const auto executionBegin = unsignedField(*rejection,"begin_ns");
+        const auto executionEnd = unsignedField(*rejection,"end_ns");
+        check(decision <= executionBegin && executionEnd <= unsignedField(*response,"mono_ns"),
+              "feedback-v2 decline execution timing");
+        declined.insert(actual);
+        ++confirmedDeclines;
+        ++declinedCount;
+      }
+      else if (expected == "empty") {
+        check(!response, "feedback-v2 empty settlement with response");
+        const auto evidence = view.executions.find(request);
+        check(evidence == view.executions.end() || evidence->second.empty(),
+              "feedback-v2 empty settlement with execution");
+        ++emptySettlements;
+        ++emptyCount;
+      }
+      else if (expected == "success") {
+        check(response && response->at("status") == true
+              && response->at("identity_verified") == true
+              && response->at("echo_verified") == true
+              && response->at("late") == false,
+              "feedback-v2 success without verified response");
+        check(terminal.at("success_provider") == actual
+              && terminal.at("success_request_id") == request
+              && unsignedField(terminal,"success_response_ns") == observed
+              && unsignedField(terminal,"success_attempt") == number
+              && (timeout || terminal.at("terminal") == "success"),
+              "feedback-v2 success binding");
+        const auto evidence = view.executions.find(request);
+        check(evidence != view.executions.end(),
+              "feedback-v2 success without business execution");
+        check(std::any_of(evidence->second.begin(),evidence->second.end(),
+          [&](const Json& execution) {
+            return execution.at("provider") == actual && execution.at("eligible") == true
+              && unsignedField(execution,"end_ns") <= unsignedField(*response,"mono_ns");
+          }),"feedback-v2 success response precedes business execution");
+        ++successSettlements;
+      }
+      else if (expected == "uncertain") {
+        check(terminal.at("terminal") == "uncertain_execution","feedback-v2 uncertain outcome");
+        ++uncertainSettlements;
+      }
+      else if (expected == "expired") ++expiredSettlements;
+
+      if (number < attemptCount) {
+        check(expected == "empty" || expected == "declined",
+              "feedback-v2 retry after unsafe settlement");
+        const auto next = unsignedField(view.attempts.at({id,number + 1}),"begin_ns");
+        check(next >= settled && next < deadline, "feedback-v2 retry timing");
+        retryEdges.push_back({{"sequence",id},{"from_attempt",number},
+          {"to_attempt",number + 1},{"reason",expected},{"gap_ns",next - settled}});
+      }
+      else if (expected == "empty" || expected == "declined") {
+        check((number == 3 && terminal.at("terminal") == "attempts_exhausted")
+              || (timeout && terminal.at("success_attempt") == 0),
+              "feedback-v2 missing permitted retry");
+      }
+    }
+    size_t effects = 0, late = 0;
+    for (const auto& entry : view.executions) {
+      const auto key = view.requestKeys.find(entry.first);
+      if (key == view.requestKeys.end() || key->second.first != id) continue;
+      for (const auto& execution : entry.second) {
+        if (execution.at("eligible") != true) continue;
+        ++effects;
+        if (unsignedField(execution,"end_ns") >= deadline) ++late;
+      }
+    }
+    taskResults.push_back({{"sequence",id},{"attempts",attemptCount},
+      {"declined",declinedCount},{"empty",emptyCount},
+      {"eligible_executions",effects},{"late_executions",late},
+      {"client_success",terminal.at("terminal") == "success"},
+      {"duplicate_executions",effects > 1 ? effects - 1 : 0},
+      {"success",terminal.at("terminal") == "success" && effects == 1 && !late},
+      {"terminal",terminal.at("terminal")},
+      {"terminal_ns",unsignedField(terminal,"terminal_ns")},
+      {"declined_providers",[&] {
+        Json names = Json::array();
+        for (const auto& name : declined) names.push_back(name);
+        return names;
+      }()}});
+  }
+  return {{"feedback_v2",true},{"arm",arm},{"filter_resources",filterResources},
+          {"exclude_declined",true},
+          {"retry_policy","exclude-confirmed-decline-v1"},
+          {"post_selection_wait",true},
+          {"confirmed_declines",confirmedDeclines},
+          {"empty_settlements",emptySettlements},
+          {"success_settlements",successSettlements},
+          {"uncertain_settlements",uncertainSettlements},
+          {"expired_settlements",expiredSettlements},
+          {"ineligible_candidates",ineligibleCandidates},
+          {"filtered_candidates",filteredCandidates},
+          {"excluded_candidates",excludedCandidates},
+          {"retry_edges",retryEdges},{"task_results",taskResults}};
+}
+
 Json
 checkRecords(const Json& plan, const Json& manifest, const Json& run,
              const std::vector<Json>& users, const std::vector<Json>& providers,
@@ -137,24 +550,33 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
 {
   const auto tasks = decodeTaskPlan(plan,unsignedField(manifest,"window_ms"),
                                    unsignedField(manifest,"period_ms"));
-  const bool comparison = manifest.value("schema", "") == "ndnsf-spec206-comparison-v1"
-    || manifest.value("schema", "") == "ndnsf-spec207-coarse-v1"
-    || manifest.value("schema", "") == "ndnsf-feedback-ablation-v1";
-  const bool participationStudy = manifest.value("schema", "") == "ndnsf-feedback-ablation-v1";
-  const bool coarse = manifest.value("schema", "") == "ndnsf-spec207-coarse-v1"
+  const auto schema = manifest.value("schema", std::string{});
+  const bool feedbackV2 = schema == "ndnsf-feedback-ablation-v2";
+  const bool comparison = schema == "ndnsf-spec206-comparison-v1"
+    || schema == "ndnsf-spec207-coarse-v1"
+    || schema == "ndnsf-feedback-ablation-v1"
+    || schema == "ndnsf-feedback-ablation-v2";
+  const bool participationStudy = schema == "ndnsf-feedback-ablation-v1"
+    || schema == "ndnsf-feedback-ablation-v2";
+  const bool coarse = schema == "ndnsf-spec207-coarse-v1"
     && run.at("arm") == "ADS_COARSE";
-  if (manifest.value("schema", "") == "ndnsf-spec207-coarse-v1")
+  if (schema == "ndnsf-spec207-coarse-v1")
     check(manifest.at("advertisement_ttl_ms") == 120000
           && manifest.at("status_ttl_ms") == 2500,
           "coarse comparison lifetime contract");
   const bool taskBusy = comparison && manifest.at("condition") == "task-busy";
   const bool postSelectionWait = manifest.value("post_selection_wait",false)
     && (run.at("arm") == "SOLICIT" || run.at("arm") == "FEEDBACK"
-        || run.at("arm") == "ACK_ALL");
-  const bool irregular = manifest.value("schema", "") == "ndnsf-dynamic205-e3-v1"
+        || run.at("arm") == "ACK_ALL" || run.at("arm") == "ACK_ALL_USER_FILTER");
+  const bool irregular = schema == "ndnsf-dynamic205-e3-v1"
     || (comparison && manifest.at("condition") != "offline");
-  if (manifest.value("schema", "") == "ndnsf-dynamic205-e2-v1" || irregular || comparison)
+  if (schema == "ndnsf-dynamic205-e2-v1" || irregular || comparison)
     checkRecoveryRecords(manifest, run, tasks, users, providers);
+  if (feedbackV2) {
+    check(manifest.at("condition") == "task-busy", "feedback-v2 condition");
+    check(manifest.at("recovery_condition") == "prepared",
+          "feedback-v2 recovery condition");
+  }
   const auto origin = unsignedField(run,"origin_ns");
   check(origin <= std::numeric_limits<uint64_t>::max() - 63000000000ULL,"origin overflow");
   check(manifest.at("dwell_ms") == 0 || manifest.at("dwell_ms") == 500
@@ -196,7 +618,7 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
   }
   using Key = std::pair<uint64_t,uint64_t>;
   std::map<uint64_t,Json> arrivals, terminals;
-  std::map<Key,Json> attempts, selections;
+  std::map<Key,Json> attempts, selections, settlements;
   std::map<std::string,std::vector<Json>> executions;
   std::vector<Json> responses, acknowledgments;
   std::set<int> warmed;
@@ -280,6 +702,13 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
       check(target.emplace(key,row).second,"duplicate attempt/selection");
     }
     else if (event == "attempt_response") responses.push_back(row);
+    else if (event == "attempt_settled") {
+      check(feedbackV2, "settlement record in legacy archive");
+      const Key key{unsignedField(row,"sequence"),unsignedField(row,"attempt")};
+      taskFor(key.first);
+      check(key.second >= 1 && key.second <= 3,"attempt outside retry budget");
+      check(settlements.emplace(key,row).second,"duplicate attempt settlement");
+    }
   }
   check(windows == 1 && closes == 1 && shutdowns == 1
         && arrivals.size() == tasks.size() && terminals.size() == tasks.size(),
@@ -298,7 +727,7 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
     if (id != "/") check(requestKeys.emplace(id,key).second,"duplicate request identity");
   }
   std::set<Key> responseKeys;
-  if (postSelectionWait) {
+  if (postSelectionWait && !feedbackV2) {
     for (const auto& entry : selections) {
       if (entry.second.at("event") != "ack_selection"
           || entry.second.at("selected").get<std::string>().empty()) continue;
@@ -353,7 +782,9 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
     const auto chosen = selection.at("event") == "ack_selection"
       ? selection.at("selected").get<std::string>()
       : selection.at("snapshot").at("producer").get<std::string>();
-    check(chosen == name,"wrong Provider executed");
+    if (feedbackV2)
+      check(unsignedField(selection,"mono_ns") <= begin, "feedback-v2 execution before selection");
+    else check(chosen == name,"wrong Provider executed");
     executions[id].push_back(row);
   }
   check(warmed.size() == 2,"missing real warmup execution");
@@ -397,6 +828,7 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
     const auto& key = entry.first;
     const auto& row = entry.second;
     check(attempts.count(key),"selection without submission");
+    if (feedbackV2) continue;
     const auto& task = taskFor(key.first).description;
     const bool solicitation = row.at("event") == "ack_selection";
     check(solicitation == (run.at("arm") == "SOLICIT" || participationStudy),
@@ -480,7 +912,8 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
             && unsignedField(accepted,"mono_ns") <= decisionTime;
         }),"advertisement without admitted cache record");
       }
-      if (valid && (participationStudy ? candidate.at("status") == true : score > 0)
+      if (valid
+          && (participationStudy ? candidate.at("status") == true : score > 0)
           && (participationStudy ? chosen.empty() || name < chosen
                                  : score > best || (score == best && name < chosen))) {
         best = score; chosen = name;
@@ -499,6 +932,12 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
         [&](const Json& candidate) { return candidate == row.at("snapshot"); }),
         "selected advertisement differs from observed candidate");
     }
+  }
+  Json feedbackV2Summary;
+  if (feedbackV2) {
+    feedbackV2Summary = checkFeedbackV2(FeedbackV2View{manifest, run, tasks, terminals,
+      attempts, selections, settlements, executions, requestKeys, responses,
+      acknowledgments, users, origin, expectedScore});
   }
   size_t successes = 0, clientSuccesses = 0, duplicateExecutions = 0, lateExecutions = 0;
   std::vector<uint64_t> incorrectTasks;
@@ -582,12 +1021,14 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
   }
   size_t executionCount = 0;
   for (const auto& pair : executions) executionCount += pair.second.size();
-  return {{"event","dynamic_record_oracle_complete"},{"qualified",true},
+  Json result{{"event","dynamic_record_oracle_complete"},{"qualified",true},
           {"run_id",run.at("id")},{"tasks",tasks.size()},{"successes",successes},
           {"client_successes",clientSuccesses},{"duplicate_executions",duplicateExecutions},
           {"late_executions",lateExecutions},{"incorrect_tasks",incorrectTasks},
           {"executions",executionCount},
           {"scope","native record consistency; not independent signature verification"}};
+  if (feedbackV2) result.update(feedbackV2Summary);
+  return result;
 }
 
 size_t
@@ -920,6 +1361,513 @@ checkRecordFixtures()
   };
   checkOccupancy(1000,100);
   checkOccupancy(5000,4700);
+
+  // Spec300 v2 feedback-ablation fixtures: complete native record sets with a
+  // literal availability trace. Offsets in V2AttemptSpec are relative to origin.
+  const uint64_t v2Origin = 20000000000ULL;
+  struct V2AttemptSpec {
+    uint64_t begin;
+    std::vector<std::string> acks;
+    std::string selected;
+    std::string decline;
+    std::string success;
+    uint64_t responseNs;
+    uint64_t settledNs;
+    std::string reason;
+    bool late = false;
+  };
+  struct V2TaskSpec {
+    TaskDescription description;
+    uint64_t arrivalMs;
+    std::vector<V2AttemptSpec> attempts;
+  };
+  struct V2Archive {
+    Json plan, manifest, run;
+    std::vector<Json> users, providers, traces;
+  };
+  auto v2Build = [&](const std::string& arm,uint64_t window,
+                     const std::vector<V2TaskSpec>& planned) {
+    const bool ackAll = arm != "FEEDBACK";
+    const bool filter = arm != "ACK_ALL";
+    Json planTasks = Json::array();
+    for (const auto& entry : planned)
+      planTasks.push_back({{"task",entry.description.id},{"arrival_ms",entry.arrivalMs},
+        {"class",entry.description.memory ? "memory" : "compute"}});
+    V2Archive archive;
+    archive.plan = {{"version",uint64_t{1}},{"window_ms",window},
+      {"period_ms",uint64_t{4700}},{"tasks",planTasks}};
+    archive.manifest = {
+      {"schema","ndnsf-feedback-ablation-v2"},{"window_ms",window},
+      {"period_ms",uint64_t{4700}},{"dwell_ms",uint64_t{0}},
+      {"force_unavailable",false},{"condition","task-busy"},
+      {"recovery_condition","prepared"},
+      {"retry_policy","exclude-confirmed-decline-v1"},
+      {"post_selection_wait",true},
+      {"clock_anchor",{{"mono_ns",uint64_t{0}},
+                       {"wall_ns",uint64_t{1000000000000ULL}}}},
+      {"availability_trace",{{"profile","fast"},{"files",Json::array()}}}};
+    archive.run = {{"id","v2-fixture"},{"arm",arm},{"session","v2-session"},
+      {"origin_ns",v2Origin},{"user_exit",0},{"ack_all",ackAll},
+      {"filter_resources",filter},{"exclude_declined",true}};
+    auto stateFor = [&](const std::string& name,const TaskDescription& task,
+                        uint64_t observed) {
+      return Json{{"available",true},
+        {"compute_units",name == a ? 3 : 4},
+        {"memory_units",name == a ? 4 : 8},
+        {"observed_ns",observed},{"task",taskJson(task)}};
+    };
+    auto executionFor = [&](const std::string& name,const TaskDescription& task,
+                            const std::string& request,uint64_t begin,uint64_t end,
+                            bool eligible,bool warmup) {
+      return Json{{"event","execution"},{"provider",name},{"request_id",request},
+        {"registration_generation",uint64_t{1}},
+        {"request_mode",uint64_t{warmup ? nsf::tlv::TargetedBootstrapRequest : nsf::tlv::NormalRequest}},
+        {"invocation_v3",true},{"command",taskInput(task)},{"task",taskJson(task)},
+        {"eligible",eligible},{"payload_valid",true},{"available",true},
+        {"compute_units",name == a ? (warmup ? 8 : 3) : 4},
+        {"memory_units",name == a ? 4 : 8},
+        {"begin_ns",begin},{"end_ns",end}};
+    };
+    std::vector<Json> users, providers;
+    users.push_back({{"event","strategy"},{"mode","SOLICIT"},
+      {"participation_study",true},{"filter_resources",filter},
+      {"exclude_declined",true},
+      {"retry_policy","exclude-confirmed-decline-v1"},
+      {"attempt_ms",uint64_t{600}},{"ack_ms",uint64_t{250}},
+      {"max_attempts",uint64_t{3}},{"mono_ns",v2Origin - 500}});
+    providers.push_back(executionFor(a,{1,false,true},"/warm/1",
+      v2Origin - 300000000,v2Origin - 299000000,true,true));
+    providers.push_back(executionFor(b,{2,false,true},"/warm/2",
+      v2Origin - 300000000,v2Origin - 299000000,true,true));
+    for (size_t index = 0; index < 2; ++index) {
+      const auto name = index == 0 ? a : b;
+      Json binding{{"targeted.providerBootEpoch",index == 0 ? "123" : "456"},
+        {"targeted.registrationGeneration","1"},
+        {"targeted.expiresAtMs","1040000"},
+        {"targeted.batchCount",uint64_t{1}}};
+      users.push_back({{"event","warmup_response"},{"provider",name},
+        {"mono_ns",v2Origin - 200000000},{"response_binding",binding}});
+      providers.push_back({{"event","recovery_prepared"},{"provider",name},
+        {"boot_epoch",index == 0 ? "123" : "456"},{"condition","prepared"},
+        {"before_generation",uint64_t{1}},{"after_generation",uint64_t{1}},
+        {"mono_ns",v2Origin - 100000000}});
+    }
+    users.push_back({{"event","window"},{"t0_ns",v2Origin},
+      {"t1_ns",v2Origin + window * 1000000},{"period_ms",uint64_t{4700}}});
+    for (const auto& entry : planned) {
+      std::set<std::string> declined;
+      const auto id = entry.description.id;
+      const auto arrival = v2Origin + entry.arrivalMs * 1000000;
+      const auto deadline = arrival + 2000000000ULL;
+      users.push_back({{"event","arrival"},{"sequence",id},{"planned_ns",arrival},
+        {"dispatch_ns",arrival},{"task",taskJson(entry.description)}});
+      uint64_t number = 0;
+      std::string outcome, successProvider, successRequest;
+      uint64_t terminalNs = deadline, successResponseNs = 0;
+      int successAttempt = 0;
+      for (const auto& attempt : entry.attempts) {
+        ++number;
+        const auto begin = v2Origin + attempt.begin;
+        const auto decision = begin + 20000000ULL;
+        const auto observed = begin + 10000000ULL;
+        const auto localDeadline = std::min<uint64_t>(deadline,begin + 600000000ULL);
+        const auto request = "/request/" + std::to_string(id) + "/"
+          + std::to_string(number);
+        users.push_back({{"event","attempt_submitted"},{"sequence",id},
+          {"attempt",number},{"request_id",request},{"target",""},
+          {"begin_ns",begin},{"deadline_ns",localDeadline}});
+        Json candidates = Json::array();
+        size_t resourceEligible = 0, excludedCount = 0, remaining = 0;
+        for (const auto& name : attempt.acks) {
+          const auto state = stateFor(name,entry.description,observed);
+          candidates.push_back({{"provider",name},{"authenticated",true},
+            {"signer",name},{"status",true},{"message",state.dump()},
+            {"request_id",request},{"service","/HELLO"}});
+          const bool eligible = name == b || entry.description.memory;
+          if (eligible) ++resourceEligible;
+          if (declined.count(name)) ++excludedCount;
+          else if (!filter || eligible) ++remaining;
+          providers.push_back({{"event","ack_handler"},{"provider",name},
+            {"state",state},{"decision_status",ackAll || eligible},
+            {"ack_all",ackAll},{"invocation_v3",true},
+            {"mono_ns",observed}});
+        }
+        for (const auto& name : {a,b}) {
+          if (std::find(attempt.acks.begin(),attempt.acks.end(),name)
+              != attempt.acks.end()) continue;
+          providers.push_back({{"event","ack_handler"},{"provider",name},
+            {"state",stateFor(name,entry.description,observed)},
+            {"decision_status",ackAll || name == b || entry.description.memory},{"ack_all",ackAll},
+            {"invocation_v3",true},{"mono_ns",observed}});
+        }
+        Json excludedNames = Json::array();
+        for (const auto& name : declined) excludedNames.push_back(name);
+        users.push_back({{"event","ack_selection"},{"sequence",id},
+          {"attempt",number},{"candidates",candidates},
+          {"selected",attempt.selected},{"filter_resources",filter},
+          {"exclude_declined",true},{"excluded",excludedNames},
+          {"candidate_count",candidates.size()},
+          {"resource_eligible",resourceEligible},
+          {"excluded_count",excludedCount},{"remaining",remaining},{"mono_ns",decision}});
+        if (!attempt.decline.empty() || !attempt.success.empty()) {
+          const auto responseNs = v2Origin + attempt.responseNs;
+          const auto executionBegin = responseNs - 20000000ULL;
+          const bool success = !attempt.success.empty();
+          const auto name = success ? attempt.success : attempt.decline;
+          providers.push_back(executionFor(name,entry.description,request,
+            executionBegin,executionBegin + 1,success,false));
+          Json binding{{"targeted.providerBootEpoch",nullptr},
+            {"targeted.registrationGeneration",nullptr},
+            {"targeted.expiresAtMs",nullptr},{"targeted.batchCount",uint64_t{0}}};
+          users.push_back({{"event","attempt_response"},{"sequence",id},
+            {"attempt",number},{"provider",name},
+            {"status",success},{"request_id",request},
+            {"identity_verified",true},{"echo_verified",true},
+            {"late",attempt.late},
+            {"error",success ? "" : "task ineligible at admission"},
+            {"data_name",nsf::makeResponseNameV2(ndn::Name(name),ndn::Name("/example/hello/user"),
+              ndn::Name("/HELLO"),ndn::Name(request)).toUri()},
+            {"wire_digest","sha256:" + sha256Hex(request + ":wire")},
+            {"echo_sha256",sha256Hex(taskInput(entry.description))},
+            {"mono_ns",responseNs},{"response_binding",binding}});
+        }
+        users.push_back({{"event","attempt_settled"},{"sequence",id},
+          {"attempt",number},{"request_id",request},
+          {"settled_ns",v2Origin + attempt.settledNs},{"reason",attempt.reason}});
+        if (attempt.reason == "declined") declined.insert(attempt.selected);
+        if (attempt.reason == "success") {
+          outcome = "success";
+          successAttempt = static_cast<int>(number);
+          successProvider = attempt.selected;
+          successRequest = request;
+          successResponseNs = v2Origin + attempt.responseNs;
+          terminalNs = v2Origin + attempt.settledNs + 10000000ULL;
+        }
+        else if (attempt.reason == "expired") {
+          outcome = "timeout";
+          terminalNs = deadline;
+        }
+        else if (attempt.reason == "uncertain") {
+          outcome = "uncertain_execution";
+          terminalNs = v2Origin + attempt.settledNs + 10000000ULL;
+        }
+        else {
+          outcome = number >= 3 ? "attempts_exhausted" : "timeout";
+          terminalNs = number >= 3
+            ? v2Origin + attempt.settledNs + 10000000ULL : deadline;
+        }
+      }
+      users.push_back({{"event","terminal"},{"sequence",id},
+        {"command",taskInput(entry.description)},{"begin_ns",arrival},
+        {"deadline_ns",deadline},{"terminal_ns",terminalNs},{"terminal",outcome},
+        {"attempts",number},{"success_attempt",successAttempt},
+        {"success_provider",successProvider},{"success_request_id",successRequest},
+        {"success_response_ns",successResponseNs}});
+    }
+    users.push_back({{"event","cohort_closed"},{"tasks",planned.size()},
+      {"mono_ns",v2Origin + window * 1000000}});
+    users.push_back({{"event","shutdown"},{"started",true},{"invalid",0},
+      {"tasks",planned.size()},{"terminals",planned.size()},
+      {"planned_tasks",planned.size()}});
+    archive.traces.push_back({{"version",uint64_t{1}},{"producer",a},
+      {"window_ms",window},{"tail","hold"},
+      {"changes",Json::array({Json{{"offset_ms",uint64_t{0}},{"available",false}}})}});
+    archive.traces.push_back({{"version",uint64_t{1}},{"producer",b},
+      {"window_ms",window},{"tail","hold"},
+      {"changes",Json::array({Json{{"offset_ms",uint64_t{0}},{"available",true}}})}});
+    for (auto& row : users) row = Json::parse(row.dump());
+    for (auto& row : providers) row = Json::parse(row.dump());
+    archive.users = std::move(users);
+    archive.providers = std::move(providers);
+    return archive;
+  };
+  auto v2FindUser = [&](std::vector<Json>& rows,const std::string& event,
+                        uint64_t sequence,uint64_t attempt) -> Json& {
+    for (auto& row : rows) {
+      if (row.at("event") != event) continue;
+      if (sequence && (!row.contains("sequence")
+                       || unsignedField(row,"sequence") != sequence)) continue;
+      if (attempt && (!row.contains("attempt")
+                      || unsignedField(row,"attempt") != attempt)) continue;
+      return row;
+    }
+    throw std::runtime_error("v2 fixture row missing: " + event);
+  };
+  auto v2EraseExecution = [&](std::vector<Json>& rows,const std::string& request) {
+    rows.erase(std::remove_if(rows.begin(),rows.end(),[&](const Json& row) {
+      return row.at("event") == "execution"
+        && row.contains("request_id") && row.at("request_id") == request;
+    }),rows.end());
+  };
+  auto v2Require = [&](const V2Archive& archive,size_t declines,size_t successes,
+                       size_t empties) {
+    const auto result = checkRecords(archive.plan,archive.manifest,archive.run,
+      archive.users,archive.providers,archive.traces);
+    check(result.at("qualified") == true && result.at("feedback_v2") == true
+          && result.at("confirmed_declines") == declines
+          && result.at("success_settlements") == successes
+          && result.at("empty_settlements") == empties,
+          "valid feedback-v2 fixture rejected");
+    return result;
+  };
+  auto denyV2 = [&](const V2Archive& archive,const std::string& expected) {
+    bool failed = false;
+    std::string reason;
+    try {
+      checkRecords(archive.plan,archive.manifest,archive.run,
+        archive.users,archive.providers,archive.traces);
+    }
+    catch (const std::exception& error) { failed = true; reason = error.what(); }
+    check(failed,"v2 corrupt archive accepted: " + expected);
+    check(reason.find(expected) != std::string::npos,
+          "v2 wrong rejection boundary: " + reason + " (wanted " + expected + ")");
+    ++rejected;
+  };
+  const TaskDescription v2Compute{1,false,false}, v2Memory{2,true,false};
+  const auto xArchive = v2Build("ACK_ALL",3000,{{v2Compute,0,{
+    {100000000,{a,b},a,a,"",140000000,150000000,"declined"},
+    {200000000,{a,b},b,"",b,240000000,250000000,"success"}}}});
+  v2Require(xArchive,1,1,0);
+  const auto exhaustedArchive = v2Build("ACK_ALL",3000,{{v2Compute,0,{
+    {100000000,{a,b},a,a,"",140000000,150000000,"declined"},
+    {200000000,{a},"","","",0,800000000,"empty"},
+    {850000000,{a},"","","",0,1450000000,"empty"}}}});
+  v2Require(exhaustedArchive,1,0,2);
+  auto transitionArchive = v2Build("ACK_ALL",3000,{{v2Compute,0,{
+    {100000000,{a,b},a,a,"",600000000,650000000,"declined"},
+    {700000000,{a,b},b,"",b,740000000,750000000,"success"}}}});
+  transitionArchive.traces[0]["changes"] = Json::array({
+    Json{{"offset_ms",uint64_t{0}},{"available",true}},
+    Json{{"offset_ms",uint64_t{400}},{"available",false}}});
+  {
+    auto& selection = v2FindUser(transitionArchive.users,"ack_selection",1,1);
+    selection["resource_eligible"] = uint64_t{2};
+    auto& message = selection["candidates"].at(0)["message"];
+    auto state = Json::parse(message.get<std::string>());
+    state["compute_units"] = 8;
+    message = state.dump();
+    for (auto& row : transitionArchive.providers) {
+      if (row.at("event") == "ack_handler" && row.at("provider") == a
+          && unsignedField(row.at("state"),"observed_ns") == v2Origin + 110000000) {
+        auto acknowledged = row.at("state");
+        acknowledged["compute_units"] = 8;
+        row["state"] = acknowledged;
+      }
+    }
+    for (auto& row : transitionArchive.providers) row = Json::parse(row.dump());
+  }
+  v2Require(transitionArchive,1,1,0);
+  const auto uArchive = v2Build("ACK_ALL_USER_FILTER",3000,{{v2Compute,0,{
+    {100000000,{a,b},b,"",b,140000000,150000000,"success"}}}});
+  v2Require(uArchive,0,1,0);
+  const auto uMemory = v2Build("ACK_ALL_USER_FILTER",3000,{{{1,true,false},0,{
+    {100000000,{a,b},a,"",a,140000000,150000000,"success"}}}});
+  v2Require(uMemory,0,1,0);
+  const auto fArchive = v2Build("FEEDBACK",3000,{{v2Compute,0,{
+    {100000000,{b},b,"",b,140000000,150000000,"success"}}}});
+  v2Require(fArchive,0,1,0);
+  const auto emptyArchive = v2Build("ACK_ALL_USER_FILTER",3000,{{v2Compute,0,{
+    {100000000,{a},"","","",0,700000000,"empty"},
+    {750000000,{a,b},b,"",b,790000000,800000000,"success"}}}});
+  v2Require(emptyArchive,0,1,1);
+  const auto resetArchive = v2Build("ACK_ALL",5000,{
+    {v2Compute,0,{
+      {100000000,{a,b},a,a,"",140000000,150000000,"declined"},
+      {200000000,{a,b},b,"",b,240000000,250000000,"success"}}},
+    {v2Memory,4700,{
+      {4800000000,{a,b},a,"",a,4840000000,4850000000,"success"}}}});
+  v2Require(resetArchive,1,2,0);
+  const auto lateArchive = v2Build("ACK_ALL",3000,{{v2Compute,0,{
+    {100000000,{a,b},a,a,"",2000001000,2000000000,"expired",true}}}});
+  v2Require(lateArchive,0,0,0);
+  const auto waitArchive = v2Build("ACK_ALL_USER_FILTER",3000,{{v2Compute,0,{
+    {100000000,{a,b},b,"",b,750000000,760000000,"success"}}}});
+  v2Require(waitArchive,0,1,0);
+
+  auto unresolved = [&](const V2Archive& archive) {
+    auto result = archive;
+    result.users.erase(std::remove_if(result.users.begin(),result.users.end(),
+      [](const Json& row) {
+        return row.at("event") == "attempt_response" || row.at("event") == "attempt_settled";
+      }),result.users.end());
+    v2EraseExecution(result.providers,"/request/1/1");
+    auto& terminal = v2FindUser(result.users,"terminal",1,0);
+    terminal["terminal"] = "timeout";
+    terminal["terminal_ns"] = v2Origin + 2000000000ULL;
+    terminal["success_attempt"] = uint64_t{0};
+    terminal["success_response_ns"] = uint64_t{0};
+    terminal["success_request_id"] = "";
+    terminal["success_provider"] = "";
+    return result;
+  };
+  auto missing = unresolved(uArchive);
+  v2Require(missing,0,0,0);
+  missing.users.erase(std::remove_if(missing.users.begin(),missing.users.end(),
+    [](const Json& row) { return row.at("event") == "ack_selection"; }),missing.users.end());
+  v2Require(missing,0,0,0);
+  auto boundary = v2Build("ACK_ALL_USER_FILTER",3000,{{v2Compute,0,{
+    {100000000,{a,b},b,"",b,2000000000,2000000000,"expired",true}}}});
+  v2Require(boundary,0,0,0);
+  auto duplicate = uArchive;
+  duplicate.providers.push_back(duplicate.providers.back());
+  check(v2Require(duplicate,0,1,0).at("successes") == 0,
+        "feedback-v2 duplicate effect counted as success");
+  auto segmented = uArchive;
+  auto& packet = v2FindUser(segmented.users,"attempt_response",1,1).at("data_name");
+  packet = ndn::Name(packet.get<std::string>()).appendVersion(1).appendSegment(0).toUri();
+  v2Require(segmented,0,1,0);
+  auto broken = unresolved(uArchive);
+  v2FindUser(broken.users,"ack_selection",1,1)["selected"] = a;
+  denyV2(broken,"feedback-v2 ACK_ALL_USER_FILTER admitted ineligible ACK");
+  broken = fArchive;
+  {
+    auto& selection = v2FindUser(broken.users,"ack_selection",1,1);
+    const auto request = selection.at("candidates").at(0).at("request_id");
+    const auto state = Json{{"available",true},{"compute_units",3},
+      {"memory_units",4},{"observed_ns",v2Origin + 110000000},
+      {"task",taskJson(v2Compute)}};
+    selection["candidates"].push_back({{"provider",a},{"authenticated",true},
+      {"signer",a},{"status",true},{"message",state.dump()},
+      {"request_id",request},{"service","/HELLO"}});
+  }
+  denyV2(broken,"feedback-v2 FEEDBACK admitted ineligible ACK");
+  broken = xArchive;
+  v2FindUser(broken.users,"ack_selection",1,2)["excluded"] = Json::array();
+  denyV2(broken,"feedback-v2 excluded snapshot");
+  broken = exhaustedArchive;
+  v2FindUser(broken.users,"ack_selection",1,3)["selected"] = a;
+  denyV2(broken,"feedback-v2 selection differs from arm policy");
+  broken = xArchive;
+  v2EraseExecution(broken.providers,"/request/1/1");
+  denyV2(broken,"feedback-v2 decline without execution evidence");
+  broken = xArchive;
+  v2FindUser(broken.users,"attempt_submitted",1,2)["begin_ns"] = v2Origin + 145000000;
+  v2FindUser(broken.users,"attempt_submitted",1,2)["deadline_ns"] = v2Origin + 745000000;
+  denyV2(broken,"feedback-v2 retry timing");
+  broken = xArchive;
+  broken.users.push_back({{"event","attempt_settled"},{"sequence",uint64_t{1}},
+    {"attempt",uint64_t{2}},{"request_id","/request/1/2"},
+    {"settled_ns",v2Origin + 250000000},{"reason","success"}});
+  denyV2(broken,"duplicate attempt settlement");
+  broken = emptyArchive;
+  {
+    auto& second = v2FindUser(broken.users,"attempt_response",1,2);
+    auto first = second;
+    first["attempt"] = uint64_t{1};
+    first["request_id"] = "/request/1/1";
+    first["mono_ns"] = v2Origin + 300000000;
+    first["status"] = false;
+    first["error"] = "task rejected";
+    broken.users.insert(broken.users.begin() + 5,first);
+    for (auto& row : broken.users) row = Json::parse(row.dump());
+  }
+  denyV2(broken,"feedback-v2 empty settlement with response");
+  broken = emptyArchive;
+  broken.users.erase(std::remove_if(broken.users.begin(),broken.users.end(),
+    [](const Json& row) {
+      return row.contains("attempt") && unsignedField(row,"attempt") == 2;
+    }),broken.users.end());
+  v2EraseExecution(broken.providers,"/request/1/2");
+  v2FindUser(broken.users,"terminal",1,0)["attempts"] = uint64_t{1};
+  v2FindUser(broken.users,"terminal",1,0)["terminal"] = "timeout";
+  v2FindUser(broken.users,"terminal",1,0)["terminal_ns"] = v2Origin + 2000000000ULL;
+  denyV2(broken,"feedback-v2 missing permitted retry");
+  broken = xArchive;
+  {
+    auto& execution = [&]() -> Json& {
+      for (auto& row : broken.providers)
+        if (row.at("event") == "execution" && row.contains("request_id")
+            && row.at("request_id") == "/request/1/1") return row;
+      throw std::runtime_error("v2 decline execution missing");
+    }();
+    execution["begin_ns"] = v2Origin + 110000000;
+    execution["end_ns"] = v2Origin + 110000001;
+  }
+  denyV2(broken,"feedback-v2 execution before selection");
+  broken = xArchive;
+  {
+    auto& execution = [&]() -> Json& {
+      for (auto& row : broken.providers)
+        if (row.at("event") == "execution" && row.contains("request_id")
+            && row.at("request_id") == "/request/1/1") return row;
+      throw std::runtime_error("v2 decline execution missing");
+    }();
+    execution["eligible"] = true;
+  }
+  denyV2(broken,"execution eligibility flag contradicts trace");
+  broken = xArchive;
+  {
+    auto& execution = [&]() -> Json& {
+      for (auto& row : broken.providers)
+        if (row.at("event") == "execution" && row.contains("request_id")
+            && row.at("request_id") == "/request/1/2") return row;
+      throw std::runtime_error("v2 success execution missing");
+    }();
+    execution["end_ns"] = v2Origin + 245000000;
+  }
+  denyV2(broken,"feedback-v2 success response precedes business execution");
+  broken = uArchive;
+  for (auto& row : broken.providers)
+    if (row.at("event") == "execution" && row.contains("request_id"))
+      row.erase("invocation_v3");
+  denyV2(broken,"feedback-v2 execution invocation view");
+  broken = uArchive;
+  v2FindUser(broken.users,"attempt_response",1,1)["echo_sha256"] =
+    std::string(64,'0');
+  denyV2(broken,"feedback-v2 response echo digest");
+  broken = uArchive;
+  v2FindUser(broken.users,"attempt_response",1,1)["data_name"] =
+    nsf::makeResponseNameV2(ndn::Name(b),ndn::Name("/example/hello/user"),
+      ndn::Name("/OTHER"),ndn::Name("/request/1/1")).toUri();
+  denyV2(broken,"feedback-v2 response data/wire binding");
+  broken = xArchive;
+  v2FindUser(broken.users,"ack_selection",1,2)["candidates"].at(0)["request_id"] =
+    "/request/1/1";
+  denyV2(broken,"feedback-v2 ACK request binding");
+  broken = uArchive;
+  broken.manifest["post_selection_wait"] = false;
+  denyV2(broken,"feedback-v2 post-selection wait");
+  broken = uArchive;
+  broken.manifest["retry_policy"] = "legacy";
+  denyV2(broken,"feedback-v2 retry policy");
+  broken = uArchive;
+  broken.run["ack_all"] = false;
+  denyV2(broken,"feedback-v2 arm configuration");
+  broken = xArchive;
+  v2FindUser(broken.users,"ack_selection",1,2)["candidates"][0]["message"] =
+    v2FindUser(broken.users,"ack_selection",1,1)["candidates"][0]["message"];
+  denyV2(broken,"feedback-v2 candidate time");
+  broken = xArchive;
+  v2FindUser(broken.users,"attempt_settled",1,1)["settled_ns"] = v2Origin + 135000000;
+  denyV2(broken,"feedback-v2 response timing");
+  broken = xArchive;
+  v2FindUser(broken.users,"attempt_response",1,1)["provider"] = b;
+  denyV2(broken,"feedback-v2 response identity");
+  broken = unresolved(uMemory);
+  v2FindUser(broken.users,"ack_selection",1,1)["selected"] = b;
+  denyV2(broken,"feedback-v2 selection differs from arm policy");
+  broken = emptyArchive;
+  v2FindUser(broken.users,"attempt_settled",1,1)["settled_ns"] = v2Origin + 760000000;
+  denyV2(broken,"feedback-v2 retry timing");
+  broken = emptyArchive;
+  broken.users.erase(std::remove_if(broken.users.begin(),broken.users.end(),[](const Json& row) {
+    return row.at("event") == "ack_selection" && row.at("attempt") == 1;
+  }),broken.users.end());
+  denyV2(broken,"feedback-v2 missing selection");
+  broken = xArchive;
+  v2FindUser(broken.users,"attempt_response",1,2)["data_name"] =
+    nsf::makeResponseNameV2(ndn::Name(b),ndn::Name("/example/hello/user"),
+      ndn::Name("/HELLO"),ndn::Name("/request/1/1")).toUri();
+  denyV2(broken,"feedback-v2 response data/wire binding");
+  broken = resetArchive;
+  v2FindUser(broken.users,"attempt_response",2,1)["request_id"] = "/request/1/1";
+  denyV2(broken,"response request mismatch");
+  broken = uArchive;
+  v2FindUser(broken.users,"ack_selection",1,1)["remaining"] = uint64_t{2};
+  denyV2(broken,"feedback-v2 candidate counts");
+  broken = xArchive;
+  v2FindUser(broken.users,"attempt_response",1,1)["error"] = "ordinary failure";
+  denyV2(broken,"feedback-v2 settlement reason");
   return rejected;
 }
 
@@ -1084,12 +2032,24 @@ checkArchive(const std::string& manifestPath, const std::string& runId)
         && std::filesystem::file_size(directory / "task-plan.json") <= 131072,"archive metadata bounds");
   const std::string planText((std::istreambuf_iterator<char>(planFile)),{});
   const auto manifest = Json::parse(manifestFile), plan = Json::parse(planText);
-  check(manifest.at("schema") == "ndnsf-dynamic205-v2"
-        || manifest.at("schema") == "ndnsf-dynamic205-e2-v1"
-        || manifest.at("schema") == "ndnsf-dynamic205-e3-v1"
-        || manifest.at("schema") == "ndnsf-spec206-comparison-v1"
-        || manifest.at("schema") == "ndnsf-spec207-coarse-v1"
-        || manifest.at("schema") == "ndnsf-feedback-ablation-v1", "wrong archive schema");
+  const auto archiveSchema = manifest.at("schema").get<std::string>();
+  const bool feedbackV2 = archiveSchema == "ndnsf-feedback-ablation-v2";
+  check(archiveSchema == "ndnsf-dynamic205-v2"
+        || archiveSchema == "ndnsf-dynamic205-e2-v1"
+        || archiveSchema == "ndnsf-dynamic205-e3-v1"
+        || archiveSchema == "ndnsf-spec206-comparison-v1"
+        || archiveSchema == "ndnsf-spec207-coarse-v1"
+        || archiveSchema == "ndnsf-feedback-ablation-v1"
+        || feedbackV2, "wrong archive schema");
+  if (feedbackV2) {
+    check(manifest.contains("retry_policy")
+          && manifest.at("retry_policy") == "exclude-confirmed-decline-v1",
+          "feedback-v2 archive retry policy");
+    check(manifest.contains("post_selection_wait")
+          && manifest.at("post_selection_wait") == true,
+          "feedback-v2 archive post-selection wait");
+    check(manifest.at("condition") == "task-busy", "feedback-v2 archive condition");
+  }
   unsigned char digest[SHA256_DIGEST_LENGTH];
   SHA256(reinterpret_cast<const unsigned char*>(planText.data()),planText.size(),digest);
   std::ostringstream hash;
@@ -1105,18 +2065,26 @@ checkArchive(const std::string& manifestPath, const std::string& runId)
   const auto second = readRecords(directory / (runId + "-drone2.jsonl"));
   providers.insert(providers.end(),second.begin(),second.end());
   std::vector<Json> traces;
-  const bool comparison = manifest.at("schema") == "ndnsf-spec206-comparison-v1"
-    || manifest.at("schema") == "ndnsf-spec207-coarse-v1"
-    || manifest.at("schema") == "ndnsf-feedback-ablation-v1";
+  const bool comparison = archiveSchema == "ndnsf-spec206-comparison-v1"
+    || archiveSchema == "ndnsf-spec207-coarse-v1"
+    || archiveSchema == "ndnsf-feedback-ablation-v1" || feedbackV2;
   if (comparison) {
     check(manifest.at("condition") == "offline" || manifest.at("condition") == "busy"
           || manifest.at("condition") == "stable"
           || manifest.at("condition") == "task-busy", "invalid comparison condition");
     check(runs.front().at("arm") == "SOLICIT" || runs.front().at("arm") == "NSC"
           || runs.front().at("arm") == "FEEDBACK" || runs.front().at("arm") == "ACK_ALL"
-          || (manifest.at("schema") == "ndnsf-spec207-coarse-v1"
+          || (feedbackV2 && runs.front().at("arm") == "ACK_ALL_USER_FILTER")
+          || (archiveSchema == "ndnsf-spec207-coarse-v1"
               && runs.front().at("arm") == "ADS_COARSE"),
           "native comparison arm mismatch");
+    if (feedbackV2) {
+      check(runs.front().at("user_exit") == 0, "feedback-v2 User exit");
+      check(runs.front().at("arm") == "FEEDBACK"
+            || runs.front().at("arm") == "ACK_ALL_USER_FILTER"
+            || runs.front().at("arm") == "ACK_ALL",
+            "feedback-v2 archive arm");
+    }
     const auto& capture = manifest.at("capture").at(runId + "-relay-any");
     check(capture.at("interface") == "any" && capture.at("exit") == 0
           && capture.at("drops") == 0

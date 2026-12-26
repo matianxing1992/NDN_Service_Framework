@@ -12,8 +12,19 @@ import sys
 
 
 REPO = Path(__file__).resolve().parents[1]
+SYSTEM_BENEFITS = REPO / "Experiments/system-benefits"
+sys.path.insert(0, str(SYSTEM_BENEFITS))
+from run_spec206_matrix import (FEEDBACK_CONTRACT, cell_name,
+                                frozen_provenance, validate_feedback_cell,
+                                validate_feedback_reanalysis)
+
 ANALYZER = REPO / "Experiments/system-benefits/analyze_spec206.py"
 ARMS = ("SOLICIT", "NSC", "GRPC")
+FEEDBACK_CONTRASTS = (("FEEDBACK", "ACK_ALL_USER_FILTER"),
+                      ("FEEDBACK", "ACK_ALL"),
+                      ("ACK_ALL_USER_FILTER", "ACK_ALL"))
+FEEDBACK_METRICS = ("success_rate_pp", "success_rate", "failure_penalty_ms",
+                    "gross_ip_kib_per_task", "attempts_per_task")
 
 
 def digest(path):
@@ -29,17 +40,268 @@ def interval(values, seed):
     rng = random.Random(seed)
     count = len(values)
     samples = sorted(statistics.mean(values[rng.randrange(count)] for _ in range(count))
-                     for _ in range(10000))
-    return [samples[250], samples[9749]]
+                     for _ in range(FEEDBACK_CONTRACT["bootstrap_samples"]))
+    first, second = FEEDBACK_CONTRACT["interval_percentiles"]
+    return [samples[round((first / 100) * (len(samples) - 1))],
+            samples[round((second / 100) * (len(samples) - 1))]]
+
+
+def reanalyze(directory):
+    result = subprocess.run([sys.executable, str(ANALYZER), str(directory)],
+                            capture_output=True, text=True)
+    require(result.returncode == 0,
+            "feedback analyzer rejected " + Path(directory).name + ": " +
+            result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def block_arm(run):
+    outcomes = {row["task"]: row for row in run["outcomes"]}
+    tasks = len(outcomes)
+    successes = [row["latency_ms"] for row in outcomes.values() if row["success"]]
+    penalties = [row["latency_ms"] if row["success"] else 2000.0
+                 for row in outcomes.values()]
+    strata = {}
+    for row in outcomes.values():
+        key = row["class"] + ("/a_eligible" if row["a_eligible_at_arrival"]
+                              else "/a_ineligible")
+        bucket = strata.setdefault(key, {"tasks": 0, "successes": 0})
+        bucket["tasks"] += 1
+        bucket["successes"] += int(row["success"])
+    diagnostics = run["diagnostics"]
+    decisions = diagnostics["decisions"]
+    traffic = run["traffic"]
+    callbacks = [row["callback_ms"] for row in decisions
+                 if row["callback_ms"] is not None]
+    return {
+        "run_id": run["run_id"],
+        "tasks": tasks,
+        "successes": run["successes"],
+        "client_successes": run["client_successes"],
+        "success_rate": run["successes"] / tasks,
+        "success_latency_ms": successes,
+        "success_latency_n": len(successes),
+        "success_latency_median_ms": statistics.median(successes) if successes else None,
+        "penalty_latency_ms": penalties,
+        "failure_penalty_mean_ms": statistics.mean(penalties),
+        "attempts": run["attempts"],
+        "attempts_per_planned_task": run["attempts"] / tasks,
+        "explicit_declines": diagnostics["explicit_declines"],
+        "eligible_executions": diagnostics["eligible_executions"],
+        "ineligible_executions": diagnostics["ineligible_executions"],
+        "empty_selections": diagnostics["empty_selections"],
+        "absent_selections": diagnostics["absent_selections"],
+        "late_executions": run["late_executions"],
+        "duplicate_executions": run["duplicate_executions"],
+        "decision_counts": {
+            key: sum(row[key] for row in decisions if row[key] is not None)
+            for key in ("candidates", "resource_eligible", "remaining")},
+        "callback_ms_mean": statistics.mean(callbacks) if callbacks else None,
+        "callback_ms_median": statistics.median(callbacks) if callbacks else None,
+        "decisions": decisions,
+        "traffic": traffic,
+        "gross_ip_kib_per_planned_task": traffic["ip_bytes"] / (1024 * tasks),
+        "strata": strata,
+    }
+
+
+def paired_outcomes(left, right):
+    left_rows = {row["task"]: row for row in left["outcomes"]}
+    right_rows = {row["task"]: row for row in right["outcomes"]}
+    require(set(left_rows) == set(right_rows), "paired task cohorts differ")
+    sequences = sorted(left_rows)
+    categories = {"both_success": [], "left_only": [], "right_only": [], "both_fail": []}
+    for sequence in sequences:
+        left_success = left_rows[sequence]["success"] is True
+        right_success = right_rows[sequence]["success"] is True
+        category = ("both_success" if left_success and right_success else
+                    "left_only" if left_success else
+                    "right_only" if right_success else "both_fail")
+        categories[category].append(sequence)
+    return {"tasks": len(sequences),
+            **{key: len(value) for key, value in categories.items()},
+            "sequences": categories}
+
+
+def block_contrast(left, right, pair):
+    return {
+        "success_rate_pp": 100 * (pair["left_only"] - pair["right_only"]) / pair["tasks"],
+        "success_rate": (pair["left_only"] - pair["right_only"]) / pair["tasks"],
+        "failure_penalty_ms": (left["failure_penalty_mean_ms"] -
+                               right["failure_penalty_mean_ms"]),
+        "gross_ip_kib_per_task": (left["gross_ip_kib_per_planned_task"] -
+                                  right["gross_ip_kib_per_planned_task"]),
+        "attempts_per_task": (left["attempts_per_planned_task"] -
+                              right["attempts_per_planned_task"]),
+    }
+
+
+def summarize_receipts(blocks, contract=FEEDBACK_CONTRACT):
+    """Aggregate already-validated receipts; failures stay in the denominator."""
+    results = []
+    for block in blocks:
+        runs = block["runs"]
+        require(set(runs) == set(contract["arms"]), "feedback arm roster mismatch")
+        arms = {arm: block_arm(runs[arm]) for arm in contract["arms"]}
+        pairs, contrasts = {}, {}
+        for left_arm, right_arm in FEEDBACK_CONTRASTS:
+            pair = paired_outcomes(runs[left_arm], runs[right_arm])
+            key = left_arm + "_vs_" + right_arm
+            pairs[key] = {"left_arm": left_arm, "right_arm": right_arm, **pair}
+            contrasts[left_arm + "_minus_" + right_arm] = block_contrast(
+                arms[left_arm], arms[right_arm], pair)
+        results.append({"index": block["index"], "seed": block["seed"],
+                        "archive": block["archive"],
+                        "manifest_sha256": block["manifest_sha256"],
+                        "reanalysis_sha256": block["reanalysis_sha256"],
+                        "arm_order": [run["arm"] for run in runs.values()],
+                        "arms": arms, "pairs": pairs, "contrasts": contrasts})
+
+    arm_summary = {}
+    for arm in contract["arms"]:
+        rows = [block["arms"][arm] for block in results]
+        successes = [value for row in rows for value in row["success_latency_ms"]]
+        penalties = [value for row in rows for value in row["penalty_latency_ms"]]
+        strata = {}
+        for row in rows:
+            for key, value in row["strata"].items():
+                bucket = strata.setdefault(key, {"tasks": 0, "successes": 0})
+                bucket["tasks"] += value["tasks"]
+                bucket["successes"] += value["successes"]
+        decisions = [value for row in rows for value in row["decisions"]]
+        callbacks = [value["callback_ms"] for value in decisions
+                     if value["callback_ms"] is not None]
+        tasks = sum(row["tasks"] for row in rows)
+        traffic = sum(row["traffic"]["ip_bytes"] for row in rows)
+        arm_summary[arm] = {
+            "successes": sum(row["successes"] for row in rows),
+            "client_successes": sum(row["client_successes"] for row in rows),
+            "tasks": tasks,
+            "success_rate": sum(row["successes"] for row in rows) / tasks,
+            "success_latency_n": len(successes),
+            "success_latency_mean_ms": statistics.mean(successes) if successes else None,
+            "success_latency_median_ms": statistics.median(successes) if successes else None,
+            "failure_penalty_mean_ms": statistics.mean(penalties),
+            "attempts": sum(row["attempts"] for row in rows),
+            "attempts_per_planned_task": sum(row["attempts"] for row in rows) / tasks,
+            "explicit_declines": sum(row["explicit_declines"] for row in rows),
+            "eligible_executions": sum(row["eligible_executions"] for row in rows),
+            "ineligible_executions": sum(row["ineligible_executions"] for row in rows),
+            "empty_selections": sum(row["empty_selections"] for row in rows),
+            "absent_selections": sum(row["absent_selections"] for row in rows),
+            "late_executions": sum(row["late_executions"] for row in rows),
+            "duplicate_executions": sum(row["duplicate_executions"] for row in rows),
+            "decision_counts": {
+                key: sum(row["decision_counts"][key] for row in rows)
+                for key in ("candidates", "resource_eligible", "remaining")},
+            "callback_ms_mean": statistics.mean(callbacks) if callbacks else None,
+            "callback_ms_median": statistics.median(callbacks) if callbacks else None,
+            "gross_ip_bytes": traffic,
+            "gross_ip_kib_per_planned_task": traffic / (1024 * tasks),
+            "strata": strata,
+        }
+
+    contrast_summary = {}
+    for left_arm, right_arm in FEEDBACK_CONTRASTS:
+        name = left_arm + "_minus_" + right_arm
+        rows = [block["contrasts"][name] for block in results]
+        metrics = {}
+        for metric in FEEDBACK_METRICS:
+            values = [row[metric] for row in rows]
+            metrics[metric] = {
+                "mean": statistics.mean(values),
+                "block_bootstrap_95_ci": interval(values, contract["bootstrap_seed"]),
+                "positive_blocks": sum(value > 0 for value in values),
+                "zero_blocks": sum(value == 0 for value in values),
+                "negative_blocks": sum(value < 0 for value in values),
+                "blocks": values,
+            }
+        contrast_summary[name] = {
+            "left_arm": left_arm, "right_arm": right_arm,
+            "primary": name == "FEEDBACK_minus_ACK_ALL_USER_FILTER",
+            "metrics": metrics,
+        }
+
+    positions = sum(block["arms"][contract["arms"][0]]["tasks"]
+                    for block in results)
+    executions = sum(row["tasks"] for block in results
+                     for row in block["arms"].values())
+    ceiling = all(row["successes"] == row["tasks"]
+                  for block in results for row in block["arms"].values())
+    return {
+        "schema": contract["summary_schema"],
+        "contract": contract,
+        "scope": "paired planned-task outcomes; failures retained; block bootstrap",
+        "blocks": results,
+        "arms": arm_summary,
+        "contrasts": contrast_summary,
+        "ceiling_effect": ceiling,
+        "ceiling_note": ("all arms completed every planned task; a zero interval "
+                         "describes this observed range, not a proof of no effect")
+                        if ceiling else None,
+        "statistical_scale": {
+            "blocks": len(results),
+            "planned_task_positions": positions,
+            "arm_executions": executions,
+            "tasks_per_block": contract["tasks_per_block"],
+            "bootstrap_seed": contract["bootstrap_seed"],
+            "bootstrap_samples": contract["bootstrap_samples"],
+            "independent_unit": "seed block carrying all three arms",
+            "note": "planned tasks are not independent replicates",
+        },
+    }
+
+
+def feedback_summary(root, *, reanalyze_cell=reanalyze):
+    root = Path(root).resolve()
+    freeze_path = root / "freeze.json"
+    require(freeze_path.is_file(), "missing feedback freeze")
+    freeze = json.loads(freeze_path.read_text())
+    contract = freeze.get("contract")
+    require(contract == FEEDBACK_CONTRACT
+            and freeze.get("schema") == contract["schema"],
+            "feedback matrix contract changed")
+    provenance = freeze.get("provenance")
+    require(isinstance(provenance, dict), "feedback matrix is not frozen")
+    blocks = []
+    for index, seed in enumerate(contract["seeds"]):
+        archive = root / cell_name(index)
+        manifest = validate_feedback_cell(archive, seed)
+        require(frozen_provenance(manifest) == provenance,
+                "feedback source/binary identity changed: " + archive.name)
+        stored_path = archive / "reanalysis.json"
+        require(stored_path.is_file(),
+                "missing feedback reanalysis receipt: " + archive.name)
+        stored = json.loads(stored_path.read_text())
+        replayed = reanalyze_cell(archive)
+        validate_feedback_reanalysis(archive, manifest, seed, replayed)
+        require(replayed == stored,
+                "stored feedback reanalysis differs: " + archive.name)
+        blocks.append({
+            "index": index + 1, "seed": seed, "archive": archive.name,
+            "manifest_sha256": digest(archive / "manifest.json"),
+            "reanalysis_sha256": digest(stored_path),
+            "runs": {run["arm"]: run for run in replayed["runs"]},
+        })
+    result = summarize_receipts(blocks, contract)
+    result.update(freeze_sha256=digest(freeze_path), provenance=provenance)
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root")
     parser.add_argument("--spec207-coarse", action="store_true")
+    parser.add_argument("--feedback-v2", action="store_true",
+                        help="recompute the twelve-block feedback ablation")
     args = parser.parse_args()
-    arms = ("SOLICIT", "ADS_COARSE") if args.spec207_coarse else ARMS
+    if args.feedback_v2 and args.spec207_coarse:
+        parser.error("choose one matrix design")
     root = Path(args.root).resolve()
+    if args.feedback_v2:
+        print(json.dumps(feedback_summary(root), sort_keys=True))
+        return
+    arms = ("SOLICIT", "ADS_COARSE") if args.spec207_coarse else ARMS
     freeze = json.loads((root / "freeze.json").read_text())
     contract = freeze["contract"]
     require(freeze["provenance"]["analyzer_sha256"] == digest(ANALYZER),

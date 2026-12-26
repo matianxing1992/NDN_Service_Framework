@@ -5,12 +5,14 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
 
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
 CONTRACT = {
     "schema": "ndnsf-spec206-formal-matrix-v2",
     "seeds": [20621, 20622, 20623, 20624, 20625],
@@ -28,6 +30,46 @@ CONTRACT = {
     "analysis": "paired blocks; all planned tasks; duplicate/late execution incorrect; gross relay IP bytes",
 }
 
+FEEDBACK_CONTRACT = {
+    "schema": "ndnsf-feedback-matrix-v2",
+    "manifest_schema": "ndnsf-feedback-ablation-v2",
+    "reanalysis_schema": "ndnsf-feedback-reanalysis-v2",
+    "summary_schema": "ndnsf-feedback-matrix-summary-v2",
+    "seeds": [30000, 30005, 30010, 30003, 30004, 30009,
+              30002, 30007, 30008, 30001, 30006, 30011],
+    "arms": ["FEEDBACK", "ACK_ALL_USER_FILTER", "ACK_ALL"],
+    "condition": "task-busy",
+    "profile": "fast",
+    "window_ms": 60000,
+    "period_ms": 4700,
+    "dwell_ms": 0,
+    "handler_ms": 5,
+    "logical_deadline_ms": 2000,
+    "max_attempts": 3,
+    "attempt_ms": 600,
+    "ack_ms": 250,
+    "settling_idle_ms": 10000,
+    "retry_policy": "exclude-confirmed-decline-v1",
+    "post_selection_wait": True,
+    "tasks_per_block": 13,
+    "blocks": 12,
+    "planned_task_positions": 156,
+    "arm_executions": 468,
+    "bootstrap_seed": 30001,
+    "bootstrap_samples": 10000,
+    "interval_percentiles": [2.5, 97.5],
+    "rotation": "p=seed%4; p in {0,3}: [FEEDBACK,ACK_ALL_USER_FILTER,ACK_ALL] "
+                "else [FEEDBACK,ACK_ALL,ACK_ALL_USER_FILTER]; rotate left "
+                "k=(seed//4)%3",
+    "analysis": "F-U primary; paired (seed, sequence); fixed 13-task denominator; "
+                "failures retained; block bootstrap over 12 seeds",
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
 
 def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -39,12 +81,355 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+def cell_name(index):
+    return f"block-{index + 1:02d}-task-busy-fast"
+
+
+def feedback_order(seed):
+    arms = list(FEEDBACK_CONTRACT["arms"])
+    if seed % 4 in (1, 2):
+        arms[1:] = reversed(arms[1:])
+    offset = (seed // 4) % 3
+    return arms[offset:] + arms[:offset]
+
+
+def planned_tasks(seed):
+    contract = FEEDBACK_CONTRACT
+    classes = ("compute", "compute", "memory", "memory")
+    return [{"task": index + 1, "arrival_ms": offset,
+             "class": classes[(index + seed) % 4]}
+            for index, offset in enumerate(range(0, contract["window_ms"],
+                                                contract["period_ms"]))]
+
+
+def expected_availability(seed):
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    from run_dynamic import availability_traces
+    return availability_traces(FEEDBACK_CONTRACT["profile"],
+                               FEEDBACK_CONTRACT["window_ms"], seed)
+
+
+def frozen_provenance(manifest):
+    fields = ("git_head", "tracked_diff_sha256", "source_sha256", "binaries",
+              "libraries", "configuration", "ndn_certificates")
+    provenance = {field: manifest[field] for field in fields}
+    provenance["inherited_environment"] = manifest["inherited_environment"]
+    provenance["analyzer_sha256"] = sha256(HERE / "analyze_spec206.py")
+    provenance["matrix_analyzer_sha256"] = sha256(REPO / "scripts/analyze-spec206-matrix.py")
+    return provenance
+
+
+def validate_feedback_cell(directory, seed, manifest=None):
+    """Validate one three-arm block without trusting its reanalysis receipt."""
+    directory = Path(directory)
+    contract = FEEDBACK_CONTRACT
+    manifest_path = directory / "manifest.json"
+    require(manifest_path.is_file(), "missing feedback manifest")
+    manifest = json.loads(manifest_path.read_text()) if manifest is None else manifest
+    require(manifest.get("schema") == contract["manifest_schema"],
+            "wrong feedback manifest schema")
+    require(manifest.get("status") == "RUN_COMPLETE", "feedback block incomplete")
+    require(manifest.get("seed") == seed, "wrong feedback seed")
+    require(isinstance(manifest.get("inherited_environment"), dict),
+            "missing feedback environment")
+    require(manifest.get("condition") == contract["condition"],
+            "wrong feedback condition")
+    require(manifest.get("retry_policy") == contract["retry_policy"],
+            "wrong feedback retry policy")
+    require(manifest.get("post_selection_wait") is True,
+            "post-selection wait disabled")
+    require(manifest.get("recovery_condition") == "prepared",
+            "wrong feedback recovery condition")
+    require(manifest.get("force_unavailable") is False,
+            "feedback block forced unavailable")
+    require(manifest.get("record_oracle", {}).get("qualified") is True,
+            "feedback block lacks qualified native receipts")
+    require(not manifest.get("first_failure") and not manifest.get("cleanup_errors"),
+            "feedback block retained a failure or cleanup error")
+    require(all(manifest.get(key) is True for key in
+                ("writer_released", "network_stopped", "workspace_unlocked")),
+            "feedback block did not release its resources")
+    for key in ("window_ms", "period_ms", "dwell_ms", "handler_ms",
+                "logical_deadline_ms", "max_attempts", "attempt_ms", "ack_ms",
+                "settling_idle_ms"):
+        require(manifest.get(key) == contract[key],
+                "feedback budget changed: " + key)
+
+    plan_path = directory / "task-plan.json"
+    require(plan_path.is_file(), "missing feedback task plan")
+    reference = manifest.get("task_plan", {})
+    require(reference.get("file") == plan_path.name
+            and reference.get("sha256") == sha256(plan_path),
+            "feedback task plan digest mismatch")
+    plan = json.loads(plan_path.read_text())
+    require(plan.get("version") == 1
+            and plan.get("window_ms") == contract["window_ms"]
+            and plan.get("period_ms") == contract["period_ms"],
+            "feedback task plan budget mismatch")
+    require(plan.get("tasks") == planned_tasks(seed),
+            "feedback task plan differs from the frozen schedule")
+
+    reference = manifest.get("availability_trace", {})
+    require(reference.get("profile") == contract["profile"],
+            "wrong feedback availability profile")
+    traces = expected_availability(seed)
+    references = reference.get("files", [])
+    require(len(references) == len(traces) == 2,
+            "wrong feedback availability trace count")
+    for index, (row, trace) in enumerate(zip(references, traces)):
+        path = directory / f"availability-{index}.json"
+        require(path.is_file() and row.get("file") == path.name
+                and row.get("producer") == trace["producer"]
+                and row.get("sha256") == sha256(path)
+                and json.loads(path.read_text()) == trace,
+                "feedback availability trace mismatch: " + path.name)
+
+    expected = feedback_order(seed)
+    runs = manifest.get("runs", [])
+    require(manifest.get("arm_order") == expected and len(runs) == len(expected)
+            and [run.get("arm") for run in runs] == expected,
+            "feedback arm order or roster mismatch")
+    for run in runs:
+        arm = run["arm"]
+        require(run.get("id") == f"b{seed}-d0-p4700-{arm}"
+                and run.get("user_exit") == 0,
+                "feedback run identity mismatch")
+        require(run.get("ack_all") is (arm != "FEEDBACK"),
+                "wrong Provider ACK policy")
+        require(run.get("exclude_declined") is True,
+                "decline exclusion disabled")
+        require(run.get("filter_resources") is (arm != "ACK_ALL"),
+                "wrong User resource filter")
+        require(run.get("record_oracle", {}).get("result", {}).get("qualified") is True,
+                "unqualified feedback native receipt")
+    require(len({run.get("session") for run in runs}) == len(runs),
+            "reused feedback session")
+    require(len({run.get("group") for run in runs}) == len(runs),
+            "reused feedback group")
+
+    for field in ("git_head", "tracked_diff_sha256", "source_sha256", "binaries",
+                  "libraries", "configuration", "ndn_certificates"):
+        require(field in manifest, "missing feedback provenance: " + field)
+    require(isinstance(manifest["git_head"], str)
+            and len(manifest["git_head"]) == 40, "invalid feedback git head")
+    require(isinstance(manifest["tracked_diff_sha256"], str)
+            and len(manifest["tracked_diff_sha256"]) == 64,
+            "invalid feedback tracked diff")
+    for field in ("source_sha256", "binaries", "libraries", "configuration",
+                  "ndn_certificates"):
+        value = manifest[field]
+        require(isinstance(value, dict) and value,
+                "empty feedback provenance: " + field)
+        require(all(isinstance(key, str) and isinstance(item, str) and len(item) == 64
+                    for key, item in value.items()),
+                "invalid feedback digest: " + field)
+    require({"run_spec206_matrix.py", "analyze-spec206-matrix.py"}
+            <= set(manifest["source_sha256"]),
+            "feedback source set omits matrix scripts")
+    require("/usr/local/bin/ndnsf-dynamic-oracle" in manifest["binaries"],
+            "feedback binary set omits the native oracle")
+    require("root.cert" in manifest["ndn_certificates"],
+            "feedback certificate set omits the root")
+    return manifest
+
+
+def validate_feedback_reanalysis(directory, manifest, seed, analyzed):
+    """Validate the reanalysis contract consumed by the matrix summarizer."""
+    directory = Path(directory)
+    contract = FEEDBACK_CONTRACT
+    require(analyzed.get("schema") == contract["reanalysis_schema"],
+            "wrong feedback reanalysis schema")
+    require(analyzed.get("manifest_sha256") == sha256(directory / "manifest.json"),
+            "reanalysis manifest digest mismatch")
+    require(analyzed.get("plan_sha256") == sha256(directory / "task-plan.json"),
+            "reanalysis task plan digest mismatch")
+    require(analyzed.get("analyzer_sha256") == sha256(HERE / "analyze_spec206.py"),
+            "reanalysis analyzer digest mismatch")
+    require(analyzed.get("purpose") == "qualification",
+            "wrong reanalysis purpose")
+    expected = feedback_order(seed)
+    runs = analyzed.get("runs", [])
+    require(len(runs) == len(expected)
+            and [run.get("arm") for run in runs] == expected,
+            "reanalysis arm order or roster mismatch")
+    tasks = planned_tasks(seed)
+    trace = expected_availability(seed)[0]["changes"]
+    manifest_runs = {run.get("arm"): run for run in manifest["runs"]}
+    for run in runs:
+        arm = run["arm"]
+        label = manifest_runs[arm]["id"]
+        require(run.get("run_id") == label
+                and run.get("condition") == contract["condition"],
+                "reanalysis run identity mismatch")
+        require(run.get("tasks") == len(tasks),
+                "reanalysis task denominator mismatch")
+        outcomes = run.get("outcomes", [])
+        require(len(outcomes) == len(tasks),
+                "reanalysis outcome denominator mismatch")
+        by_task = {row.get("task"): row for row in outcomes}
+        require(all(type(row.get("task")) is int for row in outcomes)
+                and set(by_task) == set(range(1, len(tasks) + 1)),
+                "reanalysis outcome identity mismatch")
+        require(sum(row.get("success") is True for row in outcomes) == run.get("successes"),
+                "reanalysis success count mismatch")
+        require(sum(row.get("client_success") is True for row in outcomes)
+                == run.get("client_successes"),
+                "reanalysis client success count mismatch")
+        require(type(run.get("attempts")) is int
+                and run["client_successes"] <= run["attempts"] <= len(tasks) * contract["max_attempts"],
+                "reanalysis attempt denominator mismatch")
+        for row in outcomes:
+            task = tasks[row["task"] - 1]
+            require(row.get("class") == task["class"],
+                    "reanalysis task class mismatch")
+            eligible = task["class"] == "memory" or next(
+                change["available"] for change in reversed(trace)
+                if change["offset_ms"] <= task["arrival_ms"])
+            require(type(row.get("a_eligible_at_arrival")) is bool
+                    and row["a_eligible_at_arrival"] is eligible,
+                    "reanalysis arrival eligibility mismatch")
+            require(type(row.get("success")) is bool,
+                    "reanalysis success flag is not boolean")
+            latency = row.get("latency_ms")
+            require(type(latency) in (int, float) and math.isfinite(latency),
+                    "reanalysis latency is not finite")
+        diagnostics = run.get("diagnostics")
+        require(isinstance(diagnostics, dict), "missing feedback diagnostics")
+        for key in ("explicit_declines", "eligible_executions", "empty_selections",
+                    "absent_selections"):
+            require(type(diagnostics.get(key)) is int and diagnostics[key] >= 0,
+                    "invalid feedback diagnostic count: " + key)
+        decisions = diagnostics.get("decisions")
+        require(isinstance(decisions, list) and len(decisions) == run["attempts"],
+                "feedback decision count differs from attempts")
+        for row in decisions:
+            require(row.get("decision") in ("selected", "empty", "absent"),
+                    "invalid feedback decision")
+            for key in ("candidates", "resource_eligible", "remaining"):
+                if row["decision"] == "absent":
+                    require(row.get(key) is None,
+                            "absent feedback decision invented " + key)
+                else:
+                    require(type(row.get(key)) is int and row[key] >= 0,
+                            "feedback decision count is not a non-negative integer: "
+                            + key)
+        require(sum(row["decision"] == "empty" for row in decisions)
+                == diagnostics["empty_selections"],
+                "feedback empty selection count mismatch")
+        require(sum(row["decision"] == "absent" for row in decisions)
+                == diagnostics["absent_selections"],
+                "feedback absent selection count mismatch")
+        require(diagnostics["explicit_declines"] <= run["attempts"],
+                "feedback decline count exceeds attempts")
+        require(type(run.get("duplicate_executions")) is int
+                and type(run.get("late_executions")) is int,
+                "feedback execution counters are not integers")
+        traffic = run.get("traffic", {})
+        require(type(traffic.get("ip_bytes")) is int and traffic["ip_bytes"] >= 0
+                and type(traffic.get("ip_packets")) is int and traffic["ip_packets"] > 0,
+                "invalid feedback traffic")
+        capture = directory / (label + "-relay-any.pcap")
+        require(capture.is_file()
+                and traffic.get("pcap_sha256") == sha256(capture),
+                "feedback capture digest mismatch")
+        native = run.get("native_receipt", {})
+        require(native.get("qualified") is True and native.get("tasks") == len(tasks),
+                "feedback native replay incomplete")
+    return analyzed
+
+
+def run_feedback_cell(archive, seed):
+    contract = FEEDBACK_CONTRACT
+    subprocess.run([
+        sys.executable, str(HERE / "run_dynamic.py"),
+        "--feedback-v2", "--participation-study",
+        "--comparison-condition", contract["condition"],
+        "--availability-profile", contract["profile"],
+        "--seed", str(seed),
+        "--window-ms", str(contract["window_ms"]),
+        "--period-ms", str(contract["period_ms"]),
+        "--handler-ms", str(contract["handler_ms"]),
+        "--output-dir", str(archive),
+    ], check=True)
+
+
+def ensure_feedback_cell(archive, seed, *, run=run_feedback_cell):
+    """Reuse a complete block on restart; never rerun normal business failures."""
+    if archive.exists():
+        try:
+            return validate_feedback_cell(archive, seed), False
+        except Exception as error:
+            raise RuntimeError(
+                "incomplete feedback cell " + str(archive) +
+                "; preserve it and move it aside before a documented whole-block "
+                "retry: " + str(error)) from error
+    run(archive, seed)
+    return validate_feedback_cell(archive, seed), True
+
+
+def run_feedback_matrix(root):
+    root = Path(root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".matrix.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("feedback matrix is already running") from error
+        freeze_path = root / "freeze.json"
+        if freeze_path.exists():
+            freeze = json.loads(freeze_path.read_text())
+            require(freeze.get("schema") == FEEDBACK_CONTRACT["schema"]
+                    and freeze.get("contract") == FEEDBACK_CONTRACT,
+                    "feedback matrix contract changed")
+        else:
+            freeze = {"schema": FEEDBACK_CONTRACT["schema"],
+                      "contract": FEEDBACK_CONTRACT, "provenance": None}
+            write_json(freeze_path, freeze)
+        analyzer = HERE / "analyze_spec206.py"
+        for index, seed in enumerate(FEEDBACK_CONTRACT["seeds"]):
+            archive = root / cell_name(index)
+            manifest, started = ensure_feedback_cell(archive, seed)
+            print("MATRIX_START" if started else "MATRIX_REUSE", archive.name,
+                  flush=True)
+            provenance = frozen_provenance(manifest)
+            if freeze.get("provenance") is None:
+                freeze["provenance"] = provenance
+                write_json(freeze_path, freeze)
+            elif freeze["provenance"] != provenance:
+                raise RuntimeError("feedback source/binary identity changed: "
+                                   + archive.name)
+            replay = subprocess.run([sys.executable, str(analyzer), str(archive)],
+                                    capture_output=True, text=True)
+            if replay.returncode:
+                raise RuntimeError("feedback analyzer rejected " + archive.name + ": "
+                                   + replay.stderr.strip())
+            analyzed = json.loads(replay.stdout)
+            validate_feedback_reanalysis(archive, manifest, seed, analyzed)
+            receipt = archive / "reanalysis.json"
+            if receipt.exists() and json.loads(receipt.read_text()) != analyzed:
+                raise RuntimeError("feedback reanalysis changed: " + archive.name)
+            if not receipt.exists():
+                write_json(receipt, analyzed)
+            print("MATRIX_QUALIFIED", archive.name,
+                  " ".join(f"{run['arm']}={run['successes']}/{run['tasks']}"
+                           for run in analyzed["runs"]), flush=True)
+        print("MATRIX_COMPLETE", root, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--task-busy-followup", action="store_true")
     parser.add_argument("--spec207-coarse", action="store_true")
+    parser.add_argument("--feedback-v2", action="store_true",
+                        help="run the frozen twelve-block feedback ablation")
     args = parser.parse_args()
+    if args.feedback_v2 and (args.task_busy_followup or args.spec207_coarse):
+        parser.error("choose one matrix design")
+    if args.feedback_v2:
+        run_feedback_matrix(Path(args.output_root))
+        return
     if args.task_busy_followup and args.spec207_coarse:
         parser.error("choose one follow-up")
     contract = dict(CONTRACT)

@@ -1,7 +1,21 @@
 #include "dynamic-common.hpp"
 #include <algorithm>
+#include <openssl/sha.h>
 #include <set>
 #include <string_view>
+
+namespace {
+std::string
+sha256Hex(const std::string& bytes)
+{
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  SHA256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), digest);
+  std::ostringstream text;
+  for (auto value : digest)
+    text << std::hex << std::setw(2) << std::setfill('0') << unsigned(value);
+  return text.str();
+}
+} // namespace
 
 int main(int argc,char** argv) try {
   using namespace dynamic204;
@@ -10,6 +24,17 @@ int main(int argc,char** argv) try {
   const bool participationStudy = options.number("--participation-study", 0) == 1;
   if (participationStudy && mode != "SOLICIT")
     throw std::invalid_argument("participation study requires SOLICIT");
+  const auto flag = [&](const std::string& name) {
+    const int value = options.number(name, 0);
+    if (value != 0 && value != 1) throw std::invalid_argument(name + " must be 0 or 1");
+    return value == 1;
+  };
+  const bool excludeDeclined = flag("--exclude-declined");
+  const bool filterResources = flag("--filter-resources");
+  if ((excludeDeclined || filterResources) && (!participationStudy || mode != "SOLICIT"))
+    throw std::invalid_argument("feedback strategy requires SOLICIT participation study");
+  if (filterResources && !excludeDeclined)
+    throw std::invalid_argument("resource filtering requires decline exclusion");
   if(mode!="SOLICIT" && mode!="ADS100" && mode!="ADS1000" && mode!="ADS_EVENT"
       && mode!="ADS_COARSE")
     throw std::invalid_argument("mode");
@@ -29,6 +54,14 @@ int main(int argc,char** argv) try {
   if (planText.size() > 131072) throw std::invalid_argument("task plan too large");
   const auto taskPlan = decodeTaskPlan(Json::parse(planText), windowMs, periodMs);
   Records records(options.get("--records"));
+  // v2 only: record the strategy values this process actually parsed, so an
+  // archive cannot silently claim an arm other than the executed one.
+  if (excludeDeclined)
+    records.write({{"event","strategy"},{"mode",mode},
+      {"participation_study",participationStudy},{"filter_resources",filterResources},
+      {"exclude_declined",excludeDeclined},
+      {"retry_policy","exclude-confirmed-decline-v1"},
+      {"attempt_ms",600},{"ack_ms",250},{"max_attempts",3},{"mono_ns",nowNs()}});
   // Record only authenticated public binding metadata, never token key material.
   const auto responseBinding = [](const nsf::ResponseMessage& response) {
     Json binding = Json::object();
@@ -103,6 +136,8 @@ int main(int argc,char** argv) try {
     uint64_t sequence,begin,deadline;std::string command;int attempts=0;
     TaskDescription description{1, false, false};
     std::set<ndn::Name> unansweredTargets;
+    // Only a confirmed admission rejection of this task may add a name here.
+    std::set<ndn::Name> declinedProviders;
     int successAttempt=0;std::string successProvider,successRequestId;uint64_t successResponseNs=0;
     bool terminal=false;ndn::scheduler::ScopedEventId timer;
     std::shared_ptr<Refresh> refreshOwner;
@@ -112,6 +147,8 @@ int main(int argc,char** argv) try {
     bool settled=false;ndn::Name target;ndn::scheduler::EventId timer;
     std::mutex selectionMutex;ndn::Name selected;bool ackDecisionComplete=false;
     ndn::Name requestId;
+    // Value snapshot at submission; the ACK worker never reads mutable Task state.
+    std::set<ndn::Name> excluded;
   };
   std::function<void()> next;
   std::function<void(std::shared_ptr<Task>)> submit,refresh;
@@ -186,12 +223,16 @@ int main(int argc,char** argv) try {
       const auto task=attempt->task;
       bool success=false;
       bool explicitNonExecution=false;
+      bool responseLate=false;
+      uint64_t responseNs=0;
+      ndn::Name selected;
       if(response) {
         const auto name=ndn::Name(response->getProviderIdentity());
         ndn::Name expected=attempt->target;
         if(mode=="SOLICIT") {
           std::lock_guard<std::mutex> lock(attempt->selectionMutex);expected=attempt->selected;
         }
+        selected=expected;
         const bool identityOk=certs.count(name) && !response->getDataName().empty()
           && name.isPrefixOf(ndn::Name(response->getDataName())) && !response->getWireDigest().empty()
           && !expected.empty() && expected==name;
@@ -205,20 +246,27 @@ int main(int argc,char** argv) try {
               && (name.empty() || !name.isPrefixOf(ndn::Name(response->getDataName()))));
         if(contradicts || (response->getStatus() && !success))++invalid;
         const auto observed=nowNs();
-        records.write({{"event","attempt_response"},{"sequence",task->sequence},{"attempt",attempt->index},
+        responseNs=observed;
+        responseLate=attempt->settled || task->terminal
+          || observed>=(mode=="SOLICIT" ? task->deadline : attempt->deadline);
+        Json record{{"event","attempt_response"},{"sequence",task->sequence},{"attempt",attempt->index},
           {"provider",response->getProviderIdentity()},{"status",response->getStatus()},
           {"request_id",attempt->requestId.toUri()},
           {"identity_verified",identityOk},{"echo_verified",echo},
-          {"late",attempt->settled || task->terminal ||
-            observed>=(mode=="SOLICIT" ? task->deadline : attempt->deadline)},
+          {"late",responseLate},
           {"error",response->getErrorInfo()},{"mono_ns",observed},
-          {"response_binding",responseBinding(*response)}});
+          {"data_name",response->getDataName()},
+          {"wire_digest",response->getWireDigest()},
+          {"response_binding",responseBinding(*response)}};
+        if (excludeDeclined) record["echo_sha256"] = sha256Hex(stringPayload(response->getPayload()));
+        records.write(record);
       }
       if(attempt->settled)return;
       bool executionPossible=false;
       if(mode=="SOLICIT") {
         std::lock_guard<std::mutex> lock(attempt->selectionMutex);
-        executionPossible=!attempt->ackDecisionComplete || !attempt->selected.empty();
+        selected=attempt->selected;
+        executionPossible=!attempt->ackDecisionComplete || !selected.empty();
       }
       const auto now=nowNs();
       if(mode=="SOLICIT" && !response && executionPossible && now<task->deadline
@@ -235,13 +283,33 @@ int main(int argc,char** argv) try {
       if(mode=="ADS_COARSE" && !response && !attempt->target.empty())
         task->unansweredTargets.insert(attempt->target);
       attempt->settled=true;attempt->timer.cancel();
+      const auto successDeadline=mode=="SOLICIT" ? task->deadline : attempt->deadline;
+      std::string reason;
+      if(task->terminal) reason=now>=task->deadline ? "expired" : "uncertain";
+      else if(success && now<successDeadline) reason="success";
+      else if(now>=task->deadline) reason="expired";
+      else if(mode=="SOLICIT" && explicitNonExecution && !responseLate) reason="declined";
+      else if(mode=="SOLICIT" && !executionPossible && !response) reason="empty";
+      else reason="uncertain";
+      if(excludeDeclined && reason=="declined" && !selected.empty())
+        task->declinedProviders.insert(selected);
+      // v2 only; v1 archives keep their original event set.
+      if (excludeDeclined)
+        records.write({{"event","attempt_settled"},{"sequence",task->sequence},
+          {"attempt",attempt->index},{"request_id",attempt->requestId.toUri()},
+          {"settled_ns",now},{"reason",reason}});
       if(task->terminal)return;
-      if(success && now<(mode=="SOLICIT" ? task->deadline : attempt->deadline)) {
+      if(reason=="success") {
         task->successAttempt=attempt->index;task->successProvider=response->getProviderIdentity();
-        task->successRequestId=attempt->requestId.toUri();task->successResponseNs=now;
+        task->successRequestId=attempt->requestId.toUri();task->successResponseNs=excludeDeclined ? responseNs : now;
         finish(task,"success");return;
       }
       if(mode=="SOLICIT" && executionPossible && !explicitNonExecution) {
+        finish(task,excludeDeclined && reason=="expired" ? "timeout" : "uncertain_execution");
+        return;
+      }
+      if(excludeDeclined && response && !executionPossible) {
+        // A response without a published selection is contradictory; never retry.
         finish(task,"uncertain_execution");return;
       }
       if(now>=task->deadline){finish(task,"timeout");return;}
@@ -255,6 +323,7 @@ int main(int argc,char** argv) try {
       if(task->attempts>=3){finish(task,"attempts_exhausted");return;}
       auto attempt=std::make_shared<Attempt>();attempt->task=task;attempt->index=task->attempts+1;
       attempt->begin=now;attempt->deadline=std::min<uint64_t>(task->deadline,now+600000000ULL);
+      attempt->excluded=task->declinedProviders;
       std::map<ndn::Name,Snapshot> visible;
       if(mode!="SOLICIT") {
         int bestScore = 0;
@@ -304,21 +373,31 @@ int main(int argc,char** argv) try {
           nsf::ServiceUser::AckCandidatesHandler([&,attempt](const std::vector<nsf::AckSelectionCandidate>& candidates) {
             std::vector<nsf::AckSelectionCandidate> selected;
             Json observed=Json::array();
+            const auto selectionNow = nowNs();
+            size_t resourceEligible=0, excluded=0;
+            // The resource gate preserves the old default for non-study modes.
+            const bool requireResources = filterResources || !participationStudy;
             for(const auto& c:candidates) {
               observed.push_back({{"provider",c.providerName.toUri()},{"authenticated",c.authenticationEvidence.trustSchemaValidated},
-                {"signer",c.authenticationEvidence.signerIdentity},{"status",c.ack.getStatus()},{"message",stringPayload(c.ack.getPayload())}});
+                {"signer",c.authenticationEvidence.signerIdentity},{"status",c.ack.getStatus()},
+                {"message",stringPayload(c.ack.getPayload())},
+                {"request_id",c.requestId.toUri()},{"service",c.serviceName.toUri()}});
               try {
                 const auto j=Json::parse(stringPayload(c.ack.getPayload()));
                 const auto observedNs = unsignedField(j,"observed_ns");
-                const auto selectionNow = nowNs();
+                const int score=participationStudy && !excludeDeclined ? 1 :
+                  taskScore(attempt->task->description, j.at("available").get<bool>(),
+                                          resourceUnits(j,"compute_units"),
+                                          resourceUnits(j,"memory_units"));
+                if(score>0)++resourceEligible;
+                const bool excludedHere=excludeDeclined && attempt->excluded.count(c.providerName);
+                if(excludedHere)++excluded;
                 if(c.authenticationEvidence.trustSchemaValidated
                    && c.authenticationEvidence.signerIdentity==c.providerName.toUri() && certs.count(c.providerName)
                    && c.ack.getStatus() && j.at("task") == taskJson(attempt->task->description)
+                   && (!excludeDeclined || observedNs >= attempt->begin)
                    && observedNs <= selectionNow && selectionNow - observedNs < TTL_NS
-                   && (participationStudy ||
-                       taskScore(attempt->task->description, j.at("available").get<bool>(),
-                                 resourceUnits(j,"compute_units"),
-                                 resourceUnits(j,"memory_units")) > 0)) selected.push_back(c);
+                   && (!requireResources || score>0) && !excludedHere) selected.push_back(c);
               }catch(...){}
             }
             std::sort(selected.begin(),selected.end(),[&](const auto& a,const auto& b) {
@@ -331,12 +410,24 @@ int main(int argc,char** argv) try {
                 resourceUnits(right,"compute_units"), resourceUnits(right,"memory_units"));
               return leftScore == rightScore ? a.providerName < b.providerName : leftScore > rightScore;
             });
+            const size_t remaining = selected.size();
             if(selected.size()>1)selected.resize(1);
             {std::lock_guard<std::mutex> lock(attempt->selectionMutex);
              attempt->ackDecisionComplete=true;
              if(!selected.empty())attempt->selected=selected.front().providerName;}
-            records.write({{"event","ack_selection"},{"sequence",attempt->task->sequence},{"attempt",attempt->index},
-              {"candidates",observed},{"selected",selected.empty()?"":selected.front().providerName.toUri()},{"mono_ns",nowNs()}});
+            Json record{{"event","ack_selection"},{"sequence",attempt->task->sequence},
+              {"attempt",attempt->index},{"candidates",observed},
+              {"selected",selected.empty()?"":selected.front().providerName.toUri()},
+              {"mono_ns",selectionNow}};
+            if (excludeDeclined) {
+              Json excludedNames = Json::array();
+              for (const auto& name : attempt->excluded) excludedNames.push_back(name.toUri());
+              record.update(Json{{"filter_resources",filterResources},{"exclude_declined",true},
+                {"excluded",excludedNames},{"candidate_count",observed.size()},
+                {"resource_eligible",resourceEligible},{"excluded_count",excluded},
+                {"remaining",remaining}});
+            }
+            records.write(record);
             return selected;
           }),std::max<int>(1,(task->deadline-now)/1000000),timeout,response,
           nsf::tlv::FirstResponding);

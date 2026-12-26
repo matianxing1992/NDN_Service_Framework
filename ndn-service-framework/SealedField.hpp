@@ -1,6 +1,7 @@
 #ifndef NDNSF_SEALED_FIELD_HPP
 #define NDNSF_SEALED_FIELD_HPP
 
+#include <cstdint>
 #include <string>
 #include <vector>
 

@@ -136,7 +136,9 @@ int main(int argc,char** argv) try {
           decision.payload = ndn::Buffer(feedback.begin(), feedback.end());
         else
           decision.message = feedback;
-        records.write({{"event","ack_handler"},{"provider",identity.toUri()},{"state",j},{"mono_ns",now}});
+        records.write({{"event","ack_handler"},{"provider",identity.toUri()},{"state",j},
+                       {"decision_status",decision.status},{"ack_all",ackAll},
+                       {"invocation_v3",request.isInvocationV3()},{"mono_ns",now}});
         return decision;
       }),nsf::ServiceProvider::RequestHandler([&, generation](const ndn::Name&,const ndn::Name&,const ndn::Name&,
           const ndn::Name& requestId,const nsf::RequestMessage& request) {
@@ -159,6 +161,7 @@ int main(int argc,char** argv) try {
         records.write({{"event","execution"},{"provider",identity.toUri()},{"request_id",requestId.toUri()},
                        {"registration_generation", generation->load()},
                        {"request_mode", request.getRequestMode()},
+                       {"invocation_v3", request.isInvocationV3()},
                        {"command",stringPayload(payload)},{"task",taskRecord},
                        {"eligible",eligible},{"payload_valid",valid},
                        {"available",available},

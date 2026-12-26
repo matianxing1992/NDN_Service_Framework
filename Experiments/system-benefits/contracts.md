@@ -506,6 +506,50 @@ pilot独立保存并排除formal。freeze正式重复数、实用最小effect与
 pilot启动前列明候选cells与总运行/时间上限；达到上限仍不能支持正式设计时保留INCONCLUSIVE并报告设计缺口，不无限试跑。正式矩阵仅保留能回答E1–E3的预定对照，扩展须明确新问题且另冻结，不事后追逐有利区间。
 原始IP/data/signature/capture边界按既有analyzer检查，配置读取/统计版本绑定candidate。少数独立主表与一张必要边界图足够，具体图数不是验收条件。
 
+#### Task feedback in normal V3 invocation (Spec 300)
+
+The v2 study is opt-in. Run `run_dynamic.py --feedback-v2 --participation-study
+--comparison-condition task-busy --availability-profile fast --seed 29997
+--window-ms 60000 --period-ms 4700 --handler-ms 5 --output-dir PATH` for the pilot.
+Use `run_spec206_matrix.py --feedback-v2 --output-root PATH` for the frozen 12 blocks
+and `scripts/analyze-spec206-matrix.py PATH --feedback-v2` for independent replay.
+The v1 participation study keeps its existing two arms. A v2 block always contains
+three SOLICIT runs with the same task plan, traces, credentials and installed actors.
+
+| Arm | Provider `--ack-all` | User `--filter-resources` | User `--exclude-declined` |
+| --- | --- | --- | --- |
+| FEEDBACK | 0 | 1 | 1 |
+| ACK_ALL_USER_FILTER | 1 | 1 | 1 |
+| ACK_ALL | 1 | 0 | 1 |
+
+After trust, service, request, freshness and task checks, the resource gate
+retains eligible candidates. All arms choose the first remaining Provider in
+name order. Each submission snapshots the Providers that explicitly declined
+this task at admission. The set expires with the task. Only a completed empty
+selection or an authenticated, matching negative response with the exact
+`task ineligible at admission` error and input echo permits another submission.
+An unresolved selection or possible execution waits to the task deadline.
+The limit is three attempts, with a 250 ms ACK budget, a 600 ms attempt timer
+and a 2000 ms deadline measured from planned arrival.
+
+The `ndnsf-feedback-ablation-v2` manifest binds each run to its invocation,
+`exclude-confirmed-decline-v1`, post-selection wait, seed, installation,
+public certificates, topology and inputs. The native oracle matches
+`ack_handler` decisions to received candidates and replays `ack_selection`
+from observations and prior `attempt_settled` events. Counts precede truncation
+to one Provider. The callback timestamp measures the User's decision.
+`attempt_response` records the Data name, wire digest and payload digest.
+The oracle checks the full response name and execution order. Verification
+of the packet signature against the runtime leaf uses captured Data separately.
+
+`ndnsf-feedback-matrix-v2` freezes seeds and ordering. Each completed block
+needs the installed oracle, exit and cleanup receipts, and relay IP measurements
+in [t0, t1) for `ndnsf-feedback-reanalysis-v2`. The
+`ndnsf-feedback-matrix-summary-v2` primary contrast is FEEDBACK minus
+ACK_ALL_USER_FILTER in percentage points. Each block retains all 13 positions.
+Resample whole blocks. Count failed tasks at 2000 ms for the latency cost.
+Report observed IP bytes including forwarding and background traffic.
+
 ### CD-18 Continued permission-management comparison (T012)
 
 沿用nativecredential-cost/network/receiver/archiveoracle与原三方案；distributioncomparison与productionControllerrecovery分开。

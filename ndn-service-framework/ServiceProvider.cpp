@@ -79,6 +79,18 @@
 
 namespace {
 
+// Preserve best-effort cleanup on Asio versions without cancel(error_code&).
+void
+cancelTimerQuietly(boost::asio::steady_timer& timer)
+{
+  try {
+    timer.cancel();
+  }
+  catch (const boost::system::system_error&) {
+    // A failed cancellation must not prevent delivery of the final result.
+  }
+}
+
 // Only for synchronous checks over a batch that outlives the set.
 using ExactNameRefs = std::set<std::reference_wrapper<const ndn::Name>, std::less<ndn::Name>>;
 
@@ -2941,8 +2953,7 @@ namespace ndn_service_framework
 
         // Only the local variable now owns this completed train. Cancelling
         // its weak timer and erasing the map cannot form a self-reference.
-        boost::system::error_code ignored;
-        train->timer->cancel(ignored);
+        cancelTimerQuietly(*train->timer);
         m_sourceGoodputTrains.erase(found);
         std::array<std::chrono::steady_clock::time_point, ACTIVE_GOODPUT_SEGMENT_COUNT - 1> sentAt;
         const auto buildData = [&] (size_t index) {
@@ -9392,7 +9403,7 @@ namespace ndn_service_framework
         const auto timing = phaseTimingEnvEnabled() ? std::make_shared<CommitTiming>() : nullptr;
         const auto cursor = event.cursor;
         if (timing) timing->points[0] = timelineSteadyMicroseconds();
-        owner->m_face.getIoContext().dispatch(
+        boost::asio::dispatch(owner->m_face.getIoContext(),
             [registrationControl, submission, timing, event = std::move(event), retentionMs,
              pendingKey, lifecycle, deadline, releaseOwner] {
                 try {
@@ -11340,8 +11351,7 @@ namespace ndn_service_framework
             if (expiry) {
                 try {
                     boost::asio::post(expiry->get_executor(), [expiry] {
-                        boost::system::error_code error;
-                        expiry->cancel(error);
+                        cancelTimerQuietly(*expiry);
                     });
                 }
                 catch (...) {
@@ -14537,7 +14547,7 @@ namespace ndn_service_framework
         auto completion = std::make_shared<std::promise<bool>>();
         auto future = completion->get_future();
         auto publications = segments;
-        m_face.getIoContext().dispatch(
+        boost::asio::dispatch(m_face.getIoContext(),
             [this, completion, publications = std::move(publications),
              requestId, keyScope, freshness] {
                 try {
@@ -23923,8 +23933,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
           body.reset();
         }
         auto completion = std::move(m_completion);
-        boost::system::error_code timerError;
-        m_timer.cancel(timerError);
+        cancelTimerQuietly(m_timer);
         boost::asio::post(m_face.getIoContext(),
           [self = shared_from_this(), completion = std::move(completion),
            error = std::move(error), body = std::move(body)] () mutable {
@@ -24155,8 +24164,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
       {
         if (!m_completion) return;
         auto completion = std::move(m_completion);
-        boost::system::error_code timerError;
-        m_timer.cancel(timerError);
+        cancelTimerQuietly(m_timer);
         if (!m_current()) {
           key.reset();
           error = m_timeoutError;

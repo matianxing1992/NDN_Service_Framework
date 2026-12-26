@@ -8,6 +8,7 @@ import os
 import pwd
 import random
 import re
+import resource
 import shlex
 from pathlib import Path
 import shutil
@@ -27,6 +28,37 @@ IDENTITIES = {"gs": ["/example/hello/controller", "/example/hello/user"],
               "drone1": ["/example/hello/provider/A"], "drone2": ["/example/hello/provider/B"]}
 GROUP = "/example/hello/group/spec204"
 ARMS = ["SOLICIT", "ADS100", "ADS1000", "ADS_EVENT"]
+FEEDBACK_SCHEMA = "ndnsf-feedback-ablation-v2"
+FEEDBACK_ARMS = ("FEEDBACK", "ACK_ALL_USER_FILTER", "ACK_ALL")
+RETRY_POLICY = "exclude-confirmed-decline-v1"
+
+
+def feedback_order(seed):
+    arms = list(FEEDBACK_ARMS)
+    if seed % 4 in (1, 2):
+        arms[1:] = reversed(arms[1:])
+    offset = (seed // 4) % 3
+    return arms[offset:] + arms[:offset]
+
+
+def feedback_context(manifest, run):
+    fields = ("schema", "seed", "condition", "retry_policy", "post_selection_wait",
+              "recovery_condition", "clock_anchor", "task_plan", "availability_trace",
+              "window_ms", "period_ms", "dwell_ms", "handler_ms", "force_unavailable",
+              "logical_deadline_ms", "attempt_ms", "max_attempts", "ack_ms", "arm_order",
+              "ndn_certificates", "configuration", "topology", "git_head", "source_sha256")
+    labels = ["controller", *(run["id"] + suffix for suffix in
+                              ("-user", "-drone1", "-drone2", "-capture-relay-any"))]
+    return {"manifest": {key: manifest[key] for key in fields},
+            "commands": {name: manifest["commands"][name] for name in labels},
+            "actor_environment": {name: manifest["actor_environment"][name] for name in labels},
+            "run": {key: value for key, value in run.items() if key != "record_oracle"}}
+
+
+def usage():
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return {"mono_ns": time.monotonic_ns(), "user_s": children.ru_utime,
+            "system_s": children.ru_stime, "max_child_rss_kib": children.ru_maxrss}
 
 
 def availability_traces(profile, window_ms, seed):
@@ -143,6 +175,25 @@ def stop_link_trace(ndn, active):
 
 
 def run(args, parser):
+    started = usage()
+    root = Path(args.workspace).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    output = Path(args.output_dir).resolve()
+    with (root / ".active.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        output.mkdir(parents=True, exist_ok=False)
+        try:
+            run_locked(args, parser, root, output, lock, started)
+        except BaseException as error:
+            if args.feedback_v2 and not lock.closed:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                save(output / "manifest.json", {"schema": FEEDBACK_SCHEMA, "status": "PARTIAL",
+                     "seed": args.seed, "first_failure": str(error), "workspace_unlocked": True,
+                     "started": started, "ended": usage()})
+            raise
+
+
+def run_locked(args, parser, root, output, lock, started):
     from mininet.topo import Topo
     from minindn.minindn import Minindn
     from minindn.apps.app_manager import AppManager
@@ -151,12 +202,6 @@ def run(args, parser):
     from minindn.helpers.nfdc import Nfdc
     from minindn.util import getPopen
 
-    root = Path(args.workspace).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    lock = (root / ".active.lock").open("a")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    output = Path(args.output_dir).resolve()
-    output.mkdir(parents=True, exist_ok=False)
     task_classes = ("compute", "compute", "memory", "memory")
     task_plan = {
         "version": 1, "window_ms": args.window_ms, "period_ms": args.period_ms,
@@ -197,7 +242,8 @@ def run(args, parser):
     origin_path.unlink(missing_ok=True)
     policy, trust = output / "hello.policies", output / "trust-schema.conf"
     shutil.copy2(REPO / "examples/hello.policies", policy)
-    seed = seed_keys(root, fixed_root=True)
+    authority = root / "feedback" if args.feedback_v2 else root
+    seed = seed_keys(authority, fixed_root=True, runtime_signing=args.feedback_v2)
     prepare_trust_schema(seed, trust, svs_group="spec204")
     tls = prepare_tls(root) if cross_baselines else None
     topo = Topo()
@@ -205,9 +251,7 @@ def run(args, parser):
         topo.addHost(name)
     for left, right in [("gs", "relay"), ("relay", "drone1"), ("relay", "drone2")]:
         topo.addLink(left, right, delay="10ms", loss=0, bw=1000)
-    ndn = Minindn(parser=parser, controller=None, topo=topo, workDir=str(root / "nodes"))
-    if ndn.args.resultDir:
-        raise ValueError("--result-dir would move reusable state")
+    ndn = None
     now_before, wall, now_after = time.monotonic_ns(), time.time_ns(), time.monotonic_ns()
     manifest = {"schema": "ndnsf-dynamic205-v2", "status": "PARTIAL", "seed": args.seed,
                 "task_plan": {"file": task_plan_path.name, "sha256": digest(task_plan_path)},
@@ -249,6 +293,25 @@ def run(args, parser):
         manifest["capture_policy"] = "relay any interface; count each observed link transmission"
     sources = list(HERE.glob("*.cpp")) + list(HERE.glob("*.hpp")) + list(HERE.glob("*.py")) + [HERE / "wscript"]
     sources.extend([HERE.parent/"targeted-invocation/common.hpp",HERE.parent/"targeted-invocation/run_minindn.py"])
+    if args.feedback_v2:
+        sources.append(REPO / "scripts/analyze-spec206-matrix.py")
+        manifest.update(schema=FEEDBACK_SCHEMA, retry_policy=RETRY_POLICY,
+                        arm_order=feedback_order(args.seed), started=started,
+                        topology={"links": [["gs", "relay"], ["relay", "drone1"],
+                                            ["relay", "drone2"]], "mbps": 1000,
+                                  "delay_ms": 10, "loss_percent": 0})
+        manifest.pop("baseline_attempt_ms")
+        certs = [seed / "root.cert", *sorted(seed.glob("leaf-*.cert"))]
+        manifest["ndn_certificates"] = {p.name: digest(p) for p in certs}
+        for cert in certs:
+            shutil.copyfile(cert, output / cert.name)
+        owner = pwd.getpwuid(REPO.stat().st_uid).pw_name
+        diff = subprocess.check_output(["runuser", "-u", owner, "--", "git", "-C", str(REPO),
+                                        "diff", "--binary", "HEAD", "--", "ndn-service-framework",
+                                        "examples", "Experiments/system-benefits",
+                                        "Experiments/targeted-invocation", "wscript",
+                                        "scripts/analyze-spec206-matrix.py"])
+        manifest["tracked_diff_sha256"] = hashlib.sha256(diff).hexdigest()
     manifest["source_sha256"] = {p.name: digest(p) for p in sources}
     if cross_baselines:
         baseline_sources = [HERE.parent / "NDN_NSC" / (role + ".cpp")
@@ -277,10 +340,12 @@ def run(args, parser):
                 manifest["libraries"][str(Path(word).resolve())] = digest(word)
     manifest["configuration"] = {p.name: digest(p) for p in [policy, trust]}
     manifest["contract_sha256"] = digest(HERE / "contracts.md")
-    manifest["inherited_environment"] = {k: v for k, v in os.environ.items() if k.startswith(("NDNSF_", "NDN_"))}
+    manifest["inherited_environment"] = {
+        k: (hashlib.sha256(v.encode()).hexdigest() if args.feedback_v2 else v)
+        for k, v in os.environ.items() if k.startswith(("NDNSF_", "NDN_"))}
     children = []
     nfd_manager, controller, writer = None, None, None
-    generation = root / "controller-generation.state"
+    generation = authority / "controller-generation.state"
     generation_lock = Path(str(generation) + ".lock")
 
     def launch(node, label, command, extra_env=None):
@@ -294,13 +359,15 @@ def run(args, parser):
             env["NDN_LOG"] = "ndn_service_framework.*=WARN"
         if label == "controller":
             env["NDN_LOG"] = "ndn_service_framework.*=INFO"
-            env.update(controller_environment(root, generation))
+            env.update(controller_environment(authority, generation))
         if extra_env:
             env.update(extra_env)
         if node.name in ("gs", "drone1", "drone2"):
             owned = keychain_environment(seed / node.name)
             env.update({key: owned[key] for key in ("NDN_CLIENT_PIB", "NDN_CLIENT_TPM")})
         manifest.setdefault("actor_environment", {})[label] = env
+        if args.feedback_v2:
+            manifest.setdefault("commands", {})[label] = list(command)
         proc = getPopen(node, command, envDict=env, stdout=handle, stderr=subprocess.STDOUT)
         children.append((label, proc, handle))
         return proc, log
@@ -427,8 +494,14 @@ def run(args, parser):
                     raise RuntimeError(cleanup_errors[0])
 
     try:
+        ndn = Minindn(parser=parser, controller=None, topo=topo, workDir=str(root / "nodes"))
+        if ndn.args.resultDir:
+            Minindn.resultDir = None
+            raise ValueError("--result-dir would move reusable state")
         ndn.start()
-        nfd_manager = AppManager(ndn, ndn.net.hosts, Nfd, logLevel="WARN")
+        nfd_manager = AppManager(ndn, [], Nfd)
+        for node in ndn.net.hosts:
+            nfd_manager.startOnNode(node, logLevel="WARN")
         routing = NdnRoutingHelper(ndn.net, "udp", "link-state")
         for owner, prefixes in IDENTITIES.items():
             routing.addOrigin([ndn.net[owner]], prefixes + [GROUP])
@@ -455,8 +528,35 @@ def run(args, parser):
             if cross_baselines:
                 Nfdc.setStrategy(node, "/muas", Nfdc.STRATEGY_BEST_ROUTE)
             listing = node.cmd("nfdc strategy list")
-            (output / (node.name + "-routing.txt")).write_text(listing + node.cmd("nfdc fib list")
-                + node.cmd("nfdc route list") + node.cmd("tc qdisc show"))
+            fib = node.cmd("nfdc fib list")
+            routing_file = output / (node.name + "-routing.txt")
+            faces = node.cmd("nfdc face list")
+            routes = listing + fib + node.cmd("nfdc route list") + faces + node.cmd("tc qdisc show")
+            if args.feedback_v2:
+                neighbors = routing.getNeighborIP(node)
+                for peer, address in neighbors.items():
+                    name = node.connectionsTo(ndn.net[peer])[0][0].name
+                    qdisc = node.cmd("tc qdisc show dev " + name)
+                    classes = node.cmd("tc class show dev " + name)
+                    routes += f"interface={name} peer={peer} ip={address}\n" + qdisc + classes
+                    if ("qdisc htb 5:" not in qdisc or "netem 10: parent 5:1" not in qdisc
+                            or not re.search(r"delay 10(?:\.0+)?ms\b", qdisc)
+                            or re.search(r"loss (?!0(?:\.0+)?%)", qdisc)
+                            or not re.search(r"class htb 5:1 .*rate (1Gbit|1000Mbit) ", classes)):
+                        raise RuntimeError(f"invalid link {name}: {qdisc} {classes}")
+                for owner, prefixes in IDENTITIES.items():
+                    if node.name == owner:
+                        continue
+                    address = neighbors[owner if node.name == "relay" else "relay"]
+                    for prefix in prefixes:
+                        hop = re.search(r"^\s*" + re.escape(prefix)
+                                        + r"\s+nexthops=\{faceid=(\d+)", fib, re.M)
+                        if not hop or not re.search(r"\bfaceid=" + hop[1] + r"\b.*remote=udp4?://"
+                                                    + re.escape(address) + r":", faces):
+                            raise RuntimeError(f"wrong FIB path {node.name} {prefix} via {address}")
+            routing_file.write_text(routes)
+            if args.feedback_v2:
+                manifest.setdefault("routing", {})[routing_file.name] = digest(routing_file)
             for prefix, strategy in [("/example/hello", "best-route"), (GROUP, "multicast")]:
                 lines = [line for line in listing.splitlines() if "prefix=" + prefix + " " in line]
                 if len(lines) != 1 or "/strategy/" + strategy + "/" not in lines[0]:
@@ -467,7 +567,9 @@ def run(args, parser):
         if "NDNSF_CONTROLLER_VERSION generation=" not in log.read_text(errors="replace"):
             raise RuntimeError("controller generation ownership unavailable; preserve existing writer lock")
         writer = generation_lock.read_bytes()
-        if args.participation_study:
+        if args.feedback_v2:
+            arms = manifest["arm_order"]
+        elif args.participation_study:
             base_arms = ["FEEDBACK", "ACK_ALL"]
             offset = args.seed % len(base_arms)
             arms = base_arms[offset:] + base_arms[:offset]
@@ -488,12 +590,15 @@ def run(args, parser):
         if cross_baselines and args.arm == "SOLICIT":
             manifest["arm_scope"] = "ndnsf-only"
         for index, mode in enumerate(arms):
+            arm_start = usage()
             if comparison:
                 origin_path.write_text("0\n")
             else:
                 origin_path.unlink(missing_ok=True)
             label = f"b{args.seed}-d{args.dwell_ms}-p{args.period_ms}-{mode}"
-            native_mode = "SOLICIT" if mode in ("FEEDBACK", "ACK_ALL") else mode
+            native_mode = "SOLICIT" if mode in FEEDBACK_ARMS else mode
+            ack_all = mode in ("ACK_ALL", "ACK_ALL_USER_FILTER")
+            filter_resources = mode in ("FEEDBACK", "ACK_ALL_USER_FILTER")
             # Unique actor instance across trace conditions and retries.
             session = str(time.time_ns())
             group = GROUP + "/" + hashlib.sha256((label+session).encode()).hexdigest()[:16]
@@ -529,7 +634,7 @@ def run(args, parser):
                          "--handler-ms",str(args.handler_ms),"--force-unavailable","1" if args.force_unavailable else "0",
                          "--records", str(output / (label + "-" + node_name + ".jsonl"))]
                         + (["--task-busy", "1"] if args.comparison_condition == "task-busy" else [])
-                        + (["--ack-all", "1"] if mode == "ACK_ALL" else [])
+                        + (["--ack-all", str(int(ack_all))] if args.feedback_v2 or ack_all else [])
                         + (["--availability-trace", str(output / trace_references[provider_index]["file"]),
                             "--window-ms", str(args.window_ms)]
                            if trace_references and args.comparison_condition != "offline" else []))
@@ -542,7 +647,9 @@ def run(args, parser):
                     "--period-ms",str(args.period_ms),
                     "--task-plan",str(task_plan_path),
                     "--records", str(output / (label + "-user.jsonl"))]
-                    + (["--participation-study", "1"] if args.participation_study else []))
+                    + (["--participation-study", "1"] if args.participation_study else [])
+                    + (["--exclude-declined", "1", "--filter-resources", str(int(filter_resources))]
+                       if args.feedback_v2 else []))
                 wait_marker(user, log, "SPEC204_USER_WARM_READY")
                 if args.recovery_condition != "none":
                     for provider in providers:
@@ -570,6 +677,10 @@ def run(args, parser):
                 for provider in reversed(providers):
                     if stop(provider):
                         raise RuntimeError("provider shutdown failed")
+            except Exception as error:
+                if args.feedback_v2:
+                    manifest.setdefault("first_failure", str(error))
+                raise
             finally:
                 time.sleep(.25)
                 for peer, capture in zip(capture_peers, captures):
@@ -583,6 +694,11 @@ def run(args, parser):
                         raise RuntimeError("capture exit/drop qualification failed")
             manifest["runs"].append({"id": label, "arm": mode, "session": session, "group": group,
                                      "origin_ns": origin, "user_exit": user.returncode})
+            if args.feedback_v2:
+                manifest["runs"][-1].update(ack_all=ack_all, filter_resources=filter_resources,
+                                            exclude_declined=True, started=arm_start, ended=usage())
+                capture_record = manifest["capture"][label + "-relay-any"]
+                capture_record["sha256"] = digest(output / capture_record["pcap"])
             save(output / "manifest.json", manifest)
             if comparison and not args.participation_study:
                 continue  # Existing cross-system comparisons use their independent oracle.
@@ -601,13 +717,17 @@ def run(args, parser):
                 receipt["context"]["manifest"]["clock_anchor"] = manifest["clock_anchor"]
             if trace_references:
                 receipt["context"]["manifest"]["availability_trace"] = manifest["availability_trace"]
+            if args.feedback_v2:
+                receipt["context"] = feedback_context(manifest, manifest["runs"][-1])
             if receipt["binary_sha256"] != manifest["binaries"][oracle]:
                 raise RuntimeError("installed archive oracle changed during run")
             result = subprocess.run([oracle, "--manifest", str(output / "manifest.json"),
                                      "--run-id", label], capture_output=True, text=True,
                                     timeout=60, env=dict(os.environ, LD_LIBRARY_PATH="/usr/local/lib"))
             oracle_log = output / (label + "-record-oracle.log")
-            oracle_log.write_text(result.stdout + result.stderr)
+            oracle_log.write_text(result.stdout if args.feedback_v2 else result.stdout + result.stderr)
+            if args.feedback_v2 and result.stderr:
+                (output / (label + "-record-oracle.stderr")).write_text(result.stderr)
             receipt.update({"exit": result.returncode, "output": oracle_log.name,
                             "output_sha256": digest(oracle_log)})
             manifest["runs"][-1]["record_oracle"] = receipt
@@ -633,7 +753,7 @@ def run(args, parser):
                 raise RuntimeError("incomplete native archive qualification")
             manifest["status"] = "RUN_COMPLETE"
     except Exception as error:
-        manifest["first_failure"] = str(error)
+        manifest.setdefault("first_failure", str(error))
         raise
     finally:
         for label, proc, handle in reversed(children):
@@ -655,6 +775,8 @@ def run(args, parser):
                             manifest["status"]="PARTIAL"
             if controller and controller.poll() is not None and writer is not None:
                 verify_writer_released(generation_lock, writer)
+                if args.feedback_v2:
+                    manifest["writer_released"] = True
             if generation.exists():
                 shutil.copy2(generation, output / generation.name)
         except Exception as error:
@@ -662,14 +784,30 @@ def run(args, parser):
             manifest["status"] = "PARTIAL"
         finally:
             try:
-                ndn.stop()
+                if ndn is not None:
+                    ndn.stop()
+                    if args.feedback_v2:
+                        manifest["network_stopped"] = True
             except Exception as error:
                 manifest.setdefault("cleanup_errors", []).append("network stop: "+str(error))
                 manifest["status"]="PARTIAL"
             finally:
-                save(output / "manifest.json", manifest)
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 lock.close()
+                if args.feedback_v2:
+                    before, wall, after = time.monotonic_ns(), time.time_ns(), time.monotonic_ns()
+                    manifest.update(workspace_unlocked=True, ended=usage(),
+                                    final_clock_anchor={"wall_ns": wall, "mono_ns": (before + after) // 2,
+                                                        "uncertainty_ns": (after - before) // 2})
+                    bad = [child["label"] for child in manifest["children"] if child["exit"] != 0]
+                    if bad:
+                        manifest.setdefault("cleanup_errors", []).append("nonzero exits: " + str(bad))
+                    if manifest.get("cleanup_errors"):
+                        manifest["status"] = "PARTIAL"
+                        manifest.setdefault("first_failure", manifest["cleanup_errors"][0])
+                save(output / "manifest.json", manifest)
+    if args.feedback_v2 and manifest["status"] != "RUN_COMPLETE":
+        raise RuntimeError(manifest.get("first_failure", "incomplete feedback run"))
     print("DYNAMIC_CELL_COMPLETE", output, flush=True)
 
 
@@ -686,6 +824,8 @@ if __name__ == "__main__":
     parser.add_argument("--arm", choices=ARMS + ["ADS_COARSE", "NSC", "GRPC", "FEEDBACK", "ACK_ALL"])
     parser.add_argument("--participation-study", action="store_true",
                         help="paired 2-second task-feedback/ACK-all ablation")
+    parser.add_argument("--feedback-v2", action="store_true",
+                        help="matched provider filtering, user filtering and ACK-all study")
     parser.add_argument("--spec207-coarse", action="store_true",
                         help="paired SOLICIT/ADS_COARSE comparison")
     parser.add_argument("--comparison-condition", choices=("offline", "busy", "stable", "task-busy"),
@@ -696,7 +836,16 @@ if __name__ == "__main__":
                         default="none")
     parser.add_argument("--handler-ms",type=int,choices=(5,80,800),default=5)
     parser.add_argument("--force-unavailable",action="store_true")
-    args, _ = parser.parse_known_args()
+    args, extra = parser.parse_known_args()
+    if any(option.split("=")[0] == "--result-dir" for option in extra):
+        parser.error("--result-dir would move reusable state")
+    if args.feedback_v2 and (not args.participation_study or args.arm or extra
+                             or args.availability_profile != "fast" or args.dwell_ms
+                             or args.recovery_condition not in ("none", "prepared")
+                             or args.force_unavailable or args.comparison_attempt_ms != 600):
+        parser.error("feedback v2 requires complete fast participation study with fixed budgets")
+    if args.arm in FEEDBACK_ARMS and not args.participation_study:
+        parser.error("feedback arms require --participation-study")
     if args.arm in ("NSC", "GRPC") and args.comparison_condition is None:
         parser.error("NSC/GRPC arms require --comparison-condition")
     if args.spec207_coarse and args.comparison_condition not in ("task-busy", "offline"):
