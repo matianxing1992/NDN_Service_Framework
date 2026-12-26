@@ -148,6 +148,8 @@ def parse_verify(text: str) -> dict:
     scenario = None
     failure = None
     notes = []
+    cancellation = None
+    first_rejections = []
     for line in text.splitlines():
         if line.startswith("SCENARIO "):
             scenario = line[len("SCENARIO "):].strip()
@@ -161,11 +163,42 @@ def parse_verify(text: str) -> dict:
                 "raw": line[len("FAILURE "):].strip(),
             }
         elif line.startswith("NOTE "):
-            notes.append(line[len("NOTE "):])
-    if failure is not None:
-        for note in notes:
-            if note.startswith("failure-what="):
-                failure["what"] = note[len("failure-what="):]
+            note = line[len("NOTE "):]
+            notes.append(note)
+            if note.startswith("scenario=") and scenario is None:
+                scenario = note.split()[0].split("=", 1)[1]
+            # probe NOTE: "failure code=... domain=... boundary=... what=..."
+            if note.startswith("failure code=") and failure is None:
+                fields = dict(part.split("=", 1) for part in note.split()[1:] if "=" in part)
+                failure = {
+                    "code": fields.get("code"),
+                    "domain": fields.get("domain"),
+                    "boundary": fields.get("boundary"),
+                    "what": " ".join(note.split("what=", 1)[1].split()) if "what=" in note else None,
+                    "raw": note,
+                }
+        if "NDNSF_DI_NATIVE_CANCELLATION_RECEIPT" in line:
+            fields = dict(part.split("=", 1) for part in line.split() if "=" in part)
+            cancellation = {
+                "requestId": fields.get("requestId"),
+                "expected": int(fields.get("expected", 0)),
+                "fenced": int(fields.get("fenced", 0)),
+                "drained": int(fields.get("drained", 0)),
+            }
+        if ("NDNSF_DI_PLACEMENT_CANDIDATE_REJECTED" in line or
+                "NDNSF_DI_TRAINING_CANDIDATE_REJECTED" in line or
+                "NDNSF_DI_NATIVE_PROVIDER_TRAINING_NOT_AUTHORIZED" in line):
+            match = re.search(r"reason=(.*)$", line)
+            first_rejections.append({
+                "marker": ("PLACEMENT_CANDIDATE_REJECTED"
+                           if "PLACEMENT_CANDIDATE_REJECTED" in line else
+                           "TRAINING_CANDIDATE_REJECTED"
+                           if "TRAINING_CANDIDATE_REJECTED" in line else
+                           "TRAINING_NOT_AUTHORIZED"),
+                "detail": (match.group(1).strip() if match else line.strip())[:400],
+            })
+    if failure is not None and cancellation is not None:
+        failure["cancellationReceipt"] = cancellation
     points = timestamped_lines(text)
     marker = lambda name, after=None: first_ts(
         [(ts, line) for ts, line in points
@@ -190,7 +223,8 @@ def parse_verify(text: str) -> dict:
         "selection_accepted_ts": marker("NDNSF_DI_NATIVE_SELECTION_ACCEPTED", core_timer),
     }
     return {"checks": checks, "report": report, "lifecycle": lifecycle,
-            "scenario": scenario, "failure": failure, "notes": notes}
+            "scenario": scenario, "failure": failure, "notes": notes,
+            "cancellationReceipt": cancellation, "firstRejections": first_rejections}
 
 
 def lifecycle_deltas(lifecycle: dict) -> dict:
@@ -417,6 +451,48 @@ def transfer_summary(transfers: list[dict]) -> dict:
     return result
 
 
+def provider_suffix(identity: str) -> str:
+    """Map a Provider identity to the short statistics/log suffix used by the
+    launcher: /example/hello/provider3 -> 3, /example/hello/provider -> 0."""
+    match = re.search(r"provider(\d*)$", identity or "")
+    if not match:
+        return ""
+    return match.group(1) if match.group(1) else "0"
+
+
+def summarize_round_statistics(evidence: Path, round_entries: list[dict]) -> None:
+    """Attach cumulative and per-round Provider request rows.
+
+    The launcher snapshots each round's cumulative `provider-statistics-*.jsonl`
+    under `evidence/round-<i>/`.  A request row belongs to the first round whose
+    snapshot mentions its requestId; rows new in round i are that round's work.
+    """
+    seen: set[tuple[str, str]] = set()
+    for entry in round_entries:
+        directory = evidence / f"round-{entry['round']}"
+        files = sorted(directory.glob("provider-statistics-*.jsonl"))
+        if (directory / "provider-statistics.jsonl").is_file():
+            files.append(directory / "provider-statistics.jsonl")
+        requests = []
+        for stats in files:
+            label = stats.stem.replace("provider-statistics-", "").lstrip("-") or "0"
+            for row in summarize_statistics(stats):
+                key = (row.get("requestId") or "", str(row.get("role") or ""))
+                row["statisticsFile"] = f"round-{entry['round']}/{stats.name}"
+                row["providerLabel"] = label
+                row["newInRound"] = key not in seen
+                if row["newInRound"]:
+                    seen.add(key)
+                requests.append(row)
+        entry["providerRequests"] = requests
+        new_rows = [row for row in requests if row["newInRound"]]
+        entry["newRequests"] = len(new_rows)
+        entry["newRequestWallMs"] = round(sum(row["wallMs"] or 0 for row in new_rows), 3)
+        entry["newRequestProcessCpuMs"] = round(sum(row["processCpuMs"] or 0 for row in new_rows), 3)
+        entry["newPublicationObjects"] = sum(row["publication"]["objects"] for row in new_rows)
+        entry["newReceiveObjects"] = sum(row["receive"]["objects"] for row in new_rows)
+
+
 def summarize_statistics(path: Path) -> list[dict]:
     rows = []
     for line in read_text(path).splitlines():
@@ -514,6 +590,8 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
                 "failedChecks": [c for c in (parsed_eval or {}).get("checks", []) if not c["passed"]],
             }
         round_entries.append(entry)
+    if round_entries:
+        summarize_round_statistics(evidence, round_entries)
     prefix = Path(record.get("prefix", "")) if record.get("prefix") else None
     binaries = {}
     if prefix is not None:
@@ -617,6 +695,10 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
     for row in trainer_rows:
         role = str(row["role"])
         phase_split[role] = {name: phase_ms(row["phases"], name) for name in phase_names}
+    resources = record.get("resources") or {}
+    provider_resources = {}
+    for identity, sample in (resources.get("providers") or {}).items():
+        provider_resources[provider_suffix(identity)] = sample
     result = {
         "workRoot": str(path),
         "candidate": candidate,
@@ -649,9 +731,10 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
         },
         "evaluate": evaluate,
         "rounds": round_entries,
-        "scenario": verify.get("scenario") or ("normal" if verify.get("failure") is None
-                                               else "unknown"),
+        "scenario": (verify.get("scenario") or record.get("scenario") or "normal"),
         "failure": verify.get("failure"),
+        "cancellationReceipt": verify.get("cancellationReceipt"),
+        "firstRejections": verify.get("firstRejections") or [],
         "lifecycleMs": lifecycle_deltas(verify["lifecycle"]),
         "requests": trainer_rows,
         "allRequests": requests,
@@ -659,6 +742,7 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
         "c4": expected,
         "phaseSplitMs": phase_split,
         "workerUsage": worker_summary,
+        "providerResources": provider_resources,
         "cleanup": {
             "leftoverProcesses": (record.get("cleanup", {}) or {}).get("leftover_processes"),
             "nfdProcesses": (record.get("cleanup", {}) or {}).get("nfd_processes"),
@@ -691,9 +775,15 @@ def render_table(result: dict) -> str:
     failure = result.get("failure")
     if failure:
         lines.append(f"- failure: code={failure.get('code')} domain={failure.get('domain')} "
-                     f"boundary={failure.get('boundary')} requestId={failure.get('requestId')}")
+                     f"boundary={failure.get('boundary')}")
         if failure.get("what"):
             lines.append(f"- failure detail: {failure['what']}")
+        cancellation = failure.get("cancellationReceipt")
+        if cancellation:
+            lines.append(f"- cancellation receipt: expected={cancellation['expected']} "
+                         f"fenced={cancellation['fenced']} drained={cancellation['drained']}")
+    for rejection in result.get("firstRejections") or []:
+        lines.append(f"- first rejection [{rejection['marker']}]: {rejection['detail']}")
     lines.append(f"- verify: seconds={fmt(result['verify']['seconds'], 3)} "
                  f"REPORT total={report.get('total')} passed={report.get('passed')} "
                  f"failed={report.get('failed')} first_failure={report.get('first_failure')}")
