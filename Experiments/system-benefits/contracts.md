@@ -515,6 +515,10 @@ Use `run_spec206_matrix.py --feedback-v2 --output-root PATH` for the frozen 12 b
 and `scripts/analyze-spec206-matrix.py PATH --feedback-v2` for independent replay.
 The v1 participation study keeps its existing two arms. A v2 block always contains
 three SOLICIT runs with the same task plan, traces, credentials and installed actors.
+After key reconciliation v2 selects the Controller's EC leaf as the default for
+its identity on all three endpoints. The Controller launcher verifies the pinned
+certificate. User and Provider retain their RSA credentials for NAC-ABE and use
+separate EC signing keys. Verify actual packet signers against the public leaves.
 
 | Arm | Provider `--ack-all` | User `--filter-resources` | User `--exclude-declined` |
 | --- | --- | --- | --- |

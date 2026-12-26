@@ -225,6 +225,9 @@ def validate_feedback_archive(directory, manifest, tasks):
         require(references["files"][i] == {"file": path.name, "producer": trace["producer"],
                                            "sha256": digest(path)}
                 and json.loads(path.read_text()) == trace, "feedback trace mismatch")
+    controller = Path(manifest["actor_environment"]["controller"]["NDNSF_CONTROLLER_CERT_FILE"])
+    require(controller.name.endswith("-ecdsa.cert") and
+            controller.name in manifest["ndn_certificates"], "missing Controller signing pin")
     require(manifest["commands"]["controller"][:3] == [
         "/usr/local/bin/App_ServiceController", "--controller-prefix", "/example/hello/controller"],
         "controller command changed")

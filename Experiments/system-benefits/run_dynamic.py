@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Installed native actors in real MiniNDN; deterministic local availability."""
 import argparse
+import base64
 import fcntl
 import hashlib
 import json
@@ -21,7 +22,7 @@ import time
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent / "targeted-invocation"))
-from run_minindn import (controller_environment, verify_writer_released, seed_keys, prepare_trust_schema, keychain_environment,
+from run_minindn import (certificate_info, ndnsec, controller_environment, verify_writer_released, seed_keys, prepare_trust_schema, keychain_environment,
                          prepare_tls, wait_marker, stop, digest, save, records)
 
 IDENTITIES = {"gs": ["/example/hello/controller", "/example/hello/user"],
@@ -31,6 +32,24 @@ ARMS = ["SOLICIT", "ADS100", "ADS1000", "ADS_EVENT"]
 FEEDBACK_SCHEMA = "ndnsf-feedback-ablation-v2"
 FEEDBACK_ARMS = ("FEEDBACK", "ACK_ALL_USER_FILTER", "ACK_ALL")
 RETRY_POLICY = "exclude-confirmed-decline-v1"
+
+
+def pin_feedback_controller(seed):
+    """Match the Controller's pinned signing key on all peers after seed reconciliation."""
+    identity = IDENTITIES["gs"][0]
+    matches = [p for p in seed.glob("leaf-*-ecdsa.cert")
+               if certificate_info(p)["identity"] == identity]
+    if len(matches) != 1:
+        raise RuntimeError("missing or ambiguous feedback Controller signing certificate")
+    cert = matches[0]
+    # seed_keys verifies the issuer, EC key type and local private-key ownership.
+    # Only the Controller default changes. User and Provider still receive via RSA.
+    for node in IDENTITIES:
+        ndnsec(seed / node, ["cert-install", "-I", "-f", str(cert)])
+        actual = ndnsec(seed / node, ["cert-dump", "-i", identity])
+        if base64.b64decode(actual) != base64.b64decode(cert.read_bytes()):
+            raise RuntimeError("feedback Controller signer mismatch on " + node)
+    return cert
 
 
 def feedback_order(seed):
@@ -244,6 +263,7 @@ def run_locked(args, parser, root, output, lock, started):
     shutil.copy2(REPO / "examples/hello.policies", policy)
     authority = root / "feedback" if args.feedback_v2 else root
     seed = seed_keys(authority, fixed_root=True, runtime_signing=args.feedback_v2)
+    controller_cert = pin_feedback_controller(seed) if args.feedback_v2 else None
     prepare_trust_schema(seed, trust, svs_group="spec204")
     tls = prepare_tls(root) if cross_baselines else None
     topo = Topo()
@@ -360,6 +380,8 @@ def run_locked(args, parser, root, output, lock, started):
         if label == "controller":
             env["NDN_LOG"] = "ndn_service_framework.*=INFO"
             env.update(controller_environment(authority, generation))
+            if controller_cert:
+                env["NDNSF_CONTROLLER_CERT_FILE"] = str(controller_cert)
         if extra_env:
             env.update(extra_env)
         if node.name in ("gs", "drone1", "drone2"):

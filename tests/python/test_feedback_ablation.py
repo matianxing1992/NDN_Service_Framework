@@ -417,3 +417,34 @@ def test_relay_counts_each_observation_only_inside_half_open_window(tmp_path, mo
     capture["drops"] = 1
     with pytest.raises(ValueError, match="incomplete relay capture"):
         analyzer.capture_bytes(tmp_path, manifest, run, 10)
+
+
+def test_pin_only_the_controller_and_require_peer_readback(tmp_path, monkeypatch):
+    import run_dynamic as runner
+
+    controller = "/example/hello/controller"
+    leaf = tmp_path / "leaf-6-ecdsa.cert"
+    leaf.write_bytes(b"RUNEU0E=")
+    for name in ["leaf-0-ecdsa.cert", "leaf-6.cert"]:
+        (tmp_path / name).write_bytes(b"UlNB")
+    owners = {leaf.name: controller, "leaf-0-ecdsa.cert": "/example/hello/user"}
+    monkeypatch.setattr(runner, "certificate_info", lambda p: {"identity": owners[p.name]})
+    installed = {}
+
+    def ndnsec(home, args):
+        if args[0] == "cert-install":
+            assert args[1:] == ["-I", "-f", str(leaf)]
+            installed[home.name] = leaf.read_bytes()
+        else:
+            assert args == ["cert-dump", "-i", controller]
+            return installed[home.name]
+
+    monkeypatch.setattr(runner, "ndnsec", ndnsec)
+    assert runner.pin_feedback_controller(tmp_path) == leaf
+    assert sorted(installed) == ["drone1", "drone2", "gs"]
+    monkeypatch.setattr(runner, "ndnsec", lambda home, args: b"UlNB")
+    with pytest.raises(RuntimeError, match="signer mismatch"):
+        runner.pin_feedback_controller(tmp_path)
+    owners["leaf-0-ecdsa.cert"] = controller
+    with pytest.raises(RuntimeError, match="ambiguous"):
+        runner.pin_feedback_controller(tmp_path)
