@@ -4900,6 +4900,7 @@ private:
       [this](const ndn::Name&,
              const ndn::Name&,
              const ndn_service_framework::RequestMessage&) {
+        NDN_LOG_INFO("UAV_LOCAL_CAMERA_STATUS_ENTRY service=" << localCameraStatusServiceName());
         return makeResponse(true, encodeFields(cameraStatusFields()));
       });
 
@@ -5436,6 +5437,9 @@ private:
       guardAck(incidentAckHandler),
       guardRole([this, parseIncidentEvidence](ndn_service_framework::ServiceProvider::CollaborationContext& context,
                                     const ndn_service_framework::RequestMessage& request) {
+        NDN_LOG_INFO("UAV_INCIDENT_ANALYZE_ENTRY role=" << context.role()
+                     << " requester=" << context.requesterName()
+                     << " request_id=" << context.sessionId());
         const char* injectedFailure = std::getenv("NDNSF_SPEC176_FAILURE_CASE");
         const std::string failureCase = injectedFailure == nullptr ?
           std::string() : std::string(injectedFailure);

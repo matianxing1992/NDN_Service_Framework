@@ -4183,6 +4183,30 @@ public:
       if (jobNumber == 1) {
         firstEvidence = evidence;
       }
+      std::optional<ndn::Name> pinnedDetector;
+      if (failureCase == "fallback-enabled") {
+        if (const char* requested = std::getenv("NDNSF_TEST_INCIDENT_DETECTOR")) {
+          const auto value = std::string(requested);
+          const auto gsPin = m_config.groundStationIdentity;
+          const auto cPin = droneIdentity(m_config, "C");
+          if (value == gsPin.toUri()) {
+            pinnedDetector = gsPin;
+          }
+          else if (value == cPin.toUri()) {
+            pinnedDetector = cPin;
+          }
+          else {
+            publishStatus("SPEC176_INCIDENT_TEST_JOB_RESULT job=" +
+                          std::to_string(jobNumber) +
+                          " ok=false reason=invalid-incident-detector-pin");
+            return false;
+          }
+        }
+      }
+      NDN_LOG_INFO("SPEC176_TEST_JOB_DETECTOR_PIN job=" << jobNumber
+                   << " pin=" << (pinnedDetector ? pinnedDetector->toUri() :
+                                                   std::string("none"))
+                   << " evidence_digest=" << evidence.contentDigest);
 
       UavIncidentRecord incident;
       incident.incidentId = incidentId;
@@ -4203,7 +4227,7 @@ public:
           return false;
         }
       }
-      if (!beginIncidentAnalysis(incident, &reason)) {
+      if (!beginIncidentAnalysis(incident, &reason, pinnedDetector)) {
         publishStatus("SPEC176_INCIDENT_TEST_JOB_RESULT job=" +
                       std::to_string(jobNumber) + " ok=false reason=" + reason);
         return false;
@@ -4294,7 +4318,8 @@ public:
 
   /** Start one finite, data-centric incident collaboration on the existing User. */
   bool
-  beginIncidentAnalysis(UavIncidentRecord incident, std::string* reason = nullptr)
+  beginIncidentAnalysis(UavIncidentRecord incident, std::string* reason = nullptr,
+                        std::optional<ndn::Name> pinnedDetector = std::nullopt)
   {
     if (!m_user || incident.incidentId.empty() || incident.currentAttemptId.empty() ||
         incident.evidence.empty()) {
@@ -4331,11 +4356,13 @@ public:
       CapabilityParticipant(ndn::Name evidenceProducer,
                             UavDetectorRequirement detectorRequirement,
                             bool fallbackEnabled,
-                            ndn::Name fallbackProvider)
+                            ndn::Name fallbackProvider,
+                            std::optional<ndn::Name> pinnedDetector = std::nullopt)
         : m_evidenceProducer(std::move(evidenceProducer))
         , m_detectorRequirement(std::move(detectorRequirement))
         , m_fallbackEnabled(fallbackEnabled)
         , m_fallbackProvider(std::move(fallbackProvider))
+        , m_pinnedDetector(std::move(pinnedDetector))
       {
       }
 
@@ -4418,7 +4445,8 @@ public:
             std::optional<UavDetectorCandidate> fallbackCandidate;
             for (const auto& candidate : candidates) {
               if (candidate.serviceName != role.service ||
-                  candidate.providerName == m_evidenceProducer) {
+                  candidate.providerName == m_evidenceProducer ||
+                  (m_pinnedDetector && candidate.providerName != *m_pinnedDetector)) {
                 continue;
               }
               const auto parsed = parseDetectorCandidate(candidate);
@@ -4496,6 +4524,7 @@ public:
       UavDetectorRequirement m_detectorRequirement;
       bool m_fallbackEnabled = false;
       ndn::Name m_fallbackProvider;
+      std::optional<ndn::Name> m_pinnedDetector;
     };
 
     const auto evidence = incident.evidence.front();
@@ -4558,7 +4587,7 @@ public:
       std::string(failureCaseEnv) == "fallback-enabled";
     plan.participantSelector = std::make_shared<CapabilityParticipant>(
       evidence.producerIdentity, detectorRequirement, fallbackEnabled,
-      m_config.groundStationIdentity);
+      m_config.groundStationIdentity, pinnedDetector);
 
     const auto requestPayload = bufferFromString(encodeFields({
       {"mission_id", incident.missionId}, {"incident_id", incident.incidentId},
@@ -6546,6 +6575,9 @@ private:
       [this, parseFallbackEvidence](
         ndn_service_framework::ServiceProvider::CollaborationContext& context,
         const ndn_service_framework::RequestMessage& request) {
+        NDN_LOG_INFO("GS_INCIDENT_ANALYZE_ENTRY role=" << context.role()
+                     << " requester=" << context.requesterName()
+                     << " request_id=" << context.sessionId());
         const auto payload = request.getPayload();
         const auto fields = decodeFields(std::string(
           reinterpret_cast<const char*>(payload.data()), payload.size()));
