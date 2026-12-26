@@ -9,6 +9,7 @@
 #include <ndn-cxx/data.hpp>
 #include <ndn-cxx/encoding/block.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
+#include <ndn-cxx/security/key-params.hpp>
 #include <ndn-cxx/security/verification-helpers.hpp>
 
 #include <cstdio>
@@ -59,25 +60,21 @@ writeWire(const std::filesystem::path& path, const ndn::Block& wire)
   require(output.good(), "cannot write oracle wire");
 }
 
-int
-seedOriginalPackets(const std::filesystem::path& root, const ndn::Name& producer)
+using OriginalPacket = std::pair<ndn::Name, std::vector<uint8_t>>;
+using OriginalPacketSet = std::vector<OriginalPacket>;
+
+constexpr std::size_t SEGMENT_BYTES = 4000;
+
+OriginalPacketSet
+signOriginalPackets(const ndn::Name& producer,
+                    const ndn::security::Identity& identity,
+                    ndn::KeyChain& keys,
+                    const std::vector<uint8_t>& payload)
 {
   using namespace ndn_service_framework;
-  require(!producer.empty(), "Producer prefix must be complete and non-root");
-  // Never overwrite another run, follow a symlink, or remove evidence on failure.
-  require(::mkdir(root.c_str(), 0700) == 0, "seed root must be a fresh directory");
-  std::filesystem::create_directory(root / "originals");
-  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
-  const auto identity = keys.createIdentity(producer);
-  const auto certificate = identity.getDefaultKey().getDefaultCertificate();
-  writeWire(root / "producer.cert", certificate.wireEncode());
-  {
-    std::ofstream producerRecord(root / "producer-prefix.txt");
-    producerRecord << producer.toUri(ndn::name::UriFormat::CANONICAL) << '\n';
-    producerRecord.close();
-    require(producerRecord.good(), "cannot write Producer identity record");
-  }
-  const std::vector<uint8_t> payload(12000, 0x5a);
+  require(!payload.empty() && payload.size() % SEGMENT_BYTES == 0,
+          "original payload must contain complete segments");
+  const uint64_t segmentCount = payload.size() / SEGMENT_BYTES;
   const std::string representation = "{\"encoding\":\"raw\",\"segmentBytes\":4000}";
   PublishedContentName semantics;
   semantics.kind = ContentDataKind::Blob;
@@ -87,47 +84,146 @@ seedOriginalPackets(const std::filesystem::path& root, const ndn::Name& producer
     .append(makeNamingDigestComponent(computeNamingDigest("ndnsf-naming/representation",
       {{1, 5, std::vector<uint8_t>(representation.begin(), representation.end())}})))
     .append("DATA");
-  checkNamingNameSize(ndn::Name(prefix).appendSegment(2));
-  std::vector<std::pair<ndn::Name, std::vector<uint8_t>>> packets;
-  std::ofstream index(root / "packets.tsv");
-  for (uint64_t segment = 0; segment < 3; ++segment) {
+  checkNamingNameSize(ndn::Name(prefix).appendSegment(segmentCount - 1));
+  OriginalPacketSet packets;
+  packets.reserve(segmentCount);
+  for (uint64_t segment = 0; segment < segmentCount; ++segment) {
     ndn::Data data(ndn::Name(prefix).appendSegment(segment));
-    data.setFinalBlock(ndn::name::Component::fromSegment(2));
+    data.setFinalBlock(ndn::name::Component::fromSegment(segmentCount - 1));
     data.setFreshnessPeriod(ndn::time::milliseconds(0));
-    data.setContent(ndn::span<const uint8_t>(payload.data() + segment * 4000, 4000));
+    data.setContent(ndn::span<const uint8_t>(
+      payload.data() + segment * SEGMENT_BYTES, SEGMENT_BYTES));
     keys.sign(data, ndn::security::signingByIdentity(producer));
     require(producer.isPrefixOf(data.getName()) &&
             ndn::security::verifySignature(data, identity.getDefaultKey()),
             "Producer signature or namespace mismatch");
     const auto& wire = data.wireEncode();
     packets.emplace_back(data.getName(), std::vector<uint8_t>(wire.begin(), wire.end()));
-    writeWire(root / "originals" / (std::to_string(segment) + ".wire"), wire);
-    index << data.getName().toUri(ndn::name::UriFormat::CANONICAL) << '\t'
-          << sha256Hex(packets.back().second) << '\t' << segment << ".wire\n";
+  }
+  return packets;
+}
+
+void
+writeOriginalSet(const std::filesystem::path& root,
+                 const ndn::Name& producer,
+                 const ndn::security::Certificate& certificate,
+                 const OriginalPacketSet& packets)
+{
+  require(std::filesystem::create_directory(root / "originals"),
+          "original packet set must be a fresh directory");
+  writeWire(root / "producer.cert", certificate.wireEncode());
+  {
+    std::ofstream producerRecord(root / "producer-prefix.txt");
+    producerRecord << producer.toUri(ndn::name::UriFormat::CANONICAL) << '\n';
+    producerRecord.close();
+    require(producerRecord.good(), "cannot write Producer identity record");
+  }
+  std::ofstream index(root / "packets.tsv");
+  for (std::size_t segment = 0; segment < packets.size(); ++segment) {
+    const auto& wire = packets[segment].second;
+    const ndn::Block block(ndn::span<const uint8_t>(wire.data(), wire.size()));
+    writeWire(root / "originals" / (std::to_string(segment) + ".wire"), block);
+    index << packets[segment].first.toUri(ndn::name::UriFormat::CANONICAL) << '\t'
+          << sha256Hex(wire) << '\t' << segment << ".wire\n";
   }
   index.close();
   require(index.good(), "cannot write original packet index");
-  for (const std::string replica : {"r1", "r2"}) {
-    StorageCapability capacity;
-    capacity.repoNode = "/spec201/" + replica;
-    capacity.freeBytes = 1U << 20;
-    const auto storePath = root / replica;
-    {
-      RepoCore store(capacity, std::make_shared<FilesystemRepoStoreBackend>(storePath.string()));
-      for (const auto& packet : packets) {
-        store.putDataPacket(packet.first.toUri(ndn::name::UriFormat::CANONICAL), packet.second);
-        require(store.getDataPacket(packet.first.toUri()) == packet.second,
+}
+
+void
+storeOriginalSet(const std::filesystem::path& storePath,
+                 const std::string& repoNode,
+                 const OriginalPacketSet& packets,
+                 std::optional<std::size_t> missing = std::nullopt)
+{
+  StorageCapability capacity;
+  capacity.repoNode = repoNode;
+  capacity.freeBytes = 1U << 20;
+  {
+    RepoCore store(capacity, std::make_shared<FilesystemRepoStoreBackend>(storePath.string()));
+    for (std::size_t segment = 0; segment < packets.size(); ++segment) {
+      if (segment != missing) {
+        const auto name = packets[segment].first.toUri(ndn::name::UriFormat::CANONICAL);
+        store.putDataPacket(name, packets[segment].second);
+        require(store.getDataPacket(name) == packets[segment].second,
                 "replica changed original wire");
       }
     }
-    {
-      RepoCore reopened(capacity, std::make_shared<FilesystemRepoStoreBackend>(storePath.string()));
-      for (const auto& packet : packets)
-        require(reopened.getDataPacket(packet.first.toUri()) == packet.second,
+  }
+  {
+    RepoCore reopened(capacity, std::make_shared<FilesystemRepoStoreBackend>(storePath.string()));
+    for (std::size_t segment = 0; segment < packets.size(); ++segment) {
+      const auto name = packets[segment].first.toUri(ndn::name::UriFormat::CANONICAL);
+      if (segment != missing) {
+        require(reopened.getDataPacket(name) == packets[segment].second,
                 "replica restart changed original wire");
+      }
+      else {
+        require(!reopened.hasDataPacket(name),
+                "replica restart exposed an original packet that was not put");
+      }
     }
   }
+}
+
+std::vector<uint8_t>
+makeSegmentedPayload(uint8_t first, uint8_t second, uint8_t third)
+{
+  std::vector<uint8_t> payload;
+  payload.reserve(3 * SEGMENT_BYTES);
+  const uint8_t fills[] = {first, second, third};
+  for (const uint8_t fill : fills) {
+    payload.insert(payload.end(), SEGMENT_BYTES, fill);
+  }
+  return payload;
+}
+
+int
+seedOriginalPackets(const std::filesystem::path& root, const ndn::Name& producer)
+{
+  require(!producer.empty(), "Producer prefix must be complete and non-root");
+  // Never overwrite another run, follow a symlink, or remove evidence on failure.
+  require(::mkdir(root.c_str(), 0700) == 0, "seed root must be a fresh directory");
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto identity = keys.createIdentity(producer);
+  const auto certificate = identity.getDefaultKey().getDefaultCertificate();
+  const std::vector<uint8_t> payload(3 * SEGMENT_BYTES, 0x5a);
+  const auto packets = signOriginalPackets(producer, identity, keys, payload);
+  writeOriginalSet(root, producer, certificate, packets);
+  for (const std::string replica : {"r1", "r2"}) {
+    storeOriginalSet(root / replica, "/spec201/" + replica, packets);
+  }
   std::cout << "ORIGINAL_PACKET_SEED_PASS packets=" << packets.size() << " replicas=2\n";
+  return 0;
+}
+
+int
+seedRetrievalCases(const std::filesystem::path& root, const ndn::Name& producer)
+{
+  require(!producer.empty(), "Producer prefix must be complete and non-root");
+  // Never overwrite another run, follow a symlink, or remove evidence on failure.
+  require(::mkdir(root.c_str(), 0700) == 0, "seed root must be a fresh directory");
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto identity = keys.createIdentity(producer, ndn::EcKeyParams());
+  require(identity.getDefaultKey().getKeyType() == ndn::KeyType::EC,
+          "retrieval Producer identity must use ECDSA");
+  const auto certificate = identity.getDefaultKey().getDefaultCertificate();
+  const auto packetsA = signOriginalPackets(
+    producer, identity, keys, makeSegmentedPayload(0x41, 0x42, 0x43));
+  const auto packetsB = signOriginalPackets(
+    producer, identity, keys, makeSegmentedPayload(0x51, 0x52, 0x53));
+  require(packetsA.front().first != packetsB.front().first,
+          "retrieval object names must be content-distinct");
+  require(std::filesystem::create_directory(root / "A"),
+          "retrieval object directory must be fresh");
+  require(std::filesystem::create_directory(root / "B"),
+          "retrieval object directory must be fresh");
+  writeOriginalSet(root / "A", producer, certificate, packetsA);
+  writeOriginalSet(root / "B", producer, certificate, packetsB);
+  storeOriginalSet(root / "A" / "r1", "/retrieval/A/r1", packetsA);
+  storeOriginalSet(root / "A" / "r2", "/retrieval/A/r2", packetsA, 1);
+  storeOriginalSet(root / "B" / "r1", "/retrieval/B/r1", packetsB);
+  std::cout << "RETRIEVAL_CASE_SEED_PASS objects=2 stores=3\n";
   return 0;
 }
 
@@ -219,6 +315,8 @@ main(int argc, char** argv)
       }
       if (std::string(argv[1]) == "--seed-original-packets")
         return seedOriginalPackets(argv[2], ndn::Name(argv[3]));
+      if (std::string(argv[1]) == "--seed-retrieval-cases")
+        return seedRetrievalCases(argv[2], ndn::Name(argv[3]));
       if (std::string(argv[1]) == "--verify-original-packets")
         return verifyOriginalPackets(argv[2], argv[3]);
     }
@@ -229,7 +327,9 @@ main(int argc, char** argv)
   }
   if (argc != 1) {
     std::cerr << "Usage: DistributedRepoExactPacketTest [--seed-original-packets ROOT PRODUCER | "
-                 "--verify-original-packets ROOT FETCH_DIR | --inspect-existing-packet STORE NAME]\n";
+                 "--seed-retrieval-cases ROOT PRODUCER | "
+                 "--verify-original-packets ROOT FETCH_DIR | "
+                 "--inspect-existing-packet STORE NAME]\n";
     return 2;
   }
   auto directory = (std::filesystem::temp_directory_path() /
