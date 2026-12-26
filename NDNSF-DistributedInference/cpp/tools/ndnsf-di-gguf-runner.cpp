@@ -850,8 +850,14 @@ serveIncrementally(LlamaContextOwner& contextOwner, llama_model* model,
     llama_batch_free(batch);
     if (status != 0)
       throw std::runtime_error("incremental decode failed");
+#ifdef LLAMA_QWEN4_STAGE_EXPERIMENT
     const auto* values = stage.returnsResiduals ? llama_get_embeddings_nextn(context) :
                                                   llama_get_logits_ith(context, -1);
+#else
+    if (stage.returnsResiduals)
+      throw std::runtime_error("stage residuals require a Qwen4 stage-enabled llama.cpp build");
+    const auto* values = llama_get_logits_ith(context, -1);
+#endif
     const auto count = stage.returnsResiduals ?
       static_cast<std::uint32_t>(tokens.size() * residualWidth) :
       static_cast<std::uint32_t>(vocabularySize);
