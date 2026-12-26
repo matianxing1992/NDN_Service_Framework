@@ -1379,9 +1379,9 @@ runPrepare(const PrepareArguments& options)
       providerIdentities.size())
     throw std::runtime_error("every Provider identity of one work root must be distinct");
   const bool isQwen = options.dataset == "qwen";
-  if (isQwen && (options.dataDirectory.empty() || replicas != 2 ||
+  if (isQwen && (options.dataDirectory.empty() || (replicas != 1 && replicas != 2) ||
                  options.mode != "sync-dp" || options.adamwResume))
-    throw std::invalid_argument("Qwen requires --data-dir and two sync-dp Providers");
+    throw std::invalid_argument("Qwen requires --data-dir and one or two sync-dp Providers");
   if (!isQwen && replicas > 1 &&
       std::find(kSupportedSteps.begin(), kSupportedSteps.end(), options.steps) == kSupportedSteps.end())
     throw std::runtime_error("a multi-Provider layout needs --steps 1, 2 or 4");
@@ -1408,7 +1408,7 @@ runPrepare(const PrepareArguments& options)
   // Graphs and catalogs.
   std::optional<qwen_probe::Recipe> recipe;
   if (isQwen)
-    recipe = qwen_probe::readRecipe(options.dataDirectory);
+    recipe = qwen_probe::readRecipe(options.dataDirectory, replicas);
   const std::string stem = isQwen ? "qwen-down-" + recipe->digest.substr(7) :
                            options.adamwResume ? "probe-adamw" : "probe";
   const auto dataPrefix = options.requesterIdentity + "/training/" + stem;
@@ -1706,7 +1706,7 @@ runPrepare(const PrepareArguments& options)
   NativeJson roleRows = NativeJson::array();
   for (std::uint64_t role = 0; role < replicas; ++role) {
     NativeJson stepRanges = NativeJson::array();
-    if (replicas > 1 && !fedAvg)
+    if ((replicas > 1 || isQwen) && !fedAvg)
       for (const auto& range : layout.roleStepRanges[role])
         stepRanges.push_back(NativeJson{{"begin", range.first}, {"count", range.second}});
     NativeJson receivers = NativeJson::array();
@@ -1880,7 +1880,7 @@ runPrepare(const PrepareArguments& options)
   if (fedAvg)
     std::cout << " --mode fedavg --rounds " << fedAvgLayout.rounds;
   else
-    std::cout << " --steps " << (replicas == 1 ? 4 : layout.steps);
+    std::cout << " --steps " << layout.steps;
   if (replicas > 1)
     std::cout << " --replicas " << replicas;
   if (options.adamwResume)
@@ -1941,14 +1941,12 @@ struct VerifyRole
   std::vector<std::pair<std::uint64_t, std::uint64_t>> stepRanges;
 };
 
-/** Resolve the roles of the requested replica degree from the probe manifest.
- *  A single role keeps the original derivation from `--steps`; a multi-role
- *  work root carries the exact per-role step table `prepare` wrote. */
+/** Only the synthetic single-role fixture can derive a new layout from --steps. */
 std::vector<VerifyRole>
 manifestRoles(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t steps)
 {
   std::vector<VerifyRole> roles;
-  if (replicas == 1) {
+  if (replicas == 1 && manifest.value("dataset", std::string{}) != "qwen") {
     VerifyRole role;
     role.providerIdentity = manifest.value("provider_identity", std::string{});
     const auto& shard = manifest.at("shard");
@@ -2319,6 +2317,8 @@ runVerify(const VerifyArguments& options)
     throw std::runtime_error("prepare and verify disagree about --adamw-resume");
   if (fedAvg && options.replicas < 2)
     throw std::runtime_error("a FedAvg plan needs at least two Provider roles");
+  if (isQwen)
+    qwen_probe::checkLayout(manifest, options.replicas, options.steps);
   const auto roles = fedAvg ? manifestFedAvgRoles(manifest, options.replicas, options.rounds)
                             : manifestRoles(manifest, options.replicas, options.steps);
   const auto baselinePath = root / "adamw-continuous.json";
@@ -2332,17 +2332,8 @@ runVerify(const VerifyArguments& options)
 
   const auto program = TrainingProgram::fromCanonicalJson(
     manifest.at("program_canonical_json").get<std::string>());
-  if (isQwen) {
+  if (isQwen)
     qwen_probe::checkModel(manifest, program);
-    for (const auto& role : roles) {
-      if (role.rows != options.steps * qwen_probe::BATCH)
-        throw std::runtime_error("Qwen shard row count differs from the step table");
-      for (std::size_t step = 0; step < role.stepRanges.size(); ++step)
-        if (role.stepRanges[step].first != step * qwen_probe::BATCH ||
-            role.stepRanges[step].second != qwen_probe::BATCH)
-          throw std::runtime_error("Qwen step must consume four consecutive local rows");
-    }
-  }
   const auto reference = isQwen ? qwen_probe::checkedJson(manifest, "reference") :
     nativeParseJson(readFile(manifest.at("reference").get<std::string>()));
   if (reference.value("schema", std::string{}) != kReferenceSchema)
@@ -2480,8 +2471,9 @@ runVerify(const VerifyArguments& options)
       }
       spec.steps.push_back(assignment);
     }
-    // Use one cap across replica degrees (K=5 on the four-step workload).
-    spec.accumulation = isQwen ? 1 : SHARD_ROWS / options.steps / BATCH_ROWS;
+    // Each Qwen role aggregates its own share of the fixed global batch.
+    spec.accumulation = isQwen ? qwen_probe::GLOBAL_BATCH / roles.size() / batchRows
+                               : SHARD_ROWS / options.steps / BATCH_ROWS;
   }
   if (options.checkCli) {
     writeDerivedRequesterConfig(options.requesterConfig, trainingCatalog,
@@ -2723,8 +2715,8 @@ runVerify(const VerifyArguments& options)
     return sizes;
   }();
 
-  // DP-specific properties of a multi-replica plan.
-  if (!fedAvg && roles.size() > 1) {
+  // Check the sealed layout for the Qwen control and all multi-replica DP runs.
+  if (!fedAvg && (roles.size() > 1 || isQwen)) {
     // The sealed training template the Providers executed is rebuilt here from
     // this request's own facts; the result reports the digest of the template
     // it committed, so an equal digest ties the executed plan to this spec.
@@ -2746,39 +2738,45 @@ runVerify(const VerifyArguments& options)
     report.check("dp-sealed-roles", roleNamesMatch,
                  "sealed role names are not trainer-0..trainer-N-1");
 
-    const auto edgeFor = [&plan] (const std::string& kind, const std::string& writer)
-      -> const NativeTrainingPlanEdgeV1* {
-      for (const auto& edge : plan.edges)
-        if (edge.operationKind == kind && edge.writers.size() == 1 &&
-            edge.writers.front() == writer)
-          return &edge;
-      return nullptr;
-    };
-    std::string edgeBoundary;
-    for (std::size_t index = 0; index < planRoles.size() && edgeBoundary.empty(); ++index) {
-      std::vector<std::string> readers;
-      for (std::size_t other = 0; other < planRoles.size(); ++other)
-        if (other != index)
-          readers.push_back(planRoles[other]);
-      const auto* gradient = edgeFor("GRADIENT", planRoles[index]);
-      if (gradient == nullptr)
-        edgeBoundary = "role " + planRoles[index] + " writes no GRADIENT edge";
-      else if (gradient->readers != readers)
-        edgeBoundary = "the GRADIENT edge of " + planRoles[index] +
-                       " does not name every other role as reader";
+    if (roles.size() == 1) {
+      report.check("dp-sealed-edges", plan.edges.empty(),
+                   "a single Provider must have no training edges");
     }
-    for (const auto& kind : {std::string("START"), std::string("DECISION"),
-                             std::string("ADVANCE")}) {
-      if (!edgeBoundary.empty())
-        break;
-      const std::vector<std::string> readers(planRoles.begin() + 1, planRoles.end());
-      const auto* edge = edgeFor(kind, planRoles.front());
-      if (edge == nullptr)
-        edgeBoundary = "the coordinator writes no " + kind + " edge";
-      else if (edge->readers != readers)
-        edgeBoundary = "the " + kind + " edge readers are not the non-coordinator roles";
+    else {
+      const auto edgeFor = [&plan] (const std::string& kind, const std::string& writer)
+        -> const NativeTrainingPlanEdgeV1* {
+        for (const auto& edge : plan.edges)
+          if (edge.operationKind == kind && edge.writers.size() == 1 &&
+              edge.writers.front() == writer)
+            return &edge;
+        return nullptr;
+      };
+      std::string edgeBoundary;
+      for (std::size_t index = 0; index < planRoles.size() && edgeBoundary.empty(); ++index) {
+        std::vector<std::string> readers;
+        for (std::size_t other = 0; other < planRoles.size(); ++other)
+          if (other != index)
+            readers.push_back(planRoles[other]);
+        const auto* gradient = edgeFor("GRADIENT", planRoles[index]);
+        if (gradient == nullptr)
+          edgeBoundary = "role " + planRoles[index] + " writes no GRADIENT edge";
+        else if (gradient->readers != readers)
+          edgeBoundary = "the GRADIENT edge of " + planRoles[index] +
+                         " does not name every other role as reader";
+      }
+      for (const auto& kind : {std::string("START"), std::string("DECISION"),
+                               std::string("ADVANCE")}) {
+        if (!edgeBoundary.empty())
+          break;
+        const std::vector<std::string> readers(planRoles.begin() + 1, planRoles.end());
+        const auto* edge = edgeFor(kind, planRoles.front());
+        if (edge == nullptr)
+          edgeBoundary = "the coordinator writes no " + kind + " edge";
+        else if (edge->readers != readers)
+          edgeBoundary = "the " + kind + " edge readers are not the non-coordinator roles";
+      }
+      report.check("dp-sealed-edges", edgeBoundary.empty(), edgeBoundary);
     }
-    report.check("dp-sealed-edges", edgeBoundary.empty(), edgeBoundary);
 
     std::string isolationBoundary;
     for (std::size_t index = 0; index < roles.size() && isolationBoundary.empty(); ++index) {
@@ -2799,10 +2797,11 @@ runVerify(const VerifyArguments& options)
     report.check("dp-committed-candidate", reloaded.parameterDigest == recomputed,
                  "delivered candidate digest " + reloaded.parameterDigest +
                  " does not describe the delivered parameters " + recomputed);
-    report.note("dp-role-agreement the sealed plan requires every member's Ready credential to "
-                "carry the same candidate digest and version; this probe observes the committed "
-                "version, the member count, the sealed plan and the delivered candidate table, "
-                "not the per-role credentials");
+    if (roles.size() > 1)
+      report.note("dp-role-agreement the sealed plan requires every member's Ready credential to "
+                  "carry the same candidate digest and version; this probe observes the committed "
+                  "version, the member count, the sealed plan and the delivered candidate table, "
+                  "not the per-role credentials");
   }
 
   if (!fedAvg && roles.size() > 1 && !isQwen) {
@@ -3256,7 +3255,7 @@ printUsage()
     << "  --data-dir (DP-2 30 steps or FedAvg-2 3 rounds) instead of the synthetic\n"
     << "  fixture. --adamw-resume requires synthetic DP-2 with four steps.\n"
     << "  --dataset qwen prepares recipe.json, train.onnx and predict.onnx from\n"
-    << "  --data-dir for DP-2. Verify with the step count printed by prepare.\n"
+    << "  --data-dir for DP-1 or DP-2. Verify with the step count printed by prepare.\n"
     << "  Pass the continuous run's restore-digest to --restore in a new process.\n";
 }
 
@@ -3406,8 +3405,9 @@ main(int argc, char** argv)
         return digits_probe::runVerify(digits);
       }
       if (options.dataset == "qwen") {
-        if (options.mode != "sync-dp" || options.replicas != 2 || options.steps < 2)
-          throw std::invalid_argument("Qwen requires --replicas 2 and the prepared DP step count");
+        if (options.mode != "sync-dp" || (options.replicas != 1 && options.replicas != 2) ||
+            options.steps < 2)
+          throw std::invalid_argument("Qwen requires DP-1 or DP-2 and the prepared step count");
         options.checkProgress = true;
         options.printResultDigest = true;
         return runVerify(options);

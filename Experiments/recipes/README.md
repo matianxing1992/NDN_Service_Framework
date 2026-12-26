@@ -760,7 +760,7 @@ qwen_routing() {
 qwen_routing prepare --data-dir "$DATA"
 sudo python3 -B Experiments/NDNSF_DI_InstalledTraining_Minindn.py \
   --prefix "$PREFIX" --providers 2 --dataset qwen --data-dir "$DATA" \
-  --actor-log '*=INFO' --work-root "$RUN" --keep-work-root
+  --actor-log '*=INFO' --check-progress --work-root "$RUN" --keep-work-root
 ```
 
 After both verification and evaluation pass, copy just the manifest and the three result
@@ -787,8 +787,8 @@ All other weights stay frozen. The shared origin of the prefix activations makes
 data-parallel experiment on prepared shards.
 
 The fixed [corpus](qwen-lora-routing.json) has 128 training, 24 validation and 32 test
-requests. With seed 294 the reference shuffles each class and splits it evenly between
-Providers. Each step uses four examples per Provider, one per class. A starts uniform in
+requests. With seed 294 the reference shuffles each class and splits it evenly into two
+shards. Each step takes four examples from each shard, one per class. A starts uniform in
 ±1/√3072 and B starts at zero. Validation selects the lowest conditional cross-entropy from
 the FP64 AdamW reference at 16, 32 or 48 steps and rates 0.001, 0.003, 0.01 or 0.03.
 The independent reference uses the original quantized projection output. Only the
@@ -796,3 +796,23 @@ parameters read from the distributed result go into the PEFT files. Keep
 `adapter_config.json`, `adapter_model.safetensors` and `routing.json` together. Preserve
 the separate result digest and training program for native SDK reload. Archive statistics
 before retiring the run credentials, temporary shards and activation files.
+
+### Compare training layouts and routing prompts
+
+For a single-Provider control, reuse the prepared directory, set `--providers 1` and
+choose fresh paths for the run, probe copy and exported adapter. The Provider accumulates
+both four-row microbatches before each update. With two Providers each handles one of
+those batches. Compare `phases.prepare.globalBatchDigests` in the two launcher records,
+then the parameter digest at each committed version, the final optimizer digest and
+the exported weights. The result envelopes bind different member counts.
+
+Run the following command on the two-Provider export. It starts a fresh full-model
+process for each combination of weights and prompt. The mapped prompt adds the four
+service definitions. The [32 paired scenes](qwen-lora-pairs.json) stay outside model
+selection. The report counts correct A–D choices, correct first tokens across the
+vocabulary, scenes with two correct choices and wins on the same requests. Confusion
+matrices use actual services as rows and predictions as columns, both in A–D order.
+
+```sh
+qwen_routing benchmark --adapter "$ADAPTER" --output "$HOST/paired-results.json"
+```

@@ -19,6 +19,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -264,6 +265,31 @@ def policy_text(controller: str, authority: str, user: str, providers: list[str]
         "}\n")
 
 
+def audit_qwen_batches(recipe: dict, paths: list[Path]) -> list[str]:
+    """Check each prepared global batch against the input recipe before starting actors."""
+    shards = [json.loads(path.read_bytes())["samples"] for path in paths]
+    local_rows = 8 // len(paths)
+    if any(len(rows) != recipe["steps"] * local_rows for rows in shards):
+        raise SystemExit("prepared Qwen shard length differs from the global batch schedule")
+    wire = struct.Struct("<4100f")  # 4096 features, four one-hot class values
+    digests = []
+    for step in range(recipe["steps"]):
+        begin = step * local_rows
+        actual = [row for rows in shards for row in rows[begin:begin + local_rows]]
+        expected = [row for rows in recipe["shards"] for row in rows[step * 4:step * 4 + 4]]
+        if len(expected) != 8:
+            raise SystemExit("incomplete Qwen source batch")
+        digest = hashlib.sha256()
+        for sample, source in zip(actual, expected):
+            label = [int(i == source["label"]) for i in range(4)]
+            packed = wire.pack(*sample["features"], *sample["labels"])
+            if packed != wire.pack(*source["x"], *label):
+                raise SystemExit(f"prepared Qwen batch differs from recipe at step {step + 1}")
+            digest.update(packed)
+        digests.append("sha256:" + digest.hexdigest())
+    return digests
+
+
 def distribute_shards(probe_root: Path, manifest: dict, providers: list[str],
                       directories: list[Path], arguments: dict[int, list[str]]) -> list[Path]:
     """Move the prepared files once, before any actor or fault injection starts."""
@@ -445,14 +471,14 @@ def main(argv: list[str] | None = None) -> int:
     elif args.dataset == "qwen":
         if args.no_hide_source_tree:
             raise SystemExit("Qwen actors must not see the routing corpus in the source tree")
-        if (args.mode != "sync-dp" or args.providers != 2 or args.scenario != "normal" or
+        if (args.mode != "sync-dp" or args.providers not in (1, 2) or args.scenario != "normal" or
                 args.verify_repeat != 1):
-            raise SystemExit("--dataset qwen requires one normal sync-dp run with --providers 2")
+            raise SystemExit("--dataset qwen requires a normal sync-dp run with 1 or 2 Providers")
         recipe_wire = (raw_inputs / "recipe.json").read_bytes()
         recipe_digest = digest_bytes(recipe_wire)
         recipe = json.loads(recipe_wire)
         steps = recipe.get("steps") if isinstance(recipe, dict) else None
-        del recipe, recipe_wire
+        del recipe_wire
         if type(steps) is not int or steps < 2:
             raise SystemExit("Qwen recipe.json must specify at least two integer steps")
         if args.steps is not None and args.steps != steps:
@@ -622,11 +648,15 @@ def main(argv: list[str] | None = None) -> int:
         per_role_arguments = {0: list(shared_provider_arguments)}
     manifest = json.loads((probe_root / "probe-manifest.json").read_text())
     if args.dataset == "qwen" and (manifest.get("dataset") != "qwen" or
+                                   manifest.get("replicas") != args.providers or
                                    manifest.get("layout_steps") != args.steps or
                                    manifest.get("recipe_digest") != recipe_digest):
         raise SystemExit("prepared Qwen manifest differs from recipe.json")
     local_shards = distribute_shards(probe_root, manifest, providers, provider_dirs,
                                      per_role_arguments)
+    if args.dataset == "qwen":
+        record["phases"]["prepare"]["globalBatchDigests"] = audit_qwen_batches(recipe, local_shards)
+        del recipe
     record["shard_isolation"] = {
         "provider_files": dict(zip(provider_nodes, map(str, local_shards))),
         "hidden_raw_tables": str(raw_inputs) if raw_inputs else None,

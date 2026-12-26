@@ -6,9 +6,12 @@ import argparse
 from importlib import import_module
 import json
 from pathlib import Path
+import resource
 import subprocess
 import sys
 import tempfile
+import time
+import unicodedata
 
 import numpy as np
 
@@ -20,11 +23,14 @@ from model_assets import file_digest, read_json, validate_manifest
 
 MODEL = read_json(HERE / "qwen3-0.6b-int4.json")
 CORPUS = HERE / "qwen-lora-routing.json"
+PAIRS = HERE / "qwen-lora-pairs.json"
 TARGET = "model.layers.27.mlp.down_proj"
 CODES = "ABCD"
 SERVICES = ["翻译", "摘要", "文字识别", "目标检测"]
 PROMPT = ("<|im_start|>system\n你是服务路由器。根据请求选择服务，只输出服务代码 A、B、C 或 D。"
           "<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+MAPPING = "，".join(f"{code} 表示{service}" for code, service in zip(CODES, SERVICES)) + "。"
+MAPPED_PROMPT = PROMPT.replace("<|im_end|>", MAPPING + "<|im_end|>", 1)
 
 
 def save(path, value):
@@ -52,11 +58,35 @@ def corpus():
     return splits
 
 
-def forward(args, examples, *, features=False, adapter=None):
+def paired_examples():
+    def normalized(text):
+        return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+
+    seen = {normalized(text) for split in corpus().values() for text, _ in split}
+    tables = read_json(PAIRS)
+    if set(tables) != {"AB", "CD"}:
+        raise ValueError("unexpected routing pair groups")
+    rows = []
+    for group in ("AB", "CD"):
+        if len(tables[group]) != 16:
+            raise ValueError("expected 16 scenes per routing pair group")
+        for pair in tables[group]:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError("each scene needs two requests")
+            for text, code in zip(pair, group):
+                key = normalized(text)
+                if not key or key in seen:
+                    raise ValueError("empty or repeated request in routing pairs")
+                seen.add(key)
+                rows.append((text, CODES.index(code)))
+    return rows
+
+
+def forward(args, examples, *, features=False, adapter=None, prompt=PROMPT):
     with tempfile.TemporaryDirectory() as temporary:
         inputs = Path(temporary) / "input.json"
         outputs = Path(temporary) / "output.json"
-        requests = [{"id": str(i), "prompt": PROMPT.format(text)}
+        requests = [{"id": str(i), "prompt": prompt.format(text)}
                     for i, (text, _) in enumerate(examples)]
         save(inputs, requests)
         command = [args.forward, "--asset-root", args.asset_root, "--input", inputs,
@@ -233,6 +263,19 @@ def write_peft(directory, parameters):
     writer(str(directory / "adapter_model.safetensors"), header, payloads)
 
 
+def score(rows, y):
+    logits = np.asarray([r["logits"] for r in rows])
+    full_nll = np.asarray([r["logsumexp"] for r in rows]) - logits[np.arange(len(y)), y]
+    top = np.asarray([r["top_id"] for r in rows])
+    predicted = logits.argmax(axis=1)
+    confusion = np.zeros((4, 4), dtype=np.int64)
+    np.add.at(confusion, (y, predicted), 1)
+    metrics = dict(count=len(y), correct=int(sum(predicted == y)), accuracy=accuracy(logits, y),
+                   ce=float(losses(logits, y).mean()), confusion=confusion.tolist(),
+                   unrestricted_correct=int(sum(top == y + 32)), unrestricted_nll=float(full_nll.mean()))
+    return metrics, logits
+
+
 def evaluate(args, directory, recipe):
     tables = corpus()["test"]
     y = np.asarray([label for _, label in tables])
@@ -242,19 +285,11 @@ def evaluate(args, directory, recipe):
     metrics = {}
     for mode, adapter in (("base", None), ("adapted", directory)):
         rows = forward(args, tables, adapter=adapter)
-        logits = np.asarray([r["logits"] for r in rows])
-        full_nll = np.asarray([r["logsumexp"] for r in rows]) - logits[np.arange(len(y)), y]
-        top = np.asarray([r["top_id"] for r in rows])
-        predicted = logits.argmax(axis=1)
-        confusion = np.zeros((4, 4), dtype=np.int64)
-        np.add.at(confusion, (y, predicted), 1)
-        metrics[mode] = dict(
-            count=len(y), correct=int(sum(predicted == y)), accuracy=accuracy(logits, y),
-            ce=float(losses(logits, y).mean()), confusion=confusion.tolist(),
-            unrestricted_correct=int(sum(top == y + 32)), unrestricted_nll=float(full_nll.mean()),
+        metrics[mode], logits = score(rows, y)
+        metrics[mode].update(
             max_probe_error=checked_error(logits, probe[mode], 1e-4, 1e-5),
             max_reference_error=checked_error(logits, recipe["reference"][mode]))
-        if not np.array_equal(predicted, np.argmax(probe[mode], axis=1)):
+        if not np.array_equal(logits.argmax(axis=1), np.argmax(probe[mode], axis=1)):
             raise ValueError("full Qwen and installed tail choose different services")
     if (metrics["adapted"]["ce"] >= metrics["base"]["ce"] or
             metrics["adapted"]["correct"] <= metrics["base"]["correct"]):
@@ -285,7 +320,9 @@ def export(args):
         raise ValueError("result differs from the installed training receipt")
     result = read_json(path)
     bindings = ("program_digest", "layout_digest", "initializer_digest", "frozen_base_digest")
-    if (result["schema"] != "ndnsf-di-training-result-v1" or result["member_count"] != 2 or
+    members = manifest["replicas"]
+    if (type(members) is not int or members not in (1, 2) or len(manifest["roles"]) != members or
+            result["schema"] != "ndnsf-di-training-result-v1" or result["member_count"] != members or
             result["final_version"] != recipe["steps"] or not result["optimizer_digest"] or
             any(manifest[key] != result[key] for key in bindings) or len(result["parameters"]) != 2):
         raise ValueError("unexpected training result binding")
@@ -302,6 +339,9 @@ def export(args):
         write_peft(stage, result["parameters"])
         metrics = evaluate(args, stage, recipe)
         receipt = dict(result_digest=digest, parameter_digest=result["parameter_digest"],
+                       member_count=members, steps=result["final_version"],
+                       program_digest=result["program_digest"],
+                       optimizer_digest=result["optimizer_digest"],
                        base_sha256=manifest["base_sha256"], recipe_digest=manifest["recipe_digest"],
                        weights_sha256=file_digest(stage / "adapter_model.safetensors"),
                        config_sha256=file_digest(stage / "adapter_config.json"),
@@ -310,6 +350,58 @@ def export(args):
         save(stage / "routing.json", receipt)
         stage.rename(args.adapter)
     print(json.dumps(receipt, ensure_ascii=False))
+
+
+def validate_adapter(directory):
+    receipt = read_json(directory / "routing.json")
+    if (receipt["base_sha256"] != MODEL["files"]["sourceModel"]["sha256"] or
+            receipt["weights_sha256"] != file_digest(directory / "adapter_model.safetensors") or
+            receipt["config_sha256"] != file_digest(directory / "adapter_config.json") or
+            receipt["prompt"] != PROMPT or receipt["services"] != dict(zip(CODES, SERVICES))):
+        raise ValueError("adapter differs from the verified routing export")
+    return receipt
+
+
+def benchmark(args):
+    receipt = validate_adapter(args.adapter)
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    examples = paired_examples()
+    y = np.asarray([label for _, label in examples])
+    prompts = {"private": PROMPT, "mapped": MAPPED_PROMPT}
+    conditions = {}
+    hits = {}
+    for name, prompt in prompts.items():
+        for model, adapter in (("base", None), ("lora", args.adapter)):
+            key = f"{model}_{name}"
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
+            start = time.perf_counter()
+            rows = forward(args, examples, adapter=adapter, prompt=prompt)
+            wall = time.perf_counter() - start
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            metrics, logits = score(rows, y)
+            predicted = logits.argmax(axis=1)
+            hits[key] = predicted == y
+            pairs = hits[key].reshape(-1, 2).all(axis=1)
+            metrics.update(predictions="".join(CODES[i] for i in predicted),
+                           top_ids=[r["top_id"] for r in rows],
+                           pairs_both_correct=int(pairs.sum()),
+                           wall_seconds=wall, user_seconds=after.ru_utime - before.ru_utime,
+                           system_seconds=after.ru_stime - before.ru_stime)
+            conditions[key] = metrics
+            print(key, metrics["correct"], "of", len(y), flush=True)
+    comparisons = []
+    for first, second in (("base_private", "lora_private"), ("base_mapped", "lora_mapped"),
+                          ("base_mapped", "lora_private")):
+        a, b = hits[first], hits[second]
+        comparisons.append(dict(first=first, second=second, both_correct=int(sum(a & b)),
+                                first_only=int(sum(a & ~b)), second_only=int(sum(~a & b)),
+                                both_wrong=int(sum(~a & ~b))))
+    save(args.output, dict(pairs_sha256=file_digest(PAIRS), corpus_sha256=file_digest(CORPUS),
+                           base_sha256=receipt["base_sha256"],
+                           result_digest=receipt["result_digest"],
+                           weights_sha256=receipt["weights_sha256"],
+                           prompts=prompts, conditions=conditions, comparisons=comparisons))
 
 
 def main():
@@ -323,6 +415,9 @@ def main():
     export_cli.add_argument("--data-dir", type=Path, required=True)
     export_cli.add_argument("--probe-root", type=Path, required=True)
     export_cli.add_argument("--adapter", type=Path, required=True)
+    bench = modes.add_parser("benchmark")
+    bench.add_argument("--adapter", type=Path, required=True)
+    bench.add_argument("--output", type=Path, required=True)
     predict = modes.add_parser("predict")
     predict.add_argument("--adapter", type=Path, required=True)
     predict.add_argument("--text", required=True)
@@ -332,13 +427,10 @@ def main():
         prepare(args)
     elif args.mode == "export":
         export(args)
+    elif args.mode == "benchmark":
+        benchmark(args)
     else:
-        receipt = read_json(args.adapter / "routing.json")
-        if (receipt["base_sha256"] != MODEL["files"]["sourceModel"]["sha256"] or
-                receipt["weights_sha256"] != file_digest(args.adapter / "adapter_model.safetensors") or
-                receipt["config_sha256"] != file_digest(args.adapter / "adapter_config.json") or
-                receipt["prompt"] != PROMPT or receipt["services"] != dict(zip(CODES, SERVICES))):
-            raise ValueError("adapter differs from the verified routing export")
+        validate_adapter(args.adapter)
         row, = forward(args, [(args.text, None)], adapter=args.adapter)
         label = int(np.argmax(row["logits"]))
         print(json.dumps(dict(code=CODES[label], service=SERVICES[label], **row),

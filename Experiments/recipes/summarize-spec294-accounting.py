@@ -861,6 +861,8 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
         "prefix": record.get("prefix"),
         "binaries": binaries,
         "preparationSeconds": prepared,
+        **({"globalBatchDigests": preparation["globalBatchDigests"]}
+           if "globalBatchDigests" in preparation else {}),
         "prepareCommand": preparation.get("command"),
         "prepareExit": preparation.get("exit"),
         "prepareDigests": dict(line.split(None, 1) for line in preparation.get("lines", [])

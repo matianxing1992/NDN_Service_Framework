@@ -7,6 +7,7 @@ namespace qwen_probe {
 constexpr std::size_t FEATURES = 4096;
 constexpr std::size_t CLASSES = 4;
 constexpr std::size_t BATCH = 4;
+constexpr std::size_t GLOBAL_BATCH = 2 * BATCH;
 constexpr std::size_t A_ELEMENTS = 2 * 3072;
 constexpr std::size_t B_ELEMENTS = 1024 * 2;
 constexpr char LAYER[] = "model.layers.27.mlp.down_proj";
@@ -97,7 +98,7 @@ struct Recipe
 };
 
 Recipe
-readRecipe(const std::filesystem::path& directory)
+readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
 {
   Recipe recipe;
   const auto wire = readFile(directory / "recipe.json");
@@ -116,8 +117,12 @@ readRecipe(const std::filesystem::path& directory)
   const auto steps = document.at("steps").get<std::uint64_t>();
   const auto& shards = document.at("shards");
   if (!shards.is_array() || shards.size() != 2 || steps < 2 ||
-      steps > std::numeric_limits<std::uint64_t>::max() / BATCH)
+      steps > std::numeric_limits<std::uint64_t>::max() / GLOBAL_BATCH)
     throw std::runtime_error("Qwen LoRA needs two shards and at least two updates");
+  for (const auto& samples : shards) {
+    if (!samples.is_array() || samples.size() != steps * BATCH)
+      throw std::runtime_error("Qwen source shard must have four rows per step");
+  }
   const auto& initial = document.at("initial");
   recipe.initial = {readValues(initial.at("A"), A_ELEMENTS, "A"),
                     readValues(initial.at("B"), B_ELEMENTS, "B")};
@@ -127,22 +132,23 @@ readRecipe(const std::filesystem::path& directory)
     throw std::runtime_error("Qwen LoRA must start with nonzero A and zero B");
 
   auto& layout = recipe.layout;
-  layout.replicas = 2;
+  layout.replicas = replicas;
   layout.steps = steps;
-  layout.rowsPerStep = 2 * BATCH;
-  layout.roleStepRows.resize(2);
-  layout.roleStepRanges.resize(2);
-  layout.roleRows.assign(2, steps * BATCH);
-  for (std::size_t role = 0; role < 2; ++role) {
-    const auto& samples = shards.at(role);
-    if (!samples.is_array() || samples.size() != steps * BATCH)
-      throw std::runtime_error("Qwen shard does not have four rows per step");
-    for (std::size_t begin = 0; begin < samples.size(); begin += BATCH) {
-      layout.roleStepRanges[role].emplace_back(begin, BATCH);
+  layout.rowsPerStep = GLOBAL_BATCH;
+  layout.roleStepRows.resize(replicas);
+  layout.roleStepRanges.resize(replicas);
+  const auto localRows = GLOBAL_BATCH / replicas;
+  layout.roleRows.assign(replicas, steps * localRows);
+  // Each step visits source 0 then source 1. With one Provider both
+  // microbatches are contiguous in its local shard and share one update.
+  for (std::size_t role = 0; role < replicas; ++role) {
+    for (std::size_t step = 0; step < steps; ++step) {
+      layout.roleStepRanges[role].emplace_back(step * localRows, localRows);
       auto& rows = layout.roleStepRows[role].emplace_back();
-      for (std::size_t index = begin; index < begin + BATCH; ++index) {
-        const auto x = readValues(samples.at(index).at("x"), FEATURES, "X");
-        const auto label = readLabel(samples.at(index));
+      for (std::size_t index = role * localRows; index < (role + 1) * localRows; ++index) {
+        const auto& sample = shards.at(index / BATCH).at(step * BATCH + index % BATCH);
+        const auto x = readValues(sample.at("x"), FEATURES, "X");
+        const auto label = readLabel(sample);
         rows.push_back(recipe.features.size() / FEATURES);
         recipe.features.insert(recipe.features.end(), x.begin(), x.end());
         for (std::size_t i = 0; i < CLASSES; ++i)
@@ -185,6 +191,45 @@ checkedJson(const NativeJson& manifest, const std::string& key)
   if (nativePlanningDigest(wire) != manifest.at(key + "_digest").get<std::string>())
     throw std::runtime_error("Qwen " + key + " digest mismatch");
   return nativeParseJson(wire);
+}
+
+/** Check both the submitted request and the reloaded result against the same layout. */
+void
+checkLayout(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t steps)
+{
+  const auto& roles = manifest.at("roles");
+  if ((replicas != 1 && replicas != 2) || !manifest.at("replicas").is_number_unsigned() ||
+      manifest.at("replicas") != replicas || !roles.is_array() || roles.size() != replicas)
+    throw std::runtime_error("Qwen member count differs from the prepared layout");
+  if (steps < 2 || steps > std::numeric_limits<std::uint64_t>::max() / GLOBAL_BATCH ||
+      !manifest.at("layout_steps").is_number_unsigned() || manifest.at("layout_steps") != steps ||
+      manifest.at("mode") != "sync-dp" || manifest.at("geometry").at("batch_rows") != BATCH)
+    throw std::runtime_error("Qwen steps or batch geometry differ from the prepared layout");
+  if (manifest.at("shard") != roles.front().at("shard") ||
+      manifest.at("provider_identity") != roles.front().at("provider_identity"))
+    throw std::runtime_error("Qwen first Provider and shard differ from the role table");
+
+  const auto localRows = GLOBAL_BATCH / replicas;
+  std::set<std::string> providers;
+  std::set<std::string> shardIds;
+  for (std::size_t i = 0; i < replicas; ++i) {
+    const auto& role = roles.at(i);
+    const auto& shard = role.at("shard");
+    const auto& ranges = role.at("step_ranges");
+    const auto provider = role.at("provider_identity").get<std::string>();
+    const auto id = shard.at("id").get<std::string>();
+    if (role.at("role_index") != i || provider.empty() || !providers.insert(provider).second ||
+        id.empty() || !shardIds.insert(id).second)
+      throw std::runtime_error("Qwen role has an invalid index, Provider or shard identity");
+    if (shard.at("rows") != steps * localRows || !ranges.is_array() || ranges.size() != steps)
+      throw std::runtime_error("Qwen shard row count differs from the step table");
+    for (std::size_t step = 0; step < steps; ++step) {
+      const auto& range = ranges.at(step);
+      if (!range.at("begin").is_number_unsigned() || range.at("begin") != step * localRows ||
+          !range.at("count").is_number_unsigned() || range.at("count") != localRows)
+        throw std::runtime_error("Qwen step must consume its consecutive local microbatches");
+    }
+  }
 }
 
 void
@@ -236,10 +281,10 @@ runEvaluate(const std::filesystem::path& workRoot, const std::filesystem::path& 
     expectedDigest.pop_back();
   const auto result = TrainingResult::load(directory / "training-result.bin", program,
                                            expectedDigest);
+  checkLayout(manifest, result.memberCount, result.finalVersion);
   report.check("new-process-result-load",
                result.frozenBaseDigest == program.frozenBaseDigest() &&
-               result.finalVersion == manifest.at("layout_steps").get<std::uint64_t>() &&
-               result.memberCount == 2 && result.parameters.size() == 2,
+               result.parameters.size() == 2,
                "saved result differs from the frozen model or DP plan");
   report.note("parameter-digest=" + result.parameterDigest);
 
