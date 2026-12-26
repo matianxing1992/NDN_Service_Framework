@@ -2,13 +2,16 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-checkpoint.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-decision-log.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -95,7 +98,137 @@ isNamePrefix(const std::string& prefix, const std::string& name)
   return name.size() == prefix.size() || name[prefix.size()] == '/';
 }
 
+TrainingShardReader
+readJsonShard(const std::string& wire, const NativeTrainingShardIdentityV1& shard,
+              const NativeTrainingGeometryV1& geometry, std::uint64_t maxSamples,
+              const std::shared_ptr<NativeWorkStatistics>& statistics)
+{
+  NativeWorkScope parseWork(statistics, "training-shard-parse", NativeWorkKind::LOCAL);
+  const auto document = nativeParseJson(wire, SHARD_MAX_DEPTH);
+  if (!document.is_object() || document.size() != 6 ||
+      !document.contains("schema") || !document.contains("id") ||
+      !document.contains("version") || !document.contains("feature_width") ||
+      !document.contains("label_width") || !document.contains("samples") ||
+      document.at("schema") != TRAINING_PROVIDER_SHARD_SCHEMA_V1 ||
+      document.at("id") != shard.id || document.at("version") != shard.version ||
+      !document.at("feature_width").is_number_unsigned() ||
+      !document.at("label_width").is_number_unsigned() ||
+      !document.at("samples").is_array())
+    throw std::invalid_argument("training shard document is invalid");
+  if (document.at("feature_width").get<std::uint64_t>() != geometry.featureWidth ||
+      document.at("label_width").get<std::uint64_t>() != geometry.labelWidth)
+    throw std::invalid_argument("training shard widths differ from the sealed geometry");
+  const auto& rows = document.at("samples");
+  if (rows.empty() || rows.size() > maxSamples)
+    throw std::invalid_argument("training shard sample count exceeds its bound");
+  parseWork.finish();
+
+  // The full-shard digest is verified before a single sample becomes readable.
+  NativeWorkScope digestWork(statistics, "training-shard-canonical", NativeWorkKind::LOCAL);
+  if (nativePlanningDigest(nativeCanonicalJson(document)) != shard.digest)
+    throw std::invalid_argument("training shard digest differs from the admitted identity");
+  digestWork.finish();
+
+  NativeWorkScope rowWork(statistics, "training-shard-rows", NativeWorkKind::LOCAL);
+  std::vector<TrainingSample> samples;
+  samples.reserve(rows.size());
+  for (const auto& row : rows) {
+    if (!row.is_object() || row.size() != 2 || !row.contains("features") ||
+        !row.contains("labels"))
+      throw std::invalid_argument("training shard sample row is invalid");
+    TrainingSample sample;
+    sample.features = readRow(row.at("features"), "feature row");
+    sample.labels = readRow(row.at("labels"), "label row");
+    samples.push_back(std::move(sample));
+  }
+  return TrainingShardReader(std::move(samples),
+                             static_cast<std::size_t>(geometry.featureWidth),
+                             static_cast<std::size_t>(geometry.labelWidth),
+                             static_cast<std::size_t>(geometry.sampleCapacity),
+                             shard.version, shard.digest);
+}
+
+std::string
+shardTensorPrefix(const std::string& id, const std::string& version)
+{
+  static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+  const std::uint32_t one = 1;
+  if (*reinterpret_cast<const unsigned char*>(&one) != 1)
+    throw std::invalid_argument("v2 training shards require little-endian FP32");
+  return "ndnsf-di-training-shard-f32le-v2/" + id + "/" + version + "/";
+}
+
+TrainingShardReader
+readTensorShard(const std::vector<std::uint8_t>& wire, const NativeTrainingShardIdentityV1& shard,
+                const NativeTrainingGeometryV1& geometry, std::uint64_t maxSamples,
+                const std::shared_ptr<NativeWorkStatistics>& statistics)
+{
+  NativeWorkScope parseWork(statistics, "training-shard-parse", NativeWorkKind::LOCAL);
+  const auto tensors = decodeTensorBundleViews(wire);
+  parseWork.finish();
+
+  // The codec has checked the lengths and exact end of the bundle. Pin the
+  // two member descriptors, including order, before copying any float.
+  NativeWorkScope canonicalWork(statistics, "training-shard-canonical", NativeWorkKind::LOCAL);
+  const auto prefix = shardTensorPrefix(shard.id, shard.version);
+  const auto matches = [&](const NamedTensorView& tensor, const char* field, std::uint64_t width) {
+    return tensor.name == prefix + field && tensor.elementType == TensorElementType::Float32 &&
+           tensor.shape.size() == 2 && tensor.shape[0] > 0 &&
+           static_cast<std::uint64_t>(tensor.shape[1]) == width;
+  };
+  if (tensors.size() != 2 || !matches(tensors[0], "features", geometry.featureWidth) ||
+      !matches(tensors[1], "labels", geometry.labelWidth) ||
+      tensors[0].shape[0] != tensors[1].shape[0])
+    throw std::invalid_argument("training shard tensors differ from the admitted identity or shape");
+  const auto count = static_cast<std::size_t>(tensors[0].shape[0]);
+  if (count > maxSamples)
+    throw std::invalid_argument("training shard sample count exceeds its bound");
+  canonicalWork.finish();
+
+  NativeWorkScope rowWork(statistics, "training-shard-rows", NativeWorkKind::LOCAL);
+  std::vector<TrainingSample> samples(count);
+  // Payload offsets need not be float-aligned. The reader owns and checks
+  // all rows for finite values before the file buffer is released.
+  const auto copyRow = [](const NamedTensorView& source, std::size_t row, std::vector<float>& out) {
+    out.resize(static_cast<std::size_t>(source.shape[1]));
+    const auto bytes = out.size() * sizeof(float);
+    std::memcpy(out.data(), source.payload.data() + row * bytes, bytes);
+  };
+  for (std::size_t row = 0; row < count; ++row) {
+    copyRow(tensors[0], row, samples[row].features);
+    copyRow(tensors[1], row, samples[row].labels);
+  }
+  return TrainingShardReader(std::move(samples), geometry.featureWidth, geometry.labelWidth,
+                             geometry.sampleCapacity, shard.version, shard.digest);
+}
+
 } // namespace
+
+std::vector<std::uint8_t>
+encodeTrainingShardV2(const std::string& id, const std::string& version,
+                      const NativeTrainingGeometryV1& geometry,
+                      ndn::span<const float> features, ndn::span<const float> labels)
+{
+  geometry.validate();
+  if (!isSafeComponent(id) || !isSafeComponent(version))
+    throw std::invalid_argument("training shard identity is not a safe path component");
+  const auto rows = features.size() / geometry.featureWidth;
+  if (rows == 0 || features.size() % geometry.featureWidth != 0 ||
+      labels.size() % geometry.labelWidth != 0 || labels.size() / geometry.labelWidth != rows)
+    throw std::invalid_argument("training shard matrices must have equal nonzero row counts");
+  const auto prefix = shardTensorPrefix(id, version);
+  const auto matrix = [&](const char* field, ndn::span<const float> values, std::uint64_t width) {
+    for (const float value : values)
+      if (!std::isfinite(value))
+        throw std::invalid_argument("training shard contains a non-finite value");
+    return NamedTensorView{prefix + field, TensorElementType::Float32,
+                           {static_cast<std::int64_t>(rows), static_cast<std::int64_t>(width)},
+                           {reinterpret_cast<const std::uint8_t*>(values.data()),
+                            values.size_bytes()}};
+  };
+  return encodeTensorBundleViews({matrix("features", features, geometry.featureWidth),
+                                  matrix("labels", labels, geometry.labelWidth)});
+}
 
 NativeTrainingShardAdmission::NativeTrainingShardAdmission(std::string shardId)
   : m_shardId(std::move(shardId))
@@ -202,68 +335,40 @@ NativeTrainingDirectoryShardSource::loadObserved(
     throw std::invalid_argument("training shard path escapes the configured root");
   std::error_code error;
   const auto size = std::filesystem::file_size(path, error);
-  if (error || size == 0 || size > m_limits.maxShardBytes)
+  if (error || size == 0 || size > m_limits.maxShardBytes ||
+      size > std::numeric_limits<std::size_t>::max() ||
+      size > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()))
     throw std::invalid_argument("training shard is missing or exceeds its byte bound");
   std::ifstream stream(path, std::ios::binary);
   if (!stream)
     throw std::invalid_argument("training shard cannot be opened for reading");
-  std::string wire(static_cast<std::size_t>(size), '\0');
-  stream.read(wire.data(), static_cast<std::streamsize>(size));
-  if (stream.gcount() != static_cast<std::streamsize>(size))
-    throw std::invalid_argument("training shard read is incomplete");
-
-  // Re-read and hash the current file even on a hit. Only canonical bytes
-  // matching the previously validated identity can skip JSON decoding.
-  if (nativePlanningDigest(wire) == shard.digest) {
+  // JSON cannot start with the NDITB001 lead byte. Read directly into the
+  // chosen parser's storage. The bundle decoder still verifies the full magic.
+  const bool compact = stream.peek() == 'N';
+  std::vector<std::uint8_t> bundle;
+  std::string json;
+  const auto readAndHash = [&](auto& wire) {
+    wire.resize(static_cast<std::size_t>(size));
+    stream.read(reinterpret_cast<char*>(wire.data()), static_cast<std::streamsize>(size));
+    if (stream.gcount() != static_cast<std::streamsize>(size) ||
+        stream.peek() != std::char_traits<char>::eof() || stream.bad())
+      throw std::invalid_argument("training shard size changed or read failed");
+    return nativePlanningDigest(reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size());
+  };
+  const auto digest = compact ? readAndHash(bundle) : readAndHash(json);
+  if (digest == shard.digest) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_last && m_last->first == shard)
       return NativeTrainingShardLoad{m_last->second, {}};
   }
+  else if (compact) {
+    // A bundle has exactly one encoding. Legacy JSON may contain whitespace.
+    throw std::invalid_argument("training shard digest differs from the admitted identity");
+  }
 
   readWork.finish();
-  NativeWorkScope parseWork(statistics, "training-shard-parse", NativeWorkKind::LOCAL);
-  const auto document = nativeParseJson(wire, SHARD_MAX_DEPTH);
-  if (!document.is_object() || document.size() != 6 ||
-      !document.contains("schema") || !document.contains("id") ||
-      !document.contains("version") || !document.contains("feature_width") ||
-      !document.contains("label_width") || !document.contains("samples") ||
-      document.at("schema") != TRAINING_PROVIDER_SHARD_SCHEMA_V1 ||
-      document.at("id") != shard.id || document.at("version") != shard.version ||
-      !document.at("feature_width").is_number_unsigned() ||
-      !document.at("label_width").is_number_unsigned() ||
-      !document.at("samples").is_array())
-    throw std::invalid_argument("training shard document is invalid");
-  if (document.at("feature_width").get<std::uint64_t>() != m_geometry.featureWidth ||
-      document.at("label_width").get<std::uint64_t>() != m_geometry.labelWidth)
-    throw std::invalid_argument("training shard widths differ from the sealed geometry");
-  const auto& rows = document.at("samples");
-  if (rows.empty() || rows.size() > m_limits.maxSamples)
-    throw std::invalid_argument("training shard sample count exceeds its bound");
-  parseWork.finish();
-
-  // The full-shard digest is verified before a single sample becomes readable.
-  NativeWorkScope digestWork(statistics, "training-shard-canonical", NativeWorkKind::LOCAL);
-  if (nativePlanningDigest(nativeCanonicalJson(document)) != shard.digest)
-    throw std::invalid_argument("training shard digest differs from the admitted identity");
-  digestWork.finish();
-
-  NativeWorkScope rowWork(statistics, "training-shard-rows", NativeWorkKind::LOCAL);
-  std::vector<TrainingSample> samples;
-  samples.reserve(rows.size());
-  for (const auto& row : rows) {
-    if (!row.is_object() || row.size() != 2 || !row.contains("features") ||
-        !row.contains("labels"))
-      throw std::invalid_argument("training shard sample row is invalid");
-    TrainingSample sample;
-    sample.features = readRow(row.at("features"), "feature row");
-    sample.labels = readRow(row.at("labels"), "label row");
-    samples.push_back(std::move(sample));
-  }
-  TrainingShardReader reader(std::move(samples),
-                             static_cast<std::size_t>(m_geometry.featureWidth),
-                             static_cast<std::size_t>(m_geometry.labelWidth),
-                             static_cast<std::size_t>(m_geometry.sampleCapacity),
-                             shard.version, shard.digest);
+  auto reader = compact ? readTensorShard(bundle, shard, m_geometry, m_limits.maxSamples, statistics)
+                        : readJsonShard(json, shard, m_geometry, m_limits.maxSamples, statistics);
   {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_last.emplace(shard, reader);

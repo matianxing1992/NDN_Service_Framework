@@ -925,6 +925,7 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             "topologySha256": record.get("topology_sha256"),
             "sites": record.get("sites"),
             "hierarchical": record.get("hierarchical", False),
+            "compactShards": record.get("compact_shards", False),
             "binaryOptimizerDigest": record.get("configuration", {}).get(
                 "binaryOptimizerDigest", False),
             "service": record.get("service"),
@@ -993,6 +994,8 @@ def render_table(result: dict) -> str:
                  f"rounds={cfg['rounds']} placement={cfg['placement']} dataset={cfg['dataset']}")
     if cfg.get("hierarchical"):
         lines.append(f"- binaryOptimizerDigest={cfg.get('binaryOptimizerDigest', False)}")
+    if cfg.get("compactShards"):
+        lines.append("- compactShards=True")
     report = result["verify"]["report"] or {}
     lines.append(f"- scenario={result.get('scenario') or 'normal'}")
     failure = result.get("failure")

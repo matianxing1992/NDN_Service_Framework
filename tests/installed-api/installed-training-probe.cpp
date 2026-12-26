@@ -6,6 +6,7 @@
 //   di-training-probe prepare --work-root DIR [--shard-id ID] [--shard-version V]
 //                             [--requester-identity NAME] [--provider-identity NAME]...
 //                             [--steps N] [--mode sync-dp|fedavg] [--rounds N]
+//                             [--dataset qwen --data-dir DIR [--compact-shards]]
 //   di-training-probe verify  --work-root DIR --requester-config DEPLOYMENT.json
 //                             [--steps N] [--replicas N]
 //                             [--mode sync-dp|fedavg] [--rounds N]
@@ -94,6 +95,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -214,7 +216,7 @@ readFile(const std::filesystem::path& path)
 }
 
 void
-writeFile(const std::filesystem::path& path, const std::string& wire)
+writeFile(const std::filesystem::path& path, std::string_view wire)
 {
   std::filesystem::create_directories(path.parent_path());
   std::ofstream stream(path, std::ios::binary | std::ios::trunc);
@@ -885,6 +887,7 @@ struct PrepareArguments
   std::filesystem::path workRoot;
   std::string shardId = "probe-shard";
   std::string shardVersion = "v1";
+  bool compactShards = false;
   std::string requesterIdentity = "/ndnsf-di-training/requester";
   /** One Provider identity per logical role, in role order. Empty means the
    *  single-replica default identity. */
@@ -1428,6 +1431,8 @@ runPrepare(const PrepareArguments& options)
   if (isQwen)
     recipe = qwen_probe::readRecipe(options.dataDirectory, replicas);
   const bool twoBlocks = recipe && recipe->schema == qwen_probe::TWO_BLOCK_SCHEMA;
+  if (options.compactShards && !twoBlocks)
+    throw std::invalid_argument("--compact-shards requires qwen-two-block-lora-v1");
   const std::string stem = isQwen
     ? (twoBlocks ? "qwen-two-block-" : recipe->schema == qwen_probe::UP_DOWN_SCHEMA
        ? "qwen-up-down-" : "qwen-down-") + recipe->digest.substr(7)
@@ -1480,8 +1485,14 @@ runPrepare(const PrepareArguments& options)
                       fedAvg ? shardLabelsFor(fedAvgLayout.totalRows) : shardLabels();
   const auto geometry = nativeTrainingGeometryFromLayout(program.layout());
   // Up to 256 sequence rows, each with 65,537 features encoded as JSON numbers.
-  const auto maxShardBytes = twoBlocks ? (384U << 20) / replicas :
-                             isQwen ? 32U << 20 : 1U << 20;
+  auto maxShardBytes = twoBlocks ? (384U << 20) / replicas :
+                       isQwen ? 32U << 20 : 1U << 20;
+  if (options.compactShards) {
+    // Equal row counts per role. Both matrix headers fit in 1 KiB even with
+    // the longest permitted shard id and version.
+    const auto cells = layout.roleRows.front() * (geometry.featureWidth + geometry.labelWidth);
+    maxShardBytes = std::min<std::uint64_t>(maxShardBytes, cells * sizeof(float) + 1024);
+  }
   // Global rows of each role's own shard, in shard order. A FedAvg role owns
   // its whole shard; a DP role owns its per-step ranges in step order.
   std::vector<std::vector<std::size_t>> roleShardRows(replicas);
@@ -1503,6 +1514,32 @@ runPrepare(const PrepareArguments& options)
   std::vector<RoleShard> roleShards;
   for (std::uint64_t role = 0; role < replicas; ++role) {
     const auto id = roleShardId(options, replicas, role);
+    const auto& rows = roleShardRows[role];
+    const auto writeShard = [&] (const auto& wire) {
+      if (wire.size() > maxShardBytes)
+        throw std::runtime_error("training shard exceeds the Provider budget");
+      const auto digest = nativePlanningDigest(
+        reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size());
+      const auto path = shardRoot / id / (options.shardVersion + ".shard");
+      writeFile(path, {reinterpret_cast<const char*>(wire.data()), wire.size()});
+      roleShards.push_back({id, digest, path, static_cast<std::uint64_t>(rows.size())});
+    };
+    if (options.compactShards) {
+      // readRecipe stores each role's consecutive steps in one contiguous slice.
+      if (rows.empty() || rows.size() != layout.roleRows.at(role) ||
+          std::adjacent_find(rows.begin(), rows.end(),
+            [] (auto a, auto b) { return b != a + 1; }) != rows.end())
+        throw std::runtime_error("Qwen compact shard requires contiguous role rows");
+      const auto matrix = [&rows] (const std::vector<float>& values, std::size_t width) {
+        if (rows.back() >= values.size() / width)
+          throw std::runtime_error("Qwen compact shard exceeds the source matrix");
+        return ndn::span<const float>(values.data() + rows.front() * width, rows.size() * width);
+      };
+      writeShard(encodeTrainingShardV2(id, options.shardVersion, geometry,
+                                       matrix(features, geometry.featureWidth),
+                                       matrix(labels, geometry.labelWidth)));
+      continue;
+    }
     NativeJson shardDocument{
       {"schema", TRAINING_PROVIDER_SHARD_SCHEMA_V1},
       {"id", id},
@@ -1511,7 +1548,7 @@ runPrepare(const PrepareArguments& options)
       {"label_width", geometry.labelWidth},
       {"samples", NativeJson::array()}};
     {
-      for (const auto row : roleShardRows[role]) {
+      for (const auto row : rows) {
         NativeJson featureRow = NativeJson::array();
         featureRow.get_ref<NativeJson::array_t&>().reserve(geometry.featureWidth);
         NativeJson labelRow = NativeJson::array();
@@ -1525,14 +1562,7 @@ runPrepare(const PrepareArguments& options)
         shardDocument["samples"].push_back(std::move(sample));
       }
     }
-    const auto shardWire = nativeCanonicalJson(shardDocument);
-    if (shardWire.size() > maxShardBytes)
-      throw std::runtime_error("training shard exceeds the Provider budget");
-    const auto shardDigest = nativePlanningDigest(shardWire);
-    const auto shardPath = shardRoot / id / (options.shardVersion + ".shard");
-    writeFile(shardPath, shardWire);
-    roleShards.push_back({id, shardDigest, shardPath,
-                          static_cast<std::uint64_t>(roleShardRows[role].size())});
+    writeShard(nativeCanonicalJson(shardDocument));
   }
 
   // One Provider-local training configuration per role, authorizing its own shard and the update
@@ -1775,6 +1805,8 @@ runPrepare(const PrepareArguments& options)
     {"supported_steps", supportedSteps}, {"supported_rounds", supportedRounds}};
   if (options.hierarchical)
     manifest["hierarchical"] = true;
+  if (options.compactShards)
+    manifest["compact_shards"] = true;
   if (isQwen) {
     const auto heldout = nativeCanonicalJson(recipe->holdout);
     const auto heldoutPath = root / "heldout.json";
@@ -3279,7 +3311,7 @@ printUsage()
     << "                                  [--shard-version V] [--requester-identity NAME]\n"
     << "                                  [--provider-identity NAME]... [--steps N]\n"
     << "                                  [--mode sync-dp|fedavg] [--rounds N] [--hierarchical]\n"
-    << "                                  [--adamw-resume]\n"
+    << "                                  [--adamw-resume] [--compact-shards]\n"
     << "                                  [--dataset synthetic|digits|qwen] [--data-dir DIR]\n"
     << "       di-training-probe verify --work-root DIR --requester-config DEPLOYMENT.json\n"
     << "                                 [--steps N] [--replicas N]\n"
@@ -3299,6 +3331,7 @@ printUsage()
     << "  fixture. --adamw-resume requires synthetic DP-2 with four steps.\n"
     << "  --dataset qwen prepares recipe.json, train.onnx and predict.onnx from\n"
     << "  --data-dir for DP-1, DP-2 or DP-4. Verify with the prepared step count.\n"
+    << "  --compact-shards requires qwen-two-block-lora-v1 and defaults to --shard-version v2.\n"
     << "  --binary-optimizer-digest requires --dataset qwen --hierarchical during verify.\n"
     << "  Pass the continuous run's restore-digest to --restore in a new process.\n";
 }
@@ -3316,6 +3349,7 @@ main(int argc, char** argv)
   try {
     if (phase == "prepare") {
       PrepareArguments options;
+      bool explicitVersion = false;
       for (int index = 2; index < argc; ++index) {
         const std::string option = argv[index];
         const auto value = [&] () -> std::string {
@@ -3325,7 +3359,14 @@ main(int argc, char** argv)
         };
         if (option == "--work-root") options.workRoot = value();
         else if (option == "--shard-id") options.shardId = value();
-        else if (option == "--shard-version") options.shardVersion = value();
+        else if (option == "--shard-version") {
+          const auto version = value();
+          if (explicitVersion && options.shardVersion != version)
+            throw std::invalid_argument("conflicting --shard-version values");
+          options.shardVersion = version;
+          explicitVersion = true;
+        }
+        else if (option == "--compact-shards") options.compactShards = true;
         else if (option == "--requester-identity") options.requesterIdentity = value();
         else if (option == "--provider-identity") options.providerIdentities.push_back(value());
         else if (option == "--adamw-resume") options.adamwResume = true;
@@ -3348,6 +3389,14 @@ main(int argc, char** argv)
       }
       if (options.hierarchical && (options.dataset == "digits" || options.mode != "sync-dp"))
         throw std::invalid_argument("--hierarchical requires synthetic or Qwen synchronous DP");
+      if (options.compactShards) {
+        if (options.dataset != "qwen")
+          throw std::invalid_argument("--compact-shards requires --dataset qwen");
+        if (!explicitVersion)
+          options.shardVersion = "v2";
+        else if (options.shardVersion == "v1")
+          throw std::invalid_argument("--compact-shards conflicts with --shard-version v1");
+      }
       if (options.dataset == "digits") {
         if (options.adamwResume)
           throw std::invalid_argument("--adamw-resume requires the synthetic fixture");

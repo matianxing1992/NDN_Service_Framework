@@ -267,7 +267,31 @@ def policy_text(controller: str, authority: str, user: str, providers: list[str]
         "}\n")
 
 
-def audit_qwen_batches(recipe: dict, paths: list[Path]) -> list[str]:
+def compact_qwen_rows(path: Path, rows: int, features: int) -> list[tuple[memoryview, memoryview]]:
+    """Check both NDITB001 members against the assigned path and the fixed recipe geometry."""
+    prefix = f"ndnsf-di-training-shard-f32le-v2/{path.parent.name}/{path.stem}/"
+    matrices = []
+    with path.open("rb") as stream:
+        if stream.read(12) != b"NDITB001" + struct.pack("<I", 2):
+            raise SystemExit(f"invalid compact Qwen shard prefix: {path}")
+        for field, width in (("features", features), ("labels", 4)):
+            name = (prefix + field).encode()
+            stride = 4 * width
+            size = rows * stride
+            header = (struct.pack("<I", len(name)) + name +
+                      struct.pack("<IIqqQ", 1, 2, rows, width, size))
+            if stream.read(len(header)) != header:
+                raise SystemExit(f"invalid compact Qwen shard {field} header: {path}")
+            payload = memoryview(stream.read(size))
+            if len(payload) != size:
+                raise SystemExit(f"truncated compact Qwen shard {field}: {path}")
+            matrices.append([payload[i:i + stride] for i in range(0, size, stride)])
+        if stream.read(1):
+            raise SystemExit(f"trailing bytes in compact Qwen shard: {path}")
+    return list(zip(*matrices))
+
+
+def audit_qwen_batches(recipe: dict, paths: list[Path], compact_shards: bool = False) -> list[str]:
     """Check each prepared global batch against the input recipe before starting actors."""
     two_blocks = recipe["schema"] == "qwen-two-block-lora-v1"
     features = {"qwen-down-lora-v1": 4096, "qwen-up-down-lora-v1": 5120,
@@ -277,8 +301,14 @@ def audit_qwen_batches(recipe: dict, paths: list[Path]) -> list[str]:
     if two_blocks and (len(recipe["shards"]) != 2 or
                        any(len(rows) != 4 * recipe["steps"] for rows in recipe["shards"])):
         raise SystemExit("invalid Qwen two-block source shards")
-    shards = [json.loads(path.read_bytes())["samples"] for path in paths]
     local_rows = 8 // len(paths)
+    if compact_shards:
+        if not two_blocks:
+            raise SystemExit("--compact-shards requires the two-block Qwen recipe")
+        shards = [compact_qwen_rows(path, recipe["steps"] * local_rows, features)
+                  for path in paths]
+    else:
+        shards = [json.loads(path.read_bytes())["samples"] for path in paths]
     if any(len(rows) != recipe["steps"] * local_rows for rows in shards):
         raise SystemExit("prepared Qwen shard length differs from the global batch schedule")
     wire = struct.Struct(f"<{features + 4}f")
@@ -291,8 +321,9 @@ def audit_qwen_batches(recipe: dict, paths: list[Path]) -> list[str]:
             raise SystemExit("incomplete Qwen source batch")
         digest = hashlib.sha256()
         for sample, source in zip(actual, expected):
-            if (len(sample["features"]) != features or len(source["x"]) != features or
-                    len(sample["labels"]) != 4 or source["label"] not in range(4)):
+            if (len(source["x"]) != features or source["label"] not in range(4) or
+                    (not compact_shards and (len(sample["features"]) != features or
+                                             len(sample["labels"]) != 4))):
                 raise SystemExit(f"invalid Qwen batch layout at step {step + 1}")
             if two_blocks:
                 values = source["x"]
@@ -302,7 +333,8 @@ def audit_qwen_batches(recipe: dict, paths: list[Path]) -> list[str]:
                         not all(map(math.isfinite, values))):
                     raise SystemExit(f"invalid Qwen two-block feature at step {step + 1}")
             label = [int(i == source["label"]) for i in range(4)]
-            packed = wire.pack(*sample["features"], *sample["labels"])
+            packed = (b"".join(sample) if compact_shards else
+                      wire.pack(*sample["features"], *sample["labels"]))
             if packed != wire.pack(*source["x"], *label):
                 raise SystemExit(f"prepared Qwen batch differs from recipe at step {step + 1}")
             digest.update(packed)
@@ -418,6 +450,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="sum the two local pairs before exchanging gradients between leaders")
     parser.add_argument("--binary-optimizer-digest", action="store_true",
                         help="use FP32 moment digests for hierarchical Qwen READY messages")
+    parser.add_argument("--compact-shards", action="store_true",
+                        help="prepare binary FP32 shards for the two-block Qwen recipe")
     parser.add_argument("--mode", choices=("sync-dp", "fedavg"), default="sync-dp",
                         help="training replica mode of the sealed plan the probe submits")
     parser.add_argument("--rounds", type=int, default=3,
@@ -469,6 +503,8 @@ def main(argv: list[str] | None = None) -> int:
                              "work root: round 1 is the cold round and later rounds are warm "
                              "rounds that reuse read-only material with fresh requests")
     args = parser.parse_args(argv)
+    if args.compact_shards and args.dataset != "qwen":
+        raise SystemExit("--compact-shards requires --dataset qwen")
     if args.binary_optimizer_digest and (args.dataset != "qwen" or not args.hierarchical):
         raise SystemExit("--binary-optimizer-digest requires --dataset qwen --hierarchical")
     if args.hierarchical and (args.mode != "sync-dp" or args.providers != 4 or
@@ -571,6 +607,8 @@ def main(argv: list[str] | None = None) -> int:
         del recipe_wire
         if type(steps) is not int or steps < 2:
             raise SystemExit("Qwen recipe.json must specify at least two integer steps")
+        if args.compact_shards and recipe.get("schema") != "qwen-two-block-lora-v1":
+            raise SystemExit("--compact-shards requires the two-block Qwen recipe")
         if args.steps is not None and args.steps != steps:
             raise SystemExit("--steps differs from the prepared Qwen recipe")
         args.steps = steps
@@ -646,6 +684,8 @@ def main(argv: list[str] | None = None) -> int:
         record["sites"] = args.sites
     if args.hierarchical:
         record["hierarchical"] = True
+    if args.compact_shards:
+        record["compact_shards"] = True
     record["diagnostics"] = {"actor_log": args.actor_log, "actor_env": dict(actor_env)}
     artifacts = binaries + [prefix / "lib" / name for name in
                             ("libndnsf-distributed-inference.so", "libndn-service-framework.so")]
@@ -668,6 +708,8 @@ def main(argv: list[str] | None = None) -> int:
         prepare_command += ["--dataset", args.dataset, "--data-dir", str(raw_inputs)]
     if args.hierarchical:
         prepare_command += ["--hierarchical"]
+    if args.compact_shards:
+        prepare_command += ["--compact-shards"]
     prepared = run(prepare_command, cwd=work, timeout=600)
     prepare_text = prepared.stdout.decode(errors="replace")
     (evidence / "probe-prepare.log").write_text(prepare_text, encoding="utf-8")
@@ -744,6 +786,8 @@ def main(argv: list[str] | None = None) -> int:
     manifest = json.loads((probe_root / "probe-manifest.json").read_text())
     if manifest.get("hierarchical", False) is not args.hierarchical:
         raise SystemExit("prepared aggregation differs from requested layout")
+    if manifest.get("compact_shards", False) is not args.compact_shards:
+        raise SystemExit("prepared shard encoding differs from requested layout")
     if args.dataset == "qwen" and (manifest.get("dataset") != "qwen" or
                                    manifest.get("replicas") != args.providers or
                                    manifest.get("layout_steps") != args.steps or
@@ -753,7 +797,8 @@ def main(argv: list[str] | None = None) -> int:
     local_shards = distribute_shards(probe_root, manifest, providers, provider_dirs,
                                      per_role_arguments, args.verify_repeat)
     if args.dataset == "qwen":
-        record["phases"]["prepare"]["globalBatchDigests"] = audit_qwen_batches(recipe, local_shards)
+        record["phases"]["prepare"]["globalBatchDigests"] = audit_qwen_batches(
+            recipe, local_shards, args.compact_shards)
         del recipe
     record["shard_isolation"] = {
         "provider_files": dict(zip(provider_nodes, map(str, local_shards))),

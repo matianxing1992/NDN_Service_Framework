@@ -907,8 +907,7 @@ right-padded to 64 tokens, followed by the actual length. Longer prompts fail
 preparation. The Provider recomputes block 26's MLP and block 27's last query
 over every valid key and value. Both adapters receive gradients from the same
 loss. The launcher sets a 180-second Provider lease for this recipe in all
-layouts. The single-Provider shard took 75 seconds to admit before the first
-update. The FP64 check measures the error caused by dropping gradients at earlier
+layouts. The FP64 check measures the error caused by dropping gradients at earlier
 positions. Export loads the two down projections into the full 28-block model
 and checks the resulting logits for all 32 held-out prompts.
 
@@ -916,6 +915,17 @@ For a single-Provider control use `--providers 1`. For both four-Provider runs
 use `--providers 4 --sites constrained --placement fixed`. Add
 `--hierarchical --binary-optimizer-digest` to the second four-Provider run.
 Use separate work roots and adapter directories for all three runs.
+
+To compare local shard formats, run the same layout twice with fresh work roots
+and `--verify-repeat 3`. Add `--compact-shards` to the second run. The launcher
+defaults to JSON. The compact option applies only to this two-block recipe.
+It writes two row-major FP32 matrices (features and labels) in a little-endian
+NDITB001 bundle, with shard version `v2` by default. Each Provider checks its
+grant and hashes the complete local file at every step. On the first load it
+also checks the matrix names, dimensions and values before using any row.
+Compare `training-shard-read` across all steps and sum `training-shard-parse`,
+`training-shard-canonical` and `training-shard-rows` for first-load processing.
+Each new request admits its own shards, even when the actors stay warm.
 
 ### Measure communication between two emulated sites
 

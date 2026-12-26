@@ -13,6 +13,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
@@ -24,17 +25,20 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <unistd.h>
@@ -310,6 +314,20 @@ makeSource(const std::filesystem::path& root,
 {
   return std::make_shared<NativeTrainingDirectoryShardSource>(root, authorized,
                                                               shardGeometry(), shardLimits());
+}
+
+constexpr NativeTrainingGeometryV1 COMPACT_GEOMETRY{1, SAMPLE_CAPACITY, 2, 1};
+
+/** Literal little-endian samples, independent of the shard encoder and host byte order. */
+std::vector<NamedTensor>
+compactShardTensors()
+{
+  return {
+    {"ndnsf-di-training-shard-f32le-v2/s-1/batch_7/features", TensorElementType::Float32, {2, 2},
+     {0, 0, 0x80, 0x3f, 0, 0, 0, 0x80, 0, 0, 0x20, 0xc0, 0, 0, 0, 0x3f}},
+    {"ndnsf-di-training-shard-f32le-v2/s-1/batch_7/labels", TensorElementType::Float32, {2, 1},
+     {0, 0, 0x40, 0x40, 0, 0, 0x80, 0xbf}}
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -711,6 +729,157 @@ BOOST_AUTO_TEST_CASE(RepeatedLoadsRespectIdentityAdmissionAndReaderLifetime)
   BOOST_CHECK_EQUAL(other.reader->read(0, 1).features[0], 7.0f);
   source.reset();
   BOOST_CHECK_EQUAL(original.reader->read(0, 1).features[0], 1.0f);
+}
+
+BOOST_AUTO_TEST_CASE(NoncanonicalJsonStillRequiresTheCanonicalDigest)
+{
+  const TempDirectory fixture;
+  ShardDocument document;
+  document.samples = deterministicSamples(2);
+  const auto identity = writeShard(fixture.root(), document);
+  const auto wire = shardWire(document) + "\n";
+  writeFile(fixture.root() / identity.id / "v1.shard", wire);
+  auto raw = identity;
+  raw.digest = nativePlanningDigest(wire);
+  const auto source = makeSource(fixture.root(), {identity, raw});
+  BOOST_CHECK_THROW(source->load(raw), std::invalid_argument);
+  const auto load = source->load(identity);
+  BOOST_REQUIRE(load.reader.has_value());
+  BOOST_CHECK_EQUAL(load.reader->read(1, 1).features.front(), 1.5f);
+}
+
+BOOST_AUTO_TEST_CASE(CompactShardRechecksCurrentBytesBeforeReusingTheReader)
+{
+  const TempDirectory fixture;
+  const std::vector<float> features{1.0f, -0.0f, -2.5f, 0.5f};
+  const std::vector<float> labels{3.0f, -1.0f};
+  const auto wire = encodeTrainingShardV2("s-1", "batch_7", COMPACT_GEOMETRY, features, labels);
+  BOOST_REQUIRE(wire == encodeTensorBundle(compactShardTensors()));
+  const NativeTrainingShardIdentityV1 identity{
+    "s-1", "batch_7", nativePlanningDigest(wire.data(), wire.size())};
+  const auto path = fixture.root() / identity.id / "batch_7.shard";
+  const std::string original(wire.begin(), wire.end());
+  writeFile(path, original);
+  NativeTrainingDirectoryShardSource source(fixture.root(), {identity}, COMPACT_GEOMETRY,
+                                             shardLimits());
+  const auto statistics = std::make_shared<NativeWorkStatistics>();
+  const auto checkPhases = [&] (std::uint64_t reads) {
+    const auto work = statistics->snapshot();
+    BOOST_CHECK(work.complete);
+    BOOST_CHECK_EQUAL(work.activeSpans, 0U);
+    BOOST_CHECK_EQUAL(work.phases.at("training-shard-read").calls, reads);
+    for (const auto* phase : {"training-shard-parse", "training-shard-canonical",
+                              "training-shard-rows"})
+      BOOST_CHECK_EQUAL(work.phases.at(phase).calls, 1U);
+  };
+  const auto first = source.loadObserved(identity, statistics);
+  BOOST_REQUIRE(first.reader.has_value());
+  const auto batch = first.reader->read(0, 2, identity.version, identity.digest);
+  BOOST_CHECK_EQUAL_COLLECTIONS(features.begin(), features.end(), batch.features.begin(),
+                                batch.features.begin() + features.size());
+  BOOST_CHECK(std::signbit(batch.features.at(1)));
+  BOOST_CHECK_EQUAL_COLLECTIONS(labels.begin(), labels.end(), batch.labels.begin(),
+                                batch.labels.begin() + labels.size());
+  BOOST_CHECK_EQUAL(batch.mask.at(2), 0.0f);
+  checkPhases(1);
+
+  // Neither a cache hit nor a pending admission authorizes a different digest.
+  const auto gate = source.openAdmission(identity.id);
+  auto other = identity;
+  other.digest = nativePlanningDigest("unauthorized");
+  BOOST_CHECK_THROW(source.loadObserved(other, statistics), std::invalid_argument);
+  const auto pending = source.loadObserved(identity, statistics);
+  BOOST_CHECK(!pending.reader && pending.pending.valid());
+  checkPhases(1);
+  gate->settle();
+  BOOST_REQUIRE(source.loadObserved(identity, statistics).reader.has_value());
+  checkPhases(2);
+
+  // Change only the final label. The original digest must fail before decoding.
+  auto changed = original;
+  changed.back() ^= 1;
+  writeFile(path, changed);
+  BOOST_CHECK_THROW(source.loadObserved(identity, statistics), std::invalid_argument);
+  checkPhases(3);
+  writeFile(path, original);
+  const auto restored = source.load(identity);
+  BOOST_REQUIRE(restored.reader.has_value());
+  BOOST_CHECK_EQUAL(restored.reader->read(1, 1).labels.front(), -1.0f);
+}
+
+BOOST_AUTO_TEST_CASE(CompactShardRejectsInvalidContentEvenWithMatchingDigest)
+{
+  const TempDirectory fixture;
+  const auto reject = [&] (const std::vector<std::uint8_t>& wire,
+                           NativeTrainingDirectoryShardSource::Limits limits = shardLimits()) {
+    const NativeTrainingShardIdentityV1 identity{
+      "s-1", "batch_7", nativePlanningDigest(wire.data(), wire.size())};
+    writeFile(fixture.root() / identity.id / "batch_7.shard",
+              std::string(wire.begin(), wire.end()));
+    NativeTrainingDirectoryShardSource source(fixture.root(), {identity}, COMPACT_GEOMETRY, limits);
+    BOOST_CHECK_THROW(source.load(identity), std::invalid_argument);
+  };
+  const auto rejectChange = [&] (auto change) {
+    auto tensors = compactShardTensors();
+    change(tensors);
+    reject(encodeTensorBundle(tensors));
+  };
+  rejectChange([] (auto& t) { std::swap(t[0], t[1]); });
+  rejectChange([] (auto& t) { t.pop_back(); });
+  rejectChange([] (auto& t) { t.push_back(t.front()); });
+  rejectChange([] (auto& t) {
+    t[0].name = "ndnsf-di-training-shard-f32le-v2/s-2/batch_7/features";
+  });
+  rejectChange([] (auto& t) {
+    t[1].name = "ndnsf-di-training-shard-f32le-v2/s-1/batch_8/labels";
+  });
+  rejectChange([] (auto& t) { t[0].elementType = TensorElementType::Int32; });
+  rejectChange([] (auto& t) { t[1].shape = {2}; });
+  rejectChange([] (auto& t) { t[0].shape = {2, 1}; t[0].payload.resize(8); });
+  rejectChange([] (auto& t) { t[1].shape = {1, 1}; t[1].payload.resize(4); });
+  rejectChange([] (auto& t) {
+    for (auto& field : t) {
+      field.shape[0] = 0;
+      field.payload.clear();
+    }
+  });
+  for (std::size_t index : {0U, 1U}) {
+    rejectChange([index] (auto& t) {
+      auto& bytes = t[index].payload;
+      bytes[bytes.size() - 2] = index == 0 ? 0x80 : 0xc0;
+      bytes.back() = 0x7f; // +Inf in features, NaN in labels.
+    });
+  }
+  auto wire = encodeTensorBundle(compactShardTensors());
+  reject(wire, {1, MAX_SHARD_BYTES});
+  reject(wire, {MAX_SHARD_SAMPLES, wire.size() - 1});
+  auto wrongMagic = wire;
+  wrongMagic[7] = '2';
+  reject(wrongMagic);
+  wire.push_back(0);
+  reject(wire);
+  wire.resize(wire.size() - 2);
+  reject(wire);
+}
+
+BOOST_AUTO_TEST_CASE(CompactShardEncoderRejectsInvalidRowsAndUnsafeComponents)
+{
+  std::vector<float> features{1, 2, 3, 4};
+  std::vector<float> labels{1, 0};
+  const auto encode = [&] (const std::string& id, const std::string& version) {
+    return encodeTrainingShardV2(id, version, COMPACT_GEOMETRY, features, labels);
+  };
+  BOOST_CHECK_THROW(encode("..", "v1"), std::invalid_argument);
+  BOOST_CHECK_THROW(encode("id", "a/b"), std::invalid_argument);
+  features.back() = std::numeric_limits<float>::infinity();
+  BOOST_CHECK_THROW(encode("id", "v1"), std::invalid_argument);
+  features.pop_back();
+  BOOST_CHECK_THROW(encode("id", "v1"), std::invalid_argument);
+  features.pop_back();
+  BOOST_CHECK_THROW(encode("id", "v1"), std::invalid_argument);
+  features.clear();
+  labels.clear();
+  BOOST_CHECK_THROW(encode("id", "v1"), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(UnauthorizedShardIdentityIsRefused)

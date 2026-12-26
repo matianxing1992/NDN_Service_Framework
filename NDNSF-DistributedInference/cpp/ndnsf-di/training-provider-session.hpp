@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 
 #include <ndn-cxx/security/certificate.hpp>
+#include <ndn-cxx/util/span.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -26,6 +27,18 @@ namespace ndnsf::di {
 /** Canonical schema of one Provider-local read-only training shard. */
 inline constexpr char TRAINING_PROVIDER_SHARD_SCHEMA_V1[] =
   "ndnsf-di-training-shard-v1";
+
+/**
+ * Encode one immutable local shard as a canonical NDITB001 bundle.
+ *
+ * Supply finite row-major FP32 features and labels with the same nonzero row
+ * count. The little-endian v2 representation binds the id, version, matrix
+ * names and dimensions. Grant access using the digest of the complete bundle.
+ */
+std::vector<std::uint8_t>
+encodeTrainingShardV2(const std::string& id, const std::string& version,
+                      const NativeTrainingGeometryV1& geometry,
+                      ndn::span<const float> features, ndn::span<const float> labels);
 
 /**
  * One open Provider-local admission of a shard identity.
@@ -58,8 +71,8 @@ private:
 /**
  * Provider-local shard source backed by one configured read-only root.
  *
- * A shard identity resolves to `<root>/<id>/<version>.shard`, a canonical JSON
- * document whose digest must equal the admitted shard digest. Only the shard
+ * A shard identity resolves to `<root>/<id>/<version>.shard`, a v1 JSON
+ * document or a v2 bundle. Its canonical digest must match the grant. Only the shard
  * identities this source was authorized for can be read, and the version, the
  * declared widths and the full-shard digest are verified before a reader is
  * built, so no sample of a stale or substituted shard is ever read.

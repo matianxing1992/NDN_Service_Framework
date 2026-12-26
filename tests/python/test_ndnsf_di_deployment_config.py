@@ -3141,7 +3141,18 @@ def test_binary_optimizer_digest_rejects_incompatible_launcher_options(tmp_path,
     assert not work.exists()
 
 
-def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, monkeypatch):
+def test_compact_shards_require_two_block_qwen(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    launcher = runpy.run_path(str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))
+    with pytest.raises(SystemExit, match='--compact-shards requires --dataset qwen'):
+        launcher['main'](['--work-root', str(tmp_path), '--compact-shards'])
+    for schema in ('qwen-down-lora-v1', 'qwen-up-down-lora-v1'):
+        with pytest.raises(SystemExit, match='requires the two-block Qwen recipe'):
+            launcher['audit_qwen_batches'](dict(schema=schema), [tmp_path], compact_shards=True)
+
+
+@pytest.mark.parametrize('compact', [False, True])
+def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, monkeypatch, compact):
     monkeypatch.setattr(sys, 'path', sys.path.copy())
     audit = runpy.run_path(
         str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['audit_qwen_batches']
@@ -3160,30 +3171,60 @@ def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, mo
         count = 8 // replicas
         paths = []
         for start in range(0, 8, count):
-            path = tmp_path / f'{start}.shard'
-            path.write_text(json.dumps(dict(samples=prepared[start:start + count])))
+            samples = prepared[start:start + count]
+            if compact:
+                path = tmp_path / f'shard-{replicas}-{start}' / 'v2.shard'
+                path.parent.mkdir()
+                with path.open('wb') as stream:
+                    stream.write(b'NDITB001\x02\0\0\0')
+                    for field in ('features', 'labels'):
+                        name = f'ndnsf-di-training-shard-f32le-v2/{path.parent.name}/v2/{field}'
+                        width = len(samples[0][field])
+                        stream.write(struct.pack(f'<I{len(name)}sIIqqQ', len(name), name.encode(),
+                                                 1, 2, count, width, count * width * 4))
+                        for row in samples:
+                            stream.write(struct.pack(f'<{width}f', *row[field]))
+            else:
+                path = tmp_path / f'{start}.shard'
+                path.write_text(json.dumps(dict(samples=samples)))
             paths.append(path)
-        assert audit(recipe, paths) == ['sha256:' + digest.hexdigest()]
+        assert audit(recipe, paths, compact) == ['sha256:' + digest.hexdigest()]
     with pytest.raises(SystemExit, match='differs from recipe'):
-        audit(recipe, paths[::-1])
+        audit(recipe, paths[::-1], compact)
+    if compact:
+        path = paths[0]
+        data = path.read_bytes()
+        for invalid in (data[:-1], data + b'x', data.replace(b'/v2/', b'/v1/', 1),
+                        data.replace(b'/features', b'/switched', 1),
+                        data.replace(struct.pack('<q', 65537), struct.pack('<q', 65536), 1)):
+            path.write_bytes(invalid)
+            with pytest.raises(SystemExit, match='compact Qwen shard'):
+                audit(recipe, paths, compact)
+        path.write_bytes(data[:-1] + b'\x01')
+        with pytest.raises(SystemExit, match='differs from recipe'):
+            audit(recipe, paths, compact)
+        path.write_bytes(data)
     for index, value in [(-1, 0), (-1, 1.5), (-1, 65), (1024, 1), (32, float('inf'))]:
         original = rows[0]['x'][index]
         rows[0]['x'][index] = value
         with pytest.raises(SystemExit, match='invalid Qwen two-block feature'):
-            audit(recipe, paths)
+            audit(recipe, paths, compact)
         rows[0]['x'][index] = original
     rows[0]['x'].pop()
     with pytest.raises(SystemExit, match='invalid Qwen batch layout'):
-        audit(recipe, paths)
+        audit(recipe, paths, compact)
 
 
-@pytest.mark.parametrize('binary', [None, False, True])
-def test_training_accounting_keeps_ready_and_final_optimizer_digests_separate(tmp_path, binary):
+@pytest.mark.parametrize('binary,compact', [(None, False), (False, True), (True, False)])
+def test_training_accounting_keeps_ready_and_final_optimizer_digests_separate(tmp_path, binary,
+                                                                            compact):
     summarize = runpy.run_path(
         str(ROOT / 'Experiments/recipes/summarize-spec294-accounting.py'))['summarize_work_root']
     evidence = tmp_path / 'evidence'
     evidence.mkdir()
     record = dict(mode='sync-dp', providers=4, dataset='qwen', hierarchical=True)
+    if compact:
+        record['compact_shards'] = True
     phases = {'training-parameter-digest': dict(exclusiveWallNs=1100000, wallNs=9900000)}
     if binary is not None:
         record['configuration'] = dict(binaryOptimizerDigest=binary)
@@ -3195,6 +3236,7 @@ def test_training_accounting_keeps_ready_and_final_optimizer_digests_separate(tm
     (evidence / 'provider-statistics-provider0.jsonl').write_text(json.dumps(row) + '\n')
     summary = summarize(tmp_path)
     assert summary['configuration']['binaryOptimizerDigest'] is (binary is True)
+    assert summary['configuration']['compactShards'] is compact
     split = summary['phaseSplitMs']['trainer-0']
     assert split['training-parameter-digest'] == 1.1
     assert split['training-ready-optimizer-digest'] == (None if binary is None else 2.3)
