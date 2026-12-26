@@ -15,7 +15,7 @@
 #include <ndn-cxx/security/validator.hpp>
 #include <ndn-cxx/security/validation-callback.hpp>
 #include <ndn-cxx/security/certificate-fetcher-offline.hpp>
-#include <boost/asio/io_service.hpp>
+#include <boost/asio/io_context.hpp>
 
 #define BOOST_THREAD_PROVIDES_FUTURE
 #include <boost/thread.hpp>
@@ -99,7 +99,7 @@ public:
 
 private:
     //object variables
-    boost::asio::io_service m_ioService;
+    boost::asio::io_context m_ioService;
     Face m_face;
     Scheduler m_scheduler;
     KeyChain m_keyChain;

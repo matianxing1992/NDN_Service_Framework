@@ -650,6 +650,26 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
     && manifest.value("availability_trace", Json::object())
          .value("profile", std::string{}) == "shortage";
   const bool feedbackV2 = schema == "ndnsf-feedback-ablation-v2" || feedbackWindow;
+  // The opt-in equal-budget control declares and records its own two-attempt cap.
+  const bool equalAttempts = manifest.value("equal_attempts", false);
+  const uint64_t attemptLimit = equalAttempts ? 2 : 3;
+  const auto declaredAttempts = manifest.contains("max_attempts")
+    ? unsignedField(manifest, "max_attempts") : uint64_t{3};
+  check(declaredAttempts == attemptLimit,
+        "declared attempt limit does not match explicit opt-in");
+  if (equalAttempts) {
+    check(schema == "ndnsf-spec206-comparison-v1"
+          && manifest.at("condition") == "offline"
+          && manifest.at("availability_trace").at("profile") == "fast",
+          "equal-attempts control schema/condition/profile");
+    check(unsignedField(manifest, "window_ms") == 60000
+          && unsignedField(manifest, "period_ms") == 4700
+          && manifest.at("handler_ms") == 5
+          && manifest.at("attempt_ms") == 600
+          && manifest.at("baseline_attempt_ms") == 600,
+          "equal-attempts control budget");
+    check(run.at("arm") == "SOLICIT", "equal-attempts control arm");
+  }
   const bool comparison = schema == "ndnsf-spec206-comparison-v1"
     || schema == "ndnsf-spec207-coarse-v1"
     || schema == "ndnsf-feedback-ablation-v1"
@@ -779,6 +799,9 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
       ++windows;
       check(row.at("t0_ns") == origin && row.at("t1_ns") == end
             && row.at("period_ms") == manifest.at("period_ms"),"window mismatch");
+      if (equalAttempts)
+        check(row.contains("max_attempts") && unsignedField(row,"max_attempts") == 2,
+              "equal-attempts control record");
     }
     else if (event == "cohort_closed") {
       ++closes;
@@ -801,7 +824,7 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
              || event == "advertisement_selection") {
       const Key key{unsignedField(row,"sequence"),unsignedField(row,"attempt")};
       taskFor(key.first);
-      check(key.second >= 1 && key.second <= 3,"attempt outside retry budget");
+      check(key.second >= 1 && key.second <= attemptLimit,"attempt outside retry budget");
       auto& target = event == "attempt_submitted" ? attempts : selections;
       check(target.emplace(key,row).second,"duplicate attempt/selection");
     }
@@ -810,7 +833,7 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
       check(feedbackV2, "settlement record in legacy archive");
       const Key key{unsignedField(row,"sequence"),unsignedField(row,"attempt")};
       taskFor(key.first);
-      check(key.second >= 1 && key.second <= 3,"attempt outside retry budget");
+      check(key.second >= 1 && key.second <= attemptLimit,"attempt outside retry budget");
       check(settlements.emplace(key,row).second,"duplicate attempt settlement");
     }
   }
@@ -1059,6 +1082,7 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
       return pair.first.first == id;
     }));
     check(terminal.at("attempts") == count,"terminal attempt count");
+    check(count <= attemptLimit,"task exceeds declared attempt limit");
     for (size_t attempt = 1; attempt <= count; ++attempt)
       check(attempts.count({id,attempt}),"missing attempt sequence");
     const auto outcome = terminal.at("terminal").get<std::string>();
@@ -1082,7 +1106,8 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
       check(unsignedField(terminal,"terminal_ns") >= arrival + 2000000000ULL,
             "timeout before logical deadline");
     }
-    if (outcome == "attempts_exhausted") check(count == 3,"retry exhaustion before budget");
+    if (outcome == "attempts_exhausted")
+      check(count == attemptLimit,"retry exhaustion before budget");
     if (outcome == "rejected") check(count == 0,"capacity rejection submitted work");
     size_t effects = 0, late = 0;
     for (const auto& pair : executions) {
@@ -2283,6 +2308,25 @@ checkArchive(const std::string& manifestPath, const std::string& runId)
     check(manifest.at("recovery_condition") == "prepared",
           "feedback-window archive recovery condition");
   }
+  const bool equalAttempts = manifest.value("equal_attempts", false);
+  if (equalAttempts) {
+    check(archiveSchema == "ndnsf-spec206-comparison-v1"
+          && manifest.at("condition") == "offline"
+          && unsignedField(manifest,"max_attempts") == 2
+          && manifest.at("availability_trace").at("profile") == "fast"
+          && unsignedField(manifest,"window_ms") == 60000
+          && unsignedField(manifest,"period_ms") == 4700
+          && manifest.at("handler_ms") == 5
+          && manifest.at("attempt_ms") == 600
+          && manifest.at("baseline_attempt_ms") == 600,
+          "equal-attempts archive control");
+    check(manifest.at("arm_order").is_array() && manifest.at("arm_order").size() == 3
+          && manifest.at("runs").size() == 3,
+          "equal-attempts archive requires the full three-arm block");
+  }
+  else check(!manifest.contains("max_attempts")
+             || unsignedField(manifest,"max_attempts") == 3,
+             "unexpected attempt limit without explicit opt-in");
   unsigned char digest[SHA256_DIGEST_LENGTH];
   SHA256(reinterpret_cast<const unsigned char*>(planText.data()),planText.size(),digest);
   std::ostringstream hash;

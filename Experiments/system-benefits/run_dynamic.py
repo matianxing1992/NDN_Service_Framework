@@ -103,6 +103,18 @@ def window_order(seed, profile):
     return order[::-1] if not paired and index in WINDOW_OFFSETS[4:] else order
 
 
+def validate_equal_attempts(args, parser):
+    """Restrict the equal-budget control to the full three-arm offline block."""
+    if not args.equal_attempts:
+        return
+    if (args.comparison_condition != "offline" or args.availability_profile != "fast"
+            or args.comparison_attempt_ms != 600 or args.period_ms != 4700
+            or args.window_ms != 60000 or args.handler_ms != 5 or args.arm is not None
+            or args.feedback_window or args.feedback_v2 or args.participation_study
+            or args.spec207_coarse or args.force_unavailable):
+        parser.error("--equal-attempts requires the full three-arm offline fast control")
+
+
 def feedback_context(manifest, run):
     fields = ("schema", "seed", "condition", "retry_policy", "post_selection_wait",
               "recovery_condition", "clock_anchor", "task_plan", "availability_trace",
@@ -176,11 +188,12 @@ def availability_traces(profile, window_ms, seed):
 
 def set_link_loss(ndn, node, blocked):
     """Use existing netem qdiscs for silent loss without closing NFD UDP faces."""
+    delay = re.compile(r"\bdelay 10(?:\.0+)?ms\b")
     first, second = ndn.net["relay"].connectionsTo(ndn.net[node])[0]
     for host, interface in ((ndn.net["relay"], first), (ndn.net[node], second)):
         name = shlex.quote(interface.name)
         before = host.cmd("tc qdisc show dev " + name)
-        if "qdisc netem 10: parent 5:1" not in before or "delay 10.0ms" not in before:
+        if "qdisc netem 10: parent 5:1" not in before or not delay.search(before):
             raise RuntimeError("unexpected netem baseline: " + node + ": " + before)
         loss = "100%" if blocked else "0%"
         command = ("tc qdisc change dev " + name +
@@ -192,7 +205,7 @@ def set_link_loss(ndn, node, blocked):
         if int(code.strip()) != 0:
             raise RuntimeError("netem change failed: " + message)
         after = host.cmd("tc qdisc show dev " + name)
-        if "delay 10.0ms" not in after or (blocked and "loss 100%" not in after):
+        if not delay.search(after) or (blocked and "loss 100%" not in after):
             raise RuntimeError("netem readback mismatch: " + node + ": " + after)
         if not blocked and "loss 100%" in after:
             raise RuntimeError("netem restore mismatch: " + node + ": " + after)
@@ -380,6 +393,12 @@ def run_locked(args, parser, root, output, lock, started):
         manifest["condition"] = args.comparison_condition
         manifest["baseline_attempt_ms"] = args.comparison_attempt_ms
         manifest["capture_policy"] = "relay any interface; count each observed link transmission"
+        if args.equal_attempts:
+            manifest["warmup"] = {"SOLICIT": manifest["warmup"],
+                                  "NSC": "no warm-up requests",
+                                  "GRPC": "channel prewarm and health checks"}
+            manifest["equal_attempts"] = True
+            manifest["max_attempts"] = 2
     sources = list(HERE.glob("*.cpp")) + list(HERE.glob("*.hpp")) + list(HERE.glob("*.py")) + [HERE / "wscript"]
     sources.extend([HERE.parent/"targeted-invocation/common.hpp",HERE.parent/"targeted-invocation/run_minindn.py"])
     if study:
@@ -702,7 +721,8 @@ def run_locked(args, parser, root, output, lock, started):
             # In a single-UID network namespace the launcher can lack permission
             # to send SIGINT to tcpdump. Rotate once, outside the measured window.
             privilege = tcpdump_privilege()
-            timed_capture = bool(privilege and args.availability_profile == "shortage")
+            timed_capture = bool(privilege and (args.availability_profile == "shortage"
+                                                or args.equal_attempts))
             rotation = ["-G", "85", "-W", "1"] if timed_capture else []
             for peer in capture_peers:
                 interface = ("any" if comparison else
@@ -752,6 +772,7 @@ def run_locked(args, parser, root, output, lock, started):
                     + (["--participation-study", "1"] if args.participation_study else [])
                     + (["--exclude-declined", "1", "--filter-resources", str(int(filter_resources))]
                        if study else [])
+                    + (["--equal-attempts", "1"] if args.equal_attempts else [])
                     + (["--study-ack-ms", str(study_ms)] if args.feedback_window else []))
                 wait_marker(user, log, "SPEC204_USER_WARM_READY")
                 if args.recovery_condition != "none":
@@ -953,6 +974,8 @@ if __name__ == "__main__":
                         help="Spec206 matched basic/NSC/gRPC comparison")
     parser.add_argument("--comparison-attempt-ms", type=int, choices=(250, 600), default=600,
                         help="shared NSC/gRPC attempt timeout; NDNSF retains its native budget")
+    parser.add_argument("--equal-attempts", action="store_true",
+                        help="opt in to the shared two-attempt offline comparison budget")
     parser.add_argument("--recovery-condition", choices=("none", "prepared", "reregister"),
                         default="none")
     parser.add_argument("--handler-ms",type=int,choices=(5,80,800),default=5)
@@ -960,6 +983,7 @@ if __name__ == "__main__":
     args, extra = parser.parse_known_args()
     if any(option.split("=")[0] == "--result-dir" for option in extra):
         parser.error("--result-dir would move reusable state")
+    validate_equal_attempts(args, parser)
     if args.feedback_window:
         if args.feedback_v2:
             parser.error("choose one feedback study")

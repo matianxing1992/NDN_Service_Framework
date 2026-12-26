@@ -70,6 +70,8 @@ def grpc_outcomes(directory, manifest, run, tasks, window_ms):
     published = {}
     terminals = {}
     attempts = 0
+    attempt_limit = 2 if manifest.get("equal_attempts") is True else 3
+    attempt_counts = {}
     for line in log:
         if line.startswith("GRPC_REQUEST_PUBLISHED "):
             match = re.fullmatch(
@@ -86,6 +88,15 @@ def grpc_outcomes(directory, manifest, run, tasks, window_ms):
             terminals[task] = row
         elif line.startswith("GRPC_FAILOVER_ATTEMPT "):
             attempts += 1
+            if attempt_limit == 2:
+                match = re.match(r"GRPC_FAILOVER_ATTEMPT request_id=(\d+) attempt=(\d+) "
+                                 r"provider=(drone[12]) ", line)
+                require(match is not None, "malformed gRPC failover attempt")
+                task = int(match.group(1))
+                endpoints = attempt_counts.setdefault(task, [])
+                require(int(match.group(2)) == len(endpoints) + 1 and
+                        match.group(3) not in endpoints, "repeated or missing gRPC attempt")
+                endpoints.append(match.group(3))
     expected = {row["task"] for row in tasks}
     require(set(published) == expected and set(terminals) == expected,
             "incomplete gRPC task cohort")
@@ -178,7 +189,11 @@ def grpc_outcomes(directory, manifest, run, tasks, window_ms):
                          "executions": len(completed),
                          "duplicate_executions": max(0, len(completed) - 1),
                          "late_executions": late})
-    require(len(tasks) <= attempts <= len(tasks) * 3,
+    if attempt_limit == 2:
+        require(set(attempt_counts) == expected and
+                all(1 <= len(peers) <= 2 for peers in attempt_counts.values()),
+                "gRPC per-request attempt budget mismatch")
+    require(len(tasks) <= attempts <= len(tasks) * attempt_limit,
             "gRPC attempt budget mismatch")
     return outcomes, health_checks, attempts
 
@@ -350,6 +365,7 @@ def analyze(directory, oracle, *, ndnsf_only=False):
     directory = Path(directory)
     manifest_path = directory / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
+    equal = manifest.get("equal_attempts") is True
     coarse = manifest["schema"] == "ndnsf-spec207-coarse-v1"
     window = manifest["schema"] == "ndnsf-feedback-window-v1"
     audited = window or manifest["schema"] == "ndnsf-feedback-ablation-v2"
@@ -364,6 +380,20 @@ def analyze(directory, oracle, *, ndnsf_only=False):
             (manifest["condition"] in ("task-busy", "offline") if coarse else
              manifest["condition"] in ("offline", "busy", "stable", "task-busy")),
             "incomplete comparison archive")
+    if equal:
+        require(manifest["schema"] == "ndnsf-spec206-comparison-v1" and
+                manifest["condition"] == "offline" and
+                manifest["max_attempts"] == 2 and manifest["logical_deadline_ms"] == 2000 and
+                manifest["baseline_attempt_ms"] == 600 and
+                manifest["attempt_ms"] == 600 and
+                manifest["handler_ms"] == 5 and
+                manifest["window_ms"] == 60000 and manifest["period_ms"] == 4700 and
+                manifest["availability_trace"]["profile"] == "fast" and
+                not ndnsf_only,
+                "equal-attempts control schema")
+    else:
+        require(manifest.get("max_attempts", 3) == 3,
+                "unexpected attempt budget without explicit opt-in")
     plan_path = directory / "task-plan.json"
     require(digest(plan_path) == manifest["task_plan"]["sha256"],
             "task plan hash mismatch")
@@ -458,7 +488,7 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                 terminal_attempts = [row["attempts"] for row in records
                                      if row.get("event") == "terminal"]
                 require(len(terminal_attempts) == len(tasks) and
-                        all(type(count) is int and 0 <= count <= 3
+                        all(type(count) is int and 0 <= count <= (2 if equal else 3)
                             for count in terminal_attempts),
                         "native per-task attempt budget mismatch")
                 require(attempts == sum(terminal_attempts),
@@ -472,9 +502,17 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                     for line in lines if line.startswith("NSC_REQUEST_RESULT ")]
                 require(len(counted) == len(tasks) and all(counted),
                         "NSC attempt accounting incomplete")
-                attempts = sum(int(row.group(2)) for row in counted)
-                require(len(tasks) <= attempts <= len(tasks) * 3,
-                        "native attempt budget mismatch")
+                counts = [int(row.group(2)) for row in counted]
+                attempts = sum(counts)
+                if equal:
+                    require({int(row.group(1)) for row in counted} == {t["task"] for t in tasks}
+                            and all(1 <= count <= 2 for count in counts),
+                            "NSC per-request attempt budget mismatch")
+                    require(len(tasks) <= attempts <= len(tasks) * 2,
+                            "native attempt budget mismatch")
+                else:
+                    require(len(tasks) <= attempts <= len(tasks) * 3,
+                            "native attempt budget mismatch")
         diagnostics = None
         if coarse:
             selected = [row for row in records

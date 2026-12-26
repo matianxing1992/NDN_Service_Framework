@@ -35,6 +35,12 @@ int main(int argc,char** argv) try {
     throw std::invalid_argument("feedback strategy requires SOLICIT participation study");
   if (filterResources && !excludeDeclined)
     throw std::invalid_argument("resource filtering requires decline exclusion");
+  // Opt-in equal-budget control: two attempts only for the non-participation
+  // SOLICIT arm.  NSC and gRPC are already bounded by their two peers.
+  const bool equalAttempts = flag("--equal-attempts");
+  if (equalAttempts && (mode != "SOLICIT" || participationStudy))
+    throw std::invalid_argument("equal attempts requires non-participation SOLICIT");
+  const int maxAttempts = equalAttempts ? 2 : 3;
   // Opt-in collection window study.  Only the normal V3 F/U policy is valid.
   const auto studyWindow = options.get("--study-ack-ms");
   if (options.values.count("--study-ack-ms") && studyWindow != "175" && studyWindow != "250")
@@ -340,14 +346,14 @@ int main(int argc,char** argv) try {
         finish(task,"uncertain_execution");return;
       }
       if(now>=task->deadline){finish(task,"timeout");return;}
-      if(task->attempts>=3){finish(task,"attempts_exhausted");return;}
+      if(task->attempts>=maxAttempts){finish(task,"attempts_exhausted");return;}
       if(mode=="SOLICIT")submit(task);else refresh(task);
     };
     submit=[&](const std::shared_ptr<Task>& task) {
       if(task->terminal)return;
       const auto now=nowNs();
       if(now>=task->deadline){finish(task,"timeout");return;}
-      if(task->attempts>=3){finish(task,"attempts_exhausted");return;}
+      if(task->attempts>=maxAttempts){finish(task,"attempts_exhausted");return;}
       auto attempt=std::make_shared<Attempt>();attempt->task=task;attempt->index=task->attempts+1;
       attempt->begin=now;attempt->deadline=std::min<uint64_t>(task->deadline,now+600000000ULL);
       attempt->excluded=task->declinedProviders;
@@ -576,7 +582,10 @@ int main(int argc,char** argv) try {
         const auto origin=readOrigin(originPath);
         if(origin && nowNs()>=origin) {
           started=true;t0=origin;t1=t0+uint64_t(windowMs)*1000000;
-          records.write({{"event","window"},{"t0_ns",t0},{"t1_ns",t1},{"mode",mode},{"period_ms",periodMs}});next();return;
+          Json window{{"event","window"},{"t0_ns",t0},{"t1_ns",t1},{"mode",mode},
+                      {"period_ms",periodMs}};
+          if(equalAttempts)window["max_attempts"]=maxAttempts;
+          records.write(window);next();return;
         }
       }
       scheduler.schedule(ndn::time::milliseconds(20),check);
