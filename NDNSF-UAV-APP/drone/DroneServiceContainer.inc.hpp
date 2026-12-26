@@ -4371,6 +4371,11 @@ public:
         m_coreContainer.useUser("drone-user", *m_user);
         installServiceInstances(*m_provider);
         installTrackingCapability(*m_provider);
+        for (const auto& service : {m_config.serviceTelemetryStatus, localCameraStatusServiceName()}) {
+          NDN_LOG_DEBUG("UAV_SERVICE_REGISTRATION name=" << service
+                        << " local=" << m_coreContainer.localRegistry().hasService(service)
+                        << " network=" << m_provider->hasService(service));
+        }
         publishStatus("NDNSF startup stage=provider-init");
         m_provider->init();
         publishStatus("NDNSF startup stage=provider-permissions");
