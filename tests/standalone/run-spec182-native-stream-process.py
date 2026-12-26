@@ -46,8 +46,10 @@ parser.add_argument('--stored-model-reuse', action='store_true',
                     help='A publishes to real Repo, then independent B/C use the stored model')
 parser.add_argument('--request-time-model-preparation', action='store_true',
                     help='use native source preparation/open before the stored reuse case')
-parser.add_argument('--placement-control', choices=('fixed','adaptive'), default=None,
+parser.add_argument('--placement-control', choices=('fixed','fixed-b','adaptive'), default=None,
                     help='run the two-Provider placement-control case')
+parser.add_argument('--pause-provider-a-before-request', action='store_true',
+                    help='pause the ready Provider A immediately before requester launch')
 parser.add_argument('--memory-a-mib', type=int, choices=(1,64), default=64,
                     help='host memory limit for Provider A in placement control')
 parser.add_argument('--memory-b-mib', type=int, choices=(1,64), default=64,
@@ -72,6 +74,13 @@ if not args.placement_control and (args.memory_a_mib != 64 or args.memory_b_mib 
  parser.error('--memory-a-mib/--memory-b-mib require --placement-control')
 if args.placement_control and args.memory_a_mib == 1 and args.memory_b_mib == 1:
  parser.error('--placement-control rejects both Providers limited to 1 MiB')
+if args.placement_control == 'fixed-b' and (args.memory_a_mib != 64 or args.memory_b_mib != 64):
+ parser.error('--placement-control fixed-b requires both memory quotas 64 MiB')
+if args.pause_provider_a_before_request and (
+        args.placement_control not in ('fixed','fixed-b') or
+        args.memory_a_mib != 64 or args.memory_b_mib != 64):
+ parser.error('--pause-provider-a-before-request requires --placement-control fixed or '
+              'fixed-b with both memory quotas 64 MiB')
 driver_started=time.monotonic()
 if args.recovery and not args.conversation:
  parser.error('--recovery requires --conversation')
@@ -82,7 +91,8 @@ if args.replacement_after_first_event and (not args.replacement or args.replacem
 if args.disable_replacement_after_first_event and not args.replacement_after_first_event:
  parser.error('--disable-replacement-after-first-event requires --replacement --replacement-after-first-event')
 expected_requester_exit = int(args.replacement_no_backup or args.disable_replacement_after_first_event)
-placement_expected_exit = int(args.placement_control == 'fixed' and args.memory_a_mib == 1)
+placement_expected_exit = int(args.placement_control == 'fixed' and
+                              (args.memory_a_mib == 1 or args.pause_provider_a_before_request))
 if args.replacement and args.conversation:
  parser.error('--replacement cannot be combined with --conversation')
 if args.stored_model_reuse and (args.conversation or args.recovery or args.replacement):
@@ -306,6 +316,8 @@ if args.placement_control:
  rc['request']['max_replacements']=0
  if args.placement_control == 'fixed':
   rc['fixed_placement']={'role_providers':{stream_role:provider_a}}
+ elif args.placement_control == 'fixed-b':
+  rc['fixed_placement']={'role_providers':{stream_role:provider_b}}
  else:
   rc['request']['placement_strategy']='native-observation-aware-v4'
 options={"useCache":True,"outputMode":"TOKEN_STREAMING","generationId":"0123456789abcdef0123456789abcdef","maxNewTokens":8,"tokenizerDigest":"sha256:bf0f0fa65dc5aafe690ee497b4c8e2abe408fb4788c5ef035964dc94f15ca5a6","eosTokenIds":[2],"sampling":{"mode":"Greedy","temperature":0.0,"topK":1,"topP":1.0,"repetitionPenalty":1.0,"seed":1750001},"stopStrings":[],"tokenInputName":"input_ids","stateInputNames":["attention_kv_in","recurrent_state_in","convolution_state_in"],"stateOutputNames":["attention_kv_out","recurrent_state_out","convolution_state_out"]}
@@ -431,6 +443,9 @@ if args.replacement:
  measurements['scope']='native tiny causal-LM stream replacement process qualification'
 if args.placement_control:
  measurements['scope']='native tiny causal-LM stream placement-control process qualification'
+ measurements['placement_control']=args.placement_control
+ measurements['placement_target']=rc.get('fixed_placement',{}).get('role_providers',{}).get(stream_role)
+ measurements['pause_provider_a_before_request']=args.pause_provider_a_before_request
 def wait_phase(process,timeout=60,require_success=True):
  name,started=starts[process.pid]
  try:
@@ -593,8 +608,10 @@ try:
   # request ownership must keep the original protected input available.
   re['NDNSF_REQUEST_LARGE_DATA_RETENTION_MS']='50'
  requester_command+=['--config',str(requester_dir/'config.json'),'--input',str(requester_dir/'input.bin'),'--output',str(requester_dir/'output.bin')]
- rq=launch(requester_command,re,'requester');children.append(rq)
  stopped_provider_a=False
+ if args.pause_provider_a_before_request:
+  os.kill(p.pid,signal.SIGSTOP); stopped_provider_a=True
+ rq=launch(requester_command,re,'requester');children.append(rq)
  if args.replacement:
   if args.replacement_after_first_event:
    wait_ready(rq,first_event,'first-event-flushed',30)
