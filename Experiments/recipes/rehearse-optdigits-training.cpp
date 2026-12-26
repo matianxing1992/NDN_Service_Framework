@@ -469,10 +469,12 @@ main(int argc, char** argv)
             "DP-2 range valid sample count differs from its range");
     const auto totalRows = static_cast<double>(range0.validSamples + range1.validSamples);
     std::vector<float> gradient(product.parameters.size());
-    for (std::size_t i = 0; i < gradient.size(); ++i)
-      gradient[i] = static_cast<float>(
-        (static_cast<double>(range0.gradients[i]) + static_cast<double>(range1.gradients[i])) /
-        totalRows);
+    for (std::size_t i = 0; i < gradient.size(); ++i) {
+      // The coordinator sums the per-role gradient buckets in float, then
+      // divides once by the step's total valid sample count and casts to float.
+      const auto sum = range0.gradients[i] + range1.gradients[i];
+      gradient[i] = static_cast<float>(static_cast<double>(sum) / totalRows);
+    }
     product = executor.applyUpdate(product, gradient);
 
     // Independent FP64 reference for this step, from the same state.
@@ -544,10 +546,10 @@ main(int argc, char** argv)
     const auto range0 = executor.computeDpRange(stepOne, shard0, 0, 24, kBatchRows);
     const auto range1 = executor.computeDpRange(stepOne, shard1, 0, 19, kBatchRows);
     std::vector<float> gradient(stepOne.parameters.size());
-    for (std::size_t i = 0; i < gradient.size(); ++i)
-      gradient[i] = static_cast<float>(
-        (static_cast<double>(range0.gradients[i]) + static_cast<double>(range1.gradients[i])) /
-        43.0);
+    for (std::size_t i = 0; i < gradient.size(); ++i) {
+      const auto sum = range0.gradients[i] + range1.gradients[i];
+      gradient[i] = static_cast<float>(static_cast<double>(sum) / 43.0);
+    }
     stepOne = executor.applyUpdate(stepOne, gradient);
     double maxA = 0.0;
     double maxB = 0.0;
