@@ -33,12 +33,22 @@ constexpr char MODEL_DIGEST[] =
   "sha256:d43d836fc5e240df9013733ccd214972c5d21bd9ec47e574e4f1e359cf90aed0";
 constexpr char TOKENIZER_DIGEST[] =
   "sha256:e7a95fce95bf5b0946d0ddb3f9d7caa030b7e850bbe92b0edb26bcf563e9f3d5";
-constexpr char TARGET[] = "model.layers.27.mlp.down_proj";
+constexpr char DOWN_TARGET[] = "model.layers.27.mlp.down_proj";
+constexpr char UP_TARGET[] = "model.layers.27.mlp.up_proj";
+constexpr char UP_INPUT[] = "/model/layers.27/post_attention_layernorm/output_0";
+constexpr char UP[] = "/model/layers.27/mlp/up_proj/MatMul/output_0";
+constexpr char GATE[] = "/model/layers.27/mlp/act_fn/Mul/output_0";
 constexpr char GATED[] = "/model/layers.27/mlp/Mul/output_0";
 constexpr char RESIDUAL[] = "/model/layers.27/post_attention_layernorm/output_3";
 constexpr char DOWN[] = "/model/layers.27/mlp/down_proj/MatMul/output_0";
 constexpr std::int64_t VOCAB = 151936;
 constexpr std::array<std::int64_t, 4> LABEL_IDS{32, 33, 34, 35};
+
+struct Feature
+{
+  const char* name;
+  std::int64_t width;
+};
 
 std::string
 readFile(const fs::path& path, std::size_t limit)
@@ -57,15 +67,17 @@ void
 attachAdapter(onnx::GraphProto& graph, const fs::path& directory)
 {
   const auto config = nativeParseJson(readFile(directory / "adapter_config.json", 65536), 8);
+  const auto& targets = config.at("target_modules");
+  const bool upDown = targets == NativeJson::array({DOWN_TARGET, UP_TARGET});
   if (config.at("base_model_name_or_path") != "Qwen/Qwen3-0.6B" ||
       config.at("peft_type") != "LORA" || config.at("r") != 2 ||
       config.at("lora_alpha") != 4 || config.at("bias") != "none" ||
-      config.at("target_modules") != NativeJson::array({TARGET}) ||
+      (!upDown && targets != NativeJson::array({DOWN_TARGET})) ||
       config.value("use_rslora", false) || config.value("use_dora", false) ||
       config.value("fan_in_fan_out", false) || config.value("lora_bias", false) ||
       (config.contains("rank_pattern") && !config.at("rank_pattern").empty()) ||
       (config.contains("alpha_pattern") && !config.at("alpha_pattern").empty()))
-    throw std::invalid_argument("incompatible Qwen down_proj LoRA configuration");
+    throw std::invalid_argument("incompatible Qwen MLP LoRA configuration");
 
   constexpr char FILE_NAME[] = "adapter_model.safetensors";
   const auto path = directory / FILE_NAME;
@@ -79,13 +91,18 @@ attachAdapter(onnx::GraphProto& graph, const fs::path& directory)
   const wan::WanCheckpoint archive({{FILE_NAME, source}});
   std::uint64_t headerBytes = 0;
   std::memcpy(&headerBytes, wire.data(), sizeof(headerBytes));
-  if (archive.parameters().size() != 2 || !archive.scales().empty() ||
-      wire.size() - sizeof(headerBytes) - headerBytes != 2 * (3072 + 1024) * sizeof(float))
-    throw std::invalid_argument("expected exactly two FP32 adapter matrices");
+  const std::size_t projections = upDown ? 2 : 1;
+  if (archive.parameters().size() != 2 * projections || !archive.scales().empty() ||
+      wire.size() - sizeof(headerBytes) - headerBytes !=
+        projections * 2 * (3072 + 1024) * sizeof(float))
+    throw std::invalid_argument("expected one FP32 adapter pair per Qwen target");
 
   const auto addTransposed = [&] (const std::string& factor, int rows, int columns) {
-    const auto name = std::string("base_model.model.") + TARGET + ".lora_" + factor + ".weight";
-    const auto& parameter = archive.parameters().at(name);
+    const auto name = "base_model.model." + factor + ".weight";
+    const auto found = archive.parameters().find(name);
+    if (found == archive.parameters().end())
+      throw std::invalid_argument("missing adapter matrix: " + name);
+    const auto& parameter = found->second;
     if (parameter.data_type() != onnx::TensorProto::FLOAT || parameter.dims_size() != 2 ||
         parameter.dims(0) != rows || parameter.dims(1) != columns)
       throw std::invalid_argument("incorrect adapter shape: " + name);
@@ -102,67 +119,80 @@ attachAdapter(onnx::GraphProto& graph, const fs::path& directory)
       }
     }
     auto* weight = graph.add_initializer();
-    weight->set_name("lora_" + factor + "_T");
+    weight->set_name(factor + "_T");
     weight->set_data_type(onnx::TensorProto::FLOAT);
     weight->add_dims(columns);
     weight->add_dims(rows);
     weight->set_raw_data(transposed.data(), bytes.size());
   };
-  addTransposed("A", 2, 3072);
-  addTransposed("B", 1024, 2);
   auto* scale = graph.add_initializer();
   scale->set_name("lora_scale");
   scale->set_data_type(onnx::TensorProto::FLOAT);
   scale->add_float_data(4.0f / 2.0f);
 
-  // Keep the Q4 output intact for diagnostics. Only the final RMSNorm consumes
-  // the adapted projection. Insert the four nodes before it in dependency order.
-  int insert = graph.node_size() - 2;
-  auto* norm = graph.mutable_node(insert);
-  if (norm->op_type() != "SkipSimplifiedLayerNormalization" || norm->input_size() != 3 ||
-      norm->input(0) != RESIDUAL || norm->input(1) != DOWN)
-    throw std::invalid_argument("unexpected Qwen final normalization inputs");
-  norm->set_input(1, "adapted_down");
-  const auto append = [&] (const char* op, const char* a, const char* b, const char* output) {
-    auto* node = graph.add_node();
-    node->set_name(output);
-    node->set_op_type(op);
-    node->add_input(a);
-    node->add_input(b);
-    node->add_output(output);
-    for (int i = graph.node_size() - 1; i > insert; --i)
-      graph.mutable_node()->SwapElements(i, i - 1);
-    ++insert;
+  // Apply each adapter to every position. Insert downstream first so that the
+  // earlier gate product keeps its original index in the pinned Q4 graph.
+  const auto adapt = [&] (int insert, const std::string& target, const char* input,
+                          const char* output, int inputWidth, int outputWidth) {
+    addTransposed(target + ".lora_A", 2, inputWidth);
+    addTransposed(target + ".lora_B", outputWidth, 2);
+    graph.mutable_node(insert)->set_input(1, target + ".adapted");
+    const auto append = [&] (const char* op, const std::string& a, const std::string& b,
+                             const std::string& result) {
+      auto* node = graph.add_node();
+      node->set_name(result);
+      node->set_op_type(op);
+      node->add_input(a);
+      node->add_input(b);
+      node->add_output(result);
+      for (int i = graph.node_size() - 1; i > insert; --i)
+        graph.mutable_node()->SwapElements(i, i - 1);
+      ++insert;
+    };
+    append("MatMul", input, target + ".lora_A_T", target + ".hidden");
+    append("MatMul", target + ".hidden", target + ".lora_B_T", target + ".delta");
+    append("Mul", target + ".delta", "lora_scale", target + ".scaled");
+    append("Add", output, target + ".scaled", target + ".adapted");
   };
-  append("MatMul", GATED, "lora_A_T", "lora_hidden");
-  append("MatMul", "lora_hidden", "lora_B_T", "lora_delta");
-  append("Mul", "lora_delta", "lora_scale", "lora_scaled");
-  append("Add", DOWN, "lora_scaled", "adapted_down");
+  const int normIndex = graph.node_size() - 2;
+  const auto& norm = graph.node(normIndex);
+  if (norm.op_type() != "SkipSimplifiedLayerNormalization" || norm.input_size() != 3 ||
+      norm.input(0) != RESIDUAL || norm.input(1) != DOWN)
+    throw std::invalid_argument("unexpected Qwen final normalization inputs");
+  adapt(normIndex, DOWN_TARGET, GATED, DOWN, 3072, 1024);
+  if (upDown) {
+    const int productIndex = normIndex - 2;
+    const auto& product = graph.node(productIndex);
+    if (product.op_type() != "Mul" || product.input_size() != 2 ||
+        product.input(0) != GATE || product.input(1) != UP ||
+        product.output_size() != 1 || product.output(0) != GATED)
+      throw std::invalid_argument("unexpected Qwen up_proj gate product");
+    adapt(productIndex, UP_TARGET, UP_INPUT, UP, 1024, 3072);
+  }
 }
 
 Ort::Session
-makeSession(Ort::Env& environment, const fs::path& root, const fs::path& adapter, bool features)
+makeSession(Ort::Env& environment, const fs::path& root, const fs::path& adapter,
+            const std::vector<Feature>& features)
 {
   auto wire = readFile(root / "source/onnx/model_q4.onnx", 919096585);
   if (nativePlanningDigest(wire) != MODEL_DIGEST)
     throw std::invalid_argument("Qwen source model digest mismatch");
-  if (features || !adapter.empty()) {
+  if (!features.empty() || !adapter.empty()) {
     onnx::ModelProto model;
     if (!model.ParseFromString(wire))
       throw std::invalid_argument("cannot parse Qwen source graph");
     auto& graph = *model.mutable_graph();
     if (!adapter.empty())
       attachAdapter(graph, adapter);
-    if (features) {
-      for (const auto name : {GATED, RESIDUAL, DOWN}) {
-        const auto& values = graph.value_info();
-        const auto found = std::find_if(values.begin(), values.end(), [name] (const auto& info) {
-          return info.name() == name;
-        });
-        if (found == values.end())
-          throw std::invalid_argument("missing Qwen layer activation: " + std::string(name));
-        *graph.add_output() = *found;
-      }
+    for (const auto& feature : features) {
+      const auto& values = graph.value_info();
+      const auto found = std::find_if(values.begin(), values.end(), [&] (const auto& info) {
+        return info.name() == feature.name;
+      });
+      if (found == values.end())
+        throw std::invalid_argument("missing Qwen layer activation: " + std::string(feature.name));
+      *graph.add_output() = *found;
     }
     if (!model.SerializeToString(&wire))
       throw std::runtime_error("cannot serialize the in-memory Qwen graph");
@@ -175,7 +205,7 @@ makeSession(Ort::Env& environment, const fs::path& root, const fs::path& adapter
 
 NativeJson
 prefill(Ort::Session& session, const qwen::NativeTokenizer& tokenizer,
-        const std::string& prompt, bool features)
+        const std::string& prompt, const std::vector<Feature>& features)
 {
   auto ids = tokenizer.encode(prompt, false);
   if (ids.empty() || ids.size() > 1024)
@@ -204,10 +234,12 @@ prefill(Ort::Session& session, const qwen::NativeTokenizer& tokenizer,
   std::vector<const char*> inputNames;
   for (const auto& name : names)
     inputNames.push_back(name.c_str());
-  const char* outputs[] = {"logits", GATED, RESIDUAL, DOWN};
+  std::vector<const char*> outputs{"logits"};
+  for (const auto& feature : features)
+    outputs.push_back(feature.name);
   const auto values = session.Run(Ort::RunOptions{nullptr}, inputNames.data(), inputs.data(),
-                                  inputs.size(), outputs, features ? 4 : 1);
-  const auto lastRow = [&] (int index, std::int64_t width) {
+                                  inputs.size(), outputs.data(), outputs.size());
+  const auto lastRow = [&] (std::size_t index, std::int64_t width) {
     const auto info = values.at(index).GetTensorTypeAndShapeInfo();
     if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
         info.GetShape() != std::vector<std::int64_t>{1, length, width})
@@ -227,14 +259,16 @@ prefill(Ort::Session& session, const qwen::NativeTokenizer& tokenizer,
                     {"logsumexp", *best + std::log(sum)}, {"logits", NativeJson::array()}};
   for (const auto id : LABEL_IDS)
     row["logits"].push_back(logits[id]);
-  if (features) {
-    const auto* u = lastRow(1, 3072);
-    const auto* h = lastRow(2, 1024);
-    const auto* down = lastRow(3, 1024);
-    std::vector<float> x(u, u + 3072);
-    x.insert(x.end(), h, h + 1024);
+  if (!features.empty()) {
+    // The final activation is a separate check of the frozen Q4 projection.
+    std::vector<float> x;
+    for (std::size_t i = 0; i + 1 < features.size(); ++i) {
+      const auto* part = lastRow(i + 1, features[i].width);
+      x.insert(x.end(), part, part + features[i].width);
+    }
     row["x"] = std::move(x);
-    row["down"] = std::vector<float>(down, down + 1024);
+    const auto* down = lastRow(features.size(), features.back().width);
+    row["down"] = std::vector<float>(down, down + features.back().width);
   }
   return row;
 }
@@ -246,11 +280,16 @@ main(int argc, char** argv)
 {
   try {
     std::map<std::string, fs::path> paths;
-    bool features = false;
+    bool extractFeatures = false;
+    bool upDown = false;
     for (int i = 1; i < argc; ++i) {
       const std::string option(argv[i]);
-      if (option == "--features" && !features) {
-        features = true;
+      if (option == "--features" && !extractFeatures) {
+        extractFeatures = true;
+        continue;
+      }
+      if (option == "--up-down" && !upDown) {
+        upDown = true;
         continue;
       }
       if ((option != "--asset-root" && option != "--input" && option != "--output" &&
@@ -258,6 +297,13 @@ main(int argc, char** argv)
           !paths.emplace(option, argv[i]).second)
         throw std::invalid_argument("invalid or duplicate argument: " + option);
     }
+    if (upDown && (!extractFeatures || paths.count("--adapter")))
+      throw std::invalid_argument("--up-down requires --features on the frozen model");
+    std::vector<Feature> features;
+    if (upDown)
+      features = {{UP_INPUT, 1024}, {GATE, 3072}, {RESIDUAL, 1024}, {DOWN, 1024}};
+    else if (extractFeatures)
+      features = {{GATED, 3072}, {RESIDUAL, 1024}, {DOWN, 1024}};
     const auto& root = paths.at("--asset-root");
     const auto& output = paths.at("--output");
     if (fs::exists(fs::symlink_status(output)))

@@ -4,13 +4,15 @@
 // Included in the installed probe's anonymous namespace.
 namespace qwen_probe {
 
-constexpr std::size_t FEATURES = 4096;
+constexpr char DOWN_SCHEMA[] = "qwen-down-lora-v1";
+constexpr char UP_DOWN_SCHEMA[] = "qwen-up-down-lora-v1";
 constexpr std::size_t CLASSES = 4;
 constexpr std::size_t BATCH = 4;
 constexpr std::size_t GLOBAL_BATCH = 2 * BATCH;
 constexpr std::size_t A_ELEMENTS = 2 * 3072;
 constexpr std::size_t B_ELEMENTS = 1024 * 2;
 constexpr char LAYER[] = "model.layers.27.mlp.down_proj";
+constexpr char UP_LAYER[] = "model.layers.27.mlp.up_proj";
 constexpr char BASE_SHA256[] = "d43d836fc5e240df9013733ccd214972c5d21bd9ec47e574e4f1e359cf90aed0";
 
 bool
@@ -19,11 +21,25 @@ supportsReplicas(std::uint64_t replicas)
   return replicas == 1 || replicas == 2 || replicas == 4;
 }
 
-TrainingLayout
-trainingLayout()
+/** TrainingProgram's sorted name and content digest over load_frozen() from the
+ *  pinned qwen3-0.6b-int4.json export, independent of either supplied graph. */
+const char*
+frozenDigest(const std::string& schema)
 {
+  return schema == UP_DOWN_SCHEMA
+    ? "sha256:ade967d8c7ce6f7b44a76e76c46ba04dd44dbe653d6a1ce60ce622149e70db2b"
+    : "sha256:82bf01522fd0c57c570c316f9e2d5e23ae918c4bdbc5c5a481803917786b5885";
+}
+
+TrainingLayout
+trainingLayout(const std::string& schema)
+{
+  const bool upDown = schema == UP_DOWN_SCHEMA;
+  if (!upDown && schema != DOWN_SCHEMA)
+    throw std::runtime_error("unsupported Qwen LoRA recipe schema");
   TrainingLayout layout;
-  layout.inputs = {{"X", "float32", {BATCH, FEATURES}}, {"Y", "float32", {BATCH, CLASSES}},
+  layout.inputs = {{"X", "float32", {BATCH, upDown ? 5120 : 4096}},
+                   {"Y", "float32", {BATCH, CLASSES}},
                    {"mask", "float32", {BATCH, 1}}};
   layout.parameters = {
     {"A", "dA", "float32", {2, 3072}, 0, "Wq", LAYER, "A", 2, 4.0},
@@ -33,6 +49,15 @@ trainingLayout()
   layout.predictionInputs = {layout.inputs.front()};
   layout.predictionOutputNames = {"logits"};
   layout.frozenInitializers = {"Wq", "scales", "norm", "head"};
+  if (upDown) {
+    constexpr auto offset = A_ELEMENTS + B_ELEMENTS;
+    layout.parameters.push_back(
+      {"upA", "dupA", "float32", {2, 1024}, offset, "upWq", UP_LAYER, "A", 2, 4.0});
+    layout.parameters.push_back(
+      {"upB", "dupB", "float32", {3072, 2}, offset + 2 * 1024, "upWq", UP_LAYER, "B", 2, 4.0});
+    layout.outputNames.insert(layout.outputNames.end(), {"dupA", "dupB"});
+    layout.frozenInitializers.insert(layout.frozenInitializers.end(), {"upWq", "upScales"});
+  }
   layout.sampleCapacity = BATCH;
   return layout;
 }
@@ -59,7 +84,7 @@ readLabel(const NativeJson& sample)
 }
 
 std::string
-readGraph(const std::filesystem::path& file, const std::string& sha256)
+readGraph(const std::filesystem::path& file, const std::string& sha256, bool upDown)
 {
   if (std::filesystem::file_size(file) > (8U << 20))
     throw std::runtime_error("Qwen tail graph exceeds the catalog source budget");
@@ -69,21 +94,38 @@ readGraph(const std::filesystem::path& file, const std::string& sha256)
   onnx::ModelProto model;
   if (!model.ParseFromString(wire))
     throw std::runtime_error("invalid Qwen ONNX tail");
-  unsigned projections = 0;
+  // The frozen content digest binds bytes and names. Also pin their interpretation.
+  const std::map<std::string, Shape> shapes{
+    {"Wq", {1024, 96, 16}}, {"scales", {98304}}, {"norm", {1024}}, {"head", {4, 1024}},
+    {"upWq", {3072, 32, 16}}, {"upScales", {98304}}};
+  for (const auto& tensor : model.graph().initializer()) {
+    const auto expected = shapes.find(tensor.name());
+    if (expected == shapes.end())
+      continue;
+    const bool packed = tensor.name() == "Wq" || tensor.name() == "upWq";
+    if (tensor.data_type() != (packed ? onnx::TensorProto::UINT8 : onnx::TensorProto::FLOAT) ||
+        Shape(tensor.dims().begin(), tensor.dims().end()) != expected->second)
+      throw std::runtime_error("Qwen frozen tensor type or shape mismatch: " + tensor.name());
+  }
+  std::set<std::string> required{"Wq"};
+  if (upDown)
+    required.insert("upWq");
   for (const auto& node : model.graph().node()) {
     if (node.domain() != "com.microsoft" || node.op_type() != "MatMulNBits")
       continue;
     std::map<std::string, std::int64_t> attributes;
     for (const auto& attribute : node.attribute())
       attributes.emplace(attribute.name(), attribute.i());
-    if (node.input_size() < 3 || node.input(1) != "Wq" || node.input(2) != "scales" ||
+    if (node.input_size() != 3 || required.erase(node.input(1)) != 1)
+      throw std::runtime_error("unexpected or duplicate Qwen INT4 projection");
+    const bool up = node.input(1) == "upWq";
+    if (node.input(0) != (up ? "x" : "u") || node.input(2) != (up ? "upScales" : "scales") ||
         attributes["bits"] != 4 || attributes["block_size"] != 32 ||
-        attributes["K"] != 3072 || attributes["N"] != 1024)
-      throw std::runtime_error("Qwen down projection differs from the INT4 model contract");
-    ++projections;
+        attributes["K"] != (up ? 1024 : 3072) || attributes["N"] != (up ? 3072 : 1024))
+      throw std::runtime_error("Qwen projection differs from the INT4 model contract");
   }
-  if (projections != 1)
-    throw std::runtime_error("Qwen tail requires the original quantized down projection");
+  if (!required.empty())
+    throw std::runtime_error("missing Qwen INT4 projection: " + *required.begin());
   return wire;
 }
 
@@ -92,6 +134,8 @@ readGraph(const std::filesystem::path& file, const std::string& sha256)
 struct Recipe
 {
   ReplicaLayout layout;
+  std::string schema;
+  TrainingLayout programLayout;
   std::string digest;
   std::string train;
   std::string predict;
@@ -109,13 +153,17 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
   Recipe recipe;
   const auto wire = readFile(directory / "recipe.json");
   const auto document = nativeParseJson(wire, 12);
-  if (document.at("schema") != "qwen-down-lora-v1" ||
-      document.at("base_sha256") != BASE_SHA256)
-    throw std::runtime_error("Qwen recipe or source model digest differs from the pinned model");
+  recipe.schema = document.at("schema").get<std::string>();
+  recipe.programLayout = trainingLayout(recipe.schema);
+  const auto width = static_cast<std::size_t>(recipe.programLayout.inputs.front().shape.at(1));
+  if (document.at("base_sha256") != BASE_SHA256)
+    throw std::runtime_error("Qwen source model digest differs from the pinned model");
   recipe.digest = nativePlanningDigest(wire);
-  recipe.train = readGraph(directory / "train.onnx", document.at("train_sha256").get<std::string>());
+  const bool upDown = recipe.schema == UP_DOWN_SCHEMA;
+  recipe.train = readGraph(directory / "train.onnx",
+                           document.at("train_sha256").get<std::string>(), upDown);
   recipe.predict = readGraph(directory / "predict.onnx",
-                             document.at("predict_sha256").get<std::string>());
+                             document.at("predict_sha256").get<std::string>(), upDown);
   recipe.learningRate = document.at("learning_rate").get<double>();
   if (!std::isfinite(recipe.learningRate) || recipe.learningRate <= 0 ||
       !document.at("steps").is_number_unsigned())
@@ -130,12 +178,22 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
       throw std::runtime_error("Qwen source shard must have four rows per step");
   }
   const auto& initial = document.at("initial");
-  recipe.initial = {readValues(initial.at("A"), A_ELEMENTS, "A"),
-                    readValues(initial.at("B"), B_ELEMENTS, "B")};
-  const auto nonzero = [] (float value) { return value != 0.0f; };
-  if (std::none_of(recipe.initial[0].begin(), recipe.initial[0].end(), nonzero) ||
-      std::any_of(recipe.initial[1].begin(), recipe.initial[1].end(), nonzero))
-    throw std::runtime_error("Qwen LoRA must start with nonzero A and zero B");
+  if (!initial.is_object() || initial.size() != recipe.programLayout.parameters.size())
+    throw std::runtime_error("Qwen initial factor count differs from the recipe schema");
+  const auto& expected = document.at("reference");
+  NativeJson parameters = NativeJson::array();
+  for (const auto& port : recipe.programLayout.parameters) {
+    const auto count = static_cast<std::size_t>(port.shape[0] * port.shape[1]);
+    auto values = readValues(initial.at(port.name), count, port.name);
+    const bool nonzero = std::any_of(values.begin(), values.end(),
+                                     [] (float value) { return value != 0.0f; });
+    if (nonzero != (port.loraFactor == "A"))
+      throw std::runtime_error("Qwen LoRA must start with nonzero A and zero B: " + port.name);
+    recipe.initial.push_back(std::move(values));
+    const auto& reference = expected.at(port.name);
+    readValues(reference, count, "reference " + port.name);
+    parameters.push_back(NativeJson{{"name", port.name}, {"values", reference}});
+  }
 
   auto& layout = recipe.layout;
   layout.replicas = replicas;
@@ -153,20 +211,14 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
       auto& rows = layout.roleStepRows[role].emplace_back();
       for (std::size_t index = role * localRows; index < (role + 1) * localRows; ++index) {
         const auto& sample = shards.at(index / BATCH).at(step * BATCH + index % BATCH);
-        const auto x = readValues(sample.at("x"), FEATURES, "X");
+        const auto x = readValues(sample.at("x"), width, "X");
         const auto label = readLabel(sample);
-        rows.push_back(recipe.features.size() / FEATURES);
+        rows.push_back(recipe.features.size() / width);
         recipe.features.insert(recipe.features.end(), x.begin(), x.end());
         for (std::size_t i = 0; i < CLASSES; ++i)
           recipe.labels.push_back(i == label ? 1.0f : 0.0f);
       }
     }
-  }
-  const auto& expected = document.at("reference");
-  NativeJson parameters = NativeJson::array();
-  for (const std::string name : {"A", "B"}) {
-    readValues(expected.at(name), name == "A" ? A_ELEMENTS : B_ELEMENTS, "reference " + name);
-    parameters.push_back(NativeJson{{"name", name}, {"values", expected.at(name)}});
   }
   recipe.reference = NativeJson{
     {"schema", kReferenceSchema},
@@ -176,7 +228,7 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
     throw std::runtime_error("Qwen requires an independent holdout");
   recipe.holdout = NativeJson::array();
   for (const auto& sample : held) {
-    const auto x = readValues(sample.at("x"), FEATURES, "holdout X");
+    const auto x = readValues(sample.at("x"), width, "holdout X");
     recipe.holdout.push_back(NativeJson{{"x", x}, {"label", readLabel(sample)}});
   }
   for (const std::string name : {"base", "adapted"}) {
@@ -241,10 +293,16 @@ checkLayout(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t st
 void
 checkModel(const NativeJson& manifest, const TrainingProgram& program)
 {
+  // Manifests prepared before the two-projection recipe used the down projection only.
+  const auto schema = manifest.value("recipe_schema", std::string{DOWN_SCHEMA});
+  const TrainingProgram expected(kTrainingModelKey, kPredictionModelKey, trainingLayout(schema),
+                                 program.initialValues(), frozenDigest(schema));
   if (manifest.at("schema") != kManifestSchema || manifest.at("dataset") != "qwen" ||
       manifest.at("base_sha256") != BASE_SHA256 || manifest.at("program_digest") != program.digest() ||
       manifest.at("frozen_base_digest") != program.frozenBaseDigest() ||
-      program.layout().parameters.size() != 2)
+      program.frozenBaseDigest() != expected.frozenBaseDigest() ||
+      manifest.at("geometry").at("feature_width") != expected.layout().inputs.front().shape.at(1) ||
+      program.layoutDigest() != expected.layoutDigest())
     throw std::runtime_error("Qwen model and program identity mismatch");
   const auto graph = [&manifest] (const std::string& kind) {
     const auto bytes = readFile(manifest.at(kind + "_model_file").get<std::string>());
@@ -290,7 +348,7 @@ runEvaluate(const std::filesystem::path& workRoot, const std::filesystem::path& 
   checkLayout(manifest, result.memberCount, result.finalVersion);
   report.check("new-process-result-load",
                result.frozenBaseDigest == program.frozenBaseDigest() &&
-               result.parameters.size() == 2,
+               result.parameters.size() == program.layout().parameters.size(),
                "saved result differs from the frozen model or DP plan");
   report.note("parameter-digest=" + result.parameterDigest);
 
@@ -311,6 +369,8 @@ runEvaluate(const std::filesystem::path& workRoot, const std::filesystem::path& 
   options.outputMode = "FULL";
   options.providerNames = {manifest.at("provider_identity").get<std::string>()};
   NativeJson predictions = NativeJson::object();
+  const auto& inputShape = program.layout().predictionInputs.front().shape;
+  const auto width = static_cast<std::size_t>(inputShape.at(1));
   const auto evaluate = [&] (const std::string& name) {
     Metrics metrics;
     auto& rows = predictions[name] = NativeJson::array();
@@ -318,12 +378,12 @@ runEvaluate(const std::filesystem::path& workRoot, const std::filesystem::path& 
     std::vector<float> observed;
     for (std::size_t begin = 0; begin < held.size(); begin += BATCH) {
       const auto count = std::min(BATCH, held.size() - begin);
-      NamedTensor x{"X", TensorElementType::Float32, {BATCH, FEATURES}, {}};
-      x.payload.resize(BATCH * FEATURES * sizeof(float), 0);
+      NamedTensor x{"X", TensorElementType::Float32, inputShape, {}};
+      x.payload.resize(BATCH * width * sizeof(float), 0);
       for (std::size_t i = 0; i < count; ++i) {
-        const auto values = readValues(held.at(begin + i).at("x"), FEATURES, "holdout X");
-        std::memcpy(x.payload.data() + i * FEATURES * sizeof(float), values.data(),
-                    FEATURES * sizeof(float));
+        const auto values = readValues(held.at(begin + i).at("x"), width, "holdout X");
+        std::memcpy(x.payload.data() + i * width * sizeof(float), values.data(),
+                    width * sizeof(float));
       }
       std::vector<NamedTensor> tensors{std::move(x)};
       if (name == "base") {

@@ -779,7 +779,7 @@ qwen_routing export --data-dir "$DATA" --probe-root "$HOST/probe" --adapter "$AD
 qwen_routing predict --adapter "$ADAPTER" --text '请把这份日程翻译成英文。'
 ```
 
-The trainable weights are FP32 LoRA factors for `model.layers.27.mlp.down_proj` with rank 2
+By default the trainable weights are FP32 LoRA factors for `model.layers.27.mlp.down_proj` with rank 2
 and alpha 4. The offline tool extracts the two inputs to the last projection and residual
 from the full model at the final prompt token. Each Provider runs the packed 4-bit projection,
 LoRA, RMSNorm and four tied vocabulary rows. One synchronous request updates both factors.
@@ -875,3 +875,19 @@ qwen_routing prepare --group-pairs --data-dir "$HOST/grouped"
 qwen_routing benchmark --audit --adapter "$GROUPED" \
   --baseline-adapter "$PREVIOUS" --baseline-adapter "$SHUFFLED" --output "$HOST/audit.json"
 ```
+
+### Train both projections in the final MLP on CPU
+
+Use `qwen_routing prepare --group-pairs --up-down --data-dir "$HOST/joint"`.
+Repeat the training and export commands above with the new data directory, fresh output
+paths and one or four Providers. The grouped order, 32 updates, eight examples per update,
+learning rate and initial down-projection factors stay fixed. Both projections use
+rank 2 and alpha 4. The four factors contain 16,384 FP32 values in one 64 KiB gradient bucket.
+
+Each row holds the final token's normalized MLP input, activated gate and residual.
+The Provider computes the adapted `up_proj`, multiplies by the gate and applies the
+adapted `down_proj`. Its backward pass includes the frozen INT4 down projection and
+the trained down branch when differentiating the up projection. These are two linear
+layers in Transformer block 27. The other blocks remain frozen. Export runs both
+projections at every position in the original 28-block model and checks the final
+token against the installed prediction graph.

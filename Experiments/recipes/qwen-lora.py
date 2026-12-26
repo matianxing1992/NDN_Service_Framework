@@ -15,7 +15,7 @@ import unicodedata
 
 import numpy as np
 
-from qwen_lora_graph import load_head, write_graphs
+from qwen_lora_graph import load_frozen, write_graphs
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -28,6 +28,15 @@ TRAIN_PAIRS = HERE / "qwen-lora-pairs-train.json"
 TEST_PAIRS = HERE / "qwen-lora-pairs-test.json"
 AUDIT_PAIRS = HERE / "qwen-lora-pairs-audit.json"
 TARGET = "model.layers.27.mlp.down_proj"
+UP_TARGET = "model.layers.27.mlp.up_proj"
+DOWN_SCHEMA = "qwen-down-lora-v1"
+UP_DOWN_SCHEMA = "qwen-up-down-lora-v1"
+FACTORS = {
+    "A": (TARGET, "A", [2, 3072]),
+    "B": (TARGET, "B", [1024, 2]),
+    "upA": (UP_TARGET, "A", [2, 1024]),
+    "upB": (UP_TARGET, "B", [3072, 2]),
+}
 CODES = "ABCD"
 SERVICES = ["翻译", "摘要", "文字识别", "目标检测"]
 PROMPT = ("<|im_start|>system\n你是服务路由器。根据请求选择服务，只输出服务代码 A、B、C 或 D。"
@@ -103,6 +112,8 @@ def forward(args, examples, *, features=False, adapter=None, prompt=PROMPT):
                    "--output", outputs]
         if features:
             command.append("--features")
+            if args.up_down:
+                command.append("--up-down")
         if adapter:
             command.extend(["--adapter", adapter])
         subprocess.run(command, check=True, timeout=900)
@@ -130,35 +141,70 @@ def checked_error(observed, expected, atol=1e-3, rtol=1e-3):
     return float(np.max(np.abs(actual - expected)))
 
 
-class Reference:
-    """Double-precision check with down_q4 taken directly from the full model."""
+def unpack(weights, scales):
+    """Decode Q4 bytes independently of the graph's lookup table."""
+    values = np.empty((*weights.shape[:2], 32), dtype=np.float64)
+    values[..., ::2] = weights % 16
+    values[..., 1::2] = weights // 16
+    values -= 8
+    values *= scales.reshape(*weights.shape[:2], 1)
+    return values.reshape(len(weights), -1)
 
-    def __init__(self, root, examples, rows):
-        norm, head = load_head(root)
-        self.projection = head.astype(np.float64) * norm
+
+class Reference:
+    """Double-precision oracle for one or two adjacent MLP projections."""
+
+    def __init__(self, root, examples, rows, up_down=False):
+        self.up_down = up_down
+        frozen = load_frozen(root, up_down)
+        self.projection = frozen["head"].astype(np.float64) * frozen["norm"]
         self.y = np.array([label for _, label in examples])
-        self.x = np.array([r["x"] for r in rows])
-        self.z0 = self.x[:, 3072:] + np.array([r["down"] for r in rows])
+        features = np.array([r["x"] for r in rows], dtype=np.float64)
+        down = np.array([r["down"] for r in rows], dtype=np.float64)
+        if up_down:
+            self.x, self.gate, self.h = np.split(features, [1024, 4096], axis=1)
+            self.up = self.x @ unpack(frozen["upWq"], frozen["upScales"]).T
+            self.weight = unpack(frozen["Wq"], frozen["scales"])
+            base_down = (self.gate * self.up) @ self.weight.T
+            self.down_error = checked_error(base_down, down)
+            self.z0 = self.h + base_down
+        else:
+            self.x = features[:, :3072]
+            self.z0 = features[:, 3072:] + down
         self.base = self.z0 / np.sqrt(np.mean(self.z0**2, axis=1, keepdims=True) + 1e-6)
         self.base = self.base @ self.projection.T
         self.split_error = checked_error(self.base, [r["logits"] for r in rows])
 
-    def compute(self, index, a, b):
-        u = self.x[index, :3072]
-        low = u @ a.T
-        z = self.z0[index] + 2 * low @ b.T
+    def compute(self, index, a, b, up_a=None, up_b=None, *, omit_adapter_gradient=False):
+        if self.up_down:
+            x = self.x[index]
+            up_low = x @ up_a.T
+            u = self.gate[index] * (self.up[index] + 2 * up_low @ up_b.T)
+            # Materialize the effective weight only in the independent FP64 oracle.
+            weight = self.weight + 2 * b @ a
+            z = self.h[index] + u @ weight.T
+        else:
+            u = self.x[index]
+            z = self.z0[index] + 2 * (u @ a.T) @ b.T
         inv = 1 / np.sqrt(np.mean(z*z, axis=1, keepdims=True) + 1e-6)
         logits = (inv * z) @ self.projection.T
         p = np.exp(logits - np.logaddexp.reduce(logits, axis=1, keepdims=True))
         p[np.arange(len(p)), self.y[index]] -= 1
         g = (p @ self.projection) / len(p)
         dz = inv * (g - z * inv**2 * np.mean(g*z, axis=1, keepdims=True))
-        return logits, (2 * (dz @ b).T @ u, 2 * dz.T @ low)
+        gradients = (2 * (dz @ b).T @ u, 2 * dz.T @ (u @ a.T))
+        if self.up_down:
+            du = dz @ (self.weight if omit_adapter_gradient else weight)
+            d_up = self.gate[index] * du
+            gradients += (2 * (d_up @ up_b).T @ x, 2 * d_up.T @ up_low)
+        return logits, gradients
 
     def check_gradient(self, batch, parameters):
         _, gradients = self.compute(batch, *parameters)
         errors = {}
-        for name, matrix, grad in zip("AB", parameters, gradients):
+        if self.up_down:
+            _, incomplete = self.compute(batch, *parameters, omit_adapter_gradient=True)
+        for i, (name, matrix, grad) in enumerate(zip(FACTORS, parameters, gradients)):
             index = np.unravel_index(np.argmax(np.abs(grad)), grad.shape)
             saved = matrix[index]
             samples = []
@@ -171,11 +217,16 @@ class Reference:
             if abs(numeric) < 1e-9:
                 raise ValueError("uninformative finite difference")
             errors[name] = checked_error(grad[index], numeric, 1e-7, 1e-5)
+            if name.startswith("up"):
+                gap = abs(incomplete[i][index] - numeric)
+                if gap <= 1e-7 + 1e-5 * abs(numeric):
+                    raise ValueError("finite difference did not detect missing down LoRA gradient")
+                errors[name + "_omitted_down_gap"] = gap
         return errors
 
 
 def factors(parameters):
-    return {name: value.ravel().tolist() for name, value in zip("AB", parameters)}
+    return {name: value.ravel().tolist() for name, value in zip(FACTORS, parameters)}
 
 
 def grouped_schedule(rng, labels):
@@ -207,16 +258,27 @@ def select(oracle, size, paired):
         epochs = 1 if paired else 3
         schedule = np.concatenate([np.stack([rng.permuted(part, axis=1) for part in classes],
                                             axis=2).transpose(1, 0, 2) for _ in range(epochs)])
+    if oracle.up_down:
+        # Draw after the original schedule so its rows and down factors stay fixed.
+        scale = 1024**-0.5
+        initial += (rng.uniform(-scale, scale, (2, 1024)).astype(np.float32).astype(np.float64),
+                    np.zeros((3072, 2)))
     rates = (0.01,) if paired else (0.001, 0.003, 0.01, 0.03)
     valid = slice(size, None)
     y = oracle.y[valid]
     base = oracle.base[valid]
     summary = dict(seed=294, base_ce=losses(base, y).mean(), base_accuracy=accuracy(base, y),
                    max_split_error=oracle.split_error, trials=[])
+    if oracle.up_down:
+        zero_logits, zero_gradients = oracle.compute(schedule[0].ravel(), *initial)
+        summary["max_down_error"] = oracle.down_error
+        summary["max_zero_error"] = checked_error(zero_logits, oracle.base[schedule[0].ravel()])
+        if [np.any(g) for g in zero_gradients] != [False, True, False, True]:
+            raise ValueError("only the two B factors should receive gradients at initialization")
     best = None
     for rate in rates:
         weights = [p.copy() for p in initial]
-        m, v = [0., 0.], [0., 0.]
+        m, v = [0.] * len(weights), [0.] * len(weights)
         for step, batch in enumerate(schedule.reshape(-1, 8), 1):
             if step == 2 and rate == rates[0]:
                 summary["gradient_errors"] = oracle.check_gradient(batch, weights)
@@ -249,7 +311,7 @@ def prepare(args):
         inputs["train"].extend(pair_splits()[TRAIN_PAIRS])
     development = inputs["train"] + inputs["validation"]
     rows = forward(args, development, features=True)
-    oracle = Reference(args.asset_root, development, rows)
+    oracle = Reference(args.asset_root, development, rows, args.up_down)
     summary, initial, selected, schedule = select(oracle, len(inputs["train"]), args.paired)
     summary.update(corpus_sha256=file_digest(CORPUS), prompt=PROMPT)
     if args.paired:
@@ -260,11 +322,12 @@ def prepare(args):
 
     test = inputs["test"]
     holdout = forward(args, test, features=True)
-    independent = Reference(args.asset_root, test, holdout)
+    independent = Reference(args.asset_root, test, holdout, args.up_down)
     adapted, _ = independent.compute(slice(None), *selected)
-    write_graphs(args.asset_root, root)
+    write_graphs(args.asset_root, root, args.up_down)
     trial = summary["selected"]
-    recipe = dict(schema="qwen-down-lora-v1", base_sha256=MODEL["files"]["sourceModel"]["sha256"],
+    recipe = dict(schema=UP_DOWN_SCHEMA if args.up_down else DOWN_SCHEMA,
+                  base_sha256=MODEL["files"]["sourceModel"]["sha256"],
                   train_sha256=file_digest(root / "train.onnx"),
                   predict_sha256=file_digest(root / "predict.onnx"),
                   steps=trial["steps"], learning_rate=trial["rate"], initial=factors(initial),
@@ -278,14 +341,16 @@ def prepare(args):
 
 
 def write_peft(directory, parameters):
+    targets = [TARGET, UP_TARGET] if len(parameters) == 4 else [TARGET]
     config = dict(base_model_name_or_path="Qwen/Qwen3-0.6B", peft_type="LORA",
-                  task_type="CAUSAL_LM", inference_mode=True, target_modules=[TARGET],
+                  task_type="CAUSAL_LM", inference_mode=True, target_modules=targets,
                   r=2, lora_alpha=4, bias="none", lora_dropout=0.0)
     header = {"__metadata__": {"format": "pt"}}
     payloads = []
     offset = 0
     for parameter in parameters:
-        key = "base_model.model." + TARGET + ".lora_" + parameter["name"] + ".weight"
+        target, factor, _ = FACTORS[parameter["name"]]
+        key = f"base_model.model.{target}.lora_{factor}.weight"
         data = np.asarray(parameter["values"], dtype="<f4").tobytes()
         header[key] = dict(dtype="F32", shape=parameter["shape"],
                            data_offsets=[offset, offset + len(data)])
@@ -336,6 +401,11 @@ def export(args):
     root = args.data_dir
     recipe = read_json(root / "recipe.json", 64 << 20)
     selected = read_json(root / "selection.json")
+    if recipe["schema"] not in (DOWN_SCHEMA, UP_DOWN_SCHEMA):
+        raise ValueError("unsupported Qwen LoRA recipe")
+    up_down = recipe["schema"] == UP_DOWN_SCHEMA
+    if up_down and selected.get("pair_schedule") != "grouped":
+        raise ValueError("two-layer recipe requires grouped training pairs")
     if ("training_pairs_sha256" in selected and
             selected["training_pairs_sha256"] != file_digest(TRAIN_PAIRS)):
         raise ValueError("paired training requests differ from preparation")
@@ -358,14 +428,21 @@ def export(args):
     result = read_json(path)
     bindings = ("program_digest", "layout_digest", "initializer_digest", "frozen_base_digest")
     members = manifest["replicas"]
+    ports = json.loads(manifest["program_canonical_json"])["layout"]["parameters"]
+    count = 4 if up_down else 2
     if (type(members) is not int or members not in (1, 2, 4) or len(manifest["roles"]) != members or
             result["schema"] != "ndnsf-di-training-result-v1" or result["member_count"] != members or
             result["final_version"] != recipe["steps"] or not result["optimizer_digest"] or
-            any(manifest[key] != result[key] for key in bindings) or len(result["parameters"]) != 2):
+            any(manifest[key] != result[key] for key in bindings) or
+            len(result["parameters"]) != count or len(ports) != count):
         raise ValueError("unexpected training result binding")
     errors = {}
-    for parameter, name, shape in zip(result["parameters"], "AB", ([2, 3072], [1024, 2])):
+    for parameter, port, name in zip(result["parameters"], ports, FACTORS):
+        target, factor, shape = FACTORS[name]
         if (parameter["name"] != name or parameter["shape"] != shape or
+                port["name"] != name or port["shape"] != shape or port["lora_layer"] != target or
+                port["lora_factor"] != factor or port["lora_rank"] != 2 or port["lora_alpha"] != 4 or
+                port["frozen_layer"] != ("Wq" if target == TARGET else "upWq") or
                 parameter["dtype"] != "float32" or len(parameter["values"]) != np.prod(shape)):
             raise ValueError("unexpected trained parameter layout")
         errors[name] = checked_error(parameter["values"], recipe["reference"][name], 5e-5, 5e-4)
@@ -471,6 +548,8 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     prepare_cli = modes.add_parser("prepare")
     prepare_cli.add_argument("--data-dir", type=Path, required=True)
+    prepare_cli.add_argument("--up-down", action="store_true",
+                             help="train both MLP projections with --group-pairs")
     schedules = prepare_cli.add_mutually_exclusive_group()
     schedules.add_argument("--paired", action="store_const", const="independent",
                            help="shuffle 128 original and 128 paired requests by class")
@@ -496,6 +575,8 @@ def main():
     predict.add_argument("--adapter", type=Path, required=True)
     predict.add_argument("--text", required=True)
     args = parser.parse_args()
+    if args.mode == "prepare" and args.up_down and args.paired != "grouped":
+        parser.error("--up-down requires --group-pairs")
     validate_manifest(args.asset_root / "asset-manifest.json", MODEL)
     if args.mode == "prepare":
         prepare(args)

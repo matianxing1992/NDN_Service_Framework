@@ -11,7 +11,7 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 
-def _frozen_tensors(asset_root: Path, projection: bool) -> dict[str, np.ndarray]:
+def load_frozen(asset_root: Path, up_down: bool = False) -> dict[str, np.ndarray]:
     # prepare-model-assets.py verifies the complete sidecar. Pin the graph that
     # defines its byte ranges and read just the tensors used by this tail.
     recipe = Path(__file__).with_name("qwen3-0.6b-int4.json")
@@ -51,46 +51,54 @@ def _frozen_tensors(asset_root: Path, projection: bool) -> dict[str, np.ndarray]
             # The LM head transposes the shared embedding. Tokens A..D are 32..35.
             "head": read("model.embed_tokens.weight", slice(32, 36)),
         }
-        if projection:
-            result["Wq"] = read("model.layers.27.mlp.down_proj.MatMul.weight_Q4")
-            result["scales"] = read("model.layers.27.mlp.down_proj.MatMul.weight_scales")
+        result["Wq"] = read("model.layers.27.mlp.down_proj.MatMul.weight_Q4")
+        result["scales"] = read("model.layers.27.mlp.down_proj.MatMul.weight_scales")
+        if up_down:
+            result["upWq"] = read("model.layers.27.mlp.up_proj.MatMul.weight_Q4")
+            result["upScales"] = read("model.layers.27.mlp.up_proj.MatMul.weight_scales")
         return result
-
-
-def load_head(asset_root: Path) -> tuple[np.ndarray, np.ndarray]:
-    """Return the final RMSNorm weights [1024] and FP32 label embeddings [4, 1024]."""
-    frozen = _frozen_tensors(asset_root, projection=False)
-    return frozen["norm"], frozen["head"]
 
 
 def _tail(frozen: dict[str, np.ndarray], training: bool) -> onnx.ModelProto:
     def port(name: str, *shape: int) -> onnx.ValueInfoProto:
         return helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
 
-    inputs = [port("X", 4, 4096)]
+    up_down = "upWq" in frozen
+    widths = [1024, 3072, 1024] if up_down else [3072, 1024]
+    inputs = [port("X", 4, sum(widths))]
     if training:
         inputs.extend([port("Y", 4, 4), port("mask", 4, 1)])
     inputs.extend([port("A", 2, 3072), port("B", 1024, 2)])
+    if up_down:
+        inputs.extend([port("upA", 2, 1024), port("upB", 3072, 2)])
     constants = {
         **frozen,
-        "widths": np.array([3072, 1024], dtype=np.int64),
+        "widths": np.array(widths, dtype=np.int64),
         "alpha_over_rank": np.array([4 / 2], dtype=np.float32),
         "epsilon": np.array([1e-6], dtype=np.float32),
     }
-    nodes = [helper.make_node("Split", ["X", "widths"], ["u", "h"], name="split_X", axis=1)]
+    split = ["x", "gate", "h"] if up_down else ["u", "h"]
+    nodes = [helper.make_node("Split", ["X", "widths"], split, name="split_X", axis=1)]
 
     def op(kind: str, output: str, *args: str, **attrs) -> None:
         nodes.append(helper.make_node(kind, args, [output], name=f"{kind}_{output}", **attrs))
 
-    # Add LoRA to the actual packed down projection before the residual skip.
+    def adapt(prefix: str, source: str, base: str) -> None:
+        op("Transpose", prefix + "AT", prefix + "A", perm=[1, 0])
+        op("Transpose", prefix + "BT", prefix + "B", perm=[1, 0])
+        op("MatMul", prefix + "low", source, prefix + "AT")
+        op("MatMul", prefix + "delta", prefix + "low", prefix + "BT")
+        op("Mul", prefix + "scaled", prefix + "delta", "alpha_over_rank")
+        op("Add", prefix + "adapted", base, prefix + "scaled")
+
+    if up_down:
+        op("MatMulNBits", "up", "x", "upWq", "upScales", domain="com.microsoft",
+           K=1024, N=3072, bits=4, block_size=32)
+        adapt("up", "x", "up")
+        op("Mul", "u", "gate", "upadapted")
     op("MatMulNBits", "down", "u", "Wq", "scales", domain="com.microsoft",
        K=3072, N=1024, bits=4, block_size=32)
-    op("Transpose", "AT", "A", perm=[1, 0])
-    op("Transpose", "BT", "B", perm=[1, 0])
-    op("MatMul", "low", "u", "AT")
-    op("MatMul", "delta", "low", "BT")
-    op("Mul", "scaled", "delta", "alpha_over_rank")
-    op("Add", "adapted", "down", "scaled")
+    adapt("", "u", "down")
     op("Add", "z", "h", "adapted")
     op("Mul", "squared", "z", "z")
     op("ReduceMean", "mean_square", "squared", axes=[1], keepdims=1)
@@ -132,10 +140,39 @@ def _tail(frozen: dict[str, np.ndarray], training: bool) -> onnx.ModelProto:
         op("MatMul", "dA", "dLowT", "u")
         outputs = [port("lossSum", 1), port("dA", 2, 3072), port("dB", 1024, 2)]
 
+        if up_down:
+            # Reuse the exact packed down weights. Each byte stores the lower
+            # K index in its low nibble. Scales are per output and 32 inputs.
+            constants["nibbles"] = np.array(
+                [[(i & 15) - 8, (i >> 4) - 8] for i in range(256)], dtype=np.float32)
+            constants["blocks"] = np.array([1024, 96, 32], dtype=np.int64)
+            constants["scaleShape"] = np.array([1024, 96, 1], dtype=np.int64)
+            constants["weightShape"] = np.array([1024, 3072], dtype=np.int64)
+            op("Cast", "indices", "Wq", to=TensorProto.INT32)
+            op("Gather", "pairs", "nibbles", "indices", axis=0)
+            op("Reshape", "unpacked", "pairs", "blocks")
+            op("Reshape", "blockScales", "scales", "scaleShape")
+            op("Mul", "scaledBlocks", "unpacked", "blockScales")
+            op("Reshape", "downWeight", "scaledBlocks", "weightShape")
+            op("MatMul", "dFrozen", "dZ", "downWeight")
+            op("MatMul", "dAdapter", "dLow", "A")
+            op("Add", "dU", "dFrozen", "dAdapter")
+            op("Mul", "dUp", "dU", "gate")
+            op("Mul", "dUpDelta", "dUp", "alpha_over_rank")
+            op("Transpose", "dUpDeltaT", "dUpDelta", perm=[1, 0])
+            op("MatMul", "dupB", "dUpDeltaT", "uplow")
+            op("MatMul", "dUpLow", "dUpDelta", "upB")
+            op("Transpose", "dUpLowT", "dUpLow", perm=[1, 0])
+            op("MatMul", "dupA", "dUpLowT", "x")
+            outputs.extend([port("dupA", 2, 1024), port("dupB", 3072, 2)])
+
+    intermediates = [port("down", 4, 1024)]
+    if up_down:
+        intermediates.append(port("up", 4, 3072))
     graph = helper.make_graph(
         nodes, "qwen3_lora_train" if training else "qwen3_lora_predict", inputs, outputs,
         initializer=[numpy_helper.from_array(value, key) for key, value in constants.items()],
-        value_info=[port("down", 4, 1024)],
+        value_info=intermediates,
     )
     model = helper.make_model(graph, ir_version=7, opset_imports=[
         helper.make_opsetid("", 14), helper.make_opsetid("com.microsoft", 1)])
@@ -143,9 +180,9 @@ def _tail(frozen: dict[str, np.ndarray], training: bool) -> onnx.ModelProto:
     return model
 
 
-def write_graphs(asset_root: Path, output: Path) -> None:
+def write_graphs(asset_root: Path, output: Path, up_down: bool = False) -> None:
     """Write paired, self-contained FULL ONNX_SOURCE graphs for the installed probe."""
-    frozen = _frozen_tensors(asset_root, projection=True)
+    frozen = load_frozen(asset_root, up_down)
     output.mkdir(parents=True, exist_ok=True)
     for filename, training in (("train.onnx", True), ("predict.onnx", False)):
         model = _tail(frozen, training)

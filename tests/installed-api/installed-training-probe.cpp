@@ -719,7 +719,8 @@ struct SourceIdentity
 SourceIdentity
 writeSourceCatalog(const std::filesystem::path& directory, const std::string& stem,
                    const std::string& dataPrefix, const std::string& wire,
-                   const std::string& quantization, std::size_t maxPayload)
+                   const std::string& quantization, std::size_t maxPayload,
+                   std::size_t maxAssembledBytes = 8U << 20)
 {
   const auto file = directory / (stem + ".onnx");
   writeFile(file, wire);
@@ -759,7 +760,7 @@ writeSourceCatalog(const std::filesystem::path& directory, const std::string& st
                 {"backend_abi", "onnxruntime-cpu-v1"}, {"precision", "float32"},
                 {"quantization", quantization}, {"layout", "native"}, {"padding", "none"},
                 {"protection_epoch", "epoch-1"},
-                {"max_source_bytes", 8U << 20}, {"max_assembled_bytes", 8U << 20},
+                {"max_source_bytes", 8U << 20}, {"max_assembled_bytes", maxAssembledBytes},
                 {"max_nodes", 256}}},
     {"publication", {{"artifact_root", dataPrefix + "/artifacts"}}},
     {"input_format", "OPAQUE"},
@@ -1409,17 +1410,23 @@ runPrepare(const PrepareArguments& options)
   std::optional<qwen_probe::Recipe> recipe;
   if (isQwen)
     recipe = qwen_probe::readRecipe(options.dataDirectory, replicas);
-  const std::string stem = isQwen ? "qwen-down-" + recipe->digest.substr(7) :
-                           options.adamwResume ? "probe-adamw" : "probe";
+  const std::string stem = isQwen
+    ? (recipe->schema == qwen_probe::UP_DOWN_SCHEMA ? "qwen-up-down-" : "qwen-down-") +
+      recipe->digest.substr(7)
+    : options.adamwResume ? "probe-adamw" : "probe";
   const auto dataPrefix = options.requesterIdentity + "/training/" + stem;
+  // Serialization holds the source material, ModelProto and wire together.
+  // Both two-projection graphs need just under 12 MiB at that point.
+  const auto assemblyBytes = (recipe && recipe->schema == qwen_probe::UP_DOWN_SCHEMA
+                              ? 12U : 8U) << 20;
   const auto training = isQwen ? writeSourceCatalog(
     modelsDirectory, stem + "-train", dataPrefix + "/train",
-    recipe->train, "weight_only_int4", 262144) : writeSourceCatalog(
+    recipe->train, "weight_only_int4", 262144, assemblyBytes) : writeSourceCatalog(
     modelsDirectory, stem + "-train", dataPrefix + "/train",
     options.adamwResume ? training_fixture::mlpTrainingModel(false) : trainingModel());
   const auto prediction = isQwen ? writeSourceCatalog(
     modelsDirectory, stem + "-predict", dataPrefix + "/predict",
-    recipe->predict, "weight_only_int4", 262144) : writeSourceCatalog(
+    recipe->predict, "weight_only_int4", 262144, assemblyBytes) : writeSourceCatalog(
     modelsDirectory, stem + "-predict", dataPrefix + "/predict",
     options.adamwResume ? training_fixture::mlpPredictionModel(false) : predictionModel());
   const auto trainingCatalogPath = catalogDirectory / "train-catalog.json";
@@ -1430,18 +1437,16 @@ runPrepare(const PrepareArguments& options)
   // Program, sealed frozen-base digest and encoded program material.
   TrainingProgram program(
     kTrainingModelKey, kPredictionModelKey,
-    isQwen ? qwen_probe::trainingLayout() :
+    isQwen ? std::move(recipe->programLayout) :
     options.adamwResume ? training_fixture::mlpLayout(false) : probeLayout(),
-    isQwen ? recipe->initial :
-    options.adamwResume ? training_fixture::mlpInitialValues(false) : probeInitialValues());
+    isQwen ? std::move(recipe->initial) :
+    options.adamwResume ? training_fixture::mlpInitialValues(false) : probeInitialValues(),
+    isQwen ? qwen_probe::frozenDigest(recipe->schema) : "");
   const auto trainingFile = modelsDirectory / (stem + "-train.onnx");
   const auto predictionFile = modelsDirectory / (stem + "-predict.onnx");
   const auto trainingBytes = toBytes(readFile(trainingFile));
   const auto predictionBytes = toBytes(readFile(predictionFile));
   const auto frozenBaseDigest = program.validateSource(trainingBytes, &predictionBytes);
-  if (isQwen)
-    program = TrainingProgram(kTrainingModelKey, kPredictionModelKey, program.layout(),
-                              program.initialValues(), frozenBaseDigest);
   const auto material = encodeTrainingProgramMaterial(program);
   if (material.size() > (1U << 20))
     throw std::runtime_error("program material exceeds the Provider budget");
@@ -1768,6 +1773,7 @@ runPrepare(const PrepareArguments& options)
     const auto heldoutPath = root / "heldout.json";
     writeFile(heldoutPath, heldout);
     manifest["dataset"] = "qwen";
+    manifest["recipe_schema"] = recipe->schema;
     manifest["recipe_digest"] = recipe->digest;
     manifest["base_sha256"] = qwen_probe::BASE_SHA256;
     manifest["learning_rate"] = recipe->learningRate;
@@ -2668,7 +2674,12 @@ runVerify(const VerifyArguments& options)
       report.check("qwen-updated-" + parameter.name, parameter.values != initial,
                    "factor did not change");
     }
-    report.note("qwen-update layer=" + std::string(qwen_probe::LAYER) +
+    std::string layers;
+    for (const auto& port : program.layout().parameters) {
+      if (port.loraFactor == "A")
+        layers += (layers.empty() ? "" : ",") + port.loraLayer;
+    }
+    report.note("qwen-update layer=" + layers +
                 " plan=" + trained.planDigest + " optimizer=" + trained.optimizerDigest +
                 " frozen-base=" + trained.frozenBaseDigest);
   }

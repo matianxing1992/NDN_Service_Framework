@@ -272,7 +272,10 @@ def audit_qwen_batches(recipe: dict, paths: list[Path]) -> list[str]:
     local_rows = 8 // len(paths)
     if any(len(rows) != recipe["steps"] * local_rows for rows in shards):
         raise SystemExit("prepared Qwen shard length differs from the global batch schedule")
-    wire = struct.Struct("<4100f")  # 4096 features, four one-hot class values
+    features = {"qwen-down-lora-v1": 4096, "qwen-up-down-lora-v1": 5120}.get(recipe["schema"])
+    if features is None:
+        raise SystemExit("unknown Qwen batch layout")
+    wire = struct.Struct(f"<{features + 4}f")
     digests = []
     for step in range(recipe["steps"]):
         begin = step * local_rows
@@ -282,6 +285,9 @@ def audit_qwen_batches(recipe: dict, paths: list[Path]) -> list[str]:
             raise SystemExit("incomplete Qwen source batch")
         digest = hashlib.sha256()
         for sample, source in zip(actual, expected):
+            if (len(sample["features"]) != features or len(source["x"]) != features or
+                    len(sample["labels"]) != 4 or source["label"] not in range(4)):
+                raise SystemExit(f"invalid Qwen batch layout at step {step + 1}")
             label = [int(i == source["label"]) for i in range(4)]
             packed = wire.pack(*sample["features"], *sample["labels"])
             if packed != wire.pack(*source["x"], *label):
@@ -700,6 +706,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dataset == "qwen" and (manifest.get("dataset") != "qwen" or
                                    manifest.get("replicas") != args.providers or
                                    manifest.get("layout_steps") != args.steps or
+                                   manifest.get("recipe_schema", "qwen-down-lora-v1") != recipe["schema"] or
                                    manifest.get("recipe_digest") != recipe_digest):
         raise SystemExit("prepared Qwen manifest differs from recipe.json")
     local_shards = distribute_shards(probe_root, manifest, providers, provider_dirs,
