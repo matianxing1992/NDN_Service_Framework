@@ -145,6 +145,27 @@ def parse_verify(text: str) -> dict:
                 "failed": int(fields.get("failed", 0)),
                 "first_failure": fields.get("first_failure", ""),
             }
+    scenario = None
+    failure = None
+    notes = []
+    for line in text.splitlines():
+        if line.startswith("SCENARIO "):
+            scenario = line[len("SCENARIO "):].strip()
+        elif line.startswith("FAILURE "):
+            fields = dict(part.split("=", 1) for part in line.split()[1:] if "=" in part)
+            failure = {
+                "code": fields.get("code"),
+                "domain": fields.get("domain"),
+                "boundary": fields.get("boundary"),
+                "requestId": fields.get("requestId"),
+                "raw": line[len("FAILURE "):].strip(),
+            }
+        elif line.startswith("NOTE "):
+            notes.append(line[len("NOTE "):])
+    if failure is not None:
+        for note in notes:
+            if note.startswith("failure-what="):
+                failure["what"] = note[len("failure-what="):]
     points = timestamped_lines(text)
     marker = lambda name, after=None: first_ts(
         [(ts, line) for ts, line in points
@@ -168,7 +189,8 @@ def parse_verify(text: str) -> dict:
         "cancellation_requested_ts": marker("NDNSF_DI_NATIVE_CANCELLATION_REQUESTED"),
         "selection_accepted_ts": marker("NDNSF_DI_NATIVE_SELECTION_ACCEPTED", core_timer),
     }
-    return {"checks": checks, "report": report, "lifecycle": lifecycle}
+    return {"checks": checks, "report": report, "lifecycle": lifecycle,
+            "scenario": scenario, "failure": failure, "notes": notes}
 
 
 def lifecycle_deltas(lifecycle: dict) -> dict:
@@ -566,6 +588,9 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             "verifySeconds": verify_seconds,
         },
         "evaluate": evaluate,
+        "scenario": verify.get("scenario") or ("normal" if verify.get("failure") is None
+                                               else "unknown"),
+        "failure": verify.get("failure"),
         "lifecycleMs": lifecycle_deltas(verify["lifecycle"]),
         "requests": trainer_rows,
         "allRequests": requests,
@@ -601,6 +626,13 @@ def render_table(result: dict) -> str:
     lines.append(f"- config: mode={cfg['mode']} replicas={cfg['replicas']} steps={cfg['steps']} "
                  f"rounds={cfg['rounds']} placement={cfg['placement']} dataset={cfg['dataset']}")
     report = result["verify"]["report"] or {}
+    lines.append(f"- scenario={result.get('scenario') or 'normal'}")
+    failure = result.get("failure")
+    if failure:
+        lines.append(f"- failure: code={failure.get('code')} domain={failure.get('domain')} "
+                     f"boundary={failure.get('boundary')} requestId={failure.get('requestId')}")
+        if failure.get("what"):
+            lines.append(f"- failure detail: {failure['what']}")
     lines.append(f"- verify: seconds={fmt(result['verify']['seconds'], 3)} "
                  f"REPORT total={report.get('total')} passed={report.get('passed')} "
                  f"failed={report.get('failed')} first_failure={report.get('first_failure')}")
