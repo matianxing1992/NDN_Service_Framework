@@ -46,6 +46,12 @@ parser.add_argument('--stored-model-reuse', action='store_true',
                     help='A publishes to real Repo, then independent B/C use the stored model')
 parser.add_argument('--request-time-model-preparation', action='store_true',
                     help='use native source preparation/open before the stored reuse case')
+parser.add_argument('--placement-control', choices=('fixed','adaptive'), default=None,
+                    help='run the two-Provider placement-control case')
+parser.add_argument('--memory-a-mib', type=int, choices=(1,64), default=64,
+                    help='host memory limit for Provider A in placement control')
+parser.add_argument('--memory-b-mib', type=int, choices=(1,64), default=64,
+                    help='host memory limit for Provider B in placement control')
 args=parser.parse_args()
 if args.host_requester and not args.four_stage:
  parser.error('--host-requester requires --four-stage')
@@ -56,6 +62,16 @@ if args.four_stage and (args.conversation or args.recovery or args.replacement o
  parser.error('--four-stage runs the four-Provider stream qualification only')
 if args.request_time_model_preparation and not args.stored_model_reuse:
  parser.error('--request-time-model-preparation requires --stored-model-reuse')
+if args.placement_control and (args.conversation or args.recovery or args.four_stage or
+                               args.replacement or args.stored_model_reuse or
+                               args.repository_input or args.host_requester or
+                               args.host_cancel_after_event or
+                               args.request_time_model_preparation):
+ parser.error('--placement-control cannot be combined with unrelated modes')
+if not args.placement_control and (args.memory_a_mib != 64 or args.memory_b_mib != 64):
+ parser.error('--memory-a-mib/--memory-b-mib require --placement-control')
+if args.placement_control and args.memory_a_mib == 1 and args.memory_b_mib == 1:
+ parser.error('--placement-control rejects both Providers limited to 1 MiB')
 driver_started=time.monotonic()
 if args.recovery and not args.conversation:
  parser.error('--recovery requires --conversation')
@@ -66,6 +82,7 @@ if args.replacement_after_first_event and (not args.replacement or args.replacem
 if args.disable_replacement_after_first_event and not args.replacement_after_first_event:
  parser.error('--disable-replacement-after-first-event requires --replacement --replacement-after-first-event')
 expected_requester_exit = int(args.replacement_no_backup or args.disable_replacement_after_first_event)
+placement_expected_exit = int(args.placement_control == 'fixed' and args.memory_a_mib == 1)
 if args.replacement and args.conversation:
  parser.error('--replacement cannot be combined with --conversation')
 if args.stored_model_reuse and (args.conversation or args.recovery or args.replacement):
@@ -89,7 +106,8 @@ def wait_ready(process,log,marker,timeout):
 b.install_termination_handlers()
 BUILD=args.build.resolve()
 CONTROLLER=b.native_program(BUILD, 'App_ServiceController'); AUTHORITY=b.native_program(BUILD, 'DI_NativeArtifactAuthority'); PROVIDER=b.native_program(BUILD, 'di-native-provider'); REQUESTER=b.native_program(BUILD, 'DI_NativeRequester'); WORKER=b.native_program(BUILD, "DI_NativeOnnxAssemblyWorker", source_subdir="", installed_subdir="libexec/ndnsf-di")
-provider_a='/example/hello/provider-a' if args.replacement else '/example/hello/provider'
+provider_a=('/example/hello/provider-a' if args.replacement or args.placement_control
+            else '/example/hello/provider')
 provider_b='/example/hello/provider-b'
 provider_names=[provider_a]
 if args.four_stage:
@@ -104,7 +122,7 @@ repo_suffixes=('USER_STORAGE_GRANT','USER_STORAGE_USAGE','USER_STORAGE_LIST',
               'INSERT','STORE_MANIFEST','FETCH','FETCH_RANGE','MANIFEST','DATA_RECEIPT',
               'DATA_LOCATION','INVENTORY','CAPABILITY','CACHE_STATUS','STATUS',
               'CATALOG_STATUS','CATALOG_SNAPSHOT')
-if args.replacement and not args.replacement_no_backup:
+if (args.replacement and not args.replacement_no_backup) or args.placement_control:
  provider_names.append(provider_b)
 # make descriptor/catalog.  These helpers are deliberately pure Python fixture
 # metadata; the process driver must not import the native Python wrapper when
@@ -130,6 +148,8 @@ manifest={"services":[{"name":"/Inference/NativeStream","model":"/Model/QwenFixt
 catalog['splitter']['resources_by_role']={stream_role:{
  'backends':['onnxruntime'],'weight_bytes':1 << 20,'workspace_bytes':0,'kv_bytes':0,
  'activation_bytes':0,'transient_bytes':0,'safety_margin':1.0}}
+if args.placement_control:
+ catalog['splitter']['resources_by_role'][stream_role]['workspace_bytes']=2 << 20
 stream_roles=[stream_role]
 source_identity=None
 if args.four_stage:
@@ -194,7 +214,8 @@ run_root.chmod(0o700)
 provider_dirs=[('provider', provider_a)]
 if args.four_stage:
  provider_dirs += [('provider-'+str(index),name) for index,name in enumerate(provider_names[1:],1)]
-if args.replacement and not args.replacement_no_backup: provider_dirs.append(('provider-b', provider_b))
+if (args.replacement and not args.replacement_no_backup) or args.placement_control:
+ provider_dirs.append(('provider-b', provider_b))
 extra_dirs=['repo']+list(consumer_ids) if args.stored_model_reuse else []
 for n in ['shared','bootstrap-store','authority','requester']+[d for d,_ in provider_dirs]+extra_dirs:(run_root/n).mkdir(mode=0o700)
 (run_root/'shared/home').mkdir(); (run_root/'bootstrap-store/home').mkdir()
@@ -209,7 +230,8 @@ fixture_schema=b.actor_trust_schema(actor_identities)
 for directory in ['authority','requester']+[name for name,_ in provider_dirs]:
  (run_root/directory/'root.cert').write_bytes(root_certificate)
 store_dirs=[('controller-store',['/example/hello/controller']),('authority-store',['/example/hello/authority']),('provider-store',[provider_a]),('requester-store',['/example/hello/user'])]
-if args.replacement and not args.replacement_no_backup: store_dirs.insert(3,('provider-b-store',[provider_b]))
+if (args.replacement and not args.replacement_no_backup) or args.placement_control:
+ store_dirs.insert(3,('provider-b-store',[provider_b]))
 if args.four_stage:
  store_dirs.extend((directory+'-store',[name]) for directory,name in provider_dirs[1:])
 if args.stored_model_reuse:
@@ -279,6 +301,13 @@ if args.four_stage:
 if args.replacement:
  rc['request']['allow_replacement']=not args.disable_replacement_after_first_event
  rc['request']['max_replacements']=0 if args.disable_replacement_after_first_event else 1
+if args.placement_control:
+ rc['request']['allow_replacement']=False
+ rc['request']['max_replacements']=0
+ if args.placement_control == 'fixed':
+  rc['fixed_placement']={'role_providers':{stream_role:provider_a}}
+ else:
+  rc['request']['placement_strategy']='native-observation-aware-v4'
 options={"useCache":True,"outputMode":"TOKEN_STREAMING","generationId":"0123456789abcdef0123456789abcdef","maxNewTokens":8,"tokenizerDigest":"sha256:bf0f0fa65dc5aafe690ee497b4c8e2abe408fb4788c5ef035964dc94f15ca5a6","eosTokenIds":[2],"sampling":{"mode":"Greedy","temperature":0.0,"topK":1,"topP":1.0,"repetitionPenalty":1.0,"seed":1750001},"stopStrings":[],"tokenInputName":"input_ids","stateInputNames":["attention_kv_in","recurrent_state_in","convolution_state_in"],"stateOutputNames":["attention_kv_out","recurrent_state_out","convolution_state_out"]}
 if args.four_stage:
  options['stateInputNames']=[value for role in stream_roles for values in
@@ -400,14 +429,16 @@ if args.four_stage:
  measurements['scope']='native canonical four-stage CPU process qualification'
 if args.replacement:
  measurements['scope']='native tiny causal-LM stream replacement process qualification'
-def wait_phase(process,timeout=60):
+if args.placement_control:
+ measurements['scope']='native tiny causal-LM stream placement-control process qualification'
+def wait_phase(process,timeout=60,require_success=True):
  name,started=starts[process.pid]
  try:
   result=process.wait(timeout=remaining_timeout(timeout))
  finally:
   measurements['phases'].append({'name':name,'wall_seconds':time.monotonic()-started,
                                  'cpu_seconds':None,'exit_code':process.poll()})
- if result != 0:
+ if require_success and result != 0:
   raise RuntimeError(name+' exited '+str(result)+'; see '+str(run_root/(name+'.log')))
  return result
 def refresh_consumer_retention(directory):
@@ -524,8 +555,11 @@ try:
   pe=penv(store); pe['SPEC181_GRANT_AUTHORITY_PUBLIC_KEY']=str(provider_dir/'authority-public.pem'); pe['SPEC181_PROVIDER_RECIPIENT_KEY_MAP']=str(provider_dir/'recipient-key-map.json'); pe['NDNSF_DI_WORKER_BINARY']=str(WORKER)
   provider_log=data['dir'] if args.four_stage else ('provider' if index == 0 else 'provider-b')
   command=provider_command(name)
-  if args.replacement_after_first_event:
+  if args.replacement_after_first_event or args.placement_control:
    command+=['--statistics-file',str(provider_dir/'statistics.jsonl')]
+  if args.placement_control:
+   memory_mib=args.memory_a_mib if name == provider_a else args.memory_b_mib
+   command+=['--limit-memory-mib',str(memory_mib)]
   if args.stored_model_reuse:
    command[command.index('--run-for-ms')+1]='180000'
   process=launch(command,pe,provider_log); children.append(process); wait_ready(process,run_root/(provider_log+'.log'),'NDNSF_DI_NATIVE_PROVIDER_READY',45)
@@ -572,11 +606,15 @@ try:
    resume_reader.touch()
  if args.stored_model_reuse or args.four_stage:
   wait_phase(rq)
+ elif args.placement_control:
+  wait_phase(rq,require_success=placement_expected_exit == 0)
  else:
   rq.wait()
  print('requester rc',rq.returncode)
  if args.replacement and rq.returncode != expected_requester_exit:
   raise RuntimeError('unexpected native requester exit; see requester.log')
+ if args.placement_control and rq.returncode != placement_expected_exit:
+  raise RuntimeError('unexpected native placement requester exit; see requester.log')
  if args.conversation and (run_root/'requester/conversation-state.json').is_file():
   state_path=run_root/'requester/conversation-state.json'
   if args.recovery:
@@ -625,7 +663,8 @@ finally:
  if 'stopped_provider_a' in locals() and stopped_provider_a and p.poll() is None:
   os.kill(p.pid,signal.SIGCONT)
  active_failure=sys.exc_info()[0] is not None
- strict_cleanup=args.stored_model_reuse or args.four_stage or args.replacement
+ strict_cleanup=(args.stored_model_reuse or args.four_stage or args.replacement or
+                 args.placement_control)
  for p in reversed(children):
   try:
    b.stop(p)
@@ -652,13 +691,19 @@ finally:
     expected = expected_requester_exit if name == "requester" else 0
     if code != expected:
      measurements['cleanup_errors'].append(name+' exited '+str(code))
+  if args.placement_control:
+   for name,code in measurements['actor_exit_codes'].items():
+    expected = placement_expected_exit if name == "requester" else 0
+    if code != expected:
+     measurements['cleanup_errors'].append(name+' exited '+str(code))
   measurements['live_processes']=[p.pid for p in children if p.poll() is None]
   measurements['total_wall_seconds']=time.monotonic()-driver_started
   cleanup_failed=(measurements['forced_cleanup'] or measurements['cleanup_errors']
                   or measurements['live_processes'])
   if cleanup_failed and measurements['first_failure'] is None:
    measurements['first_failure']='owned process cleanup failed'
-  receipt=('replacement-process-measurements.json' if args.replacement else
+  receipt=('placement-process-measurements.json' if args.placement_control else
+           'replacement-process-measurements.json' if args.replacement else
            'four-stage-process-measurements.json' if args.four_stage else
            'stored-process-measurements.json')
   (run_root/receipt).write_text(json.dumps(measurements,indent=2)+'\n')
